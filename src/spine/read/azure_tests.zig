@@ -1534,7 +1534,7 @@ test "spine azure: any ETag or none will do, no request asks for a version, and 
         defer f.deinit();
         try f.server.putBlob("ctr", "obj", f.bytes, case.tag);
         f.server.untagged = case.modified;
-        const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &.{ az_url, file }, null);
+        const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &.{ az_url, file }, .{}, null);
         // None of these is a strong tag, and one such file is enough.
         try t.expect(src.remote and src.replayable and !src.canReplayPinned());
         try t.expectEqualStrings(twice, (try Dump.all(a, &f.transport, src, plan(8))).text.items);

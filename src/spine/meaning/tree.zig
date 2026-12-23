@@ -372,6 +372,46 @@ pub fn walk(root: *Node, visitor: anytype) !void {
     if (ended < 0) return error.OutOfMemory;
 }
 
+/// Every name in `root` that can be a column's, each part of a path by itself. A `*` stands for `starred`. Null if that
+/// is null, or if it asks for columns in another way without their names.
+pub fn mentioned(arena: std.mem.Allocator, root: *Node, starred: ?[]const []const u8) !?[]const []const u8 {
+    const Names = struct {
+        arena: std.mem.Allocator,
+        found: std.ArrayList([]const u8) = .empty,
+        starred: ?[]const []const u8,
+        /// The star in `count(*)`, which reads no column.
+        rows: ?*const Node = null,
+        all: bool = false,
+
+        pub fn enter(n: *@This(), node: *Node) !Walk {
+            switch (node.kind) {
+                lp.LP_EXPR_FUNCTION => {
+                    const args = list(node.u.function.args);
+                    if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) n.rows = args[0];
+                    n.all = std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), "columns");
+                },
+                lp.LP_EXPR_STAR => if (n.rows != @as(?*const Node, node)) {
+                    for (n.starred orelse &.{}) |name| try n.found.appendSlice(n.arena, &.{
+                        std.mem.trim(u8, name, " \t\r\n"),
+                        try unquoteIdent(n.arena, std.mem.trim(u8, name, " \t\r\n")),
+                    });
+                    n.all = n.starred == null;
+                },
+                lp.LP_EXPR_COLUMN_REF => {
+                    const ref = node.u.column_ref;
+                    for ([_][*c]const u8{ ref.schema, ref.table, ref.column }) |part|
+                        if (part) |name| try n.found.append(n.arena, try unquoted(n.arena, std.mem.span(name)));
+                },
+                else => {},
+            }
+            return if (n.all) .stop else .children;
+        }
+    };
+    var names: Names = .{ .arena = arena, .starred = starred };
+    try walk(root, &names);
+    return if (names.all) null else names.found.items;
+}
+
 /// Attach `--limit` as an `LP_LIMIT` node on `root` (or the final arm of a `UNION ALL` chain).
 pub fn attachLimit(arena: std.mem.Allocator, mem: Memory, root: *Node, limit: usize) error{ OutOfMemory, LimitConflict }!void {
     var target = root;

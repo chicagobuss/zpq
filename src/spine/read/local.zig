@@ -6,7 +6,6 @@ const metadata = @import("../../core/parquet/metadata.zig");
 const footers = @import("footer.zig");
 const P = @import("parquet.zig");
 const csv = @import("csv.zig");
-const Batch = csv.Batch;
 const Diag = @import("../../core/diag.zig").Diag;
 const segments = @import("cuts.zig");
 const Segment = segments.Segment;
@@ -73,12 +72,12 @@ fn askBloom(
     const bytes = try lease.allocator.alloc([]const u8, files.len);
     defer lease.allocator.free(bytes);
     for (files, feet, bytes) |*f, *foot, *all| {
-        foot.* = if (f.batches == null) &f.footer else null;
+        foot.* = if (f.csv == null) &f.footer else null;
         all.* = f.backing.slice();
     }
     var from: bloom.Local = .{ .files = bytes };
     const out = try bloom.ask(a, lease.allocator, feet, plan, cuts, lease.bytes, &from);
-    if (out.asked) for (files, 0..) |*f, i| if (f.batches == null) f.backing.intact(f.path) catch |err| {
+    if (out.asked) for (files, 0..) |*f, i| if (f.csv == null) f.backing.intact(f.path) catch |err| {
         lent.fail(0, .{ .file = i });
         return err;
     };
@@ -113,14 +112,15 @@ const File = struct {
     path: []const u8,
     backing: Backing,
     footer: footers.Footer = undefined,
-    batches: ?[]const Batch = null,
+    /// Only of a CSV file.
+    csv: ?csv.Reading = null,
 };
 /// Segment `n` of the source: row group `at` of its file, or a part of a CSV file.
 const Piece = struct {
     file: *const File,
     n: usize,
     at: usize,
-    csv: ?Batch = null,
+    csv: ?csv.Part = null,
     /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
     nothing: bool = false,
 };
@@ -132,6 +132,8 @@ const Worker = struct {
     group_arena: Arena,
     group: P.RowGroup = undefined,
     segment: Segment = undefined,
+    /// Where it is in a CSV file.
+    records: csv.Records = undefined,
     /// The row its next tile begins with, and the rows in the tile it has.
     from: usize = 0,
     len: usize = 0,
@@ -166,6 +168,8 @@ const Local = struct {
     cuts: []const C.Cut,
     /// See `parquet.mustCopy`.
     copies: bool,
+    /// The most rows in a tile.
+    rows: usize,
     /// If it goes best first.
     visits: ?best.Visits = null,
     lent: C.Lent,
@@ -188,9 +192,12 @@ const Local = struct {
     fn note(r: *Local, id: usize, err: anyerror) anyerror {
         const p = r.workers[id].piece;
         const file = r.origin(p.file).file;
-        r.lent.fail(id, if (p.csv) |batch| .{
+        r.lent.fail(id, if (p.csv) |part| .{
             .file = file,
-            .column = if (err == error.CsvTypeChanged or err == error.CsvPinnedType) batch.unfitColumn(r.arena.child_allocator, r.plan) else null,
+            .column = if (err == error.CsvTypeChanged or err == error.CsvPinnedType)
+                p.file.csv.?.unfitColumn(r.arena.child_allocator, part)
+            else
+                null,
         } else P.placeOf(err, file, p.at));
         return err;
     }
@@ -206,8 +213,9 @@ const Local = struct {
         if (p.nothing) {
             w.segment = .{ .n = p.n, .rows = 0 };
             if (p.csv == null) segments.count(.none, r.lent, id);
-        } else if (p.csv) |b| {
-            w.segment = .{ .n = p.n, .rows = b.rows };
+        } else if (p.csv) |part| {
+            w.segment = .{ .n = p.n, .rows = part.rows };
+            w.records = p.file.csv.?.records(part);
         } else {
             _ = w.group_arena.reset(.free_all);
             w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.backing.slice().len, r.plan);
@@ -284,8 +292,10 @@ const Local = struct {
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.segment.rows - w.from;
-        if (w.piece.csv) |b|
-            return .{ .next = .{ .offer = try b.offer(w.scratch.allocator(), r.plan, r.cuts) }, .rows = left };
+        if (w.piece.file.csv) |*reading| {
+            const offer = try reading.offer(w.scratch.allocator(), &w.records, w.from, left, r.rows, r.cuts);
+            return .{ .next = .{ .offer = offer }, .rows = offer.tile.len };
+        }
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         if (r.plan.mode == .raw) {
@@ -357,6 +367,7 @@ pub fn open(
         .plan = plan,
         .arena = .init(lease.allocator),
         .cuts = cuts,
+        .rows = lease.rows,
         .lent = lent,
     };
     errdefer Local.deinit(r);
@@ -366,7 +377,7 @@ pub fn open(
     var total: usize = 0;
     for (files, paths, 0..) |*f, path, i| {
         errdefer lent.fail(0, .{ .file = i });
-        f.batches = null;
+        f.csv = null;
         f.path = path;
         const snap = snapshot.file(source, i);
         if (snap != null and snap.?.whole != null) {
@@ -381,9 +392,10 @@ pub fn open(
             break :blk @import("describe.zig").isCsv(path, bytes, fmt);
         };
         if (is_csv) {
-            const cfg: snapshot.CsvConfig = if (snap) |s| s.csv.? else .{};
-            f.batches = try Batch.splitWith(a, bytes, source.schema, cfg);
-            total += f.batches.?.len;
+            const cfg = if (snap) |s| s.csv.? else try csv.framed(a, lease.allocator, bytes, source.schema.len, .{});
+            if (cfg.broken) |err| return err;
+            f.csv = try .init(a, bytes, source.schema, cfg, plan);
+            total += cfg.parts.?.len;
             continue;
         }
         f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts);
@@ -391,8 +403,8 @@ pub fn open(
     }
     if (lent.csv_rows) |into| {
         var n: u64 = 0;
-        for (files) |f| if (f.batches) |bs| for (bs) |b| {
-            n += b.rows;
+        for (files) |*f| if (f.csv) |*reading| for (reading.cfg.parts.?) |part| {
+            n += part.rows;
         };
         into.* = n;
     }
@@ -407,15 +419,15 @@ pub fn open(
     var end: usize = 0;
     var before: usize = 0;
     for (files, 0..) |*f, path| {
-        if (f.batches) |bs| {
-            for (bs, 0..) |b, at| {
+        if (f.csv) |reading| {
+            for (reading.cfg.parts.?, 0..) |part, at| {
                 // CSV has no footers to go by.
-                const segment: Segment = .{ .n = i, .rows = b.rows };
-                r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = b, .nothing = segment.judge(cuts) == .none };
+                const segment: Segment = .{ .n = i, .rows = part.rows };
+                r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = part, .nothing = segment.judge(cuts) == .none };
                 if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
                 i += 1;
                 if (plan.reaches(before)) end = i;
-                if (!r.pieces[i - 1].nothing) before +|= b.rows;
+                if (!r.pieces[i - 1].nothing) before +|= part.rows;
             }
             continue;
         }

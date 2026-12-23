@@ -39,7 +39,7 @@ pub fn describe(
     endings: ?*Endings,
     name: []const u8,
 ) !C.Source {
-    return describeMany(transport, arena, brief, endings, &.{name}, null);
+    return describeMany(transport, arena, brief, endings, &.{name}, .{}, null);
 }
 
 /// `endings` keeps what later looks at the same files want too. Without it they ask again. `diag` hears which of the
@@ -50,15 +50,17 @@ pub fn describeMany(
     brief: std.mem.Allocator,
     endings: ?*Endings,
     inputs: []const []const u8,
+    use: Use,
     diag: ?*Diag,
 ) !C.Source {
     if (comptime !has_host) return error.UnsupportedSource;
-    return @import("read/describe.zig").describeMany(transport, arena, brief, endings, inputs, diag) catch |err| {
+    return @import("read/describe.zig").describeMany(transport, arena, brief, endings, inputs, use, diag) catch |err| {
         explain(transport, err, diag);
         return err;
     };
 }
 
+pub const Use = @import("read/describe.zig").Use;
 pub const describeMemory = @import("read/describe.zig").describeMemory;
 
 /// See `learn.zig`.

@@ -142,6 +142,56 @@ test "spine query: files in the caller's memory are read from there, whatever th
     }
 }
 
+test "spine query: wherever a query names a column of a CSV file, all of its values are looked at for its type" {
+    const files = [_]query.MemoryFile{
+        .{ .name = "t.csv", .bytes = "k,v,W,a.b,k\n1,2,x,4,5\n2,3.5,y,5,6\n3,,,6,7\n" },
+        .{ .name = "o.csv", .bytes = "k,z\n1,1\n2,2\n" },
+        .{ .name = "none.csv", .bytes = "1,2.5\n2,3.5\n" },
+    };
+    // The columns of the first file that are asked for, by letter, in the file's order.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT count(*) AS n FROM 't.csv'", "" },
+        .{ "SELECT count(*) OVER () AS n FROM 't.csv'", "" },
+        .{ "SELECT max(V) AS v FROM 't.csv' WHERE k > 1", "kv" },
+        .{ "SELECT \"w\" FROM 't.csv'", "w" },
+        .{ "SELECT t.k_1 FROM 't.csv' t", "2" },
+        .{ "SELECT \"a.b\" FROM 't.csv'", "b" },
+        .{ "SELECT a.b FROM 't.csv'", "b" },
+        .{ "SELECT max(A.B) AS n FROM 't.csv'", "b" },
+        .{ "SELECT * FROM 't.csv'", "kvwb2" },
+        .{ "SELECT t.* FROM 't.csv' t WHERE k = 1", "kvwb2" },
+        .{ "SELECT k FROM (SELECT * FROM 't.csv')", "kvwb2" },
+        .{ "SELECT count(*) AS n FROM 't.csv' GROUP BY v HAVING max(w) > 'a'", "vw" },
+        .{ "SELECT sum(k) FILTER (WHERE v > 1) AS n FROM 't.csv'", "kv" },
+        .{ "SELECT k FROM 't.csv' ORDER BY v DESC LIMIT 1", "kv" },
+        .{ "SELECT CASE WHEN w = 'x' THEN CAST(v AS DOUBLE) END AS c FROM 't.csv'", "vw" },
+        .{ "SELECT rank() OVER (PARTITION BY w ORDER BY v) AS r FROM 't.csv'", "vw" },
+        .{ "SELECT k FROM 't.csv' QUALIFY rank() OVER (ORDER BY v) = 1", "kv" },
+        .{ "SELECT sum(z) AS s FROM 't.csv' t JOIN 'o.csv' o USING (k)", "k" },
+        .{ "SELECT sum(z) AS s FROM 't.csv' t JOIN 'o.csv' o ON t.k = o.k", "k" },
+        .{ "WITH c AS (SELECT v AS n FROM 't.csv') SELECT max(n) AS n FROM c", "v" },
+        .{ "SELECT v FROM 't.csv' t WHERE EXISTS (SELECT 1 FROM 'o.csv' o WHERE o.k = t.k)", "kv" },
+        .{ "SELECT v FROM 't.csv' WHERE k IN (SELECT k FROM 'o.csv')", "kv" },
+        .{ "SELECT w FROM 't.csv' WHERE v BETWEEN 1 AND 3 UNION ALL SELECT w FROM 't.csv'", "vw" },
+        .{ "SELECT column1 FROM 'none.csv'", "v" },
+        .{ "SELECT max(column0) AS n FROM 'none.csv'", "k" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var q: query.Query = undefined;
+        try q.initMemory(t.allocator, case[0], &files, .{}, null);
+        defer q.deinit();
+        const asked = @import("read/snapshot.zig").file(q.bound.sources[0], 0).?.csv.?.asked;
+        const letters = "kvwb2";
+        for (letters[0..q.bound.sources[0].schema.len], 0..) |letter, i|
+            try t.expectEqual(std.mem.indexOfScalar(u8, case[1], letter) != null, if (asked) |some| some[i] else true);
+        var said: std.Io.Writer.Allocating = .init(t.allocator);
+        defer said.deinit();
+        var lines = query.jsonl.Sink.init(q.schema(), &said.writer, null);
+        _ = try q.run(t.allocator, lines.sink());
+        try t.expect(said.written().len > 0);
+    }
+}
+
 test "spine query: another attempt goes on after the rows that are out, but not into another file" {
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();

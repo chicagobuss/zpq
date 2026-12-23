@@ -147,7 +147,17 @@ pub const Plan = struct {
     nulls: []const []const u8,
 };
 
-pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Failure) !Plan {
+/// How a file is written, and its first record.
+pub const Head = struct {
+    /// Where that record begins and ends.
+    start: usize,
+    end: usize,
+    dialect: csv_scan.Dialect,
+    texts: []const []const u8,
+    quoted: []const bool,
+};
+
+pub fn headOf(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Failure) !Head {
     // The file as a whole is refused: its location is its start, and no column.
     const bom = csv_scan.bomLen(bytes) catch {
         failure.* = .{ .kind = .utf16, .line = 1 };
@@ -157,14 +167,14 @@ pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Fa
         failure.* = .{ .kind = .empty, .line = 1 };
         return error.CsvEmpty;
     }
-    const sample_end = @min(bytes.len, bom + opts.sample_bytes);
     const quote: u8 = '"';
     const dialect: csv_scan.Dialect = .{
-        .delimiter = opts.delimiter orelse csv_scan.sniffDelimiter(bytes[0..sample_end], bom, quote),
+        .delimiter = opts.delimiter orelse
+            csv_scan.sniffDelimiter(bytes[0..@min(bytes.len, bom + opts.sample_bytes)], bom, quote),
         .quote = quote,
     };
-    // The first record, then the sample's records after it.
-    var s = csv_scan.Scanner.init(bytes[0..sample_end], bom, sample_end == bytes.len, dialect);
+    // All of it, even if it is longer than the sample.
+    var s = csv_scan.Scanner.init(bytes, bom, true, dialect);
     var scratch: std.ArrayList(u8) = .empty;
     var first: std.ArrayList([]const u8) = .empty;
     var first_quoted: std.ArrayList(bool) = .empty;
@@ -174,22 +184,32 @@ pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Fa
         try first_quoted.append(a, t.quoted);
         if (f.last) break;
     }
-    const ncols = first.items.len;
-    const after_first = s.position();
-    var sampled = try a.alloc(Type, ncols);
+    return .{
+        .start = bom,
+        .end = s.position(),
+        .dialect = dialect,
+        .texts = first.items,
+        .quoted = first_quoted.items,
+    };
+}
+
+pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Failure) !Plan {
+    const head = try headOf(a, bytes, opts, failure);
+    // The sample's records after the first one.
+    const sample_end = @max(head.end, @min(bytes.len, head.start + opts.sample_bytes));
+    var s = csv_scan.Scanner.init(bytes[0..sample_end], head.end, sample_end == bytes.len, head.dialect);
+    var scratch: std.ArrayList(u8) = .empty;
+    const ncols = head.texts.len;
+    const sampled = try a.alloc(Type, ncols);
     @memset(sampled, .{});
     var col: usize = 0;
     var records: usize = 0;
-    var record_start = after_first;
-    var last_end = after_first;
+    var last_end = head.end;
     // The sample only infers types: a malformed record ends it, and the parse refuses it where it is, by name.
     sample: while (s.next() catch null) |f| {
-        if (f.last and col == 0 and f.start == f.end and ncols > 1) {
-            record_start = s.position();
-            continue; // a blank line
-        }
+        if (f.last and col == 0 and f.start == f.end and ncols > 1) continue; // a blank line
         if (col >= ncols) break :sample;
-        const t = csv_scan.decodeField(bytes[f.start..f.end], dialect.quote, &scratch, a) catch break :sample;
+        const t = csv_scan.decodeField(bytes[f.start..f.end], head.dialect.quote, &scratch, a) catch break :sample;
         if (!isNull(t, opts.nulls)) sampled[col] = sampled[col].join(classifyText(t.bytes, false));
         col += 1;
         if (f.last) {
@@ -197,15 +217,32 @@ pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Fa
             col = 0;
             records += 1;
             last_end = s.position();
-            record_start = last_end;
         }
     }
-    const header = opts.header orelse csv_types.firstRecordIsHeader(first.items, sampled);
-    if (!header) for (first.items, first_quoted.items, sampled) |text, quoted, *t| {
+    var own = try planOf(a, bytes, head, sampled, sampled, opts, failure);
+    if (records > 0) own.mean_record = @max(1, (last_end - head.end) / records);
+    return own;
+}
+
+/// `types` are those of the records after the first one, and `early` those of some near the beginning, by which it is
+/// decided whether the first one is a header.
+pub fn planOf(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    head: Head,
+    types: []const Type,
+    early: []const Type,
+    opts: Options,
+    failure: *Failure,
+) !Plan {
+    const ncols = head.texts.len;
+    const sampled = try a.dupe(Type, types);
+    const header = opts.header orelse csv_types.firstRecordIsHeader(head.texts, early);
+    if (!header) for (head.texts, head.quoted, sampled) |text, quoted, *t| {
         if (!isNull(.{ .bytes = text, .quoted = quoted }, opts.nulls))
             t.* = t.join(csv_types.classify(text, std.unicode.utf8ValidateSlice(text)));
     };
-    const names = try csv_types.columnNames(a, if (header) first.items else null, ncols);
+    const names = try csv_types.columnNames(a, if (header) head.texts else null, ncols);
     const pinned = try a.alloc(bool, ncols);
     @memset(pinned, false);
     for (opts.types) |p| {
@@ -215,8 +252,7 @@ pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Fa
         sampled[i] = p.type;
         pinned[i] = true;
     }
-    const data_start = if (header) after_first else bom;
-    const counted = last_end - after_first;
+    const data_start = if (header) head.end else head.start;
     const slot = try a.alloc(?u32, ncols);
     var out_names = names;
     var out_types = sampled;
@@ -245,14 +281,14 @@ pub fn plan(a: std.mem.Allocator, bytes: []const u8, opts: Options, failure: *Fa
         .bytes = bytes,
         .data_start = data_start,
         .head_lines = csv_scan.countNewlines(bytes[0..data_start]),
-        .dialect = dialect,
+        .dialect = head.dialect,
         .header = header,
         .names = out_names,
         .types = out_types,
         .pinned = out_pinned,
         .fields = names,
         .slot = slot,
-        .mean_record = if (records == 0) 64 else @max(1, counted / records),
+        .mean_record = 64,
         .nulls = opts.nulls,
     };
 }

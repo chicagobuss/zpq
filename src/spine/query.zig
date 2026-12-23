@@ -134,11 +134,13 @@ pub const Query = struct {
             .brief = brief,
             .endings = &q.endings,
             .diag = q.programs.diag,
+            .use = .{ .workers = @max(1, settings.workers), .all_workers = settings.all_workers },
         };
         switch (source) {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
                 if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
+                files.use.names = try tree.mentioned(arena, root, null);
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
             },
             .flags => |fq_in| {
@@ -151,12 +153,14 @@ pub const Query = struct {
                 const built = try flags.build(arena, q.parse, fq, q.programs.diag);
                 files.inputs = fq.inputs;
                 chosen.some_columns = built.column_set != null;
+                files.use.names = try tree.mentioned(arena, built.node, built.column_set);
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set, settings.copies);
             },
             .memory => |m| {
                 const root = try admit.parseOne(arena, q.parse, m.sql, settings.admit);
                 if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
                 files.memory = m.files;
+                files.use.names = try tree.mentioned(arena, root, null);
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
             },
         }
@@ -198,19 +202,21 @@ pub const Query = struct {
         inputs: ?[]const []const u8 = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
+        use: read.Use,
 
         fn catalog(files: *Files) bind.Catalog {
             return .{ .ctx = files, .describe = describe, .ordered_columns = isCsv };
         }
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
-            if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name);
+            if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name, files.use);
             return read.describeMany(
                 files.transport,
                 arena,
                 files.brief,
                 files.endings,
                 files.inputs orelse &.{name},
+                files.use,
                 files.diag,
             );
         }

@@ -2,7 +2,7 @@
 //! Implementations import this file. It imports no stage, file format or SQL parser.
 //!
 //! Words that stand for one thing everywhere:
-//!     segment   what one worker takes at a time and reads alone: a row group, a batch of CSV, a tile of a product
+//!     segment   what one worker takes at a time and reads alone: a row group, part of a CSV file, a tile of a product
 //!     keeper    the step a phase ends in. It alone sees all of the phase's rows, or hands them out in order
 //!     drain     once every segment is in, each worker finishes its share of what the keeper holds
 //!     seal      then the keeper turns what it holds into a product that later phases read

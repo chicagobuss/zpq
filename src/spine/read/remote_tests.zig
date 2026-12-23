@@ -1526,20 +1526,26 @@ test "spine read: local files and those of S3 are read as one list, in its order
     const own = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/x.parquet", .{tmp.sub_path});
     for ([_]usize{ 8, 1 << 20 }) |tail| for ([_][2][]const u8{ .{ own, url }, .{ url, own } }) |inputs| {
         f.transport.tail = tail;
-        const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &inputs, null);
+        const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &inputs, .{}, null);
         try t.expect(src.remote and src.canReplayPinned());
         for (inputs, src.paths) |input, path| try t.expectEqualStrings(input, path);
         try t.expectEqualStrings(twice, (try Dump.all(a, &f.transport, src, plan(8))).text.items);
     };
     var missing: Diag = .{};
     const gone: []const []const u8 = &.{ url, "ci/fixtures/parquet/not_there.parquet" };
-    try t.expectError(error.OpenFailed, read.describeMany(&f.transport, a, t.allocator, &f.endings, gone, &missing));
+    try t.expectError(
+        error.OpenFailed,
+        read.describeMany(&f.transport, a, t.allocator, &f.endings, gone, .{}, &missing),
+    );
     try t.expectEqualStrings(gone[1], missing.input.?);
     const csv: []const []const u8 = &.{ url, "x.csv" };
-    try t.expectError(error.CsvRemoteInput, read.describeMany(&f.transport, a, t.allocator, &f.endings, csv, null));
+    try t.expectError(
+        error.CsvRemoteInput,
+        read.describeMany(&f.transport, a, t.allocator, &f.endings, csv, .{}, null),
+    );
     // The local one is replaced after it was described.
     f.transport.tail = 8;
-    const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &.{ url, own }, null);
+    const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &.{ url, own }, .{}, null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = f.bytes[1..] });
     try t.expectError(error.SourceChanged, Dump.all(a, &f.transport, src, plan(8)));
 }

@@ -244,7 +244,6 @@ test "spine errors: a CSV file is named with the line where it goes wrong" {
         .{ "1,2.5,3\n", error.CsvFieldCount, "column2" },
         .{ "1,\"2.5\"3\n", error.CsvMalformed, "n" },
     }) |case| for ([_]usize{ 1, 8 }) |workers| for ([_][]const u8{ "sum(n)", "count(*)" }) |sum| {
-        if (std.mem.eql(u8, sum, "count(*)") and case[1] == error.CsvMalformed) continue;
         errdefer std.debug.print("{s}, {s}, {d} workers\n", .{ case[0], sum, workers });
         try tmp.dir.writeFile(io, .{ .sub_path = "f.csv", .data = try std.mem.concat(a, u8, &.{ text.written(), case[0], "1,2.5\n" }) });
         var diag: Diag = .{};

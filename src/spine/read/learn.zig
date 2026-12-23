@@ -34,6 +34,8 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     for (files, 0..) |*f, i| {
         const described = f.meta orelse {
             rows = null; // a CSV file says nothing about itself
+            // Every name in a query is asked for, so this can't happen. A type that not all values have would be worse.
+            if (f.csv) |cfg| if (cfg.asked) |asked| for (ids) |id| if (!asked[id]) return error.BadColumn;
             continue;
         };
         errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, source.paths[i], null);

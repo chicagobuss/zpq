@@ -9,6 +9,7 @@ const metadata = @import("../../core/parquet/metadata.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const csv = @import("../../engine/csv_write.zig");
 const csv_reader = @import("csv.zig");
+const csv_types = @import("../../core/csv/types.zig");
 const store = @import("object.zig");
 const Ahead = @import("ahead.zig").Ahead;
 const Endings = @import("endings.zig").Endings;
@@ -32,8 +33,36 @@ pub const MemoryFile = struct {
     bytes: []const u8,
 };
 
+/// What a query does with its files, as far as that is known before their columns are.
+pub const Use = struct {
+    /// Every name in it that can be a column's. Null if it may use any column.
+    names: ?[]const []const u8 = null,
+    workers: usize = 1,
+    /// Use them for a small file too.
+    all_workers: bool = false,
+
+    /// Which columns of a CSV file it may use. Null for all.
+    fn of(use: Use, a: A, first: []const []const u8) !?[]const bool {
+        const names = use.names orelse return null;
+        const asked = try a.alloc(bool, first.len);
+        @memset(asked, false);
+        // Whether the first record holds their names isn't known yet.
+        for ([_]?[]const []const u8{ first, null }) |header| {
+            for (asked, try csv_types.columnNames(a, header, first.len)) |*one, column| {
+                // A name with a dot may be written as a path. The names have each of its parts, so also the last.
+                for (names) |name| if (std.ascii.endsWithIgnoreCase(column, name) and
+                    (column.len == name.len or column[column.len - name.len - 1] == '.'))
+                {
+                    one.* = true;
+                };
+            }
+        }
+        return asked;
+    }
+};
+
 /// Bind a caller-owned in-memory Parquet or CSV file to the same `Snapshot` and `local.zig` reader path.
-pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []const u8) !C.Source {
+pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []const u8, use: Use) !C.Source {
     const found = for (entries) |f| {
         if (std.mem.eql(u8, f.name, name)) break f;
     } else return error.FileNotFound;
@@ -48,7 +77,7 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     files[0] = .{ .len = found.bytes.len, .whole = found.bytes };
     const footers = !isCsv(name, found.bytes, .auto);
     if (!footers) {
-        columns[0] = try describeCsvBytes(arena, found.bytes, .{}, &files[0], null);
+        columns[0] = try describeCsvBytes(arena, brief, found.bytes, .{}, use, &files[0], null);
     } else {
         const bytes = try metadata.footerOf(found.bytes);
         metas[0] = try footer.schemaOf(arena, bytes, null);
@@ -60,8 +89,16 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, null);
 }
 
-fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *Snapshot.File, diag: ?*Diag) !Columns {
-    const described = try csvFields(arena, bytes, csv_opts, diag);
+fn describeCsvBytes(
+    arena: A,
+    brief: A,
+    bytes: []const u8,
+    csv_opts: csv.Options,
+    use: Use,
+    kept: *Snapshot.File,
+    diag: ?*Diag,
+) !Columns {
+    const described = try csvFields(arena, brief, bytes, csv_opts, use, diag);
     kept.csv = described.cfg;
     const types = try arena.alloc(?[]const u8, described.fields.len);
     @memset(types, null);
@@ -80,6 +117,7 @@ pub fn describeMany(
     brief: A,
     endings: ?*Endings,
     inputs: []const []const u8,
+    use: Use,
     diag: ?*Diag,
 ) !C.Source {
     if (inputs.len == 0) return error.NoFiles;
@@ -170,7 +208,7 @@ pub fn describeMany(
         kept.* = .{ .len = file.bytes.len };
         if (isCsv(path, file.bytes, input_format)) {
             footers = false;
-            own.* = try describeCsvBytes(arena, file.bytes, csv_opts, kept, diag);
+            own.* = try describeCsvBytes(arena, brief, file.bytes, csv_opts, use, kept, diag);
         } else {
             const bytes = metadata.footerOf(file.bytes) catch |err| return footer.invalid(diag, path, err);
             meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
@@ -461,34 +499,71 @@ fn nameOf(a: A, e: *const schema.SchemaElement) ![]const u8 {
 
 const CsvDescribed = struct { fields: []C.Field, cfg: Snapshot.CsvConfig };
 
-fn csvFields(a: A, bytes: []const u8, csv_opts: csv.Options, diag: ?*Diag) !CsvDescribed {
+fn csvFields(a: A, brief: A, bytes: []const u8, csv_opts: csv.Options, use: Use, diag: ?*Diag) !CsvDescribed {
     var failure: csv.Failure = .{};
-    // A query has one schema, so nothing can widen a column's type while it runs: all values are looked at first.
-    var all = csv_opts;
-    all.sample_bytes = bytes.len;
-    const p = csv.plan(a, bytes, all, &failure) catch |err| {
-        if (diag) |d| csv.explain(d, err, &failure, &.{}, all.strict);
+    return csvFieldsOf(a, brief, bytes, csv_opts, use, &failure) catch |err| {
+        if (diag) |d| switch (err) {
+            error.OutOfMemory => {},
+            else => csv.explain(d, err, &failure, &.{}, csv_opts.strict),
+        };
         return err;
     };
+}
+
+/// A query has one schema, so nothing can widen a column's type while it runs: all values of the columns that it uses
+/// are looked at first. What is wrong with a record is said when the file is read.
+fn csvFieldsOf(
+    a: A,
+    brief: A,
+    bytes: []const u8,
+    csv_opts: csv.Options,
+    use: Use,
+    failure: *csv.Failure,
+) !CsvDescribed {
+    const head = try csv.headOf(a, bytes, csv_opts, failure);
+    const nulls = try a.alloc([]const u8, csv_opts.nulls.len);
+    for (nulls, csv_opts.nulls) |*dst, tok| dst.* = try a.dupe(u8, tok);
+    const asked = try use.of(a, head.texts);
+    const found = try csv_reader.survey(a, brief, bytes, .{
+        .dialect = head.dialect,
+        .nulls = nulls,
+        .from = head.end,
+        .columns = head.texts.len,
+        .asked = asked,
+        .early = head.start + csv_opts.sample_bytes,
+        .workers = if (use.all_workers) use.workers else @min(use.workers, C.workersFor(null, bytes.len)),
+    });
+    const p = try csv.planOf(a, bytes, head, found.types, found.early, csv_opts, failure);
     // Whoever is strict has the types of a sample. A DECIMAL still gets as many digits as all of its values need.
-    const sampled = if (csv_opts.strict and csv_opts.sample_bytes < bytes.len) (try csv.plan(a, bytes, csv_opts, &failure)).types else p.types;
+    const sampled = if (csv_opts.strict and csv_opts.sample_bytes < bytes.len) (try csv.plan(a, bytes, csv_opts, failure)).types else p.types;
     const fields = try a.alloc(C.Field, p.names.len);
     for (fields, p.names, p.types, sampled) |*f, name, whole, sample| {
         const same = whole.kind == sample.kind and whole.scale == sample.scale and whole.decimalInt64() == sample.decimalInt64();
         f.* = .{ .name = name, .nullable = true, .meaning = csv_reader.meaningOf(if (same and whole.kind == .decimal) whole else sample) };
     }
-    const nulls = try a.alloc([]const u8, p.nulls.len);
-    for (nulls, p.nulls) |*dst, tok| dst.* = try a.dupe(u8, tok);
+    const first: csv_reader.Part = .{ .start = head.start, .end = head.end, .rows = 1 };
     return .{
         .fields = fields,
-        .cfg = .{ .dialect = p.dialect, .header = p.header, .nulls = nulls, .pinned = p.pinned, .strict = csv_opts.strict },
+        .cfg = .{
+            .dialect = p.dialect,
+            .header = p.header,
+            .nulls = nulls,
+            .pinned = p.pinned,
+            .strict = csv_opts.strict,
+            .parts = if (p.header)
+                found.parts
+            else
+                try std.mem.concat(a, csv_reader.Part, &.{ &.{first}, found.parts }),
+            .broken = found.broken,
+            .asked = asked,
+        },
     };
 }
 
 test "spine read: CSV inference uses all nonempty values" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const f = (try csvFields(arena.allocator(), "k1,k2,v\n1,2,\n,word,3\n", .{}, null)).fields;
+    const f = (try csvFields(arena.allocator(), std.testing.allocator, "k1,k2,v\n1,2,\n,word,3\n", .{}, .{}, null)).fields;
     try std.testing.expectEqualStrings("k2", f[1].name);
     try std.testing.expect(f[0].lane() == .int and f[1].lane() == .bytes and f[2].lane() == .int and f[2].nullable);
 }
@@ -500,7 +575,7 @@ test "spine read: every type that a CSV file can have means something, and a sam
     const a = arena.allocator();
     const head = "n,wide,day,at,exact,instant,no\n";
     const one = "1.5,12345678901234567890.5,2024-01-02,2024-01-02 03:04:05,2024-01-02 03:04:05.123456789,2024-01-02T03:04:05Z,\n";
-    const f = (try csvFields(a, head ++ one ++ "-22.25,1,,2024-01-03,,,\n", .{}, null)).fields;
+    const f = (try csvFields(a, t.allocator, head ++ one ++ "-22.25,1,,2024-01-03,,,\n", .{}, .{}, null)).fields;
     for (f, [_]C.Meaning{
         .{ .decimal = .{ .precision = 4, .scale = 2 } },
         .{ .decimal = .{ .precision = 21, .scale = 1 } },
@@ -512,17 +587,17 @@ test "spine read: every type that a CSV file can have means something, and a sam
     }) |field, meaning| try t.expectEqual(meaning, field.meaning);
 
     const sample: csv.Options = .{ .strict = true, .sample_bytes = 6 };
-    const more = try csvFields(a, "n\n1.5\n100.5\n", sample, null);
+    const more = try csvFields(a, t.allocator, "n\n1.5\n100.5\n", sample, .{}, null);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 4, .scale = 1 } }, more.fields[0].meaning);
     for ([_][]const u8{ "n\n1.5\n2.25\n", "n\n1.5\nx\n", "n\n1.5\n1e5\n" }) |bytes|
-        try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 2, .scale = 1 } }, (try csvFields(a, bytes, sample, null)).fields[0].meaning);
+        try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 2, .scale = 1 } }, (try csvFields(a, t.allocator, bytes, sample, .{}, null)).fields[0].meaning);
     const pinned: csv.Options = .{ .types = &.{.{ .column = "n", .type = .{ .kind = .decimal, .int_digits = 8, .scale = 2 } }} };
-    const given = try csvFields(a, "k,n\n1,1.5\n", pinned, null);
+    const given = try csvFields(a, t.allocator, "k,n\n1,1.5\n", pinned, .{}, null);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, given.fields[1].meaning);
     try t.expectEqualSlices(bool, &.{ false, true }, given.cfg.pinned);
 
     var diag: Diag = .{};
-    try t.expectError(error.CsvMalformed, csvFields(a, "a\"b,c\n", .{}, &diag));
+    try t.expectError(error.CsvMalformed, csvFields(a, t.allocator, "a\"b,c\n", .{}, .{}, &diag));
     try t.expectEqual(1, diag.detail.csv.line);
 }
 
@@ -542,7 +617,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
     }) |case| {
         const src = try describeMany(null, a, t.allocator, null, &.{
             try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}),
-        }, null);
+        }, .{}, null);
         var text: std.ArrayList(u8) = .empty;
         var left = src.unsupported;
         for (src.schema, 0..) |f, id| {
@@ -572,7 +647,7 @@ test "spine read: a folder may hold CSV and Parquet files, whichever comes first
         try tmp.dir.writeFile(io, .{ .sub_path = names[1], .data = flat });
         const all = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*" });
         // The other columns are missing from the CSV file, which only a look at both can tell.
-        try t.expectError(error.SchemaMismatch, describeMany(null, a, t.allocator, null, &.{all}, null));
+        try t.expectError(error.SchemaMismatch, describeMany(null, a, t.allocator, null, &.{all}, .{}, null));
     }
 }
 
@@ -587,7 +662,7 @@ test "spine read: a column that files have no one type for says what it is in wh
     try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "id,v\n1,10\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "id,v\n2,hello\n" });
     const glob = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*.csv" });
-    const src = try describeMany(null, a, t.allocator, null, &.{glob}, null);
+    const src = try describeMany(null, a, t.allocator, null, &.{glob}, .{}, null);
     try t.expectEqual(@as(usize, 1), src.unsupported.len);
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
     try t.expectEqual(C.Source.Conflict{ .type = .int64, .other = 1, .other_type = .text }, src.unsupported[0].reason.mismatch);
@@ -623,7 +698,7 @@ test "spine read: that a file is encrypted is said before anything about its typ
     defer arena.deinit();
     for ([_][]const u8{ "columns", "footer", "plaintext" }) |name| {
         const file = try std.fmt.allocPrint(arena.allocator(), "ci/fixtures/parquet/format_encrypted_{s}.parquet", .{name});
-        const src = describeMany(null, arena.allocator(), t.allocator, null, &.{file}, null) catch |err| {
+        const src = describeMany(null, arena.allocator(), t.allocator, null, &.{file}, .{}, null) catch |err| {
             try t.expectEqual(error.EncryptedFile, err);
             continue;
         };

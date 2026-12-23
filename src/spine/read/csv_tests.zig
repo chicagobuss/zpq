@@ -2,14 +2,36 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const t = std.testing;
 const csv = @import("csv.zig");
+const scan = @import("../../core/csv/scan.zig");
+const types = @import("../../core/csv/types.zig");
+const CsvConfig = @import("snapshot.zig").CsvConfig;
+
+inline fn times(comptime text: []const u8, comptime n: usize) []const u8 {
+    return comptime all: {
+        var out: []const u8 = "";
+        for (0..n) |_| out = out ++ text;
+        break :all out;
+    };
+}
+
+/// The first tile of a file whose records are in one part.
+fn tileOf(a: std.mem.Allocator, bytes: []const u8, fields: C.Schema, given: CsvConfig, plan: C.ReadPlan) !C.Tile {
+    const cfg = try csv.framed(a, t.allocator, bytes, fields.len, given);
+    if (cfg.broken) |err| return err;
+    const reading: csv.Reading = try .init(a, bytes, fields, cfg, plan);
+    try t.expectEqual(1, cfg.parts.?.len);
+    const part = cfg.parts.?[0];
+    var records = reading.records(part);
+    return (try reading.offer(a, &records, 0, part.rows, C.Lease.most_rows, &.{})).tile;
+}
+
 test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const fields: C.Schema = &.{ .{ .name = "k", .meaning = .{ .int = .{} } }, .{ .name = "t", .meaning = .text, .nullable = true } };
-    const batches = try csv.Batch.split(a, "k,t\r\n1,\"a,b\"\"c\"\r\n2,\r\n3,\"\"\r\n4,\"d\ne\"", fields);
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
-    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    const tile = try tileOf(a, "k,t\r\n1,\"a,b\"\"c\"\r\n2,\r\n3,\"\"\r\n4,\"d\ne\"", fields, .{}, plan);
     try t.expectEqual(4, tile.len);
     try t.expectEqual(13, tile.columns[0].valid[0]);
     try t.expectEqualStrings("a,b\"c", tile.columns[0].data.bytes[0]);
@@ -23,11 +45,11 @@ test "spine read: a CSV column that is only asked which rows have a value may ho
     const a = arena.allocator();
     const int: C.Meaning = .{ .int = .{} };
     const fields: C.Schema = &.{ .{ .name = "k", .meaning = int }, .{ .name = "h", .meaning = int, .nullable = true } };
-    const batches = try csv.Batch.split(a, "k,h\n1,10\n2,\n3,ten\n", fields);
+    const text = "k,h\n1,10\n2,\n3,ten\n";
     var plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
-    try t.expectError(error.CsvTypeChanged, batches[0].offer(a, plan, &.{}));
+    try t.expectError(error.CsvTypeChanged, tileOf(a, text, fields, .{}, plan));
     plan.columns = &.{ .{ .column = .of(1), .wants = .presence }, .of(0) };
-    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    const tile = try tileOf(a, text, fields, .{}, plan);
     try t.expectEqual(0b101, tile.columns[0].valid[0]);
     try t.expectEqualSlices(bool, &.{ true, true, true }, tile.columns[0].data.boolean);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, tile.columns[1].data.int);
@@ -54,13 +76,12 @@ test "spine read: CSV custom delimiter, no header, and null tokens" {
     defer arena.deinit();
     const a = arena.allocator();
     const fields: C.Schema = &.{ .{ .name = "col0", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "col1", .meaning = .text, .nullable = true } };
-    const batches = try csv.Batch.splitWith(a, "1|NA\n2|\"NA\"\nNA|ok\n", fields, .{
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(0), .of(1) } };
+    const tile = try tileOf(a, "1|NA\n2|\"NA\"\nNA|ok\n", fields, .{
         .dialect = .{ .delimiter = '|' },
         .header = false,
         .nulls = &.{"NA"},
-    });
-    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(0), .of(1) } };
-    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    }, plan);
     try t.expectEqual(3, tile.len);
     try t.expectEqual(@as(u64, 0b011), tile.columns[0].valid[0]);
     try t.expectEqual(@as(u64, 0b110), tile.columns[1].valid[0]);
@@ -80,9 +101,8 @@ test "spine read: a CSV lane without a value has one that can be loaded, whateve
         .{ .name = "b", .meaning = .boolean, .nullable = true },
         .{ .name = "t", .meaning = .text, .nullable = true },
     };
-    const batches = try csv.Batch.split(a, "i,d,b,t\n,,,\n7,0.5,true,x\n", fields);
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2), .of(3) } };
-    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    const tile = try tileOf(a, "i,d,b,t\n,,,\n7,0.5,true,x\n", fields, .{}, plan);
     for (tile.columns) |col| try t.expectEqual(0b10, col.valid[0]);
     try t.expectEqualSlices(i64, &.{ 0, 7 }, tile.columns[0].data.int);
     try t.expectEqualSlices(f64, &.{ 0, 0.5 }, tile.columns[1].data.double);
@@ -96,13 +116,17 @@ test "spine read: a CSV record that is not whole is refused under the name that 
     defer arena.deinit();
     const a = arena.allocator();
     const fields: C.Schema = &.{ .{ .name = "k", .meaning = .int64 }, .{ .name = "t", .meaning = .text } };
-    for ([_][]const u8{ "k,t\n1\n", "k,t\n1,a,b\n" }) |bytes|
-        try t.expectError(error.CsvFieldCount, csv.Batch.split(a, bytes, fields));
-    try t.expectError(error.CsvMalformed, csv.Batch.split(a, "k,t\n1,\"a", fields));
-    // Where the record ends is clear here, so only the values show it.
-    const batches = try csv.Batch.split(a, "k,t\n1,\"a\"b\n", fields);
-    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(1)} };
-    try t.expectError(error.CsvMalformed, batches[0].offer(a, plan, &.{}));
+    // Whichever columns are read: a record that isn't whole may be cut elsewhere than its writer meant.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "1\n", error.CsvFieldCount },
+        .{ "1,a,b\n", error.CsvFieldCount },
+        .{ "1,\"a", error.CsvMalformed },
+        .{ "1,\"a\"b\n", error.CsvMalformed },
+    }) |case| for ([_]u32{ 0, 1 }) |column| {
+        const bytes = try std.mem.concat(a, u8, &.{ "k,t\n", case[0] });
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(column)} };
+        try t.expectError(case[1], tileOf(a, bytes, fields, .{}, plan));
+    };
 }
 
 test "spine read: CSV numbers, days and times are whole numbers in their column's unit, and an empty line is no record" {
@@ -116,11 +140,11 @@ test "spine read: CSV numbers, days and times are whole numbers in their column'
         .{ .name = "at", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
         .{ .name = "exact", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } }, .nullable = true },
     };
-    const batches = try csv.Batch.split(a, "n,wide,day,at,exact\n\n" ++
-        "1.5,12345678901234567890.5,1970-01-02,1970-01-02,1970-01-01T01:00:00.000000001+01:00\n\n\r\n,,,,\n-22.25,-3,1969-12-31,1970-01-01 00:00:01.5,\n\n", fields);
+    const text = "n,wide,day,at,exact\n\n" ++
+        "1.5,12345678901234567890.5,1970-01-02,1970-01-02,1970-01-01T01:00:00.000000001+01:00\n" ++
+        "\n\r\n,,,,\n-22.25,-3,1969-12-31,1970-01-01 00:00:01.5,\n\n";
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2), .of(3), .of(4) } };
-    try t.expectEqual(1, batches.len);
-    const tile = (try batches[0].offer(a, plan, &.{})).tile;
+    const tile = try tileOf(a, text, fields, .{}, plan);
     try t.expectEqual(3, tile.len);
     for (tile.columns[0..4]) |column| try t.expectEqual(0b101, column.valid[0]);
     try t.expectEqual(0b001, tile.columns[4].valid[0]);
@@ -159,4 +183,111 @@ test "spine read: what is wrong first in a CSV file is found with its line, and 
         try t.expectEqual(at, found.column.?);
         if (found.kind == .type_changed) try t.expectEqualStrings(if (line == 2) "2.25" else if (at == 0) "x" else "100.5", found.valueText());
     }
+}
+
+test "spine read: a CSV file has the same types, rows and first error however it is cut, with any number of workers" {
+    const records = "7,a,1.5\n" ++ "8,\"b\nb,\"\"b\",2.25\r\n" ++ "\n" ++ ",\"\",\n" ++
+        "\"9\",\"\n\n\n\",1e2\n" ++ "\r\n";
+    const Case = struct { text: []const u8, header: bool = true, columns: usize = 3 };
+    for ([_]Case{
+        .{ .text = "k,t,n\n" ++ times(records, 40) },
+        .{ .text = times(records, 20) ++ "10,z,3", .header = false },
+        .{ .text = "k,t,n\n" ++ times(records, 20) ++ "x,\xff,0\n" ++ times(records, 20) },
+        .{ .text = "k,t,n\n" ++ times(records, 20) ++ "1,2\n" ++ times(records, 20) ++ "1,a\"b,3\n" },
+        .{ .text = "k,t,n\n" ++ times(records, 20) ++ "1,a\"b,3\n" ++ times(records, 20) ++ "1,2\n" },
+        .{ .text = "k,t,n\n" ++ times(records, 20) ++ "1,\"a" ++ records },
+        .{ .text = "k,t,n\n" },
+        .{ .text = "k,t,n\n\n\r\n\n" },
+        .{ .text = "k\n" ++ times("1\n\n\"\"\n2.5\n\r\n", 30), .columns = 1 },
+        .{ .text = "k\n1\n\n", .columns = 1 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s}\n", .{case.text[0..@min(case.text.len, 200)]});
+        var look: csv.Look = .{
+            .from = if (case.header) std.mem.indexOfScalar(u8, case.text, '\n').? + 1 else 0,
+            .columns = case.columns,
+            .part = case.text.len + 1,
+        };
+        const whole = try csv.survey(a, t.allocator, case.text, look);
+        try t.expect(whole.parts.len <= 1);
+        const fields = try a.alloc(C.Field, case.columns);
+        for (fields) |*f| f.* = .{ .name = "", .meaning = .bytes, .nullable = true };
+        const slots = try a.alloc(C.ReadSlot, case.columns);
+        for (slots, 0..) |*slot, i| slot.* = .of(@intCast(i));
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = slots };
+        const wanted = switch (try scan.reference.parse(a, case.text[look.from..], .{})) {
+            .records => |all| all,
+            .malformed => null,
+        };
+        try t.expectEqual(wanted == null or whole.broken != null, whole.broken != null);
+        for ([_]usize{ 1, 2, 3, 7, 16, 61, 64, 65, 200, 1000 }) |part| {
+            look.part = part;
+            look.workers = 1;
+            const one = try csv.survey(a, t.allocator, case.text, look);
+            for ([_]usize{ 3, 8 }) |workers| {
+                look.workers = workers;
+                try t.expectEqualDeep(one, try csv.survey(a, t.allocator, case.text, look));
+            }
+            try t.expectEqual(whole.broken, one.broken);
+            if (one.broken != null) continue;
+            try t.expectEqualSlices(types.Type, whole.types, one.types);
+            const cfg: CsvConfig = .{ .parts = one.parts };
+            const reading: csv.Reading = try .init(a, case.text, fields, cfg, plan);
+            // Blank lines are no records, but in a file of one column each is a NULL.
+            var left: std.ArrayList(scan.reference.Record) = .empty;
+            for (wanted.?) |record| if (record.len == case.columns) try left.append(a, record);
+            var row: usize = 0;
+            for (one.parts) |own| {
+                var at = reading.records(own);
+                var from: usize = 0;
+                while (from < own.rows) {
+                    const tile = (try reading.offer(a, &at, from, own.rows - from, 5, &.{})).tile;
+                    try t.expectEqual(from, tile.first);
+                    for (0..tile.len) |lane| {
+                        for (tile.columns, left.items[row]) |column, text| {
+                            const there = column.valid[lane / 64] >> @intCast(lane % 64) & 1 == 1;
+                            try t.expectEqual(text.quoted or text.bytes.len > 0, there);
+                            try t.expectEqualStrings(text.bytes, column.data.bytes[lane]);
+                        }
+                        row += 1;
+                    }
+                    from += tile.len;
+                }
+            }
+            try t.expectEqual(left.items.len, row);
+        }
+    }
+}
+
+test "spine read: only the columns asked for have the type of all values in a CSV file" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const text = times("1,1,1\n", 10) ++ "x,2.5,\xff\n" ++ times("1,1,1\n", 10);
+    const found = try csv.survey(arena.allocator(), t.allocator, text, .{
+        .from = 0,
+        .columns = 3,
+        .asked = &.{ false, true, false },
+        .early = 20,
+        .part = 8,
+        .workers = 3,
+    });
+    for (found.types, found.early, [_]types.Kind{ .int64, .decimal, .int64 }) |all, early, kind| {
+        try t.expectEqual(kind, all.kind);
+        try t.expectEqual(.int64, early.kind);
+    }
+}
+
+test "spine read: a survey of a CSV file gives back what it takes when there is no memory" {
+    const Survey = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const text = times("1,\"a\"\"b\"\n", 9);
+            const found = try csv.survey(arena.allocator(), a, text, .{ .from = 0, .columns = 2, .part = 16 });
+            try t.expectEqual(null, found.broken);
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Survey.run, .{});
 }

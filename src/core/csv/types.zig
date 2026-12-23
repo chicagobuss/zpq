@@ -135,6 +135,15 @@ pub fn parseInt(s: []const u8) ?i64 {
     return std.math.cast(i64, v);
 }
 
+/// Whether `s` is a whole number above 0 with so few digits that any of them fits. Most integers are, and this is told
+/// without their value.
+pub inline fn isPlainInt(s: []const u8) bool {
+    if (s.len == 0 or s.len > 18 or s[0] -% '1' > 8) return false;
+    var other: u8 = 0;
+    for (s[1..]) |c| other |= @intFromBool(c -% '0' > 9);
+    return other == 0;
+}
+
 pub const DecimalShape = struct { int_digits: u8, frac_digits: u8, sig: u8 };
 
 /// Canonical decimal or integer text: `-?(0|[1-9][0-9]*)(\.[0-9]+)?`, at most 38 digits. No `-0`.
@@ -664,6 +673,23 @@ test "csv integers are canonical text only" {
     try testing.expectEqual(@as(?i64, std.math.minInt(i64)), parseInt("-9223372036854775808"));
     for ([_][]const u8{ "", "-", "007", "+5", " 5", "5 ", "-0", "9223372036854775808", "1e3", "1.0", "0x10" }) |s|
         try testing.expectEqual(@as(?i64, null), parseInt(s));
+}
+
+test "csv integers that are told by their form are integers, with all of their digits counted" {
+    var buf: [24]u8 = undefined;
+    for ([_]u64{ 1, 9, 10, 42, 99_999_999, 100_000_000, 123_456_789, 999_999_999_999_999_999 }) |x| {
+        const s = try std.fmt.bufPrint(&buf, "{d}", .{x});
+        try testing.expect(isPlainInt(s));
+        try testing.expectEqual(Type{ .kind = .int64, .int_digits = @intCast(s.len), .sig = @intCast(s.len) }, classify(s, true));
+        // One other character anywhere makes it something else.
+        for (0..s.len) |i| for ([_]u8{ '/', ':', ' ', '.', 'e', '-', 0, 0xff }) |c| {
+            const was = s[i];
+            s[i] = c;
+            try testing.expect(!isPlainInt(s));
+            s[i] = was;
+        };
+    }
+    for ([_][]const u8{ "", "0", "01", "-1", "1000000000000000000" }) |s| try testing.expect(!isPlainInt(s));
 }
 
 test "csv decimals are exact at the column's scale; anything else widens" {

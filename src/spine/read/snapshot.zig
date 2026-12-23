@@ -6,6 +6,7 @@ const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const Footer = @import("footer.zig").Footer;
 const csv_scan = @import("../../core/csv/scan.zig");
+const csv = @import("csv.zig");
 const Address = @import("host.zig").Address;
 const Endings = @import("endings.zig").Endings;
 
@@ -20,6 +21,12 @@ pub const CsvConfig = struct {
     pinned: []const bool = &.{},
     /// Only a sample gave the types of the others.
     strict: bool = false,
+    /// Where its records are. Null if nobody has looked.
+    parts: ?[]const csv.Part = null,
+    /// How the first record that can't be read is refused.
+    broken: ?anyerror = null,
+    /// The columns whose type holds all of their values. All if null.
+    asked: ?[]const bool = null,
 };
 
 /// One per path, in order.

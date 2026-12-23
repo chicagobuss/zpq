@@ -59,7 +59,7 @@ pub const FakeAzure = struct {
     conns: usize = 0,
     stopping: std.atomic.Value(bool) = .init(false),
 
-    busy: std.atomic.Value(bool) = .init(false),
+    busy: std.Io.Mutex = .init,
     blobs: std.ArrayList(Blob) = .empty,
     staged: std.ArrayList(StagedBlock) = .empty,
 
@@ -140,11 +140,11 @@ pub const FakeAzure = struct {
     }
 
     pub fn lock(self: *FakeAzure) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        self.busy.lockUncancelable(std.testing.io);
     }
 
     pub fn unlock(self: *FakeAzure) void {
-        self.busy.store(false, .release);
+        self.busy.unlock(std.testing.io);
     }
 
     /// Store or overwrite a blob with a deterministic ETag.

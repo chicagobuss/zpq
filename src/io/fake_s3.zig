@@ -44,7 +44,7 @@ pub const FakeS3 = struct {
     conns: usize = 0,
 
     /// Guards everything below.
-    busy: std.atomic.Value(bool) = .init(false),
+    busy: std.Io.Mutex = .init,
     uploads: std.ArrayList(Upload) = .empty,
     objects: std.ArrayList(Object) = .empty,
     next_id: u32 = 1,
@@ -182,11 +182,11 @@ pub const FakeS3 = struct {
     }
 
     pub fn lock(self: *FakeS3) void {
-        while (self.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        self.busy.lockUncancelable(std.testing.io);
     }
 
     pub fn unlock(self: *FakeS3) void {
-        self.busy.store(false, .release);
+        self.busy.unlock(std.testing.io);
     }
 
     /// An open upload for `key` started `age_s` seconds ago, as if by another writer.

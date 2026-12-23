@@ -6,10 +6,12 @@
 //!
 //! A tile of the first open segment goes straight out as it came, unless others are waiting or going out. If OFFSET or
 //! LIMIT cuts it, it keeps fewer rows. The rows of any other tile are copied, outside the lock, and wait for their turn.
+//! A frame goes the same way, but nothing can be cut from it, so none may come where there is an OFFSET or a LIMIT.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const rows = @import("rows.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
@@ -18,20 +20,27 @@ comptime {
     _ = @as(C.Start, start);
 }
 
-const OwnedTile = struct {
-    arena: std.heap.ArenaAllocator,
-    tile: C.Tile,
+/// An offer that waits, in memory of its own.
+const Waiting = struct {
+    memory: Scratch,
+    offer: C.Offer,
     kept: usize,
 
-    fn deinit(self: *OwnedTile) void {
-        self.arena.deinit();
+    fn deinit(self: *Waiting) void {
+        self.memory.deinit();
     }
 
-    /// The rows that `input` keeps, in memory of their own.
-    fn clone(a: Allocator, input: C.Tile, kept: usize) !OwnedTile {
-        var arena = std.heap.ArenaAllocator.init(a);
-        errdefer arena.deinit();
-        const aa = arena.allocator();
+    fn init(a: Allocator, input: C.Offer, kept: usize) !Waiting {
+        var memory: Scratch = .init(a, 0);
+        errdefer memory.deinit();
+        const own: C.Offer = switch (input) {
+            .tile => |tile| .{ .tile = try keptRows(memory.allocator(), tile, kept) },
+            .frame => |frame| .{ .frame = try frame.retain(frame, memory.allocator()) },
+        };
+        return .{ .memory = memory, .offer = own, .kept = kept };
+    }
+
+    fn keptRows(aa: Allocator, input: C.Tile, kept: usize) !C.Tile {
         const which: rows.Indices = if (kept == input.len) .{ .range = .{ .start = 0, .len = kept } } else lanes: {
             const lanes = try aa.alloc(u32, kept);
             var n: usize = 0;
@@ -41,11 +50,10 @@ const OwnedTile = struct {
             };
             break :lanes .{ .lanes = lanes };
         };
-        const own = try rows.gather(aa, .{ .columns = input.columns }, which, .{
+        return rows.gather(aa, .{ .columns = input.columns }, which, .{
             .segment = input.segment,
             .first = input.first,
         });
-        return .{ .arena = arena, .tile = own, .kept = kept };
     }
 };
 
@@ -74,7 +82,7 @@ pub const LimitStore = struct {
     emitting: bool = false,
 
     const Segment = struct {
-        queue: std.ArrayList(OwnedTile) = .empty,
+        queue: std.ArrayList(Waiting) = .empty,
         front: usize = 0,
         ended: bool = false,
 
@@ -93,15 +101,24 @@ pub const LimitStore = struct {
     pub const Worker = struct {
         parent: *LimitStore,
         emit_arena: std.heap.ArenaAllocator,
-        held: ?OwnedTile = null,
+        held: ?Waiting = null,
         emitting: bool = false,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
+            return w.take(.{ .tile = input }, input.segment, countKept(input.keep, input.len));
+        }
+
+        pub fn frame(w: *Worker, input: C.Frame) !C.Reply {
+            const plan = w.parent.plan;
+            if (plan.limit != null or plan.offset > 0) return error.UnexpectedFrame;
+            return w.take(.{ .frame = input }, input.segment, std.math.cast(usize, input.rows) orelse return error.Overflow);
+        }
+
+        fn take(w: *Worker, input: C.Offer, segment: u64, kept: usize) !C.Reply {
             const s = w.parent;
             // Plan represents LIMIT 0 as a 0-arm phase so streaming limit never sees input with limit == 0.
             std.debug.assert(s.plan.limit != 0);
 
-            const kept = countKept(input.keep, input.len);
             if (kept == 0) {
                 s.lock.lockUncancelable(futex_io);
                 defer s.lock.unlock(futex_io);
@@ -118,13 +135,12 @@ pub const LimitStore = struct {
                 }
                 // Zero-copy fast path: this segment is at the head, nothing is waiting ahead of it,
                 // and no other worker is emitting. Hand out `input` (or a keep-masked slice) directly.
-                if (!s.emitting and input.segment == s.head and s.headQueueEmpty()) {
-                    const out_opt = try applyOffsetLimit(w, input, kept, &s.skip, &s.left);
-                    if (out_opt) |out_tile| {
+                if (!s.emitting and segment == s.head and s.headQueueEmpty()) {
+                    if (try s.cut(w, input, kept)) |wanted| {
                         w.emitting = true;
                         s.emitting = true;
                         s.lock.unlock(futex_io);
-                        return .{ .output = .{ .tile = out_tile }, .flow = .more };
+                        return .{ .output = wanted, .flow = .more };
                     }
                     s.lock.unlock(futex_io);
                     return .{};
@@ -133,7 +149,7 @@ pub const LimitStore = struct {
             }
 
             // Copy column-by-column outside the lock so other workers are not blocked.
-            var owned = try OwnedTile.clone(s.allocator, input, kept);
+            var owned = try Waiting.init(s.allocator, input, kept);
             var owned_moved = false;
             errdefer if (!owned_moved) owned.deinit();
 
@@ -144,7 +160,7 @@ pub const LimitStore = struct {
                 owned_moved = true;
                 return if (!s.emitting) .{ .enough = s.head } else .{};
             }
-            const seg = try s.segmentAt(input.segment);
+            const seg = try s.segmentAt(segment);
             try seg.queue.append(s.allocator, owned);
             owned_moved = true;
             return s.handOut(w);
@@ -190,6 +206,15 @@ pub const LimitStore = struct {
             try s.segments.append(s.allocator, .{});
         }
         return &s.segments.items[idx];
+    }
+
+    /// What OFFSET and LIMIT leave of an offer, or null if that is nothing.
+    fn cut(s: *LimitStore, w: *Worker, input: C.Offer, kept: usize) !?C.Offer {
+        const tile = switch (input) {
+            .tile => |tile| tile,
+            .frame => return input,
+        };
+        return .{ .tile = try applyOffsetLimit(w, tile, kept, &s.skip, &s.left) orelse return null };
     }
 
     fn applyOffsetLimit(w: *Worker, input: C.Tile, kept: usize, skip: *usize, left: *usize) !?C.Tile {
@@ -296,7 +321,7 @@ pub const LimitStore = struct {
                     }
                     continue;
                 }
-                const out_tile = (try applyOffsetLimit(w, item.tile, item.kept, &s.skip, &s.left)).?;
+                const wanted = (try s.cut(w, item.offer, item.kept)).?;
                 w.held = item.*;
                 seg.front += 1;
                 if (seg.front == seg.queue.items.len) {
@@ -305,7 +330,7 @@ pub const LimitStore = struct {
                 }
                 w.emitting = true;
                 s.emitting = true;
-                return .{ .output = .{ .tile = out_tile }, .flow = .more };
+                return .{ .output = wanted, .flow = .more };
             }
             if (!seg.ended) break;
             seg.deinit(s.allocator);
@@ -738,5 +763,87 @@ test "limit: one worker retains nothing over a long segment under a tight budget
             try std.testing.expectEqual(baseline, bud.peak);
         }
         try std.testing.expect(bud.peak <= bud.limit);
+    }
+}
+
+const Lines = struct {
+    /// A frame here is text, which its writer would copy as it is.
+    fn frame(text: []const u8, segment: u64, count: u64) C.Frame {
+        return .{ .segment = segment, .rows = count, .format = "lines", .bytes = text, .retain = retain };
+    }
+    fn retain(f: C.Frame, a: Allocator) !C.Frame {
+        var own = f;
+        own.bytes = try a.dupe(u8, f.bytes);
+        return own;
+    }
+
+    fn follow(a: Allocator, out: *std.ArrayList(u8), w: C.StepWorker, first: C.Reply) !void {
+        var reply = first;
+        while (true) : (reply = try w.more(w.ctx)) {
+            if (reply.output) |offer| switch (offer) {
+                .frame => |f| try out.appendSlice(a, f.bytes),
+                .tile => |tile| for (tile.columns[0].data.bytes) |text| try out.appendSlice(a, text),
+            };
+            if (reply.flow == .next) return;
+        }
+    }
+};
+
+fn framesBetweenTiles(a: Allocator) !void {
+    const schema = [_]C.Field{.{ .name = "line", .meaning = .text }};
+    const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .{ .limit = .{} } };
+    const running = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 2, dummy_eval);
+    defer running.deinit(running.ctx);
+    const slow = running.worker(running.ctx, 0);
+    const quick = running.worker(running.ctx, 1);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    // Segments 1 to 4 are through before the first gives a row: a frame, nothing at all, a tile, a frame.
+    var lent: [2]u8 = "b\n".*;
+    try Lines.follow(a, &out, quick, try quick.frame(quick.ctx, Lines.frame(&lent, 1, 1)));
+    lent = "?\n".*; // the reader has moved on
+    try Lines.follow(a, &out, quick, try quick.endSegment(quick.ctx, 1, null));
+    try Lines.follow(a, &out, quick, try quick.endSegment(quick.ctx, 2, null));
+    const texts = [_]C.Text{ "c\n", "d\n" };
+    try Lines.follow(a, &out, quick, try quick.tile(quick.ctx, .{
+        .columns = &.{.{ .data = .{ .bytes = &texts } }},
+        .len = 2,
+        .segment = 3,
+    }));
+    try Lines.follow(a, &out, quick, try quick.endSegment(quick.ctx, 3, null));
+    lent = "e\n".*;
+    try Lines.follow(a, &out, quick, try quick.frame(quick.ctx, Lines.frame(&lent, 4, 1)));
+    lent = "?\n".*;
+    try std.testing.expectEqualStrings("", out.items);
+
+    // A frame without rows is nothing, and one of the first open segment goes out as it came.
+    try Lines.follow(a, &out, slow, try slow.frame(slow.ctx, Lines.frame("", 0, 0)));
+    const head = Lines.frame("a\n", 0, 1);
+    const reply = try slow.frame(slow.ctx, head);
+    try std.testing.expectEqual(head.bytes.ptr, reply.output.?.frame.bytes.ptr);
+    try Lines.follow(a, &out, slow, reply);
+    try Lines.follow(a, &out, slow, try slow.endSegment(slow.ctx, 0, null));
+    try std.testing.expectEqualStrings("a\nb\nc\nd\ne\n", out.items);
+    try std.testing.expectEqual(C.Outcome.streamed, try running.seal(running.ctx));
+}
+
+test "limit: frames keep their place among tiles, and one that waits is a copy" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, framesBetweenTiles, .{});
+}
+
+test "limit: no frame where rows have to be cut, and one that still waits is freed" {
+    const a = std.testing.allocator;
+    for ([_]C.LimitPlan{ .{ .limit = 5 }, .{ .offset = 1 }, .{} }) |plan| {
+        const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &.{}, .op = .{ .limit = plan } };
+        const running = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, dummy_eval);
+        defer running.deinit(running.ctx);
+        const w = running.worker(running.ctx, 0);
+        const reply = w.frame(w.ctx, Lines.frame("b\n", 1, 1));
+        if (plan.limit != null or plan.offset > 0) {
+            try std.testing.expectError(error.UnexpectedFrame, reply);
+        } else {
+            try std.testing.expectEqual(null, (try reply).output);
+        }
     }
 }

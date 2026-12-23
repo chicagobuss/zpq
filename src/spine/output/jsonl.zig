@@ -141,11 +141,11 @@ test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with 
 
     // Raw frames (null or non-null metadata) are cleanly refused on both Sink and Stdout
     const dummy: u8 = 0;
-    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 0, .rows = 1, .format = "parquet/rg-v1" } }));
-    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 1, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .rows = 1, .format = "parquet/rg-v1", .retain = undefined } }));
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .segment = 1, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy, .retain = undefined } }));
     var stdout_sink: Stdout = .{};
     const ss = stdout_sink.open(&schema);
-    try std.testing.expectError(error.UnexpectedFrame, ss.write(ss.ctx, .{ .frame = .{ .ordinal = 0, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    try std.testing.expectError(error.UnexpectedFrame, ss.write(ss.ctx, .{ .frame = .{ .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy, .retain = undefined } }));
 
     // Wrong column count refused cleanly
     try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{ .columns = &.{}, .len = 1 } }));

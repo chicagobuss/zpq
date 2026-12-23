@@ -247,10 +247,9 @@ pub const Step = struct {
         probe: ProbePlan,
         /// Always holds and seals rows. Empty keys preserve logical input order.
         sort: SortPlan,
-        /// Streams in logical order. This ends the last phase unless copying.
+        /// Streams in logical order. This ends the last phase.
         limit: LimitPlan,
         window: WindowPlan,
-        copy,
     };
 };
 /// Filter first, then evaluate projections against the surviving input lanes.
@@ -456,16 +455,20 @@ pub const Tile = struct {
         return .{ .segment = t.segment, .row = try std.math.add(u64, t.first, lane) };
     }
 };
-/// A compatible writer borrows the reader's descriptor to relocate chunks.
-/// WORK forwards it untouched. Validate format before interpreting metadata.
-/// The writer must own any bytes and metadata it retains after write returns.
+/// Whole rows in a form that only a writer of the same format understands.
+/// WORK orders frames but never looks inside or cuts one. The writer
+/// validates format before it interprets metadata.
 pub const Frame = struct {
-    ordinal: u64,
+    /// The driver numbers segments through all arms, as it does for tiles.
+    segment: u64 = 0,
     rows: u64,
-    format: []const u8 = "",
+    format: []const u8,
     metadata: ?*const anyopaque = null,
     bytes: []const u8 = &.{},
-    chunks: []const []const u8 = &.{},
+    /// A frame is only lent, like a tile. Whoever lets it wait asks for this
+    /// copy, which the format provides. It keeps its segment, and all that
+    /// was borrowed is then owned by the caller's arena.
+    retain: *const fn (Frame, std.mem.Allocator) anyerror!Frame,
 };
 pub const Offer = union(enum) { tile: Tile, frame: Frame };
 /// Frozen membership, shared through the last pump. A range denotes a
@@ -766,14 +769,11 @@ pub const StepWorker = struct {
 pub const Sink = struct {
     ctx: *anyopaque,
     mode: Mode = .resumable,
-    /// Optional per-attempt setup receiving the attempt's charged `Lease` and whether offers arrive per-segment
-    /// out-of-order with `endSegment` (`true` for a final `.copy` keeper, `false` for ordered tiles).
+    /// Optional per-attempt setup receiving the attempt's charged `Lease`.
     /// Must write no external bytes; a staged file sink performs checked truncate+rewind here.
-    begin: ?*const fn (*anyopaque, Lease, bool) anyerror!void = null,
+    begin: ?*const fn (*anyopaque, Lease) anyerror!void = null,
+    /// Offers arrive one at a time, in the order of the answer.
     write: *const fn (*anyopaque, Offer) anyerror!void,
-    /// Called only for a final `.copy` keeper after all `endSegment` replies/`more` are consumed,
-    /// once per segment (including pruned segments), never on pause.
-    endSegment: ?*const fn (*anyopaque, u64) anyerror!void = null,
     commit: *const fn (*anyopaque) anyerror!void,
     abort: *const fn (*anyopaque) void,
 

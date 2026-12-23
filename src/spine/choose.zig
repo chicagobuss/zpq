@@ -115,7 +115,6 @@ const Planner = struct {
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
         if (p.copies and try p.whole(p.bound.root)) {
             p.stepAt(arms_[0].read).op.read.mode = .raw;
-            last = .copy;
         }
         _ = try p.phase(arms_, p.bound.root, &.{}, last);
         return .{
@@ -429,7 +428,7 @@ const Planner = struct {
         var check: Check = .{ .programs = p.programs };
         switch (op) {
             .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .build, .sort, .limit, .window, .copy => return true,
+            .read, .group, .build, .sort, .limit, .window => return true,
         }
         return check.fails;
     }
@@ -469,7 +468,7 @@ const Planner = struct {
             .source => |source| {
                 const s = p.sourceAt(source.id);
                 if (s.schema.len != width) return false;
-                // Filtered FLOAT16 widens to DOUBLE (matching today's engine), so do not mix raw FLOAT16 frames.
+                // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
                 if (has_filter) {
                     for (s.schema) |field| if (field.meaning == .float and field.meaning.float == .f16) return false;
                 }

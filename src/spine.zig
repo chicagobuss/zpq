@@ -14,7 +14,6 @@ pub const work = struct {
     pub const sort = @import("spine/work/sort.zig");
     pub const limit = @import("spine/work/limit.zig");
     pub const window = @import("spine/work/window.zig");
-    pub const copy = @import("spine/work/copy.zig");
 };
 pub const output = struct {
     pub const jsonl = @import("spine/output/jsonl.zig");

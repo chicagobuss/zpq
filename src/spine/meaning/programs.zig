@@ -170,7 +170,7 @@ pub const Programs = struct {
                 _ = try forEachSortKeys(.visit, {}, w.order, cb);
                 _ = try forEachWindowCalls(.visit, {}, w.calls, cb);
             },
-            .limit, .copy => {},
+            .limit => {},
         }
     }
 

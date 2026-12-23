@@ -95,7 +95,6 @@ pub const Explain = struct {
                 .window => |window_plan| try e.window(window_plan),
                 .sort => |sort_plan| try e.sort(sort_plan),
                 .limit => |plan| try e.sort(.{ .limit = plan.limit, .offset = plan.offset }),
-                .copy => try e.out.writeAll("copy"),
             },
         }
         try e.out.writeAll("\n");

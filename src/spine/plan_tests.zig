@@ -129,7 +129,7 @@ test "plan: row groups are copied undecoded only if the cuts are the whole filte
         \\    from [0] t (a, b, d, f) as raw, a = 5, b > 'k'; the filter asks no more than this
         \\    [1] where a = 5 AND b > 'k'
         \\    [2] select a, b, d, f
-        \\    =>    [3] copy
+        \\    =>    [3] in input order
         \\
         ,
     );

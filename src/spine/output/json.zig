@@ -149,7 +149,7 @@ test "json: empty writes []\\n, invalid UTF-8 sets diag, frames and schema misma
     try std.testing.expectEqualStrings("[]\n", aw.written());
 
     const dummy: u8 = 0;
-    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 0, .rows = 1, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .rows = 1, .format = "parquet/rg-v1", .metadata = &dummy, .retain = undefined } }));
     try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{ .columns = &.{}, .len = 1 } }));
     try std.testing.expectError(error.ColumnNotRead, s.write(s.ctx, .{ .tile = .{
         .columns = &.{.{ .data = .omitted }},

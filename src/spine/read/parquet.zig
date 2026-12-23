@@ -126,23 +126,15 @@ pub const RowGroup = struct {
         const n = g.segment.rows;
         if (from >= n) return error.BadCursor;
         if (plan.mode == .raw and from == 0 and g.segment.judge(cuts) == .every and !column_types.converted(g.meta, null)) {
-            const start = g.spans[0].start;
-            const buf = parts[0];
-            const desc = try a.create(frame.RawRowGroup);
-            desc.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = start };
-            const chunks = try a.alloc([]const u8, g.rg.columns.items.len);
-            for (chunks, g.rg.columns.items) |*dst, col| {
-                const cm = col.meta_data orelse return error.BadMetadata;
-                const span = fast.chunkRange(&cm, start + buf.len) orelse return error.BadRange;
-                dst.* = buf[span.start - start ..][0..span.len];
-            }
+            const raw = try a.create(frame.RawRowGroup);
+            raw.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.spans[0].start };
             return .{ .frame = .{
-                .format = frame.format,
-                .metadata = desc,
-                .bytes = buf,
-                .chunks = chunks,
-                .ordinal = g.segment.n,
+                .segment = g.segment.n,
                 .rows = n,
+                .format = frame.format,
+                .metadata = raw,
+                .bytes = parts[0],
+                .retain = retain,
             } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
@@ -344,6 +336,17 @@ fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
             return .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(tag), values) };
         },
     }
+}
+
+/// A raw row group that needs neither the file nor the reader any more.
+pub fn retain(f: C.Frame, a: A) !C.Frame {
+    const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.BadMetadata));
+    const own = try a.create(frame.RawRowGroup);
+    own.* = try raw.clone(a);
+    var kept = f;
+    kept.metadata = own;
+    kept.bytes = try a.dupe(u8, f.bytes);
+    return kept;
 }
 
 /// The levels of most columns that may be NULL say that no row is. Then nobody needs bits.

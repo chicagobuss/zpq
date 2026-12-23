@@ -18,21 +18,9 @@ const frame = @import("../core/parquet/frame.zig");
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
-    return writeParquetFileMode(a, dir, name, fields, tile, false);
-}
-
-fn writeParquetFileMode(
-    a: std.mem.Allocator,
-    dir: std.Io.Dir,
-    name: []const u8,
-    fields: C.Schema,
-    tile: C.Tile,
-    copy_segments: bool,
-) !void {
     const ps = try parquet_out.ParquetSink.init(a, fields);
     defer ps.deinit();
     const s = ps.sink();
-    if (copy_segments) try s.begin.?(s.ctx, .{ .allocator = a, .bytes = std.math.maxInt(usize) }, true);
     try s.write(s.ctx, .{ .tile = tile });
     try s.commit(s.ctx);
     var file = try dir.createFile(futex_io, name, .{ .truncate = true });
@@ -268,13 +256,81 @@ test "spine types: drifted DECIMAL glob (1.0 vs 1.00) in cuts, JOIN, and SELECT 
         defer ps.deinit();
         const s = ps.sink();
         try t.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .frame = .{
-            .ordinal = 0,
             .rows = @intCast(rg.num_rows),
             .format = frame.format,
             .metadata = &desc,
             .bytes = a_bytes[span.start .. span.start + span.len],
+            .retain = undefined,
         } }));
     }
+}
+
+test "spine types: whole row groups are copied between filtered ones, in order and under any limit" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // File n holds 1000n to 1000n + 499, in one row group.
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "s", .meaning = .text, .nullable = false },
+    };
+    var ids: [500]i64 = undefined;
+    var texts: [500]C.Text = undefined;
+    var letters: [600]u8 = undefined;
+    var random: std.Random.DefaultPrng = .init(7);
+    for (&letters) |*letter| letter.* = random.random().intRangeAtMost(u8, 'a', 'z');
+    for (0..7) |n| {
+        for (&ids, &texts, 0..) |*id, *text, i| {
+            id.* = @intCast(1000 * n + i);
+            text.* = letters[i..][0..100];
+        }
+        var name: [16]u8 = undefined;
+        try writeParquetFile(a, tmp.dir, try std.fmt.bufPrint(&name, "{d}.parquet", .{n}), &fields, .{
+            .len = ids.len,
+            .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &texts } } },
+        });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+    defer a.free(dir);
+
+    // The first is left out, the second and the last give a part, and those between are copied.
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT * FROM '{s}/*.parquet' WHERE id > 1398 AND id <= 6002",
+        .{dir},
+    );
+    defer a.free(sql);
+    var done: usize = 0;
+    for ([_]usize{ 1, 3, 8 }) |workers| for (0..40) |step| {
+        // From far too little to more than enough.
+        const limit: ?usize = if (step == 0) null else step * (24 << 10);
+        var q: Query = undefined;
+        try q.init(a, sql, .{ .workers = workers, .copies = true, .memory = limit }, null, null);
+        defer q.deinit();
+        const ps = try parquet_out.ParquetSink.init(a, q.schema());
+        defer ps.deinit();
+        _ = q.run(a, ps.sink()) catch |err| {
+            try t.expectEqual(error.ExceededMemoryBudget, err);
+            try t.expect(limit != null);
+            continue;
+        };
+        done += 1;
+        try t.expectEqual(4, ps.raw_rgs_copied);
+        try t.expectEqual(2, ps.tile_rgs_encoded);
+        var meta = try metadata.open(a, ps.committed);
+        defer meta.deinit(a);
+        const counts = [_]i64{ 101, 500, 500, 500, 500, 3 };
+        try t.expectEqual(counts.len, meta.row_groups.items.len);
+        for (counts, meta.row_groups.items, 1..) |count, rg, n| {
+            try t.expectEqual(count, rg.num_rows);
+            const stats = rg.columns.items[0].meta_data.?.statistics.?;
+            const first: i64 = @intCast(if (n == 1) 1399 else 1000 * n);
+            try t.expectEqual(first, std.mem.readInt(i64, stats.min_value.?[0..8], .little));
+        }
+    };
+    try t.expect(done > 60 and done < 120);
 }
 
 test "spine types: wide DECIMAL(38,0) 192-bit SUM recovery, overflow, narrow DECIMAL(18,2) SUM, and window SUM" {
@@ -902,7 +958,7 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
     }
 
     // 3. FLOAT16: real fixture (`float16_rows.parquet`) — SELECT, WHERE, GROUP BY, raw-copy FLOAT16,
-    //    decoded-tile DOUBLE (matching today's engine), and FLOAT16+DOUBLE drift.
+    //    decoded tiles as DOUBLE, and FLOAT16+DOUBLE drift.
     {
         const fix = "ci/fixtures/parquet/float16_rows.parquet";
         const got_f = try runJsonl(a, "SELECT id, h FROM '" ++ fix ++ "' WHERE h > 8 ORDER BY id", 2);
@@ -913,7 +969,7 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         defer a.free(got_g);
         try t.expectEqualStrings("{\"h\":0.5,\"c\":1,\"s\":0.5}\n{\"h\":1.5,\"c\":1,\"s\":1.5}\n", got_g);
 
-        // Re-encoded FLOAT16 tiles write as DOUBLE (matching today's engine); raw-copied frames keep FLOAT16.
+        // Decoded FLOAT16 is written as DOUBLE, and copied row groups keep FLOAT16.
         const pq = try runParquet(a, "SELECT id, h FROM '" ++ fix ++ "' WHERE h > 3 ORDER BY id", false, 2);
         defer a.free(pq.bytes);
         var meta = try metadata.open(a, pq.bytes);
@@ -928,7 +984,7 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         defer meta_raw.deinit(a);
         try t.expect(schema.isFloat16(meta_raw.schema.items[2]));
 
-        // LIMIT and filtered SELECT * over FLOAT16 widen to DOUBLE (matching today's engine), even with copies=true.
+        // LIMIT and filtered SELECT * over FLOAT16 write DOUBLE, even with copies=true.
         for ([_][]const u8{
             "SELECT * FROM '" ++ fix ++ "' LIMIT 3",
             "SELECT * FROM '" ++ fix ++ "' WHERE id > 2",
@@ -944,7 +1000,7 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         }
 
         // Two FLOAT16 files where one has to be decoded and the second can be copied, in both orders:
-        // (a) filtered copy (`WHERE id > 2`): widens to DOUBLE in both orders (matching today's engine).
+        // (a) filtered copy (`WHERE id > 2`): DOUBLE in both orders.
         // (b) unfiltered copy with a drifted non-FLOAT16 column (`INT32` vs `INT64`): mixes decoded tile and
         //     raw FLOAT16 frame without SchemaMismatch in both orders.
         const s_f16_i64 = [_]C.Field{
@@ -964,14 +1020,14 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
             try tmp.dir.createDir(futex_io, dir_f, .default_dir);
             var df = try tmp.dir.openDir(futex_io, dir_f, .{});
             defer df.close(futex_io);
-            try writeParquetFileMode(a, df, if (swap_order) "1.parquet" else "0.parquet", &s_f16_i64, .{
+            try writeParquetFile(a, df, if (swap_order) "1.parquet" else "0.parquet", &s_f16_i64, .{
                 .len = 5,
                 .columns = &.{ .{ .data = .{ .int = &lo_ids } }, .{ .data = .{ .double = &lo_hs } } },
-            }, true);
-            try writeParquetFileMode(a, df, if (swap_order) "0.parquet" else "1.parquet", &s_f16_i64, .{
+            });
+            try writeParquetFile(a, df, if (swap_order) "0.parquet" else "1.parquet", &s_f16_i64, .{
                 .len = 5,
                 .columns = &.{ .{ .data = .{ .int = &hi_ids } }, .{ .data = .{ .double = &hi_hs } } },
-            }, true);
+            });
             const df_path = try tmp.dir.realPathFileAlloc(futex_io, dir_f, a);
             defer a.free(df_path);
             const sql_mf = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet' WHERE id > 2", .{df_path});
@@ -988,14 +1044,14 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
             try tmp.dir.createDir(futex_io, dir_m, .default_dir);
             var dm = try tmp.dir.openDir(futex_io, dir_m, .{});
             defer dm.close(futex_io);
-            try writeParquetFileMode(a, dm, if (swap_order) "1.parquet" else "0.parquet", &s_f16_i32, .{
+            try writeParquetFile(a, dm, if (swap_order) "1.parquet" else "0.parquet", &s_f16_i32, .{
                 .len = 2,
                 .columns = &.{ .{ .data = .{ .int = lo_ids[0..2] } }, .{ .data = .{ .double = lo_hs[0..2] } } },
-            }, true);
-            try writeParquetFileMode(a, dm, if (swap_order) "0.parquet" else "1.parquet", &s_f16_i64, .{
+            });
+            try writeParquetFile(a, dm, if (swap_order) "0.parquet" else "1.parquet", &s_f16_i64, .{
                 .len = 2,
                 .columns = &.{ .{ .data = .{ .int = hi_ids[0..2] } }, .{ .data = .{ .double = hi_hs[0..2] } } },
-            }, true);
+            });
             const dm_path = try tmp.dir.realPathFileAlloc(futex_io, dir_m, a);
             defer a.free(dm_path);
             const sql_mm = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{dm_path});

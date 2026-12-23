@@ -185,7 +185,7 @@ test "csv: empty writes header, empty string quotes, invalid UTF-8 sets diag, fr
     try std.testing.expectEqualStrings("k,s\n1,\"\"\n2,\n", aw.written());
 
     const dummy: u8 = 0;
-    try std.testing.expectError(error.UnexpectedFrame, s2.write(s2.ctx, .{ .frame = .{ .ordinal = 0, .rows = 1, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    try std.testing.expectError(error.UnexpectedFrame, s2.write(s2.ctx, .{ .frame = .{ .rows = 1, .format = "parquet/rg-v1", .metadata = &dummy, .retain = undefined } }));
     try std.testing.expectError(error.SchemaMismatch, s2.write(s2.ctx, .{ .tile = .{ .columns = &.{}, .len = 1 } }));
     try std.testing.expectError(error.ColumnNotRead, s2.write(s2.ctx, .{ .tile = .{
         .columns = &.{ .{ .data = .{ .int = &ks } }, .{ .data = .omitted } },

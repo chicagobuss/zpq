@@ -1175,22 +1175,43 @@ pub fn expandGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8, env
 }
 
 fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) ![][]const u8 {
-    const dir_part = std.fs.path.dirnameWindows(pattern);
-    const dir = dir_part orelse ".";
-    const basename = std.fs.path.basenameWindows(pattern);
-    if (std.mem.indexOfScalar(u8, dir, '*') != null) {
+    const dir = windowsGlobFolder(pattern) catch |err| {
         diagnosticPrint("zpq query: glob in directory portion not supported: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
-        return error.BadArgs;
-    }
+        return err;
+    };
     const names = local_fs.listFiles(arena, io, dir) catch |err| {
         if (err == error.OutOfMemory) return err;
         diagnosticPrint("zpq query: cannot open dir {s}\n", .{zpq.core.remote_url.stripQuery(dir)});
         return error.OpenFailed;
     };
+    return windowsGlobMatches(arena, pattern, names);
+}
+
+/// The folder whose files a Windows pattern is about. Like `windowsGlobMatches` it asks nothing of the system it runs
+/// on, so that tests on every platform cover what a pattern means on Windows.
+fn windowsGlobFolder(pattern: []const u8) error{BadArgs}![]const u8 {
+    const dir = windowsDirname(pattern) orelse return ".";
+    return if (std.mem.indexOfScalar(u8, dir, '*') != null) error.BadArgs else dir;
+}
+
+fn windowsDirname(path: []const u8) ?[]const u8 {
+    const dir = std.fs.path.dirnameWindows(path) orelse return null;
+    // Behind `\\?\` the standard library takes the separator off a drive's root. What is left names the volume, which is
+    // no folder.
+    const root = dir[dir.len - 1] == ':' and std.mem.indexOfScalar(u8, "/\\", path[dir.len]) != null;
+    return if (root) path[0 .. dir.len + 1] else dir;
+}
+
+/// The paths of those of a folder's files that a Windows pattern names, in order.
+fn windowsGlobMatches(arena: std.mem.Allocator, pattern: []const u8, names: []const []const u8) ![][]const u8 {
+    const dir = windowsDirname(pattern) orelse "";
+    const basename = std.fs.path.basenameWindows(pattern);
+    // `C:x` is a file in the current folder of drive C, and `C:\x` one in its root.
+    const separator = if (dir.len == 0 or std.mem.indexOfScalar(u8, ":/\\", dir[dir.len - 1]) != null) "" else "\\";
     var out: std.ArrayList([]const u8) = .empty;
     for (names) |name| {
         if (!matchSimpleGlob(basename, name)) continue;
-        try out.append(arena, try windowsGlobJoin(arena, dir_part, name));
+        try out.append(arena, try std.mem.concat(arena, u8, &.{ dir, separator, name }));
     }
     std.sort.pdq([]const u8, out.items, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
@@ -1198,12 +1219,6 @@ fn expandWindowsGlob(arena: std.mem.Allocator, io: std.Io, pattern: []const u8) 
         }
     }.lt);
     return out.items;
-}
-
-fn windowsGlobJoin(arena: std.mem.Allocator, dir: ?[]const u8, name: []const u8) ![]const u8 {
-    const parent = dir orelse return name;
-    if (parent.len == 2 and parent[1] == ':') return std.fmt.allocPrint(arena, "{s}{s}", .{ parent, name });
-    return std.fs.path.join(arena, &.{ parent, name });
 }
 
 /// Expand an `s3://bucket/prefix/*.parquet` pattern via ListObjectsV2.
@@ -1335,6 +1350,57 @@ test "the default test scratch root is separator-free components, joined once" {
     }
 }
 
+test "a Windows pattern means the same on every platform" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const names = [_][]const u8{ "b.parquet", "a.parquet", "B.PARQUET", "notes.txt", ".parquet", "parquet" };
+    // The folder that is listed, and what is put before a name.
+    for ([_][3][]const u8{
+        .{ "", ".", "" },
+        .{ "C:", "C:", "C:" },
+        .{ "C:\\", "C:\\", "C:\\" },
+        .{ "C:/", "C:/", "C:/" },
+        .{ "\\", "\\", "\\" },
+        .{ "data\\", "data", "data\\" },
+        .{ "..\\data\\", "..\\data", "..\\data\\" },
+        .{ "C:data\\", "C:data", "C:data\\" },
+        .{ "C:\\my data\\2026\\", "C:\\my data\\2026", "C:\\my data\\2026\\" },
+        // Both separators work, and the last one becomes a backslash.
+        .{ "C:/data/", "C:/data", "C:/data\\" },
+        .{ "C:\\data/2026\\", "C:\\data/2026", "C:\\data/2026\\" },
+        .{ "\\\\server\\share\\", "\\\\server\\share\\", "\\\\server\\share\\" },
+        .{ "\\\\server\\share\\data\\", "\\\\server\\share\\data", "\\\\server\\share\\data\\" },
+        // Its `?` is no wildcard.
+        .{ "\\\\?\\C:\\", "\\\\?\\C:\\", "\\\\?\\C:\\" },
+        .{ "\\\\?\\C:\\data\\", "\\\\?\\C:\\data", "\\\\?\\C:\\data\\" },
+        .{ "\\\\?\\UNC\\server\\share\\", "\\\\?\\UNC\\server\\share", "\\\\?\\UNC\\server\\share\\" },
+    }) |case| {
+        const before, const folder, const parent = case;
+        errdefer std.debug.print("{s}\n", .{before});
+        // Upper and lower case differ in a pattern, also on Windows, where the names of files don't tell them apart.
+        for ([_]struct { []const u8, []const []const u8 }{
+            .{ "*.parquet", &.{ ".parquet", "a.parquet", "b.parquet" } },
+            .{ "*.PARQUET", &.{"B.PARQUET"} },
+            .{ "b*", &.{"b.parquet"} },
+            .{ "*", &.{ ".parquet", "B.PARQUET", "a.parquet", "b.parquet", "notes.txt", "parquet" } },
+            .{ "c*.parquet", &.{} },
+        }) |ending| {
+            const pattern = try std.mem.concat(arena, u8, &.{ before, ending[0] });
+            try std.testing.expectEqualStrings(folder, try windowsGlobFolder(pattern));
+            const got = try windowsGlobMatches(arena, pattern, &names);
+            try std.testing.expectEqual(ending[1].len, got.len);
+            for (ending[1], got) |name, path|
+                try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ parent, name }), path);
+        }
+    }
+    // Only the name of a file can have a wildcard.
+    for ([_][]const u8{
+        "da*ta\\x.parquet",              "C:\\dir*\\*.parquet",      "C:/dir*/*.parquet",            "C:*\\x.parquet",
+        "\\\\server\\sha*re\\*.parquet", "\\\\?\\C:\\d*\\x.parquet", "\\\\se*ver\\share\\x.parquet",
+    }) |pattern| try std.testing.expectError(error.BadArgs, windowsGlobFolder(pattern));
+}
+
 test "review_windows: local glob handles backslashes" {
     if (comptime @import("builtin").os.tag != .windows) return;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1368,7 +1434,4 @@ test "review_windows: local glob handles backslashes" {
     const relative = try expandGlob(arena, std.testing.io, relative_pattern, .empty, null);
     try std.testing.expectEqual(@as(usize, 1), relative.len);
     try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{s}{s}", .{ cwd[0..2], local_name }), relative[0]);
-    try std.testing.expectEqualStrings("C:one.parquet", try windowsGlobJoin(arena, std.fs.path.dirnameWindows("C:*.parquet"), "one.parquet"));
-    try std.testing.expectEqualStrings("C:\\one.parquet", try windowsGlobJoin(arena, std.fs.path.dirnameWindows("C:\\*.parquet"), "one.parquet"));
-    try std.testing.expectEqualStrings("\\\\server\\share\\one.parquet", try windowsGlobJoin(arena, std.fs.path.dirnameWindows("\\\\server\\share\\*.parquet"), "one.parquet"));
 }

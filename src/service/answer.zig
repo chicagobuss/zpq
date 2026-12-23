@@ -76,7 +76,7 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
     var response: Response = undefined;
     try response.begin(memory);
     defer response.out.deinit();
-    var sink = spine.jsonl.Sink.init(q.schema(), &response.rows.writer, setting.diag);
+    var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), &response.rows.writer, setting.diag);
     sink.restart = response.restart();
     _ = q.run(setting.gpa, sink.sink()) catch |err| return noRoom(err);
     return response.finish(q.schema()) catch |err| return noRoom(err);

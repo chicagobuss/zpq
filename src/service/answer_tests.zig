@@ -229,3 +229,101 @@ test "queries that overlap with a file's replacement answer for one version of i
     }
     try t.expectEqualStrings(r.answers[0], try r.askRemote(arena.allocator()));
 }
+
+/// Requests at the same time on one context, over a store that says nothing more once their footer is there.
+const Silent = struct {
+    r: Replaced,
+    engine: [*:0]const u8,
+    /// What each of them is told, and what one is told once the store answers again.
+    told: [3][]const u8 = @splat(""),
+    after: []const u8 = "",
+    failure: ?anyerror = null,
+
+    const reason = "\"reason\":\"";
+
+    fn run(s: *Silent, a: std.mem.Allocator) !void {
+        try s.r.start(a);
+        defer s.r.deinit();
+        const env = [_:null]?[*:0]const u8{ s.engine, "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50" } ++ s.r.env[1..].*;
+        const environ: std.process.Environ = .{ .block = .{ .slice = &env } };
+        s.r.server.lock();
+        s.r.server.stall = "GET /bkt/one.parquet";
+        s.r.server.stall_at = .mid_body;
+        s.r.server.stall_min_len = 1024; // the end is asked for without a length
+        s.r.server.stalls_left = std.math.maxInt(u32);
+        s.r.server.unlock();
+        {
+            var threads: [s.told.len]std.Thread = undefined;
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads, &s.told) |*thread, *told| {
+                thread.* = try .spawn(.{}, askOnce, .{ s, environ, a, told });
+                started += 1;
+            }
+        }
+        s.r.server.lock();
+        s.r.server.stall = null;
+        s.r.server.unlock();
+        s.askOnce(environ, a, &s.after);
+        if (!std.mem.eql(u8, s.after, s.r.answers[0])) return error.UnlikeBefore;
+    }
+
+    fn askOnce(s: *Silent, env: std.process.Environ, a: std.mem.Allocator, told: *[]const u8) void {
+        told.* = service.handle(t.io, a, env, Replaced.remote, &s.r.pool, null) catch |err| @errorName(err);
+    }
+
+    fn runBeside(s: *Silent, a: std.mem.Allocator) void {
+        s.run(a) catch |err| {
+            s.failure = err;
+        };
+    }
+
+    fn reasonOf(told: []const u8) []const u8 {
+        const from = (std.mem.indexOf(u8, told, reason) orelse return told) + reason.len;
+        return told[from..std.mem.indexOfScalarPos(u8, told, from, '"').?];
+    }
+};
+
+test "requests over a store that goes silent end with today's reason, and the context goes on" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var both: [2]Silent = .{ .{ .r = undefined, .engine = "ZPQ_ENGINE=spine" }, .{ .r = undefined, .engine = "ZPQ_ENGINE=today" } };
+    var arenas: [2]std.heap.ArenaAllocator = @splat(.init(t.allocator));
+    defer for (&arenas) |*arena| arena.deinit();
+    {
+        const other = try std.Thread.spawn(.{}, Silent.runBeside, .{ &both[1], arenas[1].allocator() });
+        defer other.join();
+        both[0].runBeside(arenas[0].allocator());
+    }
+    for (both) |one| {
+        errdefer std.debug.print("{s}\n{s}\n{s}\n", .{ one.engine, one.told[0], one.after });
+        try t.expectEqual(null, one.failure);
+        for (one.told) |told| try t.expectEqualStrings("ReadTimeout", Silent.reasonOf(told));
+    }
+}
+
+test "a request over a store that goes silent makes one round of attempts" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    // 24 row groups, so that there is more to ask for when the first requests fail.
+    const many = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/skew_filter.parquet", a, .unlimited);
+    try r.server.serveBytes("many.parquet", many);
+    r.server.lock();
+    r.server.stall = "GET /bkt/many.parquet";
+    r.server.stall_at = .before_headers;
+    r.server.stall_min_len = 1024; // the end is asked for without a length
+    r.server.stalls_left = std.math.maxInt(u32);
+    r.server.unlock();
+    const env = [_:null]?[*:0]const u8{ "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50" } ++ r.env;
+    const body = "{\"sql\":\"SELECT sum(k) AS s FROM 's3://bkt/many.parquet'\",\"parallelism\":8}";
+    const told = try service.handle(t.io, a, .{ .block = .{ .slice = &env } }, body, &r.pool, null);
+    errdefer std.debug.print("{s}\n{d} requests\n", .{ told, r.server.stalled });
+    try t.expectEqualStrings("FirstByteTimeout", Silent.reasonOf(told));
+    // Eight workers have at most eight requests under way.
+    try t.expect(r.server.stalled > 0);
+    try t.expect(r.server.stalled <= 8 * @as(u32, zpq.io.retry.max_attempts));
+}

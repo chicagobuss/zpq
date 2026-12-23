@@ -1,15 +1,10 @@
-//! Sort step (`SortPlan`: ORDER BY direction/nulls, LIMIT, OFFSET; empty keys = streaming LIMIT).
+//! Sort step (`Op.sort`: ORDER BY direction/nulls, LIMIT, OFFSET; empty keys = hold in input order).
 //!
-//! Matches `contract.Start` at 63ac7236 and `stage.store` at 11d49a2c, backed by `work/rows.zig`.
-//! - With `plan.keys.len > 0`: collects kept rows and evaluated sort keys per worker, sorts
-//!   once in `seal()` by `(keys, Position.before)`, slices `[offset .. offset + limit]`, and
-//!   returns `.{ .sealed = .{ .rows = .{ .tiles = ... } } }`.
-//! - With `plan.keys.len == 0` (streaming LIMIT / ordered passthrough): buffers segments out
-//!   of order, hands tiles out one worker at a time in logical segment order applying `offset`
-//!   and `limit` once across all segments, reports `Reply.enough = head` only in the reply
-//!   after the last row is handed out, frees completed segments as `head` advances, and
-//!   returns `.streamed` on `seal()`.
+//! Always holds and seals its rows (`Outcome.sealed` `.rows` tiles, `<= 256` rows each).
+//! When `plan.keys.len == 0`, preserves logical input order via `Position.before` (used to
+//! materialize reusable inputs such as a CTE read multiple times).
 //!
+//! Matches `contract.Start` at 3615e197 and `stage.store`, backed by `work/rows.zig`.
 //! Imports only `std`, `../contract.zig`, `../stage.zig`, and `rows.zig` — never sees Parquet or SQL.
 const std = @import("std");
 const C = @import("../contract.zig");
@@ -18,7 +13,6 @@ const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
 
 pub const tile_rows: usize = 256;
-const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 comptime {
     _ = @as(C.Start, start);
@@ -33,40 +27,21 @@ pub const SortStore = struct {
     out_arena: std.heap.ArenaAllocator,
     sealed_tiles: []C.Tile = &.{},
 
-    // Streaming LIMIT / ordered passthrough state (`plan.keys.len == 0`).
-    // Guarded by `stream_lock`; one worker emits at a time (`emitting`), while others deposit
-    // their segment's tiles and return immediately.
-    stream_lock: std.Io.Mutex = .init,
-    segments: std.ArrayList(Segment) = .empty,
-    head: usize = 0,
-    skip: usize = 0,
-    left: usize = std.math.maxInt(usize),
-    emitting: bool = false,
-
-    const Segment = struct {
-        rows: ?rows.RowSet = null,
-        sent: usize = 0,
-        ended: bool = false,
-
-        fn deinit(self: *Segment) void {
-            if (self.rows) |*rt| rt.deinit();
-            self.rows = null;
-        }
-    };
-
     pub const Worker = struct {
         parent: *SortStore,
         rows: rows.RowSet,
-        /// Evaluated `plan.keys` values, lazily initialized on the first non-empty tile.
+        /// Evaluated `plan.keys` values, lazily initialized when `plan.keys.len > 0`.
         keys: ?rows.RowSet = null,
         eval_arena: std.heap.ArenaAllocator,
-        emit_arena: std.heap.ArenaAllocator,
-        emitting: bool = false,
 
         pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
-            const s = w.parent;
-            if (s.plan.keys.len == 0) return s.streamTile(w, input);
             if (input.len == 0) return .{};
+            const s = w.parent;
+
+            if (s.plan.keys.len == 0) {
+                _ = try w.rows.appendKept(input);
+                return .{};
+            }
 
             _ = w.eval_arena.reset(.retain_capacity);
             const scratch: C.Lease = .{ .allocator = w.eval_arena.allocator(), .bytes = 0 };
@@ -85,101 +60,9 @@ pub const SortStore = struct {
             _ = try w.keys.?.appendKeptCols(eval_cols, input.keep, input.len, input.segment, input.first);
             return .{};
         }
-
-        pub fn end(w: *Worker, segment: u64) !C.Reply {
-            const s = w.parent;
-            if (s.plan.keys.len != 0) return .{};
-            return s.streamEnd(w, segment);
-        }
-
-        pub fn more(w: *Worker) !C.Reply {
-            const s = w.parent;
-            if (s.plan.keys.len != 0) return .{};
-            s.stream_lock.lockUncancelable(futex_io);
-            defer s.stream_lock.unlock(futex_io);
-            return s.handOut(w);
-        }
     };
 
-    fn segmentAt(s: *SortStore, seg_id: u64) !*Segment {
-        const idx = std.math.cast(usize, seg_id) orelse return error.Overflow;
-        while (s.segments.items.len <= idx) {
-            try s.segments.append(s.allocator, .{});
-        }
-        return &s.segments.items[idx];
-    }
-
-    fn streamTile(s: *SortStore, w: *Worker, input: C.Tile) !C.Reply {
-        // Plan represents LIMIT 0 as a 0-arm phase so streaming sort never sees input with limit == 0.
-        std.debug.assert(s.plan.limit != 0);
-        s.stream_lock.lockUncancelable(futex_io);
-        defer s.stream_lock.unlock(futex_io);
-
-        if (s.left > 0 and input.len > 0) {
-            const seg = try s.segmentAt(input.segment);
-            if (seg.rows == null) seg.rows = try rows.RowSet.initSchema(s.allocator, s.schema);
-            _ = try seg.rows.?.appendKept(input);
-        }
-        return s.handOut(w);
-    }
-
-    fn streamEnd(s: *SortStore, w: *Worker, segment: u64) !C.Reply {
-        std.debug.assert(s.plan.limit != 0);
-        s.stream_lock.lockUncancelable(futex_io);
-        defer s.stream_lock.unlock(futex_io);
-
-        if (s.left > 0) {
-            (try s.segmentAt(segment)).ended = true;
-        }
-        return s.handOut(w);
-    }
-
-    /// One worker at a time hands out ready tiles in exact segment order, applying `offset`
-    /// and `limit` once across all segments. Reports `Reply.enough = s.head` only AFTER the
-    /// last row has been handed out (`flow == .next`).
-    fn handOut(s: *SortStore, w: *Worker) !C.Reply {
-        if (w.emitting) {
-            w.emitting = false;
-            s.emitting = false;
-        }
-        if (s.emitting) return .{};
-
-        while (s.left > 0 and s.head < s.segments.items.len) {
-            const seg = &s.segments.items[s.head];
-            const n_rows = if (seg.rows) |*rt| rt.len else 0;
-            if (seg.sent < n_rows) {
-                if (s.skip > 0) {
-                    const drop = @min(s.skip, n_rows - seg.sent);
-                    seg.sent += drop;
-                    s.skip -= drop;
-                    continue;
-                }
-                const avail = n_rows - seg.sent;
-                const take = @min(@min(avail, s.left), tile_rows);
-                var idx_buf: [tile_rows]usize = undefined;
-                for (0..take) |i| idx_buf[i] = seg.sent + i;
-                _ = w.emit_arena.reset(.retain_capacity);
-                const out_tile = try rows.gatherSome(
-                    w.emit_arena.allocator(),
-                    .{ .set = &seg.rows.? },
-                    idx_buf[0..take],
-                    .{ .segment = s.head, .first = seg.sent, .copy_text = true },
-                );
-                seg.sent += take;
-                s.left -= take;
-                w.emitting = true;
-                s.emitting = true;
-                return .{ .output = .{ .tile = out_tile }, .flow = .more };
-            }
-            if (!seg.ended) break;
-            seg.deinit();
-            s.head += 1;
-        }
-        return .{ .enough = if (s.left == 0) s.head else null };
-    }
-
     pub fn seal(self: *SortStore) !C.Outcome {
-        if (self.plan.keys.len == 0) return .streamed;
         const a = self.allocator;
 
         var combined_rows = try rows.RowSet.initSchema(a, self.schema);
@@ -258,11 +141,8 @@ pub const SortStore = struct {
             w.rows.deinit();
             if (w.keys) |*kt| kt.deinit();
             w.eval_arena.deinit();
-            w.emit_arena.deinit();
         }
         a.free(self.workers);
-        for (self.segments.items) |*seg| seg.deinit();
-        self.segments.deinit(a);
         self.out_arena.deinit();
         a.destroy(self);
     }
@@ -291,7 +171,6 @@ pub fn start(
         for (ws[0..inited]) |*w| {
             w.rows.deinit();
             w.eval_arena.deinit();
-            w.emit_arena.deinit();
         }
         a.free(ws);
     }
@@ -300,7 +179,6 @@ pub fn start(
             .parent = self,
             .rows = try rows.RowSet.initSchema(a, step.schema),
             .eval_arena = std.heap.ArenaAllocator.init(a),
-            .emit_arena = std.heap.ArenaAllocator.init(a),
         };
         inited += 1;
     }
@@ -312,15 +190,14 @@ pub fn start(
         .evaluator = evaluator,
         .workers = ws,
         .out_arena = std.heap.ArenaAllocator.init(a),
-        .skip = plan.offset,
-        .left = plan.limit orelse std.math.maxInt(usize),
     };
     return stage.store(SortStore, self);
 }
 
 // ---------------------------------------------------------------------------
-// Tests: ordered sort, streaming LIMIT + Reply.enough, computed keys, empty
-// input, zero-arm LIMIT 0, and OOM at every allocation.
+// Tests: ordered sort (multi-tile, out-of-order segments, NULLs, ties, dicts,
+// computed key, limit/offset), key-less CTE materialization in Position order,
+// empty input, and OOM at every allocation.
 // ---------------------------------------------------------------------------
 
 const ColEval = struct {
@@ -413,73 +290,29 @@ test "sort: ordered multi-tile, out-of-order segments, NULLs, ties, dicts, limit
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runSortScenario, .{});
 }
 
-fn runStreamingLimitScenario(a: Allocator) !void {
-    const schema = [_]C.Field{
-        .{ .name = "id", .ty = .int },
-        .{ .name = "tag", .ty = .text, .nullable = true },
-    };
+test "sort: empty keys seals rows in logical Position order (reusable CTE materialization)" {
+    const schema = [_]C.Field{.{ .name = "id", .ty = .int }};
     const step: C.Step = .{
         .relation = 0,
         .inputs = &.{},
         .schema = &schema,
-        .op = .{ .sort = .{ .keys = &.{}, .limit = 3, .offset = 1 } },
+        .op = .{ .sort = .{} },
     };
-    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 3, col_eval);
+    const st = try start(step, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 3, col_eval);
     defer st.deinit(st.ctx);
-    const w0 = st.worker(st.ctx, 0);
-    const w1 = st.worker(st.ctx, 1);
-    const w2 = st.worker(st.ctx, 2);
 
-    var got_ids: std.ArrayList(i64) = .empty;
-    defer got_ids.deinit(a);
-    var enough: ?u64 = null;
+    const s2 = [_]i64{ 50, 60 };
+    const s0 = [_]i64{ 10, 20 };
+    const s1 = [_]i64{ 30, 40 };
+    _ = try st.worker(st.ctx, 2).take(st.worker(st.ctx, 2).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s2 } }}, .len = 2, .segment = 2 } });
+    _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s0 } }}, .len = 2, .segment = 0 } });
+    _ = try st.worker(st.ctx, 1).take(st.worker(st.ctx, 1).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &s1 } }}, .len = 2, .segment = 1 } });
 
-    const drainReplies = struct {
-        fn run(alloc: Allocator, w: C.Worker, first: C.Reply, out_ids: *std.ArrayList(i64), out_enough: *?u64) !void {
-            var rep = first;
-            while (true) {
-                if (rep.output) |off| try out_ids.appendSlice(alloc, off.tile.columns[0].data.int);
-                if (rep.enough) |e| {
-                    try std.testing.expect(rep.flow == .next);
-                    try std.testing.expect(rep.output == null);
-                    out_enough.* = e;
-                }
-                if (rep.flow != .more) break;
-                rep = try w.resumeWork(w.ctx);
-            }
-        }
-    }.run;
-
-    const s2_id = [_]i64{ 50, 60, 70 };
-    const s2_tag = [_]C.Text{ "e", "f", "g" };
-    try drainReplies(a, w2, try w2.take(w2.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .text = &s2_tag } } }, .len = 3, .segment = 2 } }), &got_ids, &enough);
-    try drainReplies(a, w2, try w2.endBlock(w2.ctx, 2), &got_ids, &enough);
-    try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
-    try std.testing.expectEqual(@as(?u64, null), enough);
-
-    const s1_id = [_]i64{ 30, 40 };
-    const s1_tag = [_]C.Text{ "c", "" };
-    const s1_v = [_]u64{0b01};
-    try drainReplies(a, w1, try w1.take(w1.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .text = &s1_tag } } }, .len = 2, .segment = 1 } }), &got_ids, &enough);
-    try drainReplies(a, w1, try w1.endBlock(w1.ctx, 1), &got_ids, &enough);
-    try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
-    try std.testing.expectEqual(@as(?u64, null), enough);
-
-    const s0_id = [_]i64{ 10, 20 };
-    const s0_tag = [_]C.Text{ "a", "b" };
-    try drainReplies(a, w0, try w0.take(w0.ctx, .{ .tile = .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .text = &s0_tag } } }, .len = 2, .segment = 0 } }), &got_ids, &enough);
-    try drainReplies(a, w0, try w0.endBlock(w0.ctx, 0), &got_ids, &enough);
-
-    try std.testing.expectEqualSlices(i64, &.{ 20, 30, 40 }, got_ids.items);
-    try std.testing.expectEqual(@as(?u64, 1), enough);
-    try std.testing.expectEqual(C.Outcome.streamed, try st.seal(st.ctx));
+    const out = try st.seal(st.ctx);
+    try std.testing.expectEqualSlices(i64, &.{ 10, 20, 30, 40, 50, 60 }, out.sealed.rows.tiles[0].columns[0].data.int);
 }
 
-test "sort: streaming LIMIT with out-of-order segments, offset, Reply.enough after last row, and OOM" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, runStreamingLimitScenario, .{});
-}
-
-test "sort: computed key via Evaluator, zero-arm limit 0, and empty input" {
+test "sort: computed key via Evaluator, limit 0, and empty input" {
     const schema = [_]C.Field{.{ .name = "k", .ty = .int }};
     const keys = [_]C.SortKey{.{ .expr = 99, .direction = .asc, .nulls = .last }};
     const step: C.Step = .{
@@ -507,11 +340,13 @@ test "sort: computed key via Evaluator, zero-arm limit 0, and empty input" {
         try std.testing.expectEqualSlices(i64, &.{ 9, 3, 2, 1 }, out.sealed.rows.tiles[0].columns[0].data.int);
     }
 
-    // Streaming limit = 0 (zero-arm phase: no input tiles, seals cleanly as .streamed)
+    // Ordered sort with limit = 0 seals empty rows
     {
-        const s0: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .{ .sort = .{ .keys = &.{}, .limit = 0 } } };
+        const s0: C.Step = .{ .relation = 0, .inputs = &.{}, .schema = &schema, .op = .{ .sort = .{ .keys = &keys, .limit = 0 } } };
         const st = try start(s0, &.{}, .{ .allocator = std.testing.allocator, .bytes = 4096 }, 2, col_eval);
         defer st.deinit(st.ctx);
-        try std.testing.expectEqual(C.Outcome.streamed, try st.seal(st.ctx));
+        const ks = [_]i64{ 1, 2 };
+        _ = try st.worker(st.ctx, 0).take(st.worker(st.ctx, 0).ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &ks } }}, .len = 2 } });
+        try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
     }
 }

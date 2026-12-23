@@ -160,8 +160,7 @@ test "jsonl: all types, dictionaries, NULLs, keep mask, escaping, NaN/Inf, and O
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runJsonlScenario, .{});
 }
 
-test "jsonl: invalid UTF-8 fails, frame is rejected, empty writes nothing" {
-    std.testing.refAllDecls(Stdout);
+test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with errors, empty writes nothing" {
     const schema = [_]C.Field{.{ .name = "s", .ty = .text }};
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
@@ -173,8 +172,16 @@ test "jsonl: invalid UTF-8 fails, frame is rejected, empty writes nothing" {
     try s.commit(s.ctx);
     try std.testing.expectEqualStrings("", aw.written());
 
-    // Frame rejected
-    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 0, .rows = 1 } }));
+    // Raw frames (null or non-null metadata) are cleanly refused on both Sink and Stdout
+    const dummy: u8 = 0;
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 0, .rows = 1, .format = "parquet/rg-v1" } }));
+    try std.testing.expectError(error.UnexpectedFrame, s.write(s.ctx, .{ .frame = .{ .ordinal = 1, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy } }));
+    var stdout_sink: Stdout = .{};
+    const ss = stdout_sink.open(&schema);
+    try std.testing.expectError(error.UnexpectedFrame, ss.write(ss.ctx, .{ .frame = .{ .ordinal = 0, .rows = 4, .format = "parquet/rg-v1", .metadata = &dummy } }));
+
+    // Wrong column count refused cleanly
+    try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{ .columns = &.{}, .len = 1 } }));
 
     // Invalid UTF-8 in text value fails with InvalidUtf8 (matching engine/json_string.writeJsonText)
     const bad = [_]C.Text{"\xff"};

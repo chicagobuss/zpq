@@ -9,6 +9,11 @@
 //! - Interleaves raw frames (by `ordinal`) and tile segments (by `Position.segment`) in exact
 //!   logical order across 1, 3, and 8 workers.
 //! - `staged = true`: `abort()` frees all staged state cleanly; `commit()` emits valid Parquet.
+//!
+//! **Skeleton memory tradeoff (known loss to recover post-skeleton):** `ParquetSink` currently
+//! stages all raw row groups and buffered tiles in memory until `commit()`, then assembles the
+//! complete output file into `committed: []u8`. Fine for the skeleton's battle queries; a
+//! production sink should stream completed row groups directly to an output fd/writer.
 const std = @import("std");
 const C = @import("../contract.zig");
 const rows = @import("../work/rows.zig");
@@ -41,6 +46,7 @@ pub const ParquetSink = struct {
     allocator: Allocator,
     out_schema: C.Schema,
     write_lock: std.Io.Mutex = .init,
+    /// Holds staged raw chunks and cloned metadata in memory until `commit()` (skeleton tradeoff).
     frame_arena: std.heap.ArenaAllocator,
     /// Deep-owned source Parquet schema captured on the first raw frame (preserves physical
     /// types such as INT32 / UTF8 / DECIMAL for raw-copied chunks).
@@ -716,4 +722,43 @@ test "parquet output: mixed raw frames + partial tile segment, empty output, and
         s.abort(s.ctx);
         try std.testing.expectError(error.SinkAborted, s.commit(s.ctx));
     }
+}
+
+test "parquet output: refuses invalid frames and mismatched tiles with errors" {
+    const a = std.testing.allocator;
+    const out_schema = [_]C.Field{
+        .{ .name = "rg_id", .ty = .int, .nullable = false },
+        .{ .name = "tag", .ty = .text, .nullable = true },
+    };
+    const ps = try ParquetSink.init(a, &out_schema);
+    defer ps.deinit();
+    const s = ps.sink();
+
+    // Unknown frame format -> error (never panic)
+    try std.testing.expectError(error.UnsupportedFrameFormat, s.write(s.ctx, .{ .frame = .{
+        .ordinal = 0,
+        .rows = 4,
+        .format = "arrow/ipc",
+    } }));
+
+    // Valid format with null metadata -> error (never panic)
+    try std.testing.expectError(error.MissingFrameMetadata, s.write(s.ctx, .{ .frame = .{
+        .ordinal = 0,
+        .rows = 4,
+        .format = frame.format,
+        .metadata = null,
+    } }));
+
+    // Tile with wrong column count -> error
+    const ids = [_]i64{1};
+    try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{
+        .columns = &.{.{ .data = .{ .int = &ids } }},
+        .len = 1,
+    } }));
+
+    // Tile with wrong column type -> error
+    try std.testing.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .tile = .{
+        .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .int = &ids } } },
+        .len = 1,
+    } }));
 }

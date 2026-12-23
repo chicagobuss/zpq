@@ -67,6 +67,8 @@ fn within(lower: ?i64, upper: ?i64) C.Cut {
 
 // Same verifier as remote_tests.zig: 8 row groups, row j in group g holds 16*j + 2*g.
 const Count = struct {
+    const Reply = @import("../stage.zig").Reply(@This());
+
     a: std.mem.Allocator,
     workers: []Worker,
     seen: std.atomic.Value(u32) = .init(0),
@@ -77,7 +79,7 @@ const Count = struct {
     pub const Worker = struct {
         owner: *Count,
 
-        pub fn tile(w: *Worker, x: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, x: C.Tile) !Reply {
             if (x.first != 0 or x.len != 500 or x.segment >= 8) return error.BadPosition;
             const values = x.columns[0].data.int;
             for (values, 0..) |v, j| if (v != 16 * j + 2 * x.segment) return error.WrongRow;

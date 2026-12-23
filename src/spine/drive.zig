@@ -212,7 +212,7 @@ const RunningAttempt = struct {
         };
     }
 
-    /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `more` asks for
+    /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `again` asks for
     /// another round, which starts when every worker has ended this one.
     fn drain(a: *RunningAttempt, keeper: c.RunningStep) !void {
         const shares = try a.arena.alloc(Share, a.spec.workers);
@@ -221,15 +221,11 @@ const RunningAttempt = struct {
         while (again) {
             spawn.eachTask(Share, shares, .{}, Share.run);
             again = false;
-            for (shares) |share| {
-                const reply = try share.reply;
-                if (reply.output != null) return error.UnexpectedDrainOutput; // rows go out with their segment, in order
-                switch (reply.flow) {
-                    .next => {},
-                    .more => again = true,
-                    .not_proven => |reason| return setback(reason),
-                }
-            }
+            for (shares) |share| switch (try share.drained) {
+                .done => {},
+                .again => again = true,
+                .not_proven => |reason| return setback(reason),
+            };
         }
     }
 
@@ -569,10 +565,10 @@ const Task = union(enum) {
 
 const Share = struct {
     worker: c.StepWorker,
-    reply: anyerror!c.Reply = .{},
+    drained: anyerror!c.Drained = .done,
 
     fn run(share: *Share) void {
-        share.reply = share.worker.drain(share.worker.ctx);
+        share.drained = share.worker.drain(share.worker.ctx);
     }
 };
 

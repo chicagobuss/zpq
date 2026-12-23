@@ -305,8 +305,6 @@ pub const Bench = struct {
     /// How many rows the last step can hold at once. A segment's rows stay with it until all of them are out.
     holds: usize = none,
     last_steps: usize = 0,
-    /// The group step hands a row out while draining, which nobody may.
-    drains_a_row: bool = false,
     out: Out = .{},
     /// Where the rows go instead of `out`.
     sink: ?c.Sink = null,
@@ -391,6 +389,7 @@ const Out = struct {
 
 /// Hands every tile on `times` over, one reply each, as a probe does with its matches.
 const Repeat = struct {
+    const Reply = stage.Reply(@This());
     gpa: std.mem.Allocator,
     workers: []Worker,
 
@@ -400,13 +399,13 @@ const Repeat = struct {
         input: c.Tile = undefined,
         given: u64 = 0,
 
-        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
             if (input.first == 0) w.given = 0;
             w.input = input;
             w.left = w.times;
             return w.more();
         }
-        pub fn more(w: *Worker) !c.Reply {
+        pub fn more(w: *Worker) !Reply {
             if (w.left == 0) return .{};
             w.left -= 1;
             var out = w.input;
@@ -423,9 +422,6 @@ const Repeat = struct {
         @memset(s.workers, .{ .times = times });
         return stage.running(Repeat, s);
     }
-    pub fn seal(_: *Repeat) !c.Outcome {
-        return .streamed;
-    }
     pub fn deinit(s: *Repeat) void {
         s.gpa.free(s.workers);
         s.gpa.destroy(s);
@@ -436,6 +432,7 @@ const Repeat = struct {
 /// Hands rows out in the order of the segments, as soon as all before them are out, and stops at a limit. Each of its
 /// tiles begins with a lane that isn't kept.
 const InOrder = struct {
+    const Reply = stage.Reply(@This());
     gpa: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     workers: []Worker,
@@ -456,7 +453,7 @@ const InOrder = struct {
         column: [1]c.Column = undefined,
         emitting: bool = false,
 
-        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             s.lock.lockUncancelable(blocking.io);
             defer s.lock.unlock(blocking.io);
@@ -468,14 +465,14 @@ const InOrder = struct {
             try mine.tiles.append(a, try a.dupe(i64, input.columns[0].data.int));
             return s.handOut(w);
         }
-        pub fn endSegment(w: *Worker, segment: u64, _: ?c.Rest) !c.Reply {
+        pub fn endSegment(w: *Worker, segment: u64, _: ?c.Rest) !Reply {
             const s = w.shared;
             s.lock.lockUncancelable(blocking.io);
             defer s.lock.unlock(blocking.io);
             (try s.at(segment)).ended = true;
             return s.handOut(w);
         }
-        pub fn more(w: *Worker) !c.Reply {
+        pub fn more(w: *Worker) !Reply {
             const s = w.shared;
             s.lock.lockUncancelable(blocking.io);
             defer s.lock.unlock(blocking.io);
@@ -489,7 +486,7 @@ const InOrder = struct {
     }
 
     /// One worker at a time hands out: whoever finds rows that are next and nobody at it. The others leave theirs here.
-    fn handOut(s: *InOrder, w: *Worker) !c.Reply {
+    fn handOut(s: *InOrder, w: *Worker) !Reply {
         if (w.emitting) {
             w.emitting = false;
             s.emitting = false;
@@ -541,6 +538,7 @@ const InOrder = struct {
 
 /// Adds everything up in two rounds of draining: first every worker hands in, then the first one adds.
 const Sum = struct {
+    const Reply = stage.Reply(@This());
     gpa: std.mem.Allocator,
     workers: []Worker,
     bench: *Bench,
@@ -559,7 +557,7 @@ const Sum = struct {
         sum: i64 = 0,
         round: u32 = 0,
 
-        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             for (input.columns[0].data.int) |v| w.sum += v;
             const before = s.rows.fetchAdd(input.len, .monotonic);
@@ -571,19 +569,18 @@ const Sum = struct {
             if (before <= s.bench.tight_after and s.bench.tight_after < before + input.len) s.ballast = try s.gpa.alloc(u8, 800 << 10);
             return .{};
         }
-        pub fn drain(w: *Worker) !c.Reply {
+        pub fn drain(w: *Worker) !c.Drained {
             const s = w.shared;
             w.round += 1;
-            if (s.bench.drains_a_row) return .{ .output = .{ .tile = .{ .columns = &.{}, .len = 1 } }, .flow = .more };
             if (w.round == 1) {
                 _ = s.handed_in.fetchAdd(1, .monotonic);
-                return .{ .flow = .more };
+                return .again;
             }
             std.debug.assert(s.handed_in.load(.monotonic) == s.workers.len);
             if (w.n == 0) for (s.workers) |other| {
                 s.total[0] += other.sum;
             };
-            return .{};
+            return .done;
         }
     };
 
@@ -935,10 +932,7 @@ test "the answer is the same when only some threads start, or none" {
 
 test "a plan that would lose its answer is refused, not committed" {
     for (each_worker_count) |workers| {
-        var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .drains_a_row = true };
-        try std.testing.expectError(error.UnexpectedDrainOutput, bench.run(&.{attemptOf(summed, workers, &.{})}));
-        try std.testing.expectEqual(0, bench.out.commits);
-        bench.drains_a_row = false;
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
         try std.testing.expectError(error.AnswerNotHandedOut, bench.run(&.{attemptOf(summed[0..1], workers, &.{})}));
         const streams_twice: Shape = &.{ in_order[0], limited[0] };
         try std.testing.expectError(error.OutputBeforeLastPhase, bench.run(&.{attemptOf(streams_twice, workers, &.{})}));

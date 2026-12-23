@@ -16,6 +16,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
 }
 
 const Select = struct {
+    const Reply = stage.Reply(@This());
     plan: c.RowsPlan,
     evaluator: c.Evaluator,
     lease: c.Lease,
@@ -26,7 +27,7 @@ const Select = struct {
         /// What the last tile's result is made of. The next tile takes its place.
         scratch: Scratch,
 
-        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             w.scratch.clear();
             const lease: c.Lease = .{ .allocator = w.scratch.allocator(), .bytes = s.lease.bytes };
@@ -57,14 +58,10 @@ const Select = struct {
         }
 
         /// The reader has proven that all of an undecoded row group passes.
-        pub fn frame(_: *Worker, input: c.Frame) !c.Reply {
+        pub fn frame(_: *Worker, input: c.Frame) !Reply {
             return .{ .output = .{ .frame = input } };
         }
     };
-
-    pub fn seal(_: *Select) !c.Outcome {
-        return .streamed;
-    }
 
     pub fn deinit(s: *Select) void {
         const a = s.lease.allocator;

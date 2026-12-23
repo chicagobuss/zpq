@@ -46,6 +46,8 @@ fn plan(segments: usize) C.ReadPlan {
 // The file has eight groups. In group g, row j holds 16*j + 2*g.
 // Check each physical position, then publish the row count on the last arrival.
 const Count = struct {
+    const Reply = @import("../stage.zig").Reply(@This());
+
     a: std.mem.Allocator,
     workers: []Worker,
     seen: std.atomic.Value(u32) = .init(0),
@@ -56,7 +58,7 @@ const Count = struct {
     pub const Worker = struct {
         owner: *Count,
 
-        pub fn tile(w: *Worker, x: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, x: C.Tile) !Reply {
             if (x.first != 0 or x.len != 500 or x.segment >= 8) return error.BadPosition;
             const values = x.columns[0].data.int;
             for (values, 0..) |v, j| if (v != 16 * j + 2 * x.segment) return error.WrongRow;

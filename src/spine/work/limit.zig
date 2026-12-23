@@ -69,6 +69,7 @@ fn countKept(keep: []const u64, len: usize) usize {
 }
 
 pub const LimitStore = struct {
+    const Reply = stage.Reply(@This());
     allocator: Allocator,
     schema: C.Schema,
     plan: C.LimitPlan,
@@ -104,17 +105,17 @@ pub const LimitStore = struct {
         held: ?Waiting = null,
         emitting: bool = false,
 
-        pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, input: C.Tile) !Reply {
             return w.take(.{ .tile = input }, input.segment, countKept(input.keep, input.len));
         }
 
-        pub fn frame(w: *Worker, input: C.Frame) !C.Reply {
+        pub fn frame(w: *Worker, input: C.Frame) !Reply {
             const plan = w.parent.plan;
             if (plan.limit != null or plan.offset > 0) return error.UnexpectedFrame;
             return w.take(.{ .frame = input }, input.segment, std.math.cast(usize, input.rows) orelse return error.Overflow);
         }
 
-        fn take(w: *Worker, input: C.Offer, segment: u64, kept: usize) !C.Reply {
+        fn take(w: *Worker, input: C.Offer, segment: u64, kept: usize) !Reply {
             const s = w.parent;
             // Plan represents LIMIT 0 as a 0-arm phase so streaming limit never sees input with limit == 0.
             std.debug.assert(s.plan.limit != 0);
@@ -129,7 +130,7 @@ pub const LimitStore = struct {
                 s.lock.lockUncancelable(futex_io);
                 errdefer s.lock.unlock(futex_io);
                 if (s.left == 0) {
-                    const rep: C.Reply = if (!s.emitting) .{ .enough = s.head } else .{};
+                    const rep: Reply = if (!s.emitting) .{ .enough = s.head } else .{};
                     s.lock.unlock(futex_io);
                     return rep;
                 }
@@ -166,7 +167,7 @@ pub const LimitStore = struct {
             return s.handOut(w);
         }
 
-        pub fn endSegment(w: *Worker, segment: u64, _: ?C.Rest) !C.Reply {
+        pub fn endSegment(w: *Worker, segment: u64, _: ?C.Rest) !Reply {
             const s = w.parent;
             std.debug.assert(s.plan.limit != 0);
             s.lock.lockUncancelable(futex_io);
@@ -183,7 +184,7 @@ pub const LimitStore = struct {
             return s.handOut(w);
         }
 
-        pub fn more(w: *Worker) !C.Reply {
+        pub fn more(w: *Worker) !Reply {
             // Free the just-emitted buffered tile outside the lock; only this worker owns it.
             if (w.held) |*h| {
                 h.deinit();
@@ -300,7 +301,7 @@ pub const LimitStore = struct {
     /// One worker at a time hands out ready tiles in exact segment order, applying `offset`
     /// and `limit` once across all segments. Reports `Reply.enough = s.head` only AFTER the
     /// last row has been handed out (`flow == .next`).
-    fn handOut(s: *LimitStore, w: *Worker) !C.Reply {
+    fn handOut(s: *LimitStore, w: *Worker) !Reply {
         if (w.emitting) {
             w.emitting = false;
             s.emitting = false;

@@ -200,7 +200,7 @@ fn drain(store: c.RunningStep, workers: usize) !void {
         more = false;
         for (0..workers) |w| {
             const worker = store.worker(store.ctx, w);
-            if ((try worker.drain(worker.ctx)).flow == .more) more = true;
+            if (try worker.drain(worker.ctx) == .again) more = true;
         }
     }
 }

@@ -35,6 +35,7 @@ fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
 // ---------------------------------------------------------------------------
 
 const BuildStore = struct {
+    const Reply = stage.Reply(@This());
     alloc: Allocator,
     lease_bytes: usize,
     evaluator: C.Evaluator,
@@ -63,7 +64,7 @@ const BuildStore = struct {
             w.eval_arena.deinit();
         }
 
-        pub fn tile(w: *Worker, t: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, t: C.Tile) !Reply {
             const store = w.store;
             if (t.columns.len != store.schema.len) return error.SchemaMismatch;
             for (t.columns, store.schema) |col, field| {
@@ -205,6 +206,7 @@ pub fn startBuild(
 // ---------------------------------------------------------------------------
 
 const ProbeStore = struct {
+    const Reply = stage.Reply(@This());
     alloc: Allocator,
     lease_bytes: usize,
     evaluator: C.Evaluator,
@@ -291,7 +293,7 @@ const ProbeStore = struct {
             w.out_arena.deinit();
         }
 
-        pub fn tile(w: *Worker, t: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, t: C.Tile) !Reply {
             if (w.borrowed != null) return error.TileStillInProgress;
             const store = w.store;
             if (t.columns.len != store.probe_col_count) return error.SchemaMismatch;
@@ -329,12 +331,12 @@ const ProbeStore = struct {
             return w.step();
         }
 
-        pub fn more(w: *Worker) !C.Reply {
+        pub fn more(w: *Worker) !Reply {
             if (w.borrowed == null) return .{};
             return w.step();
         }
 
-        pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !C.Reply {
+        pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !Reply {
             w.current_segment = null;
             w.out_ordinal = 0;
             return .{};
@@ -415,7 +417,7 @@ const ProbeStore = struct {
             return false;
         }
 
-        fn emit(w: *Worker, t: C.Tile, out_len: usize, has_more: bool) !C.Reply {
+        fn emit(w: *Worker, t: C.Tile, out_len: usize, has_more: bool) !Reply {
             const store = w.store;
             if (out_len == 0) {
                 std.debug.assert(!has_more);
@@ -443,7 +445,7 @@ const ProbeStore = struct {
             };
         }
 
-        fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !C.Reply {
+        fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !Reply {
             w.borrowed = null;
             w.probe_key_cols = &.{};
             _ = w.key_arena.reset(.retain_capacity);
@@ -457,7 +459,7 @@ const ProbeStore = struct {
             w.matched_any = false;
         }
 
-        fn step(w: *Worker) !C.Reply {
+        fn step(w: *Worker) !Reply {
             const store = w.store;
             const t = w.borrowed.?;
             const cap = store.out_cap;
@@ -525,10 +527,6 @@ const ProbeStore = struct {
             return w.finishTile(t, out_len);
         }
     };
-
-    pub fn seal(_: *ProbeStore) !C.Outcome {
-        return .streamed;
-    }
 
     pub fn deinit(s: *ProbeStore) void {
         for (s.workers) |*w| w.deinit();

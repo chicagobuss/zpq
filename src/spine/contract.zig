@@ -735,7 +735,8 @@ pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason 
 
 /// For tile, frame, more and endSegment, consume output synchronously before
 /// acting on flow. On more the input remains borrowed across resume calls.
-/// A data error is terminal. Drain has separate rules below.
+/// A data error is terminal. A step itself answers with stage.Reply, which
+/// has only what the step may say.
 pub const Reply = struct {
     /// Only the phase keeper can certify a complete ordered prefix. Name its
     /// last phase-wide segment, even if another worker made the prefix ready.
@@ -746,6 +747,9 @@ pub const Reply = struct {
     output: ?Offer = null,
     flow: union(enum) { next, more, not_proven: Reason } = .next,
 };
+/// What a keeper's worker says after its part of a round of draining. Rows
+/// have gone out with their segment by then, in order.
+pub const Drained = union(enum) { done, again, not_proven: Reason };
 /// The binder owns immutable programs for the query lifetime. Workers may
 /// call concurrently. Evaluate only kept lanes, preserving input indices.
 /// A result borrows the tile and the caller's scratch until either expires.
@@ -788,13 +792,11 @@ pub const StepWorker = struct {
     /// The worker has given this step all of the segment.
     /// With what is still to come, if the read goes best first.
     endSegment: *const fn (*anyopaque, u64, ?Rest) anyerror!Reply,
-    /// Drain only coordinates keeper state. Return next,
-    /// more for another round, or not_proven. Worker order cannot define row
-    /// order. The driver must reject output with error.UnexpectedDrainOutput.
-    /// Each round calls every keeper worker once. The driver joins all calls,
-    /// then repeats the entire round if any returned more. Never wait for
-    /// another worker inside drain, since calls may run serially.
-    drain: *const fn (*anyopaque) anyerror!Reply,
+    /// Drain only coordinates keeper state. Worker order cannot define row
+    /// order. Each round calls every keeper worker once. The driver joins all
+    /// calls, then repeats the entire round if any returned again. Never wait
+    /// for another worker inside drain, since calls may run serially.
+    drain: *const fn (*anyopaque) anyerror!Drained,
 };
 /// How a sink handles retries after an attempt fails.
 /// - `staged`: can abort and restart from 0 (e.g. a seekable temp file truncated at next `begin`, or memory buffer).

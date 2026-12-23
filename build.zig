@@ -151,8 +151,9 @@ pub fn build(b: *std.Build) void {
     const run_core_tests = b.addRunArtifact(a.core_tests);
     // The fixture files can change without invalidating the test executable.
     run_core_tests.has_side_effects = true;
-    b.step("test-core", "Run all core unit tests (-Doptimize selects mode; default Debug)")
-        .dependOn(&run_core_tests.step);
+    const test_core_step = b.step("test-core", "Run all core unit tests (-Doptimize selects mode; default Debug)");
+    test_core_step.dependOn(&run_core_tests.step);
+    refuseSteps(b, target, test_core_step);
     const test_step = b.step("test", "Run unit tests");
     for (a.unit_tests) |t| test_step.dependOn(&b.addRunArtifact(t.exe).step);
     // The unit-test executables without running them, to copy to and run on another host. Run them from the repo
@@ -1002,6 +1003,28 @@ fn shardStages(b: *std.Build, name: []const u8) []const []const u8 {
     const sh = parsed.shards.map.get(name) orelse std.debug.panic("-Dshard={s}: not in tools/check/shards.json", .{name});
     // Every shard makes its fixtures first.
     return std.mem.concat(b.allocator, []const u8, &.{ &.{"fixtures"}, sh.stages }) catch @panic("OOM");
+}
+
+/// What a step of the engine may not say must not compile: one build for each case in spine/refused_tests.zig.
+fn refuseSteps(b: *std.Build, target: std.Build.ResolvedTarget, tests: *std.Build.Step) void {
+    const cases = [_]struct { name: []const u8, says: []const u8 }{
+        .{ .name = "stops_the_phase_from_its_middle", .says = "expected type '?noreturn', found 'u64'" },
+        .{ .name = "has_more_but_no_way_to_ask", .says = "cannot initialize union field with uninstantiable type 'noreturn'" },
+        .{ .name = "hands_out_rows_while_draining", .says = "expected type 'anyerror!contract.Drained'" },
+        .{ .name = "drains_in_the_middle_of_a_phase", .says = "only a keeper drains" },
+    };
+    for (cases) |case| {
+        const options = b.addOptions();
+        options.addOption([]const u8, "name", case.name);
+        const object = b.addObject(.{ .name = case.name, .root_module = b.createModule(.{
+            .root_source_file = srcFile(b, "spine/refused_tests.zig"),
+            .target = target,
+            .optimize = .Debug,
+            .imports = &.{.{ .name = "case", .module = options.createModule() }},
+        }) });
+        object.expect_errors = .{ .stderr_contains = case.says };
+        tests.dependOn(&object.step);
+    }
 }
 
 /// Where every module's source lives: src/, or its copy in the build cache when src/ is read-only.

@@ -113,6 +113,7 @@ fn Rows(comptime Format: type) type {
         workers: []Worker,
 
         const Shared = @This();
+        const Reply = stage.Reply(Shared);
 
         fn start(schema: C.Schema, lease: C.Lease, workers: usize) !C.RunningStep {
             const a = lease.allocator;
@@ -125,10 +126,6 @@ fn Rows(comptime Format: type) type {
             };
             for (s.workers) |*w| w.* = .{ .shared = s, .schema = schema, .text = .init(a), .rest = .init(a) };
             return stage.running(Shared, s);
-        }
-
-        pub fn seal(_: *Shared) !C.Outcome {
-            return .streamed;
         }
 
         pub fn deinit(s: *Shared) void {
@@ -157,7 +154,7 @@ fn Rows(comptime Format: type) type {
             /// Where the rest says which rows it still has.
             rest: std.heap.ArenaAllocator,
 
-            pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
+            pub fn tile(w: *Worker, input: C.Tile) !Reply {
                 w.input = input;
                 w.lane = 0;
                 w.segment = input.segment;
@@ -165,7 +162,7 @@ fn Rows(comptime Format: type) type {
                 return w.more();
             }
 
-            pub fn more(w: *Worker) !C.Reply {
+            pub fn more(w: *Worker) !Reply {
                 w.reuse();
                 while (!w.refused and w.lane < w.input.len) : (w.lane += 1) {
                     if (!C.isSet(w.input.keep, w.lane)) continue;
@@ -187,7 +184,7 @@ fn Rows(comptime Format: type) type {
                 return .{ .output = .{ .tile = try w.remaining() } };
             }
 
-            pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !C.Reply {
+            pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !Reply {
                 w.reuse();
                 return if (w.rows > 0) w.handOn(.next) else .{};
             }
@@ -204,7 +201,7 @@ fn Rows(comptime Format: type) type {
                 w.rows = 0;
             }
 
-            fn handOn(w: *Worker, flow: @FieldType(C.Reply, "flow")) C.Reply {
+            fn handOn(w: *Worker, flow: Reply.Flow) Reply {
                 w.lent = true;
                 return .{ .flow = flow, .output = .{ .frame = .{
                     .segment = w.segment,

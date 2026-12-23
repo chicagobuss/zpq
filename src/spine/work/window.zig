@@ -74,6 +74,7 @@ fn materializeWithWindows(
 }
 
 pub const WindowStore = struct {
+    const Reply = stage.Reply(@This());
     allocator: Allocator,
     input_schema: C.Schema,
     output_schema: C.Schema,
@@ -92,7 +93,7 @@ pub const WindowStore = struct {
         evals: ?rows.RowSet = null,
         scratch: Scratch,
 
-        pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, input: C.Tile) !Reply {
             if (input.len == 0) return .{};
             const p = w.parent;
             w.scratch.clear();

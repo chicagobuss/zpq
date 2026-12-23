@@ -87,6 +87,7 @@ fn lanesOf(input: c.Tile, lanes: []const u32) rows.Indices {
 }
 
 const Group = struct {
+    const Reply = stage.Reply(@This());
     plan: c.GroupPlan,
     evaluator: c.Evaluator,
     lease: c.Lease,
@@ -116,7 +117,7 @@ const Group = struct {
         /// Of the coded loop, until there are too many of them.
         codes: ?Codes = null,
 
-        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
             if (input.len == 0) return .{};
             const s = w.shared;
             w.scratch.clear();
@@ -234,7 +235,7 @@ const Group = struct {
             filter_keeps: []const []const u64,
             input: c.Tile,
             first: usize,
-        ) !c.Reply {
+        ) !Reply {
             const s = w.shared;
             if (keys.len == 0) {
                 var from = first;
@@ -329,7 +330,7 @@ const Group = struct {
         }
 
         /// Called once every worker has seen its last tile. Each round needs all of the one before it.
-        pub fn drain(w: *Worker) !c.Reply {
+        pub fn drain(w: *Worker) !c.Drained {
             const s = w.shared;
             const a = s.lease.allocator;
             const shares = s.parts.list;
@@ -343,7 +344,7 @@ const Group = struct {
                         std.mem.swap(Part, &w.own, &shares[0])
                     else
                         w.shares = try w.own.share(a, shares.len);
-                    return .{ .flow = .more };
+                    return .again;
                 },
                 1 => {
                     while (Group.next(&s.taken, shares.len)) |n| {
@@ -352,11 +353,11 @@ const Group = struct {
                         try part.finish();
                         if (s.finished.fetchAdd(1, .acq_rel) + 1 == shares.len) try s.parts.count(a);
                     }
-                    return .{ .flow = .more };
+                    return .again;
                 },
                 else => {
                     while (Group.next(&s.numbered, shares.len)) |n| try s.parts.number(a, n, shares.len);
-                    return .{};
+                    return .done;
                 },
             }
         }

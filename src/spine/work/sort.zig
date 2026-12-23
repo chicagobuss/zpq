@@ -122,6 +122,7 @@ fn checkSchema(schema: C.Schema, cols: []const C.Column) error{SchemaMismatch}!v
 }
 
 pub const SortStore = struct {
+    const Reply = stage.Reply(@This());
     allocator: Allocator,
     schema: C.Schema,
     plan: C.SortPlan,
@@ -151,7 +152,7 @@ pub const SortStore = struct {
         held: Held,
         scratch: Scratch,
 
-        pub fn tile(w: *Worker, input: C.Tile) !C.Reply {
+        pub fn tile(w: *Worker, input: C.Tile) !Reply {
             const s = w.shared;
             if (input.len == 0 or s.cap == 0) return .{};
             try checkSchema(s.schema, input.columns);
@@ -176,7 +177,7 @@ pub const SortStore = struct {
             return .{};
         }
 
-        pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !C.Reply {
+        pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !Reply {
             const s = w.shared;
             const visit: Visit = .{ .held = w.held, .rest = rest orelse return .{} };
             if (s.cap == null) return .{};

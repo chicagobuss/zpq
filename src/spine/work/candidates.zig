@@ -33,6 +33,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
 }
 
 const Candidates = struct {
+    const Reply = stage.Reply(@This());
     plan: c.GroupPlan,
     evaluator: c.Evaluator,
     lease: c.Lease,
@@ -49,7 +50,7 @@ const Candidates = struct {
         /// At most this many rows of any one key were left out.
         missed: u64 = 0,
 
-        pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             w.scratch.clear();
             const a = w.scratch.allocator();
@@ -137,7 +138,7 @@ const Candidates = struct {
     }
 };
 
-const no_proof: c.Reply = .{ .flow = .{ .not_proven = .proof } };
+const no_proof: Candidates.Reply = .{ .flow = .{ .not_proven = .proof } };
 
 fn more(counts: []const u64, a: u32, b: u32) bool {
     return counts[a] > counts[b];

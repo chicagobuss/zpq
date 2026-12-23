@@ -3341,7 +3341,7 @@ const Binder = struct {
 
     /// The conditions that all have to hold for `node` to hold.
     fn conjuncts(b: *Binder, node: *Node, out: *Nodes) anyerror!void {
-        for (try tree.operands(b.arena, lp.LP_OP_AND, node)) |one| {
+        for (try tree.conditions(b.arena, b.programs.parse, node)) |one| {
             if (!try b.factored(one, out)) try out.append(b.arena, one);
         }
     }

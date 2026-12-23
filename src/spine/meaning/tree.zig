@@ -82,6 +82,48 @@ pub fn operands(arena: std.mem.Allocator, op: lp.LpBinOp, node: *Node) ![]const 
     return out.items;
 }
 
+/// The conditions that all have to hold for `node` to hold, in order: `x` and `y` of `x AND y`, and `NOT x` and `NOT y` of
+/// `NOT (x OR y)`. With NULLs it is the same.
+pub fn conditions(arena: std.mem.Allocator, memory: Memory, node: *Node) ![]const *Node {
+    const One = struct { node: *Node, negated: bool };
+    var out: std.ArrayList(*Node) = .empty;
+    var stack: std.ArrayList(One) = .empty;
+    try stack.append(arena, .{ .node = node, .negated = false });
+    while (stack.pop()) |one| {
+        if (negatedBy(one.node)) |inner| if (isTruth(inner)) {
+            try stack.append(arena, .{ .node = inner, .negated = !one.negated });
+            continue;
+        };
+        const splits: lp.LpBinOp = if (one.negated) lp.LP_OP_OR else lp.LP_OP_AND;
+        if (one.node.kind == lp.LP_EXPR_BINARY_OP and one.node.u.binary.op == splits) {
+            try stack.append(arena, .{ .node = one.node.u.binary.right, .negated = one.negated });
+            try stack.append(arena, .{ .node = one.node.u.binary.left, .negated = one.negated });
+            continue;
+        }
+        if (!one.negated) {
+            try out.append(arena, one.node);
+            continue;
+        }
+        const not: *Node = lp.lp_node_alloc(memory, lp.LP_EXPR_UNARY_OP) orelse return error.OutOfMemory;
+        not.u = .{ .unary = .{ .op = lp.LP_UOP_NOT, .operand = one.node } };
+        try out.append(arena, not);
+    }
+    return out.items;
+}
+
+fn negatedBy(node: *Node) ?*Node {
+    return if (node.kind == lp.LP_EXPR_UNARY_OP and node.u.unary.op == lp.LP_UOP_NOT) node.u.unary.operand else null;
+}
+
+/// Whether `node` is true, false or NULL whatever it is made of, so that two NOTs before it can go.
+fn isTruth(node: *Node) bool {
+    return switch (node.kind) {
+        lp.LP_EXPR_EXISTS, lp.LP_EXPR_IN => true,
+        lp.LP_EXPR_BINARY_OP => node.u.binary.op == lp.LP_OP_AND or node.u.binary.op == lp.LP_OP_OR,
+        else => negatedBy(node) != null,
+    };
+}
+
 /// Whether `node` only compares columns and constants, so that it can be asked of any row: no value makes it fail. What
 /// isn't known here can fail. The types aren't known yet: two DECIMAL columns that only fit into more than 38 digits
 /// together do fail, as they would as the key of a join.

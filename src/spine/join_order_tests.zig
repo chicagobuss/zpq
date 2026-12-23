@@ -9,7 +9,7 @@ const scratch = @import("../test_scratch.zig");
 const t = std.testing;
 
 /// Tables with a key and a value. A key of 0 stands for NULL.
-const Table = struct { name: []const u8, k: []const i64, v: []const i64 };
+pub const Table = struct { name: []const u8, k: []const i64, v: []const i64 };
 const fields: c.Schema = &.{
     .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
     .{ .name = "v", .meaning = .{ .int = .{} } },
@@ -34,30 +34,45 @@ fn write(a: std.mem.Allocator, dir: std.Io.Dir, table: Table) !void {
     try dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });
 }
 
+/// The tables' files, and `sql` with their names.
+pub const Files = struct {
+    tmp: scratch.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    sql: []const u8,
+
+    pub fn init(tables: []const Table, sql: []const u8) !Files {
+        var files: Files = .{ .tmp = scratch.tmpDir(.{}), .arena = .init(t.allocator), .sql = sql };
+        errdefer files.deinit();
+        const a = files.arena.allocator();
+        for (tables) |table| {
+            try write(a, files.tmp.dir, table);
+            const path = try std.fmt.allocPrint(a, "'{s}/{s}.parquet' AS {s}", .{ files.tmp.path, table.name, table.name });
+            files.sql = try std.mem.replaceOwned(u8, a, files.sql, try std.fmt.allocPrint(a, "${s}", .{table.name}), path);
+        }
+        return files;
+    }
+
+    pub fn deinit(files: *Files) void {
+        files.arena.deinit();
+        files.tmp.cleanup();
+    }
+};
+
 /// `sql` names a table's file as `$name`. The answer is the same at any number of workers and limit.
-fn expect(tables: []const Table, sql: []const u8, want: []const u8) !void {
+pub fn expect(tables: []const Table, sql: []const u8, want: []const u8) !void {
     return check(tables, sql, want);
 }
 
-fn expectFailure(tables: []const Table, sql: []const u8, want: anyerror) !void {
+pub fn expectFailure(tables: []const Table, sql: []const u8, want: anyerror) !void {
     return check(tables, sql, want);
 }
 
 fn check(tables: []const Table, sql: []const u8, want: anyerror![]const u8) !void {
-    var tmp = scratch.tmpDir(.{});
-    defer tmp.cleanup();
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var text = sql;
-    for (tables) |table| {
-        try write(a, tmp.dir, table);
-        const path = try std.fmt.allocPrint(a, "'{s}/{s}.parquet' AS {s}", .{ tmp.path, table.name, table.name });
-        text = try std.mem.replaceOwned(u8, a, text, try std.fmt.allocPrint(a, "${s}", .{table.name}), path);
-    }
+    var files: Files = try .init(tables, sql);
+    defer files.deinit();
     for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 8 << 20 }) |memory| {
         var q: query.Query = undefined;
-        try q.init(t.allocator, text, .{ .workers = workers, .all_workers = true, .memory = memory }, null, null);
+        try q.init(t.allocator, files.sql, .{ .workers = workers, .all_workers = true, .memory = memory }, null, null);
         defer q.deinit();
         var out: std.Io.Writer.Allocating = .init(t.allocator);
         defer out.deinit();

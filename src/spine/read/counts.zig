@@ -5,6 +5,8 @@ const builtin = @import("builtin");
 pub const What = enum {
     /// Entries of a footer that were parsed, one for each column and row group.
     footer_entries,
+    /// Row groups that no tile was made of, because a dictionary has none of the wanted values.
+    ruled_out_by_dictionary,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

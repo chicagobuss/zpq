@@ -8,6 +8,7 @@ const query = @import("../query.zig");
 const read = @import("../read.zig");
 const helpers = @import("tiles_tests.zig");
 const counts = @import("counts.zig");
+const leavesAny = @import("cuts.zig").leavesAny;
 const Page = @import("feed.zig").Page;
 const Feeds = @import("feed.zig").Feeds;
 const From = @import("tiles.zig").From;
@@ -350,28 +351,85 @@ test "spine read: queries answer and fail alike with the filter in the reader an
     try t.expect(failed > 0);
 }
 
-test "spine read: a row group whose footer leaves no wanted row spares the entries of its other columns" {
+test "spine read: a dictionary without a wanted value spares its row group, and a footer without one its other entries" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     // 24 row groups of 1,500 rows and three columns, all in dictionaries. In each `k` goes from 0 to about 1.1e12.
-    const Spared = struct { where: []const u8, entries: usize };
+    const Spared = struct { where: []const u8, spared: usize, entries: usize };
     // The plan takes all entries once, for what it can expect. Opening takes that of `k` for each row group, and then
     // all three for each whose footer leaves rows. A worker reads those again.
     for ([_]Spared{
-        .{ .where = "k = 553607021793", .entries = 24 + 6 * 24 },
-        .{ .where = "k BETWEEN 10 AND 100", .entries = 24 + 6 * 24 },
-        .{ .where = "k IN (11, 12, 553607021793)", .entries = 24 + 6 * 24 },
-        .{ .where = "k = 3", .entries = 24 + 6 * 24 },
-        .{ .where = "k = 12 OR k IS NULL", .entries = 6 * 24 }, // no cut says so
-        .{ .where = "k = -5", .entries = 24 },
-        .{ .where = "k > 1099139536872", .entries = 24 + 6 * 3 },
+        .{ .where = "k = 553607021793", .spared = 23, .entries = 24 + 6 * 24 },
+        .{ .where = "k BETWEEN 10 AND 100", .spared = 24, .entries = 24 + 6 * 24 },
+        .{ .where = "k IN (11, 12, 553607021793)", .spared = 23, .entries = 24 + 6 * 24 },
+        .{ .where = "k = 3", .spared = 0, .entries = 24 + 6 * 24 },
+        .{ .where = "k = 12 OR k IS NULL", .spared = 0, .entries = 6 * 24 }, // no cut says so
+        .{ .where = "k = -5", .spared = 0, .entries = 24 },
+        .{ .where = "k > 1099139536872", .spared = 0, .entries = 24 + 6 * 3 },
     }) |case| for ([_]usize{ 1, 8 }) |workers| {
         const sql = try std.fmt.allocPrint(a, "SELECT * FROM 'ci/fixtures/parquet/skew_filter.parquet' WHERE {s}", .{case.where});
         errdefer std.debug.print("{s}\n", .{sql});
         const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
-        _ = counts.take(.footer_entries);
+        for (std.enums.values(counts.What)) |what| _ = counts.take(what);
         try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = workers, .all_workers = true }));
-        try t.expectEqual(3 * 24 + case.entries, counts.take(.footer_entries));
+        const got = [_]usize{ counts.take(.ruled_out_by_dictionary), counts.take(.footer_entries) };
+        try t.expectEqual([_]usize{ case.spared, 3 * 24 + case.entries }, got);
     };
+}
+
+test "spine read: a dictionary doesn't speak for NULLs, nor for values in plain pages" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `k` is even. In the first row group its later values are in plain pages, in the second all are in the dictionary.
+    for ([_]struct { []const u8, usize }{
+        .{ "k = 5002", 0 }, // is in a plain page, and by its footer the second row group can't have it
+        .{ "k = 51", 1 },
+        .{ "k IN (51, 5002)", 1 },
+        .{ "k IS NULL", 0 },
+        .{ "k IS NULL AND id > 100", 0 },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM 'ci/fixtures/parquet/dictionary_fallback.parquet' WHERE {s}", .{case[0]});
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
+        try t.expectEqual(std.mem.eql(u8, case[0], "k = 51"), want.len == 0);
+        _ = counts.take(.ruled_out_by_dictionary);
+        try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = 1 }));
+        try t.expectEqual(case[1], counts.take(.ruled_out_by_dictionary));
+    }
+}
+
+test "spine read: what a cut leaves of a dictionary is what a row by row comparison leaves" {
+    const nan = std.math.nan(f64);
+    const Entries = struct { values: C.Plain, set: C.KeySet, any: bool };
+    for ([_]Entries{
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .range = .{ .int = .{ .lower = 2, .upper = 8 } } }, .any = false },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .range = .{ .int = .{ .lower = 9 } } }, .any = true },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .range = .{ .int = .{ .lower = 9, .lower_inclusive = false } } }, .any = false },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .range = .{ .int = .{ .upper = 1 } } }, .any = true },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .range = .{ .int = .{ .upper = 1, .upper_inclusive = false } } }, .any = false },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .keys = .{ .int = &.{ 2, 8 } } }, .any = false },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .keys = .{ .int = &.{ 2, 9 } } }, .any = true },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .membership = .{ .sorted = &.{5} } }, .any = false },
+        .{ .values = .{ .int = &.{ 1, 9 } }, .set = .{ .membership = .{ .range = .{ .lo = 9, .hi = 12 } } }, .any = true },
+        .{ .values = .{ .wide = &.{ 1, 9 } }, .set = .{ .membership = .{ .sorted = &.{5} } }, .any = true },
+        .{ .values = .{ .wide = &.{ 1, 9 } }, .set = .{ .keys = .{ .int = &.{5} } }, .any = true },
+        .{ .values = .{ .int = &.{} }, .set = .{ .keys = .{ .int = &.{5} } }, .any = false },
+        .{ .values = .{ .int = &.{} }, .set = .all, .any = false }, // a chunk of nothing but NULLs
+        .{ .values = .{ .bytes = &.{ "a", "c" } }, .set = .{ .range = .{ .bytes = .{ .lower = "b", .upper = "bz" } } }, .any = false },
+        .{ .values = .{ .bytes = &.{ "a", "c" } }, .set = .{ .keys = .{ .bytes = &.{ "", "c" } } }, .any = true },
+        .{ .values = .{ .double = &.{ 1, nan } }, .set = .{ .range = .{ .double = .{ .upper = 0 } } }, .any = true },
+        .{ .values = .{ .double = &.{ 1, -0.0 } }, .set = .{ .keys = .{ .double = &.{0} } }, .any = true },
+        .{ .values = .{ .double = &.{ 1, 3 } }, .set = .{ .keys = .{ .double = &.{ 2, nan } } }, .any = false },
+        .{ .values = .{ .double = &.{ 1, nan } }, .set = .{ .keys = .{ .double = &.{ 2, nan } } }, .any = true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try t.expectEqual(case.any, leavesAny(&.{case.set}, case.values));
+    }
+    // One value has to pass both, as with BETWEEN.
+    const least: C.KeySet = .{ .range = .{ .int = .{ .lower = 2 } } };
+    const most: C.KeySet = .{ .range = .{ .int = .{ .upper = 8 } } };
+    try t.expect(!leavesAny(&.{ least, most }, .{ .int = &.{ 1, 9 } }));
+    try t.expect(leavesAny(&.{ least, most }, .{ .int = &.{ 1, 5, 9 } }));
 }

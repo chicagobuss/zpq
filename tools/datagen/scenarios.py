@@ -276,6 +276,15 @@ def struct_fields(out_dir):
     pq.write_table(pa.Table.from_pylist(rows[:5], nested), out_dir / "struct_fields_few.parquet", compression="NONE")
 
 
+def dictionary_fallback(out_dir):
+    """the fixture for ruling a row group out by a dictionary: in the first of its two the dictionary of `k` is full
+    after some pages and plain pages follow, in the second it has every value. Each seventh `k` is NULL."""
+    ks = [None if i % 7 == 0 else 2 * (i if i < 3000 else i % 50) for i in range(6000)]
+    table = pa.table({"id": pa.array(range(6000), pa.int64()), "k": pa.array(ks, pa.int64())})
+    pq.write_table(table, out_dir / "dictionary_fallback.parquet", row_group_size=3000, data_page_size=1024,
+                   write_batch_size=100, dictionary_pagesize_limit=4096, use_dictionary=["k"], compression="zstd")
+
+
 def full_match(out_dir):
     """the fixture for the full-match (filter-only column skip) tests in src/core/scan/."""
     ROWS_PER_GROUP = 200

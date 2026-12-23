@@ -603,10 +603,11 @@ pub const Frame = struct {
     retain: *const fn (Frame, std.mem.Allocator) anyerror!Frame,
 };
 pub const Offer = union(enum) { tile: Tile, frame: Frame };
-/// What one call of a reader came to. `passed`: it went over at most a tile of
-/// rows, at least one, and none of them is wanted. It returns instead of
-/// searching on, because only the driver knows whether the segment is still
-/// needed. No step hears of it.
+/// What one call of a reader came to. `passed`: it went over at least one row,
+/// and none of them is wanted. These are at most a tile, or a whole segment
+/// that its dictionaries rule out. It returns instead of searching on, because
+/// only the driver knows whether the segment is still needed. No step hears of
+/// it.
 pub const Next = union(enum) { offer: Offer, passed };
 /// Frozen membership, shared through the last pump. A range denotes a
 /// proven gapless set. The sorted form has unique keys in ascending order.

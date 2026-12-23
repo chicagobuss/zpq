@@ -11,6 +11,8 @@ const Feed = @import("feed.zig").Feed;
 const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
 const judging = @import("cuts.zig");
+const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
+const counts = @import("counts.zig");
 const passing = @import("../passing.zig").passing;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
@@ -134,7 +136,11 @@ pub const Tiles = struct {
         if (from >= g.segment.rows) return error.BadCursor;
         while (true) {
             errdefer t.drop();
-            if (t.at != from) try t.open(g, file, plan, from);
+            if (t.at != from and !try t.open(scratch, g, file, plan, from, cuts)) {
+                t.drop();
+                counts.add(.ruled_out_by_dictionary);
+                return .{ .next = .passed, .rows = g.segment.rows - from };
+            }
             const n = @min(g.segment.rows, try t.end(from), from - from % t.rows + t.rows) - from;
             const out = t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
                 // Some of the readers may have gone on, and others not.
@@ -228,7 +234,17 @@ pub const Tiles = struct {
         };
     }
 
-    fn open(t: *Tiles, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
+    /// Ready to read from row `from` on. False if the dictionaries say that no row of the row group is wanted. Then the
+    /// columns that don't decide it haven't been opened.
+    fn open(
+        t: *Tiles,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        file: From,
+        plan: C.ReadPlan,
+        from: usize,
+        cuts: []const C.Cut,
+    ) !bool {
         t.drop();
         const a = t.group.allocator();
         t.pages.rewind();
@@ -236,11 +252,52 @@ pub const Tiles = struct {
         const columns = try a.alloc(Column, plan.columns.len);
         @memset(columns, .{});
         t.columns = columns;
-        const codes = plan.mode == .codes;
-        for (columns, plan.columns, 0..) |*col, slot, i| {
-            const id = slot.column;
+        for (columns, plan.columns) |*col, slot| {
             col.wants = slot.wants;
-            col.decides = judging.decides(plan, id, g.passed != null);
+            col.decides = judging.decides(plan, slot.column, g.passed != null);
+        }
+        try t.openThose(true, g, file, plan, from);
+        if (from == 0) for (columns, plan.columns) |*col, slot| {
+            if (try ruledOut(scratch, col, slot.column, g, cuts)) return false;
+        };
+        try t.openThose(false, g, file, plan, from);
+        return true;
+    }
+
+    /// Whether every value of a column is in its dictionary, and a cut leaves none of those. Its page is the next that
+    /// the column's reader wants in any case, so this fetches and decompresses nothing more.
+    fn ruledOut(
+        scratch: *Scratch,
+        col: *Column,
+        id: C.ColumnId,
+        g: parquet.RowGroup,
+        cuts: []const C.Cut,
+    ) !bool {
+        if (!col.decides or col.wants != .value or col.null_type) return false;
+        const r = if (col.reader) |*r| r else return false;
+        defer scratch.clear();
+        const a = scratch.allocator();
+        var sets: std.ArrayList(C.KeySet) = .empty;
+        for (cuts) |cut| if (cut == .column and cut.column.id == id) {
+            // A dictionary has no NULLs, and keys that were found by reading this column are in it.
+            if (!cut.column.keep_null and !cut.column.seen) try sets.append(a, cut.column.set);
+        };
+        if (sets.items.len == 0 or !covers(&g.rg.columns.items[id.index()].meta_data.?)) return false;
+        if (!try r.takeDictionary()) return false;
+        const entries = switch (r.raw.*) {
+            // An entry that no lane can hold is only an error if a row has it.
+            inline else => |*own| col.cast.of(a, own.dictionary.?, &.{}) catch |err|
+                return if (err == error.OutOfMemory) err else false,
+        };
+        return !judging.leavesAny(sets.items, entries);
+    }
+
+    /// Open the readers of the columns that decide which rows are wanted, or of the others.
+    fn openThose(t: *Tiles, decide: bool, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
+        const a = t.group.allocator();
+        const codes = plan.mode == .codes;
+        for (t.columns, plan.columns, 0..) |*col, slot, i| if (col.decides == decide) {
+            const id = slot.column;
             if (slot.wants != .value) col.level = try g.level(slot);
             const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
                 col.full = try g.full(slot);
@@ -285,7 +342,7 @@ pub const Tiles = struct {
             r.int96 = false;
             r.float16 = false;
             r.wide = null;
-        }
+        };
     }
 };
 

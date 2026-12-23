@@ -124,6 +124,48 @@ fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64
     return bits;
 }
 
+/// Whether any of a dictionary's entries passes all of a column's cuts. It stops at the first, so asking costs little
+/// where there is one.
+pub fn leavesAny(sets: []const C.KeySet, entries: C.Plain) bool {
+    switch (entries) {
+        inline else => |list, lane| for (list) |v| {
+            for (sets) |one| {
+                if (!mayHave(one, lane, v)) break;
+            } else return true;
+        },
+    }
+    return false;
+}
+
+/// Whether `v` is one of `keys`. True as well where the two can't be compared.
+fn mayHave(keys: C.KeySet, comptime lane: C.Lane, v: anytype) bool {
+    const T = @TypeOf(v);
+    switch (keys) {
+        .all => return true,
+        .none => return false,
+        .range => |range| switch (range) {
+            inline else => |span, tag| {
+                if (lane != @field(C.Lane, @tagName(tag))) return true;
+                if (T == f64 and std.math.isNan(v)) return true;
+                if (span.lower) |lower| {
+                    const o = order(T)(v, lower);
+                    if (o == .lt or o == .eq and !span.lower_inclusive) return false;
+                }
+                if (span.upper) |upper| {
+                    const o = order(T)(v, upper);
+                    if (o == .gt or o == .eq and !span.upper_inclusive) return false;
+                }
+                return true;
+            },
+        },
+        .keys => |list| {
+            if (list != lane) return true;
+            return std.sort.binarySearch(T, @field(list, @tagName(lane)), v, order(T)) != null;
+        },
+        .membership => |m| return if (lane == .int) m.contains(v) else true,
+    }
+}
+
 fn match(a: A, values: C.Plain, valid: []const u64, keys: C.Plain) ![]const u64 {
     if (std.meta.activeTag(values) != std.meta.activeTag(keys)) return error.BadColumn;
     switch (values) {

@@ -1299,6 +1299,16 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return self.advancePage();
         }
 
+        /// Take in the dictionary page if it is what comes next, and leave the data pages for later. Null if it isn't.
+        pub fn takeDictionary(self: *Self) Error!?[]const T {
+            try self.holdScratch();
+            self.resetPageState();
+            const p = (try self.pages.peek()) orelse return null;
+            if (p.header.type != .DICTIONARY_PAGE) return null;
+            try self.installDictionary((try self.pages.next()).?);
+            return self.dictionary;
+        }
+
         /// The chunk's dictionary, when it opens with one and every data page after it is dictionary-encoded; null
         /// otherwise (a PLAIN page after the dictionary outgrew its page holds values the dictionary lacks). Reads
         /// every page header first, and the dictionary page only once they all qualify; never a data page's body.

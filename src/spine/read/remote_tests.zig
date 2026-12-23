@@ -905,3 +905,32 @@ test "spine read: S3 comes back after each tile without a wanted row, and stops 
     defer r.close();
     try rejects.check(r, 8);
 }
+
+test "spine read: a dictionary that rules a row group out costs S3 no request more" {
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/skew_filter.parquet");
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const counts = @import("counts.zig");
+    // Every row group has the first value, and one has the second.
+    for ([_]usize{ 0, 1 }) |window| {
+        var gets: [2]usize = undefined;
+        for ([_][]const u8{ "3", "553607021793" }, &gets, [_]usize{ 0, 23 }) |value, *n, spared| {
+            const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' WHERE k = {s}", .{ url, value });
+            errdefer std.debug.print("{s} window {d}\n", .{ sql, window });
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = 2, .all_workers = true, .memory = 64 << 20 }, &f.transport, null);
+            defer q.deinit();
+            const before = f.server.gets;
+            _ = counts.take(.ruled_out_by_dictionary);
+            var out: std.Io.Writer.Allocating = .init(a);
+            _ = try runOne(a, &q, 0, if (window == 0) 1 << 20 else 1, &out.writer);
+            n.* = f.server.gets - before;
+            try t.expectEqual(spared, counts.take(.ruled_out_by_dictionary));
+        }
+        // Whole row groups cost the same, and page by page the rest of the spared ones is never asked for.
+        if (window == 0) try t.expectEqual(gets[0], gets[1]) else try t.expect(gets[1] < gets[0]);
+    }
+}

@@ -786,6 +786,22 @@ pub const SliceReader = struct {
         r.pages.scratch = self.scratch;
     }
 
+    /// Before anything else is read: whether the chunk begins with a dictionary, which `dictionary` then has.
+    pub fn takeDictionary(self: *SliceReader) !bool {
+        switch (self.raw.*) {
+            inline else => |*r| {
+                if (@TypeOf(r.*).Value == []const u8) {
+                    self.resetPages();
+                    r.releaseExpansion();
+                    self.armBytePage(r);
+                }
+                if (try r.takeDictionary() == null) return false;
+                if (@TypeOf(r.*).Value == []const u8) try self.holdDictionary(r);
+                return true;
+            },
+        }
+    }
+
     /// A byte-array chunk reads on `held` until its dictionary is in, which so lives as long as the reader without a
     /// copy (a copy off `pages` held it twice while it was made); its pages after that read on `pages`. The
     /// dictionary page comes first, so once a data page is in there is none to come, unless it was put off.

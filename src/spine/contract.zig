@@ -257,10 +257,13 @@ pub const Phase = struct {
 };
 /// How many workers so much input is worth. Each costs a little: a thread, a
 /// state in every step, pages of memory that nobody has touched yet. For less
-/// than some decoded bytes that is more than it saves.
-pub fn workersFor(segments: u64, bytes: u64) usize {
+/// than some decoded bytes that is more than it saves. What isn't known limits
+/// nothing.
+pub fn workersFor(segments: ?u64, bytes: ?u64) usize {
     const each = 2 << 20;
-    return @max(1, std.math.lossyCast(usize, @min(segments, bytes / each + @intFromBool(bytes % each > 0))));
+    const none = std.math.maxInt(u64);
+    const by_bytes = if (bytes) |n| n / each + @intFromBool(n % each > 0) else none;
+    return @max(1, std.math.lossyCast(usize, @min(segments orelse none, by_bytes)));
 }
 /// read names a source step or a product sealed by an earlier phase.
 /// Arm-local projections perform bound coercions before the shared sink.

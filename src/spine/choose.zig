@@ -251,15 +251,16 @@ const Planner = struct {
                 else => continue,
             };
             const source = p.sourceAt(plan.source);
-            const facts = source.facts orelse return std.math.maxInt(usize);
-            const segments = facts.segments orelse return std.math.maxInt(usize);
-            var bytes: u64 = 0;
+            const facts: c.Facts = source.facts orelse .{};
+            var bytes: ?u64 = 0;
             for (plan.columns) |id| {
-                const lane = source.schema[id.index()].lane();
-                const unpacked = factsOf(source, id).unpacked orelse return std.math.maxInt(usize);
-                bytes +|= @max(unpacked, (facts.rows orelse 0) *| lane.width());
+                const unpacked = factsOf(source, id).unpacked orelse {
+                    bytes = null;
+                    break;
+                };
+                bytes.? +|= @max(unpacked, (facts.rows orelse 0) *| source.schema[id.index()].lane().width());
             }
-            most = @max(most, c.workersFor(segments, bytes));
+            most = @max(most, c.workersFor(facts.segments, bytes));
         }
         return most;
     }

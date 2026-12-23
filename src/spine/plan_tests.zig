@@ -35,6 +35,10 @@ const tables = [_]c.Source{
     .{ .name = "small", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1000, 4, 9000) },
     .{ .name = "large", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1 << 20, 40, 9 << 20) },
     .{ .name = "one", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = sized(1 << 20, 1, 9 << 20) },
+    .{ .name = "three", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = .{ .segments = 3 } },
+    .{ .name = "sizes", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = .{
+        .columns = sized(1, 1, 9 << 20).columns,
+    } },
     .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "id", .meaning = .{ .int = .{} } },
         .{ .name = "price", .meaning = .text },
@@ -746,6 +750,8 @@ test "plan: a phase gets no more workers than its files are worth" {
         .{ "SELECT k FROM small UNION ALL SELECT k FROM large", &.{5} },
         .{ "SELECT large.k FROM large JOIN small ON large.k = small.k ORDER BY large.k", &.{ 1, 5, 1 } },
         .{ "SELECT k FROM dim", &.{all} }, // nothing is known
+        .{ "SELECT k FROM three", &.{3} }, // how many row groups, but not how large
+        .{ "SELECT k FROM sizes", &.{5} }, // the other way round
         .{ "SELECT k FROM small UNION ALL SELECT k FROM dim", &.{all} },
     }) |case| for ([_]bool{ false, true }) |all_workers| {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);

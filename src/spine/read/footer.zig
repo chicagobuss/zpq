@@ -197,10 +197,10 @@ pub fn forOpen(
     return .read(a, brief, described, try bytes, len, ids);
 }
 
-/// The columns whose footer entries a read asks for, ascending. A raw copy takes them all.
+/// The columns whose footer entries a read asks for, ascending.
 pub fn wanted(a: A, plan: C.ReadPlan, cuts: []const C.Cut, meta: *const schema.FileMetaData) ![]const u32 {
     const need = try a.alloc(bool, metadata.leafCount(meta));
-    @memset(need, plan.mode == .raw);
+    @memset(need, false);
     for (plan.columns) |slot| {
         const id = slot.column;
         if (id.index() >= need.len) return error.BadColumn;

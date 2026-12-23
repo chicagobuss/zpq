@@ -101,7 +101,7 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     const frame = @import("../../core/parquet/frame.zig");
     const fast = @import("../../core/writer/fastpath.zig");
     const src = C.Source{ .name = file, .schema = &.{} };
-    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(1)}, .mode = .raw };
+    const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(0), .of(1) }, .mode = .raw };
     const r = try read.open(null, lease, src, plan, 1, &.{between(.of(1), 1, 3)}, none, .{});
     defer r.deinit();
     defer r.close();
@@ -124,8 +124,73 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     defer boundary.close();
     try t.expect(try boundary.segment(0, 0));
     const x = (try boundary.nextTile(0, .{})).?.offer.tile;
-    try t.expectEqual(1, x.columns.len);
-    try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[0].data.int);
+    try t.expectEqual(2, x.columns.len);
+    try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[1].data.int);
+}
+
+test "spine read: a raw copy has the chunks of its columns, with their indexes and filters" {
+    const frame = @import("../../core/parquet/frame.zig");
+    const fast = @import("../../core/writer/fastpath.zig");
+    const metadata = @import("../../core/parquet/metadata.zig");
+    const bloom = @import("../../core/parquet/bloom.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var indexes: usize = 0;
+    var filters: usize = 0;
+    for ([_][]const u8{ "bloom_keys", "filtered_records_indexed", "format_repeated" }) |name| {
+        const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(4 << 20));
+        const meta = try metadata.open(a, bytes);
+        // All of them, one of them, and two the other way around.
+        for ([_][]const C.ReadSlot{ &.{ .of(0), .of(1), .of(2), .of(3) }, &.{.of(1)}, &.{ .of(2), .of(0) } }, 0..) |slots, which| {
+            const columns = if (which == 0) slots[0..meta.row_groups.items[0].columns.items.len] else slots;
+            const plan: C.ReadPlan = .{ .source = .of(0), .columns = columns, .mode = .raw };
+            const src: C.Source = .{ .name = path, .schema = &.{}, .paths = &.{ path, path } };
+            const r = try read.open(null, lease, src, plan, 1, &.{}, none, .{});
+            const groups = meta.row_groups.items.len;
+            const n = groups + groups / 2;
+            try t.expect(try r.segment(0, n));
+            const lent = (try r.nextTile(0, .{})).?.offer.frame;
+            const before: *const frame.RawRowGroup = @ptrCast(@alignCast(lent.metadata.?));
+            if (@import("builtin").os.tag != .windows) try t.expect(before.fd != null);
+            const f = try lent.retain(lent, a);
+            r.close();
+            r.deinit(); // what was retained needs no reader
+
+            const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata.?));
+            const rg = meta.row_groups.items[n - groups];
+            try t.expectEqual(null, raw.fd);
+            try t.expectEqual(1, raw.file_id);
+            try t.expectEqual(bytes.len, raw.stamp.?.size);
+            try t.expectEqual(which == 0, f.bytes.len > 0);
+            try t.expectEqual(columns.len, raw.chunks.len);
+            for (raw.chunks, columns) |chunk, slot| {
+                try t.expectEqual(slot.column.index(), chunk.leaf);
+                const own = rg.columns.items[chunk.leaf];
+                const cm = own.meta_data.?;
+                const at = fast.chunkRange(&cm, bytes.len).?;
+                try t.expectEqual(at.start, chunk.origin);
+                try t.expectEqualSlices(u8, bytes[at.start..][0..at.len], chunk.bytes);
+                try t.expectEqual(own.column_index_offset != null, chunk.column_index != null);
+                try t.expectEqual(own.offset_index_offset != null, chunk.offset_index != null);
+                try t.expectEqual(cm.bloom_filter_offset != null, chunk.bloom != null);
+                if (chunk.column_index) |its| {
+                    indexes += 1;
+                    try t.expectEqualSlices(u8, bytes[@intCast(own.column_index_offset.?)..][0..its.len], its);
+                }
+                if (chunk.bloom) |its| {
+                    filters += 1;
+                    try t.expectEqualSlices(u8, bytes[@intCast(cm.bloom_filter_offset.?)..][0..its.len], its);
+                    try t.expect(bloom.bitset(its) != null);
+                    const h = bloom.parseHeader(its).?;
+                    try t.expectEqual(h.len + h.num_bytes, its.len);
+                }
+            }
+        }
+    }
+    try t.expect(indexes > 0 and filters > 0);
 }
 
 test "spine read: a NULL prevents raw copy even inside the widest integer bounds" {

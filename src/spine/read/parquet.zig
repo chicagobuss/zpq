@@ -5,11 +5,13 @@ const schema = @import("../../core/schema.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const frame = @import("../../core/parquet/frame.zig");
+const bloom = @import("../../core/parquet/bloom.zig");
 const Segment = @import("cuts.zig").Segment;
 const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const decidesOrTests = @import("cuts.zig").decidesOrTests;
 const fast = @import("../../core/writer/fastpath.zig");
 const consumer = @import("../../core/consumer/types.zig");
+const RGSrc = consumer.RGSrc;
 const A = std.mem.Allocator;
 
 pub const Span = struct {
@@ -19,6 +21,58 @@ pub const Span = struct {
     decides: bool = true,
 };
 
+/// Which file of its source a raw copy is from. The descriptor is only lent.
+pub const Origin = struct {
+    file: usize,
+    len: usize,
+    fd: ?std.posix.fd_t = null,
+    stamp: ?frame.RawRowGroup.Stamp = null,
+};
+
+fn placed(start: ?i64, len: ?i32) ?Span {
+    const from = std.math.cast(usize, start orelse return null) orelse return null;
+    const n = std.math.cast(usize, len orelse return null) orelse return null;
+    return if (n == 0) null else .{ .start = from, .len = n };
+}
+
+/// The parts of a file that have what is wanted, one after another in `bytes`. A mapped file is one part.
+pub const Parts = struct {
+    spans: []const Span,
+    bytes: []const u8,
+
+    /// The bytes of the part that has `want`, and where in the file they begin.
+    pub fn with(p: Parts, want: Span) !RGSrc {
+        var at: usize = 0;
+        for (p.spans) |span| {
+            if (span.start <= want.start and want.start - span.start +| want.len <= span.len)
+                return .{ .bytes = p.bytes[at..][0..span.len], .byte_origin = span.start };
+            at += span.len;
+        }
+        return error.BadRange;
+    }
+
+    fn get(p: Parts, want: Span) ![]const u8 {
+        const part = try p.with(want);
+        return part.bytes[want.start - @as(usize, @intCast(part.byte_origin)) ..][0..want.len];
+    }
+
+    /// Null if the footer has no such place, or none that is in the file.
+    pub fn stated(p: Parts, start: ?i64, len: ?i32) ?[]const u8 {
+        return p.get(placed(start, len) orelse return null) catch null;
+    }
+
+    /// Older writers say where a Bloom filter begins, but not how long it is. That is in its header.
+    fn filter(p: Parts, cm: *const schema.ColumnMetaData) ?[]const u8 {
+        if (cm.bloom_filter_length) |len| return p.stated(cm.bloom_filter_offset, len);
+        const from = std.math.cast(usize, cm.bloom_filter_offset orelse return null) orelse return null;
+        const part = p.with(.{ .start = from, .len = 1 }) catch return null;
+        const rest = part.bytes[from - @as(usize, @intCast(part.byte_origin)) ..];
+        const header = bloom.parseHeader(rest) orelse return null;
+        const len = header.len + @as(usize, header.num_bytes);
+        return if (len > rest.len) null else rest[0..len];
+    }
+};
+
 pub const RowGroup = struct {
     meta: *const schema.FileMetaData,
     rg: *const schema.RowGroup,
@@ -26,7 +80,7 @@ pub const RowGroup = struct {
     /// The filter every row is known to pass. The columns only it needs are then neither fetched nor decoded.
     passed: ?C.ProgramId = null,
     /// The parts of the file that hold what the plan wants, by offset: at first each column's chunk by itself. A reader
-    /// that pays for each request joins some of them (remote.zig). A raw copy wants the row group in one piece.
+    /// that pays for each request joins some of them (remote.zig). A copy of all columns wants the row group in one piece.
     spans: []const Span,
 
     pub fn init(
@@ -41,7 +95,7 @@ pub const RowGroup = struct {
         const segment: Segment = .{ .n = n, .rows = rows, .footer = .{ .meta = meta, .rg = rg } };
         const passed = segment.passes(plan);
         var g: RowGroup = .{ .meta = meta, .rg = rg, .segment = segment, .passed = passed, .spans = &.{} };
-        if (plan.mode == .raw) {
+        if (g.copiesAll(plan)) {
             const all = try fast.rowGroupByteRange(rg, len) orelse return error.InvalidColumnOffsets;
             g.spans = try a.dupe(Span, &.{.{ .start = all.start, .len = all.len }});
             return g;
@@ -137,12 +191,59 @@ pub const RowGroup = struct {
         return @min(all, pages +| @as(usize, @intCast(@as(u128, all) * rows / g.segment.rows)));
     }
 
-    /// For a raw copy: the row group as it is in the file, if every row of it is wanted and its storage can be copied
-    /// faithfully alongside encoded rows. `bytes` are those of its span.
-    pub fn whole(g: RowGroup, a: A, bytes: []const u8, cuts: []const C.Cut) !?C.Offer {
+    /// The columns that a raw copy hands out, in the order of the plan's slots: those whose values somebody looks at.
+    fn copied(g: RowGroup, plan: C.ReadPlan, i: usize) ?usize {
+        const slot = plan.columns[i];
+        return if (slot.wants != .value or g.omits(plan, slot)) null else slot.column.index();
+    }
+
+    /// Whether a raw copy hands out all columns of the file, in the file's order.
+    fn copiesAll(g: RowGroup, plan: C.ReadPlan) bool {
+        if (plan.mode != .raw) return false;
+        var n: usize = 0;
+        for (0..plan.columns.len) |i| if (g.copied(plan, i)) |id| {
+            if (id != n) return false;
+            n += 1;
+        };
+        return n == g.rg.columns.items.len;
+    }
+
+    /// For a raw copy: the row group's chunks as they are in the file, if every row of it is wanted and its storage can
+    /// be copied faithfully alongside encoded rows. `file` has the pages, and also the
+    /// indexes and Bloom filters that go with them. A frame with all columns has its pages in one piece too.
+    pub fn whole(g: RowGroup, a: A, plan: C.ReadPlan, file: Parts, cuts: []const C.Cut, its: Origin) !?C.Offer {
         if (g.segment.judge(cuts) != .every or !canCopyMeta(g.meta)) return null;
+        const chunks = try a.alloc(frame.RawRowGroup.Chunk, plan.columns.len);
+        var n: usize = 0;
+        for (0..plan.columns.len) |i| if (g.copied(plan, i)) |id| {
+            if (id >= g.rg.columns.items.len) return error.BadColumn;
+            consumer.enterChunk(g.rg, id);
+            const own = &g.rg.columns.items[id];
+            const cm = if (own.meta_data) |*cm| cm else return error.BadMetadata;
+            const at = fast.chunkRange(cm, its.len) orelse return error.InvalidColumnOffsets;
+            chunks[n] = .{
+                .leaf = id,
+                .origin = at.start,
+                .bytes = if (at.len == 0) "" else try file.get(.{ .start = at.start, .len = at.len }),
+                .column_index = file.stated(own.column_index_offset, own.column_index_length),
+                .offset_index = file.stated(own.offset_index_offset, own.offset_index_length),
+                .bloom = file.filter(cm),
+            };
+            n += 1;
+        };
+        const all: Span = if (g.copiesAll(plan)) g.spans[0] else .{ .start = 0, .len = 0 };
+        const bytes = if (all.len == 0) "" else try file.get(all);
         const raw = try a.create(frame.RawRowGroup);
-        raw.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.spans[0].start };
+        raw.* = .{
+            .meta = g.meta,
+            .rg = g.rg,
+            .byte_origin = all.start,
+            .chunks = chunks[0..n],
+            .source_id = plan.source.index(),
+            .file_id = its.file,
+            .fd = its.fd,
+            .stamp = its.stamp,
+        };
         return .{ .frame = .{
             .segment = g.segment.n,
             .rows = g.segment.rows,
@@ -272,10 +373,10 @@ pub fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
 pub fn retain(f: C.Frame, a: A) !C.Frame {
     const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.BadMetadata));
     const own = try a.create(frame.RawRowGroup);
-    own.* = try raw.clone(a);
     var kept = f;
+    kept.bytes = if (f.bytes.len == 0) "" else try a.dupe(u8, f.bytes);
+    own.* = try raw.cloneWithSpan(a, f.bytes, kept.bytes);
     kept.metadata = own;
-    kept.bytes = try a.dupe(u8, f.bytes);
     return kept;
 }
 

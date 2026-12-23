@@ -3,7 +3,6 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
-const Parts = @import("tiles.zig").Parts;
 const Segment = @import("cuts.zig").Segment;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
@@ -18,7 +17,7 @@ const least = 256;
 
 /// The rows that a cut leaves none of, in order and from `a`. An index that isn't in `file`, is damaged or contradicts
 /// itself rules nothing out.
-pub fn ruledOut(a: A, brief: A, g: parquet.RowGroup, file: Parts, cuts: []const C.Cut) ![]const Range {
+pub fn ruledOut(a: A, brief: A, g: parquet.RowGroup, file: parquet.Parts, cuts: []const C.Cut) ![]const Range {
     var out: std.ArrayList(Range) = .empty;
     for (cuts, 0..) |cut, i| {
         if (!asks(cut)) continue;
@@ -59,7 +58,7 @@ fn asks(cut: C.Cut) bool {
 fn ofColumn(
     a: A,
     g: parquet.RowGroup,
-    file: Parts,
+    file: parquet.Parts,
     id: C.ColumnId,
     cuts: []const C.Cut,
     out: *std.ArrayList(Range),
@@ -111,10 +110,7 @@ fn ofColumn(
     }
 }
 
-fn indexOf(comptime T: type, a: A, file: Parts, offset: ?i64, len: ?i32) !?T {
-    const start = std.math.cast(usize, offset orelse return null) orelse return null;
-    const n = std.math.cast(usize, len orelse return null) orelse return null;
-    const part = file.with(.{ .start = start, .len = n }) catch return null;
-    var reader: thrift.Reader = .init(part.bytes[start - @as(usize, @intCast(part.byte_origin)) ..][0..n]);
+fn indexOf(comptime T: type, a: A, file: parquet.Parts, offset: ?i64, len: ?i32) !?T {
+    var reader: thrift.Reader = .init(file.stated(offset, len) orelse return null);
     return T.read(a, &reader) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
 }

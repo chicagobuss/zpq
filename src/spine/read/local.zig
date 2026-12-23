@@ -158,7 +158,7 @@ const Local = struct {
     /// Worker `id` failed in the piece that it is in.
     fn note(r: *Local, id: usize, err: anyerror) anyerror {
         const p = r.workers[id].piece;
-        const file = (@intFromPtr(p.file) - @intFromPtr(r.files.ptr)) / @sizeOf(File);
+        const file = r.origin(p.file).file;
         r.lent.fail(id, if (p.csv) |batch| .{
             .file = file,
             .column = if (err == error.CsvTypeChanged or err == error.CsvPinnedType) batch.unfitColumn(r.arena.child_allocator, r.plan) else null,
@@ -250,16 +250,27 @@ const Local = struct {
         if (w.piece.csv) |b|
             return .{ .next = .{ .offer = try b.offer(w.scratch.allocator(), r.plan, r.cuts) }, .rows = left };
         const bytes = w.piece.file.backing.slice();
+        const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         if (r.plan.mode == .raw) {
-            const span = w.group.spans[0];
-            const part = bytes[span.start..][0..span.len];
-            if (try w.group.whole(w.scratch.allocator(), part, r.cuts)) |frame|
+            if (try w.group.whole(w.scratch.allocator(), r.plan, all, r.cuts, r.origin(w.piece.file))) |frame|
                 return .{ .next = .{ .offer = frame }, .rows = left };
         }
         if (r.copies) return error.UnsupportedColumn;
-        const all: P.Span = .{ .start = 0, .len = bytes.len };
-        const from: tiles.From = .{ .parts = .{ .spans = &.{all}, .bytes = bytes } };
+        const from: tiles.From = .{ .parts = all };
         return w.tiles.offer(&w.scratch, w.group, from, r.plan, w.from, r.cuts);
+    }
+    fn origin(r: *const Local, file: *const File) P.Origin {
+        const at = (@intFromPtr(file) - @intFromPtr(r.files.ptr)) / @sizeOf(File);
+        return switch (file.backing) {
+            .bytes => |bytes| .{ .file = at, .len = bytes.len },
+            .mapped => |m| .{ .file = at, .len = m.bytes.len, .fd = m.fd, .stamp = .{
+                .dev = m.stamp.dev,
+                .ino = m.stamp.ino,
+                .size = m.stamp.size,
+                .mtime_sec = m.stamp.mtime_sec,
+                .mtime_nsec = m.stamp.mtime_nsec,
+            } },
+        };
     }
     fn rest(ctx: *anyopaque, n: usize) C.Rest {
         return get(ctx).visits.?.rest(n);

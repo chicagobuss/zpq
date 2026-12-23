@@ -28,25 +28,8 @@ const grid = C.Lease.most_rows;
 /// a tile that goes on into the next page has to copy them.
 const least = 4 << 10;
 
-/// The parts of a file that have the wanted columns, one after another in `bytes`. A mapped file is one part.
-pub const Parts = struct {
-    spans: []const parquet.Span,
-    bytes: []const u8,
-
-    /// The bytes of the part that has `want`, and where in the file they begin.
-    pub fn with(p: Parts, want: parquet.Span) !RGSrc {
-        var at: usize = 0;
-        for (p.spans) |span| {
-            if (span.start <= want.start and want.start - span.start + want.len <= span.len)
-                return .{ .bytes = p.bytes[at..][0..span.len], .byte_origin = span.start };
-            at += span.len;
-        }
-        return error.BadRange;
-    }
-};
-
 /// A row group's bytes: all that are wanted, or the pages as they are read.
-pub const From = union(enum) { parts: Parts, feeds: *Feeds };
+pub const From = union(enum) { parts: parquet.Parts, feeds: *Feeds };
 
 /// What a reader hands out, and how many rows it has gone on by.
 pub const Step = struct { next: C.Next, rows: usize };

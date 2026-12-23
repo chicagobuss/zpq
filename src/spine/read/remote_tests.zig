@@ -777,3 +777,38 @@ test "spine read: without pumps nothing is fetched before a worker comes to it" 
     }
     try t.expect(!try r.segment(0, 8));
 }
+
+/// One row group of 16,384 rows. Its pages of texts end after 2,000 and 5,000 rows, and p * r is too large for an INT32
+/// in the row after that.
+const overflow = "ci/fixtures/parquet/limit_before_overflow.parquet";
+
+test "spine read: a limit is met before a row that fails, wherever a tile ends" {
+    var f: Fixture = undefined;
+    try f.serve(overflow);
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixed: usize = 0;
+    for ([_][]const u8{ url, overflow }) |name| for ([_]usize{ 5000, 5001 }) |limit| {
+        const sql = try std.fmt.allocPrint(a, "SELECT txt, p * r AS m FROM '{s}' LIMIT {d}", .{ name, limit });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .memory = 64 << 20 }, &f.transport, null);
+        defer q.deinit();
+        // The usual attempts have tiles of 16K rows, those with fixed sizes of 1K. The row group comes whole, and page
+        // by page.
+        for (q.plan.attempts, 0..) |one, n| for ([_]usize{ 1 << 20, 1 }) |bytes| {
+            errdefer std.debug.print("{s} limit {d} attempt {d} window {d}\n", .{ name, limit, n, bytes });
+            var out: std.Io.Writer.Allocating = .init(a);
+            const ran = runOne(a, &q, n, bytes, &out.writer);
+            fixed += @intFromBool(one.budget.fixed);
+            if (limit == 5001) {
+                try t.expectError(error.IntegerOverflowMul, ran);
+                continue;
+            }
+            _ = try ran;
+            try t.expectEqual(5000, std.mem.countScalar(u8, out.written(), '\n'));
+        };
+    };
+    try t.expect(fixed > 0);
+}

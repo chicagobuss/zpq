@@ -627,11 +627,10 @@ pub const Next = union(enum) { offer: Offer, passed };
 pub const Membership = union(enum) {
     range: struct { lo: i64, hi: i64 },
     sorted: []const i64,
-    dense: struct { base: i64, bits: []const u64 },
+    /// Each bit stands for `1 << shift` values from `base` on, and says whether any of them is a key.
+    dense: struct { base: i64, bits: []const u64, shift: u6 = 0 },
 
-    pub fn contains(m: Membership, key: i64) bool {
-        return m.mayContain(key, key);
-    }
+    /// Whether any key can be in there. It says so of some places without one, and never the other way round.
     pub fn mayContain(m: Membership, lo: i64, hi: i64) bool {
         if (hi < lo) return false;
         switch (m) {
@@ -647,8 +646,8 @@ pub const Membership = union(enum) {
             },
             .dense => |d| {
                 if (hi < d.base or d.bits.len == 0) return false;
-                const first: u64 = @bitCast(@max(lo, d.base) -% d.base);
-                const last: u64 = @bitCast(hi -% d.base);
+                const first = @as(u64, @bitCast(@max(lo, d.base) -% d.base)) >> d.shift;
+                const last = @as(u64, @bitCast(hi -% d.base)) >> d.shift;
                 if (first / 64 >= d.bits.len) return false;
                 const stop = @min(d.bits.len - 1, last / 64);
                 var i: usize = @intCast(first / 64);

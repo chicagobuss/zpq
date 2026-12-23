@@ -15,6 +15,8 @@ pub const work = struct {
     pub const group_shapes_tests = @import("spine/work/group_shapes_tests.zig");
     pub const candidates = @import("spine/work/candidates.zig");
     pub const keys = @import("spine/work/keys.zig");
+    pub const key_table = @import("spine/work/key_table.zig");
+    pub const key_outline = @import("spine/work/key_outline.zig");
     pub const join_table = @import("spine/work/join_table.zig");
     pub const join_find = @import("spine/work/join_find.zig");
     pub const join = @import("spine/work/join.zig");
@@ -45,12 +47,12 @@ test "membership prunes ranges including signed endpoints and word boundaries" {
     const sparse: M = .{ .sorted = &.{ min, -1, 1 } };
     const dense: M = .{ .dense = .{ .base = -64, .bits = &.{ @as(u64, 1) << 63, 2 } } };
     for ([_]M{ sparse, dense }) |keys| {
-        try std.testing.expect(keys.contains(-1));
-        try std.testing.expect(keys.contains(1));
-        try std.testing.expect(!keys.contains(0));
+        try std.testing.expect(keys.mayContain(-1, -1));
+        try std.testing.expect(keys.mayContain(1, 1));
+        try std.testing.expect(!keys.mayContain(0, 0));
         try std.testing.expect(!keys.mayContain(2, max));
         try std.testing.expect(keys.mayContain(min, max));
     }
-    try std.testing.expect(sparse.contains(min));
-    try std.testing.expect(!dense.contains(min));
+    try std.testing.expect(sparse.mayContain(min, min));
+    try std.testing.expect(!dense.mayContain(min, min));
 }

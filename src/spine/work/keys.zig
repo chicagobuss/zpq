@@ -1,10 +1,12 @@
 //! The keys of a join's held side: which there are, and which rows have them. Each key has a number. `Bits` gives whole
-//! numbers theirs, counted from the smallest key on, and `Rows` says which rows a number stands for.
+//! numbers theirs, counted from the smallest key on, `key_table.zig` any other key, and `Rows` says which rows a number
+//! stands for.
 //!
 //! All workers fill both, in rounds. A round may begin when every worker is through with the one before.
 const std = @import("std");
 const C = @import("../contract.zig");
 const R = @import("rows.zig");
+const Table = @import("key_table.zig").Table;
 const Allocator = std.mem.Allocator;
 
 /// The number of a key that isn't there.
@@ -136,32 +138,8 @@ pub const Bits = struct {
     }
 
     /// The second round: each worker sets the keys of its share of the rows.
-    pub fn set(b: *const Bits, keys: []const i64, valid: []const u64, share: Share) void {
-        const from, const to = share.part(keys.len);
-        var at: usize = 0;
-        var new: u64 = 0;
-        for (keys[from..to], from..) |key, row| {
-            if (!R.valid(valid, row)) continue;
-            const place: u64 = @bitCast(key -% b.lo);
-            const word: usize = @intCast(place / 64);
-            if (word != at) {
-                b.add(at, new, share);
-                at = word;
-                new = 0;
-            }
-            new |= @as(u64, 1) << @truncate(place);
-        }
-        b.add(at, new, share);
-    }
-
-    /// Keys that come again and again are only read, or all workers would wait for the same few words.
-    inline fn add(b: *const Bits, at: usize, new: u64, share: Share) void {
-        const word = &b.words[at];
-        if (share.of == 1) {
-            word.* |= new;
-        } else if (@atomicLoad(u64, word, .monotonic) & new != new) {
-            _ = @atomicRmw(u64, word, .Or, new, .monotonic);
-        }
+    pub fn set(b: *const Bits, keys: C.Column, share: Share) void {
+        setBits(b.words, b.lo, 0, keys, share);
     }
 
     /// The third round.
@@ -217,6 +195,35 @@ pub const Bits = struct {
     }
 };
 
+/// Sets the bit of each key in a worker's share of the rows, one for `1 << shift` values from `lo` on.
+pub fn setBits(words: []u64, lo: i64, shift: u6, column: C.Column, share: Share) void {
+    const keys = column.data.int;
+    const from, const to = share.part(keys.len);
+    var at: usize = 0;
+    var new: u64 = 0;
+    for (keys[from..to], from..) |key, row| {
+        if (!R.valid(column.valid, row)) continue;
+        const place = @as(u64, @bitCast(key -% lo)) >> shift;
+        const word: usize = @intCast(place / 64);
+        if (word != at) {
+            addBits(&words[at], new, share);
+            at = word;
+            new = 0;
+        }
+        new |= @as(u64, 1) << @truncate(place);
+    }
+    addBits(&words[at], new, share);
+}
+
+/// Keys that come again and again are only read, or all workers would wait for the same few words.
+inline fn addBits(word: *u64, new: u64, share: Share) void {
+    if (share.of == 1) {
+        word.* |= new;
+    } else if (@atomicLoad(u64, word, .monotonic) & new != new) {
+        _ = @atomicRmw(u64, word, .Or, new, .monotonic);
+    }
+}
+
 /// The rows of each key, by its number.
 pub const Rows = struct {
     /// Where a key's rows begin, and where the last one's end. Empty if no key comes twice.
@@ -248,18 +255,40 @@ pub const Rows = struct {
         return if (r.list.len == 0) @intCast(place) else r.list[place];
     }
 
+    /// The first row of a key that is there.
+    pub inline fn firstOf(r: *const Rows, number: u32) u32 {
+        return r.at(if (r.first.len == 0) number else r.first[number]);
+    }
+
     pub inline fn fetch(r: *const Rows, number: u32) void {
         if (number == none) return;
         if (r.first.len > 0) @prefetch(&r.first[number], .{}) else if (r.list.len > 0) @prefetch(&r.list[number], .{});
     }
 };
 
-/// Fills `Rows` from the numbers that `Bits` gives. Rows that aren't in the order of their keys, with keys that come
-/// more than once, are first sorted into parts of neighbouring keys. Then one worker lays out each part.
+/// Who says which number the key of a held row has.
+const From = union(enum) {
+    bits: struct {
+        bits: *const Bits,
+        keys: []const i64,
+        valid: []const u64,
+
+        inline fn numberOf(b: @This(), row: usize) u32 {
+            return if (R.valid(b.valid, row)) b.bits.find(b.keys[row]) else none;
+        }
+        inline fn fetch(b: @This(), row: usize) void {
+            b.bits.fetch(b.keys[row]);
+        }
+    },
+    table: *const Table,
+};
+
+/// Fills `Rows`. Rows that aren't in the order of their keys, with keys that come more than once, are first sorted into
+/// parts of neighbouring numbers. Then one worker lays out each part.
 pub const Sorting = struct {
-    keys: []const i64,
-    valid: []const u64,
-    bits: *const Bits,
+    from: From,
+    /// Of the rows, also those without a key.
+    len: usize,
     how: enum { nothing, one_each, in_order, parts },
     shift: u5 = 0,
     parts: usize = 0,
@@ -275,24 +304,39 @@ pub const Sorting = struct {
     const part_bits = 10;
 
     /// Makes room in `rows`, which stays the caller's also if this fails.
-    pub fn init(allocator: Allocator, keys: C.Column, bits: *const Bits, bounds: Bounds, workers: usize, rows: *Rows) !Sorting {
-        var s: Sorting = .{ .keys = keys.data.int, .valid = keys.valid, .bits = bits, .how = .nothing };
-        errdefer s.deinit(allocator);
+    pub fn byBits(allocator: Allocator, bits: *const Bits, keys: C.Column, bounds: Bounds, workers: usize, rows: *Rows) !Sorting {
+        const from: From = .{ .bits = .{ .bits = bits, .keys = keys.data.int, .valid = keys.valid } };
         const unique = bits.len == bounds.rows;
-        if (!unique) {
-            rows.first = try allocator.alloc(u32, bits.len + 1);
-            rows.first[bits.len] = @intCast(bounds.rows);
+        const in_order = bounds.inOrder();
+        return .init(allocator, .{
+            .from = from,
+            .len = keys.data.int.len,
+            .how = if (unique and in_order) .nothing else if (unique) .one_each else if (in_order) .in_order else .parts,
+        }, bits.len, bounds.rows, workers, rows);
+    }
+
+    /// Only if a key has come twice. The table's numbers are in no order, and neither are the rows by them.
+    pub fn byTable(allocator: Allocator, table: *const Table, workers: usize, rows: *Rows) !Sorting {
+        const from: From = .{ .table = table };
+        return .init(allocator, .{ .from = from, .len = table.len, .how = .parts }, table.different(), table.rowsWithKey(), workers, rows);
+    }
+
+    fn init(allocator: Allocator, as: Sorting, keys: usize, with_key: usize, workers: usize, rows: *Rows) !Sorting {
+        var s = as;
+        errdefer s.deinit(allocator);
+        if (s.how == .in_order or s.how == .parts) {
+            rows.first = try allocator.alloc(u32, keys + 1);
+            rows.first[keys] = @intCast(with_key);
         }
-        if (!bounds.inOrder()) rows.list = try allocator.alloc(u32, bounds.rows);
-        s.how = if (unique and bounds.inOrder()) .nothing else if (unique) .one_each else if (bounds.inOrder()) .in_order else .parts;
+        if (s.how == .one_each or s.how == .parts) rows.list = try allocator.alloc(u32, with_key);
         if (s.how != .parts) return s;
-        const wide = std.math.log2_int_ceil(usize, bits.len);
+        const wide = std.math.log2_int_ceil(usize, keys);
         s.shift = @intCast(@min(@bitSizeOf(u16), wide -| part_bits));
-        s.parts = ((bits.len - 1) >> s.shift) + 1;
+        s.parts = ((keys - 1) >> s.shift) + 1;
         s.tally = try allocator.alloc(u32, workers * s.parts);
         s.place = try allocator.alloc(u32, workers * s.parts);
-        s.moved = try allocator.alloc(u32, bounds.rows);
-        s.rest = try allocator.alloc(u16, bounds.rows);
+        s.moved = try allocator.alloc(u32, with_key);
+        s.rest = try allocator.alloc(u16, with_key);
         return s;
     }
 
@@ -309,7 +353,12 @@ pub const Sorting = struct {
         switch (s.how) {
             .nothing => return false,
             .one_each => {
-                s.oneEach(share, rows);
+                switch (s.from) {
+                    inline else => |from| {
+                        var each = s.numbers(from, share);
+                        while (each.next()) |row| rows.list[row.number] = row.row;
+                    },
+                }
                 return false;
             },
             .in_order => {
@@ -317,8 +366,12 @@ pub const Sorting = struct {
                 return false;
             },
             .parts => switch (at) {
-                0 => s.count(share),
-                1 => s.move(share),
+                0 => switch (s.from) {
+                    inline else => |from| s.count(from, share),
+                },
+                1 => switch (s.from) {
+                    inline else => |from| s.move(from, share),
+                },
                 else => {
                     while (true) {
                         const part = s.next.fetchAdd(1, .monotonic);
@@ -331,37 +384,33 @@ pub const Sorting = struct {
         return true;
     }
 
-    fn oneEach(s: *const Sorting, share: Share, rows: *const Rows) void {
-        var each = s.numbers(share);
-        while (each.next()) |row| rows.list[row.number] = row.row;
-    }
-
     /// The first row of each key says where its rows begin.
     fn inOrder(s: *const Sorting, share: Share, rows: *const Rows) void {
-        const from, const to = share.part(s.keys.len);
+        const keys = s.from.bits.keys;
+        const from, const to = share.part(s.len);
         var number: ?u32 = null;
         for (from..to) |row| {
-            if (row > 0 and s.keys[row] == s.keys[row - 1]) continue;
-            number = if (number) |before| before + 1 else s.bits.find(s.keys[row]);
+            if (row > 0 and keys[row] == keys[row - 1]) continue;
+            number = if (number) |before| before + 1 else s.from.bits.bits.find(keys[row]);
             rows.first[number.?] = @intCast(row);
         }
     }
 
-    fn count(s: *const Sorting, share: Share) void {
+    fn count(s: *const Sorting, from: anytype, share: Share) void {
         const tally = s.tally[share.n * s.parts ..][0..s.parts];
         @memset(tally, 0);
-        var each = s.numbers(share);
+        var each = s.numbers(from, share);
         while (each.next()) |row| tally[row.number >> s.shift] += 1;
     }
 
-    fn move(s: *const Sorting, share: Share) void {
+    fn move(s: *const Sorting, from: anytype, share: Share) void {
         const place = s.place[share.n * s.parts ..][0..s.parts];
         var before: u32 = 0;
         for (place, 0..) |*mine, part| for (0..share.of) |worker| {
             if (worker == share.n) mine.* = before;
             before += s.tally[worker * s.parts + part];
         };
-        var each = s.numbers(share);
+        var each = s.numbers(from, share);
         while (each.next()) |row| {
             const to = &place[row.number >> s.shift];
             s.moved[to.*] = row.row;
@@ -392,28 +441,30 @@ pub const Sorting = struct {
         first[0] = from;
     }
 
-    fn numbers(s: *const Sorting, share: Share) Numbers {
-        const from, const to = share.part(s.keys.len);
-        return .{ .of = s, .row = from, .end = to };
+    fn numbers(s: *const Sorting, from: anytype, share: Share) Numbers(@TypeOf(from)) {
+        const begin, const end = share.part(s.len);
+        return .{ .from = from, .row = begin, .end = end };
     }
 
     /// The rows of a share that have a key, and its number.
-    const Numbers = struct {
-        of: *const Sorting,
-        row: usize,
-        end: usize,
+    fn Numbers(comptime Source: type) type {
+        return struct {
+            from: Source,
+            row: usize,
+            end: usize,
 
-        inline fn next(n: *Numbers) ?struct { row: u32, number: u32 } {
-            while (n.row < n.end) {
-                const row = n.row;
-                n.row += 1;
-                if (!R.valid(n.of.valid, row)) continue;
-                if (row + ahead < n.end) n.of.bits.fetch(n.of.keys[row + ahead]);
-                return .{ .row = @intCast(row), .number = n.of.bits.find(n.of.keys[row]) };
+            inline fn next(n: *@This()) ?struct { row: u32, number: u32 } {
+                while (n.row < n.end) {
+                    const row = n.row;
+                    n.row += 1;
+                    if (row + ahead < n.end) n.from.fetch(row + ahead);
+                    const number = n.from.numberOf(row);
+                    if (number != none) return .{ .row = @intCast(row), .number = number };
+                }
+                return null;
             }
-            return null;
-        }
-    };
+        };
+    }
 };
 
 /// All rounds, the workers one after another.
@@ -430,7 +481,7 @@ fn fillForTest(allocator: Allocator, column: C.Column, workers: usize) !struct {
         const share: Share = .{ .n = n, .of = workers };
         switch (round) {
             0 => bits.clear(share),
-            1 => bits.set(keys, column.valid, share),
+            1 => bits.set(column, share),
             2 => bits.count(share),
             else => bits.number(share),
         }
@@ -438,7 +489,7 @@ fn fillForTest(allocator: Allocator, column: C.Column, workers: usize) !struct {
     bits.len = bits.total();
     var rows: Rows = .{};
     errdefer rows.deinit(allocator);
-    var sorting: Sorting = try .init(allocator, column, &bits, bounds, workers, &rows);
+    var sorting: Sorting = try .byBits(allocator, &bits, column, bounds, workers, &rows);
     defer sorting.deinit(allocator);
     var at: usize = 0;
     var again = true;
@@ -500,13 +551,13 @@ test "keys: every key finds its rows in the order of the input, whatever order t
                 const found = rows.of(bits.find(entry.key_ptr.*));
                 try t.expectEqual(entry.value_ptr.items.len, found.len);
                 for (entry.value_ptr.items, found.first..) |row, place| try t.expectEqual(row, rows.at(place));
-                try t.expect(bits.membership().contains(entry.key_ptr.*));
+                try t.expect(bits.membership().mayContain(entry.key_ptr.*, entry.key_ptr.*));
             }
             for ([_]i64{ lo -% 1, lo +% 200_000, std.math.minInt(i64), std.math.maxInt(i64), 0 }) |key| {
                 if (want.contains(key)) continue;
                 try t.expectEqual(none, bits.find(key));
                 try t.expectEqual(0, rows.of(bits.find(key)).len);
-                try t.expect(!bits.membership().contains(key));
+                try t.expect(!bits.membership().mayContain(key, key));
             }
         }
     };
@@ -523,7 +574,7 @@ test "keys: workers that set bits in the same words lose none" {
     defer bits.deinit(t.allocator);
     bits.clear(.{ .n = 0, .of = 1 });
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Bits.set, .{ &bits, keys, &.{}, Share{ .n = n, .of = 4 } });
+    for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Bits.set, .{ &bits, C.Column{ .data = .{ .int = keys } }, Share{ .n = n, .of = 4 } });
     for (threads) |thread| thread.join();
     for (bits.words) |word| try t.expectEqual(std.math.maxInt(u64), word);
 }

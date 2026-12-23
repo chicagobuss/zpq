@@ -12,6 +12,7 @@ const c = @import("../contract.zig");
 const rows = @import("rows.zig");
 const K = @import("keys.zig");
 const JoinIndex = @import("join_table.zig").JoinIndex;
+const Table = @import("key_table.zig").Table;
 const block = @import("block.zig");
 const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
@@ -26,7 +27,6 @@ pub const Finder = struct {
     most: usize,
     /// The keys of this tile.
     keys: []const c.Column = &.{},
-    match: rows.Source.Matcher = undefined,
     /// The key, if it is looked up by code.
     codes: ?block.Codes = null,
     by_code: []Found = &.{},
@@ -52,9 +52,8 @@ pub const Finder = struct {
     /// Get ready for a tile. `keys` have to stay until its last block is looked up.
     pub fn start(f: *Finder, keys: []const c.Column, input: c.Tile) !void {
         f.keys = keys;
-        f.match = .init(.{ .columns = keys }, .{ .columns = f.index.key_tile.columns }, .distinct);
         f.codes = null;
-        if (keys.len != 1 or f.index.bits != null) return;
+        if (keys.len != 1 or f.index.finder != .table) return;
         const codes = block.Codes.of(keys[0]) orelse return;
         const id = codes.dictionary.id;
         const known = if (f.dictionary) |last| last.segment == input.segment and last.id == id else false;
@@ -79,11 +78,16 @@ pub const Finder = struct {
 
     /// What each of these rows has, in their order. They are at most a block.
     pub fn find(f: *Finder, lanes: rows.Lanes, out: []Found) void {
-        if (f.index.bits) |*bits| return f.byNumber(bits, lanes, out);
-        if (f.codes) |codes| return switch (codes.block(lanes)) {
-            inline else => |some| f.byCode(some, out),
-        };
-        f.byHash(lanes, out);
+        switch (f.index.finder) {
+            .nothing => @memset(out, .{}),
+            .bits => |*bits| f.byNumber(bits, lanes, out),
+            .table => |*table| if (f.codes) |codes| switch (codes.block(lanes)) {
+                inline else => |some| f.byCode(table, some, out),
+            } else {
+                mark(.join_by_hash, out.len);
+                f.byHash(table, f.keys, lanes, out);
+            },
+        }
     }
 
     fn byNumber(f: *const Finder, bits: *const K.Bits, lanes: rows.Lanes, out: []Found) void {
@@ -96,6 +100,10 @@ pub const Finder = struct {
                 number.* = if (some.at(i)) |key| bits.find(key) else K.none;
             },
         }
+        f.rowsOf(numbers, out);
+    }
+
+    fn rowsOf(f: *const Finder, numbers: []const u32, out: []Found) void {
         const held = &f.index.rows;
         for (out, numbers, 0..) |*found, number, i| {
             if (i + ahead < out.len) held.fetch(numbers[i + ahead]);
@@ -103,18 +111,14 @@ pub const Finder = struct {
         }
     }
 
-    fn byHash(f: *const Finder, lanes: rows.Lanes, out: []Found) void {
-        mark(.join_by_hash, out.len);
-        var hashes: [rows.block]u64 = undefined;
-        var whole: [rows.block]bool = undefined;
-        rows.hash(.{ .columns = f.keys }, lanes.indices(), .distinct, hashes[0..out.len], whole[0..out.len]);
-        for (out, lanes.each, 0..) |*found, lane, i| {
-            if (i + ahead < out.len) f.index.fetchHash(hashes[i + ahead]);
-            found.* = if (whole[i]) f.index.findMatches(&f.match, hashes[i], lane) else .{};
-        }
+    fn byHash(f: *const Finder, table: *const Table, keys: []const c.Column, lanes: rows.Lanes, out: []Found) void {
+        var room: [rows.block]u32 = undefined;
+        const numbers = room[0..out.len];
+        table.find(&f.index.rows, keys, lanes, numbers);
+        f.rowsOf(numbers, out);
     }
 
-    fn byCode(f: *Finder, codes: anytype, out: []Found) void {
+    fn byCode(f: *Finder, table: *const Table, codes: anytype, out: []Found) void {
         mark(.join_by_code, out.len);
         var asked = true;
         for (out, 0..) |*found, i| {
@@ -136,14 +140,9 @@ pub const Finder = struct {
         const values: [1]c.Column = .{.{ .data = switch (f.codes.?.dictionary.values) {
             inline else => |of, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), of),
         } }};
-        var hashes: [rows.block]u64 = undefined;
-        rows.hash(.{ .columns = &values }, .{ .lanes = new[0..n] }, .distinct, hashes[0..n], null);
-        const match: rows.Source.Matcher = .init(
-            .{ .columns = &values },
-            .{ .columns = f.index.key_tile.columns },
-            .distinct,
-        );
-        for (new[0..n], hashes[0..n]) |code, hash| f.by_code[code] = f.index.findMatches(&match, hash, code);
+        var its: [rows.block]Found = undefined;
+        f.byHash(table, &values, .{ .each = new[0..n], .run = false }, its[0..n]);
+        for (new[0..n], its[0..n]) |code, found| f.by_code[code] = found;
         for (out, 0..) |*found, i| if (found.first == unasked.first) {
             found.* = f.by_code[codes.at(i).?];
         };

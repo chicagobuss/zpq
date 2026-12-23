@@ -162,7 +162,7 @@ fn mayHave(keys: C.KeySet, comptime lane: C.Lane, v: anytype) bool {
             if (list != lane) return true;
             return std.sort.binarySearch(T, @field(list, @tagName(lane)), v, order(T)) != null;
         },
-        .membership => |m| return if (lane == .int) m.contains(v) else true,
+        .membership => |m| return if (lane == .int) m.mayContain(v, v) else true,
     }
 }
 

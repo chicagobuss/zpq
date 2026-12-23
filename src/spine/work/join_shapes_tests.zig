@@ -270,7 +270,7 @@ test "spine join: the same rows find each other in whatever way tiles say either
             try t.expectEqual(other == .one_each or other == .empty, index.alone());
             // Whole numbers have to be close together to have a bit each.
             const close = keys.len == 1 and keys[0] == kind and build.len > 0;
-            try t.expectEqual(close, index.bits != null);
+            try t.expectEqual(close, index.finder == .bits);
         }
         defer for (steps) |step| step.deinit(step.ctx);
 

@@ -981,8 +981,8 @@ const ProbeStore = struct {
                 dst.* = try store.evaluator.eval(kid, t, key_scratch);
             }
             if (store.index.key_tile.columns.len > 0) {
-                for (pkeys, store.index.key_types) |pk, want| {
-                    if (R.columnType(pk) != want) return error.KeyTypeMismatch;
+                for (pkeys, store.index.key_tile.columns) |pk, held| {
+                    if (R.columnType(pk) != R.columnType(held)) return error.KeyTypeMismatch;
                 }
             }
 
@@ -1690,8 +1690,8 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
             continue;
         };
         try t.expectEqual(tag, std.meta.activeTag(jt.key_set.membership));
-        try t.expect(jt.key_set.membership.contains(mc.keys[0]));
-        try t.expect(!jt.key_set.membership.contains(999999));
+        try t.expect(jt.key_set.membership.mayContain(mc.keys[0], mc.keys[0]));
+        try t.expect(!jt.key_set.membership.mayContain(999999, 999999));
     }
 
     {
@@ -2331,7 +2331,7 @@ test "join: nullable keys stay null past 64 rows, 1 and 3 workers, dirty allocat
             }
         }
         try t.expectEqual(present, seen_present);
-        try t.expectEqual(present, idx.non_null_key_rows);
+        try t.expectEqual(present, idx.rows_with_key);
     }
 }
 

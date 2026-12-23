@@ -521,7 +521,6 @@ const Rows = struct {
                     try t.expectEqual(r.distinct[way.row(lane).?], if (is_whole) got else null);
             }
         }
-        var in_order: rows.Hashes = .{ .source = from, .len = tile.len, .keep = tile.keep };
         for ([_]rows.Nulls{ .equal, .distinct }) |nulls| {
             const with_plain: rows.Source.Matcher = .init(from, plain, nulls);
             const with_held: rows.Source.Matcher = .init(.{ .set = r.set }, from, nulls);
@@ -529,7 +528,6 @@ const Rows = struct {
             var last: usize = 0;
             for (0..tile.len) |lane| {
                 const row = way.row(lane) orelse continue;
-                if (nulls == .equal) try t.expectEqual(r.distinct[row], in_order.at(lane));
                 // Itself, and another that is often equal in one column and not in both.
                 for ([_]usize{ row, (row * 7 + 1) % r.plain.len }) |other| {
                     const want = rows.equal(plain, row, plain, other, nulls);

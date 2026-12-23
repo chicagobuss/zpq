@@ -705,56 +705,6 @@ pub fn hashValues(values: C.Plain, out: []u64) void {
     hash(.{ .columns = &column }, .{ .range = .{ .start = 0, .len = out.len } }, .equal, out, null);
 }
 
-/// The hashes of `len` rows for somebody who goes through them in order. They are worked out in blocks, which take the
-/// same room however many rows there are. A row that `keep` leaves out can hold anything and is never looked at, so
-/// don't ask for its hash.
-pub const Hashes = struct {
-    source: Source,
-    len: usize,
-    keep: []const u64 = &.{},
-    from: usize = 0,
-    to: usize = 0,
-    hashes: [block]u64 = undefined,
-    whole: [block]bool = undefined,
-    kept: [block]u32 = undefined,
-
-    /// The hash of the key in `row`. Null if a part of the key is NULL. Inline, since it is asked for every row.
-    pub inline fn at(h: *Hashes, row: usize) ?u64 {
-        if (row < h.from or row >= h.to) h.hashFrom(row);
-        return if (h.whole[row - h.from]) h.hashes[row - h.from] else null;
-    }
-
-    noinline fn hashFrom(h: *Hashes, row: usize) void {
-        h.from = row;
-        h.to = @min(h.len, row + block);
-        if (h.keep.len > 0) return h.hashKept();
-        rows.hash(h.source, .{ .range = .{ .start = row, .len = h.to - row } }, .distinct, &h.hashes, &h.whole);
-    }
-
-    fn hashKept(h: *Hashes) void {
-        // Often few rows of a block are kept, so a word at a time.
-        var n: usize = 0;
-        for (h.from / 64..(h.to + 63) / 64) |k| {
-            const start = k * 64;
-            var left = h.keep[k];
-            if (start < h.from) left &= ~@as(u64, 0) << @intCast(h.from - start);
-            if (start + 64 > h.to) left &= ~@as(u64, 0) >> @intCast(start + 64 - h.to);
-            while (left != 0) : (left &= left - 1) {
-                h.kept[n] = @intCast(start + @ctz(left));
-                n += 1;
-            }
-        }
-        rows.hash(h.source, .{ .lanes = h.kept[0..n] }, .distinct, &h.hashes, &h.whole);
-        // To where each one's row is, from the last on: no row comes before its place in the list.
-        while (n > 0) {
-            n -= 1;
-            const at_row = h.kept[n] - h.from;
-            h.hashes[at_row] = h.hashes[n];
-            h.whole[at_row] = h.whole[n];
-        }
-    }
-};
-
 const ColumnBuf = union(C.Lane) {
     boolean: std.ArrayList(bool),
     int: std.ArrayList(i64),
@@ -1514,39 +1464,4 @@ test "NullBits: new words start at 0 past 64 rows on a dirty allocator" {
     try t.expect(!bits.isValidAt(74));
     try t.expect(bits.isValidAt(75));
     try t.expect(!bits.isValidAt(76));
-}
-
-test "hashes of the kept rows are the same with and without the others" {
-    const t = std.testing;
-    const len = 2 * block + 77;
-    var numbers: [len]i64 = undefined;
-    var codes: [len]u32 = undefined;
-    var valid_bits: [(len + 63) / 64]u64 = undefined;
-    for (&valid_bits, 0..) |*word, i| word.* = ~(@as(u64, 1) << @intCast(i % 64));
-    for (&numbers, &codes, 0..) |*number, *code, i| {
-        number.* = @intCast(i * 7);
-        code.* = @intCast(i % 3);
-    }
-    const words: C.Plain = .{ .bytes = &.{ "a", "bc", "" } };
-    const all: Source = .{ .columns = &.{
-        .{ .valid = &valid_bits, .data = .{ .int = &numbers } },
-        .{ .data = .{ .dictionary = .{ .values = words, .codes = &codes } } },
-    } };
-    var expected: Hashes = .{ .source = all, .len = len };
-    for ([_]u64{ 0, 1, 1 << 63, 0xAAAA_AAAA_AAAA_AAAA, ~@as(u64, 0) }) |pattern| {
-        var keep: [(len + 63) / 64]u64 = @splat(pattern);
-        keep[17] = 0;
-        var poisoned = codes;
-        for (&poisoned, 0..) |*code, i| if (!valid(&keep, i)) {
-            code.* = std.math.maxInt(u32);
-        };
-        const some: Source = .{ .columns = &.{
-            all.columns[0],
-            .{ .data = .{ .dictionary = .{ .values = words, .codes = &poisoned } } },
-        } };
-        expected.from = 0;
-        expected.to = 0;
-        var hashes: Hashes = .{ .source = some, .len = len, .keep = &keep };
-        for (0..len) |row| if (valid(&keep, row)) try t.expectEqual(expected.at(row), hashes.at(row));
-    }
 }

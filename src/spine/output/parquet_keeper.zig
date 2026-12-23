@@ -117,7 +117,7 @@ const Group = struct {
     /// Or one that is copied with another codec.
     recoded: ?*copied.Recoded = null,
 
-    /// What fewer rows than this cost as a piece of their own is more than what they are.
+    /// What fewer rows than this cost as a piece of their own is more than what they are, unless they have long texts.
     const few = 1024;
 
     fn deinit(g: *Group, a: Allocator) void {
@@ -134,8 +134,9 @@ const Group = struct {
     fn add(g: *Group, a: Allocator, file: typed.File, piece: *Piece, from: usize, to: usize) !void {
         try g.parts.ensureUnusedCapacity(a, 1);
         g.rows += to - from;
-        g.bits += piece.rows.before(to) - piece.rows.before(from);
-        if (to - from >= few) {
+        const bits = piece.rows.before(to) - piece.rows.before(from);
+        g.bits += bits;
+        if (to - from >= few or bits >= 8 * typed.Rows.long) {
             piece.users += 1;
             return g.parts.appendAssumeCapacity(.{ .rows = &piece.rows, .from = from, .to = to });
         }

@@ -240,8 +240,10 @@ pub const Rows = struct {
     leaves: []const Leaf,
     cuts: Cuts,
     columns: []Column,
-    /// The bytes of all text in there.
+    /// The bytes of all text in there. Long ones are taken by themselves: with each block an arena takes half of all it
+    /// has once more.
     text: std.heap.ArenaAllocator,
+    longer: std.ArrayList([]u8) = .empty,
     len: usize = 0,
     /// What all values take, as `Cuts` counts them.
     bits: u64 = 0,
@@ -249,6 +251,8 @@ pub const Rows = struct {
     marks: std.ArrayList(Mark) = .empty,
 
     const Mark = struct { rows: usize, bits: u64 };
+    /// So many bytes of text that come at once are long.
+    pub const long = 1 << 20;
 
     pub fn init(a: Allocator, file: File) !Rows {
         const columns = try a.alloc(Column, file.leaves.len);
@@ -266,6 +270,8 @@ pub const Rows = struct {
         r.allocator.free(r.columns);
         r.marks.deinit(r.allocator);
         r.text.deinit();
+        for (r.longer.items) |own| r.allocator.free(own);
+        r.longer.deinit(r.allocator);
         r.* = undefined;
     }
 
@@ -390,7 +396,11 @@ pub const Rows = struct {
         try r.room(list, values.len);
         var bytes: usize = 0;
         for (values) |value| bytes += value.len;
-        const own = try r.text.allocator().alloc(u8, bytes);
+        const own = if (bytes < long) try r.text.allocator().alloc(u8, bytes) else own: {
+            try r.longer.ensureUnusedCapacity(r.allocator, 1);
+            r.longer.appendAssumeCapacity(try r.allocator.alloc(u8, bytes));
+            break :own r.longer.items[r.longer.items.len - 1];
+        };
         var at: usize = 0;
         for (values) |value| {
             @memcpy(own[at..][0..value.len], value);

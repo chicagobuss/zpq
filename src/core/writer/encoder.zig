@@ -332,6 +332,8 @@ pub const Plan = struct {
                         }
                     } else page_stats = computeStats(arena, sub, def_levels, self.max_def, self.in.schema_elem);
                 }
+                if (rep_prefix.len + def_prefix.len == 0) break :blk values_bytes;
+                defer arena.free(values_bytes);
                 break :blk try std.mem.concat(arena, u8, &.{ rep_prefix, def_prefix, values_bytes });
             },
             .dict => |d| blk: {
@@ -354,11 +356,17 @@ pub const Plan = struct {
         };
         // A page header's sizes and count are i32: a page past them (one value of 2 GiB) cannot be written.
         if (hi - lo > pageLimit() or payload.len > pageLimit()) return error.TooLarge;
-        const compressed = try compression.compressPage(arena, payload, self.in.codec, self.in.zstd);
+        // What the next step doesn't need is given back first: a page can be one value of many megabytes.
+        const payload_len = payload.len;
+        const compressed = compressed: {
+            defer arena.free(payload);
+            break :compressed try compression.compressPage(arena, payload, self.in.codec, self.in.zstd);
+        };
+        defer arena.free(compressed);
         if (compressed.len > pageLimit()) return error.TooLarge;
         const header = try pageHeaderBytes(arena, .{
             .type = .DATA_PAGE,
-            .uncompressed_page_size = @intCast(payload.len),
+            .uncompressed_page_size = @intCast(payload_len),
             .compressed_page_size = @intCast(compressed.len),
             .crc = null,
             .data_page_header = .{
@@ -376,7 +384,7 @@ pub const Plan = struct {
             .stats = page_stats,
             .bounds = bounds,
             .bytes = bytes,
-            .uncompressed = header.len + payload.len,
+            .uncompressed = header.len + payload_len,
             .info = .{
                 .offset = 0,
                 .size = @intCast(bytes.len),
@@ -2012,15 +2020,24 @@ fn stringsEncoding(
         any = true;
     }
     if (!any) return null;
-    const plain = (try compression.compress(arena, try encodePlainBytes(arena, sample, sample_defs, max_def, fixed), in.codec)).len;
+    const plain_bytes = try encodePlainBytes(arena, sample, sample_defs, max_def, fixed);
+    const plain = try compressedLength(arena, plain_bytes, in.codec);
     if (prefix_total * 4 >= total) {
         const bytes = try encodeStringsAs(arena, sample, sample_defs, max_def, .DELTA_BYTE_ARRAY);
-        if ((try compression.compress(arena, bytes, in.codec)).len * 2 <= plain) return .DELTA_BYTE_ARRAY;
+        if (try compressedLength(arena, bytes, in.codec) * 2 <= plain) return .DELTA_BYTE_ARRAY;
     }
     if (fixed) return null;
     const bytes = try encodeStringsAs(arena, sample, sample_defs, max_def, .DELTA_LENGTH_BYTE_ARRAY);
-    const delta_length = (try compression.compress(arena, bytes, in.codec)).len;
+    const delta_length = try compressedLength(arena, bytes, in.codec);
     return if (delta_length < plain) .DELTA_LENGTH_BYTE_ARRAY else null;
+}
+
+/// How long these bytes of a trial are after the codec. Both forms are given back.
+fn compressedLength(arena: std.mem.Allocator, bytes: []const u8, codec: schema.CompressionCodec) Error!usize {
+    defer arena.free(bytes);
+    const compressed = try compression.compress(arena, bytes, codec);
+    defer arena.free(compressed);
+    return compressed.len;
 }
 
 /// The present `values` in `encoding` (DELTA_BYTE_ARRAY or DELTA_LENGTH_BYTE_ARRAY), the first one's prefix empty.

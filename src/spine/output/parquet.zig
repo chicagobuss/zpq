@@ -1786,6 +1786,45 @@ test "parquet output: a file is the same however its rows come and however much 
     }
 }
 
+test "parquet output: a long text is held three times at most, as it came, as its page and compressed" {
+    const t = std.testing;
+    const ledger = @import("../../core/ledger.zig");
+    const Memory = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bytes.appendSlice(t.allocator, bytes);
+        }
+    };
+    const long = 8 << 20;
+    const out_schema = [_]C.Field{.{ .name = "s", .meaning = .text, .nullable = true }};
+    const text = try t.allocator.alloc(u8, long);
+    defer t.allocator.free(text);
+    var random: std.Random.DefaultPrng = .init(8);
+    for (text) |*c| c.* = 0x20 + @as(u8, random.random().int(u6)); // half of it can't be compressed away
+    for ([_]?schema.CompressionCodec{ null, .UNCOMPRESSED, .ZSTD, .LZ4_RAW }) |codec| {
+        var budget: ledger.SharedBudget = .{ .limit = 3 * long + long / 8 };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        var target: Memory = .{};
+        defer target.bytes.deinit(t.allocator);
+        var ps = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Memory.write });
+        defer ps.deinit();
+        ps.options = .{ .codec = codec, .cuts = .{ .bytes = long / 2 } };
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        try s.write(s.ctx, .{ .tile = .{ .len = 4, .columns = &.{.{
+            .valid = &.{0b1011},
+            .data = .{ .bytes = &.{ "a", text, "", "b" } },
+        }} } });
+        try s.commit(s.ctx);
+        try t.expectEqual(0, budget.used.load(.monotonic));
+        var meta = try metadata.open(t.allocator, target.bytes.items);
+        defer meta.deinit(t.allocator);
+        try t.expectEqual(2, meta.row_groups.items.len);
+        try t.expectEqual(4, meta.num_rows);
+    }
+}
+
 test "parquet output: raw copy rejects truncated pages and strips untrusted page-header statistics" {
     const t = std.testing;
     const a = t.allocator;

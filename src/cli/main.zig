@@ -845,6 +845,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
         .memory = options.max_memory,
         .explain = options.explain,
+        .summary = options.summary,
     }, if (remote) &transport else null);
 }
 

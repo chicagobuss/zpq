@@ -80,7 +80,10 @@ pub const Explain = struct {
                 .rows => |rows_plan| try e.rows(rows_plan),
                 .group => |g| {
                     try e.group(g.keys, g.calls);
-                    try e.out.print(", {s} loop", .{@tagName(g.loop)});
+                    switch (g.loop) {
+                        .candidates => |wanted| try e.out.print(", only which can be among the {d} largest", .{wanted}),
+                        else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
+                    }
                 },
                 .build => |build| {
                     try e.out.writeAll("table of ");

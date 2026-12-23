@@ -13,11 +13,17 @@ pub const Options = struct {
     memory: ?usize,
     /// Print what the query means and how it would run, and stop there.
     explain: bool,
+    /// `--summary=json`: say on standard error which attempt of the plan gave the answer.
+    summary: bool,
 };
 
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, transport: ?*spine.Transport) !void {
     var q: spine.Query = undefined;
-    try q.init(gpa, options.sql, .{ .workers = options.workers, .memory = options.memory }, transport);
+    try q.init(gpa, options.sql, .{
+        .workers = options.workers,
+        .memory = options.memory,
+        .copies = options.output != null,
+    }, transport);
     defer q.deinit();
 
     if (options.explain) {
@@ -28,16 +34,24 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, transport: ?*sp
         try explain.planned(q.plan);
         return out.interface.flush();
     }
-    const path = options.output orelse {
-        var out: spine.jsonl.Stdout = .{};
-        return q.run(gpa, out.open(q.schema()));
-    };
+    const attempt = if (options.output) |path| try toFile(gpa, io, &q, path) else try toStdout(gpa, &q);
+    if (options.summary) std.debug.print("{{\"attempt\":{d}}}\n", .{attempt});
+}
+
+fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query) !u32 {
+    var out: spine.jsonl.Stdout = .{};
+    return q.run(gpa, out.open(q.schema()));
+}
+
+/// The file is there in full or not at all.
+fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, path: []const u8) !u32 {
     var publication: zpq.output_publication.OutputPublication = .{};
     defer publication.abort();
     _ = try publication.prepare(io, path, &.{});
     const file = try spine.parquet.ParquetSink.init(gpa, q.schema());
     defer file.deinit();
-    try q.run(gpa, file.sink());
+    const attempt = try q.run(gpa, file.sink());
     try zpq.local_fs.writeAll(publication.fd orelse return error.BadOutputUrl, file.committed);
     try publication.commit(io);
+    return attempt;
 }

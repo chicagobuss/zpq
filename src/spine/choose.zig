@@ -6,65 +6,110 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const Programs = @import("meaning/programs.zig").Programs;
 
 pub const Settings = struct {
     workers: usize = 1,
     /// Bytes for the whole query, or null for no limit.
     memory: ?usize = null,
+    /// The answer goes where whole row groups can be copied as they are.
+    copies: bool = false,
 };
 
-pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, settings: Settings) !c.Plan {
-    const peak = settings.memory orelse std.math.maxInt(usize);
+/// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
+const requests = 8;
+const ahead_bytes = 64 << 20;
+
+pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, settings: Settings) !c.Plan {
+    var p: Planner = .{
+        .arena = arena,
+        .bound = bound,
+        .programs = programs,
+        .copies = settings.copies,
+        .workers = @max(1, settings.workers),
+        .peak = settings.memory orelse std.math.maxInt(usize),
+        .readers = try arena.alloc(usize, bound.relations.len),
+    };
+    @memset(p.readers, 0);
+    for (bound.relations) |relation| for (relation.inputs) |input| {
+        p.readers[input] += 1;
+    };
+    // From the quickest to the one that needs the least. Each names the later one that takes over if it fails.
     var attempts: std.ArrayList(c.Attempt) = .empty;
-    try attempts.append(arena, try attempt(arena, bound, @max(1, settings.workers), peak));
+    if (p.topCounts()) |top| {
+        p.top = top;
+        try attempts.append(arena, try p.attempt());
+        p.top = null;
+    }
+    const usual = attempts.items.len;
+    try attempts.append(arena, try p.attempt());
     // One worker holds one worker's share of everything, so it can still succeed where many ran out of memory.
-    if (settings.workers > 1) {
-        try attempts.append(arena, try attempt(arena, bound, 1, peak));
-        attempts.items[0].edges = &.{.{ .reason = .capacity, .target = 1 }};
+    if (p.workers > 1) {
+        p.workers = 1;
+        try attempts.append(arena, try p.attempt());
+    }
+    for (attempts.items, 0..) |*one, i| {
+        var edges: std.ArrayList(c.Edge) = .empty;
+        if (i < usual) try edges.append(arena, .{ .reason = .proof, .target = @intCast(usual) });
+        if (i + 1 < attempts.items.len) try edges.append(arena, .{ .reason = .capacity, .target = @intCast(attempts.items.len - 1) });
+        one.edges = edges.items;
     }
     return .{ .bound = bound, .attempts = attempts.items };
 }
 
-fn attempt(arena: std.mem.Allocator, bound: *const c.Bound, workers: usize, peak: usize) !c.Attempt {
-    var p: Planner = .{
-        .arena = arena,
-        .bound = bound,
-        .workers = workers,
-        .readers = try arena.alloc(usize, bound.relations.len),
-        .sealed = try arena.alloc(?c.Id, bound.relations.len),
-    };
-    @memset(p.readers, 0);
-    @memset(p.sealed, null);
-    for (bound.relations) |relation| for (relation.inputs) |input| {
-        p.readers[input] += 1;
-    };
+/// The groups with the largest counts are wanted, and no others: `group` is that relation.
+const Top = struct { group: c.Id, wanted: usize, key: Origin };
 
-    // The last phase hands rows out in order, up to a LIMIT if the query has one without ORDER BY.
-    const root = bound.relations[bound.root];
-    const cut: ?c.SortPlan = if (root.does == .sort and root.does.sort.keys.len == 0) root.does.sort else null;
-    const last: c.LimitPlan = if (cut) |sort| .{ .limit = sort.limit, .offset = sort.offset } else .{};
-    const arms: []const Draft = if (last.limit == 0) &.{} else try p.arms(if (cut != null) root.inputs[0] else bound.root);
-    const answer = try p.phase(arms, bound.root, &.{}, .{ .limit = last });
-    return .{
-        .steps = p.steps.items,
-        .phases = p.phases.items,
-        .root = answer,
-        .workers = workers,
-        .budget = .{ .peak = peak },
-    };
-}
+/// A column as it stands in a source, which `relation` reads.
+const Origin = struct { relation: c.Id, column: c.Id };
 
 const Draft = struct { read: c.Id, steps: std.ArrayList(c.Id) = .empty };
 
 const Planner = struct {
     arena: std.mem.Allocator,
     bound: *const c.Bound,
+    programs: *const Programs,
+    copies: bool,
     workers: usize,
+    peak: usize,
+    top: ?Top = null,
     /// By relation: how many others read it, and the step that holds it in full, once there is one.
     readers: []usize,
-    sealed: []?c.Id,
+    sealed: []?c.Id = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
+
+    fn attempt(p: *Planner) !c.Attempt {
+        const relations = p.bound.relations;
+        p.steps = .empty;
+        p.phases = .empty;
+        p.sealed = try p.arena.alloc(?c.Id, relations.len);
+        @memset(p.sealed, null);
+
+        const root = relations[p.bound.root];
+        var last: c.Step.Op = .{ .limit = .{} };
+        var from = p.bound.root;
+        if (root.does == .sort and root.does.sort.keys.len == 0) {
+            last.limit = .{ .limit = root.does.sort.limit, .offset = root.does.sort.offset };
+            from = root.inputs[0];
+        }
+        // LIMIT 0 needs no input to know its answer.
+        const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
+        if (p.copies and p.whole(p.bound.root)) {
+            p.steps.items[arms_[0].read].op.read.mode = .raw;
+            last = .copy;
+        }
+        const answer = try p.phase(arms_, p.bound.root, &.{}, last);
+        return .{
+            .steps = p.steps.items,
+            .phases = p.phases.items,
+            .root = answer,
+            .workers = p.workers,
+            .budget = .{ .peak = p.peak },
+        };
+    }
+
+    // ---- relations to arms ----
 
     fn arms(p: *Planner, id: c.Id) anyerror![]Draft {
         const relation = p.bound.relations[id];
@@ -76,7 +121,11 @@ const Planner = struct {
                 if (p.readers[id] < 2) return from;
                 p.sealed[id] = try p.phase(from, id, &.{}, .{ .sort = .{} });
             },
-            .group => |grouping| p.sealed[id] = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .group = grouping.plan(.general) }),
+            .group => |grouping| {
+                const from = try p.arms(relation.inputs[0]);
+                if (p.top) |top| if (top.group == id) try p.onlyCandidates(top, from);
+                p.sealed[id] = try p.phase(from, id, &.{}, .{ .group = grouping.plan(.general) });
+            },
             .window => |window| p.sealed[id] = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = window }),
             .sort => |sort| {
                 if (sort.limit == 0) return &.{};
@@ -92,6 +141,8 @@ const Planner = struct {
         switch (relation.does) {
             .rows => |rows| {
                 const from = try p.arms(relation.inputs[0]);
+                if (rows.filter) |filter| if (p.programs.range(filter)) |range|
+                    p.narrow(from, relation.inputs[0], range.column, .{ .constant = .{ .lower = range.lower, .upper = range.upper } });
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
                 return from;
             },
@@ -99,6 +150,10 @@ const Planner = struct {
                 const right = relation.inputs[1];
                 const table = try p.phase(try p.arms(right), right, &.{}, .{ .build = join.build(false) });
                 const from = try p.arms(relation.inputs[0]);
+                if ((join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
+                    const key = p.programs.of(join.left_keys[0]);
+                    if (key.does == .column) p.narrow(from, relation.inputs[0], key.does.column, .{ .after_seal = table });
+                }
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{table}, .{ .probe = join.probe(table) }));
                 return from;
             },
@@ -115,10 +170,18 @@ const Planner = struct {
 
     fn read(p: *Planner, id: c.Id) !c.Id {
         const source = p.bound.relations[id].does.source;
-        return p.step(id, &.{}, .{ .read = .{ .source = source.id, .columns = source.columns } });
+        return p.step(id, &.{}, .{ .read = .{
+            .source = source.id,
+            .columns = source.columns,
+            .window = if (p.bound.sources[source.id].remote) .{
+                .jobs = requests,
+                .segments = p.workers + requests,
+                .bytes = @min(ahead_bytes, p.peak / 2),
+            } else .{},
+        } });
     }
 
-    /// Run `from` into the step `op`, which holds all it is given.
+    /// Run `from` into the step `op`, which holds all it is given or, in the last phase, hands it out.
     fn phase(p: *Planner, from: []const Draft, id: c.Id, inputs: []const c.Id, op: c.Step.Op) !c.Id {
         const keeper = try p.step(id, inputs, op);
         const list = try p.arena.alloc(c.Arm, from.len);
@@ -135,5 +198,99 @@ const Planner = struct {
             .op = op,
         });
         return @intCast(p.steps.items.len - 1);
+    }
+
+    // ---- reading less ----
+
+    /// Column `slot` of relation `id`, if it is a source's column passed on, and rows come from that one place.
+    fn origin(p: *const Planner, id: c.Id, slot: usize) ?Origin {
+        const relation = p.bound.relations[id];
+        switch (relation.does) {
+            .source => |source| return .{ .relation = id, .column = source.columns[slot] },
+            .rows => |rows| {
+                if (rows.project.len == 0) return p.origin(relation.inputs[0], slot);
+                const program = p.programs.of(rows.project[slot]);
+                return if (program.does == .column) p.origin(relation.inputs[0], program.does.column) else null;
+            },
+            .join => {
+                const left = relation.inputs[0];
+                return if (slot < p.bound.relations[left].schema.len) p.origin(left, slot) else null;
+            },
+            else => return null,
+        }
+    }
+
+    /// Rows outside `bounds` in column `slot` are of no use to anyone. Tell the read they come from, if it is one that
+    /// can leave them out. The first bounds stay.
+    fn narrow(p: *Planner, from: []const Draft, id: c.Id, slot: usize, bounds: @FieldType(c.ReadPlan, "bounds")) void {
+        const place = p.origin(id, slot) orelse return;
+        for (from) |one| {
+            const target = &p.steps.items[one.read];
+            if (target.op != .read or target.relation != place.relation or target.op.read.bounds != .none) continue;
+            target.op.read.key = place.column;
+            target.op.read.bounds = bounds;
+            if (bounds == .after_seal) target.inputs = p.arena.dupe(c.Id, &.{bounds.after_seal}) catch return;
+        }
+    }
+
+    // ---- quicker ways ----
+
+    /// `SELECT key, count(*) ... GROUP BY key ORDER BY count(*) DESC LIMIT n` over one text column of a source.
+    fn topCounts(p: *const Planner) ?Top {
+        for (p.bound.relations) |relation| {
+            if (relation.does != .sort) continue;
+            const sort = relation.does.sort;
+            if (sort.limit == null or sort.keys.len == 0 or sort.keys[0].direction != .desc) continue;
+            var slot = p.programs.of(sort.keys[0].expr).does.column;
+            var id = relation.inputs[0];
+            // Through the SELECT list, but not through a HAVING, which may drop large counts and let smaller ones in,
+            // and not if anyone else reads these groups.
+            while (p.readers[id] == 1 and p.bound.relations[id].does == .rows) : (id = p.bound.relations[id].inputs[0]) {
+                const rows = p.bound.relations[id].does.rows;
+                if (rows.filter != null) break;
+                const program = p.programs.of(rows.project[slot]);
+                if (program.does != .column) break;
+                slot = program.does.column;
+            }
+            if (p.bound.relations[id].does != .group or p.readers[id] != 1 or slot != 1) continue;
+            const group = p.bound.relations[id].does.group;
+            if (group.keys.len != 1 or group.calls.len != 1 or group.calls[0].kind != .count or group.calls[0].arg != null) continue;
+            const key = p.programs.of(group.keys[0]);
+            if (key.does != .column or key.field.ty != .text) continue;
+            const place = p.origin(p.bound.relations[id].inputs[0], key.does.column) orelse continue;
+            return .{ .group = id, .wanted = sort.limit.? +| sort.offset, .key = place };
+        }
+        return null;
+    }
+
+    /// Read `from` once before, counting by dictionary code only, to find the keys that can be among the largest. Then
+    /// `from` itself needs only their rows.
+    fn onlyCandidates(p: *Planner, top: Top, from: []const Draft) !void {
+        const grouping = p.bound.relations[top.group].does.group;
+        const first = try p.arms(p.bound.relations[top.group].inputs[0]);
+        for (first) |one| p.steps.items[one.read].op.read.mode = .codes;
+        const found = try p.phase(first, top.group, &.{}, .{ .group = grouping.plan(.{ .candidates = top.wanted }) });
+        for (from) |one| {
+            const target = &p.steps.items[one.read];
+            target.op.read.mode = .codes;
+            target.op.read.key = top.key.column;
+            target.op.read.bounds = .{ .after_seal = found };
+            target.inputs = try p.arena.dupe(c.Id, &.{found});
+        }
+    }
+
+    /// The answer is every column of one source, in order, and its rows are all those in the range the reader knows. So
+    /// a row group that lies in the range can be copied without a look inside.
+    fn whole(p: *const Planner, root: c.Id) bool {
+        for (p.bound.relations[root].schema, 0..) |_, slot| {
+            const place = p.origin(root, slot) orelse return false;
+            if (place.column != slot) return false;
+        }
+        var id = root;
+        while (true) : (id = p.bound.relations[id].inputs[0]) switch (p.bound.relations[id].does) {
+            .rows => |rows| if (rows.filter) |filter| if (!(p.programs.range(filter) orelse return false).whole) return false,
+            .source => |source| return p.bound.sources[source.id].schema.len == p.bound.relations[root].schema.len,
+            else => return false,
+        };
     }
 };

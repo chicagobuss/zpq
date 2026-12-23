@@ -31,7 +31,7 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
         };
         if (i == 0) fields = next else try merge(fields, next);
     }
-    return .{ .name = try arena.dupe(u8, name), .schema = fields, .paths = paths, .replayable = true };
+    return .{ .name = try arena.dupe(u8, name), .schema = fields, .paths = paths, .replayable = true, .remote = cloud != null };
 }
 
 fn merge(fields: []C.Field, next: C.Schema) !void {

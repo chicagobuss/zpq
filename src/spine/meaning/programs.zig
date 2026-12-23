@@ -72,6 +72,48 @@ pub const Programs = struct {
         return p.add(.{ .does = .{ .condition = bound }, .field = .{ .name = try p.nameOf(node, fields), .ty = .boolean }, .reads = reads });
     }
 
+    pub const Range = struct {
+        column: usize,
+        lower: ?i64 = null,
+        upper: ?i64 = null,
+        /// The condition asks nothing else.
+        whole: bool = true,
+    };
+
+    /// The range that a condition leaves one integer column, if it says anything of the kind.
+    pub fn range(p: *const Programs, id: c.Id) ?Range {
+        var found: ?Range = null;
+        var whole = true;
+        limits(p.of(id).does.condition, &found, &whole);
+        if (found) |*r| r.whole = whole;
+        return found;
+    }
+
+    fn limits(filter: filter_ast.Filter, found: *?Range, whole: *bool) void {
+        switch (filter) {
+            .and_filter => |all| for (all.children) |one| limits(one, found, whole),
+            .int64 => |leaf| {
+                const r: *Range = if (found.*) |*r| r else first: {
+                    found.* = .{ .column = leaf.col_idx };
+                    break :first &found.*.?;
+                };
+                const v = leaf.value;
+                const ends: [2]?i64 = if (leaf.col_idx != r.column) .{ null, null } else switch (leaf.op) {
+                    .Eq => .{ v, v },
+                    .GtEq => .{ v, null },
+                    .LtEq => .{ null, v },
+                    .Gt => .{ std.math.add(i64, v, 1) catch null, null },
+                    .Lt => .{ null, std.math.sub(i64, v, 1) catch null },
+                    .NotEq => .{ null, null },
+                };
+                if (ends[0]) |lower| r.lower = @max(r.lower orelse lower, lower);
+                if (ends[1]) |upper| r.upper = @min(r.upper orelse upper, upper);
+                if (ends[0] == null and ends[1] == null) whole.* = false;
+            },
+            else => whole.* = false,
+        }
+    }
+
     fn nameOf(p: *Programs, node: *const tree.Node, fields: c.Schema) ![]const u8 {
         return tree.readable(p.arena, p.parse, node, fields);
     }

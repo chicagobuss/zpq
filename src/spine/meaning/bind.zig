@@ -111,6 +111,8 @@ const Binder = struct {
     known: ?[]const Read = null,
     sources: std.ArrayList(Read) = .empty,
     relations: std.ArrayList(c.Bound.Relation) = .empty,
+    /// By relation: the condition, where it is one that `filtered` made. The next condition for that place joins it.
+    asks: std.AutoHashMapUnmanaged(c.Id, *Node) = .empty,
     with: ?*const With = null,
 
     // ---- queries ----
@@ -394,16 +396,22 @@ const Binder = struct {
         if (r.does == .join) {
             const width = b.schemaOf(r.inputs[0]).len;
             const inputs = try b.arena.dupe(c.Id, r.inputs);
-            switch (try b.sideOf(node, width)) {
-                .left => inputs[0] = try b.filtered(inputs[0], node),
-                .right => if (r.does.join.kind == .inner) {
-                    inputs[1] = try b.filtered(inputs[1], try b.shifted(node, width));
-                } else return b.add(&.{relation}, r.schema, .{ .rows = .{ .filter = try b.condition(relation, node) } }),
-                .both => return b.add(&.{relation}, r.schema, .{ .rows = .{ .filter = try b.condition(relation, node) } }),
+            const side = try b.sideOf(node, width);
+            if (side == .left) {
+                inputs[0] = try b.filtered(inputs[0], node);
+                return b.add(inputs, r.schema, r.does);
             }
-            return b.add(inputs, r.schema, r.does);
+            if (side == .right and r.does.join.kind == .inner) {
+                inputs[1] = try b.filtered(inputs[1], try b.shifted(node, width));
+                return b.add(inputs, r.schema, r.does);
+            }
         }
-        return b.add(&.{relation}, r.schema, .{ .rows = .{ .filter = try b.condition(relation, node) } });
+        const earlier = b.asks.get(relation);
+        const input = if (earlier == null) relation else r.inputs[0];
+        const all = try tree.both(b.programs.parse, earlier, node);
+        const asking = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = try b.condition(input, all) } });
+        try b.asks.put(b.arena, asking, all);
+        return asking;
     }
 
     // ---- groups and windows ----

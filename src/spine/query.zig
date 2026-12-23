@@ -34,7 +34,7 @@ pub const Query = struct {
         q.programs = .{ .arena = arena, .parse = q.parse };
         q.transport = transport;
         q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql);
-        q.plan = try choose.choose(arena, &q.bound, settings);
+        q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
     }
 
     pub fn deinit(q: *Query) void {
@@ -47,8 +47,10 @@ pub const Query = struct {
         return q.bound.relations[q.bound.root].schema;
     }
 
-    pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !void {
+    /// Run it, and say which of the plan's attempts gave the answer.
+    pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !c.Id {
         var state: c.Run = .{ .plan = &q.plan };
-        return drive.run(.{ .allocator = allocator, .open = read.open, .transport = q.transport, .start = work.start }, &state, sink);
+        try drive.run(.{ .allocator = allocator, .open = read.open, .transport = q.transport, .start = work.start }, &state, sink);
+        return state.attempt;
     }
 };

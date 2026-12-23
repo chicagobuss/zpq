@@ -123,15 +123,20 @@ const RunningAttempt = struct {
 
         for (a.spec.phases, 1..) |spec, done| {
             const keeper = try a.start(spec.into);
-            var phase: RunningPhase = .{ .output = if (done == a.spec.phases.len) a else null };
-            for (spec.arms) |one| try a.arm(one, keeper, &phase);
+            const last = done == a.spec.phases.len;
+            const encoder = if (last) try a.encoding(spec.into) else null;
+            defer if (encoder) |step| step.deinit(step.ctx);
+            const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
+            const ends = if (encoder == null) both[1..] else both[0..];
+            var phase: RunningPhase = .{ .output = if (last) a else null };
+            for (spec.arms) |one| try a.arm(one, ends, &phase);
             try a.drain(keeper);
             switch (try keeper.seal(keeper.ctx)) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
-                .sealed => |product| if (done == a.spec.phases.len) return error.AnswerNotHandedOut else {
+                .sealed => |product| if (last) return error.AnswerNotHandedOut else {
                     a.products[spec.into.index()] = product;
                 },
-                .streamed => if (done < a.spec.phases.len) return error.NothingSealed,
+                .streamed => if (!last) return error.NothingSealed,
                 .not_proven => |reason| return setback(reason),
             }
             a.release(done);
@@ -139,12 +144,25 @@ const RunningAttempt = struct {
         if (a.skip > 0) return error.SourceChanged; // or there would be as many rows as before
     }
 
-    /// Run one arm: its workers, and the reader's pumps beside them.
-    fn arm(a: *RunningAttempt, spec: c.Arm, keeper: c.RunningStep, phase: *RunningPhase) !void {
+    /// The sink's own step, if it has one and several workers can use it. Rows that a LIMIT or an earlier attempt
+    /// leaves out have to be counted one by one, which nobody can do in a finished text.
+    fn encoding(a: *RunningAttempt, keeper: c.StepId) !?c.RunningStep {
+        const encode = a.sink.encode orelse return null;
+        const limit = switch (a.spec.steps[keeper.index()].op) {
+            .limit => |limit| limit,
+            else => return null,
+        };
+        if (limit.limit != null or limit.offset > 0 or a.skip > 0) return null;
+        if (a.spec.workers == 1 or !a.recovers()) return null;
+        return try encode(a.sink.ctx, a.lease(), a.spec.workers);
+    }
+
+    /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
+    fn arm(a: *RunningAttempt, spec: c.Arm, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
-        const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + 1);
+        const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
-        steps[spec.steps.len] = keeper;
+        @memcpy(steps[spec.steps.len..], ends);
 
         const reader = try a.open(spec.read);
         defer reader.deinit();

@@ -772,6 +772,12 @@ pub const Sink = struct {
     /// Optional per-attempt setup receiving the attempt's charged `Lease`.
     /// Must write no external bytes; a staged file sink performs checked truncate+rewind here.
     begin: ?*const fn (*anyopaque, Lease) anyerror!void = null,
+    /// Optional: a step in which the workers turn tiles into frames of this
+    /// sink's format, so that only writing is left to do one at a time. It
+    /// reads nothing of the sink that can change during the query, and it may
+    /// hand on any tile as it came. The driver puts it before the keeper of
+    /// the last phase where nothing has to be cut out of the answer.
+    encode: ?*const fn (*const anyopaque, Lease, usize) anyerror!RunningStep = null,
     /// Offers arrive one at a time, in the order of the answer.
     write: *const fn (*anyopaque, Offer) anyerror!void,
     commit: *const fn (*anyopaque) anyerror!void,

@@ -16,7 +16,7 @@ fn noProgram(_: *const anyopaque, _: c.ProgramId, _: c.Tile, _: c.Lease) anyerro
 }
 
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = noProgram };
-const schema: c.Schema = &.{.{ .name = "n", .meaning = .{ .int = .{} } }};
+pub const schema: c.Schema = &.{.{ .name = "n", .meaning = .{ .int = .{} } }};
 const sources = [_]c.Source{
     .{ .name = "a", .schema = schema, .versions = &.{"1"}, .replayable = true },
     .{ .name = "b", .schema = schema, .versions = &.{"1"}, .replayable = true },
@@ -50,6 +50,8 @@ const steps = [_]c.Step{
     step(.{ .read = .{ .source = .of(0), .columns = &.{.of(0)}, .cuts = &.{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = true } },
     } } }, &.{}),
+    // 12 is the last step of real plans
+    step(.{ .limit = .{} }, &.{}),
 };
 
 fn step(op: c.Step.Op, inputs: []const c.StepId) c.Step {
@@ -62,6 +64,7 @@ fn read(source: c.SourceId, jobs: usize) c.Step {
 
 const Shape = []const c.Phase;
 const in_order: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(4) }};
+pub const handed_out: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(12) }};
 const limited: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(5) }};
 const limited_with_pumps: Shape = &.{.{ .arms = &.{.{ .read = .of(1), .steps = &.{.of(3)} }}, .into = .of(5) }};
 const both_files: Shape = &.{.{ .arms = &.{ .{ .read = .of(0), .steps = &.{.of(3)} }, .{ .read = .of(2), .steps = &.{} } }, .into = .of(5) }};
@@ -74,7 +77,7 @@ const summed: Shape = &.{
     .{ .arms = &.{.{ .read = .of(6), .steps = &.{} }}, .into = .of(4) },
 };
 
-fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt {
+pub fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt {
     return .{
         .steps = &steps,
         .phases = phases,
@@ -87,7 +90,7 @@ fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt {
 // ---- the disk ----
 
 const Piece = union(enum) { rows: []const i64, damage };
-const File = []const []const Piece;
+pub const File = []const []const Piece;
 
 const Disk = struct {
     files: []const File,
@@ -285,7 +288,7 @@ const Input = struct {
 // ---- the steps ----
 
 /// What the steps do in a test, and what the driver did with them.
-const Bench = struct {
+pub const Bench = struct {
     disk: Disk,
     sources: []const c.Source = &sources,
     times: usize = 1,
@@ -305,11 +308,15 @@ const Bench = struct {
     /// The group step hands a row out while draining, which nobody may.
     drains_a_row: bool = false,
     out: Out = .{},
+    /// Where the rows go instead of `out`.
+    sink: ?c.Sink = null,
+    allocator: std.mem.Allocator = std.testing.allocator,
 
     /// The last test's bench: a step is started from its plan alone, so it finds its settings here.
     var current: *Bench = undefined;
 
-    fn start(plan: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, _: c.Evaluator) anyerror!c.RunningStep {
+    fn start(plan: c.Step, products: []const c.Product, lease: c.Lease, workers: usize, e: c.Evaluator) anyerror!c.RunningStep {
+        if (plan.op == .limit) return @import("work/limit.zig").start(plan, products, lease, workers, e);
         const bench = current;
         const made = switch (plan.op) {
             .rows => try Repeat.create(lease.allocator, workers, bench.times),
@@ -325,7 +332,7 @@ const Bench = struct {
         return made;
     }
 
-    fn run(bench: *Bench, attempts: []const c.Attempt) !void {
+    pub fn run(bench: *Bench, attempts: []const c.Attempt) !void {
         current = bench;
         bench.disk.opened = .init(0);
         bench.live = .init(0);
@@ -337,13 +344,13 @@ const Bench = struct {
         const plan: c.Plan = .{ .bound = &of_these, .attempts = attempts };
         var r: c.Run = .{ .plan = &plan };
         const host: drive.Host = .{
-            .allocator = std.testing.allocator,
+            .allocator = bench.allocator,
             .open = Disk.open,
             .transport = &bench.disk,
             .start = start,
         };
         defer std.testing.expectEqual(0, bench.live.load(.monotonic)) catch unreachable;
-        try drive.run(host, &r, bench.out.sink());
+        try drive.run(host, &r, bench.sink orelse bench.out.sink());
     }
 };
 
@@ -616,7 +623,7 @@ fn rowsOf(comptime rows: []const i64) Piece {
 }
 
 /// Six segments, one of them empty: 1 to 12.
-const numbers: File = &.{
+pub const numbers: File = &.{
     &.{ rowsOf(&.{ 1, 2 }), rowsOf(&.{3}) },
     &.{rowsOf(&.{4})},
     &.{},

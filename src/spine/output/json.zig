@@ -1,95 +1,27 @@
-//! JSON array output sink implementing `contract.Sink`.
+//! JSON: one array of objects, `[{...},{...}]\n`, or `[]\n` if there are no rows.
 //!
-//! Streams a single JSON array (`[{...},{...}]\n`, or `[]\n` for zero rows) directly to an
-//! `std.Io.Writer` (or stdout via `Stdout`), reusing `engine/json_string.zig` so keys, strings,
-//! and non-finite floats match JSONL and today's engine byte-for-byte.
+//! `engine/json_string.zig` writes names, texts and numbers that aren't finite, so they are the same as today's.
 const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
-const json_string = @import("../../engine/json_string.zig");
 const cells = @import("cells.zig");
+const text = @import("text.zig");
 
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+pub const Sink = text.Sink(Format);
+pub const Stdout = text.Stdout(Format);
 
-/// Streaming JSON array sink backed by any `*std.Io.Writer`. `staged = false` because bytes
-/// flushed to stdout or a stream cannot be rolled back.
-pub const Sink = struct {
-    schema: C.Schema,
-    writer: *std.Io.Writer,
-    diag: ?*Diag = null,
-    started: bool = false,
-    emitted: usize = 0,
+const Format = struct {
+    pub const name = "json";
+    pub const between = ",";
 
-    pub fn init(schema: C.Schema, writer: *std.Io.Writer, diag: ?*Diag) Sink {
-        return .{ .schema = schema, .writer = writer, .diag = diag };
+    pub fn open(w: *std.Io.Writer, _: C.Schema) !void {
+        try w.writeByte('[');
     }
 
-    pub fn sink(self: *Sink) C.Sink {
-        return .{
-            .ctx = self,
-            .mode = .resumable,
-            .write = writeFn,
-            .commit = commitFn,
-            .abort = abortFn,
-        };
-    }
+    pub const row = cells.object;
 
-    fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {
-        const self: *Sink = @ptrCast(@alignCast(ctx));
-        const tile = switch (offer) {
-            .tile => |t| t,
-            .frame => return error.UnexpectedFrame,
-        };
-        if (tile.columns.len != self.schema.len) return error.SchemaMismatch;
-        const w = self.writer;
-
-        for (0..tile.len) |r| {
-            if (!C.isSet(tile.keep, r)) continue;
-            if (!self.started) {
-                try w.writeByte('[');
-                self.started = true;
-            }
-            if (self.emitted > 0) try w.writeByte(',');
-            try w.writeByte('{');
-            for (self.schema, tile.columns, 0..) |field, col, ci| {
-                if (ci > 0) try w.writeByte(',');
-                try w.writeByte('"');
-                try json_string.writeJsonString(w, field.name);
-                try w.writeAll("\":");
-                if (!C.isSet(col.valid, r)) {
-                    try w.writeAll("null");
-                } else {
-                    cells.write(cells.Json, w, field.meaning, col, r) catch |err| {
-                        if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) Diag.setColumn(self.diag, field.name);
-                        return err;
-                    };
-                }
-            }
-            try w.writeByte('}');
-            self.emitted += 1;
-        }
-    }
-
-    fn commitFn(ctx: *anyopaque) anyerror!void {
-        const self: *Sink = @ptrCast(@alignCast(ctx));
-        try self.writer.writeAll(if (self.started) "]\n" else "[]\n");
-        try self.writer.flush();
-    }
-
-    fn abortFn(_: *anyopaque) void {}
-};
-
-/// Buffered JSON array sink writing straight to process stdout. Call `open` in place so the
-/// internal buffer pointer stays valid for the lifetime of the sink.
-pub const Stdout = struct {
-    buf: [4096]u8 = undefined,
-    file_writer: std.Io.File.Writer = undefined,
-    inner: Sink = undefined,
-
-    pub fn open(self: *Stdout, schema: C.Schema, diag: ?*Diag) C.Sink {
-        self.file_writer = std.Io.File.stdout().writer(futex_io, &self.buf);
-        self.inner = Sink.init(schema, &self.file_writer.interface, diag);
-        return self.inner.sink();
+    pub fn close(w: *std.Io.Writer) !void {
+        try w.writeAll("]\n");
     }
 };
 

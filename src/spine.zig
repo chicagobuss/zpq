@@ -15,13 +15,9 @@ pub const work = struct {
     pub const limit = @import("spine/work/limit.zig");
     pub const window = @import("spine/work/window.zig");
 };
-pub const output = struct {
-    pub const jsonl = @import("spine/output/jsonl.zig");
-};
 
 test {
     std.testing.refAllDecls(work);
-    std.testing.refAllDecls(output);
     _ = drive;
 }
 

@@ -112,7 +112,7 @@ const FdWriter = struct {
 fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag) !usize {
     return switch (format) {
         .jsonl => blk: {
-            var out = spine.jsonl.Sink.init(q.schema(), writer);
+            var out = spine.jsonl.Sink.init(q.schema(), writer, null);
             break :blk q.run(gpa, out.sink());
         },
         .json => blk: {
@@ -154,7 +154,7 @@ fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag:
     switch (format) {
         .jsonl => {
             var out: spine.jsonl.Stdout = .{};
-            return q.run(gpa, out.open(q.schema()));
+            return q.run(gpa, out.open(q.schema(), null));
         },
         .json => {
             var out: spine.json.Stdout = .{};

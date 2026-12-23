@@ -1,95 +1,38 @@
-//! RFC 4180 CSV output sink implementing `contract.Sink`.
+//! CSV as in RFC 4180: a header, then a record for each row.
 //!
-//! Writes a header row followed by one CSV record per kept row directly to an `std.Io.Writer`
-//! (or stdout via `Stdout`). NULL is an empty field, an empty string is `""`, non-finite doubles
-//! print unquoted (`NaN`, `Infinity`, `-Infinity`), and invalid UTF-8 fails with `InvalidUtf8`
-//! naming the column on `diag`.
+//! NULL is an empty field and an empty string is `""`. Doubles that aren't finite have no quotes (`NaN`, `Infinity`,
+//! `-Infinity`).
 const std = @import("std");
 const C = @import("../contract.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const json_string = @import("../../engine/json_string.zig");
 const cells = @import("cells.zig");
+const text = @import("text.zig");
 
-const futex_io = std.Io.Threaded.global_single_threaded.io();
+pub const Sink = text.Sink(Format);
+pub const Stdout = text.Stdout(Format);
 
-/// Streaming CSV sink backed by any `*std.Io.Writer`. `staged = false` because bytes flushed
-/// to stdout or a stream cannot be rolled back.
-pub const Sink = struct {
-    schema: C.Schema,
-    writer: *std.Io.Writer,
-    diag: ?*Diag = null,
-    header_written: bool = false,
+const Format = struct {
+    pub const name = "csv";
+    pub const between = "";
 
-    pub fn init(schema: C.Schema, writer: *std.Io.Writer, diag: ?*Diag) Sink {
-        return .{ .schema = schema, .writer = writer, .diag = diag };
-    }
-
-    pub fn sink(self: *Sink) C.Sink {
-        return .{
-            .ctx = self,
-            .mode = .resumable,
-            .write = writeFn,
-            .commit = commitFn,
-            .abort = abortFn,
-        };
-    }
-
-    fn writeHeader(self: *Sink) !void {
-        if (self.header_written) return;
-        const w = self.writer;
-        for (self.schema, 0..) |field, ci| {
-            if (ci > 0) try w.writeByte(',');
+    pub fn open(w: *std.Io.Writer, schema: C.Schema) !void {
+        for (schema, 0..) |field, i| {
+            if (i > 0) try w.writeByte(',');
             try json_string.writeCsvField(w, field.name);
         }
         try w.writeByte('\n');
-        self.header_written = true;
     }
 
-    fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {
-        const self: *Sink = @ptrCast(@alignCast(ctx));
-        const tile = switch (offer) {
-            .tile => |t| t,
-            .frame => return error.UnexpectedFrame,
-        };
-        if (tile.columns.len != self.schema.len) return error.SchemaMismatch;
-        const w = self.writer;
-
-        for (0..tile.len) |r| {
-            if (!C.isSet(tile.keep, r)) continue;
-            try self.writeHeader();
-            for (self.schema, tile.columns, 0..) |field, col, ci| {
-                if (ci > 0) try w.writeByte(',');
-                if (!C.isSet(col.valid, r)) continue; // NULL is an empty field
-                cells.write(Style, w, field.meaning, col, r) catch |err| {
-                    if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) Diag.setColumn(self.diag, field.name);
-                    return err;
-                };
-            }
-            try w.writeByte('\n');
+    pub fn row(w: *std.Io.Writer, schema: C.Schema, tile: C.Tile, lane: usize, diag: ?*Diag) !void {
+        for (schema, tile.columns, 0..) |field, column, i| {
+            if (i > 0) try w.writeByte(',');
+            if (C.isSet(column.valid, lane)) try cells.write(Style, w, field, column, lane, diag);
         }
+        try w.writeByte('\n');
     }
 
-    fn commitFn(ctx: *anyopaque) anyerror!void {
-        const self: *Sink = @ptrCast(@alignCast(ctx));
-        try self.writeHeader();
-        try self.writer.flush();
-    }
-
-    fn abortFn(_: *anyopaque) void {}
-};
-
-/// Buffered CSV sink writing straight to process stdout. Call `open` in place so the
-/// internal buffer pointer stays valid for the lifetime of the sink.
-pub const Stdout = struct {
-    buf: [4096]u8 = undefined,
-    file_writer: std.Io.File.Writer = undefined,
-    inner: Sink = undefined,
-
-    pub fn open(self: *Stdout, schema: C.Schema, diag: ?*Diag) C.Sink {
-        self.file_writer = std.Io.File.stdout().writer(futex_io, &self.buf);
-        self.inner = Sink.init(schema, &self.file_writer.interface, diag);
-        return self.inner.sink();
-    }
+    pub fn close(_: *std.Io.Writer) !void {}
 };
 
 const Style = struct {

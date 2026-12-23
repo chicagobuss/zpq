@@ -29,7 +29,10 @@ const rules = [_]Rule{
         &.{ "spine/work.zig", "spine/work/" },
         &.{ contract, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/dec_sum.zig", "core/scratch.zig" },
     },
-    .{ &.{"spine/output/"}, &.{ contract, "spine/work/rows.zig", "spine/output/", "core/", "engine/json_string.zig" } },
+    .{
+        &.{"spine/output/"},
+        &.{ contract, "spine/stage.zig", "spine/work/rows.zig", "spine/output/", "core/", "engine/json_string.zig" },
+    },
     .{
         &.{"spine/drive.zig"},
         &.{ contract, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/spawn.zig" },

@@ -939,9 +939,9 @@ test "the answer is the same when only some threads start, or none" {
 
 test "a phase has as many workers as its files or what it reads of an earlier phase are worth" {
     const wide = [_]c.Field{.{ .name = "x", .meaning = .int128 }};
-    const tile: c.Tile = .{ .columns = &.{}, .len = 1 << 16 }; // a MiB of these
+    const all: [40]c.Tile = @splat(.{ .columns = &.{}, .len = 1 << 16 }); // a MiB of these in each
     for ([_]usize{ 0, 1, 2, 3, 7, 40 }, [_]usize{ 1, 1, 1, 2, 4, 20 }) |tiles, want| {
-        const product: c.Product = .{ .rows = .{ .tiles = &(@as([40]c.Tile, @splat(tile)))[0..tiles].* } };
+        const product: c.Product = .{ .rows = .{ .tiles = all[0..tiles] } };
         try std.testing.expectEqual(want, stored.workersFor(product, &wide));
     }
     // What the group step seals is one row, so one worker reads it, however many there were before.

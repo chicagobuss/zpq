@@ -194,7 +194,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\    [4] where d < 3.0
         \\    [5] inner join with [2] on a
         \\    =>    [6] group by name: sum(a), general loop
-        \\  phase 2
+        \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [6] what it holds
         \\    [7] select name, sum(a)
         \\    =>    [8] in input order
@@ -291,11 +291,11 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\    from [0] t (a, b) as codes, a > 1, b only as found in [4]; the filter asks no more than this
         \\    [1] where a > 1
         \\    =>    [5] group by b: count(*), general loop
-        \\  phase 2
+        \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [5] what it holds
         \\    [6] select b, count(*)
         \\    =>    [7] order by n desc nulls last, b asc nulls last, limit 5, offset 2
-        \\  phase 3
+        \\  phase 3, 1 worker or more, as what it reads is worth
         \\    from [7] what it holds
         \\    =>    [8] in input order
         \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out for another reason than a page's size
@@ -303,11 +303,11 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1
         \\    =>    [2] group by b: count(*), general loop
-        \\  phase 1
+        \\  phase 1, 1 worker or more, as what it reads is worth
         \\    from [2] what it holds
         \\    [3] select b, count(*)
         \\    =>    [4] order by n desc nulls last, b asc nulls last, limit 5, offset 2
-        \\  phase 2
+        \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [4] what it holds
         \\    =>    [5] in input order
         \\attempt 2: 1 worker, no memory limit

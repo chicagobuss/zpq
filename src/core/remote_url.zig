@@ -442,15 +442,19 @@ pub noinline fn redactEmit(report: ?ReportFn, text: []const u8) void {
 }
 
 /// The single redacting diagnostic / stderr / trace / log outlet.
-/// Formats up to 16 KiB on the stack, redacts in place, and on truncation cuts the final token at its first `?`
-/// so neither a long diagnostic disappears nor a signature at the buffer edge leaks.
-/// Never inlined so its 16 KiB buffer stays out of recursive callers' stack frames.
+/// Formats up to 16 KiB on the stack and redacts in place. A longer text is formatted again on the heap, so that it
+/// is printed whole. Where there is no room for that it is cut, its final token at its first `?`, so that no signature
+/// leaks at the buffer's edge. Never inlined so its 16 KiB buffer stays out of recursive callers' stack frames.
 pub noinline fn redactPrintTo(report: ?ReportFn, comptime fmt: []const u8, args: anytype) void {
     var stack_buf: [OUTLET_STACK_BYTES]u8 = undefined;
     var pw: PrefixWriter = undefined;
     pw.init(&stack_buf);
     pw.writer.print(fmt, args) catch {};
     pw.finish();
+    if (pw.truncated) if (std.fmt.allocPrint(std.heap.page_allocator, fmt, args)) |whole| {
+        defer std.heap.page_allocator.free(whole);
+        return emitRedacted(report, redactInPlace(whole));
+    } else |_| {};
     const raw = stack_buf[0..pw.len];
     const out = if (pw.truncated) redactTruncatedInPlace(raw) else redactInPlace(raw);
     emitRedacted(report, out);
@@ -717,7 +721,7 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         else => return error.TestUnexpectedResult,
     }
 
-    // 8. Outlet handles messages longer than the 16 KiB stack buffer without dropping or leaking at the edge.
+    // 8. Outlet prints messages longer than the 16 KiB stack buffer whole, without leaking at its edge.
     {
         const pad = try testing.allocator.alloc(u8, OUTLET_STACK_BYTES - 30);
         defer testing.allocator.free(pad);
@@ -738,10 +742,8 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
             "{s}'az://c/edge.parquet?sv=2023-11-03&spr=https,http&sig=EDGE_MARKER' tail",
             .{pad},
         );
-        try testing.expect(Capture.out.items.len > OUTLET_STACK_BYTES - 40);
-        try testing.expect(std.mem.indexOf(u8, Capture.out.items, "'az://c/edge.parquet") != null);
-        try testing.expect(std.mem.indexOf(u8, Capture.out.items, "EDGE_MARKER") == null);
-        try testing.expect(std.mem.indexOf(u8, Capture.out.items, "sv=") == null);
+        try testing.expect(std.mem.startsWith(u8, Capture.out.items, pad));
+        try testing.expectEqualStrings("'az://c/edge.parquet' tail", Capture.out.items[pad.len..]);
 
         // Truncated fallback: even when `sig=` was cut off past the buffer edge, the trailing `?` is cut.
         const trunc = try testing.allocator.dupe(u8, "ok 'az://c/edge.parquet?sv=2023-11-03&sp=r&si");

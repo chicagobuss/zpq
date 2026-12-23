@@ -10,6 +10,7 @@ const c = @import("../contract.zig");
 const rows = @import("rows.zig");
 const groups = @import("groups.zig");
 const stage = @import("../stage.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 
 pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
@@ -25,7 +26,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     };
     errdefer s.free();
     s.workers = try a.alloc(Candidates.Worker, workers);
-    for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .init(a), .kept = .init(a, &s.layout) };
+    for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .of(a, lease.bytes, workers), .kept = .init(a, &s.layout) };
     s.kept.list = try a.alloc(groups.Part, 1);
     s.kept.list[0] = .init(a, &s.layout);
     return stage.running(Candidates, s);
@@ -43,14 +44,14 @@ const Candidates = struct {
 
     pub const Worker = struct {
         shared: *Candidates,
-        scratch: std.heap.ArenaAllocator,
+        scratch: Scratch,
         kept: groups.Part,
         /// At most this many rows of any one key were left out.
         missed: u64 = 0,
 
         pub fn tile(w: *Worker, input: c.Tile) !c.Reply {
             const s = w.shared;
-            _ = w.scratch.reset(.retain_capacity);
+            w.scratch.clear();
             const a = w.scratch.allocator();
             const key = try s.evaluator.eval(s.plan.keys[0], input, .{ .allocator = a, .bytes = s.lease.bytes });
             if (key.data != .dictionary) return no_proof;

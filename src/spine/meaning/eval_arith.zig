@@ -281,12 +281,16 @@ fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]con
     }
 
     const mask = active.?;
+    const zero_v: V = @splat(0);
     var any_ov: Ov = zero;
     const full_words = len / 64;
     for (0..full_words) |w| {
         const word = mask[w];
-        if (word == 0) continue;
         const base = w * 64;
+        if (word == 0) {
+            @memset(out[base..][0..64], 0);
+            continue;
+        }
         if (word == ~@as(u64, 0)) {
             var k: usize = 0;
             while (k < 64) : (k += vec_width) {
@@ -302,7 +306,10 @@ fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]con
                 rem >>= vec_width;
             }) {
                 const byte: u8 = @truncate(rem);
-                if (byte == 0) continue;
+                if (byte == 0) {
+                    out[base + k ..][0..vec_width].* = zero_v;
+                    continue;
+                }
                 const res, const ov = Rule.eval(V, lhs.vec(vec_width, base + k), rhs.vec(vec_width, base + k));
                 out[base + k ..][0..vec_width].* = res;
                 const act: B = @bitCast(byte);
@@ -313,6 +320,7 @@ fn runCheckedVec(comptime Rule: type, lhs: anytype, rhs: anytype, active: ?[]con
     if (Rule.faulted(@reduce(.Or, any_ov))) return Rule.err;
     if (full_words * 64 < len) {
         const base = full_words * 64;
+        @memset(out[base..len], 0);
         var bits = mask[full_words];
         while (bits != 0) : (bits &= bits - 1) {
             const bi: u6 = @intCast(@ctz(bits));
@@ -724,6 +732,7 @@ fn dispatchIntBin(op: ast.Op, kind: NarrowKind, lhs: anytype, rhs: anytype, acti
             inline else => |nk| try runCheckedVec(CheckedRule(aop, nk), lhs, rhs, active, out),
         },
         else => {
+            if (active != null) @memset(out, 0);
             const Ctx = struct { op: ast.Op, kind: NarrowKind };
             const k = struct {
                 fn f(ctx: Ctx, a: i64, b: i64) anyerror!i64 {
@@ -759,7 +768,6 @@ fn evalIntBinOp(
     const v2 = if (rv == .column) rv.column.valid else &.{};
     const active = try buildActiveMask(a, len, keep, v1, v2);
     const out_valid = try intersectOutValid(a, len, v1, v2);
-    if (active != null) @memset(out, 0);
 
     if (lv == .column and rv == .int_const) {
         try dispatchIntBin(op, kind, SliceSrc(i64){ .vals = lv.column.data.int }, ConstSrc(i64){ .val = rv.int_const }, active, out);

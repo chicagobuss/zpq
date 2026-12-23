@@ -11,11 +11,12 @@ const Allocator = std.mem.Allocator;
 
 pub const Rows = struct {
     parts: []Part,
-    /// Of the table: its columns, and what they are copied from.
     memory: std.heap.ArenaAllocator,
+    /// Of the table.
     columns: []C.Column = &.{},
     len: usize = 0,
-    copies: []Copy = &.{},
+    /// Those of its columns that are copied, by themselves: an arena would take half as much again for them.
+    copies: std.ArrayList(Copy) = .empty,
     from: []From = &.{},
 
     /// A run of the part it came from, and which row of the table its first one is.
@@ -35,6 +36,12 @@ pub const Rows = struct {
 
     pub fn deinit(r: *Rows) void {
         const allocator = r.memory.child_allocator;
+        for (r.copies.items) |made| {
+            allocator.free(made.valid);
+            switch (made.values) {
+                inline else => |values| allocator.free(values),
+            }
+        }
         for (r.parts) |*part| part.deinit();
         allocator.free(r.parts);
         r.memory.deinit();
@@ -76,18 +83,20 @@ pub const Rows = struct {
             to += from.run.len;
         }
 
-        r.copies = try a.alloc(Copy, r.columns.len);
-        for (r.copies, r.columns, most.columns, 0..) |*made, *column, like, n| {
+        try r.copies.ensureTotalCapacityPrecise(a, r.columns.len);
+        const allocator = r.memory.child_allocator;
+        for (r.columns, most.columns, 0..) |*column, like, n| {
             const nulls = for (r.parts) |part| {
                 if (part.len > 0 and part.columns[n].nulls.has_null) break true;
             } else false;
-            made.valid = try a.alloc(u64, if (nulls) r.len / 64 + 1 else 0);
-            @memset(made.valid, 0);
+            const valid = try allocator.alloc(u64, if (nulls) r.len / 64 + 1 else 0);
+            errdefer allocator.free(valid);
+            @memset(valid, 0);
             switch (like.values) {
                 inline else => |list, lane| {
-                    const values = try a.alloc(std.meta.Child(@TypeOf(list.items)), r.len);
-                    made.values = @unionInit(Values(Slice), @tagName(lane), values);
-                    column.* = .{ .valid = made.valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), values) };
+                    const values = try allocator.alloc(std.meta.Child(@TypeOf(list.items)), r.len);
+                    r.copies.appendAssumeCapacity(.{ .valid = valid, .values = @unionInit(Values(Slice), @tagName(lane), values) });
+                    column.* = .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(lane), values) };
                 },
             }
         }
@@ -101,7 +110,7 @@ pub const Rows = struct {
             const last = @min(end, from.to + from.run.len);
             if (first >= last) continue;
             const place = from.run.start + (first - from.to);
-            for (r.copies, from.part.columns) |to, column| {
+            for (r.copies.items, from.part.columns) |to, column| {
                 if (to.valid.len > 0) for (first..last, place..) |row, at| {
                     if (column.nulls.isValidAt(at)) to.valid[row / 64] |= @as(u64, 1) << @truncate(row);
                 };
@@ -118,7 +127,7 @@ pub const Rows = struct {
     /// After that: the rows of part `n` are in the table by now. Keeping them here too would take the same memory again
     /// for as long as the other side is read.
     pub fn release(r: *Rows, n: usize) void {
-        if (r.copies.len > 0) r.parts[n].release();
+        if (r.copies.items.len > 0) r.parts[n].release();
     }
 };
 
@@ -321,7 +330,7 @@ test "join rows: any workers make the same table, and one makes it without a cop
         try held.unite();
         for (0..workers) |n| held.copy(.{ .n = n, .of = workers });
         for (0..workers) |n| held.release(n);
-        try t.expectEqual(workers == 1 and rising, held.copies.len == 0);
+        try t.expectEqual(workers == 1 and rising, held.copies.items.len == 0);
 
         var row: usize = 0;
         for (0..all) |input| if (S.kept(input)) {

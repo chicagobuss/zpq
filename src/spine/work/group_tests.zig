@@ -229,6 +229,8 @@ test "groups put together by fewer keys are those that the rows make by these ke
         .{ .keep = .max_bytes, .arg = .of(0) },
         .{ .keep = .double, .arg = .of(1), .distinct = .double },
         .{ .keep = .count, .arg = .of(2) },
+        .{ .keep = .arg_max, .arg = .of(0), .arg2 = .of(2) }, // many rows have the largest, and the first of them counts
+        .{ .keep = .arg_min, .arg = .of(3), .arg2 = .of(0) },
     };
     const answers: []const c.Answer = &.{
         .{ .of = 0 },
@@ -240,9 +242,11 @@ test "groups put together by fewer keys are those that the rows make by these ke
         .{ .of = 6 },
         .{ .of = 7 },
         .{ .of = 1, .count = 8, .as = .mean },
+        .{ .of = 9 },
+        .{ .of = 10 },
     };
     const n_field = schema[2];
-    const calls: c.Schema = &.{ n_field, schema[4], n_field, schema[5], schema[4], n_field, schema[0], schema[5], schema[5] };
+    const calls: c.Schema = &.{ n_field, schema[4], n_field, schema[5], schema[4], n_field, schema[0], schema[5], schema[5], schema[0], schema[5] };
     const Way = struct { keys: []const usize, of: usize };
     // The first has the groups by both keys, and each of the others is made of an earlier one.
     const ways = [_]Way{

@@ -117,16 +117,19 @@ pub fn openFooter(
     };
     errdefer meta.deinit(allocator);
     if (meta.encrypted) return error.EncryptedFile;
-    for (meta.row_groups.items) |rg| for (rg.columns.items) |chunk| if (chunk.encrypted) return error.EncryptedFile;
-    // zpq reads only the file it was given: a path from an untrusted footer could name any file on the machine, and
-    // a copy would carry the reference into its output. An empty path names nothing and reads as absent.
-    for (meta.row_groups.items) |rg| for (rg.columns.items) |chunk| {
-        if (chunk.file_path) |p| if (p.len > 0) return error.ExternalColumnChunk;
-    };
+    for (meta.row_groups.items) |*rg| try checkReadable(rg);
     try checkFooterFields(&meta);
     try reconcileChunkPaths(allocator, &meta);
     try meta.indexLeaves(allocator);
     return meta;
+}
+
+/// Refuse a row group with an encrypted chunk, or one that lies in another file.
+pub fn checkReadable(rg: *const schema.RowGroup) Error!void {
+    for (rg.columns.items) |*chunk| if (chunk.encrypted) return error.EncryptedFile;
+    // zpq reads only the file it was given: a path from an untrusted footer could name any file on the machine, and
+    // a copy would carry the reference into its output. An empty path names nothing and reads as absent.
+    for (rg.columns.items) |*chunk| if (chunk.file_path) |p| if (p.len > 0) return error.ExternalColumnChunk;
 }
 
 /// Reject footer counts, offsets and sizes no valid file can have, where they enter. Every reader downstream casts
@@ -138,6 +141,13 @@ pub fn openFooter(
 pub const max_row_count: i64 = 1 << 53;
 
 pub fn checkFooterFields(meta: *schema.FileMetaData) Error!void {
+    try checkFileFields(meta);
+    var total_rows: i64 = 0;
+    for (meta.row_groups.items) |*rg| try checkRowGroupFields(rg, &total_rows);
+}
+
+/// `checkFooterFields` for all but the row groups.
+pub fn checkFileFields(meta: *const schema.FileMetaData) Error!void {
     if (meta.num_rows < 0) return error.NegativeRowCount;
     // Every schema has a root element; code throughout walks `schema.items[1..]`.
     if (meta.schema.items.len == 0) return error.BadSchemaElement;
@@ -182,32 +192,33 @@ pub fn checkFooterFields(meta: *schema.FileMetaData) Error!void {
         remaining[depth] = children;
     }
     for (remaining[0 .. depth + 1]) |left| if (left > 0) return error.BadSchemaElement; // children past the end
-    var total_rows: i64 = 0;
-    for (meta.row_groups.items) |*rg| {
-        if (rg.num_rows < 0) return error.NegativeRowCount;
-        total_rows = std.math.add(i64, total_rows, rg.num_rows) catch return error.RowCountTooLarge;
-        if (total_rows > max_row_count) return error.RowCountTooLarge;
-        for (rg.columns.items) |*cc| {
-            // The page index is optional, and an unusable one is ignored wherever it's read; a negative location
-            // drops the chunk's page index (both halves, which pruning uses together) rather than the file.
-            const bad_index = for ([_]?i64{ cc.offset_index_offset, cc.column_index_offset }, [_]?i32{ cc.offset_index_length, cc.column_index_length }) |off, len| {
-                if ((off orelse 0) < 0 or (len orelse 0) < 0) break true;
-            } else false;
-            if (bad_index) {
-                cc.offset_index_offset = null;
-                cc.offset_index_length = null;
-                cc.column_index_offset = null;
-                cc.column_index_length = null;
-            }
-            const cm = cc.meta_data orelse continue;
-            if (cm.num_values < 0 or cm.total_compressed_size < 0 or cm.total_uncompressed_size < 0)
-                return error.BadColumnChunkRange;
-            if (cm.num_values > max_row_count) return error.RowCountTooLarge;
-            if (cm.data_page_offset < 0) return error.BadColumnChunkRange;
-            if (cm.dictionary_page_offset) |d| if (d < 0) return error.BadColumnChunkRange;
-            const start = cm.dictionary_page_offset orelse cm.data_page_offset;
-            _ = std.math.add(i64, start, cm.total_compressed_size) catch return error.BadColumnChunkRange;
+}
+
+/// `checkFooterFields` for one row group. `total_rows` counts those of all row groups so far.
+pub fn checkRowGroupFields(rg: *schema.RowGroup, total_rows: *i64) Error!void {
+    if (rg.num_rows < 0) return error.NegativeRowCount;
+    total_rows.* = std.math.add(i64, total_rows.*, rg.num_rows) catch return error.RowCountTooLarge;
+    if (total_rows.* > max_row_count) return error.RowCountTooLarge;
+    for (rg.columns.items) |*cc| {
+        // The page index is optional, and an unusable one is ignored wherever it's read; a negative location
+        // drops the chunk's page index (both halves, which pruning uses together) rather than the file.
+        const bad_index = for ([_]?i64{ cc.offset_index_offset, cc.column_index_offset }, [_]?i32{ cc.offset_index_length, cc.column_index_length }) |off, len| {
+            if ((off orelse 0) < 0 or (len orelse 0) < 0) break true;
+        } else false;
+        if (bad_index) {
+            cc.offset_index_offset = null;
+            cc.offset_index_length = null;
+            cc.column_index_offset = null;
+            cc.column_index_length = null;
         }
+        const cm = cc.meta_data orelse continue;
+        if (cm.num_values < 0 or cm.total_compressed_size < 0 or cm.total_uncompressed_size < 0)
+            return error.BadColumnChunkRange;
+        if (cm.num_values > max_row_count) return error.RowCountTooLarge;
+        if (cm.data_page_offset < 0) return error.BadColumnChunkRange;
+        if (cm.dictionary_page_offset) |d| if (d < 0) return error.BadColumnChunkRange;
+        const start = cm.dictionary_page_offset orelse cm.data_page_offset;
+        _ = std.math.add(i64, start, cm.total_compressed_size) catch return error.BadColumnChunkRange;
     }
 }
 
@@ -225,60 +236,76 @@ pub fn checkFooterFields(meta: *schema.FileMetaData) Error!void {
 ///   - a path that differs from its own leaf only in ASCII case and names no other leaf.
 pub fn reconcileChunkPaths(allocator: std.mem.Allocator, meta: *schema.FileMetaData) (Error || std.mem.Allocator.Error)!void {
     if (meta.row_groups.items.len == 0 or meta.schema.items.len == 0) return;
+    var leaves: LeafPaths = try .init(allocator, meta.schema.items);
+    defer leaves.deinit(allocator);
+    for (meta.row_groups.items) |*rg| try leaves.reconcile(allocator, rg);
+}
 
-    // Every leaf's full path (root excluded), flattened: leaf i is `names[ends[i-1]..ends[i]]`. `repeated[i]`: the
-    // leaf or one of its ancestors is REPEATED, so its value count may exceed the row count.
-    var names: std.ArrayList([]const u8) = .empty;
-    defer names.deinit(allocator);
-    var ends: std.ArrayList(usize) = .empty;
-    defer ends.deinit(allocator);
-    var repeated: std.ArrayList(bool) = .empty;
-    defer repeated.deinit(allocator);
-    var types: std.ArrayList(schema.Type) = .empty;
-    defer types.deinit(allocator);
-    var it: schema.LeafIterator = .init(meta.schema.items);
-    while (it.next()) |l| {
-        try names.appendSlice(allocator, l.path);
-        try ends.append(allocator, names.items.len);
-        try repeated.append(allocator, l.max_rep > 0);
-        // `checkFooterFields` gives every leaf below the root a type.
-        try types.append(allocator, l.element.type orelse return error.BadSchemaElement);
+/// What `reconcileChunkPaths` compares each row group with.
+pub const LeafPaths = struct {
+    /// Every leaf's full path (root excluded), flattened: leaf i is `names[ends[i-1]..ends[i]]`.
+    names: std.ArrayList([]const u8) = .empty,
+    ends: std.ArrayList(usize) = .empty,
+    /// The leaf or one of its ancestors is REPEATED, so its value count may exceed the row count.
+    repeated: std.ArrayList(bool) = .empty,
+    types: std.ArrayList(schema.Type) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, elements: []const schema.SchemaElement) (Error || std.mem.Allocator.Error)!LeafPaths {
+        var l: LeafPaths = .{};
+        errdefer l.deinit(allocator);
+        var it: schema.LeafIterator = .init(elements);
+        while (it.next()) |leaf| {
+            try l.names.appendSlice(allocator, leaf.path);
+            try l.ends.append(allocator, l.names.items.len);
+            try l.repeated.append(allocator, leaf.max_rep > 0);
+            // `checkFileFields` gives every leaf below the root a type.
+            try l.types.append(allocator, leaf.element.type orelse return error.BadSchemaElement);
+        }
+        return l;
     }
-    const leaf = struct {
-        fn path(n: []const []const u8, e: []const usize, i: usize) []const []const u8 {
-            return n[if (i == 0) 0 else e[i - 1]..e[i]];
-        }
-        fn eqlIgnoreCase(a: []const []const u8, b: []const []const u8) bool {
-            if (a.len != b.len) return false;
-            for (a, b) |x, y| if (!std.ascii.eqlIgnoreCase(x, y)) return false;
-            return true;
-        }
-    };
 
-    for (meta.row_groups.items) |*rg| {
-        if (rg.columns.items.len != ends.items.len) return error.ColumnChunkCountMismatch;
+    pub fn deinit(l: *LeafPaths, allocator: std.mem.Allocator) void {
+        l.names.deinit(allocator);
+        l.ends.deinit(allocator);
+        l.repeated.deinit(allocator);
+        l.types.deinit(allocator);
+    }
+
+    fn path(l: *const LeafPaths, i: usize) []const []const u8 {
+        return l.names.items[if (i == 0) 0 else l.ends.items[i - 1]..l.ends.items[i]];
+    }
+
+    /// `reconcileChunkPaths` for one row group. A path it rewrites comes from `allocator`.
+    pub fn reconcile(l: *const LeafPaths, allocator: std.mem.Allocator, rg: *schema.RowGroup) (Error || std.mem.Allocator.Error)!void {
+        if (rg.columns.items.len != l.ends.items.len) return error.ColumnChunkCountMismatch;
         for (rg.columns.items, 0..) |*cc, i| {
             const cm = if (cc.meta_data) |*m| m else continue;
             // A flat column holds one value (or null) per row. Readers size its values from num_values and its row
             // selection from num_rows, then walk both together.
-            if (!repeated.items[i] and cm.num_values != rg.num_rows) return error.ColumnChunkRowCountMismatch;
+            if (!l.repeated.items[i] and cm.num_values != rg.num_rows) return error.ColumnChunkRowCountMismatch;
             // Readers pick the decoder from the chunk's type and the logical type from the schema leaf.
-            if (cm.type != types.items[i]) return error.ColumnChunkTypeMismatch;
-            const want = leaf.path(names.items, ends.items, i);
+            if (cm.type != l.types.items[i]) return error.ColumnChunkTypeMismatch;
+            const want = l.path(i);
             const got = cm.path_in_schema.items;
             if (schema.pathEql(got, want)) continue;
             if (got.len > 0) {
                 // Only reached for paths that are not already exact, so well-formed files never pay for this scan.
-                for (0..ends.items.len) |j| {
-                    if (schema.pathEql(got, leaf.path(names.items, ends.items, j))) return error.ColumnChunkPathMismatch;
+                for (0..l.ends.items.len) |j| {
+                    if (schema.pathEql(got, l.path(j))) return error.ColumnChunkPathMismatch;
                 }
-                if (!leaf.eqlIgnoreCase(got, want)) return error.ColumnChunkPathMismatch;
+                if (!eqlIgnoreCase(got, want)) return error.ColumnChunkPathMismatch;
             }
             cm.path_in_schema.clearRetainingCapacity();
             try cm.path_in_schema.appendSlice(allocator, want);
         }
     }
-}
+
+    fn eqlIgnoreCase(a: []const []const u8, b: []const []const u8) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| if (!std.ascii.eqlIgnoreCase(x, y)) return false;
+        return true;
+    }
+};
 
 pub const ColumnLookupError = error{ UnknownColumn, AmbiguousColumn };
 

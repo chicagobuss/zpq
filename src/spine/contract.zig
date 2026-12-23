@@ -390,7 +390,16 @@ pub const Range = union(enum) {
 };
 
 /// Non-NULL values only. Borrowed key storage must outlive every reader and pump.
-pub const KeySet = union(enum) { all, none, range: Range, keys: Plain, membership: Membership };
+pub const KeySet = union(enum) {
+    all,
+    none,
+    range: Range,
+    /// Producers sort ascending and remove duplicates in the filter's total
+    /// order before publication. All NaNs compare equal above +infinity.
+    /// -0 equals +0. Text compares bytewise and false precedes true.
+    keys: Plain,
+    membership: Membership,
+};
 
 /// Intersect all cuts on a read, including repeated columns. Zero cuts
 /// impose no restriction. An empty key or position set selects no values.

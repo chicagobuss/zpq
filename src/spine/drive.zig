@@ -618,6 +618,7 @@ const Worker = struct {
             // Give back what this worker still borrows. If that has changed meanwhile, nothing else it met counts.
             _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch |late| if (late == error.SourceChanged) {
                 w.failure = late;
+                w.place = arm.places[w.n];
             };
         };
         arm.leave(w);

@@ -32,6 +32,8 @@ const Worker = struct {
     len: usize = 0,
     /// Set while it reads a row group too large to decode at once.
     strip: ?*Strip = null,
+    /// See `C.Reader.need`.
+    need: usize = 0,
     /// Between segments, or through with one.
     idle: bool = true,
 
@@ -81,6 +83,7 @@ const Local = struct {
         w.from += w.len;
         w.len = 0;
         const p = &r.pieces[w.n];
+        if (!fb.stop) w.need = 0;
         if (fb.stop or r.closed.load(.acquire) or r.paused.load(.acquire) or
             w.from == p.segment.rows or p.segment.judge(r.cuts) == .none)
         {
@@ -109,7 +112,10 @@ const Local = struct {
                 if (err != error.OutOfMemory or !r.alone.load(.acquire)) return err;
                 w.scratch.clear();
                 if (w.strip) |s| {
-                    if (!s.shrink(w.from)) return err;
+                    if (!s.shrink(w.from)) {
+                        w.need = s.need(w.from);
+                        return err;
+                    }
                 } else w.strip = try r.strips(p, p.group.decoded(r.plan) / 2);
                 continue;
             };
@@ -117,6 +123,9 @@ const Local = struct {
     }
     fn strips(r: *Local, p: *const Piece, room: usize) !*Strip {
         return .init(r.arena.child_allocator, .{ .mapped = p.file.map.bytes }, p.group, r.plan, room);
+    }
+    fn need(ctx: *anyopaque, id: usize) usize {
+        return get(ctx).workers[id].need;
     }
     fn pause(ctx: *anyopaque, on: bool) void {
         const r = get(ctx);
@@ -201,5 +210,12 @@ pub fn open(_: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan, 
     }
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator) };
-    return .{ .ctx = r, .vtable = &.{ .segment = Local.segment, .nextTile = Local.next, .pause = Local.pause, .close = Local.close, .deinit = Local.deinit } };
+    return .{ .ctx = r, .vtable = &.{
+        .segment = Local.segment,
+        .nextTile = Local.next,
+        .pause = Local.pause,
+        .close = Local.close,
+        .deinit = Local.deinit,
+        .need = Local.need,
+    } };
 }

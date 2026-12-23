@@ -54,6 +54,8 @@ const Worker = struct {
     from: usize = 0,
     len: usize = 0,
     lent: bool = false,
+    /// See `C.Reader.need`.
+    need: usize = 0,
 };
 const Remote = struct {
     arena: Arena,
@@ -276,7 +278,11 @@ const Remote = struct {
             if (err != error.OutOfMemory or r.mode != .alone) return err;
             w.scratch.clear();
             if (r.dropOthers(p)) return null;
-            if (p.strip) |s| return if (s.shrink(w.from)) null else err;
+            if (p.strip) |s| {
+                if (s.shrink(w.from)) return null;
+                w.need = s.need(w.from);
+                return err;
+            }
             if (p.bytes.len == 0) return err;
             try r.divide(p);
             return null;
@@ -324,6 +330,7 @@ const Remote = struct {
         const n = w.n orelse return null;
         const p = &r.pieces[n];
         r.takeBack(w);
+        if (!fb.stop) w.need = 0;
         if (fb.stop or w.from == p.group.segment.rows) {
             r.drop(p, .gone);
         }
@@ -351,6 +358,9 @@ const Remote = struct {
         };
         w.n = null;
         return null;
+    }
+    fn need(ctx: *anyopaque, id: usize) usize {
+        return get(ctx).workers[id].need;
     }
     fn pump(ctx: *anyopaque) void {
         const r = get(ctx);
@@ -475,5 +485,6 @@ pub fn open(
         .pause = Remote.pause,
         .close = Remote.close,
         .deinit = Remote.deinit,
+        .need = Remote.need,
     } };
 }

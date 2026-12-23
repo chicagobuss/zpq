@@ -492,6 +492,7 @@ pub const Reader = struct {
         /// file, which decides between equal rows. The answer is about every
         /// segment after n and lives as long as the reader.
         rest: ?*const fn (*anyopaque, usize) Rest = null,
+        need: ?*const fn (*anyopaque, usize) usize = null,
     };
     /// Assign consecutive segments from zero, keeping the head active.
     /// False means past EOF. A skipped segment succeeds with zero tiles.
@@ -535,6 +536,13 @@ pub const Reader = struct {
     /// from zero can be past EOF. A cursor at segment end yields null again.
     pub fn pause(r: Reader, on: bool) void {
         r.vtable.pause(r.ctx, on);
+    }
+    /// After nextTile's last word to this worker was OutOfMemory: the least
+    /// memory its next tile can do with, and 0 if that is unknown. It counts
+    /// only what must be held at the same time, so any plan that decodes the
+    /// same pages together needs as much. Survives stop and close.
+    pub fn need(r: Reader, worker: usize) usize {
+        return if (r.vtable.need) |f| f(r.ctx, worker) else 0;
     }
     /// Idempotent cancellation wakes waiters without invalidating borrowed data.
     pub fn close(r: Reader) void {

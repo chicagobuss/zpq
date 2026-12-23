@@ -64,6 +64,7 @@ pub const Strip = struct {
             l.* = .{
                 .start = span.start,
                 .len = span.len,
+                .compressed = group.rg.columns.items[id.index()].meta_data.?.codec != .UNCOMPRESSED,
             };
             total = try std.math.add(usize, total, span.len);
         }
@@ -142,6 +143,19 @@ pub const Strip = struct {
         s.goal = if (any) goal / 2 else 0;
         return any or goal > 0;
     }
+
+    /// After `shrink` said false: the least memory row `from` can be read with, as far as the page headers seen so far
+    /// tell. Every column holds its page and dictionary, and one at a time is decompressed beside them.
+    pub fn need(s: *const Strip, from: usize) usize {
+        var held: usize = 0;
+        var opened: usize = 0;
+        for (s.lanes) |*l| {
+            const one = l.least(from);
+            held +|= one.held;
+            opened = @max(opened, one.opened);
+        }
+        return held +| opened;
+    }
 };
 
 const Lane = struct {
@@ -149,6 +163,7 @@ const Lane = struct {
     start: usize,
     len: usize,
     omitted: bool = false,
+    compressed: bool = false,
     /// The dictionary page if there is one, then whole pages up to `whole`, then the beginning of the next.
     held: std.ArrayList(u8) = .empty,
     dictionary: usize = 0,
@@ -165,7 +180,7 @@ const Lane = struct {
     fn reach(l: *Lane, a: A, file: From, row: usize, share: usize) !void {
         if (row < l.first) {
             l.held.clearAndFree(a);
-            l.* = .{ .start = l.start, .len = l.len, .page = l.page };
+            l.* = .{ .start = l.start, .len = l.len, .compressed = l.compressed, .page = l.page };
         }
         var need = try l.count();
         while (l.first + l.rows <= row) {
@@ -257,11 +272,27 @@ const Lane = struct {
         l.held.shrinkAndFree(a, l.held.items.len);
         return l.held.capacity < before;
     }
+
+    /// What it holds for row `from` at the least, and what that takes decompressed.
+    fn least(l: *const Lane, from: usize) struct { held: usize = 0, opened: usize = 0 } {
+        const items = l.held.items;
+        var held: usize = 0;
+        var opened: usize = 0;
+        for ([_][]const u8{ items[0..l.dictionary], items[l.dictionary..] }) |bytes| {
+            const p = Page.read(bytes) catch continue;
+            if (!p.dictionary and l.first + p.rows <= from) continue;
+            held +|= p.size;
+            if (l.compressed) opened +|= p.opened;
+        }
+        return .{ .held = held, .opened = opened };
+    }
 };
 
 const Page = struct {
     /// Header and payload.
     size: usize,
+    /// What decompressing it takes.
+    opened: usize,
     rows: usize,
     dictionary: bool,
 
@@ -275,8 +306,16 @@ const Page = struct {
             .DATA_PAGE_V2 => (h.data_page_header_v2 orelse return error.BadPageHeader).num_rows,
             .DICTIONARY_PAGE, .INDEX_PAGE => 0,
         };
+        var opened = std.math.cast(usize, h.uncompressed_page_size) orelse return error.NegativeSize;
+        if (h.data_page_header_v2) |v2| {
+            // Levels are never compressed.
+            const levels = @as(i64, v2.definition_levels_byte_length) + v2.repetition_levels_byte_length;
+            opened -|= std.math.cast(usize, levels) orelse return error.NegativeSize;
+            if (!v2.is_compressed) opened = 0;
+        }
         return .{
             .size = r.pos + payload,
+            .opened = opened,
             .rows = std.math.cast(usize, rows) orelse return error.BadPageCount,
             .dictionary = h.type == .DICTIONARY_PAGE,
         };

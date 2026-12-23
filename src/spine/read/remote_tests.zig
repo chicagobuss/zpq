@@ -482,6 +482,8 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
         var whole: usize = 0;
         var strips: usize = 0;
         var refused: usize = 0;
+        var enough: usize = 0; // the smallest limit that was
+        var need: usize = 0; // the most a refusal asked for
         // From plenty down to nothing. The window always has room for the whole row group.
         var limit: usize = 4 << 20;
         while (limit > 0) : (limit -= 128 << 10) {
@@ -510,13 +512,19 @@ test "spine read: short of memory, a row group comes in strips, and none of it i
                 if (limit >= 1 << 20) try t.expect(budget.used.load(.monotonic) <= limit - limit / 8);
             } else |err| blk: {
                 try t.expectEqual(error.OutOfMemory, err);
+                // The driver asks when everybody has let go.
+                try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
+                r.close();
+                need = @max(need, r.need(0));
                 break :blk false;
             };
             try t.expectEqualStrings(want.text.items[0..got.text.items.len], got.text.items);
             try t.expect(f.server.get_bytes - before <= 3 * f.bytes.len);
             if (!full) refused += 1 else if (got.tiles == 1) whole += 1 else strips += 1;
             if (full) try t.expectEqual(100_000, row);
+            if (full) enough = limit;
         }
+        try t.expect(need <= enough and need >= 80_000); // a page of 10,000 values
         try t.expect(whole > 0 and strips > 0 and refused > 0);
     }
 }

@@ -33,6 +33,7 @@ pub const BoundExpr = union(enum) {
         meaning: c.Meaning,
         val: Val,
         int_lit: ?i128 = null,
+        depth: u32 = 1,
     };
 
     pub const Col = struct {
@@ -43,6 +44,7 @@ pub const BoundExpr = union(enum) {
     pub const Call = struct {
         bound: eval_table.BoundRule,
         args: []const *const BoundExpr,
+        depth: u32,
     };
 
     pub const When = struct {
@@ -54,17 +56,20 @@ pub const BoundExpr = union(enum) {
         meaning: c.Meaning,
         whens: []const When,
         else_: ?*const BoundExpr,
+        depth: u32,
     };
 
     pub const Coalesce = struct {
         meaning: c.Meaning,
         args: []const *const BoundExpr,
+        depth: u32,
     };
 
     pub const LeastGreatest = struct {
         meaning: c.Meaning,
         is_greatest: bool,
         args: []const *const BoundExpr,
+        depth: u32,
     };
 
     pub const Legacy = struct {
@@ -101,6 +106,19 @@ pub const BoundExpr = union(enum) {
         };
     }
 
+    /// Tree height, matching `ast.Expr.depth()` (leaves have height 1; each internal node adds 1).
+    pub fn depth(self: BoundExpr) u32 {
+        return switch (self) {
+            .literal => |l| l.depth,
+            .col => 1,
+            .call => |cl| cl.depth,
+            .case_ => |cs| cs.depth,
+            .coalesce => |co| co.depth,
+            .least_greatest => |lg| lg.depth,
+            .legacy => |leg| leg.expr.depth(),
+        };
+    }
+
     /// True iff no `.legacy` fallback node or non-tile `CASE WHEN` filter exists anywhere in this tree.
     pub fn isNative(self: BoundExpr, read_meanings: []const c.Meaning) bool {
         return switch (self) {
@@ -134,8 +152,8 @@ const BindCtx = struct {
     rules: expressions.Rules,
     diag: ?*Diag,
 
-    fn legacy(self: BindCtx, syn: syntax.Expr) anyerror!BoundExpr {
-        const bound = try expressions.bindSyntaxWith(self.arena, syn, self.sr.resolver(), self.rules, self.diag);
+    fn legacy(self: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
+        const bound = try expressions.bindSyntaxInWith(self.arena, syn, self.sr.resolver(), self.rules, self.diag, depth);
         var m = try bound.meaning();
         // Carry the binder's exact internal integer width across the legacy boundary so outer checked
         // arithmetic / CASE / COALESCE keep TINYINT/SMALLINT/INTEGER overflow checks intact.
@@ -145,6 +163,12 @@ const BindCtx = struct {
             }
         }
         return .{ .legacy = .{ .expr = bound, .meaning = m } };
+    }
+
+    fn checkHeight(self: BindCtx, child_max: u32) error{ExpressionTooDeep}!u32 {
+        const h = 1 + child_max;
+        if (h > self.rules.limits.recursion) return error.ExpressionTooDeep;
+        return h;
     }
 };
 
@@ -190,24 +214,25 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             if (m == .null_only or m == .float or m == .decimal or (m == .int and !isUnsigned64(m))) {
                 return child;
             }
-            return ctx.legacy(syn);
+            return ctx.legacy(syn, depth);
         },
         .negate => |inner| {
             const child = try bindNode(ctx, inner.*, depth + 1);
             if (child == .literal) {
-                return negateLiteral(child.literal) orelse ctx.legacy(syn);
+                return negateLiteral(child.literal) orelse ctx.legacy(syn, depth);
             }
             if (eval_table.bindUnary(.neg, child.operand())) |bound| {
+                const h = try ctx.checkHeight(child.depth());
                 const ptr = try ctx.arena.create(BoundExpr);
                 ptr.* = child;
                 const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
-                return .{ .call = .{ .bound = bound, .args = args } };
+                return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
             }
-            return ctx.legacy(syn);
+            return ctx.legacy(syn, depth);
         },
         .binary => |b| {
             if (b.op == .neg) return error.BadOperator;
-            if (b.op == .concat) return ctx.legacy(syn);
+            if (b.op == .concat) return ctx.legacy(syn, depth);
             const lhs = try bindNode(ctx, b.left.*, depth + 1);
             const rhs = try bindNode(ctx, b.right.*, depth + 1);
             const lm = lhs.meaning();
@@ -218,9 +243,10 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             // so strict evaluation evaluates every child before NULL propagation.
             if (lm == .null_only or rm == .null_only) {
                 const other = if (lm == .null_only) rhs else lhs;
-                const res_m = bindNullBinOp(b.op, lhs, rhs) orelse return ctx.legacy(syn);
+                const res_m = bindNullBinOp(b.op, lhs, rhs) orelse return ctx.legacy(syn, depth);
+                const h = try ctx.checkHeight(@max(lhs.depth(), rhs.depth()));
                 if (other == .literal or other == .col) {
-                    return .{ .literal = .{ .meaning = res_m, .val = .null_const } };
+                    return .{ .literal = .{ .meaning = res_m, .val = .null_const, .depth = h } };
                 }
                 const l_op: Operand = if (lm == .null_only) .{ .meaning = c.Meaning.int32 } else decCompatOperand(lhs, rm == .decimal);
                 const r_op: Operand = if (rm == .null_only) .{ .meaning = c.Meaning.int32 } else decCompatOperand(rhs, lm == .decimal);
@@ -232,9 +258,9 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                     lp.* = lhs;
                     rp.* = rhs;
                     const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
-                    return .{ .call = .{ .bound = br, .args = args } };
+                    return .{ .call = .{ .bound = br, .args = args, .depth = h } };
                 }
-                return ctx.legacy(syn);
+                return ctx.legacy(syn, depth);
             }
 
             // Preserve legacy `(INT + INT) + DECIMAL(9,2) -> DECIMAL(22,2)` typing until its dedicated visible-change commit.
@@ -242,22 +268,25 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             const r_op = decCompatOperand(rhs, lm == .decimal);
 
             if (eval_table.bindBinOp(b.op, l_op, r_op)) |bound| {
+                const h = try ctx.checkHeight(@max(lhs.depth(), rhs.depth()));
                 const lp = try ctx.arena.create(BoundExpr);
                 const rp = try ctx.arena.create(BoundExpr);
                 lp.* = lhs;
                 rp.* = rhs;
                 const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
-                return .{ .call = .{ .bound = bound, .args = args } };
+                return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
             }
-            return ctx.legacy(syn);
+            return ctx.legacy(syn, depth);
         },
         .case_ => |cs| {
             const whens = try ctx.arena.alloc(BoundExpr.When, cs.whens.len);
             var branch_list: std.ArrayList(BoundExpr) = .empty;
+            var deepest: u32 = 0;
             for (cs.whens, whens) |w, *dst| {
-                const cond = try filters.bindSyntaxWith(ctx.arena, w.cond, ctx.sr.resolver(), ctx.rules, ctx.diag);
+                const cond = try filters.bindSyntaxInWith(ctx.arena, w.cond, ctx.sr.resolver(), ctx.rules, ctx.diag, depth);
                 const then_ptr: ?*const BoundExpr = if (w.then) |th| blk: {
                     const bound_th = try bindNode(ctx, th.*, depth + 1);
+                    if (bound_th.meaning() != .null_only) deepest = @max(deepest, bound_th.depth());
                     try branch_list.append(ctx.arena, bound_th);
                     const p = try ctx.arena.create(BoundExpr);
                     p.* = bound_th;
@@ -267,14 +296,16 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             }
             const else_ptr: ?*const BoundExpr = if (cs.else_) |el| blk: {
                 const bound_el = try bindNode(ctx, el.*, depth + 1);
+                if (bound_el.meaning() != .null_only) deepest = @max(deepest, bound_el.depth());
                 try branch_list.append(ctx.arena, bound_el);
                 const p = try ctx.arena.create(BoundExpr);
                 p.* = bound_el;
                 break :blk p;
             } else null;
 
-            const common = resolveCommonMeaning(branch_list.items, false) orelse return ctx.legacy(syn);
-            return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr } };
+            const common = resolveCommonMeaning(branch_list.items, false) orelse return ctx.legacy(syn, depth);
+            const h = try ctx.checkHeight(deepest);
+            return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr, .depth = h } };
         },
         .call => |call| {
             if (std.ascii.eqlIgnoreCase(call.name, "coalesce")) {
@@ -313,9 +344,9 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 }
                 return bindAtan2(ctx, syn, call.args, depth);
             }
-            return ctx.legacy(syn);
+            return ctx.legacy(syn, depth);
         },
-        .cast_text => return ctx.legacy(syn),
+        .cast_text => return ctx.legacy(syn, depth),
     }
 }
 
@@ -329,63 +360,73 @@ fn bindNumericUnary(
     extra: eval_table.CallExtra,
     depth: u32,
 ) anyerror!BoundExpr {
-    if (raw_args.len != 1) return ctx.legacy(syn);
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
     const cm = child.meaning();
     if (cm == .null_only) {
         const null_m: c.Meaning = switch (func) {
             .sign => c.Meaning.int8,
             .floor, .ceil, .sqrt, .math => c.Meaning.float64,
-            else => return ctx.legacy(syn),
+            else => return ctx.legacy(syn, depth),
         };
-        return .{ .literal = .{ .meaning = null_m, .val = .null_const } };
+        const h = try ctx.checkHeight(child.depth());
+        return .{ .literal = .{ .meaning = null_m, .val = .null_const, .depth = h } };
     }
     if (eval_table.bindFuncWith(func, &.{child.operand()}, extra)) |bound| {
+        const h = try ctx.checkHeight(child.depth());
         const ptr = try ctx.arena.create(BoundExpr);
         ptr.* = child;
         const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
-        return .{ .call = .{ .bound = bound, .args = args } };
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
     }
-    return ctx.legacy(syn);
+    return ctx.legacy(syn, depth);
 }
 
 fn bindTrunc(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
-    if (raw_args.len != 1) return ctx.legacy(syn);
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
-    if (child.meaning() == .null_only) return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const } };
+    if (child.meaning() == .null_only) {
+        const h = try ctx.checkHeight(child.depth());
+        return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const, .depth = h } };
+    }
     if (eval_table.bindFuncWith(.trunc, &.{child.operand()}, .{})) |bound| {
+        const h = try ctx.checkHeight(child.depth());
         const ptr = try ctx.arena.create(BoundExpr);
         ptr.* = child;
         const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
-        return .{ .call = .{ .bound = bound, .args = args } };
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
     }
-    return ctx.legacy(syn);
+    return ctx.legacy(syn, depth);
 }
 
 fn bindRound(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
-    if (raw_args.len != 1 and raw_args.len != 2) return ctx.legacy(syn);
+    if (raw_args.len != 1 and raw_args.len != 2) return ctx.legacy(syn, depth);
     const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    var deepest = child.depth();
     var digits: i32 = 0;
     if (raw_args.len == 2) {
         const d_node = try bindNode(ctx, raw_args[1].*, depth + 1);
-        if (d_node != .literal or d_node.literal.int_lit == null) return ctx.legacy(syn);
-        digits = std.math.cast(i32, d_node.literal.int_lit.?) orelse return ctx.legacy(syn);
+        deepest = @max(deepest, d_node.depth());
+        if (d_node != .literal or d_node.literal.int_lit == null) return ctx.legacy(syn, depth);
+        digits = std.math.cast(i32, d_node.literal.int_lit.?) orelse return ctx.legacy(syn, depth);
     }
     if (child.meaning() == .null_only) {
-        if (digits < 0) return ctx.legacy(syn);
-        return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const } };
+        if (digits < 0) return ctx.legacy(syn, depth);
+        const h = try ctx.checkHeight(deepest);
+        return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const, .depth = h } };
     }
     if (eval_table.bindFuncWith(.round, &.{child.operand()}, .{ .round_digits = digits })) |bound| {
+        const h = try ctx.checkHeight(deepest);
         const ptr = try ctx.arena.create(BoundExpr);
         ptr.* = child;
         const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
-        return .{ .call = .{ .bound = bound, .args = args } };
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
     }
-    return ctx.legacy(syn);
+    return ctx.legacy(syn, depth);
 }
 
 fn bindAtan2(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
-    if (raw_args.len != 2) return ctx.legacy(syn);
+    if (raw_args.len != 2) return ctx.legacy(syn, depth);
     const lhs = try bindNode(ctx, raw_args[0].*, depth + 1);
     const rhs = try bindNode(ctx, raw_args[1].*, depth + 1);
     const lm = lhs.meaning();
@@ -395,10 +436,11 @@ fn bindAtan2(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Exp
         const other = if (lm == .null_only) rhs else lhs;
         const om = other.meaning();
         if (om != .null_only and (isUnsigned64(om) or (om != .int and om != .float and om != .decimal))) {
-            return ctx.legacy(syn);
+            return ctx.legacy(syn, depth);
         }
+        const h = try ctx.checkHeight(@max(lhs.depth(), rhs.depth()));
         if (other == .literal or other == .col) {
-            return .{ .literal = .{ .meaning = c.Meaning.float64, .val = .null_const } };
+            return .{ .literal = .{ .meaning = c.Meaning.float64, .val = .null_const, .depth = h } };
         }
         const l_op: Operand = if (lm == .null_only) .{ .meaning = c.Meaning.float64 } else lhs.operand();
         const r_op: Operand = if (rm == .null_only) .{ .meaning = c.Meaning.float64 } else rhs.operand();
@@ -408,19 +450,20 @@ fn bindAtan2(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Exp
             lp.* = lhs;
             rp.* = rhs;
             const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
-            return .{ .call = .{ .bound = bound, .args = args } };
+            return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
         }
-        return ctx.legacy(syn);
+        return ctx.legacy(syn, depth);
     }
     if (eval_table.bindFuncWith(.math, &.{ lhs.operand(), rhs.operand() }, extra)) |bound| {
+        const h = try ctx.checkHeight(@max(lhs.depth(), rhs.depth()));
         const lp = try ctx.arena.create(BoundExpr);
         const rp = try ctx.arena.create(BoundExpr);
         lp.* = lhs;
         rp.* = rhs;
         const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
-        return .{ .call = .{ .bound = bound, .args = args } };
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
     }
-    return ctx.legacy(syn);
+    return ctx.legacy(syn, depth);
 }
 
 fn bindCoalesceOrExtreme(
@@ -430,11 +473,13 @@ fn bindCoalesceOrExtreme(
     kind: MultiKind,
     depth: u32,
 ) anyerror!BoundExpr {
-    if (raw_args.len < 2) return ctx.legacy(syn);
+    if (raw_args.len < 2) return ctx.legacy(syn, depth);
     var kept_ptrs: std.ArrayList(*const BoundExpr) = .empty;
     var kept_vals: std.ArrayList(BoundExpr) = .empty;
+    var deepest: u32 = 0;
     for (raw_args) |raw| {
         const b = try bindNode(ctx, raw.*, depth + 1);
+        deepest = @max(deepest, b.depth());
         if (b == .literal and b.literal.meaning == .null_only) continue;
         try kept_vals.append(ctx.arena, b);
         const p = try ctx.arena.create(BoundExpr);
@@ -447,15 +492,16 @@ fn bindCoalesceOrExtreme(
     if (kept_vals.items.len == 1) {
         const only = kept_vals.items[0];
         const m = only.meaning();
-        if (m == .interval or isUnsigned64(m)) return ctx.legacy(syn);
-        if (kind != .coalesce and (m == .int96 or m == .boolean)) return ctx.legacy(syn);
+        if (m == .interval or isUnsigned64(m)) return ctx.legacy(syn, depth);
+        if (kind != .coalesce and (m == .int96 or m == .boolean)) return ctx.legacy(syn, depth);
         return only;
     }
-    const common = resolveCommonMeaning(kept_vals.items, kind != .coalesce) orelse return ctx.legacy(syn);
+    const h = try ctx.checkHeight(deepest);
+    const common = resolveCommonMeaning(kept_vals.items, kind != .coalesce) orelse return ctx.legacy(syn, depth);
     return switch (kind) {
-        .coalesce => .{ .coalesce = .{ .meaning = common, .args = kept_ptrs.items } },
-        .least => .{ .least_greatest = .{ .meaning = common, .is_greatest = false, .args = kept_ptrs.items } },
-        .greatest => .{ .least_greatest = .{ .meaning = common, .is_greatest = true, .args = kept_ptrs.items } },
+        .coalesce => .{ .coalesce = .{ .meaning = common, .args = kept_ptrs.items, .depth = h } },
+        .least => .{ .least_greatest = .{ .meaning = common, .is_greatest = false, .args = kept_ptrs.items, .depth = h } },
+        .greatest => .{ .least_greatest = .{ .meaning = common, .is_greatest = true, .args = kept_ptrs.items, .depth = h } },
     };
 }
 

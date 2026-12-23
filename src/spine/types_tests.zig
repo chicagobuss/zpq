@@ -3729,3 +3729,160 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
         try t.expectEqual(fc.err, fail.err);
     }
 }
+
+test "spine types: expression depth limit matches legacy at 32 ok / 33 refused across native and legacy boundaries" {
+    const t = std.testing;
+    const admit_mod = @import("meaning/admit.zig");
+    const Lower = @import("../core/expr/sql_lower.zig").Lower;
+    const expr_parser = @import("../core/expr/parser.zig");
+    const SchemaResolver = @import("../core/resolver.zig").SchemaResolver;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const fields: C.Schema = &.{
+        .{ .name = "a", .meaning = C.Meaning.int32 },
+        .{ .name = "s", .meaning = .text },
+    };
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
+        }
+    };
+    const sr = SchemaResolver.init(fields);
+
+    const checkBorder = struct {
+        fn run(
+            a: std.mem.Allocator,
+            p_arena: *lp.arena_t,
+            resolver: SchemaResolver,
+            expr_sql: []const u8,
+            expect_err: ?anyerror,
+        ) !void {
+            const sql = try std.fmt.allocPrint(a, "SELECT {s} AS r FROM t", .{expr_sql});
+            var p: Programs = .{ .arena = a, .parse = p_arena };
+            const spine_res = bind.bind(a, &p, .{ .describe = opened.describe }, sql, .{});
+
+            const root = try admit_mod.parseOne(a, p_arena, sql, .{});
+            const col_node = root.u.select.result_columns.items[0];
+            const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
+            var lower: Lower = .{ .arena = a, .lp_arena = p_arena };
+            const leg_res = if (lower.expression(expr_node, 0)) |syn|
+                expr_parser.bindSyntaxWith(a, syn, resolver.resolver(), .sql, null)
+            else |err|
+                err;
+
+            if (expect_err) |want| {
+                try t.expectError(want, spine_res);
+                try t.expectError(want, leg_res);
+            } else {
+                _ = try spine_res;
+                _ = try leg_res;
+            }
+        }
+    }.run;
+
+    // 1. Left-linear addition chain: 31 adds (height 32) answers; 32 adds (height 33) refuses.
+    //    Check projection, WHERE filter, and GROUP BY key.
+    {
+        var ok_buf: std.ArrayList(u8) = .empty;
+        try ok_buf.appendSlice(aa, "a");
+        for (0..31) |_| try ok_buf.appendSlice(aa, " + 1");
+        try checkBorder(aa, parse, sr, ok_buf.items, null);
+
+        var bad_buf: std.ArrayList(u8) = .empty;
+        try bad_buf.appendSlice(aa, ok_buf.items);
+        try bad_buf.appendSlice(aa, " + 1");
+        try checkBorder(aa, parse, sr, bad_buf.items, error.ExpressionTooDeep);
+
+        // Filter & GROUP BY key at the same 31/32 boundary.
+        for ([_][]const u8{
+            try std.fmt.allocPrint(aa, "SELECT a FROM t WHERE ({s}) > 0", .{ok_buf.items}),
+            try std.fmt.allocPrint(aa, "SELECT ({s}) AS k, COUNT(*) FROM t GROUP BY ({s})", .{ ok_buf.items, ok_buf.items }),
+        }) |sql| {
+            var p: Programs = .{ .arena = aa, .parse = parse };
+            _ = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
+        }
+        for ([_][]const u8{
+            try std.fmt.allocPrint(aa, "SELECT a FROM t WHERE ({s}) > 0", .{bad_buf.items}),
+            try std.fmt.allocPrint(aa, "SELECT ({s}) AS k, COUNT(*) FROM t GROUP BY ({s})", .{ bad_buf.items, bad_buf.items }),
+        }) |sql| {
+            var p: Programs = .{ .arena = aa, .parse = parse };
+            try t.expectError(error.ExpressionTooDeep, bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{}));
+        }
+    }
+
+    // 2. Nested CASE with AND / OR conditions:
+    //    - bare leaf `a` (height 1): 31 CASEs (height 32) answers; 32 CASEs (height 33) refuses.
+    //    - binary leaf `a + 1` (height 2): 30 CASEs (height 32) answers; 31 CASEs (height 33) refuses.
+    for ([_][]const u8{ "AND", "OR" }) |op_word| {
+        var expr: []const u8 = "a";
+        for (0..31) |_| {
+            expr = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr });
+        }
+        try checkBorder(aa, parse, sr, expr, null);
+        const too_deep = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr });
+        try checkBorder(aa, parse, sr, too_deep, error.ExpressionTooDeep);
+
+        var expr2: []const u8 = "a + 1";
+        for (0..30) |_| {
+            expr2 = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr2 });
+        }
+        try checkBorder(aa, parse, sr, expr2, null);
+        const too_deep2 = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr2 });
+        try checkBorder(aa, parse, sr, too_deep2, error.ExpressionTooDeep);
+    }
+
+    // 3. NULLIF lowering (`CASE WHEN x = v THEN NULL ELSE x END`):
+    //    - 30 adds inside NULLIF (height 32) answers; 31 adds inside NULLIF (height 33) refuses.
+    //    - Nested NULLIF through WHEN condition (`filter_parser.bindSyntaxInWith`): 32 levels answer; 33 refuse.
+    {
+        var inner_ok: std.ArrayList(u8) = .empty;
+        try inner_ok.appendSlice(aa, "a");
+        for (0..30) |_| try inner_ok.appendSlice(aa, " + 1");
+        try checkBorder(aa, parse, sr, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), null);
+        try inner_ok.appendSlice(aa, " + 1");
+        try checkBorder(aa, parse, sr, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), error.ExpressionTooDeep);
+
+        var expr: []const u8 = "a";
+        for (0..32) |k| {
+            expr = try std.fmt.allocPrint(aa, "NULLIF({d}, {s})", .{ k + 1, expr });
+        }
+        try checkBorder(aa, parse, sr, expr, null);
+        const too_deep = try std.fmt.allocPrint(aa, "NULLIF(99, {s})", .{expr});
+        try checkBorder(aa, parse, sr, too_deep, error.ExpressionTooDeep);
+    }
+
+    // 4. `.legacy` leaf (`strlen(s)`, height 2) inside native arithmetic (`+ 1`) and native `COALESCE`:
+    //    30 wrapping levels (height 32) answer; 31 wrapping levels (height 33) refuse.
+    {
+        var add_ok: std.ArrayList(u8) = .empty;
+        try add_ok.appendSlice(aa, "strlen(s)");
+        for (0..30) |_| try add_ok.appendSlice(aa, " + 1");
+        try checkBorder(aa, parse, sr, add_ok.items, null);
+        try add_ok.appendSlice(aa, " + 1");
+        try checkBorder(aa, parse, sr, add_ok.items, error.ExpressionTooDeep);
+
+        var coal: []const u8 = "strlen(s)";
+        for (0..30) |_| coal = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
+        try checkBorder(aa, parse, sr, coal, null);
+        const coal_deep = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
+        try checkBorder(aa, parse, sr, coal_deep, error.ExpressionTooDeep);
+    }
+
+    // 5. Native expression (`a + 1 + ...`) inside `.legacy` outer call (`CAST(... AS VARCHAR)`):
+    //    30 adds inside CAST (height 32) answers; 31 adds inside CAST (height 33) refuses.
+    {
+        var inner: std.ArrayList(u8) = .empty;
+        try inner.appendSlice(aa, "a");
+        for (0..30) |_| try inner.appendSlice(aa, " + 1");
+        const ok_cast = try std.fmt.allocPrint(aa, "CAST({s} AS VARCHAR)", .{inner.items});
+        try checkBorder(aa, parse, sr, ok_cast, null);
+        try inner.appendSlice(aa, " + 1");
+        const bad_cast = try std.fmt.allocPrint(aa, "CAST({s} AS VARCHAR)", .{inner.items});
+        try checkBorder(aa, parse, sr, bad_cast, error.ExpressionTooDeep);
+    }
+}

@@ -736,7 +736,7 @@ pub const SortStore = struct {
                 if (any_kept == 0) continue;
 
                 // Match per-kept-lane u64 overflow checking before pruning any lane.
-                if (input.first > std.math.maxInt(u64) - (chunk_start + chunk_len - 1)) {
+                if (input.first > std.math.maxInt(u64) - @as(u64, chunk_start + chunk_len - 1)) {
                     var wi = words;
                     while (wi > 0) {
                         wi -= 1;

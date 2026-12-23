@@ -450,12 +450,12 @@ const RunningAttempt = struct {
 /// What a phase's arms share. Segments are numbered through all of them, in the order the plan lists the arms.
 const RunningPhase = struct {
     /// How many segments the arms before the current one had.
-    before: u64 = 0,
+    before: usize = 0,
     /// The first segment a LIMIT was met in, and the first that failed. Neither needs what comes after it, but all that
     /// comes before it still counts, and a failure counts only if the rows before it were not enough. So the answer or
     /// the error is the same with any number of workers.
-    enough: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
-    failed: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    enough: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+    failed: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Where the last phase's keeper sends its rows. No other keeper has an output.
     output: ?*RunningAttempt,
     /// Rows of the answer that could not be written. Whoever hands them out may be far ahead in a segment nobody needs,
@@ -598,7 +598,7 @@ const Worker = struct {
         while (true) {
             if (reply.enough) |segment| {
                 std.debug.assert(i + 1 == w.states.len and reply.flow == .next); // the keeper, with nothing left to hand out
-                _ = w.arm.phase.enough.fetchMin(segment, .monotonic);
+                _ = w.arm.phase.enough.fetchMin(@intCast(segment), .monotonic);
             }
             if (reply.output) |offer| try w.push(i + 1, offer);
             switch (reply.flow) {

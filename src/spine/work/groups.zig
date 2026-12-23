@@ -636,8 +636,8 @@ pub const Part = struct {
 
     /// Which of the `shares` a hash belongs to. Their number is a power of two.
     pub fn shareOf(hash: u64, shares: usize) usize {
-        const bits = std.math.log2_int(usize, shares);
-        return hash >> 1 >> @intCast(63 - bits);
+        const bits: u6 = @intCast(std.math.log2_int(usize, shares));
+        return @intCast(hash >> 1 >> (63 - bits));
     }
 
     /// The groups by share of their hash, for those who take them. Close by, they are taken in the order they stand in.

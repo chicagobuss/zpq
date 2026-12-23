@@ -1328,7 +1328,8 @@ pub fn Interner(comptime K: type) type {
         const Self = @This();
 
         pub fn init(arena: std.mem.Allocator, limit: usize) std.mem.Allocator.Error!Self {
-            const bits: u6 = @intCast(std.math.log2_int_ceil(usize, @max(16, 2 * (limit + 1))));
+            const needed = std.math.mul(usize, 2, std.math.add(usize, limit, 1) catch return error.OutOfMemory) catch return error.OutOfMemory;
+            const bits = std.math.cast(std.math.Log2Int(usize), std.math.log2_int_ceil(usize, @max(16, needed))) orelse return error.OutOfMemory;
             const n = @as(usize, 1) << bits;
             const slots = try arena.alloc(u32, n);
             @memset(slots, 0);

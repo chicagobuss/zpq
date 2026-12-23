@@ -54,9 +54,9 @@ pub const CompressPriority = enum {
 /// What zstd page modes a write used, counted across its threads.
 pub const ZstdModeCounts = struct {
     /// Pages per `ZstdMode` written.
-    pages: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    pages: [4]std.atomic.Value(usize) = @splat(.init(0)),
     /// Pages whose cheaper form failed `passesPageChecks` and were compressed at level 3 as well.
-    rechecked: std.atomic.Value(u64) = .init(0),
+    rechecked: std.atomic.Value(usize) = .init(0),
 };
 
 /// How a write's pages are compressed with zstd: the price of an output byte (see `CompressPriority`; null keeps

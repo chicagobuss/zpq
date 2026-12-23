@@ -753,21 +753,24 @@ pub const Programs = struct {
     };
 
     /// Whether there can be a row it fails on, as a division by zero does. There is none if it only passes a column on,
-    /// or compares columns with constants.
+    /// or compares columns with constants or with each other.
     pub fn canFail(p: *const Programs, id: c.ProgramId) bool {
-        return switch (p.of(id).does) {
+        const program = p.of(id);
+        return switch (program.does) {
             .column, .scalar => false,
             .coerce, .value => true,
-            .condition => |filter| computes(filter),
+            .condition => |filter| computes(filter, program.read_meanings),
         };
     }
 
-    fn computes(filter: filter_ast.Filter) bool {
+    fn computes(filter: filter_ast.Filter, meanings: []const c.Meaning) bool {
         return switch (filter) {
             .and_filter, .or_filter => |all| for (all.children) |one| {
-                if (computes(one)) break true;
+                if (computes(one, meanings)) break true;
             } else false,
             .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => false,
+            // Two columns whose values are compared as they are. Others may have to be converted first.
+            .expr => |both| both.left.* != .col_ref or both.right.* != .col_ref or !eval_arith.canCompareExpr(both, meanings),
             else => true,
         };
     }

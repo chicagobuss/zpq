@@ -3251,6 +3251,27 @@ test "plan: derived-table and CTE column aliases parse, unparse, and rename colu
     try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELECT a FROM (SELECT g FROM cf) (a)", .{}));
 }
 
+test "plan: a comparison of two columns of one table comes before the joins, and one that can fail comes after them" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, bool }{
+        .{ "l_partkey < l_suppkey", true },
+        .{ "l_partkey < l_suppkey AND l_suppkey <> l_orderkey", true },
+        .{ "l_partkey < 10 // l_suppkey", false },
+        .{ "l_partkey < o_custkey", false },
+    }) |case| {
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT l_orderkey FROM lineitem, orders " ++
+            "WHERE l_orderkey = o_orderkey AND {s}", .{case[0]});
+        const plan = try explained(arena.allocator(), parse, sql, .{});
+        errdefer std.debug.print("{s}\n{s}", .{ sql, plan });
+        const join = std.mem.indexOf(u8, plan, "] inner join").?;
+        const where = std.mem.indexOf(u8, plan, "] where") orelse plan.len;
+        try t.expectEqual(case[1], where < join);
+    }
+}
+
 test "plan: a condition in every branch of an OR stands before it, as a key or for the read" {
     // The key of a join, as in query 19 of TPC-H. What is left of the branches stays together.
     try expect("SELECT a, name FROM far, dim WHERE (a = k AND b = 'x' AND rate > 1.0) OR (b = 'y' AND a = k AND rate > 2.0)", .{},

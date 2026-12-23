@@ -1,14 +1,14 @@
-//! Compile-time `{ op, bind, kernel }` binary operator table for tile-native expression evaluation.
+//! Unified compile-time `{ op, bind, kernel }` operator table for tile-native expression evaluation.
 //!
-//! Each table entry declares `(op, bind, kernel, mode)` in one place:
-//!   - `comptime` reads the input/output `Lane`s and fallibility directly from `@typeInfo(@TypeOf(kernel))`
-//!     and asserts at bind time that `bind`'s output `Meaning.lane()` matches the kernel's return lane.
-//!   - `BoundBinOp` sizes and aligns its inline context buffer at comptime across all rules, so adding a
-//!     new operator with a new context struct needs zero changes to dispatch, masking, dictionary handling,
-//!     or `firstFailure`.
-//!   - All tile-level forms (`const+const`, `dict+const`/`const+dict` with row-order lazy memoization for
-//!     fallible ops, `plain+plain`/`plain+const`/`const+plain`, and chunked active-row gather for mixed
-//!     dictionary operands) live here once.
+//! One `comptime` rule generator (`rule`) handles arities 1, 2, and 3 across all five `c.Lane`s:
+//!   - Reads `Ctx`, value parameter `Lane`s, optional trailing `std.mem.Allocator` (for byte-allocating kernels),
+//!     fallibility (`!T`), and row-level nullability (`?T` / `!?T`) directly from `@typeInfo(@TypeOf(kernel))`.
+//!   - `BoundRule` sizes and aligns its inline context buffer at comptime across every rule in `rules`.
+//!   - Empty active masks skip evaluation even for constant-only expressions (`1 / 0` in an unchosen branch).
+//!   - Optional-returning rules (`?Out`) always allocate private `out_valid` bits (never aliasing input validity)
+//!     and clear every repeated cached NULL hit in lazy dictionary evaluation.
+//!   - Dictionary memoization is restricted to at most one dictionary operand plus constants; multi-column
+//!     expressions gather active rows into 1,024-row stack chunks.
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("../contract.zig");
@@ -26,6 +26,24 @@ pub const vec_width: usize = 8;
 pub const gather_chunk: usize = 1024;
 const stack_dict_max: usize = 4096;
 
+pub const UnaryOp = enum { neg };
+
+/// Unified operator key across unary ops, binary ops, and scalar functions.
+pub const OpId = union(enum) {
+    unary: UnaryOp,
+    bin: ast.Op,
+    func: ast.Func,
+
+    pub fn eql(a: OpId, b: OpId) bool {
+        if (@as(std.meta.Tag(OpId), a) != @as(std.meta.Tag(OpId), b)) return false;
+        return switch (a) {
+            .unary => |v| v == b.unary,
+            .bin => |v| v == b.bin,
+            .func => |v| v == b.func,
+        };
+    }
+};
+
 /// Metadata supplied to every rule's `bind` function.
 pub const Operand = struct {
     meaning: c.Meaning,
@@ -41,31 +59,43 @@ pub fn BindResult(comptime Ctx: type) type {
     };
 }
 
-/// Scalar row value for `firstFailure` and comptime oracle checks.
+/// Scalar row value for `firstFailure` and comptime oracle checks across all 5 lanes.
 pub const ScalarRow = union(enum) {
     null_,
+    boolean: bool,
     int: i64,
     wide: i128,
     double: f64,
+    bytes: c.Text,
 };
 
-/// Tile-level intermediate value (constant or evaluated column).
+/// Tile-level intermediate value (constant or evaluated column) across all 5 lanes.
 pub const Val = union(enum) {
     null_const,
+    bool_const: bool,
     int_const: i64,
     wide_const: i128,
     double_const: f64,
+    bytes_const: c.Text,
     column: c.Column,
 };
 
 pub fn laneOf(comptime T: type) c.Lane {
     return switch (T) {
+        bool => .boolean,
         i64 => .int,
         i128 => .wide,
         f64 => .double,
-        bool => .boolean,
         c.Text => .bytes,
         else => @compileError("unsupported kernel lane type: " ++ @typeName(T)),
+    };
+}
+
+pub fn zeroOf(comptime T: type) T {
+    return switch (T) {
+        bool => false,
+        c.Text => "",
+        else => 0,
     };
 }
 
@@ -110,8 +140,11 @@ fn FloatCastSrc(comptime Inner: type) type {
     };
 }
 
-/// Two-way runtime source for `.scalar_only` rules so each scalar rule compiles one loop instead of three.
+/// Two-way runtime source for `.scalar_only` rules so each scalar rule compiles one loop instead of per-form loops.
 fn ScalarSrc(comptime T: type) type {
+    if (T == void) return struct {
+        pub inline fn at(_: @This(), _: usize) void {}
+    };
     return union(enum) {
         slice: []const T,
         scalar: T,
@@ -321,10 +354,29 @@ pub fn runPureVec(comptime op: ast.Op, lhs: anytype, rhs: anytype, out: []f64) v
     while (i < out.len) : (i += 1) out[i] = vecDoubleOp(op, f64, lhs.at(i), rhs.at(i));
 }
 
-/// Shared scalar binary loop for all `.scalar_only` rules.
-fn runScalarBin(comptime Out: type, ctx: anytype, comptime kernel: anytype, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []Out) anyerror!void {
+/// Shared scalar execution loop across arities 1, 2, and 3, supporting optional `?Out` returns and `scratch: Allocator`.
+fn runScalar(
+    comptime Rule: type,
+    ctx: Rule.Ctx,
+    s0: ScalarSrc(Rule.A0),
+    s1: ScalarSrc(Rule.A1),
+    s2: ScalarSrc(Rule.A2),
+    active: ?[]const u64,
+    out: []Rule.Out,
+    out_valid: ?[]u64,
+    scratch: std.mem.Allocator,
+) anyerror!void {
     if (active == null) {
-        for (0..out.len) |i| out[i] = try kernel(ctx, lhs.at(i), rhs.at(i));
+        for (0..out.len) |i| {
+            if (try Rule.call(ctx, s0.at(i), s1.at(i), s2.at(i), scratch)) |v| {
+                out[i] = v;
+            } else {
+                out[i] = zeroOf(Rule.Out);
+                if (comptime Rule.optional) {
+                    out_valid.?[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+                }
+            }
+        }
         return;
     }
     const mask = active.?;
@@ -335,68 +387,122 @@ fn runScalarBin(comptime Out: type, ctx: anytype, comptime kernel: anytype, lhs:
         while (bits != 0) : (bits &= bits - 1) {
             const bi: u6 = @intCast(@ctz(bits));
             const idx = base + bi;
-            out[idx] = try kernel(ctx, lhs.at(idx), rhs.at(idx));
+            if (try Rule.call(ctx, s0.at(idx), s1.at(idx), s2.at(idx), scratch)) |v| {
+                out[idx] = v;
+            } else {
+                out[idx] = zeroOf(Rule.Out);
+                if (comptime Rule.optional) {
+                    out_valid.?[w] &= ~(@as(u64, 1) << bi);
+                }
+            }
         }
     }
 }
 
 // ============================================================
-// Compile-time rule constructor (reads lanes off `kernel_fn`)
+// Single compile-time rule generator across arities 1, 2, and 3
 // ============================================================
 
 pub const FamilyTag = enum { int, double, wide, decimal };
 
-pub fn binRule(
+pub fn rule(
     comptime family_val: FamilyTag,
-    comptime op_val: ast.Op,
+    comptime op_val: OpId,
     comptime bind_fn: anytype,
     comptime kernel_fn: anytype,
     comptime mode_val: ExecMode,
     comptime vec_helper: anytype,
 ) type {
     const k_info = @typeInfo(@TypeOf(kernel_fn)).@"fn";
+    const needs_scratch_val = comptime blk: {
+        const n = k_info.param_types.len;
+        break :blk n >= 3 and k_info.param_types[n - 1].? == std.mem.Allocator;
+    };
+    const arity_val = comptime k_info.param_types.len - 1 - @intFromBool(needs_scratch_val);
     comptime {
-        std.debug.assert(k_info.param_types.len == 3);
+        std.debug.assert(arity_val >= 1 and arity_val <= 3);
         const CtxT = k_info.param_types[0].?;
         const b_info = @typeInfo(@TypeOf(bind_fn)).@"fn";
-        std.debug.assert(b_info.param_types.len == 2);
-        std.debug.assert(b_info.param_types[0].? == Operand and b_info.param_types[1].? == Operand);
+        std.debug.assert(b_info.param_types.len == arity_val);
+        for (0..arity_val) |i| std.debug.assert(b_info.param_types[i].? == Operand);
         std.debug.assert(b_info.return_type.? == ?BindResult(CtxT));
         const has_vec = @TypeOf(vec_helper) != @TypeOf(null);
         std.debug.assert((mode_val == .vector) == has_vec);
     }
     const ret_type = k_info.return_type.?;
     const is_fallible = @typeInfo(ret_type) == .error_union;
-    const OutT = if (is_fallible) @typeInfo(ret_type).error_union.payload else ret_type;
+    const payload = if (is_fallible) @typeInfo(ret_type).error_union.payload else ret_type;
+    const is_optional = @typeInfo(payload) == .optional;
+    const OutT = if (is_optional) @typeInfo(payload).optional.child else payload;
+
+    const A0T = k_info.param_types[1].?;
+    const A1T = if (arity_val >= 2) k_info.param_types[2].? else void;
+    const A2T = if (arity_val >= 3) k_info.param_types[3].? else void;
 
     return struct {
         pub const family: FamilyTag = family_val;
-        pub const op: ast.Op = op_val;
+        pub const op: OpId = op_val;
+        pub const arity: usize = arity_val;
+        pub const needs_scratch: bool = needs_scratch_val;
         pub const Ctx = k_info.param_types[0].?;
-        pub const L = k_info.param_types[1].?;
-        pub const R = k_info.param_types[2].?;
+        pub const A0 = A0T;
+        pub const A1 = A1T;
+        pub const A2 = A2T;
+        pub const L = A0T;
+        pub const R = A1T;
         pub const Out = OutT;
         pub const fallible: bool = is_fallible;
-        pub const lhs_lane: c.Lane = laneOf(L);
-        pub const rhs_lane: c.Lane = laneOf(R);
-        pub const out_lane: c.Lane = laneOf(Out);
+        pub const optional: bool = is_optional;
+        pub const in_lanes: [arity_val]c.Lane = switch (arity_val) {
+            1 => .{laneOf(A0T)},
+            2 => .{ laneOf(A0T), laneOf(A1T) },
+            3 => .{ laneOf(A0T), laneOf(A1T), laneOf(A2T) },
+            else => unreachable,
+        };
+        pub const out_lane: c.Lane = laneOf(OutT);
         pub const mode: ExecMode = mode_val;
         pub const bind = bind_fn;
         pub const kernel = kernel_fn;
         pub const vec = vec_helper;
 
-        pub inline fn call(ctx: Ctx, a: L, b: R) anyerror!Out {
-            return if (fallible) kernel_fn(ctx, a, b) else kernel_fn(ctx, a, b);
+        pub fn argType(comptime slot: usize) type {
+            return switch (slot) {
+                0 => A0T,
+                1 => A1T,
+                2 => A2T,
+                else => comptime unreachable,
+            };
+        }
+
+        pub inline fn bindArgs(args: [3]Operand) ?BindResult(Ctx) {
+            return switch (arity_val) {
+                1 => bind_fn(args[0]),
+                2 => bind_fn(args[0], args[1]),
+                3 => bind_fn(args[0], args[1], args[2]),
+                else => comptime unreachable,
+            };
+        }
+
+        pub inline fn call(ctx: Ctx, a0: A0T, a1: A1T, a2: A2T, scratch: std.mem.Allocator) anyerror!?OutT {
+            const raw = switch (arity_val) {
+                1 => if (needs_scratch_val) kernel_fn(ctx, a0, scratch) else kernel_fn(ctx, a0),
+                2 => if (needs_scratch_val) kernel_fn(ctx, a0, a1, scratch) else kernel_fn(ctx, a0, a1),
+                3 => if (needs_scratch_val) kernel_fn(ctx, a0, a1, a2, scratch) else kernel_fn(ctx, a0, a1, a2),
+                else => comptime unreachable,
+            };
+            const val = if (is_fallible) try raw else raw;
+            return if (is_optional) val else @as(?OutT, val);
         }
     };
 }
 
-const Sig = struct { type, type, type };
+const Sig1 = struct { type, type };
+const Sig2 = struct { type, type, type };
 
-/// Spread one `(ops, sigs, Family, mode)` declaration into typed `binRule` entries at comptime.
+/// Spread one `(ops, sigs, Family, mode)` declaration into typed `rule` entries at comptime.
 fn family(
-    comptime ops: []const ast.Op,
-    comptime sigs: []const Sig,
+    comptime ops: []const OpId,
+    comptime sigs: anytype,
     comptime Family: type,
     comptime mode: ExecMode,
 ) [ops.len * sigs.len]type {
@@ -404,17 +510,33 @@ fn family(
     var k: usize = 0;
     for (ops) |op| {
         for (sigs) |sig| {
-            const L = sig[0];
-            const R = sig[1];
-            const Out = sig[2];
-            out[k] = binRule(
-                Family.tag,
-                op,
-                Family.bind(op, L, R, Out),
-                Family.kernel(op, L, R, Out),
-                mode,
-                if (mode == .vector) Family.vec(op, L, R, Out) else null,
-            );
+            const S = @TypeOf(sig);
+            if (S == Sig1) {
+                const A0 = sig[0];
+                const Out = sig[1];
+                out[k] = rule(
+                    Family.tag,
+                    op,
+                    Family.bind(op, A0, Out),
+                    Family.kernel(op, A0, Out),
+                    mode,
+                    if (mode == .vector) Family.vec(op, A0, Out) else null,
+                );
+            } else if (S == Sig2) {
+                const L = sig[0];
+                const R = sig[1];
+                const Out = sig[2];
+                out[k] = rule(
+                    Family.tag,
+                    op,
+                    Family.bind(op.bin, L, R, Out),
+                    Family.kernel(op.bin, L, R, Out),
+                    mode,
+                    if (mode == .vector) Family.vec(op.bin, L, R, Out) else null,
+                );
+            } else {
+                @compileError("unsupported signature tuple: " ++ @typeName(S));
+            }
             k += 1;
         }
     }
@@ -440,14 +562,14 @@ fn concatRules(comptime groups: anytype) [countRules(groups)]type {
 }
 
 // ============================================================
-// Rule definitions: Int, Double, Wide (i128)
+// Rule definitions: Unary `.neg`, Binary Int / Double / Wide / DECIMAL
 // ============================================================
 
 fn isUnsigned64(m: c.Meaning) bool {
     return m == .int and m.int.bits == 64 and !m.int.signed;
 }
 
-fn meaningOfIntType(t: ast.IntType) c.Meaning {
+pub fn meaningOfIntType(t: ast.IntType) c.Meaning {
     return switch (t) {
         .i8 => c.Meaning.int8,
         .i16 => c.Meaning.int16,
@@ -471,6 +593,118 @@ fn resolveArithInt(l: Operand, r: Operand) ?ast.IntType {
     }
     return ast.IntType.combine(lt, rt);
 }
+
+// ---- Unary `.neg` ----
+
+fn bindDoubleNeg(a: Operand) ?BindResult(void) {
+    if (a.meaning != .float) return null;
+    return .{ .meaning = c.Meaning.float64, .ctx = {} };
+}
+
+fn doubleNegKernel(_: void, x: f64) f64 {
+    return -x;
+}
+
+const VecDoubleNeg = struct {
+    pub fn run(_: void, s0: anytype, _: ?[]const u64, out: []f64) anyerror!void {
+        runPureVec(.neg, ConstSrc(f64){ .val = 0 }, s0, out);
+    }
+};
+
+fn bindIntNeg(a: Operand) ?BindResult(NarrowKind) {
+    if (a.meaning != .int or a.meaning.lane() != .int) return null;
+    const it = ast.IntType.ofMeaning(a.meaning) orelse return null;
+    if (it == .i128 or it == .u64) return null;
+    return .{ .meaning = meaningOfIntType(it), .ctx = NarrowKind.fromIntType(it) };
+}
+
+fn intNegKernel(kind: NarrowKind, x: i64) anyerror!i64 {
+    const res, const ov = @subWithOverflow(@as(i64, 0), x);
+    if (ov != 0 or res < kind.minVal() or res > kind.maxVal()) return error.IntegerOverflowSub;
+    return res;
+}
+
+const VecIntNeg = struct {
+    pub fn run(kind: NarrowKind, s0: anytype, active: ?[]const u64, out: []i64) anyerror!void {
+        switch (kind) {
+            inline else => |nk| try runCheckedVec(CheckedRule(.sub, nk), ConstSrc(i64){ .val = 0 }, s0, active, out),
+        }
+    }
+};
+
+fn bindWideNeg(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int or isUnsigned64(a.meaning) or a.meaning.lane() != .wide) return null;
+    return .{ .meaning = c.Meaning.int128, .ctx = {} };
+}
+
+fn wideNegKernel(_: void, x: i128) anyerror!i128 {
+    return std.math.sub(i128, 0, x) catch error.IntegerOverflowSub;
+}
+
+fn bindDecNeg(comptime T: type) fn (Operand) ?BindResult(void) {
+    return struct {
+        fn f(a: Operand) ?BindResult(void) {
+            if (a.meaning != .decimal or a.meaning.lane() != laneOf(T)) return null;
+            return .{ .meaning = a.meaning, .ctx = {} };
+        }
+    }.f;
+}
+
+fn decNegKernel(comptime T: type) fn (void, T) T {
+    return struct {
+        fn f(_: void, x: T) T {
+            return -x;
+        }
+    }.f;
+}
+
+const DoubleNegFamily = struct {
+    pub const tag: FamilyTag = .double;
+    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type) fn (Operand) ?BindResult(void) {
+        return bindDoubleNeg;
+    }
+    pub fn kernel(comptime _: OpId, comptime _: type, comptime _: type) fn (void, f64) f64 {
+        return doubleNegKernel;
+    }
+    pub fn vec(comptime _: OpId, comptime _: type, comptime _: type) type {
+        return VecDoubleNeg;
+    }
+};
+
+const IntNegFamily = struct {
+    pub const tag: FamilyTag = .int;
+    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type) fn (Operand) ?BindResult(NarrowKind) {
+        return bindIntNeg;
+    }
+    pub fn kernel(comptime _: OpId, comptime _: type, comptime _: type) fn (NarrowKind, i64) anyerror!i64 {
+        return intNegKernel;
+    }
+    pub fn vec(comptime _: OpId, comptime _: type, comptime _: type) type {
+        return VecIntNeg;
+    }
+};
+
+const WideNegFamily = struct {
+    pub const tag: FamilyTag = .wide;
+    pub fn bind(comptime _: OpId, comptime _: type, comptime _: type) fn (Operand) ?BindResult(void) {
+        return bindWideNeg;
+    }
+    pub fn kernel(comptime _: OpId, comptime _: type, comptime _: type) fn (void, i128) anyerror!i128 {
+        return wideNegKernel;
+    }
+};
+
+const DecNegFamily = struct {
+    pub const tag: FamilyTag = .decimal;
+    pub fn bind(comptime _: OpId, comptime T: type, comptime _: type) fn (Operand) ?BindResult(void) {
+        return bindDecNeg(T);
+    }
+    pub fn kernel(comptime _: OpId, comptime T: type, comptime _: type) fn (void, T) T {
+        return decNegKernel(T);
+    }
+};
+
+// ---- Binary Int / Double / Wide / DECIMAL ----
 
 fn bindInt(l: Operand, r: Operand) ?BindResult(NarrowKind) {
     if (l.meaning != .int or r.meaning != .int) return null;
@@ -783,91 +1017,100 @@ const DecMulFamily = struct {
     }
 };
 
-const double_vec_sigs = [_]Sig{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
-const double_wide_sigs = [_]Sig{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
-const wide_div_sigs = [_]Sig{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
-const wide_sigs = [_]Sig{ .{ i128, i128, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 } };
-const dec_sigs = [_]Sig{ .{ i64, i64, i64 }, .{ i64, i64, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 }, .{ i128, i128, i128 } };
+const double_vec_sigs = [_]Sig2{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
+const double_wide_sigs = [_]Sig2{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
+const wide_div_sigs = [_]Sig2{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
+const wide_sigs = [_]Sig2{ .{ i128, i128, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 } };
+const dec_sigs = [_]Sig2{ .{ i64, i64, i64 }, .{ i64, i64, i128 }, .{ i128, i64, i128 }, .{ i64, i128, i128 }, .{ i128, i128, i128 } };
 
-/// The single compile-time operator table: each family names its operators and lane signatures once.
-pub const bin_rules = concatRules(.{
-    // Integer (`.int, .int -> .int`): checked SIMD for `+ -`, explicit `.scalar_only` for `* // %`
-    family(&.{ .add, .sub }, &.{.{ i64, i64, i64 }}, IntFamily, .{ .vector = vec_width }),
-    family(&.{.mul}, &.{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .no_vec_mul64 }),
-    family(&.{ .intdiv, .mod }, &.{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .division }),
+/// The single compile-time operator table across arities 1, 2, and 3.
+pub const rules = blk: {
+    @setEvalBranchQuota(10_000);
+    break :blk concatRules(.{
+    // Unary `.neg`: keeps operand's family/type (`DECIMAL` keeps exact `(p, s)`, `f64` flips sign bit)
+    family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ f64, f64 }}, DoubleNegFamily, .{ .vector = vec_width }),
+    family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i64, i64 }}, IntNegFamily, .{ .vector = vec_width }),
+    family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i128, i128 }}, WideNegFamily, .{ .scalar_only = .wide_128 }),
+    family(&.{.{ .unary = .neg }}, &[_]Sig1{ .{ i64, i64 }, .{ i128, i128 } }, DecNegFamily, .{ .scalar_only = .wide_128 }),
 
-    // Double (`f64`, with in-register `i64 -> f64` widening): SIMD for `+ - * /`, scalar for `// %` and `i128`
-    family(&.{ .add, .sub, .mul, .div }, &double_vec_sigs, DoubleFamily, .{ .vector = vec_width }),
-    family(&.{.div}, &.{.{ i64, i64, f64 }}, DoubleFamily, .{ .vector = vec_width }),
-    family(&.{ .intdiv, .mod }, &double_vec_sigs, DoubleFamily, .{ .scalar_only = .division }),
-    family(&.{ .add, .sub, .mul, .div, .intdiv, .mod }, &double_wide_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
-    family(&.{.div}, &wide_div_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
+    // Binary integer (`.int, .int -> .int`): checked SIMD for `+ -`, explicit `.scalar_only` for `* // %`
+    family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .vector = vec_width }),
+    family(&.{.{ .bin = .mul }}, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .no_vec_mul64 }),
+    family(&.{ .{ .bin = .intdiv }, .{ .bin = .mod } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .division }),
 
-    // Wide `i128` (`+ - * // %`)
-    family(&.{ .add, .sub, .mul, .intdiv, .mod }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
+    // Binary double (`f64`, with in-register `i64 -> f64` widening): SIMD for `+ - * /`, scalar for `// %` and `i128`
+    family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .div } }, &double_vec_sigs, DoubleFamily, .{ .vector = vec_width }),
+    family(&.{.{ .bin = .div }}, &[_]Sig2{.{ i64, i64, f64 }}, DoubleFamily, .{ .vector = vec_width }),
+    family(&.{ .{ .bin = .intdiv }, .{ .bin = .mod } }, &double_vec_sigs, DoubleFamily, .{ .scalar_only = .division }),
+    family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .div }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &double_wide_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
+    family(&.{.{ .bin = .div }}, &wide_div_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
 
-    // DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` e.g. `DECIMAL(18,2) +/-/* BIGINT`)
-    family(&.{ .add, .sub }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
-    family(&.{.mul}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
-});
+    // Binary wide `i128` (`+ - * // %`)
+    family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
+
+    // Binary DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide`)
+    family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
+    family(&.{.{ .bin = .mul }}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
+    });
+};
 
 pub const RefusedOp = struct { op: ast.Op, reason: []const u8 };
 
-/// Every `ast.Op` must either appear in `bin_rules` or be explicitly refused here by name.
+/// Every `ast.Op` must either appear as a `.bin` rule in `rules` or be explicitly refused here by name.
 pub const refused_bin_ops = [_]RefusedOp{
-    .{ .op = .neg, .reason = "unary operator handled directly in eval_arith" },
+    .{ .op = .neg, .reason = "unary operator registered under OpId.unary.neg" },
     .{ .op = .concat, .reason = "string concatenation (bytes family not yet in table)" },
 };
 
-/// Every `ast.Op` must either be covered by `.decimal` rules in `bin_rules` or be explicitly refused here by name.
+/// Every `ast.Op` must either be covered by `.decimal` `.bin` rules in `rules` or be explicitly refused here by name.
 pub const dec_refused_ops = [_]RefusedOp{
-    .{ .op = .div, .reason = "DECIMAL / promotes to DOUBLE (decimalToDouble not yet in table)" },
-    .{ .op = .intdiv, .reason = "DECIMAL // promotes to DOUBLE (decimalToDouble not yet in table)" },
-    .{ .op = .mod, .reason = "DECIMAL % not yet in table" },
+    .{ .op = .div, .reason = "DECIMAL / promotes to DOUBLE (Step B)" },
+    .{ .op = .intdiv, .reason = "DECIMAL // promotes to DOUBLE (Step B)" },
+    .{ .op = .mod, .reason = "DECIMAL % (Step B)" },
     .{ .op = .concat, .reason = "string-only operator" },
-    .{ .op = .neg, .reason = "unary operator (parser lowers -d to 0 - d)" },
+    .{ .op = .neg, .reason = "unary operator registered under OpId.unary.neg" },
 };
 
 comptime {
     for (@typeInfo(ast.Op).@"enum".field_names) |name| {
         const op = @field(ast.Op, name);
-        const in_table = for (bin_rules) |R| {
-            if (R.op == op) break true;
+        const in_table = for (rules) |R| {
+            if (R.op == .bin and R.op.bin == op) break true;
         } else false;
         const in_refused = for (refused_bin_ops) |r| {
             if (r.op == op) break true;
         } else false;
         if (in_table == in_refused) {
-            @compileError("ast.Op." ++ name ++ " must appear in bin_rules XOR refused_bin_ops");
+            @compileError("ast.Op." ++ name ++ " must appear in binary rules XOR refused_bin_ops");
         }
 
-        const in_dec = for (bin_rules) |R| {
-            if (R.family == .decimal and R.op == op) break true;
+        const in_dec = for (rules) |R| {
+            if (R.family == .decimal and R.op == .bin and R.op.bin == op) break true;
         } else false;
         const in_dec_refused = for (dec_refused_ops) |r| {
             if (r.op == op) break true;
         } else false;
         if (in_dec == in_dec_refused) {
-            @compileError("ast.Op." ++ name ++ " must appear in decimal bin_rules XOR dec_refused_ops");
+            @compileError("ast.Op." ++ name ++ " must appear in decimal binary rules XOR dec_refused_ops");
         }
     }
 }
 
 const max_ctx_size: usize = blk: {
     var m: usize = 1;
-    for (bin_rules) |R| m = @max(m, @sizeOf(R.Ctx));
+    for (rules) |R| m = @max(m, @sizeOf(R.Ctx));
     break :blk m;
 };
 
 const max_ctx_align: usize = blk: {
     var m: usize = 1;
-    for (bin_rules) |R| m = @max(m, @alignOf(R.Ctx));
+    for (rules) |R| m = @max(m, @alignOf(R.Ctx));
     break :blk m;
 };
 
-/// Resolved rule + its inline context bytes (zero heap allocation, auto-sized at comptime across `bin_rules`).
-pub const BoundBinOp = struct {
-    rule_idx: usize,
+/// Resolved rule + its inline context bytes (zero heap allocation, auto-sized at comptime across all arities).
+pub const BoundRule = struct {
+    rule_idx: u16,
     meaning: c.Meaning,
     ctx_bytes: [max_ctx_size]u8 align(max_ctx_align) = @splat(0),
 
@@ -877,40 +1120,68 @@ pub const BoundBinOp = struct {
         return buf;
     }
 
-    fn getCtx(self: *const BoundBinOp, comptime Ctx: type) Ctx {
+    fn getCtx(self: *const BoundRule, comptime Ctx: type) Ctx {
         if (Ctx == void) return {};
         if (@sizeOf(Ctx) == 0) return .{};
         return std.mem.bytesToValue(Ctx, self.ctx_bytes[0..@sizeOf(Ctx)]);
     }
 };
 
-/// Resolve `(op, l, r)` against `bin_rules`. Asserts that `bind`'s output lane matches the kernel's return lane
-/// and (in Debug/test builds) that at most one rule claims `(op, l, r)`.
-pub fn bindBinOp(op: ast.Op, l: Operand, r: Operand) ?BoundBinOp {
-    var matched: ?BoundBinOp = null;
-    inline for (bin_rules, 0..) |Rule, idx| {
-        if (op == Rule.op and l.meaning.lane() == Rule.lhs_lane and r.meaning.lane() == Rule.rhs_lane) {
-            if (Rule.bind(l, r)) |res| {
-                std.debug.assert(res.meaning.lane() == Rule.out_lane);
-                std.debug.assert(matched == null);
-                matched = .{
-                    .rule_idx = idx,
-                    .meaning = res.meaning,
-                    .ctx_bytes = BoundBinOp.putCtx(Rule.Ctx, res.ctx),
-                };
-                if (builtin.mode != .debug) return matched;
+fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand) ?BoundRule {
+    var matched: ?BoundRule = null;
+    inline for (rules, 0..) |Rule, idx| {
+        if (comptime Rule.arity == arity) {
+            if (OpId.eql(op, Rule.op)) {
+                var lanes_match = true;
+                inline for (0..arity) |i| {
+                    if (operands[i].meaning.lane() != Rule.in_lanes[i]) lanes_match = false;
+                }
+                if (lanes_match) {
+                    if (Rule.bindArgs(operands)) |res| {
+                        std.debug.assert(res.meaning.lane() == Rule.out_lane);
+                        std.debug.assert(matched == null);
+                        matched = .{
+                            .rule_idx = @intCast(idx),
+                            .meaning = res.meaning,
+                            .ctx_bytes = BoundRule.putCtx(Rule.Ctx, res.ctx),
+                        };
+                        if (builtin.mode != .debug) return matched;
+                    }
+                }
             }
         }
     }
     return matched;
 }
 
+pub fn bindUnary(op: UnaryOp, a0: Operand) ?BoundRule {
+    return bindRuleArity(.{ .unary = op }, 1, .{ a0, undefined, undefined });
+}
+
+pub fn bindBinOp(op: ast.Op, l: Operand, r: Operand) ?BoundRule {
+    return bindRuleArity(.{ .bin = op }, 2, .{ l, r, undefined });
+}
+
+pub fn bindFunc(func: ast.Func, args: []const Operand) ?BoundRule {
+    return switch (args.len) {
+        1 => bindRuleArity(.{ .func = func }, 1, .{ args[0], undefined, undefined }),
+        2 => bindRuleArity(.{ .func = func }, 2, .{ args[0], args[1], undefined }),
+        3 => bindRuleArity(.{ .func = func }, 3, .{ args[0], args[1], args[2] }),
+        else => null,
+    };
+}
+
 // ============================================================
-// Generic dispatch (written once for every rule in `bin_rules`)
+// Generic dispatch across all 5 lanes and arities 1, 2, 3
 // ============================================================
 
 fn extractScalar(comptime T: type, row: ScalarRow) anyerror!T {
     return switch (T) {
+        void => {},
+        bool => switch (row) {
+            .boolean => |v| v,
+            else => error.TypeMismatch,
+        },
         i64 => switch (row) {
             .int => |v| v,
             else => error.TypeMismatch,
@@ -923,26 +1194,34 @@ fn extractScalar(comptime T: type, row: ScalarRow) anyerror!T {
             .double => |v| v,
             else => error.TypeMismatch,
         },
+        c.Text => switch (row) {
+            .bytes => |v| v,
+            else => error.TypeMismatch,
+        },
         else => @compileError("unsupported scalar type"),
     };
 }
 
 fn wrapScalar(comptime T: type, v: T) ScalarRow {
     return switch (T) {
+        bool => .{ .boolean = v },
         i64 => .{ .int = v },
         i128 => .{ .wide = v },
         f64 => .{ .double = v },
+        c.Text => .{ .bytes = v },
         else => @compileError("unsupported scalar type"),
     };
 }
 
-pub fn evalScalarBin(bound: BoundBinOp, lv: ScalarRow, rv: ScalarRow) anyerror!ScalarRow {
-    inline for (bin_rules, 0..) |Rule, idx| {
+pub fn evalScalarRule(bound: BoundRule, args: [3]ScalarRow, scratch: std.mem.Allocator) anyerror!ScalarRow {
+    inline for (rules, 0..) |Rule, idx| {
         if (bound.rule_idx == idx) {
             const ctx = bound.getCtx(Rule.Ctx);
-            const a = try extractScalar(Rule.L, lv);
-            const b = try extractScalar(Rule.R, rv);
-            return wrapScalar(Rule.Out, try Rule.call(ctx, a, b));
+            const a0 = try extractScalar(Rule.A0, args[0]);
+            const a1 = try extractScalar(Rule.A1, args[1]);
+            const a2 = try extractScalar(Rule.A2, args[2]);
+            const res = try Rule.call(ctx, a0, a1, a2, scratch);
+            return if (res) |v| wrapScalar(Rule.Out, v) else .null_;
         }
     }
     unreachable;
@@ -950,56 +1229,80 @@ pub fn evalScalarBin(bound: BoundBinOp, lv: ScalarRow, rv: ScalarRow) anyerror!S
 
 fn valAsConst(comptime T: type, v: Val) ?T {
     return switch (T) {
+        void => {},
+        bool => if (v == .bool_const) v.bool_const else null,
         i64 => if (v == .int_const) v.int_const else null,
         i128 => if (v == .wide_const) v.wide_const else null,
         f64 => if (v == .double_const) v.double_const else null,
+        c.Text => if (v == .bytes_const) v.bytes_const else null,
         else => @compileError("unsupported const type"),
     };
 }
 
 fn wrapConstVal(comptime T: type, v: T) Val {
     return switch (T) {
+        bool => .{ .bool_const = v },
         i64 => .{ .int_const = v },
         i128 => .{ .wide_const = v },
         f64 => .{ .double_const = v },
+        c.Text => .{ .bytes_const = v },
         else => @compileError("unsupported const type"),
     };
 }
 
 fn plainSlice(comptime T: type, data: @FieldType(c.Column, "data")) ?[]const T {
     return switch (T) {
+        bool => if (data == .boolean) data.boolean else null,
         i64 => if (data == .int) data.int else null,
         i128 => if (data == .wide) data.wide else null,
         f64 => if (data == .double) data.double else null,
+        c.Text => if (data == .bytes) data.bytes else null,
         else => @compileError("unsupported slice type"),
     };
 }
 
 fn dictPlainSlice(comptime T: type, p: c.Plain) []const T {
     return switch (T) {
+        bool => p.boolean,
         i64 => p.int,
         i128 => p.wide,
         f64 => p.double,
+        c.Text => p.bytes,
         else => @compileError("unsupported dict slice type"),
     };
 }
 
 fn wrapPlain(comptime T: type, s: []const T) c.Plain {
     return switch (T) {
+        bool => .{ .boolean = s },
         i64 => .{ .int = s },
         i128 => .{ .wide = s },
         f64 => .{ .double = s },
+        c.Text => .{ .bytes = s },
         else => @compileError("unsupported plain type"),
     };
 }
 
 fn wrapColData(comptime T: type, s: []const T) @FieldType(c.Column, "data") {
     return switch (T) {
+        bool => .{ .boolean = s },
         i64 => .{ .int = s },
         i128 => .{ .wide = s },
         f64 => .{ .double = s },
+        c.Text => .{ .bytes = s },
         else => @compileError("unsupported col data type"),
     };
+}
+
+pub fn hasAnyKept(keep: []const u64, len: usize) bool {
+    if (len == 0) return false;
+    if (keep.len == 0) return true;
+    const words = wordCount(len);
+    for (0..words) |w| {
+        const rem = @min(64, len - w * 64);
+        if ((keep[w] & fullMask(rem)) != 0) return true;
+    }
+    return false;
 }
 
 pub fn buildActiveMask(
@@ -1009,10 +1312,24 @@ pub fn buildActiveMask(
     v1: []const u64,
     v2: []const u64,
 ) !?[]u64 {
-    if (keep.len == 0 and v1.len == 0 and v2.len == 0) return null;
+    return buildActiveMask3(a, len, keep, v1, v2, &.{});
+}
+
+pub fn buildActiveMask3(
+    a: std.mem.Allocator,
+    len: usize,
+    keep: []const u64,
+    v0: []const u64,
+    v1: []const u64,
+    v2: []const u64,
+) !?[]u64 {
+    if (keep.len == 0 and v0.len == 0 and v1.len == 0 and v2.len == 0) return null;
     const words = wordCount(len);
     const mask = try a.alloc(u64, words);
     initMask(mask, keep, len);
+    if (v0.len > 0) for (mask, v0[0..words]) |*m, v| {
+        m.* &= v;
+    };
     if (v1.len > 0) for (mask, v1[0..words]) |*m, v| {
         m.* &= v;
     };
@@ -1023,13 +1340,45 @@ pub fn buildActiveMask(
 }
 
 pub fn intersectOutValid(a: std.mem.Allocator, len: usize, v1: []const u64, v2: []const u64) ![]const u64 {
-    if (v1.len == 0) return v2;
-    if (v2.len == 0) return v1;
+    return intersectOutValid3(a, len, v1, v2, &.{});
+}
+
+pub fn intersectOutValid3(
+    a: std.mem.Allocator,
+    len: usize,
+    v0: []const u64,
+    v1: []const u64,
+    v2: []const u64,
+) ![]const u64 {
+    const count: u8 = @as(u8, @intFromBool(v0.len > 0)) + @intFromBool(v1.len > 0) + @intFromBool(v2.len > 0);
+    if (count == 0) return &.{};
+    if (count == 1) return if (v0.len > 0) v0 else if (v1.len > 0) v1 else v2;
     const words = wordCount(len);
     const out = try a.alloc(u64, words);
-    for (out, v1[0..words], v2[0..words]) |*dst, a_w, b_w| dst.* = a_w & b_w;
-    const rem = len & 63;
-    if (rem != 0 and words > 0) out[words - 1] &= fullMask(rem);
+    initMask(out, &.{}, len);
+    if (v0.len > 0) for (out, v0[0..words]) |*dst, v| {
+        dst.* &= v;
+    };
+    if (v1.len > 0) for (out, v1[0..words]) |*dst, v| {
+        dst.* &= v;
+    };
+    if (v2.len > 0) for (out, v2[0..words]) |*dst, v| {
+        dst.* &= v;
+    };
+    return out;
+}
+
+/// Allocate a private mutable validity bitmap (never aliasing input columns), initialized from `base_valid`.
+fn privateOutValid(a: std.mem.Allocator, len: usize, base_valid: []const u64) ![]u64 {
+    const words = wordCount(len);
+    const out = try a.alloc(u64, words);
+    if (base_valid.len > 0) {
+        @memcpy(out, base_valid[0..words]);
+        const rem = len & 63;
+        if (rem != 0 and words > 0) out[words - 1] &= fullMask(rem);
+    } else {
+        initMask(out, &.{}, len);
+    }
     return out;
 }
 
@@ -1040,18 +1389,17 @@ pub fn countActive(active: ?[]const u64, len: usize) usize {
     return total;
 }
 
-/// Evaluate a bound binary operator over a tile, using the single shared dispatch for all rules.
-pub fn evalTileBin(
-    bound: BoundBinOp,
+/// Evaluate a bound rule (arity 1, 2, or 3) over a tile using the single shared dispatch.
+pub fn evalTileRule(
+    bound: BoundRule,
     a: std.mem.Allocator,
-    lv: Val,
-    rv: Val,
+    args: [3]Val,
     len: usize,
     keep: []const u64,
 ) anyerror!Val {
-    inline for (bin_rules, 0..) |Rule, idx| {
+    inline for (rules, 0..) |Rule, idx| {
         if (bound.rule_idx == idx) {
-            return evalRuleTile(Rule, bound.getCtx(Rule.Ctx), a, lv, rv, len, keep);
+            return evalRuleTile(Rule, bound.getCtx(Rule.Ctx), a, args, len, keep);
         }
     }
     unreachable;
@@ -1061,95 +1409,177 @@ fn evalRuleTile(
     comptime Rule: type,
     ctx: Rule.Ctx,
     a: std.mem.Allocator,
-    lv: Val,
-    rv: Val,
+    args: [3]Val,
     len: usize,
     keep: []const u64,
 ) anyerror!Val {
-    const l_const = valAsConst(Rule.L, lv);
-    const r_const = valAsConst(Rule.R, rv);
-    if (l_const != null and r_const != null) {
-        return wrapConstVal(Rule.Out, try Rule.call(ctx, l_const.?, r_const.?));
+    // Skip empty branches completely, even for constant-only expressions (`1 / 0` in an unchosen CASE branch).
+    if (!hasAnyKept(keep, len)) return .null_const;
+
+    const c0 = valAsConst(Rule.A0, args[0]);
+    const c1 = valAsConst(Rule.A1, args[1]);
+    const c2 = valAsConst(Rule.A2, args[2]);
+    if (c0 != null and c1 != null and c2 != null) {
+        const res = try Rule.call(ctx, c0.?, c1.?, c2.?, a);
+        return if (res) |v| wrapConstVal(Rule.Out, v) else .null_const;
     }
 
-    // Dictionary + constant on either side.
-    if (lv == .column and lv.column.data == .dictionary and r_const != null) {
-        return .{ .column = try evalDictConst(Rule, ctx, a, lv.column, r_const.?, true, len, keep) };
-    }
-    if (rv == .column and rv.column.data == .dictionary and l_const != null) {
-        return .{ .column = try evalDictConst(Rule, ctx, a, rv.column, l_const.?, false, len, keep) };
+    // One-dictionary-plus-constants fast path (never caches over multi-varying tuples).
+    if (comptime Rule.arity == 1) {
+        if (args[0] == .column and args[0].column.data == .dictionary) {
+            return .{ .column = try evalOneDict(Rule, ctx, a, 0, args[0].column, {}, {}, len, keep) };
+        }
+    } else if (comptime Rule.arity == 2) {
+        if (args[0] == .column and args[0].column.data == .dictionary and c1 != null) {
+            return .{ .column = try evalOneDict(Rule, ctx, a, 0, args[0].column, c1.?, {}, len, keep) };
+        }
+        if (args[1] == .column and args[1].column.data == .dictionary and c0 != null) {
+            return .{ .column = try evalOneDict(Rule, ctx, a, 1, args[1].column, c0.?, {}, len, keep) };
+        }
+    } else if (comptime Rule.arity == 3) {
+        if (args[0] == .column and args[0].column.data == .dictionary and c1 != null and c2 != null) {
+            return .{ .column = try evalOneDict(Rule, ctx, a, 0, args[0].column, c1.?, c2.?, len, keep) };
+        }
+        if (args[1] == .column and args[1].column.data == .dictionary and c0 != null and c2 != null) {
+            return .{ .column = try evalOneDict(Rule, ctx, a, 1, args[1].column, c0.?, c2.?, len, keep) };
+        }
+        if (args[2] == .column and args[2].column.data == .dictionary and c0 != null and c1 != null) {
+            return .{ .column = try evalOneDict(Rule, ctx, a, 2, args[2].column, c0.?, c1.?, len, keep) };
+        }
     }
 
-    const v1 = if (lv == .column) lv.column.valid else &.{};
-    const v2 = if (rv == .column) rv.column.valid else &.{};
-    const active = try buildActiveMask(a, len, keep, v1, v2);
-    const out_valid = try intersectOutValid(a, len, v1, v2);
+    const v0: []const u64 = if (args[0] == .column) args[0].column.valid else &.{};
+    const v1: []const u64 = if (Rule.arity >= 2 and args[1] == .column) args[1].column.valid else &.{};
+    const v2: []const u64 = if (Rule.arity >= 3 and args[2] == .column) args[2].column.valid else &.{};
+    const active = try buildActiveMask3(a, len, keep, v0, v1, v2);
+    const base_valid = try intersectOutValid3(a, len, v0, v1, v2);
+    const out_valid_mut: ?[]u64 = if (comptime Rule.optional) try privateOutValid(a, len, base_valid) else null;
+    const out_valid: []const u64 = if (out_valid_mut) |m| m else base_valid;
     const out = try a.alloc(Rule.Out, len);
 
-    if (lv == .column and r_const != null) {
-        const ls = plainSlice(Rule.L, lv.column.data).?[0..len];
-        try runBinSources(Rule, ctx, SliceSrc(Rule.L){ .vals = ls }, ConstSrc(Rule.R){ .val = r_const.? }, active, out);
-    } else if (rv == .column and l_const != null) {
-        const rs = plainSlice(Rule.R, rv.column.data).?[0..len];
-        try runBinSources(Rule, ctx, ConstSrc(Rule.L){ .val = l_const.? }, SliceSrc(Rule.R){ .vals = rs }, active, out);
-    } else {
-        const l_plain = plainSlice(Rule.L, lv.column.data);
-        const r_plain = plainSlice(Rule.R, rv.column.data);
-        if (l_plain != null and r_plain != null) {
-            try runBinSources(Rule, ctx, SliceSrc(Rule.L){ .vals = l_plain.?[0..len] }, SliceSrc(Rule.R){ .vals = r_plain.?[0..len] }, active, out);
+    if (comptime Rule.arity == 1) {
+        const s0 = plainSlice(Rule.A0, args[0].column.data).?[0..len];
+        try runSources1(Rule, ctx, SliceSrc(Rule.A0){ .vals = s0 }, active, out, out_valid_mut, a);
+    } else if (comptime Rule.arity == 2) {
+        if (args[0] == .column and c1 != null) {
+            const ls = plainSlice(Rule.A0, args[0].column.data).?[0..len];
+            try runSources2(Rule, ctx, SliceSrc(Rule.A0){ .vals = ls }, ConstSrc(Rule.A1){ .val = c1.? }, active, out, out_valid_mut, a);
+        } else if (args[1] == .column and c0 != null) {
+            const rs = plainSlice(Rule.A1, args[1].column.data).?[0..len];
+            try runSources2(Rule, ctx, ConstSrc(Rule.A0){ .val = c0.? }, SliceSrc(Rule.A1){ .vals = rs }, active, out, out_valid_mut, a);
         } else {
-            try runGatheredBin(Rule, ctx, lv.column, rv.column, active, out);
+            const l_plain = plainSlice(Rule.A0, args[0].column.data);
+            const r_plain = plainSlice(Rule.A1, args[1].column.data);
+            if (l_plain != null and r_plain != null) {
+                try runSources2(Rule, ctx, SliceSrc(Rule.A0){ .vals = l_plain.?[0..len] }, SliceSrc(Rule.A1){ .vals = r_plain.?[0..len] }, active, out, out_valid_mut, a);
+            } else {
+                try runGathered2(Rule, ctx, args[0].column, args[1].column, active, out, out_valid_mut, a);
+            }
+        }
+    } else {
+        const p0 = if (args[0] == .column) plainSlice(Rule.A0, args[0].column.data) else null;
+        const p1 = if (args[1] == .column) plainSlice(Rule.A1, args[1].column.data) else null;
+        const p2 = if (args[2] == .column) plainSlice(Rule.A2, args[2].column.data) else null;
+        const all_plain_or_const = (c0 != null or p0 != null) and (c1 != null or p1 != null) and (c2 != null or p2 != null);
+        if (all_plain_or_const) {
+            if (active != null) @memset(out, zeroOf(Rule.Out));
+            const s0: ScalarSrc(Rule.A0) = if (c0) |v| .{ .scalar = v } else .{ .slice = p0.?[0..len] };
+            const s1: ScalarSrc(Rule.A1) = if (c1) |v| .{ .scalar = v } else .{ .slice = p1.?[0..len] };
+            const s2: ScalarSrc(Rule.A2) = if (c2) |v| .{ .scalar = v } else .{ .slice = p2.?[0..len] };
+            try runScalar(Rule, ctx, s0, s1, s2, active, out, out_valid_mut, a);
+        } else {
+            try runGathered3(Rule, ctx, args, active, out, out_valid_mut, a);
         }
     }
     return .{ .column = .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) } };
 }
 
-fn runBinSources(
+fn runSources1(
+    comptime Rule: type,
+    ctx: Rule.Ctx,
+    s0: anytype,
+    active: ?[]const u64,
+    out: []Rule.Out,
+    out_valid: ?[]u64,
+    scratch: std.mem.Allocator,
+) anyerror!void {
+    if (comptime Rule.mode == .vector) {
+        try Rule.vec.run(ctx, s0, active, out);
+    } else {
+        if (active != null) @memset(out, zeroOf(Rule.Out));
+        const sc0: ScalarSrc(Rule.A0) = .{ .slice = s0.vals };
+        try runScalar(Rule, ctx, sc0, .{}, .{}, active, out, out_valid, scratch);
+    }
+}
+
+fn runSources2(
     comptime Rule: type,
     ctx: Rule.Ctx,
     lhs: anytype,
     rhs: anytype,
     active: ?[]const u64,
     out: []Rule.Out,
+    out_valid: ?[]u64,
+    scratch: std.mem.Allocator,
 ) anyerror!void {
     if (comptime Rule.mode == .vector) {
         try Rule.vec.run(ctx, lhs, rhs, active, out);
     } else {
-        if (active != null) @memset(out, 0);
-        const ls: ScalarSrc(Rule.L) = if (@TypeOf(lhs) == SliceSrc(Rule.L)) .{ .slice = lhs.vals } else .{ .scalar = lhs.val };
-        const rs: ScalarSrc(Rule.R) = if (@TypeOf(rhs) == SliceSrc(Rule.R)) .{ .slice = rhs.vals } else .{ .scalar = rhs.val };
-        try runScalarBin(Rule.Out, ctx, Rule.call, ls, rs, active, out);
+        if (active != null) @memset(out, zeroOf(Rule.Out));
+        const ls: ScalarSrc(Rule.A0) = if (@TypeOf(lhs) == SliceSrc(Rule.A0)) .{ .slice = lhs.vals } else .{ .scalar = lhs.val };
+        const rs: ScalarSrc(Rule.A1) = if (@TypeOf(rhs) == SliceSrc(Rule.A1)) .{ .slice = rhs.vals } else .{ .scalar = rhs.val };
+        try runScalar(Rule, ctx, ls, rs, .{}, active, out, out_valid, scratch);
     }
 }
 
-/// Shared dictionary-op-constant handler for every rule:
-/// - Infallible vector rules evaluate once over `dict.values` when `dict.len <= kept`.
-/// - Fallible / scalar rules memoize lazily in **row order** on first active use so unused/masked/NULL codes never fault.
-fn evalDictConst(
+/// Shared one-dictionary-plus-constants handler across arities 1, 2, and 3:
+/// - Infallible non-optional vector rules evaluate once over `dict.values` when `dict.len <= kept`.
+/// - Fallible or optional rules memoize lazily in **row order** on first active use so unused/masked/NULL codes
+///   never fault; optional rules allocate private `out_valid` bits and clear every repeated cached NULL hit.
+fn evalOneDict(
     comptime Rule: type,
     ctx: Rule.Ctx,
     a: std.mem.Allocator,
+    comptime dict_slot: usize,
     col: c.Column,
-    const_val: anytype,
-    comptime col_on_left: bool,
+    other_a: anytype,
+    other_b: anytype,
     len: usize,
     keep: []const u64,
 ) anyerror!c.Column {
-    const ColT = if (col_on_left) Rule.L else Rule.R;
+    const ColT = Rule.argType(dict_slot);
     const d = col.data.dictionary;
     const dvals = dictPlainSlice(ColT, d.values);
     const active = try buildActiveMask(a, len, keep, col.valid, &.{});
     const kept = countActive(active, len);
+    const out_valid_mut: ?[]u64 = if (comptime Rule.optional) try privateOutValid(a, len, col.valid) else null;
+    const out_valid: []const u64 = if (out_valid_mut) |m| m else col.valid;
 
     if (kept == 0) {
         const out = try a.alloc(Rule.Out, len);
-        @memset(out, 0);
-        return .{ .valid = col.valid, .data = wrapColData(Rule.Out, out) };
+        @memset(out, zeroOf(Rule.Out));
+        return .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) };
     }
+
+    const callOne = struct {
+        inline fn go(c_ctx: Rule.Ctx, dv: ColT, oa: @TypeOf(other_a), ob: @TypeOf(other_b), scratch: std.mem.Allocator) anyerror!?Rule.Out {
+            return switch (Rule.arity) {
+                1 => Rule.call(c_ctx, dv, {}, {}, scratch),
+                2 => if (dict_slot == 0) Rule.call(c_ctx, dv, oa, {}, scratch) else Rule.call(c_ctx, oa, dv, {}, scratch),
+                3 => switch (dict_slot) {
+                    0 => Rule.call(c_ctx, dv, oa, ob, scratch),
+                    1 => Rule.call(c_ctx, oa, dv, ob, scratch),
+                    2 => Rule.call(c_ctx, oa, ob, dv, scratch),
+                    else => comptime unreachable,
+                },
+                else => comptime unreachable,
+            };
+        }
+    }.go;
 
     if (dvals.len > kept) {
         const out = try a.alloc(Rule.Out, len);
-        @memset(out, 0);
+        @memset(out, zeroOf(Rule.Out));
         const words = wordCount(len);
         for (0..words) |w| {
             const base = w * 64;
@@ -1159,18 +1589,27 @@ fn evalDictConst(
                 const bi: u6 = @intCast(@ctz(bits));
                 const row = base + bi;
                 const dv = dvals[d.codes[row]];
-                out[row] = if (col_on_left) try Rule.call(ctx, dv, const_val) else try Rule.call(ctx, const_val, dv);
+                if (try callOne(ctx, dv, other_a, other_b, a)) |v| {
+                    out[row] = v;
+                } else {
+                    out[row] = zeroOf(Rule.Out);
+                    if (comptime Rule.optional) out_valid_mut.?[w] &= ~(@as(u64, 1) << bi);
+                }
             }
         }
-        return .{ .valid = col.valid, .data = wrapColData(Rule.Out, out) };
+        return .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) };
     }
 
     const dict_out = try a.alloc(Rule.Out, dvals.len);
-    if (comptime !Rule.fallible and Rule.mode == .vector) {
-        if (col_on_left) {
-            try Rule.vec.run(ctx, SliceSrc(Rule.L){ .vals = dvals }, ConstSrc(Rule.R){ .val = const_val }, null, dict_out);
-        } else {
-            try Rule.vec.run(ctx, ConstSrc(Rule.L){ .val = const_val }, SliceSrc(Rule.R){ .vals = dvals }, null, dict_out);
+    if (comptime !Rule.fallible and !Rule.optional and Rule.mode == .vector) {
+        if (comptime Rule.arity == 1) {
+            try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = dvals }, null, dict_out);
+        } else if (comptime Rule.arity == 2) {
+            if (dict_slot == 0) {
+                try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = dvals }, ConstSrc(Rule.A1){ .val = other_a }, null, dict_out);
+            } else {
+                try Rule.vec.run(ctx, ConstSrc(Rule.A0){ .val = other_a }, SliceSrc(Rule.A1){ .vals = dvals }, null, dict_out);
+            }
         }
         return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
     }
@@ -1179,7 +1618,12 @@ fn evalDictConst(
     var stack_seen: [stack_dict_max]bool = undefined;
     const seen: []bool = if (dvals.len <= stack_dict_max) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
     @memset(seen, false);
-    @memset(dict_out, 0);
+    var stack_dvalid: [stack_dict_max]bool = undefined;
+    const dvalid: []bool = if (comptime Rule.optional)
+        (if (dvals.len <= stack_dict_max) stack_dvalid[0..dvals.len] else try a.alloc(bool, dvals.len))
+    else
+        &.{};
+    @memset(dict_out, zeroOf(Rule.Out));
 
     const words = wordCount(len);
     for (0..words) |w| {
@@ -1190,34 +1634,84 @@ fn evalDictConst(
             const bi: u6 = @intCast(@ctz(bits));
             const code = d.codes[base + bi];
             if (!seen[code]) {
-                const dv = dvals[code];
-                dict_out[code] = if (col_on_left) try Rule.call(ctx, dv, const_val) else try Rule.call(ctx, const_val, dv);
+                if (try callOne(ctx, dvals[code], other_a, other_b, a)) |v| {
+                    dict_out[code] = v;
+                    if (comptime Rule.optional) dvalid[code] = true;
+                } else {
+                    dict_out[code] = zeroOf(Rule.Out);
+                    if (comptime Rule.optional) dvalid[code] = false;
+                }
                 seen[code] = true;
+            }
+            if (comptime Rule.optional) {
+                if (!dvalid[code]) out_valid_mut.?[w] &= ~(@as(u64, 1) << bi);
             }
         }
     }
-    return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
+    return .{ .valid = out_valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
 }
 
-fn runGatheredBin(
+fn runGathered2(
     comptime Rule: type,
     ctx: Rule.Ctx,
     lc: c.Column,
     rc: c.Column,
     active: ?[]const u64,
     out: []Rule.Out,
+    out_valid: ?[]u64,
+    scratch: std.mem.Allocator,
 ) anyerror!void {
     shapes.mark(.eval_arith_gathered);
-    var lbuf: [gather_chunk]Rule.L = undefined;
-    var rbuf: [gather_chunk]Rule.R = undefined;
+    var lbuf: [gather_chunk]Rule.A0 = undefined;
+    var rbuf: [gather_chunk]Rule.A1 = undefined;
     var start: usize = 0;
     while (start < out.len) {
         const n = @min(gather_chunk, out.len - start);
         const w0 = start / 64;
-        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + wordCount(n)] else null;
-        gatherChunk(Rule.L, lc, start, n, sub_active, lbuf[0..n]);
-        gatherChunk(Rule.R, rc, start, n, sub_active, rbuf[0..n]);
-        try runBinSources(Rule, ctx, SliceSrc(Rule.L){ .vals = lbuf[0..n] }, SliceSrc(Rule.R){ .vals = rbuf[0..n] }, sub_active, out[start..][0..n]);
+        const nw = wordCount(n);
+        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
+        const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
+        gatherChunk(Rule.A0, lc, start, n, sub_active, lbuf[0..n]);
+        gatherChunk(Rule.A1, rc, start, n, sub_active, rbuf[0..n]);
+        try runSources2(Rule, ctx, SliceSrc(Rule.A0){ .vals = lbuf[0..n] }, SliceSrc(Rule.A1){ .vals = rbuf[0..n] }, sub_active, out[start..][0..n], sub_valid, scratch);
+        start += n;
+    }
+}
+
+fn runGathered3(
+    comptime Rule: type,
+    ctx: Rule.Ctx,
+    args: [3]Val,
+    active: ?[]const u64,
+    out: []Rule.Out,
+    out_valid: ?[]u64,
+    scratch: std.mem.Allocator,
+) anyerror!void {
+    shapes.mark(.eval_arith_gathered);
+    var b0: [gather_chunk]Rule.A0 = undefined;
+    var b1: [gather_chunk]Rule.A1 = undefined;
+    var b2: [gather_chunk]Rule.A2 = undefined;
+    var start: usize = 0;
+    while (start < out.len) {
+        const n = @min(gather_chunk, out.len - start);
+        const w0 = start / 64;
+        const nw = wordCount(n);
+        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
+        const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
+        if (sub_active != null) @memset(out[start..][0..n], zeroOf(Rule.Out));
+        const s0: ScalarSrc(Rule.A0) = if (valAsConst(Rule.A0, args[0])) |v| .{ .scalar = v } else blk: {
+            gatherChunk(Rule.A0, args[0].column, start, n, sub_active, b0[0..n]);
+            break :blk .{ .slice = b0[0..n] };
+        };
+        const s1: ScalarSrc(Rule.A1) = if (valAsConst(Rule.A1, args[1])) |v| .{ .scalar = v } else blk: {
+            gatherChunk(Rule.A1, args[1].column, start, n, sub_active, b1[0..n]);
+            break :blk .{ .slice = b1[0..n] };
+        };
+        const s2: ScalarSrc(Rule.A2) = if (valAsConst(Rule.A2, args[2])) |v| .{ .scalar = v } else blk: {
+            gatherChunk(Rule.A2, args[2].column, start, n, sub_active, b2[0..n]);
+            break :blk .{ .slice = b2[0..n] };
+        };
+        try runScalar(Rule, ctx, s0, s1, s2, sub_active, out[start..][0..n], sub_valid, scratch);
         start += n;
     }
 }
@@ -1240,11 +1734,11 @@ fn gatherChunk(comptime T: type, col: c.Column, start: usize, n: usize, sub_acti
         const rem = @min(64, n - base);
         const word = mask[w] & fullMask(rem);
         if (word == 0) {
-            @memset(dst[base..][0..rem], 0);
+            @memset(dst[base..][0..rem], zeroOf(T));
         } else if (word == fullMask(rem)) {
             for (codes[base..][0..rem], dst[base..][0..rem]) |cd, *o| o.* = vals[cd];
         } else {
-            @memset(dst[base..][0..rem], 0);
+            @memset(dst[base..][0..rem], zeroOf(T));
             var bits = word;
             while (bits != 0) : (bits &= bits - 1) {
                 const bi: u6 = @intCast(@ctz(bits));
@@ -1255,14 +1749,16 @@ fn gatherChunk(comptime T: type, col: c.Column, start: usize, n: usize, sub_acti
 }
 
 // ============================================================
-// Auto-generated loop-vs-scalar oracle test over every rule in `bin_rules`
+// Auto-generated loop-vs-scalar oracle test over every rule in `rules`
 // ============================================================
 
 fn sampleVal(comptime T: type, idx: usize) T {
     return switch (T) {
+        bool => idx % 2 == 0,
         i64 => @as(i64, @intCast((idx % 13) + 1)) - 6,
         i128 => @as(i128, @intCast((idx % 13) + 1)) - 6,
         f64 => @as(f64, @floatFromInt(@as(i64, @intCast((idx % 13) + 1)) - 6)) + 0.25,
+        c.Text => if (idx % 2 == 0) "alpha" else "beta",
         else => @compileError("unsupported sample type"),
     };
 }
@@ -1272,12 +1768,13 @@ fn sampleNonZero(comptime T: type, idx: usize) T {
     return switch (T) {
         i64, i128 => if (v == 0) 3 else v,
         f64 => if (v == 0) 1.5 else v,
-        else => @compileError("unsupported sample type"),
+        else => v,
     };
 }
 
 fn sampleMeanings(comptime T: type) []const c.Meaning {
     return switch (T) {
+        bool => &.{.boolean},
         i64 => &.{
             c.Meaning.int64,
             .{ .decimal = .{ .precision = 9, .scale = 2 } },
@@ -1288,6 +1785,7 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
             .{ .decimal = .{ .precision = 20, .scale = 2 } },
         },
         f64 => &.{c.Meaning.float64},
+        c.Text => &.{.text},
         else => @compileError("unsupported sample meaning"),
     };
 }
@@ -1299,7 +1797,7 @@ fn readOutAt(comptime T: type, col: c.Column, row: usize) T {
     };
 }
 
-test "eval_table: comptime rule table loop-vs-scalar oracle across plain, const, dict, and masked lanes" {
+test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plain, const, dict, and masked lanes" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -1309,57 +1807,149 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across plain, const,
     const keep = [_]u64{ 0xAAAA_5555_F0F0_0F0F, 0x0000_0000_0000_0055 };
     const valid = [_]u64{ 0xFFFF_FFFF_0FFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF }; // dirty bits beyond len=71
 
-    inline for (bin_rules) |Rule| {
+    inline for (rules) |Rule| {
         var exercised = false;
-        for (sampleMeanings(Rule.L)) |lm_raw| {
-            for (sampleMeanings(Rule.R)) |rm_raw| {
-                const lm: Operand = .{ .meaning = lm_raw };
-                const rm: Operand = .{ .meaning = rm_raw };
-                const bound_res = Rule.bind(lm, rm) orelse continue;
+        if (comptime Rule.arity == 1) {
+            for (sampleMeanings(Rule.A0)) |m0| {
+                const op0: Operand = .{ .meaning = m0 };
+                const bound_res = Rule.bind(op0) orelse continue;
                 exercised = true;
                 try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
-                const bound = bindBinOp(Rule.op, lm, rm).?;
+                const bound = bindUnary(Rule.op.unary, op0).?;
                 try t.expectEqual(Rule.out_lane, bound.meaning.lane());
 
-                var l_plain: [len]Rule.L = undefined;
-                var r_plain: [len]Rule.R = undefined;
-                for (0..len) |i| {
-                    l_plain[i] = sampleVal(Rule.L, i);
-                    r_plain[i] = sampleNonZero(Rule.R, i + 3);
-                }
-                if (Rule.R == i64 or Rule.R == i128) r_plain[4] = 0;
+                var p0: [len]Rule.A0 = undefined;
+                for (0..len) |i| p0[i] = sampleVal(Rule.A0, i);
+                const col0: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.A0, &p0) };
+                const res_p = try evalTileRule(bound, a, .{ .{ .column = col0 }, .null_const, .null_const }, len, &keep);
 
-                const l_col: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.L, &l_plain) };
-                const r_col: c.Column = .{ .data = wrapColData(Rule.R, &r_plain) };
-
-                const pp = try evalTileBin(bound, a, .{ .column = l_col }, .{ .column = r_col }, len, &keep);
-                const r_c: Rule.R = sampleNonZero(Rule.R, 5);
-                const pc = try evalTileBin(bound, a, .{ .column = l_col }, wrapConstVal(Rule.R, r_c), len, &keep);
-                var dvals = [_]Rule.L{ sampleVal(Rule.L, 1), sampleVal(Rule.L, 2), sampleVal(Rule.L, 3), sampleVal(Rule.L, 4) };
+                var dvals = [_]Rule.A0{ sampleVal(Rule.A0, 1), sampleVal(Rule.A0, 2), sampleVal(Rule.A0, 3), sampleVal(Rule.A0, 4) };
                 var codes: [len]u32 = undefined;
                 for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
                 const d_col: c.Column = .{
                     .valid = &valid,
-                    .data = .{ .dictionary = .{ .values = wrapPlain(Rule.L, &dvals), .codes = &codes } },
+                    .data = .{ .dictionary = .{ .values = wrapPlain(Rule.A0, &dvals), .codes = &codes } },
                 };
-                const dc = try evalTileBin(bound, a, .{ .column = d_col }, wrapConstVal(Rule.R, r_c), len, &keep);
-                const dp = try evalTileBin(bound, a, .{ .column = d_col }, .{ .column = r_col }, len, &keep);
+                const res_d = try evalTileRule(bound, a, .{ .{ .column = d_col }, .null_const, .null_const }, len, &keep);
 
                 for (0..len) |i| {
                     if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
-                    const exp_pp = try Rule.call(bound_res.ctx, l_plain[i], r_plain[i]);
-                    try t.expectEqual(exp_pp, readOutAt(Rule.Out, pp.column, i));
-                    const exp_pc = try Rule.call(bound_res.ctx, l_plain[i], r_c);
-                    try t.expectEqual(exp_pc, readOutAt(Rule.Out, pc.column, i));
-                    const exp_dc = try Rule.call(bound_res.ctx, dvals[codes[i]], r_c);
-                    try t.expectEqual(exp_dc, readOutAt(Rule.Out, dc.column, i));
-                    const exp_dp = try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i]);
-                    try t.expectEqual(exp_dp, readOutAt(Rule.Out, dp.column, i));
+                    const exp_p = (try Rule.call(bound_res.ctx, p0[i], {}, {}, a)).?;
+                    try t.expectEqual(exp_p, readOutAt(Rule.Out, res_p.column, i));
+                    const exp_d = (try Rule.call(bound_res.ctx, dvals[codes[i]], {}, {}, a)).?;
+                    try t.expectEqual(exp_d, readOutAt(Rule.Out, res_d.column, i));
                 }
                 break;
             }
-            if (exercised) break;
+        } else if (comptime Rule.arity == 2) {
+            for (sampleMeanings(Rule.L)) |lm_raw| {
+                for (sampleMeanings(Rule.R)) |rm_raw| {
+                    const lm: Operand = .{ .meaning = lm_raw };
+                    const rm: Operand = .{ .meaning = rm_raw };
+                    const bound_res = Rule.bind(lm, rm) orelse continue;
+                    exercised = true;
+                    try t.expectEqual(Rule.out_lane, bound_res.meaning.lane());
+                    const bound = bindBinOp(Rule.op.bin, lm, rm).?;
+                    try t.expectEqual(Rule.out_lane, bound.meaning.lane());
+
+                    var l_plain: [len]Rule.L = undefined;
+                    var r_plain: [len]Rule.R = undefined;
+                    for (0..len) |i| {
+                        l_plain[i] = sampleVal(Rule.L, i);
+                        r_plain[i] = sampleNonZero(Rule.R, i + 3);
+                    }
+                    if (Rule.R == i64 or Rule.R == i128) r_plain[4] = 0;
+
+                    const l_col: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.L, &l_plain) };
+                    const r_col: c.Column = .{ .data = wrapColData(Rule.R, &r_plain) };
+
+                    const pp = try evalTileRule(bound, a, .{ .{ .column = l_col }, .{ .column = r_col }, .null_const }, len, &keep);
+                    const r_c: Rule.R = sampleNonZero(Rule.R, 5);
+                    const pc = try evalTileRule(bound, a, .{ .{ .column = l_col }, wrapConstVal(Rule.R, r_c), .null_const }, len, &keep);
+                    var dvals = [_]Rule.L{ sampleVal(Rule.L, 1), sampleVal(Rule.L, 2), sampleVal(Rule.L, 3), sampleVal(Rule.L, 4) };
+                    var codes: [len]u32 = undefined;
+                    for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
+                    const d_col: c.Column = .{
+                        .valid = &valid,
+                        .data = .{ .dictionary = .{ .values = wrapPlain(Rule.L, &dvals), .codes = &codes } },
+                    };
+                    const dc = try evalTileRule(bound, a, .{ .{ .column = d_col }, wrapConstVal(Rule.R, r_c), .null_const }, len, &keep);
+                    const dp = try evalTileRule(bound, a, .{ .{ .column = d_col }, .{ .column = r_col }, .null_const }, len, &keep);
+
+                    for (0..len) |i| {
+                        if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
+                        const exp_pp = (try Rule.call(bound_res.ctx, l_plain[i], r_plain[i], {}, a)).?;
+                        try t.expectEqual(exp_pp, readOutAt(Rule.Out, pp.column, i));
+                        const exp_pc = (try Rule.call(bound_res.ctx, l_plain[i], r_c, {}, a)).?;
+                        try t.expectEqual(exp_pc, readOutAt(Rule.Out, pc.column, i));
+                        const exp_dc = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_c, {}, a)).?;
+                        try t.expectEqual(exp_dc, readOutAt(Rule.Out, dc.column, i));
+                        const exp_dp = (try Rule.call(bound_res.ctx, dvals[codes[i]], r_plain[i], {}, a)).?;
+                        try t.expectEqual(exp_dp, readOutAt(Rule.Out, dp.column, i));
+                    }
+                    break;
+                }
+                if (exercised) break;
+            }
         }
         try t.expect(exercised);
     }
+}
+
+test "eval_table: empty keep mask skips constant-only faults and optional rules keep private validity" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. Constant `1 // 0` on an empty `keep` mask must NOT fault.
+    const div_rule = bindBinOp(.intdiv, .{ .meaning = c.Meaning.int64 }, .{ .meaning = c.Meaning.int64 }).?;
+    const empty_keep = [_]u64{0};
+    const skipped = try evalTileRule(div_rule, a, .{ .{ .int_const = 1 }, .{ .int_const = 0 }, .null_const }, 16, &empty_keep);
+    try t.expectEqual(Val.null_const, skipped);
+    // With a kept row, `1 // 0` must still fault.
+    const one_keep = [_]u64{1};
+    try t.expectError(error.DivisionByZero, evalTileRule(div_rule, a, .{ .{ .int_const = 1 }, .{ .int_const = 0 }, .null_const }, 16, &one_keep));
+
+    // 2. Optional `?Out` rule + scratch allocator: private validity (never mutates input valid) and clears repeated NULL dict hits.
+    const OptRule = rule(
+        .int,
+        .{ .func = .cast_i64 },
+        struct {
+            fn b(_: Operand) ?BindResult(void) {
+                return .{ .meaning = c.Meaning.int64, .ctx = {} };
+            }
+        }.b,
+        struct {
+            fn k(_: void, s: c.Text, scratch: std.mem.Allocator) anyerror!?i64 {
+                const dup = try scratch.dupe(u8, s);
+                defer scratch.free(dup);
+                return std.fmt.parseInt(i64, dup, 10) catch null;
+            }
+        }.k,
+        .{ .scalar_only = .variable_bytes },
+        null,
+    );
+
+    // Dictionary with repeated bad code (code 1 = "bad") at rows 1, 3, 5; input valid is all 1s.
+    var in_valid = [_]u64{0b111111};
+    const dvals = [_]c.Text{ "42", "bad", "99" };
+    const codes = [_]u32{ 0, 1, 2, 1, 0, 1 };
+    const d_col: c.Column = .{
+        .valid = &in_valid,
+        .data = .{ .dictionary = .{ .values = .{ .bytes = &dvals }, .codes = &codes } },
+    };
+    const res = try evalRuleTile(OptRule, {}, a, .{ .{ .column = d_col }, .null_const, .null_const }, 6, &.{});
+    // Input validity must be completely untouched.
+    try t.expectEqual(@as(u64, 0b111111), in_valid[0]);
+    // Output validity must clear ALL THREE occurrences of code 1 (rows 1, 3, 5) while keeping 0, 2, 4.
+    try t.expect(c.isSet(res.column.valid, 0));
+    try t.expect(!c.isSet(res.column.valid, 1));
+    try t.expect(c.isSet(res.column.valid, 2));
+    try t.expect(!c.isSet(res.column.valid, 3));
+    try t.expect(c.isSet(res.column.valid, 4));
+    try t.expect(!c.isSet(res.column.valid, 5));
+    try t.expectEqual(@as(i64, 42), readOutAt(i64, res.column, 0));
+    try t.expectEqual(@as(i64, 99), readOutAt(i64, res.column, 2));
+    try t.expectEqual(@as(i64, 42), readOutAt(i64, res.column, 4));
 }

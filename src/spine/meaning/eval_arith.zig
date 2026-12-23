@@ -164,6 +164,7 @@ fn evalScalarRow(
                     .double => |v| .{ .double = -v },
                     .int => |v| .{ .double = -@as(f64, @floatFromInt(v)) },
                     .wide => |v| .{ .double = -@as(f64, @floatFromInt(v)) },
+                    .boolean, .bytes => error.UnsupportedType,
                 };
             }
             const lv = try evalScalarRow(b.left.*, reads, read_meanings, tile, row);
@@ -172,7 +173,7 @@ fn evalScalarRow(
             const l_op = exprOperand(b.left.*, read_meanings) orelse return error.UnsupportedType;
             const r_op = exprOperand(b.right.*, read_meanings) orelse return error.UnsupportedType;
             const bound = eval_table.bindBinOp(b.op, l_op, r_op) orelse return error.UnsupportedType;
-            return eval_table.evalScalarBin(bound, lv, rv);
+            return eval_table.evalScalarRule(bound, .{ lv, rv, .null_ }, std.heap.page_allocator);
         },
         else => return error.UnsupportedType,
     }
@@ -224,6 +225,7 @@ fn evalVal(
                     .int_const => |v| .{ .double_const = -@as(f64, @floatFromInt(v)) },
                     .wide_const => |v| .{ .double_const = -@as(f64, @floatFromInt(v)) },
                     .column => |col| .{ .column = try evalDoubleNeg(a, col, tile.len, keep) },
+                    .bool_const, .bytes_const => return error.UnsupportedType,
                     .null_const => unreachable,
                 };
             }
@@ -233,7 +235,7 @@ fn evalVal(
             const l_op = exprOperand(b.left.*, read_meanings) orelse return error.UnsupportedType;
             const r_op = exprOperand(b.right.*, read_meanings) orelse return error.UnsupportedType;
             const bound = eval_table.bindBinOp(b.op, l_op, r_op) orelse return error.UnsupportedType;
-            return eval_table.evalTileBin(bound, a, lv, rv, tile.len, keep);
+            return eval_table.evalTileRule(bound, a, .{ lv, rv, .null_const }, tile.len, keep);
         },
         else => return error.UnsupportedType,
     }
@@ -299,6 +301,16 @@ fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.C
             const out = try a.alloc(f64, len);
             @memset(out, v);
             return .{ .data = .{ .double = out } };
+        },
+        .bool_const => |v| {
+            const out = try a.alloc(bool, len);
+            @memset(out, v);
+            return .{ .data = .{ .boolean = out } };
+        },
+        .bytes_const => |v| {
+            const out = try a.alloc(c.Text, len);
+            @memset(out, v);
+            return .{ .data = .{ .bytes = out } };
         },
     }
 }
@@ -525,7 +537,7 @@ pub fn evalExprNullCheck(
         .null_const => {
             if (m.is_not) @memset(mask, 0);
         },
-        .int_const, .wide_const, .double_const => {
+        .bool_const, .int_const, .wide_const, .double_const, .bytes_const => {
             if (!m.is_not) @memset(mask, 0);
         },
         .column => |col| {

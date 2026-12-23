@@ -3,6 +3,9 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const stats = @import("../../core/parquet/statistics.zig");
+const frame = @import("../../core/parquet/frame.zig");
+const prune = @import("../../core/filter/prune.zig");
+const Filter = @import("../../core/filter/ast.zig").Filter;
 const decode = @import("../../core/consumer/column.zig");
 const fast = @import("../../core/writer/fastpath.zig");
 const A = std.mem.Allocator;
@@ -51,20 +54,56 @@ pub const Group = struct {
         };
     }
 
-    pub fn offer(g: Group, a: A, plan: C.ReadPlan, buf: []const u8, ordinal: usize, from: usize, cut: C.Feedback) !C.Offer {
+    // Skipping needs only disjoint bounds. Bypassing the filter needs the
+    // existing full-match proof, including a known zero null count.
+    fn covers(g: Group, key: ?C.Id, fb: C.Feedback) bool {
+        if (fb.membership != null or fb.text_keys != null) return false;
+        if (fb.lower == null and fb.upper == null) return true;
+        const id = key orelse return false;
+        if (id >= g.rg.columns.items.len) return false;
+        const cm = g.rg.columns.items[id].meta_data orelse return false;
+        switch (cm.type) {
+            inline .INT32, .INT64 => |ty| {
+                const T = if (ty == .INT32) i32 else i64;
+                const tag = if (ty == .INT32) "int32" else "int64";
+                if (fb.lower) |lo| {
+                    const v = std.math.cast(T, @max(lo, std.math.minInt(T))) orelse return false;
+                    const f = @unionInit(Filter, tag, .{ .col_idx = id, .op = .GtEq, .value = v });
+                    if (prune.pruneRowGroup(g.rg, f, g.meta) != .always_match) return false;
+                }
+                if (fb.upper) |hi| {
+                    const v = std.math.cast(T, @min(hi, std.math.maxInt(T))) orelse return false;
+                    const f = @unionInit(Filter, tag, .{ .col_idx = id, .op = .LtEq, .value = v });
+                    if (prune.pruneRowGroup(g.rg, f, g.meta) != .always_match) return false;
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    pub fn offer(
+        g: Group,
+        a: A,
+        plan: C.ReadPlan,
+        buf: []const u8,
+        ordinal: usize,
+        from: usize,
+        initial: C.Feedback,
+        fb: C.Feedback,
+    ) !C.Offer {
         const n: usize = @intCast(g.rg.num_rows);
         if (from >= n) return error.BadCursor;
-        if (plan.mode == .raw) {
-            if (from != 0) return error.BadCursor;
-            const desc = try a.create(Group);
-            desc.* = g;
+        if (plan.mode == .raw and from == 0 and g.covers(plan.key, initial) and g.covers(plan.key, fb)) {
+            const desc = try a.create(frame.RawRowGroup);
+            desc.* = .{ .meta = g.meta, .rg = g.rg, .byte_origin = g.bytes.start };
             const chunks = try a.alloc([]const u8, g.rg.columns.items.len);
             for (chunks, g.rg.columns.items) |*dst, col| {
                 const cm = col.meta_data orelse return error.BadMetadata;
                 const span = fast.chunkRange(&cm, g.bytes.start + buf.len) orelse return error.BadRange;
                 dst.* = buf[span.start - g.bytes.start ..][0..span.len];
             }
-            return .{ .frame = .{ .format = "parquet", .metadata = desc, .bytes = buf, .chunks = chunks, .ordinal = ordinal, .rows = n } };
+            return .{ .frame = .{ .format = frame.format, .metadata = desc, .bytes = buf, .chunks = chunks, .ordinal = ordinal, .rows = n } };
         }
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (cols, plan.columns) |*out, id| {
@@ -83,6 +122,7 @@ pub const Group = struct {
             }
         }
         var tile = C.Tile{ .columns = cols, .len = n - from, .first = from };
+        const cut = if (fb.text_keys != null) fb else initial;
         if (cut.text_keys) |keys| {
             const key = plan.key orelse return error.BadColumn;
             const i = std.mem.indexOfScalar(C.Id, plan.columns, key) orelse return error.BadColumn;

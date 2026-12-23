@@ -90,3 +90,65 @@ test "spine read: describe sorted files and reject incompatible schemas" {
     try t.expectError(error.UnsupportedColumn, read.describe(null, a, "ci/fixtures/parquet/decimal_exact.parquet"));
     try t.expectError(error.NoFiles, read.describe(null, a, "ci/fixtures/parquet/missing*.parquet"));
 }
+
+test "spine read: raw bounds prove the full group, decode a boundary, skip a miss" {
+    const frame = @import("../../core/parquet/frame.zig");
+    const fast = @import("../../core/writer/fastpath.zig");
+    const src = C.Source{ .name = file, .schema = &.{} };
+    const plan = C.ReadPlan{ .source = 0, .columns = &.{1}, .key = 1, .mode = .raw };
+    const r = try read.open(null, lease, src, plan, 1, .{ .lower = 1, .upper = 3 });
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0, 0));
+    const f = (try r.nextTile(0, .{})).?.frame;
+    try t.expectEqualStrings(frame.format, f.format);
+    const desc: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata.?));
+    try t.expect(desc.rg == &desc.meta.row_groups.items[0]);
+    try t.expectEqual(2, f.chunks.len);
+    for (f.chunks, desc.rg.columns.items) |chunk, col| {
+        const cm = col.meta_data.?;
+        const span = fast.chunkRange(&cm, desc.byte_origin + f.bytes.len).?;
+        try t.expectEqual(span.len, chunk.len);
+        try t.expect(chunk.ptr == f.bytes.ptr + (span.start - desc.byte_origin));
+    }
+    try t.expect(try r.nextTile(0, .{}) == null);
+    try t.expect(try r.segment(0, 1, 0));
+    try t.expect(try r.nextTile(0, .{}) == null);
+
+    const boundary = try read.open(null, lease, src, plan, 1, .{ .lower = 2 });
+    defer boundary.deinit();
+    defer boundary.close();
+    try t.expect(try boundary.segment(0, 0, 0));
+    const x = (try boundary.nextTile(0, .{})).?.tile;
+    try t.expectEqual(1, x.columns.len);
+    try t.expectEqualSlices(i64, &.{ 1, 2, 3 }, x.columns[0].data.int);
+}
+
+test "spine read: a NULL prevents raw copy even inside the widest integer bounds" {
+    const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
+    const plan = C.ReadPlan{ .source = 0, .columns = &.{0}, .key = 0, .mode = .raw };
+    const r = try read.open(null, lease, src, plan, 1, .{ .lower = std.math.minInt(i64) });
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0, 0));
+    const x = (try r.nextTile(0, .{})).?.tile;
+    try t.expectEqual(0, x.columns[0].valid[0] & 1);
+}
+
+test "spine read: local count uses only footer or CSV record boundaries" {
+    const fields: C.Schema = &.{ .{ .name = "s", .ty = .text }, .{ .name = "i", .ty = .int } };
+    const csv_fields: [8]C.Field = @splat(fields[1]);
+    for ([_]C.Source{
+        .{ .name = file, .schema = fields },
+        .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = &csv_fields },
+    }, [_]usize{ 2, 9 }) |src, expected| {
+        const r = try read.open(null, lease, src, .{ .source = 0, .columns = &.{} }, 1, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expect(try r.segment(0, 0, 1));
+        const x = (try r.nextTile(0, .{})).?.tile;
+        try t.expectEqual(0, x.columns.len);
+        try t.expectEqual(1, x.first);
+        try t.expectEqual(expected, x.len);
+    }
+}

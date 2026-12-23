@@ -62,7 +62,7 @@ const Local = struct {
         if (w.from == g.rg.num_rows or g.skip(r.plan.key, r.initial) or g.skip(r.plan.key, fb)) return null;
         try p.file.map.intact(p.file.path);
         const bytes = p.file.map.bytes[g.bytes.start..][0..g.bytes.len];
-        return try g.offer(w.scratch.allocator(), r.plan, bytes, w.n, w.from, if (fb.text_keys != null) fb else r.initial);
+        return try g.offer(w.scratch.allocator(), r.plan, bytes, w.n, w.from, r.initial, fb);
     }
     fn pause(ctx: *anyopaque, on: bool) void {
         get(ctx).paused.store(on, .release);

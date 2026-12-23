@@ -233,7 +233,7 @@ const State = struct {
                 w.borrowed = true;
                 r.lock.unlock(io);
                 defer r.lock.lockUncancelable(io);
-                return try p.group.offer(w.scratch.allocator(), r.plan, p.bytes, n, w.from, if (fb.text_keys != null) fb else r.initial);
+                return try p.group.offer(w.scratch.allocator(), r.plan, p.bytes, n, w.from, r.initial, fb);
             }
             if (r.claim(w.n)) |job| {
                 r.transfer(job);

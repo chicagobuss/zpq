@@ -1,7 +1,7 @@
 //! Bind the input once. No worker or plan carries a format-specific type.
 const C = @import("contract.zig");
 const local = @import("read/local.zig");
-pub const ParquetFrame = @import("read/parquet.zig").Group;
+pub const ParquetFrame = @import("../core/parquet/frame.zig").RawRowGroup;
 
 pub const Transport = @import("read/remote.zig").Transport;
 pub const open: C.Open = dispatch;

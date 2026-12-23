@@ -41,6 +41,8 @@ pub const Batch = struct {
     pub fn offer(b: Batch, a: A, plan: C.ReadPlan, from: usize) !C.Offer {
         if (plan.mode == .raw) return error.UnsupportedFormat;
         const n = b.rows - from;
+        // split already framed and counted every record, including quoted newlines.
+        if (plan.columns.len == 0) return .{ .tile = .{ .columns = &.{}, .first = from, .len = n } };
         const cols = try a.alloc(C.Column, plan.columns.len);
         for (plan.columns, cols) |id, *col| {
             if (id >= b.schema.len) return error.BadColumn;

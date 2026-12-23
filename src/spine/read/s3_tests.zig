@@ -121,3 +121,27 @@ test "spine read: driver pauses S3 with one segment of credit, joins pumps and r
         try t.expectEqual(4000, total);
     }
 }
+
+test "spine read: empty projection counts S3 rows with no data GET" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var p = plan(8);
+    p.columns = &.{};
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, source, p, 1, .{});
+    defer r.deinit();
+    defer r.close();
+    const before = f.server.gets;
+    try t.expectEqual(2, before); // trailer and footer
+    r.pump();
+    var rows: usize = 0;
+    for (0..8) |i| {
+        try t.expect(try r.segment(0, i, 0));
+        const x = (try r.nextTile(0, .{})).?.tile;
+        try t.expectEqual(0, x.columns.len);
+        rows += x.len;
+        try t.expect(try r.nextTile(0, .{}) == null);
+    }
+    try t.expectEqual(4000, rows);
+    try t.expectEqual(before, f.server.gets);
+}

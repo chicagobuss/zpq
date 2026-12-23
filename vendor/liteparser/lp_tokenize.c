@@ -137,9 +137,9 @@ static const unsigned char aiClass[] = {
 /* 2x */    7, 15,  8,  5,  4, 22, 24,  8, 17, 18, 21, 20, 23, 11, 26, 16,
 /* 3x */    3,  3,  3,  3,  3,  3,  3,  3,  3,  3,  5, 19, 12, 14, 13,  6,
 /* 4x */    5,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
-/* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2,  9, 28, 28, 28,  2,
+/* 5x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  1,  2,  9, 28, 28, 28,  2,
 /* 6x */    8,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,  1,
-/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  2,  2, 28, 10, 28, 25, 28,
+/* 7x */    1,  1,  1,  1,  1,  1,  1,  1,  0,  1,  2, 28, 10, 28, 25, 28,
 /* 8x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
 /* 9x */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
 /* Ax */   27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27, 27,
@@ -187,6 +187,8 @@ static const LpKeyword lp_keywords[] = {
     { "CASCADE",           7,  TK_CASCADE },
     { "CASE",              4,  TK_CASE },
     { "CAST",              4,  TK_CAST },
+    { "CENTURIES",         9,  TK_INTERVAL_UNIT },
+    { "CENTURY",           7,  TK_INTERVAL_UNIT },
     { "CHECK",             5,  TK_CHECK },
     { "COLLATE",           7,  TK_COLLATE },
     { "COLUMN",            6,  TK_COLUMNKW },
@@ -200,6 +202,11 @@ static const LpKeyword lp_keywords[] = {
     { "CURRENT_TIME",     12,  TK_CTIME_KW },
     { "CURRENT_TIMESTAMP",17,  TK_CTIME_KW },
     { "DATABASE",          8,  TK_DATABASE },
+    { "DATE",              4,  TK_TYPED_LIT },
+    { "DAY",               3,  TK_INTERVAL_UNIT },
+    { "DAYS",              4,  TK_INTERVAL_UNIT },
+    { "DECADE",            6,  TK_INTERVAL_UNIT },
+    { "DECADES",           7,  TK_INTERVAL_UNIT },
     { "DEFAULT",           7,  TK_DEFAULT },
     { "DEFERRABLE",       10,  TK_DEFERRABLE },
     { "DEFERRED",          8,  TK_DEFERRED },
@@ -232,6 +239,8 @@ static const LpKeyword lp_keywords[] = {
     { "GROUP",             5,  TK_GROUP },
     { "GROUPS",            6,  TK_GROUPS },
     { "HAVING",            6,  TK_HAVING },
+    { "HOUR",              4,  TK_INTERVAL_UNIT },
+    { "HOURS",             5,  TK_INTERVAL_UNIT },
     { "IF",                2,  TK_IF },
     { "IGNORE",            6,  TK_IGNORE },
     { "IMMEDIATE",         9,  TK_IMMEDIATE },
@@ -243,6 +252,7 @@ static const LpKeyword lp_keywords[] = {
     { "INSERT",            6,  TK_INSERT },
     { "INSTEAD",           7,  TK_INSTEAD },
     { "INTERSECT",         9,  TK_INTERSECT },
+    { "INTERVAL",          8,  TK_INTERVAL },
     { "INTO",              4,  TK_INTO },
     { "IS",                2,  TK_IS },
     { "ISNULL",            6,  TK_ISNULL },
@@ -254,6 +264,16 @@ static const LpKeyword lp_keywords[] = {
     { "LIMIT",             5,  TK_LIMIT },
     { "MATCH",             5,  TK_MATCH },
     { "MATERIALIZED",     12,  TK_MATERIALIZED },
+    { "MICROSECOND",      11,  TK_INTERVAL_UNIT },
+    { "MICROSECONDS",     12,  TK_INTERVAL_UNIT },
+    { "MILLENNIA",         9,  TK_INTERVAL_UNIT },
+    { "MILLENNIUM",       10,  TK_INTERVAL_UNIT },
+    { "MILLISECOND",      11,  TK_INTERVAL_UNIT },
+    { "MILLISECONDS",     12,  TK_INTERVAL_UNIT },
+    { "MINUTE",            6,  TK_INTERVAL_UNIT },
+    { "MINUTES",           7,  TK_INTERVAL_UNIT },
+    { "MONTH",             5,  TK_INTERVAL_UNIT },
+    { "MONTHS",            6,  TK_INTERVAL_UNIT },
     { "NATURAL",           7,  TK_JOIN_KW },
     { "NO",                2,  TK_NO },
     { "NOT",               3,  TK_NOT },
@@ -275,6 +295,8 @@ static const LpKeyword lp_keywords[] = {
     { "PRAGMA",            6,  TK_PRAGMA },
     { "PRECEDING",         9,  TK_PRECEDING },
     { "PRIMARY",           7,  TK_PRIMARY },
+    { "QUARTER",           7,  TK_INTERVAL_UNIT },
+    { "QUARTERS",          8,  TK_INTERVAL_UNIT },
     { "QUERY",             5,  TK_QUERY },
     { "RAISE",             5,  TK_RAISE },
     { "RANGE",             5,  TK_RANGE },
@@ -292,6 +314,8 @@ static const LpKeyword lp_keywords[] = {
     { "ROW",               3,  TK_ROW },
     { "ROWS",              4,  TK_ROWS },
     { "SAVEPOINT",         9,  TK_SAVEPOINT },
+    { "SECOND",            6,  TK_INTERVAL_UNIT },
+    { "SECONDS",           7,  TK_INTERVAL_UNIT },
     { "SELECT",            6,  TK_SELECT },
     { "SET",               3,  TK_SET },
     { "SUBSTRING",         9,  TK_SUBSTRING },
@@ -300,6 +324,9 @@ static const LpKeyword lp_keywords[] = {
     { "TEMPORARY",         9,  TK_TEMP },
     { "THEN",              4,  TK_THEN },
     { "TIES",              4,  TK_TIES },
+    { "TIME",              4,  TK_TYPED_LIT },
+    { "TIMESTAMP",         9,  TK_TYPED_LIT },
+    { "TIMESTAMPTZ",      11,  TK_TYPED_LIT },
     { "TO",                2,  TK_TO },
     { "TRANSACTION",      11,  TK_TRANSACTION },
     { "TRIGGER",           7,  TK_TRIGGER },
@@ -313,12 +340,16 @@ static const LpKeyword lp_keywords[] = {
     { "VALUES",            6,  TK_VALUES },
     { "VIEW",              4,  TK_VIEW },
     { "VIRTUAL",           7,  TK_VIRTUAL },
+    { "WEEK",              4,  TK_INTERVAL_UNIT },
+    { "WEEKS",             5,  TK_INTERVAL_UNIT },
     { "WHEN",              4,  TK_WHEN },
     { "WHERE",             5,  TK_WHERE },
     { "WINDOW",            6,  TK_WINDOW },
     { "WITH",              4,  TK_WITH },
     { "WITHIN",            6,  TK_WITHIN },
     { "WITHOUT",           7,  TK_WITHOUT },
+    { "YEAR",              4,  TK_INTERVAL_UNIT },
+    { "YEARS",             5,  TK_INTERVAL_UNIT },
 };
 
 #define LP_NUM_KEYWORDS \
@@ -756,6 +787,60 @@ static int analyzeCallKeyword(const unsigned char *z, int keyword) {
 }
 
 /*
+** Raw lookahead: skips spaces and comments without collapsing TK_STRING into TK_ID.
+*/
+static int lp_peekRawToken(const unsigned char **pz) {
+    const unsigned char *z = *pz;
+    int t = 0;
+    while (*z != 0) {
+        int step = lp_get_token(z, &t);
+        if (step <= 0) return TK_ILLEGAL;
+        z += step;
+        if (t != TK_SPACE && t != TK_COMMENT) {
+            *pz = z;
+            return t;
+        }
+    }
+    *pz = z;
+    return 0;
+}
+
+/*
+** DATE, TIME, TIMESTAMP and TIMESTAMPTZ are typed literals only when not
+** preceded by `.` and followed (across spaces/comments) by a single-quoted
+** string literal. Everywhere else they stay ordinary identifiers.
+*/
+static int analyzeTypedLitKeyword(const unsigned char *z, int lastToken) {
+    if (lastToken == TK_DOT) return TK_ID;
+    return lp_peekRawToken(&z) == TK_STRING ? TK_TYPED_LIT : TK_ID;
+}
+
+/*
+** INTERVAL starts an interval expression only when not preceded by `.` and
+** followed by a string literal, or by a numeric literal or parenthesized
+** expression followed by an interval unit keyword.
+*/
+static int analyzeIntervalKeyword(const unsigned char *z, int lastToken) {
+    if (lastToken == TK_DOT) return TK_ID;
+    int t = lp_peekRawToken(&z);
+    if (t == TK_STRING) return TK_INTERVAL;
+    if (t == TK_INTEGER || t == TK_FLOAT || t == TK_QNUMBER) {
+        return lp_peekRawToken(&z) == TK_INTERVAL_UNIT ? TK_INTERVAL : TK_ID;
+    }
+    if (t == TK_LP) {
+        int depth = 1;
+        while (depth > 0) {
+            t = lp_peekRawToken(&z);
+            if (t == 0 || t == TK_ILLEGAL) return TK_ID;
+            if (t == TK_LP) depth++;
+            else if (t == TK_RP) depth--;
+        }
+        return lp_peekRawToken(&z) == TK_INTERVAL_UNIT ? TK_INTERVAL : TK_ID;
+    }
+    return TK_ID;
+}
+
+/*
 ** The IN of `position(needle IN text)` is not the IN operator: the first IN at
 ** the level of a POSITION call's own parenthesis is the token TK_POSITION_IN.
 ** Calls nest, so the levels that are such calls wait on a stack; one deeper than
@@ -871,6 +956,10 @@ static int lp_parse_internal(const char *sql, arena_t *arena,
             } else if (tokenType == TK_TRY_CAST || tokenType == TK_POSITION || tokenType == TK_EXTRACT ||
                        tokenType == TK_SUBSTRING) {
                 tokenType = analyzeCallKeyword((const unsigned char *)&z[n], tokenType);
+            } else if (tokenType == TK_TYPED_LIT) {
+                tokenType = analyzeTypedLitKeyword((const unsigned char *)&z[n], lastTokenParsed);
+            } else if (tokenType == TK_INTERVAL) {
+                tokenType = analyzeIntervalKeyword((const unsigned char *)&z[n], lastTokenParsed);
             } else if (tokenType == TK_COMMENT) {
                 advance_pos(&ctx->cur_pos, z, n);
                 z += n;

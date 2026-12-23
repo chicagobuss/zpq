@@ -242,6 +242,7 @@ typedef enum {
     LP_EXPR_LITERAL_NULL,
     LP_EXPR_LITERAL_BOOL,
     LP_EXPR_FLAG_TOKEN,
+    LP_EXPR_INTERVAL,
     LP_EXPR_COLUMN_REF,
     LP_EXPR_BINARY_OP,
     LP_EXPR_UNARY_OP,
@@ -508,6 +509,11 @@ struct LpNode {
             char         *type_name;
             int           is_try;      /* TRY_CAST: NULL where CAST would refuse */
         } cast;
+
+        struct {
+            LpNode       *amount;      /* literal STRING/INT/FLOAT or parenthesized expr */
+            char         *unit;        /* NULL for unitless `INTERVAL '1 day'`, else unit word */
+        } interval;
 
         struct {
             LpNode       *expr;

@@ -393,6 +393,22 @@ static void sql_expr_one(LpNode *node, LpBuf *out, int parent_prec) {
             lp_buf_putc(out, ')');
             break;
 
+        case LP_EXPR_INTERVAL: {
+            const LpNode *amt = node->u.interval.amount;
+            int literal = amt && (amt->kind == LP_EXPR_LITERAL_STRING ||
+                                  amt->kind == LP_EXPR_LITERAL_INT ||
+                                  amt->kind == LP_EXPR_LITERAL_FLOAT);
+            lp_buf_puts(out, "INTERVAL ");
+            if (!literal) lp_buf_putc(out, '(');
+            sql_expr(node->u.interval.amount, out, 0);
+            if (!literal) lp_buf_putc(out, ')');
+            if (node->u.interval.unit) {
+                lp_buf_putc(out, ' ');
+                lp_buf_puts(out, node->u.interval.unit);
+            }
+            break;
+        }
+
         case LP_EXPR_EXISTS:
             lp_buf_puts(out, "EXISTS (");
             sql_select_body(node->u.exists.select, out);
@@ -836,6 +852,7 @@ static void sql_column_constraint(LpNode *node, LpBuf *out) {
                             e->kind == LP_EXPR_LITERAL_NULL ||
                             e->kind == LP_EXPR_LITERAL_BOOL ||
                             e->kind == LP_EXPR_FLAG_TOKEN ||
+                            e->kind == LP_EXPR_INTERVAL ||
                             (e->kind == LP_EXPR_FUNCTION && e->u.function.is_ctime_kw) ||
                             (e->kind == LP_EXPR_UNARY_OP &&
                              (e->u.unary.op == LP_UOP_MINUS || e->u.unary.op == LP_UOP_PLUS) &&

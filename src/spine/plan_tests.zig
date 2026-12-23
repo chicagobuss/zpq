@@ -2224,3 +2224,145 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     var p_dt: Programs = .{ .arena = a, .parse = parse };
     try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
 }
+
+test "plan: native typed literals and INTERVAL parse with DuckDB rules and keep keywords usable as names" {
+    const admit = @import("meaning/admit.zig");
+    const tree = @import("meaning/tree.zig");
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. Lookahead skips spaces, newlines, and nested comments and builds CAST('...' AS <UPPER>).
+    for ([_]struct { sql: []const u8, ty: []const u8, val: []const u8, alias: ?[]const u8 }{
+        .{ .sql = "SELECT DATE /* x */ '2024-01-01' FROM t", .ty = "DATE", .val = "2024-01-01", .alias = null },
+        .{ .sql = "SELECT DATE\n -- c\n '2024-01-01' d FROM t", .ty = "DATE", .val = "2024-01-01", .alias = "d" },
+        .{ .sql = "SELECT TIMESTAMP /* /* nested */ */ '2024-01-01 10:00:00' FROM t", .ty = "TIMESTAMP", .val = "2024-01-01 10:00:00", .alias = null },
+        .{ .sql = "SELECT TIME '12:34:56' FROM t", .ty = "TIME", .val = "12:34:56", .alias = null },
+        .{ .sql = "SELECT TIMESTAMPTZ '2024-01-01 12:34:56+00' FROM t", .ty = "TIMESTAMPTZ", .val = "2024-01-01 12:34:56+00", .alias = null },
+        .{ .sql = "SELECT date'1994-01-01' AS d FROM t", .ty = "DATE", .val = "1994-01-01", .alias = "d" },
+    }) |case| {
+        const root = try admit.parseOne(a, parse, case.sql, .{});
+        const rc = tree.list(root.u.select.result_columns)[0];
+        const expr: *tree.Node = rc.u.result_column.expr;
+        try t.expectEqual(@as(lp.LpNodeKind, lp.LP_EXPR_CAST), expr.kind);
+        try t.expectEqual(@as(c_int, 0), expr.u.cast.is_try);
+        try t.expectEqualStrings(case.ty, std.mem.span(expr.u.cast.type_name));
+        const lit: *tree.Node = expr.u.cast.expr;
+        try t.expectEqual(@as(lp.LpNodeKind, lp.LP_EXPR_LITERAL_STRING), lit.kind);
+        try t.expectEqualStrings(case.val, std.mem.span(lit.u.literal.value));
+        if (case.alias) |want| {
+            try t.expect(rc.u.result_column.alias != null);
+            try t.expectEqualStrings(want, tree.unquoted(rc.u.result_column.alias));
+        } else try t.expect(rc.u.result_column.alias == null);
+    }
+
+    // 2. Dot guard: `t.date 'x'` remains a qualified column reference with alias `'x'`.
+    {
+        const root = try admit.parseOne(a, parse, "SELECT t.date 'x' FROM t", .{});
+        const rc = tree.list(root.u.select.result_columns)[0];
+        const expr: *tree.Node = rc.u.result_column.expr;
+        try t.expectEqual(@as(lp.LpNodeKind, lp.LP_EXPR_COLUMN_REF), expr.kind);
+        try t.expectEqualStrings("t", std.mem.span(expr.u.column_ref.table));
+        try t.expectEqualStrings("date", std.mem.span(expr.u.column_ref.column));
+        try t.expect(rc.u.result_column.alias != null);
+        try t.expectEqualStrings("x", tree.unquoted(rc.u.result_column.alias));
+    }
+
+    // 3. Keywords stay usable as column names, table names, function calls, and aliases (lower and upper case).
+    for ([_][]const u8{
+        "SELECT date, time, timestamp, timestamptz, interval, day, year, month, second FROM date",
+        "SELECT DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL, DAY, YEAR, MONTH, SECOND FROM INTERVAL",
+        "SELECT 1 date, 2 time, 3 timestamp, 4 timestamptz, 5 interval, 6 day, 7 year FROM time",
+        "SELECT 1 AS DATE, 2 AS TIME, 3 AS TIMESTAMP, 4 AS INTERVAL FROM timestamp",
+        "SELECT day(d), year(d), extract(day FROM d), interval - 5, interval + 5, t.interval, interval.a FROM interval",
+    }) |sql| {
+        _ = try admit.parseOne(a, parse, sql, .{});
+    }
+
+    // 4. INTERVAL forms matching DuckDB 2.0.1 (+ TPC-H Q1 `DAY (3)` precision).
+    for ([_]struct { sql: []const u8, amt_kind: lp.LpNodeKind, amt: ?[]const u8, unit: ?[]const u8, alias: ?[]const u8 }{
+        .{ .sql = "SELECT INTERVAL '1 day' d FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "1 day", .unit = null, .alias = "d" },
+        .{ .sql = "SELECT INTERVAL '1 day' AS d FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "1 day", .unit = null, .alias = "d" },
+        .{ .sql = "SELECT INTERVAL '1' day FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "1", .unit = "day", .alias = null },
+        .{ .sql = "SELECT INTERVAL '1' day d FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "1", .unit = "day", .alias = "d" },
+        .{ .sql = "SELECT INTERVAL '1' days FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "1", .unit = "days", .alias = null },
+        .{ .sql = "SELECT INTERVAL '90' day (3) FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "90", .unit = "day", .alias = null },
+        .{ .sql = "SELECT INTERVAL 1 day FROM t", .amt_kind = lp.LP_EXPR_LITERAL_INT, .amt = "1", .unit = "day", .alias = null },
+        .{ .sql = "SELECT INTERVAL 1 day d FROM t", .amt_kind = lp.LP_EXPR_LITERAL_INT, .amt = "1", .unit = "day", .alias = "d" },
+        .{ .sql = "SELECT INTERVAL 1.5 second FROM t", .amt_kind = lp.LP_EXPR_LITERAL_FLOAT, .amt = "1.5", .unit = "second", .alias = null },
+        .{ .sql = "SELECT INTERVAL 1_000 second FROM t", .amt_kind = lp.LP_EXPR_LITERAL_INT, .amt = "1000", .unit = "second", .alias = null },
+        .{ .sql = "SELECT INTERVAL '-1' day FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "-1", .unit = "day", .alias = null },
+        .{ .sql = "SELECT INTERVAL '+1' day FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "+1", .unit = "day", .alias = null },
+        .{ .sql = "SELECT INTERVAL '1 year 2 months 3 days' FROM t", .amt_kind = lp.LP_EXPR_LITERAL_STRING, .amt = "1 year 2 months 3 days", .unit = null, .alias = null },
+        .{ .sql = "SELECT INTERVAL (1 + 1) day FROM t", .amt_kind = lp.LP_EXPR_BINARY_OP, .amt = null, .unit = "day", .alias = null },
+    }) |case| {
+        const root = try admit.parseOne(a, parse, case.sql, .{});
+        const rc = tree.list(root.u.select.result_columns)[0];
+        const expr: *tree.Node = rc.u.result_column.expr;
+        try t.expectEqual(@as(lp.LpNodeKind, lp.LP_EXPR_INTERVAL), expr.kind);
+        const amt: *tree.Node = expr.u.interval.amount;
+        try t.expectEqual(case.amt_kind, amt.kind);
+        if (case.amt) |want_amt| try t.expectEqualStrings(want_amt, std.mem.span(amt.u.literal.value));
+        if (case.unit) |want_unit| {
+            try t.expect(expr.u.interval.unit != null);
+            try t.expectEqualStrings(want_unit, std.mem.span(expr.u.interval.unit));
+        } else try t.expect(expr.u.interval.unit == null);
+        if (case.alias) |want_alias| {
+            try t.expect(rc.u.result_column.alias != null);
+            try t.expectEqualStrings(want_alias, tree.unquoted(rc.u.result_column.alias));
+        } else try t.expect(rc.u.result_column.alias == null);
+    }
+
+    // 5. Spine binds native typed literals and INTERVAL arithmetic directly, with no text rewrite pass.
+    const Lit = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+            .{ .name = "d", .meaning = .date, .nullable = true },
+            .{ .name = "ts_u", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "lit")) return .{ .name = "lit", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+    for ([_][]const u8{
+        "SELECT id FROM lit WHERE d <= DATE '1998-09-02'",
+        "SELECT id FROM lit WHERE d < DATE '1994-01-01' + INTERVAL '1' YEAR",
+        "SELECT id FROM lit WHERE d <= date '1998-12-01' - interval '90' day (3)",
+        "SELECT id FROM lit WHERE d < DATE '2020-03-31' - INTERVAL '1' MONTH + INTERVAL '1' DAY",
+        "SELECT id FROM lit WHERE ts_u >= TIMESTAMP '2020-01-01 00:00:00' - INTERVAL '1.5' SECOND",
+        "SELECT id FROM lit WHERE d BETWEEN DATE '2020-03-01' AND DATE '2020-03-01' + INTERVAL '3' MONTH",
+        "SELECT CASE WHEN d < DATE '2020-06-01' THEN 1 ELSE 0 END AS bucket FROM lit",
+        "SELECT DATE '1994-01-01' + INTERVAL '1' YEAR AS next_yr FROM lit",
+        "SELECT id FROM lit WHERE d >= DATE /* comment */ '1994-01-01' AND d < DATE '1994-01-01' + INTERVAL 1 YEAR",
+    }) |sql| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        _ = try bind.bind(a, &p, .{ .describe = Lit.desc }, sql, .{});
+    }
+
+    // 6. Invalid literals, unsupported interval uses, and TIME/TIMESTAMPTZ literals refuse cleanly (never mis-lowered).
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-13-01'", .err = error.BadValue },
+        .{ .sql = "SELECT id FROM lit WHERE ts_u < TIMESTAMP '2020-01-01 25:00:00'", .err = error.BadValue },
+        .{ .sql = "SELECT id FROM lit WHERE d < DATE '9999-12-31' + INTERVAL '2000000' YEAR", .err = error.BadValue },
+        .{ .sql = "SELECT id FROM lit WHERE ts_u > INTERVAL '1' DAY", .err = error.IntervalNotSupported },
+        .{ .sql = "SELECT id FROM lit WHERE d < d + INTERVAL '1' DAY", .err = error.IntervalNotSupported },
+        .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-01-01' + INTERVAL '1.5' DAY", .err = error.BadInterval },
+        .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-01-01' + INTERVAL '5'", .err = error.BadInterval },
+        .{ .sql = "SELECT id FROM lit WHERE d < DATE '2020-01-01' + INTERVAL (1 + 1) DAY", .err = error.IntervalNotSupported },
+        .{ .sql = "SELECT INTERVAL '1' DAY AS iv FROM lit", .err = error.IntervalNotSupported },
+        .{ .sql = "SELECT TIME '12:34:56' AS x FROM lit", .err = error.UnknownFunction },
+        .{ .sql = "SELECT TIMESTAMPTZ '2024-01-01 12:34:56+00' AS x FROM lit", .err = error.UnknownFunction },
+        .{ .sql = "SELECT id FROM lit WHERE d = TIME '12:34:56'", .err = error.BadValue },
+        .{ .sql = "SELECT id FROM lit WHERE ts_u = TIMESTAMPTZ '2024-01-01 12:34:56+00'", .err = error.BadValue },
+        .{ .sql = "SELECT INTERVAL '1 day' year AS iv FROM lit", .err = error.BadInterval },
+    }) |case| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        try t.expectError(case.err, bind.bind(a, &p, .{ .describe = Lit.desc }, case.sql, .{}));
+    }
+}

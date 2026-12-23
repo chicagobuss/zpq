@@ -388,15 +388,15 @@ const Unit = enum { months, days, micros };
 /// An interval unit's size in `Unit`s; null for a word that is no unit.
 fn unitSize(word: []const u8) ?struct { unit: Unit, size: i64 } {
     const names = [_]struct { []const u8, Unit, i64 }{
-        .{ "millennium", .months, 12_000 },    .{ "millennia", .months, 12_000 },     .{ "century", .months, 1_200 },
-        .{ "centuries", .months, 1_200 },      .{ "decade", .months, 120 },           .{ "decades", .months, 120 },
-        .{ "year", .months, 12 },              .{ "years", .months, 12 },             .{ "quarter", .months, 3 },
-        .{ "quarters", .months, 3 },           .{ "month", .months, 1 },              .{ "months", .months, 1 },
-        .{ "week", .days, 7 },                 .{ "weeks", .days, 7 },                .{ "day", .days, 1 },
-        .{ "days", .days, 1 },                 .{ "hour", .micros, 3_600_000_000 },   .{ "hours", .micros, 3_600_000_000 },
-        .{ "minute", .micros, 60_000_000 },    .{ "minutes", .micros, 60_000_000 },   .{ "second", .micros, 1_000_000 },
-        .{ "seconds", .micros, 1_000_000 },    .{ "millisecond", .micros, 1_000 },    .{ "milliseconds", .micros, 1_000 },
-        .{ "microsecond", .micros, 1 },        .{ "microseconds", .micros, 1 },
+        .{ "millennium", .months, 12_000 }, .{ "millennia", .months, 12_000 },   .{ "century", .months, 1_200 },
+        .{ "centuries", .months, 1_200 },   .{ "decade", .months, 120 },         .{ "decades", .months, 120 },
+        .{ "year", .months, 12 },           .{ "years", .months, 12 },           .{ "quarter", .months, 3 },
+        .{ "quarters", .months, 3 },        .{ "month", .months, 1 },            .{ "months", .months, 1 },
+        .{ "week", .days, 7 },              .{ "weeks", .days, 7 },              .{ "day", .days, 1 },
+        .{ "days", .days, 1 },              .{ "hour", .micros, 3_600_000_000 }, .{ "hours", .micros, 3_600_000_000 },
+        .{ "minute", .micros, 60_000_000 }, .{ "minutes", .micros, 60_000_000 }, .{ "second", .micros, 1_000_000 },
+        .{ "seconds", .micros, 1_000_000 }, .{ "millisecond", .micros, 1_000 },  .{ "milliseconds", .micros, 1_000 },
+        .{ "microsecond", .micros, 1 },     .{ "microseconds", .micros, 1 },
     };
     for (names) |n| if (std.ascii.eqlIgnoreCase(word, n[0])) return .{ .unit = n[1], .size = n[2] };
     return null;
@@ -444,6 +444,28 @@ fn intervalRange(report: *Report, number: []const u8, unit_word: []const u8) err
 
 const Parsed = struct { iv: Interval, end: usize };
 
+/// Parse an interval literal from its AST amount text and optional unit word.
+/// When `unit_word` is non-null, `text` must be a single numeric amount (e.g. `INTERVAL '90' DAY` or `INTERVAL 1 DAY`).
+/// When `unit_word` is null, `text` must hold one or more `<number> <unit>` pairs (e.g. `INTERVAL '1 year 2 months'`).
+pub fn parseInterval(text: []const u8, unit_word: ?[]const u8, report: *Report) Error!Interval {
+    const body = std.mem.trim(u8, text, " \t\r\n");
+    if (unit_word) |u| return intervalOf(body, u, report);
+    if (std.mem.indexOfAny(u8, body, " \t\r\n") == null) {
+        report.set("INTERVAL '{s}' needs a unit (DAY, MONTH, ...)", .{body});
+        return error.BadInterval;
+    }
+    var iv: Interval = .{};
+    var it = std.mem.tokenizeAny(u8, body, " \t\r\n");
+    while (it.next()) |number| {
+        const pair_unit = it.next() orelse {
+            report.set("INTERVAL '{s}' has a number with no unit", .{body});
+            return error.BadInterval;
+        };
+        iv = iv.plus(try intervalOf(number, pair_unit, report)) orelse return intervalRange(report, body, "");
+    }
+    return iv;
+}
+
 /// `INTERVAL '90' DAY`, `INTERVAL 90 DAY`, `INTERVAL '1 year 2 months'` (and `DAY (3)`) at `at`, or null when the
 /// word `interval` there is no interval literal (a column named `interval`).
 fn intervalAt(s: []const u8, at: usize, report: *Report) Error!?Parsed {
@@ -461,21 +483,11 @@ fn intervalAt(s: []const u8, at: usize, report: *Report) Error!?Parsed {
         if (std.mem.indexOfAny(u8, body, " \t") == null) {
             const u = skipSpace(s, j);
             const ue = wordEnd(s, u);
-            if (ue == u) {
-                report.set("INTERVAL '{s}' needs a unit (DAY, MONTH, ...)", .{body});
-                return error.BadInterval;
-            }
-            iv = try intervalOf(body, s[u..ue], report);
+            const unit_word: ?[]const u8 = if (ue == u) null else s[u..ue];
+            iv = try parseInterval(body, unit_word, report);
             j = ue;
         } else {
-            var it = std.mem.tokenizeAny(u8, body, " \t");
-            while (it.next()) |number| {
-                const unit_word = it.next() orelse {
-                    report.set("INTERVAL '{s}' has a number with no unit", .{body});
-                    return error.BadInterval;
-                };
-                iv = iv.plus(try intervalOf(number, unit_word, report)) orelse return intervalRange(report, body, "");
-            }
+            iv = try parseInterval(body, null, report);
         }
     } else if (std.ascii.isDigit(s[j]) or s[j] == '-' or s[j] == '+' or s[j] == '.') {
         var e = j + 1;

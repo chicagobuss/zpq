@@ -1960,3 +1960,50 @@ test "spine types: firstFailure resolves multi-item WHERE and SELECT failures in
     try t.expectEqual(@as(usize, 7), earliest_row);
     try t.expectEqual(error.IntegerOverflowAdd, earliest_err);
 }
+
+test "spine types: native DATE, TIMESTAMP, and INTERVAL literals filter and project without text rewrite" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const day_2024_01_01: i64 = 19723;
+    const us_per_day: i64 = 86_400_000_000;
+    const cols: C.Schema = &.{
+        .{ .name = "d", .meaning = .date },
+        .{ .name = "ts_u", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } } },
+    };
+    try writeParquetFile(a, tmp.dir, "lit.parquet", cols, .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ day_2024_01_01, day_2024_01_01 + 1, day_2024_01_01 + 31 } } },
+            .{ .data = .{ .int = &.{
+                day_2024_01_01 * us_per_day,
+                (day_2024_01_01 + 1) * us_per_day - 1_000_000,
+                (day_2024_01_01 + 31) * us_per_day,
+            } } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "lit.parquet", a);
+    defer a.free(path);
+
+    const q1 = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d <= DATE '2024-01-02'", .{path});
+    try t.expectEqualStrings("{\"n\":2}\n", try runJsonl(a, q1, 2));
+
+    const q2 = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d < DATE '2024-01-01' + INTERVAL '1' DAY", .{path});
+    try t.expectEqualStrings("{\"n\":1}\n", try runJsonl(a, q2, 2));
+
+    const q3 = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d <= date '2024-04-01' - interval '90' day (3)", .{path});
+    try t.expectEqualStrings("{\"n\":2}\n", try runJsonl(a, q3, 2));
+
+    const q4 = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE ts_u >= TIMESTAMP '2024-01-02 00:00:00' - INTERVAL '1.5' SECOND", .{path});
+    try t.expectEqualStrings("{\"n\":2}\n", try runJsonl(a, q4, 2));
+
+    const q5 = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}' WHERE d < DATE '2024-03-31' - INTERVAL '1' MONTH + INTERVAL '1' DAY", .{path});
+    try t.expectEqualStrings("{\"n\":3}\n", try runJsonl(a, q5, 2));
+
+    const q6 = try std.fmt.allocPrint(a, "SELECT DATE '1994-01-01' + INTERVAL '1' YEAR AS next_yr FROM '{s}' LIMIT 1", .{path});
+    try t.expectEqualStrings("{\"next_yr\":788918400000000}\n", try runJsonl(a, q6, 1));
+}

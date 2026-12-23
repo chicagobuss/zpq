@@ -540,6 +540,28 @@ LpNode *lp_make_try_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name) 
     return n;
 }
 
+LpNode *lp_make_typed_literal(LpParseContext *ctx, LpToken *type_kw, LpToken *str_tok) {
+    LpNode *lit = lp_make_literal_string(ctx, str_tok);
+    LpNode *n = lp_make_cast(ctx, lit, type_kw);
+    if (!n) return NULL;
+    node_pos_tok(n, type_kw);
+    if (n->u.cast.type_name) {
+        for (char *p = n->u.cast.type_name; *p; p++) {
+            if (*p >= 'a' && *p <= 'z') *p = (char)(*p - ('a' - 'A'));
+        }
+    }
+    return n;
+}
+
+LpNode *lp_make_interval(LpParseContext *ctx, LpToken *kw, LpNode *amount, LpToken *unit) {
+    LpNode *n = lp_node_new(ctx, LP_EXPR_INTERVAL);
+    if (!n) return NULL;
+    node_pos_tok(n, kw);
+    n->u.interval.amount = amount;
+    n->u.interval.unit = unit ? lp_token_str(ctx, unit) : NULL;
+    return n;
+}
+
 LpNode *lp_make_named_call(LpParseContext *ctx, LpToken *at, const char *name, LpNode *a, LpNode *b, LpNode *c) {
     LpNodeList args = lp_list_new();
     lp_list_append(ctx, &args, a);
@@ -1571,6 +1593,7 @@ const char *lp_node_kind_name(LpNodeKind kind) {
         case LP_EXPR_LITERAL_NULL:   return "EXPR_LITERAL_NULL";
         case LP_EXPR_LITERAL_BOOL:   return "EXPR_LITERAL_BOOL";
         case LP_EXPR_FLAG_TOKEN:     return "EXPR_FLAG_TOKEN";
+        case LP_EXPR_INTERVAL:       return "EXPR_INTERVAL";
         case LP_EXPR_COLUMN_REF:     return "EXPR_COLUMN_REF";
         case LP_EXPR_BINARY_OP:      return "EXPR_BINARY_OP";
         case LP_EXPR_UNARY_OP:       return "EXPR_UNARY_OP";
@@ -1930,6 +1953,11 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
             NE(a->u.cast.expr, b->u.cast.expr);
             SE(a->u.cast.type_name, b->u.cast.type_name);
             if (a->u.cast.is_try != b->u.cast.is_try) return 0;
+            break;
+
+        case LP_EXPR_INTERVAL:
+            NE(a->u.interval.amount, b->u.interval.amount);
+            SE(a->u.interval.unit, b->u.interval.unit);
             break;
 
         case LP_EXPR_COLLATE:
@@ -2316,6 +2344,10 @@ static void fix_node(FixStack *s, LpNode *node) {
 
         case LP_EXPR_CAST:
             FIX_NODE(node, node->u.cast.expr);
+            break;
+
+        case LP_EXPR_INTERVAL:
+            FIX_NODE(node, node->u.interval.amount);
             break;
 
         case LP_EXPR_COLLATE:
@@ -2803,6 +2835,11 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
             n->u.cast.is_try = node->u.cast.is_try;
             break;
 
+        case LP_EXPR_INTERVAL:
+            n->u.interval.amount = CN(node->u.interval.amount);
+            n->u.interval.unit = CS(node->u.interval.unit);
+            break;
+
         case LP_EXPR_COLLATE:
             n->u.collate.expr = CN(node->u.collate.expr);
             n->u.collate.collation = CS(node->u.collate.collation);
@@ -3179,6 +3216,10 @@ static void walk_children(LpNode *node, WalkStack *s) {
 
         case LP_EXPR_CAST:
             WALK_NODE(node->u.cast.expr);
+            break;
+
+        case LP_EXPR_INTERVAL:
+            WALK_NODE(node->u.interval.amount);
             break;
 
         case LP_EXPR_COLLATE:

@@ -10,7 +10,7 @@ const filters = @import("../filter/parser.zig");
 const filter = @import("../filter/ast.zig");
 const metadata = @import("../parquet/metadata.zig");
 const lits = @import("sql_literals.zig");
-const Error = parser.Error || error{ SqlParseError, UnparseError };
+const Error = parser.Error || error{ SqlParseError, UnparseError, BadInterval, IntervalNotSupported };
 
 /// Whether `node` reads a column anywhere beneath it.
 fn readsColumn(node: *const c.LpNode) !bool {
@@ -27,6 +27,28 @@ fn readsColumn(node: *const c.LpNode) !bool {
     var visitor: c.LpVisitor = .{ .user_data = &find, .enter = Find.enter, .leave = null };
     if (c.lp_ast_walk(@constCast(node), &visitor) != 0) return error.OutOfMemory;
     return find.hit;
+}
+
+/// Whether `node` contains an `LP_EXPR_INTERVAL` anywhere beneath it (or is one).
+fn hasInterval(node: *const c.LpNode) !bool {
+    const Find = struct {
+        hit: bool = false,
+        fn enter(v: [*c]c.LpVisitor, x: [*c]c.LpNode) callconv(.c) c_int {
+            if (x.*.kind != c.LP_EXPR_INTERVAL) return 0;
+            const self: *@This() = @ptrCast(@alignCast(v.*.user_data));
+            self.hit = true;
+            return 2;
+        }
+    };
+    var find: Find = .{};
+    var visitor: c.LpVisitor = .{ .user_data = &find, .enter = Find.enter, .leave = null };
+    if (c.lp_ast_walk(@constCast(node), &visitor) != 0) return error.OutOfMemory;
+    return find.hit;
+}
+
+fn refuseIntervalUse() error{IntervalNotSupported} {
+    parser_text.diagnosticPrint("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP literal\n", .{});
+    return error.IntervalNotSupported;
 }
 
 pub const Lower = struct {
@@ -103,6 +125,40 @@ pub const Lower = struct {
         var depth = initial_depth;
         while (true) {
             if (depth > parser.MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
+            if (node.kind == c.LP_EXPR_BINARY_OP and try hasInterval(node) and !(try readsColumn(node))) {
+                const folded_val = self.constant(node) catch |err| switch (err) {
+                    error.NullConstant => null,
+                    error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| return e,
+                };
+                if (folded_val) |cv| {
+                    var result: syntax.Expr = switch (cv) {
+                        .timestamp => |m| blk: {
+                            const args = try self.arena.alloc(*const syntax.Expr, 1);
+                            const str = try self.arena.create(syntax.Expr);
+                            str.* = .{ .string = try lits.formatTimestamp(self.arena, m) };
+                            args[0] = str;
+                            break :blk .{ .call = .{ .name = "cast$timestamp", .args = args } };
+                        },
+                        .interval => return refuseIntervalUse(),
+                        else => return error.BadValue,
+                    };
+                    while (frames.items.len != 0) {
+                        const frame = &frames.items[frames.items.len - 1];
+                        if (frame.right) |right| {
+                            right.* = result;
+                            result = .{ .binary = .{ .op = frame.bin.op, .left = frame.left, .right = right } };
+                            _ = frames.pop();
+                        } else {
+                            frame.left.* = result;
+                            node = frame.bin.right orelse return error.SqlParseError;
+                            frame.right = try self.arena.create(syntax.Expr);
+                            depth = frame.depth + 1;
+                            break;
+                        }
+                    } else return result;
+                    continue;
+                }
+            }
             if (try binary(node)) |bin| {
                 const left_node = bin.left orelse return error.SqlParseError;
                 const left = try self.arena.create(syntax.Expr);
@@ -181,6 +237,13 @@ pub const Lower = struct {
                 break :blk .{ .case_ = .{ .whens = whens, .else_ = try self.nullable(cs.else_expr, depth + 1) } };
             },
             c.LP_EXPR_CAST => if (numericTarget(node.u.cast.type_name, node.u.cast.is_try != 0)) |target| try self.castCall(node, target, depth) else try self.unsupportedCast(node, depth),
+            c.LP_EXPR_INTERVAL => {
+                _ = self.constant(node) catch |err| switch (err) {
+                    error.NullConstant => {},
+                    error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| return e,
+                };
+                return refuseIntervalUse();
+            },
             else => error.UnexpectedChar,
         };
     }
@@ -420,7 +483,7 @@ pub const Lower = struct {
                 const value: *const c.LpNode = node.u.unary.operand orelse return error.BadValue;
                 if (value.kind != c.LP_EXPR_LITERAL_INT and value.kind != c.LP_EXPR_LITERAL_FLOAT) return self.folded(node);
             },
-            c.LP_EXPR_BINARY_OP, c.LP_EXPR_CAST => return self.folded(node),
+            c.LP_EXPR_BINARY_OP, c.LP_EXPR_CAST, c.LP_EXPR_INTERVAL => return self.folded(node),
             else => return error.BadValue,
         }
         const value = c.lp_ast_to_sql(@constCast(node), self.lp_arena);
@@ -463,7 +526,7 @@ pub const Lower = struct {
     /// A constant tree's value. Integers keep DuckDB's width (INTEGER, BIGINT, HUGEINT) so an overflow DuckDB would
     /// raise is refused here, not folded to a value; a number with a fraction is an exact decimal; `%` is no operator
     /// here and refuses.
-    const ConstError = error{ BadValue, NullConstant, OutOfMemory };
+    const ConstError = error{ BadValue, BadInterval, IntervalNotSupported, NullConstant, OutOfMemory };
 
     const Const = union(enum) {
         int: struct { v: i128, width: Width },
@@ -471,6 +534,7 @@ pub const Lower = struct {
         text: []const u8,
         date: lits.Moment,
         timestamp: lits.Moment,
+        interval: lits.Interval,
         /// `CAST(.. AS DECIMAL(p, s))`: the value at its scale.
         typed_dec: struct { v: lits.Dec, precision: u8 },
         /// `CAST(.. AS BIGINT)` and the other integer types, the unsigned ones too.
@@ -519,6 +583,27 @@ pub const Lower = struct {
                 },
                 c.LP_EXPR_LITERAL_STRING => {
                     value = .{ .text = std.mem.span(node.u.literal.value) };
+                    _ = waiting.pop();
+                },
+                c.LP_EXPR_INTERVAL => {
+                    const amt: *const c.LpNode = node.u.interval.amount orelse return error.BadInterval;
+                    const text = switch (amt.kind) {
+                        c.LP_EXPR_LITERAL_STRING, c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => std.mem.span(amt.u.literal.value),
+                        else => {
+                            parser_text.diagnosticPrint("sql: INTERVAL takes a literal amount; an expression is not folded\n", .{});
+                            return error.IntervalNotSupported;
+                        },
+                    };
+                    const unit: ?[]const u8 = if (node.u.interval.unit) |u| std.mem.span(u) else null;
+                    var report: lits.Report = .{};
+                    const iv = lits.parseInterval(text, unit, &report) catch |err| {
+                        if (report.len > 0) parser_text.diagnosticPrint("sql: {s}\n", .{report.text()});
+                        return switch (err) {
+                            error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| e,
+                            error.DistinctNotSupported => error.BadInterval,
+                        };
+                    };
+                    value = .{ .interval = iv };
                     _ = waiting.pop();
                 },
                 // A NULL under a cast or an operator: the comparison binds as the expression it is, at its type.
@@ -572,6 +657,7 @@ pub const Lower = struct {
             c.LP_UOP_PLUS => false,
             else => return error.BadValue,
         };
+        if (inner == .interval) return refuseIntervalUse();
         if (!negate) return switch (inner) {
             .int, .dec, .typed_int, .typed_dec, .double => inner,
             else => error.BadValue, // DuckDB's `+` takes no text, date or timestamp
@@ -593,6 +679,26 @@ pub const Lower = struct {
         // `DATE - DATE` is the BIGINT number of days between them.
         if (op == c.LP_OP_SUB and l == .date and r == .date)
             return .{ .int = .{ .v = l.date.days - r.date.days, .width = .i64 } };
+        if (l == .interval or r == .interval) {
+            const sign: i64 = if (op == c.LP_OP_ADD) 1 else if (op == c.LP_OP_SUB) -1 else return refuseIntervalUse();
+            if ((l == .date or l == .timestamp) and r == .interval) {
+                const base = if (l == .date) l.date else l.timestamp;
+                const moved = lits.addInterval(base, r.interval, sign) orelse {
+                    parser_text.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
+                    return error.BadValue;
+                };
+                return .{ .timestamp = moved };
+            }
+            if (op == c.LP_OP_ADD and l == .interval and (r == .date or r == .timestamp)) {
+                const base = if (r == .date) r.date else r.timestamp;
+                const moved = lits.addInterval(base, l.interval, 1) orelse {
+                    parser_text.diagnosticPrint("sql: the date arithmetic leaves TIMESTAMP's supported range\n", .{});
+                    return error.BadValue;
+                };
+                return .{ .timestamp = moved };
+            }
+            return refuseIntervalUse();
+        }
         if (typed(l) or typed(r)) return error.NullConstant;
         if (l == .int and r == .int) {
             const v = (switch (op) {
@@ -641,7 +747,11 @@ pub const Lower = struct {
             if (open != null) return error.BadValue;
             const at: lits.Moment = switch (child) {
                 // A TRY_CAST of text that is no time is NULL, which no literal spells.
-                .text => |t| lits.parseMoment(t, is_date) catch return if (lenient) error.NullConstant else error.BadValue,
+                .text => |t| lits.parseMoment(t, is_date) catch {
+                    if (lenient) return error.NullConstant;
+                    parser_text.diagnosticPrint("sql: invalid {s} literal '{s}'\n", .{ if (is_date) "DATE" else "TIMESTAMP", t });
+                    return error.BadValue;
+                },
                 .date, .timestamp => |m| .{ .days = m.days, .micros = if (is_date) 0 else m.micros },
                 else => return error.BadValue,
             };
@@ -707,7 +817,7 @@ pub const Lower = struct {
     fn folded(self: *Lower, node: *const c.LpNode) !?syntax.Literal {
         const value = self.constant(node) catch |err| switch (err) {
             error.NullConstant => return null,
-            error.BadValue, error.OutOfMemory => |e| return e,
+            error.BadValue, error.BadInterval, error.IntervalNotSupported, error.OutOfMemory => |e| return e,
         };
         return switch (value) {
             inline .int, .typed_int => |i| sqlIntOrNumber(try std.fmt.allocPrint(self.arena, "{d}", .{i.v})),
@@ -726,6 +836,7 @@ pub const Lower = struct {
                 "TIMESTAMP '{s}'",
                 .{try lits.formatTimestamp(self.arena, m)},
             ) },
+            .interval => return refuseIntervalUse(),
             .double => |text| .{ .sql_number = text },
             .boolean => |b| .{ .sql_bool = b },
             .text => |s| .{ .sql_string = try std.fmt.allocPrint(

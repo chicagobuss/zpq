@@ -197,6 +197,7 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
 // Token declarations for ordering
 %token ABORT ACTION AFTER ANALYZE ASC ATTACH BEFORE BEGIN BY CASCADE CAST.
 %token INTDIV.
+%token INTERVAL_UNIT.
 %token CONFLICT DATABASE DEFERRED DESC DETACH EACH END EXCLUSIVE EXPLAIN FAIL.
 %token OR AND NOT IS ISNOT MATCH LIKE_KW BETWEEN IN ISNULL NOTNULL NE EQ.
 %token GT LE LT GE ESCAPE.
@@ -216,6 +217,7 @@ columnname(A) ::= nm(A) typetoken(Y). { lp_add_column(ctx, &A, &Y); }
   GENERATED ALWAYS
   MATERIALIZED
   REINDEX RENAME CTIME_KW IF
+  INTERVAL_UNIT
   .
 %wildcard ANY.
 
@@ -1477,9 +1479,38 @@ term(A) ::= QNUMBER(X). {
   A = lp_make_qnumber(ctx, &X);
 }
 
+// DuckDB typed literals and INTERVAL expressions. The tokenizer emits TYPED_LIT and INTERVAL only when the
+// lookahead matches and the preceding token is not `.`, keeping date/time/timestamp/interval usable as names.
+term(A) ::= TYPED_LIT(T) STRING(S). {
+  A = lp_make_typed_literal(ctx, &T, &S);
+}
+
+%type interval_prec {int}
+interval_prec(A) ::= . { A = 0; }
+interval_prec(A) ::= LP INTEGER RP. { A = 1; }
+
+term(A) ::= INTERVAL(I) STRING(S). {
+  A = lp_make_interval(ctx, &I, lp_make_literal_string(ctx, &S), 0);
+}
+term(A) ::= INTERVAL(I) STRING(S) INTERVAL_UNIT(U) interval_prec. {
+  A = lp_make_interval(ctx, &I, lp_make_literal_string(ctx, &S), &U);
+}
+term(A) ::= INTERVAL(I) INTEGER(N) INTERVAL_UNIT(U) interval_prec. {
+  A = lp_make_interval(ctx, &I, lp_make_literal_int(ctx, &N), &U);
+}
+term(A) ::= INTERVAL(I) FLOAT(N) INTERVAL_UNIT(U) interval_prec. {
+  A = lp_make_interval(ctx, &I, lp_make_literal_float(ctx, &N), &U);
+}
+term(A) ::= INTERVAL(I) QNUMBER(N) INTERVAL_UNIT(U) interval_prec. {
+  A = lp_make_interval(ctx, &I, lp_make_qnumber(ctx, &N), &U);
+}
+term(A) ::= INTERVAL(I) LP expr(E) RP INTERVAL_UNIT(U) interval_prec. {
+  A = lp_make_interval(ctx, &I, E, &U);
+}
+
 // These call keywords are names where no call can follow, as in `WITH position(x) AS (...)`. Declared here, after the
 // rules that use them, so their token numbers stay among the high ones the tokenizer treats specially.
-%fallback ID TRY_CAST POSITION EXTRACT SUBSTRING.
+%fallback ID TRY_CAST POSITION EXTRACT SUBSTRING TYPED_LIT INTERVAL.
 
 // The final tokens (must be last in grammar)
 %token SPACE COMMENT ILLEGAL.

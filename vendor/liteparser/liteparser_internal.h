@@ -211,6 +211,10 @@ LpNode *lp_make_function_star(LpParseContext *ctx, LpToken *name);
 LpNode *lp_make_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name);
 /* `TRY_CAST(expr AS type)`: a cast with `is_try` set. */
 LpNode *lp_make_try_cast(LpParseContext *ctx, LpNode *expr, LpToken *type_name);
+/* `DATE '..'`, `TIME '..'`, `TIMESTAMP '..'`, `TIMESTAMPTZ '..'`: `CAST('..' AS <UPPER>)`. */
+LpNode *lp_make_typed_literal(LpParseContext *ctx, LpToken *type_kw, LpToken *str_tok);
+/* `INTERVAL <amount> [<unit>]`: native interval literal node. */
+LpNode *lp_make_interval(LpParseContext *ctx, LpToken *kw, LpNode *amount, LpToken *unit);
 /* A call named `name` (or, for NULL, written as `at`) of two or three arguments (the last may be NULL). */
 LpNode *lp_make_named_call(LpParseContext *ctx, LpToken *at, const char *name, LpNode *a, LpNode *b, LpNode *c);
 /* `left // right`: the call `"//"(left, right)`. */

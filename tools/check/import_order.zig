@@ -19,7 +19,24 @@ const rules = [_]Rule{
     // Expressions bind through `core/resolver.zig` and `core/types.zig` rather than a synthetic Parquet footer.
     .{
         &.{"spine/meaning/"},
-        &.{ contract, shapes, "spine/meaning/", "core/types.zig", "core/resolver.zig", "core/rules.zig", "core/expr/", "core/filter/", "core/diag.zig" },
+        &.{
+            contract,
+            shapes,
+            "spine/meaning/",
+            "core/types.zig",
+            "core/resolver.zig",
+            "core/rules.zig",
+            "core/expr/ast.zig",
+            "core/expr/eval.zig",
+            "core/expr/join_order.zig",
+            "core/expr/parser.zig",
+            "core/expr/parse_admit.zig",
+            "core/expr/sql_lower.zig",
+            "core/expr/sql_names.zig",
+            "core/expr/syntax.zig",
+            "core/filter/",
+            "core/diag.zig",
+        },
     },
     .{ &.{ "spine/choose.zig", "spine/explain.zig" }, &.{ contract, "spine/meaning/programs.zig" } },
     // Globs and the types of a CSV file are still worked out inside the older path: hence the last two.
@@ -43,17 +60,29 @@ const rules = [_]Rule{
     .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig" } },
 };
 
+/// Legacy text-rewriting passes that `spine/` may never depend on directly or indirectly.
+const forbidden_in_spine = [_][]const u8{
+    "core/expr/sql_literals.zig",
+    "core/expr/sql_cte.zig",
+    "core/expr/sql_setops.zig",
+    "core/expr/sql_parser.zig",
+};
+
 /// The first import in `text`, the file `path` under src/, that breaks a rule.
 pub fn broken(arena: std.mem.Allocator, path: []const u8, text: []const u8) !?[]const u8 {
     // Tests may put any two parts together.
     if (std.mem.endsWith(u8, path, "_tests.zig")) return null;
     const inside = std.mem.startsWith(u8, path, "spine/");
+    const check_lower = std.mem.eql(u8, path, "core/expr/sql_lower.zig");
     const may: []const []const u8 = for (rules) |rule| {
         if (covers(rule[0], path)) break rule[1];
     } else &.{};
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
         if (std.mem.startsWith(u8, std.mem.trimStart(u8, line, " "), "//")) continue;
+        if (check_lower and (std.mem.indexOf(u8, line, "rewrite(") != null or std.mem.indexOf(u8, line, "frameIntervals(") != null)) {
+            return "core/expr/sql_literals.zig#text-pass";
+        }
         var rest = line;
         while (std.mem.indexOf(u8, rest, "@import(\"")) |start| {
             rest = rest[start + "@import(\"".len ..];
@@ -61,6 +90,7 @@ pub fn broken(arena: std.mem.Allocator, path: []const u8, text: []const u8) !?[]
             if (!std.mem.endsWith(u8, name, ".zig") or std.mem.endsWith(u8, name, "_tests.zig")) continue;
             const target = try std.fs.path.resolvePosix(arena, &.{ std.fs.path.dirnamePosix(path) orelse "", name });
             if (inside) {
+                if (covers(&forbidden_in_spine, target)) return target;
                 if (!covers(may, target)) return target;
             } else if (std.mem.startsWith(u8, target, "spine/") and !std.mem.eql(u8, target, "spine/query.zig") and
                 !std.mem.eql(u8, path, "spine.zig")) return target;
@@ -92,4 +122,12 @@ test "imports go one way" {
     try t.expectEqual(null, try broken(arena, "zpq.zig", "pub const q = @import(\"spine/query.zig\");"));
     try t.expectEqualStrings("spine/choose.zig", (try broken(arena, "core/scan/plan.zig", "const c = @import(\"../../spine/choose.zig\");")).?);
     try t.expectEqual(null, try broken(arena, "cli/main.zig", "const s = @import(\"spine.zig\");"));
+    // Legacy text-rewriting passes are barred from every spine file and from sql_lower.zig.
+    try t.expectEqualStrings("core/expr/sql_literals.zig", (try broken(arena, "spine/meaning/admit.zig", "const l = @import(\"../../core/expr/sql_literals.zig\");")).?);
+    try t.expectEqualStrings("core/expr/sql_cte.zig", (try broken(arena, "spine/meaning/bind.zig", "const c = @import(\"../../core/expr/sql_cte.zig\");")).?);
+    try t.expectEqualStrings("core/expr/sql_setops.zig", (try broken(arena, "spine/read/describe.zig", "const s = @import(\"../../core/expr/sql_setops.zig\");")).?);
+    try t.expectEqualStrings("core/expr/sql_parser.zig", (try broken(arena, "spine/output/json.zig", "const p = @import(\"../../core/expr/sql_parser.zig\");")).?);
+    try t.expectEqualStrings("core/expr/sql_literals.zig#text-pass", (try broken(arena, "core/expr/sql_lower.zig", "const x = try lits.rewrite(a, sql, &r);")).?);
+    try t.expectEqualStrings("core/expr/sql_literals.zig#text-pass", (try broken(arena, "core/expr/sql_lower.zig", "const x = try lits.frameIntervals(a, sql, &r);")).?);
+    try t.expectEqual(null, try broken(arena, "core/expr/sql_lower.zig", "// lits.rewrite(a, sql, &r)"));
 }

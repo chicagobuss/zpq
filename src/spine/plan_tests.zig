@@ -974,11 +974,19 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
         &.{},
     };
+    // Where the footers may decide which groups there are, too little memory doesn't lead to a way that asks no footer.
+    const first: []const []const E = &.{
+        &.{ .{ .reason = .proof, .target = 1 }, .{ .reason = .capacity, .target = 2, .same_rows = true } },
+        &.{.{ .reason = .capacity, .target = 3, .same_rows = true }},
+        &.{.{ .reason = .proof, .target = 3 }},
+        &.{},
+    };
     for ([_]struct { []const u8, []const []const E }{
         .{ "SELECT a FROM t WHERE b = 'x'", usual },
         .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", usual },
         .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", quick },
         .{ "SELECT a FROM t ORDER BY a LIMIT 5", usual }, // where a best-first read stops is just as certain
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", first },
     }) |case| for ([_]choose.Settings{
         .{ .workers = 3, .memory = 1 << 20 },
         .{ .workers = 1, .memory = 1 << 20 },
@@ -1034,6 +1042,7 @@ test "plan: how much memory there is doesn't decide whether a file is read best 
         beside, // here another file is read while rows go out
         beside ++ " ORDER BY s.a",
         "SELECT d FROM t WHERE a = (SELECT a FROM t ORDER BY a LIMIT 1)",
+        "SELECT d FROM t WHERE a = (SELECT a FROM t GROUP BY a ORDER BY a LIMIT 1)",
     }) |sql| for ([_]?usize{ null, 1 << 20 }) |memory| {
         errdefer std.debug.print("in {s}\n", .{sql});
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -1426,6 +1435,88 @@ test "plan: chooser deduplicates shared totals across SUM, COUNT, AVG and picks 
     try t.expectEqualDeep(c.Answer{ .of = 4, .count = null, .as = .{ .dec_mean = .{ .shift = 0, .narrow = false } } }, gp.answers[4]);
     try t.expectEqual(@FieldType(c.Total, "keep").min_bool, gp.totals[5].keep);
     try t.expectEqual(@FieldType(c.Total, "keep").max_bytes, gp.totals[6].keep);
+}
+
+test "plan: the first groups by a key are made only once it is known which keys those are" {
+    try expect(
+        "SELECT a, b, sum(d) AS s FROM t WHERE a > 1 GROUP BY a, b ORDER BY a DESC NULLS LAST, b LIMIT 3 OFFSET 2",
+        .{ .workers = 2 },
+        \\0: t (a, b, d)
+        \\1: 0 -> where a > 1
+        \\2: 1 -> group by a, b: sum(d)
+        \\3: 2 -> select a, b, sum(d)
+        \\4: 3 -> order by a desc nulls last, b asc nulls last, limit 3, offset 2
+        \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 2 if memory runs out
+        \\  phase 0
+        \\    from [2] t (a), a > 1; largest a first; the filter asks no more than this
+        \\    [3] where a > 1
+        \\    =>    [4] group by a, only the largest 5
+        \\  phase 1
+        \\    from [0] t (a, b, d), a > 1, a only as found in [4]; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [5] group by a, b: sum(d), general loop
+        \\  phase 2, 1 worker or more, as what it reads is worth
+        \\    from [5] what it holds
+        \\    [6] select a, b, sum(d)
+        \\    =>    [7] order by a desc nulls last, b asc nulls last, limit 3, offset 2
+        \\  phase 3, 1 worker or more, as what it reads is worth
+        \\    from [7] what it holds
+        \\    =>    [8] in input order
+        \\attempt 1: 2 workers, no memory limit, then attempt 3 if memory runs out
+        \\  phase 0
+        \\    from [0] t (a, b, d), a > 1; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [2] group by a, b: sum(d), general loop
+        \\  phase 1, 1 worker or more, as what it reads is worth
+        \\    from [2] what it holds
+        \\    [3] select a, b, sum(d)
+        \\    =>    [4] order by a desc nulls last, b asc nulls last, limit 3, offset 2
+        \\  phase 2, 1 worker or more, as what it reads is worth
+        \\    from [4] what it holds
+        \\    =>    [5] in input order
+        \\attempt 2: as attempt 0 with the smallest sizes, 1 worker, no memory limit, then attempt 3 if the quick way turns out not to be allowed
+        \\attempt 3: as attempt 1 with the smallest sizes, 1 worker, no memory limit
+        \\
+        ,
+    );
+}
+
+/// Whether the plan first looks for which groups there can be: by their key, or by their count.
+fn quickLoop(sql: []const u8) !std.meta.Tag(c.GroupPlan.Loop) {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+    const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+    const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2 });
+    return for (plan.attempts[0].steps) |step| {
+        if (step.op == .group) break step.op.group.loop;
+    } else error.NoGroup;
+}
+
+test "plan: groups are left out only where nobody can tell" {
+    for ([_]struct { []const u8, std.meta.Tag(c.GroupPlan.Loop) }{
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", .first },
+        .{ "SELECT DISTINCT b FROM t ORDER BY b LIMIT 5", .first },
+        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", .candidates },
+        // The limit on how many there are, and too few values for it to be worth it.
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 4096", .first },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 4097", .general },
+        .{ "SELECT b, sum(d) AS s FROM few GROUP BY b ORDER BY b LIMIT 9", .first },
+        // The key isn't a column of the file, or others need the groups too, or some of them drop out.
+        .{ "SELECT a + 1 AS k, sum(d) AS s FROM t GROUP BY a + 1 ORDER BY k LIMIT 5", .general },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a HAVING sum(d) > 1 ORDER BY a LIMIT 5", .general },
+        .{ "SELECT a, sum(d) AS s FROM unpinned GROUP BY a ORDER BY a LIMIT 5", .general },
+        // Something could fail for a group that isn't wanted.
+        .{ "SELECT a, 1 // a AS x FROM t GROUP BY a ORDER BY a DESC LIMIT 1", .general },
+        .{ "SELECT a FROM t GROUP BY a ORDER BY a DESC, 1 // a LIMIT 1", .general },
+        .{ "SELECT a, sum(a * a) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", .general },
+        .{ "SELECT b, count(*) AS n, 1 // count(*) AS x FROM t GROUP BY b ORDER BY n DESC LIMIT 5", .general },
+    }) |case| {
+        errdefer std.debug.print("in {s}\n", .{case[0]});
+        try t.expectEqual(case[1], try quickLoop(case[0]));
+    }
 }
 
 test "plan: chooser shares DISTINCT totals, strips DISTINCT on MIN/MAX, and skips candidates on FILTER" {

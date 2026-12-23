@@ -51,9 +51,13 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     };
     for (bound.scalars) |s| p.readers[s.relation.index()] += 1;
     // The quick way if there is one, then the usual one. Then the same again with fixed sizes, where whether there is
-    // enough memory depends on nothing but the query and its files. All of these can be reached from any of the
-    // others, so a query that can be answered at some limit can be at every higher one.
-    const both = [_]?Top{ if (p.scan_all) null else p.topCounts(), null };
+    // enough memory depends on nothing but the query and its files. All of these can be reached from any of those before
+    // them, so a query that can be answered at some limit can be at every higher one.
+    //
+    // If the quick way looks for the first keys, too little memory leads from it to the same with fixed sizes and no
+    // further. It stops reading where the footers say that nothing better can follow, and with a wrong footer the usual
+    // way has another answer. How much memory there is must not decide between the two.
+    const both = [_]?Top{ if (p.scan_all) null else p.topCounts() orelse p.firstKeys(), null };
     const ways = if (both[0] == null) both[1..] else both[0..];
     var attempts: std.ArrayList(c.Attempt) = .empty;
     for ([_]bool{ false, true }) |fixed| {
@@ -71,7 +75,8 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         const quick = i % ways.len + 1 < ways.len;
         if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
         const same = i + ways.len;
-        if (i + 1 < @min(len, same)) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
+        const stays = ways.len > 1 and ways[0].?.loop == .first;
+        if (i + 1 < @min(len, same) and !stays) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where a
         // best-first read stops is no exception: the steps settle its visits in order.
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
@@ -80,8 +85,8 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     return .{ .bound = bound, .attempts = attempts.items };
 }
 
-/// The groups with the largest counts are wanted, and no others: `group` is that relation.
-const Top = struct { group: c.RelationId, wanted: usize };
+/// Only some of the groups in relation `group` are wanted, and a first look at the column of this one key says which.
+const Top = struct { group: c.RelationId, key: usize = 0, loop: c.GroupPlan.Loop };
 
 /// A column as it stands in a source, which `relation` reads.
 const Origin = struct { relation: c.RelationId, column: c.ColumnId };
@@ -154,7 +159,7 @@ const Planner = struct {
             },
             .group => |grouping| {
                 const from = try p.arms(relation.inputs[0]);
-                if (p.top) |top| if (top.group == id) try p.onlyCandidates(top, from);
+                if (p.top) |top| if (top.group == id) try p.onlyTop(top, from);
                 const loop: c.GroupPlan.Loop = if (p.canCode(id, from, grouping)) blk: {
                     for (from) |one| {
                         const target = p.stepAt(one.read);
@@ -237,7 +242,7 @@ const Planner = struct {
         return one;
     }
 
-    /// A read of the whole source `id`. While the steps above it are planned, `narrow`, `settle` and `onlyCandidates`
+    /// A read of the whole source `id`. While the steps above it are planned, `narrow`, `settle` and `onlyTop`
     /// add what it can leave out.
     fn read(p: *Planner, id: c.RelationId) !c.StepId {
         const source = p.relationAt(id).does.source;
@@ -617,23 +622,11 @@ const Planner = struct {
             if (relation.does != .sort) continue;
             const sort = relation.does.sort;
             if (sort.limit == null or sort.keys.len == 0 or sort.keys[0].direction != .desc) continue;
-            var slot = p.programs.of(sort.keys[0].expr).does.column;
-            var id = relation.inputs[0];
-            // Through the SELECT list, but not through a HAVING, which may drop large counts and let smaller ones in,
-            // and not if anyone else reads these groups.
-            while (p.readers[id.index()] == 1 and p.relationAt(id).does == .rows) : (id = p.relationAt(id).inputs[0]) {
-                const rows = p.relationAt(id).does.rows;
-                if (rows.filter != null) break;
-                if (rows.project) |proj| {
-                    const program = p.programs.of(proj[slot]);
-                    if (program.does != .column) break;
-                    slot = program.does.column;
-                }
-            }
-            if (p.relationAt(id).does != .group or p.readers[id.index()] != 1) continue;
+            const found = p.groupsBelow(relation) orelse continue;
+            const id = found.id;
             const group = p.relationAt(id).does.group;
             // A group is its keys, then its calls, so with one key the count is what stands in slot 1.
-            if (slot != 1 or group.keys.len != 1 or group.calls.len != 1) continue;
+            if (found.slot != 1 or group.keys.len != 1 or group.calls.len != 1) continue;
             if (group.calls[0].kind != .count or group.calls[0].arg != null or
                 group.calls[0].filter != null or group.calls[0].distinct) continue;
             const key = p.programs.of(group.keys[0]);
@@ -645,9 +638,79 @@ const Planner = struct {
             const wanted = sort.limit.? +| sort.offset;
             // With so few keys, counting all of them once is less work than reading twice.
             if (factsOf(source, place.column).distinct_upper) |most| if (most <= wanted *| 4) continue;
-            return .{ .group = id, .wanted = wanted };
+            return .{ .group = id, .loop = .{ .candidates = wanted } };
         }
         return null;
+    }
+
+    /// `GROUP BY ... ORDER BY key, ... LIMIT n` over one source, where the key is a column of it. The first n groups have
+    /// no more than n different keys, and those are the first n that there are.
+    fn firstKeys(p: *const Planner) ?Top {
+        for (p.bound.relations) |relation| {
+            if (relation.does != .sort) continue;
+            const sort = relation.does.sort;
+            const limit = sort.limit orelse continue;
+            const wanted = limit +| sort.offset;
+            if (sort.keys.len == 0 or wanted == 0 or wanted > most_held) continue;
+            const found = p.groupsBelow(relation) orelse continue;
+            const group = p.relationAt(found.id).does.group;
+            if (found.slot >= group.keys.len) continue;
+            const key = p.programs.of(group.keys[found.slot]);
+            if (key.does != .column) continue;
+            const place = p.origin(p.relationAt(found.id).inputs[0], key.does.column) orelse continue;
+            const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
+            if (!source.canReplayPinned() or !p.comesFrom(p.relationAt(found.id).inputs[0], place.relation)) continue;
+            if (factsOf(source, place.column).distinct_upper) |most| if (most <= wanted *| 4) continue;
+            // The groups that nobody wants aren't made, so nothing may depend on whether one of them would fail.
+            if (p.groupCanFail(group)) continue;
+            const by = sort.keys[0];
+            return .{
+                .group = found.id,
+                .key = found.slot,
+                .loop = .{ .first = .{ .wanted = wanted, .direction = by.direction, .nulls = by.nulls } },
+            };
+        }
+        return null;
+    }
+
+    /// The groups that a sort's first key comes from, and which of their columns it is. Through the SELECT list, but not
+    /// through a HAVING, which may drop some and let others in, and not if anyone else reads these groups. Null also if
+    /// anything on the way could fail for a group: whoever asks wants to leave most of them out.
+    fn groupsBelow(p: *const Planner, relation: c.Bound.Relation) ?struct { id: c.RelationId, slot: usize } {
+        const sort = relation.does.sort;
+        for (sort.keys) |key| if (p.programs.canFail(key.expr)) return null;
+        const key = p.programs.of(sort.keys[0].expr);
+        if (key.does != .column) return null;
+        var slot = key.does.column;
+        var id = relation.inputs[0];
+        while (p.readers[id.index()] == 1 and p.relationAt(id).does == .rows) : (id = p.relationAt(id).inputs[0]) {
+            const rows = p.relationAt(id).does.rows;
+            if (rows.filter != null) return null;
+            if (rows.project) |project| {
+                for (project) |program| if (p.programs.canFail(program)) return null;
+                const program = p.programs.of(project[slot]);
+                if (program.does != .column) return null;
+                slot = program.does.column;
+            }
+        }
+        return if (p.relationAt(id).does == .group and p.readers[id.index()] == 1) .{ .id = id, .slot = slot } else null;
+    }
+
+    /// Whether relation `id` is source `source`, or one step's choice of its rows.
+    fn comesFrom(p: *const Planner, id: c.RelationId, source: c.RelationId) bool {
+        const relation = p.relationAt(id);
+        return id == source or (relation.does == .rows and p.readers[id.index()] == 1 and relation.inputs[0] == source);
+    }
+
+    fn groupCanFail(p: *const Planner, group: c.Grouping) bool {
+        for (group.keys) |key| if (p.programs.canFail(key)) return true;
+        for (group.calls) |call| {
+            if (call.filter) |filter| if (p.programs.canFail(filter)) return true;
+            const arg = call.arg orelse continue;
+            // The sum of numbers this wide may not fit.
+            if (p.programs.canFail(arg) or p.programs.of(arg).field.lane() == .wide) return true;
+        }
+        return false;
     }
 
     /// The first rows by a source's column are wanted. Let the read begin where the footers promise the best values, so
@@ -698,16 +761,66 @@ const Planner = struct {
         return if (column.index() < facts.columns.len) facts.columns[column.index()] else .{};
     }
 
-    /// Read `from` once before, counting by dictionary code only, to find the keys that can be among the largest. Then
-    /// `from` itself needs only their rows.
-    fn onlyCandidates(p: *Planner, top: Top, from: []const Draft) !void {
+    /// Look at the key alone, in a read of its own before `from`, to find which groups can be among those that are
+    /// wanted. Then `from` itself needs only their rows.
+    fn onlyTop(p: *Planner, top: Top, from: []const Draft) !void {
         const group = p.relationAt(top.group);
+        const input = group.inputs[0];
         const grouping = group.does.group;
-        const first = try p.arms(group.inputs[0]);
-        for (first) |one| p.stepAt(one.read).op.read.mode = .codes;
-        const found = try p.phase(first, top.group, &.{}, .{ .group = try p.grouped(grouping, .{ .candidates = top.wanted }) });
-        for (from) |one| p.stepAt(one.read).op.read.mode = .codes;
-        try p.narrow(from, group.inputs[0], p.programs.of(grouping.keys[0]).does.column, .{ .keys_of = found });
+        const key = grouping.keys[top.key];
+        const first = try p.arms(input);
+        const plan: c.GroupPlan = switch (top.loop) {
+            .first => |loop| plan: {
+                p.bestFirst(first, input, .{
+                    .keys = &.{.{ .expr = key, .direction = loop.direction, .nulls = loop.nulls }},
+                    .limit = loop.wanted,
+                });
+                for (first) |one| {
+                    const look = &p.stepAt(one.read).op.read;
+                    look.unread = try p.unread(input, key);
+                    // It is keys that are counted, not rows.
+                    if (look.best_first) |*by| by.wanted = null;
+                }
+                break :plan .{ .keys = try p.arena.dupe(c.ProgramId, &.{key}), .totals = &.{}, .loop = top.loop };
+            },
+            else => try p.grouped(grouping, top.loop),
+        };
+        const found = try p.phase(first, top.group, &.{}, .{ .group = plan });
+        if (top.loop == .first) p.stepAt(found).schema = group.schema[top.key..][0..1];
+        if (p.programs.of(key).field.lane() == .bytes) for ([_][]const Draft{ first, from }) |drafts| {
+            for (drafts) |one| p.stepAt(one.read).op.read.mode = .codes;
+        };
+        try p.narrow(from, input, p.programs.of(key).does.column, .{ .keys_of = found });
+    }
+
+    /// The columns of a source that nobody looks at if all that is wanted of relation `id` is this one key.
+    fn unread(p: *const Planner, id: c.RelationId, key: c.ProgramId) ![]const c.ColumnId {
+        const relation = p.relationAt(id);
+        const source = if (relation.does == .source) relation else p.relationAt(relation.inputs[0]);
+        const columns = source.does.source.columns;
+        const looks = try p.arena.alloc(bool, columns.len);
+        @memset(looks, false);
+        if (relation.does == .rows) {
+            const rows = relation.does.rows;
+            if (rows.filter) |filter| for (p.programs.of(filter).reads) |slot| {
+                looks[slot] = true;
+            };
+            if (rows.project) |project| {
+                // Those that only pass a column on don't look at it.
+                for (project) |program| if (p.programs.of(program).does != .column) {
+                    for (p.programs.of(program).reads) |slot| looks[slot] = true;
+                };
+                looks[p.programs.of(project[p.programs.of(key).does.column]).does.column] = true;
+            } else looks[p.programs.of(key).does.column] = true;
+        } else looks[p.programs.of(key).does.column] = true;
+        var none: std.ArrayList(c.ColumnId) = .empty;
+        for (columns, 0..) |slot, i| {
+            const other = for (columns, looks) |one, look| {
+                if (look and one.column == slot.column) break true;
+            } else false;
+            if (!looks[i] and !other) try none.append(p.arena, slot.column);
+        }
+        return none.items;
     }
 
     /// Whether `one`, inside `depth` groups, has the columns that come `next` in the file, and in groups like there. A

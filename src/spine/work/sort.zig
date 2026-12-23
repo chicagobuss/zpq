@@ -128,10 +128,11 @@ fn countBits(mask: []const u64) usize {
 /// Filter a word-aligned chunk `[chunk_start .. chunk_start + chunk_len)` against the current `cap`-th best row
 /// across all sort keys: `lt1 | (eq1 & (lt2 | (eq2 & ...)))`. Key `ki` is skipped whenever no lane stays tied on
 /// earlier keys. On the final key, ties stay in iff `strict_pos` is false (some lane may precede `cutoff_pos`).
-fn filterChunk(
+pub fn filterChunk(
     plan_keys: []const C.SortKey,
     key_cols: []const C.Column,
-    cutoff_keys: *const rows.RowSet,
+    /// A `RowSet`, or anything else that has a `value(key, row)`.
+    cutoff_keys: anytype,
     cutoff_row: usize,
     chunk_start: usize,
     chunk_len: usize,

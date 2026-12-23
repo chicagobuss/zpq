@@ -30,21 +30,20 @@ const F = "'ci/fixtures/parquet/";
 const T = "'src/engine/rebuild/testdata/seven/";
 
 fn reached(path: shapes.Path) Reached {
-    const no_codes = "only GROUP BY gets its keys as codes";
     const no_store = "no step keeps its rows that way";
     return switch (path) {
         .group_by_key => .{ .by = .{
-            .sql = "SELECT t, sum(u) AS s FROM " ++ F ++ "census_topk.parquet' GROUP BY t ORDER BY t LIMIT 2",
+            .sql = "SELECT t, sum(u) AS s FROM " ++ F ++ "census_topk.parquet' GROUP BY t ORDER BY s, t LIMIT 2",
             .answer =
-            \\{"t":28533,"s":217854713855}
-            \\{"t":40711,"s":859957601309}
+            \\{"t":96296554,"s":49758785}
+            \\{"t":22199295,"s":50400654}
             ,
             .rows = 8000,
         } },
         .group_by_code => .{ .by = .{
-            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
             .answer =
-            \\{"k":"alpha","s":1112034}
+            \\{"k":"kappa","s":330660}
             \\{"k":"beta","s":422532}
             ,
             .rows = 12_000,
@@ -61,7 +60,7 @@ fn reached(path: shapes.Path) Reached {
             },
         } },
         .group_counted => .{ .by = .{
-            .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' GROUP BY k ORDER BY n, k LIMIT 2",
             .answer =
             \\{"k":0,"n":500}
             \\{"k":1000000007,"n":500}
@@ -69,10 +68,10 @@ fn reached(path: shapes.Path) Reached {
             .rows = 100_000,
         } },
         .group_hands_over, .group_shared_by_code => .{ .by = .{
-            .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
             .answer =
             \\{"k":0,"s":0}
-            \\{"k":1,"s":56}
+            \\{"k":1000,"s":0}
             ,
             .rows = 8000,
             .workers = 8,
@@ -143,7 +142,7 @@ fn reached(path: shapes.Path) Reached {
         } },
         .eval_tile_dict_sparse => .{ .by = .{
             .sql = "SELECT s, sum(u) AS n FROM " ++ F ++
-                "census_dictionary_review.parquet' WHERE u < 30000000000 AND s LIKE '%7' GROUP BY s ORDER BY s LIMIT 2",
+                "census_dictionary_review.parquet' WHERE u < 30000000000 AND s LIKE '%7' GROUP BY s ORDER BY n, s LIMIT 2",
             .answer =
             \\{"s":"key-000000209948877","n":209948877}
             \\{"s":"key-000003371228187","n":3371228187}
@@ -190,7 +189,23 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 2000,
         } },
-        .sort_topk_dict => .{ .not_yet = no_codes },
+        .sort_topk_dict => .{ .by = .{
+            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k ORDER BY k DESC LIMIT 2",
+            .answer =
+            \\{"k":"zeta","s":1293200}
+            \\{"k":"omega","s":778302}
+            ,
+            .rows = 8000,
+            .also = .first_keys_only,
+        } },
+        .first_keys_only => .{ .by = .{
+            .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "topn_descending.parquet' GROUP BY k ORDER BY k LIMIT 2",
+            .answer =
+            \\{"k":0,"n":1}
+            \\{"k":1,"n":1}
+            ,
+            .rows = 10_000,
+        } },
         .kept_copied, .kept_picked, .kept_checked => .{ .not_yet = no_store },
         .join_by_number, .join_passes_on => .{ .by = .{
             .sql = "SELECT count(*) AS n, sum(o.o_custkey) AS s FROM " ++ T ++ "lineitem.parquet' l JOIN " ++ T ++

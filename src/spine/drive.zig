@@ -58,10 +58,15 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     }
 }
 
-/// With a memory limit, and where no attempt could go on after rows that are out, only the last one is left: it alone
-/// can be relied on to come through if any does.
+/// With a memory limit, and where no attempt could go on after rows that are out, only one will do that has no other to
+/// go to when memory runs out. It alone can be relied on to come through if any does.
 fn whereToBegin(plan: *const c.Plan, sink: c.Sink) usize {
-    const last = plan.attempts.len - 1;
+    const last = for (plan.attempts, 0..) |one, i| {
+        const leads = for (one.edges) |edge| {
+            if (edge.reason == .capacity) break true;
+        } else false;
+        if (!leads) break i;
+    } else unreachable; // every edge leads to a later attempt
     const again = switch (sink.mode) {
         .staged => true,
         .resumable => pinned(plan.bound.sources),

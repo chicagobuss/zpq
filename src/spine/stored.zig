@@ -17,18 +17,40 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
         .lookup => |table| return .{ .set = table.key_set, .with_null = false, .seen = false },
         .groups => |groups| {
             const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
-            if (keys.data != .bytes) return error.UnsupportedPlan;
-            const present = try lease.allocator.alloc(c.Text, groups.len);
-            var n: usize = 0;
-            for (keys.data.bytes, 0..) |key, i| if (c.isSet(keys.valid, i)) {
-                present[n] = key;
-                n += 1;
-            };
-            std.mem.sortUnstable(c.Text, present[0..n], {}, c.textBefore);
-            return .{ .set = .{ .keys = .{ .bytes = present[0..n] } }, .with_null = n < groups.len, .seen = true };
+            switch (keys.data) {
+                .dictionary, .omitted => return error.UnsupportedPlan,
+                inline else => |values, lane| {
+                    const T = @TypeOf(values[0]);
+                    const present = try lease.allocator.alloc(T, groups.len);
+                    var n: usize = 0;
+                    for (values, 0..) |key, i| if (c.isSet(keys.valid, i)) {
+                        present[n] = key;
+                        n += 1;
+                    };
+                    std.mem.sortUnstable(T, present[0..n], {}, before(T));
+                    const set: c.KeySet = .{ .keys = @unionInit(c.Plain, @tagName(lane), present[0..n]) };
+                    return .{ .set = set, .with_null = n < groups.len, .seen = true };
+                },
+            }
         },
         .rows, .scalar => return error.UnsupportedPlan,
     }
+}
+
+/// The order that `KeySet.keys` has to be in. A group's key is never the other zero.
+fn before(comptime T: type) fn (void, T, T) bool {
+    return switch (T) {
+        c.Text => c.textBefore,
+        else => struct {
+            fn less(_: void, x: T, y: T) bool {
+                return switch (T) {
+                    bool => !x and y,
+                    f64 => x < y or (std.math.isNan(y) and !std.math.isNan(x)),
+                    else => x < y,
+                };
+            }
+        }.less,
+    };
 }
 
 /// How many workers it is worth to read `product` again, with rows of `schema`.

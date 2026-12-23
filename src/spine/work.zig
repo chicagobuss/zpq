@@ -10,6 +10,7 @@ fn dispatch(step: c.Step, products: []const c.Product, lease: c.Lease, workers: 
         .group => |group| switch (group.loop) {
             .general, .coded => @import("work/group.zig").start,
             .candidates => @import("work/candidates.zig").start,
+            .first => @import("work/first.zig").start,
         },
         .build => @import("work/join.zig").startBuild,
         .probe => @import("work/join.zig").startProbe,

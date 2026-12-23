@@ -104,15 +104,20 @@ pub const Explain = struct {
             .read => |read| {
                 const source = p.bound.sources[read.source.index()];
                 try e.out.print("{s} (", .{source.name});
-                for (read.columns, 0..) |slot, i| try e.out.print("{s}{s}{s}", .{
-                    if (i > 0) ", " else "",
-                    switch (slot.wants) {
-                        .value => "",
-                        .presence => "nulls of ",
-                        .group => "group of ",
-                    },
-                    source.schema[slot.column.index()].name,
-                });
+                var before: []const u8 = "";
+                for (read.columns) |slot| {
+                    if (std.mem.indexOfScalar(c.ColumnId, read.unread, slot.column) != null) continue;
+                    try e.out.print("{s}{s}{s}", .{
+                        before,
+                        switch (slot.wants) {
+                            .value => "",
+                            .presence => "nulls of ",
+                            .group => "group of ",
+                        },
+                        source.schema[slot.column.index()].name,
+                    });
+                    before = ", ";
+                }
                 try e.out.writeAll(")");
                 if (read.mode != .decoded) try e.out.print(" as {s}", .{@tagName(read.mode)});
                 for (read.cuts) |cut| try e.leftOut(source, cut);
@@ -130,6 +135,11 @@ pub const Explain = struct {
                     try e.group(g.keys, g.totals);
                     switch (g.loop) {
                         .candidates => |wanted| try e.out.print(", only candidates for the {d} largest", .{wanted}),
+                        .first => |first| try e.out.print(", only the {s} {d}{s}", .{
+                            if (first.direction == .asc) "smallest" else "largest",
+                            first.wanted,
+                            if (first.nulls == .first) ", null before them" else "",
+                        }),
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
                     }
                 },

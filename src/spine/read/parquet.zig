@@ -145,7 +145,8 @@ pub const RowGroup = struct {
     pub fn reads(g: RowGroup, plan: C.ReadPlan, i: usize) !?usize {
         const slot = plan.columns[i];
         if (try g.full(slot)) return null;
-        if (slot.wants != .group) return if (g.omits(plan, slot)) null else i;
+        if (g.omits(plan, slot)) return null;
+        if (slot.wants != .group) return i;
         var first: ?usize = null;
         for (plan.columns, 0..) |other, k| if (other.column == slot.column) {
             if (other.wants == .group) {
@@ -155,8 +156,9 @@ pub const RowGroup = struct {
         return first;
     }
 
-    /// The filter never asks for a group.
+    /// Whether nobody will look at the slot. The filter never asks for a group.
     fn omits(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot) bool {
+        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, slot.column) != null) return true;
         return g.passed != null and forFilterOnly(plan, slot.column);
     }
 

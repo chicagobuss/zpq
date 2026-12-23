@@ -250,6 +250,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .sort_topk_bulk,
             .sort_topk_dict,
             .sort_topk_choose,
+            .first_keys_only,
             .kept_copied,
             .kept_picked,
             .kept_checked,

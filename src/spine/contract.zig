@@ -380,6 +380,16 @@ pub const GroupPlan = struct {
         /// the sum of omitted maxima. Otherwise report a failed proof.
         /// Recount with general on the same snapshot, including eligible NULLs.
         candidates: usize,
+        /// Seal only the first so many different values of the one key, NULL
+        /// among them. If there are too few to be worth it, report a failed
+        /// proof. Then group the same snapshot, of which only the rows with
+        /// these keys matter.
+        first: First,
+    };
+    pub const First = struct {
+        wanted: usize,
+        direction: @FieldType(SortKey, "direction"),
+        nulls: @FieldType(SortKey, "nulls"),
     };
     keys: []const ProgramId,
     /// What each group keeps (deduplicated across calls that share a total, e.g. SUM and AVG).
@@ -449,6 +459,9 @@ pub const ReadPlan = struct {
     source: SourceId,
     /// Preserve bound slot order.
     columns: []const ReadSlot,
+    /// No step looks at these columns in this read, though its relation has
+    /// slots for them. READ may leave them out.
+    unread: []const ColumnId = &.{},
     cuts: []const Cut = &.{},
     /// The filter of the rows step right after this read. READ may evaluate it
     /// on the columns it reads, and then leave the others undecoded where no

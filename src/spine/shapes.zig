@@ -402,6 +402,7 @@ pub const Path = enum {
     sort_topk_bulk,
     sort_topk_dict,
     sort_topk_choose,
+    first_keys_only,
     kept_copied,
     kept_picked,
     kept_checked,
@@ -468,11 +469,12 @@ pub fn check(tile: c.Tile, read: ?Read) Illegal!void {
         };
         switch (column.data) {
             .omitted => {
-                // Only the filter reads it, and the tile says that this filter is settled.
+                // Nobody reads it, or only the filter does, and the tile says that this filter is settled.
                 const from = read orelse return error.ColumnNotRead;
+                const slot = from.plan.columns[id].column;
+                if (std.mem.indexOfScalar(c.ColumnId, from.plan.unread, slot) != null) continue;
                 const filter = from.plan.filter orelse return error.ColumnNotRead;
                 if (tile.passed_filter != filter.program) return error.ColumnNotRead;
-                const slot = from.plan.columns[id].column;
                 if (std.mem.indexOfScalar(c.ColumnId, filter.only, slot) == null) return error.ColumnNotRead;
             },
             .dictionary => |d| {

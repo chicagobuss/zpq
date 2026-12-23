@@ -28,7 +28,7 @@ pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, 
     }
     if (statements.*.count != 1) {
         parse_admit.emitRedacted(report, "sql: only a single statement is supported (found {d})\n", .{statements.*.count});
-        return error.SqlParseError;
+        return error.MultipleStatements;
     }
     return statements.*.items[0].?;
 }

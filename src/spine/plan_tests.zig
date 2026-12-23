@@ -1534,7 +1534,7 @@ test "plan: admission enforces depth, memory budget, and single statement" {
 
     // Multi-statement SQL is refused.
     var p4: Programs = .{ .arena = a, .parse = parse };
-    try t.expectError(error.SqlParseError, bind.bind(a, &p4, .{ .describe = describe }, "SELECT a FROM t; SELECT a FROM t", .{}));
+    try t.expectError(error.MultipleStatements, bind.bind(a, &p4, .{ .describe = describe }, "SELECT a FROM t; SELECT a FROM t", .{}));
 }
 
 test "plan: bind describes each table reference once and prunes unused columns after full expansion" {

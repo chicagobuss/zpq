@@ -584,7 +584,7 @@ fn createSession(arena: std.mem.Allocator, base: Credentials, bucket: []const u8
     var signer = base.signer();
     signer.service = "s3express";
     const mode_header = if (mode == .read_only) "ReadOnly" else "ReadWrite";
-    const signed = signer.sign(arena, "GET", host, path, "session=", &.{.{ .name = "x-amz-create-session-mode", .value = mode_header }}, "", .{}) catch return error.SignFailed;
+    const signed = signer.sign(arena, "GET", host, path, "session=", &.{.{ .name = "x-amz-create-session-mode", .value = mode_header }}, "", .{}) catch |err| return signFailure(err);
     var headers: std.ArrayList(http.Header) = .empty;
     for (signed) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
     const target = try std.fmt.allocPrint(arena, "{s}?session", .{path});
@@ -875,6 +875,8 @@ pub const GetOpts = struct {
     if_none_match: ?[]const u8 = null,
     if_match: ?[]const u8 = null,
     detect_if_match_rejection: bool = false,
+    /// Where the body goes, in place of a buffer of its own.
+    into: ?[]u8 = null,
     /// Records the request as an `http_get` span when set.
     prof: ?*profile.Thread = null,
 };
@@ -1192,7 +1194,7 @@ fn sendPut(
         &.{},
         body,
         .{ .use_unsigned_payload = true },
-    ) catch return error.SignFailed;
+    ) catch |err| return signFailure(err);
 
     var req_headers: std.ArrayList(http.Header) = .empty;
     defer req_headers.deinit(arena);
@@ -1763,6 +1765,11 @@ pub fn transportFailure(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []co
     };
 }
 
+/// Running out of memory while signing is no fault of the key.
+fn signFailure(err: anyerror) Error {
+    return if (err == error.OutOfMemory) error.OutOfMemory else error.SignFailed;
+}
+
 fn buildAndSend(
     req_arena: std.mem.Allocator,
     conn: *tls.Connection,
@@ -1805,7 +1812,7 @@ fn buildAndSend(
         hdr_in.items,
         "",
         .{ .use_unsigned_payload = true },
-    ) catch return error.SignFailed;
+    ) catch |err| return signFailure(err);
 
     var req_headers: std.ArrayList(http.Header) = .empty;
     defer req_headers.deinit(req_arena);
@@ -1813,13 +1820,15 @@ fn buildAndSend(
         try req_headers.append(req_arena, .{ .name = h.name, .value = h.value });
     }
 
-    return withRequestSecrets(try http.sendRequest(req_arena, conn, .{
+    const request: http.Request = .{
         .method = opts.method,
         .host = host,
         .path = path,
         .headers = req_headers.items,
         .keep_error_status = opts.range != null,
-    }), creds);
+    };
+    const response = if (opts.into) |target| http.sendRequestInto(req_arena, conn, request, target, null) else http.sendRequest(req_arena, conn, request);
+    return withRequestSecrets(try response, creds);
 }
 
 /// Issue a ListObjectsV2 request and parse one page of `<Contents>`
@@ -1862,7 +1871,7 @@ fn sendListV2(
         &.{},
         "",
         .{ .use_unsigned_payload = true },
-    ) catch return error.SignFailed;
+    ) catch |err| return signFailure(err);
 
     var req_headers: std.ArrayList(http.Header) = .empty;
     defer req_headers.deinit(req_arena);

@@ -11,8 +11,8 @@ pub const Transport = struct {
     pool: s3.AnyPool,
     credentials: s3.Credentials,
 
-    fn get(t: *const Transport, a: A, url: s3.Url, r: s3.Range, tag: ?[]const u8) !http.Response {
-        const resp = try s3.getViaPoolWithOpts(t.io, t.pool, a, t.credentials, url, .{ .range = r, .if_match = tag });
+    fn get(t: *const Transport, a: A, url: s3.Url, r: s3.Range, tag: ?[]const u8, into: ?[]u8) !http.Response {
+        const resp = try s3.getViaPoolWithOpts(t.io, t.pool, a, t.credentials, url, .{ .range = r, .if_match = tag, .into = into });
         if (tag) |etag| try (s3.ReadPin{ .etag = etag }).verify(resp);
         if (resp.status != 206) return error.BadResponse;
         return resp;
@@ -27,7 +27,7 @@ pub const Object = struct {
 
     pub fn open(t: *const Transport, a: A, path: []const u8, meta: *schema.FileMetaData) !Object {
         const url = try s3.Url.parse(path);
-        const suffix = try t.get(a, url, .suffix(8), null);
+        const suffix = try t.get(a, url, .suffix(8), null, null);
         const tag = suffix.header("ETag") orelse return error.MissingETag;
         if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
         const range = suffix.header("Content-Range") orelse return error.BadResponse;
@@ -40,13 +40,14 @@ pub const Object = struct {
         if (!std.mem.eql(u8, tail[4..], "PAR1")) return error.BadMagic;
         const n = std.mem.readInt(u32, tail[0..4], .little);
         if (n > len - 12 or n == 0) return error.BadMetadata;
-        meta.* = try metadata.openFooter(a, try obj.fetch(a, len - 8 - n, n));
+        meta.* = try metadata.openFooter(a, try obj.fetch(a, len - 8 - n, try a.alloc(u8, n)));
         return obj;
     }
-    pub fn fetch(obj: Object, a: A, start: usize, n: usize) ![]const u8 {
-        if (n == 0 or start >= obj.len or n > obj.len - start) return error.BadRange;
-        const response = try obj.transport.get(a, obj.url, .span(start, start + n - 1), obj.etag);
-        return obj.checked(response, start, n);
+    /// Fill `into` with the bytes from `start` on. The request itself lives in `a`.
+    pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
+        if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
+        const response = try obj.transport.get(a, obj.url, .span(start, start + into.len - 1), obj.etag, into);
+        return obj.checked(response, start, into.len);
     }
     fn checked(obj: Object, resp: http.Response, start: usize, n: usize) ![]const u8 {
         var buf: [96]u8 = undefined;

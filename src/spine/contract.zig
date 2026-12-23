@@ -10,6 +10,8 @@ pub const Source = struct {
     paths: []const []const u8 = &.{}, // empty means the single path in name
     schema: Schema,
     replayable: bool = false,
+    /// The planner can overlap remote requests without interpreting paths.
+    remote: bool = false,
 };
 
 /// root and inputs index relations. Expression IDs name immutable programs.
@@ -138,7 +140,15 @@ pub const Grouping = struct {
     }
 };
 pub const GroupPlan = struct {
-    pub const Loop = enum { general, coded, candidates, recount };
+    pub const Loop = union(enum) {
+        general,
+        coded,
+        /// Checked LIMIT + OFFSET for descending counts. Seal the union of
+        /// local candidates only if the wanted-th lower bound strictly beats
+        /// the sum of omitted maxima. Otherwise report a failed proof.
+        /// Recount with general on the same snapshot, including eligible NULLs.
+        candidates: usize,
+    };
     keys: []const Id,
     calls: []const Call,
     loop: Loop = .general,
@@ -532,7 +542,15 @@ test "choosing a loop preserves bound join sides, residual and aggregate argumen
 
     const group: Grouping = .{ .keys = &.{3}, .calls = &.{.{ .kind = .sum, .arg = 4 }} };
     const chosen = group.plan(.coded);
-    try std.testing.expectEqual(.coded, chosen.loop);
+    try std.testing.expect(chosen.loop == .coded);
     try std.testing.expectEqual(3, chosen.keys[0]);
     try std.testing.expectEqual(4, chosen.calls[0].arg.?);
+}
+
+test "the candidate count includes skipped ranks and the second fold is general" {
+    const group: Grouping = .{ .keys = &.{1}, .calls = &.{.{ .kind = .count }} };
+    const cut: SortPlan = .{ .limit = 10, .offset = 3 };
+    const first = group.plan(.{ .candidates = try std.math.add(usize, cut.limit.?, cut.offset) });
+    try std.testing.expectEqual(13, first.loop.candidates);
+    try std.testing.expect(group.plan(.general).loop == .general);
 }

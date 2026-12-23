@@ -1866,3 +1866,152 @@ test "spine group: arg_min and arg_max: ties by Position, -0.0/+0.0 vs min/max, 
     };
     try t.checkAllAllocationFailures(a, RunOom.run, .{});
 }
+
+/// Which of the values below a row has, and whether the FILTER keeps it and the tile does.
+const Few = struct { key: i64, text: ?u8, number: u8, wanted: bool, kept: bool };
+const few_texts = [_]c.Text{ "", "a", "b", "ab", "long enough not to be short", "c", "d" };
+
+test "DISTINCT of a few values by their codes: the same as from their values, whoever has seen them" {
+    const a = t.allocator;
+    const per_tile = 2_500;
+    const tiles = 16;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const input = try arena.allocator().alloc(Few, tiles * per_tile);
+    var prng = std.Random.DefaultPrng.init(17);
+    const random = prng.random();
+    for ([_]usize{ 1, 10, 3_000 }) |groups| {
+        for (input, 0..) |*row, i| row.* = .{
+            .key = @intCast(random.uintLessThan(usize, groups)),
+            // The first group has no text at all, unless it is the only one.
+            .text = if (random.uintLessThan(u8, 9) == 0) null else random.uintLessThan(u8, few_texts.len),
+            .number = random.uintLessThan(u8, 200),
+            .wanted = random.boolean(),
+            .kept = i / per_tile % 4 != 1 or random.boolean(),
+        };
+        if (groups > 1) for (input) |*row| if (row.key == 0) {
+            row.text = null;
+        };
+        const memories = [_]usize{ 1 << 12, 1 << 40 };
+        for ([_]usize{ 1, 3, 8 }) |workers| for (memories) |memory| for ([_]bool{ true, false }) |named| {
+            errdefer std.debug.print("{d} groups, {d} workers, {d} bytes, {s}\n", .{
+                groups, workers, memory, if (named) "named" else "without a name",
+            });
+            try fewValues(input, per_tile, groups, workers, memory, named);
+        };
+    }
+}
+
+fn fewValues(input: []const Few, per_tile: usize, groups: usize, workers: usize, memory: usize, named: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const all: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "texts", .meaning = c.Meaning.int64 },
+        .{ .name = "some texts", .meaning = c.Meaning.int64 },
+        .{ .name = "numbers", .meaning = c.Meaning.int64 },
+        .{ .name = "sum", .meaning = c.Meaning.int128, .nullable = true },
+        .{ .name = "rows", .meaning = c.Meaning.int64 },
+    };
+    const totals: []const c.Total = &.{
+        .{ .keep = .count, .arg = .of(1), .distinct = .bytes },
+        .{ .keep = .count, .arg = .of(1), .filter = .of(3), .distinct = .bytes },
+        .{ .keep = .count, .arg = .of(2), .distinct = .int },
+        .{ .keep = .int, .arg = .of(2), .distinct = .int },
+        .{ .keep = .count },
+    };
+    const answers = try a.alloc(c.Answer, totals.len);
+    for (answers, 0..) |*answer, i| answer.* = .{ .of = @intCast(i) };
+    const no_keys = groups == 1;
+    const st = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = if (no_keys) all[1..] else all,
+        .op = .{ .group = .{ .keys = if (no_keys) &.{} else &.{.of(0)}, .totals = totals, .answers = answers } },
+    }, &.{}, .{ .allocator = t.allocator, .bytes = memory }, workers, evaluator);
+    defer st.deinit(st.ctx);
+    shapes.forget();
+    for (0..input.len / per_tile) |nth| {
+        const some = input[nth * per_tile ..][0..per_tile];
+        // Two tiles of a segment have the same dictionaries. In the next one the same value has another code.
+        const segment = nth / 2;
+        const texts = try a.alloc(c.Text, few_texts.len);
+        for (texts, 0..) |*of_code, code| of_code.* = few_texts[(code + segment) % few_texts.len];
+        const turned = few_texts.len - segment % few_texts.len;
+        const numbers = try a.alloc(i64, 200);
+        for (numbers, 0..) |*of_code, code| of_code.* = numberOf((code + segment) % 200);
+        const keys = try a.alloc(i64, per_tile);
+        const text_codes = try a.alloc(u32, per_tile);
+        const number_codes = try a.alloc(u32, per_tile);
+        const wanted = try a.alloc(bool, per_tile);
+        const valid = try a.alloc(u64, wordCount(per_tile));
+        const keep = try a.alloc(u64, wordCount(per_tile));
+        @memset(valid, 0);
+        @memset(keep, 0);
+        for (some, 0..) |row, i| {
+            keys[i] = row.key;
+            // No dictionary has the code of a row without a value.
+            text_codes[i] = if (row.text) |one| @intCast((one + turned) % few_texts.len) else 99;
+            number_codes[i] = @intCast((@as(usize, row.number) + 200 - segment % 200) % 200);
+            wanted[i] = row.wanted;
+            if (row.text != null) setBit(valid, i);
+            if (row.kept) setBit(keep, i);
+        }
+        const id: ?u64 = if (named) 0 else null;
+        const text: c.Dictionary = .{ .values = .{ .bytes = texts }, .codes = text_codes, .id = id };
+        const number: c.Dictionary = .{ .values = .{ .int = numbers }, .codes = number_codes, .id = id };
+        const w = st.worker(st.ctx, segment * 5 % workers);
+        _ = try w.tile(w.ctx, .{
+            .segment = segment,
+            .first = nth % 2 * per_tile,
+            .len = per_tile,
+            .keep = if (nth % 4 == 1) keep else &.{},
+            .columns = &.{
+                .{ .data = .{ .int = keys } },
+                .{ .valid = valid, .data = .{ .dictionary = text } },
+                .{ .data = .{ .dictionary = number } },
+                .{ .data = .{ .boolean = wanted } },
+            },
+        });
+    }
+    // With a hundred rows for each pair nearly all of them are known.
+    if (memory > 1 << 30 and groups <= 10) try t.expect(shapes.rowsBy(.distinct_marked) > input.len);
+    if (workers > 1 and memory < 1 << 30 and !no_keys) try t.expect(shapes.rowsBy(.group_hands_over) > 0);
+    try drain(st, workers);
+    const table = (try st.seal(st.ctx)).sealed.groups;
+
+    const Want = struct { texts: u8 = 0, some_texts: u8 = 0, numbers: std.StaticBitSet(200) = .empty, rows: i64 = 0 };
+    const want = try a.alloc(Want, groups);
+    @memset(want, .{});
+    var in_order: std.ArrayList(usize) = .empty;
+    for (input) |row| if (row.kept) {
+        const g: usize = @intCast(row.key);
+        if (want[g].rows == 0) try in_order.append(a, g);
+        want[g].rows += 1;
+        want[g].numbers.set(row.number);
+        const text = row.text orelse continue;
+        want[g].texts |= @as(u8, 1) << @intCast(text);
+        if (row.wanted) want[g].some_texts |= @as(u8, 1) << @intCast(text);
+    };
+    try t.expectEqual(in_order.items.len, table.len);
+    const indices = try a.alloc(usize, table.len);
+    for (indices, 0..) |*index, i| index.* = i;
+    const got = try table.gather(table.ctx, indices, .{ .allocator = a, .bytes = 0 });
+    const first = got.columns.len - totals.len;
+    for (in_order.items, 0..) |g, i| {
+        var sum: i128 = 0;
+        var each = want[g].numbers.iterator(.{});
+        while (each.next()) |number| sum += numberOf(number);
+        if (!no_keys) try expectValue(.{ .int = @intCast(g) }, got.columns[0], i);
+        try expectValue(.{ .int = @popCount(want[g].texts) }, got.columns[first], i);
+        try expectValue(.{ .int = @popCount(want[g].some_texts) }, got.columns[first + 1], i);
+        try expectValue(.{ .int = @intCast(want[g].numbers.count()) }, got.columns[first + 2], i);
+        try expectValue(.{ .wide = sum }, got.columns[first + 3], i);
+        try expectValue(.{ .int = want[g].rows }, got.columns[first + 4], i);
+    }
+}
+
+fn numberOf(which: usize) i64 {
+    return @as(i64, @intCast(which)) * 3 - 100;
+}

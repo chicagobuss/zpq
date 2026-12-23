@@ -168,7 +168,11 @@ const Planner = struct {
                 const from = try p.arms(relation.inputs[0]);
                 if (top) |one| try p.onlyTop(one, from);
                 const coded = grouping.keys.len > 0 and grouping.keys.len <= 2 and p.canCode(id, from, grouping.keys);
-                if (coded) for (from) |one| {
+                // Few different values are quick to tell apart by their codes too.
+                const values = for (grouping.calls) |call| {
+                    if (call.distinct and call.arg != null and p.canCode(id, from, &.{call.arg.?})) break true;
+                } else false;
+                if (coded or values) for (from) |one| {
                     const target = p.stepAt(one.read);
                     if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
                 };

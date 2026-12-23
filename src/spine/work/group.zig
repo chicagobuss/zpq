@@ -25,12 +25,20 @@ const mark = @import("../shapes.zig").mark;
 const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
 const turns_of = @import("turns.zig");
-const Block = @import("block.zig").Block;
+const block = @import("block.zig");
+const Block = block.Block;
 const Scratch = @import("../../core/scratch.zig").Scratch;
+const hw = @import("../../core/hw.zig");
 
 /// How much memory all workers' own groups may take. More than that doesn't stay in a cache that they have in common.
 /// It is also no more than an eighth of the memory, since each group is in it up to once for every worker.
 const most_apart = 32 << 20;
+/// A worker's own cache counts as at least so large. Then all that is sized by it is limited by the memory instead in an
+/// attempt with fixed sizes, and no machine refuses a query that another answers.
+const least_cache = 32 << 10;
+comptime {
+    std.debug.assert(least_cache / 2 >= c.Lease.least_bytes / 8);
+}
 /// How many rows are sorted by share at once.
 const at_once = 64 << 10;
 /// How many groups of an earlier step a worker takes at once.
@@ -132,6 +140,13 @@ fn startWith(
         for (s.workers) |*w| {
             w.pairs = try a.alloc(distinct.Set, s.layout.distinct.len);
             @memset(w.pairs, .{ .own = true });
+            // Values that finer groups have had come without codes.
+            if (finer != null) continue;
+            w.marks = try a.alloc(distinct.Marks, w.pairs.len);
+            // With an eighth of the memory at most for those of all workers.
+            const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
+            const room = @min(cache / 2, lease.bytes / 8 / workers) / w.marks.len;
+            @memset(w.marks, .{ .most = room });
         }
         s.pairs = try a.alloc(distinct.Shared, s.layout.distinct.len);
         @memset(s.pairs, .{});
@@ -241,6 +256,8 @@ const Group = struct {
         own: Part,
         /// By `Layout.distinct`: the values it has seen since it last gave them to all.
         pairs: []distinct.Set = &.{},
+        /// By the same, what makes most rows with few values short work. None once the groups aren't its own.
+        marks: []distinct.Marks = &.{},
         /// What its own groups are called in the shares, as far as anybody had to know yet.
         names: std.ArrayList(u32) = .empty,
         /// Whether its rows go straight to the shares, because there are too many groups to have them more than once.
@@ -360,6 +377,7 @@ const Group = struct {
                 }
             }
 
+            for (w.marks, s.layout.distinct[0..w.marks.len]) |*marks, spec| marks.start(args[spec.first_total], input);
             if (keys.len == 0) return w.tileUngrouped(input, args, args2, filter_keeps, filter_any);
             return w.take(keys, by, .{ .values = .{
                 .args = args,
@@ -514,6 +532,7 @@ const Group = struct {
                 try w.takeTo(n, w, shares.of(n));
             }
             for (w.pairs, 0..) |_, which| try w.give(which);
+            w.freeMarks();
             w.own.deinit();
             w.names.clearAndFree(a);
             if (w.codes) |*codes| if (!codes.share()) {
@@ -632,6 +651,16 @@ const Group = struct {
                     .totals => return,
                     .had => |of| if (of.which == which) .{ of.values, &.{} } else continue,
                 };
+                const a = w.shared.lease.allocator;
+                const own_groups = which < w.marks.len and try w.marks[which].have(a, w.own.len());
+                const marks = if (own_groups) &w.marks[which] else null;
+                if (marks) |own| if (groups == null and keep.len == 0) switch (block.Codes.of(arg).?.block(lanes)) {
+                    .all => |all| if (own.known(all.each)) {
+                        mark(.distinct_marked, lanes.each.len);
+                        continue;
+                    },
+                    .some => {},
+                };
                 // The lanes with a value, and for each its group and the hash of the group's key.
                 var lane_room: [rows.block]u32 = undefined;
                 var group_room: [rows.block]u32 = undefined;
@@ -640,9 +669,18 @@ const Group = struct {
                 for (lanes.each, 0..) |lane, i| {
                     lane_room[n] = lane;
                     group_room[n] = if (groups) |of| of[i] else 0;
-                    key_room[n] = if (hashes) |of| of[i] else w.own.hashes.items[group_room[n]];
+                    if (hashes) |of| key_room[n] = of[i];
                     n += @intFromBool(c.isSet(keep, lane) and c.isSet(arg.valid, lane));
                 }
+                // Those that are marked come only from the worker's own groups.
+                if (marks) |own| {
+                    const all = n;
+                    n = own.fresh(arg.data.dictionary.codes, lane_room[0..n], group_room[0..n]);
+                    mark(.distinct_marked, all - n);
+                }
+                if (hashes == null) for (group_room[0..n], key_room[0..n]) |group, *key| {
+                    key.* = w.own.hashes.items[group];
+                };
                 if (n == 0) continue;
                 switch (spec.lane) {
                     inline else => |lane| try w.noteAll(lane, which, arg, .of(lane_room[0..n]), group_room[0..n], key_room[0..n]),
@@ -735,6 +773,14 @@ const Group = struct {
             for (w.pairs) |*set| set.deinit(a);
             a.free(w.pairs);
             w.pairs = &.{};
+            w.freeMarks();
+        }
+
+        fn freeMarks(w: *Worker) void {
+            const a = w.shared.lease.allocator;
+            for (w.marks) |*marks| marks.deinit(a);
+            a.free(w.marks);
+            w.marks = &.{};
         }
 
         /// Called once every worker has seen its last tile. Each stage needs all of the one before it.
@@ -768,6 +814,7 @@ const Group = struct {
                 },
                 .sort => {
                     w.scratch.release();
+                    w.freeMarks();
                     if (w.codes) |*codes| {
                         codes.settle(&w.own);
                         codes.deinit();

@@ -13,11 +13,15 @@
 //! have in common, a pair's hash saying to which. The groups have no part in that, so one group with a million values
 //! is as much work for many workers as a million groups. What the calls come to is added up when no more rows come and
 //! every pair is there once.
+//!
+//! Where the values come as codes and few groups have a few of them, most rows bring nothing new. A worker's `Marks`
+//! say so without a look at the value.
 
 const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
 const rows = @import("rows.zig");
+const block = @import("block.zig");
 const turns_of = @import("turns.zig");
 const Allocator = std.mem.Allocator;
 
@@ -84,6 +88,70 @@ inline fn unmix(word: u64) u64 {
     x = (x ^ x >> 27 ^ x >> 54) *% 0x96de_1b17_3f11_9089;
     return x ^ x >> 30 ^ x >> 60;
 }
+
+/// Which codes of a dictionary each of a worker's groups has had, for one DISTINCT argument. A pair that is marked is
+/// in a set already, so its other rows can go.
+pub const Marks = struct {
+    /// By group and then by code: not zero if it was there. There are none if they would take too much.
+    had: std.ArrayList(u8) = .empty,
+    /// How many codes there are, and in which dictionary. Null if that has no name, and so only one tile.
+    codes: usize = 0,
+    dictionary: ?struct { segment: u64, id: u64 } = null,
+    /// How many bytes they may take. Then they stay in a cache that is the worker's own.
+    most: usize,
+
+    pub fn deinit(marks: *Marks, a: Allocator) void {
+        marks.had.deinit(a);
+        marks.* = .{ .most = 0 };
+    }
+
+    /// Get ready for a tile's argument.
+    pub fn start(marks: *Marks, arg: ?c.Column, input: c.Tile) void {
+        const dictionary = if (block.Codes.of(arg orelse return)) |codes| codes.dictionary else {
+            marks.codes = 0;
+            return;
+        };
+        if (dictionary.id) |id| if (marks.dictionary) |last|
+            if (last.segment == input.segment and last.id == id) return;
+        marks.dictionary = if (dictionary.id) |id| .{ .segment = input.segment, .id = id } else null;
+        marks.had.clearRetainingCapacity();
+        marks.codes = switch (dictionary.values) {
+            inline else => |values| values.len,
+        };
+        // Clearing more than there are rows is no less work than what it saves.
+        if (dictionary.id == null and marks.codes > input.len) marks.codes = 0;
+    }
+
+    /// Whether so many groups have marks, or can.
+    pub fn have(marks: *Marks, a: Allocator, groups: usize) !bool {
+        if (marks.codes == 0) return false;
+        const want = std.math.mul(usize, groups, marks.codes) catch return false;
+        if (want <= marks.had.items.len) return true;
+        if (want > marks.most) return false;
+        try marks.had.appendNTimes(a, 0, want - marks.had.items.len);
+        return true;
+    }
+
+    /// Whether none of these codes is new to the first group.
+    pub fn known(marks: *const Marks, codes: []const u32) bool {
+        var all: u8 = 1;
+        for (codes) |code| all &= marks.had.items[code];
+        return all != 0;
+    }
+
+    /// Mark some rows' pairs. Those that weren't move to the front, and it returns how many there are.
+    pub fn fresh(marks: *Marks, codes: []const u32, lanes: []u32, groups: []u32) usize {
+        var n: usize = 0;
+        for (lanes, groups) |lane, group| {
+            const had = &marks.had.items[group * marks.codes + codes[lane]];
+            lanes[n] = lane;
+            groups[n] = group;
+            n += @intFromBool(had.* == 0);
+            had.* = 1;
+        }
+        return n;
+    }
+};
 
 pub const Set = struct {
     /// By place. Where there is no pair the hash is the last there can be, and the group none.

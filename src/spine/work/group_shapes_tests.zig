@@ -242,6 +242,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             // They take what an earlier step has made, and no tiles.
             .group_of_groups,
             .group_of_values,
+            .distinct_marked,
             .limit_passes_on,
             .limit_cuts_lanes,
             .limit_cuts_kept,

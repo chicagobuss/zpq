@@ -149,6 +149,14 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 10,
         } },
+        // Each value is new once in every row group.
+        .distinct_marked => .{ .by = .{
+            .sql = "SELECT count(DISTINCT k) AS n, sum(DISTINCT i) AS s FROM " ++ F ++ "group_order.parquet'",
+            .answer =
+            \\{"n":6,"s":2485}
+            ,
+            .rows = 12_000,
+        } },
         .limit_passes_on => .{ .by = .{
             .sql = "SELECT id, s FROM " ++ F ++ "many_tiny.parquet' LIMIT 4 OFFSET 4",
             .answer =

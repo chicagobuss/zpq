@@ -391,6 +391,7 @@ pub const Path = enum {
     group_of_groups,
     group_of_values,
     distinct_shared,
+    distinct_marked,
     limit_passes_on,
     limit_cuts_lanes,
     limit_cuts_kept,

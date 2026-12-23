@@ -17,7 +17,7 @@ const SliceScratch = @import("../../core/parquet/page.zig").SliceScratch;
 const A = std.mem.Allocator;
 
 /// Every multiple of this many rows ends a tile. Its values then stay in the cache from one step to the next.
-pub const grid = 16 << 10;
+const grid = C.Lease.most_rows;
 /// A page of plain texts ends one too, if that has at least so many rows. The texts are then lent from the page, where
 /// a tile that goes on into the next page has to copy them.
 const least = 4 << 10;
@@ -58,8 +58,10 @@ pub const Tiles = struct {
     /// The tile that was looked for last, undivided.
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
 
-    pub fn init(lease: C.Lease, most: usize, workers: usize) Tiles {
+    pub fn init(lease: C.Lease, workers: usize) Tiles {
         const a = lease.allocator;
+        const most = lease.rows;
+        std.debug.assert(std.math.isPowerOfTwo(most) and most <= grid);
         return .{ .a = a, .pages = .init(a), .group = .of(a, lease.bytes, workers), .most = most, .rows = most };
     }
 

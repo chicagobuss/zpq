@@ -75,8 +75,9 @@ const Remote = struct {
     cuts: []const C.Cut,
     /// If it goes best first.
     visits: ?best.Visits = null,
-    /// The memory that was free when it opened.
+    /// What its sizes come from, and the most rows in a tile. See `C.Lease`.
     free: usize,
+    rows: usize,
     lock: std.Io.Mutex = .init,
     change: std.Io.Condition = .init,
     /// After a pause the driver runs one worker at a time and no pump: nothing is fetched ahead, and what was may be
@@ -187,7 +188,7 @@ const Remote = struct {
     }
     /// Copying a row group whole decodes nothing.
     fn decoded(r: *const Remote, g: RowGroup) usize {
-        return if (r.plan.mode == .raw) 0 else g.held(r.plan, tiles.grid);
+        return if (r.plan.mode == .raw) 0 else g.held(r.plan, r.rows);
     }
     /// For the pages of a row group too large to hold.
     fn room(r: *const Remote) usize {
@@ -515,8 +516,9 @@ pub fn open(
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const r = try lease.allocator.create(Remote);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes };
-    if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes, .rows = lease.rows };
+    const window = &r.plan.window.bytes;
+    window.* = if (window.* == 0) lease.bytes else @min(window.*, lease.bytes);
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();
     const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;
@@ -556,7 +558,7 @@ pub fn open(
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
-        .tiles = .init(lease, lease.rows, workers),
+        .tiles = .init(lease, workers),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
     r.ahead = visits.promising orelse r.ahead;

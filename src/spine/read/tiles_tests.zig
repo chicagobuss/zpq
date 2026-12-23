@@ -105,7 +105,7 @@ const Text = struct {
     fn rowsOf(a: A, file: From, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize) !Text {
         var d: Text = .{};
         for (0..from) |_| try d.starts.append(a, 0);
-        var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20 }, most, 1);
+        var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1);
         defer x.deinit();
         var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
         defer scratch.deinit();
@@ -469,7 +469,7 @@ test "spine read: a page of plain texts ends a tile too, and in smaller tiles it
     for (0..3) |n| opened = @max(opened, (try Page.read(try page(f, g, plan, f.columns[0], n))).opened);
     var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
     var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 10 }, 16 << 10, 1);
+    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 10, .rows = 16 << 10 }, 1);
     defer x.deinit();
     var scratch: Scratch = .of(charged.allocator(), 64 << 10, 1);
     defer scratch.deinit();
@@ -578,7 +578,7 @@ test "spine read: after memory ran out at any point, the same row can be asked f
             const feeds: *Feeds = try .init(short.allocator(), .{ .mapped = f.bytes }, g, plan, 1);
             defer feeds.deinit();
             const file: From = if (fed) .{ .feeds = feeds } else f.parts();
-            var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20 }, 1024, 1);
+            var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20, .rows = 1024 }, 1);
             defer x.deinit();
             var scratch: Scratch = .of(short.allocator(), 64 << 20, 1);
             defer scratch.deinit();
@@ -610,7 +610,7 @@ test "spine read: a worker holds a page and a tile, not the row group" {
     try t.expectEqual(100_000, g.segment.rows);
     var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
     var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 20 }, 16 << 10, 1);
+    var x: Tiles = .init(.{ .allocator = charged.allocator(), .bytes = 64 << 20, .rows = 16 << 10 }, 1);
     defer x.deinit();
     var scratch: Scratch = .of(charged.allocator(), 64 << 20, 1);
     defer scratch.deinit();

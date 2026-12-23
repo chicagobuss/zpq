@@ -229,7 +229,7 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
-        .tiles = .init(lease, lease.rows, workers),
+        .tiles = .init(lease, workers),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };
     return .{ .ctx = r, .vtable = &Local.best_first, .promising = visits.promising };

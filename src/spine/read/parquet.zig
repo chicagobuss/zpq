@@ -303,14 +303,18 @@ pub const RowGroup = struct {
     }
 };
 
+/// The levels of most columns that may be NULL say that no row is. Then nobody needs bits.
 fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {
     const def = levels orelse return &.{};
     if (def.len != n) return error.BadColumn;
+    if (n == 0 or std.mem.min(u32, def) >= present) return &.{};
     const bits = try a.alloc(u64, (n + 63) / 64);
-    @memset(bits, 0);
-    for (def, 0..) |d, i| if (d >= present) {
-        bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-    };
+    for (bits, 0..) |*word, k| {
+        word.* = 0;
+        for (def[k * 64 .. @min(n, (k + 1) * 64)], 0..) |d, i| {
+            word.* |= @as(u64, @intFromBool(d >= present)) << @intCast(i);
+        }
+    }
     return bits;
 }
 
@@ -382,4 +386,22 @@ fn plain(a: A, comptime tag: anytype, values: anytype, valid: []const u64, unsig
             break :blk .{ .double = wide };
         },
     };
+}
+
+test "spine read: a column gets bits only if one of its rows is NULL" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var levels: [130]u32 = @splat(2);
+    for ([_]usize{ 0, 1, 63, 64, 65, 130 }) |n| {
+        try t.expectEqual(0, (try validity(arena.allocator(), levels[0..n], 2, n)).len);
+        for (0..n) |absent| {
+            levels[absent] = @intCast(absent % 2); // NULL itself, or something around it is
+            defer levels[absent] = 2;
+            const bits = try validity(arena.allocator(), levels[0..n], 2, n);
+            try t.expectEqual((n + 63) / 64, bits.len);
+            for (0..n) |i| try t.expectEqual(i != absent, C.isSet(bits, i));
+        }
+    }
+    try t.expectError(error.BadColumn, validity(arena.allocator(), &levels, 2, 129));
 }

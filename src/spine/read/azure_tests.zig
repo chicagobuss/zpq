@@ -614,7 +614,7 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
             try t.expect(out.failed and out.rows.items.len > 0);
             if (replace) {
                 try t.expectError(error.SourceChanged, ran);
-                try t.expect(out.rows.items.len < want.len);
+                try t.expect(out.rows.items.len <= want.len); // all, if they were waiting by then
                 try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
             } else {
                 try t.expectEqual(@as(usize, 1), try ran);

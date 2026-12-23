@@ -87,7 +87,7 @@ fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*Wor
         try t.expect(out.failed and out.rows.items.len > 0);
         if (failure) |err| {
             try t.expectError(err, ran);
-            try t.expect(out.rows.items.len < want.len);
+            try t.expect(out.rows.items.len <= want.len); // all, if they were waiting by then
             return t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
         }
         try t.expectEqual(1, try ran);

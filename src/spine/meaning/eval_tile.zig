@@ -1,11 +1,13 @@
-//! Tile-native expression and filter evaluation built from a compile-time operator table.
+//! Tile-native filter evaluation built from a single-definition compile-time operator table.
 //!
-//! Each table entry declares `(op, kernel)` where `kernel` is a plain typed scalar function. From `kernel`'s signature
-//! alone, `comptime` infers its input/output `Lane`s, verifies exhaustive coverage with no duplicates, and generates:
-//!   - dictionary evaluation (once per dictionary entry when `dict.len <= kept_rows`, with SIMD code-compare fast paths
-//!     when 1 or `n - 1` entries match and branchless table lookup otherwise),
-//!   - plain-column evaluation (64-wide SIMD for fixed-width lanes, active-bit-only on sparse or nullable text words),
-//!   - a scalar oracle used to test every generated loop against its single-row definition.
+//! Each comparison operator is defined once over `anytype` (`cmpOp`) with lane rules in one place per lane
+//! (boolean ordering via `@intFromBool`, float total order with `NaN > +inf` via `floatOp`, and byte slices).
+//! A `comptime` loop over `Lane × Operator` generates every rule's:
+//!   - dictionary evaluation (once per entry when `dict.len <= kept_rows`, with 64-wide SIMD code comparison when
+//!     1 or `n - 1` entries match and safe table lookup otherwise),
+//!   - plain-column evaluation (explicit `@Vector(64, T)` bulk on vectorizable lanes + scalar tail, or explicitly
+//!     marked `.scalar_only` with a reason for `.wide` and `.bytes`),
+//!   - a single-row scalar oracle used to test every generated loop against its scalar definition.
 //!
 //! Safety invariant: lanes excluded by `tile.keep` or `col.valid` may hold arbitrary bytes or out-of-range dictionary
 //! codes, so no generated loop ever dereferences a text slice or indexes a dictionary from an inactive or NULL lane.
@@ -16,6 +18,8 @@ const in_set = @import("../../core/filter/in_set.zig");
 
 const stack_dict_max = 4096;
 
+pub const Error = error{ OutOfMemory, ColumnNotRead, UnsupportedType };
+
 pub const Scalar = union(c.Lane) {
     boolean: bool,
     int: i64,
@@ -24,48 +28,79 @@ pub const Scalar = union(c.Lane) {
     bytes: c.Text,
 };
 
-fn laneOf(comptime T: type) c.Lane {
-    return switch (T) {
-        bool => .boolean,
-        i64 => .int,
-        i128 => .wide,
-        f64 => .double,
-        c.Text => .bytes,
-        else => @compileError("unsupported kernel scalar type: " ++ @typeName(T)),
+/// How a table entry executes over plain columns: explicit SIMD bulk + scalar tail, or scalar-only with a named reason
+/// so no numeric kernel silently falls back to one-at-a-time execution under Zig 0.17.1 (loop vectorizer disabled).
+pub const ExecMode = union(enum) {
+    vector: usize,
+    scalar_only: ScalarReason,
+};
+
+pub const ScalarReason = enum {
+    variable_bytes,
+    wide_128,
+    no_vec_mul64,
+    division,
+};
+
+fn laneType(comptime lane: c.Lane) type {
+    return switch (lane) {
+        .boolean => bool,
+        .int => i64,
+        .wide => i128,
+        .double => f64,
+        .bytes => c.Text,
     };
 }
 
-fn plainSlice(comptime T: type, p: c.Plain) []const T {
-    return switch (T) {
-        bool => p.boolean,
-        i64 => p.int,
-        i128 => p.wide,
-        f64 => p.double,
-        c.Text => p.bytes,
-        else => @compileError("unsupported lane type"),
+fn cmpMode(comptime lane: c.Lane) ExecMode {
+    return switch (lane) {
+        .boolean, .int, .double => .{ .vector = 64 },
+        .wide => .{ .scalar_only = .wide_128 },
+        .bytes => .{ .scalar_only = .variable_bytes },
     };
 }
 
-fn colSlice(comptime T: type, data: @FieldType(c.Column, "data")) []const T {
-    return switch (T) {
-        bool => data.boolean,
-        i64 => data.int,
-        i128 => data.wide,
-        f64 => data.double,
-        c.Text => data.bytes,
-        else => @compileError("unsupported lane type"),
+fn BoolOf(comptime V: type) type {
+    return if (@typeInfo(V) == .vector) @Vector(@typeInfo(V).vector.len, bool) else bool;
+}
+
+/// Single definition of all six comparison operators across both scalar `T` and `@Vector(N, T)`.
+/// Lane rules (boolean ordering, float total order with NaN > +inf and -0 == +0, byte slices) live once per lane.
+inline fn cmpOp(comptime op: filter_ast.Operator, comptime T: type, a: anytype, b: anytype) BoolOf(@TypeOf(a)) {
+    if (comptime T == bool) {
+        const ai = @intFromBool(a);
+        const bi = @intFromBool(b);
+        return switch (op) {
+            .Eq => ai == bi,
+            .NotEq => ai != bi,
+            .Lt => ai < bi,
+            .LtEq => ai <= bi,
+            .Gt => ai > bi,
+            .GtEq => ai >= bi,
+        };
+    }
+    if (comptime T == f64) return filter_ast.floatOp(op, @TypeOf(a), a, b);
+    if (comptime T == c.Text) return filter_ast.applyOpStrComptime(op, a, b);
+    return switch (op) {
+        .Eq => a == b,
+        .NotEq => a != b,
+        .Lt => a < b,
+        .LtEq => a <= b,
+        .Gt => a > b,
+        .GtEq => a >= b,
     };
 }
 
-fn scalarValue(comptime T: type, s: Scalar) T {
-    return switch (T) {
-        bool => s.boolean,
-        i64 => s.int,
-        i128 => s.wide,
-        f64 => s.double,
-        c.Text => s.bytes,
-        else => @compileError("unsupported lane type"),
-    };
+fn plainSlice(comptime lane: c.Lane, p: c.Plain) []const laneType(lane) {
+    return @field(p, @tagName(lane));
+}
+
+fn colSlice(comptime lane: c.Lane, data: @FieldType(c.Column, "data")) []const laneType(lane) {
+    return @field(data, @tagName(lane));
+}
+
+fn scalarValue(comptime lane: c.Lane, s: Scalar) laneType(lane) {
+    return @field(s, @tagName(lane));
 }
 
 /// Summary of a dictionary match table, enabling zero-load and SIMD code-compare fast paths.
@@ -85,93 +120,48 @@ const DictSummary = union(enum) {
     }
 };
 
-/// One compiled comparison entry generated from a single `(op, kernel)` declaration.
+/// One compiled comparison rule generated from `(lane, op)` via `cmpOp`.
 pub const CmpRule = struct {
     op: filter_ast.Operator,
     lane: c.Lane,
-    /// Evaluate `kernel(entry, rhs)` for every dictionary entry. When `intersect` is true, ANDs into `match`.
-    eval_dict: *const fn (values: c.Plain, rhs: Scalar, match: []u8, intersect: bool) DictSummary,
-    /// Evaluate `kernel(dict[codes[r]], rhs)` directly on the active bits of `mask` (used when `dict.len > kept_rows`).
+    mode: ExecMode,
+    /// Evaluate `cmpOp(entry, rhs)` once per dictionary entry.
+    eval_dict: *const fn (values: c.Plain, rhs: Scalar, match: []u8) DictSummary,
+    /// Evaluate `cmpOp(dict[codes[r]], rhs)` directly on active bits of `mask` (used when `dict.len > kept_rows`).
     eval_dict_sparse: *const fn (values: c.Plain, codes: []const u32, rhs: Scalar, mask: []u64, len: usize) void,
-    /// Evaluate `kernel(values[r], rhs)` directly on a plain column, clearing non-matching bits in `mask`.
+    /// Evaluate `cmpOp(values[r], rhs)` on a plain column, clearing non-matching bits in `mask`.
     eval_plain: *const fn (col: c.Column, rhs: Scalar, mask: []u64, len: usize) void,
     /// Single-row scalar oracle for tests.
     eval_scalar: *const fn (lhs: Scalar, rhs: Scalar) bool,
 };
 
-inline fn vecCompareBits(comptime op: filter_ast.Operator, comptime T: type, vals: *const [64]T, rhs: T) u64 {
-    if (comptime T == bool) {
-        const vb: u64 = @bitCast(@as(@Vector(64, bool), vals.*));
-        return switch (op) {
-            .Eq => if (rhs) vb else ~vb,
-            .NotEq => if (rhs) ~vb else vb,
-            .Lt => if (rhs) ~vb else 0,
-            .LtEq => if (rhs) ~@as(u64, 0) else ~vb,
-            .Gt => if (rhs) 0 else vb,
-            .GtEq => if (rhs) vb else ~@as(u64, 0),
-        };
-    }
-    const V = @Vector(64, T);
-    const v: V = vals.*;
-    const nv: V = @splat(rhs);
-    if (comptime T == f64) return @bitCast(filter_ast.floatOp(op, V, v, nv));
-    return @bitCast(switch (op) {
-        .Eq => v == nv,
-        .NotEq => v != nv,
-        .Lt => v < nv,
-        .LtEq => v <= nv,
-        .Gt => v > nv,
-        .GtEq => v >= nv,
-    });
-}
-
-/// Build one `CmpRule` from an operator tag and a plain scalar comparison `fn (T, T) bool`.
-fn cmpRule(comptime op: filter_ast.Operator, comptime kernel: anytype) CmpRule {
-    const fn_info = @typeInfo(@TypeOf(kernel)).@"fn";
-    comptime {
-        if (fn_info.param_types.len != 2) @compileError("comparison kernel must take 2 parameters");
-        if (fn_info.param_types[0].? != fn_info.param_types[1].?) @compileError("comparison kernel operand types must match");
-        if (fn_info.return_type.? != bool) @compileError("comparison kernel must return bool");
-    }
-    const T = fn_info.param_types[0].?;
-    const lane = comptime laneOf(T);
+fn makeCmpRule(comptime lane: c.Lane, comptime op: filter_ast.Operator) CmpRule {
+    const T = laneType(lane);
+    const mode = comptime cmpMode(lane);
 
     const Gen = struct {
-        fn evalDict(values: c.Plain, rhs_s: Scalar, match: []u8, intersect: bool) DictSummary {
-            const vals = plainSlice(T, values);
-            const rhs = scalarValue(T, rhs_s);
+        fn evalDict(values: c.Plain, rhs_s: Scalar, match: []u8) DictSummary {
+            const vals = plainSlice(lane, values);
+            const rhs = scalarValue(lane, rhs_s);
             var hits: usize = 0;
             var last_hit: u32 = 0;
             var last_miss: u32 = 0;
-            if (intersect) {
-                for (vals, match, 0..) |v, *m, i| {
-                    const hit: u8 = m.* & @as(u8, @intFromBool(kernel(v, rhs)));
-                    m.* = hit;
-                    if (hit != 0) {
-                        hits += 1;
-                        last_hit = @intCast(i);
-                    } else {
-                        last_miss = @intCast(i);
-                    }
-                }
-            } else {
-                for (vals, match, 0..) |v, *m, i| {
-                    const hit: u8 = @intFromBool(kernel(v, rhs));
-                    m.* = hit;
-                    if (hit != 0) {
-                        hits += 1;
-                        last_hit = @intCast(i);
-                    } else {
-                        last_miss = @intCast(i);
-                    }
+            for (vals, match, 0..) |v, *m, i| {
+                const hit: u8 = @intFromBool(cmpOp(op, T, v, rhs));
+                m.* = hit;
+                if (hit != 0) {
+                    hits += 1;
+                    last_hit = @intCast(i);
+                } else {
+                    last_miss = @intCast(i);
                 }
             }
             return DictSummary.fromCounts(vals.len, hits, last_hit, last_miss);
         }
 
         fn evalDictSparse(values: c.Plain, codes: []const u32, rhs_s: Scalar, mask: []u64, len: usize) void {
-            const vals = plainSlice(T, values);
-            const rhs = scalarValue(T, rhs_s);
+            const vals = plainSlice(lane, values);
+            const rhs = scalarValue(lane, rhs_s);
             const words = wordCount(len);
             for (0..words) |w| {
                 var bits = mask[w];
@@ -180,7 +170,7 @@ fn cmpRule(comptime op: filter_ast.Operator, comptime kernel: anytype) CmpRule {
                 var out: u64 = 0;
                 while (bits != 0) : (bits &= bits - 1) {
                     const i: u6 = @intCast(@ctz(bits));
-                    const hit: u64 = @intFromBool(kernel(vals[codes[base + i]], rhs));
+                    const hit: u64 = @intFromBool(cmpOp(op, T, vals[codes[base + i]], rhs));
                     out |= hit << i;
                 }
                 mask[w] = out;
@@ -188,69 +178,77 @@ fn cmpRule(comptime op: filter_ast.Operator, comptime kernel: anytype) CmpRule {
         }
 
         fn evalPlain(col: c.Column, rhs_s: Scalar, mask: []u64, len: usize) void {
-            const vals = colSlice(T, col.data);
-            const rhs = scalarValue(T, rhs_s);
-            const full_words = len / 64;
-            if (comptime (T == bool or T == i64 or T == f64)) {
-                for (0..full_words) |w| {
-                    var word = mask[w];
-                    if (col.valid.len > 0) word &= col.valid[w];
-                    if (word == 0) {
-                        mask[w] = 0;
-                        continue;
+            const vals = colSlice(lane, col.data);
+            const rhs = scalarValue(lane, rhs_s);
+            switch (comptime mode) {
+                .vector => |N| {
+                    comptime std.debug.assert(N == 64);
+                    const V = @Vector(N, T);
+                    const nv: V = @splat(rhs);
+                    const full_words = len / 64;
+                    for (0..full_words) |w| {
+                        var word = mask[w];
+                        if (col.valid.len > 0) word &= col.valid[w];
+                        if (word == 0) {
+                            mask[w] = 0;
+                            continue;
+                        }
+                        const v: V = vals[w * 64 ..][0..64].*;
+                        mask[w] = word & @as(u64, @bitCast(cmpOp(op, T, v, nv)));
                     }
-                    mask[w] = word & vecCompareBits(op, T, vals[w * 64 ..][0..64], rhs);
-                }
-                if (full_words * 64 < len) {
-                    const base = full_words * 64;
-                    var word = mask[full_words];
-                    if (col.valid.len > 0) word &= col.valid[full_words];
-                    var out: u64 = 0;
-                    var bits = word;
-                    while (bits != 0) : (bits &= bits - 1) {
-                        const i: u6 = @intCast(@ctz(bits));
-                        out |= @as(u64, @intFromBool(kernel(vals[base + i], rhs))) << i;
+                    if (full_words * 64 < len) {
+                        const base = full_words * 64;
+                        var word = mask[full_words];
+                        if (col.valid.len > 0) word &= col.valid[full_words];
+                        var out: u64 = 0;
+                        var bits = word;
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const i: u6 = @intCast(@ctz(bits));
+                            out |= @as(u64, @intFromBool(cmpOp(op, T, vals[base + i], rhs))) << i;
+                        }
+                        mask[full_words] = out;
                     }
-                    mask[full_words] = out;
-                }
-                return;
-            }
-            const words = wordCount(len);
-            for (0..words) |w| {
-                var word = mask[w];
-                if (col.valid.len > 0) word &= col.valid[w];
-                if (word == 0) {
-                    mask[w] = 0;
-                    continue;
-                }
-                const base = w * 64;
-                const rem = @min(64, len - base);
-                if (word == fullMask(rem)) {
-                    var out: u64 = 0;
-                    for (vals[base..][0..rem], 0..) |v, i| {
-                        out |= @as(u64, @intFromBool(kernel(v, rhs))) << @intCast(i);
+                },
+                .scalar_only => {
+                    const words = wordCount(len);
+                    for (0..words) |w| {
+                        var word = mask[w];
+                        if (col.valid.len > 0) word &= col.valid[w];
+                        if (word == 0) {
+                            mask[w] = 0;
+                            continue;
+                        }
+                        const base = w * 64;
+                        const rem = @min(64, len - base);
+                        if (word == fullMask(rem)) {
+                            var out: u64 = 0;
+                            for (vals[base..][0..rem], 0..) |v, i| {
+                                out |= @as(u64, @intFromBool(cmpOp(op, T, v, rhs))) << @intCast(i);
+                            }
+                            mask[w] = out;
+                        } else {
+                            var bits = word;
+                            var out: u64 = 0;
+                            while (bits != 0) : (bits &= bits - 1) {
+                                const i: u6 = @intCast(@ctz(bits));
+                                out |= @as(u64, @intFromBool(cmpOp(op, T, vals[base + i], rhs))) << i;
+                            }
+                            mask[w] = out;
+                        }
                     }
-                    mask[w] = out;
-                } else {
-                    var bits = word;
-                    var out: u64 = 0;
-                    while (bits != 0) : (bits &= bits - 1) {
-                        const i: u6 = @intCast(@ctz(bits));
-                        out |= @as(u64, @intFromBool(kernel(vals[base + i], rhs))) << i;
-                    }
-                    mask[w] = out;
-                }
+                },
             }
         }
 
         fn evalScalar(lhs_s: Scalar, rhs_s: Scalar) bool {
-            return kernel(scalarValue(T, lhs_s), scalarValue(T, rhs_s));
+            return cmpOp(op, T, scalarValue(lane, lhs_s), scalarValue(lane, rhs_s));
         }
     };
 
     return .{
         .op = op,
         .lane = lane,
+        .mode = mode,
         .eval_dict = Gen.evalDict,
         .eval_dict_sparse = Gen.evalDictSparse,
         .eval_plain = Gen.evalPlain,
@@ -258,163 +256,24 @@ fn cmpRule(comptime op: filter_ast.Operator, comptime kernel: anytype) CmpRule {
     };
 }
 
-// Scalar comparison kernels — one rule per `(Operator, Lane)`, total order on floats (NaN > +inf, -0 == +0).
-fn cmpBoolEq(a: bool, b: bool) bool {
-    return a == b;
-}
-fn cmpBoolNe(a: bool, b: bool) bool {
-    return a != b;
-}
-fn cmpBoolLt(a: bool, b: bool) bool {
-    return !a and b;
-}
-fn cmpBoolLe(a: bool, b: bool) bool {
-    return !a or b;
-}
-fn cmpBoolGt(a: bool, b: bool) bool {
-    return a and !b;
-}
-fn cmpBoolGe(a: bool, b: bool) bool {
-    return a or !b;
-}
-
-fn cmpIntEq(a: i64, b: i64) bool {
-    return a == b;
-}
-fn cmpIntNe(a: i64, b: i64) bool {
-    return a != b;
-}
-fn cmpIntLt(a: i64, b: i64) bool {
-    return a < b;
-}
-fn cmpIntLe(a: i64, b: i64) bool {
-    return a <= b;
-}
-fn cmpIntGt(a: i64, b: i64) bool {
-    return a > b;
-}
-fn cmpIntGe(a: i64, b: i64) bool {
-    return a >= b;
-}
-
-fn cmpWideEq(a: i128, b: i128) bool {
-    return a == b;
-}
-fn cmpWideNe(a: i128, b: i128) bool {
-    return a != b;
-}
-fn cmpWideLt(a: i128, b: i128) bool {
-    return a < b;
-}
-fn cmpWideLe(a: i128, b: i128) bool {
-    return a <= b;
-}
-fn cmpWideGt(a: i128, b: i128) bool {
-    return a > b;
-}
-fn cmpWideGe(a: i128, b: i128) bool {
-    return a >= b;
-}
-
-fn cmpDoubleEq(a: f64, b: f64) bool {
-    return filter_ast.floatOp(.Eq, f64, a, b);
-}
-fn cmpDoubleNe(a: f64, b: f64) bool {
-    return filter_ast.floatOp(.NotEq, f64, a, b);
-}
-fn cmpDoubleLt(a: f64, b: f64) bool {
-    return filter_ast.floatOp(.Lt, f64, a, b);
-}
-fn cmpDoubleLe(a: f64, b: f64) bool {
-    return filter_ast.floatOp(.LtEq, f64, a, b);
-}
-fn cmpDoubleGt(a: f64, b: f64) bool {
-    return filter_ast.floatOp(.Gt, f64, a, b);
-}
-fn cmpDoubleGe(a: f64, b: f64) bool {
-    return filter_ast.floatOp(.GtEq, f64, a, b);
-}
-
-fn cmpBytesEq(a: c.Text, b: c.Text) bool {
-    return filter_ast.applyOpStrComptime(.Eq, a, b);
-}
-fn cmpBytesNe(a: c.Text, b: c.Text) bool {
-    return filter_ast.applyOpStrComptime(.NotEq, a, b);
-}
-fn cmpBytesLt(a: c.Text, b: c.Text) bool {
-    return filter_ast.applyOpStrComptime(.Lt, a, b);
-}
-fn cmpBytesLe(a: c.Text, b: c.Text) bool {
-    return filter_ast.applyOpStrComptime(.LtEq, a, b);
-}
-fn cmpBytesGt(a: c.Text, b: c.Text) bool {
-    return filter_ast.applyOpStrComptime(.Gt, a, b);
-}
-fn cmpBytesGe(a: c.Text, b: c.Text) bool {
-    return filter_ast.applyOpStrComptime(.GtEq, a, b);
-}
-
-/// Complete comparison operator table: 6 operators × 5 lanes = 30 rules.
-pub const cmp_rules = [_]CmpRule{
-    cmpRule(.Eq, cmpBoolEq),
-    cmpRule(.NotEq, cmpBoolNe),
-    cmpRule(.Lt, cmpBoolLt),
-    cmpRule(.LtEq, cmpBoolLe),
-    cmpRule(.Gt, cmpBoolGt),
-    cmpRule(.GtEq, cmpBoolGe),
-
-    cmpRule(.Eq, cmpIntEq),
-    cmpRule(.NotEq, cmpIntNe),
-    cmpRule(.Lt, cmpIntLt),
-    cmpRule(.LtEq, cmpIntLe),
-    cmpRule(.Gt, cmpIntGt),
-    cmpRule(.GtEq, cmpIntGe),
-
-    cmpRule(.Eq, cmpWideEq),
-    cmpRule(.NotEq, cmpWideNe),
-    cmpRule(.Lt, cmpWideLt),
-    cmpRule(.LtEq, cmpWideLe),
-    cmpRule(.Gt, cmpWideGt),
-    cmpRule(.GtEq, cmpWideGe),
-
-    cmpRule(.Eq, cmpDoubleEq),
-    cmpRule(.NotEq, cmpDoubleNe),
-    cmpRule(.Lt, cmpDoubleLt),
-    cmpRule(.LtEq, cmpDoubleLe),
-    cmpRule(.Gt, cmpDoubleGt),
-    cmpRule(.GtEq, cmpDoubleGe),
-
-    cmpRule(.Eq, cmpBytesEq),
-    cmpRule(.NotEq, cmpBytesNe),
-    cmpRule(.Lt, cmpBytesLt),
-    cmpRule(.LtEq, cmpBytesLe),
-    cmpRule(.Gt, cmpBytesGt),
-    cmpRule(.GtEq, cmpBytesGe),
-};
-
 const op_count = @typeInfo(filter_ast.Operator).@"enum".field_names.len;
 const lane_count = @typeInfo(c.Lane).@"enum".field_names.len;
 
-/// Compile-time lookup table `[lane][op] -> index into cmp_rules`; rejects duplicates or missing entries at compile time.
-const cmp_dispatch: [lane_count][op_count]usize = blk: {
-    var table: [lane_count][op_count]?usize = @splat(@splat(null));
-    for (cmp_rules, 0..) |r, i| {
-        const li = @backingInt(r.lane);
-        const oi = @backingInt(r.op);
-        if (table[li][oi] != null) @compileError("duplicate comparison rule in eval_tile.cmp_rules");
-        table[li][oi] = i;
-    }
-    var out: [lane_count][op_count]usize = undefined;
+/// Complete comparison operator table: 5 lanes × 6 operators = 30 rules, all generated from `cmpOp`.
+pub const cmp_rules: [lane_count * op_count]CmpRule = blk: {
+    var out: [lane_count * op_count]CmpRule = undefined;
     for (0..lane_count) |li| {
+        const lane: c.Lane = @fromBackingInt(@intCast(li));
         for (0..op_count) |oi| {
-            out[li][oi] = table[li][oi] orelse @compileError("missing comparison rule in eval_tile.cmp_rules");
+            const op: filter_ast.Operator = @fromBackingInt(@intCast(oi));
+            out[li * op_count + oi] = makeCmpRule(lane, op);
         }
     }
     break :blk out;
 };
 
 fn lookupCmp(lane: c.Lane, op: filter_ast.Operator) *const CmpRule {
-    return &cmp_rules[cmp_dispatch[@backingInt(lane)][@backingInt(op)]];
+    return &cmp_rules[@backingInt(lane) * op_count + @backingInt(op)];
 }
 
 // ============================================================
@@ -433,8 +292,6 @@ pub fn canEvaluateFilter(filter: filter_ast.Filter) bool {
         .lookup, .expr, .expr_like, .expr_in, .expr_null_check => false,
     };
 }
-
-pub const Error = error{ OutOfMemory, ColumnNotRead, UnsupportedType };
 
 /// Evaluate `filter` directly over `tile` into a `c.Column` of `.boolean` (valid on every row; false on unkept rows).
 /// Returns null if `filter` contains nodes not yet handled on the tile-native path.
@@ -457,11 +314,8 @@ pub fn evaluateFilter(
 /// Result of running the tile-native conjuncts of a mixed `AND` before handing the remaining children to the legacy
 /// expression evaluator.
 pub const MixedAndResult = union(enum) {
-    /// Not a mixed `AND` with any tile-native children.
     none,
-    /// Tile-native conjuncts eliminated every row, so remaining children never need to run.
     all_false,
-    /// Tile-native conjuncts narrowed the active rows to `mask`; only `remaining` still need evaluation.
     narrowed: struct { mask: []u64, remaining: []const filter_ast.Filter },
 };
 
@@ -483,22 +337,18 @@ pub fn narrowMixedAnd(
     };
     if (native_count == 0 or native_count == comp.children.len) return .none;
 
-    const native = try a.alloc(filter_ast.Filter, native_count);
     const remaining = try a.alloc(filter_ast.Filter, comp.children.len - native_count);
-    var ni: usize = 0;
+    const mask = try a.alloc(u64, wordCount(tile.len));
+    initMask(mask, tile.keep, tile.len);
     var ri: usize = 0;
     for (comp.children) |child| {
         if (canEvaluateFilter(child)) {
-            native[ni] = child;
-            ni += 1;
+            if (anySet(mask)) try evalNode(a, child, reads, read_meanings, tile, mask);
         } else {
             remaining[ri] = child;
             ri += 1;
         }
     }
-    const mask = try a.alloc(u64, wordCount(tile.len));
-    initMask(mask, tile.keep, tile.len);
-    try evalAnd(a, native, reads, read_meanings, tile, mask);
     if (!anySet(mask)) return .all_false;
     return .{ .narrowed = .{ .mask = mask, .remaining = remaining } };
 }
@@ -761,7 +611,10 @@ fn evalNode(
                 try evalInSet(a, set, reads, read_meanings, tile, mask);
                 return;
             }
-            try evalAnd(a, comp.children, reads, read_meanings, tile, mask);
+            for (comp.children) |child| {
+                if (!anySet(mask)) return;
+                try evalNode(a, child, reads, read_meanings, tile, mask);
+            }
         },
         .or_filter => |comp| {
             if (comp.neverTrue(false)) {
@@ -790,111 +643,6 @@ fn evalNode(
         },
         else => return error.UnsupportedType,
     }
-}
-
-/// Evaluate an AND chain, fusing consecutive leaves on the same dictionary column (such as `BETWEEN`) into a single
-/// dictionary scan and a single pass over `codes`.
-fn evalAnd(
-    a: std.mem.Allocator,
-    children: []const filter_ast.Filter,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    mask: []u64,
-) Error!void {
-    var i: usize = 0;
-    while (i < children.len) {
-        if (!anySet(mask)) return;
-        const first = children[i];
-        if (leafLocalCol(first)) |local| {
-            const col = tile.columns[reads[local]];
-            if (col.data == .dictionary and i + 1 < children.len and leafLocalCol(children[i + 1]) == local) {
-                var end = i + 2;
-                while (end < children.len and leafLocalCol(children[end]) == local) end += 1;
-                try evalFusedDictAnd(a, col, read_meanings[local], children[i..end], mask, tile.len);
-                i = end;
-                continue;
-            }
-        }
-        try evalNode(a, first, reads, read_meanings, tile, mask);
-        i += 1;
-    }
-}
-
-fn evalFusedDictAnd(
-    a: std.mem.Allocator,
-    col: c.Column,
-    meaning: c.Meaning,
-    leaves: []const filter_ast.Filter,
-    mask: []u64,
-    len: usize,
-) !void {
-    if (meaning == .null_only) {
-        @memset(mask, 0);
-        return;
-    }
-    const d = col.data.dictionary;
-    const n_dict = dictLen(d.values);
-    if (n_dict == 0) {
-        @memset(mask, 0);
-        return;
-    }
-    intersectValid(mask, col.valid);
-    const kept = countSet(mask);
-    if (kept == 0) return;
-
-    if (n_dict > kept) {
-        for (leaves) |leaf| {
-            switch (leaf) {
-                .like => |m| evalLikeDictSparse(d.values.bytes, d.codes, m, mask, len),
-                else => {
-                    const plan = planCompareLeaf(leaf, colLane(col), meaning).?;
-                    switch (plan) {
-                        .always_true => {},
-                        .always_false => {
-                            @memset(mask, 0);
-                            return;
-                        },
-                        .compare => |cmp| cmp.rule.eval_dict_sparse(d.values, d.codes, cmp.rhs, mask, len),
-                    }
-                },
-            }
-        }
-        return;
-    }
-
-    var stack_buf: [stack_dict_max]u8 = undefined;
-    const match: []u8 = if (n_dict <= stack_dict_max) stack_buf[0..n_dict] else try a.alloc(u8, n_dict);
-    var initialized = false;
-    var summary: DictSummary = .all;
-    for (leaves) |leaf| {
-        switch (leaf) {
-            .like => |m| {
-                summary = evalLikeDict(d.values.bytes, m, match, initialized);
-                initialized = true;
-            },
-            else => {
-                const plan = planCompareLeaf(leaf, colLane(col), meaning).?;
-                switch (plan) {
-                    .always_true => continue,
-                    .always_false => {
-                        @memset(mask, 0);
-                        return;
-                    },
-                    .compare => |cmp| {
-                        summary = cmp.rule.eval_dict(d.values, cmp.rhs, match, initialized);
-                        initialized = true;
-                    },
-                }
-            },
-        }
-        if (summary == .none) {
-            @memset(mask, 0);
-            return;
-        }
-    }
-    if (!initialized) return;
-    applyDictSummary(d.codes, match, summary, mask, len);
 }
 
 fn evalCompareLeaf(
@@ -933,37 +681,24 @@ fn evalCompareLeaf(
             }
             var stack_buf: [stack_dict_max]u8 = undefined;
             const match: []u8 = if (n_dict <= stack_dict_max) stack_buf[0..n_dict] else try a.alloc(u8, n_dict);
-            const summary = cmp.rule.eval_dict(d.values, cmp.rhs, match, false);
+            const summary = cmp.rule.eval_dict(d.values, cmp.rhs, match);
             applyDictSummary(d.codes, match, summary, mask, len);
         },
     }
 }
 
-fn evalLikeDict(entries: []const c.Text, m: filter_ast.LikeMatch, match: []u8, intersect: bool) DictSummary {
+fn evalLikeDict(entries: []const c.Text, m: filter_ast.LikeMatch, match: []u8) DictSummary {
     var hits: usize = 0;
     var last_hit: u32 = 0;
     var last_miss: u32 = 0;
-    if (intersect) {
-        for (entries, match, 0..) |entry, *bit, i| {
-            const hit: u8 = bit.* & @as(u8, @intFromBool(filter_ast.leafMatches(m, entry) != m.negate));
-            bit.* = hit;
-            if (hit != 0) {
-                hits += 1;
-                last_hit = @intCast(i);
-            } else {
-                last_miss = @intCast(i);
-            }
-        }
-    } else {
-        for (entries, match, 0..) |entry, *bit, i| {
-            const hit: u8 = @intFromBool(filter_ast.leafMatches(m, entry) != m.negate);
-            bit.* = hit;
-            if (hit != 0) {
-                hits += 1;
-                last_hit = @intCast(i);
-            } else {
-                last_miss = @intCast(i);
-            }
+    for (entries, match, 0..) |entry, *bit, i| {
+        const hit: u8 = @intFromBool(filter_ast.leafMatches(m, entry) != m.negate);
+        bit.* = hit;
+        if (hit != 0) {
+            hits += 1;
+            last_hit = @intCast(i);
+        } else {
+            last_miss = @intCast(i);
         }
     }
     return DictSummary.fromCounts(entries.len, hits, last_hit, last_miss);
@@ -1008,7 +743,7 @@ fn evalLikeLeaf(
         }
         var stack_buf: [stack_dict_max]u8 = undefined;
         const match: []u8 = if (entries.len <= stack_dict_max) stack_buf[0..entries.len] else try a.alloc(u8, entries.len);
-        const summary = evalLikeDict(entries, m, match, false);
+        const summary = evalLikeDict(entries, m, match);
         applyDictSummary(d.codes, match, summary, mask, len);
         return;
     }
@@ -1288,7 +1023,7 @@ test "eval_tile: every comparison rule matches its scalar oracle across plain, d
     }
 }
 
-test "eval_tile: dictionary single-code SIMD, BETWEEN fusion, IN, LIKE, IS NULL, and mask<->bool roundtrip" {
+test "eval_tile: dictionary single-code SIMD, BETWEEN, IN, LIKE, ILIKE, IS NULL, and mask<->bool roundtrip" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1327,7 +1062,7 @@ test "eval_tile: dictionary single-code SIMD, BETWEEN fusion, IN, LIKE, IS NULL,
         try testing.expectEqual(i != 3 and dict_y[i % dict_y.len] != 2, out_ne2.data.boolean[i]);
     }
 
-    // Fused dictionary BETWEEN: y >= 10 AND y <= 20 AND s LIKE 'alpha%'
+    // BETWEEN + LIKE on dictionary columns.
     const between_and = filter_ast.Filter{ .and_filter = .{ .children = &.{
         .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 10 } },
         .{ .int32 = .{ .col_idx = 0, .op = .LtEq, .value = 20 } },

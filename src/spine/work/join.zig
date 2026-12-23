@@ -320,7 +320,7 @@ const ProbeStore = struct {
 
             const psrc: R.Source = .{ .columns = pkeys };
             w.probe_key_cols = pkeys;
-            w.probe_hashes = .{ .source = psrc, .len = t.len };
+            w.probe_hashes = .{ .source = psrc, .len = t.len, .keep = t.keep };
             w.probe_matcher = R.Source.Matcher.init(psrc, .{ .columns = store.index.key_tile.columns }, .distinct);
             w.borrowed = t;
             w.probe_row = 0;

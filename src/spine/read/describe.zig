@@ -68,9 +68,9 @@ fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *S
     kept.csv = described.cfg;
     const types = try arena.alloc(?[]const u8, described.fields.len);
     @memset(types, null);
-    const mismatch = try arena.alloc(bool, described.fields.len);
-    @memset(mismatch, false);
-    return .{ .fields = described.fields, .unsupported = types, .mismatch = mismatch };
+    const conflicts = try arena.alloc(?C.Source.Conflict, described.fields.len);
+    @memset(conflicts, null);
+    return .{ .fields = described.fields, .unsupported = types, .conflicts = conflicts };
 }
 
 /// The files of several names, in the order of the names, as one source. `diag` hears which of them an error is about.
@@ -201,16 +201,19 @@ fn finishDescribe(
         own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
     };
     const all = try columns[0].dupe(arena);
-    for (columns[1..], columns[0 .. columns.len - 1]) |next, last| {
-        if (next.fields.ptr != last.fields.ptr) try all.merge(next);
+    for (columns[1..], columns[0 .. columns.len - 1], 1..) |next, last, i| {
+        if (next.fields.ptr == last.fields.ptr) continue;
+        all.merge(next, i) catch |err| {
+            const mine, const other = all.parting(next);
+            Diag.disagree(diag, mine, paths[0], paths[i], .{ .schema_mismatch = .{ .file = i, .first_input = "", .other = .of(other) } });
+            return err;
+        };
     }
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
-    for (all.unsupported, all.mismatch, 0..) |ty, mm, id| if (ty) |name_in_file| {
-        try unsupported.append(arena, .{
-            .column = .of(id),
-            .type = name_in_file,
-            .reason = if (mm) .mismatch else .unsupported,
-        });
+    for (all.unsupported, all.conflicts, 0..) |ty, conflict, id| if (ty) |name_in_file| {
+        try unsupported.append(arena, .{ .column = .of(id), .type = name_in_file });
+    } else if (conflict) |its| {
+        try unsupported.append(arena, .{ .column = .of(id), .reason = .{ .mismatch = its } });
     };
     source.schema = all.fields;
     source.unsupported = unsupported.items;
@@ -267,8 +270,8 @@ const Columns = struct {
     fields: []C.Field,
     /// The file's name for a type we can't handle; null for those we can.
     unsupported: []?[]const u8,
-    /// True when `unsupported[i]` is a multi-file type conflict rather than an unsupported type.
-    mismatch: []bool,
+    /// Where files that can all be read disagree on the type.
+    conflicts: []?C.Source.Conflict,
     nested: []const C.Source.Nested = &.{},
 
     /// The files' own may be shared.
@@ -276,7 +279,7 @@ const Columns = struct {
         return .{
             .fields = try a.dupe(C.Field, c.fields),
             .unsupported = try a.dupe(?[]const u8, c.unsupported),
-            .mismatch = try a.dupe(bool, c.mismatch),
+            .conflicts = try a.dupe(?C.Source.Conflict, c.conflicts),
             .nested = nested: {
                 const nested = try a.dupe(C.Source.Nested, c.nested);
                 for (nested) |*one| one.optional = try a.dupe(bool, one.optional);
@@ -285,25 +288,34 @@ const Columns = struct {
         };
     }
 
-    fn merge(all: Columns, next: Columns) !void {
+    /// The first name in which `next` isn't like these, and its own there.
+    fn parting(all: Columns, next: Columns) struct { []const u8, []const u8 } {
+        const both = @min(all.fields.len, next.fields.len);
+        for (all.fields[0..both], next.fields[0..both]) |f, g| if (!std.ascii.eqlIgnoreCase(f.name, g.name)) return .{ f.name, g.name };
+        return .{
+            if (all.fields.len > both) all.fields[both].name else "no more columns",
+            if (next.fields.len > both) next.fields[both].name else "no more columns",
+        };
+    }
+
+    /// `next` is what file number `file` has. A name may be in capitals in one file and not in another.
+    fn merge(all: Columns, next: Columns, file: usize) !void {
         if (all.fields.len != next.fields.len or all.nested.len != next.nested.len) return error.SchemaMismatch;
         // `"a.b"` and field `b` of `a` may be labelled alike.
         for (all.nested, next.nested) |x, y| {
-            if (x.column != y.column or !schema.pathEql(x.path, y.path)) return error.SchemaMismatch;
+            if (x.column != y.column or x.path.len != y.path.len) return error.SchemaMismatch;
+            for (x.path, y.path) |a, b| if (!std.ascii.eqlIgnoreCase(a, b)) return error.SchemaMismatch;
             for (@constCast(x.optional), y.optional) |*to, optional| to.* = to.* or optional;
         }
-        for (all.fields, all.unsupported, all.mismatch, next.fields, next.unsupported) |*f, *ty, *mm, g, other| {
-            if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
+        for (all.fields, all.unsupported, all.conflicts, next.fields, next.unsupported) |*f, *ty, *conflict, g, other| {
+            if (!std.ascii.eqlIgnoreCase(f.name, g.name)) return error.SchemaMismatch;
             // That a type can't be read at all comes first, whichever file it is in.
-            if (other != null and (ty.* == null or mm.*)) {
-                ty.* = other;
-                mm.* = false;
-            }
-            // Files whose column types cannot settle into one meaning mark the column mismatched
-            // so queries that do not read it still answer, and reading it refuses with SchemaMismatch.
-            if (ty.* == null and !f.meaning.eql(g.meaning)) {
-                ty.* = "conflicting types";
-                mm.* = true;
+            if (ty.* == null) ty.* = other;
+            // A query that doesn't read a column whose files have no one type for it still answers.
+            if (ty.* != null) {
+                conflict.* = null;
+            } else if (conflict.* == null and !f.meaning.eql(g.meaning)) {
+                conflict.* = .{ .type = f.meaning, .other = file, .other_type = g.meaning };
             }
             f.nullable = f.nullable or g.nullable;
         }
@@ -315,9 +327,9 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     var out: Columns = .{
         .fields = try a.alloc(C.Field, labels.names.len),
         .unsupported = try a.alloc(?[]const u8, labels.names.len),
-        .mismatch = try a.alloc(bool, labels.names.len),
+        .conflicts = try a.alloc(?C.Source.Conflict, labels.names.len),
     };
-    @memset(out.mismatch, false);
+    @memset(out.conflicts, null);
     var nested: std.ArrayList(C.Source.Nested) = .empty;
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {
@@ -482,7 +494,7 @@ test "spine read: a folder may hold CSV and Parquet files, whichever comes first
     }
 }
 
-test "spine read: conflicting column types across files are marked as mismatch" {
+test "spine read: a column that files have no one type for says what it is in which file" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -496,7 +508,7 @@ test "spine read: conflicting column types across files are marked as mismatch" 
     const src = try describe(null, a, t.allocator, glob);
     try t.expectEqual(@as(usize, 1), src.unsupported.len);
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
-    try t.expectEqual(C.Source.Unsupported.Reason.mismatch, src.unsupported[0].reason);
+    try t.expectEqual(C.Source.Conflict{ .type = .int64, .other = 1, .other_type = .text }, src.unsupported[0].reason.mismatch);
 }
 
 test "spine read: a type that no query can use comes before files that disagree, whichever file is first" {
@@ -511,14 +523,14 @@ test "spine read: a type that no query can use comes before files that disagree,
             const one: Columns = .{
                 .fields = try a.dupe(C.Field, &.{.{ .name = "h", .meaning = kinds[kind][0] }}),
                 .unsupported = try a.dupe(?[]const u8, &.{kinds[kind][1]}),
-                .mismatch = try a.dupe(bool, &.{false}),
+                .conflicts = try a.dupe(?C.Source.Conflict, &.{null}),
             };
-            if (i == 0) all = try one.dupe(a) else try all.merge(one);
+            if (i == 0) all = try one.dupe(a) else try all.merge(one, i);
             // Of the first two, either one can't be used or they disagree.
-            if (i == 1) try t.expectEqual(order[2] == 2, all.mismatch[0]);
+            if (i == 1) try t.expectEqual(order[2] == 2, all.conflicts[0] != null);
         }
         try t.expectEqualStrings("BSON", all.unsupported[0].?);
-        try t.expect(!all.mismatch[0]);
+        try t.expectEqual(null, all.conflicts[0]);
     }
 }
 

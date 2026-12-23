@@ -2270,8 +2270,8 @@ test "plan: multi-file type conflict is deferred until referenced as SchemaMisma
             .{ .name = "bad", .meaning = .text, .nullable = true },
         };
         const unsup: []const c.Source.Unsupported = &.{
-            .{ .column = .of(1), .type = "conflicting types", .reason = .mismatch },
-            .{ .column = .of(2), .type = "MAP", .reason = .unsupported },
+            .{ .column = .of(1), .reason = .{ .mismatch = .{ .type = .text, .other = 1, .other_type = .int64 } } },
+            .{ .column = .of(2), .type = "MAP" },
         };
         fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
             if (std.mem.eql(u8, name, "mix")) {
@@ -2355,8 +2355,8 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
             .{ .name = "day_i32", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = true },
         };
         const unsup: []const c.Source.Unsupported = &.{
-            .{ .column = .of(6), .type = "MAP", .reason = .unsupported },
-            .{ .column = .of(7), .type = "conflicting types", .reason = .mismatch },
+            .{ .column = .of(6), .type = "MAP" },
+            .{ .column = .of(7), .reason = .{ .mismatch = .{ .type = .text, .other = 1, .other_type = .int64 } } },
         };
         fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
             if (std.mem.eql(u8, name, "ft")) {

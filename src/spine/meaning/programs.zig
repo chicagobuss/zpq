@@ -525,7 +525,8 @@ pub const Programs = struct {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
         const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
-        const bound = try bound_expr.bindSyntax(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag);
+        const bound = bound_expr.bindSyntax(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag) catch |err|
+            return p.named(rw.fields, err);
         const meaning = bound.resultMeaning();
         return p.add(.{
             .does = .{ .value = bound },
@@ -536,6 +537,14 @@ pub const Programs = struct {
             .scalars = rw.scalars,
             .scalar_meanings = rw.scalar_meanings,
         });
+    }
+
+    /// The parsers know a column only by its slot, and so does what they say of it. Whoever reads that knows its name.
+    fn named(p: *const Programs, fields: c.Schema, err: anytype) @TypeOf(err) {
+        if (p.diag) |diag| if (tree.slotNamed(diag.column.get())) |slot| {
+            if (slot < fields.len) diag.column.set(fields[slot].name);
+        };
+        return err;
     }
 
     pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
@@ -553,7 +562,8 @@ pub const Programs = struct {
         try checkFlagStringColumnClash(p.arena, fields, rw.node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
-        const bound = try filters.bindSyntaxWith(p.arena, try lower.predicate(rw.node, 0), sr.resolver(), p.rules, p.diag);
+        const bound = filters.bindSyntaxWith(p.arena, try lower.predicate(rw.node, 0), sr.resolver(), p.rules, p.diag) catch |err|
+            return p.named(rw.fields, err);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .condition = bound },

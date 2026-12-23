@@ -454,7 +454,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
     }
 
-    // 3. Empty blob (0 bytes): no underflow, no doomed 416 GET, clean TooSmall on describe and SourceChanged when pinned.
+    // 3. Empty blob (0 bytes): no underflow, no doomed 416 GET, clean NotParquet on describe and SourceChanged when pinned.
     {
         var f: Fixture = undefined;
         try f.start();
@@ -468,7 +468,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
 
         const before_heads = f.server.heads;
         const before_gets = f.server.gets;
-        try t.expectError(error.TooSmall, read.describe(&f.transport, a, t.allocator, "az://ctr/empty.parquet"));
+        try t.expectError(error.NotParquet, read.describe(&f.transport, a, t.allocator, "az://ctr/empty.parquet"));
         try t.expectEqual(@as(u32, 1), f.server.heads - before_heads);
         try t.expectEqual(@as(u32, 0), f.server.gets - before_gets);
 

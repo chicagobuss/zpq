@@ -66,6 +66,38 @@ pub const Meaning = union(enum) {
     pub const float64: Meaning = .{ .float = .f64 };
     pub const bytes: Meaning = .{ .binary = .{} };
 
+    /// What SQL calls it, without its parameters.
+    pub fn name(m: Meaning) []const u8 {
+        return switch (m) {
+            .boolean => "BOOLEAN",
+            .int => |i| if (i.signed) switch (i.bits) {
+                8 => "TINYINT",
+                16 => "SMALLINT",
+                32 => "INTEGER",
+                64 => "BIGINT",
+                else => "INT128",
+            } else switch (i.bits) {
+                8 => "UTINYINT",
+                16 => "USMALLINT",
+                32 => "UINTEGER",
+                64 => "UBIGINT",
+                else => "UINT128",
+            },
+            .float => |f| if (f == .f64) "DOUBLE" else "FLOAT",
+            .decimal => "DECIMAL",
+            .date => "DATE",
+            .time => "TIME",
+            .timestamp => "TIMESTAMP",
+            .int96 => "INT96",
+            .text => "VARCHAR",
+            .json => "JSON",
+            .binary => "BLOB",
+            .uuid => "UUID",
+            .interval => "INTERVAL",
+            .null_only => "NULL",
+        };
+    }
+
     pub fn lane(m: Meaning) Lane {
         return switch (m) {
             .boolean, .null_only => .boolean,

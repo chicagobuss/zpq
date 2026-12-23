@@ -173,6 +173,80 @@ test "spine errors: a CSV file is named with the line where it goes wrong" {
     };
 }
 
+test "spine errors: files that don't fit together are named, with what differs" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "a1", "id,v\n1,10\n" },
+        .{ "a2", "id,v\n1,10\n" },
+        .{ "a3", "id,w\n1,10\n" },
+        .{ "b1", "id,v\n1,10\n" },
+        .{ "b2", "id\n1\n" },
+        .{ "c1", "id,v\n1,10\n" },
+        .{ "c2", "id,v\n2,20\n" },
+        .{ "c3", "id,v\n3,hello\n" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ file[0], ".csv" }), .data = file[1] });
+    for ([_]struct { []const u8, usize, []const u8, []const u8 }{
+        .{ "a", 2, "v", "w" },
+        .{ "b", 1, "v", "no more columns" },
+        .{ "c", 2, "v", "VARCHAR" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var diag: Diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/{s}*.csv'", .{ dir, case[0] });
+        try t.expectError(error.SchemaMismatch, answer(a, sql, .{}, &diag));
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/{s}{d}.csv", .{ dir, case[0], case[1] + 1 }), diag.input.?);
+        try t.expectEqualStrings(case[2], diag.column.get());
+        const first, const other = switch (diag.detail) {
+            .schema_mismatch => |*m| .{ m.first_input, m.other.get() },
+            .column_types => |types| .{ types.first_input, types.other_type },
+            else => return error.TestUnexpectedResult,
+        };
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/{s}1.csv", .{ dir, case[0] }), first);
+        try t.expectEqualStrings(case[3], other);
+    }
+    // Nobody asks for the column that they disagree on.
+    var diag: Diag = .{};
+    const sql = try std.fmt.allocPrint(a, "SELECT id, count(v) AS n FROM '{s}/c*.csv' GROUP BY id ORDER BY id", .{dir});
+    try t.expectEqualStrings(
+        \\{"id":1,"n":1}
+        \\{"id":2,"n":1}
+        \\{"id":3,"n":1}
+        \\
+    , try answer(a, sql, .{}, &diag));
+}
+
+test "spine errors: a column's name may be in capitals in one file and not in another" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "1.csv", .data = "id,Airport_fee\n1,2.5\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "2.csv", .data = "ID,airport_fee\n2,3.5\n" });
+    var diag: Diag = .{};
+    const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.csv' ORDER BY id", .{dir});
+    try t.expectEqualStrings(
+        \\{"id":1,"Airport_fee":2.5}
+        \\{"id":2,"Airport_fee":3.5}
+        \\
+    , try answer(a, sql, .{}, &diag));
+}
+
+test "spine errors: a column has its own name in what is said of an expression" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var diag: Diag = .{};
+    const sql = "SELECT count(*) AS n FROM '" ++ fixture ++ "' WHERE s ILIKE 'é%'";
+    try t.expectError(error.IlikePatternNotAscii, answer(arena.allocator(), sql, .{}, &diag));
+    try t.expectEqualStrings("s", diag.column.get());
+}
+
 test "spine errors: a long name is cut off, and one with a signature loses it" {
     var diag: Diag = .{};
     const long: [5000]u8 = @splat('n');

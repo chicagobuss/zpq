@@ -280,13 +280,13 @@ fn prune(
                 for (from.unsupported) |one| for (columns) |slot| {
                     if (slot.column != one.column or slot.wants == .group) continue;
                     const name = from.schema[one.column.index()].name;
-                    if (one.reason == .unsupported) {
-                        Diag.set(programs.diag, name, .{ .unsupported_type = .of(one.type) });
-                        return error.UnsupportedColumn;
+                    switch (one.reason) {
+                        .unsupported => {
+                            Diag.set(programs.diag, name, .{ .unsupported_type = .of(one.type) });
+                            return error.UnsupportedColumn;
+                        },
+                        .mismatch => |conflict| if (slot.wants != .presence) return disagree(programs.diag, name, from.paths, conflict),
                     }
-                    if (slot.wants == .presence) continue;
-                    Diag.setColumn(programs.diag, name);
-                    return error.SchemaMismatch;
                 };
             },
             .rows => |*rp| if (rp.project) |all| {
@@ -403,7 +403,7 @@ pub const Name = struct {
     /// The type of a column that no query can use yet, as its file calls it.
     unsupported: ?[]const u8 = null,
     /// Its files disagree on the type. A query may pass it on and ask which rows have a value, but not for the value.
-    conflicting: bool = false,
+    conflicting: ?struct { its: c.Source.Conflict, paths: []const []const u8 } = null,
     /// Hidden from unqualified lookup and unqualified `SELECT *` after `JOIN ... USING`.
     using_hidden: bool = false,
     /// Which leaf table/subquery in FROM produced this column.
@@ -414,7 +414,7 @@ pub const Name = struct {
     bare_null: bool = false,
 
     fn readable(name: Name) bool {
-        return name.unsupported == null and !name.conflicting;
+        return name.unsupported == null and name.conflicting == null;
     }
 
     /// Whether both are in the same group, the one that the first `depth` names lead to.
@@ -1067,14 +1067,14 @@ const Binder = struct {
                 .group = b.groups,
                 .repeated = if (place) |one| one.repeated else false,
                 .unsupported = if (refused) |one| if (one.reason == .unsupported) one.type else null else null,
-                .conflicting = if (refused) |one| one.reason == .mismatch else false,
+                .conflicting = if (refused) |one| if (one.reason == .mismatch) .{ .its = one.reason.mismatch, .paths = described.paths } else null else null,
                 .origin = origin,
             };
             try names.append(b.arena, nm);
             try columns.append(b.arena, .of(i));
             try schema.append(b.arena, field);
             // No type that goes by which file comes first.
-            if (nm.conflicting) schema.items[i].meaning = .boolean;
+            if (nm.conflicting != null) schema.items[i].meaning = .boolean;
         }
         // For each group what says where it is there. `prune` drops those that nobody writes.
         var last: Name = .{ .column = "" };
@@ -2242,10 +2242,7 @@ const Binder = struct {
             Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
             return error.UnsupportedColumn;
         }
-        if (name.conflicting and wants == .value) {
-            Diag.setColumn(b.programs.diag, name.column);
-            return error.SchemaMismatch;
-        }
+        if (name.conflicting) |one| if (wants == .value) return disagree(b.programs.diag, name.column, one.paths, one.its);
     }
 
     /// A query wants a value where it names `group`, or rows can't show it. The first field that can be read is an
@@ -2575,42 +2572,29 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "min_by", null },
 });
 
-fn meaningLabel(m: c.Meaning) []const u8 {
-    return switch (m) {
-        .boolean => "BOOLEAN",
-        .int => |i| if (i.signed) switch (i.bits) {
-            8 => "TINYINT",
-            16 => "SMALLINT",
-            32 => "INTEGER",
-            64 => "BIGINT",
-            else => "INT128",
-        } else switch (i.bits) {
-            8 => "UTINYINT",
-            16 => "USMALLINT",
-            32 => "UINTEGER",
-            64 => "UBIGINT",
-            else => "UINT128",
-        },
-        .float => |f| if (f == .f64) "DOUBLE" else "FLOAT",
-        .decimal => "DECIMAL",
-        .date => "DATE",
-        .time => "TIME",
-        .timestamp => "TIMESTAMP",
-        .int96 => "INT96",
-        .text => "VARCHAR",
-        .json => "JSON",
-        .binary => "BLOB",
-        .uuid => "UUID",
-        .interval => "INTERVAL",
-        .null_only => "NULL",
-    };
+/// Two files have no one type for this column.
+fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict: c.Source.Conflict) error{SchemaMismatch} {
+    if (paths.len > conflict.other) Diag.disagree(diag, name, paths[0], paths[conflict.other], .{ .column_types = .{
+        .first_input = "",
+        .first_type = conflict.type.name(),
+        .other_type = conflict.other_type.name(),
+        .why = if (conflict.type == .time and conflict.other_type == .time)
+            .times
+        else if (conflict.type == .int and conflict.other_type == .int)
+            .over_bigint
+        else if (conflict.type == .decimal and conflict.other_type == .decimal)
+            .too_many_digits
+        else
+            .types,
+    } }) else Diag.setColumn(diag, name);
+    return error.SchemaMismatch;
 }
 
 fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
     const d = diag orelse return;
     var what = diag_mod.Text.of(func_name);
     what.append("(");
-    what.append(meaningLabel(arg));
+    what.append(arg.name());
     what.append(")");
     d.detail = .{ .type_mismatch = .{ .what = what, .hint = hint } };
 }

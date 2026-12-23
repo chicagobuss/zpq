@@ -73,14 +73,21 @@ pub const Source = struct {
     /// The planner can overlap remote requests without interpreting paths.
     remote: bool = false,
 
-    /// `type` is what the file calls it, for the message.
     pub const Unsupported = struct {
         column: ColumnId,
-        type: []const u8,
+        /// What the file calls it, for the message.
+        type: []const u8 = "",
         reason: Unsupported.Reason = .unsupported,
 
-        pub const Reason = enum { unsupported, mismatch };
+        pub const Reason = union(enum) {
+            unsupported,
+            /// Each file can be read, but there is no one type for all.
+            mismatch: Conflict,
+        };
     };
+    /// What the column is in the first file, and in the first other one that
+    /// disagrees. `other` counts `paths`.
+    pub const Conflict = struct { type: Meaning, other: usize, other_type: Meaning };
     /// `path` has the names from the top level down, at least two. A column in
     /// a LIST or MAP is listed too, and it is in `unsupported` as well.
     pub const Nested = struct {

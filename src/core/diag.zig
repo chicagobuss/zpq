@@ -15,6 +15,7 @@ pub const Diag = struct {
     /// `own_input`.
     input: ?[]const u8 = null,
     own_input: [1024]u8 = undefined,
+    own_first: [1024]u8 = undefined,
     /// The lower-level error behind the one returned: why `input` could not be opened or read as Parquet.
     cause: ?anyerror = null,
     detail: Detail = .none,
@@ -36,11 +37,28 @@ pub const Diag = struct {
     /// still names the buffer of the original.
     pub fn keepInput(diag: ?*Diag, name: []const u8, cause: ?anyerror) void {
         const d = diag orelse return;
-        const clean = remote_url.stripQuery(name);
-        const own = d.own_input[0..@min(clean.len, d.own_input.len)];
-        @memcpy(own, clean[0..own.len]);
-        d.input = own;
+        d.input = keep(&d.own_input, name);
         d.cause = cause;
+    }
+
+    /// `set` for a detail about a column in which input `other` disagrees with the `first` one. Both go with the query.
+    pub fn disagree(diag: ?*Diag, name: []const u8, first: []const u8, other: []const u8, detail: Detail) void {
+        const d = diag orelse return;
+        d.set(name, detail);
+        d.keepInput(other, null);
+        const own = keep(&d.own_first, first);
+        switch (d.detail) {
+            .schema_mismatch => |*m| m.first_input = own,
+            .column_types => |*t| t.first_input = own,
+            else => unreachable,
+        }
+    }
+
+    fn keep(buffer: []u8, name: []const u8) []const u8 {
+        const clean = remote_url.stripQuery(name);
+        const own = buffer[0..@min(clean.len, buffer.len)];
+        @memcpy(own, clean[0..own.len]);
+        return own;
     }
 
     /// `column` and `detail` together, for a detail about a named column.

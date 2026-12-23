@@ -5,7 +5,9 @@ const C = @import("../contract.zig");
 const work = @import("../work/rows.zig");
 const schema = @import("../../core/schema.zig");
 const encoder = @import("../../core/writer/encoder.zig");
-const Encoded = @import("../../core/filter/eval.zig").Batch.Column;
+const compression = @import("../../core/parquet/compression.zig");
+/// Some values of a column, as the encoder takes them.
+pub const Encoded = @import("../../core/filter/eval.zig").Batch.Column;
 const Allocator = std.mem.Allocator;
 const Lanes = work.Lanes;
 
@@ -65,6 +67,40 @@ pub const Leaf = struct {
         }
         if (high > most) return error.SchemaMismatch;
         return .{ out, low < most };
+    }
+};
+
+/// What the caller wants of the file.
+pub const Options = struct {
+    /// Requested output codec. Null keeps each raw-copied chunk's source codec and encodes tiles with SNAPPY.
+    codec: ?schema.CompressionCodec = null,
+    zstd: compression.ZstdPlan = .{},
+    /// Where rows that are encoded are cut. `Cuts.under` puts in what the caller allows to be held.
+    cuts: Cuts = .{},
+};
+
+/// What is settled of a file before its first row, for everybody who makes a part of it.
+pub const File = struct {
+    out_schema: C.Schema,
+    elements: []const schema.SchemaElement,
+    leaves: []const Leaf,
+    options: Options,
+
+    /// Column `n` of a row group. What this returns is in `kept`, and borrows nothing else but the file's schema.
+    pub fn encode(file: File, scratch: Allocator, kept: Allocator, n: usize, values: Encoded) !encoder.EncodedColumn {
+        const leaf = file.leaves[n];
+        const plan = try encoder.plan(scratch, .{
+            .values = values,
+            .schema_elem = &file.elements[leaf.element],
+            .path_in_schema = leaf.path,
+            .in_optional_group = leaf.around.len > 0,
+            .codec = file.options.codec orelse .SNAPPY,
+            .zstd = file.options.zstd,
+            .dictionary_bloom = false,
+        });
+        const pages = try scratch.alloc(encoder.BuiltPage, plan.pageCount());
+        for (pages, 0..) |*page, at| page.* = try plan.page(scratch, at);
+        return plan.finish(kept, pages);
     }
 };
 
@@ -195,26 +231,25 @@ pub const Rows = struct {
     len: usize = 0,
     /// What all values take, as `Cuts` counts them.
     bits: u64 = 0,
+    /// The same for the rows before some of them, so that nobody has to go through all to find out where a group ends.
+    marks: std.ArrayList(Mark) = .empty,
 
-    pub fn init(
-        a: Allocator,
-        out_schema: C.Schema,
-        elements: []const schema.SchemaElement,
-        leaves: []const Leaf,
-        cuts: Cuts,
-    ) !Rows {
-        const columns = try a.alloc(Column, leaves.len);
+    const Mark = struct { rows: usize, bits: u64 };
+
+    pub fn init(a: Allocator, file: File) !Rows {
+        const columns = try a.alloc(Column, file.leaves.len);
         errdefer a.free(columns);
-        for (columns, leaves) |*column, leaf| {
-            const elem = &elements[leaf.element];
-            column.* = .init(try .of(out_schema[leaf.slot], elem), leaf.maxLevel(), elem);
+        for (columns, file.leaves) |*column, leaf| {
+            const elem = &file.elements[leaf.element];
+            column.* = .init(try .of(file.out_schema[leaf.slot], elem), leaf.maxLevel(), elem);
         }
-        return .{ .allocator = a, .leaves = leaves, .cuts = cuts, .columns = columns, .text = .init(a) };
+        return .{ .allocator = a, .leaves = file.leaves, .cuts = file.options.cuts, .columns = columns, .text = .init(a) };
     }
 
     pub fn deinit(r: *Rows) void {
         for (r.columns) |*column| column.deinit(r.allocator);
         r.allocator.free(r.columns);
+        r.marks.deinit(r.allocator);
         r.text.deinit();
         r.* = undefined;
     }
@@ -229,16 +264,13 @@ pub const Rows = struct {
             std.debug.assert(!r.full());
             var next = from.*;
             const lanes = work.nextBlock(tile, &next, buffer[0..@min(work.block, r.cuts.rows - r.len)]) orelse return .all_in;
-            const before = r.len;
-            const bits_before = r.bits;
-            errdefer r.shrink(before, bits_before);
+            const had = r.len;
+            errdefer r.shrink(had);
             try r.append(tile, lanes);
             if (r.bits >= 8 *| r.cuts.bytes) {
-                const wanted = r.reached(before, bits_before);
-                if (wanted < r.len) next = lanes.each[wanted - before];
-                r.shrink(wanted, 0);
-                r.bits = 0;
-                for (r.columns) |*column| r.bits += column.bits(0, r.len);
+                const to = r.cut(0, r.cuts.rows, 8 *| r.cuts.bytes);
+                if (to < r.len) next = lanes.each[to - had];
+                r.shrink(to);
             }
             from.* = next;
             if (r.full()) return .full;
@@ -249,42 +281,107 @@ pub const Rows = struct {
         return r.len >= r.cuts.rows or r.bits >= 8 *| r.cuts.bytes;
     }
 
-    /// How many rows there are with the one that makes the row group full, which is one after the first `from`.
-    fn reached(r: *const Rows, from: usize, bits_before: u64) usize {
-        var bits = bits_before;
-        for (from..r.len) |row| {
-            for (r.columns) |*column| bits += column.bits(row, row + 1);
-            if (bits >= 8 *| r.cuts.bytes) return row + 1;
+    /// Where a group ends that these rows go into from row `from` on, and that has room for so many rows and bits: after
+    /// the row that fills it, or after the last one here.
+    pub fn cut(r: *const Rows, from: usize, rows: usize, bits: u64) usize {
+        const most = @min(r.len, from +| rows);
+        const start = r.before(from);
+        if (r.before(most) - start < bits) return most;
+        var at = from;
+        var sum: u64 = 0;
+        for (r.marks.items) |mark| if (mark.rows > from) {
+            if (mark.bits - start >= bits) break;
+            at = mark.rows;
+            sum = mark.bits - start;
+        };
+        while (at < most) {
+            for (r.columns) |*column| sum += column.bits(at, at + 1);
+            at += 1;
+            if (sum >= bits) break;
         }
-        return r.len;
+        return at;
     }
 
-    fn shrink(r: *Rows, len: usize, bits: u64) void {
+    /// What the values of the rows before this one take, in bits.
+    pub fn before(r: *const Rows, row: usize) u64 {
+        if (row == r.len) return r.bits;
+        var n = r.marks.items.len;
+        while (n > 0 and r.marks.items[n - 1].rows > row) n -= 1;
+        const mark: Mark = if (n > 0) r.marks.items[n - 1] else .{ .rows = 0, .bits = 0 };
+        var sum = mark.bits;
+        for (r.columns) |*column| sum += column.bits(mark.rows, row);
+        return sum;
+    }
+
+    /// Only the first `len` rows stay.
+    fn shrink(r: *Rows, len: usize) void {
+        r.bits = r.before(@min(len, r.len));
+        r.len = @min(len, r.len);
         for (r.columns) |*column| {
             switch (column.values) {
                 inline else => |*list| list.items.len = @min(list.items.len, len),
             }
             column.levels.items.len = @min(column.levels.items.len, len);
         }
-        r.len = len;
-        r.bits = bits;
+        while (r.marks.items.len > 0 and r.marks.items[r.marks.items.len - 1].rows > len) _ = r.marks.pop();
     }
 
     fn append(r: *Rows, tile: C.Tile, lanes: Lanes) !void {
         const n = lanes.each.len;
         var levels: [work.block]u32 = undefined;
+        var bits: u64 = 0;
         for (r.columns, r.leaves) |*column, leaf| {
             const own, const below = try leaf.levels(tile, lanes, &levels);
-            if (below or column.levels.items.len > 0) {
-                const had = column.levels.items.len;
-                try r.room(&column.levels, r.len + n - had);
-                column.levels.appendNTimesAssumeCapacity(column.most, r.len - had);
-                column.levels.appendSliceAssumeCapacity(own);
-            }
+            if (below or column.levels.items.len > 0) try r.takeLevels(column, own);
             try r.take(column, tile.columns[leaf.slot], lanes);
-            r.bits += column.bits(r.len, r.len + n);
+            bits += column.bits(r.len, r.len + n);
         }
+        const marked = if (r.marks.getLastOrNull()) |mark| mark.rows else 0;
+        if (r.len + n - marked >= work.block) try r.marks.append(r.allocator, .{ .rows = r.len + n, .bits = r.bits + bits });
         r.len += n;
+        r.bits += bits;
+    }
+
+    /// Take in these rows as well, with their text.
+    pub fn add(r: *Rows, other: *const Rows, from: usize, to: usize) !void {
+        for (r.columns, other.columns) |*column, *its| {
+            if (its.levels.items.len > 0)
+                try r.takeLevels(column, its.levels.items[from..to])
+            else if (column.levels.items.len > 0) {
+                try r.room(&column.levels, to - from);
+                column.levels.appendNTimesAssumeCapacity(column.most, to - from);
+            }
+            switch (column.values) {
+                .string => |*list| try r.takeText(list, its.values.string.items[from..to]),
+                inline else => |*list, tag| {
+                    try r.room(list, to - from);
+                    list.appendSliceAssumeCapacity(@field(its.values, @tagName(tag)).items[from..to]);
+                },
+            }
+        }
+        r.len += to - from;
+        r.bits += other.before(to) - other.before(from);
+    }
+
+    /// Until the first level below the highest there is no list of them.
+    fn takeLevels(r: *Rows, column: *Column, levels: []const u32) !void {
+        const had = column.levels.items.len;
+        try r.room(&column.levels, r.len + levels.len - had);
+        column.levels.appendNTimesAssumeCapacity(column.most, r.len - had);
+        column.levels.appendSliceAssumeCapacity(levels);
+    }
+
+    fn takeText(r: *Rows, list: *std.ArrayList([]const u8), values: []const []const u8) !void {
+        try r.room(list, values.len);
+        var bytes: usize = 0;
+        for (values) |value| bytes += value.len;
+        const own = try r.text.allocator().alloc(u8, bytes);
+        var at: usize = 0;
+        for (values) |value| {
+            @memcpy(own[at..][0..value.len], value);
+            list.appendAssumeCapacity(own[at..][0..value.len]);
+            at += value.len;
+        }
     }
 
     /// Where a row has no value, the encoder gets a zero.
@@ -325,17 +422,7 @@ pub const Rows = struct {
             },
             .text => {
                 var buffer: [work.block]C.Text = undefined;
-                const values = try valuesOf(.bytes, from, lanes, &buffer);
-                try r.room(&column.values.string, values.len);
-                var bytes: usize = 0;
-                for (values) |value| bytes += value.len;
-                const own = try r.text.allocator().alloc(u8, bytes);
-                var at: usize = 0;
-                for (values) |value| {
-                    @memcpy(own[at..][0..value.len], value);
-                    column.values.string.appendAssumeCapacity(own[at..][0..value.len]);
-                    at += value.len;
-                }
+                try r.takeText(&column.values.string, try valuesOf(.bytes, from, lanes, &buffer));
             },
         }
     }
@@ -358,25 +445,9 @@ pub const Rows = struct {
     fn room(r: *const Rows, list: anytype, n: usize) !void {
         const need = list.items.len + n;
         if (need <= list.capacity) return;
-        var capacity: usize = work.block;
+        var capacity: usize = 64;
         while (capacity < need) capacity *= 2;
         try list.ensureTotalCapacityPrecise(r.allocator, @max(need, @min(capacity, r.cuts.rows)));
-    }
-
-    /// Column `n` as the encoder takes it, still in the memory of these rows.
-    pub fn encodable(r: *const Rows, n: usize) Encoded {
-        const one = &r.columns[n];
-        const below = for (one.levels.items) |level| {
-            if (level < one.most) break true;
-        } else false;
-        return switch (one.values) {
-            inline else => |list, tag| @unionInit(Encoded, @tagName(tag), .{
-                .values = list.items,
-                .def_levels = if (below) one.levels.items else null,
-                .max_def = one.most,
-                .has_nulls = below,
-            }),
-        };
     }
 
     /// Column `n` is encoded, so its values are no longer needed. The text stays until all are.
@@ -384,6 +455,58 @@ pub const Rows = struct {
         r.columns[n].deinit(r.allocator);
     }
 };
+
+/// Some rows out of these.
+pub const Part = struct { rows: *Rows, from: usize, to: usize };
+
+/// Column `n` of these rows together, as the encoder takes it. It borrows from them if they are in one place already.
+pub fn encodable(a: Allocator, parts: []const Part, n: usize) !Encoded {
+    var len: usize = 0;
+    var below = false;
+    for (parts) |part| {
+        const column = &part.rows.columns[n];
+        len += part.to - part.from;
+        if (column.levels.items.len > 0) for (column.levels.items[part.from..part.to]) |level| {
+            below = below or level < column.most;
+        };
+    }
+    const first = &parts[0].rows.columns[n];
+    const levels: ?[]const u32 = if (!below)
+        null
+    else if (parts.len == 1)
+        first.levels.items[parts[0].from..parts[0].to]
+    else together: {
+        const all = try a.alloc(u32, len);
+        var at: usize = 0;
+        for (parts) |part| {
+            const own = part.rows.columns[n].levels.items;
+            const to = all[at..][0 .. part.to - part.from];
+            if (own.len > 0) @memcpy(to, own[part.from..part.to]) else @memset(to, first.most);
+            at += to.len;
+        }
+        break :together all;
+    };
+    switch (first.values) {
+        inline else => |list, tag| {
+            const values = if (parts.len == 1) list.items[parts[0].from..parts[0].to] else together: {
+                const all = try a.alloc(std.meta.Elem(@TypeOf(list.items)), len);
+                var at: usize = 0;
+                for (parts) |part| {
+                    const own = @field(part.rows.columns[n].values, @tagName(tag)).items[part.from..part.to];
+                    @memcpy(all[at..][0..own.len], own);
+                    at += own.len;
+                }
+                break :together all;
+            };
+            return @unionInit(Encoded, @tagName(tag), .{
+                .values = values,
+                .def_levels = levels,
+                .max_def = first.most,
+                .has_nulls = below,
+            });
+        },
+    }
+}
 
 fn valuesOf(comptime lane: C.Lane, from: C.Column, lanes: Lanes, buffer: *[work.block]work.Of(lane)) ![]const work.Of(lane) {
     if (from.data == .omitted or from.lane() != lane) return error.SchemaMismatch;

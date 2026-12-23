@@ -1160,6 +1160,15 @@ pub const StepWorker = struct {
     /// for another worker inside drain, since calls may run serially.
     drain: *const fn (*anyopaque) anyerror!Drained,
 };
+/// A sink's own keeper of the last phase. Its workers may use the rounds of
+/// draining to make what is left ready, and then the driver alone hands that
+/// on, before it seals the step.
+pub const OutputKeeper = struct {
+    step: RunningStep,
+    /// The next frame, in order, until there is none. The one before is
+    /// written by then. It gets `step.ctx`.
+    nextFrame: *const fn (*anyopaque) anyerror!?Frame,
+};
 /// How a sink handles retries after an attempt fails.
 /// - `staged`: can abort and restart from 0 (e.g. a seekable temp file truncated at next `begin`, or memory buffer).
 /// - `resumable`: row-resumable text stream (JSONL/JSON/CSV); a retry skips `Run.written` rows if the plan guarantees
@@ -1178,6 +1187,11 @@ pub const Sink = struct {
     /// hand on any tile as it came. The driver puts it before the keeper of
     /// the last phase where nothing has to be cut out of the answer.
     encode: ?*const fn (*const anyopaque, Lease, usize) anyerror!RunningStep = null,
+    /// Optional, for a sink that needs the rows in order to encode them: a
+    /// keeper of its own in place of the one that would only order them. Null
+    /// if that one will do. The driver uses it on the same terms as `encode`,
+    /// and a sink has one of the two at most.
+    keep: ?*const fn (*const anyopaque, Lease, usize) anyerror!?OutputKeeper = null,
     /// Offers arrive one at a time, in the order of the answer.
     write: *const fn (*anyopaque, Offer) anyerror!void,
     commit: *const fn (*anyopaque) anyerror!void,

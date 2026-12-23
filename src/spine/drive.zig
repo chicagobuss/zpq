@@ -200,14 +200,18 @@ const RunningAttempt = struct {
         for (a.spec.phases, 1..) |spec, done| {
             const last = done == a.spec.phases.len;
             a.workers = if (last and !a.followed()) 1 else a.worth(spec);
-            const keeper = try a.start(spec.into);
-            const encoder = if (last) try a.encoding(spec.into) else null;
+            const plain = last and a.handsOnAll(spec.into);
+            const own = if (plain) if (a.sink.keep) |keep| try keep(a.sink.ctx, a.lease(null), a.workers) else null else null;
+            defer if (own) |it| it.step.deinit(it.step.ctx);
+            const keeper = if (own) |it| it.step else try a.start(spec.into);
+            const encoder = if (plain and own == null) try a.encoding() else null;
             defer if (encoder) |step| step.deinit(step.ctx);
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
             const ends = if (encoder == null) both[1..] else both[0..];
             var phase: RunningPhase = .{ .output = if (last) a else null };
             for (spec.arms) |one| try a.arm(one, ends, &phase);
             try a.drain(keeper);
+            if (own) |it| while (try it.nextFrame(it.step.ctx)) |frame| try phase.publish(.{ .frame = frame });
             switch (try keeper.seal(keeper.ctx)) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
                 .sealed => |product| if (last) return error.AnswerNotHandedOut else {
@@ -233,15 +237,18 @@ const RunningAttempt = struct {
         return @min(most, a.spec.workers);
     }
 
-    /// The sink's own step, if it has one and several workers can use it. Rows that a LIMIT or an earlier attempt
-    /// leaves out have to be counted one by one, which nobody can do in a finished text.
-    fn encoding(a: *RunningAttempt, keeper: c.StepId) !?c.RunningStep {
-        const encode = a.sink.encode orelse return null;
-        const limit = switch (a.spec.steps[keeper.index()].op) {
-            .limit => |limit| limit,
-            else => return null,
+    /// Whether the last keeper does nothing but put the rows in order. Those that a LIMIT or an earlier attempt leaves
+    /// out have to be counted one by one, which nobody can do in a finished text or row group.
+    fn handsOnAll(a: *const RunningAttempt, keeper: c.StepId) bool {
+        return switch (a.spec.steps[keeper.index()].op) {
+            .limit => |limit| limit.limit == null and limit.offset == 0 and a.skip == 0,
+            else => false,
         };
-        if (limit.limit != null or limit.offset > 0 or a.skip > 0) return null;
+    }
+
+    /// The sink's own step, if it has one and several workers can use it.
+    fn encoding(a: *RunningAttempt) !?c.RunningStep {
+        const encode = a.sink.encode orelse return null;
         if (a.workers == 1) return null;
         return try encode(a.sink.ctx, a.lease(null), a.workers);
     }

@@ -16,6 +16,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const typed = @import("parquet_rows.zig");
+const keeper = @import("parquet_keeper.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const schema = @import("../../core/schema.zig");
@@ -23,7 +24,6 @@ const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
 const encoder = @import("../../core/writer/encoder.zig");
 const recompress = @import("../../core/writer/recompress.zig");
-const compression = @import("../../core/parquet/compression.zig");
 const page_index = @import("../../core/writer/page_index.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_mod = @import("../../core/parquet/column.zig");
@@ -55,13 +55,7 @@ pub const Target = struct {
     reset: ?*const fn (*anyopaque) anyerror!void = null,
 };
 
-pub const Options = struct {
-    /// Requested output codec. Null keeps each raw-copied chunk's source codec and encodes tiles with SNAPPY.
-    codec: ?schema.CompressionCodec = null,
-    zstd: compression.ZstdPlan = .{},
-    /// Where rows that are encoded are cut. `Cuts.under` puts in what the caller allows to be held.
-    cuts: Cuts = .{},
-};
+pub const Options = typed.Options;
 
 pub const ParquetSink = struct {
     /// Non-null only for `ParquetSink.init(a, ...)` heap/memory-backed test instances.
@@ -142,6 +136,7 @@ pub const ParquetSink = struct {
             .ctx = self,
             .mode = if (has_reset) .staged else .irreversible,
             .begin = beginFn,
+            .keep = keepFn,
             .write = writeFn,
             .commit = commitFn,
             .abort = abortFn,
@@ -204,6 +199,11 @@ pub const ParquetSink = struct {
         self.lease = null;
     }
 
+    fn file(self: *ParquetSink) !typed.File {
+        const elements = try self.resolvedSchema();
+        return .{ .out_schema = self.out_schema, .elements = elements, .leaves = self.leaves, .options = self.options };
+    }
+
     fn resolvedSchema(self: *ParquetSink) ![]schema.SchemaElement {
         if (self.out_elems) |elems| return elems;
         const fa = self.footerAllocator();
@@ -237,6 +237,19 @@ pub const ParquetSink = struct {
 
         // Checked truncate+rewind before any write; failure stops publication. No external output here.
         try self.resetTarget();
+        _ = try self.resolvedSchema(); // `keep` can't change anything in here any more
+    }
+
+    /// One worker writes row after row just as well.
+    fn keepFn(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!?C.OutputKeeper {
+        const self: *const ParquetSink = @ptrCast(@alignCast(ctx));
+        if (workers == 1) return null;
+        return try keeper.start(.{
+            .out_schema = self.out_schema,
+            .elements = self.out_elems.?,
+            .leaves = self.leaves,
+            .options = self.options,
+        }, lease, workers);
     }
 
     fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {
@@ -247,6 +260,11 @@ pub const ParquetSink = struct {
         switch (offer) {
             .frame => |f| {
                 if (f.rows == 0) return;
+                if (keeper.Encoded.of(f)) |group| {
+                    if (group.failure) |err| return err;
+                    std.debug.assert(self.rows == null); // the keeper has them all
+                    return self.place(group.rows, group.columns);
+                }
                 if (!std.mem.eql(u8, f.format, frame.format)) return error.UnsupportedFrameFormat;
                 const raw_ptr = f.metadata orelse return error.MissingFrameMetadata;
                 const g: *const frame.RawRowGroup = @ptrCast(@alignCast(raw_ptr));
@@ -262,10 +280,7 @@ pub const ParquetSink = struct {
     fn collect(self: *ParquetSink, t: C.Tile) !void {
         var from: usize = 0;
         while (true) {
-            if (self.rows == null) {
-                const elements = try self.resolvedSchema();
-                self.rows = try .init(self.alloc(), self.out_schema, elements, self.leaves, self.options.cuts);
-            }
+            if (self.rows == null) self.rows = try .init(self.alloc(), try self.file());
             if (try self.rows.?.fill(t, &from) == .all_in) return;
             try self.endRowGroup();
         }
@@ -429,39 +444,35 @@ pub const ParquetSink = struct {
         }
     }
 
-    /// Every column is encoded, and all that the footer needs is in place, before the first byte goes out. So whatever
-    /// fails here leaves no part of a row group behind.
     fn encodeRows(self: *ParquetSink, collected: *typed.Rows) !void {
         const a = self.alloc();
-        const fa = self.footerAllocator();
-        const out_elems = try self.resolvedSchema();
+        const its = try self.file();
         const n = collected.len;
-
         var kept: Scratch = .init(a, 0);
         defer kept.deinit();
-        const ka = kept.allocator();
-        const encoded = try ka.alloc(encoder.EncodedColumn, self.leaves.len);
+        const encoded = try kept.allocator().alloc(encoder.EncodedColumn, its.leaves.len);
         {
             var scratch: Scratch = .of(a, if (self.lease) |lease| lease.bytes else 0, 1);
             defer scratch.deinit();
-            const sa = scratch.allocator();
-            for (self.leaves, encoded, 0..) |leaf, *to, i| {
+            for (encoded, 0..) |*to, i| {
                 defer scratch.clear();
-                const plan = try encoder.plan(sa, .{
-                    .values = collected.encodable(i),
-                    .schema_elem = &out_elems[leaf.element],
-                    .path_in_schema = leaf.path,
-                    .in_optional_group = leaf.around.len > 0,
-                    .codec = self.options.codec orelse .SNAPPY,
-                    .zstd = self.options.zstd,
-                    .dictionary_bloom = false,
-                });
-                const pages = try sa.alloc(encoder.BuiltPage, plan.pageCount());
-                for (pages, 0..) |*page, at| page.* = try plan.page(sa, at);
-                to.* = try plan.finish(ka, pages);
+                const values = try typed.encodable(scratch.allocator(), &.{.{ .rows = collected, .from = 0, .to = n }}, i);
+                to.* = try its.encode(scratch.allocator(), kept.allocator(), i, values);
                 collected.done(i);
             }
         }
+        try self.place(n, encoded);
+    }
+
+    /// Write a row group whose columns are encoded. All that the footer needs is in place before the first byte goes
+    /// out, so whatever fails here leaves no part of it behind.
+    fn place(self: *ParquetSink, n: usize, encoded: []const encoder.EncodedColumn) !void {
+        const a = self.alloc();
+        const fa = self.footerAllocator();
+        const out_elems = try self.resolvedSchema();
+        var kept: Scratch = .init(a, 0);
+        defer kept.deinit();
+        const ka = kept.allocator();
 
         try self.row_groups.ensureUnusedCapacity(a, 1);
         const chunks = try ka.alloc(schema.ColumnChunk, encoded.len);

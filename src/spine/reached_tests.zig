@@ -84,9 +84,10 @@ fn reached(path: shapes.Path) Reached {
             \\{"low":0,"high":0.6000000000000001}
             \\{"low":0,"high":0.6000000000000001}
             ,
-            .rows = 1000,
+            // Each worker keeps groups of its own up to 512 KB, about 5,000 of the 160,000 rows.
+            .rows = 80_000,
             .workers = 8,
-            .memory = 64 << 20,
+            .memory = 32 << 20,
         } },
         .distinct_shared => .{ .by = .{
             .sql = "SELECT count(DISTINCT k) AS n, sum(DISTINCT k) AS s FROM " ++ F ++ "topn_descending.parquet'",

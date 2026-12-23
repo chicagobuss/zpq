@@ -203,11 +203,15 @@ fn finishDescribe(
     const all = try columns[0].dupe(arena);
     for (columns[1..], columns[0 .. columns.len - 1], 1..) |next, last, i| {
         if (next.fields.ptr == last.fields.ptr) continue;
-        all.merge(next, i) catch |err| {
-            const mine, const other = all.parting(next);
-            Diag.disagree(diag, mine, paths[0], paths[i], .{ .schema_mismatch = .{ .file = i, .first_input = "", .other = .of(other) } });
-            return err;
-        };
+        if (all.apart(next)) |at| {
+            Diag.disagree(diag, all.nameAt(at), paths[0], paths[i], .{ .schema_mismatch = .{
+                .file = i,
+                .first_input = "",
+                .other = .of(next.nameAt(at)),
+            } });
+            return error.SchemaMismatch;
+        }
+        all.merge(next, i);
     }
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
     for (all.unsupported, all.conflicts, 0..) |ty, conflict, id| if (ty) |name_in_file| {
@@ -288,27 +292,47 @@ const Columns = struct {
         };
     }
 
-    /// The first name in which `next` isn't like these, and its own there.
-    fn parting(all: Columns, next: Columns) struct { []const u8, []const u8 } {
-        const both = @min(all.fields.len, next.fields.len);
-        for (all.fields[0..both], next.fields[0..both]) |f, g| if (!std.ascii.eqlIgnoreCase(f.name, g.name)) return .{ f.name, g.name };
-        return .{
-            if (all.fields.len > both) all.fields[both].name else "no more columns",
-            if (next.fields.len > both) next.fields[both].name else "no more columns",
-        };
+    /// Whether a column or group in `parent` has exactly this name.
+    fn has(all: Columns, parent: []const []const u8, name: []const u8) bool {
+        for (all.nested) |one| {
+            const path = one.path;
+            if (path.len > parent.len and schema.pathEql(path[0..parent.len], parent) and std.mem.eql(u8, path[parent.len], name)) return true;
+        }
+        if (parent.len == 0) for (all.fields) |f| if (std.mem.eql(u8, f.name, name)) return true;
+        return false;
     }
 
-    /// `next` is what file number `file` has. A name may be in capitals in one file and not in another.
-    fn merge(all: Columns, next: Columns, file: usize) !void {
-        if (all.fields.len != next.fields.len or all.nested.len != next.nested.len) return error.SchemaMismatch;
+    /// Whether `other` in another file is what `name` in `parent` is here. It may be in other letters, small or
+    /// capital, unless something else here has just those.
+    fn isSame(all: Columns, parent: []const []const u8, name: []const u8, other: []const u8) bool {
+        return std.mem.eql(u8, name, other) or (std.ascii.eqlIgnoreCase(name, other) and !all.has(parent, other));
+    }
+
+    /// The first column that isn't the same in `next`, or null.
+    fn apart(all: Columns, next: Columns) ?usize {
+        const both = @min(all.fields.len, next.fields.len);
+        for (all.fields[0..both], next.fields[0..both], 0..) |f, g, i| if (!all.isSame(&.{}, f.name, g.name)) return i;
         // `"a.b"` and field `b` of `a` may be labelled alike.
+        const nested = @min(all.nested.len, next.nested.len);
+        for (all.nested[0..nested], next.nested[0..nested]) |x, y| {
+            if (x.column != y.column or x.path.len != y.path.len) return @min(x.column.index(), y.column.index());
+            for (x.path, y.path, 0..) |a, b, depth| if (!all.isSame(x.path[0..depth], a, b)) return x.column.index();
+        }
+        if (all.nested.len > nested) return all.nested[nested].column.index();
+        if (next.nested.len > nested) return next.nested[nested].column.index();
+        return if (all.fields.len == next.fields.len) null else both;
+    }
+
+    fn nameAt(c: Columns, i: usize) []const u8 {
+        return if (i < c.fields.len) c.fields[i].name else "no more columns";
+    }
+
+    /// `next` is what file number `file` has. Nothing may be `apart`.
+    fn merge(all: Columns, next: Columns, file: usize) void {
         for (all.nested, next.nested) |x, y| {
-            if (x.column != y.column or x.path.len != y.path.len) return error.SchemaMismatch;
-            for (x.path, y.path) |a, b| if (!std.ascii.eqlIgnoreCase(a, b)) return error.SchemaMismatch;
             for (@constCast(x.optional), y.optional) |*to, optional| to.* = to.* or optional;
         }
         for (all.fields, all.unsupported, all.conflicts, next.fields, next.unsupported) |*f, *ty, *conflict, g, other| {
-            if (!std.ascii.eqlIgnoreCase(f.name, g.name)) return error.SchemaMismatch;
             // That a type can't be read at all comes first, whichever file it is in.
             if (ty.* == null) ty.* = other;
             // A query that doesn't read a column whose files have no one type for it still answers.
@@ -525,7 +549,7 @@ test "spine read: a type that no query can use comes before files that disagree,
                 .unsupported = try a.dupe(?[]const u8, &.{kinds[kind][1]}),
                 .conflicts = try a.dupe(?C.Source.Conflict, &.{null}),
             };
-            if (i == 0) all = try one.dupe(a) else try all.merge(one, i);
+            if (i == 0) all = try one.dupe(a) else all.merge(one, i);
             // Of the first two, either one can't be used or they disagree.
             if (i == 1) try t.expectEqual(order[2] == 2, all.conflicts[0] != null);
         }
@@ -547,5 +571,50 @@ test "spine read: that a file is encrypted is said before anything about its typ
         // One whose types are all known to us is looked at in full once a query reads it.
         try t.expectEqual(0, src.unsupported.len);
         try t.expectError(error.EncryptedFile, learn.learn(null, arena.allocator(), t.allocator, src, &.{}, null));
+    }
+}
+
+test "spine read: a name in other letters is the same column, unless another column has just those" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Path = []const []const u8;
+    const made = struct {
+        fn columns(aa: A, paths: []const Path) !Columns {
+            const fields = try aa.alloc(C.Field, paths.len);
+            const unsupported = try aa.alloc(?[]const u8, paths.len);
+            @memset(unsupported, null);
+            const conflicts = try aa.alloc(?C.Source.Conflict, paths.len);
+            @memset(conflicts, null);
+            var nested: std.ArrayList(C.Source.Nested) = .empty;
+            for (fields, paths, 0..) |*field, path, i| {
+                field.* = .{ .name = try std.mem.join(aa, ".", path), .meaning = .int64 };
+                if (path.len == 1) continue;
+                const optional = try aa.alloc(bool, path.len);
+                @memset(optional, false);
+                try nested.append(aa, .{ .column = .of(i), .path = path, .optional = optional });
+            }
+            return .{ .fields = fields, .unsupported = unsupported, .conflicts = conflicts, .nested = nested.items };
+        }
+    }.columns;
+    for ([_]struct { []const Path, []const Path, ?usize }{
+        .{ &.{ &.{"id"}, &.{"Airport_fee"} }, &.{ &.{"ID"}, &.{"airport_fee"} }, null },
+        .{ &.{ &.{"a"}, &.{"A"} }, &.{ &.{"a"}, &.{"A"} }, null },
+        .{ &.{ &.{"a"}, &.{"A"} }, &.{ &.{"A"}, &.{"a"} }, 0 },
+        .{ &.{ &.{"b"}, &.{"a"}, &.{"A"} }, &.{ &.{"B"}, &.{"a"}, &.{"a"} }, 2 },
+        .{ &.{ &.{"a"}, &.{"b"} }, &.{&.{"A"}}, 1 },
+        .{ &.{ &.{"a"}, &.{"b"} }, &.{ &.{"b"}, &.{"a"} }, 0 },
+        .{ &.{ &.{ "s", "x" }, &.{ "s", "y" } }, &.{ &.{ "S", "X" }, &.{ "S", "y" } }, null },
+        .{ &.{ &.{ "s", "x" }, &.{ "s", "X" } }, &.{ &.{ "s", "X" }, &.{ "s", "x" } }, 0 },
+        .{ &.{ &.{"k"}, &.{ "s", "x" }, &.{ "S", "y" } }, &.{ &.{"k"}, &.{ "S", "x" }, &.{ "s", "y" } }, 1 },
+        .{ &.{ &.{ "s", "x" }, &.{"S"} }, &.{ &.{ "S", "x" }, &.{"s"} }, 1 },
+        .{ &.{ &.{"k"}, &.{ "a", "b" } }, &.{ &.{"k"}, &.{"a.b"} }, 1 },
+    }, 0..) |case, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        const first = try made(a, case[0]);
+        const next = try made(a, case[1]);
+        try t.expectEqual(case[2], first.apart(next));
+        if (case[2] == null) first.merge(next, 1);
     }
 }

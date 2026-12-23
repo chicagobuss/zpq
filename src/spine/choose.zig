@@ -142,7 +142,7 @@ const Planner = struct {
             .rows => |rows| {
                 const from = try p.arms(relation.inputs[0]);
                 if (rows.filter) |filter| if (p.programs.range(filter)) |range|
-                    p.narrow(from, relation.inputs[0], range.column, .{ .constant = .{ .lower = range.lower, .upper = range.upper } });
+                    try p.narrow(from, relation.inputs[0], range.column, .{ .constant = .{ .lower = range.lower, .upper = range.upper } });
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{}, .{ .rows = rows }));
                 return from;
             },
@@ -152,7 +152,7 @@ const Planner = struct {
                 const from = try p.arms(relation.inputs[0]);
                 if ((join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                     const key = p.programs.of(join.left_keys[0]);
-                    if (key.does == .column) p.narrow(from, relation.inputs[0], key.does.column, .{ .after_seal = table });
+                    if (key.does == .column) try p.narrow(from, relation.inputs[0], key.does.column, .{ .after_seal = table });
                 }
                 for (from) |*one| try one.steps.append(p.arena, try p.step(id, &.{table}, .{ .probe = join.probe(table) }));
                 return from;
@@ -222,14 +222,14 @@ const Planner = struct {
 
     /// Rows outside `bounds` in column `slot` are of no use to anyone. Tell the read they come from, if it is one that
     /// can leave them out. The first bounds stay.
-    fn narrow(p: *Planner, from: []const Draft, id: c.Id, slot: usize, bounds: @FieldType(c.ReadPlan, "bounds")) void {
+    fn narrow(p: *Planner, from: []const Draft, id: c.Id, slot: usize, bounds: @FieldType(c.ReadPlan, "bounds")) !void {
         const place = p.origin(id, slot) orelse return;
         for (from) |one| {
             const target = &p.steps.items[one.read];
             if (target.op != .read or target.relation != place.relation or target.op.read.bounds != .none) continue;
             target.op.read.key = place.column;
             target.op.read.bounds = bounds;
-            if (bounds == .after_seal) target.inputs = p.arena.dupe(c.Id, &.{bounds.after_seal}) catch return;
+            if (bounds == .after_seal) target.inputs = try p.arena.dupe(c.Id, &.{bounds.after_seal});
         }
     }
 
@@ -258,6 +258,8 @@ const Planner = struct {
             const key = p.programs.of(group.keys[0]);
             if (key.does != .column or key.field.ty != .text) continue;
             const place = p.origin(p.bound.relations[id].inputs[0], key.does.column) orelse continue;
+            // The counts of the first read say nothing about a file that changed before the second.
+            if (!p.bound.sources[p.bound.relations[place.relation].does.source.id].canReplayPinned()) continue;
             return .{ .group = id, .wanted = sort.limit.? +| sort.offset, .key = place };
         }
         return null;

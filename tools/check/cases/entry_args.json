@@ -29,17 +29,7 @@
       "cli": ["query", "--query", "SELECT sum(x * 100000000) AS a FROM '{path}'", "--summary=json"],
       "refuse": {"error": "IntegerOverflowMul", "diag": "integer overflow in *", "exit": 1}
     },
-    {
-      "id": "entry_args:double-bits",
-      "axes": [
-        {"jobs": 1, "force": {"ZPQ_ENCODED": "0"}},
-        {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}},
-        {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}},
-        {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}
-      ],
-      "cli": ["query", "--query", "SELECT sum(d * 1000000.1 + 0.3) AS a, sum(d / 7) AS b, avg(d * d * 0.7) AS c, sum(d * 1000000.1) FILTER (WHERE d < 2) AS e FROM '{path}'"],
-      "same": "DOUBLE sums folded by code must be the row path's bits (ZPQ_ENCODED=0) at every -j"
-    },
+    {"id": "entry_args:double-bits", "axes": [{"jobs": 1, "force": {"ZPQ_ENCODED": "0"}}, {"jobs": 1, "force": {"ZPQ_ENCODED": "1"}}, {"jobs": 4, "force": {"ZPQ_ENCODED": "1"}}, {"jobs": 16, "force": {"ZPQ_ENCODED": "1"}}], "cli": ["query", "--query", "SELECT sum(d * 1000000.1 + 0.3) AS a, sum(d / 7) AS b, avg(d * d * 0.7) AS c, sum(d * 1000000.1) FILTER (WHERE d < 2) AS e FROM '{path}'"], "oracle": {"compare": "pinned", "rows": [{"a": 390000099000, "b": 55714.28571428572, "c": 3.5945, "e": 95000009500}], "why": "A sum of DOUBLEs is the exact sum rounded once, and the average is that by the count: Python's math.fsum over the file. DuckDB adds up as it reads."}},
     {
       "id": "entry_args:split-sum",
       "cli": ["query", "--query", "SELECT sum(x - y) AS a, sum(y + x) AS b, sum(x - y) FILTER (WHERE y > 0) AS c, sum(y - x) AS e FROM '{path}'", "--summary=json"],

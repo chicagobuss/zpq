@@ -193,67 +193,7 @@
         ]
       }
     },
-    {
-      "id": "ec4:tiles:means",
-      "fixture": "li",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, avg(q) AS aq, avg(p) AS ap, avg(d) AS ad, avg(p * (1 - d)) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls",
-        "--summary=json"
-      ],
-      "axes": [
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 1,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "max_memory": "8MB",
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "1024"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0"
-          }
-        },
-        {
-          "jobs": 4,
-          "force": {
-            "ZPQ_DENSE": "0",
-            "ZPQ_DECODE_BATCH_ROWS": "0",
-            "ZPQ_EXPR_PROGRAM_PLANS": "0"
-          }
-        },
-        {
-          "jobs": 4
-        }
-      ],
-      "same": "means are checked against the tree's plans at every point (ZPQ_EXPR_PROGRAM_PLANS=0) and the established whole-row-group fold (ZPQ_DECODE_BATCH_ROWS=0); the sums against DuckDB in ec4:tiles:q1-sums"
-    },
+    {"id": "ec4:tiles:means", "fixture": "li", "cli": ["query", "--query", "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, avg(q) AS aq, avg(p) AS ap, avg(d) AS ad, avg(p * (1 - d)) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls", "--summary=json"], "axes": [{"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024", "ZPQ_EXPR_PROGRAM_PLANS": "0"}}, {"jobs": 1, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}}, {"jobs": 4, "max_memory": "8MB", "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "1024"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "0"}}, {"jobs": 4, "force": {"ZPQ_DENSE": "0", "ZPQ_DECODE_BATCH_ROWS": "0", "ZPQ_EXPR_PROGRAM_PLANS": "0"}}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT rf, ls, sum(q) AS sq, sum(p * (1 - d) * (1 + t)) AS sc, ((2 * (sum(q) * 100)::HUGEINT * 10000 + count(q)) // (2 * count(q)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS aq, ((2 * (sum(p) * 100)::HUGEINT * 10000 + count(p)) // (2 * count(p)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ap, ((2 * (sum(d) * 100)::HUGEINT * 10000 + count(d)) // (2 * count(d)))::DECIMAL(20,0) * 0.000001::DECIMAL(7,6) AS ad, ((2 * (sum(p * (1 - d)) * 10000)::HUGEINT * 10000 + count(p * (1 - d))) // (2 * count(p * (1 - d))))::DECIMAL(20,0) * 0.00000001::DECIMAL(9,8) AS am, count(*) AS n FROM '{path}' WHERE sd <= '1998-09-02' GROUP BY rf, ls ORDER BY rf, ls"}},
     {
       "id": "ec4:tiles:wide",
       "fixture": "wide",

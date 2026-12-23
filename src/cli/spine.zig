@@ -373,6 +373,43 @@ test "spine cli: toFile writes jsonl, json, csv, and parquet formats" {
     try std.testing.expect(pq_bytes.len >= 8 and std.mem.eql(u8, pq_bytes[0..4], "PAR1") and std.mem.eql(u8, pq_bytes[pq_bytes.len - 4 ..], "PAR1"));
 }
 
+test "spine cli: no way of writing Parquet takes a field out of its group" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const out = try std.fs.path.join(a, &.{ dir_path, "out.parquet" });
+    defer a.free(out);
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+
+    const nested = "ci/fixtures/parquet/struct_fields.parquet";
+    const other = "ci/fixtures/parquet/struct_fields_text.parquet";
+    for ([_]struct { ?[]const u8, ?spine.FlagQuery, ?anyerror }{
+        // SQL, a copy of the whole file, flags, and files that differ in one field.
+        .{ "SELECT id, st.a FROM '" ++ nested ++ "' WHERE id < 5", null, error.UnsupportedColumn },
+        .{ "SELECT * FROM '" ++ nested ++ "'", null, error.UnsupportedColumn },
+        .{ null, .{ .inputs = &.{nested} }, error.UnsupportedColumn },
+        .{ null, .{ .inputs = &.{nested}, .columns = "st" }, error.UnsupportedColumn },
+        .{ null, .{ .inputs = &.{ nested, other }, .columns = "id,st.s" }, error.UnsupportedColumn },
+        .{ null, .{ .inputs = &.{ nested, other } }, error.SchemaMismatch },
+        .{ "SELECT id FROM '" ++ nested ++ "' WHERE st.a = 1", null, null },
+    }) |case| {
+        var diag: zpq.core.diag.Diag = .{};
+        const ran = run(a, io, .{ .sql = case[0], .flags = case[1], .output = out, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        if (case[2]) |err| {
+            try std.testing.expectError(err, ran);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "out.parquet", .{}));
+        } else try ran;
+    }
+    // Only `id` is written.
+    const bytes = try tmp.dir.readFileAlloc(io, "out.parquet", a, .limited(1 << 20));
+    defer a.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "st.a") == null);
+}
+
 test "spine cli: scan_all disables read cuts and best_first, and --input-format csv reads non-.csv files with custom options" {
     const a = std.testing.allocator;
     const io = std.testing.io;

@@ -10,6 +10,7 @@ const bind = @import("meaning/bind.zig");
 const flags = @import("meaning/flags.zig");
 const tree = @import("meaning/tree.zig");
 const joins = @import("meaning/joins.zig");
+const groups = @import("meaning/fields.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
@@ -124,6 +125,7 @@ pub const Query = struct {
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set);
             },
         }
+        if (settings.copies) try groups.refuse(&q.bound, &q.programs);
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound);
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);

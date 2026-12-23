@@ -2824,7 +2824,7 @@ test "plan: flag quoted and dotted column names match SQL and never misread a tw
         }
     };
 
-    // 1. Real fixture `ci/fixtures/parquet/dotted_twin.parquet`: top-level `a.b` vs unsupported struct field `"a"."b"`.
+    // 1. `a.b` in dotted_twin.parquet is the top-level column. nested_tests.zig has the field `"a"."b"` beside it.
     {
         const twin = "ci/fixtures/parquet/dotted_twin.parquet";
         const ok = try Helpers.runFlags(a, .{ .inputs = &.{twin}, .columns = "a.b" }, null);
@@ -2835,25 +2835,9 @@ test "plan: flag quoted and dotted column names match SQL and never misread a tw
         defer a.free(ok_sel);
         try t.expectEqualStrings("{\"a.b\":1}\n{\"a.b\":null}\n{\"a.b\":3}\n", ok_sel);
 
-        for ([_]@import("meaning/flags.zig").FlagQuery{
-            .{ .inputs = &.{twin}, .columns = "\"a\".\"b\"" },
-            .{ .inputs = &.{twin}, .select = "\"a\".\"b\"" },
-            .{ .inputs = &.{twin}, .filter = "\"a\".\"b\" > 10" },
-            .{ .inputs = &.{twin}, .group_by = "\"a\".\"b\"" },
-            .{ .inputs = &.{twin}, .aggregate = "max(\"a\".\"b\") AS m" },
-            .{ .inputs = &.{twin}, .columns = "a.b,a" },
-        }) |fq| {
-            var diag: Diag = .{};
-            try t.expectError(error.UnsupportedColumn, Helpers.runFlags(a, fq, &diag));
-        }
-
         var diag: Diag = .{};
         try t.expectError(error.UnknownColumn, Helpers.runFlags(a, .{ .inputs = &.{twin}, .columns = "\"a\".\"c\"" }, &diag));
         try t.expectEqualStrings("\"a\".\"c\"", diag.column.get());
-
-        // SQL agrees on `"a"."b"` refusing as UnsupportedColumn instead of reading top-level `a.b`.
-        var q: Query = undefined;
-        try t.expectError(error.UnsupportedColumn, q.init(a, "SELECT \"a\".\"b\" FROM '" ++ twin ++ "'", .{ .workers = 1 }, null, null));
     }
 
     var tmp = t.tmpDir(.{});

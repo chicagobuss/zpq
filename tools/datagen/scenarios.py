@@ -233,6 +233,46 @@ def dotted_twin(out_dir):
     print(f"wrote {out}")
 
 
+def struct_fields(out_dir):
+    """the fixtures for fields of groups as ordinary columns: groups in every mix of optional and required, the same rows
+    in flat columns with the same labels, and a file of the same shape where one field has another type."""
+    deep = pa.struct([("x", pa.int64()), pa.field("r", pa.int64(), nullable=False)])
+    st = pa.struct([("a", pa.int64()), ("s", pa.string()), ("deep", deep), ("f", pa.float64())])
+    req = pa.struct([pa.field("n", pa.int64(), nullable=False), ("o", pa.int64())])
+
+    def row(i: int) -> dict:
+        # NULL at each level in turn. Row group 1 has no `st` at all.
+        inner = None if i % 4 == 0 else {"x": None if i % 6 == 1 else 10 * i, "r": -i}
+        whole = {"a": None if i % 5 == 0 else i, "s": None if i % 3 == 0 else f"t{i % 4}", "deep": inner,
+                 "f": float("nan") if i == 250 else i / 4}
+        return {"id": i, "st": None if i % 7 == 0 or 100 <= i < 200 else whole,
+                "req": {"n": i % 11, "o": None if i % 2 else i}}
+
+    rows = [row(i) for i in range(300)]
+    nested = pa.schema([pa.field("id", pa.int64(), nullable=False), ("st", st),
+                        pa.field("req", req, nullable=False)])
+    how = dict(row_group_size=100, data_page_size=256, write_batch_size=16, compression="NONE")
+    pq.write_table(pa.Table.from_pylist(rows, nested), out_dir / "struct_fields.parquet", **how)
+
+    paths = [(("id",), pa.int64(), False), (("st", "a"), pa.int64(), True), (("st", "s"), pa.string(), True),
+             (("st", "deep", "x"), pa.int64(), True), (("st", "deep", "r"), pa.int64(), True),
+             (("st", "f"), pa.float64(), True), (("req", "n"), pa.int64(), False), (("req", "o"), pa.int64(), True)]
+
+    def at(value, path):
+        for name in path:
+            value = value and value[name] if isinstance(value, dict) else None
+        return value
+
+    flat = pa.schema([pa.field(".".join(path), type_, nullable) for path, type_, nullable in paths])
+    columns = [pa.array([at(r, path) for r in rows], type_) for path, type_, _ in paths]
+    pq.write_table(pa.Table.from_arrays(columns, schema=flat), out_dir / "struct_fields_flat.parquet", **how)
+
+    texts = pa.struct([("a", pa.string()), *[st.field(i) for i in range(1, st.num_fields)]])
+    other = pa.schema([nested.field("id"), ("st", texts), nested.field("req")])
+    few = [{**r, "st": r["st"] and {**r["st"], "a": "text"}} for r in rows[:5]]
+    pq.write_table(pa.Table.from_pylist(few, other), out_dir / "struct_fields_text.parquet", compression="NONE")
+
+
 def full_match(out_dir):
     """the fixture for the full-match (filter-only column skip) tests in src/core/scan/."""
     ROWS_PER_GROUP = 200

@@ -236,15 +236,18 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     while (leaves.next()) |leaf| {
         const i = leaf.index;
         const top = &meta.schema.items[leaf.top];
-        const meaning: ?C.Meaning = if (labels.nested[i] or top.repetition_type == .REPEATED) null else meaningOf(leaf.element);
+        // A repeated field has several values in a row, so its own type doesn't matter.
+        const repeated = leaf.max_rep > 0;
+        const meaning: ?C.Meaning = if (repeated) null else meaningOf(leaf.element);
         // Only two columns with the same path have no name of their own. Then naming either is ambiguous.
         const label = labels.names[i] orelse try std.mem.join(a, ".", leaf.path);
         out.fields[i] = .{
             .name = try a.dupe(u8, label),
             .meaning = meaning orelse .text,
-            .nullable = top.repetition_type != .REQUIRED,
+            // NULL if it or any group around it is.
+            .nullable = leaf.max_def > 0,
         };
-        out.unsupported[i] = if (meaning == null) try nameOf(a, top) else null;
+        out.unsupported[i] = if (meaning == null) try nameOf(a, if (repeated) top else leaf.element) else null;
         if (labels.nested[i]) {
             const path = try a.alloc([]const u8, leaf.path.len);
             for (path, leaf.path) |*to, name| to.* = try a.dupe(u8, name);
@@ -312,7 +315,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
     for ([_]Case{
         .{ .file = "nested_key_shape", .columns = "tags.key_value.key: MAP, tags.key_value.value: MAP, ts int, " ++
             "flag boolean, name bytes, ratio double, " },
-        .{ .file = "dotted_twin", .columns = "a.b int, \"a\".\"b\": a group of fields, " },
+        .{ .file = "dotted_twin", .columns = "a.b int, \"a\".\"b\" int, " },
         .{ .file = "list_int64", .columns = "id int, l.list.element: LIST, " },
         .{ .file = "mixed_int96", .columns = "h wide, g int, " },
         .{ .file = "decimal_exact", .columns = "k bytes, i int, d9 int, d18 int, d38 wide, big wide, dn int, " },

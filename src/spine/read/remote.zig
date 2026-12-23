@@ -39,6 +39,8 @@ const Piece = struct {
     strip: ?*Strip = null,
     /// What it holds of the window.
     paid: usize = 0,
+    /// About how much its tile takes while it is lent.
+    tile: usize = 0,
     /// Bytes asked for so far, and requests that haven't ended.
     asked: usize = 0,
     active: usize = 0,
@@ -76,6 +78,8 @@ const Remote = struct {
     requests: usize = 0,
     held: usize = 0,
     paid: usize = 0,
+    /// About how much memory all tiles take that are lent.
+    tiles: usize = 0,
 
     fn get(ctx: *anyopaque) *Remote {
         return @ptrCast(@alignCast(ctx));
@@ -151,12 +155,19 @@ const Remote = struct {
         r.change.broadcast(io);
         return true;
     }
-    /// Whether to read it in strips from the start: if it is over the window, or if with its decoded values it takes
-    /// more than three quarters of the memory. The rest is for the steps that use them. A reader that finds no room
-    /// can try with less, but a step can't.
+    /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them: a
+    /// reader that finds no room can try with less, but a step can't.
+    fn cap(r: *const Remote) usize {
+        return r.free - r.free / 4;
+    }
+    /// Whether to read it in strips from the start: if it is over the window, or would by itself take more than `cap`.
     fn tooLarge(r: *const Remote, g: RowGroup) bool {
         const n = g.size();
-        return n > r.plan.window.bytes or r.plan.mode != .raw and n +| g.decoded(r.plan) > r.free - r.free / 4;
+        return n > r.plan.window.bytes or n +| r.decoded(g) > r.cap();
+    }
+    /// Copying a row group whole decodes nothing.
+    fn decoded(r: *const Remote, g: RowGroup) usize {
+        return if (r.plan.mode == .raw) 0 else g.decoded(r.plan);
     }
     /// For a strip and its decoded values.
     fn room(r: *const Remote) usize {
@@ -212,7 +223,14 @@ const Remote = struct {
         w.lent = false;
         w.from += w.len;
         const p = &r.pieces[w.n.?];
+        r.giveBack(p);
         if (p.strip != null and w.from < p.group.segment.rows) p.state = .here else r.drop(p, .gone);
+    }
+
+    fn giveBack(r: *Remote, p: *Piece) void {
+        r.tiles -= p.tile;
+        p.tile = 0;
+        r.change.broadcast(io); // somebody may have waited for the room
     }
 
     // What the transitions are used for.
@@ -264,7 +282,17 @@ const Remote = struct {
         _ = try q.piece.object.fetch(scratch.allocator(), at.start, q.piece.bytes[q.from..][0..q.len]);
     }
     /// Decode the next tile of a piece that is `here`, without the lock. Null if there wasn't room, but now is more.
+    ///
+    /// Tiles that each fit alone can be too many together. Then a worker waits until one comes back. The first always
+    /// goes out, and who waits here has none that others could be waiting for.
     fn lend(r: *Remote, w: *Worker, p: *Piece) !?C.Offer {
+        const tile = if (p.strip == null) r.decoded(p.group) else r.room();
+        if (r.tiles > 0 and r.paid +| r.tiles +| tile > r.cap()) {
+            r.change.waitUncancelable(io, &r.lock);
+            return null;
+        }
+        p.tile = tile;
+        r.tiles += tile;
         p.state = .lent;
         r.lock.unlock(io);
         const offer = decode(p, w.scratch.allocator(), r.plan, w.from, r.cuts);
@@ -274,6 +302,7 @@ const Remote = struct {
             w.len = if (o == .tile) o.tile.len else p.group.segment.rows - w.from;
             return o;
         } else |err| {
+            r.giveBack(p);
             p.state = .here; // nothing was handed out, so it can be decoded again
             if (err != error.OutOfMemory or r.mode != .alone) return err;
             w.scratch.clear();

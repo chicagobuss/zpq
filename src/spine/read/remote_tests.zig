@@ -602,3 +602,44 @@ test "spine read: a pattern is listed and its files are read over one shared con
     try t.expectEqual(1, f.server.conns);
     try t.expectError(error.NoFiles, read.describe(&f.transport, arena.allocator(), "s3://bkt/q/*.parquet"));
 }
+
+test "spine read: no more tiles are lent at once than leave room for the steps" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    const p = plan(8);
+    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const rg = &meta.row_groups.items[0];
+    const g: @import("parquet.zig").RowGroup = try .init(arena.allocator(), meta, 0, rg, f.bytes.len, p);
+    const one = g.size() + g.decoded(p);
+    const Other = struct {
+        reader: C.Reader,
+        done: std.atomic.Value(bool) = .init(false),
+        got: anyerror!?C.Offer = null,
+
+        fn run(o: *@This()) void {
+            o.got = o.reader.nextTile(1, .{});
+            o.done.store(true, .release);
+        }
+    };
+    // Room for one with something to spare, and for all.
+    for ([_]usize{ one * 2, one * 100 }, [_]bool{ true, false }) |free, waits| {
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = free }, src, p, 2, &.{});
+        defer r.deinit();
+        defer r.close();
+        for (0..2) |w| try t.expect(try r.segment(w, w, 0));
+        try t.expect(try r.nextTile(0, .{}) != null);
+        var other: Other = .{ .reader = r };
+        const thread = try std.Thread.spawn(.{}, Other.run, .{&other});
+        if (waits) {
+            try std.Io.sleep(t.io, .fromMilliseconds(50), .awake);
+            try t.expect(!other.done.load(.acquire));
+            try t.expect(try r.nextTile(0, .{}) == null); // through with the first
+        }
+        thread.join();
+        try t.expect(try other.got != null);
+    }
+}

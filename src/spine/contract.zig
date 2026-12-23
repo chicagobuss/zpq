@@ -25,7 +25,9 @@ pub const Bound = struct {
         /// Sources have no inputs. Joins take left then right. UNION ALL
         /// concatenates its inputs in order. All other operations are unary.
         does: union(enum) {
-            source: Id, // index into sources
+            /// id indexes sources. Each schema slot maps to one original
+            /// source column. An empty projection still preserves row counts.
+            source: struct { id: Id, columns: []const Id },
             rows: RowsPlan,
             group: Grouping,
             join: Join,
@@ -39,7 +41,6 @@ pub const Bound = struct {
 pub const Plan = struct {
     bound: *const Bound,
     attempts: []const Attempt, // enter at zero, edges point strictly forward
-    max_input_reads: ?u32 = null,
 };
 pub const Attempt = struct {
     steps: []const Step, // dependency order, IDs are indices
@@ -68,10 +69,10 @@ pub const Phase = struct { arms: []const Arm, into: Id };
 /// Arm-local projections perform bound coercions before the shared sink.
 pub const Arm = struct { read: Id, steps: []const Id };
 
-pub const Input = struct { producer: Id, mode: enum { pipe, sealed } };
 pub const Step = struct {
     relation: Id,
-    inputs: []const Input,
+    /// Sealed producer step IDs in product order. Arm order wires the stream.
+    inputs: []const Id,
     schema: Schema,
     op: Op,
     pub const Op = union(enum) {
@@ -81,16 +82,14 @@ pub const Step = struct {
         build: BuildPlan,
         probe: ProbePlan,
         store_rows,
-        union_all,
         sort: SortPlan,
         window: WindowPlan,
         copy,
-        finish: RowsPlan,
     };
 };
 /// Filter first, then evaluate projections against the surviving input lanes.
 /// Empty project preserves the input. HAVING is a filter on completed groups
-/// before sorting. Finish can drop hidden sort columns after the cut.
+/// before sorting. A final projection drops hidden sort columns after the cut.
 pub const RowsPlan = struct {
     filter: ?Id = null,
     project: []const Id = &.{},
@@ -163,10 +162,21 @@ pub const ProbePlan = struct {
 };
 pub const ReadPlan = struct {
     source: Id,
+    /// Preserve the source relation's column order, including filter inputs.
     columns: []const Id,
-    key: ?Id = null, // source column to which feedback applies
+    key: ?Id = null, // original source column, independent of projection order
+    /// Raw is for identity copies with no filter or an exact constant range.
+    /// For a filtered copy, lend a frame only if every row provably matches
+    /// and none of the keys is NULL. Send uncertain groups through rows as tiles.
     mode: enum { decoded, codes, raw } = .decoded,
-    start: union(enum) { eager, after_seal: Id } = .eager,
+    /// Apply before the first fetch. None and constant permit an eager start.
+    /// Decoded tiles still pass through the exact predicate.
+    bounds: union(enum) {
+        none,
+        constant: struct { lower: ?i64 = null, upper: ?i64 = null }, // inclusive
+        /// Wait for this producer in the read step's sealed inputs.
+        after_seal: Id,
+    } = .none,
     window: Window = .{},
     pressure: enum { fixed, serial_once } = .fixed,
 };
@@ -233,6 +243,7 @@ pub const Tile = struct {
 };
 /// A compatible writer borrows the reader's descriptor to relocate chunks.
 /// WORK forwards it untouched. Validate format before interpreting metadata.
+/// The writer must own any bytes and metadata it retains after write returns.
 pub const Frame = struct {
     ordinal: u64,
     rows: u64,
@@ -301,8 +312,8 @@ pub const Feedback = struct {
 /// Preserve worker state and its output ordinal when resuming serially.
 pub const Cursor = struct { segment: usize, row: u64 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.
-/// Install initial bounds BEFORE the driver starts any pumps. For eager
-/// reads pass empty feedback. Later feedback can only narrow these bounds.
+/// The driver resolves plan.bounds into initial feedback before starting
+/// any pumps. Later feedback can only narrow these bounds.
 pub const Open = *const fn (
     ctx: ?*anyopaque,
     lease: Lease,
@@ -419,7 +430,7 @@ pub const Evaluator = struct {
 
 /// Start once per step. One worker state per worker. The driver seals the
 /// phase keeper once after its final drain round.
-/// products[i] corresponds to the i-th sealed entry in step.inputs, skipping pipes.
+/// products[i] is the product sealed by step.inputs[i].
 /// The driver passes plan.bound.evaluator unchanged to every step.
 pub const Start = *const fn (
     step: Step,
@@ -458,7 +469,6 @@ pub const Sink = struct {
 };
 pub const Bind = *const fn ([]const u8, Lease) anyerror!Bound;
 pub const Choose = *const fn (*const Bound, Lease) anyerror!Plan;
-pub const Execute = *const fn (*Run, Lease, Sink) anyerror!void;
 
 test "a step can evaluate a bound projection without knowing its representation" {
     const Programs = struct {

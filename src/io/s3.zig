@@ -1146,6 +1146,69 @@ pub fn requestViaPool(
     }
 }
 
+/// Every key under `prefix`, as `listAll` finds them, over connections from the supplied pool and under the retry
+/// policy of `requestViaPool`. A directory bucket gives its keys in no particular order.
+pub fn listViaPool(
+    io: Io,
+    p: anytype,
+    arena: std.mem.Allocator,
+    creds: Credentials,
+    bucket: []const u8,
+    prefix: []const u8,
+) ![]const ListEntry {
+    if (directoryBucketZone(bucket) != null and prefix.len != 0 and !std.mem.endsWith(u8, prefix, "/"))
+        return error.DirectoryBucketInvalidPrefix;
+    const List = struct {
+        io: Io,
+        creds: Credentials,
+        host: []const u8,
+        bucket: []const u8,
+        prefix: []const u8,
+        token: ?[]const u8,
+        fn send(self: @This(), a: std.mem.Allocator, conn: *tls.Connection) !http.Response {
+            const session = try sessionCredentialsWithIo(self.io, a, self.creds, self.bucket, .read_only);
+            const hosted = virtualHosted(session, self.bucket);
+            const path = if (hosted) "/" else try std.fmt.allocPrint(a, "/{s}", .{self.bucket});
+            // Signed as sent: parameters in the order of their names.
+            const next = if (self.token) |t|
+                try std.fmt.allocPrint(a, "continuation-token={s}&", .{try urlEncodeForQuery(a, t)})
+            else
+                "";
+            const under = try urlEncodeForQuery(a, self.prefix);
+            const query = try std.fmt.allocPrint(a, "{s}list-type=2&max-keys=1000&prefix={s}", .{ next, under });
+            const signed = session.signer().sign(a, "GET", self.host, path, query, &.{}, "", .{
+                .use_unsigned_payload = true,
+            }) catch |err| return signFailure(err);
+            const headers = try a.alloc(http.Header, signed.len);
+            for (headers, signed) |*to, from| to.* = .{ .name = from.name, .value = from.value };
+            return http.sendRequest(a, conn, .{
+                .method = .GET,
+                .host = self.host,
+                .path = try std.fmt.allocPrint(a, "{s}?{s}", .{ path, query }),
+                .headers = headers,
+            });
+        }
+    };
+    var request: List = .{
+        .io = io,
+        .creds = creds,
+        .host = try hostFor(arena, creds, bucket),
+        .bucket = bucket,
+        .prefix = prefix,
+        .token = null,
+    };
+    const criteria = try poolCriteria(arena, creds, bucket);
+    var all: std.ArrayList(ListEntry) = .empty;
+    while (true) {
+        const opts: RequestOpts = .{ .idempotent = true, .method = .GET };
+        const resp = try requestViaPool(io, p, arena, criteria, opts, request, List.send);
+        if (resp.status != 200) return refusal(.ListObjectsV2, bucket, prefix, resp, creds).err;
+        const page = try parseListV2Body(arena, resp.body);
+        try all.appendSlice(arena, page.entries);
+        request.token = page.next_token orelse return all.items;
+    }
+}
+
 /// Same as `put`, but acquires a connection from the supplied pool
 /// instead of opening a fresh one, retrying as `getViaPool` does.
 pub fn putViaPool(

@@ -586,6 +586,7 @@ struct LpNode {
         struct {
             LpNode       *select;
             char         *alias;
+            LpNodeList    columns;
         } from_subquery;
 
         struct {

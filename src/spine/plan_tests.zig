@@ -935,7 +935,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
-        .{ "WITH x(z) AS (SELECT a FROM t) SELECT z FROM x", "COLUMNS" },
         .{ "SELECT median(a) AS m FROM t", "median" },
         .{ "SELECT quantile_cont(a, 0.5) AS m FROM t", "quantile_cont" },
         .{ "SELECT string_agg(b, ',') AS s FROM t", "string_agg" },
@@ -2666,4 +2665,71 @@ test "plan: native GROUP BY ALL parses, unparses, binds, and refuses star and co
         var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
         try t.expectError(case.err, bind.bind(a, &p, .{ .describe = G.desc }, case.sql, .{}));
     }
+}
+
+test "plan: derived-table and CTE column aliases parse, unparse, and rename columns" {
+    const admit = @import("meaning/admit.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // 1. AST + unparse for derived-table column aliases.
+    const r1 = try admit.parseOne(a, parse, "SELECT a, b FROM (SELECT g, sum(id) FROM cf GROUP BY g) t(a, b) ORDER BY a", .{});
+    const sub1: *const lp.LpNode = r1.u.select.from orelse return error.TestUnexpectedResult;
+    try t.expect(sub1.kind == lp.LP_FROM_SUBQUERY);
+    try t.expectEqualStrings("t", std.mem.span(sub1.u.from_subquery.alias));
+    try t.expectEqual(@as(c_int, 2), sub1.u.from_subquery.columns.count);
+    try t.expectEqualStrings(
+        "SELECT a, b FROM (SELECT g, sum(id) FROM cf GROUP BY g) AS t(a, b) ORDER BY a",
+        std.mem.span(lp.lp_ast_to_sql(r1, parse)),
+    );
+
+    const C = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+        };
+        const ord_schema: c.Schema = &.{
+            .{ .name = "o_custkey", .meaning = c.Meaning.int64 },
+            .{ .name = "o_comment", .meaning = .text },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "ord")) return .{ .name = "ord", .schema = ord_schema, .versions = &.{"1"}, .replayable = true };
+            return .{ .name = "cf", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    const Case = struct { sql: []const u8, cols: []const []const u8 };
+    for ([_]Case{
+        .{ .sql = "SELECT a, b FROM (SELECT g, sum(id) FROM cf GROUP BY g) t(a, b) ORDER BY a", .cols = &.{ "a", "b" } },
+        .{ .sql = "SELECT x FROM (SELECT g FROM cf WHERE id <= 3) AS t (x) ORDER BY x", .cols = &.{"x"} },
+        .{ .sql = "SELECT c_count, count(*) AS custdist FROM (SELECT o_custkey, count(*) FROM ord WHERE o_comment NOT LIKE '%special%requests%' GROUP BY o_custkey) AS c_orders (c_custkey, c_count) GROUP BY c_count", .cols = &.{ "c_count", "custdist" } },
+        .{ .sql = "WITH c(k, tot) AS (SELECT g, sum(id) FROM cf GROUP BY g) SELECT * FROM c", .cols = &.{ "k", "tot" } },
+        .{ .sql = "WITH c(k) AS (SELECT g, count(*) AS n FROM cf GROUP BY g) SELECT * FROM c", .cols = &.{ "k", "n" } },
+        .{ .sql = "WITH c(k, n, unused) AS (SELECT g, count(*) FROM cf GROUP BY g) SELECT * FROM c", .cols = &.{ "k", "n" } },
+        .{ .sql = "WITH c(\"Key One\", \"n\") AS (SELECT g, count(*) FROM cf GROUP BY g) SELECT \"Key One\", n FROM c ORDER BY 1", .cols = &.{ "Key One", "n" } },
+    }) |case| {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const b = try bind.bind(a, &p, .{ .describe = C.desc }, case.sql, .{});
+        const out_schema = b.relations[b.root.index()].schema;
+        try t.expectEqual(case.cols.len, out_schema.len);
+        for (case.cols, out_schema) |want, got| try t.expectEqualStrings(want, got.name);
+    }
+
+    // 2b. Former refusal case now answers with the renamed column.
+    {
+        var diag: Diag = .{};
+        var p: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+        const b = try bind.bind(a, &p, .{ .describe = describe }, "WITH x(z) AS (SELECT a FROM t) SELECT z FROM x", .{});
+        const out_schema = b.relations[b.root.index()].schema;
+        try t.expectEqual(@as(usize, 1), out_schema.len);
+        try t.expectEqualStrings("z", out_schema[0].name);
+        try t.expect(out_schema[0].meaning.eql(c.Meaning.int64));
+    }
+
+    // 3. Column alias list without a table alias is a syntax error.
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELECT a FROM (SELECT g FROM cf) (a)", .{}));
 }

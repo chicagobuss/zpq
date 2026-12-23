@@ -2115,3 +2115,44 @@ test "spine types: native GROUP BY ALL runs end-to-end on Parquet" {
     const q6 = try std.fmt.allocPrint(a, "SELECT g, count(*) AS c FROM '{s}' GROUP BY ALL HAVING count(*) > 1 ORDER BY c DESC", .{path});
     try t.expectEqualStrings("{\"g\":\"a\",\"c\":3}\n", try runJsonl(a, q6, 2));
 }
+
+test "spine types: derived-table and CTE column aliases run end-to-end on Parquet" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cols: C.Schema = &.{
+        .{ .name = "g", .meaning = .text },
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+    };
+    try writeParquetFile(a, tmp.dir, "alias.parquet", cols, .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .bytes = &.{ "b", "a", "a" } } },
+            .{ .data = .{ .int = &.{ 2, 1, 3 } } },
+        },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "alias.parquet", a);
+    defer a.free(path);
+
+    const q1 = try std.fmt.allocPrint(a, "SELECT a, b FROM (SELECT g, sum(id) FROM '{s}' GROUP BY g) t(a, b) ORDER BY a", .{path});
+    try t.expectEqualStrings("{\"a\":\"a\",\"b\":4}\n{\"a\":\"b\",\"b\":2}\n", try runJsonl(a, q1, 2));
+
+    const q2 = try std.fmt.allocPrint(a, "SELECT x FROM (SELECT g FROM '{s}' WHERE id <= 2) AS t (x) ORDER BY x", .{path});
+    try t.expectEqualStrings("{\"x\":\"a\"}\n{\"x\":\"b\"}\n", try runJsonl(a, q2, 2));
+
+    const q3 = try std.fmt.allocPrint(a, "WITH c(k, tot) AS (SELECT g, sum(id) FROM '{s}' GROUP BY g) SELECT k, tot FROM c ORDER BY tot DESC", .{path});
+    try t.expectEqualStrings("{\"k\":\"a\",\"tot\":4}\n{\"k\":\"b\",\"tot\":2}\n", try runJsonl(a, q3, 2));
+
+    const q4 = try std.fmt.allocPrint(a, "WITH c(k) AS (SELECT g, count(*) AS n FROM '{s}' GROUP BY g) SELECT k, n FROM c ORDER BY k", .{path});
+    try t.expectEqualStrings("{\"k\":\"a\",\"n\":2}\n{\"k\":\"b\",\"n\":1}\n", try runJsonl(a, q4, 2));
+
+    const q5 = try std.fmt.allocPrint(a, "WITH c(k, n, unused) AS (SELECT g, count(*) FROM '{s}' GROUP BY g) SELECT k, n FROM c ORDER BY k", .{path});
+    try t.expectEqualStrings("{\"k\":\"a\",\"n\":2}\n{\"k\":\"b\",\"n\":1}\n", try runJsonl(a, q5, 2));
+
+    const q6 = try std.fmt.allocPrint(a, "WITH c(\"Key One\", \"n\") AS (SELECT g, count(*) FROM '{s}' GROUP BY g) SELECT \"Key One\", n FROM c ORDER BY 1", .{path});
+    try t.expectEqualStrings("{\"Key One\":\"a\",\"n\":2}\n{\"Key One\":\"b\",\"n\":1}\n", try runJsonl(a, q6, 2));
+}

@@ -185,6 +185,7 @@ LpNode *lp_make_result_table_star(LpParseContext *ctx, LpToken *table);
 LpNode *lp_make_from_table(LpParseContext *ctx, LpToken *name, LpToken *schema,
                             LpToken *alias);
 LpNode *lp_make_from_subquery(LpParseContext *ctx, LpNode *select, LpToken *alias);
+void lp_from_subquery_set_columns(LpParseContext *ctx, LpNode *node, LpNodeList *cols);
 LpNode *lp_make_join(LpParseContext *ctx, LpNode *left, LpNode *right,
                       int join_type, LpNode *on_expr, LpNodeList *using_cols);
 

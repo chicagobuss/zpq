@@ -444,14 +444,14 @@ const Binder = struct {
         defer b.with = outer;
         if (s.with != null) for (list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes)) |one| {
             // MATERIALIZED asks for a way to run it and doesn't change the answer.
-            const cte = try b.parts(one.u.cte, &.{ "name", "select", "materialized" });
+            const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
             const name = unquoted(cte.name);
             var earlier = b.with;
             while (earlier != outer) : (earlier = earlier.?.before) {
                 if (std.ascii.eqlIgnoreCase(earlier.?.name, name)) return error.CteDuplicate;
             }
             const named = try b.arena.create(With);
-            named.* = .{ .name = name, .table = try b.query(cte.select), .before = b.with };
+            named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
             b.with = named;
         };
 
@@ -600,8 +600,8 @@ const Binder = struct {
                 return b.source(name, called);
             },
             lp.LP_FROM_SUBQUERY => {
-                const inner = try b.parts(node.u.from_subquery, &.{ "select", "alias" });
-                return b.rename(try b.query(inner.select), if (inner.alias) |alias| unquoted(alias) else "");
+                const inner = try b.parts(node.u.from_subquery, &.{ "select", "alias", "columns" });
+                return b.aliasColumns(try b.rename(try b.query(inner.select), if (inner.alias) |alias| unquoted(alias) else ""), inner.columns);
             },
             lp.LP_JOIN_CLAUSE => {
                 if (try b.isCommaCluster(node)) return b.commaJoin(node, where_conj, used_where);
@@ -834,6 +834,16 @@ const Binder = struct {
         }
         const does: Does = .{ .source = .{ .id = .of(id), .columns = columns } };
         return .{ .relation = try b.add(&.{}, described.schema, does), .columns = names };
+    }
+
+    fn aliasColumns(b: *Binder, table: Table, cols: lp.LpNodeList) !Table {
+        const aliases = list(cols);
+        if (aliases.len == 0) return table;
+        const columns = try b.arena.dupe(Table.Name, table.columns);
+        for (aliases[0..@min(aliases.len, columns.len)], 0..) |node, i| {
+            columns[i].column = try tree.unquoteColumnName(b.arena, std.mem.span(node.u.column_ref.column));
+        }
+        return .{ .relation = table.relation, .columns = columns };
     }
 
     fn rename(b: *Binder, table: Table, called: []const u8) !Table {

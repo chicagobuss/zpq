@@ -554,6 +554,18 @@ static void sql_from_one(LpNode *node, LpBuf *out) {
             if (node->u.from_subquery.alias) {
                 lp_buf_puts(out, " AS ");
                 sql_ident(out, node->u.from_subquery.alias);
+                if (node->u.from_subquery.columns.count > 0) {
+                    lp_buf_putc(out, '(');
+                    for (int i = 0; i < node->u.from_subquery.columns.count; i++) {
+                        if (i > 0) lp_buf_puts(out, ", ");
+                        LpNode *c = node->u.from_subquery.columns.items[i];
+                        if (c->kind == LP_EXPR_COLUMN_REF)
+                            sql_ident(out, c->u.column_ref.column);
+                        else
+                            sql_expr(c, out, 0);
+                    }
+                    lp_buf_putc(out, ')');
+                }
             }
             break;
 

@@ -580,8 +580,16 @@ seltablist(A) ::= stl_prefix(A) nm(Y) dbnm(D) LP exprlist(E) RP as(Z) on_using(N
     A = t;
   }
 }
-seltablist(A) ::= stl_prefix(A) LP select(S) RP as(Z) on_using(N). {
-  LpNode *t = lp_make_from_subquery(ctx, S, Z.n>0?&Z:0);
+%type subq_as {struct {LpToken alias; LpNodeList *cols;}}
+subq_as(A) ::= .                           {A.alias.z = 0; A.alias.n = 0; A.cols = 0;}
+subq_as(A) ::= AS nm(Y).                   {A.alias = Y; A.cols = 0;}
+subq_as(A) ::= AS nm(Y) LP idlist(C) RP.   {A.alias = Y; A.cols = C;}
+subq_as(A) ::= ids(Y).                     {A.alias = Y; A.cols = 0;}
+subq_as(A) ::= ids(Y) LP idlist(C) RP.     {A.alias = Y; A.cols = C;}
+
+seltablist(A) ::= stl_prefix(A) LP select(S) RP subq_as(Z) on_using(N). {
+  LpNode *t = lp_make_from_subquery(ctx, S, Z.alias.n>0?&Z.alias:0);
+  if( Z.cols ) lp_from_subquery_set_columns(ctx, t, Z.cols);
   if( A && A->kind==LP_JOIN_CLAUSE ){
     A->u.join.right = t;
     A->u.join.on_expr = N.pOn;

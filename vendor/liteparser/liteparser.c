@@ -348,6 +348,13 @@ LpNode *lp_make_from_subquery(LpParseContext *ctx, LpNode *select, LpToken *alia
     return n;
 }
 
+void lp_from_subquery_set_columns(LpParseContext *ctx, LpNode *node, LpNodeList *cols) {
+    (void)ctx;
+    if (node && node->kind == LP_FROM_SUBQUERY && cols) {
+        node->u.from_subquery.columns = *cols;
+    }
+}
+
 LpNode *lp_make_join(LpParseContext *ctx, LpNode *left, LpNode *right,
                       int join_type, LpNode *on_expr, LpNodeList *using_cols) {
     LpNode *n = lp_node_new(ctx, LP_JOIN_CLAUSE);
@@ -2032,6 +2039,7 @@ static int equal_node(EqualStack *s, const LpNode *a, const LpNode *b) {
         case LP_FROM_SUBQUERY:
             NE(a->u.from_subquery.select, b->u.from_subquery.select);
             SE(a->u.from_subquery.alias, b->u.from_subquery.alias);
+            LE(a->u.from_subquery.columns, b->u.from_subquery.columns);
             break;
 
         case LP_JOIN_CLAUSE:
@@ -2405,6 +2413,7 @@ static void fix_node(FixStack *s, LpNode *node) {
 
         case LP_FROM_SUBQUERY:
             FIX_NODE(node, node->u.from_subquery.select);
+            FIX_LIST(node, node->u.from_subquery.columns);
             break;
 
         case LP_JOIN_CLAUSE:
@@ -2913,6 +2922,7 @@ static void clone_node(CloneStack *s, const LpNode *node, LpNode *n) {
         case LP_FROM_SUBQUERY:
             n->u.from_subquery.select = CN(node->u.from_subquery.select);
             n->u.from_subquery.alias = CS(node->u.from_subquery.alias);
+            n->u.from_subquery.columns = CL(node->u.from_subquery.columns);
             break;
 
         case LP_JOIN_CLAUSE:
@@ -3280,6 +3290,7 @@ static void walk_children(LpNode *node, WalkStack *s) {
 
         case LP_FROM_SUBQUERY:
             WALK_NODE(node->u.from_subquery.select);
+            WALK_LIST(node->u.from_subquery.columns);
             break;
 
         case LP_JOIN_CLAUSE:

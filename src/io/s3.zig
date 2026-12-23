@@ -212,11 +212,12 @@ pub const Credentials = struct {
 
     pub fn fromEnvForUrl(arena: std.mem.Allocator, env: std.process.Environ, url: Url) Error!Credentials {
         if (url.provider == .s3) return fromEnv(env);
-        const az = azure_auth.Config.fromEnvForUrl(arena, env, url.account, url.host, url.sas) catch |err| switch (err) {
+        var az = azure_auth.Config.fromEnvForUrl(arena, env, url.account, url.host, url.sas) catch |err| switch (err) {
             error.BadAzureUrl => return error.BadS3Url,
             error.NoCredentials => return error.NoCredentials,
             error.OutOfMemory => return error.OutOfMemory,
         };
+        if (url.query.len > 0) az.blob_query = try arena.dupe(u8, url.query);
         return .{
             .access_key = "",
             .secret_key = "",
@@ -480,6 +481,8 @@ pub const Url = struct {
     host: []const u8 = "",
     /// Inline SAS query string (without leading `?`), if present on an Azure HTTPS or `az://` URL.
     sas: []const u8 = "",
+    /// Non-SAS address query parameters (e.g. `snapshot=...`, `versionid=...`) on an Azure HTTPS URL.
+    query: []const u8 = "",
     /// True when `key` came from an Azure `https://` URL and is already percent-encoded.
     percent_encoded: bool = false,
 
@@ -512,6 +515,7 @@ pub const Url = struct {
                 .account = az.account,
                 .host = az.host,
                 .sas = az.sas,
+                .query = az.query,
                 .percent_encoded = az.percent_encoded,
             };
         }
@@ -533,21 +537,26 @@ pub const Url = struct {
         return .{ .bucket = bucket, .key = key };
     }
 
-    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts with the same container never collide.
+    /// Unique bucket/container identifier for `MetaCache` so two Azure accounts or blob snapshots never collide.
     pub fn cacheBucket(self: Url, buf: []u8) []const u8 {
         if (self.provider == .s3) return self.bucket;
         const scope = if (self.host.len > 0) self.host else self.account;
+        if (self.query.len > 0) {
+            if (scope.len == 0) return std.fmt.bufPrint(buf, "az:{s}?{s}", .{ self.bucket, self.query }) catch self.bucket;
+            return std.fmt.bufPrint(buf, "az:{s}/{s}?{s}", .{ scope, self.bucket, self.query }) catch self.bucket;
+        }
         if (scope.len == 0) return std.fmt.bufPrint(buf, "az:{s}", .{self.bucket}) catch self.bucket;
         return std.fmt.bufPrint(buf, "az:{s}/{s}", .{ scope, self.bucket }) catch self.bucket;
     }
 
-    /// Whether two URLs share one provider, storage account/host, bucket/container, and inline SAS token.
+    /// Whether two URLs share one provider, storage account/host, bucket/container, and inline query/SAS.
     pub fn sameTarget(self: Url, other: Url) bool {
         return self.provider == other.provider and
             std.mem.eql(u8, self.bucket, other.bucket) and
             std.mem.eql(u8, self.account, other.account) and
             std.mem.eql(u8, self.host, other.host) and
-            std.mem.eql(u8, self.sas, other.sas);
+            std.mem.eql(u8, self.sas, other.sas) and
+            std.mem.eql(u8, self.query, other.query);
     }
 };
 
@@ -1331,6 +1340,7 @@ pub fn putViaPool(
     url: Url,
     body: []const u8,
 ) !http.Response {
+    if (url.query.len > 0) return error.BadS3Url;
     const host = try hostFor(arena, creds, url.bucket);
     const criteria = try poolCriteria(arena, creds, url.bucket);
     const Put = struct {

@@ -769,7 +769,7 @@ test "Azure Blob: percent-encoded HTTPS blob names, literal `?` in az:// names, 
     try testing.expectEqual(puts_before, fake.puts);
 }
 
-test "azure https URL with non-SAS query (?snapshot=...) keeps configured SharedKey" {
+test "azure https snapshot and versionid queries are forwarded and signed with key, token, and SAS" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX loopback fake Azure");
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -780,24 +780,132 @@ test "azure https URL with non-SAS query (?snapshot=...) keeps configured Shared
     try fake.start(gpa);
     defer fake.deinit();
     fake.account = "exampleaccount";
-    fake.auth_mode = .shared_key;
-    fake.expected_shared_key = "dGVzdGtleQ==";
 
-    const bytes = try makeTestParquet(a, 1, 5, 1);
-    try fake.putBlob("ctr", "snap.parquet", bytes, null);
+    // Distinct data for current blob (sum=15), snapshot (sum=515), and versionid (sum=1015) so dropping the query
+    // parameter would immediately return the wrong sum.
+    const cur_bytes = try makeTestParquet(a, 1, 5, 1);
+    const snap_bytes = try makeTestParquet(a, 1, 5, 101);
+    const ver_bytes = try makeTestParquet(a, 1, 5, 201);
+    const snap_ts = "2026-01-01T00:00:00.0000000Z";
+    const ver_ts = "2026-01-02T00:00:00.0000000Z";
+    try fake.putBlob("ctr", "dir/plain.parquet", cur_bytes, null);
+    try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap_ts, snap_bytes, null);
+    try fake.putBlob("ctr", "dir/plain.parquet?versionid=" ++ ver_ts, ver_bytes, null);
 
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
-    const env_lines = [_:null]?[*:0]const u8{
-        ep,
-        "AZURE_STORAGE_ACCOUNT=exampleaccount",
-        "AZURE_STORAGE_KEY=dGVzdGtleQ==",
-    };
-    const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
-    const ctx: types.Context = .{ .gpa = gpa, .env = env, .io = testing.io };
-    const url = "https://exampleaccount.blob.core.windows.net/ctr/snap.parquet?snapshot=2026-01-01T00:00:00.0000000Z";
-    const qargs = try test_query.queryArgs(a, .{ .inputs = &.{url}, .aggregate = "sum(id) AS total" });
-    var res = try engine.runQuery(ctx, qargs);
-    defer res.deinit(gpa);
-    try testing.expectEqual(@as(i128, 15), aggInt(res.aggregate.output.aggs[0].value));
-    try testing.expect(fake.gets > 0);
+    const base_url = "https://exampleaccount.blob.core.windows.net/ctr/dir/plain.parquet";
+    const snap_url = base_url ++ "?snapshot=" ++ snap_ts;
+    const ver_url = base_url ++ "?versionid=" ++ ver_ts;
+
+    // 1. SharedKey: forwards and signs `snapshot=` and `versionid=`.
+    fake.auth_mode = .shared_key;
+    fake.expected_shared_key = "dGVzdGtleQ==";
+    {
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_KEY=dGVzdGtleQ==",
+        };
+        const ctx: types.Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &env_lines } }, .io = testing.io };
+        var r_snap = try engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{snap_url}, .aggregate = "sum(id) AS total" }));
+        defer r_snap.deinit(gpa);
+        try testing.expectEqual(@as(i128, 515), aggInt(r_snap.aggregate.output.aggs[0].value));
+
+        var r_ver = try engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{ver_url}, .aggregate = "sum(id) AS total" }));
+        defer r_ver.deinit(gpa);
+        try testing.expectEqual(@as(i128, 1015), aggInt(r_ver.aggregate.output.aggs[0].value));
+
+        // Writing or globbing with a snapshot query is refused instead of silently dropping it.
+        try testing.expectError(
+            error.BadOutputUrl,
+            engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{base_url}, .output = snap_url })),
+        );
+        try testing.expectError(
+            error.BadS3Url,
+            frontend.expandGlob(a, testing.io, "https://exampleaccount.blob.core.windows.net/ctr/dir/*.parquet?snapshot=" ++ snap_ts, ctx.env, null),
+        );
+    }
+
+    // 2. Bearer token: forwards `snapshot=` and `versionid=` with `Authorization: Bearer`.
+    fake.auth_mode = .bearer;
+    fake.expected_bearer = "snap-bearer-token";
+    {
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_ACCESS_TOKEN=snap-bearer-token",
+        };
+        const ctx: types.Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &env_lines } }, .io = testing.io };
+        var r_snap = try engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{snap_url}, .aggregate = "sum(id) AS total" }));
+        defer r_snap.deinit(gpa);
+        try testing.expectEqual(@as(i128, 515), aggInt(r_snap.aggregate.output.aggs[0].value));
+
+        var r_ver = try engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{ver_url}, .aggregate = "sum(id) AS total" }));
+        defer r_ver.deinit(gpa);
+        try testing.expectEqual(@as(i128, 1015), aggInt(r_ver.aggregate.output.aggs[0].value));
+    }
+
+    // 3. Inline SAS signature alongside `snapshot=` (and env SAS alongside `snapshot=`): forwards both.
+    fake.auth_mode = .sas;
+    fake.expected_sas = "sv=2023-11-03&sig=SNAPSAS";
+    {
+        const env_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
+        const ctx: types.Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &env_lines } }, .io = testing.io };
+        const snap_sas_url = snap_url ++ "&sv=2023-11-03&sig=SNAPSAS";
+        var r_snap = try engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{snap_sas_url}, .aggregate = "sum(id) AS total" }));
+        defer r_snap.deinit(gpa);
+        try testing.expectEqual(@as(i128, 515), aggInt(r_snap.aggregate.output.aggs[0].value));
+    }
+    {
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_SAS_TOKEN=sv=2023-11-03&sig=SNAPSAS",
+        };
+        const ctx: types.Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &env_lines } }, .io = testing.io };
+        var r_snap = try engine.runQuery(ctx, try test_query.queryArgs(a, .{ .inputs = &.{snap_url}, .aggregate = "sum(id) AS total" }));
+        defer r_snap.deinit(gpa);
+        try testing.expectEqual(@as(i128, 515), aggInt(r_snap.aggregate.output.aggs[0].value));
+    }
+
+    // 4. Failed write to a signed URL reports its cause (403 / AuthenticationFailed) while hiding the signature.
+    fake.auth_mode = .sas;
+    fake.expected_sas = "sv=2023-11-03&sig=RIGHT_SIG";
+    {
+        const marker = "WRITE_FAIL_MARKER_777";
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=exampleaccount",
+            "AZURE_STORAGE_ANONYMOUS=1",
+        };
+        const ctx: types.Context = .{ .gpa = gpa, .env = .{ .block = .{ .slice = &env_lines } }, .io = testing.io };
+        const Capture = struct {
+            var buf: [4096]u8 = undefined;
+            var len: usize = 0;
+            fn write(s: []const u8) void {
+                const n = @min(s.len, buf.len - len);
+                @memcpy(buf[len..][0..n], s[0..n]);
+                len += n;
+            }
+        };
+        const saved_fn = frontend.diagnostic_fn;
+        frontend.diagnostic_fn = Capture.write;
+        defer frontend.diagnostic_fn = saved_fn;
+
+        // Read from local fixture, write to Azure with wrong SAS -> 403 AuthenticationFailed.
+        var wdiag: diag_mod.Diag = .{};
+        const bad_write_url = "az://ctr/fail.parquet?sv=2023-11-03&spr=https,http&sig=" ++ marker;
+        const err = if (engine.runQuery(ctx, try test_query.queryArgs(a, .{
+            .inputs = &.{"ci/fixtures/parquet/full_match.parquet"},
+            .output = bad_write_url,
+            .diag = &wdiag,
+        }))) |_| return error.TestUnexpectedResult else |e| e;
+        Capture.len = 0;
+        frontend.queryError(err, &wdiag);
+        const msg = Capture.buf[0..Capture.len];
+        try testing.expect(std.mem.indexOf(u8, msg, "az://ctr/fail.parquet") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "403") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, "AuthenticationFailed") != null);
+        try testing.expect(std.mem.indexOf(u8, msg, marker) == null);
+    }
 }

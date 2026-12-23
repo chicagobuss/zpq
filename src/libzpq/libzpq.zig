@@ -16,7 +16,7 @@ const arrow = @import("arrow.zig");
 /// malloc and free, so a host's leak checker (ASan, valgrind) sees every allocation.
 const gpa = std.heap.c_allocator;
 
-pub const std_options: std.Options = .{ .signal_stack_size = zpq.core.spawn.signal_stack_size };
+pub const std_options: std.Options = .{ .logFn = zpq.core.remote_url.logFn, .signal_stack_size = zpq.core.spawn.signal_stack_size };
 
 /// The status codes of include/zpq.h. Stable: a value is never reused for another meaning.
 pub const Status = enum(c_int) {

@@ -1216,9 +1216,10 @@ fn expandS3Glob(
     diag: ?*Diag,
 ) ![][]const u8 {
     // Strict opening classification: refuse damaged SAS queries before touching Azure or expanding globs.
-    const pat_path, const pat_query = switch (zpq.core.remote_url.classifyAzureOpenQuery(pattern)) {
-        .sas => |sp| .{ sp.path, if (sp.query.len > 0) pattern[sp.path.len..] else "" },
-        .literal => |p| .{ p, "" },
+    const pat_path, const pat_query, const has_params = switch (zpq.core.remote_url.classifyAzureOpenQuery(pattern)) {
+        .sas => |sp| .{ sp.path, if (sp.query.len > 0) pattern[sp.path.len..] else "", false },
+        .params => |sp| .{ sp.path, "", true },
+        .literal => |p| .{ p, "", false },
         .damaged_sas => |clean| {
             Diag.setInput(diag, clean, error.DamagedAzureSas);
             diagnosticPrint(
@@ -1233,6 +1234,10 @@ fn expandS3Glob(
         const single = try arena.alloc([]const u8, 1);
         single[0] = try arena.dupe(u8, pattern);
         return single;
+    }
+    if (has_params) {
+        diagnosticPrint("zpq query: remote glob does not accept query parameters: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)});
+        return error.BadS3Url;
     }
 
     // Split: <scheme-and-container>/<prefix><basename-glob>. Find last '/' that

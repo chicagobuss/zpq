@@ -1137,4 +1137,67 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
         }
     }
+
+    // 4. Snapshot and versionid query parameters on `https://` are forwarded and signed with key, token, and SAS
+    //    (reading the snapshot/version blob rather than the current blob).
+    {
+        var fake: FakeAzure = undefined;
+        try fake.start(t.allocator);
+        defer fake.deinit();
+        fake.account = "testacct";
+
+        const snap_ts = "2026-01-01T00:00:00.0000000Z";
+        const ver_ts = "2026-01-02T00:00:00.0000000Z";
+        // Current blob is `target_bytes` (bloom_keys), while snapshot/versionid hold `decoy_bytes` (dict_index_ok).
+        try fake.putBlob("ctr", "dir/plain.parquet", target_bytes, null);
+        try fake.putBlob("ctr", "dir/plain.parquet?snapshot=" ++ snap_ts, decoy_bytes, null);
+        try fake.putBlob("ctr", "dir/plain.parquet?versionid=" ++ ver_ts, decoy_bytes, null);
+
+        const near_snap = try read.describe(null, a, "ci/fixtures/parquet/dict_index_ok.parquet");
+        const near_cur = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        try t.expect(near_snap.facts.?.rows != near_cur.facts.?.rows);
+
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+        const snap_url = "https://testacct.blob.core.windows.net/ctr/dir/plain.parquet?snapshot=" ++ snap_ts;
+        const ver_url = "https://testacct.blob.core.windows.net/ctr/dir/plain.parquet?versionid=" ++ ver_ts;
+
+        // SharedKey
+        fake.auth_mode = .shared_key;
+        fake.expected_shared_key = "dGVzdGtleQ==";
+        {
+            const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_KEY=dGVzdGtleQ==" };
+            var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
+            defer tr_s.deinit();
+            const far_s = try read.describe(&tr_s, a, snap_url);
+            try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
+
+            var tr_v: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
+            defer tr_v.deinit();
+            const far_v = try read.describe(&tr_v, a, ver_url);
+            try t.expectEqual(near_snap.facts.?.rows, far_v.facts.?.rows);
+        }
+
+        // Bearer token
+        fake.auth_mode = .bearer;
+        fake.expected_bearer = "spine-snap-bearer";
+        {
+            const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct", "AZURE_STORAGE_ACCESS_TOKEN=spine-snap-bearer" };
+            var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
+            defer tr_s.deinit();
+            const far_s = try read.describe(&tr_s, a, snap_url);
+            try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
+        }
+
+        // Inline SAS alongside snapshot=
+        fake.auth_mode = .sas;
+        fake.expected_sas = sas;
+        {
+            const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=testacct" };
+            var tr_s: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &lines } } };
+            defer tr_s.deinit();
+            const snap_sas_url = try std.fmt.allocPrint(a, "{s}&{s}", .{ snap_url, sas });
+            const far_s = try read.describe(&tr_s, a, snap_sas_url);
+            try t.expectEqual(near_snap.facts.?.rows, far_s.facts.?.rows);
+        }
+    }
 }

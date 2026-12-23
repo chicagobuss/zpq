@@ -187,9 +187,16 @@ fn runWriteOver(
     var t: Timings = .{};
 
     if (args_in.select != null and args_in.columns != null) return error.AggregateMutexWithSelect;
-    if (@import("../core/remote_url.zig").classifyAzureOpenQuery(out_path) == .damaged_sas) {
-        Diag.setInput(args_in.diag orelse ctx.diag, out_path, error.DamagedAzureSas);
-        return error.DamagedAzureSas;
+    switch (@import("../core/remote_url.zig").classifyAzureOpenQuery(out_path)) {
+        .damaged_sas => {
+            Diag.setInput(args_in.diag orelse ctx.diag, out_path, error.DamagedAzureSas);
+            return error.DamagedAzureSas;
+        },
+        .params => {
+            Diag.setInput(args_in.diag orelse ctx.diag, out_path, error.BadOutputUrl);
+            return error.BadOutputUrl;
+        },
+        else => {},
     }
 
     // The write's ledger: any join builds, the local reader's row groups, the producers' decode and encode memory,
@@ -1185,6 +1192,7 @@ pub const Output = struct {
                 }
                 return error.BadOutputUrl;
             }).decode(arena);
+            if (out_url.query.len > 0) return error.BadOutputUrl;
             const creds = input.credentialsFromEnvForUrl(arena, ctx.env, out_url) catch |err| switch (err) {
                 error.BadInputUrl => return error.BadOutputUrl,
                 else => |e| return e,

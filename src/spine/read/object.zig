@@ -31,6 +31,7 @@ pub const Transport = struct {
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
     secrets: std.StringHashMapUnmanaged([]const u8) = .empty,
+    queries: std.StringHashMapUnmanaged([]const u8) = .empty,
     /// Footers between the look at a file's schema and the one at its row groups, by name and version. One that finds
     /// no room here is asked for again.
     footers: std.StringHashMapUnmanaged([]const u8) = .empty,
@@ -116,6 +117,28 @@ pub const Transport = struct {
 
     fn footerKey(a: A, path: []const u8, version: []const u8) ![]u8 {
         return std.mem.concat(a, u8, &.{ path, &.{0}, version });
+    }
+
+    /// Remember non-SAS address query parameters (e.g. `snapshot=...`, `versionid=...`) under `public_name`.
+    /// Refuses conflicting parameters on the same `public_name` so snapshots are never silently mixed.
+    pub fn rememberQuery(t: *Transport, public_name: []const u8, query: []const u8) !void {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        if (t.queries.get(public_name)) |existing| {
+            if (std.mem.eql(u8, existing, query)) return;
+            return error.BadS3Url;
+        }
+        const a = t.storeAllocatorLocked();
+        const key = try a.dupe(u8, public_name);
+        const val = try a.dupe(u8, query);
+        try t.queries.put(a, key, val);
+    }
+
+    /// Look up non-SAS query parameters remembered for `public_name`, if any.
+    pub fn lookupQuery(t: *Transport, public_name: []const u8) ?[]const u8 {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        return t.queries.get(public_name);
     }
 
     /// Connections are kept by host, so one pool serves every store and account.

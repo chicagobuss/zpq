@@ -45,6 +45,8 @@ pub const ParsedUrl = struct {
     host: []const u8 = "",
     /// Raw SAS query string without leading `?`, if carried on an `https://` URL or as a SAS on an `az://` URL.
     sas: []const u8 = "",
+    /// Non-SAS address query parameters (e.g. `snapshot=...`, `versionid=...`) on an `https://` URL.
+    query: []const u8 = "",
     /// True when `blob` came from an `https://` URL and is already percent-encoded per RFC 3986.
     percent_encoded: bool = false,
 };
@@ -66,6 +68,7 @@ pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
     if (std.mem.startsWith(u8, s, "https://")) return parseHttpsUrl(s);
     const base, const sas = switch (remote_url.classifyAzureOpenQuery(s)) {
         .sas => |sp| .{ sp.path, sp.query },
+        .params => return error.BadAzureUrl,
         .literal => |p| .{ p, "" },
         .damaged_sas => return error.DamagedAzureSas,
     };
@@ -128,9 +131,10 @@ pub fn parseUrl(s: []const u8) ParseError!ParsedUrl {
 }
 
 fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
-    const base, const sas = switch (remote_url.classifyAzureOpenQuery(s)) {
-        .sas => |sp| .{ sp.path, sp.query },
-        .literal => |p| .{ p, "" },
+    const base, const sas, const query = switch (remote_url.classifyAzureOpenQuery(s)) {
+        .sas => |sp| .{ sp.path, sp.query, "" },
+        .params => |sp| .{ sp.path, "", sp.query },
+        .literal => |p| .{ p, "", "" },
         .damaged_sas => return error.DamagedAzureSas,
     };
     if (base.len < s.len) {
@@ -157,6 +161,7 @@ fn parseHttpsUrl(s: []const u8) ParseError!ParsedUrl {
         .account = host[0..dot],
         .host = host,
         .sas = sas,
+        .query = query,
         .percent_encoded = true,
     };
 }
@@ -346,6 +351,8 @@ pub const Config = struct {
     bearer_token: []const u8 = "",
     shared_key: []const u8 = "",
     sas_token: []const u8 = "",
+    /// Non-SAS address query parameters (e.g. `snapshot=...`, `versionid=...`) sent and signed on blob reads.
+    blob_query: []const u8 = "",
     client_id: ?[]const u8 = null,
     tenant_id: []const u8 = "",
     client_secret: []const u8 = "",
@@ -581,13 +588,19 @@ pub fn authorizeRequest(
     try hdrs.append(arena, .{ .name = "x-ms-version", .value = API_VERSION });
     for (extra_headers) |h| try hdrs.append(arena, h);
 
-    var final_query: ?[]const u8 = query;
+    const effective_query: ?[]const u8 = if (query) |q|
+        if (q.len > 0) q else (if (cfg.blob_query.len > 0) cfg.blob_query else null)
+    else if (cfg.blob_query.len > 0)
+        cfg.blob_query
+    else
+        null;
+    var final_query: ?[]const u8 = effective_query;
     var secret: ?[]const u8 = null;
 
     switch (cfg.auth) {
         .anonymous => {},
         .sas => {
-            final_query = if (query) |q|
+            final_query = if (effective_query) |q|
                 if (q.len > 0)
                     try std.fmt.allocPrint(arena, "{s}&{s}", .{ q, cfg.sas_token })
                 else
@@ -614,7 +627,7 @@ pub fn authorizeRequest(
             secret = token;
         },
         .shared_key => {
-            const sig = try signSharedKey(arena, cfg, method, path, query, hdrs.items, body_len);
+            const sig = try signSharedKey(arena, cfg, method, path, effective_query, hdrs.items, body_len);
             try hdrs.append(arena, .{
                 .name = "Authorization",
                 .value = try std.fmt.allocPrint(arena, "SharedKey {s}:{s}", .{ cfg.account, sig }),
@@ -1218,10 +1231,12 @@ test "parseUrl handles all supported Azure Blob URL forms" {
         try testing.expectError(error.DamagedAzureSas, parseUrl(bad));
     }
 
-    // `https://` with `?` but without `sig=` (e.g. `?snapshot=...`) is NOT treated as a SAS, so configured keys stay active.
+    // `https://` with `?` but without `sig=` (e.g. `?snapshot=...`) keeps configured credentials AND preserves `query`
+    // so blob reads forward and sign the parameter instead of silently dropping it.
     const p_snap = try parseUrl("https://exampleaccount.blob.core.windows.net/ctr/f.parquet?snapshot=2026-01-01T00:00:00.0000000Z");
     try testing.expectEqualStrings("f.parquet", p_snap.blob);
     try testing.expectEqualStrings("", p_snap.sas);
+    try testing.expectEqualStrings("snapshot=2026-01-01T00:00:00.0000000Z", p_snap.query);
     {
         var cfg_arena = std.heap.ArenaAllocator.init(testing.allocator);
         defer cfg_arena.deinit();
@@ -1230,9 +1245,12 @@ test "parseUrl handles all supported Azure Blob URL forms" {
             "AZURE_STORAGE_KEY=dGVzdGtleQ==",
         };
         const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
-        const cfg = try Config.fromEnvForUrl(cfg_arena.allocator(), env, p_snap.account, p_snap.host, p_snap.sas);
+        var cfg = try Config.fromEnvForUrl(cfg_arena.allocator(), env, p_snap.account, p_snap.host, p_snap.sas);
+        cfg.blob_query = p_snap.query;
         try testing.expectEqual(AuthKind.shared_key, cfg.auth);
         try testing.expectEqualStrings("dGVzdGtleQ==", cfg.shared_key);
+        const auth = try authorizeRequest(cfg_arena.allocator(), null, cfg, "HEAD", "/ctr/f.parquet", null, &.{}, 0, .{ .timestamp = 1797984900 });
+        try testing.expectEqualStrings("/ctr/f.parquet?snapshot=2026-01-01T00:00:00.0000000Z", auth.target);
     }
 }
 

@@ -344,8 +344,15 @@ pub const FakeAzure = struct {
 
         if (blob_name.len == 0) return sendError(a, fd, 400, "InvalidBlobOrBlock", "Missing blob name");
 
-        if (std.mem.eql(u8, req.method, "HEAD")) return self.handleHead(a, fd, container, blob_name, req);
-        if (std.mem.eql(u8, req.method, "GET")) return self.handleGet(a, fd, container, blob_name, req);
+        const lookup_name = if (queryParam(a, req.query, "snapshot")) |snap|
+            std.fmt.allocPrint(a, "{s}?snapshot={s}", .{ blob_name, snap }) catch return false
+        else if (queryParam(a, req.query, "versionid")) |vid|
+            std.fmt.allocPrint(a, "{s}?versionid={s}", .{ blob_name, vid }) catch return false
+        else
+            blob_name;
+
+        if (std.mem.eql(u8, req.method, "HEAD")) return self.handleHead(a, fd, container, lookup_name, req);
+        if (std.mem.eql(u8, req.method, "GET")) return self.handleGet(a, fd, container, lookup_name, req);
         if (std.mem.eql(u8, req.method, "PUT")) {
             const comp = queryParam(a, req.query, "comp") orelse "";
             if (std.mem.eql(u8, comp, "block")) return self.handlePutBlock(a, fd, container, blob_name, req);

@@ -134,7 +134,7 @@ pub const Pool = struct {
         self.failure_mutex.lockUncancelable(io);
         defer self.failure_mutex.unlock(io);
         if (err == error.InputChanged and self.changed_input.len > 0)
-            return std.fmt.bufPrint(buffer, "InputChanged: '{s}'", .{self.changed_input.get()}) catch @errorName(err);
+            return std.fmt.bufPrint(buffer, "InputChanged: '{s}'", .{@import("../core/remote_url.zig").stripQuery(self.changed_input.get())}) catch @errorName(err);
         var total: u64 = 0;
         for (self.snapshotRetries()) |n| total += n;
         const retried = total -| self.retry_start;

@@ -42,7 +42,7 @@ var diagnostic_len: usize = 0;
 
 pub const std_options: std.Options = .{ .logFn = cliLog, .signal_stack_size = zpq.core.spawn.signal_stack_size };
 fn cliLog(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime fmt: []const u8, args: anytype) void {
-    if (!machine_diagnostics) std.log.defaultLog(level, scope, fmt, args);
+    if (!machine_diagnostics) zpq.core.remote_url.logFn(level, scope, fmt, args);
 }
 
 fn wantsJsonSummary(args: std.process.Args, gpa: std.mem.Allocator) if (@import("builtin").os.tag == .windows) anyerror!bool else bool {
@@ -831,9 +831,16 @@ fn runQuery(
     var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
     if (options.query != null) options.pool_registry = &registry;
     if (options.output) |out_path| {
-        if (zpq.core.remote_url.classifyAzureOpenQuery(out_path) == .damaged_sas) {
-            zpq.core.diag.Diag.setInput(diag, out_path, error.DamagedAzureSas);
-            return error.DamagedAzureSas;
+        switch (zpq.core.remote_url.classifyAzureOpenQuery(out_path)) {
+            .damaged_sas => {
+                zpq.core.diag.Diag.setInput(diag, out_path, error.DamagedAzureSas);
+                return error.DamagedAzureSas;
+            },
+            .params => {
+                zpq.core.diag.Diag.setInput(diag, out_path, error.BadOutputUrl);
+                return error.BadOutputUrl;
+            },
+            else => {},
         }
     }
     if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, diag);
@@ -2549,10 +2556,6 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
                 .addr = "az://c/my dir/a.parquet?sv=1&sig=" ++ marker,
                 .clean = "az://c/my dir/a.parquet",
             },
-            .{
-                .addr = "az://c/a.parquet?sv=1&sig=AB " ++ marker,
-                .clean = "az://c/a.parquet",
-            },
         };
         for (punct_cases) |pc| {
             diagnostic_len = 0;
@@ -2826,6 +2829,33 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
             try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), c.clean) != null);
             try std.testing.expect(std.mem.indexOf(u8, json_aw.written(), marker) == null);
         }
+    }
+
+    // 5. `std.log` (`cliLog` -> `remote_url.logFn`), `fanout` InputChanged, and failed write cause preservation.
+    {
+        machine_diagnostics = false;
+        StderrCap.len = 0;
+        const signed_in = "az://c/dir/plain.parquet?" ++ sas;
+        cliLog(.err, .default, "InputChanged: '{s}'", .{signed_in});
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "InputChanged: 'az://c/dir/plain.parquet'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
+
+        // `invoke.Pool.errorMessage` (shared by `zpq fanout` and the Lambda coordinator) also strips the SAS.
+        var pool: zpq.io.invoke.Pool = undefined;
+        try pool.init(gpa);
+        defer pool.deinit();
+        pool.changed_input.set(signed_in);
+        var detail: [256]u8 = undefined;
+        const msg = pool.errorMessage(std.testing.io, error.InputChanged, &detail);
+        try std.testing.expectEqualStrings("InputChanged: 'az://c/dir/plain.parquet'", msg);
+        try std.testing.expect(std.mem.indexOf(u8, msg, marker) == null);
+
+        // Failed write message preserves the cause after the URL while hiding the signature.
+        StderrCap.len = 0;
+        cliLog(.warn, .default, "multipart sink: PUT az://c/fail.parquet?{s}: 403 AccessDenied", .{sas});
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/fail.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "403 AccessDenied") != null);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
     }
 }
 

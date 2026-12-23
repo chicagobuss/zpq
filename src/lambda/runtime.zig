@@ -138,10 +138,22 @@ pub const Client = struct {
         try self.postTo(request_id, "response", "application/json", body);
     }
 
-    /// Posts an error. Builds a minimal JSON envelope around `message`, escaped.
+    /// Format the Lambda Runtime API `/error` JSON envelope with `errorType` and `errorMessage` redacted.
+    pub fn formatErrorJson(allocator: std.mem.Allocator, error_type: []const u8, message: []const u8) error{OutOfMemory}![]u8 {
+        const zpq = @import("zpq");
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        errdefer aw.deinit();
+        aw.writer.writeAll("{\"errorType\":") catch return error.OutOfMemory;
+        zpq.engine.writeRedactedJsonQuoted(&aw.writer, error_type) catch return error.OutOfMemory;
+        aw.writer.writeAll(",\"errorMessage\":") catch return error.OutOfMemory;
+        zpq.engine.writeRedactedJsonQuoted(&aw.writer, message) catch return error.OutOfMemory;
+        aw.writer.writeByte('}') catch return error.OutOfMemory;
+        return aw.toOwnedSlice() catch return error.OutOfMemory;
+    }
+
+    /// Posts an error. Builds a minimal JSON envelope around `message`, escaped and redacted.
     pub fn postError(self: *Client, request_id: []const u8, error_type: []const u8, message: []const u8) Error!void {
-        const envelope = .{ .errorType = error_type, .errorMessage = message };
-        const json = std.json.Stringify.valueAlloc(self.allocator, envelope, .{}) catch return error.OutOfMemory;
+        const json = try formatErrorJson(self.allocator, error_type, message);
         defer self.allocator.free(json);
         try self.postTo(request_id, "error", "application/json", json);
     }
@@ -510,4 +522,19 @@ test "nextInvocation reads a large event the runtime API sends chunked" {
     try std.testing.expectEqualStrings("req-big", inv.request_id);
     try std.testing.expectEqual(@as(?i64, 1700000000000), inv.deadline_ms);
     try std.testing.expectEqualStrings(event.items, inv.body);
+}
+
+test "Lambda postError JSON redacts SAS query strings" {
+    const marker = "LAMBDA_SAS_MARKER_555";
+    const json = try Client.formatErrorJson(
+        std.testing.allocator,
+        "HandlerError",
+        "InputChanged: 'az://c/dir/plain.parquet?sv=2023-11-03&spr=https,http&sig=" ++ marker ++ "'",
+    );
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"errorType\":\"HandlerError\",\"errorMessage\":\"InputChanged: 'az://c/dir/plain.parquet'\"}",
+        json,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, json, marker) == null);
 }

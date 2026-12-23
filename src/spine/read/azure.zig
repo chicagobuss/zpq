@@ -35,6 +35,9 @@ pub const Object = struct {
         if (url.sas.len == 0) {
             if (t.lookupSecret(pub_name)) |secret| url.sas = secret;
         }
+        if (url.query.len == 0) {
+            if (t.lookupQuery(pub_name)) |q| url.query = q;
+        }
         const creds = blk: {
             t.lock.lockUncancelable(t.io);
             defer t.lock.unlock(t.io);
@@ -172,19 +175,22 @@ pub const Object = struct {
     /// Match the CLI's single star in the last part of the name, returning only secret-free public names and keeping
     /// any inline SAS in `Transport` for `open` / `reopen`.
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const []const u8 {
-        const pat_path, const pat_query = switch (remote_url.classifyAzureOpenQuery(path)) {
-            .sas => |sp| .{ sp.path, if (sp.query.len > 0) path[sp.path.len..] else "" },
-            .literal => |p| .{ p, "" },
+        const pat_path, const pat_query, const has_params = switch (remote_url.classifyAzureOpenQuery(path)) {
+            .sas => |sp| .{ sp.path, if (sp.query.len > 0) path[sp.path.len..] else "", false },
+            .params => |sp| .{ sp.path, "", true },
+            .literal => |p| .{ p, "", false },
             .damaged_sas => return error.DamagedAzureSas,
         };
         const star = std.mem.indexOfScalar(u8, pat_path, '*') orelse {
             const url = try s3.Url.parse(path);
             const pub_name = try a.dupe(u8, pat_path);
             if (url.sas.len > 0) try t.rememberSecret(pub_name, url.sas);
+            if (url.query.len > 0) try t.rememberQuery(pub_name, url.query);
             const one = try a.alloc([]const u8, 1);
             one[0] = pub_name;
             return one;
         };
+        if (has_params) return error.BadS3Url;
         const slash = std.mem.lastIndexOfScalar(u8, pat_path, '/') orelse return error.BadArgs;
         if (star <= slash) return error.BadArgs;
         if (std.mem.indexOfScalarPos(u8, pat_path, star + 1, '*') != null) return error.BadArgs;

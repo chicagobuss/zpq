@@ -3,6 +3,15 @@ const std = @import("std");
 pub const contract = @import("spine/contract.zig");
 pub const drive = @import("spine/drive.zig");
 pub const Wire = @import("core/wire.zig").Wire;
+pub const work = struct {
+    pub const join_table = @import("spine/work/join_table.zig");
+    pub const join = @import("spine/work/join.zig");
+};
+
+test "spine work join modules compile and pass tests" {
+    std.testing.refAllDecls(work.join_table);
+    std.testing.refAllDecls(work.join);
+}
 
 test {
     _ = drive;

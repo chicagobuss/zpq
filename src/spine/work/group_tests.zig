@@ -5,6 +5,7 @@ const c = @import("../contract.zig");
 const candidates = @import("candidates.zig");
 const Codes = @import("group_coded.zig").Codes;
 const group = @import("group.zig");
+const Part = @import("groups.zig").Part;
 const rows = @import("rows.zig");
 const t = std.testing;
 
@@ -262,7 +263,8 @@ test "keys go by their codes only if all have some, and never where the places w
     }) |case| {
         const keys, const len, const memory, const want = case;
         var by_code: Codes = try .init(a, schema[0..keys.len], 1, memory);
-        const goes = try by_code.start(keys, .{ .columns = &.{}, .len = len });
+        var none: Part = undefined; // nothing was counted yet
+        const goes = try by_code.start(&none, keys, .{ .columns = &.{}, .len = len });
         try t.expectEqual(want, goes);
         if (goes) for (keys, by_code.known[0..keys.len]) |key, known| switch (key.data.dictionary.values) {
             inline else => |of_key| try t.expectEqual(1 + of_key.len, known.by_code.len),
@@ -333,6 +335,43 @@ test "pairs of codes find their groups in every tile, with a grid, with one that
         try pairs(70, std.math.maxInt(usize), tile, id);
         try pairs(70, 8 * 71 * @sizeOf(u32), tile, id); // room for the codes of each key, but not for the grid
     };
+}
+
+test "rows only counted by code give the same groups, in the same order, as rows that are looked up" {
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var input: [5000]Row = undefined;
+    for (&input) |*row| row.* = randomRow(random, true);
+    var general = withoutKeys(0, 1);
+    general.schema = &.{ schema[0], schema[2] };
+    general.op.group.keys = by_two.op.group.keys[0..1];
+    var coded = general;
+    coded.op.group.loop = .coded;
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 600, 7 }, .{ 5000, 100 }, .{ 5000, 5000 } }) |size| {
+        const n, const per = size;
+        for ([_]usize{ 1, 3, 8 }) |workers| for (0..3) |much| {
+            // As above: with the first two the workers' groups become common ones, the second time with codes.
+            const little = 8 * workers * (names.len + 1) * 3 * @sizeOf(u32);
+            const bytes = ([_]usize{ 0, little, std.math.maxInt(usize) })[much];
+            var arena: std.heap.ArenaAllocator = .init(t.allocator);
+            defer arena.deinit();
+            const lease: c.Lease = .{ .allocator = t.allocator, .bytes = bytes };
+            var got: [2]c.Tile = undefined;
+            const looked_up = try group.start(general, &.{}, lease, workers, evaluator);
+            defer looked_up.deinit(looked_up.ctx);
+            const counted = try group.start(coded, &.{}, lease, workers, evaluator);
+            defer counted.deinit(counted.ctx);
+            for ([_]c.RunningStep{ looked_up, counted }, &got) |store, *tile| {
+                const table = (try feed(store, input[0..n], per, workers, random)).sealed.groups;
+                const indices = try arena.allocator().alloc(usize, table.len);
+                for (indices, 0..) |*index, i| index.* = i;
+                tile.* = try table.gather(table.ctx, indices, .{ .allocator = arena.allocator(), .bytes = 0 });
+            }
+            try t.expectEqual(got[0].len, got[1].len);
+            for (0..got[0].len) |i| for (got[0].columns, got[1].columns) |want, is|
+                try expectValue(rows.value(want, i), is, i);
+        };
+    }
 }
 
 test "a dictionary that goes on in the next tile keeps its groups, but no other does" {

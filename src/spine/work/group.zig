@@ -58,6 +58,9 @@ pub fn start(
     }
     if (plan.loop == .coded) for (s.workers) |*w| {
         w.codes = try .init(a, step.schema[0..plan.keys.len], workers, lease.bytes);
+        w.codes.?.only_counts = plan.keys.len == 1 and for (plan.totals) |total| {
+            if (total.keep != .count or total.arg != null or total.filter != null) break false;
+        } else true;
     };
     // Without keys there is one group, even over no rows at all.
     if (plan.keys.len == 0) {
@@ -65,20 +68,6 @@ pub fn start(
         for (s.workers) |*w| _ = try w.own.find(nothing, 0, .{ .segment = 0, .row = 0 });
     }
     return stage.running(Group, s);
-}
-
-/// The next kept rows of a tile from `from` on, at most a block of them.
-fn nextBlock(input: c.Tile, from: *usize, buffer: []u32) ?[]const u32 {
-    var n: usize = 0;
-    if (input.keep.len == 0) {
-        n = @min(buffer.len, input.len - from.*);
-        for (buffer[0..n], from.*..) |*lane, row| lane.* = @intCast(row);
-        from.* += n;
-    } else while (from.* < input.len and n < buffer.len) : (from.* += 1) {
-        buffer[n] = @intCast(from.*);
-        n += @intFromBool(rows.valid(input.keep, from.*));
-    }
-    return if (n > 0) buffer[0..n] else null;
 }
 
 /// The same lanes for whoever is faster with a range.
@@ -182,31 +171,35 @@ const Group = struct {
                 arg.* = try s.evaluator.eval(program, eval_tile, lease);
             }
 
-            const by_code = if (w.codes) |*codes| try codes.start(keys, input) else false;
+            const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
             if (w.lends) return w.lend(by_code, keys, args, filter_keeps, input, 0);
+            const left = if (by_code and w.codes.?.only_counts)
+                try w.codes.?.countKnown(a, keys[0], input) orelse return .{}
+            else
+                input;
 
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
-            while (nextBlock(input, &from, &buffer)) |lanes| {
-                _ = try input.position(lanes[lanes.len - 1]); // the largest, so none of the others overflows either
+            while (rows.nextBlock(left, &from, &buffer)) |lanes| {
+                _ = try left.position(lanes[lanes.len - 1]); // the largest, so none of the others overflows either
                 if (keys.len == 0) {
                     try s.foldBlock(&w.own, null, lanes, args, filter_keeps);
                     const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                     if (s.locks.len > 0 and w.own.size() > most) {
                         try w.handOver();
-                        return w.lend(false, keys, args, filter_keeps, input, from);
+                        return w.lend(false, keys, args, filter_keeps, left, from);
                     }
                     continue;
                 }
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.len];
-                try w.find(by_code, keys, input, lanes, groups);
+                try w.find(by_code, keys, left, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, args, filter_keeps);
                 const most = @min(most_apart, s.lease.bytes / 8) / s.workers.len;
                 if ((!by_code or keys.len == 1) and s.locks.len > 0 and w.own.size() > most) {
                     try w.handOver();
-                    const still = if (w.codes) |*codes| try codes.start(keys, input) else false;
-                    return w.lend(still, keys, args, filter_keeps, input, from);
+                    const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
+                    return w.lend(still, keys, args, filter_keeps, left, from);
                 }
             }
             return .{};
@@ -215,6 +208,7 @@ const Group = struct {
         /// From here on this worker's rows go to the shares.
         fn handOver(w: *Worker) !void {
             const s = w.shared;
+            if (w.codes) |*codes| codes.settle(&w.own);
             var shares = try w.own.share(s.lease.allocator, s.locks.len);
             defer shares.deinit(s.lease.allocator);
             for (s.locks, s.parts.list, 0..) |*lock, *part, n| {
@@ -244,7 +238,7 @@ const Group = struct {
             if (keys.len == 0) {
                 var from = first;
                 var buffer: [rows.block]u32 = undefined;
-                while (nextBlock(input, &from, &buffer)) |some| {
+                while (rows.nextBlock(input, &from, &buffer)) |some| {
                     const lock = &s.locks[0].mutex;
                     lock.lockUncancelable(io);
                     defer lock.unlock(io);
@@ -261,7 +255,7 @@ const Group = struct {
             const ends = try a.alloc(u32, s.locks.len);
             const waiting = try a.alloc(u32, s.locks.len);
             var from = first;
-            while (nextBlock(input, &from, lanes)) |some| {
+            while (rows.nextBlock(input, &from, lanes)) |some| {
                 _ = try input.position(some[some.len - 1]);
                 if (codes) |known|
                     known.hashAll(keys[0], input, some, hashes[0..some.len])
@@ -347,7 +341,10 @@ const Group = struct {
             switch (w.rounds) {
                 0 => {
                     w.scratch.release();
-                    if (w.codes) |*codes| codes.deinit();
+                    if (w.codes) |*codes| {
+                        codes.settle(&w.own);
+                        codes.deinit();
+                    }
                     w.codes = null;
                     if (shares.len == 1)
                         std.mem.swap(Part, &w.own, &shares[0])

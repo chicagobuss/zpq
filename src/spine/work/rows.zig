@@ -607,6 +607,20 @@ pub fn hash(src: Source, indices: Indices, nulls: Nulls, out: []u64, valid_out: 
     }
 }
 
+/// The next kept rows of a tile from `from` on, at most a block of them.
+pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?[]const u32 {
+    var n: usize = 0;
+    if (input.keep.len == 0) {
+        n = @min(buffer.len, input.len - from.*);
+        for (buffer[0..n], from.*..) |*lane, row| lane.* = @intCast(row);
+        from.* += n;
+    } else while (from.* < input.len and n < buffer.len) : (from.* += 1) {
+        buffer[n] = @intCast(from.*);
+        n += @intFromBool(valid(input.keep, from.*));
+    }
+    return if (n > 0) buffer[0..n] else null;
+}
+
 /// What a key of one column has as its hash where it is NULL.
 pub fn hashOfNull() u64 {
     const absent: [1]C.Column = .{.{ .valid = &.{0}, .data = .{ .int = &.{0} } }};

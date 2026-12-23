@@ -26,6 +26,9 @@ pub const Codes = struct {
     /// Whether the numbers are of groups that all workers have together, in the part that the key's hash belongs to.
     /// Then each code's hash is known too.
     together: bool = false,
+    /// Whether nothing is wanted but how many rows each group has. Then a row whose code is known is only counted, and
+    /// the groups get the counts when the dictionary ends.
+    only_counts: bool = false,
     /// With more than one key, the values of each.
     numbers: []Number = &.{},
     /// By the keys' numbers: the group plus one, or zero if none is known yet.
@@ -35,9 +38,11 @@ pub const Codes = struct {
         /// By code and with NULL as the last one: the number plus one, or zero if none is known yet.
         by_code: []u32 = &.{},
         hashes: []u64 = &.{},
+        counts: []u64 = &.{},
         /// Room for more codes than this dictionary may have.
         room: []u32 = &.{},
         hash_room: []u64 = &.{},
+        count_room: []u64 = &.{},
         /// Which dictionary that is. A name holds only within a segment: the next arm of a UNION ALL can use it again.
         dictionary: ?struct { segment: u64, id: u64 } = null,
     };
@@ -71,6 +76,7 @@ pub const Codes = struct {
         for (codes.known) |known| {
             codes.a.free(known.room);
             codes.a.free(known.hash_room);
+            codes.a.free(known.count_room);
         }
         codes.a.free(codes.numbers);
         codes.a.free(codes.grid);
@@ -79,7 +85,8 @@ pub const Codes = struct {
 
     /// Get ready for a tile. False if a key doesn't come as codes, or if it has so many that forgetting what each was
     /// is more work than the tile. Only a dictionary that has a name goes on in the next tile, and is worth more.
-    pub fn start(codes: *Codes, keys: []const c.Column, input: c.Tile) !bool {
+    /// `own` are the worker's groups, for what was counted in the last dictionary.
+    pub fn start(codes: *Codes, own: *Part, keys: []const c.Column, input: c.Tile) !bool {
         for (keys, codes.known[0..keys.len]) |key, *known| {
             if (key.data != .dictionary) return false;
             const dictionary = key.data.dictionary;
@@ -88,7 +95,8 @@ pub const Codes = struct {
                 inline else => |values| values.len,
             };
             const worth = if (dictionary.id == null) @max(input.len, rows.block) else codes.most;
-            if (n > @min(if (codes.together) codes.most / 3 else codes.most, worth)) return false;
+            if (n > @min(if (codes.together or codes.only_counts) codes.most / 3 else codes.most, worth)) return false;
+            codes.settle(own);
             known.dictionary = null;
             known.by_code = try roomFor(u32, codes.a, &known.room, n);
             @memset(known.by_code, 0);
@@ -96,6 +104,10 @@ pub const Codes = struct {
                 known.hashes = try roomFor(u64, codes.a, &known.hash_room, n);
                 rows.hashValues(dictionary.values, known.hashes[0 .. n - 1]);
                 known.hashes[n - 1] = rows.hashOfNull();
+            }
+            if (codes.only_counts) {
+                known.counts = try roomFor(u64, codes.a, &known.count_room, n);
+                @memset(known.counts, 0);
             }
             if (dictionary.id) |id| known.dictionary = .{ .segment = input.segment, .id = id };
         }
@@ -117,7 +129,51 @@ pub const Codes = struct {
         if (codes.numbers.len > 0) return false;
         codes.known[0].dictionary = null;
         codes.together = true;
+        // Counts would have to wait for every share's lock.
+        codes.only_counts = false;
+        codes.known[0].counts = &.{};
+        codes.a.free(codes.known[0].count_room);
+        codes.known[0].count_room = &.{};
         return true;
+    }
+
+    /// Count the rows whose group is known, and return the tile with only the others, if there are any.
+    pub fn countKnown(codes: *Codes, a: Allocator, key: c.Column, input: c.Tile) !?c.Tile {
+        const known = &codes.known[0];
+        const others = try a.alloc(u64, (input.len + 63) / 64);
+        @memset(others, 0);
+        var any = false;
+        var lanes_buffer: [rows.block]u32 = undefined;
+        var buffer: [rows.block]u32 = undefined;
+        var from: usize = 0;
+        while (rows.nextBlock(input, &from, &lanes_buffer)) |lanes| {
+            const places = placesOf(key, known.by_code, input, lanes, &buffer);
+            var first = false;
+            for (places) |place| {
+                const n = known.counts[place];
+                first = first or n == 0;
+                known.counts[place] = n + 1;
+            }
+            // A group that isn't known has no count to begin with, so it is among these.
+            if (first) for (places, lanes) |place, lane| if (known.by_code[place] == 0) {
+                known.counts[place] -= 1;
+                others[lane >> 6] |= @as(u64, 1) << @truncate(lane);
+                any = true;
+            };
+        }
+        if (!any) return null;
+        var rest = input;
+        rest.keep = others;
+        return rest;
+    }
+
+    /// Give the worker's groups what was counted by code.
+    pub fn settle(codes: *Codes, own: *Part) void {
+        const known = &codes.known[0];
+        for (known.counts, 0..) |*n, code| if (n.* > 0) {
+            for (0..own.layout.totals.len) |which| own.total(.count, which, known.by_code[code] - 1).n += n.*;
+            n.* = 0;
+        };
     }
 
     /// The hashes of some rows' only key.

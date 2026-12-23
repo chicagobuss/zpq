@@ -180,7 +180,7 @@ const RunningAttempt = struct {
         const products = try a.arena.alloc(c.Product, step.inputs.len);
         for (products, step.inputs) |*product, input| product.* = a.products[input.index()].?;
         const evaluator = a.query.plan.bound.evaluator;
-        const started = try a.host.start(step, products, a.lease(0), a.spec.workers, evaluator);
+        const started = try a.host.start(step, products, a.lease(), a.spec.workers, evaluator);
         a.running[id.index()] = started;
         return started;
     }
@@ -189,7 +189,7 @@ const RunningAttempt = struct {
     fn open(a: *RunningAttempt, id: c.StepId) !c.Reader {
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
-            else => return stored.open(a.products[id.index()].?, a.lease(0), a.spec.workers),
+            else => return stored.open(a.products[id.index()].?, a.lease(), a.spec.workers),
         };
         const cuts = try a.arena.dupe(c.Cut, plan.cuts);
         for (cuts, plan.cuts) |*cut, planned| if (planned == .keys_of) {
@@ -198,7 +198,7 @@ const RunningAttempt = struct {
             cut.* = .{ .column = .{ .id = wanted.column, .set = keys.set, .keep_null = keys.with_null } };
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        return a.host.open(a.host.transport, a.lease(plan.window.bytes), source, plan, a.spec.workers, cuts);
+        return a.host.open(a.host.transport, a.lease(), source, plan, a.spec.workers, cuts);
     }
 
     fn window(a: *const RunningAttempt, id: c.StepId) c.Window {
@@ -209,9 +209,9 @@ const RunningAttempt = struct {
     }
 
     /// All leases draw on the attempt's one ledger, so what one borrower takes, no other can have. `bytes` promises
-    /// nothing: it is the window a read was planned with or, for a step, all that is free at this moment.
-    fn lease(a: *const RunningAttempt, bytes: usize) c.Lease {
-        return .{ .allocator = a.memory, .bytes = if (bytes > 0) bytes else a.budget.available() };
+    /// nothing: it is all that is free at this moment.
+    fn lease(a: *const RunningAttempt) c.Lease {
+        return .{ .allocator = a.memory, .bytes = a.budget.available() };
     }
 
     /// Free every step that no phase from `at` on reads or takes as an input.

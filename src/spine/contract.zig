@@ -134,8 +134,7 @@ pub const Budget = struct {
     peak: usize,
 };
 /// The driver charges the allocator to one query budget. bytes promises
-/// nothing. For a reader it is the window it was planned with, for a step all
-/// that is free at the moment it starts.
+/// nothing: it is all that is free at the moment the borrower starts.
 pub const Lease = struct { allocator: std.mem.Allocator, bytes: usize };
 pub const Run = struct { plan: *const Plan, attempt: usize = 0, published: bool = false };
 

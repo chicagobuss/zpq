@@ -264,3 +264,48 @@ test "join: a CAST that changes nothing is a key like any other, with missing va
         try std.fmt.bufPrint(&buffer, "{{\"n\":{d},\"s\":{d}}}\n", .{ rows, sum }),
     );
 }
+
+test "join: a condition in every branch of an OR is the key, and gives the same rows and failures as inside" {
+    const most = std.math.maxInt(i64);
+    const a: Table = .{ .name = "a", .k = &.{ 1, 0, 2, 3 }, .v = &.{ 5, 5, 6, most } };
+    const b: Table = .{ .name = "b", .k = &.{ 1, 0, 2, 2 }, .v = &.{ 1, 5, 1, 2 } };
+    const tables: []const Table = &.{ a, b };
+    // Two missing keys are no match, whichever branch it is.
+    try expect(
+        tables,
+        "SELECT a.k, b.v FROM $a, $b WHERE (a.k = b.k AND a.v = 5) OR (a.k = b.k AND b.v = 2)",
+        "{\"k\":1,\"v\":1}\n{\"k\":2,\"v\":2}\n",
+    );
+    // A branch that asks for nothing else lets all matches through, but the others can still fail, or name what isn't there.
+    try expect(
+        tables,
+        "SELECT a.k, b.v FROM $a, $b WHERE (a.v = 5 AND a.k = b.k) OR a.k = b.k",
+        "{\"k\":1,\"v\":1}\n{\"k\":2,\"v\":1}\n{\"k\":2,\"v\":2}\n",
+    );
+    // What can fail is still only asked of matches, and the row of `a` that would fail has none. That holds for one branch
+    // and for a condition that all branches share.
+    for ([_][]const u8{
+        "SELECT a.k, b.v FROM $a, $b WHERE (a.k = b.k AND a.v * 2 > 11) OR (a.k = b.k AND b.v = 1)",
+        "SELECT a.k, b.v FROM $a JOIN $b ON a.k = b.k AND ((a.v * 2 > 9 AND b.v = 1) OR (a.v * 2 > 9 AND b.v = 2))",
+    }) |sql| try expect(tables, sql, "{\"k\":1,\"v\":1}\n{\"k\":2,\"v\":1}\n{\"k\":2,\"v\":2}\n");
+    // With a match it fails, as it does inside.
+    const with: Table = .{ .name = "b", .k = &.{3}, .v = &.{2} };
+    for ([_][]const u8{
+        "SELECT a.k FROM $a, $b WHERE (a.k = b.k AND a.v * 2 > 11) OR (a.k = b.k AND b.v = 1)",
+        "SELECT a.k FROM $a, $b WHERE (a.k = b.k AND a.v * 2 > 11) OR a.k = b.k",
+    }) |failing| try expectFailure(&.{ a, with }, failing, error.IntegerOverflowMul);
+    const unknown = "SELECT a.k FROM $a, $b WHERE (a.k = b.k AND a.w = 1) OR a.k = b.k";
+    try t.expectError(error.UnknownColumn, expect(tables, unknown, ""));
+    // An outer join keeps the rows without a match.
+    try expect(
+        &.{ .{ .name = "a", .k = a.k[0..3], .v = a.v[0..3] }, b },
+        "SELECT a.v, b.v AS w FROM $a LEFT JOIN $b ON (a.k = b.k AND a.v = 5) OR (a.k = b.k AND b.v = 2)",
+        "{\"v\":5,\"w\":1}\n{\"v\":5,\"w\":null}\n{\"v\":6,\"w\":2}\n",
+    );
+    // A filter without a join, where the shared condition is NULL for a row.
+    try expect(
+        &.{a},
+        "SELECT a.v FROM $a WHERE (a.k > 0 AND a.v = 5) OR (a.k > 0 AND a.v = 6)",
+        "{\"v\":5}\n{\"v\":6}\n",
+    );
+}

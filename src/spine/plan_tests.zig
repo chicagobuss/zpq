@@ -2733,3 +2733,64 @@ test "plan: derived-table and CTE column aliases parse, unparse, and rename colu
     // 3. Column alias list without a table alias is a syntax error.
     try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELECT a FROM (SELECT g FROM cf) (a)", .{}));
 }
+
+test "plan: a condition in every branch of an OR stands before it, as a key or for the read" {
+    // The key of a join, as in query 19 of TPC-H. What is left of the branches stays together.
+    try expect("SELECT a, name FROM far, dim WHERE (a = k AND b = 'x' AND rate > 1.0) OR (b = 'y' AND a = k AND rate > 2.0)", .{},
+        \\0: far (a, b)
+        \\1: dim (k, name, rate)
+        \\2: 0, 1 -> inner join on a = k
+        \\3: 2 -> where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
+        \\4: 3 -> select a, name
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] dim (k, name, rate)
+        \\    =>    [1] table of k
+        \\  phase 1
+        \\    from [2] far (a, b), a only as found in [1]
+        \\    [3] inner join with [1] on a
+        \\    [4] where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
+        \\    [5] select a, name
+        \\    =>    [6] in input order
+        \\
+    );
+    // Without a join it cuts what is read. Alternatives inside a branch are looked through as well.
+    try expect("SELECT a FROM t WHERE (a = 1 AND b = 'x') OR ((a = 1 AND b = 'y') OR (a = 1 AND d > 2.0))", .{},
+        \\0: t (a, b, d)
+        \\1: 0 -> where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0)
+        \\2: 1 -> select a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d), a = 1
+        \\    [1] where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0)
+        \\    [2] select a
+        \\    =>    [3] in input order
+        \\
+    );
+    // One branch asks for nothing else: the read is cut, and the others are still looked at.
+    try expect("SELECT a FROM t WHERE (a = 1 AND b = 'x') OR a = 1", .{},
+        \\0: t (a, b)
+        \\1: 0 -> where a = 1 AND (a = 1 AND b = 'x' OR a = 1)
+        \\2: 1 -> select a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b), a = 1
+        \\    [1] where a = 1 AND (a = 1 AND b = 'x' OR a = 1)
+        \\    [2] select a
+        \\    =>    [3] in input order
+        \\
+    );
+    // Once they are apart, each table is asked for its own part before the join.
+    try expectJoins(
+        "SELECT a, name FROM far JOIN dim ON a = k AND ((a = 4 AND rate > 1.0) OR (a = 4 AND name = 'n'))",
+        "inner join on a = k\n",
+    );
+    // What can fail stays where only matches are asked, and so does a condition that one of the branches doesn't have.
+    inline for (.{
+        "a * 2 = 4 AND rate > 1.0 OR a * 2 = 4 AND name = 'n'",
+        "b = 'x' AND rate > 1.0 OR b = 'x' AND rate < 0.5 OR rate = 7.0",
+    }) |either| try expectJoins(
+        "SELECT a, name FROM far JOIN dim ON a = k AND (" ++ either ++ ")",
+        "inner join on a = k and " ++ either ++ "\n",
+    );
+}

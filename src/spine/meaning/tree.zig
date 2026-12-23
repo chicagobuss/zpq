@@ -34,10 +34,64 @@ pub fn clone(memory: Memory, node: *const Node) !*Node {
 
 /// `x AND y`, or `y` alone.
 pub fn both(memory: Memory, x: ?*Node, y: *Node) !*Node {
+    return pair(memory, lp.LP_OP_AND, x, y);
+}
+
+/// `x OR y`, or `y` alone.
+pub fn either(memory: Memory, x: ?*Node, y: *Node) !*Node {
+    return pair(memory, lp.LP_OP_OR, x, y);
+}
+
+fn pair(memory: Memory, op: lp.LpBinOp, x: ?*Node, y: *Node) !*Node {
     const left = x orelse return y;
     const node: *Node = lp.lp_node_alloc(memory, lp.LP_EXPR_BINARY_OP) orelse return error.OutOfMemory;
-    node.u = .{ .binary = .{ .op = lp.LP_OP_AND, .left = left, .right = y, .escape = null } };
+    node.u = .{ .binary = .{ .op = op, .left = left, .right = y, .escape = null } };
     return node;
+}
+
+/// The operands of `op` in `node`, in order, however deep: `x`, `y` and `z` of `x AND (y AND z)`.
+pub fn operands(arena: std.mem.Allocator, op: lp.LpBinOp, node: *Node) ![]const *Node {
+    var out: std.ArrayList(*Node) = .empty;
+    var stack: std.ArrayList(*Node) = .empty;
+    try stack.append(arena, node);
+    while (stack.pop()) |cur| {
+        if (cur.kind == lp.LP_EXPR_BINARY_OP and cur.u.binary.op == op) {
+            try stack.append(arena, cur.u.binary.right);
+            try stack.append(arena, cur.u.binary.left);
+        } else {
+            try out.append(arena, cur);
+        }
+    }
+    return out.items;
+}
+
+/// Whether `node` only compares columns and constants, so that it can be asked of any row: no value makes it fail. What
+/// isn't known here can fail. The types aren't known yet: two DECIMAL columns that only fit into more than 38 digits
+/// together do fail, as they would as the key of a join.
+pub fn neverFails(node: *Node) !bool {
+    var look: struct {
+        sure: bool = true,
+
+        pub fn enter(l: *@This(), at: *Node) !Walk {
+            l.sure = switch (at.kind) {
+                lp.LP_EXPR_COLUMN_REF, lp.LP_EXPR_BETWEEN => true,
+                lp.LP_EXPR_LITERAL_INT, lp.LP_EXPR_LITERAL_FLOAT, lp.LP_EXPR_LITERAL_STRING => true,
+                lp.LP_EXPR_LITERAL_BOOL, lp.LP_EXPR_LITERAL_NULL => true,
+                lp.LP_EXPR_IN => at.u.in.select == null,
+                lp.LP_EXPR_UNARY_OP => at.u.unary.op == lp.LP_UOP_NOT,
+                lp.LP_EXPR_BINARY_OP => switch (at.u.binary.op) {
+                    lp.LP_OP_AND, lp.LP_OP_OR, lp.LP_OP_LIKE, lp.LP_OP_ILIKE => true,
+                    lp.LP_OP_EQ, lp.LP_OP_NE, lp.LP_OP_LT, lp.LP_OP_LE, lp.LP_OP_GT, lp.LP_OP_GE => true,
+                    lp.LP_OP_IS, lp.LP_OP_ISNOT => true,
+                    else => false,
+                },
+                else => false,
+            };
+            return if (l.sure) .children else .stop;
+        }
+    } = .{};
+    try walk(node, &look);
+    return look.sure;
 }
 
 /// `node` as SQL. Two expressions over the same slots mean the same if their texts are equal.
@@ -165,7 +219,7 @@ pub fn walk(root: *Node, visitor: anytype) !void {
 
         fn enter(v: [*c]lp.LpVisitor, node: [*c]Node) callconv(.c) c_int {
             const visit: *@This() = @ptrCast(@alignCast(v.*.user_data));
-            const next = visit.inner.enter(@ptrCast(node)) catch |err| {
+            const next = visit.inner.enter(node) catch |err| {
                 visit.failed = err;
                 return 2;
             };

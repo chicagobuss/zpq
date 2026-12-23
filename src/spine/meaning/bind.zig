@@ -1760,17 +1760,53 @@ const Binder = struct {
         return b.unsupported("LIMIT or OFFSET other than a number");
     }
 
-    fn conjuncts(b: *Binder, node: *Node, out: *Nodes) !void {
-        var stack: Nodes = .empty;
-        try stack.append(b.arena, node);
-        while (stack.pop()) |cur| {
-            if (cur.kind == lp.LP_EXPR_BINARY_OP and cur.u.binary.op == lp.LP_OP_AND) {
-                try stack.append(b.arena, cur.u.binary.right);
-                try stack.append(b.arena, cur.u.binary.left);
-            } else {
-                try out.append(b.arena, cur);
-            }
+    /// The conditions that all have to hold for `node` to hold.
+    fn conjuncts(b: *Binder, node: *Node, out: *Nodes) anyerror!void {
+        for (try tree.operands(b.arena, lp.LP_OP_AND, node)) |one| {
+            if (!try b.factored(one, out)) try out.append(b.arena, one);
         }
+    }
+
+    /// `(a AND x) OR (a AND y)` as `a` and `x OR y`. By itself, `a` can be the key of a join, and a read can skip rows by
+    /// it. False if the branches have nothing in common.
+    fn factored(b: *Binder, node: *Node, out: *Nodes) !bool {
+        const branches = try tree.operands(b.arena, lp.LP_OP_OR, node);
+        if (branches.len == 1) return false;
+        const asked = try b.arena.alloc(std.array_hash_map.String(*Node), branches.len);
+        var common: std.ArrayList([]const u8) = .empty;
+        for (branches, asked, 0..) |branch, *own, n| {
+            var all: Nodes = .empty;
+            try b.conjuncts(branch, &all);
+            own.* = .empty;
+            for (all.items) |one| try own.put(b.arena, try b.textOf(one), one);
+            // By itself a condition is asked of more rows, also of some that no other table matches. It mustn't fail there.
+            if (n == 0) for (own.keys(), own.values()) |text, one| {
+                if (try tree.neverFails(one)) try common.append(b.arena, text);
+            };
+            var kept: usize = 0;
+            for (common.items) |text| if (own.contains(text)) {
+                common.items[kept] = text;
+                kept += 1;
+            };
+            common.shrinkRetainingCapacity(kept);
+            // So a long list of alternatives is looked at no further than its second one.
+            if (kept == 0) return false;
+        }
+        for (common.items) |text| try out.append(b.arena, try tree.clone(b.programs.parse, asked[0].get(text).?));
+        var rest: ?*Node = null;
+        for (asked) |*own| {
+            for (common.items) |text| _ = own.orderedRemove(text);
+            var branch: ?*Node = null;
+            for (own.values()) |one| branch = try tree.both(b.programs.parse, branch, one);
+            // `(a AND x) OR a` holds wherever `a` does. But a column in `x` that doesn't exist is an error all the same, and
+            // so is a row on which `x` fails. So all of it stays.
+            rest = try tree.either(b.programs.parse, rest, branch orelse {
+                try out.append(b.arena, node);
+                return true;
+            });
+        }
+        try out.append(b.arena, rest.?);
+        return true;
     }
 };
 

@@ -2346,6 +2346,8 @@ const Binder = struct {
         column: ?[]const u8 = null,
         /// Its name was chosen so that no other item has it.
         chosen: bool = false,
+        /// The query gives it its name, with AS.
+        given: bool = false,
         /// If it is a column just as it is: what that hands on beside its name.
         from: ?Name = null,
 
@@ -2457,6 +2459,7 @@ const Binder = struct {
             var dflt: ?[]const u8 = null;
             if (alias) |given| {
                 item.name = try b.unquoted(given);
+                item.given = true;
             } else if (try hasSubquery(node)) {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
                 item.name = try b.textOf(node);
@@ -2527,21 +2530,20 @@ const Binder = struct {
             const trimmed = std.mem.trim(u8, raw, " \t\r\n");
             const bare = try tree.unquoteIdent(b.arena, trimmed);
             const one = try tree.columnRef(b.programs.parse, b.arena, bare);
-            for (Spelling.in_order) |spelling| {
+            const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{} };
+            const slot = for (Spelling.in_order) |spelling| {
                 // The name of a column or of a whole group comes first, quotes in it included.
-                if (try b.topLevel(input.columns, trimmed, spelling, kept, &order)) break;
-                if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, spelling, kept, &order)) break;
-                const known: Lookup = .{ .b = b, .names = input.columns, .items = &.{}, .spelling = spelling };
-                const slot = try known.slotFor(one) orelse continue;
-                if (!kept[slot]) {
-                    kept[slot] = true;
-                    try order.append(b.arena, slot);
-                }
-                break;
-            } else {
+                if (try b.topLevel(input.columns, trimmed, spelling, kept, &order)) break null;
+                if (bare.len != trimmed.len and try b.topLevel(input.columns, bare, spelling, kept, &order)) break null;
+                if (try known.spelled(spelling).slotOfName(one)) |found| break found;
+            } else try known.fieldOf(one) orelse {
                 Diag.setColumn(b.programs.diag, trimmed);
                 return error.UnknownColumn;
-            }
+            };
+            if (slot) |found| if (!kept[found]) {
+                kept[found] = true;
+                try order.append(b.arena, found);
+            };
         }
         const ordered = if (b.catalog.ordered_columns) |f|
             b.sources.items.len > 0 and f(b.catalog.ctx, b.sources.items[0])
@@ -2613,6 +2615,8 @@ const Binder = struct {
         try walk(node, &lookup);
     }
 
+    /// What a name means. First comes what kind of thing it can mean: a column, then an alias, then a field of any group.
+    /// Its spelling only chooses among things of one kind, so no alias or field hides a column that has other letters.
     const Lookup = struct {
         b: *Binder,
         names: []const Name,
@@ -2622,7 +2626,8 @@ const Binder = struct {
         asked: ?*Node = null,
         /// What the SELECT list has as an item of its own. A column there is only passed on.
         alone: ?*Node = null,
-        /// The name, if there is one, that means an item before it means a column: what ORDER BY has by itself.
+        /// The name, if there is one, that means an item before it means a column: what ORDER BY has by itself. There an
+        /// alias comes first in any letters. A column that is only shown doesn't come before one with the exact spelling.
         item_first: ?*Node = null,
         spelling: Spelling = .exact,
 
@@ -2649,13 +2654,15 @@ const Binder = struct {
             }
             if (slotOf(node) != null) return .skip;
             const wants: c.ReadSlot.Wants = if (node == l.asked) .presence else .value;
-            const slot = for (Spelling.in_order) |spelling| {
-                const now = l.spelled(spelling);
-                if (node == l.item_first and try l.b.pickName(node, l.items, spelling, wants)) return .skip;
-                if (try now.slotOfName(node)) |found| break found;
-                if (try l.b.pickName(node, l.items, spelling, wants)) return .skip;
-                if (try now.slotFor(node)) |found| break found;
-            } else {
+            if (node == l.item_first) {
+                for (Spelling.in_order) |spelling| if (try l.b.pickName(node, l.items, .given, spelling, wants)) return .skip;
+                if (try l.b.pickName(node, l.items, .all, .exact, wants)) return .skip;
+                if (try l.spelled(.exact).slotOfName(node) == null and try l.b.pickName(node, l.items, .all, .any_case, wants))
+                    return .skip;
+            }
+            const slot = try l.columnOf(node) orelse found: {
+                for (Spelling.in_order) |spelling| if (try l.b.pickName(node, l.items, .all, spelling, wants)) return .skip;
+                if (try l.fieldOf(node)) |field| break :found field;
                 var sc = l.b.outer_scope;
                 while (sc) |scope| : (sc = scope.parent) {
                     var outer_diag: Diag = .{};
@@ -2680,9 +2687,35 @@ const Binder = struct {
             return l.b.becomes(node, slot);
         }
 
-        /// The column that `node` names, by its exact spelling or else in any letter case.
+        /// The column or the field that `node` names.
         fn find(l: Lookup, node: *Node) !?usize {
-            for (Spelling.in_order) |spelling| if (try l.spelled(spelling).slotFor(node)) |slot| return slot;
+            return try l.columnOf(node) orelse l.fieldOf(node);
+        }
+
+        /// The column that `node` names, by its exact spelling or else in any letters. If it is a group that is spelled
+        /// so, it isn't a column in other letters.
+        fn columnOf(l: Lookup, node: *Node) !?usize {
+            const exact = l.spelled(.exact);
+            if (try exact.slotOfName(node)) |slot| return slot;
+            if (exact.groupAt((try l.pathOf(node)).names) != null) return null;
+            return l.spelled(.any_case).slotOfName(node);
+        }
+
+        /// The one field that is called so, whatever group it is in. A group itself is no column.
+        fn fieldOf(l: Lookup, node: *Node) !?usize {
+            const names = (try l.pathOf(node)).names;
+            for (Spelling.in_order) |spelling| if (l.spelled(spelling).groupAt(names)) |around| return l.b.isGroup(l.names, around);
+            if (names.len != 1) return null;
+            for (Spelling.in_order) |spelling| if (try l.spelled(spelling).only(.leaf, names[0])) |slot| return slot;
+            return null;
+        }
+
+        fn groupAt(l: Lookup, names: []const []const u8) ?Name {
+            for (l.names) |name| if (!name.there and name.path.len > names.len and l.alike(name.path[0..names.len], names)) {
+                var around = name;
+                around.path = name.path[0..names.len];
+                return around;
+            };
             return null;
         }
 
@@ -2700,18 +2733,6 @@ const Binder = struct {
             return flat orelse l.only(.path, path.names);
         }
 
-        /// The same, or else the one field that is called so, whatever group it is in. A group itself is no column.
-        fn slotFor(l: Lookup, node: *Node) !?usize {
-            if (try l.slotOfName(node)) |slot| return slot;
-            const names = (try l.pathOf(node)).names;
-            for (l.names) |name| if (!name.there and name.path.len > names.len and l.alike(name.path[0..names.len], names)) {
-                var around = name;
-                around.path = name.path[0..names.len];
-                return l.b.isGroup(l.names, around);
-            };
-            return if (names.len == 1) l.only(.leaf, names[0]) else null;
-        }
-
         /// The first column of the group that `node` names, if it names a whole one and not a group in another.
         fn groupOf(l: Lookup, node: *Node) !?Name {
             const ref = node.u.column_ref;
@@ -2722,7 +2743,6 @@ const Binder = struct {
                 const now = l.spelled(spelling);
                 if (try now.slotOfName(node) != null) return null;
                 if (try now.groupNamed(ref.table, path[path.len - 1])) |first| return first;
-                if (try now.slotFor(node) != null) return null;
             }
             return null;
         }
@@ -2882,11 +2902,20 @@ const Binder = struct {
         return error.UnknownColumn;
     }
 
-    /// An item by its name. Two columns that are called the same in their tables stay two, whatever they are called here.
-    fn pickName(b: *Binder, node: *Node, items: []const Item, spelling: Spelling, wants: c.ReadSlot.Wants) !bool {
+    /// An item by its name: any, or only one whose name the query gives. Two columns that are called the same in their
+    /// tables stay two, whatever they are called here.
+    fn pickName(
+        b: *Binder,
+        node: *Node,
+        items: []const Item,
+        which: enum { all, given },
+        spelling: Spelling,
+        wants: c.ReadSlot.Wants,
+    ) !bool {
         if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
         const name = std.mem.span(node.u.column_ref.column);
         const found = for (items) |item| {
+            if (which == .given and !item.given) continue;
             if (!item.isThere() and spelling.same(item.name, name)) break item;
         } else return false;
         var alike: usize = 0;

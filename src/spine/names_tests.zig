@@ -12,6 +12,8 @@ const files = [_]query.MemoryFile{
     .{ .name = "cases.csv", .bytes = "xY,Xy\n1,2\n" },
     .{ .name = "quotes.csv", .bytes = "\"a\"\"b\",[n]\n1,2\n" },
     .{ .name = "it's.csv", .bytes = "a,b\n5,6\n" },
+    .{ .name = "dup.csv", .bytes = "id,dup,q\n1,40,3\n2,10,1\n3,20,4\n4,30,2\n" },
+    .{ .name = "amount.csv", .bytes = "id,Amount,g\n1,5,1\n2,20,1\n3,8,2\n4,7,2\n" },
 };
 
 fn answered(a: std.mem.Allocator, source: query.Query.Source) ![]const u8 {
@@ -64,10 +66,36 @@ test "names: letter case doesn't count where nothing has the exact spelling" {
 
 test "names: an alias and a column that differ in letter case only" {
     try expectAll(&.{
-        .{ "SELECT a AS b, count(*) AS n FROM 'mixed.csv' GROUP BY b ORDER BY b DESC LIMIT 1", "{\"b\":2,\"n\":1}" },
+        .{ "SELECT a AS b, count(*) AS n FROM 'mixed.csv' GROUP BY b", "ColumnMustBeGrouped" },
         .{ "SELECT a AS A FROM 'two.csv' ORDER BY A DESC LIMIT 1", "{\"A\":3}" },
         .{ "SELECT id AS b FROM 'two.csv' ORDER BY A LIMIT 1", "{\"b\":8}" },
         .{ "SELECT a AS X FROM 'two.csv' ORDER BY x DESC LIMIT 1", "{\"X\":3}" },
+    });
+}
+
+test "names: ORDER BY means an alias in any letters before it means a column" {
+    try expectAll(&.{
+        .{ "SELECT q AS \"Dup\" FROM 'dup.csv' ORDER BY dup DESC LIMIT 2", "{\"Dup\":4}\n{\"Dup\":3}" },
+        .{ "SELECT DISTINCT q AS \"Dup\" FROM 'dup.csv' ORDER BY dup DESC LIMIT 2", "{\"Dup\":4}\n{\"Dup\":3}" },
+        .{ "SELECT f.q AS \"Dup\" FROM 'dup.csv' AS f JOIN 'dup.csv' AS d ON f.id = d.id ORDER BY dup DESC LIMIT 1", "{\"Dup\":4}" },
+        .{ "SELECT id, 0 - amount AS amount FROM 'amount.csv' ORDER BY amount LIMIT 1", "{\"id\":2,\"amount\":-20}" },
+        .{ "SELECT g, sum(amount) AS amount FROM 'amount.csv' GROUP BY g ORDER BY amount LIMIT 1", "{\"g\":2,\"amount\":15}" },
+        // A column that is only shown has no alias, and the one beside it is spelled so.
+        .{ "SELECT A FROM 'two.csv' ORDER BY a DESC LIMIT 1", "{\"A\":10}" },
+        .{ "SELECT A AS A FROM 'two.csv' ORDER BY a DESC LIMIT 1", "{\"A\":30}" },
+    });
+}
+
+test "names: everywhere else a column in other letters comes before an alias" {
+    try expectAll(&.{
+        .{ "SELECT q AS \"Dup\" FROM 'dup.csv' ORDER BY dup + 0 DESC LIMIT 1", "{\"Dup\":3}" },
+        .{ "SELECT id, 0 - amount AS amount FROM 'amount.csv' ORDER BY amount + 0 LIMIT 1", "{\"id\":1,\"amount\":-5}" },
+        .{ "SELECT id, amount * 2 AS amount FROM 'amount.csv' WHERE amount > 10", "{\"id\":2,\"amount\":40}" },
+        .{
+            "SELECT count(*) AS n FROM (SELECT amount % 5 AS amount, count(*) AS n FROM 'amount.csv' GROUP BY amount) AS s",
+            "{\"n\":4}",
+        },
+        .{ "SELECT g, sum(amount) AS amount FROM 'amount.csv' GROUP BY g HAVING sum(amount) > 20", "{\"g\":1,\"amount\":25}" },
     });
 }
 
@@ -162,5 +190,19 @@ test "names: a field of a group is found by the same rule and shown as its file 
         const sql = try std.fmt.allocPrint(arena.allocator(), "SELECT {s} FROM '{s}' AS x WHERE ID = 1", .{ name, nested });
         const got = try answered(arena.allocator(), .{ .sql = sql });
         try t.expect(std.mem.startsWith(u8, got, "{\"st.a\":"));
+    }
+}
+
+test "names: a column in other letters comes before a field of a group, and a group isn't a column in other letters" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const from = "(SELECT id AS A, id AS ID, st FROM 'ci/fixtures/parquet/struct_fields.parquet') AS s";
+    for ([_][2][]const u8{
+        .{ "SELECT a FROM " ++ from ++ " WHERE id = 1", "{\"A\":1}" },
+        .{ "SELECT max(a) - max(id) AS n FROM " ++ from, "{\"n\":0}" },
+        .{ "SELECT count(*) AS n FROM (SELECT id AS ST, st FROM 'ci/fixtures/parquet/struct_fields.parquet') AS s WHERE st = 1", "NestedColumnSelected" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqualStrings(case[1], try answered(arena.allocator(), .{ .sql = case[0] }));
     }
 }

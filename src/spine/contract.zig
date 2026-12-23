@@ -11,8 +11,14 @@ pub const Source = struct {
     /// Opaque validators captured by describe, borrowing from the bound query.
     /// An empty list means unversioned. Otherwise require one per path in order
     /// (one for name when paths is empty). An empty entry means unknown.
-    /// Check every known validator on every open. A mismatch is SourceChanged.
+    /// Check every new read against the corresponding known version, including
+    /// retries. A mismatch is SourceChanged. Reusing a validated snapshot alone
+    /// requires no request. On S3 pin every subsequent range with If-Match.
     versions: []const []const u8 = &.{},
+    /// Immutable reader metadata captured with paths and versions by describe.
+    /// Only the matching open may interpret it. Bound owns all backing storage
+    /// through the last run. Keep transport and per-open state out of it.
+    opened: ?*const anyopaque = null,
     schema: Schema,
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
@@ -775,5 +781,16 @@ test "a sealed winner keeps its source coordinates after the stream is renumbere
         const cut: Cut = .{ .positions = winner.origins.?.positions };
         std.debug.assert(plan.source == winner.origins.?.source and cut.positions[0].row == 93);
         std.debug.assert((winner.position(0) catch unreachable).segment == 0 and cut.positions[0].segment == 5);
+    }
+}
+
+test "reader metadata travels with the bound source without granting replay" {
+    comptime {
+        const snapshot = struct { rows: u64 }{ .rows = 17 };
+        const source: Source = .{ .name = "a", .schema = &.{}, .replayable = true, .opened = &snapshot };
+        const bound_copy = source;
+        std.debug.assert(bound_copy.opened.? == @as(*const anyopaque, &snapshot));
+        std.debug.assert(!bound_copy.canReplayPinned());
+        std.debug.assert((Source{ .name = "b", .schema = &.{} }).opened == null);
     }
 }

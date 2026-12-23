@@ -1272,6 +1272,7 @@ const Binder = struct {
     /// Bind the conditions that have come together, now that no more will come. Binding them all again with each new one
     /// would take the square of their number, in time and in memory.
     fn bindFilters(b: *Binder, root: c.RelationId) !void {
+        if (b.filters.count() == 0) return;
         for (try reached(b.arena, b.relations.items, root, b.scalars.items), 0..) |is_wanted, i| {
             if (!is_wanted) continue;
             const found = b.filters.getPtr(.of(i)) orelse continue;

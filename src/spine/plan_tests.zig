@@ -1379,6 +1379,23 @@ test "plan: long flat AND and UNION ALL chains stay iterative through bind and c
     _ = try choose.choose(a, &b2, &p2, .{});
 }
 
+test "plan: what is wrong with one condition is said before that all of them together are too deep" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An OR takes one level more beside another condition than by itself.
+    const nots: [32][4]u8 = @splat("NOT ".*);
+    const deep = try std.fmt.allocPrint(a, "SELECT a FROM t WHERE a > 0 AND ({s}(a = 4) OR a = 5)", .{std.mem.asBytes(&nots)});
+    _ = try refusal(try std.mem.concat(a, u8, &.{ deep, " AND bad = 1" }), error.UnknownColumn);
+    _ = try refusal(deep, error.FilterTooDeep);
+    // Nobody reads this one.
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const sql = try std.fmt.allocPrint(a, "WITH x AS ({s}) SELECT a FROM t", .{deep});
+    _ = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+}
+
 test "plan: Programs.remap rewrites expressions, IN/null_member, CASE WHEN, coerce, join residual, and memoizes" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

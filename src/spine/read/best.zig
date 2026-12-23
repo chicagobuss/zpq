@@ -19,6 +19,8 @@ pub const Visits = struct {
     /// Places in the file, in the order to go.
     order: []const usize,
     rests: []const C.Rest,
+    /// See `C.Reader.promising`.
+    promising: ?usize,
 
     pub fn rest(v: Visits, n: usize) C.Rest {
         return if (n < v.rests.len) v.rests[n] else .{};
@@ -60,8 +62,67 @@ pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, segments: []const Segment
             },
         },
     };
-    return .{ .order = order, .rests = rests };
+    const ordered = try a.alloc(Best, segments.len);
+    for (ordered, order) |*best, place| best.* = all[place];
+    // Cuts leave rows out, and no footer says how many.
+    const wanted = if (cuts.len == 0) by.wanted else null;
+    const promising = if (wanted) |n| try enough(a, by, field, segments, ordered, n) else null;
+    return .{ .order = order, .rests = rests, .promising = promising };
 }
+
+/// How many of the first visits surely hold `wanted` rows better than all that follow, if the footers are right. Rows
+/// that are only as good don't count, since the sort may have more keys. Null if it takes all, or if nobody knows.
+fn enough(
+    a: A,
+    by: C.BestFirst,
+    field: C.Field,
+    segments: []const Segment,
+    ordered: []const Best,
+    wanted: usize,
+) !?usize {
+    const sure = try a.alloc(Sure, segments.len);
+    var known: usize = 0;
+    for (segments) |s| if (try Sure.of(a, by, field, s)) |one| {
+        sure[known] = one;
+        known += 1;
+    };
+    std.mem.sort(Sure, sure[0..known], by, struct {
+        fn before(x: C.BestFirst, i: Sure, j: Sure) bool {
+            return compare(x, i.worst, j.worst) == .lt;
+        }
+    }.before);
+    var rows: usize = 0;
+    var next: usize = 0;
+    // Whatever is better than the best of visit `n` can only come before it.
+    for (ordered[1..], 1..) |best, n| {
+        while (next < known and compare(by, sure[next].worst, best) == .lt) : (next += 1) rows +|= sure[next].rows;
+        if (rows >= wanted) return n;
+    }
+    return null;
+}
+
+/// So many rows of a segment are no worse than this.
+const Sure = struct {
+    worst: Best,
+    rows: usize,
+
+    fn of(a: A, by: C.BestFirst, field: C.Field, s: Segment) !?Sure {
+        const footer = s.footer orelse return null;
+        const known = facts.chunk(footer.meta, footer.rg, by.column.index(), field) orelse return null;
+        const nulls = known.nulls orelse return null;
+        switch (known.bounds orelse return null) {
+            inline else => |span, tag| {
+                if (tag == .double and known.nans != @as(?u64, 0)) return null;
+                const one = (if (by.direction == .asc) span.upper else span.lower) orelse return null;
+                return .{
+                    .worst = .{ .is = @unionInit(C.Plain, @tagName(tag), try a.dupe(@TypeOf(one), &.{one})) },
+                    // Those that are NULL are better than any value, or worse.
+                    .rows = if (by.nulls == .first) s.rows else s.rows -| std.math.lossyCast(usize, nulls),
+                };
+            },
+        }
+    }
+};
 
 /// A NULL that comes first is the best there is. So is a NaN when the largest value is wanted, and bounds don't tell of
 /// either: only their counts do.

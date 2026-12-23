@@ -4,6 +4,7 @@ const C = @import("../contract.zig");
 const rows = @import("../work/rows.zig");
 const read = @import("../read.zig");
 const snapshot = @import("snapshot.zig");
+const query = @import("../query.zig");
 const A = std.mem.Allocator;
 
 const Seen = struct { known: usize = 0, moved: usize = 0, nulls: usize = 0 };
@@ -81,4 +82,57 @@ test "spine read: best first, no later segment holds more than the reader said" 
         }
     }
     try t.expect(seen.known > 200 and seen.moved > 100 and seen.nulls > 0);
+}
+
+/// Let the footer say of an int64 column that row group `g` holds `claims[g]`, whatever it does hold.
+pub fn claim(src: C.Source, id: usize, claims: []const [2]i64) void {
+    for (snapshot.file(src, 0).?.meta.?.row_groups.items, claims) |rg, *one| {
+        const st = &rg.columns.items[id].meta_data.?.statistics.?;
+        st.min_value = std.mem.asBytes(&one[0]);
+        st.max_value = std.mem.asBytes(&one[1]);
+        st.min = null;
+        st.max = null;
+    }
+}
+
+const First = struct {
+    rows: [8]i64 = undefined,
+    n: usize = 0,
+
+    fn write(ctx: *anyopaque, offer: C.Offer) !void {
+        const f: *First = @ptrCast(@alignCast(ctx));
+        for (0..offer.tile.len) |i| if (C.isSet(offer.tile.keep, i)) {
+            f.rows[f.n] = rows.value(offer.tile.columns[0], i).?.int;
+            f.n += 1;
+        };
+    }
+    fn commit(_: *anyopaque) !void {}
+    fn abort(_: *anyopaque) void {}
+};
+
+test "spine read: a footer that promises the best rows falsely costs time and no row" {
+    // Group g holds 2g, 2g + 16, ... The one that claims to be first holds nothing below 14.
+    const honest = [2]i64{ 0, 7998 };
+    const claims = [_][2]i64{ honest, honest, honest, honest, honest, honest, honest, .{ -9, -9 } };
+    for ([_]usize{ 1, 3, 8 }) |workers| for ([_][]const u8{ "", " OFFSET 2" }) |offset| {
+        var buffer: [200]u8 = undefined;
+        const file = "ci/fixtures/parquet/bloom_keys.parquet";
+        const sql = try std.fmt.bufPrint(&buffer, "SELECT id FROM '{s}' ORDER BY id LIMIT 3{s}", .{ file, offset });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = workers, .memory = 64 << 20 }, null, null);
+        defer q.deinit();
+        claim(q.bound.sources[0], 0, &claims);
+        for (q.plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .read) {
+            const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 64 << 20 }, q.bound.sources[0], step.op.read, workers, &.{});
+            defer r.deinit();
+            defer r.close();
+            try t.expectEqual(1, r.promising);
+        };
+        for (0..20) |_| {
+            var first: First = .{};
+            _ = try q.run(t.allocator, .{ .ctx = &first, .mode = .staged, .write = First.write, .commit = First.commit, .abort = First.abort });
+            const from: i64 = if (offset.len > 0) 4 else 0;
+            try t.expectEqualSlices(i64, &.{ from, from + 2, from + 4 }, first.rows[0..first.n]);
+        }
+    };
 }

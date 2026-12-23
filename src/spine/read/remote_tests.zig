@@ -237,6 +237,45 @@ test "spine read: S3 goes best first, and last where the cuts leave nothing" {
     }
     try t.expect(!try r.segment(0, 8, 0));
 }
+
+test "spine read: S3 fetches nothing ahead of time that may not be needed, and all of it once it is" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), url);
+    var claims: [8][2]i64 = undefined;
+    for (&claims, 0..) |*one, g| one.* = @splat(@intCast(10 * g));
+    @import("best_tests.zig").claim(src, 0, &claims);
+    for ([_]struct { usize, ?usize }{ .{ 1, 1 }, .{ 500, 1 }, .{ 501, 2 }, .{ 1500, 3 }, .{ 3501, null } }) |case| {
+        const wanted, const promising = case;
+        var p = plan(8);
+        p.window.jobs = 1;
+        p.best_first = .{ .column = .of(0), .direction = .asc, .nulls = .last, .wanted = wanted };
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &.{});
+        defer r.deinit();
+        try t.expectEqual(promising, r.promising);
+        const before = f.server.gets;
+        const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
+        errdefer {
+            r.close();
+            pump.join();
+        }
+        for (0..8) |n| {
+            try t.expect(try r.segment(0, n, 0));
+            try t.expectEqual(n, (try r.nextTile(0, .{})).?.tile.segment);
+            try t.expect(try r.nextTile(0, .{}) == null);
+            if (n + 1 == promising) {
+                std.Io.sleep(t.io, .fromMilliseconds(20), .awake) catch {};
+                try t.expectEqual(n + 1, f.server.gets - before);
+            }
+        }
+        pump.join(); // it has asked for all there is, so it has woken up
+        try t.expectEqual(8, f.server.gets - before);
+        r.close();
+    }
+}
 fn within(lower: ?i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };

@@ -79,6 +79,8 @@ const Remote = struct {
     mode: enum { parallel, paused, alone, closed } = .parallel,
     /// The first piece that may still have something to ask for.
     front: usize = 0,
+    /// Nothing from here on is asked for ahead of time. No limit once a worker has come this far.
+    ahead: usize = std.math.maxInt(usize),
     /// Requests under way, pieces that hold part of the window, and how much of it they hold.
     requests: usize = 0,
     held: usize = 0,
@@ -257,7 +259,9 @@ const Remote = struct {
             const p = &r.pieces[r.front];
             if (p.state != .waiting and p.state != .coming) continue;
             if (p.state == .coming and (p.err != null or p.asked == p.bytes.len)) continue;
-            if (mine) |n| if (r.front != n) return null;
+            if (mine) |n| {
+                if (r.front != n) return null;
+            } else if (r.front >= r.ahead) return null;
             if (p.state == .waiting) {
                 if (!r.admit(p, mine != null)) return null;
                 if (p.state != .coming) continue;
@@ -358,6 +362,10 @@ const Remote = struct {
         w.n = n;
         w.from = @intCast(row);
         if (r.mode == .alone) r.front = n;
+        if (n >= r.ahead) {
+            r.ahead = std.math.maxInt(usize);
+            r.change.broadcast(io);
+        }
         return true;
     }
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
@@ -544,5 +552,7 @@ pub fn open(
     r.workers = try a.alloc(Worker, workers);
     const kept = lease.bytes / 16 / @max(1, workers);
     for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, kept) };
-    return .{ .ctx = r, .vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first };
+    const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
+    r.ahead = visits.promising orelse r.ahead;
+    return .{ .ctx = r, .vtable = &Remote.best_first, .promising = visits.promising };
 }

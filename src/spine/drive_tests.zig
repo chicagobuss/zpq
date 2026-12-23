@@ -101,6 +101,9 @@ const Disk = struct {
     slow: ?struct { segment: usize, others: usize } = null,
     /// How many segments were finished when the slow one went on.
     finished_early: usize = 0,
+    /// What the reader says of its first segments, and how often a later one was begun before those were through.
+    promising: ?usize = null,
+    too_soon: std.atomic.Value(u32) = .init(0),
     opened: std.atomic.Value(u32) = .init(0),
     /// The first of the keys that a read was to keep to.
     key: ?i64 = null,
@@ -125,7 +128,8 @@ const Disk = struct {
         const closed = try lease.allocator.alloc(bool, file.len);
         @memset(closed, false);
         input.* = .{ .disk = disk, .file = file, .lease = lease, .lanes = lanes, .done = closed };
-        return .{ .ctx = input, .vtable = if (plan.window.jobs > 0) &with_pump else &without };
+        const vtable = if (plan.window.jobs > 0) &with_pump else &without;
+        return .{ .ctx = input, .vtable = vtable, .promising = disk.promising };
     }
 
     const without: c.Reader.VTable = .{
@@ -173,6 +177,9 @@ const Input = struct {
         const in = of(ctx);
         std.debug.assert(in.state.load(.acquire) != over);
         if (n >= in.file.len) return false;
+        if (in.disk.promising) |mark| if (n >= mark and in.oldest() < mark) {
+            _ = in.disk.too_soon.fetchAdd(1, .monotonic);
+        };
         const lane = &in.lanes[worker];
         lane.* = .{ .segment = n };
         while (lane.row < from_row) : (lane.piece += 1) lane.row += in.file[n][lane.piece].rows.len;
@@ -685,6 +692,46 @@ test "nobody runs further ahead of a slow segment than two segments for each wor
         try often(&bench, &.{attemptOf(in_order, workers, &.{})}, error.DamagedPage);
         bench = .{ .disk = .{ .files = &.{file}, .slow = .{ .segment = 0, .others = 39 } }, .tight_after = 0 };
         try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{40});
+    }
+}
+
+test "what looks sufficient is read before anything else is begun, and the rest if it was not" {
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    for (each_worker_count) |workers| for ([_]usize{ 1, 3, 6, 9 }) |mark| {
+        // The segments before the mark are read side by side, and any of them can be the last to end.
+        for (0..@min(mark, 3)) |slow| {
+            const others = @min(mark, workers) - 1;
+            var bench: Bench = .{ .disk = .{
+                .files = &.{numbers},
+                .promising = mark,
+                .slow = .{ .segment = slow, .others = others },
+            } };
+            try often(&bench, &.{attemptOf(in_order, workers, &.{})}, all);
+            bench.out = .{};
+            try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, all[0..5]);
+            try std.testing.expectEqual(0, bench.disk.too_soon.load(.monotonic));
+        }
+        // Whoever waits is let go by an error and by a pause, also if only one segment was open.
+        const damaged: File = &.{ &.{ rowsOf(&.{1}), .damage }, &.{rowsOf(&.{2})}, &.{rowsOf(&.{3})}, &.{rowsOf(&.{4})} };
+        var bench: Bench = .{ .disk = .{ .files = &.{damaged}, .promising = mark } };
+        try often(&bench, &.{attemptOf(in_order, workers, &.{})}, error.DamagedPage);
+        for ([_]usize{ 0, 2, 5 }) |tight_after| {
+            bench = .{ .disk = .{ .files = &.{numbers}, .promising = mark }, .tight_after = tight_after };
+            try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78});
+        }
+        try std.testing.expectEqual(200, bench.disk.pauses);
+    };
+    // The threads that start may be fewer than planned.
+    defer spawn.resetFailure();
+    for (0..5) |started| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .promising = 2 } };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        for (0..50) |_| {
+            spawn.injectFailureAfter(started);
+            try bench.run(&.{attemptOf(in_order, 3, &.{})});
+            try std.testing.expectEqualSlices(i64, all, bench.out.rows.items);
+        }
+        try std.testing.expectEqual(0, bench.disk.too_soon.load(.monotonic));
     }
 }
 

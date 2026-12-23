@@ -434,3 +434,93 @@ test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL bindin
         }
     }
 }
+
+test "eval_shapes: DECIMAL + - * agree across all 78 SHAPES tiles and 4 null/empty distributions" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Reuse columns: 0=d9 (DEC 9,2 in .int), 1=bi (INT64 in .int), 2=d20 (DEC 20,3 in .wide),
+    // and also bind col 0 as d18 (DEC 18,2 in .int) for cross-lane `.int + .int -> .wide` tests.
+    const reads = [_]usize{ 0, 1, 2 };
+    const m_narrow = [_]c.Meaning{
+        .{ .decimal = .{ .precision = 9, .scale = 2 } },
+        c.Meaning.int64,
+        .{ .decimal = .{ .precision = 20, .scale = 3 } },
+    };
+    const m_cross = [_]c.Meaning{
+        .{ .decimal = .{ .precision = 18, .scale = 2 } },
+        c.Meaning.int64,
+        .{ .decimal = .{ .precision = 20, .scale = 3 } },
+    };
+
+    var d9_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .dec, .dec = .{ .precision = 9, .scale = 2 } } };
+    var d18_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .dec, .dec = .{ .precision = 18, .scale = 2 } } };
+    var bi_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64, .int_type = .i64 } };
+    var d20_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .FIXED_LEN_BYTE_ARRAY, .expr_type = .dec, .dec = .{ .precision = 20, .scale = 3 } } };
+    var lit_dec: ast.Expr = .{ .literal = .{ .dec = .{ .unscaled = 125, .spec = .{ .precision = 3, .scale = 2 }, .f = 1.25 } } };
+
+    const DecCase = struct { expr: ast.Expr, meaning: c.Meaning, read_m: []const c.Meaning };
+    const cases = [_]DecCase{
+        // 0: d9 + d9 -> DEC(10, 2) (.int)
+        .{ .expr = .{ .binop = .{ .op = .add, .left = &d9_ref, .right = &d9_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 10, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .read_m = &m_narrow },
+        // 1: d9 + 1.25 -> DEC(10, 2) (.int, hits lazy dict + const)
+        .{ .expr = .{ .binop = .{ .op = .add, .left = &d9_ref, .right = &lit_dec, .result_type = .dec, .depth = 2, .dec = .{ .precision = 10, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .read_m = &m_narrow },
+        // 2: d18 + bi -> DEC(22, 2) (cross-lane .int + .int -> .wide)
+        .{ .expr = .{ .binop = .{ .op = .add, .left = &d18_ref, .right = &bi_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 22, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 22, .scale = 2 } }, .read_m = &m_cross },
+        // 3: d18 - bi -> DEC(22, 2) (cross-lane non-commutative `-`)
+        .{ .expr = .{ .binop = .{ .op = .sub, .left = &d18_ref, .right = &bi_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 22, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 22, .scale = 2 } }, .read_m = &m_cross },
+        // 4: bi - d20 -> DEC(23, 3) (.int - .wide -> .wide)
+        .{ .expr = .{ .binop = .{ .op = .sub, .left = &bi_ref, .right = &d20_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 23, .scale = 3 } } }, .meaning = .{ .decimal = .{ .precision = 23, .scale = 3 } }, .read_m = &m_narrow },
+        // 5: d9 * d9 -> DEC(18, 4) (.int * .int -> .int)
+        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d9_ref, .right = &d9_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 18, .scale = 4 } } }, .meaning = .{ .decimal = .{ .precision = 18, .scale = 4 } }, .read_m = &m_narrow },
+        // 6: d18 * bi -> DEC(37, 2) (cross-lane .int * .int -> .wide)
+        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d18_ref, .right = &bi_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 37, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 37, .scale = 2 } }, .read_m = &m_cross },
+        // 7: d20 * d20 -> DEC(38, 6) (.wide * .wide -> .wide)
+        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d20_ref, .right = &d20_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 38, .scale = 6 } } }, .meaning = .{ .decimal = .{ .precision = 38, .scale = 6 } }, .read_m = &m_narrow },
+    };
+
+    var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer eval_arena.deinit();
+
+    for (std.enums.values(Example)) |which| {
+        const len: usize = if (which == .empty) 0 else 400;
+        const full = try buildPlain(a, which, len);
+        const plain: c.Tile = .{ .len = full.len, .columns = full.columns[0..3] };
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+
+        while (ways.next()) |way| {
+            errdefer way.print();
+            while (try way.next()) |tile| {
+                try shapes.check(tile, null);
+                _ = eval_arena.reset(.retain_capacity);
+                const ea = eval_arena.allocator();
+
+                for (cases, 0..) |dc, ci| {
+                    const out_col = (try eval_arith.evaluateExpr(ea, dc.expr, dc.meaning, &reads, dc.read_m, tile)).?;
+                    try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstExprFailure(dc.expr, &reads, dc.read_m, tile));
+                    for (0..tile.len) |lane| {
+                        const row = way.row(lane) orelse continue;
+                        const x = rows.value(plain.columns[0], row);
+                        const y = rows.value(plain.columns[1], row);
+                        const w = rows.value(plain.columns[2], row);
+                        const want: ?rows.Value = switch (ci) {
+                            0 => if (x) |v| .{ .int = v.int + v.int } else null,
+                            1 => if (x) |v| .{ .int = v.int + 125 } else null,
+                            2 => if (x != null and y != null) .{ .wide = @as(i128, x.?.int) + @as(i128, y.?.int) * 100 } else null,
+                            3 => if (x != null and y != null) .{ .wide = @as(i128, x.?.int) - @as(i128, y.?.int) * 100 } else null,
+                            4 => if (y != null and w != null) .{ .wide = @as(i128, y.?.int) * 1000 - w.?.wide } else null,
+                            5 => if (x) |v| .{ .int = v.int * v.int } else null,
+                            6 => if (x != null and y != null) .{ .wide = @as(i128, x.?.int) * @as(i128, y.?.int) } else null,
+                            7 => if (w) |v| .{ .wide = v.wide * v.wide } else null,
+                            else => unreachable,
+                        };
+                        try t.expect(sameValue(want, rows.value(out_col, lane)));
+                    }
+                }
+            }
+        }
+    }
+}

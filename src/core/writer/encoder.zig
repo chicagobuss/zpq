@@ -324,7 +324,7 @@ pub const Plan = struct {
                     &.{};
                 if (self.kind == .values) {
                     if (sub == .string) {
-                        if (decimal_mod.kindFromSchema(self.in.schema_elem) != null) {
+                        if (hasNoBounds(sub, self.in.schema_elem)) {
                             page_stats = .{ .null_count = countNulls(def_levels, self.max_def, @intCast(rows)) };
                         } else {
                             bounds = bytesBounds(sub.string.values, def_levels, self.max_def);
@@ -549,8 +549,7 @@ fn mergePageStats(arena: std.mem.Allocator, in: ColumnInput, pages: []const Buil
         nan_count += st.nan_count orelse 0;
     };
     if (!any) return null;
-    if (in.values == .string and decimal_mod.kindFromSchema(in.schema_elem) != null)
-        return .{ .null_count = null_count };
+    if (hasNoBounds(in.values, in.schema_elem)) return .{ .null_count = null_count };
     const unsigned = schema.isUnsignedInt(in.schema_elem.*);
     return switch (in.values) {
         .string => {
@@ -2264,6 +2263,14 @@ fn nanRows(entries: anytype, indices: []const u32) i64 {
     return n;
 }
 
+/// Whether the column goes without a smallest and a largest value, since they can't be told here.
+fn hasNoBounds(c: filter_eval.Batch.Column, elem: *const schema.SchemaElement) bool {
+    // Raw byte lanes do not use unsigned byte order for DECIMAL. Exact numeric lanes retain their bounds.
+    if (c == .string and decimal_mod.kindFromSchema(elem) != null) return true;
+    // Shapes have no order, and that of an annotation newer than zpq isn't known.
+    return elem.logical_type != null and elem.logical_type.? == .UNKNOWN and !elem.isNullType();
+}
+
 pub fn computeStats(
     arena: std.mem.Allocator,
     c: filter_eval.Batch.Column,
@@ -2271,8 +2278,7 @@ pub fn computeStats(
     max_def: u32,
     elem: *const schema.SchemaElement,
 ) ?schema.Statistics {
-    // Raw byte lanes do not use unsigned byte order for DECIMAL. Exact numeric lanes retain their bounds.
-    if (c == .string and decimal_mod.kindFromSchema(elem) != null)
+    if (hasNoBounds(c, elem))
         return .{ .null_count = countNulls(def_levels, max_def, @intCast(valueCount(c))) };
     // An unsigned column's bounds are ordered unsigned. The deprecated min/max pair is signed-ordered by definition,
     // so it is left unset rather than written in the wrong order.

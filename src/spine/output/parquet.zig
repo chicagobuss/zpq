@@ -18,6 +18,7 @@ const C = @import("../contract.zig");
 const typed = @import("parquet_rows.zig");
 const keeper = @import("parquet_keeper.zig");
 const frame = @import("../../core/parquet/frame.zig");
+const withoutUnknown = @import("../../core/parquet/meaning.zig").withoutUnknown;
 const decimal = @import("../../core/parquet/decimal.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
@@ -670,6 +671,8 @@ fn samePhysicalAndLogical(a: *const schema.SchemaElement, b: *const schema.Schem
 }
 
 fn storageMatchesField(e: *const schema.SchemaElement, f: C.Field) bool {
+    // It is written with the annotation that it came with, though only its file's writer knows what that means.
+    if (withoutUnknown(e)) |plain| return storageMatchesField(&plain, f);
     return switch (f.meaning) {
         .boolean => e.type == .BOOLEAN,
         .int => |i| blk: {

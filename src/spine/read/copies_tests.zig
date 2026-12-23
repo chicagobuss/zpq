@@ -1,4 +1,4 @@
-//! Row groups that leave a file as they are stored: which ones do.
+//! Row groups that leave a file as they are stored: which ones do, and that nobody changes the file under them.
 const std = @import("std");
 const t = std.testing;
 const C = @import("../contract.zig");
@@ -9,6 +9,7 @@ const Settings = @import("../choose.zig").Settings;
 const parquet = @import("../output/parquet.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const bloom = @import("../../core/parquet/bloom.zig");
+const none = @import("tiles_tests.zig").none;
 
 const File = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -86,4 +87,43 @@ pub fn sameWithFixedSizes(transport: *read.Transport, comptime url: []const u8, 
         };
     }
     return filters;
+}
+
+test "spine read: a file that is changed in place while its last row group is lent isn't read to its end" {
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/bloom_keys.parquet");
+    const other = try a.dupe(u8, bytes);
+    const last = 7;
+    const chunk = (try metadata.open(a, bytes)).row_groups.items[last].columns.items[0].meta_data.?;
+    other[@intCast(chunk.data_page_offset + chunk.total_compressed_size - 1)] ^= 1;
+    const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+    for (0..8) |case| {
+        const mode: @FieldType(C.ReadPlan, "mode") = if (case & 1 == 0) .raw else .decoded;
+        const stop, const changes = .{ case & 2 != 0, case & 4 != 0 };
+        errdefer std.debug.print("{t}, stop {}, changes {}\n", .{ mode, stop, changes });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+        const src = try read.describe(null, a, t.allocator, null, path);
+        const columns = try a.alloc(C.ReadSlot, src.schema.len);
+        for (columns, 0..) |*slot, i| slot.* = .of(i);
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = columns, .mode = mode };
+        const r = try read.open(null, lease, src, plan, 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expect(try r.segment(0, last));
+        // All rows of it at once, so nothing but the end is still to come.
+        const offer = (try r.nextTile(0, .{})).?.offer;
+        try t.expectEqual(500, if (offer == .frame) offer.frame.rows else offer.tile.len);
+        if (changes) {
+            try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = other });
+            try t.expectError(error.SourceChanged, r.nextTile(0, .{ .stop = stop }));
+        } else try t.expectEqual(null, try r.nextTile(0, .{ .stop = stop }));
+        // The driver gives everything back after an error too.
+        try t.expectEqual(null, try r.nextTile(0, .{ .stop = true }));
+    }
 }

@@ -68,7 +68,7 @@ const Backing = union(enum) {
     }
     fn intact(b: Backing, path: []const u8) !void {
         switch (b) {
-            .mapped => |m| try m.intact(path),
+            .mapped => |m| m.intact(path) catch return error.SourceChanged,
             .bytes => {},
         }
     }
@@ -228,13 +228,16 @@ const Local = struct {
     fn goOn(r: *Local, w: *Worker, fb: C.Feedback) !?C.Next {
         w.scratch.clear();
         if (w.idle) return null;
+        const file = w.piece.file;
+        const lent = w.len > 0;
         w.from += w.len;
         w.len = 0;
-        const file = w.piece.file;
         const over = fb.stop or r.closed.load(.acquire) or w.from == w.segment.rows;
         if (over) {
             if (w.seen > 0) r.coming.stays.store(w.mostStay(), .monotonic);
             w.letGo();
+            // The last offer may have lent the file's own bytes, and nobody checks them after this.
+            if (lent) try file.backing.intact(file.path);
             return null;
         }
         try file.backing.intact(file.path);

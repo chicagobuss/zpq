@@ -70,6 +70,11 @@ pub fn open(
     allocator: std.mem.Allocator,
     file_bytes: []const u8,
 ) !schema.FileMetaData {
+    return openFooter(allocator, try footerOf(file_bytes));
+}
+
+/// A file's footer without its trailer, not looked at yet.
+pub fn footerOf(file_bytes: []const u8) Error![]const u8 {
     if (file_bytes.len < MAGIC_LEN * 2 + FOOTER_LEN_LEN) return error.TooSmall;
 
     if (hasEncryptedFooter(file_bytes)) return error.EncryptedFile;
@@ -87,9 +92,7 @@ pub fn open(
     if (footer_len > file_bytes.len - MAGIC_LEN * 2 - FOOTER_LEN_LEN) return error.FooterTooLarge;
 
     const footer_start = footer_len_start - footer_len;
-    const footer_bytes = file_bytes[footer_start..footer_len_start];
-
-    return openFooter(allocator, footer_bytes);
+    return file_bytes[footer_start..footer_len_start];
 }
 
 /// True when `tail`, the end of a file, is the magic of an encrypted footer.

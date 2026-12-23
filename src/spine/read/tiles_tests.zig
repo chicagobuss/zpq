@@ -3,7 +3,6 @@ const t = std.testing;
 const A = std.mem.Allocator;
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
-const snapshot = @import("snapshot.zig");
 const parquet = @import("parquet.zig");
 const rows = @import("../work/rows.zig");
 const schema = @import("../../core/schema.zig");
@@ -27,7 +26,7 @@ const File = struct {
 
     fn open(a: A, name: []const u8) !File {
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{name});
-        const src = try read.describe(null, a, path);
+        const src = try read.describe(null, a, t.allocator, path);
         var columns: std.ArrayList(C.ColumnId) = .empty;
         for (src.schema, 0..) |_, id| {
             for (src.unsupported) |u| {
@@ -39,7 +38,7 @@ const File = struct {
             .name = name,
             .bytes = bytes,
             .all = .{.{ .start = 0, .len = bytes.len }},
-            .meta = snapshot.file(src, 0).?.meta.?,
+            .meta = try @import("footer_tools.zig").whole(a, path),
             .columns = columns.items,
         };
     }

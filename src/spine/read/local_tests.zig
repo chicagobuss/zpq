@@ -1,6 +1,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
+const tools = @import("footer_tools.zig");
 const schema = @import("../../core/schema.zig");
 const t = std.testing;
 const lease = C.Lease{ .allocator = t.allocator, .bytes = 16 << 20 };
@@ -82,16 +83,16 @@ test "spine read: describe sorted files and reject incompatible schemas" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try read.describe(null, a, "ci/fixtures/parquet/count_certificate_*.parquet");
+    const src = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/count_certificate_*.parquet");
     try t.expectEqual(2, src.paths.len);
     try t.expect(std.mem.lessThan(u8, src.paths[0], src.paths[1]));
     try t.expectEqual(C.Lane.int, src.schema[0].lane());
     try t.expect(src.schema[1].nullable);
-    const single = try read.describe(null, a, file);
+    const single = try read.describe(null, a, t.allocator, file);
     try t.expectEqualStrings("s", single.schema[0].name);
     try t.expectEqual(C.Lane.bytes, single.schema[0].lane());
-    try t.expectError(error.SchemaMismatch, read.describe(null, a, "ci/fixtures/parquet/c*.parquet"));
-    try t.expectError(error.NoFiles, read.describe(null, a, "ci/fixtures/parquet/missing*.parquet"));
+    try t.expectError(error.SchemaMismatch, read.describe(null, a, t.allocator, "ci/fixtures/parquet/c*.parquet"));
+    try t.expectError(error.NoFiles, read.describe(null, a, t.allocator, "ci/fixtures/parquet/missing*.parquet"));
 }
 
 test "spine read: raw bounds prove the full group, decode a boundary, skip a miss" {
@@ -106,7 +107,7 @@ test "spine read: raw bounds prove the full group, decode a boundary, skip a mis
     const f = (try r.nextTile(0, .{})).?.frame;
     try t.expectEqualStrings(frame.format, f.format);
     const desc: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata.?));
-    try t.expect(desc.rg == &desc.meta.row_groups.items[0]);
+    try t.expectEqual(0, desc.meta.row_groups.items.len);
     try t.expectEqual(2, desc.rg.columns.items.len);
     for (desc.rg.columns.items) |col| {
         const span = fast.chunkRange(&col.meta_data.?, desc.byte_origin + f.bytes.len).?;
@@ -163,7 +164,7 @@ test "spine read: pin every path including a same-size replacement on the second
     const a = arena.allocator();
     try tmp.dir.writeFile(t.io, .{ .sub_path = "a.csv", .data = "k\n1\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "b.csv", .data = "k\n2\n" });
-    const src = try read.describe(null, a, try std.fs.path.join(a, &.{ tmp.path, "*.csv" }));
+    const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ tmp.path, "*.csv" }));
     try t.expect(src.canReplayPinned());
     try t.expectEqual(2, src.versions.len);
     try t.expect(src.facts == null); // CSV has no footer to establish any
@@ -193,7 +194,7 @@ test "spine read: check the described Parquet file before parsing on the first o
     const a = arena.allocator();
     const bytes = try @import("../../local_fs.zig").readFile(a, file);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
-    var src = try read.describe(null, a, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
+    var src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ tmp.path, "x.parquet" }));
     src.paths = &.{};
     try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = "replaced" });
     try t.expectError(error.SourceChanged, read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}));
@@ -203,7 +204,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const facts = (try read.describe(null, a, file)).facts.?;
+    const facts = (try tools.learned(null, a, try read.describe(null, a, t.allocator, file))).facts.?;
     try t.expectEqual(6, facts.rows.?);
     try t.expect(facts.segments.? > 0);
     try t.expectEqual(facts.bytes.?, facts.columns[0].bytes.? + facts.columns[1].bytes.?);
@@ -232,9 +233,15 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     };
     const nulls: Stats = .{ .null_count = 10 };
     const doubles: C.Schema = &.{.{ .name = "c", .meaning = .{ .float = .f64 }, .nullable = true }};
-    const from = @import("facts.zig").from;
+    const from = struct {
+        fn from(m: std.mem.Allocator, metas: []const schema.FileMetaData, fields: C.Schema) !C.Facts {
+            var sum: @import("facts.zig").Sum = try .init(m, fields, &.{0});
+            for (metas) |*meta| for (meta.row_groups.items) |*rg| try sum.add(meta, rg);
+            return sum.finish(&.{});
+        }
+    }.from;
 
-    const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles, &.{null});
+    const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles);
     try t.expectEqual(30, all.rows.?);
     try t.expectEqual(3, all.segments.?);
     const c = all.columns[0];
@@ -245,7 +252,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     try t.expectEqual(3, c.bounds.?.double.upper.?);
     try t.expectEqual(true, c.has_nan.?);
 
-    const open = (try from(a, &.{try footer(a, &.{ low, .{} })}, doubles, &.{null})).columns[0];
+    const open = (try from(a, &.{try footer(a, &.{ low, .{} })}, doubles)).columns[0];
     try t.expectEqual(null, open.null_count);
     try t.expectEqual(null, open.bounds);
     try t.expectEqual(null, open.has_nan);
@@ -258,11 +265,10 @@ test "spine read: facts need nothing of a row group once it is added, and no col
     defer arena.deinit();
     const a = arena.allocator();
     const facts = @import("facts.zig");
-    const src = try read.describe(null, a, "ci/fixtures/parquet/nested_key_shape.parquet");
-    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const name = "ci/fixtures/parquet/nested_key_shape.parquet";
+    const src = try tools.learned(null, a, try read.describe(null, a, t.allocator, name));
+    const meta = try tools.whole(a, name);
     const whole = src.facts.?;
-    const unsupported = try a.alloc(?[]const u8, src.schema.len);
-    @memset(unsupported, null);
 
     // 4 is text, 5 is a double.
     var sum: facts.Sum = try .init(a, src.schema, &.{ 4, 5 });
@@ -274,14 +280,14 @@ test "spine read: facts need nothing of a row group once it is added, and no col
             c.meta_data = null;
         };
         const st = &columns[4].meta_data.?.statistics.?;
-        inline for (.{ "min", "max", "min_value", "max_value" }) |name| {
-            if (@field(st, name)) |v| @field(st, name) = try brief.allocator().dupe(u8, v);
+        inline for (.{ "min", "max", "min_value", "max_value" }) |bound| {
+            if (@field(st, bound)) |v| @field(st, bound) = try brief.allocator().dupe(u8, v);
         }
         var one = rg.*;
         one.columns = .fromOwnedSlice(columns);
         try sum.add(meta, &one);
     }
-    const some = try sum.finish(unsupported);
+    const some = try sum.finish(&.{});
     try t.expectEqual(whole.rows, some.rows);
     try t.expectEqual(whole.segments, some.segments);
     try t.expectEqual(null, some.bytes);
@@ -340,7 +346,7 @@ fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileM
 test "spine read: columns behind one of an unknown type are read from their own place" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(null, arena.allocator(), "ci/fixtures/parquet/nested_key_shape.parquet");
+    const src = try read.describe(null, arena.allocator(), t.allocator, "ci/fixtures/parquet/nested_key_shape.parquet");
     // 0 and 1 are the keys and values of a map, 2 is a timestamp.
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(5), .of(4) } };
     const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 1 << 30 }, src, plan, 1, &.{});

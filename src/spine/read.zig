@@ -15,3 +15,4 @@ fn dispatch(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, w
 }
 pub const describe = @import("read/describe.zig").describe;
 pub const describeMany = @import("read/describe.zig").describeMany;
+pub const learn = @import("read/learn.zig").learn;

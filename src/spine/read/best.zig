@@ -27,15 +27,30 @@ pub const Visits = struct {
     }
 };
 
+/// What the footer says of one segment. Its text, if any, still points into the footer's entries.
+pub const Look = struct {
+    best: Best,
+    sure: ?Sure,
+
+    pub fn at(a: A, by: C.BestFirst, schema: C.Schema, s: Segment, cuts: []const C.Cut) !Look {
+        const field = schema[by.column.index()];
+        return .{
+            .best = if (s.rows == 0 or s.judge(cuts) == .none) .nothing else try of(a, by, field, s),
+            // Cuts leave rows out, and no footer says how many.
+            .sure = if (cuts.len == 0 and by.wanted != null) try .of(a, by, field, s) else null,
+        };
+    }
+};
+
 /// Null if no footer says anything: then the order of the file is as good as any.
-pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, segments: []const Segment, cuts: []const C.Cut) !?Visits {
+pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, looks: []const Look) !?Visits {
     const field = schema[by.column.index()];
-    const all = try a.alloc(Best, segments.len);
-    const order = try a.alloc(usize, segments.len);
+    const all = try a.alloc(Best, looks.len);
+    const order = try a.alloc(usize, looks.len);
     var known = false;
-    for (all, order, segments, 0..) |*best, *place, s, i| {
+    for (all, order, looks, 0..) |*best, *place, look, i| {
         place.* = i;
-        best.* = if (s.rows == 0 or s.judge(cuts) == .none) .nothing else try of(a, by, field, s);
+        best.* = look.best;
         known = known or best.* == .is or best.* == .null;
     }
     if (!known) return null;
@@ -45,7 +60,7 @@ pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, segments: []const Segment
             return compare(x.by, x.all[i], x.all[j]) == .lt; // equal ones keep the order of the file
         }
     }.before);
-    const rests = try a.alloc(C.Rest, segments.len);
+    const rests = try a.alloc(C.Rest, looks.len);
     for (rests, 1..) |*rest, next| rest.* = .{
         // They are sorted, so the next is the best of all that follow.
         .best = if (next == order.len) null else switch (all[order[next]]) {
@@ -62,11 +77,9 @@ pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, segments: []const Segment
             },
         },
     };
-    const ordered = try a.alloc(Best, segments.len);
+    const ordered = try a.alloc(Best, looks.len);
     for (ordered, order) |*best, place| best.* = all[place];
-    // Cuts leave rows out, and no footer says how many.
-    const wanted = if (cuts.len == 0) by.wanted else null;
-    const promising = if (wanted) |n| try enough(a, by, field, segments, ordered, n) else null;
+    const promising = if (by.wanted) |n| try enough(a, by, looks, ordered, n) else null;
     return .{ .order = order, .rests = rests, .promising = promising };
 }
 
@@ -75,14 +88,13 @@ pub fn visits(a: A, by: C.BestFirst, schema: C.Schema, segments: []const Segment
 fn enough(
     a: A,
     by: C.BestFirst,
-    field: C.Field,
-    segments: []const Segment,
+    looks: []const Look,
     ordered: []const Best,
     wanted: usize,
 ) !?usize {
-    const sure = try a.alloc(Sure, segments.len);
+    const sure = try a.alloc(Sure, looks.len);
     var known: usize = 0;
-    for (segments) |s| if (try Sure.of(a, by, field, s)) |one| {
+    for (looks) |look| if (look.sure) |one| {
         sure[known] = one;
         known += 1;
     };

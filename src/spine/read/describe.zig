@@ -1,4 +1,5 @@
-//! Bind a name to its files: their columns, versions and facts. The footers are kept for the reader (snapshot.zig).
+//! Bind a name to its files: their columns and versions. What their row groups are is looked at later, once it is known
+//! which columns a query reads (learn.zig).
 const std = @import("std");
 const C = @import("../contract.zig");
 const fs = @import("../../local_fs.zig");
@@ -9,8 +10,8 @@ const metadata = @import("../../core/parquet/metadata.zig");
 const csv = @import("../../engine/csv_write.zig");
 const store = @import("object.zig");
 const Snapshot = @import("snapshot.zig");
-const facts = @import("facts.zig");
-const parse = @import("../../core/scan/footers.zig").parseFooter;
+const learn = @import("learn.zig");
+const footer = @import("footer.zig");
 const A = std.mem.Allocator;
 
 pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
@@ -21,11 +22,13 @@ pub fn isCsv(path: []const u8, input_format: Snapshot.InputFormat) bool {
     };
 }
 
-pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
-    return describeMany(transport, arena, &.{name});
+/// What stays comes from `arena`; all that is taken from `brief` is given back.
+pub fn describe(transport: ?*anyopaque, arena: A, brief: A, name: []const u8) !C.Source {
+    return describeMany(transport, arena, brief, &.{name});
 }
 
-pub fn describeMany(transport: ?*anyopaque, arena: A, inputs: []const []const u8) !C.Source {
+/// The files of several names, in the order of the names, as one source.
+pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const []const u8) !C.Source {
     if (inputs.len == 0) return error.NoFiles;
     const io = std.Io.Threaded.global_single_threaded.io();
     const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
@@ -51,15 +54,20 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, inputs: []const []const u8
     const files = try arena.alloc(Snapshot.File, paths.len);
     const metas = try arena.alloc(schema.FileMetaData, paths.len);
     const columns = try arena.alloc(Columns, paths.len);
+    var file_arena: std.heap.ArenaAllocator = .init(brief);
+    defer file_arena.deinit();
     var footers = true;
     // Small remote files are kept whole, up to this much in all: it lies outside the query's memory limit.
     var keep: usize = 1 << 20;
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
+        _ = file_arena.reset(.free_all);
+        const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
         if (cloud) |t| {
-            const obj = try store.Object.open(t, arena, path, meta, null, keep);
+            const obj, const bytes = try store.Object.open(t, arena, file_arena.allocator(), path, null, keep);
             versions[i] = obj.version;
-            kept.* = .{ .meta = meta, .len = obj.len, .whole = obj.whole };
-            if (obj.whole) |bytes| keep -= bytes.len;
+            meta.* = try footer.schemaOf(arena, bytes, like);
+            kept.* = .{ .meta = meta, .len = obj.len, .footer_len = bytes.len, .whole = obj.whole };
+            if (obj.whole) |all| keep -= all.len else try t.keepFooter(path, obj.version, bytes);
             continue;
         }
         const file = try fs.mapFile(path);
@@ -76,19 +84,34 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, inputs: []const []const u8
             @memset(mismatch, false);
             own.* = .{ .fields = described.fields, .unsupported = types, .mismatch = mismatch };
         } else {
-            meta.* = try parse(arena, try footerOf(arena, file.bytes));
+            const bytes = try metadata.footerOf(file.bytes);
+            meta.* = try footer.schemaOf(arena, bytes, like);
             kept.meta = meta;
+            kept.footer_len = bytes.len;
         }
         file.intact(path) catch return error.SourceChanged;
     }
-    // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
-    const settled = if (footers) try column_types.settle(arena, metas) else metas;
-    for (settled, files, columns) |*meta, *kept, *own| if (kept.meta != null) {
-        kept.meta = meta;
-        own.* = try parquetColumns(arena, meta);
+    const snapshot = try arena.create(Snapshot.Snapshot);
+    snapshot.* = .{ .files = files };
+    var source: C.Source = .{
+        .name = try arena.dupe(u8, store.publicName(name)),
+        .schema = &.{},
+        .paths = paths,
+        .versions = versions,
+        .opened = snapshot,
+        .replayable = true,
+        .remote = cloud != null,
     };
-    const all = columns[0];
-    for (columns[1..]) |next| try all.merge(next);
+    // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
+    if (footers) try settle(transport, arena, &file_arena, source, metas);
+    for (metas, files, columns, 0..) |*meta, *kept, *own, i| if (kept.meta != null) {
+        const same = i > 0 and files[i - 1].meta != null and meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
+        own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
+    };
+    const all = try columns[0].dupe(arena);
+    for (columns[1..], columns[0 .. columns.len - 1]) |next, last| {
+        if (next.fields.ptr != last.fields.ptr) try all.merge(next);
+    }
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
     for (all.unsupported, all.mismatch, 0..) |ty, mm, id| if (ty) |name_in_file| {
         try unsupported.append(arena, .{
@@ -97,31 +120,53 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, inputs: []const []const u8
             .reason = if (mm) .mismatch else .unsupported,
         });
     };
-    const snapshot = try arena.create(Snapshot.Snapshot);
-    snapshot.* = .{ .files = files };
-    return .{
-        .name = try arena.dupe(u8, store.publicName(name)),
-        .schema = all.fields,
-        .unsupported = unsupported.items,
-        .paths = paths,
-        .versions = versions,
-        .opened = snapshot,
-        // A footer can be too damaged for facts and still good for the columns a query reads.
-        .facts = if (footers) facts.from(arena, settled, all.fields, all.unsupported) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => null,
-        } else null,
-        .replayable = true,
-        .remote = cloud != null,
-    };
+    source.schema = all.fields;
+    source.unsupported = unsupported.items;
+    return source;
 }
 
-/// A file's magic, footer and trailer, copied: parsed metadata points into its bytes, and the mapping goes at once.
-fn footerOf(a: A, bytes: []const u8) ![]const u8 {
-    if (bytes.len < 12) return bytes;
-    const n = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
-    if (n > bytes.len - 12) return bytes; // the parse refuses it
-    return std.mem.concat(a, u8, &.{ bytes[0..4], bytes[bytes.len - 8 - n ..] });
+/// Give every column the one type its files settle on. That can depend on more than their schemas: a UINT64 beside
+/// another integer type becomes a BIGINT if the row groups' bounds show that all of its values fit. Only then, and only
+/// for such columns, are the row groups looked at here.
+fn settle(
+    transport: ?*anyopaque,
+    arena: A,
+    brief_arena: *std.heap.ArenaAllocator,
+    source: C.Source,
+    metas: []schema.FileMetaData,
+) !void {
+    const first = &metas[0];
+    for (metas[1..]) |*m| {
+        if (m.schema.items.ptr != first.schema.items.ptr) break;
+    } else return;
+    for (metas[1..]) |*m| if (m.schema.items.len != first.schema.items.len) return;
+    _ = brief_arena.reset(.free_all);
+    const brief = brief_arena.allocator();
+
+    var ids: std.ArrayList(u32) = .empty;
+    var leaves: schema.LeafIterator = .init(first.schema.items);
+    while (leaves.next()) |leaf| {
+        var unsigned: usize = 0;
+        for (metas) |*m| unsigned += @intFromBool(schema.isUnsignedInt64(m.schema.items[leaves.pos - 1]));
+        if (unsigned > 0 and unsigned < metas.len) try ids.append(brief, @intCast(leaf.index));
+    }
+    const own = try brief.dupe(schema.FileMetaData, metas);
+    if (ids.items.len > 0) for (own, 0..) |*m, i| {
+        if (metadata.leafCount(m) <= ids.items[ids.items.len - 1]) continue;
+        const bytes = try learn.bytesOf(transport, brief, source, i);
+        const known: footer.Footer = try .read(brief, brief, m, bytes, ids.items);
+        m.* = known.meta.*;
+        const groups = try brief.alloc(schema.RowGroup, known.kept.groups.len);
+        for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n);
+        m.row_groups = .fromOwnedSlice(groups);
+    };
+    for (try column_types.settle(arena, own), metas) |*settled, *m| {
+        m.* = settled.*;
+        // These were for settling alone, and go.
+        m.row_groups = .empty;
+        m.created_by = null;
+        m.column_orders = null;
+    }
 }
 
 /// A file's columns by id: for Parquet its leaves, which is how row groups count them.
@@ -131,6 +176,15 @@ const Columns = struct {
     unsupported: []?[]const u8,
     /// True when `unsupported[i]` is a multi-file type conflict rather than an unsupported type.
     mismatch: []bool,
+
+    /// The files' own may be shared.
+    fn dupe(c: Columns, a: A) !Columns {
+        return .{
+            .fields = try a.dupe(C.Field, c.fields),
+            .unsupported = try a.dupe(?[]const u8, c.unsupported),
+            .mismatch = try a.dupe(bool, c.mismatch),
+        };
+    }
 
     fn merge(all: Columns, next: Columns) !void {
         if (all.fields.len != next.fields.len) return error.SchemaMismatch;
@@ -238,7 +292,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
         .{ .file = "mixed_int96", .columns = "h wide, g int, " },
         .{ .file = "decimal_exact", .columns = "k bytes, i int, d9 int, d18 int, d38 wide, big wide, dn int, " },
     }) |case| {
-        const src = try describe(null, a, try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}));
+        const src = try describe(null, a, t.allocator, try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}));
         var text: std.ArrayList(u8) = .empty;
         var left = src.unsupported;
         for (src.schema, 0..) |f, id| {
@@ -248,7 +302,9 @@ test "spine read: a column of an unknown type keeps its place and says what it i
             } else try text.print(a, "{s} {t}, ", .{ f.name, f.lane() });
         }
         try t.expectEqualStrings(case.columns, text.items[0..@min(text.items.len, case.columns.len)]);
-        try t.expect(src.facts != null);
+        const ids = try a.alloc(C.ColumnId, src.schema.len);
+        for (ids, 0..) |*id, i| id.* = .of(i);
+        try t.expect((try learn.learn(null, a, t.allocator, src, ids)).facts != null);
     }
 }
 
@@ -266,7 +322,7 @@ test "spine read: a folder may hold CSV and Parquet files, whichever comes first
         try tmp.dir.writeFile(io, .{ .sub_path = names[1], .data = flat });
         const all = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*" });
         // The other columns are missing from the CSV file, which only a look at both can tell.
-        try t.expectError(error.SchemaMismatch, describe(null, a, all));
+        try t.expectError(error.SchemaMismatch, describe(null, a, t.allocator, all));
     }
 }
 
@@ -281,7 +337,7 @@ test "spine read: conflicting column types across files are marked as mismatch" 
     try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "id,v\n1,10\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "id,v\n2,hello\n" });
     const glob = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "*.csv" });
-    const src = try describe(null, a, glob);
+    const src = try describe(null, a, t.allocator, glob);
     try t.expectEqual(@as(usize, 1), src.unsupported.len);
     try t.expectEqual(@as(usize, 1), src.unsupported[0].column.index());
     try t.expectEqual(C.Source.Unsupported.Reason.mismatch, src.unsupported[0].reason);

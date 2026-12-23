@@ -78,11 +78,12 @@ pub const Query = struct {
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
+        var files: Files = .{ .transport = transport, .brief = allocator };
         switch (source) {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
                 if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
-                q.bound = try bind.bindNode(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, root, null);
+                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null);
             },
             .flags => |fq_in| {
                 var fq = fq_in;
@@ -92,22 +93,31 @@ pub const Query = struct {
                 }
                 q.programs.rules = Programs.Rules.flags;
                 const built = try flags.build(arena, q.parse, fq, diag);
-                const ManyCatalog = struct {
-                    transport: ?*Transport,
-                    inputs: []const []const u8,
-                    fn desc(ctx: ?*anyopaque, a: std.mem.Allocator, _: []const u8) anyerror!c.Source {
-                        const self: *const @This() = @ptrCast(@alignCast(ctx.?));
-                        return read.describeMany(self.transport, a, self.inputs);
-                    }
-                };
-                var many: ManyCatalog = .{ .transport = transport, .inputs = fq.inputs };
-                q.bound = try bind.bindNode(arena, &q.programs, .{ .ctx = &many, .describe = ManyCatalog.desc }, built.node, built.column_set);
+                files.inputs = fq.inputs;
+                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set);
             },
         }
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
     }
+
+    /// Hands the readers what the binder has no use for: memory that is given back before it goes on.
+    const Files = struct {
+        transport: ?*Transport,
+        brief: std.mem.Allocator,
+        /// Command-line flags name several files for the one table there is. Null if a table's name is its file.
+        inputs: ?[]const []const u8 = null,
+
+        fn catalog(files: *Files) bind.Catalog {
+            return .{ .ctx = files, .describe = describe };
+        }
+        fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
+            const files: *const Files = @ptrCast(@alignCast(ctx.?));
+            if (files.inputs) |all| return read.describeMany(files.transport, arena, files.brief, all);
+            return read.describe(files.transport, arena, files.brief, name);
+        }
+    };
 
     pub fn deinit(q: *Query) void {
         lp.arena_destroy(q.parse);

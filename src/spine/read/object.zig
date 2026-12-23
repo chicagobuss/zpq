@@ -11,7 +11,6 @@ const azure = @import("azure.zig");
 const io_s3 = @import("../../io/s3.zig");
 const http = @import("../../io/http.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
-const schema = @import("../../core/schema.zig");
 const A = std.mem.Allocator;
 
 /// How a query reaches files that are not on this machine. Nothing is set up until one is opened, so a query that has
@@ -32,10 +31,20 @@ pub const Transport = struct {
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
     secrets: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Footers between the look at a file's schema and the one at its row groups, by name and version. One that finds
+    /// no room here is asked for again.
+    footers: std.StringHashMapUnmanaged([]const u8) = .empty,
+    room: usize = 16 << 20,
 
     const Pool = io_s3.Pool(io_s3.S3_IN_FLIGHT_MAX);
 
     pub fn deinit(t: *Transport) void {
+        var footers = t.footers.iterator();
+        while (footers.next()) |one| {
+            t.gpa.free(one.key_ptr.*);
+            t.gpa.free(one.value_ptr.*);
+        }
+        t.footers.deinit(t.gpa);
         if (t.arena) |*arena| arena.deinit();
         const pool = t.pool orelse return;
         pool.deinit();
@@ -70,6 +79,43 @@ pub const Transport = struct {
         t.lock.lockUncancelable(t.io);
         defer t.lock.unlock(t.io);
         return t.secrets.get(public_name);
+    }
+
+    pub fn keepFooter(t: *Transport, path: []const u8, version: []const u8, footer: []const u8) !void {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        if (footer.len > t.room) return;
+        const key = try footerKey(t.gpa, path, version);
+        errdefer t.gpa.free(key);
+        if (t.footers.contains(key)) return t.gpa.free(key);
+        const own = try t.gpa.dupe(u8, footer);
+        errdefer t.gpa.free(own);
+        try t.footers.put(t.gpa, key, own);
+        t.room -= own.len;
+    }
+
+    /// A copy, since another query may drop it at any time.
+    pub fn keptFooter(t: *Transport, a: A, path: []const u8, version: []const u8) !?[]const u8 {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        const key = try footerKey(t.gpa, path, version);
+        defer t.gpa.free(key);
+        return try a.dupe(u8, t.footers.get(key) orelse return null);
+    }
+
+    pub fn dropFooter(t: *Transport, path: []const u8, version: []const u8) !void {
+        t.lock.lockUncancelable(t.io);
+        defer t.lock.unlock(t.io);
+        const key = try footerKey(t.gpa, path, version);
+        defer t.gpa.free(key);
+        const gone = t.footers.fetchRemove(key) orelse return;
+        t.room += gone.value.len;
+        t.gpa.free(gone.key);
+        t.gpa.free(gone.value);
+    }
+
+    fn footerKey(a: A, path: []const u8, version: []const u8) ![]u8 {
+        return std.mem.concat(a, u8, &.{ path, &.{0}, version });
     }
 
     /// Connections are kept by host, so one pool serves every store and account.
@@ -152,21 +198,19 @@ pub const Object = struct {
     /// All of it, if it was small enough to come with its footer.
     whole: ?[]const u8 = null,
 
-    /// Read the footer. With `expected`, any other version is SourceChanged, from the first request on. An object that
-    /// came whole with it is kept if it has at most `keep` bytes.
+    /// Fetch the footer, without its trailer. It lives in `brief`. With `expected`, any other version is SourceChanged,
+    /// from the first request on. An object that came whole with it is kept if it has at most `keep` bytes.
     pub fn open(
         t: *Transport,
         a: A,
+        brief: A,
         path: []const u8,
-        meta: *schema.FileMetaData,
         expected: ?[]const u8,
         keep: usize,
-    ) !Object {
+    ) !struct { Object, []const u8 } {
         const store: Store = try .open(t, path);
-        var request = std.heap.ArenaAllocator.init(t.gpa);
-        defer request.deinit();
         const tail = switch (store) {
-            inline else => |o| try o.get(request.allocator(), .{ .last = @max(8, t.tail) }, expected, null),
+            inline else => |o| try o.get(brief, .{ .last = @max(8, t.tail) }, expected, null),
         };
         const len = tail.total;
         if (len < 12) return error.TooSmall;
@@ -179,14 +223,11 @@ pub const Object = struct {
         if (n > len - 12 or n == 0) return error.BadMetadata;
         var obj: Object = .{ .store = store, .version = try a.dupe(u8, tail.version), .len = len };
         if (bytes.len == len and len <= keep) obj.whole = try a.dupe(u8, bytes);
-        const footer = if (obj.whole) |all|
-            all[len - 8 - n ..][0..n]
-        else if (bytes.len >= n + 8)
-            try a.dupe(u8, bytes[bytes.len - 8 - n ..][0..n])
+        const footer = if (bytes.len >= n + 8)
+            bytes[bytes.len - 8 - n ..][0..n]
         else
-            try obj.fetch(request.allocator(), len - 8 - n, try a.alloc(u8, n));
-        meta.* = try metadata.openFooter(a, footer);
-        return obj;
+            try obj.fetch(brief, len - 8 - n, try brief.alloc(u8, n));
+        return .{ obj, footer };
     }
 
     /// An object whose footer was read before. It asks for nothing yet.

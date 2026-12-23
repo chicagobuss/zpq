@@ -9,21 +9,6 @@ const stats = @import("../../core/parquet/statistics.zig");
 const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
 
-/// `metas` holds one footer per path. Of a column in `unsupported` only the size is known: its statistics are in an
-/// order that we don't know either.
-pub fn from(
-    a: A,
-    metas: []const schema.FileMetaData,
-    fields: C.Schema,
-    unsupported: []const ?[]const u8,
-) !C.Facts {
-    const ids = try a.alloc(u32, fields.len);
-    for (ids, 0..) |*id, i| id.* = @intCast(i);
-    var sum: Sum = try .init(a, fields, ids);
-    for (metas) |*m| for (m.row_groups.items) |*rg| try sum.add(m, rg);
-    return sum.finish(unsupported);
-}
-
 /// Adds up the facts a row group at a time. None has to stay for the next one: what outlives it is copied into `a`.
 pub const Sum = struct {
     a: A,
@@ -47,16 +32,20 @@ pub const Sum = struct {
         for (s.columns, s.ids) |*c, id| try c.add(s.a, m, rg, id, s.fields[id]);
     }
 
-    /// One entry for each column of the schema; those that weren't asked for are unknown.
-    pub fn finish(s: *const Sum, unsupported: []const ?[]const u8) !C.Facts {
+    /// One entry for each column of the schema; those that weren't asked for are unknown. Of a column in `unsupported`
+    /// only the size is known: its statistics are in an order that we don't know either.
+    pub fn finish(s: *const Sum, unsupported: []const C.Source.Unsupported) !C.Facts {
         const out = try s.a.alloc(C.ColumnFacts, s.fields.len);
         @memset(out, .{});
         var bytes: u64 = 0;
         for (s.columns, s.ids) |*c, id| {
-            out[id] = if (unsupported[id] == null)
-                c.finish(s.fields[id].lane(), s.rows)
+            const strange = for (unsupported) |one| {
+                if (one.column.index() == id) break true;
+            } else false;
+            out[id] = if (strange)
+                .{ .bytes = c.bytes, .unpacked = c.unpacked }
             else
-                .{ .bytes = c.bytes, .unpacked = c.unpacked };
+                c.finish(s.fields[id].lane(), s.rows);
             bytes = try std.math.add(u64, bytes, c.bytes);
         }
         return .{

@@ -4,11 +4,125 @@
 //! Every entry is parsed and checked once all the same, a row group at a time: a file that can't be trusted is refused
 //! as a whole, whatever the query reads of it.
 const std = @import("std");
+const C = @import("../contract.zig");
+const P = @import("parquet.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const writers = @import("../../core/parquet/writer_statistics.zig");
 const A = std.mem.Allocator;
+
+/// The schema at the front of a footer, checked, with its index: no row groups, and nothing that follows them. The
+/// same as `like` if that is a file which spells it alike, or else copied into `a`, so `bytes` may go.
+pub fn schemaOf(a: A, bytes: []const u8, like: ?*const schema.FileMetaData) !schema.FileMetaData {
+    var reader: thrift.Reader = .init(bytes);
+    reader.readStructBegin();
+    var spelled: ?[]const u8 = null;
+    const end = while (true) {
+        const at = reader.pos;
+        const field = reader.readFieldBegin() catch |err| return damaged(err);
+        if (field.type == .Stop or field.id == 4 and spelled != null) break at;
+        const from = reader.pos;
+        reader.skip(field.type) catch |err| return damaged(err);
+        if (field.id != 2) continue;
+        // One that comes in two parts is like no other.
+        spelled = if (spelled == null and field.type == .List) bytes[from..reader.pos] else "";
+    };
+    if (like) |other| if (spelled) |text| {
+        if (text.len > 0 and std.mem.eql(u8, text, other.schema_bytes)) return other.*;
+    };
+    // What is parsed points into its text, which ends here.
+    var own: thrift.Reader = .init(try std.mem.concat(a, u8, &.{ bytes[0..end], &.{0} }));
+    own.readStructBegin();
+    var meta = empty;
+    while (meta.readFields(a, &own) catch |err| return damaged(err)) own.skip(.List) catch |err| return damaged(err);
+    if (meta.encrypted) return error.EncryptedFile;
+    try metadata.checkFileFields(&meta);
+    try meta.indexLeaves(a);
+    return meta;
+}
+
+const empty: schema.FileMetaData = .{
+    .version = 0,
+    .schema = .empty,
+    .num_rows = 0,
+    .created_by = null,
+    .row_groups = .empty,
+};
+
+/// A file's schema and what is kept of its row groups: all that a reader has of the file's footer.
+pub const Footer = struct {
+    /// Its schema, settled with those of the other files. It has no row groups.
+    meta: *const schema.FileMetaData,
+    kept: Kept,
+
+    /// `bytes` as for `Kept.read`. `described` is the file's schema.
+    pub fn read(
+        a: A,
+        brief: A,
+        described: *const schema.FileMetaData,
+        bytes: []const u8,
+        columns: []const u32,
+    ) !Footer {
+        const kept: Kept = try .read(a, brief, bytes, columns);
+        const meta = try a.create(schema.FileMetaData);
+        meta.* = described.*;
+        // Statistics are only as good as whoever wrote them.
+        meta.created_by = kept.created_by;
+        meta.column_orders = if (kept.column_orders) |orders| .fromOwnedSlice(@constCast(orders)) else null;
+        return .{ .meta = meta, .kept = kept };
+    }
+
+    pub fn has(f: *const Footer, columns: []const u32) bool {
+        for (columns) |id| if (std.mem.indexOfScalar(u32, f.kept.columns, id) == null) return false;
+        return true;
+    }
+
+    /// Row group `at` of the file, which has `len` bytes, as segment `n` of the source. All of it lives in `a`.
+    pub fn group(f: *const Footer, a: A, at: usize, n: usize, len: usize, plan: C.ReadPlan) !P.RowGroup {
+        const rg = try a.create(schema.RowGroup);
+        rg.* = try f.kept.group(a, f.meta, at);
+        return .init(a, f.meta, n, rg, len, plan);
+    }
+};
+
+/// What an open needs of a file's footer: what learn.zig kept, or else what is read from `bytes` now.
+pub fn forOpen(
+    a: A,
+    brief: A,
+    seen: ?@import("snapshot.zig").File,
+    bytes: anyerror![]const u8,
+    plan: C.ReadPlan,
+    cuts: []const C.Cut,
+) !Footer {
+    const described = if (seen) |f| f.meta.? else blk: {
+        const meta = try a.create(schema.FileMetaData);
+        meta.* = try schemaOf(a, try bytes, null);
+        break :blk meta;
+    };
+    const ids = try wanted(a, plan, cuts, described);
+    if (seen) |f| if (f.footer) |footer| if (footer.has(ids)) return footer;
+    return .read(a, brief, described, try bytes, ids);
+}
+
+/// The columns whose footer entries a read asks for, ascending. A raw copy takes them all.
+pub fn wanted(a: A, plan: C.ReadPlan, cuts: []const C.Cut, meta: *const schema.FileMetaData) ![]const u32 {
+    const need = try a.alloc(bool, metadata.leafCount(meta));
+    @memset(need, plan.mode == .raw);
+    for (plan.columns) |id| {
+        if (id.index() >= need.len) return error.BadColumn;
+        need[id.index()] = true;
+    }
+    if (plan.best_first) |by| {
+        if (by.column.index() < need.len) need[by.column.index()] = true;
+    }
+    for ([_][]const C.Cut{ cuts, plan.cuts }) |list| for (list) |cut| if (cut == .column) {
+        if (cut.column.id.index() < need.len) need[cut.column.id.index()] = true;
+    };
+    var ids: std.ArrayList(u32) = .empty;
+    for (need, 0..) |one, id| if (one) try ids.append(a, @intCast(id));
+    return ids.items;
+}
 
 pub const Group = struct {
     rows: i64,
@@ -35,13 +149,7 @@ pub const Kept = struct {
         var group_arena: std.heap.ArenaAllocator = .init(brief);
         defer group_arena.deinit();
 
-        var meta: schema.FileMetaData = .{
-            .version = 0,
-            .schema = .empty,
-            .num_rows = 0,
-            .created_by = null,
-            .row_groups = .empty,
-        };
+        var meta = empty;
         var pass: Pass = .{ .a = a, .arena = &group_arena, .columns = columns };
         var reader: thrift.Reader = .init(bytes);
         reader.readStructBegin();
@@ -64,7 +172,7 @@ pub const Kept = struct {
         }
         return .{
             .groups = pass.groups.items,
-            .columns = columns,
+            .columns = try a.dupe(u32, columns),
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
         };
@@ -127,12 +235,12 @@ const Pass = struct {
         try metadata.checkReadable(&rg);
         try metadata.checkRowGroupFields(&rg, &p.rows);
         try p.leaves.?.reconcile(brief, &rg);
-        const wanted = try brief.alloc([]const u8, p.columns.len);
-        for (wanted, p.columns) |*to, id| {
+        const parts = try brief.alloc([]const u8, p.columns.len);
+        for (parts, p.columns) |*to, id| {
             if (id >= entries.items.len) return error.BadColumn;
             to.* = entries.items[id];
         }
-        return .{ .rows = rg.num_rows, .bytes = rg.total_byte_size, .entries = try std.mem.concat(p.a, u8, wanted) };
+        return .{ .rows = rg.num_rows, .bytes = rg.total_byte_size, .entries = try std.mem.concat(p.a, u8, parts) };
     }
 };
 
@@ -147,14 +255,9 @@ fn damaged(err: anyerror) error{ OutOfMemory, BadMetadata } {
 
 const t = std.testing;
 
-/// The footer of a file's bytes, without its trailer. Null if there is none to speak of.
-fn footerOf(bytes: []const u8) ?[]const u8 {
-    if (bytes.len < 12) return null;
-    const n = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little);
-    return if (n > bytes.len - 12) null else bytes[bytes.len - 8 - n ..][0..n];
-}
+const footerOf = metadata.footerOf;
 
-fn expectSame(a: A, footer: []const u8, wanted: enum { all, even, none }) !bool {
+fn expectSame(a: A, footer: []const u8, which: enum { all, even, none }) !bool {
     const whole = metadata.openFooter(a, footer) catch |err| {
         const got = Kept.read(a, t.allocator, footer, &.{});
         if (err == error.OutOfMemory) return err;
@@ -163,7 +266,7 @@ fn expectSame(a: A, footer: []const u8, wanted: enum { all, even, none }) !bool 
     };
     var ids: std.ArrayList(u32) = .empty;
     for (0..metadata.leafCount(&whole)) |id| {
-        if (wanted == .all or wanted == .even and id % 2 == 0) try ids.append(a, @intCast(id));
+        if (which == .all or which == .even and id % 2 == 0) try ids.append(a, @intCast(id));
     }
     // A copy that goes at once: nothing kept may point into it.
     const brief = try t.allocator.dupe(u8, footer);
@@ -212,9 +315,9 @@ test "spine read: what is kept of a footer says the same as all of it, and refus
         _ = arena.reset(.retain_capacity);
         const a = arena.allocator();
         const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{entry.name});
-        const footer = footerOf(@import("../../local_fs.zig").readFile(a, path) catch continue) orelse continue;
+        const footer = footerOf(@import("../../local_fs.zig").readFile(a, path) catch continue) catch continue;
         var good = true;
-        inline for (.{ .all, .even, .none }) |wanted| good = try expectSame(a, footer, wanted) and good;
+        inline for (.{ .all, .even, .none }) |which| good = try expectSame(a, footer, which) and good;
         same += @intFromBool(good);
     }
     try t.expect(same > 100);
@@ -225,7 +328,7 @@ test "spine read: a damaged footer is refused with the columns nobody reads" {
     defer arena.deinit();
     const a = arena.allocator();
     const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/decimal_int96_page_index.parquet");
-    const good = try metadata.openFooter(a, footerOf(bytes).?);
+    const good = try metadata.openFooter(a, try footerOf(bytes));
     const Harm = enum { encrypted, elsewhere, negative, path, rows, count };
     for (std.enums.values(Harm)) |harm| {
         errdefer std.debug.print("{t}\n", .{harm});
@@ -248,9 +351,12 @@ test "spine read: a damaged footer is refused with the columns nobody reads" {
         try meta.write(&out);
         var footer = try a.dupe(u8, out.bytes());
         // Field 8 of the file, a struct, before the end: a plain footer over encrypted columns.
-        if (harm == .encrypted) footer = try std.mem.concat(a, u8, &.{ footer[0 .. footer.len - 1], &.{ 0x0c, 16, 0, 0 } });
+        const secret: []const u8 = &.{ 0x0c, 16, 0, 0 };
+        if (harm == .encrypted) footer = try std.mem.concat(a, u8, &.{ footer[0 .. footer.len - 1], secret });
         const want = if (metadata.openFooter(a, footer)) |_| return error.TestUnexpectedResult else |err| err;
-        for ([_][]const u32{ &.{}, &.{0} }) |columns| try t.expectError(want, Kept.read(a, t.allocator, footer, columns));
+        for ([_][]const u32{ &.{}, &.{0} }) |columns| {
+            try t.expectError(want, Kept.read(a, t.allocator, footer, columns));
+        }
     }
 }
 
@@ -258,7 +364,8 @@ test "spine read: a footer cut short anywhere is refused, and gives back all it 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const footer = footerOf(try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/column_order.parquet")).?;
+    const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/column_order.parquet");
+    const footer = try footerOf(bytes);
     for (0..footer.len) |n| {
         const want = if (metadata.openFooter(a, footer[0..n])) |_| return error.TestUnexpectedResult else |err| err;
         try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], &.{0}));

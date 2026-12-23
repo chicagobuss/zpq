@@ -20,29 +20,38 @@ const io = @import("../../core/blocking.zig").io;
 const store = @import("object.zig");
 const snapshot = @import("snapshot.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
-const Segment = @import("cuts.zig").Segment;
+const learn = @import("learn.zig");
 const best = @import("best.zig");
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
 const Feeds = @import("feed.zig").Feeds;
 const tiles = @import("tiles.zig");
 const coalescer = @import("../../io/coalescer.zig");
-const schema = @import("../../core/schema.zig");
+const footers = @import("footer.zig");
 const Arena = std.heap.ArenaAllocator;
 const A = std.mem.Allocator;
 
+const File = struct { object: store.Object, footer: footers.Footer };
 const Piece = struct {
-    object: store.Object,
-    file: u32,
-    group: RowGroup,
+    file: *const File,
+    /// The file's place among all, the row group's in it, and the segment that is.
+    path: u32,
+    at: usize,
+    n: usize,
+    rows: usize,
+    /// See `RowGroup.spans`. `size` is that of the bytes the plan wants, without what is read along between them.
+    spans: []const parquet.Span,
+    size: usize,
+    /// About how much its tile takes while it is lent.
+    decoded: usize,
     state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
-    /// The group's spans, one after another.
+    /// Its spans, one after another.
     bytes: []u8 = &.{},
     /// Instead of `bytes`, for a row group too large to hold.
     feeds: ?*Feeds = null,
     /// What it holds of the window.
     paid: usize = 0,
-    /// About how much its tile takes while it is lent.
+    /// `decoded` while it is lent.
     tile: usize = 0,
     /// Bytes asked for so far, and requests that haven't ended.
     asked: usize = 0,
@@ -60,10 +69,15 @@ const Worker = struct {
     from: usize = 0,
     len: usize = 0,
     lent: bool = false,
+    /// What the footer says of the piece, parsed for as long as the worker is in it.
+    group_arena: Arena,
+    group: ?RowGroup = null,
 
     fn release(w: *Worker) void {
         w.scratch.release();
         w.tiles.release();
+        w.group = null;
+        _ = w.group_arena.reset(.free_all);
     }
 };
 const Remote = struct {
@@ -76,7 +90,6 @@ const Remote = struct {
     visits: ?best.Visits = null,
     /// See `C.Lease`. How much is fetched ahead, and in which pieces, follows from the plan's window alone.
     free: usize,
-    rows: usize,
     lock: std.Io.Mutex = .init,
     change: std.Io.Condition = .init,
     closed: bool = false,
@@ -107,6 +120,7 @@ const Remote = struct {
         for (r.workers) |*w| {
             w.scratch.deinit();
             w.tiles.deinit();
+            w.group_arena.deinit();
         }
         r.arena.deinit();
         a.destroy(r);
@@ -123,12 +137,12 @@ const Remote = struct {
     /// Pay for a piece and make room for its bytes. False if the window has none now. A piece without bytes, or one too
     /// large to hold, is `here` at once, and one that memory has no room for is `failed`.
     fn admit(r: *Remote, p: *Piece, wanted: bool) bool {
-        const n = p.group.size();
+        const n = sizeOf(p.spans);
         const window = r.plan.window;
-        if (r.tooLarge(p.group)) {
+        if (r.tooLarge(p)) {
             // It takes the whole window, and only when a worker wants it. Until then nothing passes it.
             if (!wanted or r.held > 0) return false;
-            const feeds = Feeds.init(r.memory(), .{ .object = p.object }, p.group, r.plan, window.bytes) catch |err| {
+            const feeds = r.feedsOf(p) catch |err| {
                 r.fail(p, err);
                 return true;
             };
@@ -149,18 +163,23 @@ const Remote = struct {
         r.change.broadcast(io);
         return true;
     }
+    fn feedsOf(r: *Remote, p: *const Piece) !*Feeds {
+        var brief: Arena = .init(r.memory());
+        defer brief.deinit();
+        const g = try r.parse(brief.allocator(), p);
+        return .init(r.memory(), .{ .object = p.file.object }, g, r.plan, r.plan.window.bytes);
+    }
+    fn parse(r: *const Remote, a: A, p: *const Piece) !RowGroup {
+        return p.file.footer.group(a, p.at, p.n, p.file.object.len, r.plan);
+    }
     /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them.
     /// It decides when a tile is lent, never how large it is.
     fn cap(r: *const Remote) usize {
         return r.free - r.free / 4;
     }
     /// Whether to fetch only the pages that are due.
-    fn tooLarge(r: *const Remote, g: RowGroup) bool {
-        return g.size() > r.plan.window.bytes;
-    }
-    /// Copying a row group whole decodes nothing.
-    fn decoded(r: *const Remote, g: RowGroup) usize {
-        return if (r.plan.mode == .raw) 0 else g.held(r.plan, r.rows);
+    fn tooLarge(r: *const Remote, p: *const Piece) bool {
+        return p.size > r.plan.window.bytes;
     }
     fn pay(r: *Remote, p: *Piece, n: usize) void {
         p.paid = n;
@@ -201,7 +220,17 @@ const Remote = struct {
         r.memory().free(p.bytes);
         if (p.paid > 0) r.held -= 1;
         r.paid -= p.paid;
-        p.* = .{ .object = p.object, .file = p.file, .group = p.group, .state = .gone };
+        p.* = .{
+            .file = p.file,
+            .path = p.path,
+            .at = p.at,
+            .n = p.n,
+            .rows = p.rows,
+            .spans = p.spans,
+            .size = p.size,
+            .decoded = p.decoded,
+            .state = .gone,
+        };
     }
     /// The worker is through with its tile. A piece that has rows left stays.
     fn takeBack(r: *Remote, w: *Worker) void {
@@ -210,7 +239,7 @@ const Remote = struct {
         w.from += w.len;
         const p = &r.pieces[w.n.?];
         r.giveBack(p);
-        if (w.from < p.group.segment.rows) p.state = .here else r.leave(w, p);
+        if (w.from < p.rows) p.state = .here else r.leave(w, p);
     }
 
     /// The worker wants no more of a piece.
@@ -246,7 +275,7 @@ const Remote = struct {
             const n = p.bytes.len;
             const divided = parallel > 1 and (window.segments == 1 or n > window.bytes / 2);
             const most = if (divided) (n - 1) / parallel + 1 else n;
-            const q: Request = .{ .piece = p, .from = p.asked, .len = @min(most, place(p.group, p.asked).len) };
+            const q: Request = .{ .piece = p, .from = p.asked, .len = @min(most, place(p.spans, p.asked).len) };
             p.asked += q.len;
             p.active += 1;
             r.requests += 1;
@@ -265,15 +294,15 @@ const Remote = struct {
     fn fetch(r: *Remote, q: Request) !void {
         var scratch = Arena.init(r.memory());
         defer scratch.deinit();
-        const at = place(q.piece.group, q.from);
-        _ = try q.piece.object.fetch(scratch.allocator(), at.start, q.piece.bytes[q.from..][0..q.len]);
+        const at = place(q.piece.spans, q.from);
+        _ = try q.piece.file.object.fetch(scratch.allocator(), at.start, q.piece.bytes[q.from..][0..q.len]);
     }
     /// Decode the next tile of a piece that is `here`, without the lock. Null if there wasn't room, but now is more.
     ///
     /// Tiles that each fit alone can be too many together. Then a worker waits until one comes back. The first always
     /// goes out, and who waits here has none that others could be waiting for.
     fn lend(r: *Remote, w: *Worker, p: *Piece) !?C.Offer {
-        const tile = r.decoded(p.group);
+        const tile = p.decoded;
         if (r.tiles > 0 and r.paid +| r.tiles +| tile > r.cap()) {
             r.change.waitUncancelable(io, &r.lock);
             return null;
@@ -282,17 +311,31 @@ const Remote = struct {
         r.tiles += tile;
         p.state = .lent;
         r.lock.unlock(io);
-        const offer = decode(p, w, r.plan, r.cuts);
+        const offer = r.decode(p, w);
         r.lock.lockUncancelable(io);
         if (offer) |o| {
             w.lent = true;
-            w.len = if (o == .tile) o.tile.len else p.group.segment.rows - w.from;
+            w.len = if (o == .tile) o.tile.len else p.rows - w.from;
             return o;
         } else |err| {
             r.giveBack(p);
             p.state = .here; // nothing was handed out
             return err;
         }
+    }
+    fn decode(r: *Remote, p: *const Piece, w: *Worker) !C.Offer {
+        if (w.group == null) {
+            _ = w.group_arena.reset(.free_all);
+            w.group = try r.parse(w.group_arena.allocator(), p);
+        }
+        const g = w.group.?;
+        if (r.plan.mode == .raw and p.feeds == null)
+            if (try g.whole(w.scratch.allocator(), p.bytes, r.cuts)) |frame| return frame;
+        const from: tiles.From = if (p.feeds) |feeds|
+            .{ .feeds = feeds }
+        else
+            .{ .parts = .{ .spans = p.spans, .bytes = p.bytes } };
+        return w.tiles.offer(&w.scratch, g, from, r.plan, w.from, r.cuts);
     }
     // What the driver calls.
 
@@ -304,6 +347,7 @@ const Remote = struct {
         if (w.lent) return error.UnreleasedTile;
         w.n = null;
         w.tiles.close();
+        w.group = null;
         if (n >= r.pieces.len or r.closed) {
             w.release();
             return false;
@@ -325,7 +369,7 @@ const Remote = struct {
         const n = w.n orelse return null;
         const p = &r.pieces[n];
         r.takeBack(w);
-        if (fb.stop or w.from == p.group.segment.rows) r.leave(w, p);
+        if (fb.stop or w.from == p.rows) r.leave(w, p);
         while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
             .here => if (try r.lend(w, p)) |offer| return offer,
@@ -372,20 +416,16 @@ const Remote = struct {
     };
 };
 
-fn decode(p: *Piece, w: *Worker, plan: C.ReadPlan, cuts: []const C.Cut) !C.Offer {
-    if (plan.mode == .raw and p.feeds == null)
-        if (try p.group.whole(w.scratch.allocator(), p.bytes, cuts)) |frame| return frame;
-    const from: tiles.From = if (p.feeds) |feeds|
-        .{ .feeds = feeds }
-    else
-        .{ .parts = .{ .spans = p.group.spans, .bytes = p.bytes } };
-    return w.tiles.offer(&w.scratch, p.group, from, plan, w.from, cuts);
+fn sizeOf(spans: []const parquet.Span) usize {
+    var n: usize = 0;
+    for (spans) |span| n +|= span.len;
+    return n;
 }
 
 /// Where in the file byte `at` of a piece comes from, and how much follows it there.
-fn place(g: RowGroup, at: usize) parquet.Span {
+fn place(spans: []const parquet.Span, at: usize) parquet.Span {
     var left = at;
-    for (g.spans) |span| {
+    for (spans) |span| {
         if (left < span.len) return .{ .start = span.start + left, .len = span.len - left };
         left -= span.len;
     }
@@ -403,10 +443,10 @@ fn join(r: *Remote) !void {
     var chunks: std.ArrayList(coalescer.Piece) = .empty;
     var wanted: u64 = 0;
     for (r.pieces, 0..) |p, i| {
-        if (p.state != .waiting or r.tooLarge(p.group)) continue; // each column asks for its own pages
-        wanted +|= p.group.size();
-        for (p.group.spans) |span| try chunks.append(a, .{
-            .object = p.file,
+        if (p.state != .waiting or r.tooLarge(&p)) continue; // each column asks for its own pages
+        wanted +|= p.size;
+        for (p.spans) |span| try chunks.append(a, .{
+            .object = p.path,
             .group = std.math.cast(u32, i) orelse return error.BadMetadata,
             .start = span.start,
             .end = span.start + span.len,
@@ -426,7 +466,7 @@ fn join(r: *Remote) !void {
     var from: usize = 0;
     for (sorted, 1..) |x, to| {
         if (to < sorted.len and sorted[to].group == x.group) continue;
-        r.pieces[x.group].group.spans = all[from..to];
+        r.pieces[x.group].spans = all[from..to];
         from = to;
     }
 }
@@ -442,48 +482,64 @@ pub fn open(
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const r = try lease.allocator.create(Remote);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes, .rows = lease.rows };
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();
     const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;
+    var brief_arena: Arena = .init(lease.allocator);
+    defer brief_arena.deinit();
+    const brief = brief_arena.allocator();
+    const files = try a.alloc(File, paths.len);
     var pieces: std.ArrayList(Piece) = .empty;
-    for (paths, 0..) |path, i| {
+    var looks: std.ArrayList(best.Look) = .empty;
+    for (files, paths, 0..) |*f, path, i| {
+        _ = brief_arena.reset(.free_all);
         const pinned = snapshot.version(src, i);
-        const kept = if (pinned != null) snapshot.file(src, i) else null;
+        const seen = if (pinned != null) snapshot.file(src, i) else null;
         // With the footer at hand no request is due: each range asks for the footer's own version.
-        const obj, const meta = if (kept) |f|
-            .{ try store.Object.reopen(t, path, pinned.?, f.len, f.whole), f.meta.? }
-        else blk: {
-            const meta = try a.create(schema.FileMetaData);
-            break :blk .{ try store.Object.open(t, a, path, meta, pinned, 0), meta };
-        };
-        for (meta.row_groups.items) |*rg| {
-            const group = try RowGroup.init(a, meta, pieces.items.len, rg, obj.len, plan);
-            const none = group.segment.rows == 0 or group.segment.judge(cuts) == .none;
+        if (seen) |one| {
+            f.object = try .reopen(t, path, pinned.?, one.len, one.whole);
+            const ids = try footers.wanted(brief, plan, cuts, one.meta.?);
+            const ready = one.footer != null and one.footer.?.has(ids);
+            const bytes: []const u8 = if (ready) &.{} else try learn.bytesOf(ctx, brief, src, i);
+            f.footer = try footers.forOpen(a, lease.allocator, one, bytes, plan, cuts);
+        } else {
+            f.object, const bytes = try store.Object.open(t, a, brief, path, pinned, 0);
+            f.footer = try footers.forOpen(a, lease.allocator, null, bytes, plan, cuts);
+        }
+        for (0..f.footer.kept.groups.len) |at| {
+            _ = brief_arena.reset(.free_all);
+            const n = pieces.items.len;
+            const g = try f.footer.group(brief, at, n, f.object.len, plan);
+            const none = g.segment.rows == 0 or g.segment.judge(cuts) == .none;
             try pieces.append(a, .{
-                .object = obj,
-                .file = std.math.cast(u32, i) orelse return error.TooManyFiles,
-                .group = group,
+                .file = f,
+                .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
+                .at = at,
+                .n = n,
+                .rows = g.segment.rows,
+                .spans = try a.dupe(parquet.Span, g.spans),
+                .size = g.size(),
+                // Copying a row group whole decodes nothing.
+                .decoded = if (plan.mode == .raw) 0 else g.held(plan, lease.rows),
                 .state = if (none) .gone else .waiting,
             });
+            if (plan.best_first) |by| try looks.append(a, try .at(a, by, src.schema, g.segment, cuts));
         }
     }
     r.pieces = pieces.items;
-    if (plan.best_first) |by| {
-        const segments = try a.alloc(Segment, r.pieces.len);
-        for (segments, r.pieces) |*s, p| s.* = p.group.segment;
-        if (try best.visits(a, by, src.schema, segments, cuts)) |visits| {
-            r.pieces = try a.alloc(Piece, segments.len);
-            for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
-            r.visits = visits;
-        }
-    }
+    if (plan.best_first) |by| if (try best.visits(a, by, src.schema, looks.items)) |visits| {
+        r.pieces = try a.alloc(Piece, pieces.items.len);
+        for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
+        r.visits = visits;
+    };
     try join(r);
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
         .tiles = .init(lease, workers),
+        .group_arena = .init(lease.allocator),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
     r.ahead = visits.promising orelse r.ahead;

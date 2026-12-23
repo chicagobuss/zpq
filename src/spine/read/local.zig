@@ -1,12 +1,12 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const fs = @import("../../local_fs.zig");
-const parse = @import("../../core/scan/footers.zig").parseFooter;
-const schema = @import("../../core/schema.zig");
+const metadata = @import("../../core/parquet/metadata.zig");
+const footers = @import("footer.zig");
 const P = @import("parquet.zig");
 const Batch = @import("csv.zig").Batch;
 const Segment = @import("cuts.zig").Segment;
-const Tiles = @import("tiles.zig").Tiles;
+const tiles = @import("tiles.zig");
 const snapshot = @import("snapshot.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
@@ -18,20 +18,45 @@ pub fn version(s: fs.Stamp) [40]u8 {
     return std.mem.toBytes([5]u64{ s.dev, s.ino, s.size, @bitCast(s.mtime_sec), s.mtime_nsec });
 }
 
+/// Map a file. If it was seen before, it has to be the same one.
+pub fn map(path: []const u8, seen: ?[]const u8) !fs.Mapped {
+    const m = fs.mapFile(path) catch |err| {
+        if (seen != null) switch (err) {
+            error.FileNotFound,
+            error.EmptyFile,
+            error.InputChanged,
+            error.NotAFile,
+            error.NotDir,
+            => return error.SourceChanged,
+            else => {},
+        };
+        return err;
+    };
+    errdefer m.unmap();
+    if (seen) |v| if (!std.mem.eql(u8, v, &version(m.stamp))) return error.SourceChanged;
+    return m;
+}
+
 const File = struct {
     path: []const u8,
     map: fs.Mapped,
-    meta: *const schema.FileMetaData = undefined,
+    footer: footers.Footer = undefined,
     batches: ?[]const Batch = null,
 };
-const Piece = struct { file: *const File, segment: Segment, group: P.RowGroup = undefined, csv: ?Batch = null };
+/// Segment `n` of the source: row group `at` of its file, or a part of a CSV file.
+const Piece = struct { file: *const File, n: usize, at: usize, csv: ?Batch = null };
 const Worker = struct {
     scratch: Scratch,
-    n: usize = 0,
+    piece: *const Piece = undefined,
+    /// What its footer says of the segment, parsed for as long as it is here. Its arena is always emptied: one that is
+    /// only reset may ask for more than anybody needs, which a limit then seems to need too.
+    group_arena: Arena,
+    group: P.RowGroup = undefined,
+    segment: Segment = undefined,
     /// The row its next tile begins with, and the rows in the tile it has.
     from: usize = 0,
     len: usize = 0,
-    tiles: Tiles,
+    tiles: tiles.Tiles,
     /// Between segments, or through with one.
     idle: bool = true,
 
@@ -43,6 +68,7 @@ const Worker = struct {
     fn release(w: *Worker) void {
         w.scratch.release();
         w.tiles.release();
+        _ = w.group_arena.reset(.free_all);
     }
 };
 const Local = struct {
@@ -67,7 +93,15 @@ const Local = struct {
             w.release();
             return false;
         }
-        w.n = n;
+        const p = &r.pieces[n];
+        w.piece = p;
+        if (p.csv) |b| {
+            w.segment = .{ .n = p.n, .rows = b.rows };
+        } else {
+            _ = w.group_arena.reset(.free_all);
+            w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.map.bytes.len, r.plan);
+            w.segment = w.group.segment;
+        }
         w.from = 0;
         w.len = 0;
         w.idle = false;
@@ -80,27 +114,28 @@ const Local = struct {
         if (w.idle) return null;
         w.from += w.len;
         w.len = 0;
-        const p = &r.pieces[w.n];
-        const over = fb.stop or r.closed.load(.acquire) or w.from == p.segment.rows;
-        if (over or p.segment.judge(r.cuts) == .none) {
+        const file = w.piece.file;
+        const over = fb.stop or r.closed.load(.acquire) or w.from == w.segment.rows;
+        if (over or w.segment.judge(r.cuts) == .none) {
             w.letGo();
             return null;
         }
-        try p.file.map.intact(p.file.path);
-        const offer = try r.decode(w, p);
-        w.len = if (offer == .tile) offer.tile.len else p.segment.rows - w.from;
+        try file.map.intact(file.path);
+        const offer = try r.decode(w);
+        w.len = if (offer == .tile) offer.tile.len else w.segment.rows - w.from;
         return offer;
     }
-    fn decode(r: *Local, w: *Worker, p: *const Piece) !C.Offer {
-        if (p.csv) |b| return b.offer(w.scratch.allocator(), r.plan, r.cuts);
-        const bytes = p.file.map.bytes;
+    fn decode(r: *Local, w: *Worker) !C.Offer {
+        if (w.piece.csv) |b| return b.offer(w.scratch.allocator(), r.plan, r.cuts);
+        const bytes = w.piece.file.map.bytes;
         if (r.plan.mode == .raw) {
-            const span = p.group.spans[0];
+            const span = w.group.spans[0];
             const part = bytes[span.start..][0..span.len];
-            if (try p.group.whole(w.scratch.allocator(), part, r.cuts)) |frame| return frame;
+            if (try w.group.whole(w.scratch.allocator(), part, r.cuts)) |frame| return frame;
         }
         const all: P.Span = .{ .start = 0, .len = bytes.len };
-        return w.tiles.offer(&w.scratch, p.group, .{ .parts = .{ .spans = &.{all}, .bytes = bytes } }, r.plan, w.from, r.cuts);
+        const from: tiles.From = .{ .parts = .{ .spans = &.{all}, .bytes = bytes } };
+        return w.tiles.offer(&w.scratch, w.group, from, r.plan, w.from, r.cuts);
     }
     fn rest(ctx: *anyopaque, n: usize) C.Rest {
         return get(ctx).visits.?.rest(n);
@@ -125,6 +160,7 @@ const Local = struct {
         for (r.workers) |*w| {
             w.scratch.deinit();
             w.tiles.deinit();
+            w.group_arena.deinit();
         }
         for (r.files) |f| f.map.unmap();
         r.arena.deinit();
@@ -147,21 +183,8 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
     for (files, paths, 0..) |*f, path, i| {
         f.batches = null;
         f.path = path;
-        const expected = snapshot.version(source, i);
-        f.map = fs.mapFile(path) catch |err| {
-            if (expected != null) switch (err) {
-                error.FileNotFound,
-                error.EmptyFile,
-                error.InputChanged,
-                error.NotAFile,
-                error.NotDir,
-                => return error.SourceChanged,
-                else => {},
-            };
-            return err;
-        };
+        f.map = try map(path, snapshot.version(source, i));
         r.files = files[0 .. i + 1];
-        if (expected) |v| if (!std.mem.eql(u8, v, &version(f.map.stamp))) return error.SourceChanged;
         const snap = snapshot.file(source, i);
         const is_csv = if (snap) |s| s.csv != null else blk: {
             const fmt = if (ctx) |p| @as(*const @import("object.zig").Transport, @ptrCast(@alignCast(p))).input_format else .auto;
@@ -173,34 +196,36 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
             total += f.batches.?.len;
             continue;
         }
-        f.meta = if (snap) |kept| kept.meta.? else blk: {
-            const meta = try a.create(schema.FileMetaData);
-            meta.* = try parse(a, f.map.bytes);
-            break :blk meta;
-        };
-        total += f.meta.row_groups.items.len;
+        f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(f.map.bytes), plan, cuts);
+        total += f.footer.kept.groups.len;
     }
     r.pieces = try a.alloc(Piece, total);
+    const by = if (source.schema.len > 0) plan.best_first else null;
+    const looks = try a.alloc(best.Look, if (by == null) 0 else total);
+    var group_arena: Arena = .init(lease.allocator);
+    defer group_arena.deinit();
     var i: usize = 0;
     for (files) |*f| {
         if (f.batches) |bs| {
-            for (bs) |b| {
-                r.pieces[i] = .{ .file = f, .csv = b, .segment = .{ .n = i, .rows = b.rows } };
+            for (bs, 0..) |b, at| {
+                r.pieces[i] = .{ .file = f, .n = i, .at = at, .csv = b };
+                // CSV has no footers to go by.
+                if (by) |one| looks[i] = try .at(a, one, source.schema, .{ .n = i, .rows = b.rows }, cuts);
                 i += 1;
             }
             continue;
         }
-        for (f.meta.row_groups.items) |*rg| {
-            const g = try P.RowGroup.init(a, f.meta, i, rg, f.map.bytes.len, plan);
-            r.pieces[i] = .{ .file = f, .group = g, .segment = g.segment };
+        for (0..f.footer.kept.groups.len) |at| {
+            // Whoever reads it parses it again. What is wrong with any of them is said before the first row.
+            _ = group_arena.reset(.free_all);
+            const g = try f.footer.group(group_arena.allocator(), at, i, f.map.bytes.len, plan);
+            r.pieces[i] = .{ .file = f, .n = i, .at = at };
+            if (by) |one| looks[i] = try .at(a, one, source.schema, g.segment, cuts);
             i += 1;
         }
     }
-    // CSV has no footers to go by.
-    if (plan.best_first) |by| if (total > 0 and source.schema.len > 0) {
-        const segments = try a.alloc(Segment, total);
-        for (segments, r.pieces) |*s, p| s.* = p.segment;
-        if (try best.visits(a, by, source.schema, segments, cuts)) |visits| {
+    if (by) |one| if (total > 0) {
+        if (try best.visits(a, one, source.schema, looks)) |visits| {
             const pieces = try a.alloc(Piece, total);
             for (pieces, visits.order) |*p, n| p.* = r.pieces[n];
             r.pieces = pieces;
@@ -211,6 +236,7 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
         .tiles = .init(lease, workers),
+        .group_arena = .init(lease.allocator),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };
     return .{ .ctx = r, .vtable = &Local.best_first, .promising = visits.promising };

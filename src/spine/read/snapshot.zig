@@ -3,6 +3,7 @@
 //! read later must come from the same versions.
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
+const Footer = @import("footer.zig").Footer;
 const csv_scan = @import("../../core/csv/scan.zig");
 
 pub const InputFormat = enum { auto, parquet, csv };
@@ -16,19 +17,27 @@ pub const CsvConfig = struct {
 
 /// One per path, in order.
 pub const Snapshot = struct { files: []const File };
-/// `meta` is null for CSV, which has no footer. `csv` is non-null for CSV files. `whole` is all of a small remote file,
-/// which came with its footer.
+/// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What a
+/// query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV files
+/// only. `whole` is all of a small remote file, which came with its footer.
 pub const File = struct {
     meta: ?*const schema.FileMetaData = null,
+    footer: ?Footer = null,
     csv: ?CsvConfig = null,
     len: usize,
+    /// The footer's bytes, without the trailer.
+    footer_len: usize = 0,
     whole: ?[]const u8 = null,
 };
 
-/// What describe kept of path `i`; null for a source made in another way.
+/// Null for a source that describe didn't make.
+pub fn all(src: C.Source) ?*const Snapshot {
+    return @ptrCast(@alignCast(src.opened orelse return null));
+}
+
+/// What is known of path `i`; null for a source that describe didn't make.
 pub fn file(src: C.Source, i: usize) ?File {
-    const s: *const Snapshot = @ptrCast(@alignCast(src.opened orelse return null));
-    return s.files[i];
+    return (all(src) orelse return null).files[i];
 }
 
 /// The version of path `i` that describe saw; null when unknown.

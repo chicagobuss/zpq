@@ -3,7 +3,8 @@ const t = std.testing;
 const C = @import("../contract.zig");
 const rows = @import("../work/rows.zig");
 const read = @import("../read.zig");
-const snapshot = @import("snapshot.zig");
+const schema = @import("../../core/schema.zig");
+const tools = @import("footer_tools.zig");
 const query = @import("../query.zig");
 const A = std.mem.Allocator;
 
@@ -54,7 +55,7 @@ test "spine read: best first, no later segment holds more than the reader said" 
         // Damaged on purpose, and its footer isn't true of the timestamps either.
         if (std.mem.eql(u8, file.name, "uint8_out_of_range.parquet")) continue;
         const name = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}", .{file.name});
-        const src = read.describe(null, a, name) catch continue;
+        const src = tools.learned(null, a, read.describe(null, a, t.allocator, name) catch continue) catch continue;
         const facts = src.facts orelse continue;
         if (facts.rows.? > 100_000) continue;
         for (src.schema, 0..) |_, id| {
@@ -63,11 +64,11 @@ test "spine read: best first, no later segment holds more than the reader said" 
             } else false) continue;
             // Then again without the counts of NULLs, which a writer may leave out.
             for ([_]bool{ true, false }) |counted| {
-                if (!counted) for (snapshot.file(src, 0).?.meta.?.row_groups.items) |rg| {
-                    if (rg.columns.items[id].meta_data) |*cm| if (cm.statistics) |*st| {
+                if (!counted) try tools.restate(null, a, src, id, struct {
+                    pub fn change(_: usize, st: *schema.Statistics) void {
                         st.null_count = null;
-                    };
-                };
+                    }
+                });
                 inline for (.{ .asc, .desc }) |direction| inline for (.{ .first, .last }) |nulls| {
                     const by: C.BestFirst = .{ .column = .of(id), .direction = direction, .nulls = nulls };
                     check(a, src, by, &.{}, &seen) catch |err| switch (err) {
@@ -85,14 +86,18 @@ test "spine read: best first, no later segment holds more than the reader said" 
 }
 
 /// Let the footer say of an int64 column that row group `g` holds `claims[g]`, whatever it does hold.
-pub fn claim(src: C.Source, id: usize, claims: []const [2]i64) void {
-    for (snapshot.file(src, 0).?.meta.?.row_groups.items, claims) |rg, *one| {
-        const st = &rg.columns.items[id].meta_data.?.statistics.?;
-        st.min_value = std.mem.asBytes(&one[0]);
-        st.max_value = std.mem.asBytes(&one[1]);
-        st.min = null;
-        st.max = null;
-    }
+pub fn claim(ctx: ?*anyopaque, a: std.mem.Allocator, src: C.Source, id: usize, claims: []const [2]i64) !void {
+    const Claims = struct {
+        all: []const [2]i64,
+
+        pub fn change(c: @This(), n: usize, st: *schema.Statistics) void {
+            st.min_value = std.mem.asBytes(&c.all[n][0]);
+            st.max_value = std.mem.asBytes(&c.all[n][1]);
+            st.min = null;
+            st.max = null;
+        }
+    };
+    try tools.restate(ctx, a, src, id, Claims{ .all = claims });
 }
 
 const First = struct {
@@ -121,7 +126,7 @@ test "spine read: a footer that promises the best rows falsely costs time and no
         var q: query.Query = undefined;
         try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, null, null);
         defer q.deinit();
-        claim(q.bound.sources[0], 0, &claims);
+        try claim(null, q.arena.allocator(), q.bound.sources[0], 0, &claims);
         for (q.plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .read) {
             const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 64 << 20 }, q.bound.sources[0], step.op.read, workers, &.{});
             defer r.deinit();

@@ -220,7 +220,7 @@ test "spine read: S3 goes best first, and last where the cuts leave nothing" {
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(&f.transport, arena.allocator(), url);
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, url);
     // Group g holds 2g to 7984 + 2g, and the cut leaves 0 to 5.
     const cuts = [_]C.Cut{within(null, 11)};
     var p = plan(1);
@@ -254,10 +254,10 @@ test "spine read: S3 fetches nothing ahead of time that may not be needed, and a
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(&f.transport, arena.allocator(), url);
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, url);
     var claims: [8][2]i64 = undefined;
     for (&claims, 0..) |*one, g| one.* = @splat(@intCast(10 * g));
-    @import("best_tests.zig").claim(src, 0, &claims);
+    try @import("best_tests.zig").claim(&f.transport, arena.allocator(), src, 0, &claims);
     for ([_]struct { usize, ?usize }{ .{ 1, 1 }, .{ 500, 1 }, .{ 501, 2 }, .{ 1500, 3 }, .{ 3501, null } }) |case| {
         const wanted, const promising = case;
         var p = plan(8);
@@ -297,7 +297,7 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var src = try read.describe(&f.transport, arena.allocator(), url);
+    var src = try read.describe(&f.transport, arena.allocator(), t.allocator, url);
     try t.expect(src.remote and src.canReplayPinned());
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
     // A source that comes without its footers reads them at the version it names.
@@ -321,13 +321,42 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
     try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}));
 }
 
+test "spine read: learning asks for a footer again only if there was no room for it, and only at its version" {
+    for ([_]bool{ true, false }) |room| {
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const before_room = f.transport.room;
+        if (!room) f.transport.room = 0;
+        const src = try read.describe(&f.transport, a, t.allocator, url);
+        const described = f.server.gets;
+        const known = try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)});
+        try t.expectEqual(described + @intFromBool(!room), f.server.gets);
+        try t.expectEqual(8000 / 2, known.facts.?.rows.?);
+        // Nothing of it stays with the transport.
+        try t.expectEqual(0, f.transport.footers.count());
+        try t.expectEqual(if (room) before_room else 0, f.transport.room);
+        const learned = f.server.gets;
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, known, plan(2), 1, &.{});
+        r.close();
+        r.deinit();
+        try t.expectEqual(learned, f.server.gets);
+        // A footer that is asked for again has to be the one that was described.
+        try f.server.serveBytes("obj", f.bytes[1..]);
+        try t.expectError(error.SourceChanged, read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}));
+    }
+}
+
 test "spine read: a described S3 source opens without a request and never mixes versions" {
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(&f.transport, arena.allocator(), url);
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, url);
     try t.expectEqual(2, f.server.gets);
     const lease = C.Lease{ .allocator = t.allocator, .bytes = 4 << 20 };
     var count = plan(8);
@@ -431,9 +460,9 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const near = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
-    const src = try read.describe(&f.transport, a, url);
-    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const near = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+    const src = try read.describe(&f.transport, a, t.allocator, url);
+    const meta = try @import("footer_tools.zig").whole(a, "ci/fixtures/parquet/bloom_keys.parquet");
     const Case = struct { columns: []const C.ColumnId, jobs: usize, gets: usize, gaps: bool = false };
     for ([_]Case{
         // The first and the last column: two requests for each row group.
@@ -485,8 +514,8 @@ test "spine read: a row group too large to hold comes page by page with every va
         var f: Fixture = undefined;
         try f.serve(path);
         defer f.deinit();
-        const near = try read.describe(null, a, path);
-        const far = try read.describe(&f.transport, a, url);
+        const near = try read.describe(null, a, t.allocator, path);
+        const far = try read.describe(&f.transport, a, t.allocator, url);
         const columns = try a.alloc(C.ColumnId, near.schema.len);
         for (columns, 0..) |*id, i| id.* = .of(columns.len - 1 - i);
         const whole = try Dump.all(a, null, near, .{ .source = .of(0), .columns = columns });
@@ -509,7 +538,7 @@ test "spine read: a read that runs out of memory at any point says so and gives 
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try read.describe(&f.transport, a, url);
+    const src = try read.describe(&f.transport, a, t.allocator, url);
     // Page by page, and whole.
     for ([_]usize{ 5000, 64 << 20 }) |bytes| {
         const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) }, .window = .{ .bytes = bytes } };
@@ -538,7 +567,7 @@ test "spine read: what a read needs with fixed sizes is the same at every limit,
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const src = try read.describe(&f.transport, a, url);
+    const src = try read.describe(&f.transport, a, t.allocator, url);
     var peaks: [2]usize = undefined;
     // Whole, and page by page.
     for ([_]usize{ 64 << 20, 100 << 10 }, &peaks) |bytes, *peak| {
@@ -580,7 +609,7 @@ test "spine read: a column only the filter needs is not fetched where the whole 
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(&f.transport, arena.allocator(), url);
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, url);
     // Column 0 of group g begins at 2g: this passes groups 3 to 7 whole, and the others in part.
     const cuts = [_]C.Cut{within(6, null)};
     const await0: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
@@ -618,15 +647,15 @@ test "spine read: connections and keys are asked for when a source needs them" {
     const a = arena.allocator();
     var transport: read.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
     defer transport.deinit();
-    _ = try read.describe(&transport, a, "ci/fixtures/parquet/bloom_keys.parquet");
+    _ = try read.describe(&transport, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
     try t.expect(transport.pool == null);
     // Without keys the store says so itself.
-    try t.expectError(error.NoCredentials, read.describe(&transport, a, url));
+    try t.expectError(error.NoCredentials, read.describe(&transport, a, t.allocator, url));
     var f: Fixture = undefined;
     try f.start();
     defer f.deinit();
     try t.expect(f.transport.pool == null);
-    _ = try read.describe(&f.transport, a, url);
+    _ = try read.describe(&f.transport, a, t.allocator, url);
     try t.expect(f.transport.pool != null);
 }
 
@@ -639,13 +668,14 @@ test "spine read: a pattern is listed and its files are read over one shared con
     // Not wanted: another ending, a file in a folder below, a name that differs before the star.
     for ([_][]const u8{ "d/y b.parquet", "d/x.parquet", "d/x.csv", "d/below/x.parquet", "e/x.parquet" }) |key|
         try f.server.serveBytes(key, f.bytes);
-    const src = try read.describe(&f.transport, arena.allocator(), "s3://bkt/d/*.parquet");
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, "s3://bkt/d/*.parquet");
     try t.expectEqual(2, src.paths.len);
     try t.expectEqualStrings("s3://bkt/d/x.parquet", src.paths[0]);
     try t.expectEqualStrings("s3://bkt/d/y b.parquet", src.paths[1]);
-    try t.expectEqual(8000, src.facts.?.rows.?);
+    const known = try @import("footer_tools.zig").learned(&f.transport, arena.allocator(), src);
+    try t.expectEqual(8000, known.facts.?.rows.?);
     try t.expectEqual(1, f.server.conns);
-    try t.expectError(error.NoFiles, read.describe(&f.transport, arena.allocator(), "s3://bkt/q/*.parquet"));
+    try t.expectError(error.NoFiles, read.describe(&f.transport, arena.allocator(), t.allocator, "s3://bkt/q/*.parquet"));
 }
 
 test "spine read: no more tiles are lent at once than leave room for the steps" {
@@ -654,9 +684,9 @@ test "spine read: no more tiles are lent at once than leave room for the steps" 
     defer f.deinit();
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    const src = try read.describe(&f.transport, arena.allocator(), url);
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, url);
     const p = plan(8);
-    const meta = @import("snapshot.zig").file(src, 0).?.meta.?;
+    const meta = try @import("footer_tools.zig").whole(arena.allocator(), "ci/fixtures/parquet/bloom_keys.parquet");
     const rg = &meta.row_groups.items[0];
     const g: @import("parquet.zig").RowGroup = try .init(arena.allocator(), meta, 0, rg, f.bytes.len, p);
     const one = g.size() + g.decoded(p);
@@ -704,11 +734,11 @@ test "spine read: a footer takes one request, and a small object no other" {
         try f.start();
         defer f.deinit();
         f.transport.tail = case.tail;
-        const src = try read.describe(&f.transport, a, url);
+        const src = try read.describe(&f.transport, a, t.allocator, url);
         try t.expectEqual(case.open, f.server.gets);
         var p = plan(8);
         p.window.jobs = 1;
-        const file = try read.describe(null, a, "ci/fixtures/parquet/bloom_keys.parquet");
+        const file = try read.describe(null, a, t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
         const near: Dump = try .all(a, null, file, p);
         const far: Dump = try .all(a, &f.transport, src, p);
         try t.expectEqualStrings(near.text.items, far.text.items);

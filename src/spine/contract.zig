@@ -154,6 +154,9 @@ pub const Bound = struct {
     scalars: []const Scalar = &.{},
     evaluator: Evaluator,
     root: RelationId,
+    /// The same rows in the same order made with less work, if each join it has that says `once` is one. The relations of
+    /// both forms are in the one list, and neither reads one of the other's.
+    quicker: ?RelationId = null,
     /// How the answer is written to a format that has groups. Null if every
     /// slot of the root is a column by itself. Otherwise this alone says what
     /// is written, and a slot that only says where a group is isn't a column.
@@ -595,6 +598,9 @@ pub const Join = struct {
     /// have only the left side's. Null for all of them, in their order: so the binder leaves it, since joins can change
     /// places until `joins.ordered` is through.
     out: ?[]const usize = null,
+    /// The query is put together as if no two rows of the right side had the same keys. If two have, that is no proof of
+    /// anything, and `Bound.root` has to be made instead.
+    once: bool = false,
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
     /// compare each of them if one is NULL.
@@ -641,6 +647,8 @@ pub const BuildPlan = struct {
     /// be worked out. A step keeps such a column only once. It never goes by a tile for this: a program may return the
     /// memory of a column for one tile, where it changes nothing, and other memory for the next.
     key_slots: []const ?usize,
+    /// If a complete key is there twice, it seals nothing and reports a failed proof.
+    once: bool = false,
 };
 pub const ProbePlan = struct {
     keys: []const ProgramId,

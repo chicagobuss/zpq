@@ -1,0 +1,424 @@
+//! Columns that only the last rows of a query need.
+//!
+//! ORDER BY with a LIMIT keeps a few rows, and often most of what it shows of them had no part in finding them: the
+//! name and the address of a customer beside the sum of what they bought. Reading, holding and handing on such texts
+//! for every customer is most of the work then. Here the same query is put together so that the table is held for its
+//! key alone, and read once more at the end for the few keys that are left.
+//!
+//! That is the same answer only if the table has each key once. No file says so, but the step that holds it sees it,
+//! before a row of the other side is read. So this is a second form of the query beside the first, and each join that
+//! it rests on says so (`Join.once`). If one of them is no such join, the first form is run.
+//!
+//! The rows come in the same order, as the last ones are put in theirs before anything is added to them.
+
+const std = @import("std");
+const c = @import("../contract.zig");
+const enough = @import("enough.zig");
+const Programs = @import("programs.zig").Programs;
+
+/// More rows than this at the end aren't few.
+const most_wanted = 4096;
+/// A table with fewer rows is read before two more steps have started. And it has to have many times the rows that are
+/// wanted, or most of it is read twice.
+const least_rows = 1 << 14;
+const least_times = 16;
+
+/// The query in that form, or null if it has no such columns. `bound` has its joins in their order, but none of them says
+/// yet which columns it passes on. Subqueries that stand for a value aren't part of the new form: it uses the same.
+pub fn of(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound) !?c.Bound {
+    const all = bound.relations;
+    for (all) |relation| {
+        if (relation.does == .sort and wantedOf(relation.does.sort) != null) break;
+    } else return null;
+    var l: Later = .{
+        .arena = arena,
+        .programs = programs,
+        .bound = bound,
+        .readers = try arena.alloc(usize, all.len),
+        .changes = try arena.alloc(Later.Change, all.len),
+        .now = try arena.alloc(c.RelationId, all.len),
+    };
+    @memset(l.readers, 0);
+    @memset(l.changes, .{});
+    l.readers[bound.root.index()] = 1;
+    var at = all.len;
+    while (at > 0) {
+        at -= 1;
+        // One that only a subquery reads has no readers here.
+        if (l.readers[at] > 0) for (all[at].inputs) |input| {
+            l.readers[input.index()] += 1;
+        };
+    }
+    var any = false;
+    for (all, l.readers, 0..) |relation, readers, i| {
+        if (readers > 0 and relation.does == .sort) any = try l.look(.of(i)) or any;
+    }
+    return if (any) try l.done() else null;
+}
+
+/// How many rows a sort looks for, if that is a few.
+fn wantedOf(sort: c.SortPlan) ?usize {
+    const wanted = (sort.limit orelse return null) +| sort.offset;
+    return if (sort.keys.len > 0 and wanted > 0 and wanted <= most_wanted) wanted else null;
+}
+
+const Later = struct {
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    bound: *const c.Bound,
+    /// By relation: how many others read it, or one for the root. None if it isn't part of the query without its
+    /// subqueries.
+    readers: []usize,
+    changes: []Change,
+    /// By relation: what stands for it in the new form.
+    now: []c.RelationId,
+    relations: std.ArrayList(c.Bound.Relation) = .empty,
+
+    /// What becomes of a relation.
+    const Change = struct {
+        /// A join: the new form rests on its right side having each key once.
+        once: bool = false,
+        /// A grouping: the keys that it does without, since the others tell its groups apart and nobody reads these.
+        dropped: ?[]const bool = null,
+        /// A sort: the tables that are read once more for its rows, and by column of the sort where it is found then.
+        fetched: []const Fetch = &.{},
+        columns: []const ?Found = &.{},
+    };
+
+    const Fetch = struct {
+        /// The join that has held this table before.
+        join: c.RelationId,
+        /// Where the last rows have each of its keys.
+        keys: []const Found,
+    };
+
+    /// A column of a sort's rows, or of a table that has been fetched for them, by its place among those.
+    const Found = struct { fetch: ?usize = null, slot: usize };
+
+    /// What a column of the last rows is a copy of.
+    const Origin = struct {
+        /// A join, whose right side it is a column of, or another relation that rows start from.
+        relation: c.RelationId,
+        held: bool,
+        slot: usize,
+
+        fn eql(a: Origin, b: Origin) bool {
+            return a.relation == b.relation and a.held == b.held and a.slot == b.slot;
+        }
+    };
+
+    fn relationAt(l: *const Later, id: c.RelationId) c.Bound.Relation {
+        return l.bound.relations[id.index()];
+    }
+
+    fn columnOf(l: *const Later, id: c.ProgramId) ?usize {
+        const program = l.programs.of(id);
+        return if (program.does == .column) program.does.column else null;
+    }
+
+    // ---- which columns ----
+
+    /// Finds out what can be left for later in the rows that `id` sorts. False if nothing, or if it isn't worth it.
+    fn look(l: *Later, id: c.RelationId) !bool {
+        const sort = l.relationAt(id);
+        const wanted = wantedOf(sort.does.sort) orelse return false;
+        const input = sort.inputs[0];
+        const width = sort.schema.len;
+
+        // Straight below the sort: the joins, or a grouping of what they give.
+        const base = l.below(input) orelse return false;
+        const group: ?c.Grouping = switch (l.relationAt(base).does) {
+            .group => |group| group,
+            .join => null,
+            else => return false,
+        };
+        const found = if (group != null) try enough.of(l.arena, l.bound, l.programs, base) orelse return false else null;
+        const free: ?[]bool = if (group) |own| free: {
+            const free = try l.arena.alloc(bool, own.keys.len);
+            @memset(free, true);
+            for (found.?.keys) |key| free[key] = false;
+            break :free free;
+        } else null;
+
+        // What the order goes by has to be there before it.
+        const ordered = try l.arena.alloc(bool, width);
+        @memset(ordered, false);
+        for (sort.does.sort.keys) |key| for (l.programs.of(key.expr).reads) |slot| {
+            ordered[slot] = true;
+        };
+        const read = try l.readOf(input, ordered);
+        const origins = try l.arena.alloc(?Origin, width);
+        const can_wait = try l.arena.alloc(bool, width);
+        for (origins, can_wait, 0..) |*origin, *can, slot| {
+            const there = l.passed(input, slot);
+            origin.* = if (there) |own| l.originOf(base, own) else null;
+            can.* = !ordered[slot] and origin.* != null and origin.*.?.held and !read[there.?] and
+                if (free) |keys| there.? < keys.len and keys[there.?] else true;
+        }
+
+        // A text is what it is worth waiting for. The key of its own table is what that is asked for.
+        var f: Fetching = .{ .l = l, .origins = origins, .late = try l.arena.alloc(bool, width) };
+        for (f.late, origins, can_wait, sort.schema) |*late, origin, can, field| {
+            late.* = can and field.lane() == .bytes and !l.isKey(origin.?);
+        }
+        for (f.late, origins) |*late, origin| if (late.*) {
+            late.* = try f.fetch(origin.?.relation) != null;
+        };
+        const worth = for (f.late, origins) |late, origin| {
+            if (!late) continue;
+            if (l.rowsOf(l.relationAt(origin.?.relation).inputs[1]).? >= @max(least_rows, wanted *| least_times)) break true;
+        } else false;
+        if (!worth) return false;
+        // The other columns of those tables come with them.
+        for (f.late, origins, can_wait, 0..) |*late, origin, can, slot| {
+            if (can and !f.asked(slot) and f.placeOf(origin.?.relation) != null) late.* = true;
+        }
+
+        const columns = try l.arena.alloc(?Found, width);
+        const early = try l.arena.alloc(bool, width);
+        for (columns, early, f.late, origins) |*column, *is_early, late, origin| {
+            column.* = if (late) .{ .fetch = f.placeOf(origin.?.relation).?, .slot = origin.?.slot } else null;
+            is_early.* = !late;
+        }
+        l.changes[id.index()] = .{ .fetched = f.list.items, .columns = columns };
+        for (f.list.items) |one| l.changes[one.join.index()].once = true;
+        if (free) |keys| {
+            for (try l.readOf(input, early), 0..) |is_read, slot| if (slot < keys.len and is_read) {
+                keys[slot] = false;
+            };
+            l.changes[base.index()].dropped = keys;
+            for (found.?.once) |join| l.changes[join.index()].once = true;
+        }
+        return true;
+    }
+
+    /// The relation whose rows come to `id` one by one, each worked out from one, if nobody else reads them on the way.
+    fn below(l: *const Later, start: c.RelationId) ?c.RelationId {
+        var id = start;
+        while (true) {
+            if (l.readers[id.index()] != 1) return null;
+            const relation = l.relationAt(id);
+            if (relation.does != .rows) return id;
+            id = relation.inputs[0];
+        }
+    }
+
+    /// The column of that relation that column `start` of `id` is.
+    fn passed(l: *const Later, id: c.RelationId, start: usize) ?usize {
+        const relation = l.relationAt(id);
+        if (relation.does != .rows) return start;
+        const slot = if (relation.does.rows.project) |project| l.columnOf(project[start]) orelse return null else start;
+        return l.passed(relation.inputs[0], slot);
+    }
+
+    /// Which columns of that relation are read if those in `wanted` are wanted of `id`, or whatever is wanted of it.
+    fn readOf(l: *const Later, id: c.RelationId, wanted: []const bool) ![]const bool {
+        const relation = l.relationAt(id);
+        if (relation.does != .rows) return wanted;
+        const rows = relation.does.rows;
+        const read = try l.arena.alloc(bool, l.relationAt(relation.inputs[0]).schema.len);
+        if (rows.project) |project| {
+            @memset(read, false);
+            for (project, wanted) |program, is_wanted| if (is_wanted or l.programs.canFail(program)) {
+                for (l.programs.of(program).reads) |slot| read[slot] = true;
+            };
+        } else @memcpy(read, wanted);
+        if (rows.filter) |filter| for (l.programs.of(filter).reads) |slot| {
+            read[slot] = true;
+        };
+        return l.readOf(relation.inputs[0], read);
+    }
+
+    /// Down from a grouping or a join along the rows that are read, not those that are held.
+    fn originOf(l: *const Later, start: c.RelationId, start_slot: usize) ?Origin {
+        var id = start;
+        var slot = start_slot;
+        while (true) {
+            const relation = l.relationAt(id);
+            switch (relation.does) {
+                .rows => |rows| if (rows.project) |project| {
+                    slot = l.columnOf(project[slot]) orelse return null;
+                },
+                .group => |group| {
+                    if (id != start) break;
+                    if (slot >= group.keys.len) return null;
+                    slot = l.columnOf(group.keys[slot]) orelse return null;
+                },
+                .join => {
+                    const width = l.relationAt(relation.inputs[0]).schema.len;
+                    if (slot >= width) return .{ .relation = id, .held = true, .slot = slot - width };
+                },
+                .source, .regroup, .window, .sort, .union_all => break,
+            }
+            id = relation.inputs[0];
+        }
+        return .{ .relation = id, .held = false, .slot = slot };
+    }
+
+    /// Whether a column of a held table is one of the keys that it is held by.
+    fn isKey(l: *const Later, origin: Origin) bool {
+        return for (l.relationAt(origin.relation).does.join.right_keys) |key| {
+            if (l.columnOf(key) == origin.slot) break true;
+        } else false;
+    }
+
+    /// How many rows a table has that can be read again, all of them, and is the same both times. Null if it is no such
+    /// table. With a condition it would have to be asked of all rows again, and what it leaves out saves texts already.
+    fn rowsOf(l: *const Later, id: c.RelationId) ?u64 {
+        const relation = l.relationAt(id);
+        switch (relation.does) {
+            .source => |from| {
+                const source = l.bound.sources[from.id.index()];
+                return if (source.canReplayPinned()) (source.facts orelse return null).rows else null;
+            },
+            .rows => |rows| return if (rows.filter == null) l.rowsOf(relation.inputs[0]) else null,
+            else => return null,
+        }
+    }
+
+    /// The tables to read once more, each after those that it takes a key from.
+    const Fetching = struct {
+        l: *Later,
+        origins: []const ?Origin,
+        /// By column of the last rows: it isn't there yet when they are found.
+        late: []bool,
+        list: std.ArrayList(Fetch) = .empty,
+
+        fn placeOf(f: *const Fetching, join: c.RelationId) ?usize {
+            return for (f.list.items, 0..) |one, i| {
+                if (one.join == join) break i;
+            } else null;
+        }
+
+        /// Whether a table is asked for by this column of the last rows.
+        fn asked(f: *const Fetching, slot: usize) bool {
+            for (f.list.items) |one| for (one.keys) |key| {
+                if (key.fetch == null and key.slot == slot) return true;
+            };
+            return false;
+        }
+
+        /// The place of the table that `join` holds, if its row can be found again for each of the last rows.
+        fn fetch(f: *Fetching, id: c.RelationId) error{OutOfMemory}!?usize {
+            if (f.placeOf(id)) |there| return there;
+            const l = f.l;
+            const relation = l.relationAt(id);
+            const join = relation.does.join;
+            // A row of a LEFT JOIN may have a key that is there, and yet have found nothing.
+            if (join.kind != .inner and join.residual != null) return null;
+            if (l.rowsOf(relation.inputs[1]) == null) return null;
+            const keys = try l.arena.alloc(Found, join.right_keys.len);
+            for (keys, join.left_keys, join.right_keys) |*key, left, right| {
+                key.* = (if (l.columnOf(right)) |slot| f.find(.{ .relation = id, .held = true, .slot = slot }) else null) orelse other: {
+                    // What the row was asked with is the same, unless it is a zero: there are two.
+                    const slot = l.columnOf(left) orelse return null;
+                    const from = l.originOf(relation.inputs[0], slot) orelse return null;
+                    if (f.find(from)) |there| break :other there;
+                    if (!from.held) return null;
+                    break :other .{ .fetch = try f.fetch(from.relation) orelse return null, .slot = from.slot };
+                };
+            }
+            try f.list.append(l.arena, .{ .join = id, .keys = keys });
+            return f.list.items.len - 1;
+        }
+
+        fn find(f: *const Fetching, wanted: Origin) ?Found {
+            return for (f.origins, f.late, 0..) |origin, late, slot| {
+                if (!late and origin != null and origin.?.eql(wanted)) break .{ .slot = slot };
+            } else null;
+        }
+    };
+
+    // ---- the new form ----
+
+    fn done(l: *Later) !c.Bound {
+        for (l.bound.relations, l.readers, l.changes, l.now) |relation, readers, change, *now| {
+            if (readers == 0) continue;
+            const inputs = try l.arena.alloc(c.RelationId, relation.inputs.len);
+            for (inputs, relation.inputs) |*input, old| input.* = l.now[old.index()];
+            var does = relation.does;
+            if (does == .join) does.join.once = change.once;
+            now.* = if (change.dropped) |dropped|
+                try l.fewerKeys(inputs, relation, dropped)
+            else
+                try l.add(inputs, relation.schema, does);
+            if (change.fetched.len > 0) now.* = try l.fetched(now.*, change);
+        }
+        var out = l.bound.*;
+        out.relations = l.relations.items;
+        out.scalars = &.{};
+        out.root = l.now[l.bound.root.index()];
+        return out;
+    }
+
+    /// The groups without those keys. In their places stands NULL, so that all others stay where they are.
+    fn fewerKeys(l: *Later, inputs: []const c.RelationId, relation: c.Bound.Relation, dropped: []const bool) !c.RelationId {
+        const old = relation.does.group;
+        var keys: std.ArrayList(c.ProgramId) = .empty;
+        var schema: std.ArrayList(c.Field) = .empty;
+        for (relation.schema, 0..) |field, slot| {
+            if (slot < dropped.len and dropped[slot]) continue;
+            if (slot < dropped.len) try keys.append(l.arena, old.keys[slot]);
+            try schema.append(l.arena, field);
+        }
+        const groups = try l.add(inputs, schema.items, .{ .group = .{ .keys = keys.items, .calls = old.calls } });
+        const project = try l.arena.alloc(c.ProgramId, relation.schema.len);
+        var at: usize = 0;
+        for (project, relation.schema, 0..) |*program, field, slot| {
+            if (slot < dropped.len and dropped[slot]) {
+                program.* = try l.programs.constant(field.meaning, null);
+                continue;
+            }
+            program.* = try l.programs.column(schema.items, at);
+            at += 1;
+        }
+        return l.add(try l.arena.dupe(c.RelationId, &.{groups}), relation.schema, .{ .rows = .{ .project = project } });
+    }
+
+    /// The rows of `id` with their late columns, all in their places. Of each table only the rows with their keys are
+    /// read, and each of these rows finds the one that it has found before.
+    fn fetched(l: *Later, id: c.RelationId, change: Change) !c.RelationId {
+        const last_rows = l.relations.items[id.index()].schema;
+        const starts = try l.arena.alloc(usize, change.fetched.len);
+        var rows = id;
+        for (change.fetched, starts) |one, *start| {
+            const before = l.relations.items[rows.index()].schema;
+            start.* = before.len;
+            const held = l.relationAt(one.join);
+            const join = held.does.join;
+            const fields = held.schema[l.relationAt(held.inputs[0]).schema.len..];
+            const keys = try l.arena.alloc(c.ProgramId, one.keys.len);
+            for (keys, one.keys) |*key, from| {
+                key.* = try l.programs.column(before, from.slot + if (from.fetch) |n| starts[n] else 0);
+            }
+            const table = try l.again(held.inputs[1]);
+            const few = try l.add(try l.arena.dupe(c.RelationId, &.{ table, rows }), l.relations.items[table.index()].schema, .{
+                .join = .{ .kind = .semi, .left_keys = join.right_keys, .right_keys = keys },
+            });
+            rows = try l.add(
+                try l.arena.dupe(c.RelationId, &.{ rows, few }),
+                try std.mem.concat(l.arena, c.Field, &.{ before, fields }),
+                .{ .join = .{ .kind = join.kind, .left_keys = keys, .right_keys = join.right_keys } },
+            );
+        }
+        const all = l.relations.items[rows.index()].schema;
+        const project = try l.arena.alloc(c.ProgramId, last_rows.len);
+        for (project, change.columns, 0..) |*program, late, slot| {
+            program.* = try l.programs.column(all, if (late) |from| starts[from.fetch.?] + from.slot else slot);
+        }
+        return l.add(try l.arena.dupe(c.RelationId, &.{rows}), last_rows, .{ .rows = .{ .project = project } });
+    }
+
+    /// A read of its own, which leaves out most rows and has other columns.
+    fn again(l: *Later, id: c.RelationId) !c.RelationId {
+        const relation = l.relationAt(id);
+        const inputs = try l.arena.alloc(c.RelationId, relation.inputs.len);
+        for (inputs, relation.inputs) |*input, old| input.* = try l.again(old);
+        return l.add(inputs, relation.schema, relation.does);
+    }
+
+    fn add(l: *Later, inputs: []const c.RelationId, schema: c.Schema, does: @FieldType(c.Bound.Relation, "does")) !c.RelationId {
+        try l.relations.append(l.arena, .{ .inputs = inputs, .schema = schema, .does = does });
+        return .of(l.relations.items.len - 1);
+    }
+};

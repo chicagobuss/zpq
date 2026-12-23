@@ -98,6 +98,8 @@ const BuildStore = struct {
     /// Whether the index is filled, and whether it can be handed out.
     filled: bool = false,
     finished: bool = false,
+    /// Whether it is of no use if a key is there twice.
+    once: bool,
     tile_arena: std.heap.ArenaAllocator,
     /// The columns of `holds`, and after them the keys of `computed`.
     held: HeldRows,
@@ -240,7 +242,8 @@ const BuildStore = struct {
             },
             .matches => |index| {
                 if (first) try index.finish();
-                return .{ .sealed = .{ .matches = index.sealed() } };
+                const sealed = index.sealed();
+                return if (s.once and !sealed.once) .{ .not_proven = .proof } else .{ .sealed = .{ .matches = sealed } };
             },
         }
     }
@@ -298,6 +301,7 @@ pub fn startBuild(
         .evaluator = evaluator,
         .schema = step.schema,
         .holds = if (wants == .keys) &.{} else step.op.build.holds,
+        .once = wants != .keys and step.op.build.once,
         .keys = keys,
         .key_slots = &.{},
         .computed = &.{},

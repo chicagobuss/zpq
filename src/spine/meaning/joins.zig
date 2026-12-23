@@ -10,11 +10,13 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const order = @import("../../core/expr/join_order.zig");
 const bind = @import("bind.zig");
+const last_rows = @import("last_rows.zig");
 const semi_joins = @import("semi_joins.zig");
 const Programs = @import("programs.zig").Programs;
 const Place = @import("programs.zig").Place;
 
-/// The same query with its joins in that order, and each says which columns of its rows go on.
+/// The same query with its joins in that order, and each says which columns of its rows go on. Beside it stands a quicker
+/// form, if there is one.
 pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
     for (bound.relations) |relation| {
         if (relation.does == .join) break;
@@ -30,7 +32,24 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
         join.right_keys = join.left_keys;
     };
     out.relations = relations;
-    return bind.narrowed(arena, programs, out);
+    const usual = try bind.narrowed(arena, programs, out);
+    const quicker = try last_rows.of(arena, programs, &out) orelse return usual;
+    return beside(arena, usual, try bind.narrowed(arena, programs, quicker));
+}
+
+/// The query `usual` with another form of it.
+fn beside(arena: std.mem.Allocator, usual: c.Bound, quicker: c.Bound) !c.Bound {
+    const before = usual.relations.len;
+    var out = usual;
+    const relations = try std.mem.concat(arena, c.Bound.Relation, &.{ usual.relations, quicker.relations });
+    for (relations[before..]) |*relation| {
+        const inputs = try arena.alloc(c.RelationId, relation.inputs.len);
+        for (inputs, relation.inputs) |*input, own| input.* = .of(before + own.index());
+        relation.inputs = inputs;
+    }
+    out.relations = relations;
+    out.quicker = .of(before + quicker.root.index());
+    return out;
 }
 
 /// Everything above a join finds its columns where they were.

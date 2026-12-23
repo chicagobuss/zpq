@@ -47,13 +47,10 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         .workers = @max(1, settings.workers),
         .all_workers = settings.all_workers,
         .peak = settings.memory orelse std.math.maxInt(usize),
+        .root = bound.root,
         .readers = try arena.alloc(usize, bound.relations.len),
     };
-    @memset(p.readers, 0);
-    for (bound.relations) |relation| for (relation.inputs) |input| {
-        p.readers[input.index()] += 1;
-    };
-    for (bound.scalars) |s| p.readers[s.relation.index()] += 1;
+    p.count();
     // The quick way if there is one, then the usual one. Then the same again with fixed sizes, where whether there is
     // enough memory depends on nothing but the query and its files. All of these can be reached from any of those before
     // them, so a query that can be answered at some limit can be at every higher one.
@@ -61,15 +58,27 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     // If the quick way looks for the first keys, too little memory leads from it to the same with fixed sizes and no
     // further. It stops reading where the footers say that nothing better can follow, and with a wrong footer the usual
     // way has another answer. How much memory there is must not decide between the two.
-    const both = [_]?Top{ if (p.scan_all) null else try p.topCounts() orelse try p.firstKeys(), null };
-    const ways = if (both[0] == null) both[1..] else both[0..];
+    //
+    // If the quick way is another form of the query, it has the same rows and needs less memory than the usual one. So
+    // that isn't tried between it and the same with fixed sizes, but after both, where it is what can be relied on.
+    var both = [_]Way{ .{ .root = bound.root }, .{ .root = bound.root } };
+    if (!p.scan_all) {
+        both[0].top = try p.topCounts() orelse try p.firstKeys();
+        if (both[0].top == null) if (bound.quicker) |root| {
+            both[0].root = root;
+        };
+    }
+    const has_quick = both[0].top != null or both[0].root != bound.root;
+    const ways = if (has_quick) both[0..] else both[1..];
     var attempts: std.ArrayList(c.Attempt) = .empty;
     for ([_]bool{ false, true }) |fixed| {
         if (fixed and p.workers == 1 and settings.memory == null) break;
         if (fixed) p.workers = 1;
         p.fixed = fixed;
-        for (ways) |top| {
-            p.top = top;
+        for (ways) |way| {
+            p.top = way.top;
+            p.root = way.root;
+            p.count();
             try attempts.append(arena, try p.attempt());
         }
     }
@@ -79,8 +88,9 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         const quick = i % ways.len + 1 < ways.len;
         if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
         const same = i + ways.len;
-        const stays = ways.len > 1 and ways[0].?.loop == .first;
-        if (i + 1 < @min(len, same) and !stays) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
+        const stays = if (ways[0].top) |top| top.loop == .first else false;
+        const skips = quick and ways[0].top == null and same < len;
+        if (i + 1 < @min(len, same) and !stays and !skips) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where a
         // best-first read stops is no exception: the steps settle its visits in order.
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
@@ -88,6 +98,9 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     }
     return .{ .bound = bound, .attempts = attempts.items };
 }
+
+/// One way to answer: from which relation, and whether only some of its groups are made.
+const Way = struct { root: c.RelationId, top: ?Top = null };
 
 /// Only some of the groups in relation `group` are wanted, and a first look at the column of this one key says which.
 /// Or, without a `key`, a look at all of them, if the groups are nothing else: then those that it finds are the answer.
@@ -110,12 +123,28 @@ const Planner = struct {
     peak: usize,
     fixed: bool = false,
     top: ?Top = null,
-    /// By relation: how many others read it, and the step that holds it in full, once there is one.
+    /// What the attempt at hand answers.
+    root: c.RelationId,
+    /// By relation: how many others read it on the way to `root` or to a subquery's value, and the step that holds it in full, once there is one.
     readers: []usize,
     sealed: []?c.StepId = &.{},
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
+
+    /// The readers of each relation that `root` and the subqueries are made of.
+    fn count(p: *Planner) void {
+        @memset(p.readers, 0);
+        p.readers[p.root.index()] += 1;
+        for (p.bound.scalars) |s| p.readers[s.relation.index()] += 1;
+        var at = p.readers.len;
+        while (at > 0) {
+            at -= 1;
+            if (p.readers[at] > 0) for (p.bound.relations[at].inputs) |input| {
+                p.readers[input.index()] += 1;
+            };
+        }
+    }
 
     fn attempt(p: *Planner) !c.Attempt {
         p.steps = .empty;
@@ -129,9 +158,9 @@ const Planner = struct {
             p.scalar_steps[i] = try p.phase(from, sc.relation, &.{}, .{ .scalar = .of(i) });
         }
 
-        const root = p.relationAt(p.bound.root);
+        const root = p.relationAt(p.root);
         var last: c.Step.Op = .{ .limit = .{} };
-        var from = p.bound.root;
+        var from = p.root;
         if (root.does == .sort and root.does.sort.keys.len == 0) {
             last.limit = .{ .limit = root.does.sort.limit, .offset = root.does.sort.offset };
             from = root.inputs[0];
@@ -140,9 +169,9 @@ const Planner = struct {
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
         if (p.copies and arms_.len == 1) {
             const target = p.stepAt(arms_[0].read);
-            if (target.op == .read and try p.whole(p.bound.root, target.op.read)) target.op.read.mode = .raw;
+            if (target.op == .read and try p.whole(p.root, target.op.read)) target.op.read.mode = .raw;
         }
-        _ = try p.phase(arms_, p.bound.root, &.{}, last);
+        _ = try p.phase(arms_, p.root, &.{}, last);
         return .{
             .steps = p.steps.items,
             .phases = p.phases.items,
@@ -395,6 +424,7 @@ const Planner = struct {
             .keys = join.right_keys,
             .holds = holds.items,
             .key_slots = try p.slotsOf(join.right_keys, needed),
+            .once = join.once,
         };
         const matches: c.Sealed(c.Matches) = .{ .step = try p.phase(from, id, &.{}, .{ .build = plan }) };
         return switch (join.kind) {
@@ -943,8 +973,8 @@ const Planner = struct {
 
     /// Whether somebody puts the groups of `id` together.
     fn regroups(p: *const Planner, id: c.RelationId) bool {
-        return for (p.bound.relations) |relation| {
-            if (relation.does == .regroup and relation.inputs[0] == id) break true;
+        return for (p.bound.relations, p.readers) |relation, readers| {
+            if (readers > 0 and relation.does == .regroup and relation.inputs[0] == id) break true;
         } else false;
     }
 
@@ -1015,8 +1045,8 @@ const Planner = struct {
 
     /// `SELECT key, count(*) ... GROUP BY key ORDER BY count(*) DESC LIMIT n` over one text column of a source.
     fn topCounts(p: *const Planner) !?Top {
-        for (p.bound.relations) |relation| {
-            if (relation.does != .sort) continue;
+        for (p.bound.relations, p.readers) |relation, readers| {
+            if (readers == 0 or relation.does != .sort) continue;
             const sort = relation.does.sort;
             if (sort.limit == null or sort.keys.len == 0 or sort.keys[0].direction != .desc) continue;
             const found = p.groupsBelow(relation) orelse continue;
@@ -1044,8 +1074,8 @@ const Planner = struct {
     /// than n different values of any one key, and those are the first n that there are, by value or as they appear. So
     /// the key has to be a column of the source, by which a read can leave rows out.
     fn firstKeys(p: *const Planner) !?Top {
-        for (p.bound.relations) |relation| {
-            if (relation.does != .sort) continue;
+        for (p.bound.relations, p.readers) |relation, readers| {
+            if (readers == 0 or relation.does != .sort) continue;
             const sort = relation.does.sort;
             const limit = sort.limit orelse continue;
             const wanted = limit +| sort.offset;

@@ -69,7 +69,10 @@ pub const Explain = struct {
                 .rows => |plan| try e.rows(plan),
                 .group => |plan| try e.group(plan.keys, plan.calls),
                 .regroup => |plan| try e.regroup(relation.schema[0..plan.keys.len]),
-                .join => |plan| try e.join(plan.kind, plan.left_keys, plan.right_keys, plan.residual),
+                .join => |plan| {
+                    try e.join(plan.kind, plan.left_keys, plan.right_keys, plan.residual);
+                    if (plan.once) try e.out.writeAll("; each key has to be there once");
+                },
                 .window => |asked| try e.window(asked, relation.schema),
                 .sort => |plan| try e.sort(plan),
                 .union_all => try e.out.writeAll("union all"),
@@ -79,6 +82,7 @@ pub const Explain = struct {
         for (b.scalars, 0..) |sc, i| {
             try e.out.print("scalar {d}: {d} ({s})\n", .{ i, sc.relation.index(), sc.field.name });
         }
+        if (b.quicker) |root| try e.out.print("quicker: {d}, if there are no two rows with one key where that says so\n", .{root.index()});
     }
 
     pub fn planned(e: Explain, p: c.Plan) !void {
@@ -200,6 +204,7 @@ pub const Explain = struct {
                     for (build.holds, 0..) |slot, i| {
                         try e.out.print("{s}{s}", .{ if (i > 0) ", " else " with ", one.schema[slot].name });
                     }
+                    if (build.once) try e.out.writeAll("; each key has to be there once");
                 },
                 .probe => |probe| {
                     const kind = switch (probe.does) {

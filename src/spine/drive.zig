@@ -16,6 +16,7 @@ const c = @import("contract.zig");
 const shapes = @import("shapes.zig");
 const spawn = @import("../core/spawn.zig");
 const ledger = @import("../core/ledger.zig");
+const memory = @import("../core/memory.zig");
 const blocking = @import("../core/blocking.zig");
 const stored = @import("stored.zig");
 
@@ -51,6 +52,8 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
                 else => return err,
             };
             r.attempt = next(r, spec, reason, r.written > 0) orelse return err;
+            // What the heap still keeps of this attempt is in nobody's budget, and the next one would come on top.
+            if (r.plan.attempts[r.attempt].budget.peak != std.math.maxInt(usize)) memory.trimHeap();
         }
     }
 }

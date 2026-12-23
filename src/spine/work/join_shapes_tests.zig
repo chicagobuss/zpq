@@ -374,7 +374,7 @@ const paths = [_]shapes.Path{
 };
 const others = [_]Example{ .some_null, .all_there, .empty, .one_each, .scattered };
 
-test "spine join: the same rows find each other in whatever way tiles say either side" {
+test "spine join: whatever way tiles say the side that asks, its rows find the same ones" {
     var seen: [paths.len]Seen = @splat(@splat(@splat(false)));
     for (std.enums.values(Example)) |which| for (others) |other| {
         // Not every pair of them: what the one side has of the other is only how many NULLs it has, or no rows. And
@@ -430,8 +430,9 @@ test "spine join: the same rows find each other in whatever way tiles say either
         }
     };
     for (paths, seen) |path, its| try expectAll(path, its);
+}
 
-    // Now the side that is collected.
+test "spine join: whatever way tiles say the side that is collected, its rows are found" {
     var sets_bits: Seen = @splat(@splat(false));
     for (std.enums.values(Example)) |which| {
         errdefer std.debug.print("build {t}\n", .{which});

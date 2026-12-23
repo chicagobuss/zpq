@@ -8,6 +8,7 @@ const expr_agg = @import("../expr/agg.zig");
 const SelectedBatch = @import("../selected_batch.zig").SelectedBatch;
 const profile = @import("../../profile.zig");
 const path_registry = @import("../path_registry.zig");
+const spawn = @import("../spawn.zig");
 const schema = @import("../schema.zig");
 const page_mod = @import("../parquet/page.zig");
 const Diag = @import("../diag.zig").Diag;
@@ -94,6 +95,7 @@ threadlocal var decode_site: ?DecodeSite = null;
 /// Mark `column` of `rg` as this thread's chunk. Its page is unknown until a page begins, so a slice reader that
 /// re-marks its column per slice, interleaved with other columns' readers, never reports another column's page.
 pub fn enterChunk(rg: *const schema.RowGroup, column: usize) void {
+    if (spawn.forget.load(.monotonic) == null) spawn.forget.store(forgetDecodeSite, .release);
     decode_site = .{ .rg = rg, .column = column };
     page_mod.last_page = null;
     page_mod.last_encoding = null;
@@ -107,6 +109,11 @@ pub fn decodeFailure() ?DecodeSite {
     site.encoding = page_mod.last_encoding;
     site.value = page_mod.last_value;
     return site;
+}
+
+/// The thread pool calls this between two jobs on one thread.
+fn forgetDecodeSite() void {
+    setDecodeFailure(null);
 }
 
 /// Adopt a worker's failure site as this thread's; null clears it (a query's start).
@@ -160,8 +167,7 @@ pub fn isDecodeError(err: anyerror) bool {
         "SizeMismatch",         "NegativeSize",               "MissingChunkBytes",        "UnexpectedEndOfChunk",
         "LevelOutOfRange",      "IntOutOfRange",              "PageLargerThanChunk",      "UnsupportedEncoding",
         "UnsupportedPageType",  "PageValueCountExceedsChunk", "DictionaryLargerThanPage", "UnsupportedCodec",
-        "InvalidColumnOffsets", "ColumnMetaMissing",          "IntegerNotDouble",
-        "IntegerNotBigint",
+        "InvalidColumnOffsets", "ColumnMetaMissing",          "IntegerNotDouble",         "IntegerNotBigint",
     };
     for (names) |n| if (std.mem.eql(u8, n, @errorName(err))) return true;
     return false;

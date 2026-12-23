@@ -349,11 +349,13 @@ pub fn releasePool() bool {
     return true;
 }
 
-/// The thread-local state a freshly spawned thread starts with. A pooled thread resets it before every job, so no
-/// job observes what an earlier region on the same thread left (a decode failure site, a forced batch size).
+/// Clears what a job may leave in its thread's own variables. Set by whoever owns such a variable before writing it.
+pub var forget: std.atomic.Value(?*const fn () void) = .init(null);
+
+/// A pooled thread starts every job as a freshly spawned one would, so no job observes what an earlier region on the
+/// same thread left (a decode failure site).
 fn freshThreadState() void {
-    @import("consumer.zig").setDecodeFailure(null);
-    @import("expr/eval.zig").forced_batch_rows = null;
+    if (forget.load(.acquire)) |clear| clear();
 }
 
 fn TreeNode(comptime Ctx: type, comptime func: fn (*Ctx) void) type {
@@ -449,10 +451,16 @@ test "pooled regions reuse threads, nest, give every context its own thread and 
                 for (inner) |i| std.debug.assert(i.runs == 1);
                 c.holding.?.store(false, .release);
             } else if (c.holding) |h| while (h.load(.acquire)) std.atomic.spinLoopHint();
-            c.saw_stale = @import("expr/eval.zig").forced_batch_rows != null;
-            @import("expr/eval.zig").forced_batch_rows = 64;
+            c.saw_stale = left_behind;
+            left_behind = true;
+        }
+        threadlocal var left_behind = false;
+        fn clear() void {
+            left_behind = false;
         }
     };
+    const before = forget.swap(Ctx.clear, .acq_rel);
+    defer forget.store(before, .release);
     var arrived: std.atomic.Value(u32) = .init(0);
     var holding: std.atomic.Value(bool) = .init(true);
     var first: [8]Ctx = @splat(.{ .arrived = &arrived, .total = 8, .holding = &holding });

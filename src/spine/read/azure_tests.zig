@@ -614,9 +614,10 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
     var want: [4000]i64 = undefined;
     for (&want, 0..) |*row, n| row.* = @intCast(16 * (n % 500) + 2 * (n / 500));
 
-    for ([_]bool{ false, true }) |replace| {
-        try f.server.putBlob("ctr", "obj", f.bytes, null);
-        for ([_]usize{ 2, 8 }) |workers| {
+    for ([_]bool{ false, true }) |replace| for ([_]usize{ 2, 8 }) |workers| {
+        // If every row group is decoded before the first row is written, nothing asks for memory any more. Then the
+        // first attempt is enough and has the whole answer, and another try has to show what the second one does.
+        for (0..100) |_| {
             try f.server.putBlob("ctr", "obj", f.bytes, null);
             var q: query.Query = undefined;
             try q.init(t.allocator, "SELECT * FROM 'az://ctr/obj'", .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, &f.transport, null);
@@ -624,7 +625,12 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
             var out: Out = .{ .replace = replace, .server = &f.server, .next_bytes = f.bytes[1..] };
             defer out.rows.deinit(t.allocator);
             const ran = q.run(out.allocator(), out.sink());
-            try t.expect(out.failed and out.rows.items.len > 0);
+            if (!out.failed) {
+                try t.expectEqual(@as(usize, 0), try ran);
+                try t.expectEqualSlices(i64, &want, out.rows.items);
+                continue;
+            }
+            try t.expect(out.rows.items.len > 0);
             if (replace) {
                 try t.expectError(error.SourceChanged, ran);
                 try t.expect(out.rows.items.len <= want.len); // all, if they were waiting by then
@@ -633,8 +639,9 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
                 try t.expectEqual(@as(usize, 1), try ran);
                 try t.expectEqualSlices(i64, &want, out.rows.items);
             }
-        }
-    }
+            break;
+        } else return error.OneAttemptWasAlwaysEnough;
+    };
 }
 
 test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connection, and zero SAS leaks (P1-1)" {

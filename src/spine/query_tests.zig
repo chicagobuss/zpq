@@ -57,19 +57,26 @@ const Out = struct {
 };
 
 /// Where the rows come from, and what can happen to them.
+/// A file or an object, and what becomes of it while a query reads it.
 const World = struct {
     path: []const u8,
+    old: []const u8,
+    new: []const u8,
+    /// Where a file waits that takes the place of the other one.
     next: []const u8 = "",
-    server: *FakeS3 = undefined,
+    server: ?*FakeS3 = null,
 
+    fn reset(w: *World) !void {
+        if (w.server) |server| return server.serveBytes("obj", w.old);
+        try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = w.path, .data = w.old });
+    }
     fn replaced(w: *World) !void {
+        if (w.server) |server| return server.serveBytes("obj", w.new);
+        try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = w.next, .data = w.new });
         try fs.rename(w.next, w.path);
     }
     fn deleted(w: *World) !void {
         try std.Io.Dir.cwd().deleteFile(t.io, w.path);
-    }
-    fn replacedRemotely(w: *World) !void {
-        try w.server.serveBytes("obj", w.next);
     }
 };
 
@@ -78,20 +85,32 @@ fn runs(world: *World, transport: ?*query.Transport, meanwhile: ?*const fn (*Wor
     var buffer: [512]u8 = undefined;
     const sql = try std.fmt.bufPrint(&buffer, "SELECT * FROM '{s}'", .{world.path});
     for ([_]usize{ 2, 8 }) |workers| {
-        var q: query.Query = undefined;
-        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, transport, null);
-        defer q.deinit();
-        var out: Out = .{ .world = world, .meanwhile = meanwhile };
-        defer out.rows.deinit(t.allocator);
-        const ran = q.run(out.allocator(), out.sink());
-        try t.expect(out.failed and out.rows.items.len > 0);
-        if (failure) |err| {
-            try t.expectError(err, ran);
-            try t.expect(out.rows.items.len <= want.len); // all, if they were waiting by then
-            return t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
-        }
-        try t.expectEqual(1, try ran);
-        try t.expectEqualSlices(i64, want, out.rows.items);
+        // If everything is decoded before the first row is written, nothing asks for memory any more. Then the first
+        // attempt is enough and has the whole answer, and another try has to show what the second one does.
+        for (0..100) |_| {
+            try world.reset();
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, transport, null);
+            defer q.deinit();
+            var out: Out = .{ .world = world, .meanwhile = meanwhile };
+            defer out.rows.deinit(t.allocator);
+            const ran = q.run(out.allocator(), out.sink());
+            if (!out.failed) {
+                try t.expectEqual(0, try ran);
+                try t.expectEqualSlices(i64, want, out.rows.items);
+                continue;
+            }
+            try t.expect(out.rows.items.len > 0);
+            if (failure) |err| {
+                try t.expectError(err, ran);
+                try t.expect(out.rows.items.len <= want.len); // all, if they were waiting by then
+                try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
+            } else {
+                try t.expectEqual(1, try ran);
+                try t.expectEqualSlices(i64, want, out.rows.items);
+            }
+            break;
+        } else return error.OneAttemptWasAlwaysEnough;
     }
 }
 
@@ -114,10 +133,10 @@ test "spine query: another attempt goes on after the rows that are out, but not 
     var world: World = .{
         .path = try std.fs.path.join(a, &.{ tmp.path, "x.csv" }),
         .next = try std.fs.path.join(a, &.{ tmp.path, "new" }),
+        .old = old.written(),
+        .new = new.written(),
     };
     for ([_]?*const fn (*World) anyerror!void{ null, World.replaced, World.deleted }) |meanwhile| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.csv", .data = old.written() });
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "new", .data = new.written() });
         try runs(&world, null, meanwhile, want, if (meanwhile == null) null else error.SourceChanged);
     }
 }
@@ -139,9 +158,8 @@ test "spine query: nor into another version of an object" {
     defer transport.deinit();
     var want: [4000]i64 = undefined;
     for (&want, 0..) |*row, n| row.* = @intCast(16 * (n % 500) + 2 * (n / 500));
-    var world: World = .{ .path = "s3://bkt/obj", .next = bytes[1..], .server = &server };
-    for ([_]?*const fn (*World) anyerror!void{ null, World.replacedRemotely }) |meanwhile| {
-        try server.serveBytes("obj", bytes);
+    var world: World = .{ .path = "s3://bkt/obj", .old = bytes, .new = bytes[1..], .server = &server };
+    for ([_]?*const fn (*World) anyerror!void{ null, World.replaced }) |meanwhile| {
         try runs(&world, &transport, meanwhile, &want, if (meanwhile == null) null else error.SourceChanged);
     }
 }

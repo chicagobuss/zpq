@@ -7,11 +7,17 @@ const decimal = @import("../../core/parquet/decimal.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const Segment = @import("cuts.zig").Segment;
 const forFilterOnly = @import("cuts.zig").forFilterOnly;
+const decidesOrTests = @import("cuts.zig").decidesOrTests;
 const fast = @import("../../core/writer/fastpath.zig");
 const consumer = @import("../../core/consumer/types.zig");
 const A = std.mem.Allocator;
 
-pub const Span = fast.ByteRange;
+pub const Span = struct {
+    start: usize,
+    len: usize,
+    /// Whether it takes these bytes to say which rows are wanted. If not, they are only wanted once a row is left.
+    decides: bool = true,
+};
 
 pub const RowGroup = struct {
     meta: *const schema.FileMetaData,
@@ -37,12 +43,16 @@ pub const RowGroup = struct {
         var g: RowGroup = .{ .meta = meta, .rg = rg, .segment = segment, .passed = passed, .spans = &.{} };
         if (plan.mode == .raw) {
             const all = try fast.rowGroupByteRange(rg, len) orelse return error.InvalidColumnOffsets;
-            g.spans = try a.dupe(Span, &.{all});
+            g.spans = try a.dupe(Span, &.{.{ .start = all.start, .len = all.len }});
             return g;
         }
+        const choosy = for (plan.columns) |slot| {
+            if (decidesOrTests(plan, slot.column, passed != null)) break true;
+        } else false;
         var spans: std.ArrayList(Span) = try .initCapacity(a, plan.columns.len);
         for (0..plan.columns.len) |i| {
-            const span = try g.chunk(plan, i, len) orelse continue;
+            var span = try g.chunk(plan, i, len) orelse continue;
+            span.decides = !choosy or decidesOrTests(plan, plan.columns[i].column, passed != null);
             if (span.len > 0) spans.appendAssumeCapacity(span);
         }
         std.mem.sort(Span, spans.items, {}, struct {
@@ -61,7 +71,8 @@ pub const RowGroup = struct {
         if (try g.reads(plan, i) != i) return null;
         consumer.enterChunk(g.rg, id);
         const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
-        return fast.chunkRange(&cm, len) orelse error.InvalidColumnOffsets;
+        const all = fast.chunkRange(&cm, len) orelse return error.InvalidColumnOffsets;
+        return .{ .start = all.start, .len = all.len };
     }
 
     pub fn size(g: RowGroup) usize {

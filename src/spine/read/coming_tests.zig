@@ -1,0 +1,126 @@
+//! Files that aren't in memory: what the kernel is told of, and that the answers stay the same.
+const std = @import("std");
+const t = std.testing;
+const query = @import("../query.zig");
+const counts = @import("counts.zig");
+const Coming = @import("coming.zig");
+const metadata = @import("../../core/parquet/metadata.zig");
+const thrift = @import("../../core/thrift.zig");
+const fs = @import("host.zig").Fs;
+const kernel = @import("../../core/scan/read_ahead.zig");
+
+fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = workers }, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return out.written();
+}
+
+/// Not all files leave memory when they are asked to: those of a tmpfs are nowhere else.
+fn leaveMemory(path: []const u8) !bool {
+    const linux = std.os.linux;
+    const m = try fs.mapFile(path);
+    defer m.unmap();
+    const fd = m.fd orelse return false;
+    if (linux.errno(linux.fsync(fd)) != .SUCCESS) return false;
+    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+    const page = std.heap.pageSize();
+    return !kernel.cached(fd, 0, @intFromPtr(m.bytes.ptr), page, page);
+}
+
+/// Opening a file touches its first bytes and its footer. Around those the kernel reads more than what is asked for, on
+/// some disks megabytes. So here the rows are far away from both.
+fn writeApart(io: std.Io, a: std.mem.Allocator, from: []const u8, dir: std.Io.Dir, name: []const u8) !void {
+    const apart = 64 << 20;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, from, a, .limited(1 << 20));
+    const meta = try metadata.open(a, bytes);
+    for (meta.row_groups.items) |*rg| for (rg.columns.items) |*chunk| {
+        const cm = &chunk.meta_data.?;
+        chunk.file_offset += apart;
+        cm.data_page_offset += apart;
+        for ([_]*?i64{
+            &cm.dictionary_page_offset,
+            &cm.bloom_filter_offset,
+            &chunk.column_index_offset,
+            &chunk.offset_index_offset,
+        }) |at| if (at.*) |*offset| {
+            offset.* += apart;
+        };
+    };
+    var footer: thrift.Writer = .init(a);
+    try meta.write(&footer);
+    var ending: [8]u8 = "0000PAR1".*;
+    std.mem.writeInt(u32, ending[0..4], @intCast(footer.bytes().len), .little);
+    const file = try dir.createFile(io, name, .{});
+    defer file.close(io);
+    try file.writePositionalAll(io, "PAR1", 0);
+    try file.writePositionalAll(io, bytes[4..], 4 + apart);
+    try file.writePositionalAll(io, footer.bytes(), bytes.len + 2 * apart);
+    try file.writePositionalAll(io, &ending, bytes.len + 2 * apart + footer.bytes().len);
+}
+
+test "spine read: the kernel is told of chunks that aren't in memory, and of none that nobody may want" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const from = "ci/fixtures/parquet/filtered_records_indexed.parquet";
+    try writeApart(io, a, from, tmp.dir, "x.parquet");
+    const path = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
+    if (!try leaveMemory(path)) return error.SkipZigTest;
+    // 16 row groups. The conditions are such that no footer and no dictionary settles them.
+    const Case = struct { sql: []const u8, least: usize, most: usize };
+    for ([_]Case{
+        .{ .sql = "SELECT sum(f) AS s FROM '{s}'", .least = 1, .most = 16 },
+        .{ .sql = "SELECT count(k) AS n, max(b) AS b FROM '{s}' WHERE f % 7 >= 0", .least = 2, .most = 48 },
+        // Only the filter's column.
+        .{ .sql = "SELECT count(k) AS n, max(b) AS b FROM '{s}' WHERE f % 7 = 9", .least = 1, .most = 16 },
+    }) |case| for ([_]usize{ 1, 3 }) |workers| {
+        errdefer std.debug.print("{s}, {d} workers\n", .{ case.sql, workers });
+        const sql = try std.mem.replaceOwned(u8, a, case.sql, "{s}", path);
+        const want = try answer(a, try std.mem.replaceOwned(u8, a, case.sql, "{s}", from), workers);
+        try t.expectEqualStrings(want, try answer(a, sql, workers));
+        _ = counts.take(.told_ahead);
+        // It is in memory now.
+        try t.expectEqualStrings(want, try answer(a, sql, workers));
+        try t.expectEqual(0, counts.take(.told_ahead));
+        try t.expect(try leaveMemory(path));
+        try t.expectEqualStrings(want, try answer(a, sql, workers));
+        const told = counts.take(.told_ahead);
+        errdefer std.debug.print("told of {d} chunks\n", .{told});
+        try t.expect(told >= case.least and told <= case.most);
+    };
+}
+
+test "spine read: what the kernel was told of is given back, whoever comes first" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var c: Coming = try .init(arena.allocator(), 6, 2);
+    try t.expect(!c.begin(0));
+    const look = c.look().?;
+    try t.expect(c.look() == null);
+    // As many as have begun, and no more.
+    try t.expectEqual(1, look.segment().?);
+    look.pass();
+    try t.expectEqual(null, look.segment());
+    look.done();
+    c.early[3].store(100, .monotonic);
+    c.ahead.store(100, .monotonic);
+    try t.expect(c.begin(3));
+    try t.expectEqual(0, c.ahead.load(.monotonic));
+    // The others are passed over, and four may be ahead.
+    const later = c.look().?;
+    defer later.done();
+    try t.expectEqual(4, later.segment().?);
+    try t.expectEqual(6, later.stop);
+    c.promising = 5;
+    later.done();
+    try t.expectEqual(5, c.look().?.stop);
+}

@@ -88,6 +88,13 @@ pub fn decides(plan: C.ReadPlan, id: C.ColumnId, passed: bool) bool {
     return !passed and std.mem.indexOfScalar(C.ColumnId, filter.reads, id) != null;
 }
 
+/// The same, or one of the plan's tests asks with it.
+pub fn decidesOrTests(plan: C.ReadPlan, id: C.ColumnId, passed: bool) bool {
+    if (decides(plan, id, passed)) return true;
+    for (plan.tests) |one| if (std.mem.indexOfScalar(C.ColumnId, one.columns, id) != null) return true;
+    return false;
+}
+
 /// Whether keys of column `id` that the plan waited for are matched here.
 fn awaited(plan: C.ReadPlan, id: C.ColumnId) bool {
     for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.column == id) {

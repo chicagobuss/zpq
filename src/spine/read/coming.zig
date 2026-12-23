@@ -1,0 +1,184 @@
+//! Tells the kernel which parts of a mapped file are read next. Otherwise a file that isn't in memory is read by one
+//! page fault after another: each worker waits for the disk by itself, and around each fault the kernel reads what
+//! nobody wants.
+//!
+//! A worker that begins a row group tells of its chunks, and then of those of the next ones, for all workers. What is
+//! told and not yet begun stays below what the disk takes at once. Chunks that are only wanted once a row passes the
+//! filter are told of when rows do, and ahead of time while that was so in the row group before. A file that is in
+//! memory costs one question for each chunk, and nobody looks ahead in it. All of it is advice: what isn't told of is
+//! read all the same.
+const std = @import("std");
+const builtin = @import("builtin");
+const parquet = @import("parquet.zig");
+const counts = @import("counts.zig");
+const fs = @import("host.zig").Fs;
+const kernel = @import("../../core/scan/read_ahead.zig");
+const system = @import("../../core/system.zig");
+
+const Coming = @This();
+const Count = std.atomic.Value(usize);
+
+pub const works = builtin.os.tag == .linux;
+
+/// Of each segment, how many bytes were told of before it began. One that has begun has none.
+early: []Count = &.{},
+/// The segment up to which all have begun or been passed over, and the next one to tell of.
+begun: Count = .init(0),
+next: usize = 0,
+/// Where in the file to go on with `next`, if there was no room for all of it.
+from: usize = 0,
+/// Told of, and not yet begun.
+ahead: Count = .init(0),
+workers: usize = 1,
+/// Nothing from here on is told of before a worker has come this far. See `C.Reader.promising`.
+promising: usize = std.math.maxInt(usize),
+/// Whether rows were left in most tiles of the row group that ended last.
+stays: std.atomic.Value(bool) = .init(false),
+/// One worker at a time looks ahead. The others go on with their own work.
+busy: std.atomic.Value(bool) = .init(false),
+/// What the disk says of itself: asked for with the first chunk that isn't in memory.
+disk: std.atomic.Value(u64) = .init(0),
+
+/// At most this many segments ahead for each worker, and no more than have begun: with a small LIMIT that is one.
+const reach = 2;
+
+pub fn init(a: std.mem.Allocator, segments: usize, workers: usize) !Coming {
+    if (!works) return .{};
+    const early = try a.alloc(Count, segments);
+    @memset(early, .init(0));
+    return .{ .early = early, .workers = workers };
+}
+
+/// Segment `n` begins: what was told of it no longer waits. Whether anything was.
+pub fn begin(c: *Coming, n: usize) bool {
+    if (!works) return false;
+    _ = c.begun.fetchMax(n + 1, .seq_cst);
+    return c.giveBack(n);
+}
+
+fn giveBack(c: *Coming, n: usize) bool {
+    const told = c.early[n].swap(0, .seq_cst);
+    if (told > 0) _ = c.ahead.fetchSub(told, .monotonic);
+    return told > 0;
+}
+
+/// The next segments, for one worker to tell of. Null while another does. `done` has to follow.
+pub fn look(c: *Coming) ?Look {
+    if (!works or c.busy.swap(true, .acquire)) return null;
+    const begun = c.begun.load(.monotonic);
+    if (c.next < begun) {
+        c.next = begun;
+        c.from = 0;
+    }
+    const stop = @min(c.early.len, begun + @min(begun, reach * c.workers));
+    return .{ .coming = c, .stop = if (begun <= c.promising) @min(stop, c.promising) else stop };
+}
+
+pub const Look = struct {
+    coming: *Coming,
+    stop: usize,
+
+    pub fn segment(l: Look) ?usize {
+        return if (l.coming.next < l.stop) l.coming.next else null;
+    }
+
+    pub fn pass(l: Look) void {
+        l.coming.next += 1;
+        l.coming.from = 0;
+    }
+
+    /// Tell of the segment. False if there is no room for all of it now.
+    pub fn tell(l: Look, file: fs.Mapped, spans: []const parquet.Span) bool {
+        if (!works) return false;
+        const c = l.coming;
+        const n = c.next;
+        // It may begin while it is told of. Whichever comes second gives its bytes back.
+        defer if (c.begun.load(.seq_cst) > n) {
+            _ = c.giveBack(n);
+        };
+        const all = c.stays.load(.monotonic);
+        for (spans) |span| {
+            if (!span.decides and !all) continue;
+            const end = span.start + span.len;
+            if (end <= c.from) continue;
+            const start = @max(span.start, c.from);
+            if (here(file, start, end)) continue;
+            const until = c.chunk(file, start, end, &c.early[n]);
+            if (until < end) {
+                c.from = until;
+                return false;
+            }
+        }
+        l.pass();
+        return true;
+    }
+
+    pub fn done(l: Look) void {
+        l.coming.busy.store(false, .release);
+    }
+};
+
+/// Tell of a segment that a worker is in: of the chunks that decide which rows are wanted, or of the others.
+/// Whether one of them wasn't in memory.
+pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: bool) bool {
+    if (!works) return false;
+    var missing = false;
+    for (spans) |span| if (span.decides == decide) {
+        const end = span.start + span.len;
+        if (here(file, span.start, end)) continue;
+        missing = true;
+        _ = c.chunk(file, span.start, end, null);
+    };
+    return missing;
+}
+
+fn here(file: fs.Mapped, start: usize, stop: usize) bool {
+    const page = std.heap.pageSize();
+    const at = std.mem.alignBackward(usize, start, page);
+    const end = std.mem.alignForward(usize, stop, page);
+    return kernel.cached(file.fd orelse -1, at, @intFromPtr(file.bytes.ptr) + at, end - at, page);
+}
+
+/// Up to where in the file it was told of. With `early` only as far as there is room.
+fn chunk(c: *Coming, file: fs.Mapped, start: usize, stop: usize, early: ?*Count) usize {
+    const page = std.heap.pageSize();
+    const fd: i32 = file.fd orelse -1;
+    var at = std.mem.alignBackward(usize, start, page);
+    const end = std.mem.alignForward(usize, stop, page);
+    const base = @intFromPtr(file.bytes.ptr);
+    counts.add(.told_ahead);
+    const block, const window = c.limits(file);
+    while (at < end) {
+        const n = @min(block, end - at);
+        if (early) |own| {
+            if (c.ahead.load(.monotonic) + n > window) return at;
+            _ = c.ahead.fetchAdd(n, .monotonic);
+            _ = own.fetchAdd(n, .seq_cst);
+        }
+        kernel.willNeed(fd, at, base + at, n);
+        at += n;
+    }
+    return stop;
+}
+
+/// The most that the kernel reads for one call, and how much may wait: what the disk takes at once, and no more than a
+/// quarter of the memory there is, or it would push out what nobody has read yet. For all files as for the first.
+fn limits(c: *Coming, file: fs.Mapped) struct { usize, usize } {
+    const Both = packed struct(u64) { block: u32, window: u32 }; // in units of 4 KiB
+    const known: Both = @bitCast(c.disk.load(.monotonic));
+    if (known.block > 0) return .{ @as(usize, known.block) << 12, @as(usize, known.window) << 12 };
+    var block: usize = fs.default_read_ahead;
+    var window: usize = system.discoverAvailableMemory(null) / 4;
+    if (fs.deviceOf(file.fd, "")) |both| {
+        const dev: [2]u32 = .{ @intCast(both >> 32), @truncate(both) };
+        block = fs.deviceReadAhead(dev);
+        if (fs.deviceQueueBytes(dev)) |queue| window = @min(window, @max(queue, block));
+    }
+    block = std.mem.alignForward(usize, block, std.heap.pageSize());
+    const found: Both = .{
+        .block = std.math.lossyCast(u32, block >> 12),
+        .window = std.math.lossyCast(u32, window >> 12),
+    };
+    c.disk.store(@bitCast(found), .monotonic);
+    return .{ block, window };
+}

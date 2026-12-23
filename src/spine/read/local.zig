@@ -14,6 +14,7 @@ const snapshot = @import("snapshot.zig");
 const counts = @import("counts.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
+const Coming = @import("coming.zig");
 const Arena = std.heap.ArenaAllocator;
 
 // Capture the identity of the mapping itself. Encoding fields as words avoids
@@ -108,7 +109,14 @@ const Worker = struct {
     tiles: tiles.Tiles,
     /// Between segments, or through with one.
     idle: bool = true,
+    /// Its tiles so far, those with rows left, and whether the kernel knows of all chunks.
+    seen: usize = 0,
+    left: usize = 0,
+    told: bool = false,
 
+    fn mostStay(w: *const Worker) bool {
+        return 2 * w.left >= w.seen;
+    }
     fn letGo(w: *Worker) void {
         w.scratch.clear();
         w.tiles.close();
@@ -130,6 +138,7 @@ const Local = struct {
     /// If it goes best first.
     visits: ?best.Visits = null,
     lent: C.Lent,
+    coming: Coming = .{},
     closed: std.atomic.Value(bool) = .init(false),
 
     fn get(ctx: *anyopaque) *Local {
@@ -174,7 +183,45 @@ const Local = struct {
         w.from = 0;
         w.len = 0;
         w.idle = false;
+        w.seen = 0;
+        w.left = 0;
+        // Looking ahead costs the next row groups' footer entries, so it takes a sign that they aren't in memory.
+        var cold = r.coming.begin(n);
+        if (p.csv == null and p.file.backing == .mapped) {
+            const file = p.file.backing.mapped;
+            w.told = r.coming.stays.load(.monotonic);
+            if (!p.nothing) {
+                if (r.coming.now(file, w.group.spans, true)) cold = true;
+                if (w.told and r.coming.now(file, w.group.spans, false)) cold = true;
+            }
+            if (cold) r.tellAhead(w);
+        } else w.told = true;
         return true;
+    }
+    fn tellAhead(r: *Local, w: *Worker) void {
+        const look = r.coming.look() orelse return;
+        defer look.done();
+        defer w.scratch.clear();
+        while (look.segment()) |n| {
+            const p = &r.pieces[n];
+            if (p.nothing or p.csv != null or p.file.backing != .mapped) {
+                look.pass();
+                continue;
+            }
+            w.scratch.clear();
+            const file = p.file.backing.mapped;
+            // Whoever reads it says what is the matter with it.
+            const g = p.file.footer.group(w.scratch.allocator(), p.at, p.n, file.bytes.len, r.plan) catch return;
+            if (!look.tell(file, g.spans)) return;
+        }
+    }
+    /// Rows are left in most tiles, so the chunks that are only wanted then are read to their end.
+    fn count(r: *Local, w: *Worker, next_is: C.Next) void {
+        w.seen += 1;
+        w.left += @intFromBool(next_is == .offer);
+        if (w.told or w.left < 2 or !w.mostStay()) return;
+        w.told = true;
+        _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, false);
     }
     fn goOn(r: *Local, w: *Worker, fb: C.Feedback) !?C.Next {
         w.scratch.clear();
@@ -184,6 +231,7 @@ const Local = struct {
         const file = w.piece.file;
         const over = fb.stop or r.closed.load(.acquire) or w.from == w.segment.rows;
         if (over) {
+            if (w.seen > 0) r.coming.stays.store(w.mostStay(), .monotonic);
             w.letGo();
             return null;
         }
@@ -192,6 +240,7 @@ const Local = struct {
         // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
         if (step.next == .passed) try file.backing.intact(file.path);
         w.len = step.rows;
+        r.count(w, step.next);
         return step.next;
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
@@ -332,6 +381,8 @@ pub fn open(
             r.visits = visits;
         }
     };
+    r.coming = try .init(a, total, workers);
+    if (r.visits) |visits| r.coming.promising = visits.promising orelse r.coming.promising;
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),

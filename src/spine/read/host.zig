@@ -65,6 +65,7 @@ pub const Fs = if (has_host) @import("../../local_fs.zig") else struct {
     pub const Mapped = struct {
         bytes: []const u8,
         stamp: Stamp = .{},
+        fd: ?i32 = null,
         pub fn intact(_: Mapped, _: []const u8) !void {}
         pub fn unmap(_: Mapped) void {}
     };

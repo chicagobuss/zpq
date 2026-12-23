@@ -33,10 +33,18 @@ const by_two: c.Step = .{ .relation = 0, .inputs = &.{}, .schema = schema, .op =
 const Row = struct { name: ?u8, size: ?f64, v: ?i64, d: f64, kept: bool };
 const names = [_]c.Text{ "", "a", "b", "ab", "long enough not to be short" };
 
+fn wordCount(n: usize) usize {
+    return (n + 63) / 64;
+}
+
+fn setBit(bits: []u64, i: usize) void {
+    bits[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+}
+
 /// Some rows as one tile, with a dictionary of their own for the names. The bytes are gone once `scratch` is.
 fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u64) !c.Tile {
     const n = input.len;
-    const words = rows.wordCount(n);
+    const words = wordCount(n);
     const codes = try scratch.alloc(u32, n);
     const sizes = try scratch.alloc(f64, n);
     const v = try scratch.alloc(i64, n);
@@ -53,7 +61,7 @@ fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u
         v[i] = row.v orelse -1;
         d[i] = row.d;
         for ([_]bool{ row.name != null, row.size != null, row.v != null, row.kept }, 0..) |set, k|
-            if (set) rows.setBit(valid[k * words ..][0..words], i);
+            if (set) setBit(valid[k * words ..][0..words], i);
     }
     const columns = try scratch.dupe(c.Column, &.{
         .{ .valid = valid[0..words], .data = .{ .dictionary = .{ .values = .{ .text = values }, .codes = codes } } },
@@ -170,7 +178,7 @@ fn asKey(x: f64) f64 {
 
 /// Not only equal: the same bits.
 fn expectValue(want: ?rows.Value, from: c.Column, i: usize) !void {
-    const got = rows.valueAt(from, i);
+    const got = rows.value(from, i);
     try t.expectEqual(want == null, got == null);
     if (want) |value| switch (value) {
         .text => |text| try t.expectEqualStrings(text, got.?.text),
@@ -250,9 +258,9 @@ fn countIn(store: c.Store, segment: u64, texts: []const c.Text, counts: []const 
     for (counts, 0..) |n, code| try codes.appendNTimes(a, @intCast(code), n);
     const present = codes.items.len;
     try codes.appendNTimes(a, 0, nulls);
-    const valid = try a.alloc(u64, rows.wordCount(codes.items.len));
+    const valid = try a.alloc(u64, wordCount(codes.items.len));
     @memset(valid, 0);
-    for (0..present) |i| rows.setBit(valid, i);
+    for (0..present) |i| setBit(valid, i);
     const names_of: c.Column = .{
         .valid = valid,
         .data = .{ .dictionary = .{ .values = .{ .text = texts }, .codes = codes.items } },
@@ -312,7 +320,7 @@ test "candidates need a dictionary that names each text once, and count NULL as 
     const got = try table.gather(table.ctx, &.{ 0, 1, 2 }, .{ .allocator = arena.allocator(), .bytes = 0 });
     try t.expectEqual(3, table.len);
     for (0..3) |i| {
-        const key = rows.valueAt(got.columns[0], i);
+        const key = rows.value(got.columns[0], i);
         const want: i64 = if (key) |text| (if (text.text.len == 0) 3 else 1) else 6;
         try expectValue(.{ .int = want }, got.columns[1], i);
     }

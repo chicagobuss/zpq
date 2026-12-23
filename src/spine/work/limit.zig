@@ -60,7 +60,7 @@ pub const LimitStore = struct {
             if (s.left > 0 and input.len > 0) {
                 const seg = try s.segmentAt(input.segment);
                 if (seg.rows == null) seg.rows = try rows.RowSet.initSchema(s.allocator, s.schema);
-                _ = try seg.rows.?.appendKept(input);
+                _ = try seg.rows.?.append(input);
             }
             return s.handOut(w);
         }
@@ -115,13 +115,11 @@ pub const LimitStore = struct {
                 }
                 const avail = n_rows - seg.sent;
                 const take = @min(@min(avail, s.left), tile_rows);
-                var idx_buf: [tile_rows]usize = undefined;
-                for (0..take) |i| idx_buf[i] = seg.sent + i;
                 _ = w.emit_arena.reset(.retain_capacity);
-                const out_tile = try rows.gatherSome(
+                const out_tile = try rows.gather(
                     w.emit_arena.allocator(),
                     .{ .set = &seg.rows.? },
-                    idx_buf[0..take],
+                    .{ .range = .{ .start = seg.sent, .len = take } },
                     .{ .segment = s.head, .first = seg.sent, .copy_text = true },
                 );
                 seg.sent += take;

@@ -79,14 +79,14 @@ const ComputedCol = struct {
 
 fn samePart(kt: *const rows.RowSet, a: usize, b: usize, n_part: usize) bool {
     for (0..n_part) |ci| {
-        if (kt.compareCol(ci, a, b, false, true) != .eq) return false;
+        if (rows.order(kt.value(ci, a), kt.value(ci, b), false, true) != .eq) return false;
     }
     return true;
 }
 
 fn sameOrder(kt: *const rows.RowSet, a: usize, b: usize, n_part: usize, order: []const C.SortKey) bool {
     for (order, 0..) |sk, oi| {
-        if (kt.compareCol(n_part + oi, a, b, sk.direction == .desc, sk.nulls == .first) != .eq) {
+        if (rows.order(kt.value(n_part + oi, a), kt.value(n_part + oi, b), sk.direction == .desc, sk.nulls == .first) != .eq) {
             return false;
         }
     }
@@ -108,7 +108,8 @@ fn materializeWithWindows(
         const take = @min(tile_rows, order.len - off);
         const slice = order[off .. off + take];
         const cols = try arena.alloc(C.Column, in_cols + computed.len);
-        try rows.gatherColumnsSome(arena, .{ .set = tbl }, slice, cols[0..in_cols], true);
+        const gathered = try rows.gather(arena, .{ .set = tbl }, .{ .rows = slice }, .{ .copy_text = true });
+        @memcpy(cols[0..in_cols], gathered.columns);
         for (computed, 0..) |wc, wi| {
             cols[in_cols + wi] = try wc.gatherColumn(arena, slice);
         }
@@ -168,10 +169,10 @@ pub const WindowStore = struct {
 
             const prev_len = w.rows.len;
             const prev_bytes = w.rows.text_bytes.items.len;
-            _ = try w.rows.appendKept(input);
+            _ = try w.rows.append(input);
             if (w.evals) |*et| {
                 errdefer w.rows.rollback(prev_len, prev_bytes);
-                _ = try et.appendKeptCols(eval_cols, input.keep, input.len, input.segment, input.first);
+                _ = try et.appendCols(eval_cols, input);
             }
             return .{};
         }
@@ -226,11 +227,11 @@ pub const WindowStore = struct {
                 const rb = c.perm[j];
                 if (c.evals) |et| {
                     for (0..c.n_part) |pi| {
-                        const o = et.compareCol(pi, ra, rb, false, true);
+                        const o = rows.order(et.value(pi, ra), et.value(pi, rb), false, true);
                         if (o != .eq) return o == .lt;
                     }
                     for (c.order, 0..) |sk, oi| {
-                        const o = et.compareCol(c.n_part + oi, ra, rb, sk.direction == .desc, sk.nulls == .first);
+                        const o = rows.order(et.value(c.n_part + oi, ra), et.value(c.n_part + oi, rb), sk.direction == .desc, sk.nulls == .first);
                         if (o != .eq) return o == .lt;
                     }
                 }
@@ -288,13 +289,12 @@ pub const WindowStore = struct {
                         const col_idx = n_part + n_ord + sum_arg_idx;
                         sum_arg_idx += 1;
                         const ce = &combined_evals.?;
-                        const col = &ce.cols[col_idx];
                         switch (dst.ty) {
                             .int => {
                                 var total: i128 = 0;
                                 var present: usize = 0;
-                                for (part) |r| if (ce.isValidAt(col_idx, r)) {
-                                    total += col.data.int.items[r];
+                                for (part) |r| if (ce.value(col_idx, r)) |v| {
+                                    total += v.int;
                                     present += 1;
                                 };
                                 const fits = std.math.cast(i64, total);
@@ -307,10 +307,10 @@ pub const WindowStore = struct {
                             .double => {
                                 var total: f64 = 0;
                                 var present: usize = 0;
-                                for (part) |r| if (ce.isValidAt(col_idx, r)) {
-                                    total += switch (col.data) {
-                                        .double => |l| l.items[r],
-                                        .int => |l| @floatFromInt(l.items[r]),
+                                for (part) |r| if (ce.value(col_idx, r)) |v| {
+                                    total += switch (v) {
+                                        .double => |d| d,
+                                        .int => |x| @floatFromInt(x),
                                         else => return error.UnsupportedWindowType,
                                     };
                                     present += 1;
@@ -474,7 +474,7 @@ fn runWindowQ7Scenario(a: Allocator) !void {
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[0]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[1]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[2]);
-    try std.testing.expect(!rows.isValid(t.columns[3].valid, 3));
+    try std.testing.expect(!rows.valid(t.columns[3].valid, 3));
     try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[4]);
     try std.testing.expectEqual(@as(i64, 400), t.columns[3].data.int[6]);
     try std.testing.expectEqualSlices(i64, &.{ 1, 1, 3, 1, 1, 1, 3 }, t.columns[4].data.int);

@@ -61,15 +61,15 @@ const Candidates = struct {
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             try seen.ensureTotalCapacity(a, @intCast(hashes.len));
             for (hashes, 0..) |*hash, code| {
-                hash.* = rows.hashKey(&texts, code);
+                hash.* = rows.hash(.{ .columns = &texts }, code, .equal).?;
                 if (seen.getOrPutAssumeCapacity(hash.*).found_existing) return no_proof;
             }
 
             const counts = try a.alloc(u64, hashes.len);
             @memset(counts, 0);
             var nulls: u64 = 0;
-            for (0..input.len) |row| if (rows.isKept(input.keep, row)) {
-                if (rows.isValid(key.valid, row)) counts[key.data.dictionary.codes[row]] += 1 else nulls += 1;
+            for (0..input.len) |row| if (rows.valid(input.keep, row)) {
+                if (rows.valid(key.valid, row)) counts[key.data.dictionary.codes[row]] += 1 else nulls += 1;
             };
 
             const order = try a.alloc(u32, counts.len);
@@ -84,7 +84,7 @@ const Candidates = struct {
             if (room < order.len) w.missed += counts[order[room]];
             if (nulls > 0) {
                 const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .text = &.{""} } }};
-                try w.keep(.{ .columns = &absent }, 0, rows.hashKey(&absent, 0), nulls, at);
+                try w.keep(.{ .columns = &absent }, 0, rows.hash(.{ .columns = &absent }, 0, .equal).?, nulls, at);
             }
             return .{};
         }

@@ -31,7 +31,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     // Without keys there is one group, even over no rows at all.
     if (plan.keys.len == 0) {
         const nothing: rows.Source = .{ .columns = &.{} };
-        _ = try s.workers[0].own.find(nothing, 0, rows.hashKey(&.{}, 0), .{ .segment = 0, .row = 0 });
+        _ = try s.workers[0].own.find(nothing, 0, rows.hash(nothing, 0, .equal).?, .{ .segment = 0, .row = 0 });
     }
     return stage.store(Group, s);
 }
@@ -64,9 +64,10 @@ const Group = struct {
             const lanes = try a.alloc(u32, input.len);
             const groups = try a.alloc(u32, input.len);
             var n: usize = 0;
-            for (0..input.len) |row| if (rows.isKept(input.keep, row)) {
+            const source: rows.Source = .{ .columns = keys };
+            for (0..input.len) |row| if (rows.valid(input.keep, row)) {
                 lanes[n] = @intCast(row);
-                groups[n] = try w.own.find(.{ .columns = keys }, row, rows.hashKey(keys, row), try input.position(row));
+                groups[n] = try w.own.find(source, row, rows.hash(source, row, .equal).?, try input.position(row));
                 n += 1;
             };
             for (s.plan.calls, w.own.totals) |call, *totals| {

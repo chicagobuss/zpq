@@ -70,7 +70,7 @@ const Cells = struct {
         const part = &cells.parts.list[place.part];
         const keys = part.keys.cols.len;
         return if (cells.column < keys)
-            part.keys.valueAt(cells.column, place.group)
+            part.keys.value(cells.column, place.group)
         else
             part.totals[cells.column - keys].at(place.group);
     }
@@ -166,9 +166,7 @@ pub const Part = struct {
     }
 
     fn has(part: *const Part, group: usize, source: rows.Source, row: usize) bool {
-        for (0..part.keys.cols.len) |i|
-            if (!rows.equalOpt(part.keys.valueAt(i, group), source.valueAt(i, row))) return false;
-        return true;
+        return rows.equal(.{ .set = &part.keys }, group, source, row, .equal);
     }
 
     fn grow(part: *Part) !void {
@@ -218,7 +216,7 @@ pub const Totals = struct {
             return;
         };
         for (groups, lanes) |group, lane| {
-            const value = rows.valueAt(column, lane) orelse continue;
+            const value = rows.value(column, lane) orelse continue;
             t.seen.items[group] += 1;
             switch (t.is) {
                 .count => {},

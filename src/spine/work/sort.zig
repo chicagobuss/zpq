@@ -39,7 +39,7 @@ pub const SortStore = struct {
             const s = w.parent;
 
             if (s.plan.keys.len == 0) {
-                _ = try w.rows.appendKept(input);
+                _ = try w.rows.append(input);
                 return .{};
             }
 
@@ -55,9 +55,9 @@ pub const SortStore = struct {
 
             const prev_len = w.rows.len;
             const prev_bytes = w.rows.text_bytes.items.len;
-            _ = try w.rows.appendKept(input);
+            _ = try w.rows.append(input);
             errdefer w.rows.rollback(prev_len, prev_bytes);
-            _ = try w.keys.?.appendKeptCols(eval_cols, input.keep, input.len, input.segment, input.first);
+            _ = try w.keys.?.appendCols(eval_cols, input);
             return .{};
         }
     };
@@ -106,7 +106,7 @@ pub const SortStore = struct {
                 const rb = c.idx[j];
                 if (c.keys) |kt| {
                     for (c.spec, 0..) |sk, ki| {
-                        const o = kt.compareCol(ki, ra, rb, sk.direction == .desc, sk.nulls == .first);
+                        const o = rows.order(kt.value(ki, ra), kt.value(ki, rb), sk.direction == .desc, sk.nulls == .first);
                         if (o != .eq) return o == .lt;
                     }
                 }
@@ -125,13 +125,21 @@ pub const SortStore = struct {
 
         const start_i = @min(self.plan.offset, idx.len);
         const end_i = if (self.plan.limit) |lim| @min(idx.len, start_i +| lim) else idx.len;
-        self.sealed_tiles = try rows.gatherTiles(
-            self.out_arena.allocator(),
-            .{ .set = &combined_rows },
-            idx[start_i..end_i],
-            tile_rows,
-            true,
-        );
+        const selected = idx[start_i..end_i];
+        const n_tiles = (selected.len + tile_rows - 1) / tile_rows;
+        const tiles = try self.out_arena.allocator().alloc(C.Tile, n_tiles);
+        var off: usize = 0;
+        for (tiles) |*tile| {
+            const take = @min(tile_rows, selected.len - off);
+            tile.* = try rows.gather(
+                self.out_arena.allocator(),
+                .{ .set = &combined_rows },
+                .{ .rows = selected[off..][0..take] },
+                .{ .segment = 0, .first = off, .copy_text = true },
+            );
+            off += take;
+        }
+        self.sealed_tiles = tiles;
         return .{ .sealed = .{ .rows = .{ .tiles = self.sealed_tiles } } };
     }
 
@@ -278,7 +286,7 @@ fn runSortScenario(a: Allocator) !void {
     try std.testing.expectEqual(@as(usize, 5), t.len);
     try std.testing.expectEqualSlices(i64, &.{ 20, 10, 10, 10, 10 }, t.columns[0].data.int);
     try std.testing.expectEqualStrings("gamma", t.columns[1].data.text[0]);
-    try std.testing.expect(!rows.isValid(t.columns[1].valid, 1));
+    try std.testing.expect(!rows.valid(t.columns[1].valid, 1));
     try std.testing.expectEqualStrings("alpha", t.columns[1].data.text[2]);
     try std.testing.expectEqualStrings("beta", t.columns[1].data.text[3]);
     try std.testing.expectEqualStrings("beta", t.columns[1].data.text[4]);

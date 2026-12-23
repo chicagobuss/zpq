@@ -32,12 +32,15 @@ const Select = struct {
             var out = input;
             if (s.plan.filter) |filter| {
                 const passes = try s.evaluator.eval(filter, input, lease);
-                const keep = try lease.allocator.alloc(u64, rows.wordCount(input.len));
+                const keep = try lease.allocator.alloc(u64, (input.len + 63) / 64);
                 @memset(keep, 0);
                 var any = false;
-                for (0..input.len) |row| if (rows.isKept(input.keep, row) and try rows.boolAt(passes, row)) {
-                    rows.setBit(keep, row);
-                    any = true;
+                if (rows.columnType(passes) != .boolean) return error.ExpectedBooleanColumn;
+                for (0..input.len) |row| if (rows.valid(input.keep, row)) {
+                    if (rows.value(passes, row)) |v| if (v.boolean) {
+                        keep[row >> 6] |= @as(u64, 1) << @truncate(row);
+                        any = true;
+                    };
                 };
                 if (!any) return .{};
                 out.keep = keep;

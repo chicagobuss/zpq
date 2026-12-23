@@ -18,6 +18,18 @@ comptime {
     _ = @as(C.Start, startProbe);
 }
 
+fn hasKept(t: C.Tile) bool {
+    if (t.keep.len == 0) return t.len > 0;
+    for (0..t.len) |r| if (R.valid(t.keep, r)) return true;
+    return false;
+}
+
+fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
+    if (R.columnType(col) != .boolean) return error.ExpectedBooleanColumn;
+    const v = R.value(col, row) orelse return false;
+    return v.boolean;
+}
+
 // ---------------------------------------------------------------------------
 // Build step
 // ---------------------------------------------------------------------------
@@ -58,7 +70,7 @@ const BuildStore = struct {
             for (t.columns, store.schema) |col, field| {
                 if (R.columnType(col) != field.ty) return error.SchemaMismatch;
             }
-            if (R.countKept(t) == 0) return .{};
+            if (!hasKept(t)) return .{};
 
             _ = w.eval_arena.reset(.retain_capacity);
             const scratch: C.Lease = .{
@@ -75,9 +87,9 @@ const BuildStore = struct {
 
             const prev_len = w.payload.len;
             const prev_bytes = w.payload.text_bytes.items.len;
-            _ = try w.payload.appendKept(t);
+            _ = try w.payload.append(t);
             errdefer w.payload.rollback(prev_len, prev_bytes);
-            _ = w.keys.?.appendKeptCols(key_cols, t.keep, t.len, t.segment, t.first) catch |err| {
+            _ = w.keys.?.appendCols(key_cols, t) catch |err| {
                 return if (err == error.SchemaMismatch) error.KeyTypeMismatch else err;
             };
             return .{};
@@ -386,8 +398,10 @@ const ProbeStore = struct {
             }
             _ = w.eval_arena.reset(.retain_capacity);
             const a = w.eval_arena.allocator();
-            try R.gatherColumnsSome(a, .{ .columns = t.columns }, w.cand_probe[0..n], w.cand_cols[0..p_len], false);
-            try R.gatherColumnsSome(a, .{ .columns = store.index.payload_tile.columns }, w.cand_build[0..n], w.cand_cols[p_len..], false);
+            const pt = try R.gather(a, .{ .columns = t.columns }, .{ .rows = w.cand_probe[0..n] }, .{ .copy_text = false });
+            const bt = try R.gather(a, .{ .columns = store.index.payload_tile.columns }, .{ .rows = w.cand_build[0..n] }, .{ .copy_text = false });
+            @memcpy(w.cand_cols[0..p_len], pt.columns);
+            @memcpy(w.cand_cols[p_len..], bt.columns);
             const cand_tile: C.Tile = .{ .columns = w.cand_cols, .len = n, .segment = t.segment };
             return store.evaluator.eval(store.plan.residual.?, cand_tile, .{
                 .allocator = a,
@@ -404,7 +418,7 @@ const ProbeStore = struct {
                 const take_n = @min(w.store.out_cap, candidates.len - m);
                 const mask = try w.evalResidualBatch(t, p_row, candidates[m..][0..take_n]);
                 for (0..take_n) |bi| {
-                    if (try R.boolAt(mask, bi)) return true;
+                    if (try residualTrue(mask, bi)) return true;
                 }
                 m += take_n;
             }
@@ -418,7 +432,7 @@ const ProbeStore = struct {
             const store = w.store;
             const index = store.index;
             if (store.table.build_empty) return false;
-            if (!store.table.build_has_null and R.hashKeyNonNull(w.probe_key_cols, p_row) != null) {
+            if (!store.table.build_has_null and R.hash(.{ .columns = w.probe_key_cols }, p_row, .distinct) != null) {
                 return w.hasPassingMatch(t, p_row, index.findMatches(w.probe_key_cols, p_row));
             }
             if (store.plan.residual == null and store.plan.keys.len == 1 and store.table.build_has_null) {
@@ -453,9 +467,11 @@ const ProbeStore = struct {
             _ = w.out_arena.reset(.retain_capacity);
             const a = w.out_arena.allocator();
             const p_len = store.probe_col_count;
-            try R.gatherColumns(a, .{ .columns = t.columns }, w.out_probe[0..out_len], w.out_cols[0..p_len], false);
+            const pt = try R.gather(a, .{ .columns = t.columns }, .{ .opt = w.out_probe[0..out_len] }, .{ .copy_text = false });
+            @memcpy(w.out_cols[0..p_len], pt.columns);
             if (store.out_schema.len > p_len) {
-                try R.gatherColumns(a, .{ .columns = store.index.payload_tile.columns }, w.out_build[0..out_len], w.out_cols[p_len..], false);
+                const bt = try R.gather(a, .{ .columns = store.index.payload_tile.columns }, .{ .opt = w.out_build[0..out_len] }, .{ .copy_text = false });
+                @memcpy(w.out_cols[p_len..], bt.columns);
             }
             const first = w.out_ordinal;
             w.out_ordinal = try std.math.add(u64, w.out_ordinal, out_len);
@@ -492,7 +508,7 @@ const ProbeStore = struct {
             var out_len: usize = 0;
 
             while (w.probe_row < t.len) {
-                if (!R.isKept(t.keep, w.probe_row)) {
+                if (!R.valid(t.keep, w.probe_row)) {
                     w.advanceRow();
                     continue;
                 }
@@ -517,7 +533,7 @@ const ProbeStore = struct {
                             } else {
                                 const mask = try w.evalResidualBatch(t, p_row, batch);
                                 for (batch, 0..) |br, bi| {
-                                    if (try R.boolAt(mask, bi)) {
+                                    if (try residualTrue(mask, bi)) {
                                         w.matched_any = true;
                                         w.out_probe[out_len] = p_row;
                                         w.out_build[out_len] = br;
@@ -728,13 +744,13 @@ const TestEval = struct {
             const ci = id - 100;
             const src = tile.columns[ci];
             const out = try scratch.allocator.alloc(i64, tile.len);
-            const valid_bits = try scratch.allocator.alloc(u64, R.wordCount(tile.len));
+            const valid_bits = try scratch.allocator.alloc(u64, (tile.len + 63) / 64);
             @memset(valid_bits, 0);
             var has_null = false;
             for (0..tile.len) |r| {
-                if (!R.isKept(tile.keep, r)) continue;
-                if (R.valueAt(src, r)) |v| {
-                    R.setBit(valid_bits, r);
+                if (!R.valid(tile.keep, r)) continue;
+                if (R.value(src, r)) |v| {
+                    valid_bits[r >> 6] |= @as(u64, 1) << @truncate(r);
                     out[r] = v.int + 1;
                 } else {
                     has_null = true;
@@ -745,8 +761,8 @@ const TestEval = struct {
         }
         const out = try scratch.allocator.alloc(bool, tile.len);
         for (0..tile.len) |r| {
-            const a = R.valueAt(tile.columns[1], r);
-            const b = R.valueAt(tile.columns[3], r);
+            const a = R.value(tile.columns[1], r);
+            const b = R.value(tile.columns[3], r);
             out[r] = switch (id) {
                 200 => if (a != null and b != null) a.?.int < b.?.int else false,
                 201 => if (a != null and b != null) a.?.int == b.?.int else false,
@@ -768,10 +784,10 @@ const TestEval = struct {
 
 fn driveWorkerTile(w: C.Worker, tile: C.Tile, out: *R.RowSet) !C.Feedback {
     var reply = try w.take(w.ctx, .{ .tile = tile });
-    if (reply.output) |o| _ = try out.appendKept(o.tile);
+    if (reply.output) |o| _ = try out.append(o.tile);
     while (reply.flow == .more) {
         reply = try w.resumeWork(w.ctx);
-        if (reply.output) |o| _ = try out.appendKept(o.tile);
+        if (reply.output) |o| _ = try out.append(o.tile);
     }
     return switch (reply.flow) {
         .next => |fb| fb,
@@ -800,12 +816,12 @@ fn expectRowSetsEqual(alloc: Allocator, a: *const R.RowSet, b: *const R.RowSet) 
     defer alloc.free(pa);
     const pb = try sortedPerm(alloc, b);
     defer alloc.free(pb);
+    const sa: R.Source = .{ .set = a };
+    const sb: R.Source = .{ .set = b };
     for (pa, pb) |ia, ib| {
         try std.testing.expectEqual(a.positions.items[ia].segment, b.positions.items[ib].segment);
         try std.testing.expectEqual(a.positions.items[ia].row, b.positions.items[ib].row);
-        for (0..a.cols.len) |ci| {
-            try std.testing.expect(R.equalOpt(a.valueAt(ci, ia), b.valueAt(ci, ib)));
-        }
+        try std.testing.expect(R.equal(sa, ia, sb, ib, .equal));
     }
 }
 
@@ -1065,9 +1081,9 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
             try t.expectEqual(@as(u64, 7), out.positions.items[i].segment);
             try t.expectEqual(@as(u64, i), out.positions.items[i].row);
             if (wv) |v| {
-                try t.expectEqual(v, out.valueAt(3, i).?.int);
+                try t.expectEqual(v, out.value(3, i).?.int);
             } else {
-                try t.expect(out.valueAt(2, i) == null and out.valueAt(3, i) == null);
+                try t.expect(out.value(2, i) == null and out.value(3, i) == null);
             }
         }
     }
@@ -1089,7 +1105,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         for (want_bv, 0..) |wv, i| {
             try t.expectEqual(@as(u64, 7), out.positions.items[i].segment);
             try t.expectEqual(@as(u64, i), out.positions.items[i].row);
-            if (wv) |v| try t.expectEqual(v, out.valueAt(3, i).?.int) else try t.expect(out.valueAt(3, i) == null);
+            if (wv) |v| try t.expectEqual(v, out.value(3, i).?.int) else try t.expect(out.value(3, i) == null);
         }
     }
 
@@ -1109,7 +1125,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         try t.expectEqual(want_bv.len, out.len);
         for (want_bv, 0..) |wv, i| {
             try t.expectEqual(@as(u64, i), out.positions.items[i].row);
-            if (wv) |v| try t.expectEqual(v, out.valueAt(3, i).?.int) else try t.expect(out.valueAt(3, i) == null);
+            if (wv) |v| try t.expectEqual(v, out.value(3, i).?.int) else try t.expect(out.value(3, i) == null);
         }
     }
 
@@ -1130,7 +1146,7 @@ test "query 5: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals,
         try t.expectEqual(@as(usize, 4), out.len);
         for (0..4) |i| {
             try t.expectEqual(@as(u64, i), out.positions.items[i].row);
-            try t.expect(out.valueAt(2, i) == null and out.valueAt(3, i) == null);
+            try t.expect(out.value(2, i) == null and out.value(3, i) == null);
         }
     }
 }
@@ -1270,7 +1286,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             defer out.deinit();
             _ = try driveWorkerTile(ps.worker(ps.ctx, 0), probe_tile, &out);
             try t.expectEqual(tc.want.len, out.len);
-            for (tc.want, 0..) |wv, i| try t.expectEqual(wv, out.valueAt(1, i).?.int);
+            for (tc.want, 0..) |wv, i| try t.expectEqual(wv, out.value(1, i).?.int);
         }
         const fb_ni = feedbackFor(.{ .build = 0, .keys = &.{0}, .kind = .not_in }, jt);
         try t.expect(!fb_ni.stop and !fb_ni.keep_null);
@@ -1322,7 +1338,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             },
         }, &out);
         try t.expectEqual(@as(usize, 1), out.len);
-        try t.expectEqualStrings("z", out.textAt(1, 0));
+        try t.expectEqualStrings("z", out.value(1, 0).?.text);
     }
 
     {
@@ -1396,7 +1412,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             }},
         }, &out);
         try t.expectEqual(@as(usize, 1), out.len);
-        try t.expectEqualStrings("ok", out.textAt(0, 0));
+        try t.expectEqualStrings("ok", out.value(0, 0).?.text);
     }
 
     {

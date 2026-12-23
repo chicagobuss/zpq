@@ -82,12 +82,12 @@ pub const JoinIndex = struct {
         errdefer idx.arena.deinit();
 
         const a = idx.arena.allocator();
-        idx.payload_tile = try R.gatherSome(a, .{ .set = payload }, perm, .{ .copy_text = true });
+        idx.payload_tile = try R.gather(a, .{ .set = payload }, .{ .rows = perm }, .{});
         idx.tile_storage = .{idx.payload_tile};
         if (row_count == 0) return .{ .ok = idx };
 
         const kset = keys orelse return error.KeyCountMismatch;
-        idx.key_tile = try R.gatherSome(a, .{ .set = kset }, perm, .{ .copy_text = true });
+        idx.key_tile = try R.gather(a, .{ .set = kset }, .{ .rows = perm }, .{});
         idx.key_types = try a.alloc(C.Type, idx.key_tile.columns.len);
         for (idx.key_tile.columns, idx.key_types) |kc, *dst| dst.* = R.columnType(kc);
 
@@ -109,10 +109,11 @@ pub const JoinIndex = struct {
         const NONE: u32 = std.math.maxInt(u32);
         @memset(next, NONE);
 
+        const ksrc: R.Source = .{ .columns = idx.key_tile.columns };
         var num_groups: usize = 0;
         const mask = grp_cap - 1;
         for (0..row_count) |r| {
-            const h = R.hashKeyNonNull(idx.key_tile.columns, r) orelse {
+            const h = R.hash(ksrc, r, .distinct) orelse {
                 idx.has_null_key = true;
                 continue;
             };
@@ -131,7 +132,7 @@ pub const JoinIndex = struct {
                     num_groups += 1;
                     break;
                 }
-                if (g.hash == h and R.equalKeysNonNull(idx.key_tile.columns, r, idx.key_tile.columns, g.rep)) {
+                if (g.hash == h and R.equal(ksrc, r, ksrc, g.rep, .distinct)) {
                     if (require_unique) {
                         idx.deinit();
                         return .duplicate_build_key;
@@ -193,7 +194,8 @@ pub const JoinIndex = struct {
                     const bits = try a.alloc(u64, n_words);
                     @memset(bits, 0);
                     for (sorted) |k| {
-                        R.setBit(bits, @intCast(@as(u64, @bitCast(k -% lo))));
+                        const off: usize = @intCast(@as(u64, @bitCast(k -% lo)));
+                        bits[off >> 6] |= @as(u64, 1) << @truncate(off);
                     }
                     idx.membership = .{ .dense = .{ .base = lo, .bits = bits } };
                 } else {
@@ -224,13 +226,15 @@ pub const JoinIndex = struct {
     /// Lock-free lookup returning matching build row indices in build input order.
     pub fn findMatches(self: *const JoinIndex, probe_key_cols: []const C.Column, probe_row: usize) []const u32 {
         if (self.buckets.len == 0) return &.{};
-        const h = R.hashKeyNonNull(probe_key_cols, probe_row) orelse return &.{};
+        const psrc: R.Source = .{ .columns = probe_key_cols };
+        const ksrc: R.Source = .{ .columns = self.key_tile.columns };
+        const h = R.hash(psrc, probe_row, .distinct) orelse return &.{};
         const mask = self.buckets.len - 1;
         var slot: usize = @intCast(h & mask);
         while (true) {
             const b = self.buckets[slot];
             if (b.count == 0) return &.{};
-            if (b.hash == h and R.equalKeysNonNull(probe_key_cols, probe_row, self.key_tile.columns, self.order[b.first_pos])) {
+            if (b.hash == h and R.equal(psrc, probe_row, ksrc, self.order[b.first_pos], .distinct)) {
                 return self.order[b.first_pos..][0..b.count];
             }
             slot = (slot + 1) & mask;
@@ -241,9 +245,9 @@ pub const JoinIndex = struct {
     /// (every key column is NULL on either side or compares equal).
     pub fn tupleMayEqual(self: *const JoinIndex, probe_key_cols: []const C.Column, probe_row: usize, b_row: usize) bool {
         for (probe_key_cols, self.key_tile.columns) |pc, bc| {
-            const pv = R.valueAt(pc, probe_row) orelse continue;
-            const bv = R.valueAt(bc, b_row) orelse continue;
-            if (!R.equalValue(pv, bv)) return false;
+            const pv = R.value(pc, probe_row) orelse continue;
+            const bv = R.value(bc, b_row) orelse continue;
+            if (!pv.equal(bv)) return false;
         }
         return true;
     }

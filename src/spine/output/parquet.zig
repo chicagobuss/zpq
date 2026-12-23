@@ -107,7 +107,7 @@ pub const ParquetSink = struct {
                 try self.stageFrame(f, g);
             },
             .tile => |t| {
-                _ = try self.tiles.appendKept(t);
+                _ = try self.tiles.append(t);
             },
         }
     }
@@ -251,49 +251,49 @@ pub const ParquetSink = struct {
 
                 const n = slice.len;
                 const chunks = try aa.alloc(schema.ColumnChunk, self.out_schema.len);
-                for (self.out_schema, self.tiles.cols, chunks, 0..) |field, col, *dst_chunk, ci| {
+                for (self.out_schema, chunks, 0..) |field, *dst_chunk, ci| {
                     const elem = &out_elems[ci + 1];
                     const nullable = elem.repetition_type == .OPTIONAL or field.nullable;
                     var any_null = false;
-                    for (slice) |r| if (!col.isValidAt(r)) {
+                    for (slice) |r| if (self.tiles.value(ci, r) == null) {
                         any_null = true;
                         break;
                     };
                     const defs: ?[]const u32 = if (nullable and any_null) blk: {
                         const d = try aa.alloc(u32, n);
-                        for (slice, d) |r, *o| o.* = @intFromBool(col.isValidAt(r));
+                        for (slice, d) |r, *o| o.* = @intFromBool(self.tiles.value(ci, r) != null);
                         break :blk d;
                     } else null;
 
-                    const batch_col: filter_eval.Batch.Column = switch (col.data) {
-                        .boolean => |l| blk: {
+                    const batch_col: filter_eval.Batch.Column = switch (field.ty) {
+                        .boolean => blk: {
                             const vals = try aa.alloc(bool, n);
-                            for (slice, vals) |r, *o| o.* = l.items[r];
+                            for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.boolean else false;
                             break :blk .{ .boolean = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
-                        .int => |l| blk: {
+                        .int => blk: {
                             if (elem.type == .INT32) {
                                 const vals = try aa.alloc(i32, n);
-                                for (slice, vals) |r, *o| o.* = if (col.isValidAt(r)) std.math.cast(i32, l.items[r]) orelse return error.Overflow else 0;
+                                for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| std.math.cast(i32, v.int) orelse return error.Overflow else 0;
                                 break :blk .{ .i32 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                             }
                             const vals = try aa.alloc(i64, n);
-                            for (slice, vals) |r, *o| o.* = l.items[r];
+                            for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.int else 0;
                             break :blk .{ .i64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
-                        .double => |l| blk: {
+                        .double => blk: {
                             if (elem.type == .FLOAT) {
                                 const vals = try aa.alloc(f32, n);
-                                for (slice, vals) |r, *o| o.* = @floatCast(l.items[r]);
+                                for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| @floatCast(v.double) else 0;
                                 break :blk .{ .f32 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                             }
                             const vals = try aa.alloc(f64, n);
-                            for (slice, vals) |r, *o| o.* = l.items[r];
+                            for (slice, vals) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.double else 0;
                             break :blk .{ .f64 = .{ .values = vals, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
                         .text => blk: {
                             const strs = try aa.alloc([]const u8, n);
-                            for (slice, strs) |r, *o| o.* = if (col.isValidAt(r)) self.tiles.textAt(ci, r) else "";
+                            for (slice, strs) |r, *o| o.* = if (self.tiles.value(ci, r)) |v| v.text else "";
                             break :blk .{ .string = .{ .values = strs, .def_levels = defs, .max_def = @intFromBool(nullable), .has_nulls = any_null } };
                         },
                     };

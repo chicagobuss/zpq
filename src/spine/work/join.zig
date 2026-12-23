@@ -39,134 +39,34 @@ fn hasKept(t: C.Tile) bool {
     return false;
 }
 
-fn gatherRows(alloc: Allocator, src: []const C.Column, idx: []const usize, dst: []C.Column) !void {
-    const n = idx.len;
-    var any_null = false;
-    for (src) |col| if (col.valid.len > 0) {
-        any_null = true;
-        break;
+/// What `column` has in these rows, side by side. They are numbers, or null for a row that isn't there: that is a NULL.
+fn gather(a: Allocator, column: C.Column, rows: anytype) !C.Column {
+    const all_there = std.meta.Elem(@TypeOf(rows)) == usize;
+    const missing = !all_there and std.mem.indexOfScalar(?usize, rows, null) != null;
+    const present: []u64 = if (missing or column.valid.len > 0) try a.alloc(u64, (rows.len + 63) / 64) else &.{};
+    @memset(present, 0);
+    if (present.len > 0) for (rows, 0..) |one, i| {
+        const row: usize = if (all_there) one else one orelse continue;
+        present[i >> 6] |= @as(u64, @intFromBool(R.valid(column.valid, row))) << @truncate(i);
     };
-    for (src, dst) |col, *out| {
-        const valid_bits: []u64 = if (any_null) try alloc.alloc(u64, (n + 63) / 64) else &.{};
-        if (any_null) @memset(valid_bits, 0);
-        switch (col.data) {
-            .int => {
-                const buf = try alloc.alloc(i64, n);
-                const vals = col.data.int;
-                for (idx, 0..) |r, i| {
-                    if (!any_null or R.valid(col.valid, r)) {
-                        buf[i] = vals[r];
-                        if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
-                    } else buf[i] = 0;
-                }
-                out.* = .{ .valid = valid_bits, .data = .{ .int = buf } };
-            },
-            else => {
-                const opt = try alloc.alloc(?usize, n);
-                defer alloc.free(opt);
-                for (idx, opt) |r, *o| o.* = r;
-                var one = [_]C.Column{undefined};
-                try gatherOpt(alloc, &.{col}, opt, one[0..]);
-                out.* = one[0];
-            },
-        }
-    }
+    return .{ .valid = present, .data = switch (column.data) {
+        .omitted => .omitted,
+        .dictionary => |its| .{ .dictionary = .{ .values = its.values, .codes = try gatherEach(u32, a, its.codes, rows), .id = its.id } },
+        inline else => |values, lane| @unionInit(
+            @FieldType(C.Column, "data"),
+            @tagName(lane),
+            try gatherEach(std.meta.Elem(@TypeOf(values)), a, values, rows),
+        ),
+    } };
 }
 
-fn gatherOpt(alloc: Allocator, src: []const C.Column, idx: []const ?usize, dst: []C.Column) !void {
-    var plain = true;
-    for (src) |col| {
-        switch (col.data) {
-            .boolean, .int, .wide, .double, .bytes => {},
-            else => plain = false,
-        }
-    }
-    if (!plain) {
-        const tile = try R.gather(alloc, .{ .columns = src }, .{ .opt = idx }, .{ .copy_text = false });
-        @memcpy(dst, tile.columns);
-        return;
-    }
-    const n = idx.len;
-    var any_null = false;
-    for (idx) |row| {
-        if (row == null) {
-            any_null = true;
-            break;
-        }
-    }
-    if (!any_null) {
-        for (src) |col| if (col.valid.len > 0) {
-            any_null = true;
-            break;
-        };
-    }
-    for (src, dst) |col, *out| {
-        const valid_bits: []u64 = if (any_null) try alloc.alloc(u64, (n + 63) / 64) else &.{};
-        if (any_null) @memset(valid_bits, 0);
-        switch (col.data) {
-            .boolean => {
-                const buf = try alloc.alloc(bool, n);
-                for (idx, 0..) |row, i| {
-                    if (row) |r| {
-                        if (R.valid(col.valid, r)) {
-                            buf[i] = col.data.boolean[r];
-                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
-                        } else buf[i] = false;
-                    } else buf[i] = false;
-                }
-                out.* = .{ .valid = valid_bits, .data = .{ .boolean = buf } };
-            },
-            .int => {
-                const buf = try alloc.alloc(i64, n);
-                for (idx, 0..) |row, i| {
-                    if (row) |r| {
-                        if (R.valid(col.valid, r)) {
-                            buf[i] = col.data.int[r];
-                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
-                        } else buf[i] = 0;
-                    } else buf[i] = 0;
-                }
-                out.* = .{ .valid = valid_bits, .data = .{ .int = buf } };
-            },
-            .wide => {
-                const buf = try alloc.alloc(i128, n);
-                for (idx, 0..) |row, i| {
-                    if (row) |r| {
-                        if (R.valid(col.valid, r)) {
-                            buf[i] = col.data.wide[r];
-                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
-                        } else buf[i] = 0;
-                    } else buf[i] = 0;
-                }
-                out.* = .{ .valid = valid_bits, .data = .{ .wide = buf } };
-            },
-            .double => {
-                const buf = try alloc.alloc(f64, n);
-                for (idx, 0..) |row, i| {
-                    if (row) |r| {
-                        if (R.valid(col.valid, r)) {
-                            buf[i] = col.data.double[r];
-                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
-                        } else buf[i] = 0;
-                    } else buf[i] = 0;
-                }
-                out.* = .{ .valid = valid_bits, .data = .{ .double = buf } };
-            },
-            .bytes => {
-                const buf = try alloc.alloc(C.Text, n);
-                for (idx, 0..) |row, i| {
-                    if (row) |r| {
-                        if (R.valid(col.valid, r)) {
-                            buf[i] = col.data.bytes[r];
-                            if (any_null) valid_bits[i >> 6] |= @as(u64, 1) << @truncate(i);
-                        } else buf[i] = "";
-                    } else buf[i] = "";
-                }
-                out.* = .{ .valid = valid_bits, .data = .{ .bytes = buf } };
-            },
-            else => unreachable,
-        }
-    }
+fn gatherEach(comptime T: type, a: Allocator, values: []const T, rows: anytype) ![]const T {
+    const none: T = if (T == C.Text) "" else std.mem.zeroes(T);
+    const out = try a.alloc(T, rows.len);
+    if (std.meta.Elem(@TypeOf(rows)) == usize) {
+        for (out, rows) |*value, row| value.* = values[row];
+    } else for (out, rows) |*value, row| value.* = if (row) |there| values[there] else none;
+    return out;
 }
 
 fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
@@ -404,9 +304,8 @@ pub fn startBuild(
         .wants = wants,
         .workers = &.{},
         .tile_arena = .init(alloc),
-        .held = try .init(alloc, workers),
+        .held = undefined,
     };
-    errdefer store.held.deinit();
     errdefer store.tile_arena.deinit();
     const arena = store.tile_arena.allocator();
     store.key_slots = if (wants == .numbers) step.op.build.key_slots else none: {
@@ -419,6 +318,14 @@ pub fn startBuild(
     var computed: std.ArrayList(C.ProgramId) = .empty;
     for (keys, store.key_slots) |key, slot| if (slot == null) try computed.append(arena, key);
     store.computed = computed.items;
+    const is_key = try arena.alloc(bool, store.holds.len + computed.items.len);
+    @memset(is_key[0..store.holds.len], false);
+    for (store.holds, is_key[0..store.holds.len]) |column, *is| for (store.key_slots) |slot| {
+        if (slot == column) is.* = true;
+    };
+    @memset(is_key[store.holds.len..], true);
+    store.held = try .init(alloc, workers, is_key);
+    errdefer store.held.deinit();
     store.workers = try alloc.alloc(BuildStore.Worker, workers);
     for (store.workers, 0..) |*w, n| w.* = .{ .store = store, .n = n, .eval_memory = .of(alloc, lease.bytes, workers) };
     return stage.running(BuildStore, store);
@@ -463,7 +370,7 @@ pub const Sizes = struct {
 /// The values of a column that isn't in codes.
 fn plainOf(column: C.Column) C.Plain {
     return switch (column.data) {
-        .dictionary, .omitted => unreachable, // what is held is plain
+        .dictionary, .omitted => unreachable,
         inline else => |values, tag| @unionInit(C.Plain, @tagName(tag), values),
     };
 }
@@ -490,17 +397,26 @@ fn fetchBeside(
     found: Bits,
     nulls: bool,
 ) !C.Column {
-    switch (column.data) {
-        .dictionary, .omitted => unreachable, // what is held is plain
-        inline else => |values, tag| {
-            const T = std.meta.Elem(@TypeOf(values));
-            const own = try a.alloc(T, len);
-            if (lanes.len < len) @memset(own, if (T == C.Text) "" else std.mem.zeroes(T));
-            for (lanes, rows) |lane, row| own[lane] = values[row];
-            const present = try presentIn(a, column.valid, lanes, rows, found, nulls);
-            return .{ .valid = present, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(tag), own) };
-        },
-    }
+    return .{ .valid = try presentIn(a, column.valid, lanes, rows, found, nulls), .data = switch (column.data) {
+        .omitted => unreachable,
+        .dictionary => |its| .{ .dictionary = .{
+            .values = its.values,
+            .codes = try inLanes(u32, a, its.codes, len, lanes, rows),
+            .id = its.id,
+        } },
+        inline else => |values, tag| @unionInit(
+            @FieldType(C.Column, "data"),
+            @tagName(tag),
+            try inLanes(std.meta.Elem(@TypeOf(values)), a, values, len, lanes, rows),
+        ),
+    } };
+}
+
+fn inLanes(comptime T: type, a: Allocator, values: []const T, len: usize, lanes: []const u32, rows: []const u32) ![]const T {
+    const own = try a.alloc(T, len);
+    if (lanes.len < len) @memset(own, if (T == C.Text) "" else std.mem.zeroes(T));
+    for (lanes, rows) |lane, row| own[lane] = values[row];
+    return own;
 }
 
 const ProbeStore = struct {
@@ -684,10 +600,8 @@ const ProbeStore = struct {
             const a = w.eval_memory.allocator();
             const row = try w.pairOf(a, t);
             const held = store.index.payload_tile.columns;
-            for (store.tests.this) |slot| try gatherRows(a, t.columns[slot..][0..1], w.cand_probe[0..n], row[slot..][0..1]);
-            for (store.tests.held) |slot| {
-                try gatherRows(a, held[slot..][0..1], w.cand_build[0..n], row[t.columns.len + slot ..][0..1]);
-            }
+            for (store.tests.this) |slot| row[slot] = try gather(a, t.columns[slot], w.cand_probe[0..n]);
+            for (store.tests.held) |slot| row[t.columns.len + slot] = try gather(a, held[slot], w.cand_build[0..n]);
             const cand_tile: C.Tile = .{ .columns = row, .len = n, .segment = t.segment };
             return store.evaluator.eval(store.also.?, cand_tile, .{
                 .allocator = a,
@@ -774,18 +688,17 @@ const ProbeStore = struct {
             const a = w.out_memory.allocator();
             const width = t.columns.len;
             const row = try w.pairOf(a, t);
-            for (store.pairs.this) |slot| try gatherRows(a, t.columns[slot..][0..1], w.out_probe[0..out_len], row[slot..][0..1]);
+            for (store.pairs.this) |slot| row[slot] = try gather(a, t.columns[slot], w.out_probe[0..out_len]);
             if (store.pairs.held.len > 0) {
                 const held = store.index.payload_tile.columns;
                 const rows = try a.alloc(usize, out_len);
                 const all = for (w.out_build[0..out_len], rows) |from, *to| {
                     to.* = from orelse break false;
                 } else true;
-                for (store.pairs.held) |slot| if (all) {
-                    try gatherRows(a, held[slot..][0..1], rows, row[width + slot ..][0..1]);
-                } else {
-                    try gatherOpt(a, held[slot..][0..1], w.out_build[0..out_len], row[width + slot ..][0..1]);
-                };
+                for (store.pairs.held) |slot| row[width + slot] = if (all)
+                    try gather(a, held[slot], rows)
+                else
+                    try gather(a, held[slot], w.out_build[0..out_len]);
             }
             var out: C.Tile = .{ .columns = row, .len = out_len, .segment = t.segment, .first = w.out_ordinal };
             w.out_ordinal = try std.math.add(u64, w.out_ordinal, out_len);
@@ -882,31 +795,34 @@ const ProbeStore = struct {
             if (few) {
                 mark(.join_picks_few, lanes.len);
                 for (pairs.this) |slot| row[slot] = try R.pick(a, t.columns[slot], lanes);
-                if (!store.coded) for (pairs.held) |slot| {
-                    row[width + slot] = try R.pick(a, held[slot], rows);
-                };
                 out = shortened(t, row, lanes.len);
             } else @memcpy(row[0..width], t.columns);
             out.passed_filter = null;
             const fits: Bits = try .init(a, out.len);
             if (few) fits.others(out) else fits.setAll(lanes);
-            if (store.coded and pairs.held.len > 0) {
-                mark(.join_hands_on_codes, lanes.len);
-                const codes = if (few or lanes.len == t.len) rows else try inLanes(a, t.len, lanes, rows);
-                for (pairs.held) |slot| {
-                    const column = held[slot];
-                    const present = if (few)
-                        (try R.pick(a, .{ .valid = column.valid, .data = .omitted }, rows)).valid
+            const by_row = store.coded and for (pairs.held) |slot| {
+                if (held[slot].data != .dictionary) break true;
+            } else false;
+            const codes = if (few or !by_row or lanes.len == t.len) rows else try rowsInLanes(a, t.len, lanes, rows);
+            for (pairs.held) |slot| {
+                const column = held[slot];
+                if (!by_row or column.data == .dictionary) {
+                    row[width + slot] = if (few)
+                        try R.pick(a, column, rows)
                     else
-                        try presentIn(a, column.valid, lanes, rows, fits, store.nulls);
-                    // The rows that are held stay the same all the time, so any name will do.
-                    row[width + slot] = .{ .valid = present, .data = .{
-                        .dictionary = .{ .values = plainOf(column), .codes = codes, .id = 0 },
-                    } };
+                        try fetchBeside(a, column, t.len, lanes, rows, fits, store.nulls);
+                    continue;
                 }
-            } else if (!few) for (pairs.held) |slot| {
-                row[width + slot] = try fetchBeside(a, held[slot], t.len, lanes, rows, fits, store.nulls);
-            };
+                mark(.join_hands_on_codes, lanes.len);
+                const present = if (few)
+                    (try R.pick(a, .{ .valid = column.valid, .data = .omitted }, rows)).valid
+                else
+                    try presentIn(a, column.valid, lanes, rows, fits, store.nulls);
+                // The rows that are held stay the same all the time, so any name will do.
+                row[width + slot] = .{ .valid = present, .data = .{
+                    .dictionary = .{ .values = plainOf(column), .codes = codes, .id = 0 },
+                } };
+            }
 
             if (store.also) |condition| {
                 out.columns = row;
@@ -927,7 +843,7 @@ const ProbeStore = struct {
             return .{ .output = .{ .tile = out } };
         }
 
-        fn inLanes(a: Allocator, len: usize, lanes: []const u32, rows: []const u32) ![]const u32 {
+        fn rowsInLanes(a: Allocator, len: usize, lanes: []const u32, rows: []const u32) ![]const u32 {
             const codes = try a.alloc(u32, len);
             @memset(codes, 0);
             for (lanes, rows) |lane, row| codes[lane] = row;

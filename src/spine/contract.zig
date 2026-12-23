@@ -81,8 +81,10 @@ pub const Step = struct {
         group: GroupPlan,
         build: BuildPlan,
         probe: ProbePlan,
-        store_rows,
+        /// Always holds and seals rows. Empty keys preserve logical input order.
         sort: SortPlan,
+        /// Streams in logical order. This ends the last phase unless copying.
+        limit: LimitPlan,
         window: WindowPlan,
         copy,
     };
@@ -99,10 +101,17 @@ pub const SortKey = struct {
     direction: enum { asc, desc },
     nulls: enum { first, last },
 };
-/// Empty keys mean a streaming LIMIT in logical input order. The cut applies
-/// once across all segments. A worker must never take its own local LIMIT.
+/// In Bound, empty keys mean no ORDER BY. In a physical sort, apply the
+/// cut after ordering and before sealing. A plain sort with no keys or cut
+/// materializes reusable input, including a CTE with multiple readers.
 pub const SortPlan = struct {
     keys: []const SortKey = &.{},
+    limit: ?usize = null,
+    offset: usize = 0,
+};
+/// Apply once across all arms and segments. Leave both defaults when a
+/// preceding sort already applied the query's LIMIT and OFFSET.
+pub const LimitPlan = struct {
     limit: ?usize = null,
     offset: usize = 0,
 };

@@ -26,13 +26,16 @@ pub const Host = struct {
 };
 
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
-/// the next one. If rows are out already that nobody can take back, that one writes only what comes after them. For
-/// this the plan has to promise the same rows, and every source has to be the same as before, which only a known
-/// version tells. Incorrect data is never a reason to try again.
+/// another, which starts from the first row. If rows are out already that nobody can take back, that one writes only
+/// what comes after them. For this the plan has to promise the same rows, and every source has to be the same as
+/// before, which only a known version tells. Incorrect data is never a reason to try again.
+///
+/// An attempt that runs out of memory isn't helped along: whether that is enough would depend on how its workers happen
+/// to run. What each plan ends with is, which needs the same every time.
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
+    r.attempt = whereToBegin(r.plan, sink);
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
-        r.short = null;
         if (attempt(host, r, spec, sink)) |_| {
             return;
         } else |err| {
@@ -48,6 +51,18 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     }
 }
 
+/// With a memory limit, and where no attempt could go on after rows that are out, only the last one is left: it alone
+/// can be relied on to come through if any does.
+fn whereToBegin(plan: *const c.Plan, sink: c.Sink) usize {
+    const last = plan.attempts.len - 1;
+    const again = switch (sink.mode) {
+        .staged => true,
+        .resumable => pinned(plan.bound.sources),
+        .irreversible => false,
+    };
+    return if (again or plan.attempts[last].budget.peak == std.math.maxInt(usize)) 0 else last;
+}
+
 fn pinned(sources: []const c.Source) bool {
     return for (sources) |source| {
         if (!source.canReplayPinned()) break false;
@@ -57,10 +72,7 @@ fn pinned(sources: []const c.Source) bool {
 /// The attempt that takes over if this one fails, which is harder to find once rows are out that nobody can take back.
 fn next(r: *const c.Run, spec: *const c.Attempt, reason: c.Reason, rows_out: bool) ?usize {
     for (spec.edges) |edge| if (edge.reason == reason) {
-        if (rows_out and !(edge.same_rows and pinned(r.plan.bound.sources))) continue;
-        // A page too large for one attempt's limit is too large for another that reads it the same way.
-        if (edge.same_reads and r.beyond(&r.plan.attempts[edge.target]) != null) continue;
-        return edge.target;
+        if (!rows_out or edge.same_rows and pinned(r.plan.bound.sources)) return edge.target;
     };
     return null;
 }
@@ -78,6 +90,7 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     var charged: ledger.Charged = .{ .child = host.allocator, .budget = &budget };
     defer std.debug.assert(budget.used.load(.monotonic) == 0);
     defer r.peak = budget.peak.load(.monotonic);
+    defer r.short = charged.wanted.load(.monotonic);
     var arena: std.heap.ArenaAllocator = .init(charged.allocator());
     defer arena.deinit();
     var a: RunningAttempt = .{
@@ -114,6 +127,9 @@ const RunningAttempt = struct {
     products: []?c.Product = &.{},
     /// So many rows of the answer were written by earlier attempts and have yet to come by here again.
     skip: u64,
+    /// Which rows are left of the one tile where they end. It is always there, so that an attempt needs no more memory
+    /// after another than by itself.
+    mask: []u64 = &.{},
     /// In the phase at hand.
     workers: usize = 1,
 
@@ -122,12 +138,13 @@ const RunningAttempt = struct {
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);
         @memset(a.products, null);
+        a.mask = try a.arena.alloc(u64, a.lease().rows / 64);
         defer a.release(a.spec.phases.len);
 
         for (a.spec.phases, 1..) |spec, done| {
-            a.workers = a.worth(spec);
-            const keeper = try a.start(spec.into);
             const last = done == a.spec.phases.len;
+            a.workers = if (last and !a.followed()) 1 else a.worth(spec);
+            const keeper = try a.start(spec.into);
             const encoder = if (last) try a.encoding(spec.into) else null;
             defer if (encoder) |step| step.deinit(step.ctx);
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
@@ -165,7 +182,7 @@ const RunningAttempt = struct {
             else => return null,
         };
         if (limit.limit != null or limit.offset > 0 or a.skip > 0) return null;
-        if (a.workers == 1 or !a.recovers()) return null;
+        if (a.workers == 1) return null;
         return try encode(a.sink.ctx, a.lease(), a.workers);
     }
 
@@ -179,12 +196,10 @@ const RunningAttempt = struct {
         const reader = try a.open(spec.read);
         defer reader.deinit();
         defer reader.close();
-        const workers = try a.arena.alloc(Worker, if (phase.output == null or a.recovers()) a.workers else 1);
+        const workers = try a.arena.alloc(Worker, a.workers);
         var shared: RunningArm = .{
             .reader = reader,
             .phase = phase,
-            .budget = a.budget,
-            .fixed = a.spec.budget.fixed,
             .workers = workers,
             .busy = .init(workers.len),
         };
@@ -200,29 +215,20 @@ const RunningAttempt = struct {
 
         // Threads take the tasks in order, so if only some can start, they are workers. If none can, this one works.
         if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{}, Task.run)) workers[0].run();
-        if (shared.tight.load(.monotonic)) shared.serially();
 
         if (phase.unwritten) |err| return err;
         const failed = phase.failed.load(.monotonic);
         if (failed < phase.enough.load(.monotonic)) {
-            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.?.segment == failed) {
-                if (w.starved and reader.need(w.n) > 0) a.query.short = reader.need(w.n);
-                return err;
-            };
+            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) return err;
         }
         phase.before +|= shared.count.load(.monotonic);
     }
 
-    /// Whether another attempt can take over if memory runs out while rows go out. Workers that run ahead of each other
-    /// leave rows waiting for their turn, and how many depends on their timing. Where nothing can take over, the timing
-    /// would decide between an answer and an error, so there one worker hands the rows out as it reads them.
-    fn recovers(a: *const RunningAttempt) bool {
-        if (a.spec.budget.peak == std.math.maxInt(usize)) return true; // no limit to run into
-        return switch (a.sink.mode) {
-            .staged => true,
-            .resumable => next(a.query, a.spec, .capacity, true) != null,
-            .irreversible => false,
-        };
+    /// Whether another attempt can go on if memory runs out while rows go out. If none can, the last phase only hands
+    /// out what is held already (see choose.zig), and one worker for that needs no more than in the last attempt.
+    fn followed(a: *const RunningAttempt) bool {
+        return a.sink.mode == .staged or a.spec.budget.peak == std.math.maxInt(usize) or
+            next(a.query, a.spec, .capacity, true) != null;
     }
 
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `again` asks for
@@ -299,7 +305,8 @@ const RunningAttempt = struct {
             .tile => |tile| tile,
             .frame => return error.UnexpectedFrame, // only a staged sink takes frames, and that starts again from nothing
         };
-        const keep = try a.arena.alloc(u64, std.math.divCeil(usize, tile.len, 64) catch unreachable);
+        std.debug.assert(tile.len <= 64 * a.mask.len);
+        const keep = a.mask[0 .. std.math.divCeil(usize, tile.len, 64) catch unreachable];
         @memset(keep, 0);
         for (0..tile.len) |lane| if (c.isSet(tile.keep, lane)) {
             if (a.skip > 0) a.skip -= 1 else keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
@@ -382,9 +389,6 @@ const RunningPhase = struct {
 const RunningArm = struct {
     reader: c.Reader,
     phase: *RunningPhase,
-    budget: *const ledger.SharedBudget,
-    /// A lack of memory ends the attempt.
-    fixed: bool,
     workers: []Worker,
     /// Guards `next`, the first segment nobody has taken, and `Worker.taken`.
     lock: std.Io.Mutex = .init,
@@ -395,26 +399,6 @@ const RunningArm = struct {
     count: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Workers that are not through yet, counted before any has started.
     busy: std.atomic.Value(usize),
-    /// Memory is short: every worker leaves after its current tile. Happens only once.
-    tight: std.atomic.Value(bool) = .init(false),
-    mode: enum { parallel, begun, rest } = .parallel,
-
-    fn pause(arm: *RunningArm) void {
-        if (arm.mode == .parallel and !arm.tight.swap(true, .monotonic)) arm.reader.pause(true);
-    }
-
-    /// One worker at a time from here on, each with the state it has: first the segments that were begun, in order,
-    /// then the rest.
-    fn serially(arm: *RunningArm) void {
-        const workers = arm.workers;
-        arm.tight.store(false, .monotonic);
-        arm.reader.pause(false);
-        arm.mode = .begun;
-        std.mem.sort(Worker, workers, {}, Worker.earlier);
-        for (workers) |*w| if (w.at != null and w.failure == null) w.run();
-        arm.mode = .rest;
-        for (workers) |*w| if (w.at == null) return w.run();
-    }
 
     /// Take the next segment, or null if there is nothing left to do. What is finished early has to wait in memory for
     /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker. And
@@ -423,7 +407,7 @@ const RunningArm = struct {
         arm.lock.lockUncancelable(blocking.io);
         defer arm.lock.unlock(blocking.io);
         while (true) {
-            if (arm.mode == .begun or arm.tight.load(.monotonic) or !arm.needs(arm.next)) return null;
+            if (!arm.needs(arm.next)) return null;
             var oldest = arm.next;
             for (arm.workers) |other| if (other.taken) |segment| {
                 oldest = @min(oldest, segment);
@@ -452,79 +436,49 @@ const RunningArm = struct {
     }
 };
 
-/// One worker's way through an arm. The same code runs on many threads and, after a pause, on one.
+/// One worker's way through an arm.
 const Worker = struct {
     arm: *RunningArm,
     n: usize,
     /// This worker's state in each step, the keeper's last.
     states: []const c.StepWorker,
-    /// The segment it is in. Every row before `row` has been through all steps.
-    at: ?c.Cursor = null,
+    /// The segment it is in, or the one it failed in.
+    at: ?usize = null,
     /// The same segment, for the others to see.
     taken: ?usize = null,
-    /// Nobody needs the rest of the segment.
-    stop: bool = false,
     failure: ?anyerror = null,
-    /// It failed because the reader had no room for its next tile, not even with one worker at a time.
-    starved: bool = false,
 
     fn run(w: *Worker) void {
         const arm = w.arm;
         w.work() catch |err| {
             w.failure = err;
-            _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?.segment, .monotonic);
+            _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?, .monotonic);
             _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch null; // give back what this worker still borrows
         };
         arm.leave(w);
         // The last one out stops the pumps. If too few threads start for all workers, there are no pumps to stop.
-        if (arm.mode == .parallel and arm.busy.fetchSub(1, .acq_rel) == 1 and !arm.tight.load(.monotonic)) arm.reader.close();
+        if (arm.busy.fetchSub(1, .acq_rel) == 1) arm.reader.close();
     }
 
     fn work(w: *Worker) !void {
         const arm = w.arm;
-        while (try w.enter()) |segment| {
-            const n = arm.phase.before + segment;
-            while (try w.next()) |offer| {
-                try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
-                w.at.?.row = end(offer);
-                if (!arm.fixed and arm.budget.tight()) arm.pause();
-                w.stop = w.hasEnough() or !arm.needs(segment);
+        while (arm.take(w)) |segment| {
+            w.at = segment;
+            if (!try arm.reader.segment(w.n, segment, 0)) {
+                _ = arm.count.fetchMin(segment, .monotonic);
+                return;
             }
-            if (w.stop) return;
-            // In a pause, null need not be the segment's end. Going back in finds out.
-            if (arm.tight.load(.monotonic)) return;
+            const n = arm.phase.before + segment;
+            var stop = false;
+            while (try arm.reader.nextTile(w.n, .{ .stop = stop })) |offer| {
+                try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
+                stop = w.hasEnough() or !arm.needs(segment);
+            }
+            if (stop) return;
             const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
             for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
-            w.at = null;
             arm.leave(w);
         }
-    }
-
-    /// The next offer of the segment. A reader that runs out of memory has handed nothing out, so no row is lost if
-    /// this worker leaves and comes back when the others are gone. Most often it was their tiles that took the room.
-    fn next(w: *Worker) !?c.Offer {
-        const arm = w.arm;
-        while (true) return arm.reader.nextTile(w.n, .{ .stop = w.stop }) catch |err| {
-            if (err != error.OutOfMemory or arm.mode != .parallel or arm.fixed) {
-                w.starved = err == error.OutOfMemory;
-                return err;
-            }
-            arm.pause();
-            continue;
-        };
-    }
-
-    /// Go back into the segment a pause left open, or take the next one. Null when there is nothing left to do.
-    fn enter(w: *Worker) !?usize {
-        const arm = w.arm;
-        const at = w.at orelse c.Cursor{ .segment = arm.take(w) orelse return null, .row = 0 };
-        w.at = at;
-        if (!arm.needs(at.segment)) return null;
-        if (try arm.reader.segment(w.n, at.segment, at.row)) return at.segment;
-        if (at.row > 0) return error.SourceChanged;
-        w.at = null;
-        _ = arm.count.fetchMin(at.segment, .monotonic);
-        return null;
     }
 
     /// Give a step one offer, and the next step whatever comes out, until this one has no more to give. A probe with
@@ -557,13 +511,7 @@ const Worker = struct {
 
     /// A LIMIT was met in this worker's segment or before it.
     fn hasEnough(w: *const Worker) bool {
-        return w.arm.phase.enough.load(.monotonic) <= w.arm.phase.before + w.at.?.segment;
-    }
-
-    fn earlier(_: void, a: Worker, b: Worker) bool {
-        const x = a.at orelse return false;
-        const y = b.at orelse return true;
-        return x.segment < y.segment;
+        return w.arm.phase.enough.load(.monotonic) <= w.arm.phase.before + w.at.?;
     }
 };
 
@@ -606,13 +554,6 @@ fn kept(offer: c.Offer) u64 {
     var n: u64 = 0;
     for (0..tile.len) |lane| n += @intFromBool(c.isSet(tile.keep, lane));
     return n;
-}
-
-fn end(offer: c.Offer) u64 {
-    return switch (offer) {
-        .tile => |tile| tile.first + tile.len,
-        .frame => |frame| frame.rows,
-    };
 }
 
 test {

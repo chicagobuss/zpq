@@ -88,8 +88,8 @@ pub const Query = struct {
         };
         drive.run(host, &state, sink) catch |err| {
             const last = &q.plan.attempts[state.attempt];
-            if (state.beyond(last)) |bytes| Diag.set(q.programs.diag, "", .{ .page_memory = .{
-                .needed = bytes,
+            if (err == error.ExceededMemoryBudget and last.budget.fixed) Diag.set(q.programs.diag, "", .{ .memory = .{
+                .needed = state.short,
                 .limit = last.budget.peak,
             } });
             return err;

@@ -40,12 +40,7 @@ pub const Explain = struct {
             for (attempt.edges, 0..) |edge, i| {
                 const second = i > 0 and attempt.edges[i - 1].reason == edge.reason;
                 try e.out.print(", {s} attempt {d} if {s}", .{ if (second) "or" else "then", edge.target, switch (edge.reason) {
-                    .capacity => if (second)
-                        "rows are out by then"
-                    else if (edge.same_reads)
-                        "memory runs out for another reason than a page's size"
-                    else
-                        "memory runs out",
+                    .capacity => if (second) "rows are out by then" else "memory runs out",
                     .proof => "the quick way turns out not to be allowed",
                 } });
             }
@@ -72,11 +67,13 @@ pub const Explain = struct {
         }
     }
 
-    /// The attempt that has the same steps as this one with fixed sizes.
+    /// The attempt that this one repeats with fixed sizes. All that do so stand at the end, in the order of the others.
     fn repeats(p: c.Plan, n: usize) ?usize {
         if (!p.attempts[n].budget.fixed) return null;
-        for (p.attempts[0..n], 0..) |earlier, i| for (earlier.edges) |edge| if (edge.same_reads and edge.target == n) return i;
-        return null;
+        const others = for (p.attempts, 0..) |one, i| {
+            if (one.budget.fixed) break i;
+        } else unreachable;
+        return n - others;
     }
 
     fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.StepId, from: bool) !void {

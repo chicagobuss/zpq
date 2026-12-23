@@ -99,8 +99,6 @@ const Disk = struct {
     window: usize = none,
     /// How many workers can hold a tile at once before there is no memory for one more.
     room: usize = none,
-    /// What a tile needs at least, for when there was no room.
-    need: usize = 0,
     /// Reading this segment takes until so many others have been read, or until nobody reads on for a while.
     slow: ?struct { segment: usize, others: usize } = null,
     /// How many segments were finished when the slow one went on.
@@ -111,10 +109,8 @@ const Disk = struct {
     opened: std.atomic.Value(u32) = .init(0),
     /// The first of the keys that a read was to keep to.
     key: ?i64 = null,
-    pauses: u32 = 0,
-    /// Workers that hold a tile, and the most there have been since the last pause ended.
+    /// Workers that hold a tile.
     holding: std.atomic.Value(u32) = .init(0),
-    most_after_pause: std.atomic.Value(u32) = .init(0),
 
     fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut) anyerror!c.Reader {
         const disk: *Disk = @ptrCast(@alignCast(ctx.?));
@@ -142,7 +138,6 @@ const Disk = struct {
         .pause = Input.pause,
         .close = Input.close,
         .deinit = Input.deinit,
-        .need = Input.need,
     };
     const with_pump = with: {
         var v = without;
@@ -158,12 +153,8 @@ const Input = struct {
     lanes: []Lane,
     lock: std.Io.Mutex = .init,
     done: []bool, // by segment, under the lock
-    state: std.atomic.Value(u32) = .init(running),
-    resumed: bool = false,
+    over: std.atomic.Value(bool) = .init(false),
 
-    const running = 0;
-    const paused = 1;
-    const over = 2;
     const Lane = struct {
         segment: ?usize = null,
         piece: usize = 0,
@@ -179,15 +170,12 @@ const Input = struct {
 
     fn segment(ctx: *anyopaque, worker: usize, n: usize, from_row: u64) anyerror!bool {
         const in = of(ctx);
-        std.debug.assert(in.state.load(.acquire) != over);
+        std.debug.assert(!in.over.load(.acquire) and from_row == 0);
         if (n >= in.file.len) return false;
         if (in.disk.promising) |mark| if (n >= mark and in.oldest() < mark) {
             _ = in.disk.too_soon.fetchAdd(1, .monotonic);
         };
-        const lane = &in.lanes[worker];
-        lane.* = .{ .segment = n };
-        while (lane.row < from_row) : (lane.piece += 1) lane.row += in.file[n][lane.piece].rows.len;
-        std.debug.assert(lane.row == from_row);
+        in.lanes[worker] = .{ .segment = n };
         return true;
     }
 
@@ -196,7 +184,7 @@ const Input = struct {
         const lane = &in.lanes[worker];
         in.giveBack(lane);
         const n = lane.segment orelse return null;
-        while (in.state.load(.acquire) == running and !feedback.stop and in.oldest() +| in.disk.window < n)
+        while (!feedback.stop and in.oldest() +| in.disk.window < n)
             std.Thread.yield() catch {};
         if (in.disk.slow) |slow| if (slow.segment == n and lane.piece == 0) {
             var patience: usize = 2000;
@@ -208,7 +196,6 @@ const Input = struct {
             lane.segment = null;
             return null;
         }
-        if (in.state.load(.acquire) != running) return null;
         const now = in.disk.holding.fetchAdd(1, .monotonic) + 1;
         if (now > in.disk.room) {
             _ = in.disk.holding.fetchSub(1, .monotonic);
@@ -221,17 +208,10 @@ const Input = struct {
             .rows => |rows| {
                 @memcpy(lane.buffer[0..rows.len], rows);
                 defer lane.row += rows.len;
-                if (in.resumed) _ = in.disk.most_after_pause.fetchMax(now, .monotonic);
                 lane.column = .{.{ .data = .{ .int = lane.buffer[0..rows.len] } }};
                 return .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } };
             },
         }
-    }
-
-    fn need(ctx: *anyopaque, worker: usize) usize {
-        const in = of(ctx);
-        std.debug.assert(in.lanes[worker].segment == null); // the worker has given back what it borrowed
-        return in.disk.need;
     }
 
     /// What was lent is gone: a step that kept it instead of copying it reads nonsense.
@@ -262,19 +242,15 @@ const Input = struct {
 
     fn pump(ctx: *anyopaque) void {
         const in = of(ctx);
-        while (in.state.load(.acquire) == running) std.Thread.yield() catch {};
+        while (!in.over.load(.acquire)) std.Thread.yield() catch {};
     }
 
-    fn pause(ctx: *anyopaque, on: bool) void {
-        const in = of(ctx);
-        std.debug.assert(in.state.load(.acquire) == @as(u32, if (on) running else paused));
-        in.resumed = !on;
-        if (on) in.disk.pauses += 1;
-        in.state.store(if (on) paused else running, .release);
+    fn pause(_: *anyopaque, _: bool) void {
+        unreachable;
     }
 
     fn close(ctx: *anyopaque) void {
-        of(ctx).state.store(over, .release);
+        of(ctx).over.store(true, .release);
     }
 
     fn deinit(ctx: *anyopaque) void {
@@ -293,8 +269,6 @@ pub const Bench = struct {
     disk: Disk,
     sources: []const c.Source = &sources,
     times: usize = 1,
-    /// From this row on the group step holds most of the memory there is.
-    tight_after: usize = none,
     /// How it fails, in the first `failing` attempts.
     failing: u32 = 0,
     failure: union(enum) { none, not_proven, out_of_memory } = .none,
@@ -555,11 +529,9 @@ const Sum = struct {
     fails: bool,
     /// Seal the sum as the only key of a table, not as a group.
     table: bool,
-    rows: std.atomic.Value(usize) = .init(0),
     handed_in: std.atomic.Value(u32) = .init(0),
     total: [1]i64 = .{0},
     column: [1]c.Column = undefined,
-    ballast: []u8 = &.{},
 
     pub const Worker = struct {
         shared: *Sum,
@@ -570,13 +542,11 @@ const Sum = struct {
         pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             for (input.columns[0].data.int) |v| w.sum += v;
-            const before = s.rows.fetchAdd(input.len, .monotonic);
             if (s.fails) switch (s.bench.failure) {
                 .none => {},
                 .not_proven => return .{ .flow = .{ .not_proven = .proof } },
                 .out_of_memory => _ = try s.gpa.alloc(u8, 2 << 20),
             };
-            if (before <= s.bench.tight_after and s.bench.tight_after < before + input.len) s.ballast = try s.gpa.alloc(u8, 800 << 10);
             return .{};
         }
         pub fn drain(w: *Worker) !c.Drained {
@@ -614,7 +584,6 @@ const Sum = struct {
         return .{ .columns = &s.column, .len = 1 };
     }
     pub fn deinit(s: *Sum) void {
-        s.gpa.free(s.ballast);
         s.gpa.free(s.workers);
         s.gpa.destroy(s);
         _ = Bench.current.live.fetchSub(1, .monotonic);
@@ -711,12 +680,10 @@ test "nobody runs further ahead of a slow segment than two segments for each wor
         var bench: Bench = .{ .disk = .{ .files = &.{file}, .slow = .{ .segment = 0, .others = 39 } } };
         try often(&bench, &.{attemptOf(in_order, workers, &.{})}, &@as([40]i64, @splat(1)));
         try std.testing.expect(bench.disk.finished_early < 2 * workers);
-        // A slow segment that fails, or a pause, lets the waiting workers go.
+        // A slow segment that fails lets the waiting workers go.
         const sound: [39][]const Piece = @splat(&.{rowsOf(&.{1})});
         bench = .{ .disk = .{ .files = &.{&(.{&.{.damage}} ++ sound)}, .slow = .{ .segment = 0, .others = 39 } } };
         try often(&bench, &.{attemptOf(in_order, workers, &.{})}, error.DamagedPage);
-        bench = .{ .disk = .{ .files = &.{file}, .slow = .{ .segment = 0, .others = 39 } }, .tight_after = 0 };
-        try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{40});
     }
 }
 
@@ -736,15 +703,10 @@ test "what looks sufficient is read before anything else is begun, and the rest 
             try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, all[0..5]);
             try std.testing.expectEqual(0, bench.disk.too_soon.load(.monotonic));
         }
-        // Whoever waits is let go by an error and by a pause, also if only one segment was open.
+        // Whoever waits is let go by an error, also if only one segment was open.
         const damaged: File = &.{ &.{ rowsOf(&.{1}), .damage }, &.{rowsOf(&.{2})}, &.{rowsOf(&.{3})}, &.{rowsOf(&.{4})} };
         var bench: Bench = .{ .disk = .{ .files = &.{damaged}, .promising = mark } };
         try often(&bench, &.{attemptOf(in_order, workers, &.{})}, error.DamagedPage);
-        for ([_]usize{ 0, 2, 5 }) |tight_after| {
-            bench = .{ .disk = .{ .files = &.{numbers}, .promising = mark }, .tight_after = tight_after };
-            try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78});
-        }
-        try std.testing.expectEqual(200, bench.disk.pauses);
     };
     // The threads that start may be fewer than planned.
     defer spawn.resetFailure();
@@ -760,59 +722,21 @@ test "what looks sufficient is read before anything else is begun, and the rest 
     }
 }
 
-test "a keeper short of memory gets its workers one after another, and no row is lost or counted twice" {
-    for (each_worker_count) |workers| for (0..13) |tight_after| for ([_]usize{ 1, none }) |window| {
-        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .window = window }, .tight_after = tight_after, .times = 3 };
-        try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78 * 3});
-        try std.testing.expect(bench.disk.most_after_pause.load(.monotonic) <= 1);
-        try std.testing.expectEqual(200, bench.disk.pauses);
-        try std.testing.expectEqual(2, bench.most_live); // the sum, beside the step before it and then the one after
-    };
-}
-
-test "a reader with no memory for one more tile gets its workers one after another, and no row is lost" {
+test "a reader with no memory for one more tile ends the attempt, and the next one starts again" {
     const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
     for (each_worker_count) |workers| for ([_]usize{ 1, 2, 7 }) |room| for ([_]Shape{ summed, in_order }) |phases| {
         var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .room = room } };
-        // With a second attempt on offer, so that a start from the beginning would show.
         const attempts = [_]c.Attempt{ attemptOf(phases, workers, edges), attemptOf(phases, 1, &.{}) };
         try often(&bench, &attempts, if (phases.ptr == summed.ptr) &.{78} else &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 });
-        try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
-        if (workers <= room) try std.testing.expectEqual(0, bench.disk.pauses);
+        if (workers <= room) try std.testing.expectEqual(1, bench.disk.opened.load(.monotonic));
     };
     // Not even one tile fits: that is no reason to go on for ever.
     var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .room = 0 } };
-    try often(&bench, &.{attemptOf(summed, 3, &.{})}, error.OutOfMemory);
+    try often(&bench, &.{ attemptOf(summed, 3, edges), attemptOf(summed, 1, &.{}) }, error.OutOfMemory);
+    try std.testing.expectEqual(2, bench.disk.opened.load(.monotonic));
 }
 
-test "a page that is too large for the limit isn't read again the same way" {
-    const other_cut: Shape = &.{.{ .arms = &.{.{ .read = .of(11), .steps = &.{} }}, .into = .of(4) }};
-    const one_cut: Shape = &.{.{ .arms = &.{.{ .read = .of(10), .steps = &.{} }}, .into = .of(4) }};
-    const peak = attemptOf(summed, 1, &.{}).budget.peak;
-    for (each_worker_count) |workers| for ([_]struct { usize, bool, Shape, Shape, u32 }{
-        .{ peak + 1, true, summed, summed, 1 },
-        .{ peak, true, summed, summed, 2 }, // it can still fit when it is alone
-        .{ 0, true, summed, summed, 2 }, // nobody knows
-        // The same columns with one cut each can still be two reads: the second may never come to that page.
-        .{ peak + 1, false, one_cut, other_cut, 2 },
-    }) |case| {
-        const need, const same, const first, const then, const opened = case;
-        const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_reads = same }};
-        var bench: Bench = .{ .disk = .{ .files = &.{ numbers, numbers }, .room = 0, .need = need } };
-        try often(&bench, &.{ attemptOf(first, workers, edges), attemptOf(then, 1, &.{}) }, error.OutOfMemory);
-        try std.testing.expectEqual(opened, bench.disk.opened.load(.monotonic));
-    };
-    // A step without memory is another matter, whatever the reader could say about itself.
-    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_reads = true }};
-    var bench: Bench = .{
-        .disk = .{ .files = &.{numbers}, .need = peak + 1 },
-        .failing = 1,
-        .failure = .out_of_memory,
-    };
-    try often(&bench, &.{ attemptOf(summed, 3, edges), attemptOf(summed, 1, &.{}) }, &.{78});
-}
-
-test "a fixed attempt lends the same at every limit, no other lends less, and it doesn't pause" {
+test "a fixed attempt lends the same at every limit, and no other lends less" {
     const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
     for (each_worker_count) |workers| for ([_]usize{ 20 << 10, 100 << 10, 1 << 20 }) |limit| {
         var attempts = [_]c.Attempt{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
@@ -826,15 +750,6 @@ test "a fixed attempt lends the same at every limit, no other lends less, and it
         try std.testing.expectEqual(c.Lease.least_bytes, bench.lent[1].bytes);
         try std.testing.expectEqual(c.Lease.least_rows, bench.lent[1].rows);
     };
-    // Neither a step that takes most of the memory nor a reader that has none for its next tile changes how it goes on.
-    var attempts = [_]c.Attempt{attemptOf(summed, 1, &.{})};
-    attempts[0].budget.fixed = true;
-    var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .tight_after = 0 };
-    try often(&bench, &attempts, &.{78});
-    try std.testing.expectEqual(0, bench.disk.pauses);
-    bench = .{ .disk = .{ .files = &.{numbers}, .room = 0 } };
-    try often(&bench, &attempts, error.OutOfMemory);
-    try std.testing.expectEqual(0, bench.disk.pauses);
 }
 
 test "an attempt that proves nothing or runs out of memory is followed by the one its edge names" {
@@ -904,15 +819,25 @@ test "whether an answer fits the limit doesn't depend on which segment was read 
     // Either of the two long segments fits, but not both, and rows are out before the first of them is read.
     const file: File = &.{ &.{rowsOf(&.{1})}, &.{rowsOf(&.{ 2, 3, 4 })}, &.{rowsOf(&.{ 5, 6, 7 })} };
     const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7 };
-    const Case = struct { out: Out, sources: []const c.Source = &sources, same_rows: bool = true, limit: usize = 1 << 20, holds: usize = 5, ahead: bool };
+    const Case = struct {
+        out: Out,
+        sources: []const c.Source = &sources,
+        same_rows: bool = true,
+        limit: usize = 1 << 20,
+        holds: usize = 5,
+        ahead: bool,
+        /// Whether several workers read what an earlier phase takes in.
+        ahead_before: bool = true,
+    };
     for ([_]Case{
         // Another attempt can take over, so the workers may run ahead of each other and fail.
         .{ .out = .{ .staged = true }, .sources = &unpinned, .same_rows = false, .ahead = true },
         .{ .out = .{ .staged = false }, .ahead = true },
-        // None can: there is no way back, or nobody knows that the same rows would come again.
-        .{ .out = .{ .irreversible = true }, .ahead = false },
-        .{ .out = .{ .staged = false }, .sources = &unpinned, .ahead = false },
+        // None can from this one, so one worker hands out what all have read.
         .{ .out = .{ .staged = false }, .same_rows = false, .ahead = false },
+        // None ever can: there is no way back, or nobody knows that the source is the same. Then only the last is run.
+        .{ .out = .{ .irreversible = true }, .ahead = false, .ahead_before = false },
+        .{ .out = .{ .staged = false }, .sources = &unpinned, .ahead = false, .ahead_before = false },
         // Without a limit nothing can run out.
         .{ .out = .{ .irreversible = true }, .limit = none, .holds = none, .ahead = true },
     }) |case| for ([_]usize{ 2, 3, 8 }) |workers| for ([_]usize{ 1, 2 }) |slow| {
@@ -928,12 +853,11 @@ test "whether an answer fits the limit doesn't depend on which segment was read 
         try often(&bench, &attempts, all);
         // The last segment was through before the one in the middle only if somebody ran ahead.
         if (slow == 1) try std.testing.expectEqual(@as(usize, if (case.ahead) 2 else 1), bench.disk.finished_early);
-        // Before the last phase no row is out, so all workers may read there.
         bench = .{ .disk = bench.disk, .sources = case.sources, .out = case.out };
         bench.disk.finished_early = 0;
         attempts = .{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
         try often(&bench, &attempts, &.{28});
-        try std.testing.expectEqual(2, bench.disk.finished_early);
+        try std.testing.expectEqual(@as(usize, if (case.ahead_before) 2 else slow), bench.disk.finished_early);
     };
 }
 

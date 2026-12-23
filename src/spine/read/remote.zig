@@ -564,7 +564,7 @@ pub fn open(
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
-        .tiles = .init(lease, tiles.grid, workers),
+        .tiles = .init(lease, lease.rows, workers),
     };
     const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
     r.ahead = visits.promising orelse r.ahead;

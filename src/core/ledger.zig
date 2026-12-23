@@ -174,6 +174,8 @@ pub const Charged = struct {
     child: std.mem.Allocator,
     budget: *SharedBudget,
     refused: std.atomic.Value(bool) = .init(false),
+    /// What the budget would have had to hold for the last request it refused.
+    wanted: std.atomic.Value(usize) = .init(0),
     /// Set by the first draw, and kept: whether this allocator has held any of the budget.
     drew: std.atomic.Value(bool) = .init(false),
     /// Default false so arenas and ArrayLists draw the same peak bytes regardless of child allocator heap
@@ -197,6 +199,7 @@ pub const Charged = struct {
             if (!self.drew.load(.monotonic)) self.drew.store(true, .monotonic);
             return true;
         }
+        self.wanted.store(self.budget.used.load(.monotonic) +| n, .monotonic);
         self.refused.store(true, .monotonic);
         return false;
     }
@@ -264,6 +267,7 @@ test "Charged draws what it hands out, gives it back on free, and refuses past t
     try std.testing.expectEqual(@as(usize, 600), budget.used.load(.monotonic));
     try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 1500));
     try std.testing.expect(c.refused.load(.monotonic));
+    try std.testing.expectEqual(2100, c.wanted.load(.monotonic));
     try std.testing.expectEqual(error.ExceededMemoryBudget, c.refusal(error.OutOfMemory));
     try std.testing.expectEqual(error.Overflow, c.refusal(error.Overflow));
     try std.testing.expectEqual(@as(usize, 600), budget.used.load(.monotonic));

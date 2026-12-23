@@ -212,14 +212,11 @@ pub const Attempt = struct {
 };
 pub const Reason = enum { proof, capacity };
 /// target indexes Plan.attempts. Of the edges for a reason the first that can
-/// be used counts. same_reads promises that the target reads what this attempt
-/// reads, with the same cuts, and differs only in its workers and sizes. A page
-/// too large for its limit then rules it out. same_rows promises more:
-/// whatever this attempt has handed out when it fails, the target hands out the
-/// same rows first and in the same order, even if a file says something false
-/// about itself. Only then can it go on after rows that nobody can take back.
-/// If in doubt, leave either out.
-pub const Edge = struct { reason: Reason, target: usize, same_reads: bool = false, same_rows: bool = false };
+/// be used counts. same_rows promises that whatever this attempt has handed
+/// out when it fails, the target hands out the same rows first and in the same
+/// order, even if a file says something false about itself. Only then can it go
+/// on after rows that nobody can take back. If in doubt, leave it out.
+pub const Edge = struct { reason: Reason, target: usize, same_rows: bool = false };
 pub const Budget = struct {
     /// Simultaneously live bytes, including retained products and in-flight I/O.
     peak: usize,
@@ -257,16 +254,9 @@ pub const Run = struct {
     torn: bool = false,
     /// The most memory this attempt has held at once, known when it ends.
     peak: usize = 0,
-    /// The bytes a reader needs at least, if this attempt ended because it had
-    /// no room for its next tile and it could tell.
-    short: ?usize = null,
-
-    /// The same, if it is more than that attempt may have in all. Then it was
-    /// the page, and not what else the query holds.
-    pub fn beyond(r: *const Run, attempt_: *const Attempt) ?usize {
-        const bytes = r.short orelse return null;
-        return if (bytes > attempt_.budget.peak) bytes else null;
-    }
+    /// What it would have had to hold for the last memory it was refused, or 0.
+    /// If it was a fixed attempt that ended for that, no less is enough.
+    short: usize = 0,
 };
 
 /// Arms concatenate in plan order. The driver numbers their segments in that

@@ -188,7 +188,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\4: 3, 2 -> inner join on a = k
         \\5: 4 -> group by name: sum(a)
         \\6: 5 -> select name, sum(a)
-        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out for another reason than a page's size
+        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
         \\    [1] where rate > 1.0
@@ -693,18 +693,18 @@ test "plan: a part of a query that nobody reads is refused by its name" {
 
 test "plan: every attempt leads to those with fixed sizes, and only the same reads can go on after rows that are out" {
     const E = c.Edge;
-    const usual: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_reads = true, .same_rows = true }}, &.{} };
+    const usual: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_rows = true }}, &.{} };
     // Where a best-first read stops is not certain enough.
-    const best_first: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1, .same_reads = true }}, &.{} };
+    const best_first: []const []const E = &.{ &.{.{ .reason = .capacity, .target = 1 }}, &.{} };
     const quick: []const []const E = &.{
         &.{
             .{ .reason = .proof, .target = 1 },
             .{ .reason = .capacity, .target = 1 },
-            .{ .reason = .capacity, .target = 2, .same_reads = true, .same_rows = true },
+            .{ .reason = .capacity, .target = 2, .same_rows = true },
         },
         &.{
             .{ .reason = .capacity, .target = 2 },
-            .{ .reason = .capacity, .target = 3, .same_reads = true, .same_rows = true },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
         },
         &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
         &.{},
@@ -737,6 +737,34 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
             if (!once) try t.expectEqualDeep(case[1][i], attempt.edges);
         }
     };
+}
+
+test "plan: under a memory limit a file is read best first only if no other is read while rows go out" {
+    const best = "SELECT a FROM t ORDER BY a LIMIT 5";
+    const beside = "SELECT s.a FROM t JOIN (" ++ best ++ ") AS s ON t.a = s.a";
+    for ([_]struct { []const u8, ?usize, bool }{
+        .{ best, 1 << 20, true },
+        .{ beside, null, true },
+        .{ beside, 1 << 20, false },
+        .{ beside ++ " ORDER BY s.a", 1 << 20, true },
+    }) |case| {
+        const sql, const memory, const want = case;
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = memory });
+        for (plan.attempts, 0..) |attempt, i| {
+            const found = for (attempt.steps) |step| {
+                if (step.op == .read and step.op.read.best_first != null) break true;
+            } else false;
+            try t.expectEqual(want, found);
+            // Then another attempt can go on after rows that are out.
+            if (i == 0) try t.expectEqual(!want, attempt.edges[0].same_rows);
+        }
+    }
 }
 
 test "plan: a phase gets no more workers than its files are worth" {

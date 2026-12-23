@@ -1382,7 +1382,7 @@ fn readBytesAt(col: c.Column, row: usize) c.Text {
 }
 
 // ============================================================
-// Tests — Astra conditions 1, 2, 3 + boundary truth tables + row-exact first_failure
+// Tests — overflow/tail boundaries, lazy row-order dict faults, SQL boundary values, and row-exact first_failure
 // ============================================================
 
 const testing = std.testing;

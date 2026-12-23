@@ -1822,7 +1822,7 @@ test "spine types: tile-native dictionary filters and mixed AND short-circuit" {
         }
     }
 
-    // Astra Condition 3: pin BOTH orders of an overflowing/div-by-zero predicate AND a rejecting comparison.
+    // Pin BOTH orders of an overflowing/div-by-zero predicate AND a rejecting comparison.
     // `rankConjuncts` orders `.fixed` (`y = 999`) before `.like_search` (`x // 0 > 0`), so both orders of
     // `y = 999` with `x // 0 > 0` drop all rows without faulting. For two `.like_search` predicates
     // (`x // 0 > 0` and `s LIKE '%zzz%'`), `rankConjuncts` preserves input order, so leading-prefix
@@ -1859,7 +1859,7 @@ test "spine types: firstFailure resolves multi-item WHERE and SELECT failures in
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
 
-    // Astra's scenario: 12 rows.
+    // Multi-item fault ordering across 12 rows.
     // WHERE `w_den != 0` / `100 // w_den > 0` fails at lane 9 (w_den[9] = 0),
     // SELECT item 1 (`a + 1`) fails at lane 7 (a[7] = INT64_MAX),
     // SELECT item 2 (`b - 1`) fails at lane 3 (b[3] = INT64_MIN).

@@ -230,7 +230,15 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_by_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,
             .group_by_code, .group_counted, .group_shared_by_code, .group_shared_by_code_apart => said.data == .codes,
-            else => false,
+            .eval_tile_vec,
+            .eval_tile_dict_subtree,
+            .eval_tile_dict_single_code,
+            .eval_tile_dict_sparse,
+            .eval_arith_checked_vec,
+            .eval_arith_pure_vec,
+            .eval_arith_dict_lazy,
+            .eval_arith_gathered,
+            => false,
         };
         // The rows of a share follow one another in small tiles only, and not every `keep` comes with those.
         if (path == .group_shared_by_code) {

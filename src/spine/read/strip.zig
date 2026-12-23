@@ -107,12 +107,13 @@ pub const Strip = struct {
         } };
     }
 
-    /// Hold less from now on. False when there is nothing left to save.
+    /// Keep no more than the page each column is at, and read less at once from now on. False when that is all there is
+    /// already: then the page itself doesn't fit, and asking for it again would not help.
     pub fn shrink(s: *Strip) bool {
-        if (s.goal < 1024) return false;
+        var any = false;
+        for (s.lanes) |*l| any = l.trim(s.a) or any;
         s.goal /= 2;
-        for (s.lanes) |*l| l.release(s.a);
-        return true;
+        return any;
     }
 };
 
@@ -139,7 +140,7 @@ const Lane = struct {
             l.held.clearAndFree(a);
             l.* = .{ .start = l.start, .len = l.len, .page = l.page };
         }
-        var need: usize = 0;
+        var need = try l.count();
         while (l.first + l.rows <= row) {
             l.drop(l.whole - l.dictionary, l.rows);
             const left = l.len - l.read;
@@ -206,12 +207,18 @@ const Lane = struct {
         l.rows -= rows;
     }
 
-    /// Keep the dictionary alone, and read the pages again when they are due.
-    fn release(l: *Lane, a: A) void {
-        l.read -= l.held.items.len - l.dictionary;
-        l.held.shrinkAndFree(a, l.dictionary);
-        l.whole = l.dictionary;
-        l.rows = 0;
+    /// Let go of all that follows the first held page. It is read again when it is due.
+    fn trim(l: *Lane, a: A) bool {
+        if (l.rows == 0) return false;
+        const p = Page.read(l.held.items[l.dictionary..l.whole]) catch return false;
+        const keep = l.dictionary + p.size;
+        if (l.held.items.len == keep) return false;
+        l.read -= l.held.items.len - keep;
+        l.held.shrinkAndFree(a, keep);
+        l.whole = keep;
+        l.rows = p.rows;
+        l.page = p.size;
+        return true;
     }
 };
 

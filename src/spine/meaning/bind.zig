@@ -2024,6 +2024,7 @@ const Binder = struct {
         const arg_meaning: c.Meaning = if (arg) |id| b.programs.of(id).field.meaning else c.Meaning.int64;
         // A sum of nothing but NULLs still has a type.
         if (arg_meaning == .null_only and (of.kind == .sum or of.kind == .avg or of.kind == .quantile_cont)) arg = try b.programs.coerce(arg.?, c.Meaning.int64);
+        if (arg_meaning == .null_only and of.kind == .string_agg) arg = try b.programs.coerce(arg.?, .text);
         const meaning: c.Meaning = switch (of.kind) {
             .count => meaning: {
                 if (of.distinct and arg_meaning == .interval) {
@@ -2060,9 +2061,17 @@ const Binder = struct {
                 try checkAggTypes(diag, "quantile_cont", .quantile, b.programs.of(arg.?), null);
                 break :blk c.Meaning.float64;
             },
+            .string_agg => blk: {
+                const arg_prog = b.programs.of(arg.?);
+                try checkAggTypes(diag, "string_agg", .string_agg, arg_prog, null);
+                break :blk if (arg_prog.field.meaning == .binary)
+                    .{ .binary = .{ .fixed_len = null, .always_base64 = arg_prog.field.meaning.binary.always_base64 } }
+                else
+                    .text;
+            },
         };
         return .{
-            .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct, .param = of.param },
+            .call = .{ .kind = of.kind, .arg = arg, .arg2 = arg2, .filter = only, .distinct = of.distinct, .param = of.param, .sep = of.sep },
             .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count },
         };
     }
@@ -3145,6 +3154,22 @@ const Binder = struct {
                 .param = q,
             };
         }
+        if (entry.kind == .string_agg) {
+            if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
+            if (args.len < 1 or args.len > 2) return error.WrongArity;
+            if (is_distinct) return error.DistinctNotSupported;
+            const sep: []const u8 = if (args.len == 1) "," else blk: {
+                if (args[1].kind != lp.LP_EXPR_LITERAL_STRING) return error.UnsupportedAggType;
+                break :blk if (args[1].u.literal.value != null) try b.arena.dupe(u8, std.mem.span(args[1].u.literal.value)) else "";
+            };
+            return .{
+                .kind = .string_agg,
+                .arg = args[0],
+                .filter = f.filter,
+                .distinct = false,
+                .sep = sep,
+            };
+        }
         if (entry.kind == .approx_count_distinct) {
             if (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR) return error.StarOnlyValidInCount;
             if (args.len != 1) return error.WrongArity;
@@ -3251,6 +3276,7 @@ const Aggregate = struct {
     distinct: bool = false,
     boolean_only: bool = false,
     param: f64 = 0,
+    sep: []const u8 = ",",
 };
 
 const AggEntry = struct {
@@ -3278,9 +3304,9 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "approx_count_distinct", AggEntry{ .kind = .approx_count_distinct } },
     .{ "median", AggEntry{ .kind = .quantile_cont, .is_median = true } },
     .{ "quantile_cont", AggEntry{ .kind = .quantile_cont } },
-    .{ "string_agg", null },
-    .{ "group_concat", null },
-    .{ "listagg", null },
+    .{ "string_agg", AggEntry{ .kind = .string_agg } },
+    .{ "group_concat", AggEntry{ .kind = .string_agg } },
+    .{ "listagg", AggEntry{ .kind = .string_agg } },
     .{ "arg_max", AggEntry{ .kind = .arg_max } },
     .{ "argmax", AggEntry{ .kind = .arg_max } },
     .{ "max_by", AggEntry{ .kind = .arg_max } },
@@ -3362,9 +3388,9 @@ fn extractQuantileQ(node: *const Node) ?f64 {
 }
 
 const AggRefusal = struct {
-    func: enum { arg_minmax, approx_count_distinct, quantile },
+    func: enum { arg_minmax, approx_count_distinct, quantile, string_agg },
     role: enum { arg, val, either },
-    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only, float32_any, temporal, bytes_any },
+    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only, float32_any, temporal, bytes_any, not_text_or_binary },
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
 };
 
@@ -3390,6 +3416,10 @@ const agg_type_refusals = [_]AggRefusal{
     .{ .func = .quantile, .role = .arg, .kind = .temporal, .err = .unsupported_agg },
     .{ .func = .quantile, .role = .arg, .kind = .boolean, .err = .unsupported_agg },
     .{ .func = .quantile, .role = .arg, .kind = .bytes_any, .err = .unsupported_agg },
+    .{ .func = .string_agg, .role = .arg, .kind = .interval, .err = .interval_mismatch },
+    .{ .func = .string_agg, .role = .arg, .kind = .int96, .err = .int96_mismatch },
+    .{ .func = .string_agg, .role = .arg, .kind = .uuid, .err = .unsupported_agg },
+    .{ .func = .string_agg, .role = .arg, .kind = .not_text_or_binary, .err = .unsupported_agg },
 };
 
 fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Program) bool {
@@ -3409,6 +3439,7 @@ fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Pr
         .float32_any => (m == .float and m.float != .f64) or (prog.does == .value and prog.does.value.involvesFloat()),
         .temporal => m == .date or m == .time or m == .timestamp,
         .bytes_any => m == .text or m == .binary or m == .uuid,
+        .not_text_or_binary => m != .text and m != .binary,
     };
 }
 

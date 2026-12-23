@@ -1592,7 +1592,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
-        .{ "SELECT string_agg(b, ',') AS s FROM t", "string_agg" },
         .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
         .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
         .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
@@ -2872,7 +2871,6 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
         "avg_state(v)",
         "var_samp(v)",
         "stddev_pop(v)",
-        "string_agg(s, ',')",
     }) |agg_spec| {
         diag = .{};
         try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
@@ -4580,4 +4578,124 @@ test "plan: median and quantile_cont share one sorted total per argument and fil
     diag = .{};
     try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT median(iv) FROM tbl", .{}));
     try t.expectEqualStrings("quantile_cont(INTERVAL)", diag.detail.type_mismatch.what.get());
+}
+
+test "plan: string_agg, group_concat, and listagg share one text_list total, clear FLBA fixed_len, and enforce refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(8 * 1024 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "bin", .meaning = c.Meaning.bytes, .nullable = true },
+            .{ .name = "flba", .meaning = .{ .binary = .{ .fixed_len = 4 } }, .nullable = true },
+            .{ .name = "u", .meaning = .uuid, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "t96", .meaning = .int96, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+        };
+        const conflict_schema: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int32, .nullable = false },
+            .{ .name = "bad", .meaning = .text, .nullable = true },
+        };
+        const conflict_u: []const c.Source.Unsupported = &.{
+            .{ .column = .of(1), .reason = .{ .mismatch = .{ .type = .text, .other = 1, .other_type = .int64 } } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "cf")) return .{ .name = "cf", .schema = conflict_schema, .unsupported = conflict_u, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    const sql =
+        \\SELECT
+        \\  string_agg(s) AS dflt,
+        \\  string_agg(s, '|') AS piped,
+        \\  group_concat(s, '') AS empty_sep,
+        \\  listagg(s, '''') AS quote_sep,
+        \\  string_agg(upper(s), '+') AS up,
+        \\  string_agg(s, '|') FILTER (WHERE id > 0) AS filt,
+        \\  string_agg(bin, ',') AS b_out,
+        \\  string_agg(flba, ',') AS f_out
+        \\FROM tbl
+    ;
+    var bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
+    const out_s = bound.relations[bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 8), out_s.len);
+    for (out_s[0..6]) |f| {
+        try t.expect(f.meaning.eql(.text));
+        try t.expect(f.nullable);
+    }
+    try t.expect(out_s[6].meaning == .binary and out_s[6].meaning.binary.fixed_len == null and out_s[6].nullable);
+    try t.expect(out_s[7].meaning == .binary and out_s[7].meaning.binary.fixed_len == null and out_s[7].nullable);
+
+    const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
+    var found_group: ?c.GroupPlan = null;
+    for (planned.attempts[0].steps) |step| {
+        if (step.op == .group) found_group = step.op.group;
+    }
+    const gp = found_group.?;
+    try t.expectEqual(@as(usize, 8), gp.answers.len);
+    try t.expectEqual(@as(usize, 5), gp.totals.len);
+    for (0..4) |i| try t.expectEqual(@as(u32, 0), gp.answers[i].of);
+    try t.expectEqual(@as(u32, 1), gp.answers[4].of);
+    try t.expectEqual(@as(u32, 2), gp.answers[5].of);
+    try t.expectEqual(@as(u32, 3), gp.answers[6].of);
+    try t.expectEqual(@as(u32, 4), gp.answers[7].of);
+    try t.expectEqualStrings(",", gp.answers[0].as.joined);
+    try t.expectEqualStrings("|", gp.answers[1].as.joined);
+    try t.expectEqualStrings("", gp.answers[2].as.joined);
+    try t.expectEqualStrings("'", gp.answers[3].as.joined);
+
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    const exp: Explain = .{ .out = &aw.writer, .programs = &programs };
+    try exp.planned(planned);
+    try t.expect(std.mem.indexOf(u8, aw.written(), "string_agg(s, '|')") != null);
+
+    const flags = @import("meaning/flags.zig");
+    const fb = try flags.build(a, parse, .{ .inputs = &.{"tbl"}, .aggregate = "string_agg(s), string_agg(s, '|')" }, &diag);
+    const fb_bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, fb.node, fb.column_set, false);
+    const fb_s = fb_bound.relations[fb_bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 2), fb_s.len);
+    try t.expect(fb_s[0].meaning.eql(.text) and fb_s[1].meaning.eql(.text));
+
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT string_agg(bad, ',') FROM cf", .{}));
+
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT string_agg(*) FROM tbl", error.StarOnlyValidInCount },
+        .{ "SELECT string_agg() FROM tbl", error.WrongArity },
+        .{ "SELECT string_agg(s, ',', 'x') FROM tbl", error.WrongArity },
+        .{ "SELECT string_agg(s, s) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(s, 1) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(s, NULL) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(DISTINCT s, ',') FROM tbl", error.DistinctNotSupported },
+        .{ "SELECT string_agg(id, ',') FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(d9, ',') FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(dt, ',') FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(b, ',') FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(u, ',') FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT string_agg(t96, ',') FROM tbl", error.TypeMismatch },
+        .{ "SELECT string_agg(iv, ',') FROM tbl", error.TypeMismatch },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT string_agg(t96, ',') FROM tbl", .{}));
+    try t.expectEqualStrings("string_agg(INT96)", diag.detail.type_mismatch.what.get());
+    diag = .{};
+    try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT string_agg(iv, ',') FROM tbl", .{}));
+    try t.expectEqualStrings("string_agg(INTERVAL)", diag.detail.type_mismatch.what.get());
 }

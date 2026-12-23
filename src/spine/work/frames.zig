@@ -478,7 +478,7 @@ pub fn answer(a: Allocator, call: *const Call, which: usize, line: *const Line, 
                     var frames: Frames = .of(call, which, line, at);
                     while (frames.next(by_rows)) |one| put(.int, to, which, part.order[one.from..one.to], @intCast(one.hi - one.lo));
                 },
-                .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double => unreachable,
+                .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double, .text_list => unreachable,
                 inline .min_bool, .max_bool, .min_int, .max_int, .min_wide, .max_wide, .min_double, .max_double, .min_bytes, .max_bytes => |keep| try find(Extreme(keep), by_rows, a, call, which, line, at, to),
             },
         },
@@ -682,7 +682,7 @@ pub fn ownOf(a: Allocator, call: *const Call, which: usize, part: *const Part) !
             const lane = @field(C.Lane, @tagName(keep));
             return @unionInit(Own, @tagName(keep), try addedUp(keep, lane, a, &line, column, which, 0, line.len));
         },
-        .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double => unreachable,
+        .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double, .text_list => unreachable,
         inline .min_bool, .max_bool, .min_int, .max_int, .min_wide, .max_wide, .min_double, .max_double, .min_bytes, .max_bytes => |keep| {
             const E = Extreme(keep);
             const best = E.between(&line, column, which, 0, line.len);

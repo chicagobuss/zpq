@@ -111,6 +111,7 @@ fn startWith(
         .workers = &.{},
         .parts = .{ .schema = step.schema, .totals = plan.totals },
     };
+    s.layout.for_regroup = plan.for_regroup;
     errdefer s.free();
     if (plan.enough) |enough| {
         // The loop for codes finds its groups by all of them.

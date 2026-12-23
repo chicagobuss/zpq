@@ -778,6 +778,17 @@ const Planner = struct {
                 });
                 answer.* = .{ .of = of, .as = .{ .quantile = call.param } };
             },
+            .string_agg => {
+                const arg_id = call.arg orelse return error.UnsupportedAggregate;
+                if (call.distinct) return error.UnsupportedAggregate;
+                if (p.programs.of(arg_id).field.lane() != .bytes) return error.UnsupportedAggregate;
+                const of = try addTotal(&totals, p.arena, .{
+                    .keep = .text_list,
+                    .arg = arg_id,
+                    .filter = call.filter,
+                });
+                answer.* = .{ .of = of, .as = .{ .joined = call.sep } };
+            },
         };
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
     }

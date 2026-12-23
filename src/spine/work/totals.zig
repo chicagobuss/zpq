@@ -46,6 +46,7 @@ pub fn Of(comptime keep: Keep) type {
         .quantile_int => Quantile(.int),
         .quantile_wide => Quantile(.wide),
         .quantile_double => Quantile(.double),
+        .text_list => TextList,
     };
 }
 
@@ -713,7 +714,7 @@ pub fn Moving(comptime keep: Keep) type {
                     .double => unreachable,
                     else => comptime unreachable,
                 },
-                .quantile => unreachable,
+                .quantile, .joined => unreachable,
             }
         }
 
@@ -1272,6 +1273,160 @@ test "totals: Quantile covers lanes, multiple q, NaNs, signed zeros, merge, and 
             try dst.finish(alloc);
             try t.expectEqual(@as(f64, 7.0), dst.at(0.5).?.double);
             try t.expectEqual(@as(u64, 3), donor.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}
+
+fn lessTextEntry(_: void, a: TextList.Entry, b: TextList.Entry) bool {
+    return a.pos.before(b.pos);
+}
+
+/// Non-NULL texts collected with their logical input position, owned on the attempt lease.
+/// Sorted once before `seal` so multiple separators share one state and results never depend on worker count.
+pub const TextList = struct {
+    buf: ?*Buf = null,
+    _pad: if (@sizeOf(usize) == 4) u32 else u0 = 0,
+
+    pub const Arg = c.Text;
+    pub const Entry = struct { pos: c.Position, off: usize, len: usize };
+    const Buf = struct {
+        entries: std.ArrayListUnmanaged(Entry) = .empty,
+        bytes: std.ArrayListUnmanaged(u8) = .empty,
+    };
+
+    comptime {
+        std.debug.assert(@alignOf(TextList) <= @alignOf(u64) and @sizeOf(TextList) == @sizeOf(u64));
+    }
+
+    pub fn deinit(t: *TextList, a: Allocator) void {
+        if (t.buf) |buf| {
+            buf.entries.deinit(a);
+            buf.bytes.deinit(a);
+            a.destroy(buf);
+            t.buf = null;
+        }
+    }
+
+    fn ensureBuf(t: *TextList, a: Allocator) !*Buf {
+        if (t.buf) |buf| return buf;
+        const buf = try a.create(Buf);
+        buf.* = .{};
+        t.buf = buf;
+        return buf;
+    }
+
+    pub fn addPos(t: *TextList, a: Allocator, x: c.Text, pos: c.Position) !void {
+        const buf = try t.ensureBuf(a);
+        try buf.bytes.ensureUnusedCapacity(a, x.len);
+        try buf.entries.ensureUnusedCapacity(a, 1);
+        const off = buf.bytes.items.len;
+        buf.bytes.appendSliceAssumeCapacity(x);
+        buf.entries.appendAssumeCapacity(.{ .pos = pos, .off = off, .len = x.len });
+    }
+
+    pub fn add(_: *TextList, _: Allocator, _: c.Text) !void {
+        unreachable;
+    }
+
+    pub fn addAll(_: *TextList, _: Allocator, _: []const c.Text) !void {
+        unreachable;
+    }
+
+    pub fn merge(t: *TextList, a: Allocator, more: *const TextList) !void {
+        const src = more.buf orelse return;
+        if (src.entries.items.len == 0) return;
+        const dst = try t.ensureBuf(a);
+        try dst.bytes.ensureUnusedCapacity(a, src.bytes.items.len);
+        try dst.entries.ensureUnusedCapacity(a, src.entries.items.len);
+        const base_off = dst.bytes.items.len;
+        dst.bytes.appendSliceAssumeCapacity(src.bytes.items);
+        for (src.entries.items) |e| {
+            dst.entries.appendAssumeCapacity(.{ .pos = e.pos, .off = base_off + e.off, .len = e.len });
+        }
+    }
+
+    pub fn finish(t: *TextList, _: Allocator) !void {
+        const buf = t.buf orelse return;
+        if (buf.entries.items.len <= 1) return;
+        std.sort.pdq(Entry, buf.entries.items, {}, lessTextEntry);
+    }
+
+    pub fn join(t: TextList, a: Allocator, sep: []const u8) !?[]u8 {
+        const buf = t.buf orelse return null;
+        const entries = buf.entries.items;
+        if (entries.len == 0) return null;
+        var total: usize = try std.math.mul(usize, sep.len, entries.len - 1);
+        for (entries) |e| total = try std.math.add(usize, total, e.len);
+        if (total == 0) return @as([]u8, &.{});
+        const out = try a.alloc(u8, total);
+        var at: usize = 0;
+        for (entries, 0..) |e, i| {
+            if (i > 0 and sep.len > 0) {
+                @memcpy(out[at..][0..sep.len], sep);
+                at += sep.len;
+            }
+            if (e.len > 0) {
+                @memcpy(out[at..][0..e.len], buf.bytes.items[e.off..][0..e.len]);
+                at += e.len;
+            }
+        }
+        return out;
+    }
+
+    pub fn byteSize(t: TextList) usize {
+        const buf = t.buf orelse return 0;
+        return @sizeOf(Buf) + buf.entries.items.len * @sizeOf(Entry) + buf.bytes.items.len;
+    }
+
+    pub fn value(_: TextList) !?rows.Value {
+        unreachable;
+    }
+};
+
+test "totals: TextList keeps input order across merges, shares state across separators, handles empty strings and OOM" {
+    const t = std.testing;
+    const a = t.allocator;
+
+    // Empty returns null.
+    var empty: TextList = .{};
+    try t.expectEqual(@as(?[]u8, null), try empty.join(a, ","));
+
+    // Single empty string returns non-null "".
+    var one_empty: TextList = .{};
+    defer one_empty.deinit(a);
+    try one_empty.addPos(a, "", .{ .segment = 0, .row = 0 });
+    try one_empty.finish(a);
+    const s1 = (try one_empty.join(a, "|")).?;
+    try t.expectEqualStrings("", s1);
+
+    // Two empty strings join to separator alone.
+    try one_empty.addPos(a, "", .{ .segment = 0, .row = 1 });
+    try one_empty.finish(a);
+    const s2 = (try one_empty.join(a, ",")).?;
+    defer a.free(s2);
+    try t.expectEqualStrings(",", s2);
+
+    // Const-donor merge, out-of-order positions, multiple separators, and OOM.
+    const RunOom = struct {
+        fn run(alloc: Allocator) !void {
+            var dst: TextList = .{};
+            defer dst.deinit(alloc);
+            var donor: TextList = .{};
+            defer donor.deinit(alloc);
+            try dst.addPos(alloc, "third", .{ .segment = 1, .row = 2 });
+            try dst.addPos(alloc, "first", .{ .segment = 0, .row = 0 });
+            try donor.addPos(alloc, "second", .{ .segment = 0, .row = 5 });
+            try donor.addPos(alloc, "", .{ .segment = 1, .row = 0 });
+            try dst.merge(alloc, &donor);
+            try dst.finish(alloc);
+            try t.expectEqual(@as(usize, 2), donor.buf.?.entries.items.len);
+            const piped = (try dst.join(alloc, "|")).?;
+            defer if (piped.len > 0) alloc.free(piped);
+            const bare = (try dst.join(alloc, "")).?;
+            defer if (bare.len > 0) alloc.free(bare);
+            try t.expectEqualStrings("first|second||third", piped);
+            try t.expectEqualStrings("firstsecondthird", bare);
         }
     };
     try t.checkAllAllocationFailures(a, RunOom.run, .{});

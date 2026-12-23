@@ -299,6 +299,7 @@ pub const Explain = struct {
                 .arg_max => "arg_max",
                 .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes => "approx_count_distinct",
                 .quantile_int, .quantile_wide, .quantile_double => "quantile_cont",
+                .text_list => "string_agg",
             };
             const is_distinct = if (@TypeOf(call) == c.Call) call.distinct else call.distinct != null;
             try e.out.print("{s}{s}({s}{s}", .{
@@ -309,6 +310,7 @@ pub const Explain = struct {
             });
             if (call.arg2) |arg2| try e.out.print(", {s}", .{e.text(arg2)});
             if (@TypeOf(call) == c.Call and call.kind == .quantile_cont) try e.out.print(", {d}", .{call.param});
+            if (@TypeOf(call) == c.Call and call.kind == .string_agg) try e.out.print(", '{s}'", .{call.sep});
             try e.out.writeByte(')');
             if (call.filter) |filter| try e.out.print(" filter (where {s})", .{e.text(filter)});
         }

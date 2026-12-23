@@ -155,6 +155,11 @@ pub const Layout = struct {
     total_distinct: []const ?u32 = &.{},
     /// Number of HLL totals (`hll_*`), so `Part.size()` reflects their 1,024-byte sketches per group.
     hll_count: usize = 0,
+    /// Number of `.joined` answers, and each answer's slot in `Part.joined` (empty when `joined_count == 0`).
+    joined_count: usize = 0,
+    joined_index: []const ?usize = &.{},
+    /// Keep raw `text_list` buffers after `finish` so a coarser ROLLUP `regroup` step can merge them.
+    for_regroup: bool = false,
     /// How long a group's records are.
     words: [2]usize,
 
@@ -210,8 +215,32 @@ pub const Layout = struct {
         };
         errdefer a.free(answer_list);
 
+        var joined_count: usize = 0;
+        for (answer_list) |ans| if (ans.as == .joined) {
+            joined_count += 1;
+        };
+        const joined_index: []const ?usize = if (joined_count == 0) &.{} else blk: {
+            const idx = try a.alloc(?usize, answer_list.len);
+            @memset(idx, null);
+            var next: usize = 0;
+            for (answer_list, idx) |ans, *slot| if (ans.as == .joined) {
+                slot.* = next;
+                next += 1;
+            };
+            break :blk idx;
+        };
+        errdefer if (joined_index.len > 0) a.free(joined_index);
+
         if (!any_distinct) {
-            return .{ .keys = key_list, .totals = total_list, .answers = answer_list, .hll_count = hll_count, .words = words };
+            return .{
+                .keys = key_list,
+                .totals = total_list,
+                .answers = answer_list,
+                .hll_count = hll_count,
+                .joined_count = joined_count,
+                .joined_index = joined_index,
+                .words = words,
+            };
         }
 
         const total_distinct = try a.alloc(?u32, totals.len);
@@ -251,6 +280,8 @@ pub const Layout = struct {
             .distinct = distinct_list,
             .total_distinct = total_distinct,
             .hll_count = hll_count,
+            .joined_count = joined_count,
+            .joined_index = joined_index,
             .words = words,
         };
     }
@@ -269,6 +300,7 @@ pub const Layout = struct {
         a.free(layout.keys);
         a.free(layout.totals);
         a.free(layout.answers);
+        if (layout.joined_index.len > 0) a.free(layout.joined_index);
         for (layout.distinct) |spec| a.free(spec.totals);
         a.free(layout.distinct);
         a.free(layout.total_distinct);
@@ -327,6 +359,10 @@ pub const Part = struct {
     latest: c.Position = .{ .segment = 0, .row = 0 },
     /// The groups in order of first appearance, after `finish`.
     sorted: []u32 = &.{},
+    /// Extra heap bytes held by variable-length totals (e.g. `text_list`), so `size()` triggers handover early.
+    extra_bytes: usize = 0,
+    /// Materialized `string_agg` outputs indexed by `joined_idx * part.len() + group`, built once in `finish`.
+    joined: []?[]u8 = &.{},
 
     pub fn init(a: Allocator, layout: *const Layout) Part {
         return .{ .a = a, .layout = layout };
@@ -339,6 +375,8 @@ pub const Part = struct {
                 for (0..part.len()) |group| part.total(keep, which, group).deinit(a);
             },
         };
+        for (part.joined) |maybe_s| if (maybe_s) |s| if (s.len > 0) a.free(s);
+        if (part.joined.len > 0) a.free(part.joined);
         a.free(part.slots);
         for (&part.records) |*list| list.deinit(a);
         part.nulls.deinit(a);
@@ -356,7 +394,7 @@ pub const Part = struct {
     /// About how much memory the rows go to, all over it.
     pub fn size(part: *const Part) usize {
         const words = part.layout.words;
-        return part.slots.len * @sizeOf(u64) + part.len() * ((words[0] + words[1]) * @sizeOf(u64) + part.layout.hll_count * hll.registers);
+        return part.slots.len * @sizeOf(u64) + part.len() * ((words[0] + words[1]) * @sizeOf(u64) + part.layout.hll_count * hll.registers) + part.extra_bytes;
     }
 
     /// A key that somebody lends: in a row, or of another part's group.
@@ -564,7 +602,7 @@ pub const Part = struct {
     pub fn value(part: *const Part, column: usize, group: usize) ?rows.Value {
         const keys = part.layout.keys;
         // `finish` has seen that every answer can be handed out.
-        if (column >= keys.len) return part.answerValue(part.layout.answers[column - keys.len], group) catch unreachable;
+        if (column >= keys.len) return part.answerValue(column - keys.len, group) catch unreachable;
         if (part.isNull(column, group)) return null;
         const cell = part.field(keys[column].in).in(group);
         return switch (keys[column].lane) {
@@ -576,7 +614,8 @@ pub const Part = struct {
         };
     }
 
-    fn answerValue(part: *const Part, answer: c.Answer, group: usize) !?rows.Value {
+    fn answerValue(part: *const Part, answer_idx: usize, group: usize) !?rows.Value {
+        const answer = part.layout.answers[answer_idx];
         const keep = part.layout.totals[answer.of].keep;
         return switch (answer.as) {
             .itself => switch (keep) {
@@ -599,6 +638,11 @@ pub const Part = struct {
                 .quantile_double => part.total(.quantile_double, answer.of, group).at(q),
                 else => unreachable,
             },
+            .joined => {
+                const ji = part.layout.joined_index[answer_idx].?;
+                const s = part.joined[ji * part.len() + group] orelse return null;
+                return .{ .bytes = s };
+            },
         };
     }
 
@@ -618,6 +662,7 @@ pub const Part = struct {
         switch (own.keep) {
             .arg_min => try part.foldArg(false, which, groups, lanes, arg orelse return, arg2 orelse return, base),
             .arg_max => try part.foldArg(true, which, groups, lanes, arg orelse return, arg2 orelse return, base),
+            .text_list => try part.foldTextList(which, groups, lanes, arg orelse return, base),
             inline else => |keep| {
                 const Total = totals_of.Of(keep);
                 switch (Block(Total.Arg).of(arg orelse .{ .data = .omitted }, lanes)) {
@@ -635,6 +680,7 @@ pub const Part = struct {
         switch (part.layout.totals[which].keep) {
             .arg_min => try part.foldArgInto(false, which, group, lanes, arg orelse return, arg2 orelse return, base),
             .arg_max => try part.foldArgInto(true, which, group, lanes, arg orelse return, arg2 orelse return, base),
+            .text_list => try part.foldTextListInto(which, group, lanes, arg orelse return, base),
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 const kept = part.total(keep, which, group);
@@ -657,6 +703,13 @@ pub const Part = struct {
     /// What finer groups have come to goes to those they belong to. Lane 0 is group `first` of `other`.
     pub fn merge(part: *Part, which: usize, groups: ?[]const u32, lanes: rows.Lanes, other: *const Part, first: usize) !void {
         switch (part.layout.totals[which].keep) {
+            .text_list => for (lanes.each, 0..) |lane, i| {
+                const into = part.total(.text_list, which, if (groups) |of| of[i] else 0);
+                const donor = other.total(.text_list, which, first + lane);
+                const before = into.byteSize();
+                try into.merge(part.a, donor);
+                part.extra_bytes +|= into.byteSize() -| before;
+            },
             inline else => |keep| for (lanes.each, 0..) |lane, i| {
                 const into = part.total(keep, which, if (groups) |of| of[i] else 0);
                 try into.merge(part.a, other.total(keep, which, first + lane));
@@ -743,6 +796,45 @@ pub const Part = struct {
         }
     }
 
+    fn foldTextList(
+        part: *Part,
+        which: usize,
+        groups: []const u32,
+        lanes: rows.Lanes,
+        arg_col: c.Column,
+        base: c.Position,
+    ) !void {
+        const kept = part.field(part.layout.totals[which].in);
+        switch (Block(c.Text).of(arg_col, lanes)) {
+            inline else => |from| for (groups, lanes.each, 0..) |group, lane, i| {
+                const x = from.at(i) orelse continue;
+                const pos: c.Position = .{ .segment = base.segment, .row = try std.math.add(u64, base.row, lane) };
+                const into: *totals_of.TextList = @ptrCast(kept.in(group));
+                try into.addPos(part.a, x, pos);
+                part.extra_bytes +|= x.len + @sizeOf(totals_of.TextList.Entry);
+            },
+        }
+    }
+
+    fn foldTextListInto(
+        part: *Part,
+        which: usize,
+        group: usize,
+        lanes: rows.Lanes,
+        arg_col: c.Column,
+        base: c.Position,
+    ) !void {
+        const into = part.total(.text_list, which, group);
+        switch (Block(c.Text).of(arg_col, lanes)) {
+            inline else => |from| for (lanes.each, 0..) |lane, i| {
+                const x = from.at(i) orelse continue;
+                const pos: c.Position = .{ .segment = base.segment, .row = try std.math.add(u64, base.row, lane) };
+                try into.addPos(part.a, x, pos);
+                part.extra_bytes +|= x.len + @sizeOf(totals_of.TextList.Entry);
+            },
+        }
+    }
+
     /// Values that their groups haven't had yet go to the totals of one DISTINCT argument.
     pub fn foldDistinct(
         part: *Part,
@@ -753,7 +845,7 @@ pub const Part = struct {
         rests: []const distinct.Rest(lane),
     ) !void {
         for (spec.totals) |which| switch (part.layout.totals[which].keep) {
-            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double => unreachable,
+            .arg_min, .arg_max, .hll_bool, .hll_w32, .hll_w64, .hll_u64, .hll_ts_ms, .hll_w128, .hll_f32, .hll_f64, .hll_bytes, .quantile_int, .quantile_wide, .quantile_double, .text_list => unreachable,
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 if (Arg != void and Arg != rows.Of(lane)) unreachable;
@@ -832,6 +924,11 @@ pub const Part = struct {
         part.beginsBy(to, at);
         // Those of DISTINCT calls are all empty until every pair is there once.
         for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+            .text_list => {
+                const donor = other.total(.text_list, which, group);
+                try part.total(.text_list, which, to).merge(part.a, donor);
+                part.extra_bytes +|= donor.byteSize();
+            },
             inline else => |keep| try part.total(keep, which, to).merge(part.a, other.total(keep, which, group)),
         };
         return to;
@@ -861,11 +958,31 @@ pub const Part = struct {
                 for (0..part.len()) |group| try part.total(keep, which, group).finish(part.a);
             },
         };
-        for (part.layout.answers) |answer| {
+        if (part.layout.joined_count > 0 and part.len() > 0) {
+            const total_slots = try std.math.mul(usize, part.layout.joined_count, part.len());
+            const joined = try part.a.alloc(?[]u8, total_slots);
+            @memset(joined, null);
+            part.joined = joined;
+            for (part.layout.answers, 0..) |answer, ai| if (answer.as == .joined) {
+                const ji = part.layout.joined_index[ai].?;
+                const base = ji * part.len();
+                for (0..part.len()) |group| {
+                    part.joined[base + group] = try part.total(.text_list, answer.of, group).join(part.a, answer.as.joined);
+                }
+            };
+            // Free raw collected buffers once every `.joined` output is materialized, unless a coarser step will merge them.
+            if (!part.layout.for_regroup) {
+                for (part.layout.totals, 0..) |own, which| if (own.keep == .text_list) {
+                    for (0..part.len()) |group| part.total(.text_list, which, group).deinit(part.a);
+                };
+                part.extra_bytes = 0;
+            }
+        }
+        for (part.layout.answers, 0..) |answer, ai| {
             const can_fail = answer.as == .dec_mean or
                 (answer.as == .itself and part.layout.totals[answer.of].keep == .wide);
             if (can_fail) {
-                for (0..part.len()) |group| _ = try part.answerValue(answer, group);
+                for (0..part.len()) |group| _ = try part.answerValue(ai, group);
             }
         }
     }

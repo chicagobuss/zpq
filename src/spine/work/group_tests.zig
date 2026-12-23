@@ -2498,3 +2498,206 @@ test "ROLLUP regroup merges median and quantile_cont without mutating donor" {
     const after_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
     for (0..3) |i| try expectValue(rows.value(before_fine.columns[1], i), after_fine.columns[1], i);
 }
+
+test "spine group: string_agg shares one text_list total, preserves input order, handles empty vs NULL, repeated gather, and OOM" {
+    const a = t.allocator;
+    const keys = [_]i64{ 1, 2, 1, 2, 1, 2, 1, 2 };
+    const vals = [_]c.Text{ "a", "", "b", "ignored", "", "", "c", "ignored" };
+    // Row 3 and row 7 are NULL -> g1={"a","b","","c"}, g2={"",""}.
+    const answers = [_]c.Answer{
+        .{ .of = 0, .as = .{ .joined = "|" } },
+        .{ .of = 0, .as = .{ .joined = "" } },
+    };
+
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const st = try group.start(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                .{ .name = "k", .meaning = c.Meaning.int64 },
+                .{ .name = "piped", .meaning = .text, .nullable = true },
+                .{ .name = "bare", .meaning = .text, .nullable = true },
+            },
+            .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{.{ .keep = .text_list, .arg = .of(1) }},
+                .answers = &answers,
+            } },
+        }, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, evaluator);
+        defer st.deinit(st.ctx);
+
+        // Submit segments out of order: 3, 1, 0, 2.
+        for ([_]usize{ 3, 1, 0, 2 }) |seg| {
+            const lo = seg * 2;
+            const hi = lo + 2;
+            const seg_valid: []const u64 = if (seg == 1 or seg == 3) &.{0b01} else &.{};
+            const w = st.worker(st.ctx, seg % workers);
+            _ = try w.tile(w.ctx, .{
+                .len = 2,
+                .segment = seg,
+                .columns = &.{
+                    .{ .data = .{ .int = keys[lo..hi] } },
+                    .{ .valid = seg_valid, .data = .{ .bytes = vals[lo..hi] } },
+                },
+            });
+        }
+        try drain(st, workers);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        // Repeated gather must return identical bytes.
+        for (0..2) |_| {
+            var brief: std.heap.ArenaAllocator = .init(a);
+            defer brief.deinit();
+            const got = try tbl.gather(tbl.ctx, &.{ 0, 1 }, .{ .allocator = brief.allocator(), .bytes = 0 });
+            try expectValue(.{ .bytes = "a|b||c" }, got.columns[1], 0);
+            try expectValue(.{ .bytes = "abc" }, got.columns[2], 0);
+            try expectValue(.{ .bytes = "|" }, got.columns[1], 1);
+            try expectValue(.{ .bytes = "" }, got.columns[2], 1);
+        }
+    }
+
+    // Empty/all-NULL returns NULL; single empty string returns non-NULL "".
+    {
+        const st = try group.start(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{
+                .{ .name = "nul", .meaning = .text, .nullable = true },
+                .{ .name = "emp", .meaning = .text, .nullable = true },
+            },
+            .op = .{ .group = .{
+                .keys = &.{},
+                .totals = &.{
+                    .{ .keep = .text_list, .arg = .of(0) },
+                    .{ .keep = .text_list, .arg = .of(1) },
+                },
+                .answers = &.{
+                    .{ .of = 0, .as = .{ .joined = "," } },
+                    .{ .of = 1, .as = .{ .joined = "," } },
+                },
+            } },
+        }, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 2, evaluator);
+        defer st.deinit(st.ctx);
+        const w0 = st.worker(st.ctx, 0);
+        _ = try w0.tile(w0.ctx, .{
+            .len = 2,
+            .segment = 0,
+            .columns = &.{
+                .{ .valid = &.{0b00}, .data = .{ .bytes = vals[0..2] } },
+                .{ .valid = &.{0b10}, .data = .{ .bytes = vals[0..2] } },
+            },
+        });
+        try drain(st, 2);
+        const tbl = (try st.seal(st.ctx)).sealed.groups;
+        var brief: std.heap.ArenaAllocator = .init(a);
+        defer brief.deinit();
+        const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = brief.allocator(), .bytes = 0 });
+        try expectValue(null, got.columns[0], 0);
+        try expectValue(.{ .bytes = "" }, got.columns[1], 0);
+    }
+
+    // OOM during fold/merge/finish across 2 workers with two separators and empty strings.
+    const RunOom = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const st = try group.start(.{
+                .relation = .of(0),
+                .inputs = &.{},
+                .schema = &.{
+                    .{ .name = "k", .meaning = c.Meaning.int64 },
+                    .{ .name = "p", .meaning = .text, .nullable = true },
+                    .{ .name = "b", .meaning = .text, .nullable = true },
+                },
+                .op = .{ .group = .{
+                    .keys = &.{.of(0)},
+                    .totals = &.{.{ .keep = .text_list, .arg = .of(1) }},
+                    .answers = &.{
+                        .{ .of = 0, .as = .{ .joined = "," } },
+                        .{ .of = 0, .as = .{ .joined = "" } },
+                    },
+                } },
+            }, &.{}, .{ .allocator = alloc, .bytes = 1 << 20 }, 2, evaluator);
+            defer st.deinit(st.ctx);
+            const ks0 = [_]i64{ 1, 2, 1 };
+            const vs0 = [_]c.Text{ "x", "", "y" };
+            const ks1 = [_]i64{ 1, 2 };
+            const vs1 = [_]c.Text{ "z", "w" };
+            _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks0 } }, .{ .data = .{ .bytes = &vs0 } } },
+                .len = 3,
+                .segment = 0,
+            });
+            _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{
+                .columns = &.{ .{ .data = .{ .int = &ks1 } }, .{ .data = .{ .bytes = &vs1 } } },
+                .len = 2,
+                .segment = 1,
+            });
+            try drain(st, 2);
+            const tbl = (try st.seal(st.ctx)).sealed.groups;
+            try t.expectEqual(@as(usize, 2), tbl.len);
+        }
+    };
+    try t.checkAllAllocationFailures(a, RunOom.run, .{});
+}
+
+test "ROLLUP regroup merges string_agg preserving original Position order without mutating donor" {
+    const a = t.allocator;
+    const lease: c.Lease = .{ .allocator = a, .bytes = 1 << 20 };
+    const ks = [_]i64{ 1, 2, 1, 3, 2, 1 };
+    const vs = [_]c.Text{ "a", "b", "c", "d", "e", "f" };
+    const tile: c.Tile = .{
+        .len = ks.len,
+        .segment = 0,
+        .columns = &.{ .{ .data = .{ .int = &ks } }, .{ .data = .{ .bytes = &vs } } },
+    };
+    const fine_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = c.Meaning.int64 },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+    };
+    const coarse_schema: c.Schema = &.{.{ .name = "s", .meaning = .text, .nullable = true }};
+    const totals_spec: []const c.Total = &.{.{ .keep = .text_list, .arg = .of(1) }};
+    const answers: []const c.Answer = &.{.{ .of = 0, .as = .{ .joined = "," } }};
+
+    const direct = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = coarse_schema,
+        .op = .{ .group = .{ .keys = &.{}, .totals = totals_spec, .answers = answers } },
+    }, &.{}, lease, 1, evaluator);
+    defer direct.deinit(direct.ctx);
+    _ = try direct.worker(direct.ctx, 0).tile(direct.worker(direct.ctx, 0).ctx, tile);
+    try drain(direct, 1);
+    const want = (try direct.seal(direct.ctx)).sealed.groups;
+
+    const fine = try group.start(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = fine_schema,
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = answers, .for_regroup = true } },
+    }, &.{}, lease, 1, evaluator);
+    defer fine.deinit(fine.ctx);
+    _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);
+    try drain(fine, 1);
+    const fine_prod = (try fine.seal(fine.ctx)).sealed;
+
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const some: c.Lease = .{ .allocator = arena.allocator(), .bytes = 0 };
+    const before_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
+
+    const coarse = try group.startAgain(.{
+        .relation = .of(1),
+        .inputs = &.{.of(0)},
+        .schema = coarse_schema,
+        .op = .{ .regroup = .{ .groups = .{ .step = .of(0) }, .keys = &.{}, .calls = &.{1} } },
+    }, &.{fine_prod}, lease, 1, evaluator);
+    defer coarse.deinit(coarse.ctx);
+    try drain(coarse, 1);
+    const got = (try coarse.seal(coarse.ctx)).sealed.groups;
+
+    const want_t = try want.gather(want.ctx, &.{0}, some);
+    const got_t = try got.gather(got.ctx, &.{0}, some);
+    try expectValue(rows.value(want_t.columns[0], 0), got_t.columns[0], 0);
+    try expectValue(.{ .bytes = "a,b,c,d,e,f" }, got_t.columns[0], 0);
+
+    const after_fine = try fine_prod.mergeable.view.gather(fine_prod.mergeable.view.ctx, &.{ 0, 1, 2 }, some);
+    for (0..3) |i| try expectValue(rows.value(before_fine.columns[1], i), after_fine.columns[1], i);
+}

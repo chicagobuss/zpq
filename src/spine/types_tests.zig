@@ -1206,3 +1206,60 @@ test "spine types: unused conflicting column, post-agg intdiv/overflow, and comp
         }
     }
 }
+test "spine types: a column of nothing but NULL beside a file with any other type" {
+    const t = std.testing;
+    const a = t.allocator;
+    const null_file: C.Schema = &.{
+        .{ .name = "h", .meaning = .null_only, .nullable = true },
+        .{ .name = "g", .meaning = C.Meaning.int64, .nullable = true },
+    };
+    const nulls: C.Tile = .{ .len = 2, .columns = &.{
+        .{ .valid = &.{0}, .data = .{ .boolean = &.{ false, false } } },
+        .{ .data = .{ .int = &.{ -2, -1 } } },
+    } };
+    const int96 = try std.Io.Dir.cwd().readFileAlloc(futex_io, "ci/fixtures/parquet/mixed_int96.parquet", a, .limited(1 << 20));
+    defer a.free(int96);
+    const utc: C.Meaning.Clock = .{ .unit = .micros };
+    for ([_]C.Meaning{
+        .null_only,                                       .boolean,                            C.Meaning.int8,                                  C.Meaning.int16,
+        C.Meaning.int32,                                  C.Meaning.int64,                     C.Meaning.uint8,                                 C.Meaning.uint16,
+        C.Meaning.uint32,                                 C.Meaning.uint64,                    C.Meaning.float16,                               C.Meaning.float32,
+        C.Meaning.float64,                                .date,                               .{ .time = utc },                                .{ .timestamp = utc },
+        .int96,                                           .text,                               .{ .binary = .{} },                              .uuid,
+        .interval,                                        .{ .binary = .{ .fixed_len = 16 } }, .{ .decimal = .{ .precision = 9, .scale = 2 } }, .{ .decimal = .{ .precision = 18, .scale = 2 } },
+        .{ .decimal = .{ .precision = 38, .scale = 2 } },
+    }) |meaning| for (0..2) |first| {
+        errdefer std.debug.print("{t}, the file of NULLs is number {}\n", .{ meaning, first });
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const names = [_][]const u8{ "0.parquet", "1.parquet" };
+        try writeParquetFile(a, tmp.dir, names[first], null_file, nulls);
+        if (meaning == .int96) {
+            try tmp.dir.writeFile(futex_io, .{ .sub_path = names[1 - first], .data = int96 });
+        } else try writeParquetFile(a, tmp.dir, names[1 - first], &.{
+            .{ .name = "h", .meaning = meaning, .nullable = true },
+            null_file[1],
+        }, .{ .len = 1, .columns = &.{
+            switch (meaning.lane()) {
+                .boolean => .{ .valid = &.{@intFromBool(meaning != .null_only)}, .data = .{ .boolean = &.{true} } },
+                .int => .{ .data = .{ .int = &.{7} } },
+                .wide => .{ .data = .{ .wide = &.{7} } },
+                .double => .{ .data = .{ .double = &.{7} } },
+                .bytes => .{ .data = .{ .bytes = &.{if (meaning == .interval) "0123456789ab" else "0123456789abcdef"} } },
+            },
+            .{ .data = .{ .int = &.{1} } },
+        } });
+        const dir = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+        defer a.free(dir);
+        const rows = try std.fmt.allocPrint(a, "SELECT h, g FROM '{s}/*.parquet' ORDER BY g", .{dir});
+        defer a.free(rows);
+        const got = try runJsonl(a, rows, 2);
+        defer a.free(got);
+        try t.expect(std.mem.startsWith(u8, got, "{\"h\":null,\"g\":-2}\n{\"h\":null,\"g\":-1}\n{\"h\":"));
+        const groups = try std.fmt.allocPrint(a, "SELECT h, count(*) AS n FROM '{s}/*.parquet' WHERE g < 0 GROUP BY h", .{dir});
+        defer a.free(groups);
+        const grouped = try runJsonl(a, groups, 2);
+        defer a.free(grouped);
+        try t.expectEqualStrings("{\"h\":null,\"n\":2}\n", grouped);
+    };
+}

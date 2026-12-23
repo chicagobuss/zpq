@@ -183,6 +183,21 @@ pub const RowGroup = struct {
         } else return error.BadRange;
         const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
         const settled_elem = g.meta.settledSchema(cm.path_in_schema.items);
+        // Its type says nothing about the values, since there are none: they are NULLs of the type all files agree on.
+        if (g.meta.storedSchema(cm.path_in_schema.items)) |own| if (own.element.isNullType()) {
+            const settled = settled_elem orelse return error.BadMetadata;
+            const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
+            const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
+            switch (try all.sliceRows(from, n)) {
+                inline else => |col| {
+                    if (col.max_rep != 0) return error.UnsupportedColumn;
+                    const levels = col.def_levels orelse return error.UnexpectedPage;
+                    if (levels.len != n) return error.BadColumn;
+                    for (levels) |level| if (level >= col.max_def) return error.UnexpectedPage;
+                },
+            }
+            return nulls(a, meaning.lane(), n);
+        };
         if (cm.type == .INT96) {
             const chunk_opts = column_mod.chunkOptions(options, g.meta, cm);
             const buf_off = want.start - @as(usize, @intCast(src.byte_origin));
@@ -250,21 +265,6 @@ pub const RowGroup = struct {
         };
         const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
         const sliced = try all.sliceRows(from, n);
-        if (settled_elem) |se| if (se.isNullType()) {
-            const levels, const max_def, const max_rep = switch (sliced) {
-                inline else => |col| .{ col.def_levels, col.max_def, col.max_rep },
-            };
-            if (max_rep != 0) return error.UnsupportedColumn;
-            if (n == 0) return .{ .valid = &.{}, .data = .{ .boolean = &.{} } };
-            const def = levels orelse return error.UnexpectedPage;
-            if (def.len != n) return error.BadColumn;
-            for (def) |d| if (d >= max_def) return error.UnexpectedPage;
-            const valid = try a.alloc(u64, (n + 63) / 64);
-            @memset(valid, 0);
-            const vals = try a.alloc(bool, n);
-            @memset(vals, false);
-            return .{ .valid = valid, .data = .{ .boolean = vals } };
-        };
         if (settled_elem) |se| if (decimal.kindFromSchema(&se)) |k| {
             const col = switch (sliced) {
                 .f64 => |c| c,
@@ -303,6 +303,23 @@ pub const RowGroup = struct {
         }
     }
 };
+
+/// `n` rows that are all NULL.
+fn nulls(a: A, lane: C.Lane, n: usize) !C.Column {
+    const valid = try a.alloc(u64, (n + 63) / 64);
+    @memset(valid, 0);
+    switch (lane) {
+        inline else => |tag| {
+            const values = try a.alloc(@typeInfo(@FieldType(C.Plain, @tagName(tag))).pointer.child, n);
+            @memset(values, switch (tag) {
+                .boolean => false,
+                .bytes => "",
+                else => 0,
+            });
+            return .{ .valid = valid, .data = @unionInit(@FieldType(C.Column, "data"), @tagName(tag), values) };
+        },
+    }
+}
 
 /// The levels of most columns that may be NULL say that no row is. Then nobody needs bits.
 fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {

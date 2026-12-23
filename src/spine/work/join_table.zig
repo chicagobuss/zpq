@@ -93,7 +93,7 @@ pub fn hashCols(cols: []const C.Column, row: usize) ?u64 {
     var h = std.hash.Wyhash.init(0x9e37_79b9_7f4a_7c15);
     for (cols) |col| {
         const v = readColumn(col, row) orelse return null;
-        const tag: u8 = @intFromEnum(@as(C.Type, v));
+        const tag: u8 = @backingInt(@as(C.Type, v));
         h.update(&.{tag});
         switch (v) {
             .boolean => |b| h.update(&.{@intFromBool(b)}),

@@ -72,7 +72,7 @@ const Disk = struct {
     /// A worker further ahead of the oldest open segment than this waits, as one does whose memory credit is not free.
     window: usize = none,
     opened: std.atomic.Value(u32) = .init(0),
-    pumps_ended: std.atomic.Value(u32) = .init(0),
+    pauses: u32 = 0,
     /// Workers that hold a tile, and the most there have been since the last pause ended.
     holding: std.atomic.Value(u32) = .init(0),
     most_after_pause: std.atomic.Value(u32) = .init(0),
@@ -195,13 +195,13 @@ const Input = struct {
     fn pump(ctx: *anyopaque) void {
         const in = of(ctx);
         while (in.state.load(.acquire) == running) std.Thread.yield() catch {};
-        _ = in.disk.pumps_ended.fetchAdd(1, .monotonic);
     }
 
     fn pause(ctx: *anyopaque, on: bool) void {
         const in = of(ctx);
         std.debug.assert(in.state.load(.acquire) == @as(u32, if (on) running else paused));
         in.resumed = !on;
+        if (on) in.disk.pauses += 1;
         in.state.store(if (on) paused else running, .release);
     }
 
@@ -395,9 +395,11 @@ const InOrder = struct {
                 segment.sent += 1;
                 s.left -= given.len;
                 w.column = .{.{ .data = .{ .int = given } }};
+                const out: c.Offer = .{ .tile = .{ .columns = &w.column, .len = given.len } };
+                if (s.left == 0) return .{ .output = out, .enough = s.head };
                 w.emitting = true;
                 s.emitting = true;
-                return .{ .output = .{ .tile = .{ .columns = &w.column, .len = given.len } }, .flow = .more };
+                return .{ .output = out, .flow = .more };
             }
             if (!segment.ended) break;
             s.head += 1;
@@ -574,6 +576,8 @@ test "a keeper short of memory gets its workers one after another, and no row is
         var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .window = window }, .tight_after = tight_after, .times = 3 };
         try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78 * 3});
         try std.testing.expect(bench.disk.most_after_pause.load(.monotonic) <= 1);
+        try std.testing.expectEqual(200, bench.disk.pauses);
+        try std.testing.expectEqual(2, bench.most_live); // the sum, beside the step before it and then the one after
     };
 }
 

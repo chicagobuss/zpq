@@ -1940,14 +1940,16 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, composite dict/double/
         const s: C.Schema = &.{.{ .name = "s", .ty = .text, .nullable = true }};
         const bs = try startBuild(.{ .relation = 0, .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{0} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
-        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{ .tile = .{
-            .len = 3,
-            .keep = &.{0b101}, // row 1 masked out
-            .columns = &.{.{
-                .valid = &.{0b001}, // row 2 NULL with poisoned code
-                .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
-            }},
-        } });
+        _ = try bs.worker(bs.ctx, 0).take(bs.worker(bs.ctx, 0).ctx, .{
+            .tile = .{
+                .len = 3,
+                .keep = &.{0b101}, // row 1 masked out
+                .columns = &.{.{
+                    .valid = &.{0b001}, // row 2 NULL with poisoned code
+                    .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
+                }},
+            },
+        });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
         try t.expectEqual(@as(usize, 2), jt.rows.tiles[0].len);
         const ps = try startProbe(.{

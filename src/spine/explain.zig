@@ -35,7 +35,10 @@ pub const Explain = struct {
             try e.out.print("attempt {d}: {d} worker{s}, ", .{ n, attempt.workers, if (attempt.workers == 1) "" else "s" });
             if (attempt.budget.peak == std.math.maxInt(usize)) try e.out.writeAll("no memory limit") else try e.out.print("{Bi} in all", .{attempt.budget.peak});
             for (attempt.edges) |edge| try e.out.print(", then attempt {d} if {s}", .{ edge.target, switch (edge.reason) {
-                .capacity => "memory runs out",
+                .capacity => if (edge.same_reads)
+                    "memory runs out for another reason than a page's size"
+                else
+                    "memory runs out",
                 .proof => "the quick way turns out not to be allowed",
             } });
             try e.out.writeAll("\n");

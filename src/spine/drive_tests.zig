@@ -39,9 +39,12 @@ const steps = [_]c.Step{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
         .{ .keys_of = .{ .producer = .of(8), .column = .of(0) } },
     } } }, &.{.of(8)}),
-    // 10 is 0 with a cut
+    // 10 and 11 are 0 with a cut, not the same one
     step(.{ .read = .{ .source = .of(0), .columns = &.{.of(0)}, .cuts = &.{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
+    } } }, &.{}),
+    step(.{ .read = .{ .source = .of(0), .columns = &.{.of(0)}, .cuts = &.{
+        .{ .column = .{ .id = .of(0), .set = .all, .keep_null = true } },
     } } }, &.{}),
 };
 
@@ -681,22 +684,30 @@ test "a reader with no memory for one more tile gets its workers one after anoth
 }
 
 test "a page that is too large for the limit isn't read again the same way" {
-    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
-    const other_file: Shape = &.{.{ .arms = &.{.{ .read = .of(2), .steps = &.{} }}, .into = .of(4) }};
-    const one_more_cut: Shape = &.{.{ .arms = &.{.{ .read = .of(10), .steps = &.{} }}, .into = .of(4) }};
+    const other_cut: Shape = &.{.{ .arms = &.{.{ .read = .of(11), .steps = &.{} }}, .into = .of(4) }};
+    const one_cut: Shape = &.{.{ .arms = &.{.{ .read = .of(10), .steps = &.{} }}, .into = .of(4) }};
     const peak = attemptOf(summed, 1, &.{}).budget.peak;
-    for (each_worker_count) |workers| for ([_]struct { usize, Shape, u32 }{
-        .{ peak + 1, summed, 1 },
-        .{ peak + 1, other_file, 2 },
-        .{ peak, summed, 2 }, // it can still fit when it is alone
-        .{ 0, summed, 2 }, // nobody knows
-        .{ peak + 1, one_more_cut, 2 },
+    for (each_worker_count) |workers| for ([_]struct { usize, bool, Shape, Shape, u32 }{
+        .{ peak + 1, true, summed, summed, 1 },
+        .{ peak, true, summed, summed, 2 }, // it can still fit when it is alone
+        .{ 0, true, summed, summed, 2 }, // nobody knows
+        // The same columns with one cut each can still be two reads: the second may never come to that page.
+        .{ peak + 1, false, one_cut, other_cut, 2 },
     }) |case| {
-        const need, const then, const opened = case;
+        const need, const same, const first, const then, const opened = case;
+        const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_reads = same }};
         var bench: Bench = .{ .disk = .{ .files = &.{ numbers, numbers }, .room = 0, .need = need } };
-        try often(&bench, &.{ attemptOf(summed, workers, edges), attemptOf(then, 1, &.{}) }, error.OutOfMemory);
+        try often(&bench, &.{ attemptOf(first, workers, edges), attemptOf(then, 1, &.{}) }, error.OutOfMemory);
         try std.testing.expectEqual(opened, bench.disk.opened.load(.monotonic));
     };
+    // A step without memory is another matter, whatever the reader could say about itself.
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_reads = true }};
+    var bench: Bench = .{
+        .disk = .{ .files = &.{numbers}, .need = peak + 1 },
+        .failing = 1,
+        .failure = .out_of_memory,
+    };
+    try often(&bench, &.{ attemptOf(summed, 3, edges), attemptOf(summed, 1, &.{}) }, &.{78});
 }
 
 test "an attempt that proves nothing or runs out of memory is followed by the one its edge names" {

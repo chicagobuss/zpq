@@ -173,7 +173,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\4: 3, 2 -> inner join on a = k
         \\5: 4 -> group by name: sum(a)
         \\6: 5 -> select name, sum(a)
-        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
+        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out for another reason than a page's size
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
         \\    [1] where rate > 1.0
@@ -287,7 +287,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 3
         \\    from [7] what it holds
         \\    =>    [8] in input order
-        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out
+        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out for another reason than a page's size
         \\  phase 0
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1

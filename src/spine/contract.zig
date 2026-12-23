@@ -127,8 +127,10 @@ pub const Attempt = struct {
     edges: []const Edge = &.{},
 };
 pub const Reason = enum { proof, capacity };
-/// target indexes Plan.attempts.
-pub const Edge = struct { reason: Reason, target: usize };
+/// target indexes Plan.attempts. same_reads promises that the target reads what
+/// this attempt reads, with the same cuts, and differs only in its workers. A
+/// page too large for its limit then ends the query. If in doubt, leave it out.
+pub const Edge = struct { reason: Reason, target: usize, same_reads: bool = false };
 pub const Budget = struct {
     /// Simultaneously live bytes, including retained products and in-flight I/O.
     peak: usize,
@@ -140,15 +142,15 @@ pub const Run = struct {
     plan: *const Plan,
     attempt: usize = 0,
     published: bool = false,
-    /// Set if this attempt ended in OutOfMemory where a reader could say how
-    /// much it needs at least, and which step of the attempt read there.
-    short: ?struct { bytes: usize, read: StepId } = null,
+    /// The bytes a reader needs at least, if this attempt ended because it had
+    /// no room for its next tile and it could tell.
+    short: ?usize = null,
 
-    /// The bytes a reader needs at least, if no limit this attempt has allows
-    /// them. Then it was that, and not what else the query holds.
+    /// The same, if it is more than that attempt may have in all. Then it was
+    /// the page, and not what else the query holds.
     pub fn beyond(r: *const Run, attempt_: *const Attempt) ?usize {
-        const short = r.short orelse return null;
-        return if (short.bytes > attempt_.budget.peak) short.bytes else null;
+        const bytes = r.short orelse return null;
+        return if (bytes > attempt_.budget.peak) bytes else null;
     }
 };
 

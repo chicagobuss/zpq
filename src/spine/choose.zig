@@ -55,7 +55,11 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     for (attempts.items, 0..) |*one, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
         if (i < usual) try edges.append(arena, .{ .reason = .proof, .target = usual });
-        if (i + 1 < attempts.items.len) try edges.append(arena, .{ .reason = .capacity, .target = attempts.items.len - 1 });
+        if (i + 1 < attempts.items.len) try edges.append(arena, .{
+            .reason = .capacity,
+            .target = attempts.items.len - 1,
+            .same_reads = i == usual, // the one before it has a cut more
+        });
         one.edges = edges.items;
     }
     return .{ .bound = bound, .attempts = attempts.items };

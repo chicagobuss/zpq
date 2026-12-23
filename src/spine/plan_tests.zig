@@ -1,0 +1,466 @@
+//! SQL in, meaning and plan out, as `--explain` prints them. The tables are made up: nothing is opened or read.
+
+const std = @import("std");
+const c = @import("contract.zig");
+const lp = @import("liteparser_c");
+const bind = @import("meaning/bind.zig");
+const Programs = @import("meaning/programs.zig").Programs;
+const choose = @import("choose.zig");
+const Explain = @import("explain.zig").Explain;
+const t = std.testing;
+
+const columns: c.Schema = &.{
+    .{ .name = "a", .ty = .int, .nullable = true },
+    .{ .name = "b", .ty = .text, .nullable = true },
+    .{ .name = "d", .ty = .double, .nullable = true },
+    .{ .name = "f", .ty = .boolean, .nullable = true },
+};
+const dim: c.Schema = &.{
+    .{ .name = "k", .ty = .int },
+    .{ .name = "name", .ty = .text },
+    .{ .name = "rate", .ty = .double, .nullable = true },
+};
+const tables = [_]c.Source{
+    .{ .name = "t", .schema = columns, .versions = &.{"1"}, .replayable = true },
+    .{ .name = "dim", .schema = dim, .versions = &.{"1"}, .replayable = true },
+    .{ .name = "far", .schema = columns, .versions = &.{"1"}, .replayable = true, .remote = true },
+    .{ .name = "unpinned", .schema = columns, .replayable = true },
+    .{ .name = "few", .schema = columns, .versions = &.{"1"}, .replayable = true, .facts = .{ .columns = &.{
+        .{},
+        .{ .distinct_upper = 40 },
+        .{},
+        .{},
+    } } },
+};
+
+fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+    for (tables) |table| if (std.mem.eql(u8, table.name, name)) return table;
+    return error.NoFiles;
+}
+
+fn explained(arena: std.mem.Allocator, parse: *lp.arena_t, sql: []const u8, settings: choose.Settings) ![]const u8 {
+    var programs: Programs = .{ .arena = arena, .parse = parse };
+    const bound = try bind.bind(arena, &programs, .{ .describe = describe }, sql);
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const explain: Explain = .{ .out = &out.writer, .programs = &programs };
+    try explain.meaning(bound);
+    try explain.planned(try choose.choose(arena, &bound, &programs, settings));
+    return out.written();
+}
+
+fn expect(sql: []const u8, settings: choose.Settings, want: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    try t.expectEqualStrings(want, try explained(arena.allocator(), parse, sql, settings));
+}
+
+test "plan: every comparison with a constant is a cut, on any type" {
+    try expect(
+        "SELECT a FROM t WHERE a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL",
+        .{},
+        \\0: t (a, b, d, f)
+        \\1: 0 -> where a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL
+        \\2: 1 -> select a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d, f), a >= 5, a < 9, d > 0.5, f = true, d is not null, b one of 2 values; the filter asks no more than this
+        \\    [1] where a >= 5 AND a < 9 AND b IN ('x', 'c', 'x') AND d > 0.5 AND f AND d IS NOT NULL
+        \\    [2] select a
+        \\    =>    [3] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: a cut says less than the filter where it must, and then the filter stays" {
+    // `<>` and an OR over two columns say nothing exact. The reader still knows what can't match.
+    try expect(
+        "SELECT a FROM t WHERE b <> 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0)",
+        .{},
+        \\0: t (a, b, d)
+        \\1: 0 -> where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0)
+        \\2: 1 -> select a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d), a one of 2 values, b is null, b is not null
+        \\    [1] where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0)
+        \\    [2] select a
+        \\    =>    [3] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: row groups are copied undecoded only if the cuts are the whole filter" {
+    try expect(
+        "SELECT * FROM t WHERE a = 5 AND b > 'k'",
+        .{ .copies = true },
+        \\0: t (a, b, d, f)
+        \\1: 0 -> where a = 5 AND b > 'k'
+        \\2: 1 -> select a, b, d, f
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d, f) as raw, a = 5, b > 'k'; the filter asks no more than this
+        \\    [1] where a = 5 AND b > 'k'
+        \\    [2] select a, b, d, f
+        \\    =>    [3] copy
+        \\
+        ,
+    );
+    try expect(
+        "SELECT * FROM t WHERE a <> 5",
+        .{ .copies = true },
+        \\0: t (a, b, d, f)
+        \\1: 0 -> where a != 5
+        \\2: 1 -> select a, b, d, f
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d, f), a is not null
+        \\    [1] where a != 5
+        \\    [2] select a, b, d, f
+        \\    =>    [3] in input order
+        \\
+        ,
+    );
+    try expect(
+        "SELECT * FROM t LIMIT 3",
+        .{ .copies = true },
+        \\0: t (a, b, d, f)
+        \\1: 0 -> select a, b, d, f
+        \\2: 1 -> in input order, limit 3
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d, f); may stop early
+        \\    [1] select a, b, d, f
+        \\    =>    [2] in input order, limit 3
+        \\
+        ,
+    );
+}
+
+test "plan: a join hands its keys to the read of the other side, and one worker is the way out" {
+    try expect(
+        "SELECT name, sum(a) AS s FROM t JOIN dim ON t.a = dim.k WHERE rate > 1.0 AND d < 3.0 GROUP BY name",
+        .{ .workers = 3, .memory = 1 << 20 },
+        \\0: t (a, d)
+        \\1: dim (k, name, rate)
+        \\2: 1 -> where rate > 1.0
+        \\3: 0 -> where d < 3.0
+        \\4: 3, 2 -> inner join on a = k
+        \\5: 4 -> group by name: sum(a)
+        \\6: 5 -> select name, sum(a)
+        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
+        \\  phase 0
+        \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
+        \\    [1] where rate > 1.0
+        \\    =>    [2] table of k
+        \\  phase 1
+        \\    from [3] t (a, d), d < 3, a only as found in [2]; the filter asks no more than this
+        \\    [4] where d < 3.0
+        \\    [5] inner join with [2] on a
+        \\    =>    [6] group by name: sum(a), general loop
+        \\  phase 2
+        \\    from [6] what it holds
+        \\    [7] select name, sum(a)
+        \\    =>    [8] in input order
+        \\attempt 1: 1 worker, 1MiB in all
+        \\  phase 0
+        \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
+        \\    [1] where rate > 1.0
+        \\    =>    [2] table of k
+        \\  phase 1
+        \\    from [3] t (a, d), d < 3, a only as found in [2]; the filter asks no more than this
+        \\    [4] where d < 3.0
+        \\    [5] inner join with [2] on a
+        \\    =>    [6] group by name: sum(a), general loop
+        \\  phase 2
+        \\    from [6] what it holds
+        \\    [7] select name, sum(a)
+        \\    =>    [8] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: a left join keeps rows without a match, so the read gets only what the WHERE says" {
+    try expect(
+        "SELECT a, name FROM far LEFT JOIN dim ON far.a = dim.k AND rate > 1.0 WHERE b = 'x'",
+        .{},
+        \\0: far (a, b)
+        \\1: dim (k, name, rate)
+        \\2: 1 -> where rate > 1.0
+        \\3: 0 -> where b = 'x'
+        \\4: 3, 2 -> left join on a = k
+        \\5: 4 -> select a, name
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
+        \\    [1] where rate > 1.0
+        \\    =>    [2] table of k
+        \\  phase 1
+        \\    from [3] far (a, b), b = 'x'; the filter asks no more than this
+        \\    [4] where b = 'x'
+        \\    [5] left join with [2] on a
+        \\    [6] select a, name
+        \\    =>    [7] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: NOT IN and EXISTS are joins, and only EXISTS can narrow the read" {
+    try expect(
+        "SELECT a FROM t WHERE a NOT IN (SELECT k FROM dim) AND EXISTS (SELECT 1 FROM dim WHERE name = t.b)",
+        .{},
+        \\0: t (a, b)
+        \\1: dim (k)
+        \\2: 1 -> select k
+        \\3: 0, 2 -> not_in join on a = k
+        \\4: dim (name)
+        \\5: 3, 4 -> semi join on b = name
+        \\6: 5 -> select a
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] dim (name)
+        \\    =>    [1] table of name
+        \\  phase 1
+        \\    from [2] dim (k)
+        \\    [3] select k
+        \\    =>    [4] table of k
+        \\  phase 2
+        \\    from [5] t (a, b), b only as found in [1]
+        \\    [6] not_in join with [4] on a
+        \\    [7] semi join with [1] on b
+        \\    [8] select a
+        \\    =>    [9] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: the largest counts of a text column are looked for by dictionary code first" {
+    try expect(
+        "SELECT b, count(*) AS n FROM t WHERE a > 1 GROUP BY b ORDER BY n DESC, b LIMIT 5 OFFSET 2",
+        .{ .workers = 2 },
+        \\0: t (a, b)
+        \\1: 0 -> where a > 1
+        \\2: 1 -> group by b: count(*)
+        \\3: 2 -> select b, count(*)
+        \\4: 3 -> order by n desc nulls last, b asc nulls last, limit 5, offset 2
+        \\attempt 0: 2 workers, no memory limit, then attempt 1 if the quick way turns out not to be allowed, then attempt 2 if memory runs out
+        \\  phase 0
+        \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
+        \\    [3] where a > 1
+        \\    =>    [4] group by b: count(*), only candidates for the 7 largest
+        \\  phase 1
+        \\    from [0] t (a, b) as codes, a > 1, b only as found in [4]; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [5] group by b: count(*), general loop
+        \\  phase 2
+        \\    from [5] what it holds
+        \\    [6] select b, count(*)
+        \\    =>    [7] order by n desc nulls last, b asc nulls last, limit 5, offset 2
+        \\  phase 3
+        \\    from [7] what it holds
+        \\    =>    [8] in input order
+        \\attempt 1: 2 workers, no memory limit, then attempt 2 if memory runs out
+        \\  phase 0
+        \\    from [0] t (a, b), a > 1; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [2] group by b: count(*), general loop
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    [3] select b, count(*)
+        \\    =>    [4] order by n desc nulls last, b asc nulls last, limit 5, offset 2
+        \\  phase 2
+        \\    from [4] what it holds
+        \\    =>    [5] in input order
+        \\attempt 2: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b), a > 1; the filter asks no more than this
+        \\    [1] where a > 1
+        \\    =>    [2] group by b: count(*), general loop
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    [3] select b, count(*)
+        \\    =>    [4] order by n desc nulls last, b asc nulls last, limit 5, offset 2
+        \\  phase 2
+        \\    from [4] what it holds
+        \\    =>    [5] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
+    try expect(
+        "SELECT b, count(*) AS n FROM few GROUP BY b ORDER BY n DESC LIMIT 10",
+        .{},
+        \\0: few (b)
+        \\1: 0 -> group by b: count(*)
+        \\2: 1 -> select b, count(*)
+        \\3: 2 -> order by n desc nulls last, limit 10
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] few (b)
+        \\    =>    [1] group by b: count(*), general loop
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select b, count(*)
+        \\    =>    [3] order by n desc nulls last, limit 10
+        \\  phase 2
+        \\    from [3] what it holds
+        \\    =>    [4] in input order
+        \\
+        ,
+    );
+    try expect(
+        "SELECT b, count(*) AS n FROM unpinned GROUP BY b ORDER BY n DESC LIMIT 10",
+        .{},
+        \\0: unpinned (b)
+        \\1: 0 -> group by b: count(*)
+        \\2: 1 -> select b, count(*)
+        \\3: 2 -> order by n desc nulls last, limit 10
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] unpinned (b)
+        \\    =>    [1] group by b: count(*), general loop
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select b, count(*)
+        \\    =>    [3] order by n desc nulls last, limit 10
+        \\  phase 2
+        \\    from [3] what it holds
+        \\    =>    [4] in input order
+        \\
+        ,
+    );
+    try expect(
+        "SELECT b, count(*) AS n FROM t GROUP BY b HAVING count(*) < 7 ORDER BY n DESC LIMIT 10",
+        .{},
+        \\0: t (b)
+        \\1: 0 -> group by b: count(*)
+        \\2: 1 -> where "count(*)" < 7
+        \\3: 2 -> select b, count(*)
+        \\4: 3 -> order by n desc nulls last, limit 10
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (b)
+        \\    =>    [1] group by b: count(*), general loop
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] where "count(*)" < 7
+        \\    [3] select b, count(*)
+        \\    =>    [4] order by n desc nulls last, limit 10
+        \\  phase 2
+        \\    from [4] what it holds
+        \\    =>    [5] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: what two read is worked out once" {
+    try expect(
+        "WITH x AS (SELECT a, sum(d) AS s FROM t GROUP BY a) SELECT x.a, y.s AS s FROM x JOIN x AS y ON x.a = y.a",
+        .{},
+        \\0: t (a, d)
+        \\1: 0 -> group by a: sum(d)
+        \\2: 1 -> select a, sum(d)
+        \\3: 2, 2 -> inner join on a = a
+        \\4: 3 -> select a, s
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, d)
+        \\    =>    [1] group by a: sum(d), general loop
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select a, sum(d)
+        \\    =>    [3] in input order
+        \\  phase 2
+        \\    from [3] what it holds
+        \\    =>    [4] table of a
+        \\  phase 3
+        \\    from [3] what it holds
+        \\    [5] inner join with [4] on a
+        \\    [6] select a, s
+        \\    =>    [7] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: UNION ALL is one phase with two arms" {
+    try expect(
+        "SELECT a FROM t WHERE a > 3 UNION ALL SELECT k FROM dim",
+        .{},
+        \\0: t (a)
+        \\1: 0 -> where a > 3
+        \\2: 1 -> select a
+        \\3: dim (k)
+        \\4: 3 -> select k
+        \\5: 2, 4 -> union all
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a), a > 3; the filter asks no more than this
+        \\    [1] where a > 3
+        \\    [2] select a
+        \\    from [3] dim (k)
+        \\    [4] select k
+        \\    =>    [5] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: a window sees all rows first" {
+    try expect(
+        "SELECT a, rank() OVER (PARTITION BY b ORDER BY d DESC) AS r FROM t",
+        .{},
+        \\0: t (a, b, d)
+        \\1: 0 -> rank over partition by b order by d desc nulls last
+        \\2: 1 -> select a, rank
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d)
+        \\    =>    [1] rank over partition by b order by d desc nulls last
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select a, rank
+        \\    =>    [3] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: LIMIT 0 reads nothing, and any other LIMIT may stop the read early" {
+    try expect(
+        "SELECT a FROM far LIMIT 0",
+        .{},
+        \\0: far (a)
+        \\1: 0 -> select a
+        \\2: 1 -> in input order, limit 0
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    nothing to read
+        \\    =>    [0] in input order, limit 0
+        \\
+        ,
+    );
+    try expect(
+        "SELECT a FROM far LIMIT 4",
+        .{},
+        \\0: far (a)
+        \\1: 0 -> select a
+        \\2: 1 -> in input order, limit 4
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] far (a); may stop early
+        \\    [1] select a
+        \\    =>    [2] in input order, limit 4
+        \\
+        ,
+    );
+}

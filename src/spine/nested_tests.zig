@@ -499,7 +499,7 @@ test "spine nested: a field is written as a flat column where it is named, and a
         .{ "SELECT req FROM $ UNION ALL SELECT req.n, st.a FROM $", error.UnsupportedColumn },
         .{ "SELECT req.n, st.a FROM $ UNION ALL SELECT req FROM $", error.UnsupportedColumn },
         .{ "SELECT id, req.n, st.a FROM $ UNION ALL SELECT * FROM (SELECT id, req FROM $) q", error.UnsupportedColumn },
-        .{ "SELECT req FROM $ UNION ALL SELECT st FROM $", error.UnsupportedQuery },
+        .{ "SELECT req FROM $ UNION ALL SELECT st FROM $", error.SetOperationColumns },
         .{ "SELECT st, id AS st FROM $", error.DuplicateOutputColumn },
         .{ "SELECT max(st) AS m FROM $", error.NestedColumnSelected },
         .{ "SELECT st, (SELECT req FROM $) AS m FROM $", error.NestedColumnSelected },

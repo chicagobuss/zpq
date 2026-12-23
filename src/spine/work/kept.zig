@@ -12,10 +12,12 @@ const Block = @import("block.zig").Block;
 const shapes = @import("../shapes.zig");
 const Allocator = std.mem.Allocator;
 
-/// How many rows the first chunk has room for at the least. Each one after it has twice as many, or as many as come at
-/// once if that is more, up to a full one. So a set of few rows is small, and one of many is never more than a chunk
-/// larger than its rows.
+/// How many rows the first chunk has room for. Each one after it has twice as many, up to a full one. So a set of few
+/// rows is small, and one of many is never more than a chunk larger than its rows. How many come at once makes no
+/// difference, here and for texts: the same rows take the same memory however long the tiles are.
 const first_rows = 64;
+/// The same for a block of texts, in bytes.
+const first_bytes = 1 << 10;
 
 /// Rows that lie next to each other in a chunk and come from one segment, in the order of the input. Of the rows that
 /// were between them there, some may be missing.
@@ -81,7 +83,7 @@ pub const Rows = struct {
         for (k.columns, columns) |column, from| if (rows.columnType(from) != column.lane) return error.SchemaMismatch;
         var left = lanes.each;
         while (left.len > 0) {
-            const n = try k.open(left.len);
+            const n = try k.open();
             const chunk = &k.chunks.items[n];
             const some: rows.Lanes = .of(left[0..@min(left.len, chunk.room - chunk.len)]);
             const count: u32 = @intCast(some.each.len);
@@ -89,7 +91,8 @@ pub const Rows = struct {
             const last = try input.position(some.each[count - 1]);
             // First all that can fail, so that no row is ever half there.
             try k.runs.ensureUnusedCapacity(k.a, 1);
-            for (k.columns, columns) |*column, from| try column.prepare(k.a, n, chunk.room, from, some);
+            errdefer for (k.columns) |*column| column.unprepare(k.a, n);
+            for (k.columns, columns) |*column, from| try column.prepare(k.a, n, chunk.*, k.len, from, some);
             for (k.columns, columns) |*column, from| column.write(n, chunk.len, from, some);
 
             const goes_on = if (k.latest) |before| before.segment == first.segment and before.before(first) and
@@ -108,17 +111,32 @@ pub const Rows = struct {
         }
     }
 
-    /// The chunk that the next of so many rows goes to.
-    fn open(k: *Rows, coming: usize) !usize {
+    /// The chunk that the next row goes to.
+    fn open(k: *Rows) !usize {
         const n = k.chunks.items.len;
         if (n > 0 and k.chunks.items[n - 1].len < k.chunks.items[n - 1].room) return n - 1;
         const name: u32 = if (k.names) |common| common.fetchAdd(1, .monotonic) else @intCast(n);
         if (name >= @as(u64, 1) << (32 - @as(u6, k.shift))) return error.TooManyRows;
-        const twice = @max(first_rows, if (n > 0) 2 * @as(usize, k.chunks.items[n - 1].room) else 0);
-        const full = @as(usize, 1) << k.shift;
-        const room: u32 = @intCast(@min(full, @max(twice, std.math.ceilPowerOfTwoAssert(usize, @min(coming, full)))));
-        try k.addChunk(name, room);
+        const twice = if (n > 0) 2 * @as(usize, k.chunks.items[n - 1].room) else first_rows;
+        try k.addChunk(name, @intCast(@min(twice, @as(usize, 1) << k.shift)));
         return n;
+    }
+
+    /// No more rows come: what the last chunk still has room for is given back. So the set holds what its rows need, and
+    /// how much that is doesn't depend on how many workers share them. The rows of that chunk may move. If it fails, they
+    /// are gone, which only somebody who gives up can live with.
+    pub fn close(k: *Rows) !void {
+        if (k.chunks.items.len == 0) return;
+        const n = k.chunks.items.len - 1;
+        const chunk = &k.chunks.items[n];
+        for (k.columns, 0..) |*column, done| column.fit(k.a, n, chunk.*) catch |err| {
+            for (k.columns[0..done]) |*other| other.free(k.a, n, chunk.len);
+            for (k.columns[done..]) |*other| other.free(k.a, n, chunk.room);
+            k.len -= chunk.len;
+            chunk.* = .{ .room = 0, .name = chunk.name };
+            return err;
+        };
+        chunk.room = chunk.len;
     }
 
     fn addChunk(k: *Rows, name: u32, room: u32) !void {
@@ -223,13 +241,14 @@ pub const Rows = struct {
     /// The chunks belong to another set now.
     fn forget(k: *Rows) void {
         for (k.columns) |*column| {
-            column.values.clearRetainingCapacity();
-            column.valid.clearRetainingCapacity();
-            column.texts.clearRetainingCapacity();
+            column.values.clearAndFree(k.a);
+            column.valid.clearAndFree(k.a);
+            column.texts.clearAndFree(k.a);
             column.nulls = false;
+            column.bytes = 0;
         }
-        k.chunks.clearRetainingCapacity();
-        k.runs.clearRetainingCapacity();
+        k.chunks.clearAndFree(k.a);
+        k.runs.clearAndFree(k.a);
         k.len = 0;
         k.latest = null;
     }
@@ -401,6 +420,9 @@ const Column = struct {
     nulls: bool = false,
     /// Whether texts outlive their chunk.
     lends: bool = false,
+    /// How long all texts are together that came here, and those for which there is room now.
+    bytes: usize = 0,
+    coming: usize = 0,
 
     fn of(column: *const Column, comptime lane: C.Lane, chunk: usize) [*]rows.Of(lane) {
         return @ptrCast(@alignCast(column.values.items[chunk]));
@@ -434,21 +456,70 @@ const Column = struct {
     }
 
     /// Make room for these rows. The chunk already has it for values, but not for bits and what texts are made of.
-    fn prepare(column: *Column, a: Allocator, chunk: usize, room: u32, from: C.Column, some: rows.Lanes) !void {
-        if (from.valid.len > 0 and column.valid.items[chunk] == null) {
+    /// `before`: how many rows the set has.
+    fn prepare(
+        column: *Column,
+        a: Allocator,
+        n: usize,
+        chunk: Chunk,
+        before: usize,
+        from: C.Column,
+        some: rows.Lanes,
+    ) !void {
+        if (from.valid.len > 0 and column.valid.items[n] == null) {
             const none = for (some.each) |lane| {
                 if (!C.isSet(from.valid, lane)) break true;
             } else false;
-            if (none) try column.addBits(a, chunk, room);
+            if (none) try column.addBits(a, n, chunk.room);
         }
         if (column.lane != .bytes) return;
-        var bytes: usize = 0;
+        const texts = &column.texts.items[n];
         switch (Block(C.Text).of(from, some)) {
-            inline else => |texts| for (0..some.each.len) |i| {
-                if (texts.at(i)) |text| bytes += text.len;
+            inline else => |given| {
+                var bytes: usize = 0;
+                for (0..some.each.len) |i| bytes += if (given.at(i)) |text| text.len else 0;
+                if (bytes > texts.left.len) {
+                    var left = texts.left.len;
+                    var sum = column.bytes;
+                    for (0..some.each.len) |i| {
+                        const len = if (given.at(i)) |text| text.len else 0;
+                        sum += len;
+                        if (len > left) {
+                            // As much as the rest of the chunk will need, if its texts are as long as those before.
+                            const each = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(before + i + 1));
+                            const rest = each * @as(f64, @floatFromInt(chunk.room - chunk.len - i));
+                            left = try texts.addBlock(a, len, @intFromFloat(@ceil(rest)));
+                        }
+                        left -= len;
+                    }
+                }
+                column.coming = bytes;
             },
         }
-        try column.texts.items[chunk].makeRoom(a, bytes);
+    }
+
+    /// Give back what was made room for, unless rows were written there.
+    fn unprepare(column: *Column, a: Allocator, chunk: usize) void {
+        if (column.lane == .bytes) column.texts.items[chunk].dropUnused(a);
+    }
+
+    /// Give back what a chunk has more than its rows need. If that fails, it has as much as before.
+    fn fit(column: *Column, a: Allocator, n: usize, chunk: Chunk) !void {
+        if (column.lane == .bytes) try column.texts.items[n].fit(a, column.of(.bytes, n)[0..chunk.len]);
+        const old = column.valid.items[n];
+        const bits: ?[]u64 = if (old != null) try a.alloc(u64, words(chunk.len)) else null;
+        errdefer if (bits) |some| a.free(some);
+        switch (column.lane) {
+            inline else => |lane| {
+                const all = column.of(lane, n)[0..chunk.room];
+                column.values.items[n] = @ptrCast((try a.realloc(all, chunk.len)).ptr);
+            },
+        }
+        if (bits) |some| {
+            @memcpy(some, old.?[0..some.len]);
+            a.free(old.?[0..words(chunk.room)]);
+            column.valid.items[n] = some.ptr;
+        }
     }
 
     /// Say of every row that it has a value.
@@ -475,6 +546,7 @@ const Column = struct {
                             to.* = if (given.at(i)) |text| texts.put(text) else "";
                         },
                     }
+                    column.bytes += column.coming;
                 } else switch (values) {
                     .plain => |all| copy(T, out, all.each),
                     // With each NULL comes the value that stands there. Its bit says that nobody should look.
@@ -522,10 +594,11 @@ const Column = struct {
     }
 };
 
-/// What a chunk's texts are made of, in blocks that don't move either.
+/// What a chunk's texts are made of, in blocks that don't move either. No text goes across two of them.
 const Texts = struct {
     blocks: std.ArrayList([]u8) = .empty,
-    /// What the last of them still has room for.
+    /// So many of them have texts. What the last of those still has room for is `left`.
+    used: usize = 0,
     left: []u8 = &.{},
     bytes: usize = 0,
 
@@ -535,25 +608,55 @@ const Texts = struct {
         own.* = .{};
     }
 
-    /// Room for this many bytes in one piece. Rows that come a few at a time shouldn't each need a block of their own,
-    /// so one can be as large as an eighth of what the chunk has already. But only if two such pieces fit: what is left
-    /// of a block that is too small for the next one is lost.
-    fn makeRoom(own: *Texts, a: Allocator, bytes: usize) !void {
-        if (bytes <= own.left.len) return;
+    /// One more block, for a text of `len` bytes and what comes after it, about `rest` in all. It is no larger than an
+    /// eighth of what the chunk has already, so little is lost if what comes is shorter than that. Returns its size.
+    fn addBlock(own: *Texts, a: Allocator, len: usize, rest: usize) !usize {
         try own.blocks.ensureUnusedCapacity(a, 1);
-        const more = own.bytes / 8;
-        const new = try a.alloc(u8, if (more >= 2 * bytes) more else bytes);
+        const new = try a.alloc(u8, @max(len, @min(rest, @max(first_bytes, own.bytes / 8))));
         own.blocks.appendAssumeCapacity(new);
-        own.left = new;
         own.bytes += new.len;
+        return new.len;
+    }
+
+    fn dropUnused(own: *Texts, a: Allocator) void {
+        while (own.blocks.items.len > own.used) {
+            const last = own.blocks.pop().?;
+            own.bytes -= last.len;
+            a.free(last);
+        }
     }
 
     fn put(own: *Texts, text: C.Text) C.Text {
         if (text.len == 0) return "";
+        if (text.len > own.left.len) {
+            own.left = own.blocks.items[own.used];
+            own.used += 1;
+        }
         const to = own.left[0..text.len];
         @memcpy(to, text);
         own.left = own.left[text.len..];
         return to;
+    }
+
+    /// The last block has only what these texts of the chunk need of it.
+    fn fit(own: *Texts, a: Allocator, texts: []C.Text) !void {
+        if (own.left.len == 0) return;
+        const block = &own.blocks.items[own.used - 1];
+        const len = block.len - own.left.len;
+        const old = @intFromPtr(block.ptr);
+        const room = block.len;
+        block.* = try a.realloc(block.*, len);
+        own.left = &.{};
+        own.bytes -= room - len;
+        // Those in it are the last ones, but for some without a byte.
+        var i = texts.len;
+        while (i > 0) {
+            i -= 1;
+            if (texts[i].len == 0) continue;
+            const at = @intFromPtr(texts[i].ptr) -% old;
+            if (at >= room) break;
+            texts[i] = block.*[at..][0..texts[i].len];
+        }
     }
 };
 
@@ -805,15 +908,68 @@ test "spine kept: nothing moves while more comes in, nothing is held twice, and 
     try t.expectEqual(61 * n - gone, k.len);
 }
 
+test "spine kept: the same rows take the same memory however long the tiles are, and not less if several share them" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const n = 9001;
+    const ints = try arena.allocator().alloc(i64, n);
+    const texts = try arena.allocator().alloc(C.Text, n);
+    const bits = try arena.allocator().alloc(u64, words(n));
+    @memset(bits, std.math.maxInt(u64));
+    bits[70] = 5;
+    var random: std.Random.DefaultPrng = .init(3);
+    const long: [3000]u8 = @splat('x');
+    var exact: usize = 0;
+    for (ints, texts, 0..) |*x, *text, i| {
+        x.* = @intCast(i);
+        text.* = long[0..if (i == 2500) long.len else random.random().uintLessThan(usize, 40)];
+        exact += text.len;
+    }
+    const columns = [_]C.Column{ .{ .valid = bits, .data = .{ .int = ints } }, .{ .data = .{ .bytes = texts } } };
+    exact += n * (8 + 16) + 8 * words(n);
+
+    var open: ?usize = null;
+    var alone: ?usize = null;
+    for ([_]usize{ 1, 1, 1, 1, 3, 8 }, [_]usize{ 1, 7, 1024, n, 512, 512 }) |workers, each| {
+        errdefer std.debug.print("{d} workers, tiles of {d} rows\n", .{ workers, each });
+        var counted: std.testing.FailingAllocator = .init(t.allocator, .{});
+        var parts: [8]Rows = undefined;
+        for (parts[0..workers]) |*part| part.* = try .init(counted.allocator(), &.{ .int, .bytes }, 12);
+        defer for (parts[0..workers]) |*part| part.deinit();
+        var from: usize = 0;
+        var lanes: [n]u32 = undefined;
+        while (from < n) : (from += each) {
+            const some = lanes[0..@min(each, n - from)];
+            for (some, from..) |*lane, i| lane.* = @intCast(i);
+            try parts[from / each % workers].append(.{ .len = n, .columns = &columns }, &columns, .of(some), null);
+        }
+        const before = counted.allocated_bytes - counted.freed_bytes;
+        if (workers == 1) try t.expectEqual(open orelse before, before);
+        open = open orelse before;
+
+        for (parts[0..workers]) |*part| try part.close();
+        var k = try Rows.together(parts[0..workers]);
+        defer k.deinit();
+        const held = counted.allocated_bytes - counted.freed_bytes;
+        if (workers == 1) try t.expectEqual(alone orelse held, held) else try t.expect(held >= alone.?);
+        alone = alone orelse held;
+        // For the lists of chunks and runs, and what texts leave empty.
+        try t.expect(held > exact and held < exact + exact / 50 + workers * 4096);
+        const numbers = try inOrder(arena.allocator(), &k);
+        try t.expectEqual(n, numbers.len);
+        for (columns, 0..) |want, column| for (numbers, 0..) |row, i| try expectSame(rows.value(want, i), k.value(column, row));
+    }
+}
+
 test "spine kept: a set has as many rows as numbers, and says so when they run out" {
     var k: Rows = try .init(t.allocator, &.{.boolean}, 31);
     defer k.deinit();
-    const flags: [rows.block]bool = @splat(true);
+    const flags: [first_rows]bool = @splat(true);
     const tile: C.Tile = .{ .len = flags.len, .columns = &.{.{ .data = .{ .boolean = &flags } }} };
     // Two chunks are all there can be of this size, and the first two aren't full ones yet.
     for (0..3) |_| try appendAll(&k, tile);
     try t.expectError(error.TooManyRows, appendAll(&k, tile));
-    try t.expectEqual(3 * rows.block, k.len);
+    try t.expectEqual(3 * first_rows, k.len);
     try t.expectError(error.SchemaMismatch, k.append(tile, &.{}, .of(&.{0}), null));
     try t.expectError(error.SchemaMismatch, k.append(tile, &.{.{ .data = .{ .int = &.{1} } }}, .of(&.{0}), null));
 }
@@ -945,6 +1101,7 @@ fn keepAndGather(a: Allocator) !void {
             return err;
         };
     }
+    for (&parts) |*part| try part.close();
     var k = try Rows.together(&parts);
     defer k.deinit();
     try t.expectEqual(600, k.len);

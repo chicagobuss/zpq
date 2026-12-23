@@ -309,6 +309,10 @@ pub const OrderStore = struct {
 
         pub fn drain(w: *Worker) !C.Drained {
             const s = w.step;
+            if (s.round == .keep) {
+                w.scratch.clear();
+                try w.kept.close();
+            }
             while (true) {
                 const n = s.next.fetchAdd(1, .monotonic);
                 if (n >= s.toDo()) break;

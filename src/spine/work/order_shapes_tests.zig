@@ -308,6 +308,20 @@ test "spine sort: the order is the same in whatever way tiles say the rows" {
                 step.* = try one.start();
                 begun += 1;
             }
+            // The bar's loop needs a bar, and in some ways all rows come in one tile. So the row that comes last is there
+            // often enough before any other, and the answer has none of those.
+            for (all, steps, 0..) |one, step, number| if (one.large and one.every_loop and plain.len > 0) {
+                const by: ByKeys = .{ .keys = one.plan.keys, .plain = plain };
+                var last: usize = 0;
+                for (1..plain.len) |row| {
+                    if (by.before(last, row)) last = row;
+                }
+                std.debug.assert(number < sorts.len and one.plan.limit.? + one.plan.offset <= 64);
+                var tile = try rows.gather(room.allocator(), .{ .columns = plain.columns }, .{ .rows = &@as([64]usize, @splat(last)) }, .{});
+                tile.segment = 10_000;
+                const worker = step.worker(step.ctx, 0);
+                _ = try worker.tile(worker.ctx, tile);
+            };
             while (try way.next()) |from| {
                 // A reader numbers its segments without a gap, and one that goes best first counts on it.
                 const segment = from.segment / 2;

@@ -203,6 +203,7 @@ const RunningAttempt = struct {
         defer a.release(a.spec.phases.len);
 
         for (a.spec.phases, 1..) |spec, done| {
+            a.through = null;
             const last = done == a.spec.phases.len;
             a.workers = if (last and !a.followed()) 1 else a.worth(spec);
             const plain = last and a.handsOnAll(spec.into);
@@ -215,6 +216,9 @@ const RunningAttempt = struct {
             const ends = if (encoder == null) both[1..] else both[0..];
             var phase: RunningPhase = .{ .output = if (last) a else null };
             for (spec.arms) |one| try a.arm(one, ends, &phase);
+            // Memory can run out after the last row has come too, when a step puts all of them in order.
+            const all = phase.enough.load(.monotonic) == std.math.maxInt(usize);
+            if (spec.arms.len == 1 and all) a.through = a.segmentsOf(spec.arms[0].read, null);
             try a.drain(keeper);
             if (own) |it| while (try it.nextFrame(it.step.ctx)) |frame| try phase.publish(.{ .frame = frame });
             switch (try keeper.seal(keeper.ctx)) {
@@ -326,14 +330,15 @@ const RunningAttempt = struct {
         }
     }
 
-    /// So many segments of those that a read's files say they have. Null if that isn't known.
-    fn segmentsOf(a: *const RunningAttempt, id: c.StepId, done: usize) ?c.Stopped.Through {
+    /// So many segments, or all, of those that a read's files say they have. Null if that isn't known.
+    fn segmentsOf(a: *const RunningAttempt, id: c.StepId, some: ?usize) ?c.Stopped.Through {
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
             else => return null,
         };
         const facts = a.query.plan.bound.sources[plan.source.index()].facts orelse return null;
         const all = facts.segments orelse return null;
+        const done = some orelse return .{ .segments = all, .of = all };
         return if (done < all) .{ .segments = done, .of = all } else null;
     }
 

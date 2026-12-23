@@ -274,7 +274,8 @@ pub const Stopped = struct {
     held: usize,
     requested: usize,
     /// How many of its segments the arm at hand was through with, if that was
-    /// one worker's reading of files that say how many there are.
+    /// one worker's reading of files that say how many there are. All of them
+    /// if a phase's only arm was read to its end.
     through: ?Through = null,
 
     pub const Through = struct { segments: u64, of: u64 };

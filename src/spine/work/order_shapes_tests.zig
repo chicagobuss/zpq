@@ -123,7 +123,7 @@ const Again = struct {
         const worker = again.segment % 2;
         if (!try again.reader.segment(worker, again.segment)) return null;
         again.segment += 1;
-        const tile = (try again.reader.nextTile(worker, .{})).?.tile;
+        const tile = (try again.reader.nextTile(worker, .{})).?.offer.tile;
         try t.expect(try again.reader.nextTile(worker, .{}) == null);
         try shapes.check(tile, null);
         try t.expectEqual(again.schema.len, tile.columns.len);

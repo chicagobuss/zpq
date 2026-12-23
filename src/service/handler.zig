@@ -603,6 +603,7 @@ fn runSpine(
             .io = io,
             .env = env,
             .connections = try pool.ensure(allocator),
+            .known = pool.metaCache().?,
             .memory = options.max_memory,
             .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
             .scan_all = options.scan_all,

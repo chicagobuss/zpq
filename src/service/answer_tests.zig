@@ -3,7 +3,8 @@
 const std = @import("std");
 const t = std.testing;
 const service = @import("handler.zig");
-const spine = @import("zpq").spine;
+const zpq = @import("zpq");
+const spine = zpq.spine;
 
 const f = "'ci/fixtures/parquet/nullable_mix.parquet'";
 const k = "'ci/fixtures/parquet/group_order.parquet'";
@@ -108,4 +109,123 @@ test "the new engine answers in columns without SQL too" {
         try t.expectEqualDeep(got[0], got[1]);
         if (case[2].len > 0) try t.expectEqualStrings(case[2], got[1].names);
     }
+}
+
+/// A store with one file that can be replaced, and what a query says of either version.
+const Replaced = struct {
+    server: zpq.io.fake_s3.FakeS3,
+    pool: service.PersistentPool,
+    versions: [2][]const u8,
+    answers: [2][]const u8,
+    env: [5:null]?[*:0]const u8,
+
+    const query = "SELECT count(*) AS n, sum(k) AS k, sum(f) AS f FROM ";
+    const remote = "{\"sql\":\"" ++ query ++ "'s3://bkt/one.parquet'\",\"parallelism\":2}";
+
+    fn start(r: *Replaced, a: std.mem.Allocator) !void {
+        r.pool = .sized(256 << 20);
+        errdefer r.pool.deinit();
+        for ([_][]const u8{ "filtered_records_ordered", "count_certificate_plain" }, &r.versions, &r.answers) |name, *bytes, *answer| {
+            const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
+            bytes.* = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .unlimited);
+            const local = try std.fmt.allocPrint(a, "{{\"sql\":\"" ++ query ++ "'{s}'\"}}", .{path});
+            answer.* = try ask(a, &r.pool, "ZPQ_ENGINE=today", local);
+            try t.expectStringStartsWith(answer.*, "{\"ok\":true");
+        }
+        try t.expect(!std.mem.eql(u8, r.answers[0], r.answers[1]));
+        try r.server.start(t.allocator);
+        errdefer r.server.deinit();
+        r.env = .{
+            "ZPQ_ENGINE=spine",
+            "AWS_ACCESS_KEY_ID=fake-access",
+            "AWS_SECRET_ACCESS_KEY=sk",
+            "AWS_REGION=us-east-1",
+            try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{r.server.port}, 0),
+        };
+        try r.server.serveBytes("one.parquet", r.versions[0]);
+    }
+
+    fn deinit(r: *Replaced) void {
+        r.pool.deinit();
+        r.server.deinit();
+    }
+
+    fn askRemote(r: *Replaced, a: std.mem.Allocator) ![]u8 {
+        return service.handle(t.io, a, .{ .block = .{ .slice = &r.env } }, remote, &r.pool, null);
+    }
+
+    const Asked = struct { answers: [2]u32 = @splat(0), changed: u32 = 0, failed: u32 = 0 };
+
+    fn askOften(r: *Replaced, asked: *Asked) void {
+        for (0..12) |_| {
+            const got = r.askRemote(t.allocator) catch {
+                asked.failed += 1;
+                continue;
+            };
+            defer t.allocator.free(got);
+            if (std.mem.eql(u8, got, r.answers[0])) {
+                asked.answers[0] += 1;
+            } else if (std.mem.eql(u8, got, r.answers[1])) {
+                asked.answers[1] += 1;
+            } else if (std.mem.indexOf(u8, got, "\"reason\":\"SourceChanged\"") != null) {
+                asked.changed += 1;
+            } else {
+                std.debug.print("{s}\n", .{got});
+                asked.failed += 1;
+            }
+        }
+    }
+};
+
+test "a second query on the same pool reads a remote file's footer only if the file changed" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    const tail = 64 << 10;
+    for (r.versions, r.answers) |bytes, answer| {
+        try r.server.serveBytes("one.parquet", bytes);
+        var sent: [2]u64 = undefined;
+        var gets: [2]u32 = undefined;
+        for (&sent, &gets) |*b, *n| {
+            const before = .{ r.server.get_bytes, r.server.gets };
+            try t.expectEqualStrings(answer, try r.askRemote(a));
+            b.* = r.server.get_bytes - before[0];
+            n.* = r.server.gets - before[1];
+        }
+        try t.expectEqual(gets[0], gets[1]);
+        try t.expectEqual(tail, sent[0] - sent[1]);
+    }
+    try t.expectEqual(2, r.pool.metaCache().?.snapshotStats().revalidations);
+}
+
+test "queries that overlap with a file's replacement answer for one version of it or refuse" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var r: Replaced = undefined;
+    try r.start(arena.allocator());
+    defer r.deinit();
+    var asked: [4]Replaced.Asked = @splat(.{});
+    var threads: [4]std.Thread = undefined;
+    var started: usize = 0;
+    {
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, &asked) |*thread, *own| {
+            thread.* = try std.Thread.spawn(.{}, Replaced.askOften, .{ &r, own });
+            started += 1;
+        }
+        for (0..20) |n| {
+            std.Io.sleep(t.io, .fromMilliseconds(5), .awake) catch {};
+            try r.server.serveBytes("one.parquet", r.versions[(n + 1) % 2]);
+        }
+    }
+    for (asked) |own| {
+        try t.expectEqual(0, own.failed);
+        try t.expectEqual(12, own.answers[0] + own.answers[1] + own.changed);
+    }
+    try t.expectEqualStrings(r.answers[0], try r.askRemote(arena.allocator()));
 }

@@ -13,8 +13,9 @@ pub const Setting = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     env: std.process.Environ,
-    /// The connections of whoever answers many requests.
+    /// The connections of whoever answers many requests, and what it knows of the files they read.
     connections: *spine.Transport.Pool,
+    known: *zpq.io.meta_cache.MetaCache,
     /// For the whole query, granted already.
     memory: usize,
     workers: usize,
@@ -34,6 +35,7 @@ const Running = struct {
             .io = setting.io,
             .env = setting.env,
             .lent = setting.connections,
+            .known = setting.known,
         };
         errdefer r.transport.deinit();
         try r.q.initSource(setting.gpa, asked, null, .{

@@ -35,6 +35,7 @@ comptime {
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 7);
     std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 1);
     std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
@@ -156,7 +157,7 @@ pub const Programs = struct {
             .rows => |rows| _ = try forEachRows(.visit, {}, rows, cb),
             .group => |g| {
                 _ = try forEachIds(.visit, {}, g.keys, .first, cb);
-                _ = try forEachCalls(.visit, {}, g.calls, cb);
+                for (g.totals) |total| try forEachOptId(.visit, total.arg, .first, cb);
             },
             .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
             .probe => |pr| {

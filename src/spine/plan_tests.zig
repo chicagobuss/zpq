@@ -318,6 +318,33 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
     );
 }
 
+test "plan: what a group keeps for a sum goes by what is added, not by the type of the answer" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const a = arena.allocator();
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const sql = "SELECT b, count(*) AS n, count(a) AS m, sum(a) AS s, sum(d) AS u FROM few GROUP BY b";
+    const bound = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+    const plan = try choose.choose(a, &bound, &programs, .{});
+    const calls = for (bound.relations) |relation| {
+        if (relation.does == .group) break relation.does.group.calls;
+    } else return error.NoGroup;
+    var seen: usize = 0;
+    for (plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .group) {
+        seen += 1;
+        const group = step.op.group;
+        try t.expect(group.loop == .coded);
+        try t.expectEqualDeep(c.Meaning.int128, step.schema[3].meaning);
+        for ([_]@FieldType(c.Total, "keep"){ .count, .count, .int, .double }, group.totals, calls) |keep, total, call| {
+            try t.expectEqual(keep, total.keep);
+            try t.expectEqual(call.arg, total.arg);
+        }
+    };
+    try t.expect(seen > 0);
+}
+
 test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
     try expect(
         "SELECT b, count(*) AS n FROM few GROUP BY b ORDER BY n DESC LIMIT 10",

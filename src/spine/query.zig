@@ -33,6 +33,7 @@ test {
     _ = csv;
     _ = @import("meaning/eval_tile.zig");
     _ = @import("meaning/eval_table.zig");
+    _ = @import("meaning/bound_expr.zig");
     _ = @import("meaning/eval_arith.zig");
     _ = @import("meaning/eval_shapes_tests.zig");
 }

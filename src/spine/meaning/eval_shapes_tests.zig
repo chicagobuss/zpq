@@ -524,3 +524,130 @@ test "eval_shapes: DECIMAL + - * agree across all 78 SHAPES tiles and 4 null/emp
         }
     }
 }
+
+test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans across all 78 SHAPES tiles" {
+    const lp = @import("liteparser_c");
+    const bind = @import("bind.zig");
+    const Programs = @import("programs.zig").Programs;
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "x", .meaning = c.Meaning.int32, .nullable = true },
+            .{ .name = "y", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "w", .meaning = c.Meaning.int128, .nullable = true },
+            .{ .name = "d", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: A, _: []const u8) !c.Source {
+            return .{ .name = "t", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc },
+        \\SELECT
+        \\  CASE WHEN x >= 10 THEN x + 1 WHEN x >= 5 THEN NULL ELSE 100 // y END AS c_multi,
+        \\  CASE WHEN x IS NULL OR x < 100 THEN x ELSE 1 // 0 END AS c_unchosen,
+        \\  COALESCE(x, 100 // y, 42) AS coal_div,
+        \\  LEAST(d, 1.5, -2.5) AS least_d,
+        \\  GREATEST(s, 'beta') AS greatest_s,
+        \\  CASE WHEN b THEN x ELSE -x END AS neg_branch,
+        \\  CASE WHEN x > 5 THEN TRUE ELSE b END AS bool_case,
+        \\  COALESCE(w, x) AS coal_wide
+        \\FROM t
+    , .{});
+    const proj = bound.relations[1].does.rows.project.?;
+    for (proj) |pid| try t.expect(programs.of(pid).does.value.isNative());
+    const ev = programs.evaluator();
+
+    var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer eval_arena.deinit();
+
+    const cmp = @import("../../core/cmp.zig");
+    for (std.enums.values(Example)) |which| {
+        const len: usize = if (which == .empty) 0 else 400;
+        const plain = try buildPlain(a, which, len);
+        var ways: shapes.Ways = try .init(t.allocator, plain);
+        defer ways.deinit();
+
+        while (ways.next()) |way| {
+            errdefer way.print();
+            while (try way.next()) |tile| {
+                try shapes.check(tile, null);
+                _ = eval_arena.reset(.retain_capacity);
+                const scratch: c.Lease = .{ .allocator = eval_arena.allocator(), .bytes = 1 << 20 };
+
+                for (proj, 0..) |pid, pi| {
+                    const out_col = try ev.eval(pid, tile, scratch);
+                    try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try programs.firstFailure(pid, tile, scratch));
+                    for (0..tile.len) |lane| {
+                        const row = way.row(lane) orelse continue;
+                        const xv = rows.value(plain.columns[0], row);
+                        const yv = rows.value(plain.columns[1], row);
+                        const wv = rows.value(plain.columns[2], row);
+                        const dv = rows.value(plain.columns[3], row);
+                        const sv = rows.value(plain.columns[4], row);
+                        const bv = rows.value(plain.columns[5], row);
+                        const want: ?rows.Value = switch (pi) {
+                            0 => if (xv != null and xv.?.int >= 10)
+                                .{ .int = xv.?.int + 1 }
+                            else if (xv != null and xv.?.int >= 5)
+                                null
+                            else if (yv) |y|
+                                .{ .int = @divTrunc(@as(i64, 100), y.int) }
+                            else
+                                null,
+                            1 => xv,
+                            2 => if (xv) |x|
+                                x
+                            else if (yv) |y|
+                                .{ .int = @divTrunc(@as(i64, 100), y.int) }
+                            else
+                                .{ .int = 42 },
+                            3 => blk: {
+                                var best: f64 = -2.5;
+                                if (dv) |d| if (cmp.orderScalar(f64, d.double, best) == .lt) {
+                                    best = d.double;
+                                };
+                                break :blk .{ .double = best };
+                            },
+                            4 => blk: {
+                                var best: c.Text = "beta";
+                                if (sv) |s| if (cmp.orderScalar(c.Text, s.bytes, best) == .gt) {
+                                    best = s.bytes;
+                                };
+                                break :blk .{ .bytes = best };
+                            },
+                            5 => if (bv != null and bv.?.boolean)
+                                xv
+                            else if (xv) |x|
+                                .{ .int = -x.int }
+                            else
+                                null,
+                            6 => if (xv != null and xv.?.int > 5)
+                                .{ .boolean = true }
+                            else
+                                bv,
+                            7 => if (wv) |w|
+                                w
+                            else if (xv) |x|
+                                .{ .wide = x.int }
+                            else
+                                null,
+                            else => unreachable,
+                        };
+                        try t.expect(sameValue(want, rows.value(out_col, lane)));
+                    }
+                }
+            }
+        }
+    }
+}

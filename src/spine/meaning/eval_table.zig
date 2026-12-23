@@ -1027,30 +1027,30 @@ const dec_sigs = [_]Sig2{ .{ i64, i64, i64 }, .{ i64, i64, i128 }, .{ i128, i64,
 pub const rules = blk: {
     @setEvalBranchQuota(10_000);
     break :blk concatRules(.{
-    // Unary `.neg`: keeps operand's family/type (`DECIMAL` keeps exact `(p, s)`, `f64` flips sign bit)
-    family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ f64, f64 }}, DoubleNegFamily, .{ .vector = vec_width }),
-    family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i64, i64 }}, IntNegFamily, .{ .vector = vec_width }),
-    family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i128, i128 }}, WideNegFamily, .{ .scalar_only = .wide_128 }),
-    family(&.{.{ .unary = .neg }}, &[_]Sig1{ .{ i64, i64 }, .{ i128, i128 } }, DecNegFamily, .{ .scalar_only = .wide_128 }),
+        // Unary `.neg`: keeps operand's family/type (`DECIMAL` keeps exact `(p, s)`, `f64` flips sign bit)
+        family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ f64, f64 }}, DoubleNegFamily, .{ .vector = vec_width }),
+        family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i64, i64 }}, IntNegFamily, .{ .vector = vec_width }),
+        family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i128, i128 }}, WideNegFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{.{ .unary = .neg }}, &[_]Sig1{ .{ i64, i64 }, .{ i128, i128 } }, DecNegFamily, .{ .scalar_only = .wide_128 }),
 
-    // Binary integer (`.int, .int -> .int`): checked SIMD for `+ -`, explicit `.scalar_only` for `* // %`
-    family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .vector = vec_width }),
-    family(&.{.{ .bin = .mul }}, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .no_vec_mul64 }),
-    family(&.{ .{ .bin = .intdiv }, .{ .bin = .mod } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .division }),
+        // Binary integer (`.int, .int -> .int`): checked SIMD for `+ -`, explicit `.scalar_only` for `* // %`
+        family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .vector = vec_width }),
+        family(&.{.{ .bin = .mul }}, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .no_vec_mul64 }),
+        family(&.{ .{ .bin = .intdiv }, .{ .bin = .mod } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .scalar_only = .division }),
 
-    // Binary double (`f64`, with in-register `i64 -> f64` widening): SIMD for `+ - * /`, scalar for `// %` and `i128`
-    family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .div } }, &double_vec_sigs, DoubleFamily, .{ .vector = vec_width }),
-    family(&.{.{ .bin = .div }}, &[_]Sig2{.{ i64, i64, f64 }}, DoubleFamily, .{ .vector = vec_width }),
-    family(&.{ .{ .bin = .intdiv }, .{ .bin = .mod } }, &double_vec_sigs, DoubleFamily, .{ .scalar_only = .division }),
-    family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .div }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &double_wide_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
-    family(&.{.{ .bin = .div }}, &wide_div_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
+        // Binary double (`f64`, with in-register `i64 -> f64` widening): SIMD for `+ - * /`, scalar for `// %` and `i128`
+        family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .div } }, &double_vec_sigs, DoubleFamily, .{ .vector = vec_width }),
+        family(&.{.{ .bin = .div }}, &[_]Sig2{.{ i64, i64, f64 }}, DoubleFamily, .{ .vector = vec_width }),
+        family(&.{ .{ .bin = .intdiv }, .{ .bin = .mod } }, &double_vec_sigs, DoubleFamily, .{ .scalar_only = .division }),
+        family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .div }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &double_wide_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{.{ .bin = .div }}, &wide_div_sigs, DoubleFamily, .{ .scalar_only = .wide_128 }),
 
-    // Binary wide `i128` (`+ - * // %`)
-    family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
+        // Binary wide `i128` (`+ - * // %`)
+        family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
 
-    // Binary DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide`)
-    family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
-    family(&.{.{ .bin = .mul }}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
+        // Binary DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide`)
+        family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{.{ .bin = .mul }}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
     });
 };
 

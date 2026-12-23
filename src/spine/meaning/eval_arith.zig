@@ -5,22 +5,491 @@
 //! and delegates every binary operator to `eval_table`.
 const std = @import("std");
 const c = @import("../contract.zig");
+const cmp = @import("../../core/cmp.zig");
 const ast = @import("../../core/expr/ast.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const eval_tile = @import("eval_tile.zig");
 const eval_table = @import("eval_table.zig");
+const bound_expr = @import("bound_expr.zig");
 
 const Failure = eval_tile.Failure;
 const wordCount = eval_tile.wordCount;
 const fullMask = eval_tile.fullMask;
+const initMask = eval_tile.initMask;
 const Operand = eval_table.Operand;
 const ScalarRow = eval_table.ScalarRow;
 const Val = eval_table.Val;
 const SliceSrc = eval_table.SliceSrc;
 const ConstSrc = eval_table.ConstSrc;
 
+/// Single callback interface behind which `.legacy` subtrees and unmigrated `CASE` conditions call `core/expr`/`core/filter`.
+pub const Bridge = struct {
+    ctx: *const anyopaque,
+    eval_legacy: *const fn (*const anyopaque, std.mem.Allocator, ast.Expr, c.Meaning, c.Tile, []const u64) anyerror!c.Column,
+    eval_filter: *const fn (*const anyopaque, std.mem.Allocator, filter_ast.Filter, c.Tile, []u64) anyerror!void,
+};
+
 // ============================================================
-// Public entry points (`canEvaluateExpr`, `evaluateExpr`, `firstExprFailure`)
+// BoundExpr evaluation (`evaluateBound`, `firstBoundFailure`)
+// ============================================================
+
+pub fn evaluateBound(
+    a: std.mem.Allocator,
+    expr: bound_expr.BoundExpr,
+    result_meaning: c.Meaning,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    bridge: Bridge,
+) anyerror!c.Column {
+    if (tile.len == 0) return emptyColumn(result_meaning.lane());
+    const val = try evalBoundVal(a, expr, reads, read_meanings, tile, tile.keep, bridge);
+    return try materializeVal(a, val, result_meaning.lane(), tile.len);
+}
+
+pub fn firstBoundFailure(
+    expr: bound_expr.BoundExpr,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    scratch_alloc: std.mem.Allocator,
+    bridge: Bridge,
+) anyerror!?Failure {
+    if (tile.len == 0) return null;
+    const words = wordCount(tile.len);
+    const probe_keep = try scratch_alloc.alloc(u64, words);
+    @memset(probe_keep, 0);
+    var row_arena = std.heap.ArenaAllocator.init(scratch_alloc);
+    defer row_arena.deinit();
+
+    for (0..words) |w| {
+        const base = w * 64;
+        const rem = @min(64, tile.len - base);
+        var bits = fullMask(rem);
+        if (tile.keep.len > 0) bits &= tile.keep[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            const bi: u6 = @intCast(@ctz(bits));
+            const row = base + bi;
+            probe_keep[w] = @as(u64, 1) << bi;
+            defer probe_keep[w] = 0;
+            _ = row_arena.reset(.retain_capacity);
+            _ = evalScalarBound(row_arena.allocator(), expr, reads, read_meanings, tile, row, probe_keep, bridge) catch |err| {
+                if (err == error.OutOfMemory or err == error.Canceled) return err;
+                return .{ .row = row, .err = err };
+            };
+        }
+    }
+    return null;
+}
+
+fn evalBoundVal(
+    a: std.mem.Allocator,
+    expr: bound_expr.BoundExpr,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    keep: []const u64,
+    bridge: Bridge,
+) anyerror!Val {
+    switch (expr) {
+        .literal => |lit| return lit.val,
+        .col => |col| {
+            const tc = tile.columns[reads[col.local]];
+            if (tc.data == .omitted) return error.ColumnNotRead;
+            if (col.meaning == .null_only) return .null_const;
+            return .{ .column = tc };
+        },
+        .call => |cl| {
+            if (!eval_table.hasAnyKept(keep, tile.len)) return .null_const;
+            var args: [3]Val = .{ .null_const, .null_const, .null_const };
+            for (cl.args, 0..) |arg, i| {
+                args[i] = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep, bridge);
+                if (args[i] == .null_const) return .null_const;
+            }
+            return eval_table.evalTileRule(cl.bound, a, args, tile.len, keep);
+        },
+        .case_ => |cs| return .{ .column = try evalCase(a, cs, reads, read_meanings, tile, keep, bridge) },
+        .coalesce => |co| return .{ .column = try evalCoalesce(a, co, reads, read_meanings, tile, keep, bridge) },
+        .least_greatest => |lg| return .{ .column = try evalLeastGreatest(a, lg, reads, read_meanings, tile, keep, bridge) },
+        .legacy => |leg| {
+            if (!eval_table.hasAnyKept(keep, tile.len)) return .null_const;
+            return .{ .column = try bridge.eval_legacy(bridge.ctx, a, leg.expr, leg.meaning, tile, keep) };
+        },
+    }
+}
+
+fn evalScalarBound(
+    row_a: std.mem.Allocator,
+    expr: bound_expr.BoundExpr,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    row: usize,
+    probe_keep: []const u64,
+    bridge: Bridge,
+) anyerror!ScalarRow {
+    switch (expr) {
+        .literal => |lit| return valAsScalar(lit.val),
+        .col => |col| {
+            const tc = tile.columns[reads[col.local]];
+            if (tc.data == .omitted) return error.ColumnNotRead;
+            if (col.meaning == .null_only) return .null_;
+            return readColScalar(tc, row);
+        },
+        .call => |cl| {
+            var args: [3]ScalarRow = .{ .null_, .null_, .null_ };
+            for (cl.args, 0..) |arg, i| {
+                args[i] = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                if (args[i] == .null_) return .null_;
+            }
+            return eval_table.evalScalarRule(cl.bound, args, row_a);
+        },
+        .case_ => |cs| {
+            const words = wordCount(tile.len);
+            const cond_mask = try row_a.alloc(u64, words);
+            for (cs.whens) |w| {
+                @memcpy(cond_mask, probe_keep[0..words]);
+                if (!try eval_tile.evalFilterMask(row_a, w.cond, reads, read_meanings, tile, cond_mask)) {
+                    try bridge.eval_filter(bridge.ctx, row_a, w.cond, tile, cond_mask);
+                }
+                if (c.isSet(cond_mask, row)) {
+                    // CASE consumes this row immediately, even if THEN yields NULL.
+                    const th = w.then orelse return .null_;
+                    const v = try evalScalarBound(row_a, th.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                    return convertScalar(v, th.meaning(), cs.meaning);
+                }
+            }
+            const el = cs.else_ orelse return .null_;
+            const v = try evalScalarBound(row_a, el.*, reads, read_meanings, tile, row, probe_keep, bridge);
+            return convertScalar(v, el.meaning(), cs.meaning);
+        },
+        .coalesce => |co| {
+            for (co.args) |arg| {
+                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                if (v != .null_) return convertScalar(v, arg.meaning(), co.meaning);
+            }
+            return .null_;
+        },
+        .least_greatest => |lg| {
+            var best: ScalarRow = .null_;
+            for (lg.args) |arg| {
+                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                if (v == .null_) continue;
+                const conv = try convertScalar(v, arg.meaning(), lg.meaning);
+                if (best == .null_) {
+                    best = conv;
+                } else {
+                    const ord = orderScalarRow(lg.meaning.lane(), conv, best);
+                    const want: std.math.Order = if (lg.is_greatest) .gt else .lt;
+                    if (ord == want) best = conv;
+                }
+            }
+            return best;
+        },
+        .legacy => |leg| {
+            const col = try bridge.eval_legacy(bridge.ctx, row_a, leg.expr, leg.meaning, tile, probe_keep);
+            return readColScalar(col, row);
+        },
+    }
+}
+
+/// 5-lane bitmap-backed result assembler for `CASE`, `COALESCE`, and `LEAST`/`GREATEST`.
+const TileAssembly = struct {
+    out: union(c.Lane) {
+        boolean: []bool,
+        int: []i64,
+        wide: []i128,
+        double: []f64,
+        bytes: []c.Text,
+    },
+    valid: []u64,
+
+    fn init(a: std.mem.Allocator, lane: c.Lane, len: usize) !TileAssembly {
+        const valid = try a.alloc(u64, wordCount(len));
+        @memset(valid, 0);
+        return .{
+            .valid = valid,
+            .out = switch (lane) {
+                .boolean => .{ .boolean = blk: {
+                    const s = try a.alloc(bool, len);
+                    @memset(s, false);
+                    break :blk s;
+                } },
+                .int => .{ .int = blk: {
+                    const s = try a.alloc(i64, len);
+                    @memset(s, 0);
+                    break :blk s;
+                } },
+                .wide => .{ .wide = blk: {
+                    const s = try a.alloc(i128, len);
+                    @memset(s, 0);
+                    break :blk s;
+                } },
+                .double => .{ .double = blk: {
+                    const s = try a.alloc(f64, len);
+                    @memset(s, 0);
+                    break :blk s;
+                } },
+                .bytes => .{ .bytes = blk: {
+                    const s = try a.alloc(c.Text, len);
+                    @memset(s, "");
+                    break :blk s;
+                } },
+            },
+        };
+    }
+
+    fn setAt(self: *TileAssembly, row: usize, val: ScalarRow) void {
+        self.valid[row / 64] |= @as(u64, 1) << @intCast(row % 64);
+        switch (self.out) {
+            .boolean => |s| s[row] = val.boolean,
+            .int => |s| s[row] = val.int,
+            .wide => |s| s[row] = val.wide,
+            .double => |s| s[row] = val.double,
+            .bytes => |s| s[row] = val.bytes,
+        }
+    }
+
+    fn getAt(self: *const TileAssembly, row: usize) ScalarRow {
+        return switch (self.out) {
+            .boolean => |s| .{ .boolean = s[row] },
+            .int => |s| .{ .int = s[row] },
+            .wide => |s| .{ .wide = s[row] },
+            .double => |s| .{ .double = s[row] },
+            .bytes => |s| .{ .bytes = s[row] },
+        };
+    }
+
+    fn take(self: *TileAssembly, mask: []const u64, val: Val, src_m: c.Meaning, dst_m: c.Meaning) anyerror!void {
+        if (val == .null_const) return;
+        for (mask, 0..) |w_bits, w| {
+            var bits = w_bits;
+            if (bits == 0) continue;
+            const base = w * 64;
+            while (bits != 0) : (bits &= bits - 1) {
+                const bi: u6 = @intCast(@ctz(bits));
+                const row = base + bi;
+                const sv = readValScalar(val, row);
+                if (sv == .null_) continue;
+                self.setAt(row, try convertScalar(sv, src_m, dst_m));
+            }
+        }
+    }
+
+    fn takeAndClear(self: *TileAssembly, remaining: []u64, val: Val, src_m: c.Meaning, dst_m: c.Meaning) anyerror!void {
+        if (val == .null_const) return;
+        for (remaining, 0..) |*w_rem, w| {
+            var bits = w_rem.*;
+            if (bits == 0) continue;
+            const base = w * 64;
+            var filled: u64 = 0;
+            while (bits != 0) : (bits &= bits - 1) {
+                const bi: u6 = @intCast(@ctz(bits));
+                const row = base + bi;
+                const sv = readValScalar(val, row);
+                if (sv == .null_) continue;
+                self.setAt(row, try convertScalar(sv, src_m, dst_m));
+                filled |= @as(u64, 1) << bi;
+            }
+            w_rem.* &= ~filled;
+        }
+    }
+
+    fn finish(self: TileAssembly) c.Column {
+        return .{
+            .valid = self.valid,
+            .data = switch (self.out) {
+                .boolean => |s| .{ .boolean = s },
+                .int => |s| .{ .int = s },
+                .wide => |s| .{ .wide = s },
+                .double => |s| .{ .double = s },
+                .bytes => |s| .{ .bytes = s },
+            },
+        };
+    }
+};
+
+fn evalCase(
+    a: std.mem.Allocator,
+    cs: bound_expr.BoundExpr.Case,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    keep: []const u64,
+    bridge: Bridge,
+) anyerror!c.Column {
+    const words = wordCount(tile.len);
+    const remaining = try a.alloc(u64, words);
+    initMask(remaining, keep, tile.len);
+    var assembly = try TileAssembly.init(a, cs.meaning.lane(), tile.len);
+
+    for (0..cs.whens.len + 1) |w_idx| {
+        if (!eval_table.hasAnyKept(remaining, tile.len)) break;
+        const is_else = (w_idx == cs.whens.len);
+        const taken = try a.dupe(u64, remaining);
+        if (!is_else) {
+            if (!try eval_tile.evalFilterMask(a, cs.whens[w_idx].cond, reads, read_meanings, tile, taken)) {
+                try bridge.eval_filter(bridge.ctx, a, cs.whens[w_idx].cond, tile, taken);
+            }
+        }
+        // Consume chosen rows BEFORE evaluating THEN (even if THEN yields NULL, rows never fall through).
+        for (remaining, taken) |*r, t| r.* &= ~t;
+        if (!eval_table.hasAnyKept(taken, tile.len)) continue;
+        const branch = (if (is_else) cs.else_ else cs.whens[w_idx].then) orelse continue;
+        const bval = try evalBoundVal(a, branch.*, reads, read_meanings, tile, taken, bridge);
+        try assembly.take(taken, bval, branch.meaning(), cs.meaning);
+    }
+    return assembly.finish();
+}
+
+fn evalCoalesce(
+    a: std.mem.Allocator,
+    co: bound_expr.BoundExpr.Coalesce,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    keep: []const u64,
+    bridge: Bridge,
+) anyerror!c.Column {
+    const words = wordCount(tile.len);
+    const remaining = try a.alloc(u64, words);
+    initMask(remaining, keep, tile.len);
+    var assembly = try TileAssembly.init(a, co.meaning.lane(), tile.len);
+
+    for (co.args) |arg| {
+        if (!eval_table.hasAnyKept(remaining, tile.len)) break;
+        const aval = try evalBoundVal(a, arg.*, reads, read_meanings, tile, remaining, bridge);
+        try assembly.takeAndClear(remaining, aval, arg.meaning(), co.meaning);
+    }
+    return assembly.finish();
+}
+
+fn evalLeastGreatest(
+    a: std.mem.Allocator,
+    lg: bound_expr.BoundExpr.LeastGreatest,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    keep: []const u64,
+    bridge: Bridge,
+) anyerror!c.Column {
+    const words = wordCount(tile.len);
+    const active = try a.alloc(u64, words);
+    initMask(active, keep, tile.len);
+    var assembly = try TileAssembly.init(a, lg.meaning.lane(), tile.len);
+    if (!eval_table.hasAnyKept(active, tile.len)) return assembly.finish();
+
+    const want: std.math.Order = if (lg.is_greatest) .gt else .lt;
+    for (lg.args) |arg| {
+        // Every argument evaluates on all active rows (a faulting later arg still raises).
+        const aval = try evalBoundVal(a, arg.*, reads, read_meanings, tile, active, bridge);
+        if (aval == .null_const) continue;
+        for (active, 0..) |w_bits, w| {
+            var bits = w_bits;
+            if (bits == 0) continue;
+            const base = w * 64;
+            while (bits != 0) : (bits &= bits - 1) {
+                const bi: u6 = @intCast(@ctz(bits));
+                const row = base + bi;
+                const sv = readValScalar(aval, row);
+                if (sv == .null_) continue;
+                const conv = try convertScalar(sv, arg.meaning(), lg.meaning);
+                if (!c.isSet(assembly.valid, row)) {
+                    assembly.setAt(row, conv);
+                } else if (orderScalarRow(lg.meaning.lane(), conv, assembly.getAt(row)) == want) {
+                    assembly.setAt(row, conv);
+                }
+            }
+        }
+    }
+    return assembly.finish();
+}
+
+fn valAsScalar(v: Val) ScalarRow {
+    return switch (v) {
+        .null_const => .null_,
+        .bool_const => |x| .{ .boolean = x },
+        .int_const => |x| .{ .int = x },
+        .wide_const => |x| .{ .wide = x },
+        .double_const => |x| .{ .double = x },
+        .bytes_const => |x| .{ .bytes = x },
+        .column => unreachable,
+    };
+}
+
+fn readColScalar(col: c.Column, row: usize) ScalarRow {
+    if (col.valid.len > 0 and !c.isSet(col.valid, row)) return .null_;
+    return switch (col.data) {
+        .boolean => |vs| .{ .boolean = vs[row] },
+        .int => |vs| .{ .int = vs[row] },
+        .wide => |vs| .{ .wide = vs[row] },
+        .double => |vs| .{ .double = vs[row] },
+        .bytes => |vs| .{ .bytes = vs[row] },
+        .dictionary => |d| switch (d.values) {
+            .boolean => |vs| .{ .boolean = vs[d.codes[row]] },
+            .int => |vs| .{ .int = vs[d.codes[row]] },
+            .wide => |vs| .{ .wide = vs[d.codes[row]] },
+            .double => |vs| .{ .double = vs[d.codes[row]] },
+            .bytes => |vs| .{ .bytes = vs[d.codes[row]] },
+        },
+        .omitted => unreachable,
+    };
+}
+
+fn readValScalar(v: Val, row: usize) ScalarRow {
+    return if (v == .column) readColScalar(v.column, row) else valAsScalar(v);
+}
+
+fn convertScalar(src: ScalarRow, src_m: c.Meaning, dst_m: c.Meaning) anyerror!ScalarRow {
+    if (src == .null_) return .null_;
+    if (dst_m == .boolean) return .{ .boolean = src.boolean };
+    if (dst_m.lane() == .bytes) return .{ .bytes = src.bytes };
+    if (dst_m == .float) {
+        const f: f64 = switch (src) {
+            .double => |v| v,
+            .int => |v| if (src_m == .decimal) ast.decimalToDouble(v, @intCast(src_m.decimal.scale)) else @floatFromInt(v),
+            .wide => |v| if (src_m == .decimal) ast.decimalToDouble(v, @intCast(src_m.decimal.scale)) else @floatFromInt(v),
+            else => return error.TypeMismatch,
+        };
+        return if (dst_m.float == .f32) .{ .double = @as(f32, @floatCast(f)) } else .{ .double = f };
+    }
+    if (dst_m == .decimal) {
+        const dd = dst_m.decimal;
+        const src_scale: i8 = if (src_m == .decimal) src_m.decimal.scale else 0;
+        if (dd.scale < src_scale) return error.UnsupportedType;
+        const raw: i128 = switch (src) {
+            .int => |v| v,
+            .wide => |v| v,
+            else => return error.TypeMismatch,
+        };
+        const factor = ast.pow10(@intCast(dd.scale - src_scale));
+        const scaled = std.math.mul(i128, raw, factor) catch return error.DecimalOverflow;
+        const bound = ast.pow10(dd.precision);
+        if (scaled >= bound or scaled <= -bound) return error.DecimalOverflow;
+        return if (dst_m.lane() == .int) .{ .int = @intCast(scaled) } else .{ .wide = scaled };
+    }
+    if (dst_m.lane() == .wide) {
+        return switch (src) {
+            .wide => |v| .{ .wide = v },
+            .int => |v| .{ .wide = v },
+            else => error.TypeMismatch,
+        };
+    }
+    return .{ .int = src.int };
+}
+
+fn orderScalarRow(lane: c.Lane, a: ScalarRow, b: ScalarRow) std.math.Order {
+    return switch (lane) {
+        .boolean => cmp.orderScalar(bool, a.boolean, b.boolean),
+        .int => cmp.orderScalar(i64, a.int, b.int),
+        .wide => cmp.orderScalar(i128, a.wide, b.wide),
+        .double => cmp.orderScalar(f64, a.double, b.double),
+        .bytes => cmp.orderScalar(c.Text, a.bytes, b.bytes),
+    };
+}
+
+// ============================================================
+// Legacy `ast.Expr` entry points (used by `eval_tile.zig` filter leaves)
 // ============================================================
 
 /// Resolve `e` to its tile-native `Operand` (meaning + optional integer literal value), or null if outside
@@ -220,11 +689,18 @@ fn evalVal(
             if (b.op == .neg) {
                 const rv = try evalVal(a, b.right.*, reads, read_meanings, tile, keep);
                 if (rv == .null_const) return .null_const;
+                const neg_rule = eval_table.bindUnary(.neg, .{ .meaning = c.Meaning.float64 }).?;
+                if (rv == .column and rv.column.data != .double and !(rv.column.data == .dictionary and rv.column.data.dictionary.values == .double)) {
+                    const active = try eval_table.buildActiveMask(a, tile.len, keep, rv.column.valid, &.{});
+                    const fvals = try colToDouble(a, rv.column, tile.len, active orelse &.{});
+                    const fcol: c.Column = .{ .valid = rv.column.valid, .data = .{ .double = fvals } };
+                    return eval_table.evalTileRule(neg_rule, a, .{ .{ .column = fcol }, .null_const, .null_const }, tile.len, keep);
+                }
                 return switch (rv) {
                     .double_const => |v| .{ .double_const = -v },
                     .int_const => |v| .{ .double_const = -@as(f64, @floatFromInt(v)) },
                     .wide_const => |v| .{ .double_const = -@as(f64, @floatFromInt(v)) },
-                    .column => |col| .{ .column = try evalDoubleNeg(a, col, tile.len, keep) },
+                    .column => eval_table.evalTileRule(neg_rule, a, .{ rv, .null_const, .null_const }, tile.len, keep),
                     .bool_const, .bytes_const => return error.UnsupportedType,
                     .null_const => unreachable,
                 };
@@ -248,6 +724,11 @@ fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.C
             const valid = try a.alloc(u64, wordCount(len));
             @memset(valid, 0);
             return switch (lane) {
+                .boolean => blk: {
+                    const out = try a.alloc(bool, len);
+                    @memset(out, false);
+                    break :blk .{ .valid = valid, .data = .{ .boolean = out } };
+                },
                 .int => blk: {
                     const out = try a.alloc(i64, len);
                     @memset(out, 0);
@@ -263,7 +744,11 @@ fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.C
                     @memset(out, 0);
                     break :blk .{ .valid = valid, .data = .{ .double = out } };
                 },
-                else => error.UnsupportedType,
+                .bytes => blk: {
+                    const out = try a.alloc(c.Text, len);
+                    @memset(out, "");
+                    break :blk .{ .valid = valid, .data = .{ .bytes = out } };
+                },
             };
         },
         .int_const => |v| switch (lane) {
@@ -315,45 +800,21 @@ fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.C
     }
 }
 
-fn evalDoubleNeg(a: std.mem.Allocator, col: c.Column, len: usize, keep: []const u64) anyerror!c.Column {
-    const active = try eval_table.buildActiveMask(a, len, keep, col.valid, &.{});
-    if (col.data == .dictionary) {
-        const d = col.data.dictionary;
-        const dlen = dictLenPlain(d.values);
-        if (dlen > 0 and dlen <= eval_table.countActive(active, len)) {
-            const d_in = try plainToDouble(a, d.values);
-            const d_out = try a.alloc(f64, dlen);
-            eval_table.runPureVec(.neg, ConstSrc(f64){ .val = 0 }, SliceSrc(f64){ .vals = d_in }, d_out);
-            return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = .{ .double = d_out }, .codes = d.codes[0..len] } } };
-        }
+fn plainToDouble(a: std.mem.Allocator, p: c.Plain) anyerror![]const f64 {
+    switch (p) {
+        .double => |vs| return vs,
+        .int => |vs| {
+            const out = try a.alloc(f64, vs.len);
+            for (vs, out) |v, *o| o.* = @floatFromInt(v);
+            return out;
+        },
+        .wide => |vs| {
+            const out = try a.alloc(f64, vs.len);
+            for (vs, out) |v, *o| o.* = @floatFromInt(v);
+            return out;
+        },
+        else => return error.UnsupportedType,
     }
-    const vals = try colToDouble(a, col, len, active orelse &.{});
-    const out = try a.alloc(f64, len);
-    eval_table.runPureVec(.neg, ConstSrc(f64){ .val = 0 }, SliceSrc(f64){ .vals = vals }, out);
-    return .{ .valid = col.valid, .data = .{ .double = out } };
-}
-
-fn dictLenPlain(p: c.Plain) usize {
-    return switch (p) {
-        inline else => |s| s.len,
-    };
-}
-
-fn plainToDouble(a: std.mem.Allocator, p: c.Plain) ![]const f64 {
-    return switch (p) {
-        .double => |vs| vs,
-        .int => |vs| blk: {
-            const out = try a.alloc(f64, vs.len);
-            for (vs, out) |v, *o| o.* = @floatFromInt(v);
-            break :blk out;
-        },
-        .wide => |vs| blk: {
-            const out = try a.alloc(f64, vs.len);
-            for (vs, out) |v, *o| o.* = @floatFromInt(v);
-            break :blk out;
-        },
-        else => error.UnsupportedType,
-    };
 }
 
 fn colToDouble(a: std.mem.Allocator, col: c.Column, len: usize, active: []const u64) ![]const f64 {
@@ -451,15 +912,7 @@ pub fn canCompareExpr(x: filter_ast.ExprCompare, read_meanings: []const c.Meanin
     const rt = x.right.temporal();
     if (lt != rt) return false;
     if (lt != null and (x.left.isInt96() != x.right.isInt96())) return false;
-    const l_lane = x.left.typeOf();
-    const r_lane = x.right.typeOf();
-    const promoted = ast.Type.promote(l_lane, r_lane) orelse return false;
-    if (promoted == .f64) {
-        const l_f32 = x.left.float32() != .none;
-        const r_f32 = x.right.float32() != .none;
-        const float32 = (l_lane != .f64 or l_f32) and (r_lane != .f64 or r_f32);
-        if (float32 and (l_lane != .f64 or r_lane != .f64)) return false;
-    }
+    _ = ast.Type.promote(x.left.typeOf(), x.right.typeOf()) orelse return false;
     return canCompareSide(x.left.*, read_meanings) and canCompareSide(x.right.*, read_meanings);
 }
 
@@ -510,9 +963,18 @@ pub fn evalExprCompare(
         m.* &= v;
     };
 
-    const promoted = ast.Type.promote(x.left.typeOf(), x.right.typeOf()) orelse return error.TypeMismatch;
+    const l_lane = x.left.typeOf();
+    const r_lane = x.right.typeOf();
+    const promoted = ast.Type.promote(l_lane, r_lane) orelse return error.TypeMismatch;
     if (promoted == .f64) {
-        try cmpDoubleVals(a, x.op, lv, rv, tile.len, mask);
+        const l_f32 = x.left.float32() != .none;
+        const r_f32 = x.right.float32() != .none;
+        const float32 = (l_lane != .f64 or l_f32) and (r_lane != .f64 or r_f32);
+        if (float32) {
+            try cmpFloat32Vals(x.op, lv, rv, tile.len, mask);
+        } else {
+            try cmpDoubleVals(a, x.op, lv, rv, tile.len, mask);
+        }
         return;
     }
     if (promoted == .dec or valIsWide(lv) or valIsWide(rv)) {
@@ -549,6 +1011,119 @@ pub fn evalExprNullCheck(
                 for (mask, col.valid[0..mask.len]) |*w, v| w.* &= v;
             } else {
                 for (mask, col.valid[0..mask.len]) |*w, v| w.* &= ~v;
+            }
+        },
+    }
+}
+
+/// Evaluate `(expr) LIKE/ILIKE pattern` directly on `tile` into `mask`.
+pub fn evalExprLike(
+    a: std.mem.Allocator,
+    m: filter_ast.ExprLike,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!void {
+    if (!eval_table.hasAnyKept(mask, tile.len)) return;
+    const val = try evalVal(a, m.expr.*, reads, read_meanings, tile, mask);
+    if (val == .null_const) {
+        @memset(mask, 0);
+        return;
+    }
+    for (0..wordCount(tile.len)) |w| {
+        var bits = mask[w];
+        if (bits == 0) continue;
+        const base = w * 64;
+        var out: u64 = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            const bi: u6 = @intCast(@ctz(bits));
+            const sv = readValScalar(val, base + bi);
+            if (sv == .null_) continue;
+            const hit = filter_ast.exprLikeMatches(m, sv.bytes);
+            out |= @as(u64, @intFromBool(hit != m.negate)) << bi;
+        }
+        mask[w] = out;
+    }
+}
+
+/// Evaluate `(expr) [NOT] IN (literals)` directly on `tile` into `mask`.
+pub fn evalExprIn(
+    a: std.mem.Allocator,
+    e: *const filter_ast.ExprIn,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!void {
+    if (!eval_table.hasAnyKept(mask, tile.len)) return;
+    const val = try evalVal(a, e.expr.*, reads, read_meanings, tile, mask);
+    if (e.null_member and e.negated) {
+        @memset(mask, 0);
+        return;
+    }
+    if (val == .null_const) {
+        @memset(mask, 0);
+        return;
+    }
+    const expr_dec_scale: u8 = if (e.expr.isDecimal()) e.expr.decSpec().?.scale else 0;
+    for (0..wordCount(tile.len)) |w| {
+        var bits = mask[w];
+        if (bits == 0) continue;
+        const base = w * 64;
+        var out: u64 = 0;
+        while (bits != 0) : (bits &= bits - 1) {
+            const bi: u6 = @intCast(@ctz(bits));
+            const sv = readValScalar(val, base + bi);
+            if (sv == .null_) continue;
+            const hit: bool = switch (e.probe) {
+                .empty => false,
+                .i64 => |*set| set.contains(sv.int),
+                .u64 => |*set| switch (sv) {
+                    .wide => |wv| if (std.math.cast(u64, wv)) |u| set.contains(u) else false,
+                    .int => |iv| set.contains(@bitCast(iv)),
+                    else => return error.TypeMismatch,
+                },
+                .f32 => |*set| set.contains(@floatCast(scalarAsDouble(sv, e.expr.isDecimal(), expr_dec_scale))),
+                .f64 => |*set| set.contains(scalarAsDouble(sv, e.expr.isDecimal(), expr_dec_scale)),
+                .dec => |*set| set.contains(switch (sv) {
+                    .wide => |wv| wv,
+                    .int => |iv| iv,
+                    else => return error.TypeMismatch,
+                }),
+                .string => |*set| set.contains(sv.bytes),
+            };
+            out |= @as(u64, @intFromBool(hit != e.negated)) << bi;
+        }
+        mask[w] = out;
+    }
+}
+
+fn scalarAsDouble(sv: ScalarRow, is_dec: bool, scale: u8) f64 {
+    return switch (sv) {
+        .double => |v| v,
+        .int => |v| if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v),
+        .wide => |v| if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v),
+        else => unreachable,
+    };
+}
+
+fn cmpFloat32Vals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) anyerror!void {
+    switch (op) {
+        inline else => |cop| {
+            for (0..wordCount(len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    const a32: f32 = @floatCast(scalarAsDouble(readValScalar(lv, row), false, 0));
+                    const b32: f32 = @floatCast(scalarAsDouble(readValScalar(rv, row), false, 0));
+                    out |= @as(u64, @intFromBool(cmp.evalOp(comptime cop.toCmp(), f32, a32, b32))) << bi;
+                }
+                mask[w] = out;
             }
         },
     }

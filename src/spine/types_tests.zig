@@ -2165,7 +2165,6 @@ test "spine types: derived-table and CTE column aliases run end-to-end on Parque
 
 test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, overflow, and lazy dict" {
     const t = std.testing;
-    const eval_arith = @import("meaning/eval_arith.zig");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const aa = arena.allocator();
@@ -2202,10 +2201,10 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL / BIGINT stay on fallback.
     for (0..7) |i| {
         const prog = p.of(proj[i]);
-        try t.expect(eval_arith.canEvaluateExpr(prog.does.value, prog.read_meanings));
+        try t.expect(prog.does.value.isNative());
     }
-    try t.expect(!eval_arith.canEvaluateExpr(p.of(proj[7]).does.value, p.of(proj[7]).read_meanings));
-    try t.expect(!eval_arith.canEvaluateExpr(p.of(proj[8]).does.value, p.of(proj[8]).read_meanings));
+    try t.expect(!p.of(proj[7]).does.value.isNative());
+    try t.expect(!p.of(proj[8]).does.value.isNative());
 
     // Cross-lane check: DECIMAL(18,2) + BIGINT -> DECIMAL(22,2) in `.wide` while both inputs are `.int`.
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, p.of(proj[0]).field.meaning);
@@ -2249,7 +2248,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_ov: Programs = .{ .arena = aa, .parse = parse };
     const b_ov = try bind.bind(aa, &p_ov, .{ .describe = opened2.describe }, "SELECT d38 + 1.0 AS a, hi + 0.0 AS b, bi + d38s38 AS c FROM t", .{});
     const ov_proj = b_ov.relations[1].does.rows.project.?;
-    for (0..3) |i| try t.expect(eval_arith.canEvaluateExpr(p_ov.of(ov_proj[i]).does.value, p_ov.of(ov_proj[i]).read_meanings));
+    for (0..3) |i| try t.expect(p_ov.of(ov_proj[i]).does.value.isNative());
 
     const ten37: i128 = 10_000_000_000_000_000_000_000_000_000_000_000_000;
     const max38: i128 = ten37 * 10 - 1; // 10^38 - 1
@@ -2300,7 +2299,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_sub: Programs = .{ .arena = aa, .parse = parse };
     const b_sub = try bind.bind(aa, &p_sub, .{ .describe = opened1.describe }, "SELECT d9 - d9 AS n, d18 - bi AS l_minus_r, bi - d18 AS r_minus_l, d20 - bi AS wl, bi - d20 AS wr, 0 - d18 AS zero_minus, d20 - d20 AS ww FROM t", .{});
     const sub_proj = b_sub.relations[1].does.rows.project.?;
-    for (sub_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_sub.of(id).does.value, p_sub.of(id).read_meanings));
+    for (sub_proj) |id| try t.expect(p_sub.of(id).does.value.isNative());
     const ev_sub = p_sub.evaluator();
     try t.expectEqual(@as(i64, 0), (try ev_sub.eval(sub_proj[0], tile, scratch)).data.int[0]);
     const lr = (try ev_sub.eval(sub_proj[1], tile, scratch)).data.wide[1];
@@ -2336,7 +2335,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_mul: Programs = .{ .arena = aa, .parse = parse };
     const b_mul = try bind.bind(aa, &p_mul, .{ .describe = opened1.describe }, "SELECT d9 * d9 AS narrow, d18 * bi AS cross_lane, d20 * bi AS wl, bi * d20 AS wr, d20 * d20 AS ww FROM t", .{});
     const mul_proj = b_mul.relations[1].does.rows.project.?;
-    for (mul_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_mul.of(id).does.value, p_mul.of(id).read_meanings));
+    for (mul_proj) |id| try t.expect(p_mul.of(id).does.value.isNative());
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 18, .scale = 4 } }, p_mul.of(mul_proj[0]).field.meaning);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 37, .scale = 2 } }, p_mul.of(mul_proj[1]).field.meaning);
     try t.expectEqual(C.Lane.wide, p_mul.of(mul_proj[1]).field.meaning.lane());
@@ -2360,7 +2359,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_mul_ov: Programs = .{ .arena = aa, .parse = parse };
     const b_mul_ov = try bind.bind(aa, &p_mul_ov, .{ .describe = opened_mul.describe }, "SELECT d38 * 2.0 AS a, hi * 0.0 AS b FROM t", .{});
     const mul_ov_proj = b_mul_ov.relations[1].does.rows.project.?;
-    for (mul_ov_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_mul_ov.of(id).does.value, p_mul_ov.of(id).read_meanings));
+    for (mul_ov_proj) |id| try t.expect(p_mul_ov.of(id).does.value.isNative());
     const ten38: i128 = ten37 * 10;
     const tile_mul_bad: C.Tile = .{
         .len = 4,
@@ -2950,4 +2949,238 @@ test "spine types: untrusted multi-RG raw copy succeeds slightly above one row g
     const got = try runJsonl(a, count_sql, 1);
     defer a.free(got);
     try t.expectEqualStrings("{\"n\":100000}\n", got);
+}
+
+test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision & unchosen-branch faults" {
+    const t = std.testing;
+    const rows_mod = @import("work/rows.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "x", .meaning = C.Meaning.int32, .nullable = true },
+                .{ .name = "bi", .meaning = C.Meaning.int64, .nullable = true },
+                .{ .name = "u", .meaning = C.Meaning.uint64, .nullable = true },
+                .{ .name = "f4", .meaning = C.Meaning.float32, .nullable = true },
+                .{ .name = "f8", .meaning = C.Meaning.float64, .nullable = true },
+                .{ .name = "d4", .meaning = .{ .decimal = .{ .precision = 4, .scale = 1 } }, .nullable = true },
+                .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+                .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 2 } }, .nullable = true },
+                .{ .name = "d20", .meaning = .{ .decimal = .{ .precision = 20, .scale = 3 } }, .nullable = true },
+                .{ .name = "flag", .meaning = .boolean, .nullable = true },
+                .{ .name = "s", .meaning = .text, .nullable = true },
+            } };
+        }
+    };
+
+    // 1. Native BoundExpr binding + precision checks:
+    //    - narrow decimal round trips (d4/d9 -> DEC(9,2) .int, d4/1.25 -> DEC(5,2) .int, d18/bi -> DEC(22,2) .wide)
+    //    - unary -d18 stays DEC(18,2) (.int), -d20 stays DEC(20,3) (.wide)
+    //    - FLOAT32 rounding preserved in CASE(f4, f4), widened in CASE(f4, 1.1)
+    //    - native BOOLEAN literals and CASE returning BOOLEAN
+    //    - nested UINT64 > 2^63 via CASE/COALESCE wrapping legacy CAST(u AS DECIMAL(38,0))
+    var p: Programs = .{ .arena = aa, .parse = parse };
+    const b = try bind.bind(aa, &p, .{ .describe = opened.describe },
+        \\SELECT
+        \\  CASE WHEN flag THEN d4 ELSE d9 END AS dec_narrow,
+        \\  COALESCE(d4, 1.25) AS dec_coal,
+        \\  CASE WHEN flag THEN d18 ELSE bi END AS dec_wide,
+        \\  -d18 AS neg_d18,
+        \\  -d20 AS neg_d20,
+        \\  CASE WHEN flag THEN f4 ELSE f4 END AS f32_keep,
+        \\  CASE WHEN flag THEN f4 ELSE 1.1 END AS f64_widen,
+        \\  CASE WHEN x > 0 THEN TRUE ELSE flag END AS b_case,
+        \\  CASE WHEN flag THEN CAST(u AS DECIMAL(38, 0)) ELSE 0 END AS u64_case,
+        \\  COALESCE(CAST(u AS DECIMAL(38, 0)), 1) AS u64_coal,
+        \\  LEAST(f8, 1.5) AS least_f8,
+        \\  GREATEST(f8, 1.5) AS greatest_f8
+        \\FROM t
+    , .{});
+    const proj = b.relations[1].does.rows.project.?;
+
+    // First 8 and last 2 are 100% native; indices 8,9 wrap a `.legacy` CAST leaf inside native CASE/COALESCE.
+    for (0..8) |i| try t.expect(p.of(proj[i]).does.value.isNative());
+    try t.expect(!p.of(proj[8]).does.value.isNative());
+    try t.expect(p.of(proj[8]).does.value == .case_);
+    try t.expect(!p.of(proj[9]).does.value.isNative());
+    try t.expect(p.of(proj[9]).does.value == .coalesce);
+    try t.expect(p.of(proj[10]).does.value.isNative());
+    try t.expect(p.of(proj[11]).does.value.isNative());
+
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 9, .scale = 2 } }, p.of(proj[0]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 5, .scale = 2 } }, p.of(proj[1]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 21, .scale = 2 } }, p.of(proj[2]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 18, .scale = 2 } }, p.of(proj[3]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 20, .scale = 3 } }, p.of(proj[4]).field.meaning);
+    try t.expectEqual(C.Meaning.float32, p.of(proj[5]).field.meaning);
+    try t.expectEqual(C.Meaning.float64, p.of(proj[6]).field.meaning);
+    try t.expectEqual(C.Meaning.boolean, p.of(proj[7]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 38, .scale = 0 } }, p.of(proj[8]).field.meaning);
+
+    const big_u64: i128 = @as(i128, std.math.maxInt(u64));
+    const mid_u64: i128 = (@as(i128, 1) << 63) + 42;
+    const v_u = [_]u64{0b0011}; // row 0,1 valid; row 2 NULL
+    const v_d4 = [_]u64{0b0101}; // row 0,2 valid; row 1 NULL
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const tile: C.Tile = .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 5, -1, 0 } } }, // x
+            .{ .data = .{ .int = &.{ 10, -20, 30 } } }, // bi
+            .{ .valid = &v_u, .data = .{ .wide = &.{ big_u64, mid_u64, 0 } } }, // u (> 2^63)
+            .{ .data = .{ .double = &.{ 1.5, 16_777_216.0, -0.5 } } }, // f4
+            .{ .data = .{ .double = &.{ nan, inf, -0.0 } } }, // f8
+            .{ .valid = &v_d4, .data = .{ .int = &.{ 123, 0, -45 } } }, // d4: 12.3, NULL, -4.5
+            .{ .data = .{ .int = &.{ 999, -50, 25 } } }, // d9: 9.99, -0.50, 0.25
+            .{ .data = .{ .int = &.{ 999_999_999_999_999_999, -100, 0 } } }, // d18
+            .{ .data = .{ .wide = &.{ 12345678901234567890, -500, 0 } } }, // d20
+            .{ .data = .{ .boolean = &.{ true, false, true } } }, // flag
+            .{ .data = .{ .bytes = &.{ "alpha", "beta", "gamma" } } }, // s
+        },
+    };
+    const ev = p.evaluator();
+    const dec_narrow = try ev.eval(proj[0], tile, scratch);
+    try t.expectEqual(@as(i64, 1230), dec_narrow.data.int[0]); // 12.3 -> 12.30
+    try t.expectEqual(@as(i64, -50), dec_narrow.data.int[1]);
+    try t.expectEqual(@as(i64, -450), dec_narrow.data.int[2]);
+
+    const dec_coal = try ev.eval(proj[1], tile, scratch);
+    try t.expectEqual(@as(i64, 1230), dec_coal.data.int[0]);
+    try t.expectEqual(@as(i64, 125), dec_coal.data.int[1]); // fell through NULL d4 to 1.25
+
+    const dec_wide = try ev.eval(proj[2], tile, scratch);
+    try t.expectEqual(@as(i128, 999_999_999_999_999_999), dec_wide.data.wide[0]);
+    try t.expectEqual(@as(i128, -2000), dec_wide.data.wide[1]);
+
+    try t.expectEqual(@as(i64, -999_999_999_999_999_999), (try ev.eval(proj[3], tile, scratch)).data.int[0]);
+    try t.expectEqual(@as(i128, -12345678901234567890), (try ev.eval(proj[4], tile, scratch)).data.wide[0]);
+
+    const b_case = try ev.eval(proj[7], tile, scratch);
+    try t.expectEqual(true, b_case.data.boolean[0]);
+    try t.expectEqual(false, b_case.data.boolean[1]);
+    try t.expectEqual(true, b_case.data.boolean[2]);
+
+    const u64_case = try ev.eval(proj[8], tile, scratch);
+    try t.expectEqual(big_u64, u64_case.data.wide[0]);
+    try t.expectEqual(@as(i128, 0), u64_case.data.wide[1]);
+    try t.expect(!C.isSet(u64_case.valid, 2));
+
+    const u64_coal = try ev.eval(proj[9], tile, scratch);
+    try t.expectEqual(big_u64, u64_coal.data.wide[0]);
+    try t.expectEqual(mid_u64, u64_coal.data.wide[1]);
+    try t.expectEqual(@as(i128, 1), u64_coal.data.wide[2]);
+
+    // Total float order in LEAST/GREATEST: NaN > +inf > 1.5 > -0.0.
+    const least_f8 = try ev.eval(proj[10], tile, scratch);
+    const greatest_f8 = try ev.eval(proj[11], tile, scratch);
+    try t.expectEqual(@as(f64, 1.5), least_f8.data.double[0]); // NaN > 1.5
+    try t.expectEqual(@as(f64, 1.5), least_f8.data.double[1]); // +inf > 1.5
+    try t.expectEqual(@as(f64, -0.0), least_f8.data.double[2]);
+    try t.expect(std.math.isNan(greatest_f8.data.double[0])); // NaN > 1.5
+    try t.expectEqual(inf, greatest_f8.data.double[1]);
+    try t.expectEqual(@as(f64, 1.5), greatest_f8.data.double[2]);
+
+    // 2. Unchosen-branch faults + CASE consuming row on NULL THEN + COALESCE skipping later faults + LEAST raising.
+    var p_flt: Programs = .{ .arena = aa, .parse = parse };
+    const b_flt = try bind.bind(aa, &p_flt, .{ .describe = opened.describe },
+        \\SELECT
+        \\  CASE WHEN x > 0 THEN NULL WHEN x > 0 THEN 1 // 0 ELSE 99 END AS case_null_consumes,
+        \\  CASE WHEN x > 0 THEN x ELSE 1 // 0 END AS case_const_div0,
+        \\  CASE WHEN x > 0 THEN x ELSE bi + 1 END AS case_ov,
+        \\  CASE WHEN x > 0 THEN x ELSE CAST(s AS INT) END AS case_bad_cast,
+        \\  COALESCE(x, 1 // 0) AS coal_skip_fault,
+        \\  LEAST(x, 1 // 0) AS least_must_fault
+        \\FROM t
+    , .{});
+    const fproj = b_flt.relations[1].does.rows.project.?;
+    const dict_x_vals = [_]i64{ 7, -3 };
+    const dict_x_codes = [_]u32{ 1, 0, 0, 1 }; // lanes 0,3 have x=-3; lanes 1,2 have x=7
+    const keep_mid = [_]u64{0b0110}; // only lanes 1,2 kept -> x > 0 on all kept lanes!
+    const valid_x_ok = [_]u64{0b0110}; // dropped lanes 0,3 are NULL; kept lanes 1,2 non-NULL
+    const tile_safe: C.Tile = .{
+        .len = 4,
+        .keep = &keep_mid,
+        // `b_flt` scans only the 3 referenced columns in schema order: [x, bi, s].
+        .columns = &.{
+            .{ .valid = &valid_x_ok, .data = .{ .dictionary = .{ .values = .{ .int = &dict_x_vals }, .codes = &dict_x_codes } } },
+            .{ .data = .{ .int = &.{ std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64), std.math.maxInt(i64) } } },
+            .{ .data = .{ .bytes = &.{ "bad", "bad", "bad", "bad" } } },
+        },
+    };
+    const ev_flt = p_flt.evaluator();
+    // CASE consumes row on NULL THEN (lanes 1,2 yield NULL, never hit 1 // 0).
+    const c_null = try ev_flt.eval(fproj[0], tile_safe, scratch);
+    try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(c_null, 1));
+    try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(c_null, 2));
+    // All four unchosen-branch faults succeed because kept rows never enter ELSE / 2nd arg.
+    for (1..5) |i| {
+        const col = try ev_flt.eval(fproj[i], tile_safe, scratch);
+        try t.expectEqual(@as(i64, 7), rows_mod.value(col, 1).?.int);
+        try t.expectEqual(@as(i64, 7), rows_mod.value(col, 2).?.int);
+        try t.expectEqual(@as(?@import("meaning/eval_tile.zig").Failure, null), try p_flt.firstFailure(fproj[i], tile_safe, scratch));
+    }
+    // LEAST still evaluates later args and faults at the first kept row (lane 1).
+    try t.expectError(error.DivisionByZero, ev_flt.eval(fproj[5], tile_safe, scratch));
+    const least_fail = (try p_flt.firstFailure(fproj[5], tile_safe, scratch)).?;
+    try t.expectEqual(@as(usize, 1), least_fail.row);
+    try t.expectEqual(error.DivisionByZero, least_fail.err);
+
+    // Expose lane 2 as failing (x = -3 for CASE, x = NULL for COALESCE) -> exact row 2 failures.
+    const dict_x_bad = [_]u32{ 1, 0, 1, 1 };
+    const valid_x_bad = [_]u64{0b0010}; // lane 2 NULL for COALESCE
+    const tile_bad_case: C.Tile = .{
+        .len = 4,
+        .keep = &keep_mid,
+        .columns = &.{
+            .{ .valid = &valid_x_ok, .data = .{ .dictionary = .{ .values = .{ .int = &dict_x_vals }, .codes = &dict_x_bad } } },
+            tile_safe.columns[1],
+            tile_safe.columns[2],
+        },
+    };
+    const expected_errs = [_]anyerror{ error.DivisionByZero, error.IntegerOverflowAdd, error.ConversionInvalid };
+    for (expected_errs, 1..) |want_err, i| {
+        try t.expectError(want_err, ev_flt.eval(fproj[i], tile_bad_case, scratch));
+        const fail = (try p_flt.firstFailure(fproj[i], tile_bad_case, scratch)).?;
+        try t.expectEqual(@as(usize, 2), fail.row);
+        try t.expectEqual(want_err, fail.err);
+    }
+    const tile_bad_coal: C.Tile = .{
+        .len = 4,
+        .keep = &keep_mid,
+        .columns = &.{
+            .{ .valid = &valid_x_bad, .data = .{ .dictionary = .{ .values = .{ .int = &dict_x_vals }, .codes = &dict_x_codes } } },
+            tile_safe.columns[1],
+            tile_safe.columns[2],
+        },
+    };
+    try t.expectError(error.DivisionByZero, ev_flt.eval(fproj[4], tile_bad_coal, scratch));
+    const coal_fail = (try p_flt.firstFailure(fproj[4], tile_bad_coal, scratch)).?;
+    try t.expectEqual(@as(usize, 2), coal_fail.row);
+    try t.expectEqual(error.DivisionByZero, coal_fail.err);
+
+    // 3. FLOAT32-vs-INT32 filter comparison rounds INT32 to f32 (16_777_217 -> 16_777_216.0 == f4)
+    //    and `.expr_in` tile-native filter `(x + 1) IN (16777218, 10)`.
+    var p_cmp: Programs = .{ .arena = aa, .parse = parse };
+    const b_cmp = try bind.bind(aa, &p_cmp, .{ .describe = opened.describe }, "SELECT x FROM t WHERE f4 = x AND (x + 1) IN (16777218, 10)", .{});
+    const cmp_flt = b_cmp.relations[1].does.rows.filter.?;
+    const eval_tile_mod = @import("meaning/eval_tile.zig");
+    try t.expect(eval_tile_mod.canEvaluateFilter(p_cmp.of(cmp_flt).does.condition, p_cmp.of(cmp_flt).read_meanings));
+    const tile_f32: C.Tile = .{
+        .len = 2,
+        // `b_cmp` scans only the 2 referenced columns in schema order: [x, f4].
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 16_777_217, 9 } } }, // x: 16777217 rounds to 16777216.0 in f32!
+            .{ .data = .{ .double = &.{ 16_777_216.0, 10.0 } } }, // f4
+        },
+    };
+    const cmp_out = try p_cmp.evaluator().eval(cmp_flt, tile_f32, scratch);
+    try t.expectEqual(true, cmp_out.data.boolean[0]);
+    try t.expectEqual(false, cmp_out.data.boolean[1]);
 }

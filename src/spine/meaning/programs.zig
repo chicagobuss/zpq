@@ -7,6 +7,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const eval_tile = @import("eval_tile.zig");
 const eval_arith = @import("eval_arith.zig");
+const bound_expr = @import("bound_expr.zig");
 const lp = @import("liteparser_c");
 const ast = @import("../../core/expr/ast.zig");
 const eval = @import("../../core/expr/eval.zig");
@@ -49,7 +50,7 @@ pub const Program = struct {
         column: usize,
         /// Explicit type/scale/lane coercion inserted by the binder (barrier to `choose.origin`).
         coerce: struct { input: c.ProgramId, from: c.Meaning, to: c.Meaning },
-        value: ast.Expr,
+        value: bound_expr.BoundExpr,
         /// True where the row passes. False and unknown are the same to a filter.
         condition: filter_ast.Filter,
     },
@@ -106,10 +107,18 @@ pub const Programs = struct {
         const program = p.of(id);
         if (program.does == .column or tile.len == 0) return null;
         if (program.does == .value) {
-            const expr = program.does.value;
-            if (eval_arith.canEvaluateExpr(expr, program.read_meanings)) {
-                return eval_arith.firstExprFailure(expr, program.reads, program.read_meanings, tile);
-            }
+            var bridge_state: LegacyBridge = .{
+                .reads = program.reads,
+                .read_meanings = program.read_meanings,
+            };
+            return eval_arith.firstBoundFailure(
+                program.does.value,
+                program.reads,
+                program.read_meanings,
+                tile,
+                scratch.allocator,
+                bridge_state.bridge(),
+            );
         }
         const words = eval_tile.wordCount(tile.len);
         const probe_keep = try scratch.allocator.alloc(u64, words);
@@ -403,9 +412,9 @@ pub const Programs = struct {
         try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(fields, reads);
-        const bound = try expressions.bindSyntaxWith(p.arena, try lower.expression(node, 0), sr.resolver(), p.rules, p.diag);
-        const meaning = try bound.meaning();
         const read_meanings = try p.meaningsFor(fields, reads);
+        const bound = try bound_expr.bindSyntax(p.arena, try lower.expression(node, 0), &sr, read_meanings, p.rules, p.diag);
+        const meaning = bound.resultMeaning();
         return p.add(.{
             .does = .{ .value = bound },
             .field = .{ .name = try p.nameOf(node, fields), .meaning = meaning, .nullable = true },
@@ -767,9 +776,19 @@ fn workOut(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Leas
     }
 
     if (program.does == .value) {
-        if (try eval_arith.evaluateExpr(a, program.does.value, program.field.meaning, program.reads, program.read_meanings, tile)) |col| {
-            return col;
-        }
+        var bridge_state: LegacyBridge = .{
+            .reads = program.reads,
+            .read_meanings = program.read_meanings,
+        };
+        return eval_arith.evaluateBound(
+            a,
+            program.does.value,
+            program.field.meaning,
+            program.reads,
+            program.read_meanings,
+            tile,
+            bridge_state.bridge(),
+        );
     }
 
     var effective_keep = tile.keep;
@@ -810,8 +829,7 @@ fn workOut(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Leas
     };
     const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
     switch (program.does) {
-        .column, .coerce => unreachable,
-        .value => |expr| return tileColumn(a, try eval.evalGroupKeyExpr(a, &batch, lookup, expr), program.field.meaning, tile.len),
+        .column, .coerce, .value => unreachable,
         .condition => {
             var passes = try Selection.init(a, tile.len);
             @memcpy(passes.mask, kept.mask);
@@ -820,6 +838,70 @@ fn workOut(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Leas
         },
     }
 }
+
+/// Single adapter behind which opaque `.legacy` subtrees and unmigrated `CASE` conditions call `core/expr` / `core/filter`.
+const LegacyBridge = struct {
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+
+    fn bridge(self: *const LegacyBridge) eval_arith.Bridge {
+        return .{
+            .ctx = self,
+            .eval_legacy = evalLegacyExpr,
+            .eval_filter = evalLegacyFilter,
+        };
+    }
+
+    fn evalLegacyExpr(
+        ctx: *const anyopaque,
+        a: std.mem.Allocator,
+        expr: ast.Expr,
+        meaning: c.Meaning,
+        tile: c.Tile,
+        keep: []const u64,
+    ) anyerror!c.Column {
+        const self: *const LegacyBridge = @ptrCast(@alignCast(ctx));
+        const columns = try a.alloc(filter_eval.Batch.Column, self.reads.len);
+        const lookup = try a.alloc(?usize, self.reads.len);
+        for (self.reads, self.read_meanings, 0..) |slot, rm, local| {
+            columns[local] = try batchColumn(a, tile.columns[slot], rm, tile.len, keep);
+            lookup[local] = local;
+        }
+        var kept = try Selection.init(a, tile.len);
+        if (keep.len > 0) for (kept.mask, keep[0..kept.mask.len]) |*word, kw| {
+            word.* &= kw;
+        };
+        const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
+        return tileColumn(a, try eval.evalGroupKeyExpr(a, &batch, lookup, expr), meaning, tile.len);
+    }
+
+    fn evalLegacyFilter(
+        ctx: *const anyopaque,
+        a: std.mem.Allocator,
+        filter: filter_ast.Filter,
+        tile: c.Tile,
+        mask: []u64,
+    ) anyerror!void {
+        const self: *const LegacyBridge = @ptrCast(@alignCast(ctx));
+        const columns = try a.alloc(filter_eval.Batch.Column, self.reads.len);
+        const lookup = try a.alloc(?usize, self.reads.len);
+        for (self.reads, self.read_meanings, 0..) |slot, rm, local| {
+            if (!filter_ast.reads(filter, local)) {
+                lookup[local] = null;
+                continue;
+            }
+            columns[local] = try batchColumn(a, tile.columns[slot], rm, tile.len, mask);
+            lookup[local] = local;
+        }
+        var kept = try Selection.init(a, tile.len);
+        for (kept.mask, mask[0..kept.mask.len]) |*word, kw| word.* &= kw;
+        const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
+        var passes = try Selection.init(a, tile.len);
+        @memcpy(passes.mask, kept.mask);
+        try filter_eval.evaluate(filter, &batch, &passes, lookup, a);
+        @memcpy(mask[0..passes.mask.len], passes.mask);
+    }
+};
 
 fn coerceColumn(
     a: std.mem.Allocator,

@@ -1,0 +1,579 @@
+//! Minimal typed expression tree (`BoundExpr`) and direct native binder from `core/expr/syntax.zig`.
+//!
+//! Each migrated family binds directly from `syntax.Expr` into native `c.Meaning` + `eval_table.BoundRule`
+//! (carrying exact lanes, narrow integer widths, native `.boolean`, native `.neg`, and inline rule `Ctx`).
+//! Unmigrated subtrees bind once via `core/expr/parser.zig` into an opaque `.legacy` leaf evaluated behind
+//! the single bridge adapter in `programs.zig`, shrinking with each family until `.legacy` is deleted.
+const std = @import("std");
+const c = @import("../contract.zig");
+const ast = @import("../../core/expr/ast.zig");
+const syntax = @import("../../core/expr/syntax.zig");
+const expressions = @import("../../core/expr/parser.zig");
+const filters = @import("../../core/filter/parser.zig");
+const filter_ast = @import("../../core/filter/ast.zig");
+const resolver_mod = @import("../../core/resolver.zig");
+const Diag = @import("../../core/diag.zig").Diag;
+const eval_table = @import("eval_table.zig");
+
+const Operand = eval_table.Operand;
+const Val = eval_table.Val;
+
+pub const BoundExpr = union(enum) {
+    literal: Literal,
+    col: Col,
+    call: Call,
+    case_: Case,
+    coalesce: Coalesce,
+    least_greatest: LeastGreatest,
+    /// Opaque fallback to `core/expr` for unmigrated functions/casts/temporal/text.
+    legacy: Legacy,
+
+    pub const Literal = struct {
+        meaning: c.Meaning,
+        val: Val,
+        int_lit: ?i128 = null,
+    };
+
+    pub const Col = struct {
+        local: usize,
+        meaning: c.Meaning,
+    };
+
+    pub const Call = struct {
+        bound: eval_table.BoundRule,
+        args: []const *const BoundExpr,
+    };
+
+    pub const When = struct {
+        cond: filter_ast.Filter,
+        then: ?*const BoundExpr,
+    };
+
+    pub const Case = struct {
+        meaning: c.Meaning,
+        whens: []const When,
+        else_: ?*const BoundExpr,
+    };
+
+    pub const Coalesce = struct {
+        meaning: c.Meaning,
+        args: []const *const BoundExpr,
+    };
+
+    pub const LeastGreatest = struct {
+        meaning: c.Meaning,
+        is_greatest: bool,
+        args: []const *const BoundExpr,
+    };
+
+    pub const Legacy = struct {
+        expr: ast.Expr,
+        meaning: c.Meaning,
+    };
+
+    /// Internal exact meaning of this expression (preserves `.null_only` and narrow integer widths).
+    pub fn meaning(self: BoundExpr) c.Meaning {
+        return switch (self) {
+            .literal => |l| l.meaning,
+            .col => |col| col.meaning,
+            .call => |cl| cl.bound.meaning,
+            .case_ => |cs| cs.meaning,
+            .coalesce => |co| co.meaning,
+            .least_greatest => |lg| lg.meaning,
+            .legacy => |leg| leg.meaning,
+        };
+    }
+
+    /// Top-level output field meaning exposed on `Program.field.meaning`, matching `ast.Expr.meaning()`
+    /// (untyped `NULL` literal and `.int`-lane integers yield `BIGINT`; `uint64`/`int128` stay `.wide`).
+    pub fn resultMeaning(self: BoundExpr) c.Meaning {
+        const m = self.meaning();
+        if (m == .null_only) return c.Meaning.int64;
+        if (self == .legacy) return m;
+        if (m == .int and m.lane() == .int) return c.Meaning.int64;
+        return m;
+    }
+
+    pub fn operand(self: BoundExpr) Operand {
+        return .{
+            .meaning = self.meaning(),
+            .int_lit = if (self == .literal) self.literal.int_lit else null,
+        };
+    }
+
+    /// True iff no `.legacy` fallback node exists anywhere in this tree.
+    pub fn isNative(self: BoundExpr) bool {
+        return switch (self) {
+            .literal, .col => true,
+            .call => |cl| for (cl.args) |arg| {
+                if (!arg.isNative()) break false;
+            } else true,
+            .case_ => |cs| blk: {
+                for (cs.whens) |w| {
+                    if (w.then) |th| if (!th.isNative()) break :blk false;
+                }
+                if (cs.else_) |el| if (!el.isNative()) break :blk false;
+                break :blk true;
+            },
+            .coalesce => |co| for (co.args) |arg| {
+                if (!arg.isNative()) break false;
+            } else true,
+            .least_greatest => |lg| for (lg.args) |arg| {
+                if (!arg.isNative()) break false;
+            } else true,
+            .legacy => false,
+        };
+    }
+};
+
+const BindCtx = struct {
+    arena: std.mem.Allocator,
+    sr: *const resolver_mod.SchemaResolver,
+    read_meanings: []const c.Meaning,
+    rules: expressions.Rules,
+    diag: ?*Diag,
+
+    fn legacy(self: BindCtx, syn: syntax.Expr) anyerror!BoundExpr {
+        const bound = try expressions.bindSyntaxWith(self.arena, syn, self.sr.resolver(), self.rules, self.diag);
+        const m = try bound.meaning();
+        return .{ .legacy = .{ .expr = bound, .meaning = m } };
+    }
+};
+
+/// Bind `syn` directly into a typed `BoundExpr`, falling back to `.legacy` only for unmigrated operators/functions.
+pub fn bindSyntax(
+    arena: std.mem.Allocator,
+    syn: syntax.Expr,
+    sr: *const resolver_mod.SchemaResolver,
+    read_meanings: []const c.Meaning,
+    rules: expressions.Rules,
+    diag: ?*Diag,
+) anyerror!BoundExpr {
+    const ctx: BindCtx = .{
+        .arena = arena,
+        .sr = sr,
+        .read_meanings = read_meanings,
+        .rules = rules,
+        .diag = diag,
+    };
+    return bindNode(ctx, syn, 0);
+}
+
+fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (depth > ctx.rules.limits.recursion) return error.ExpressionTooDeep;
+    switch (syn) {
+        .null_ => return .{ .literal = .{ .meaning = .null_only, .val = .null_const } },
+        .bool_ => |b| return .{ .literal = .{ .meaning = .boolean, .val = .{ .bool_const = b } } },
+        .string => |s| return .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = s } } },
+        .number => |num| {
+            const lit_expr = try expressions.bindNumber(num.token, num.floating);
+            return literalFromAst(lit_expr.literal);
+        },
+        .column => |name| {
+            const rc = try ctx.sr.resolver().resolveName(name, ctx.diag);
+            if (rc.repeated) return error.NestedNotSupported;
+            return .{ .col = .{ .local = rc.slot, .meaning = ctx.read_meanings[rc.slot] } };
+        },
+        .plus => |inner| {
+            var cur = inner.*;
+            while (cur == .plus) cur = cur.plus.*;
+            const child = try bindNode(ctx, cur, depth);
+            const m = child.meaning();
+            if (m == .null_only or m == .float or m == .decimal or (m == .int and !isUnsigned64(m))) {
+                return child;
+            }
+            return ctx.legacy(syn);
+        },
+        .negate => |inner| {
+            const child = try bindNode(ctx, inner.*, depth + 1);
+            if (child == .literal) {
+                return negateLiteral(child.literal) orelse ctx.legacy(syn);
+            }
+            if (eval_table.bindUnary(.neg, child.operand())) |bound| {
+                const ptr = try ctx.arena.create(BoundExpr);
+                ptr.* = child;
+                const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+                return .{ .call = .{ .bound = bound, .args = args } };
+            }
+            return ctx.legacy(syn);
+        },
+        .binary => |b| {
+            if (b.op == .neg) return error.BadOperator;
+            if (b.op == .concat) return ctx.legacy(syn);
+            const lhs = try bindNode(ctx, b.left.*, depth + 1);
+            const rhs = try bindNode(ctx, b.right.*, depth + 1);
+            const lm = lhs.meaning();
+            const rm = rhs.meaning();
+
+            // Typed NULL propagation when either operand is a bare SQL NULL literal and the other cannot fault.
+            if (lm == .null_only or rm == .null_only) {
+                const other = if (lm == .null_only) rhs else lhs;
+                if (other == .literal or other == .col) {
+                    if (bindNullBinOp(b.op, lhs, rhs)) |res_m| {
+                        return .{ .literal = .{ .meaning = res_m, .val = .null_const } };
+                    }
+                }
+                return ctx.legacy(syn);
+            }
+
+            // Preserve legacy `(INT + INT) + DECIMAL(9,2) -> DECIMAL(22,2)` typing until its dedicated visible-change commit.
+            const l_op = decCompatOperand(lhs, rm == .decimal);
+            const r_op = decCompatOperand(rhs, lm == .decimal);
+
+            if (eval_table.bindBinOp(b.op, l_op, r_op)) |bound| {
+                const lp = try ctx.arena.create(BoundExpr);
+                const rp = try ctx.arena.create(BoundExpr);
+                lp.* = lhs;
+                rp.* = rhs;
+                const args = try ctx.arena.dupe(*const BoundExpr, &.{ lp, rp });
+                return .{ .call = .{ .bound = bound, .args = args } };
+            }
+            return ctx.legacy(syn);
+        },
+        .case_ => |cs| {
+            const whens = try ctx.arena.alloc(BoundExpr.When, cs.whens.len);
+            var branch_list: std.ArrayList(BoundExpr) = .empty;
+            for (cs.whens, whens) |w, *dst| {
+                const cond = try filters.bindSyntaxWith(ctx.arena, w.cond, ctx.sr.resolver(), ctx.rules, ctx.diag);
+                const then_ptr: ?*const BoundExpr = if (w.then) |th| blk: {
+                    const bound_th = try bindNode(ctx, th.*, depth + 1);
+                    try branch_list.append(ctx.arena, bound_th);
+                    const p = try ctx.arena.create(BoundExpr);
+                    p.* = bound_th;
+                    break :blk p;
+                } else null;
+                dst.* = .{ .cond = cond, .then = then_ptr };
+            }
+            const else_ptr: ?*const BoundExpr = if (cs.else_) |el| blk: {
+                const bound_el = try bindNode(ctx, el.*, depth + 1);
+                try branch_list.append(ctx.arena, bound_el);
+                const p = try ctx.arena.create(BoundExpr);
+                p.* = bound_el;
+                break :blk p;
+            } else null;
+
+            const common = resolveCommonMeaning(branch_list.items, false) orelse return ctx.legacy(syn);
+            return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr } };
+        },
+        .call => |call| {
+            if (std.ascii.eqlIgnoreCase(call.name, "coalesce")) {
+                return bindCoalesceOrExtreme(ctx, syn, call.args, .coalesce, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "least")) {
+                return bindCoalesceOrExtreme(ctx, syn, call.args, .least, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "greatest")) {
+                return bindCoalesceOrExtreme(ctx, syn, call.args, .greatest, depth);
+            }
+            return ctx.legacy(syn);
+        },
+        .cast_text => return ctx.legacy(syn),
+    }
+}
+
+const MultiKind = enum { coalesce, least, greatest };
+
+fn bindCoalesceOrExtreme(
+    ctx: BindCtx,
+    syn: syntax.Expr,
+    raw_args: []const *const syntax.Expr,
+    kind: MultiKind,
+    depth: u32,
+) anyerror!BoundExpr {
+    if (raw_args.len < 2) return ctx.legacy(syn);
+    var kept_ptrs: std.ArrayList(*const BoundExpr) = .empty;
+    var kept_vals: std.ArrayList(BoundExpr) = .empty;
+    for (raw_args) |raw| {
+        const b = try bindNode(ctx, raw.*, depth + 1);
+        if (b == .literal and b.literal.meaning == .null_only) continue;
+        try kept_vals.append(ctx.arena, b);
+        const p = try ctx.arena.create(BoundExpr);
+        p.* = b;
+        try kept_ptrs.append(ctx.arena, p);
+    }
+    if (kept_vals.items.len == 0) {
+        return .{ .literal = .{ .meaning = .null_only, .val = .null_const } };
+    }
+    if (kept_vals.items.len == 1) {
+        const only = kept_vals.items[0];
+        const m = only.meaning();
+        if (m == .interval or isUnsigned64(m)) return ctx.legacy(syn);
+        if (kind != .coalesce and (m == .int96 or m == .boolean)) return ctx.legacy(syn);
+        return only;
+    }
+    const common = resolveCommonMeaning(kept_vals.items, kind != .coalesce) orelse return ctx.legacy(syn);
+    return switch (kind) {
+        .coalesce => .{ .coalesce = .{ .meaning = common, .args = kept_ptrs.items } },
+        .least => .{ .least_greatest = .{ .meaning = common, .is_greatest = false, .args = kept_ptrs.items } },
+        .greatest => .{ .least_greatest = .{ .meaning = common, .is_greatest = true, .args = kept_ptrs.items } },
+    };
+}
+
+fn literalFromAst(lit: ast.Literal) BoundExpr {
+    return switch (lit) {
+        .null_ => .{ .literal = .{ .meaning = .null_only, .val = .null_const } },
+        .bool_ => |b| .{ .literal = .{ .meaning = .boolean, .val = .{ .bool_const = b } } },
+        .str => |s| .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = s } } },
+        .i64 => |v| .{ .literal = .{
+            .meaning = if (std.math.cast(i32, v) != null) c.Meaning.int32 else c.Meaning.int64,
+            .val = .{ .int_const = v },
+            .int_lit = v,
+        } },
+        .i128 => |v| .{ .literal = .{
+            .meaning = c.Meaning.int128,
+            .val = .{ .wide_const = v },
+            .int_lit = v,
+        } },
+        .f64 => |v| .{ .literal = .{
+            .meaning = c.Meaning.float64,
+            .val = .{ .double_const = v },
+        } },
+        .dec => |d| .{ .literal = .{
+            .meaning = .{ .decimal = .{ .precision = d.spec.precision, .scale = @intCast(d.spec.scale) } },
+            .val = if (d.spec.precision <= 18) .{ .int_const = @intCast(d.unscaled) } else .{ .wide_const = d.unscaled },
+        } },
+    };
+}
+
+fn negateLiteral(lit: BoundExpr.Literal) ?BoundExpr {
+    return switch (lit.val) {
+        .null_const => .{ .literal = lit },
+        .int_const => |v| blk: {
+            if (lit.meaning == .decimal) {
+                break :blk .{ .literal = .{ .meaning = lit.meaning, .val = .{ .int_const = -v } } };
+            }
+            if (v == std.math.minInt(i64)) {
+                const wide: i128 = -@as(i128, v);
+                break :blk .{ .literal = .{ .meaning = c.Meaning.int128, .val = .{ .wide_const = wide }, .int_lit = wide } };
+            }
+            const nv = -v;
+            break :blk .{ .literal = .{
+                .meaning = if (std.math.cast(i32, nv) != null) c.Meaning.int32 else c.Meaning.int64,
+                .val = .{ .int_const = nv },
+                .int_lit = nv,
+            } };
+        },
+        .wide_const => |v| blk: {
+            if (lit.meaning == .decimal) {
+                break :blk .{ .literal = .{ .meaning = lit.meaning, .val = .{ .wide_const = -v } } };
+            }
+            if (v == -@as(i128, std.math.minInt(i64))) {
+                const nv: i64 = std.math.minInt(i64);
+                break :blk .{ .literal = .{ .meaning = c.Meaning.int64, .val = .{ .int_const = nv }, .int_lit = nv } };
+            }
+            if (v == std.math.minInt(i128)) return null;
+            const nv = -v;
+            break :blk .{ .literal = .{ .meaning = c.Meaning.int128, .val = .{ .wide_const = nv }, .int_lit = nv } };
+        },
+        .double_const => |v| .{ .literal = .{ .meaning = c.Meaning.float64, .val = .{ .double_const = -v } } },
+        .bool_const, .bytes_const, .column => null,
+    };
+}
+
+fn isUnsigned64(m: c.Meaning) bool {
+    return m == .int and m.int.bits == 64 and !m.int.signed;
+}
+
+fn decCompatOperand(e: BoundExpr, other_is_decimal: bool) Operand {
+    if (other_is_decimal and e.meaning() == .int and e.meaning().lane() == .int and e != .col and e != .literal) {
+        return .{ .meaning = c.Meaning.int64 };
+    }
+    return e.operand();
+}
+
+fn bindNullBinOp(op: ast.Op, lhs: BoundExpr, rhs: BoundExpr) ?c.Meaning {
+    const lm = lhs.meaning();
+    const rm = rhs.meaning();
+    const other = if (lm == .null_only) rm else lm;
+    if (other == .null_only) {
+        return if (op == .div) c.Meaning.float64 else c.Meaning.int64;
+    }
+    if (other != .int and other != .float and other != .decimal) return null;
+    if (isUnsigned64(other)) return null;
+    if (op == .div) return c.Meaning.float64;
+    if (other == .float) return c.Meaning.float64;
+    if (other == .decimal) {
+        const d = other.decimal;
+        const ds: ast.Dec = .{ .precision = d.precision, .scale = @intCast(d.scale) };
+        const ns = ast.Dec.ofInt(10);
+        const out_spec = switch (op) {
+            .add, .sub => ast.Dec.addSub(ds, ns),
+            .mul => ast.Dec.mul(ds, ns) catch return null,
+            else => return null,
+        };
+        return .{ .decimal = .{ .precision = out_spec.precision, .scale = @intCast(out_spec.scale) } };
+    }
+    return other;
+}
+
+fn decSpecForCommon(e: BoundExpr) ?ast.Dec {
+    return switch (e.meaning()) {
+        .decimal => |d| .{ .precision = d.precision, .scale = @intCast(d.scale) },
+        .int => |i| blk: {
+            if (i.bits == 64 and !i.signed) break :blk null;
+            if (e != .col and e != .literal and i.bits <= 64) break :blk ast.Dec.ofInt(19);
+            if (i.bits <= 32) break :blk ast.Dec.ofInt(10);
+            if (i.bits == 64) break :blk ast.Dec.ofInt(19);
+            if (i.bits == 128) break :blk ast.Dec.ofInt(38);
+            break :blk null;
+        },
+        else => null,
+    };
+}
+
+/// Resolve the common result `c.Meaning` across non-NULL branches of `CASE`, `COALESCE`, or `LEAST`/`GREATEST`.
+/// Returns null if the combination is invalid or requires legacy temporal/INT96 promotion (caller falls back to `.legacy`).
+fn resolveCommonMeaning(branches: []const BoundExpr, reject_bool: bool) ?c.Meaning {
+    var has_any = false;
+    var has_bool = false;
+    var has_str = false;
+    var has_num = false;
+    var has_float = false;
+    var all_f32 = true;
+    var has_dec = false;
+    var has_wide_int = false;
+    var first_temporal: ?c.Meaning = null;
+
+    var has_uuid = false;
+    var has_binary = false;
+    var fixed_len: ?u32 = null;
+    var all_same_fixed = true;
+
+    for (branches) |b| {
+        const m = b.meaning();
+        if (m == .null_only) continue;
+        has_any = true;
+        if (m == .interval or m == .int96 or isUnsigned64(m)) return null;
+        switch (m) {
+            .boolean => {
+                if (reject_bool) return null;
+                has_bool = true;
+            },
+            .text => {
+                has_str = true;
+                all_same_fixed = false;
+            },
+            .binary => |bin| {
+                has_str = true;
+                has_binary = true;
+                if (bin.fixed_len) |fl| {
+                    if (fixed_len) |prev| {
+                        if (prev != fl) all_same_fixed = false;
+                    } else fixed_len = fl;
+                } else all_same_fixed = false;
+            },
+            .uuid => {
+                has_str = true;
+                has_uuid = true;
+            },
+            .date, .time, .timestamp => {
+                if (first_temporal) |ft| {
+                    if (!ft.eql(m)) return null;
+                } else first_temporal = m;
+            },
+            .int => |i| {
+                has_num = true;
+                all_f32 = false;
+                if (i.bits > 64) has_wide_int = true;
+            },
+            .decimal => {
+                has_num = true;
+                has_dec = true;
+                all_f32 = false;
+            },
+            .float => |fl| {
+                if (fl == .f16) return null;
+                has_num = true;
+                has_float = true;
+                if (fl != .f32) all_f32 = false;
+            },
+            .null_only, .int96, .interval => unreachable,
+        }
+    }
+
+    if (!has_any) return null;
+    const kinds: u8 = @as(u8, @intFromBool(has_bool)) +
+        @intFromBool(has_str) +
+        @intFromBool(has_num) +
+        @intFromBool(first_temporal != null);
+    if (kinds != 1) return null;
+
+    if (has_bool) return .boolean;
+    if (first_temporal) |ft| return ft;
+    if (has_str) {
+        if (has_uuid) {
+            // UUID only mixes with UUID.
+            for (branches) |b| {
+                const m = b.meaning();
+                if (m != .null_only and m != .uuid) return null;
+            }
+            return .uuid;
+        }
+        if (has_binary) {
+            return .{ .binary = .{ .fixed_len = if (all_same_fixed) fixed_len else null } };
+        }
+        return .text;
+    }
+
+    // Numeric common type.
+    if (has_float) {
+        return if (all_f32) c.Meaning.float32 else c.Meaning.float64;
+    }
+    if (has_dec) {
+        var acc: ?ast.Dec = null;
+        for (branches) |b| {
+            if (b.meaning() == .null_only) continue;
+            const spec = decSpecForCommon(b) orelse return null;
+            acc = if (acc) |a| ast.Dec.common(a, spec) else spec;
+        }
+        const final = acc orelse return null;
+        return .{ .decimal = .{ .precision = final.precision, .scale = @intCast(final.scale) } };
+    }
+    if (has_wide_int) return c.Meaning.int128;
+
+    // Narrow / 64-bit integer common type (same literal-fitting rule as `parser.zig:IntBranches`).
+    var common_ty: ?ast.IntType = null;
+    var has_typed = false;
+    var lit_min: i128 = std.math.maxInt(i128);
+    var lit_max: i128 = std.math.minInt(i128);
+    var exact_ok = true;
+    for (branches) |b| {
+        if (b.meaning() == .null_only) continue;
+        if (b == .literal and b.literal.int_lit != null) {
+            const v = b.literal.int_lit.?;
+            lit_min = @min(lit_min, v);
+            lit_max = @max(lit_max, v);
+        } else {
+            const it = ast.IntType.ofMeaning(b.meaning()) orelse {
+                exact_ok = false;
+                continue;
+            };
+            common_ty = if (has_typed) commonSignedInt(common_ty, it) else it;
+            has_typed = true;
+            if (common_ty == null) exact_ok = false;
+        }
+    }
+    if (exact_ok) {
+        if (lit_min <= lit_max) {
+            if (!has_typed) {
+                common_ty = commonSignedInt(ast.IntType.ofValue(lit_min), ast.IntType.ofValue(lit_max));
+            } else if (common_ty) |*ct| {
+                if (!ct.holds(lit_min)) common_ty = commonSignedInt(ct.*, ast.IntType.ofValue(lit_min));
+                if (common_ty) |ct2| if (!ct2.holds(lit_max)) {
+                    common_ty = commonSignedInt(ct2, ast.IntType.ofValue(lit_max));
+                };
+            }
+        }
+        if (common_ty) |ct| return eval_table.meaningOfIntType(ct);
+    }
+    return c.Meaning.int64;
+}
+
+fn commonSignedInt(a: ?ast.IntType, b: ?ast.IntType) ?ast.IntType {
+    const x = a orelse return null;
+    const y = b orelse return null;
+    if (x == y) return x;
+    const signed_max = @backingInt(ast.IntType.i128);
+    if (@backingInt(x) > signed_max or @backingInt(y) > signed_max) return null;
+    return if (@backingInt(x) > @backingInt(y)) x else y;
+}

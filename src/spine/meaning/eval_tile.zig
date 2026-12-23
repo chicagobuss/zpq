@@ -217,12 +217,14 @@ pub fn canEvaluateFilter(filter: filter_ast.Filter, read_meanings: []const c.Mea
         .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => true,
         .expr => |x| eval_arith.canCompareExpr(x, read_meanings),
         .expr_null_check => |m| eval_arith.canEvaluateExpr(m.expr.*, read_meanings),
+        .expr_like => |m| eval_arith.canEvaluateExpr(m.expr.*, read_meanings),
+        .expr_in => |e| eval_arith.canEvaluateExpr(e.expr.*, read_meanings),
         .and_filter, .or_filter => |comp| blk: {
             if (comp.in_set != null) break :blk true;
             for (comp.children) |child| if (!canEvaluateFilter(child, read_meanings)) break :blk false;
             break :blk true;
         },
-        .lookup, .expr_like, .expr_in => false,
+        .lookup => false,
     };
 }
 
@@ -252,6 +254,22 @@ fn singleValueCol(filter: filter_ast.Filter) ?usize {
         // `null_check` can keep NULL rows (e.g. `x IS NULL OR x = 2`), and `.expr` may fault on unused dict entries.
         .null_check, .lookup, .expr, .expr_like, .expr_in, .expr_null_check => null,
     };
+}
+
+/// Evaluate `filter` directly into `mask` (clearing bits of failing/NULL rows) without allocating a bool column.
+/// Returns `false` if `filter` contains nodes not yet handled on the tile-native path (leaving `mask` untouched).
+pub fn evalFilterMask(
+    a: std.mem.Allocator,
+    filter: filter_ast.Filter,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!bool {
+    if (!canEvaluateFilter(filter, read_meanings)) return false;
+    if (tile.len == 0) return true;
+    try evalNode(a, filter, reads, read_meanings, tile, mask);
+    return true;
 }
 
 /// Evaluate `filter` directly over `tile` into a `c.Column` of `.boolean` (valid on every row; false on unkept rows).
@@ -696,6 +714,8 @@ fn evalNode(
         },
         .expr => |x| try eval_arith.evalExprCompare(a, x, reads, read_meanings, tile, mask),
         .expr_null_check => |m| try eval_arith.evalExprNullCheck(a, m, reads, read_meanings, tile, mask),
+        .expr_like => |m| try eval_arith.evalExprLike(a, m, reads, read_meanings, tile, mask),
+        .expr_in => |e| try eval_arith.evalExprIn(a, e, reads, read_meanings, tile, mask),
         else => return error.UnsupportedType,
     }
 }

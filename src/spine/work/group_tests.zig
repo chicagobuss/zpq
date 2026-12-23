@@ -325,3 +325,74 @@ test "candidates need a dictionary that names each text once, and count NULL as 
         try expectValue(.{ .int = want }, got.columns[1], i);
     }
 }
+
+test "shared Accum owns NULL, overflow, exact double, and partial merges" {
+    const groups = @import("groups.zig");
+    const a = t.allocator;
+
+    // Empty sum -> NULL; non-empty -> exact value; overflow -> SumOverflow.
+    var isum = try groups.Accum.init(.sum, .int);
+    defer isum.deinit(a);
+    try t.expectEqual(@as(?rows.Value, null), try isum.finish());
+    try isum.add(a, null);
+    try t.expectEqual(@as(?rows.Value, null), try isum.finish());
+    try isum.add(a, .{ .int = std.math.maxInt(i64) });
+    try isum.add(a, .{ .int = 1 });
+    try t.expectError(error.SumOverflow, isum.finish());
+    try isum.merge(a, .{ .int = .{ .seen = 1, .sum = -1 } });
+    try t.expectEqual(@as(i64, std.math.maxInt(i64)), (try isum.finish()).?.int);
+
+    // Exact double sum across extreme magnitude swings, including int promotion and partial merge.
+    var d1 = try groups.Accum.init(.sum, .double);
+    defer d1.deinit(a);
+    var d2 = try groups.Accum.init(.sum, .double);
+    defer d2.deinit(a);
+    try d1.add(a, .{ .double = 1e16 });
+    try d1.add(a, .{ .int = 1 });
+    try d2.add(a, .{ .double = -1e16 });
+    try d2.add(a, .{ .double = 1e-16 });
+    try d1.merge(a, d2);
+    try t.expectEqual(@as(f64, 1.0 + 1e-16), (try d1.finish()).?.double);
+
+    // Totals.mergePartial feeds finished partials directly into a Part without per-row Value tagging.
+    const step_plan: c.GroupPlan = .{
+        .keys = &.{0},
+        .calls = &.{ .{ .kind = .count }, .{ .kind = .sum, .arg = 1 }, .{ .kind = .sum, .arg = 2 } },
+    };
+    const part_schema: c.Schema = &.{
+        .{ .name = "k", .ty = .int },
+        .{ .name = "c", .ty = .int },
+        .{ .name = "si", .ty = .int, .nullable = true },
+        .{ .name = "sd", .ty = .double, .nullable = true },
+    };
+    var part = try groups.Part.init(a, step_plan, part_schema);
+    defer part.deinit();
+    const key_col = [_]c.Column{.{ .data = .{ .int = &.{42} } }};
+    const src: rows.Source = .{ .columns = &key_col };
+    const g = try part.find(src, 0, rows.hash(src, 0, .equal).?, .{ .segment = 2, .row = 0 });
+    // Another worker saw the same key earlier in the file, and that is where the group belongs.
+    var other = try groups.Part.init(a, step_plan, part_schema);
+    defer other.deinit();
+    _ = try other.find(src, 0, rows.hash(src, 0, .equal).?, .{ .segment = 0, .row = 5 });
+    try part.take(&other, 0, 1);
+    try t.expectEqual(1, part.hashes.items.len);
+    try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.keys.positions.items[g]);
+
+    try part.totals[0].mergePartial(a, g, .{ .count = 7 });
+    try part.totals[1].mergePartial(a, g, .{ .int = .{ .seen = 2, .sum = 99 } });
+    try part.totals[2].mergePartial(a, g, d1);
+    try part.totals[2].mergePartial(a, g, .{ .double = .{ .seen = 0, .sum = .{} } });
+    try part.sort();
+    for (part.totals) |tot| try tot.check();
+
+    var parts: groups.Parts = .{ .list = try a.dupe(groups.Part, &.{part}), .schema = part_schema };
+    part = .{};
+    defer parts.deinit(a);
+    const tbl = try parts.table(a);
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const got = try tbl.gather(tbl.ctx, &.{0}, .{ .allocator = arena.allocator(), .bytes = 0 });
+    try expectValue(.{ .int = 7 }, got.columns[1], 0);
+    try expectValue(.{ .int = 99 }, got.columns[2], 0);
+    try expectValue(.{ .double = 1.0 + 1e-16 }, got.columns[3], 0);
+}

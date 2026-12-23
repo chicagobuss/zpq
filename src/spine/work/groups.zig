@@ -183,6 +183,78 @@ pub const Part = struct {
     }
 };
 
+/// What one call has come to over some rows. What a sum of NULLs is, when an integer sum is too large and how doubles are
+/// added up is decided here alone: `Totals` keeps the same by group, and a loop with totals of its own hands them over in
+/// this form (`Totals.mergePartial`).
+pub const Accum = union(enum) {
+    count: u64,
+    int: Int,
+    double: Double,
+
+    pub const Int = struct { seen: u64 = 0, sum: i128 = 0 };
+    pub const Double = struct { seen: u64 = 0, sum: exact.Sum = .{} };
+
+    pub fn init(kind: @FieldType(c.Call, "kind"), ty: c.Type) error{UnsupportedAggregate}!Accum {
+        return switch (kind) {
+            .count => .{ .count = 0 },
+            .sum => switch (ty) {
+                .int => .{ .int = .{} },
+                .double => .{ .double = .{} },
+                else => return error.UnsupportedAggregate,
+            },
+        };
+    }
+
+    pub fn deinit(acc: *Accum, a: Allocator) void {
+        if (acc.* == .double) acc.double.sum.deinit(a);
+        acc.* = .{ .count = 0 };
+    }
+
+    pub fn add(acc: *Accum, a: Allocator, val: ?rows.Value) !void {
+        const v = val orelse return;
+        switch (acc.*) {
+            .count => |*n| n.* += 1,
+            .int => |*s| {
+                s.seen += 1;
+                s.sum += v.int;
+            },
+            .double => |*s| {
+                s.seen += 1;
+                const x: f64 = switch (v) {
+                    .double => |d| d,
+                    .int => |i| @floatFromInt(i),
+                    else => return error.UnsupportedAggregate,
+                };
+                try s.sum.add(a, x);
+            },
+        }
+    }
+
+    pub fn merge(acc: *Accum, a: Allocator, more: Accum) !void {
+        switch (acc.*) {
+            .count => |*n| n.* += more.count,
+            .int => |*s| {
+                s.seen += more.int.seen;
+                s.sum += more.int.sum;
+            },
+            .double => |*s| {
+                s.seen += more.double.seen;
+                if (more.double.seen > 0) try s.sum.merge(a, more.double.sum);
+            },
+        }
+    }
+
+    pub fn finish(acc: Accum) error{SumOverflow}!?rows.Value {
+        return switch (acc) {
+            .count => |n| .{ .int = @intCast(n) },
+            .int => |s| if (s.seen == 0) null else .{
+                .int = std.math.cast(i64, s.sum) orelse return error.SumOverflow,
+            },
+            .double => |s| if (s.seen == 0) null else .{ .double = s.sum.value() },
+        };
+    }
+};
+
 /// What one call has come to, for every group.
 pub const Totals = struct {
     is: enum { count, int, double },
@@ -226,25 +298,41 @@ pub const Totals = struct {
         }
     }
 
-    pub fn merge(t: *Totals, a: Allocator, to: usize, more: Totals, from: usize) !void {
-        t.seen.items[to] += more.seen.items[from];
+    /// Merge a finished partial aggregate (for many rows at once) into `group`.
+    pub fn mergePartial(t: *Totals, a: Allocator, group: usize, partial: Accum) !void {
         switch (t.is) {
-            .count => {},
-            .int => t.int.items[to] += more.int.items[from],
-            .double => try t.double.items[to].merge(a, more.double.items[from]),
+            .count => t.seen.items[group] += partial.count,
+            .int => {
+                t.seen.items[group] += partial.int.seen;
+                t.int.items[group] += partial.int.sum;
+            },
+            .double => {
+                t.seen.items[group] += partial.double.seen;
+                if (partial.double.seen > 0) try t.double.items[group].merge(a, partial.double.sum);
+            },
         }
     }
 
+    pub fn merge(t: *Totals, a: Allocator, to: usize, more: Totals, from: usize) !void {
+        return t.mergePartial(a, to, more.slot(from));
+    }
+
+    fn slot(t: Totals, group: usize) Accum {
+        return switch (t.is) {
+            .count => .{ .count = t.seen.items[group] },
+            .int => .{ .int = .{ .seen = t.seen.items[group], .sum = t.int.items[group] } },
+            .double => .{ .double = .{ .seen = t.seen.items[group], .sum = t.double.items[group] } },
+        };
+    }
+
+    /// Whether every total can be handed out. Only a sum of integers may not fit.
     pub fn check(t: Totals) !void {
-        for (t.int.items) |total| if (std.math.cast(i64, total) == null) return error.SumOverflow;
+        if (t.is == .int) for (0..t.seen.items.len) |group| {
+            _ = try t.slot(group).finish();
+        };
     }
 
     fn at(t: Totals, group: usize) ?rows.Value {
-        if (t.is != .count and t.seen.items[group] == 0) return null; // the sum of no values
-        return switch (t.is) {
-            .count => .{ .int = @intCast(t.seen.items[group]) },
-            .int => .{ .int = @intCast(t.int.items[group]) },
-            .double => .{ .double = t.double.items[group].value() },
-        };
+        return t.slot(group).finish() catch unreachable;
     }
 };

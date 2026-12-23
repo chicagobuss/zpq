@@ -68,7 +68,7 @@ pub const Explain = struct {
                 .rows => |plan| try e.rows(plan),
                 .group => |plan| try e.group(plan.keys, plan.calls),
                 .join => |plan| try e.join(plan.kind, plan.left_keys, plan.right_keys, plan.residual),
-                .window => |plan| try e.window(plan),
+                .window => |asked| try e.window(asked, relation.schema),
                 .sort => |plan| try e.sort(plan),
                 .union_all => try e.out.writeAll("union all"),
             }
@@ -196,7 +196,7 @@ pub const Explain = struct {
                     try e.list(probe.keys);
                     if (probe.also()) |also| try e.out.print(" and {s}", .{e.text(also)});
                 },
-                .window => |window_plan| try e.window(window_plan),
+                .window => |window_plan| try e.window(window_plan.asked, one.schema),
                 .sort => |sort_plan| try e.sort(sort_plan),
                 .limit => |plan| try e.sort(.{ .limit = plan.limit, .offset = plan.offset }),
                 .scalar => |sid| try e.out.print("scalar #{d}", .{sid.index()}),
@@ -294,19 +294,40 @@ pub const Explain = struct {
         if (residual) |rest| try e.out.print("{s}{s}", .{ if (left.len > 0) " and " else "", e.text(rest) });
     }
 
-    fn window(e: Explain, p: c.WindowPlan) !void {
-        for (p.calls, 0..) |call, i| {
+    fn window(e: Explain, w: c.Windowing, schema: c.Schema) !void {
+        for (w.calls, 0..) |call, i| {
             if (i > 0) try e.out.writeAll(", ");
-            switch (call) {
-                .rank => try e.out.writeAll("rank"),
-                .partition_sum => |arg| try e.out.print("sum({s})", .{e.text(arg)}),
+            switch (call.what) {
+                .row_number, .rank, .dense_rank, .percent_rank, .cume_dist => try e.out.writeAll(@tagName(call.what)),
+                .ntile => |n| try e.out.print("ntile({d})", .{n}),
+                .away => |away| {
+                    try e.out.print("{s} {d} rows {s}", .{ e.text(away.arg), @abs(away.by), if (away.by < 0) "before" else "after" });
+                    if (away.other) |other| try e.out.print(" or {s}", .{e.text(other)});
+                },
+                .nth => |nth| try e.out.print("{s} in row {d}{s}", .{ e.text(nth.arg), nth.n, if (nth.from_end) " from the end" else "" }),
+                .total => |total| try e.out.print("{t}({s})", .{ total.kind, if (total.arg) |arg| e.text(arg) else "*" }),
             }
+            const has_frame = call.what == .nth or call.what == .total;
+            if (!has_frame or std.meta.eql(call.frame, c.WindowFrame.whole)) continue;
+            try e.out.writeAll(if (call.frame.rows) " of rows from " else " of values from ");
+            try e.bound(call.frame.start);
+            try e.out.writeAll(" to ");
+            try e.bound(call.frame.end);
         }
         try e.out.writeAll(" over");
-        if (p.partition.len > 0) try e.out.writeAll(" partition by ");
-        try e.list(p.partition);
-        if (p.order.len > 0) try e.out.writeAll(" order by ");
-        try e.keys(p.order);
+        if (w.partition.len > 0) try e.out.writeAll(" partition by ");
+        try e.list(w.partition);
+        if (w.order.len > 0) try e.out.writeAll(" order by ");
+        try e.keys(w.order);
+        for (schema[0..w.kept.len], 0..) |field, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "; keeps ", field.name });
+    }
+
+    fn bound(e: Explain, one: c.WindowFrame.End) !void {
+        switch (one) {
+            .edge, .here => try e.out.writeAll(@tagName(one)),
+            .by => |n| try e.out.print("{d} {s}", .{ @abs(n), if (n < 0) "before" else "after" }),
+            .to => |to| try e.out.writeAll(e.text(to.bound)),
+        }
     }
 
     fn sort(e: Explain, p: c.SortPlan) !void {

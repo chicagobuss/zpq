@@ -30,7 +30,7 @@ const F = "'ci/fixtures/parquet/";
 const T = "'src/engine/rebuild/testdata/seven/";
 
 fn reached(path: shapes.Path) Reached {
-    const no_store = "no step keeps its rows that way";
+    const no_codes = "only GROUP BY gets its keys as codes";
     return switch (path) {
         .group_by_key => .{ .by = .{
             .sql = "SELECT t, sum(u) AS s FROM " ++ F ++ "census_topk.parquet' GROUP BY t ORDER BY s, t LIMIT 2",
@@ -216,7 +216,68 @@ fn reached(path: shapes.Path) Reached {
             ,
             .rows = 10_000,
         } },
-        .kept_copied, .kept_picked, .kept_checked => .{ .not_yet = no_store },
+        .kept_copied,
+        .heads_dealt,
+        .window_cut,
+        .window_cut_by_value,
+        .window_one_partition,
+        .window_other_part,
+        .window_part_taken,
+        => .{
+            .by = .{
+                .sql = "SELECT sum(n) AS n, sum(s) AS s, sum(l) AS l FROM (SELECT row_number() OVER (ORDER BY k DESC, v) AS n, " ++
+                    "sum(v) OVER (ORDER BY k DESC, v ROWS UNBOUNDED PRECEDING) AS s, lag(v) OVER (ORDER BY k DESC, v) AS l FROM " ++
+                    F ++ "duckdb_v1_dictionary.parquet')",
+                .answer =
+                \\{"n":20000100000,"s":59925132350,"l":599694}
+                ,
+                .rows = switch (path) {
+                    // Few rows are so close to a cut, and few pieces begin with a row of the one before.
+                    .window_cut_by_value => 1000,
+                    .window_other_part => 2,
+                    .window_part_taken, .heads_dealt => 100_000,
+                    else => 200_000,
+                },
+                .workers = 8,
+            },
+        },
+        .kept_picked => .{ .by = .{
+            .sql = "SELECT sum(r) AS r, sum(i * r) AS s FROM (SELECT i, rank() OVER (ORDER BY i DESC) AS r FROM " ++ F ++
+                "group_order.parquet' WHERE i % 3 <> 1)",
+            .answer =
+            \\{"r":10806433,"s":4884219678}
+            ,
+            .rows = 5000,
+        } },
+        .kept_checked => .{ .not_yet = no_codes },
+        .heads_compared => .{ .by = .{
+            .sql = "SELECT s, r FROM (SELECT s, rank() OVER (ORDER BY s) AS r FROM " ++ F ++
+                "census_topk.parquet') WHERE r IN (2, 4000) ORDER BY r",
+            .answer =
+            \\{"s":"key-000000050400654","r":2}
+            \\{"s":"key-000501973393766","r":4000}
+            ,
+            .rows = 8000,
+        } },
+        .window_many_partitions => .{ .by = .{
+            .sql = "SELECT sum(r) AS r, max(r) AS m FROM (SELECT rank() OVER (PARTITION BY k ORDER BY v) AS r FROM " ++ F ++
+                "duckdb_v1_dictionary.parquet')",
+            .answer =
+            \\{"r":42200000,"m":451}
+            ,
+            .rows = 200_000,
+        } },
+        .window_taken_back, .window_new_middle => .{ .by = .{
+            .sql = "SELECT sum(s) AS s, sum(m) AS m FROM (SELECT " ++
+                "sum(v) OVER (ORDER BY k DESC, v ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS s, " ++
+                "max(v) OVER (ORDER BY k DESC, v ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS m FROM " ++ F ++
+                "duckdb_v1_dictionary.parquet')",
+            .answer =
+            \\{"s":5996730,"m":621246}
+            ,
+            .rows = if (path == .window_taken_back) 190_000 else 10_000,
+            .workers = 8,
+        } },
         .join_by_number, .join_passes_on => .{ .by = .{
             .sql = "SELECT count(*) AS n, sum(o.o_custkey) AS s FROM " ++ T ++ "lineitem.parquet' l JOIN " ++ T ++
                 "orders.parquet' o ON l.l_orderkey = o.o_orderkey",

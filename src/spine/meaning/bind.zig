@@ -17,6 +17,7 @@ const admit = @import("admit.zig");
 const tree = @import("tree.zig");
 const shape = @import("shape.zig");
 const diag_mod = @import("../../core/diag.zig");
+const windows_ = @import("windows.zig");
 const Diag = diag_mod.Diag;
 
 pub const Admit = admit.Admit;
@@ -220,9 +221,10 @@ fn prune(
                     Need.same(inputs[0], own[0..inputs[0].len], &changed);
                     if (own.len > inputs[0].len) Need.same(inputs[1], own[inputs[0].len..], &changed);
                 },
-                .window => {
-                    Need.same(inputs[0], own[0..inputs[0].len], &changed);
-                    for (own[inputs[0].len..]) |*need| need.raise(.value, &changed);
+                .window => |window| {
+                    // The window may need a column's value where whoever reads it afterwards only asks for its presence.
+                    for (window.kept, own[0..window.kept.len]) |slot, need| inputs[0][slot].raise(need, &changed);
+                    for (own[window.kept.len..]) |*need| need.raise(.value, &changed);
                 },
                 .sort => Need.same(inputs[0], own, &changed),
                 .union_all => for (own, inputs[0], inputs[1]) |*need, *x, *y| {
@@ -247,7 +249,8 @@ fn prune(
                     const does = programs.of(all[slot]).does;
                     break :passed does == .column and maps[rel.inputs[0].index()][does.column].?.presence;
                 } else maps[rel.inputs[0].index()][slot].?.presence,
-                .join, .window, .sort => passed: {
+                .window => |window| maps[rel.inputs[0].index()][window.kept[slot]].?.presence,
+                .join, .sort => passed: {
                     const left = maps[rel.inputs[0].index()];
                     const from = if (slot < left.len) left[slot] else maps[rel.inputs[1].index()][slot - left.len];
                     break :passed from.?.presence;
@@ -290,7 +293,15 @@ fn prune(
                 };
                 rp.project = project;
             },
-            .group, .join, .window, .sort, .union_all => {},
+            .window => |*window| {
+                const before = maps[rel.inputs[0].index()];
+                const still = try arena.alloc(usize, kept - window.calls.len);
+                for (window.kept, map.*[0..window.kept.len]) |slot, to| if (to) |place| {
+                    still[place.slot] = before[slot].?.slot;
+                };
+                window.kept = still;
+            },
+            .group, .join, .sort, .union_all => {},
         }
         var join_map: []const ?Place = &.{};
         if (rel.does == .join and rel.does.join.residual != null) {
@@ -581,9 +592,17 @@ const Binder = struct {
     }
 
     fn select(b: *Binder, node: *Node) !Table {
+        if (node.u.select.window_defs.count > 0) return b.refusedWindow("a WINDOW clause is not supported", .{});
         const s = try b.parts(node.u.select, &.{
-            "with", "distinct", "result_columns", "from", "where", "group_by", "group_by_all", "having", "order_by", "limit",
+            "with",     "distinct", "result_columns", "from", "where", "group_by", "group_by_all", "having", "qualify",
+            "order_by", "limit",
         });
+        if (s.where != null and try hasWindow(s.where))
+            return b.refusedWindow("a window function in WHERE is not supported", .{});
+        if (s.having != null and try hasWindow(s.having))
+            return b.refusedWindow("a window function in HAVING is not supported", .{});
+        for (list(s.group_by)) |key| if (try hasWindow(key))
+            return b.refusedWindow("a window function in GROUP BY is not supported", .{});
         const outer = b.with;
         defer b.with = outer;
         if (s.with != null) for (list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes)) |one| {
@@ -638,7 +657,7 @@ const Binder = struct {
             var any_const = false;
             for (items) |item| {
                 const has_agg = try b.anyAggregate(&.{item.node});
-                if (has_agg or try hasWindowOrSubquery(item.node)) {
+                if (has_agg or try hasWindow(item.node) or try hasSubquery(item.node)) {
                     any_agg = any_agg or has_agg;
                     continue;
                 }
@@ -663,6 +682,10 @@ const Binder = struct {
             try b.resolve(key, input.columns, items);
         }
         if (s.having != null) try b.resolve(s.having, input.columns, items);
+        if (s.qualify != null) {
+            if (try hasSubquery(s.qualify)) return b.refusedWindow("a subquery in QUALIFY is not supported", .{});
+            try b.resolve(s.qualify, input.columns, items);
+        }
         for (order) |term| {
             const expr: *Node = (try b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" })).expr;
             if (!try b.pickItem(expr, items) and !try b.pickName(expr, items, .value)) try b.resolve(expr, input.columns, items);
@@ -672,6 +695,7 @@ const Binder = struct {
         var after: Nodes = .empty;
         for (items) |item| try after.append(b.arena, item.node);
         for (order) |term| try after.append(b.arena, term.u.order_term.expr);
+        if (s.qualify != null) try after.append(b.arena, s.qualify);
         if (s.having != null) try after.append(b.arena, s.having);
 
         const keys: []const *Node = if (s.group_by_all != 0) all_keys.items else explicit_keys;
@@ -680,7 +704,13 @@ const Binder = struct {
         const having: ?c.ProgramId = if (s.having != null) try b.condition(relation, s.having) else null;
         _ = if (s.having != null) after.pop();
         if (having) |program| relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = program } });
+        const unwindowed = relation;
         relation = try b.windows(relation, after.items);
+        if (s.qualify != null) {
+            if (relation == unwindowed)
+                return b.refusedWindow("a window function must appear in the select list or in QUALIFY", .{});
+            relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = try b.condition(relation, s.qualify) } });
+        }
         if (s.distinct != 0) relation = try b.distinct(relation, items, order);
 
         return b.result(relation, items, order, s.limit);
@@ -1142,7 +1172,11 @@ const Binder = struct {
                 },
             }
         }
-        const rest: ?c.ProgramId = if (residual) |node| try b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields()) else null;
+        const rest: ?c.ProgramId = if (residual) |node|
+            b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields()) catch |err|
+                return b.misplaced(err, node)
+        else
+            null;
         if (kind == .left) {
             for (fields[width..]) |*field| field.nullable = true;
             for (pair[width..]) |*name| name.optional = true;
@@ -1339,6 +1373,15 @@ const Binder = struct {
             out: *std.ArrayList(c.Field),
             calls: *std.ArrayList(c.Call),
             call_texts: *std.ArrayList([]const u8),
+            /// What is walked through, as it was written.
+            within: []const u8 = "",
+
+            fn ungrouped(r: *@This(), node: *Node) anyerror {
+                const name = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
+                const sentence = "column '{s}' must be in the GROUP BY list or aggregated (in {s})";
+                Diag.refuse(r.b.programs.diag, sentence, .{ name, r.within });
+                return error.ColumnMustBeGrouped;
+            }
 
             pub fn enter(r: *@This(), node: *Node) !Walk {
                 if (node.kind < lp.LP_EXPR_LITERAL_INT or node.kind > lp.LP_EXPR_VECTOR) return .children; // OVER and its parts
@@ -1346,7 +1389,7 @@ const Binder = struct {
                 for (r.texts, 0..) |key, slot| if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
                 const call = try r.b.aggregate(node) orelse {
                     if (slotOf(node)) |slot| if (slot >= scalar_slot) return .skip;
-                    return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnMustBeGrouped else .children;
+                    return if (node.kind == lp.LP_EXPR_COLUMN_REF) r.ungrouped(node) else .children;
                 };
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.texts.len + i);
@@ -1356,53 +1399,10 @@ const Binder = struct {
                 if (call.filter) |f_node| {
                     if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("Nested aggregate");
                 }
-                var arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
-                const filt: ?c.ProgramId = if (call.filter) |f_node| try r.b.condition(r.input, f_node) else null;
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
-                const diag = r.b.programs.diag;
-                const rules = r.b.programs.rules;
-                const out_field: c.Field = switch (call.kind) {
-                    .count => blk: {
-                        if (call.distinct and r.b.programs.of(arg.?).field.meaning == .interval) {
-                            setIntervalMismatch(diag, "count", r.b.programs.of(arg.?).field.meaning);
-                            return error.TypeMismatch;
-                        }
-                        break :blk .{ .name = called, .meaning = c.Meaning.int64 };
-                    },
-                    .sum => blk: {
-                        const m = r.b.programs.of(arg.?).field.meaning;
-                        if (m == .null_only) {
-                            arg = try r.b.programs.coerce(arg.?, c.Meaning.int64);
-                            break :blk .{ .name = called, .meaning = c.Meaning.int128, .nullable = true };
-                        }
-                        break :blk .{ .name = called, .meaning = try sumMeaning(m, rules, diag), .nullable = true };
-                    },
-                    .avg => blk: {
-                        const m = r.b.programs.of(arg.?).field.meaning;
-                        if (m == .null_only) {
-                            arg = try r.b.programs.coerce(arg.?, c.Meaning.int64);
-                            break :blk .{ .name = called, .meaning = c.Meaning.float64, .nullable = true };
-                        }
-                        break :blk .{ .name = called, .meaning = try avgMeaning(m, rules, diag), .nullable = true };
-                    },
-                    .min, .max => blk: {
-                        const m = r.b.programs.of(arg.?).field.meaning;
-                        if (call.boolean_only) {
-                            if (m != .boolean) {
-                                setBoolAggMismatch(diag, if (call.kind == .min) "bool_and" else "bool_or", m);
-                                return error.TypeMismatch;
-                            }
-                            break :blk .{ .name = called, .meaning = .boolean, .nullable = true };
-                        }
-                        if (m == .interval) {
-                            setIntervalMismatch(diag, @tagName(call.kind), m);
-                            return error.TypeMismatch;
-                        }
-                        break :blk .{ .name = called, .meaning = m, .nullable = true };
-                    },
-                };
-                try r.out.append(r.b.arena, out_field);
-                try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg, .filter = filt, .distinct = call.distinct });
+                const added = try r.b.callOf(r.input, call, called);
+                try r.out.append(r.b.arena, added.field);
+                try r.calls.append(r.b.arena, added.call);
                 try r.call_texts.append(r.b.arena, text);
                 return r.b.becomes(node, grouped_slot + r.texts.len + r.calls.items.len - 1);
             }
@@ -1417,9 +1417,49 @@ const Binder = struct {
             .calls = &calls,
             .call_texts = &call_texts,
         };
-        for (after) |node| try walk(node, &replace);
+        for (after) |node| {
+            replace.within = try tree.readable(b.arena, b.programs.parse, node, fields, try b.scalarFields());
+            try walk(node, &replace);
+        }
         for (after) |node| try b.renumber(node, grouped_slot);
         return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids, .calls = calls.items } });
+    }
+
+    /// An aggregate over rows of `input`, and what its answer is. The same for groups and for windows.
+    fn callOf(b: *Binder, input: c.RelationId, of: Aggregate, called: []const u8) !struct { call: c.Call, field: c.Field } {
+        var arg: ?c.ProgramId = if (of.arg) |expr| try b.value(input, expr) else null;
+        const only: ?c.ProgramId = if (of.filter) |node| try b.condition(input, node) else null;
+        const diag = b.programs.diag;
+        const rules = b.programs.rules;
+        const arg_meaning: c.Meaning = if (arg) |id| b.programs.of(id).field.meaning else c.Meaning.int64;
+        // A sum of nothing but NULLs still has a type.
+        if (arg_meaning == .null_only and (of.kind == .sum or of.kind == .avg)) arg = try b.programs.coerce(arg.?, c.Meaning.int64);
+        const meaning: c.Meaning = switch (of.kind) {
+            .count => meaning: {
+                if (of.distinct and arg_meaning == .interval) {
+                    setIntervalMismatch(diag, "count", arg_meaning);
+                    return error.TypeMismatch;
+                }
+                break :meaning c.Meaning.int64;
+            },
+            .sum => if (arg_meaning == .null_only) c.Meaning.int128 else try sumMeaning(arg_meaning, rules, diag),
+            .avg => if (arg_meaning == .null_only) c.Meaning.float64 else try avgMeaning(arg_meaning, rules, diag),
+            .min, .max => meaning: {
+                if (of.boolean_only and arg_meaning != .boolean) {
+                    setBoolAggMismatch(diag, if (of.kind == .min) "bool_and" else "bool_or", arg_meaning);
+                    return error.TypeMismatch;
+                }
+                if (arg_meaning == .interval) {
+                    setIntervalMismatch(diag, @tagName(of.kind), arg_meaning);
+                    return error.TypeMismatch;
+                }
+                break :meaning arg_meaning;
+            },
+        };
+        return .{
+            .call = .{ .kind = of.kind, .arg = arg, .filter = only, .distinct = of.distinct },
+            .field = .{ .name = called, .meaning = meaning, .nullable = of.kind != .count },
+        };
     }
 
     /// Deduplicate output rows by grouping on all selected items with zero calls. ORDER BY expressions may only
@@ -1502,26 +1542,14 @@ const Binder = struct {
         return find.found;
     }
 
-    fn hasWindowOrSubquery(root: *Node) !bool {
+    fn hasWindow(root: *Node) !bool {
         const Find = struct {
             found: bool = false,
             pub fn enter(f: *@This(), n: *Node) !Walk {
-                switch (n.kind) {
-                    lp.LP_EXPR_FUNCTION => if (n.u.function.over != null) {
-                        f.found = true;
-                        return .stop;
-                    },
-                    lp.LP_EXPR_SUBQUERY, lp.LP_EXPR_EXISTS => {
-                        f.found = true;
-                        return .stop;
-                    },
-                    lp.LP_EXPR_IN => if (n.u.in.select != null) {
-                        f.found = true;
-                        return .stop;
-                    },
-                    else => {},
-                }
-                return .children;
+                if (n.kind == lp.LP_EXPR_SUBQUERY or n.kind == lp.LP_EXPR_EXISTS) return .skip;
+                if (n.kind != lp.LP_EXPR_FUNCTION or n.u.function.over == null) return .children;
+                f.found = true;
+                return .stop;
             }
         };
         var find: Find = .{};
@@ -1544,88 +1572,199 @@ const Binder = struct {
         return find.found;
     }
 
-    /// Each window call in `after` becomes a column behind the ones that are there. Calls over the same partition
-    /// and order are one step.
+    /// Each window call in `after` becomes a column behind the ones that are there, and calls that say the same become
+    /// the same one. Calls over the same partition and order are one step.
     fn windows(b: *Binder, input: c.RelationId, after: []const *Node) !c.RelationId {
-        const Found = struct { node: *Node, spec: *Node };
+        const Found = struct { nodes: Nodes = .empty, text: []const u8, over: windows_.Over };
         const Find = struct {
             b: *Binder,
             found: std.ArrayList(Found) = .empty,
             pub fn enter(f: *@This(), node: *Node) !Walk {
                 if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over == null) return .children;
-                const call = try f.b.parts(node.u.function, &.{ "name", "args", "over" });
-                const spec: *Node = call.over;
-                if (spec.kind != lp.LP_WINDOW_DEF) return f.b.unsupported("A window with a name");
-                const over = try f.b.parts(spec.u.window_def, &.{ "partition_by", "order_by", "frame" });
-                for (list(over.order_by)) |term| _ = try f.b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" });
-                try f.found.append(f.b.arena, .{ .node = node, .spec = spec });
+                const arena = f.b.arena;
+                const text = try f.b.textOf(node);
+                const same_call = for (f.found.items) |*one| {
+                    if (std.mem.eql(u8, one.text, text)) break one;
+                } else new: {
+                    try f.found.append(arena, .{ .text = text, .over = try f.b.over(node) });
+                    break :new &f.found.items[f.found.items.len - 1];
+                };
+                try same_call.nodes.append(arena, node);
                 return .skip;
             }
         };
         var find: Find = .{ .b = b };
         for (after) |node| try walk(node, &find);
         var relation = input;
-        // The longest order first, so that a sum over the whole partition can join a rank's step.
+        // The longest order first, so that what doesn't depend on an order can join its step.
         while (find.found.items.len > 0) {
-            var lead: usize = 0;
-            for (find.found.items, 0..) |f, i| if (f.spec.u.window_def.order_by.count >
-                find.found.items[lead].spec.u.window_def.order_by.count)
-            {
-                lead = i;
+            var lead = find.found.items[0].over;
+            for (find.found.items[1..]) |f| if (f.over.order.len > lead.order.len) {
+                lead = f.over;
             };
-            const spec = find.found.items[lead].spec;
-            if (!usualFrame(spec)) return b.unsupported("A frame in OVER");
-            const partition = try b.listText(spec.u.window_def.partition_by);
-            const ordered = try b.listText(spec.u.window_def.order_by);
-            var fields: std.ArrayList(c.Field) = .empty;
-            try fields.appendSlice(b.arena, b.schemaOf(relation));
-            var calls: std.ArrayList(c.WindowCall) = .empty;
-            var i: usize = 0;
-            while (i < find.found.items.len) {
-                const f = find.found.items[i];
-                const own_order = try b.listText(f.spec.u.window_def.order_by);
-                const name = std.mem.span(f.node.u.function.name);
-                const args = list(f.node.u.function.args);
-                const sums = std.ascii.eqlIgnoreCase(name, "sum");
-                const fits = std.mem.eql(u8, partition, try b.listText(f.spec.u.window_def.partition_by)) and
-                    if (sums) own_order.len == 0 else std.mem.eql(u8, own_order, ordered);
-                if (sums and own_order.len > 0) return b.unsupported("A sum over a window with ORDER BY");
-                if (!fits) {
-                    i += 1;
-                    continue;
-                }
-                if (sums) {
-                    if (args.len != 1) return error.WrongArity;
-                    const arg = try b.value(relation, args[0]);
-                    const summed = b.programs.of(arg).field;
-                    const out_meaning = try sumMeaning(summed.meaning, b.programs.rules, b.programs.diag);
-                    try calls.append(b.arena, .{ .partition_sum = arg });
-                    const called = try std.fmt.allocPrint(b.arena, "sum({s}) over", .{summed.name});
-                    try fields.append(b.arena, .{ .name = called, .meaning = out_meaning, .nullable = true });
-                } else if (std.ascii.eqlIgnoreCase(name, "rank") and args.len == 0) {
-                    try calls.append(b.arena, .rank);
-                    try fields.append(b.arena, .{ .name = "rank", .meaning = c.Meaning.int64 });
-                } else return b.unsupported(try std.fmt.allocPrint(b.arena, "{s} over a window", .{name}));
-                _ = try b.becomes(f.node, fields.items.len - 1);
-                _ = find.found.orderedRemove(i);
-            }
-            const by = list(spec.u.window_def.partition_by);
-            const partition_ids = try b.arena.alloc(c.ProgramId, by.len);
-            for (by, partition_ids) |expr, *id| id.* = try b.value(relation, expr);
-            const terms = list(spec.u.window_def.order_by);
-            const keys = try b.arena.alloc(c.SortKey, terms.len);
-            for (terms, keys) |term, *key| key.* = .{
+            const partition = try b.listText(lead.partition);
+            const ordered = try b.listText(lead.order);
+            const partition_ids = try b.arena.alloc(c.ProgramId, lead.partition.len);
+            for (lead.partition, partition_ids) |expr, *id| id.* = try b.value(relation, expr);
+            const keys = try b.arena.alloc(c.SortKey, lead.order.len);
+            for (lead.order, keys) |term, *key| key.* = .{
                 .expr = try b.value(relation, term.u.order_term.expr),
                 .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
                 .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
             };
+            var fields: std.ArrayList(c.Field) = .empty;
+            try fields.appendSlice(b.arena, b.schemaOf(relation));
+            // All for now. What nobody reads is left out once the whole query is known.
+            const kept = try b.arena.alloc(usize, fields.items.len);
+            for (kept, 0..) |*slot, i| slot.* = i;
+            var calls: std.ArrayList(c.WindowCall) = .empty;
+            var i: usize = 0;
+            while (i < find.found.items.len) {
+                const f = find.found.items[i];
+                const same_order = f.over.anyOrder() or std.mem.eql(u8, ordered, try b.listText(f.over.order));
+                if (!same_order or !std.mem.eql(u8, partition, try b.listText(f.over.partition))) {
+                    i += 1;
+                    continue;
+                }
+                var frame = f.over.frame;
+                if (f.over.distances[0]) |some| frame.start = try b.frameEnd(relation, keys[0], some, lead.order[0]);
+                if (f.over.distances[1]) |some| frame.end = try b.frameEnd(relation, keys[0], some, lead.order[0]);
+                const what = try b.windowCall(relation, f.nodes.items[0], f.over, &fields);
+                try calls.append(b.arena, .{ .what = what, .frame = frame });
+                for (f.nodes.items) |node| _ = try b.becomes(node, fields.items.len - 1);
+                _ = find.found.orderedRemove(i);
+            }
             relation = try b.add(&.{relation}, fields.items, .{ .window = .{
                 .partition = partition_ids,
                 .order = keys,
                 .calls = calls.items,
+                .kept = kept,
             } });
         }
         return relation;
+    }
+
+    /// What a window call says beside its arguments.
+    fn over(b: *Binder, node: *Node) !windows_.Over {
+        return windows_.read(node, b.programs.diag);
+    }
+
+    fn refusedWindow(b: *Binder, comptime sentence: []const u8, args: anytype) windows_.Refused {
+        return windows_.refuse(b.programs.diag, sentence, args);
+    }
+
+    fn windowCall(
+        b: *Binder,
+        relation: c.RelationId,
+        node: *Node,
+        of: windows_.Over,
+        fields: *std.ArrayList(c.Field),
+    ) !@FieldType(c.WindowCall, "what") {
+        const args = list(node.u.function.args);
+        const name = std.mem.span(node.u.function.name);
+        const whole_number = c.Meaning.int64;
+        const what: @FieldType(c.WindowCall, "what"), const field: c.Field = switch (of.function) {
+            .total => |kind| total: {
+                const arg: ?*Node = if (args.len == 0 or args[0].kind == lp.LP_EXPR_STAR) null else args[0];
+                if (arg) |expr| _ = try b.value(relation, expr);
+                const called = if (arg) |expr|
+                    try std.fmt.allocPrint(b.arena, "{t}({s}) over", .{ kind, try tree.readable(b.arena, b.programs.parse, expr, b.schemaOf(relation), try b.scalarFields()) })
+                else
+                    try std.fmt.allocPrint(b.arena, "{t}(*) over", .{kind});
+                const added = b.callOf(relation, .{ .kind = kind, .arg = arg }, called) catch |err| return switch (err) {
+                    // The argument is fine, as the line above has seen. So it is of a type that this can't be done with.
+                    error.TypeMismatch, error.UnsupportedAggType => error.WindowArgumentType,
+                    else => err,
+                };
+                break :total .{ .{ .total = added.call }, added.field };
+            },
+            .row_number => .{ .row_number, .{ .name = "row_number", .meaning = whole_number } },
+            .rank => .{ .rank, .{ .name = "rank", .meaning = whole_number } },
+            .dense_rank => .{ .dense_rank, .{ .name = "dense_rank", .meaning = whole_number } },
+            .percent_rank => .{ .percent_rank, .{ .name = "percent_rank", .meaning = c.Meaning.float64 } },
+            .cume_dist => .{ .cume_dist, .{ .name = "cume_dist", .meaning = c.Meaning.float64 } },
+            .ntile => |n| .{ .{ .ntile = n }, .{ .name = "ntile", .meaning = whole_number } },
+            .away, .nth => value: {
+                const arg = try b.value(relation, args[0]);
+                const meaning = b.programs.of(arg).field.meaning;
+                if (meaning == .interval) {
+                    setIntervalMismatch(b.programs.diag, name, meaning);
+                    return error.TypeMismatch;
+                }
+                break :value .{ switch (of.function) {
+                    .away => |by| .{ .away = .{
+                        .arg = arg,
+                        .by = by,
+                        .other = if (args.len > 2) try b.otherwise(relation, args[2], meaning) else null,
+                    } },
+                    .nth => |place| .{ .nth = .{ .arg = arg, .n = place.n, .from_end = place.from_end } },
+                    else => unreachable,
+                }, .{ .name = try std.ascii.allocLowerString(b.arena, name), .meaning = meaning, .nullable = true } };
+            },
+        };
+        try fields.append(b.arena, field);
+        return what;
+    }
+
+    /// A distance from the key of the order is a sum like any other, so it is of the type that a sum has, and one that
+    /// doesn't fit that is an error. The two are compared as what both can be.
+    fn frameEnd(b: *Binder, relation: c.RelationId, order: c.SortKey, distance: windows_.Distance, term: *Node) !c.WindowFrame.End {
+        const own = b.programs.of(order.expr).field.meaning;
+        if (distance.by.kind == lp.LP_EXPR_INTERVAL)
+            return if (own == .date or own == .timestamp) b.unsupported("RANGE with an INTERVAL") else error.WindowRangeKey;
+        var key: *Node = term.u.order_term.expr;
+        if (own.eql(.uint64)) {
+            // Expressions don't add to one of these yet, and every one of them is a DECIMAL.
+            const cast = try b.arena.create(Node);
+            cast.* = std.mem.zeroes(Node);
+            cast.kind = lp.LP_EXPR_CAST;
+            const type_name = try b.arena.dupeSentinel(u8, "DECIMAL(20,0)", 0);
+            cast.u = .{ .cast = .{ .expr = key, .type_name = type_name, .is_try = 0 } };
+            key = cast;
+        }
+        const sum = try b.arena.create(Node);
+        sum.* = std.mem.zeroes(Node);
+        sum.kind = lp.LP_EXPR_BINARY_OP;
+        // What comes before in the order is less, or more if it goes down.
+        const less = distance.before == (order.direction == .asc);
+        sum.u = .{ .binary = .{ .op = if (less) lp.LP_OP_SUB else lp.LP_OP_ADD, .left = key, .right = distance.by, .escape = null } };
+        const bound = b.value(relation, sum) catch |err| return if (err == error.TypeMismatch) error.WindowRangeKey else err;
+        const moved = b.programs.of(bound).field.meaning;
+        // A DATE and a number make a number of days, and that has to be a DATE again.
+        const back = own == .date and moved == .int or own.eql(.uint64) and moved == .decimal and moved.decimal.scale == 0;
+        const as: c.Meaning = if (back)
+            own
+        else if (commonMeaning(own, moved)) |common|
+            common
+        else if (moved == .decimal and (own == .decimal or own == .int))
+            // More digits than there are. Those before the point stay, and the sum is rounded.
+            .{ .decimal = .{ .precision = 38, .scale = @intCast(38 - @max(Digits.of(own).whole, Digits.of(moved).whole)) } }
+        else
+            return error.WindowRangeKey;
+        return .{ .to = .{ .key = try b.programs.coerce(order.expr, as), .bound = try b.programs.coerce(bound, as) } };
+    }
+
+    /// What `lag` and `lead` answer where there is no such row: a value of the argument's type, written in the query.
+    fn otherwise(b: *Binder, relation: c.RelationId, node: *Node, to: c.Meaning) !?c.ProgramId {
+        if (node.kind == lp.LP_EXPR_LITERAL_NULL) return null;
+        const number = if (node.kind == lp.LP_EXPR_UNARY_OP and node.u.unary.op == lp.LP_UOP_MINUS) node.u.unary.operand else node;
+        switch (number.*.kind) {
+            lp.LP_EXPR_LITERAL_INT, lp.LP_EXPR_LITERAL_FLOAT => {},
+            lp.LP_EXPR_LITERAL_STRING => if (number != node) return error.WindowDefaultType,
+            else => return b.refusedWindow("the default of lag / lead must be a literal", .{}),
+        }
+        const id = try b.value(relation, node);
+        const written = b.programs.of(id).field.meaning;
+        if (to == .timestamp or to == .int96) return error.WindowTimestampDefault;
+        const fits = switch (to) {
+            .int => |i| number.*.kind == lp.LP_EXPR_LITERAL_INT and windows_.fits(number, number != node, i.bits, i.signed),
+            .float => written == .int or written == .float or written == .decimal,
+            .decimal => if (commonMeaning(written, to)) |common| std.meta.eql(common, to) else false,
+            .text => written == .text,
+            else => false,
+        };
+        if (!fits) return error.WindowDefaultType;
+        return if (std.meta.eql(written, to)) id else try b.programs.coerce(id, to);
     }
 
     // ---- names ----
@@ -2194,11 +2333,18 @@ const Binder = struct {
     }
 
     fn value(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
-        return b.programs.valueWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields());
+        return b.programs.valueWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields()) catch |err|
+            b.misplaced(err, node);
     }
 
     fn condition(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
-        return b.programs.conditionWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields());
+        return b.programs.conditionWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields()) catch |err|
+            b.misplaced(err, node);
+    }
+
+    /// Where a window may be, it is a column by the time a program is made.
+    fn misplaced(b: *Binder, err: anyerror, node: *Node) anyerror {
+        return if (try hasWindow(node)) b.refusedWindow("a window function in this place is not supported", .{}) else err;
     }
 
     /// The slots `node` reads, in ascending order.
@@ -2256,9 +2402,9 @@ const Binder = struct {
         return tree.text(b.programs.parse, node);
     }
 
-    fn listText(b: *Binder, nodes: lp.LpNodeList) ![]const u8 {
+    fn listText(b: *Binder, nodes: []const *Node) ![]const u8 {
         var text: std.ArrayList(u8) = .empty;
-        for (list(nodes)) |node| try text.print(b.arena, "{s}\n", .{try b.textOf(node)});
+        for (nodes) |node| try text.print(b.arena, "{s}\n", .{try b.textOf(node)});
         return text.items;
     }
 
@@ -2348,16 +2494,6 @@ const Binder = struct {
 const grouped_slot = 1 << 20;
 
 /// An OVER clause without a frame of its own. The parser writes the one that is meant out in full.
-fn usualFrame(spec: *const Node) bool {
-    if (spec.kind != lp.LP_WINDOW_DEF or spec.u.window_def.base_name != null) return false;
-    const node: *const Node = spec.u.window_def.frame orelse return true;
-    const frame = node.u.window_frame;
-    const start: *const Node = frame.start orelse return false;
-    const end: *const Node = frame.end orelse return false;
-    return frame.type == lp.LP_FRAME_RANGE and frame.exclude == lp.LP_EXCLUDE_NONE and
-        start.u.frame_bound.type == lp.LP_BOUND_UNBOUNDED_PRECEDING and end.u.frame_bound.type == lp.LP_BOUND_CURRENT_ROW;
-}
-
 const Aggregate = struct {
     kind: @FieldType(c.Call, "kind"),
     arg: ?*Node,

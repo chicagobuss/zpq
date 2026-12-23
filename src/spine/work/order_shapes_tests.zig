@@ -1,5 +1,5 @@
-//! ORDER BY, window functions and the rows both are made of, over the same rows said in every way that tiles can say
-//! them. What the two steps seal is read as the next step would read it.
+//! ORDER BY and the rows that steps are made of, over the same rows said in every way that tiles can say them. What the
+//! step seals is read as the next step would read it.
 const std = @import("std");
 const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
@@ -7,7 +7,6 @@ const stored = @import("../stored.zig");
 const rows = @import("rows.zig");
 const Block = @import("block.zig").Block;
 const sort = @import("sort.zig");
-const window = @import("window.zig");
 const A = std.mem.Allocator;
 const t = std.testing;
 
@@ -354,122 +353,6 @@ fn expectRan(path: shapes.Path, seen: Loops, only_codes: bool, number: usize) !v
         std.debug.print("{d}: {t} never ran for {any} with keep {t}\n", .{ number, path, said, keep });
         return error.TestUnexpectedResult;
     };
-}
-
-const Window = struct { plan: c.WindowPlan, adds: c.Schema };
-const rank: c.Field = .{ .name = "rank", .meaning = .int64 };
-const sum_kind: c.Field = .{ .name = "sum(kind)", .meaning = .int128, .nullable = true };
-const sum_size: c.Field = .{ .name = "sum(size)", .meaning = .float64, .nullable = true };
-const sum_wide: c.Field = .{ .name = "sum(wide)", .meaning = .int128, .nullable = true };
-const windows = [_]Window{
-    .{ .adds = &.{ sum_kind, rank, sum_wide }, .plan = .{
-        .partition = &.{.of(name)},
-        .order = &.{
-            .{ .expr = .of(yes), .direction = .desc, .nulls = .last },
-            .{ .expr = .of(size), .direction = .asc, .nulls = .first },
-        },
-        .calls = &.{ .{ .partition_sum = .of(kind) }, .rank, .{ .partition_sum = .of(wide) } },
-    } },
-    .{ .adds = &.{sum_size}, .plan = .{
-        .partition = &.{ .of(yes), .of(wide) },
-        .order = &.{},
-        .calls = &.{.{ .partition_sum = .of(size) }},
-    } },
-    .{ .adds = &.{rank}, .plan = .{
-        .partition = &.{},
-        .order = &.{.{ .expr = .of(kind), .direction = .asc, .nulls = .last }},
-        .calls = &.{.rank},
-    } },
-    // Nothing to evaluate, so all are first.
-    .{ .adds = &.{rank}, .plan = .{ .partition = &.{}, .order = &.{}, .calls = &.{.rank} } },
-};
-
-/// By call and row, what a window adds: each row is held against every other.
-fn added(a: A, plain: c.Tile, plan: c.WindowPlan) ![]const []const ?rows.Value {
-    const out = try a.alloc([]?rows.Value, plan.calls.len);
-    for (out) |*values| values.* = try a.alloc(?rows.Value, plain.len);
-    const by: ByKeys = .{ .keys = plan.order, .plain = plain };
-    for (0..plain.len) |row| {
-        var before: i64 = 0;
-        const sums = try a.alloc(?rows.Value, plan.calls.len);
-        @memset(sums, null);
-        for (0..plain.len) |other| {
-            const together = for (plan.partition) |key| {
-                const from = plain.columns[key.index()];
-                if (rows.order(rows.value(from, row), rows.value(from, other), false, true) != .eq) break false;
-            } else true;
-            if (!together) continue;
-            before += @intFromBool(by.before(other, row));
-            for (plan.calls, sums) |call, *sum| if (call == .partition_sum) {
-                const x = rows.value(plain.columns[call.partition_sum.index()], other) orelse continue;
-                const next: rows.Value = switch (x) {
-                    .int => |one| .{ .wide = one + if (sum.*) |all| all.wide else 0 },
-                    .wide => |one| .{ .wide = one + if (sum.*) |all| all.wide else 0 },
-                    .double => |one| .{ .double = one + if (sum.*) |all| all.double else 0 },
-                    .boolean, .bytes => unreachable,
-                };
-                sum.* = next;
-            };
-        }
-        for (plan.calls, sums, out) |call, sum, values| values[row] = if (call == .rank) .{ .int = before + 1 } else sum;
-    }
-    return out;
-}
-
-test "spine window: what is added is the same in whatever way tiles say the rows" {
-    for (Example.usual) |which| {
-        errdefer std.debug.print("rows: {t}\n", .{which});
-        var arena: std.heap.ArenaAllocator = .init(t.allocator);
-        defer arena.deinit();
-        const plain = try example(arena.allocator(), which);
-        var want: [windows.len][]const []const ?rows.Value = undefined;
-        for (windows, &want) |one, *values| values.* = try added(arena.allocator(), plain, one.plan);
-        var ways: shapes.Ways = try .init(t.allocator, plain);
-        defer ways.deinit();
-        while (ways.next()) |way| {
-            errdefer way.print();
-            var steps: [windows.len]c.RunningStep = undefined;
-            var begun: usize = 0;
-            defer for (steps[0..begun]) |step| step.deinit(step.ctx);
-            inline for (windows, &steps) |one, *step| {
-                step.* = try window.start(.{
-                    .relation = .of(0),
-                    .inputs = &.{},
-                    .schema = &(schema ++ one.adds[0..one.adds.len].*),
-                    .op = .{ .window = one.plan },
-                }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 3, evaluator);
-                begun += 1;
-            }
-            while (try way.next()) |tile| for (steps, 0..) |step, number| {
-                errdefer std.debug.print("window {d}\n", .{number});
-                const worker = step.worker(step.ctx, tile.segment / 2 % 3);
-                _ = try worker.tile(worker.ctx, tile);
-            };
-            inline for (windows, steps, want, 0..) |one, step, values, number| {
-                errdefer std.debug.print("window {d}\n", .{number});
-                var again: Again = try .open(
-                    t.allocator,
-                    (try step.seal(step.ctx)).sealed,
-                    &(schema ++ one.adds[0..one.adds.len].*),
-                );
-                defer again.close();
-                var row: usize = 0;
-                while (try again.next()) |tile| for (0..tile.len) |lane| if (c.isSet(tile.keep, lane)) {
-                    try t.expect(row < plain.len);
-                    for (plain.columns, tile.columns[0..schema.len]) |x, y|
-                        try expectSame(rows.value(x, row), rows.value(y, lane));
-                    for (values, tile.columns[schema.len..]) |x, y| {
-                        const got = rows.value(y, lane);
-                        // Nobody promises which NaN a sum is, or the sign of its zero.
-                        const both = if (x[row]) |sum| if (got) |other| sum.equal(other) else false else got == null;
-                        if (!both) try expectSame(x[row], got);
-                    }
-                    row += 1;
-                };
-                try t.expectEqual(plain.len, row);
-            }
-        }
-    }
 }
 
 /// What the rows of a tile are given to, and what is known of it from the plain rows.

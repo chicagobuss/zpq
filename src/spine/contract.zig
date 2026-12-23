@@ -172,7 +172,7 @@ pub const Bound = struct {
             rows: RowsPlan,
             group: Grouping,
             join: Join,
-            window: WindowPlan,
+            window: Windowing,
             sort: SortPlan,
             union_all,
         },
@@ -343,15 +343,64 @@ pub const LimitPlan = struct {
     limit: ?usize = null,
     offset: usize = 0,
 };
-/// Append results in call order. Rank compares only the order expressions.
-/// A partition sum includes all peers and all other rows in the partition,
-/// even when it shares a sort with rank.
-pub const WindowPlan = struct {
+/// Each row is answered by looking at the rows of its partition, in the order of `order`. Rows that are equal in that are
+/// its peers, and stand in the order of the input. The answers come behind the input's columns, one for each call. Rows
+/// come out in the order of the input.
+/// Output columns are those of the input that somebody reads later, then the calls.
+pub const Windowing = struct {
     partition: []const ProgramId,
     order: []const SortKey,
     calls: []const WindowCall,
+    kept: []const usize,
 };
-pub const WindowCall = union(enum) { rank, partition_sum: ProgramId };
+pub const WindowPlan = struct {
+    asked: Windowing,
+    /// By call: how it is added up, if it is.
+    totals: []const ?WindowTotal,
+};
+pub const WindowCall = struct {
+    what: union(enum) {
+        row_number,
+        rank,
+        dense_rank,
+        percent_rank,
+        cume_dist,
+        /// In which of so many parts of the partition the row is.
+        ntile: u32,
+        /// What `arg` is so many rows further on, or before this one if that is negative. Where there is no such row it is
+        /// `other`, a program that reads no column, or NULL.
+        away: struct { arg: ProgramId, by: i64, other: ?ProgramId = null },
+        /// What `arg` is in the row at that place of the frame, counted from one.
+        nth: struct { arg: ProgramId, n: u32 = 1, from_end: bool = false },
+        total: Call,
+    },
+    /// Only `nth` and `total` look at it.
+    frame: WindowFrame = .{},
+};
+/// The rows from `start` to `end`, both included. `edge` is where the partition begins, or ends. `here` is the row itself
+/// if `rows`, or else the first of its peers, or the last.
+pub const WindowFrame = struct {
+    /// Whether places are counted. Otherwise only the values of the order decide.
+    rows: bool = false,
+    start: End = .edge,
+    end: End = .here,
+
+    pub const End = union(enum) {
+        edge,
+        here,
+        /// So many rows further on, or before if that is negative.
+        by: i64,
+        /// As far as the values go that don't come after `bound` in the order, or from where they don't come before it.
+        /// `bound` is worked out for each row, and `key`, the only one of the order, is brought to the same type. A row
+        /// where they are NULL has its peers.
+        to: struct { key: ProgramId, bound: ProgramId },
+    };
+    pub const whole: WindowFrame = .{ .end = .edge };
+};
+pub const WindowTotal = struct {
+    keep: @FieldType(Total, "keep"),
+    as: @FieldType(Answer, "as") = .itself,
+};
 pub const Call = struct {
     kind: enum { count, sum, min, max, avg },
     arg: ?ProgramId = null, // absent only for count(*)

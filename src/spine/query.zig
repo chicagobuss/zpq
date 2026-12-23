@@ -252,10 +252,7 @@ pub const Query = struct {
                 else
                     originOf(bound, programs, rel.inputs[1], slot - lw);
             },
-            .window => if (slot < bound.relations[rel.inputs[0].index()].schema.len)
-                originOf(bound, programs, rel.inputs[0], slot)
-            else
-                null,
+            .window => |w| if (slot < w.kept.len) originOf(bound, programs, rel.inputs[0], w.kept[slot]) else null,
             .group, .union_all => null,
         };
     }

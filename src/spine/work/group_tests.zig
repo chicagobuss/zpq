@@ -718,13 +718,9 @@ test "candidates need a dictionary that names each text once, and count NULL as 
 test "the sum of nothing is NULL, and one of integers goes past 64 bits" {
     const totals = @import("totals.zig");
     const a = t.allocator;
-    for ([_]c.Lane{ .int, .wide, .double }) |lane| {
-        var sum: totals.Sum = try .init(lane);
-        defer sum.deinit(a);
-        try sum.add(a, null);
-        try t.expectEqual(null, try sum.finish());
-    }
-    try t.expectError(error.UnsupportedAggregate, totals.Sum.init(.bytes));
+    try t.expectEqual(null, try (totals.Int{}).value());
+    try t.expectEqual(null, try (totals.Wide{}).value());
+    try t.expectEqual(null, try (totals.Double{}).value());
 
     var many: totals.Int = .{};
     try many.add(a, std.math.maxInt(i64));

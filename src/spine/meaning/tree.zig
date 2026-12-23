@@ -117,7 +117,7 @@ pub fn presenceOf(node: *const Node) ?*Node {
         lp.LP_EXPR_FUNCTION => of: {
             const call = node.u.function;
             if (!std.ascii.eqlIgnoreCase(std.mem.span(call.name), "count")) return null;
-            if (call.distinct != 0 or call.over != null or call.args.count != 1) return null;
+            if (call.distinct != 0 or call.args.count != 1) return null;
             break :of call.args.items[0];
         },
         else => return null,

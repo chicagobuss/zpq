@@ -166,6 +166,23 @@ fn expectJoins(sql: []const u8, want: []const u8) !void {
     try t.expectEqualStrings(want, found.items);
 }
 
+/// The steps with windows, one to a line.
+fn expectWindows(sql: []const u8, want: []const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var found: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, try explained(arena.allocator(), parse, sql, .{}), '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "attempt")) break;
+        const at = std.mem.indexOf(u8, line, "-> ") orelse continue;
+        if (std.mem.indexOf(u8, line, " over") == null or std.mem.startsWith(u8, line[at + 3 ..], "select ")) continue;
+        try found.print(arena.allocator(), "{s}\n", .{line[at + 3 ..]});
+    }
+    try t.expectEqualStrings(want, found.items);
+}
+
 /// What is said about a query that is refused with `want`.
 fn refusal(sql: []const u8, want: anyerror) !Diag {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -830,12 +847,12 @@ test "plan: a window sees all rows first" {
         "SELECT a, rank() OVER (PARTITION BY b ORDER BY d DESC) AS r FROM t",
         .{},
         \\0: t (a, b, d)
-        \\1: 0 -> rank over partition by b order by d desc nulls last
+        \\1: 0 -> rank over partition by b order by d desc nulls last; keeps a
         \\2: 1 -> select a, rank
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (a, b, d)
-        \\    =>    [1] rank over partition by b order by d desc nulls last
+        \\    =>    [1] rank over partition by b order by d desc nulls last; keeps a
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select a, rank
@@ -843,6 +860,197 @@ test "plan: a window sees all rows first" {
         \\
         ,
     );
+    // Over one partition, every row still goes to the same step, which cuts it into pieces if it has to.
+    try expect(
+        "SELECT row_number() OVER (ORDER BY d) AS n, sum(a) OVER () AS s FROM t",
+        .{},
+        \\0: t (a, d)
+        \\1: 0 -> row_number, sum(a) over order by d asc nulls last
+        \\2: 1 -> select row_number, sum(a) over
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, d)
+        \\    =>    [1] row_number, sum(a) over order by d asc nulls last
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select row_number, sum(a) over
+        \\    =>    [3] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: every window function and frame is read as it is written" {
+    try expectWindows(
+        "SELECT dense_rank() OVER (ORDER BY a) AS x, percent_rank() OVER (ORDER BY a) AS y, CUME_DIST() OVER (ORDER BY a) AS z, " ++
+            "ntile(4) OVER (ORDER BY a) AS n FROM t",
+        "dense_rank, percent_rank, cume_dist, ntile(4) over order by a asc nulls last\n",
+    );
+    try expectWindows(
+        "SELECT lag(a) OVER (ORDER BY d) AS x, lead(b, 3) OVER (ORDER BY d) AS y, lag(a, 2, -1) OVER (ORDER BY d) AS z, " ++
+            "lead(b, 0, 'none') OVER (ORDER BY d) AS n, lag(a, 1, NULL) OVER (ORDER BY d) AS u FROM t",
+        "a 1 rows before, b 3 rows after, a 2 rows before or -1, b 0 rows after or 'none', a 1 rows before over " ++
+            "order by d asc nulls last\n",
+    );
+    try expectWindows(
+        "SELECT first_value(a) OVER (PARTITION BY b) AS x, last_value(a) OVER (PARTITION BY b ORDER BY d) AS y, " ++
+            "nth_value(a, 3) OVER (PARTITION BY b ORDER BY d ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS z FROM t",
+        // All rows are peers where there is no order, and it still matters which one came first.
+        "a in row 1 from the end of values from edge to here, a in row 3 of rows from here to edge over partition by b order by d asc nulls last; keeps a, b\n" ++
+            "a in row 1 over partition by b; keeps last_value, nth_value\n",
+    );
+    try expectWindows(
+        "SELECT count(*) OVER (ORDER BY a) AS n, sum(a) OVER (ORDER BY a ROWS 2 PRECEDING) AS s, " ++
+            "avg(d) OVER (ORDER BY a ROWS BETWEEN 3 PRECEDING AND 1 FOLLOWING) AS m, " ++
+            "min(b) OVER (ORDER BY a RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS l, " ++
+            "max(f) OVER (ORDER BY a ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE NO OTHERS) AS h FROM t",
+        "count(*) of values from edge to here, sum(a) of rows from 2 before to here, avg(d) of rows from 3 before to 1 after, " ++
+            "min(b) of values from here to edge, max(f) over order by a asc nulls last\n",
+    );
+    // A distance from the key, whichever way the order goes.
+    try expectWindows(
+        "SELECT sum(a) OVER (ORDER BY a RANGE BETWEEN 2 PRECEDING AND CURRENT ROW) AS x, " ++
+            "count(*) OVER (ORDER BY a RANGE BETWEEN 1 FOLLOWING AND 1.5 FOLLOWING) AS y FROM t",
+        "sum(a) of values from a - 2 to here, count(*) of values from a + 1 to a + 1.5 over order by a asc nulls last\n",
+    );
+    try expectWindows(
+        "SELECT count(*) OVER (ORDER BY a DESC RANGE BETWEEN 3 PRECEDING AND 4 FOLLOWING) AS n FROM t",
+        "count(*) of values from a + 3 to a - 4 over order by a desc nulls last\n",
+    );
+    try expectWindows(
+        "SELECT count(*) OVER (ORDER BY o_orderdate RANGE 30 PRECEDING) AS n FROM orders",
+        "count(*) of values from o_orderdate - 30 to here over order by o_orderdate asc nulls last\n",
+    );
+    // What a call is over: a sum over all rows doesn't care about the order, and one up to the row does.
+    try expectWindows(
+        "SELECT sum(a) OVER (PARTITION BY b) AS x, sum(a) OVER (PARTITION BY b ORDER BY d) AS y, rank() OVER (PARTITION BY b ORDER BY d, a) AS z FROM t",
+        "sum(a), rank over partition by b order by d asc nulls last, a asc nulls last; keeps a, b, d\n" ++
+            "sum(a) of values from edge to here over partition by b order by d asc nulls last; keeps sum(a) over, rank\n",
+    );
+    // Whoever says the same gets the same column.
+    try expectWindows(
+        "SELECT rank() OVER (ORDER BY a) AS x, rank() OVER (ORDER BY a) + 1 AS y FROM t ORDER BY rank() OVER (ORDER BY a)",
+        "rank over order by a asc nulls last\n",
+    );
+    try expectWindows(
+        "SELECT DISTINCT b, rank() OVER (ORDER BY a) AS x FROM t ORDER BY x, b LIMIT 3",
+        "rank over order by a asc nulls last; keeps b\n",
+    );
+    // What nobody reads later doesn't stay, wherever that is seen.
+    try expectWindows(
+        "SELECT max(n) AS m, count(d) AS c FROM (SELECT *, row_number() OVER (ORDER BY a) AS n FROM t)",
+        "row_number over order by a asc nulls last; keeps d\n",
+    );
+    // Over groups, and with an expression in every place.
+    try expectWindows(
+        "SELECT b, rank() OVER (ORDER BY sum(a) DESC) AS r, sum(count(*)) OVER () AS n FROM t GROUP BY b",
+        "rank, sum(count(*)) over order by sum(a) desc nulls last; keeps b\n",
+    );
+}
+
+test "plan: QUALIFY leaves rows out once the windows are known" {
+    try expect(
+        "SELECT a, rank() OVER (ORDER BY d) AS r FROM t WHERE f QUALIFY r <= 2 AND row_number() OVER (ORDER BY d) > 1 AND b = 'x'",
+        .{},
+        \\0: t (a, b, d, f)
+        \\1: 0 -> where f
+        \\2: 1 -> rank, row_number over order by d asc nulls last; keeps a, b
+        \\3: 2 -> where rank <= 2 AND row_number > 1 AND b = 'x'
+        \\4: 3 -> select a, rank
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] t (a, b, d, f), f = true; the filter asks no more than this
+        \\    [1] where f
+        \\    =>    [2] rank, row_number over order by d asc nulls last; keeps a, b
+        \\  phase 1
+        \\    from [2] what it holds
+        \\    [3] where rank <= 2 AND row_number > 1 AND b = 'x'
+        \\    [4] select a, rank
+        \\    =>    [5] in input order
+        \\
+        ,
+    );
+}
+
+test "plan: a column, an alias and a table may be called qualify, without quotes" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    for ([_][]const u8{
+        "SELECT 'qualify' FROM (SELECT a AS 'qualify' FROM t) x WHERE 'qualify' > 1",
+        "SELECT x.'qualify' FROM (SELECT a 'qualify' FROM t) x ORDER BY 'qualify' DESC NULLS LAST, x.'qualify'",
+        "SELECT 'qualify', sum('qualify') AS s FROM (SELECT a AS 'qualify' FROM t) GROUP BY 'qualify' ORDER BY 'qualify'",
+        "SELECT 'qualify'.a FROM t AS 'qualify'",
+        "SELECT 'qualify'.a FROM t 'qualify' LEFT JOIN far ON 'qualify'.a = far.a WHERE 'qualify'.b = 'x'",
+        "SELECT 'qualify', rank() OVER (ORDER BY 'qualify') AS r FROM (SELECT a AS 'qualify' FROM t) QUALIFY r = 1 AND 'qualify' > 1",
+        "SELECT 'qualify'.a FROM t AS 'qualify' QUALIFY rank() OVER (PARTITION BY 'qualify'.b ORDER BY 'qualify'.a) = 1",
+        "SELECT 'qualify' FROM (SELECT a AS 'qualify' FROM t) GROUP BY 'qualify' QUALIFY rank() OVER (ORDER BY 'qualify') = 1",
+        "WITH 'qualify' ('qualify') AS (SELECT a FROM t) SELECT 'qualify' FROM 'qualify' QUALIFY NOT rank() OVER (ORDER BY 'qualify') = 1",
+    }) |sql| {
+        const plain = try std.mem.replaceOwned(u8, arena.allocator(), sql, "'qualify'", "qualify");
+        const quoted = try std.mem.replaceOwned(u8, arena.allocator(), sql, "'qualify'", "\"qualify\"");
+        try expect(plain, .{}, try explained(arena.allocator(), parse, quoted, .{}));
+    }
+    _ = try refusal("SELECT a FROM t ORDER BY a QUALIFY a > 1", error.SqlParseError);
+    _ = try refusal("SELECT a FROM t LIMIT 1 QUALIFY a > 1", error.SqlParseError);
+}
+
+test "plan: what a window can't be asked for says so" {
+    const NotSupported = error.WindowNotSupported;
+    for ([_]struct { []const u8, anyerror, []const u8 }{
+        .{ "sum(DISTINCT a) OVER ()", NotSupported, "DISTINCT in a window function is not supported" },
+        .{ "sum(a) FILTER (WHERE f) OVER ()", NotSupported, "FILTER on a window function is not supported" },
+        .{ "median(a) OVER ()", NotSupported, "the window function median is not supported" },
+        .{ "rank() OVER w", NotSupported, "a named window is not supported" },
+        .{ "rank(a) OVER (ORDER BY a)", NotSupported, "rank takes no arguments" },
+        .{ "sum(*) OVER ()", NotSupported, "sum(*) is not supported" },
+        .{ "ntile(0) OVER (ORDER BY a)", NotSupported, "the number of buckets of ntile must be at least 1" },
+        .{ "ntile(a) OVER (ORDER BY a)", NotSupported, "must be a whole number written in the query" },
+        .{ "nth_value(a, 0) OVER (ORDER BY a)", NotSupported, "the n of nth_value must be at least 1" },
+        .{ "lag(a, d) OVER (ORDER BY a)", NotSupported, "the offset of lag / lead must be a whole number" },
+        .{ "lag(a, 1, a) OVER (ORDER BY a)", NotSupported, "the default of lag / lead must be a literal" },
+        .{ "lag(a, 1, 99999999999999999999) OVER (ORDER BY a)", error.WindowDefaultType, "" },
+        .{ "lag(a, 1, 1.5) OVER (ORDER BY a)", error.WindowDefaultType, "" },
+        .{ "lag(b, 1, 2) OVER (ORDER BY a)", error.WindowDefaultType, "" },
+        .{ "ntile(3) OVER (ORDER BY a ROWS 1 PRECEDING)", NotSupported, "a frame on ntile is not supported" },
+        .{ "sum(a) OVER (ORDER BY a GROUPS 1 PRECEDING)", NotSupported, "GROUPS frames are not supported" },
+        .{ "sum(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW EXCLUDE TIES)", NotSupported, "EXCLUDE in a window frame" },
+        .{ "sum(a) OVER (ORDER BY a ROWS BETWEEN 1 FOLLOWING AND 1 PRECEDING)", NotSupported, "starts after it ends" },
+        .{ "sum(a) OVER (ORDER BY a ROWS BETWEEN a PRECEDING AND CURRENT ROW)", NotSupported, "a frame offset must be a whole number" },
+        .{ "sum(a) OVER (ORDER BY a, d RANGE 1 PRECEDING)", NotSupported, "exactly one ORDER BY key" },
+        .{ "sum(a) OVER (RANGE 1 PRECEDING)", NotSupported, "exactly one ORDER BY key" },
+        .{ "sum(a) OVER (ORDER BY a RANGE -1 PRECEDING)", NotSupported, "a negative RANGE offset" },
+        .{ "sum(a) OVER (ORDER BY a RANGE NULL PRECEDING)", NotSupported, "a RANGE offset must be a number" },
+        .{ "sum(a) OVER (ORDER BY a RANGE d PRECEDING)", NotSupported, "a RANGE offset must be a number" },
+        .{ "sum(a) OVER (ORDER BY a RANGE 1e5 PRECEDING)", NotSupported, "floating-point" },
+        .{ "rank() OVER (ORDER BY a RANGE 1 PRECEDING)", NotSupported, "a frame on rank is not supported" },
+        .{ "sum(a) OVER (ORDER BY a RANGE INTERVAL 1 DAY PRECEDING)", error.WindowRangeKey, "" },
+        .{ "sum(a) OVER (ORDER BY b RANGE 1 PRECEDING)", error.WindowRangeKey, "" },
+        .{ "sum(b) OVER ()", error.WindowArgumentType, "" },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(t.allocator, "SELECT {s} AS x FROM t", .{case[0]});
+        defer t.allocator.free(sql);
+        errdefer std.debug.print("{s}\n", .{sql});
+        const diag = try refusal(sql, case[1]);
+        if (case[2].len > 0) try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), case[2]) != null);
+    }
+    for ([_][2][]const u8{
+        .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "a WINDOW clause is not supported" },
+        .{ "SELECT a FROM t WHERE rank() OVER (ORDER BY a) = 1", "a window function in WHERE" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY b HAVING rank() OVER (ORDER BY b) = 1", "in HAVING" },
+        .{ "SELECT count(*) AS n FROM t GROUP BY rank() OVER (ORDER BY b)", "in GROUP BY" },
+        .{ "SELECT sum(rank() OVER (ORDER BY a)) OVER () AS s FROM t", "in this place" },
+        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k AND rank() OVER (ORDER BY dim.k) = 1", "in this place" },
+        .{ "SELECT a FROM t QUALIFY a > 1", "must appear in the select list or in QUALIFY" },
+        .{ "SELECT a FROM t QUALIFY rank() OVER (ORDER BY a) IN (SELECT 1)", "a subquery in QUALIFY" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const diag = try refusal(case[0], NotSupported);
+        try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), case[1]) != null);
+    }
+    const ungrouped = try refusal("SELECT b, a + 1 AS x, rank() OVER (ORDER BY b) AS r FROM t GROUP BY b", error.ColumnMustBeGrouped);
+    try t.expectEqualStrings("column 'a' must be in the GROUP BY list or aggregated (in a + 1)", ungrouped.detail.refused.get());
 }
 
 test "plan: LIMIT 0 reads nothing, and any other LIMIT keeps the input order" {
@@ -1046,9 +1254,6 @@ test "plan: a part of a query that nobody reads is refused by its name" {
         .{ "SELECT approx_count_distinct(a) AS n FROM t", "approx_count_distinct" },
         .{ "SELECT arg_max(a, b) AS m FROM t", "arg_max" },
         .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
-        .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
-        .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
-        .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
             "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t AS s WHERE s.a = t.a)",
@@ -2115,6 +2320,8 @@ test "plan: multi-file type conflict is deferred until referenced as SchemaMisma
         .{ "SELECT count(b) AS n FROM t WHERE b IS NOT NULL AND b = 'x'", .value },
         .{ "SELECT count(DISTINCT b) AS n FROM t", .value },
         .{ "SELECT count(v) AS n FROM (SELECT DISTINCT b AS v FROM t) q", .value },
+        .{ "SELECT count(v) AS n, max(r) AS m FROM (SELECT b AS v, rank() OVER (ORDER BY a) AS r FROM t) q", .presence },
+        .{ "SELECT count(v) AS n, max(l) AS m FROM (SELECT b AS v, lag(b) OVER (ORDER BY a) AS l FROM t) q", .value },
         .{ "WITH q AS (SELECT a, b FROM t) SELECT count(x.b) AS n, max(y.b) AS m FROM q x JOIN q y ON x.a = y.a", .value },
     }) |case| {
         const one = try bind.bind(a, &programs, .{ .describe = Mix.desc }, case[0], .{});
@@ -2358,6 +2565,70 @@ test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names
     }) |case| {
         diag = .{};
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+}
+
+test "plan: a DECIMAL is rounded half away from zero to fewer decimals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const nines = 99999999999999999999999999999999999999;
+    const fields = [_]c.Field{.{ .name = "x", .meaning = .{ .decimal = .{ .precision = 38, .scale = 2 } } }};
+    const whole = try programs.coerce(
+        try programs.column(&fields, 0),
+        .{ .decimal = .{ .precision = 38, .scale = 0 } },
+    );
+    const tile: c.Tile = .{ .len = 7, .columns = &.{
+        .{ .data = .{ .wide = &.{ 549, 550, -549, -550, 0, nines, -nines } } },
+    } };
+    const got = try programs.evaluator().eval(whole, tile, .{ .allocator = a, .bytes = 0 });
+    const large = (nines + 1) / 100;
+    try t.expectEqualSlices(i128, &.{ 5, 6, -5, -6, 0, large, -large }, got.data.wide);
+}
+
+test "plan: a number becomes a DATE or a UINT64 only if there is one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const fields = [_]c.Field{
+        .{ .name = "days", .meaning = .int64 },
+        .{ .name = "size", .meaning = .{ .decimal = .{ .precision = 21, .scale = 0 } } },
+    };
+    const day = try programs.coerce(try programs.column(&fields, 0), .date);
+    const size = try programs.coerce(try programs.column(&fields, 1), .uint64);
+    const last = std.math.maxInt(i32) - 1;
+    const most = std.math.maxInt(u64);
+    const lease: c.Lease = .{ .allocator = a, .bytes = 0 };
+    for ([_]struct { days: i64, size: i128, day_fits: bool, size_fits: bool }{
+        .{ .days = last, .size = most, .day_fits = true, .size_fits = true },
+        .{ .days = -last, .size = 0, .day_fits = true, .size_fits = true },
+        .{ .days = last + 1, .size = most + 1, .day_fits = false, .size_fits = false },
+        .{ .days = -last - 1, .size = -1, .day_fits = false, .size_fits = false },
+    }) |case| {
+        const tile: c.Tile = .{ .len = 2, .columns = &.{
+            .{ .data = .{ .int = &.{ 1, case.days } } },
+            .{ .data = .{ .wide = &.{ 1, case.size } } },
+        } };
+        const evaluator = programs.evaluator();
+        if (case.day_fits)
+            try t.expectEqualSlices(i64, &.{ 1, case.days }, (try evaluator.eval(day, tile, lease)).data.int)
+        else
+            try t.expectError(error.DateOutOfRange, evaluator.eval(day, tile, lease));
+        if (case.size_fits)
+            try t.expectEqualSlices(i128, &.{ 1, case.size }, (try evaluator.eval(size, tile, lease)).data.wide)
+        else
+            try t.expectError(error.Unsigned64OutOfRange, evaluator.eval(size, tile, lease));
+        // A row that nobody kept can hold anything.
+        var kept = tile;
+        kept.keep = &.{1};
+        _ = try evaluator.eval(day, kept, lease);
+        _ = try evaluator.eval(size, kept, lease);
     }
 }
 

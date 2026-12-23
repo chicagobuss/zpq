@@ -25,6 +25,9 @@ pub const Lane = enum {
     }
 };
 
+/// The most days from the epoch DuckDB's DATE holds either way (5881580-07-10 and -5877641-06-25); one more is infinity.
+pub const max_date_days: i64 = std.math.maxInt(i32) - 1;
+
 /// Logical SQL/Parquet meaning of a column, carried on `Field` for `read/`, `meaning/`, `core/expr/`, `core/filter/`, and `output/`.
 pub const Meaning = union(enum) {
     boolean,

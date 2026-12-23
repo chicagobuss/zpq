@@ -18,6 +18,7 @@ const filter_ast = @import("../../core/filter/ast.zig");
 const filter_eval = @import("../../core/filter/eval.zig");
 const Selection = @import("../../core/filter/selection.zig").SelectionVector;
 const resolver_mod = @import("../../core/resolver.zig");
+const types = @import("../../core/types.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
 
@@ -36,7 +37,8 @@ comptime {
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 4);
-    std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
+    std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 9);
@@ -222,6 +224,7 @@ pub const Programs = struct {
                     .partition = partition,
                     .order = order,
                     .calls = calls,
+                    .kept = w.kept,
                 } } else {};
             },
             .sort => |s| {
@@ -255,9 +258,9 @@ pub const Programs = struct {
             },
             .sort => |s| _ = try forEachSortKeys(.visit, {}, s.keys, cb),
             .window => |w| {
-                _ = try forEachIds(.visit, {}, w.partition, .first, cb);
-                _ = try forEachSortKeys(.visit, {}, w.order, cb);
-                _ = try forEachWindowCalls(.visit, {}, w.calls, cb);
+                _ = try forEachIds(.visit, {}, w.asked.partition, .first, cb);
+                _ = try forEachSortKeys(.visit, {}, w.asked.order, cb);
+                _ = try forEachWindowCalls(.visit, {}, w.asked.calls, cb);
             },
             .limit, .scalar => {},
         }
@@ -356,19 +359,40 @@ pub const Programs = struct {
         calls: []const c.WindowCall,
         cb: anytype,
     ) anyerror!(if (mode == .map) []const c.WindowCall else void) {
-        if (mode == .visit) {
-            for (calls) |call| switch (call) {
-                .rank => {},
-                .partition_sum => |arg| try cb.call(arg, .{ .input = .first }),
-            };
-            return;
+        const out = if (mode == .map) try arena.dupe(c.WindowCall, calls);
+        for (calls, 0..) |call, i| {
+            const start = try forEachFrameEnd(mode, call.frame.start, cb);
+            const end = try forEachFrameEnd(mode, call.frame.end, cb);
+            if (mode == .map) out[i].frame = .{ .rows = call.frame.rows, .start = start, .end = end };
         }
-        const out = try arena.alloc(c.WindowCall, calls.len);
-        for (calls, out) |call, *dst| dst.* = switch (call) {
-            .rank => .rank,
-            .partition_sum => |arg| .{ .partition_sum = try cb.call(arg, .{ .input = .first }) },
+        for (calls, 0..) |call, i| switch (call.what) {
+            .row_number, .rank, .dense_rank, .percent_rank, .cume_dist, .ntile => {},
+            .away => |away| {
+                const arg = try cb.call(away.arg, .{ .input = .first });
+                const other = try forEachOptId(mode, away.other, .{ .input = .first }, cb);
+                if (mode == .map) out[i].what = .{ .away = .{ .arg = arg, .by = away.by, .other = other } };
+            },
+            .nth => |nth| {
+                const arg = try cb.call(nth.arg, .{ .input = .first });
+                if (mode == .map) out[i].what = .{ .nth = .{ .arg = arg, .n = nth.n, .from_end = nth.from_end } };
+            },
+            .total => |total| {
+                const new = try forEachCalls(mode, arena, &.{total}, cb);
+                if (mode == .map) out[i].what = .{ .total = new[0] };
+            },
         };
-        return out;
+        if (mode == .map) return out;
+    }
+
+    fn forEachFrameEnd(
+        comptime mode: VisitMode,
+        end: c.WindowFrame.End,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) c.WindowFrame.End else void) {
+        if (end != .to) return if (mode == .map) end;
+        const key = try cb.call(end.to.key, .{ .input = .first });
+        const bound = try cb.call(end.to.bound, .{ .input = .first });
+        if (mode == .map) return .{ .to = .{ .key = key, .bound = bound } };
     }
 
     /// Return a `ProgramId` reading the remapped slots in `map`. One of which only the presence is left is a BOOLEAN from
@@ -1609,8 +1633,9 @@ fn coercePlain(
                 .int => 0,
                 else => return error.UnsupportedType,
             };
-            if (td.scale < from_scale) return error.UnsupportedType;
-            const factor = ast.pow10(@intCast(td.scale - from_scale));
+            const by = td.scale - from_scale;
+            const factor = ast.pow10(@intCast(@max(by, 0)));
+            const divisor = ast.pow10(@intCast(@max(-by, 0)));
             const bound = ast.pow10(td.precision);
             if (to.lane() == .int) {
                 const len = plainLen(src);
@@ -1621,7 +1646,7 @@ fn coercePlain(
                         continue;
                     }
                     const raw = readIntOrWide(src, i) orelse return error.UnsupportedType;
-                    const scaled = std.math.mul(i128, raw, factor) catch return error.DecimalOverflow;
+                    const scaled = try rescaled(raw, factor, divisor);
                     if (scaled >= bound or scaled <= -bound) return error.DecimalOverflow;
                     dst.* = std.math.cast(i64, scaled) orelse return error.DecimalOverflow;
                 }
@@ -1635,7 +1660,7 @@ fn coercePlain(
                     continue;
                 }
                 const raw = readIntOrWide(src, i) orelse return error.UnsupportedType;
-                const scaled = std.math.mul(i128, raw, factor) catch return error.DecimalOverflow;
+                const scaled = try rescaled(raw, factor, divisor);
                 if (scaled >= bound or scaled <= -bound) return error.DecimalOverflow;
                 dst.* = scaled;
             }
@@ -1670,10 +1695,30 @@ fn coercePlain(
                 for (out, src.int, 0..) |*dst, v, i| dst.* = if (c.isSet(keep, i) and c.isSet(valid, i)) v else 0;
                 return .{ .wide = out };
             }
+            if (to.eql(.uint64) and src == .wide and from == .decimal and from.decimal.scale == 0) {
+                for (src.wide, 0..) |v, i| if (c.isSet(keep, i) and c.isSet(valid, i)) {
+                    if (v < 0 or v > std.math.maxInt(u64)) return error.Unsigned64OutOfRange;
+                };
+                return src;
+            }
             return error.UnsupportedType;
+        },
+        // Days since 1970.
+        .date => {
+            if (from != .int or src != .int) return error.UnsupportedType;
+            for (src.int, 0..) |v, i|
+                if (c.isSet(keep, i) and c.isSet(valid, i) and @abs(v) > types.max_date_days) return error.DateOutOfRange;
+            return src;
         },
         else => return error.UnsupportedType,
     }
+}
+
+/// One of the two is 1. With fewer decimals than before it is rounded, half away from zero.
+inline fn rescaled(raw: i128, factor: i128, divisor: i128) error{DecimalOverflow}!i128 {
+    if (divisor == 1) return std.math.mul(i128, raw, factor) catch error.DecimalOverflow;
+    const more = @abs(@rem(raw, divisor)) * 2 >= divisor;
+    return @divTrunc(raw, divisor) + if (more) std.math.sign(raw) else 0;
 }
 
 fn plainLen(p: c.Plain) usize {

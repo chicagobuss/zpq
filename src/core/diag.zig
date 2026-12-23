@@ -49,6 +49,14 @@ pub const Diag = struct {
         d.column.set(name);
         d.detail = sanitizeDetail(detail);
     }
+
+    /// Say why with `Detail.refused`. A sentence that is too long is cut off.
+    pub fn refuse(diag: ?*Diag, comptime sentence: []const u8, args: anytype) void {
+        const d = diag orelse return;
+        d.detail = .{ .refused = .{} };
+        const text = &d.detail.refused;
+        text.len = if (std.fmt.bufPrint(&text.buf, sentence, args)) |all| all.len else |_| text.buf.len;
+    }
 };
 
 fn sanitizeDetail(detail: Detail) Detail {
@@ -127,6 +135,8 @@ pub const Detail = union(enum) {
     unsupported_type: Text,
     /// The query asks for something that can't be run yet: a clause or a function, by its name in SQL.
     unsupported: Text,
+    /// The query asks for something that has no answer here: a sentence that says what is in the way.
+    refused: Text,
     /// The query's memory limit refused a request that the query could not go on without.
     memory: MemoryStop,
     /// A TIME column holds a value outside 00:00:00..24:00:00 in its unit.

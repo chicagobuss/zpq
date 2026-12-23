@@ -416,35 +416,192 @@ pub fn decMeanWide(t: Wide, shift: u8, narrow: bool) !?rows.Value {
     return if (narrow) .{ .int = @intCast(mean) } else .{ .wide = mean };
 }
 
-/// The sum of one set of rows.
-pub const Sum = union(enum) {
-    int: Int,
-    wide: Wide,
-    double: Double,
+// ---- Rows that come and go ----
 
-    pub fn init(lane: c.Lane) error{UnsupportedAggregate}!Sum {
-        return switch (lane) {
-            .int => .{ .int = .{} },
-            .wide => .{ .wide = .{} },
-            .double => .{ .double = .{} },
-            .boolean, .bytes => error.UnsupportedAggregate,
-        };
-    }
+/// Whether `x` is further out than `y`. The extremes above follow the same rules.
+pub inline fn further(comptime is_max: bool, comptime T: type, x: T, y: T) bool {
+    return switch (T) {
+        bool => if (is_max) x and !y else y and !x,
+        c.Text => if (is_max) c.textBefore({}, y, x) else c.textBefore({}, x, y),
+        f64 => {
+            if (std.math.isNan(x)) return is_max and !std.math.isNan(y);
+            if (std.math.isNan(y)) return !is_max;
+            if (x == y) return x == 0 and std.math.signbit(x) != std.math.signbit(y) and std.math.signbit(y) == is_max;
+            return if (is_max) x > y else x < y;
+        },
+        else => if (is_max) x > y else x < y,
+    };
+}
 
-    pub fn deinit(s: *Sum, a: Allocator) void {
-        if (s.* == .double) s.double.deinit(a);
-    }
+/// A count or a sum from which values can be taken back that were added before. Then it is what it would be if only the
+/// others had ever been added. So of doubles it counts those that a sum can't let go of.
+pub fn Moving(comptime keep: Keep) type {
+    return struct {
+        total: Of(keep) = .{},
+        /// So many values.
+        n: u64 = 0,
+        odd: if (keep == .double) struct { nan: u64 = 0, inf: u64 = 0, minus_inf: u64 = 0, minus_zero: u64 = 0 } else void =
+            if (keep == .double) .{} else {},
 
-    pub fn add(s: *Sum, a: Allocator, value: ?rows.Value) !void {
-        const x = value orelse return;
-        switch (s.*) {
-            inline else => |*total, tag| try total.add(a, @field(x, @tagName(tag))),
+        const Own = @This();
+        pub const Arg = Of(keep).Arg;
+
+        pub fn deinit(own: *Own, a: Allocator) void {
+            if (keep == .double) own.total.deinit(a);
         }
-    }
 
-    pub fn finish(s: Sum) !?rows.Value {
-        return switch (s) {
-            inline else => |total| total.value(),
+        pub inline fn add(own: *Own, a: Allocator, x: Arg) !void {
+            if (keep == .double) if (own.oddOnes(x)) |count| {
+                count.* += 1;
+            } else try own.total.add(a, x) else if (keep != .count) try own.total.add(a, x);
+            own.n += 1;
+        }
+
+        pub inline fn takeBack(own: *Own, a: Allocator, x: Arg) !void {
+            switch (keep) {
+                .count => {},
+                .int => own.total.twice -= 2 * @as(i128, x),
+                .wide => {
+                    own.total.addMany(-@as(i192, x), 0);
+                    own.total.sum.n -= 1;
+                },
+                .double => if (own.oddOnes(x)) |count| {
+                    count.* -= 1;
+                } else try own.total.add(a, -x),
+                else => comptime unreachable,
+            }
+            own.n -= 1;
+        }
+
+        pub fn merge(own: *Own, a: Allocator, more: *const Own) !void {
+            if (keep != .count) try own.total.merge(a, &more.total);
+            if (keep == .double) inline for (.{ "nan", "inf", "minus_inf", "minus_zero" }) |name| {
+                @field(own.odd, name) += @field(more.odd, name);
+            };
+            own.n += more.n;
+        }
+
+        inline fn oddOnes(own: *Own, x: f64) ?*u64 {
+            if (std.math.isFinite(x) and x != 0) return null;
+            if (x == 0) return if (std.math.signbit(x)) &own.odd.minus_zero else null;
+            return if (std.math.isNan(x)) &own.odd.nan else if (x > 0) &own.odd.inf else &own.odd.minus_inf;
+        }
+
+        pub fn value(own: *const Own, as: @FieldType(c.Answer, "as")) !?rows.Value {
+            if (keep == .count) return .{ .int = @intCast(own.n) };
+            if (own.n == 0) return null;
+            switch (as) {
+                .itself => return if (keep == .double) .{ .double = own.double() } else own.total.value(),
+                .mean => switch (keep) {
+                    .int => return meanInt(own.total, own.n),
+                    .wide => return meanWide(own.total),
+                    .double => return .{ .double = own.double() / @as(f64, @floatFromInt(own.n)) },
+                    else => comptime unreachable,
+                },
+                .dec_mean => |dm| switch (keep) {
+                    .int => return decMeanInt(own.total, own.n, dm.shift, dm.narrow),
+                    .wide => return decMeanWide(own.total, dm.shift, dm.narrow),
+                    .double => unreachable,
+                    else => comptime unreachable,
+                },
+            }
+        }
+
+        fn double(own: *const Own) f64 {
+            const odd = own.odd;
+            if (odd.nan > 0 or odd.inf > 0 and odd.minus_inf > 0) return std.math.nan(f64);
+            if (odd.inf > 0) return std.math.inf(f64);
+            if (odd.minus_inf > 0) return -std.math.inf(f64);
+            const sum = own.total.sum.value() orelse 0;
+            if (sum != 0) return sum;
+            return if (odd.minus_zero == own.n) -0.0 else 0.0;
+        }
+    };
+}
+
+fn oneOf(comptime T: type, r: std.Random) T {
+    const doubles = [_]f64{ 0.0, -0.0, 1.5, -1.5, 0.1, 1e300, -1e300, 1e-300, std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64) };
+    return switch (T) {
+        void => {},
+        bool => r.boolean(),
+        i64 => if (r.boolean()) r.intRangeAtMost(i64, -2, 2) else r.int(i64),
+        i128 => if (r.boolean()) r.intRangeAtMost(i128, -2, 2) else r.int(i128),
+        f64 => doubles[r.uintLessThan(usize, doubles.len)],
+        c.Text => ([_]c.Text{ "", "a", "ab", "b", "\xff" })[r.uintLessThan(usize, 5)],
+        else => comptime unreachable,
+    };
+}
+
+/// Any NaN is as good as another, but a zero has a sign.
+fn sameValue(x: ?rows.Value, y: ?rows.Value) bool {
+    const one = x orelse return y == null;
+    const other = y orelse return false;
+    if (one != .double) return one.equal(other);
+    return std.math.isNan(one.double) and std.math.isNan(other.double) or
+        @as(u64, @bitCast(one.double)) == @as(u64, @bitCast(other.double));
+}
+
+test "totals: what was taken back was never there" {
+    const t = std.testing;
+    var random: std.Random.DefaultPrng = .init(3);
+    const r = random.random();
+    inline for (.{ Keep.count, Keep.int, Keep.wide, Keep.double }) |keep| for (0..300) |round| {
+        var values: [40]Of(keep).Arg = undefined;
+        for (&values) |*x| x.* = oneOf(Of(keep).Arg, r);
+        // Without the larger ones, which only hide what the others did.
+        if (keep == .double and round % 2 == 0) for (&values) |*x| {
+            if (!(@abs(x.*) < 2)) x.* = 0.1;
         };
-    }
-};
+        var moving: Moving(keep) = .{};
+        defer moving.deinit(t.allocator);
+        var other: Moving(keep) = .{};
+        defer other.deinit(t.allocator);
+        var from: usize = 0;
+        var to: usize = 0;
+        while (from < values.len) {
+            if (to < values.len and (from == to or r.boolean())) {
+                if (r.boolean() and to < 20) {
+                    try other.add(t.allocator, values[to]);
+                    try moving.merge(t.allocator, &other);
+                    try other.takeBack(t.allocator, values[to]);
+                } else try moving.add(t.allocator, values[to]);
+                to += 1;
+            } else {
+                try moving.takeBack(t.allocator, values[from]);
+                from += 1;
+            }
+            var want: Of(keep) = .{};
+            defer if (keep == .double) want.deinit(t.allocator);
+            for (values[from..to]) |x| try want.add(t.allocator, x);
+            errdefer std.debug.print("{t}, {any}\n", .{ keep, values[from..to] });
+            if (want.value() catch null) |x| try t.expect(sameValue(x, try moving.value(.itself)));
+            if (from == to) try t.expect(sameValue(if (keep == .count) .{ .int = 0 } else null, try moving.value(.itself)));
+        }
+    };
+}
+
+test "totals: of two values, the same one is further out as in an extreme" {
+    const t = std.testing;
+    var random: std.Random.DefaultPrng = .init(4);
+    const r = random.random();
+    inline for (comptime std.enums.values(Keep)) |keep| if (comptime @backingInt(keep) >= @backingInt(Keep.min_bool)) {
+        const T = Of(keep).Arg;
+        const is_max = comptime std.mem.startsWith(u8, @tagName(keep), "max");
+        for (0..500) |_| {
+            var values: [3]T = undefined;
+            for (&values) |*x| x.* = oneOf(T, r);
+            var want: Of(keep) = .{};
+            defer if (T == c.Text) want.deinit(t.allocator);
+            var got = values[0];
+            for (values) |x| {
+                try want.add(t.allocator, x);
+                if (further(is_max, T, x, got)) got = x;
+            }
+            const lane = comptime for (std.enums.values(c.Lane)) |lane| {
+                if (rows.Of(lane) == T) break @tagName(lane);
+            } else unreachable;
+            errdefer std.debug.print("{t} of {any}\n", .{ keep, values });
+            try t.expect(sameValue(try want.value(), @unionInit(rows.Value, lane, got)));
+        }
+    };
+}

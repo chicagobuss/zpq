@@ -4598,11 +4598,15 @@ test "spine types: SUM error ordering is independent of memory limit and worker 
     defer a.free(sql_multi_arg);
     const sql_multi_tot = try std.fmt.allocPrint(a, "SELECT sum(1 // b) AS x, sum(abs(a)) AS y FROM '{s}'", .{path});
     defer a.free(sql_multi_tot);
+    const sql_windows = try std.fmt.allocPrint(a, "SELECT sum(1 // b) OVER () AS x, sum(abs(a)) OVER () AS y FROM '{s}'", .{path});
+    defer a.free(sql_windows);
 
     for ([_]usize{ 256 * 1024, 8 * 1024 * 1024 }) |mem| {
         for ([_]usize{ 1, 8 }) |workers| {
             try t.expectError(error.IntegerOverflowAbs, runWithMem(a, sql_multi_arg, mem, workers));
             try t.expectError(error.IntegerOverflowAbs, runWithMem(a, sql_multi_tot, mem, workers));
+            // A window keeps all rows, so it needs more.
+            try t.expectError(error.IntegerOverflowAbs, runWithMem(a, sql_windows, mem + (4 << 20), workers));
         }
     }
 
@@ -4620,6 +4624,9 @@ test "spine types: SUM error ordering is independent of memory limit and worker 
     defer a.free(sql_tie_tot);
     try t.expectError(error.DivisionByZero, runWithMem(a, sql_tie_arg, 8 * 1024 * 1024, 1));
     try t.expectError(error.DivisionByZero, runWithMem(a, sql_tie_tot, 8 * 1024 * 1024, 1));
+    const sql_tie_windows = try std.fmt.allocPrint(a, "SELECT sum(1 // b) OVER () AS x, sum(abs(a)) OVER () AS y FROM '{s}'", .{tie_path});
+    defer a.free(sql_tie_windows);
+    try t.expectError(error.DivisionByZero, runWithMem(a, sql_tie_windows, 8 * 1024 * 1024, 1));
 }
 
 test "spine types: DECIMAL modulo follows result type on zero divisor (exact raises, >38 digits DOUBLE gives -nan)" {

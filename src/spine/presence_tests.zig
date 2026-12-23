@@ -102,6 +102,10 @@ test "spine presence: files may disagree on the type of a column that is only as
             "SELECT count(*) AS n FROM (SELECT @k AS k FROM $) x JOIN (SELECT @k AS k, @h AS v FROM $) y ON x.k = y.k " ++
                 "AND (y.v IS NULL OR x.k > 1)",
             "SELECT count(v) AS n FROM (SELECT @h AS v FROM $ ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, @k LIMIT 3) q",
+            // So does a window, which may also be what asks.
+            "SELECT count(v) AS n, max(r) AS m FROM (SELECT @h AS v, row_number() OVER (ORDER BY @k) AS r FROM $) q",
+            "SELECT @k AS k, count(@h) OVER (ORDER BY @k) AS n FROM $ ORDER BY k",
+            "SELECT count(v) AS n, sum(c) AS c FROM (SELECT @h AS v, count(@h) OVER (PARTITION BY @k % 2) AS c FROM $) q",
             // Or no one asks for it at all.
             "SELECT sum(@k) AS s FROM (SELECT * FROM $) q",
         }) |text| {
@@ -152,6 +156,9 @@ test "spine presence: anyone who needs the value has it refused, whoever else on
         "SELECT v FROM (SELECT @h AS v FROM $) q",
         "SELECT count(*) AS n FROM (SELECT @h AS v FROM $) x JOIN (SELECT @k AS k FROM $) y ON x.v = y.k",
         "SELECT count(*) AS n FROM (SELECT @h AS v FROM $) x JOIN (SELECT @h AS v FROM $) y USING (v)",
+        "SELECT rank() OVER (ORDER BY @h) AS r FROM $",
+        "SELECT count(@h) OVER (ORDER BY @h) AS n FROM $",
+        "SELECT count(v) AS n, count(l) AS m FROM (SELECT @h AS v, lag(@h) OVER (ORDER BY @k) AS l FROM $) q",
         // One WITH and two that read it, in either order.
         "WITH q AS (SELECT @h AS v FROM $) SELECT count(v) AS n FROM q UNION ALL SELECT max(v) FROM q",
         "WITH q AS (SELECT @h AS v FROM $) SELECT max(v) AS n FROM q UNION ALL SELECT count(v) FROM q",

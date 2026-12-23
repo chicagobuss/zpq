@@ -8,6 +8,7 @@ pub const work = struct {
     pub const rows = @import("spine/work/rows.zig");
     pub const block = @import("spine/work/block.zig");
     pub const kept = @import("spine/work/kept.zig");
+    pub const heads = @import("spine/work/heads.zig");
     pub const select = @import("spine/work/select.zig");
     pub const group = @import("spine/work/group.zig");
     pub const exact = @import("spine/work/exact.zig");

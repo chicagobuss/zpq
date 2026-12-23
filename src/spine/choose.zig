@@ -169,7 +169,7 @@ const Planner = struct {
                 } else .general;
                 sealed.* = try p.phase(from, id, &.{}, .{ .group = try p.grouped(grouping, loop) });
             },
-            .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = window }),
+            .window => |window| sealed.* = try p.phase(try p.arms(relation.inputs[0]), id, &.{}, .{ .window = try p.windowed(window) }),
             .sort => |sort| {
                 if (sort.limit == 0) return &.{};
                 const from = try p.arms(relation.inputs[0]);
@@ -651,6 +651,16 @@ const Planner = struct {
             },
         };
         return .{ .keys = grouping.keys, .totals = totals.items, .answers = answers, .loop = loop };
+    }
+
+    /// What a window adds up is kept like a group's total.
+    fn windowed(p: *const Planner, asked: c.Windowing) !c.WindowPlan {
+        const totals = try p.arena.alloc(?c.WindowTotal, asked.calls.len);
+        for (totals, asked.calls) |*total, call| total.* = if (call.what == .total) kept: {
+            const alone = try p.grouped(.{ .keys = &.{}, .calls = &.{call.what.total} }, .general);
+            break :kept .{ .keep = alone.totals[alone.answers[0].of].keep, .as = alone.answers[0].as };
+        } else null;
+        return .{ .asked = asked, .totals = totals };
     }
 
     fn addTotal(list: *std.ArrayList(c.Total), a: std.mem.Allocator, total: c.Total) !u32 {

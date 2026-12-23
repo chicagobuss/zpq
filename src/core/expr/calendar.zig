@@ -57,8 +57,7 @@ fn daysInMonth(y: i64, m: i64) i64 {
     };
 }
 
-/// The most days from the epoch DuckDB's DATE holds either way (5881580-07-10 and -5877641-06-25); one more is infinity.
-const max_date_days: i64 = std.math.maxInt(i32) - 1;
+const max_date_days = @import("../types.zig").max_date_days;
 
 /// `make_date(y, m, d)`: days since 1970-01-01, or `DateOutOfRange` for a month or day the calendar has not, or a date
 /// DuckDB's DATE cannot hold.
@@ -118,8 +117,31 @@ pub const Format = struct {
     pieces: []const Piece,
 
     pub const Spec = enum {
-        year, year2, month, day, hour, hour12, minute, second, micro, milli, nano, doy, wday_abbr, wday_name, mon_abbr, mon_name,
-        wday0, wday1, week_sun, week_mon, week_iso, year_iso, ampm, tz_name, tz_offset,
+        year,
+        year2,
+        month,
+        day,
+        hour,
+        hour12,
+        minute,
+        second,
+        micro,
+        milli,
+        nano,
+        doy,
+        wday_abbr,
+        wday_name,
+        mon_abbr,
+        mon_name,
+        wday0,
+        wday1,
+        week_sun,
+        week_mon,
+        week_iso,
+        year_iso,
+        ampm,
+        tz_name,
+        tz_offset,
     };
     pub const Field = struct { spec: Spec, pad: bool = true };
     pub const Piece = union(enum) { text: []const u8, field: Field };
@@ -447,10 +469,10 @@ test "date_diff counts boundaries crossed, not periods elapsed, and is NULL for 
     const a: i64 = d(2019, 12, 31) * 86_400_000_000 + 86_399_500_000;
     const b: i64 = d(2020, 1, 1) * 86_400_000_000 + 250_000;
     for ([_]struct { p: ast.DiffPart, want: i64 }{
-        .{ .p = .day, .want = 1 },         .{ .p = .hour, .want = 1 },        .{ .p = .minute, .want = 1 },
-        .{ .p = .second, .want = 1 },      .{ .p = .millisecond, .want = 750 }, .{ .p = .microsecond, .want = 750_000 },
-        .{ .p = .year, .want = 1 },        .{ .p = .decade, .want = 1 },      .{ .p = .century, .want = 0 },
-        .{ .p = .millennium, .want = 0 },  .{ .p = .week, .want = 0 },
+        .{ .p = .day, .want = 1 },        .{ .p = .hour, .want = 1 },          .{ .p = .minute, .want = 1 },
+        .{ .p = .second, .want = 1 },     .{ .p = .millisecond, .want = 750 }, .{ .p = .microsecond, .want = 750_000 },
+        .{ .p = .year, .want = 1 },       .{ .p = .decade, .want = 1 },        .{ .p = .century, .want = 0 },
+        .{ .p = .millennium, .want = 0 }, .{ .p = .week, .want = 0 },
     }) |c| try T.expectEqual(@as(?i64, c.want), try diff(c.p, .ts_us, a, .ts_us, b));
     // A DATE is its midnight and a mix of units compares on the same clock.
     try T.expectEqual(@as(?i64, 24), try diff(.hour, .date, d(2020, 1, 1), .date, d(2020, 1, 2)));

@@ -683,6 +683,50 @@ fn decAddSub(comptime op: ast.Op, comptime L: type, comptime R: type, comptime O
     }.f;
 }
 
+const DecMulCtx = struct {
+    l_bound: u128,
+    r_bound: u128,
+    bound: u128,
+};
+
+fn bindDecMul(comptime Out: type) fn (Operand, Operand) ?BindResult(DecMulCtx) {
+    return struct {
+        fn f(l: Operand, r: Operand) ?BindResult(DecMulCtx) {
+            if (l.meaning != .decimal and r.meaning != .decimal) return null;
+            const ls = decSpecOf(l) orelse return null;
+            const rs = decSpecOf(r) orelse return null;
+            const out_spec = ast.Dec.mul(ls.spec, rs.spec) catch return null;
+            const out_meaning: c.Meaning = .{ .decimal = .{ .precision = out_spec.precision, .scale = @intCast(out_spec.scale) } };
+            if (out_meaning.lane() != laneOf(Out)) return null;
+            const pow10_38: u128 = @intCast(ast.pow10(ast.Dec.max_precision));
+            return .{
+                .meaning = out_meaning,
+                .ctx = .{
+                    .l_bound = if (ls.check_38) pow10_38 else std.math.maxInt(u128),
+                    .r_bound = if (rs.check_38) pow10_38 else std.math.maxInt(u128),
+                    .bound = @intCast(out_spec.bound()),
+                },
+            };
+        }
+    }.f;
+}
+
+fn decMul(comptime L: type, comptime R: type, comptime Out: type) fn (DecMulCtx, L, R) anyerror!Out {
+    return struct {
+        fn f(ctx: DecMulCtx, a: L, b: R) anyerror!Out {
+            const x: i128 = a;
+            const y: i128 = b;
+            if (@abs(x) >= ctx.l_bound or @abs(y) >= ctx.r_bound) return error.DecimalOverflow;
+            const prod: i128 = if (L == i64 and R == i64)
+                std.math.mulWide(i64, a, b)
+            else
+                std.math.mul(i128, x, y) catch return error.DecimalOverflow;
+            if (@abs(prod) >= ctx.bound) return error.DecimalOverflow;
+            return @intCast(prod);
+        }
+    }.f;
+}
+
 const IntFamily = struct {
     pub const tag: FamilyTag = .int;
     pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime _: type) fn (Operand, Operand) ?BindResult(NarrowKind) {
@@ -729,6 +773,16 @@ const DecAddSubFamily = struct {
     }
 };
 
+const DecMulFamily = struct {
+    pub const tag: FamilyTag = .decimal;
+    pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime Out: type) fn (Operand, Operand) ?BindResult(DecMulCtx) {
+        return bindDecMul(Out);
+    }
+    pub fn kernel(comptime _: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecMulCtx, L, R) anyerror!Out {
+        return decMul(L, R, Out);
+    }
+};
+
 const double_vec_sigs = [_]Sig{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
 const double_wide_sigs = [_]Sig{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
 const wide_div_sigs = [_]Sig{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
@@ -752,8 +806,9 @@ pub const bin_rules = concatRules(.{
     // Wide `i128` (`+ - * // %`)
     family(&.{ .add, .sub, .mul, .intdiv, .mod }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
 
-    // DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` e.g. `DECIMAL(18,2) +/- BIGINT`)
+    // DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` e.g. `DECIMAL(18,2) +/-/* BIGINT`)
     family(&.{ .add, .sub }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
+    family(&.{.mul}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
 });
 
 pub const RefusedOp = struct { op: ast.Op, reason: []const u8 };
@@ -766,7 +821,6 @@ pub const refused_bin_ops = [_]RefusedOp{
 
 /// Every `ast.Op` must either be covered by `.decimal` rules in `bin_rules` or be explicitly refused here by name.
 pub const dec_refused_ops = [_]RefusedOp{
-    .{ .op = .mul, .reason = "pending next commit" },
     .{ .op = .div, .reason = "DECIMAL / promotes to DOUBLE (decimalToDouble not yet in table)" },
     .{ .op = .intdiv, .reason = "DECIMAL // promotes to DOUBLE (decimalToDouble not yet in table)" },
     .{ .op = .mod, .reason = "DECIMAL % not yet in table" },

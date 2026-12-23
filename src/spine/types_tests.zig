@@ -2189,12 +2189,11 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     };
     const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
 
-    // 1. All 5 legal DECIMAL + lane signatures + literal + NULL + negative guards (DOUBLE / `*`).
+    // 1. All 5 legal DECIMAL + lane signatures + literal + NULL + negative guards (DOUBLE / `/`).
     var p: Programs = .{ .arena = aa, .parse = parse };
-    const b = try bind.bind(aa, &p, .{ .describe = opened1.describe },
-        "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 * bi AS mul_fallback FROM t", .{});
+    const b = try bind.bind(aa, &p, .{ .describe = opened1.describe }, "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 / bi AS div_fallback FROM t", .{});
     const proj = b.relations[1].does.rows.project.?;
-    // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL * BIGINT stay on fallback.
+    // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL / BIGINT stay on fallback.
     for (0..7) |i| {
         const prog = p.of(proj[i]);
         try t.expect(eval_arith.canEvaluateExpr(prog.does.value, prog.read_meanings));
@@ -2242,8 +2241,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     // 2. Overflow boundaries: DECIMAL(38,1) + 1.0, INT128(10^37) + 0.0, INT64(1) + DECIMAL(38,38),
     //    plus lazy row-order dict eval and firstFailure with earlier masked/NULL poison + dirty validity tail.
     var p_ov: Programs = .{ .arena = aa, .parse = parse };
-    const b_ov = try bind.bind(aa, &p_ov, .{ .describe = opened2.describe },
-        "SELECT d38 + 1.0 AS a, hi + 0.0 AS b, bi + d38s38 AS c FROM t", .{});
+    const b_ov = try bind.bind(aa, &p_ov, .{ .describe = opened2.describe }, "SELECT d38 + 1.0 AS a, hi + 0.0 AS b, bi + d38s38 AS c FROM t", .{});
     const ov_proj = b_ov.relations[1].does.rows.project.?;
     for (0..3) |i| try t.expect(eval_arith.canEvaluateExpr(p_ov.of(ov_proj[i]).does.value, p_ov.of(ov_proj[i]).read_meanings));
 
@@ -2294,8 +2292,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
 
     // 3. DECIMAL `-`: non-commutative sign check across all 5 lanes, `0 - d18`, and negative overflow.
     var p_sub: Programs = .{ .arena = aa, .parse = parse };
-    const b_sub = try bind.bind(aa, &p_sub, .{ .describe = opened1.describe },
-        "SELECT d9 - d9 AS n, d18 - bi AS l_minus_r, bi - d18 AS r_minus_l, d20 - bi AS wl, bi - d20 AS wr, 0 - d18 AS zero_minus, d20 - d20 AS ww FROM t", .{});
+    const b_sub = try bind.bind(aa, &p_sub, .{ .describe = opened1.describe }, "SELECT d9 - d9 AS n, d18 - bi AS l_minus_r, bi - d18 AS r_minus_l, d20 - bi AS wl, bi - d20 AS wr, 0 - d18 AS zero_minus, d20 - d20 AS ww FROM t", .{});
     const sub_proj = b_sub.relations[1].does.rows.project.?;
     for (sub_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_sub.of(id).does.value, p_sub.of(id).read_meanings));
     const ev_sub = p_sub.evaluator();
@@ -2327,4 +2324,50 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     const sub_fail = (try p_sub_ov.firstFailure(sub_ov_id, tile_sub_bad, scratch)).?;
     try t.expectEqual(@as(usize, 2), sub_fail.row);
     try t.expectEqual(error.DecimalOverflow, sub_fail.err);
+
+    // 4. DECIMAL `*`: all 5 lane shapes (`d9*d9 -> DEC(18,4)` narrow, `d18*bi -> DEC(37,2)` cross-lane wide,
+    //    `d20*bi`, `bi*d20`, `d20*d20`), `10^38 * 0.0 -> DecimalOverflow` (INT128 check_38), and lazy dict overflow.
+    var p_mul: Programs = .{ .arena = aa, .parse = parse };
+    const b_mul = try bind.bind(aa, &p_mul, .{ .describe = opened1.describe }, "SELECT d9 * d9 AS narrow, d18 * bi AS cross_lane, d20 * bi AS wl, bi * d20 AS wr, d20 * d20 AS ww FROM t", .{});
+    const mul_proj = b_mul.relations[1].does.rows.project.?;
+    for (mul_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_mul.of(id).does.value, p_mul.of(id).read_meanings));
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 18, .scale = 4 } }, p_mul.of(mul_proj[0]).field.meaning);
+    try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 37, .scale = 2 } }, p_mul.of(mul_proj[1]).field.meaning);
+    try t.expectEqual(C.Lane.wide, p_mul.of(mul_proj[1]).field.meaning.lane());
+
+    const ev_mul = p_mul.evaluator();
+    try t.expectEqual(@as(i64, 125 * 125), (try ev_mul.eval(mul_proj[0], tile, scratch)).data.int[0]);
+    try t.expectEqual(@as(i64, -50 * -50), (try ev_mul.eval(mul_proj[0], tile, scratch)).data.int[1]);
+    try t.expectEqual(@as(i128, d18_max) * @as(i128, max_i64), (try ev_mul.eval(mul_proj[1], tile, scratch)).data.wide[0]);
+    try t.expectEqual(@as(i128, 1000) * @as(i128, max_i64), (try ev_mul.eval(mul_proj[2], tile, scratch)).data.wide[0]);
+    try t.expectEqual(@as(i128, 1000) * @as(i128, max_i64), (try ev_mul.eval(mul_proj[3], tile, scratch)).data.wide[0]);
+    try t.expectEqual(@as(i128, 1000 * 1000), (try ev_mul.eval(mul_proj[4], tile, scratch)).data.wide[0]);
+
+    const opened_mul = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
+                .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 1 } }, .nullable = true },
+                .{ .name = "hi", .meaning = C.Meaning.int128, .nullable = true },
+            } };
+        }
+    };
+    var p_mul_ov: Programs = .{ .arena = aa, .parse = parse };
+    const b_mul_ov = try bind.bind(aa, &p_mul_ov, .{ .describe = opened_mul.describe }, "SELECT d38 * 2.0 AS a, hi * 0.0 AS b FROM t", .{});
+    const mul_ov_proj = b_mul_ov.relations[1].does.rows.project.?;
+    for (mul_ov_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_mul_ov.of(id).does.value, p_mul_ov.of(id).read_meanings));
+    const ten38: i128 = ten37 * 10;
+    const tile_mul_bad: C.Tile = .{
+        .len = 4,
+        .keep = &keep_ok,
+        .columns = &.{
+            .{ .valid = &valid_dirty, .data = .{ .dictionary = .{ .values = .{ .wide = &dict_vals }, .codes = &dict_codes_bad } } },
+            .{ .data = .{ .wide = &.{ ten38, 5, ten38, 0 } } }, // lane 2: 10^38 * 0.0 -> DecimalOverflow!
+        },
+    };
+    for (0..2) |i| {
+        try t.expectError(error.DecimalOverflow, p_mul_ov.evaluator().eval(mul_ov_proj[i], tile_mul_bad, scratch));
+        const fail = (try p_mul_ov.firstFailure(mul_ov_proj[i], tile_mul_bad, scratch)).?;
+        try t.expectEqual(@as(usize, 2), fail.row);
+        try t.expectEqual(error.DecimalOverflow, fail.err);
+    }
 }

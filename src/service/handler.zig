@@ -30,8 +30,8 @@ pub const PersistentPool = struct {
 
     inner: Inner = undefined,
     cache: zpq.io.meta_cache.MetaCache = undefined,
-    /// What the cache may hold of Bloom filters across warm invocations.
-    blob_budget: usize = zpq.io.meta_cache.MetaCache.default_blob_budget,
+    /// What the cache may hold of footers and Bloom filters across warm invocations.
+    cache_budget: usize = zpq.io.meta_cache.MetaCache.default_budget,
     /// Set, with a release store, once `inner` and `cache` are; read with acquire loads, so a query that finds it set
     /// on another thread's first call also sees what it publishes. Written only under `lock`.
     initialized: std.atomic.Value(bool) = .init(false),
@@ -56,14 +56,14 @@ pub const PersistentPool = struct {
     /// request field: a request that could raise its own admission limit would make the limit mean nothing here.
     max_expression_depth: ?u32 = null,
 
-    /// A sixteenth of the function's memory for warm Bloom filters (188 MB at 3008 MB), at most 256 MiB.
+    /// A sixteenth of the function's memory for warm footers and Bloom filters (188 MB at 3008 MB), at most 256 MiB.
     pub fn sized(available: usize) PersistentPool {
-        return .{ .blob_budget = @min(256 << 20, available / 16) };
+        return .{ .cache_budget = @min(256 << 20, available / 16) };
     }
 
-    /// A query's default `max_memory`: what the warm filters, which outlive it, may leave of `available`.
+    /// A query's default `max_memory`: what the warm cache, which outlives it, may leave of `available`.
     pub fn queryMemory(self: *const PersistentPool, available: usize) usize {
-        return available -| self.blob_budget;
+        return available -| self.cache_budget;
     }
 
     pub fn ensureForBucket(
@@ -90,7 +90,7 @@ pub const PersistentPool = struct {
         if (self.initialized.load(.acquire)) return &self.inner;
         try self.inner.init(gpa);
         self.cache.init(gpa, META_CACHE_CAPACITY);
-        self.cache.blob_budget = self.blob_budget;
+        self.cache.budget = self.cache_budget;
         self.initialized.store(true, .release);
         return &self.inner;
     }
@@ -2107,8 +2107,8 @@ test "the operator's ZPQ_MAX_EXPRESSION_DEPTH sets a SQL request's depth limit, 
 test "regression: a query's default memory budget leaves room for the warm Bloom filters" {
     for ([_]usize{ 128 << 20, 1024 << 20, 3008 << 20, 10240 << 20 }) |available| {
         const pool: PersistentPool = .sized(available);
-        try std.testing.expect(pool.blob_budget > 0 and pool.blob_budget <= 256 << 20);
-        try std.testing.expectEqual(available, pool.queryMemory(available) + pool.blob_budget);
+        try std.testing.expect(pool.cache_budget > 0 and pool.cache_budget <= 256 << 20);
+        try std.testing.expectEqual(available, pool.queryMemory(available) + pool.cache_budget);
     }
 }
 

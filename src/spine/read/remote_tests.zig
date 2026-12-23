@@ -7,6 +7,7 @@ const none = @import("tiles_tests.zig").none;
 const all_pass = @import("tiles_tests.zig").all_pass;
 const drive = @import("../drive.zig");
 const query = @import("../query.zig");
+const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 
 const url = "s3://bkt/obj";
 const Fixture = struct {
@@ -431,6 +432,121 @@ test "spine read: a described S3 source opens without a request and never mixes 
     }
     try t.expectEqual(4000, n);
     try t.expectEqual(before, f.server.gets);
+}
+
+test "spine read: S3 is asked whether a file changed, not for its end again" {
+    // The end alone in one request or in two, or the whole object. What the second query asks for after that is the same.
+    const Case = struct { tail: usize, first: u32, second: u32, known: usize };
+    for ([_]Case{
+        .{ .tail = 8, .first = 2, .second = 1, .known = 1 },
+        .{ .tail = 64 << 10, .first = 1, .second = 1, .known = 1 },
+        .{ .tail = 1 << 20, .first = 1, .second = 1, .known = 0 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        var cache: MetaCache = undefined;
+        cache.init(t.allocator, 4);
+        defer cache.deinit();
+        f.transport.known = &cache;
+        f.transport.tail = case.tail;
+        const near: Dump = try .all(a, null, try read.describe(null, a, t.allocator, null, "ci/fixtures/parquet/bloom_keys.parquet"), plan(8));
+        var for_rows: [2]u32 = undefined;
+        for (&for_rows, [_]u32{ case.first, case.second }, 0..) |*rows, asked, n| {
+            const before = f.server.gets;
+            const bytes = f.server.get_bytes;
+            var endings: read.Endings = .init(t.allocator, &f.budget, read.Endings.usual);
+            defer endings.deinit();
+            const src = try read.describe(&f.transport, a, t.allocator, &endings, url);
+            try t.expectEqual(asked, f.server.gets - before);
+            if (n == 1 and case.known == 1) try t.expectEqual(bytes, f.server.get_bytes);
+            const described = f.server.gets;
+            const far: Dump = try .all(a, &f.transport, src, plan(8));
+            try t.expectEqualStrings(near.text.items, far.text.items);
+            rows.* = f.server.gets - described;
+        }
+        try t.expectEqual(for_rows[0], for_rows[1]);
+        try t.expectEqual(case.known, cache.len);
+        // A limit that has no room for what is known refuses the query, and nothing stays behind.
+        if (case.known == 1) {
+            var none_left: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = 0 });
+            try t.expectError(error.OutOfMemory, read.describe(&f.transport, a, none_left.allocator(), null, url));
+        }
+    }
+}
+
+test "spine read: what is known of an S3 file is never mixed with another version of it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var cache: MetaCache = undefined;
+    cache.init(t.allocator, 4);
+    defer cache.deinit();
+    f.transport.known = &cache;
+    const old = try read.describe(&f.transport, a, t.allocator, null, url);
+
+    // Replaced between two queries: the second reads the new file, and the third knows it.
+    const other_path = "ci/fixtures/parquet/count_certificate_plain.parquet";
+    const other = try @import("../../local_fs.zig").readFile(a, other_path);
+    try f.server.serveBytes("obj", other);
+    const local = try read.describe(null, a, t.allocator, null, other_path);
+    for ([_]u32{ 2, 1 }) |asked| {
+        const before = f.server.gets;
+        const new = try read.describe(&f.transport, a, t.allocator, null, url);
+        try t.expectEqual(asked, f.server.gets - before);
+        try t.expect(!std.mem.eql(u8, old.versions[0], new.versions[0]));
+        try t.expectEqual(local.schema.len, new.schema.len);
+        for (local.schema, new.schema) |x, y| try t.expectEqualStrings(x.name, y.name);
+    }
+    try t.expectEqual(1, cache.len);
+
+    // Replaced between the answer that nothing changed and the first rows.
+    try f.server.serveBytes("obj", f.bytes);
+    _ = try read.describe(&f.transport, a, t.allocator, null, url);
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    try f.server.serveBytes("obj", f.bytes[1..]);
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, plan(8), 1, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0));
+    try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
+
+    // Some stores send a changed object whole. A large one isn't read through, and a small one replaces what was known.
+    f.server.lock();
+    f.server.changed_comes_whole = true;
+    f.server.unlock();
+    f.transport.tail = 64 << 10;
+    const large = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/census_widefilter.parquet");
+    const small = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/dict_index_ok.parquet");
+    for ([_]struct { bytes: []const u8, first: u32, again: u32, known: usize }{
+        .{ .bytes = large, .first = 2, .again = 1, .known = 1 },
+        .{ .bytes = small, .first = 2, .again = 1, .known = 0 },
+        .{ .bytes = f.bytes, .first = 1, .again = 1, .known = 1 },
+    }) |case| {
+        try f.server.serveBytes("obj", case.bytes);
+        for ([_]u32{ case.first, case.again }) |asked| {
+            const before = f.server.gets;
+            const new = try read.describe(&f.transport, a, t.allocator, null, url);
+            try t.expectEqual(asked, f.server.gets - before);
+            try t.expectEqual(case.bytes.len, @import("snapshot.zig").file(new, 0).?.len);
+        }
+        try t.expectEqual(case.known, cache.len);
+    }
+
+    // The same name at another endpoint is another file, even if its version looks the same.
+    var elsewhere: Fixture = undefined;
+    try elsewhere.start();
+    defer elsewhere.deinit();
+    elsewhere.transport.known = &cache;
+    _ = try read.describe(&elsewhere.transport, a, t.allocator, null, url);
+    try t.expectEqual(2, elsewhere.server.gets);
+    try t.expectEqual(2, cache.len);
 }
 
 /// Every value of a source as text, one line per row, read by one worker. Also how many tiles it took.

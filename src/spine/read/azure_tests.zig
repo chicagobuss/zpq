@@ -396,6 +396,35 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
     try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
 }
 
+test "spine azure: a file that didn't change takes one HEAD, and a replaced one is read anew" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var cache: @import("../../io/meta_cache.zig").MetaCache = undefined;
+    cache.init(t.allocator, 4);
+    defer cache.deinit();
+    f.transport.known = &cache;
+    const other = try fs.readFile(a, "ci/fixtures/parquet/count_certificate_plain.parquet");
+    for ([_]struct { new: ?[]const u8 = null, gets: u32 }{
+        .{ .gets = 2 }, .{ .gets = 0 }, .{ .new = other, .gets = 2 }, .{ .gets = 0 },
+    }) |case| {
+        if (case.new) |bytes| try f.server.putBlob("ctr", "obj", bytes, null);
+        const heads = f.server.heads;
+        const gets = f.server.gets;
+        const src = try read.describe(&f.transport, a, t.allocator, null, az_url);
+        try t.expectEqual(@as(u32, 1), f.server.heads - heads);
+        try t.expectEqual(case.gets, f.server.gets - gets);
+        const len = f.server.gets;
+        _ = try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}, null);
+        try t.expectEqual(@as(u32, 1), f.server.gets - len); // without `endings` the footer is asked for again
+    }
+    try t.expectEqual(@as(usize, 1), cache.len);
+}
+
 test "spine azure: tail read, small object kept whole (< t.tail), and empty blob" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
 

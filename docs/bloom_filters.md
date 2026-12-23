@@ -67,8 +67,8 @@ the medium moves in that time, the requests in flight at once, and the longest r
   row-group-major run, reads a first wave of at most eight row groups and stops when they prune fewer than a quarter;
   what follows is window-sized. Dictionaries keep the first-wave rule either way.
 - Whole filters are kept in the warm Lambda's metadata cache under the object's ETag, revalidated with the footer. The
-  cache may hold a sixteenth of the function's memory, at most 256 MiB, and a query's default `max_memory` is what it
-  leaves.
+  cache may hold a sixteenth of the function's memory for filters and footers together, at most 256 MiB, and a query's
+  default `max_memory` is what it leaves.
 
 Dictionaries are read only for chunks without a filter, in row groups still kept, through the same source and the
 same first-wave rule (on a mapping the wave bounds decode time instead). Where a filter says "maybe", the literal is

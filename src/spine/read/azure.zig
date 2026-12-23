@@ -146,23 +146,30 @@ pub const Object = struct {
                 }
                 return .from(resp);
             },
-            .last => |n| {
-                if (n == 0) return error.BadRange;
-                const head = try o.headProperties(a, version);
-                if (head.len == 0) return .{
-                    .bytes = if (into) |buf| buf[0..0] else &.{},
-                    .start = 0,
-                    .total = 0,
-                    .version = head.version,
-                };
-                const take = @min(n, head.len);
-                const span_into = if (into) |buf| blk: {
-                    if (buf.len < take) return error.BadRange;
-                    break :blk buf[0..take];
-                } else null;
-                return o.get(a, .{ .span = .{ .start = head.len - take, .len = take } }, head.version, span_into);
-            },
+            .last => |n| return o.last(a, n, try o.headProperties(a, version), into),
         }
+    }
+
+    /// The last `n` bytes, or null if the blob is still at `version`. That takes the one request that says how long it is.
+    pub fn newer(o: Object, a: A, n: usize, version: []const u8) !?store.Part {
+        const head = try o.headProperties(a, null);
+        return if (std.mem.eql(u8, head.version, version)) null else try o.last(a, n, head, null);
+    }
+
+    fn last(o: Object, a: A, n: usize, head: HeadInfo, into: ?[]u8) !store.Part {
+        if (n == 0) return error.BadRange;
+        if (head.len == 0) return .{
+            .bytes = if (into) |buf| buf[0..0] else &.{},
+            .start = 0,
+            .total = 0,
+            .version = head.version,
+        };
+        const take = @min(n, head.len);
+        const span_into = if (into) |buf| blk: {
+            if (buf.len < take) return error.BadRange;
+            break :blk buf[0..take];
+        } else null;
+        return o.get(a, .{ .span = .{ .start = head.len - take, .len = take } }, head.version, span_into);
     }
 
     /// Match the CLI's single star in the last part of the name, returning an `Address` per blob whose `public` face

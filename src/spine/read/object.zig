@@ -12,6 +12,7 @@ const azure = @import("azure.zig");
 const io_s3 = @import("../../io/s3.zig");
 const http = @import("../../io/http.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 const Endings = @import("endings.zig").Endings;
 const A = std.mem.Allocator;
 
@@ -32,6 +33,9 @@ pub const Transport = struct {
     /// How much of the files' ends a query keeps at most while nobody needs the memory. With none, nothing is asked for
     /// ahead of time either.
     room: usize = Endings.usual,
+    /// The ends of objects that earlier queries read, of somebody who runs many. The store is asked whether an object is
+    /// still at that version before any of it is used. Who has it frees it after the last query.
+    known: ?*MetaCache = null,
     lock: std.Io.Mutex = .init,
     pool: ?*Pool = null,
     arena: ?std.heap.ArenaAllocator = null,
@@ -173,13 +177,29 @@ pub const End = struct {
     footer_len: usize,
 
     /// Ask for the last `t.tail` bytes of an object, and for the rest of its footer if that is longer. With `expected`,
-    /// any other version is SourceChanged, from the first request on.
+    /// any other version is SourceChanged, from the first request on. Without, what an earlier query read will do if
+    /// the object is still the same.
     pub fn fetch(t: *Transport, a: A, addr: Address, expected: ?[]const u8) !End {
         const store: Store = try .open(t, addr);
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
-        const part = switch (store) {
-            inline else => |o| try o.get(arena.allocator(), .{ .last = @max(8, t.tail) }, expected, null),
+        var names: std.heap.ArenaAllocator = .init(a);
+        defer names.deinit();
+        const memory: ?Memory = if (t.known) |cache| try .of(cache, t.io, names.allocator(), store) else null;
+        const before = if (expected != null) null else if (memory) |m| try m.recall(a) else null;
+        const last = @max(8, t.tail);
+        const part = if (before) |end| changed: {
+            errdefer end.deinit();
+            const now = switch (store) {
+                inline else => |o| try o.newer(arena.allocator(), last, end.version),
+            } orelse {
+                memory.?.cache.noteRevalidated(t.io);
+                return end;
+            };
+            end.deinit();
+            break :changed now;
+        } else switch (store) {
+            inline else => |o| try o.get(arena.allocator(), .{ .last = last }, expected, null),
         };
         const total = part.total;
         if (total < 12) return error.TooSmall;
@@ -204,7 +224,10 @@ pub const End = struct {
             const obj: Object = .{ .store = store, .version = version, .len = total };
             _ = try obj.fetch(arena.allocator(), total - size, bytes[0..missing]);
         }
-        return .{ .a = a, .block = block, .version = version, .bytes = bytes, .start = total - size, .footer_len = n };
+        const start = total - size;
+        const end: End = .{ .a = a, .block = block, .version = version, .bytes = bytes, .start = start, .footer_len = n };
+        if (memory) |m| m.remember(end);
+        return end;
     }
 
     /// Ask for the footer once more, now that its length is known. It goes straight to its place.
@@ -236,6 +259,48 @@ pub const End = struct {
     /// The whole object's length.
     pub fn len(e: End) usize {
         return e.start + e.bytes.len;
+    }
+};
+
+/// What earlier queries left of one object's end.
+const Memory = struct {
+    cache: *MetaCache,
+    io: std.Io,
+    scope: []const u8,
+    key: []const u8,
+
+    /// The object under a name that no other has which this process can reach, and that has no secret in it. The host is
+    /// part of it: the environment can name another endpoint for every query.
+    fn of(cache: *MetaCache, on: std.Io, a: A, store: Store) !Memory {
+        switch (store) {
+            inline else => |o| {
+                const url = try o.url.decode(a);
+                const host = try io_s3.hostFor(a, o.credentials, url.bucket);
+                var bucket: [512]u8 = undefined;
+                const scope = try std.fmt.allocPrint(a, "{s}/{s}", .{ host, url.cacheBucket(&bucket) });
+                return .{ .cache = cache, .io = on, .scope = scope, .key = url.key };
+            },
+        }
+    }
+
+    fn recall(m: Memory, a: A) !?End {
+        const own = try m.cache.copy(m.io, m.scope, m.key, a) orelse return null;
+        const bytes = own.block[own.etag_len..];
+        return .{
+            .a = a,
+            .block = own.block,
+            .version = own.block[0..own.etag_len],
+            .bytes = bytes,
+            .start = own.total_size - bytes.len,
+            .footer_len = std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little),
+        };
+    }
+
+    /// An end that finds no room is not kept. Nor is that of an object that came whole: asking for it again takes one
+    /// request, but asking whether it changed takes one and then another for its rows.
+    fn remember(m: Memory, end: End) void {
+        if (end.start == 0) return m.cache.invalidate(m.io, m.scope, m.key);
+        m.cache.put(m.io, m.scope, m.key, end.version, end.len(), end.start, end.bytes) catch {};
     }
 };
 

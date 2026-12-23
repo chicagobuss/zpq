@@ -56,6 +56,8 @@ pub const FakeS3 = struct {
     gets_allowed: ?u32 = null,
     gets: u32 = 0,
     ignore_if_match: bool = false,
+    /// Answer an If-None-Match for a version that is no longer there with the whole object (200), whatever the Range.
+    changed_comes_whole: bool = false,
     reject_if_match: ?u16 = null,
     get_etag: enum { always, omit, omit_conditional, weak_range } = .always,
     /// Object byte ranges served by GETs, for metadata-only and range-planning assertions.
@@ -518,7 +520,13 @@ pub const FakeS3 = struct {
                 const quoted = try std.fmt.allocPrint(a, "\"{s}\"", .{o.etag});
                 if (!std.mem.eql(u8, tag, quoted)) return self.reply(fd, lose, 412, "", "", null);
             };
-            const range = header(head, "Range");
+            const known = header(head, "If-None-Match");
+            if (known) |tag| {
+                const quoted = try std.fmt.allocPrint(a, "\"{s}\"", .{o.etag});
+                const same = try std.fmt.allocPrint(a, "ETag: {s}\r\n", .{quoted});
+                if (std.mem.eql(u8, tag, quoted)) return self.reply(fd, lose, 304, same, "", null);
+            }
+            const range = if (known != null and self.changed_comes_whole) null else header(head, "Range");
             const weak = self.get_etag == .weak_range and if (range) |r| std.mem.startsWith(u8, r, "bytes=") and
                 !std.mem.startsWith(u8, r, "bytes=-") else false;
             const etag_header = if (self.get_etag != .omit and !(self.get_etag == .omit_conditional and if_match != null))

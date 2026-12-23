@@ -46,6 +46,23 @@ pub const Object = struct {
         return .from(resp);
     }
 
+    /// The last `n` bytes, or null if the object is still at `version`. For one that changed some stores send the range
+    /// (206), and others the whole object, as if no range had been asked for (200). A large one is refused as soon as
+    /// its length is known, and the connection is closed. Then the end is asked for by itself.
+    pub fn newer(o: Object, a: A, n: usize, version: []const u8) !?store.Part {
+        const ask: s3.GetOpts = .{ .range = .suffix(n), .if_none_match = version };
+        const answer = s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, ask) catch |err| switch (err) {
+            error.BodyTooLarge => null,
+            else => return err,
+        };
+        if (answer) |resp| switch (resp.status) {
+            304 => return null,
+            200 => {},
+            else => return try .from(resp),
+        };
+        return try o.get(a, .{ .last = n }, null, null);
+    }
+
     /// Match the CLI's single star in the last part of the name.
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const store.Address {
         const star = std.mem.indexOfScalar(u8, path, '*') orelse {

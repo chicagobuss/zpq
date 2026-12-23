@@ -10,6 +10,7 @@ const spawn = @import("../core/spawn.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const fs = @import("../local_fs.zig");
 const FakeS3 = @import("../io/fake_s3.zig").FakeS3;
+const MetaCache = @import("../io/meta_cache.zig").MetaCache;
 const test_skip = @import("../test_skip.zig");
 const t = std.testing;
 
@@ -237,31 +238,51 @@ test "ahead: what is kept of the files never costs a query its memory" {
     const data = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
     try w.add(try std.mem.concat(a, u8, &.{ data, out.bytes(), &len, "PAR1" }));
 
-    const usual = w.transport.room;
-    // Rows that can't be taken back go straight to the attempt that needs least.
-    for (cases) |case| for ([_]c.Sink.Mode{ .resumable, .irreversible }) |mode| {
-        // The least that is enough if nothing is kept.
-        w.transport.room = 0;
-        var too_little: usize = 0;
-        var enough: usize = 64 << 20;
-        const want = try w.run(true, case[0], case[1], enough, mode);
-        try t.expectEqual(null, want.failed);
-        while (enough - too_little > 1) {
-            const middle = too_little + (enough - too_little) / 2;
-            const ran = try w.run(true, case[0], case[1], middle, mode);
-            if (ran.failed) |err| {
-                try t.expect(err == error.ExceededMemoryBudget);
-                too_little = middle;
-            } else enough = middle;
-        }
-        w.transport.room = usual;
-        errdefer std.debug.print("{s} {s}, {t}: {d}\n", .{ case[0], case[1], mode, enough });
-        const less = try w.run(true, case[0], case[1], too_little, mode);
-        try t.expect(less.failed.? == error.ExceededMemoryBudget);
-        for ([_]usize{ 0, 1, 1 << 10, 40 << 10, 200 << 10, 1 << 20, 5 << 20 }) |more| {
-            const ran = try w.run(true, case[0], case[1], enough + more, mode);
-            try t.expectEqual(null, ran.failed);
-            try t.expectEqualStrings(want.text, ran.text);
-        }
-    };
+    const usual = .{ w.transport.room, w.transport.tail };
+    var cache: MetaCache = undefined;
+    cache.init(t.allocator, 100);
+    defer cache.deinit();
+    // Usually small files come whole. With less asked for at first, all of them are among what earlier queries knew.
+    for ([_]usize{ usual[1], 6 << 10 }) |tail|
+        // Rows that can't be taken back go straight to the attempt that needs least.
+        for (cases) |case| for ([_]c.Sink.Mode{ .resumable, .irreversible }) |mode| {
+            w.transport.tail = tail;
+            // The least that is enough if nothing is kept.
+            w.transport.room = 0;
+            w.transport.known = null;
+            var too_little: usize = 0;
+            var enough: usize = 64 << 20;
+            const want = try w.run(true, case[0], case[1], enough, mode);
+            try t.expectEqual(null, want.failed);
+            while (enough - too_little > 1) {
+                const middle = too_little + (enough - too_little) / 2;
+                const ran = try w.run(true, case[0], case[1], middle, mode);
+                if (ran.failed) |err| {
+                    try t.expect(err == error.ExceededMemoryBudget);
+                    too_little = middle;
+                } else enough = middle;
+            }
+            w.transport.room = usual[0];
+            for ([_]?*MetaCache{ null, &cache }) |known| {
+                w.transport.known = known;
+                errdefer std.debug.print("{s} {s}, {t}, {d} at first, known {}: {d}\n", .{ case[0], case[1], mode, tail, known != null, enough });
+                if (known) |all| {
+                    _ = try w.run(true, case[0], case[1], null, mode);
+                    try t.expectEqual(@as(usize, if (tail == usual[1]) 1 else w.files), all.len);
+                } else {
+                    const less = try w.run(true, case[0], case[1], too_little, mode);
+                    try t.expect(less.failed.? == error.ExceededMemoryBudget);
+                }
+                for ([_]usize{ 0, 1, 1 << 10, 40 << 10, 200 << 10, 1 << 20, 5 << 20 }) |more| {
+                    const ran = try w.run(true, case[0], case[1], enough + more, mode);
+                    try t.expectEqual(null, ran.failed);
+                    try t.expectEqualStrings(want.text, ran.text);
+                }
+                // Short of memory it may end either way, but it ends.
+                for (1..9) |part| {
+                    const ran = try w.run(true, case[0], case[1], enough / 9 * part, mode);
+                    if (ran.failed) |err| try t.expect(err == error.ExceededMemoryBudget) else try t.expectEqualStrings(want.text, ran.text);
+                }
+            }
+        };
 }

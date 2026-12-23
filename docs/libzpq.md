@@ -234,7 +234,7 @@ Aggregation state, DISTINCT sets and string arenas draw from this budget. Leave 
 `memory.max` for a hard ceiling. The context's reservation ceiling is not a process memory limit.
 
 Outside the ceiling altogether:
-- the footer cache, and warm Bloom filters up to a sixteenth of the ceiling (at most 256 MiB), both held by the
+- the footer cache and warm Bloom filters, together up to a sixteenth of the ceiling (at most 256 MiB), held by the
   context until `zpq_close`;
 - local inputs, which are memory-mapped: their pages count in the process's resident memory (and in a cgroup's
   memory use) while a query reads them, as page cache the kernel can reclaim.

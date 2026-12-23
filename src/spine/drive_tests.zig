@@ -137,7 +137,14 @@ const Disk = struct {
         std.debug.assert(std.mem.eql(u8, source.name, sources[plan.source.index()].name));
         const closed = try lease.allocator.alloc(bool, file.len);
         @memset(closed, false);
-        input.* = .{ .disk = disk, .file = file, .lease = lease, .lanes = lanes, .done = closed };
+        input.* = .{
+            .disk = disk,
+            .file = file,
+            .lease = lease,
+            .lanes = lanes,
+            .done = closed,
+            .columns = plan.columns.len,
+        };
         const vtable = if (plan.window.jobs > 0) &with_pump else &without;
         return .{ .ctx = input, .vtable = vtable, .promising = disk.promising };
     }
@@ -164,6 +171,8 @@ const Input = struct {
     lanes: []Lane,
     lock: std.Io.Mutex = .init,
     done: []bool, // by segment, under the lock
+    /// How many columns are read: the only one, or none.
+    columns: usize,
     over: std.atomic.Value(bool) = .init(false),
 
     const Lane = struct {
@@ -235,7 +244,8 @@ const Input = struct {
                 @memcpy(lane.buffer[0..rows.len], rows);
                 defer lane.row += rows.len;
                 lane.column = .{.{ .data = .{ .int = lane.buffer[0..rows.len] } }};
-                return .{ .offer = .{ .tile = .{ .columns = &lane.column, .len = rows.len, .first = lane.row } } };
+                const columns = lane.column[0..in.columns];
+                return .{ .offer = .{ .tile = .{ .columns = columns, .len = rows.len, .first = lane.row } } };
             },
         }
     }
@@ -1193,17 +1203,38 @@ test "a phase has as many workers as its files or what it reads of an earlier ph
     };
 }
 
-test "all sets of a GROUP BY see the same rows, although their source has changed since they were read" {
+/// Reads what a query over the table `a` answers from `disk`, planned as every query is.
+fn answer(disk: *Disk, out: *Out, version: *const [1][]const u8, sql: []const u8, workers: usize) !void {
     const lp = @import("liteparser_c");
     const bind = @import("meaning/bind.zig");
     const choose = @import("choose.zig");
     const Programs = @import("meaning/programs.zig").Programs;
     const Opened = struct {
         fn describe(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!c.Source {
-            const version: *const [1][]const u8 = @ptrCast(@alignCast(ctx.?));
-            return .{ .name = sources[0].name, .schema = schema, .versions = version, .replayable = true };
+            const versions: *const [1][]const u8 = @ptrCast(@alignCast(ctx.?));
+            return .{ .name = sources[0].name, .schema = schema, .versions = versions, .replayable = true };
         }
     };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const catalog: bind.Catalog = .{ .ctx = @constCast(version), .describe = Opened.describe };
+    const written = try bind.bind(a, &programs, catalog, sql, .{});
+    const plan = try choose.choose(a, &written, &programs, .{ .workers = workers, .all_workers = true });
+    var r: c.Run = .{ .plan = &plan };
+    const host: drive.Host = .{
+        .allocator = std.testing.allocator,
+        .open = Disk.open,
+        .transport = disk,
+        .start = @import("work.zig").start,
+    };
+    try drive.run(host, &r, out.sink());
+}
+
+test "all sets of a GROUP BY see the same rows, although their source has changed since they were read" {
     const later: File = &.{&.{rowsOf(&.{ 100, 101, 102 })}};
     const Case = struct { version: [1][]const u8, opened: u32, want: []const i64 };
     for ([_]Case{
@@ -1217,28 +1248,30 @@ test "all sets of a GROUP BY see the same rows, although their source has change
         "WITH x AS (SELECT * FROM a) SELECT max(n) AS n FROM x GROUP BY GROUPING SETS ((n % 2), (n % 3))",
     }) |sql| for (each_worker_count) |workers| {
         errdefer std.debug.print("{s}, version '{s}', {d} workers\n", .{ sql, case.version[0], workers });
-        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
-        defer lp.arena_destroy(parse);
-        var programs: Programs = .{ .arena = a, .parse = parse };
-        const catalog: bind.Catalog = .{ .ctx = @constCast(&case.version), .describe = Opened.describe };
-        const written = try bind.bind(a, &programs, catalog, sql, .{});
-        const plan = try choose.choose(a, &written, &programs, .{ .workers = workers, .all_workers = true });
         var disk: Disk = .{ .files = &.{numbers}, .changed = &.{later} };
         var out: Out = .{};
         defer out.rows.deinit(std.testing.allocator);
-        var r: c.Run = .{ .plan = &plan };
-        const host: drive.Host = .{
-            .allocator = std.testing.allocator,
-            .open = Disk.open,
-            .transport = &disk,
-            .start = @import("work.zig").start,
-        };
-        try drive.run(host, &r, out.sink());
+        try answer(&disk, &out, &case.version, sql, workers);
         try std.testing.expectEqualSlices(i64, case.want, out.rows.items);
         try std.testing.expectEqual(case.opened, disk.opened.load(.monotonic));
+    };
+}
+
+test "every empty set of a GROUP BY is one row, with or without a function over all rows" {
+    const Case = struct { []const u8, []const i64 };
+    for ([_]Case{
+        .{ "SELECT max(n) AS n FROM a GROUP BY GROUPING SETS ((), ())", &.{ 12, 12 } },
+        .{ "SELECT CAST(7 AS BIGINT) AS n FROM a GROUP BY GROUPING SETS ((), ())", &.{ 7, 7 } },
+        .{ "SELECT CAST(7 AS BIGINT) AS n FROM a WHERE n > 100 GROUP BY GROUPING SETS ((), ())", &.{ 7, 7 } },
+        .{ "SELECT count(*) AS n FROM a WHERE n > 100 GROUP BY GROUPING SETS ((), ())", &.{ 0, 0 } },
+        .{ "SELECT count(*) AS n FROM a GROUP BY GROUPING SETS ((), (n % 2), ())", &.{ 12, 6, 6, 12 } },
+    }) |case| for (each_worker_count) |workers| {
+        errdefer std.debug.print("{s}, {d} workers\n", .{ case[0], workers });
+        var disk: Disk = .{ .files = &.{numbers} };
+        var out: Out = .{};
+        defer out.rows.deinit(std.testing.allocator);
+        try answer(&disk, &out, &.{"1"}, case[0], workers);
+        try std.testing.expectEqualSlices(i64, case[1], out.rows.items);
     };
 }
 

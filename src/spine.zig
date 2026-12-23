@@ -8,9 +8,13 @@ pub const work = struct {
     pub const join = @import("spine/work/join.zig");
     pub const sort = @import("spine/work/sort.zig");
 };
+pub const output = struct {
+    pub const jsonl = @import("spine/output/jsonl.zig");
+};
 
 test {
     std.testing.refAllDecls(work);
+    std.testing.refAllDecls(output);
     _ = drive;
 }
 

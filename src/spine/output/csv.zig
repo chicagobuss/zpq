@@ -10,7 +10,6 @@ const cells = @import("cells.zig");
 const text = @import("text.zig");
 
 pub const Sink = text.Sink(Format);
-pub const Stdout = text.Stdout(Format);
 
 const Format = struct {
     pub const name = "csv";

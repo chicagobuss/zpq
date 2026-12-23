@@ -121,7 +121,7 @@ pub const Query = struct {
         const arena = q.arena.allocator();
         // What is given back before planning goes on counts too while it is there.
         const brief = q.charged.allocator();
-        var files: Files = .{ .transport = q.transport, .brief = brief };
+        var files: Files = .{ .transport = q.transport, .brief = brief, .diag = q.programs.diag };
         switch (source) {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
@@ -146,7 +146,7 @@ pub const Query = struct {
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
             },
         }
-        q.bound.sources = try learned(arena, brief, q.transport, &q.bound);
+        q.bound.sources = try learned(arena, brief, q.transport, &q.bound, q.programs.diag);
         q.bound = try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
@@ -173,6 +173,7 @@ pub const Query = struct {
     const Files = struct {
         transport: ?*Transport,
         brief: std.mem.Allocator,
+        diag: ?*Diag,
         /// Command-line flags name several files for the one table there is. Null if a table's name is its file.
         inputs: ?[]const []const u8 = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
@@ -184,8 +185,7 @@ pub const Query = struct {
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name);
-            if (files.inputs) |all| return read.describeMany(files.transport, arena, files.brief, all);
-            return read.describe(files.transport, arena, files.brief, name);
+            return read.describeMany(files.transport, arena, files.brief, files.inputs orelse &.{name}, files.diag);
         }
         fn isCsv(_: ?*anyopaque, src: c.Source) bool {
             return read.isCsv(src);
@@ -198,13 +198,14 @@ pub const Query = struct {
         allocator: std.mem.Allocator,
         transport: ?*Transport,
         bound: *const c.Bound,
+        diag: ?*Diag,
     ) ![]const c.Source {
         const all = try arena.dupe(c.Source, bound.sources);
         for (all, 0..) |*source, id| {
             var columns: std.ArrayList(c.ColumnId) = .empty;
             for (bound.relations) |relation| if (relation.does == .source and relation.does.source.id.index() == id)
                 for (relation.does.source.columns) |slot| try columns.append(arena, slot.column);
-            source.* = try read.learn(transport, arena, allocator, source.*, columns.items);
+            source.* = try read.learn(transport, arena, allocator, source.*, columns.items, diag);
         }
         return all;
     }
@@ -289,9 +290,26 @@ pub const Query = struct {
                 .requested = at.requested,
                 .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
-            } });
+            } }) else if (state.failed) |failed| q.locate(err, failed.source, failed.at);
             return err;
         };
         return state.attempt;
+    }
+
+    /// Tell the frontend which file couldn't be read, and where in it a page is damaged.
+    fn locate(q: *const Query, err: anyerror, id: c.SourceId, at: c.Place) void {
+        const diag = q.programs.diag orelse return;
+        const source = &q.bound.sources[id.index()];
+        diag.keepInput(if (source.paths.len == 0) source.name else source.paths[at.file], err);
+        const row_group = at.row_group orelse return;
+        const column = at.column orelse return;
+        diag.detail = .{ .decode = .{
+            .input = diag.input.?,
+            .row_group = row_group,
+            .column = .of(source.schema[column.index()].name),
+            .page = at.page,
+            .encoding = if (at.encoding) |n| @fromBackingInt(@intCast(n)) else null,
+            .value = at.value,
+        } };
     }
 };

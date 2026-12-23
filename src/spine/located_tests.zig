@@ -1,0 +1,156 @@
+//! What an error says of the file that it is about, for whoever has to find out which of a thousand it was.
+const std = @import("std");
+const t = std.testing;
+const query = @import("query.zig");
+const metadata = @import("../core/parquet/metadata.zig");
+const schema = @import("../core/schema.zig");
+const thrift = @import("../core/thrift.zig");
+const Diag = @import("../core/diag.zig").Diag;
+const Settings = @import("choose.zig").Settings;
+
+const io = std.Io.Threaded.global_single_threaded.io();
+const fixture = "ci/fixtures/parquet/full_match.parquet";
+
+/// What a query writes. If it fails, `diag` says why.
+fn answer(a: std.mem.Allocator, sql: []const u8, settings: Settings, diag: *Diag) ![]const u8 {
+    var q: query.Query = undefined;
+    try q.initSource(t.allocator, .{ .sql = sql }, null, settings, null, diag);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return out.written();
+}
+
+/// A folder with two files alike. In the second, the one data page of column `column` in row group `group` is damaged.
+const Folder = struct {
+    tmp: t.TmpDir,
+    path: []const u8,
+
+    fn init(a: std.mem.Allocator, group: usize, column: usize) !Folder {
+        var tmp = t.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, fixture, a, .unlimited);
+        try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = bytes });
+        const meta = try metadata.open(a, bytes);
+        const page = bytes[@intCast(meta.row_groups.items[group].columns.items[column].meta_data.?.data_page_offset)..];
+        var header: thrift.Reader = .init(page);
+        const size = (try schema.PageHeader.read(&header)).compressed_page_size;
+        @memset(page[header.pos..][0..@intCast(size)], 0xff);
+        try tmp.dir.writeFile(io, .{ .sub_path = "b.parquet", .data = bytes });
+        return .{ .tmp = tmp, .path = try tmp.dir.realPathFileAlloc(io, ".", a) };
+    }
+};
+
+test "spine errors: a damaged page is named by its file, row group, column and page, whoever comes to it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Column `x` is the fourth of ts, b, s, x, n and u. Its page 0 is the dictionary.
+    var folder: Folder = try .init(a, 5, 3);
+    defer folder.tmp.cleanup();
+    const damaged = try std.fs.path.join(a, &.{ folder.path, "b.parquet" });
+    for ([_][]const u8{
+        "SELECT x FROM $",
+        "SELECT u, x, ts FROM $",
+        "SELECT ts, n FROM $ WHERE x > 5",
+        "SELECT sum(x) AS s, max(n) AS n FROM $",
+        "SELECT x, count(*) AS n FROM $ GROUP BY x",
+        "SELECT s, sum(x) AS x FROM $ GROUP BY s ORDER BY s",
+        // The best row groups are read first.
+        "SELECT ts, x FROM $ ORDER BY ts DESC LIMIT 900",
+        "SELECT sum(r.x) AS x FROM (SELECT DISTINCT b AS k FROM $) l JOIN $ r ON l.k = r.b",
+    }) |words| for ([_]usize{ 1, 8 }) |workers| for ([_]?usize{ null, 64 << 20 }) |memory| {
+        const files = try std.fmt.allocPrint(a, "'{s}/*.parquet'", .{folder.path});
+        const sql = try std.mem.replaceOwned(u8, a, words, "$", files);
+        var diag: Diag = .{};
+        errdefer std.debug.print("{s}, {d} workers: {any}\n", .{ words, workers, diag.detail });
+        const settings: Settings = .{ .workers = workers, .all_workers = true, .memory = memory };
+        try t.expectError(error.DecompressionFailed, answer(a, sql, settings, &diag));
+        try t.expectEqualStrings(damaged, diag.input.?);
+        const at = diag.detail.decode;
+        try t.expectEqualStrings(damaged, at.input);
+        try t.expectEqual(5, at.row_group);
+        try t.expectEqualStrings("x", at.column.get());
+        try t.expectEqual(1, at.page);
+    };
+}
+
+test "spine errors: what nobody needs leaves no trace, whatever is the matter with it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var folder: Folder = try .init(a, 0, 3);
+    defer folder.tmp.cleanup();
+    for ([_]struct { []const u8, usize }{
+        // The first file alone has 1600 rows, and other workers are in the second one by then.
+        .{ "SELECT x FROM $ LIMIT 1500", 1500 },
+        .{ "SELECT ts FROM $ WHERE x IS NOT NULL LIMIT 1", 1 },
+        // Its damaged row group has only smaller values.
+        .{ "SELECT ts, x FROM $ ORDER BY ts DESC LIMIT 20", 20 },
+        .{ "SELECT x FROM $ WHERE ts > 1000 LIMIT 5000", 1198 },
+    }) |case| for ([_]usize{ 1, 8 }) |workers| {
+        const files = try std.fmt.allocPrint(a, "'{s}/*.parquet'", .{folder.path});
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "$", files);
+        errdefer std.debug.print("{s}, {d} workers\n", .{ case[0], workers });
+        var diag: Diag = .{};
+        const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, &diag);
+        try t.expectEqual(case[1], std.mem.countScalar(u8, got, '\n'));
+        try t.expect(diag.input == null and diag.detail == .none);
+    };
+}
+
+test "spine errors: an error of a step after the reader says nothing of a file" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]usize{ 1, 8 }) |workers| {
+        var diag: Diag = .{};
+        const sql = "SELECT CAST(s AS BIGINT) AS i FROM '" ++ fixture ++ "'";
+        const settings: Settings = .{ .workers = workers, .all_workers = true };
+        if (answer(arena.allocator(), sql, settings, &diag)) |_| return error.TestUnexpectedResult else |_| {}
+        try t.expect(diag.input == null and diag.detail != .decode);
+    }
+}
+
+test "spine errors: a file that can't be opened or isn't one is named, and so is a pattern without files" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "empty.parquet", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "short.parquet", .data = "PAR1" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "text.parquet", .data = "What is this? It has no footer." });
+    const good = try std.Io.Dir.cwd().readFileAlloc(io, fixture, a, .unlimited);
+    try tmp.dir.writeFile(io, .{ .sub_path = "0.parquet", .data = good });
+    // Its footer begins with something else.
+    @memset(good[good.len - 8 - std.mem.readInt(u32, good[good.len - 8 ..][0..4], .little) ..][0..16], 0xff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "footer.parquet", .data = good });
+    for ([_]struct { []const u8, []const u8, anyerror, ?anyerror }{
+        .{ "none.parquet", "none.parquet", error.OpenFailed, error.FileNotFound },
+        .{ "none*.parquet", "none*.parquet", error.NoFiles, null },
+        .{ "empty.parquet", "empty.parquet", error.EmptyFile, error.EmptyFile },
+        .{ "short.parquet", "short.parquet", error.NotParquet, error.TooSmall },
+        .{ "text.parquet", "text.parquet", error.NotParquet, error.BadMagic },
+        .{ "footer.parquet", "footer.parquet", error.NotParquet, null },
+        // The first that is no good, among others.
+        .{ "*.parquet", "empty.parquet", error.EmptyFile, error.EmptyFile },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var diag: Diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/{s}'", .{ dir, case[0] });
+        try t.expectError(case[2], answer(a, sql, .{}, &diag));
+        try t.expectEqualStrings(try std.fs.path.join(a, &.{ dir, case[1] }), diag.input.?);
+        if (case[3]) |cause| try t.expectEqual(cause, diag.cause.?);
+    }
+}
+
+test "spine errors: a long name is cut off, and one with a signature loses it" {
+    var diag: Diag = .{};
+    const long: [5000]u8 = @splat('n');
+    Diag.keepInput(&diag, &long, null);
+    try t.expectEqualStrings(long[0..1024], diag.input.?);
+    Diag.keepInput(&diag, "https://account.blob.core.windows.net/c/x.parquet?sig=secret", error.NoSuchKey);
+    try t.expectEqualStrings("https://account.blob.core.windows.net/c/x.parquet", diag.input.?);
+}

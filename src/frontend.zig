@@ -707,7 +707,10 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: --bloom-filter applies to written rows, not to an aggregate\n",
             .{},
         ),
-        else => diagnosticPrint("zpq query: {s}\n", .{@errorName(err)}),
+        else => if (diag.input) |in|
+            diagnosticPrint("zpq query: {s} (input file {s})\n", .{ @errorName(err), zpq.core.remote_url.stripQuery(in) })
+        else
+            diagnosticPrint("zpq query: {s}\n", .{@errorName(err)}),
     }
 }
 
@@ -718,6 +721,12 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         // QueryTooDeep: the parse printed what nests too deeply and the limit.
         error.BadArgs, error.NoMatches, error.SqlNotCompiledIn, error.RollbackFailed, error.QueryTooDeep => {},
         error.NoInputs => diagnosticPrint("zpq query: no input files specified\n", .{}),
+        error.NoFiles => if (diag.input) |pattern|
+            diagnosticPrint("zpq query: no files matched: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)})
+        else
+            diagnosticPrint("zpq query: no input files specified\n", .{}),
+        error.InputOutputSame => diagnosticPrint("zpq query: input and output must be different files\n", .{}),
+        error.OutputNotRegular => diagnosticPrint("zpq query: output must be a regular file\n", .{}),
         error.Unsigned64OutOfRange => diagnosticPrint(
             "zpq query: an unsigned 64-bit value of 2^63 or more cannot be used in\n" ++
                 "  integer arithmetic; mix in a float (e.g. `col * 1.0`) to compute in DOUBLE\n",
@@ -816,7 +825,7 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
                 "  type (corrupt file)\n",
             .{},
         ),
-        error.InputChanged => if (diag.input) |path| diagnosticPrint(
+        error.InputChanged, error.SourceChanged => if (diag.input) |path| diagnosticPrint(
             "zpq query: input '{s}' changed or its generation could not be verified while reading it\n",
             .{path},
         ) else diagnosticPrint(

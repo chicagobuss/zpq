@@ -3,6 +3,7 @@ const C = @import("../contract.zig");
 const read = @import("../read.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const metadata = @import("../../core/parquet/metadata.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const snapshot = @import("snapshot.zig");
@@ -121,7 +122,7 @@ test "spine read: columns settle as they would with every footer parsed whole" {
         }
         const want = try column_types.settle(a, metas);
         const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ folder, "*.parquet" }));
-        const known = try read.learn(null, a, t.allocator, src, &.{ .of(0), .of(1) });
+        const known = try read.learn(null, a, t.allocator, src, &.{ .of(0), .of(1) }, null);
         for (want, 0..) |*meta, i| {
             for ([_]C.Source{ src, known }) |one| {
                 const got = snapshot.file(one, i).?.meta.?;
@@ -153,7 +154,7 @@ test "spine read: files that spell their schema alike have it once" {
         try t.expectEqual(first.schema.items.ptr, meta.schema.items.ptr);
         try t.expectEqual(first.leaf_index, meta.leaf_index);
     }
-    const known = try read.learn(null, a, t.allocator, src, &.{.of(1)});
+    const known = try read.learn(null, a, t.allocator, src, &.{.of(1)}, null);
     try t.expectEqual(80, known.facts.?.rows.?);
     try t.expectEqual(8, known.facts.?.segments.?);
     try t.expectEqualSlices(?u64, &.{ null, 800 }, known.facts.?.unpacked);
@@ -179,7 +180,7 @@ test "spine read: what a column's values are like is worked out for whoever asks
         try write(a, tmp.dir, "x.parquet", kind, groups);
         const src = try read.describe(null, a, t.allocator, try std.fs.path.join(a, &.{ folder, "x.parquet" }));
         var brief: t.FailingAllocator = .init(t.allocator, .{});
-        const facts = (try read.learn(null, a, brief.allocator(), src, &.{.of(0)})).facts.?;
+        const facts = (try read.learn(null, a, brief.allocator(), src, &.{.of(0)}, null)).facts.?;
         _ = counts.take(.columns_asked_about);
         // A lack of memory isn't an answer, and the next one who asks may have more.
         brief.fail_index = brief.alloc_index;
@@ -209,7 +210,7 @@ test "spine read: learning from a local file takes far less memory than its foot
     const footer = snapshot.file(src, 0).?.footer_len;
     const room = try a.alloc(u8, footer / 4);
     var brief: std.heap.FixedBufferAllocator = .init(room);
-    const known = try read.learn(null, a, brief.allocator(), src, &.{.of(0)});
+    const known = try read.learn(null, a, brief.allocator(), src, &.{.of(0)}, null);
     try t.expectEqual(groups.len, known.facts.?.segments.?);
 }
 
@@ -234,8 +235,12 @@ test "spine read: a footer that can't be trusted is refused before the query is 
     // Its columns are known, and nothing else is.
     const src = try read.describe(null, a, t.allocator, path);
     try t.expectEqual(2, src.schema.len);
-    for ([_][]const C.ColumnId{ &.{}, &.{.of(0)}, &.{.of(1)} }) |columns|
-        try t.expectError(error.BadColumnChunkRange, read.learn(null, a, t.allocator, src, columns));
+    for ([_][]const C.ColumnId{ &.{}, &.{.of(0)}, &.{.of(1)} }) |columns| {
+        var diag: Diag = .{};
+        try t.expectError(error.NotParquet, read.learn(null, a, t.allocator, src, columns, &diag));
+        try t.expectEqual(error.BadColumnChunkRange, diag.cause.?);
+        try t.expectEqualStrings(path, diag.input.?);
+    }
 }
 
 test "spine read: a small footer is read once, and for a large one the file has to be the same" {
@@ -251,7 +256,7 @@ test "spine read: a small footer is read once, and for a large one the file has 
         try write(a, tmp.dir, "0.parquet", .signed, groups);
         const src = try read.describe(null, a, t.allocator, path);
         try tmp.dir.writeFile(t.io, .{ .sub_path = "0.parquet", .data = "PAR1" });
-        const known = read.learn(null, a, t.allocator, src, &.{.of(0)});
+        const known = read.learn(null, a, t.allocator, src, &.{.of(0)}, null);
         if (count == 2) {
             try t.expectEqual(20, (try known).facts.?.rows.?);
         } else try t.expectError(error.SourceChanged, known);

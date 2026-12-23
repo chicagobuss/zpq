@@ -14,8 +14,6 @@ const stage = @import("../stage.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
 
-const futex_io = std.Io.Threaded.global_single_threaded.io();
-
 /// Writes to any `std.Io.Writer`. What is out can't be taken back, so a second attempt goes on where the first ended.
 pub fn Sink(comptime Format: type) type {
     return struct {
@@ -77,21 +75,6 @@ pub fn Sink(comptime Format: type) type {
         fn encode(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!C.RunningStep {
             const s: *const Self = @ptrCast(@alignCast(ctx));
             return Rows(Format).start(s.schema, lease, workers);
-        }
-    };
-}
-
-/// A sink on the process's standard output. Call `open` in place, since the sink points to the buffer.
-pub fn Stdout(comptime Format: type) type {
-    return struct {
-        buffer: [4096]u8 = undefined,
-        file: std.Io.File.Writer = undefined,
-        inner: Sink(Format) = undefined,
-
-        pub fn open(s: *@This(), schema: C.Schema, diag: ?*Diag) C.Sink {
-            s.file = std.Io.File.stdout().writer(futex_io, &s.buffer);
-            s.inner = .init(schema, &s.file.interface, diag);
-            return s.inner.sink();
         }
     };
 }

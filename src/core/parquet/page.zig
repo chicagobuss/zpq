@@ -492,7 +492,7 @@ pub const PageReader = struct {
     /// Set for a chunk whose pages come one at a time. `chunk` is empty then.
     more: ?More = null,
     pos: usize,
-    /// Pages begun so far, for `last_page`.
+    /// Pages begun so far, for `last_page`. `uncounted` if it wasn't given those at the front.
     ordinal: u32 = 0,
     codec: schema.CompressionCodec,
     arena: std.mem.Allocator,
@@ -516,6 +516,8 @@ pub const PageReader = struct {
     drawn: usize = 0,
     /// A query-owned, prepaid payload region. Scratch reset and input release never invalidate these pages.
     retained: ?*retained_pages.Chunk = null,
+
+    pub const uncounted = std.math.maxInt(u32);
 
     pub const More = struct {
         ctx: *anyopaque,
@@ -567,7 +569,7 @@ pub const PageReader = struct {
     /// source was compressed.
     pub fn next(self: *PageReader) Error!?Page {
         const from = try self.rest() orelse return null;
-        last_page = self.ordinal;
+        last_page = if (self.ordinal == uncounted) null else self.ordinal;
         last_encoding = null;
         self.ordinal +|= 1;
 

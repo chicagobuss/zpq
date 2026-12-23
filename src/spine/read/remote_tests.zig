@@ -335,7 +335,7 @@ test "spine read: learning asks for a footer again only if there was no room for
         if (!room) f.transport.room = 0;
         const src = try read.describe(&f.transport, a, t.allocator, url);
         const described = f.server.gets;
-        const known = try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)});
+        const known = try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}, null);
         try t.expectEqual(described + @intFromBool(!room), f.server.gets);
         try t.expectEqual(8000 / 2, known.facts.?.rows.?);
         // Nothing of it stays with the transport.
@@ -348,7 +348,7 @@ test "spine read: learning asks for a footer again only if there was no room for
         try t.expectEqual(learned, f.server.gets);
         // A footer that is asked for again has to be the one that was described.
         try f.server.serveBytes("obj", f.bytes[1..]);
-        try t.expectError(error.SourceChanged, read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}));
+        try t.expectError(error.SourceChanged, read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}, null));
     }
 }
 
@@ -375,7 +375,7 @@ test "spine read: a remote footer takes little more memory than it has bytes" {
         const src = try read.describe(&f.transport, a, charged.allocator(), url);
         const footer = snapshot.file(src, 0).?.footer_len;
         const described = budget.peak.load(.monotonic);
-        const known = try read.learn(&f.transport, a, charged.allocator(), src, &.{.of(0)});
+        const known = try read.learn(&f.transport, a, charged.allocator(), src, &.{.of(0)}, null);
         errdefer std.debug.print("{d}: {d}, {d}\n", .{ footer, described, budget.peak.load(.monotonic) });
         try t.expectEqual(groups.len, known.facts.?.segments.?);
         try t.expect(footer > 200 << 10);
@@ -932,5 +932,43 @@ test "spine read: a dictionary that rules a row group out costs S3 no request mo
         }
         // Whole row groups cost the same, and page by page the rest of the spared ones is never asked for.
         if (window == 0) try t.expectEqual(gets[0], gets[1]) else try t.expect(gets[1] < gets[0]);
+    }
+}
+
+test "spine read: S3 says where a page is damaged, also if its pages come one at a time" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const meta = try @import("../../core/parquet/metadata.zig").open(a, f.bytes);
+    const chunk = meta.row_groups.items[3].columns.items[0].meta_data.?;
+    const page = f.bytes[@intCast(chunk.data_page_offset)..];
+    var header: @import("../../core/thrift.zig").Reader = .init(page);
+    const size = (try @import("../../core/schema.zig").PageHeader.read(&header)).compressed_page_size;
+    @memset(page[header.pos..][0..@intCast(size)], 0xff);
+    try f.server.serveBytes("obj", f.bytes);
+    const src = try read.describe(&f.transport, a, t.allocator, url);
+    for ([_]usize{ 128 << 10, 1000 }) |bytes| {
+        var p = plan(1);
+        p.window.bytes = bytes;
+        var failed: [2]?C.Place = .{ null, null };
+        const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 2, &.{}, none, .{ .failed = &failed });
+        defer r.deinit();
+        defer r.close();
+        for (0..3) |n| {
+            try t.expect(try r.segment(1, n));
+            while (try r.nextTile(1, .{})) |_| {}
+        }
+        try t.expect(failed[1] == null);
+        try t.expect(try r.segment(1, 3));
+        if (r.nextTile(1, .{})) |_| return error.TestUnexpectedResult else |_| {}
+        try t.expect(failed[0] == null);
+        const at = failed[1].?;
+        try t.expectEqual(0, at.file);
+        try t.expectEqual(3, at.row_group);
+        try t.expectEqual(C.ColumnId.of(0), at.column);
+        try t.expectEqual(@as(u32, @intFromBool(chunk.dictionary_page_offset != null)), at.page);
     }
 }

@@ -2,6 +2,7 @@
 const std = @import("std");
 const C = @import("contract.zig");
 const local = @import("read/local.zig");
+const Diag = @import("../core/diag.zig").Diag;
 pub const ParquetFrame = @import("../core/parquet/frame.zig").RawRowGroup;
 pub const MemoryFile = @import("read/describe.zig").MemoryFile;
 
@@ -34,8 +35,8 @@ pub fn describe(transport: ?*anyopaque, arena: std.mem.Allocator, brief: std.mem
     if (comptime has_host) return @import("read/describe.zig").describe(transport, arena, brief, name) else return error.UnsupportedSource;
 }
 
-pub fn describeMany(transport: ?*anyopaque, arena: std.mem.Allocator, brief: std.mem.Allocator, inputs: []const []const u8) !C.Source {
-    if (comptime has_host) return @import("read/describe.zig").describeMany(transport, arena, brief, inputs) else return error.UnsupportedSource;
+pub fn describeMany(transport: ?*anyopaque, arena: std.mem.Allocator, brief: std.mem.Allocator, inputs: []const []const u8, diag: ?*Diag) !C.Source {
+    if (comptime has_host) return @import("read/describe.zig").describeMany(transport, arena, brief, inputs, diag) else return error.UnsupportedSource;
 }
 
 pub const describeMemory = @import("read/describe.zig").describeMemory;

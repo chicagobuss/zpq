@@ -115,6 +115,7 @@ const Local = struct {
     cuts: []const C.Cut,
     /// If it goes best first.
     visits: ?best.Visits = null,
+    lent: C.Lent,
     closed: std.atomic.Value(bool) = .init(false),
 
     fn get(ctx: *anyopaque) *Local {
@@ -122,7 +123,21 @@ const Local = struct {
     }
     fn segment(ctx: *anyopaque, id: usize, n: usize) !bool {
         const r = get(ctx);
-        const w = &r.workers[id];
+        P.forgetPlace();
+        return r.enter(&r.workers[id], n) catch |err| r.note(id, err);
+    }
+    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
+        const r = get(ctx);
+        return r.goOn(&r.workers[id], fb) catch |err| r.note(id, err);
+    }
+    /// Worker `id` failed in the piece that it is in.
+    fn note(r: *Local, id: usize, err: anyerror) anyerror {
+        const p = r.workers[id].piece;
+        const file = (@intFromPtr(p.file) - @intFromPtr(r.files.ptr)) / @sizeOf(File);
+        r.lent.fail(id, if (p.csv != null) .{ .file = file } else P.placeOf(err, file, p.at));
+        return err;
+    }
+    fn enter(r: *Local, w: *Worker, n: usize) !bool {
         w.letGo();
         if (n >= r.pieces.len or r.closed.load(.acquire)) {
             w.release();
@@ -144,9 +159,7 @@ const Local = struct {
         w.idle = false;
         return true;
     }
-    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
-        const r = get(ctx);
-        const w = &r.workers[id];
+    fn goOn(r: *Local, w: *Worker, fb: C.Feedback) !?C.Next {
         w.scratch.clear();
         if (w.idle) return null;
         w.from += w.len;
@@ -225,6 +238,7 @@ pub fn open(
         .plan = plan,
         .arena = .init(lease.allocator),
         .cuts = cuts,
+        .lent = lent,
     };
     errdefer Local.deinit(r);
     const a = r.arena.allocator();
@@ -232,6 +246,7 @@ pub fn open(
     const files = try a.alloc(File, paths.len);
     var total: usize = 0;
     for (files, paths, 0..) |*f, path, i| {
+        errdefer lent.fail(0, .{ .file = i });
         f.batches = null;
         f.path = path;
         const snap = snapshot.file(source, i);
@@ -261,7 +276,7 @@ pub fn open(
     var group_arena: Arena = .init(lease.allocator);
     defer group_arena.deinit();
     var i: usize = 0;
-    for (files) |*f| {
+    for (files, 0..) |*f, path| {
         if (f.batches) |bs| {
             for (bs, 0..) |b, at| {
                 // CSV has no footers to go by.
@@ -275,7 +290,10 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const left = try f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts);
+            const left = f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
+                lent.fail(0, P.placeOf(err, path, at));
+                return err;
+            };
             r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = left == null };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;

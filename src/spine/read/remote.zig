@@ -88,6 +88,8 @@ const Remote = struct {
     cuts: []const C.Cut,
     /// If it goes best first.
     visits: ?best.Visits = null,
+    /// What the steps after this one lend it.
+    from_steps: C.Lent,
     /// See `C.Lease`. How much is fetched ahead, and in which pieces, follows from the plan's window alone.
     free: usize,
     lock: std.Io.Mutex = .init,
@@ -344,6 +346,7 @@ const Remote = struct {
     fn segment(ctx: *anyopaque, id: usize, n: usize) !bool {
         const r = get(ctx);
         const w = &r.workers[id];
+        parquet.forgetPlace();
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
         if (w.lent) return error.UnreleasedTile;
@@ -365,10 +368,20 @@ const Remote = struct {
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
         const r = get(ctx);
         const w = &r.workers[id];
+        const n = w.n orelse {
+            w.scratch.clear();
+            return null;
+        };
+        return r.goOn(w, n, fb) catch |err| {
+            const p = &r.pieces[n];
+            r.from_steps.fail(id, parquet.placeOf(err, p.path, p.at));
+            return err;
+        };
+    }
+    fn goOn(r: *Remote, w: *Worker, n: usize, fb: C.Feedback) !?C.Next {
         w.scratch.clear();
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
-        const n = w.n orelse return null;
         const p = &r.pieces[n];
         r.takeBack(w);
         if (fb.stop or w.from == p.rows) r.leave(w, p);
@@ -486,7 +499,7 @@ pub fn open(
     const t = try store.Transport.of(ctx);
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const r = try lease.allocator.create(Remote);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .free = lease.bytes };
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .from_steps = lent, .free = lease.bytes };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();
@@ -498,6 +511,7 @@ pub fn open(
     var pieces: std.ArrayList(Piece) = .empty;
     var looks: std.ArrayList(best.Look) = .empty;
     for (files, paths, 0..) |*f, _, i| {
+        errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         _ = brief_arena.reset(.free_all);
         const addr = snapshot.address(src, i);
         const pinned = snapshot.version(src, i);
@@ -518,7 +532,10 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             _ = brief_arena.reset(.free_all);
             const n = pieces.items.len;
-            const left = try f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts);
+            const left = f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts) catch |err| {
+                lent.fail(0, parquet.placeOf(err, i, at));
+                return err;
+            };
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,

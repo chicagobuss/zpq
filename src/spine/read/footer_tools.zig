@@ -20,7 +20,7 @@ pub fn whole(a: A, path: []const u8) !*const schema.FileMetaData {
 pub fn learned(ctx: ?*anyopaque, a: A, src: C.Source) !C.Source {
     const ids = try a.alloc(C.ColumnId, src.schema.len);
     for (ids, 0..) |*id, i| id.* = .of(i);
-    return learn.learn(ctx, a, t.allocator, src, ids);
+    return learn.learn(ctx, a, t.allocator, src, ids, null);
 }
 
 /// Change what the footer of the first file says of column `id`, for everyone who has `src`. `how.change` is called

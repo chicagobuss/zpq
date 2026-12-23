@@ -6,6 +6,7 @@ const schema = @import("../../core/schema.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const csv = @import("../../engine/csv_write.zig");
 const store = @import("object.zig");
 const Snapshot = @import("snapshot.zig");
@@ -29,7 +30,7 @@ pub const MemoryFile = struct {
 
 /// What stays comes from `arena`; all that is taken from `brief` is given back.
 pub fn describe(transport: ?*anyopaque, arena: A, brief: A, name: []const u8) !C.Source {
-    return describeMany(transport, arena, brief, &.{name});
+    return describeMany(transport, arena, brief, &.{name}, null);
 }
 
 /// Bind a caller-owned in-memory Parquet or CSV file to the same `Snapshot` and `local.zig` reader path.
@@ -57,7 +58,7 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     }
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
-    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false);
+    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, null);
 }
 
 fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *Snapshot.File) !Columns {
@@ -70,8 +71,8 @@ fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *S
     return .{ .fields = described.fields, .unsupported = types, .mismatch = mismatch };
 }
 
-/// The files of several names, in the order of the names, as one source.
-pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const []const u8) !C.Source {
+/// The files of several names, in the order of the names, as one source. `diag` hears which of them an error is about.
+pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const []const u8, diag: ?*Diag) !C.Source {
     if (inputs.len == 0) return error.NoFiles;
     const io = std.Io.Threaded.global_single_threaded.io();
     const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
@@ -85,6 +86,7 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     var all_paths: std.ArrayList([]const u8) = .empty;
     var all_addrs: std.ArrayList(store.Address) = .empty;
     for (inputs) |inp| {
+        errdefer Diag.keepInput(diag, inp, null);
         // The folder may have many files that don't match, and their names are of no use after this.
         var listing: std.heap.ArenaAllocator = .init(brief);
         defer listing.deinit();
@@ -115,18 +117,22 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
     var keep: usize = 1 << 20;
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);
+        errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
         const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
         if (cloud) |t| {
             const addr = all_addrs.items[i];
-            const obj, const bytes = try store.Object.open(t, arena, brief, addr, null, keep);
+            const obj, const bytes = store.Object.open(t, arena, brief, addr, null, keep) catch |err| return switch (err) {
+                error.TooSmall, error.BadMagic, error.BadMetadata => footer.invalid(diag, path, err),
+                else => err,
+            };
             defer brief.free(bytes);
             versions[i] = obj.version;
-            meta.* = try footer.schemaOf(arena, bytes, like);
+            meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
             kept.* = .{ .meta = meta, .len = obj.len, .footer_len = bytes.len, .whole = obj.whole, .address = addr };
             if (obj.whole) |all| keep -= all.len else try t.keepFooter(addr, obj.version, bytes);
             continue;
         }
-        const file = try @import("local.zig").map(path, null);
+        const file = @import("local.zig").map(path, null) catch |err| return unopened(diag, path, err);
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
         kept.* = .{ .len = file.bytes.len };
@@ -134,8 +140,8 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
             footers = false;
             own.* = try describeCsvBytes(arena, file.bytes, csv_opts, kept);
         } else {
-            const bytes = try metadata.footerOf(file.bytes);
-            meta.* = try footer.schemaOf(arena, bytes, like);
+            const bytes = metadata.footerOf(file.bytes) catch |err| return footer.invalid(diag, path, err);
+            meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
             kept.meta = meta;
             kept.footer_len = bytes.len;
             // Opening the file again costs more than a copy, but not than one of any size.
@@ -146,7 +152,17 @@ pub fn describeMany(transport: ?*anyopaque, arena: A, brief: A, inputs: []const 
         }
         file.intact(path) catch return error.SourceChanged;
     }
-    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null);
+    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, diag);
+}
+
+/// A local file that can't be opened, by the few names that frontends know. `Diag.cause` says why.
+fn unopened(diag: ?*Diag, path: []const u8, err: anyerror) anyerror {
+    Diag.keepInput(diag, path, err);
+    return switch (err) {
+        error.EmptyFile, error.OutOfMemory => err,
+        error.NameTooLong => error.PathTooLong,
+        else => error.OpenFailed,
+    };
 }
 
 fn finishDescribe(
@@ -161,6 +177,7 @@ fn finishDescribe(
     columns: []Columns,
     footers: bool,
     remote: bool,
+    diag: ?*Diag,
 ) !C.Source {
     const snapshot = try arena.create(Snapshot.Snapshot);
     snapshot.* = .{ .files = files };
@@ -174,7 +191,7 @@ fn finishDescribe(
         .remote = remote,
     };
     // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
-    if (footers) try settle(transport, arena, file_arena, source, metas);
+    if (footers) try settle(transport, arena, file_arena, source, metas, diag);
     for (metas, files, columns, 0..) |*meta, *kept, *own, i| if (kept.meta != null) {
         const same = i > 0 and files[i - 1].meta != null and meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
         own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
@@ -206,6 +223,7 @@ fn settle(
     brief_arena: *std.heap.ArenaAllocator,
     source: C.Source,
     metas: []schema.FileMetaData,
+    diag: ?*Diag,
 ) !void {
     const first = &metas[0];
     for (metas[1..]) |*m| {
@@ -225,7 +243,7 @@ fn settle(
     const own = try brief.dupe(schema.FileMetaData, metas);
     if (ids.items.len > 0) for (own, 0..) |*m, i| {
         if (metadata.leafCount(m) <= ids.items[ids.items.len - 1]) continue;
-        const known = try learn.footerOf(transport, brief, brief_arena.child_allocator, source, i, m, ids.items);
+        const known = try learn.footerOf(transport, brief, brief_arena.child_allocator, source, i, m, ids.items, diag);
         m.* = known.meta.*;
         const groups = try brief.alloc(schema.RowGroup, known.kept.groups.len);
         for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n, known.kept.columns);
@@ -404,7 +422,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
         try t.expectEqualStrings(case.columns, text.items[0..@min(text.items.len, case.columns.len)]);
         const ids = try a.alloc(C.ColumnId, src.schema.len);
         for (ids, 0..) |*id, i| id.* = .of(i);
-        try t.expect((try learn.learn(null, a, t.allocator, src, ids)).facts != null);
+        try t.expect((try learn.learn(null, a, t.allocator, src, ids, null)).facts != null);
     }
 }
 
@@ -478,6 +496,6 @@ test "spine read: that a file is encrypted is said before anything about its typ
         };
         // One whose types are all known to us is looked at in full once a query reads it.
         try t.expectEqual(0, src.unsupported.len);
-        try t.expectError(error.EncryptedFile, learn.learn(null, arena.allocator(), t.allocator, src, &.{}));
+        try t.expectError(error.EncryptedFile, learn.learn(null, arena.allocator(), t.allocator, src, &.{}, null));
     }
 }

@@ -326,6 +326,7 @@ pub const Tiles = struct {
             if (!cut.column.keep_null and !cut.column.seen) try sets.append(a, cut.column.set);
         };
         if (sets.items.len == 0 or !covers(&g.rg.columns.items[id.index()].meta_data.?)) return false;
+        r.enter();
         if (!try r.takeDictionary()) return false;
         const entries = switch (r.raw.*) {
             // An entry that no lane can hold is only an error if a row has it.
@@ -447,6 +448,7 @@ const Column = struct {
     /// Pass over the pages that have none but rows to pass. One that can't be passed over fails who wants a row after it.
     fn passPages(col: *Column) error{OutOfMemory}!void {
         const r = if (col.reader) |*r| r else return;
+        r.enter();
         while (col.behind > 0) {
             const rows = r.passPage(col.behind) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory;
             col.behind -= rows orelse return;
@@ -457,6 +459,7 @@ const Column = struct {
     fn next(col: *Column, a: A, chunk: A, segment: usize, n: usize) !C.Column {
         const r = if (col.reader) |*r| r else return .{ .data = if (col.full) .{ .boolean = parquet.trues(n) } else .omitted };
         if (col.behind > 0) {
+            r.enter();
             try r.skip(a, col.behind);
             col.behind = 0;
         }

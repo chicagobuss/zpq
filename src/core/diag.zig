@@ -11,8 +11,10 @@ pub const Diag = struct {
     column: Text = .{},
     /// The last name that `UnknownColumn` was returned for, as written.
     unknown: Text = .{},
-    /// The input file the error is about. Borrowed from the query's input list, which the caller owns.
+    /// The input file the error is about. Borrowed from the query's input list, which the caller owns, or from
+    /// `own_input`.
     input: ?[]const u8 = null,
+    own_input: [1024]u8 = undefined,
     /// The lower-level error behind the one returned: why `input` could not be opened or read as Parquet.
     cause: ?anyerror = null,
     detail: Detail = .none,
@@ -27,6 +29,17 @@ pub const Diag = struct {
     pub fn setInput(diag: ?*Diag, name: []const u8, cause: ?anyerror) void {
         const d = diag orelse return;
         d.input = remote_url.stripQuery(name);
+        d.cause = cause;
+    }
+
+    /// As `setInput`, for a name that goes with the query. What is past the buffer is cut off. A copy of this `Diag`
+    /// still names the buffer of the original.
+    pub fn keepInput(diag: ?*Diag, name: []const u8, cause: ?anyerror) void {
+        const d = diag orelse return;
+        const clean = remote_url.stripQuery(name);
+        const own = d.own_input[0..@min(clean.len, d.own_input.len)];
+        @memcpy(own, clean[0..own.len]);
+        d.input = own;
         d.cause = cause;
     }
 

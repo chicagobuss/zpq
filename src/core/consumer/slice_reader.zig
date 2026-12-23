@@ -285,8 +285,16 @@ pub const SliceReader = struct {
     pub fn startsAt(self: *SliceReader, rows: usize) void {
         self.left -= rows;
         switch (self.raw.*) {
-            inline else => |*r| r.value_budget -= rows,
+            inline else => |*r| {
+                r.value_budget -= rows;
+                if (rows > 0) r.pages.ordinal = @TypeOf(r.pages).uncounted;
+            },
         }
+    }
+
+    /// What this thread reads next is this column (`enterChunk`), for whoever calls more than `next`.
+    pub fn enter(self: *const SliceReader) void {
+        enterChunk(self.site.rg, self.site.column);
     }
 
     pub fn retainPayloads(self: *SliceReader, owner: *retained_pages.Chunk) void {

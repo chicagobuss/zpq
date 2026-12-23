@@ -236,6 +236,24 @@ pub const Run = struct {
     peak: usize = 0,
     /// Set if this attempt ended because its budget refused somebody memory.
     stopped: ?Stopped = null,
+    /// Set if it ended because a source could not be read.
+    failed: ?struct { source: SourceId, at: Place } = null,
+};
+/// Where in a source a reader was when it failed, for the message and for
+/// nothing else, as far as that is known. All count from zero, whatever is
+/// read of the source and in which order.
+pub const Place = struct {
+    /// Its place in Source.paths.
+    file: usize,
+    /// Of that file.
+    row_group: ?usize = null,
+    /// Of the source, and the page among all of its chunk, a dictionary too.
+    column: ?ColumnId = null,
+    page: ?u32 = null,
+    /// The number of a page's encoding that nobody here reads.
+    encoding: ?i32 = null,
+    /// An integer that the column's type can't hold.
+    value: ?i128 = null,
 };
 /// Where an attempt ran out of memory. It says how far the attempt came, for
 /// the message, and not how much the query needs: nobody knows what the next
@@ -862,6 +880,13 @@ pub const Lent = struct {
     /// How many segments the arms before this one had. A tile goes on with a number that counts them too, and a lookup
     /// has to hear the same one from the reader as from the step.
     before: u64 = 0,
+    /// For each worker, room to say where a call of it failed. A reader writes there just before it returns the error,
+    /// and never of a failure that nobody hears of. If `open` itself fails, it uses the first.
+    failed: []?Place = &.{},
+
+    pub fn fail(lent: Lent, worker: usize, at: Place) void {
+        if (worker < lent.failed.len) lent.failed[worker] = at;
+    }
 };
 pub const Reader = struct {
     ctx: *anyopaque,

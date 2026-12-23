@@ -8,6 +8,7 @@ const frame = @import("../../core/parquet/frame.zig");
 const Segment = @import("cuts.zig").Segment;
 const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const fast = @import("../../core/writer/fastpath.zig");
+const consumer = @import("../../core/consumer/types.zig");
 const A = std.mem.Allocator;
 
 pub const Span = fast.ByteRange;
@@ -58,6 +59,7 @@ pub const RowGroup = struct {
         const id = plan.columns[i].column.index();
         if (id >= g.rg.columns.items.len) return error.BadColumn;
         if (try g.reads(plan, i) != i) return null;
+        consumer.enterChunk(g.rg, id);
         const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
         return fast.chunkRange(&cm, len) orelse error.InvalidColumnOffsets;
     }
@@ -186,6 +188,26 @@ pub const RowGroup = struct {
         return error.BadMetadata;
     }
 };
+
+/// Where this thread failed with `err`: in row group `at` of file `file`. What decodes marks which column it is at.
+pub fn placeOf(err: anyerror, file: usize, at: usize) C.Place {
+    const in_group: C.Place = .{ .file = file, .row_group = at };
+    if (!consumer.isDecodeError(err)) return in_group;
+    const site = consumer.decodeFailure() orelse return in_group;
+    return .{
+        .file = file,
+        .row_group = at,
+        .column = .of(site.column),
+        .page = site.page,
+        .encoding = if (site.encoding) |encoding| @backingInt(encoding) else null,
+        .value = site.value,
+    };
+}
+
+/// This thread begins on another row group.
+pub fn forgetPlace() void {
+    consumer.setDecodeFailure(null);
+}
 
 fn canCopyMeta(meta: *const schema.FileMetaData) bool {
     if (column_types.converted(meta, null)) return false;

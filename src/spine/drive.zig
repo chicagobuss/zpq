@@ -99,6 +99,7 @@ fn setback(reason: c.Reason) anyerror {
 /// One attempt on a ledger of its own. All it borrowed is back before the next one starts.
 fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     r.stopped = null;
+    r.failed = null;
     shapes.forget();
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
     budget.force(host.held);
@@ -258,7 +259,12 @@ const RunningAttempt = struct {
             for (states, steps) |*state, step| state.* = step.worker(step.ctx, n);
             w.* = .{ .arm = undefined, .n = n, .states = states };
         }
-        const reader = try a.open(spec, workers, phase.before);
+        const places = try a.arena.alloc(?c.Place, a.workers);
+        @memset(places, null);
+        const reader = a.open(spec, workers, phase.before, places) catch |err| {
+            a.misread(spec.read, places[0]);
+            return err;
+        };
         defer reader.deinit();
         defer reader.close();
         var shared: RunningArm = .{
@@ -269,6 +275,7 @@ const RunningAttempt = struct {
             },
             .phase = phase,
             .workers = workers,
+            .places = places,
             .busy = .init(workers.len),
         };
         for (workers) |*w| w.arm = &shared;
@@ -286,9 +293,21 @@ const RunningAttempt = struct {
         if (phase.unwritten) |err| return err;
         const failed = phase.failed.load(.monotonic);
         if (failed < phase.enough.load(.monotonic)) {
-            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) return err;
+            for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) {
+                a.misread(spec.read, w.place);
+                return err;
+            };
         }
         phase.before +|= shared.count.load(.monotonic);
+    }
+
+    /// Remember where in its source a read failed, if it was the read.
+    fn misread(a: *RunningAttempt, id: c.StepId, place: ?c.Place) void {
+        const at = place orelse return;
+        switch (a.spec.steps[id.index()].op) {
+            .read => |plan| a.query.failed = .{ .source = plan.source, .at = at },
+            else => {},
+        }
     }
 
     /// So many segments of those that a read's files say they have. Null if that isn't known.
@@ -336,7 +355,7 @@ const RunningAttempt = struct {
     }
 
     /// An arm reads a source, or what an earlier phase sealed.
-    fn open(a: *RunningAttempt, spec: c.Arm, workers: []const Worker, before: u64) !c.Reader {
+    fn open(a: *RunningAttempt, spec: c.Arm, workers: []const Worker, before: u64, places: []?c.Place) !c.Reader {
         const id = spec.read;
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
@@ -364,7 +383,8 @@ const RunningAttempt = struct {
             .column => {},
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
-        const lent_ = try a.lent(spec, plan, workers, before);
+        var lent_ = try a.lent(spec, plan, workers, before);
+        lent_.failed = places;
         return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
     }
 
@@ -503,6 +523,8 @@ const RunningArm = struct {
     read: ?shapes.Read,
     phase: *RunningPhase,
     workers: []Worker,
+    /// See `c.Lent.failed`.
+    places: []const ?c.Place,
     /// Guards `next`, the first segment nobody has taken, and `Worker.taken`.
     lock: std.Io.Mutex = .init,
     next: usize = 0,
@@ -560,11 +582,14 @@ const Worker = struct {
     /// The same segment, for the others to see.
     taken: ?usize = null,
     failure: ?anyerror = null,
+    /// Where the reader failed, if it was the reader.
+    place: ?c.Place = null,
 
     fn run(w: *Worker) void {
         const arm = w.arm;
         w.work() catch |err| {
             w.failure = err;
+            w.place = arm.places[w.n];
             _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?, .monotonic);
             _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch null; // give back what this worker still borrows
         };

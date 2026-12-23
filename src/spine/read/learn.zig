@@ -9,12 +9,14 @@ const host = @import("host.zig");
 const snapshot = @import("snapshot.zig");
 const facts = @import("facts.zig");
 const Footer = @import("footer.zig").Footer;
+const invalid = @import("footer.zig").invalid;
+const Diag = @import("../../core/diag.zig").Diag;
 const A = std.mem.Allocator;
 
 /// `source` with its facts and with what `open` needs. `columns` are all that any use of the source reads or tests, in
 /// any order. What stays comes from `a`; all that is taken from `brief` is given back. The facts take from both
-/// when somebody asks.
-pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []const C.ColumnId) !C.Source {
+/// when somebody asks. `diag` hears which file an error is about.
+pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []const C.ColumnId, diag: ?*Diag) !C.Source {
     const seen = snapshot.all(source) orelse return source;
     const ids = try idsOf(a, columns, source.schema.len);
     const files = try a.dupe(snapshot.File, seen.files);
@@ -28,7 +30,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             rows = null; // a CSV file says nothing about itself
             continue;
         };
-        f.footer = try footerOf(ctx, a, brief, source, i, described, ids);
+        f.footer = try footerOf(ctx, a, brief, source, i, described, ids, diag);
         if (source.remote) try (try host.Transport.of(ctx)).dropFooter(snapshot.address(source, i), source.versions[i]);
         const kept = f.footer.?.kept;
         for (ids, kept.unpacked) |id, more|
@@ -59,24 +61,28 @@ pub fn footerOf(
     i: usize,
     described: *const schema.FileMetaData,
     columns: []const u32,
+    diag: ?*Diag,
 ) !Footer {
+    const path = source.paths[i];
+    errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
     if (source.remote) {
         const bytes = try remoteBytes(ctx, brief, source, i);
         defer brief.free(bytes);
-        return .read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns);
+        return Footer.read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns) catch |err|
+            invalid(diag, path, err);
     }
     if (snapshot.file(source, i)) |seen| if (seen.whole) |bytes| {
-        return readMapped(a, brief, described, bytes, columns);
-    } else if (seen.ending) |bytes| return .read(a, brief, described, bytes, seen.len, columns);
+        return readMapped(a, brief, described, bytes, columns) catch |err| invalid(diag, path, err);
+    } else if (seen.ending) |bytes|
+        return Footer.read(a, brief, described, bytes, seen.len, columns) catch |err| invalid(diag, path, err);
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
-    const path = source.paths[i];
     const map = try @import("local.zig").map(path, source.versions[i]);
     defer map.unmap();
     const footer = readMapped(a, brief, described, map.bytes, columns);
     if (footer) |_| {} else |err| if (err == error.OutOfMemory) return err;
     map.intact(path) catch return error.SourceChanged;
-    return footer;
+    return footer catch |err| invalid(diag, path, err);
 }
 
 fn readMapped(

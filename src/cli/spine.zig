@@ -18,6 +18,7 @@ pub const Options = struct {
     scan_all: bool = false,
     workers: usize,
     all_workers: bool = false,
+    /// Null for as much as the machine has available, and that is a limit like any other.
     memory: ?usize,
     admit: ?spine.Admit = .{},
     /// Print what the query means and how it would run, and stop there.
@@ -50,7 +51,7 @@ pub fn run(
     q.initSource(gpa, source, options.limit, .{
         .workers = options.workers,
         .all_workers = options.all_workers,
-        .memory = options.memory,
+        .memory = options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env),
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,
         .admit = options.admit,
@@ -71,8 +72,7 @@ pub fn run(
             .programs = &q.programs,
             .held = q.held.used.load(.monotonic),
         };
-        try explain.meaning(q.bound);
-        try explain.planned(q.plan);
+        try explain.json(gpa, q.plan);
         return out.interface.flush();
     }
     const attempt = if (to_stdout)
@@ -172,26 +172,21 @@ const FdTarget = struct {
 };
 
 fn toStdout(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, diag: *zpq.core.diag.Diag) !usize {
-    switch (format) {
-        .jsonl => {
-            var out: spine.jsonl.Stdout = .{};
-            return q.run(gpa, out.open(q.schema(), null));
-        },
-        .json => {
-            var out: spine.json.Stdout = .{};
-            return q.run(gpa, out.open(q.schema(), diag));
-        },
-        .csv => {
-            var out: spine.csv.Stdout = .{};
-            return q.run(gpa, out.open(q.schema(), diag));
-        },
-        .parquet => {
-            var dst: FdTarget = .{ .fd = std.Io.File.stdout().handle, .seekable = false };
-            var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
-            defer file.deinit();
-            return q.run(gpa, file.sink());
-        },
-    }
+    const fd = std.Io.File.stdout().handle;
+    if (format != .parquet) return textTo(gpa, q, format, fd, diag);
+    // An empty file can be begun again when memory runs out, a pipe can't. Without that only the slowest attempt is sure.
+    const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
+    var dst: FdTarget = .{ .fd = fd, .seekable = empty };
+    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
+    defer file.deinit();
+    return q.run(gpa, file.sink());
+}
+
+fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag) !usize {
+    var buffer: [4096]u8 = undefined;
+    var out = FdWriter.init(fd, &buffer);
+    return runTextToWriter(gpa, q, format, &out.interface, diag) catch |err|
+        if (err == error.WriteFailed) out.err orelse err else err;
 }
 
 fn collectInputs(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]const u8) {
@@ -221,28 +216,14 @@ fn toFile(
     defer inputs.deinit(gpa);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = fsync };
     defer publication.abort();
-    _ = publication.prepare(io, path, inputs.items) catch |err| {
-        switch (err) {
-            error.InputOutputSame => zpq.core.remote_url.stderrPrint("zpq query: input and output must be different files\n", .{}),
-            error.OutputNotRegular => zpq.core.remote_url.stderrPrint("zpq query: output must be a regular file\n", .{}),
-            else => {},
-        }
-        return err;
-    };
+    _ = try publication.prepare(io, path, inputs.items);
     const fd = publication.fd orelse return error.BadOutputUrl;
     const attempt = if (format == .parquet) blk: {
         var dst: FdTarget = .{ .fd = fd, .seekable = true };
         var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
         defer file.deinit();
         break :blk try q.run(gpa, file.sink());
-    } else blk: {
-        var buf: [4096]u8 = undefined;
-        var fw = FdWriter.init(fd, &buf);
-        const att = runTextToWriter(gpa, q, format, &fw.interface, diag) catch |err| {
-            return if (err == error.WriteFailed) fw.err orelse err else err;
-        };
-        break :blk att;
-    };
+    } else try textTo(gpa, q, format, fd, diag);
     try publication.commit(io);
     return attempt;
 }

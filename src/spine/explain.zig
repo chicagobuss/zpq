@@ -25,6 +25,35 @@ pub const Explain = struct {
     /// What the query keeps from first to last, which every attempt has to do without.
     held: ?usize = null,
 
+    /// All of it as one JSON object. The names of its fields stay, but what the lines of the plan say is for people.
+    pub fn json(e: Explain, allocator: std.mem.Allocator, p: c.Plan) !void {
+        var lines: std.Io.Writer.Allocating = .init(allocator);
+        defer lines.deinit();
+        const same: Explain = .{ .out = &lines.writer, .programs = e.programs, .held = e.held };
+        try same.meaning(p.bound.*);
+        try same.planned(p);
+        const first = &p.attempts[0];
+        var out: std.json.Stringify = .{ .writer = e.out };
+        try out.beginObject();
+        inline for (.{
+            .{ "ok", true },
+            .{ "explain", true },
+            .{ "engine", "spine" },
+            .{ "workers", first.workers },
+            .{ "max_memory", if (first.budget.peak == std.math.maxInt(usize)) null else @as(?usize, first.budget.peak) },
+        }) |field| {
+            try out.objectField(field[0]);
+            try out.write(field[1]);
+        }
+        try out.objectField("plan");
+        try out.beginArray();
+        var each = std.mem.splitScalar(u8, std.mem.trimEnd(u8, lines.written(), "\n"), '\n');
+        while (each.next()) |line| try out.write(line);
+        try out.endArray();
+        try out.endObject();
+        try e.out.writeAll("\n");
+    }
+
     pub fn meaning(e: Explain, b: c.Bound) !void {
         for (b.relations, 0..) |relation, id| {
             try e.out.print("{d}: ", .{id});

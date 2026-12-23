@@ -13,8 +13,19 @@ const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
 const writers = @import("../../core/parquet/writer_statistics.zig");
 const Segment = @import("cuts.zig").Segment;
 const counts = @import("counts.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
+
+/// What frontends call a file whose footer can't be used, whatever it is that is the matter: `Diag.cause` says that.
+pub fn invalid(diag: ?*Diag, path: []const u8, err: anyerror) anyerror {
+    Diag.keepInput(diag, path, err);
+    return switch (err) {
+        // The first is about memory, and the others about what no reader here can do with a good file.
+        error.OutOfMemory, error.EncryptedFile, error.ExternalColumnChunk, error.InvalidDecimalType => err,
+        else => error.NotParquet,
+    };
+}
 
 /// The schema at the front of a footer, checked, with its index: no row groups, and nothing that follows them. The
 /// same as `like` if that is a file which spells it alike, or else copied into `a`, so `bytes` may go.

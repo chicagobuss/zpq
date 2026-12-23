@@ -1249,47 +1249,47 @@ fn checkCase(
     var carry_text: []const u8 = "";
     // Each answer point was judged against the query before the next point overwrote the file.
     if (!answering) {
-    const file_out = writes or switch (c.emit) {
-        .answer_parquet, .rows_parquet, .copy => true,
-        .answer, .rows => false,
-    };
-    // The first point's output is the one judged; re-run it if a later point overwrote the file.
-    if (file_out and points.len > 1) _ = try executeAt(run, arena, fixture, c, points[0], out_path);
-    carry_text = switch (base) {
-        .ok => |bytes| if (file_out) "" else bytes,
-        .ok_cli => |x| x.stdout,
-        .refused => unreachable,
-    };
-    const in: verdict.Inputs = .{
-        .arena = arena,
-        .io = run.io,
-        .gpa = run.gpa,
-        .oracle = run.oracle,
-        .python = run.python,
-        .work = run.work,
-        .fixture = fixture,
-        .text = carry_text,
-        .path = switch (base) {
-            .ok_cli => |x| if (writes) x.path else "",
-            else => if (file_out) out_path else "",
-        },
-        .stderr = if (base == .ok_cli) base.ok_cli.stderr else "",
-        .columns = c.query.columns,
-        .select = c.query.select != null,
-        .bless = run.bless,
-        .blessed = &run.blessed,
-    };
-    if (c.oracle) |spec| {
-        var with_schema = spec;
-        if (with_schema.schema == null) with_schema.schema = file.schema;
-        if (c.known_red != null) with_schema.took = null;
-        if (try verdict.run(in, with_schema)) |why| return why;
-        if (c.known_red) |owner| if (try verdict.missingPath(in, spec.took.?) == null) return try std.fmt.allocPrint(
-            arena,
-            "known red ({s}) now takes its path: remove it from known_red",
-            .{owner},
-        );
-    }
+        const file_out = writes or switch (c.emit) {
+            .answer_parquet, .rows_parquet, .copy => true,
+            .answer, .rows => false,
+        };
+        // The first point's output is the one judged; re-run it if a later point overwrote the file.
+        if (file_out and points.len > 1) _ = try executeAt(run, arena, fixture, c, points[0], out_path);
+        carry_text = switch (base) {
+            .ok => |bytes| if (file_out) "" else bytes,
+            .ok_cli => |x| x.stdout,
+            .refused => unreachable,
+        };
+        const in: verdict.Inputs = .{
+            .arena = arena,
+            .io = run.io,
+            .gpa = run.gpa,
+            .oracle = run.oracle,
+            .python = run.python,
+            .work = run.work,
+            .fixture = fixture,
+            .text = carry_text,
+            .path = switch (base) {
+                .ok_cli => |x| if (writes) x.path else "",
+                else => if (file_out) out_path else "",
+            },
+            .stderr = if (base == .ok_cli) base.ok_cli.stderr else "",
+            .columns = c.query.columns,
+            .select = c.query.select != null,
+            .bless = run.bless,
+            .blessed = &run.blessed,
+        };
+        if (c.oracle) |spec| {
+            var with_schema = spec;
+            if (with_schema.schema == null) with_schema.schema = file.schema;
+            if (c.known_red != null) with_schema.took = null;
+            if (try verdict.run(in, with_schema)) |why| return why;
+            if (c.known_red) |owner| if (try verdict.missingPath(in, spec.took.?) == null) return try std.fmt.allocPrint(
+                arena,
+                "known red ({s}) now takes its path: remove it from known_red",
+                .{owner},
+            );
+        }
     }
     if (c.typed) |typed| {
         const path = try std.fmt.allocPrint(arena, "{s}/{s}-typed.parquet", .{ run.work, key });

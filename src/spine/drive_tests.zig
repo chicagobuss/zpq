@@ -292,6 +292,8 @@ const Bench = struct {
     most_live: u32 = 0,
     /// After how many rows the last step runs out of memory: in the first attempt, in the second, and so on.
     runs_out_after: []const usize = &.{},
+    /// How many rows the last step can hold at once. A segment's rows stay with it until all of them are out.
+    holds: usize = none,
     last_steps: usize = 0,
     /// The group step hands a row out while draining, which nobody may.
     drains_a_row: bool = false,
@@ -307,7 +309,7 @@ const Bench = struct {
             .sort => |sort| made: {
                 defer bench.last_steps += 1;
                 const room = if (bench.last_steps < bench.runs_out_after.len) bench.runs_out_after[bench.last_steps] else none;
-                break :made try InOrder.create(lease.allocator, workers, sort.limit orelse none, room);
+                break :made try InOrder.create(lease.allocator, workers, sort.limit orelse none, room, bench.holds);
             },
             .group, .build => try Sum.create(lease.allocator, workers, bench, plan.op == .build),
             else => return error.Unsupported,
@@ -341,13 +343,16 @@ const Bench = struct {
 const Out = struct {
     rows: std.ArrayList(i64) = .empty,
     staged: bool = true,
+    /// Nothing that was written can be followed by another attempt.
+    irreversible: bool = false,
     writes: usize = none, // how many succeed
     failure: anyerror = error.NoSpaceLeft,
     again: bool = false, // only one write fails
     commits: usize = 0,
 
     fn sink(out: *Out) c.Sink {
-        return .{ .ctx = out, .mode = if (out.staged) .staged else .resumable, .write = write, .commit = commit, .abort = abort };
+        const mode: c.Sink.Mode = if (out.irreversible) .irreversible else if (out.staged) .staged else .resumable;
+        return .{ .ctx = out, .mode = mode, .write = write, .commit = commit, .abort = abort };
     }
     fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
@@ -426,9 +431,11 @@ const InOrder = struct {
     left: usize,
     /// Rows it can hand out until it has no memory for more.
     room: usize,
+    /// How many more it can hold.
+    free: usize,
     emitting: bool = false,
 
-    const Segment = struct { tiles: std.ArrayList([]const i64) = .empty, sent: usize = 0, ended: bool = false };
+    const Segment = struct { tiles: std.ArrayList([]const i64) = .empty, rows: usize = 0, sent: usize = 0, ended: bool = false };
 
     pub const Worker = struct {
         shared: *InOrder = undefined,
@@ -441,6 +448,9 @@ const InOrder = struct {
             defer s.lock.unlock(blocking.io);
             const a = s.arena.allocator();
             const mine = try s.at(input.segment);
+            if (s.free < input.len) return error.OutOfMemory;
+            s.free -= input.len;
+            mine.rows += input.len;
             try mine.tiles.append(a, try a.dupe(i64, input.columns[0].data.int));
             return s.handOut(w);
         }
@@ -490,16 +500,17 @@ const InOrder = struct {
                 return .{ .output = out, .flow = .more };
             }
             if (!segment.ended) break;
+            s.free += segment.rows;
             s.head += 1;
         }
         return .{ .enough = if (s.left == 0) s.head else null };
     }
 
-    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize, room: usize) !c.RunningStep {
+    fn create(gpa: std.mem.Allocator, workers: usize, limit: usize, room: usize, holds: usize) !c.RunningStep {
         const s = try gpa.create(InOrder);
         errdefer gpa.destroy(s);
         const each = try gpa.alloc(Worker, workers);
-        s.* = .{ .gpa = gpa, .arena = .init(gpa), .workers = each, .left = limit, .room = room };
+        s.* = .{ .gpa = gpa, .arena = .init(gpa), .workers = each, .left = limit, .room = room, .free = holds };
         @memset(s.workers, .{ .shared = s });
         return stage.running(InOrder, s);
     }
@@ -800,6 +811,43 @@ test "rows that are out stay out, and the next attempt writes only what comes af
             if (staged) try ran else try std.testing.expectError(error.OutOfMemory, ran);
             try std.testing.expectEqualSlices(i64, if (staged) all else &.{}, bench.out.rows.items);
         }
+    };
+}
+
+test "whether an answer fits the limit doesn't depend on which segment was read first" {
+    // Either of the two long segments fits, but not both, and rows are out before the first of them is read.
+    const file: File = &.{ &.{rowsOf(&.{1})}, &.{rowsOf(&.{ 2, 3, 4 })}, &.{rowsOf(&.{ 5, 6, 7 })} };
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7 };
+    const Case = struct { out: Out, sources: []const c.Source = &sources, same_rows: bool = true, limit: usize = 1 << 20, holds: usize = 5, ahead: bool };
+    for ([_]Case{
+        // Another attempt can take over, so the workers may run ahead of each other and fail.
+        .{ .out = .{ .staged = true }, .sources = &unpinned, .same_rows = false, .ahead = true },
+        .{ .out = .{ .staged = false }, .ahead = true },
+        // None can: there is no way back, or nobody knows that the same rows would come again.
+        .{ .out = .{ .irreversible = true }, .ahead = false },
+        .{ .out = .{ .staged = false }, .sources = &unpinned, .ahead = false },
+        .{ .out = .{ .staged = false }, .same_rows = false, .ahead = false },
+        // Without a limit nothing can run out.
+        .{ .out = .{ .irreversible = true }, .limit = none, .holds = none, .ahead = true },
+    }) |case| for ([_]usize{ 2, 3, 8 }) |workers| for ([_]usize{ 1, 2 }) |slow| {
+        const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = case.same_rows }};
+        var attempts = [_]c.Attempt{ attemptOf(in_order, workers, edges), attemptOf(in_order, 1, &.{}) };
+        for (&attempts) |*one| one.budget.peak = case.limit;
+        var bench: Bench = .{
+            .disk = .{ .files = &.{file}, .slow = .{ .segment = slow, .others = 2 } },
+            .sources = case.sources,
+            .holds = case.holds,
+            .out = case.out,
+        };
+        try often(&bench, &attempts, all);
+        // The last segment was through before the one in the middle only if somebody ran ahead.
+        if (slow == 1) try std.testing.expectEqual(@as(usize, if (case.ahead) 2 else 1), bench.disk.finished_early);
+        // Before the last phase no row is out, so all workers may read there.
+        bench = .{ .disk = bench.disk, .sources = case.sources, .out = case.out };
+        bench.disk.finished_early = 0;
+        attempts = .{ attemptOf(summed, workers, edges), attemptOf(summed, 1, &.{}) };
+        try often(&bench, &attempts, &.{28});
+        try std.testing.expectEqual(2, bench.disk.finished_early);
     };
 }
 

@@ -38,7 +38,12 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
         } else |err| {
             if (sink.mode == .staged) r.written = 0;
             if (r.torn) return err;
-            r.attempt = next(r, spec, err) orelse return err;
+            const reason: c.Reason = switch (err) {
+                error.OutOfMemory, error.ExceededMemoryBudget => .capacity,
+                error.NotProven => .proof,
+                else => return err,
+            };
+            r.attempt = next(r, spec, reason, r.written > 0) orelse return err;
         }
     }
 }
@@ -49,14 +54,10 @@ fn pinned(sources: []const c.Source) bool {
     } else true;
 }
 
-fn next(r: *const c.Run, spec: *const c.Attempt, err: anyerror) ?usize {
-    const reason: c.Reason = switch (err) {
-        error.OutOfMemory, error.ExceededMemoryBudget => .capacity,
-        error.NotProven => .proof,
-        else => return null,
-    };
+/// The attempt that takes over if this one fails, which is harder to find once rows are out that nobody can take back.
+fn next(r: *const c.Run, spec: *const c.Attempt, reason: c.Reason, rows_out: bool) ?usize {
     for (spec.edges) |edge| if (edge.reason == reason) {
-        if (r.written > 0 and !(edge.same_rows and pinned(r.plan.bound.sources))) return null;
+        if (rows_out and !(edge.same_rows and pinned(r.plan.bound.sources))) return null;
         // A page too large for one attempt's limit is too large for another that reads it the same way.
         const hopeless = edge.same_reads and r.beyond(&r.plan.attempts[edge.target]) != null;
         return if (hopeless) null else edge.target;
@@ -151,7 +152,7 @@ const RunningAttempt = struct {
         const reader = try a.open(spec.read);
         defer reader.deinit();
         defer reader.close();
-        const workers = try a.arena.alloc(Worker, a.spec.workers);
+        const workers = try a.arena.alloc(Worker, if (phase.output == null or a.recovers()) a.spec.workers else 1);
         var shared: RunningArm = .{
             .reader = reader,
             .phase = phase,
@@ -182,6 +183,18 @@ const RunningAttempt = struct {
             };
         }
         phase.before +|= shared.count.load(.monotonic);
+    }
+
+    /// Whether another attempt can take over if memory runs out while rows go out. Workers that run ahead of each other
+    /// leave rows waiting for their turn, and how many depends on their timing. Where nothing can take over, the timing
+    /// would decide between an answer and an error, so there one worker hands the rows out as it reads them.
+    fn recovers(a: *const RunningAttempt) bool {
+        if (a.spec.budget.peak == std.math.maxInt(usize)) return true; // no limit to run into
+        return switch (a.sink.mode) {
+            .staged => true,
+            .resumable => next(a.query, a.spec, .capacity, true) != null,
+            .irreversible => false,
+        };
     }
 
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `more` asks for

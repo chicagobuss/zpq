@@ -150,7 +150,7 @@ test "key outline: few keys are listed, and of many no reader leaves one out" {
             .{ .valid = valid, .data = .{ .bytes = texts } },
         }) |keys| {
             const whole = keys.data == .int;
-            const workers = 3;
+            const workers = if (K.whole_words) 3 else 1;
             var table: Table = try .init(a, &.{keys}, len, workers);
             var outline = (try Outline.init(a, &.{keys}, if (whole) .of(numbers, valid, 0, len) else null, workers)).?;
             for (0..5) |round| for (0..workers) |n| {

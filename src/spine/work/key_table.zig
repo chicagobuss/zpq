@@ -260,8 +260,9 @@ const Same = union(enum) {
     }
 };
 
-/// All rounds. The workers go one after another, or as threads.
-fn fillForTest(allocator: Allocator, keys: []const C.Column, len: usize, workers: usize, threads: bool) !struct { Table, K.Rows } {
+/// All rounds. The workers go one after another, or as threads. Where only one can do them, it's one.
+fn fillForTest(allocator: Allocator, keys: []const C.Column, len: usize, wanted: usize, threads: bool) !struct { Table, K.Rows } {
+    const workers = if (K.whole_words) wanted else 1;
     var table: Table = try .init(allocator, keys, len, workers);
     errdefer table.deinit(allocator);
     var rows: K.Rows = .{};

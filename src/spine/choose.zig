@@ -58,7 +58,12 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         if (i + 1 < attempts.items.len) try edges.append(arena, .{
             .reason = .capacity,
             .target = attempts.items.len - 1,
-            .same_reads = i == usual, // the one before it has a cut more
+            // The one before it reads with a cut more, so a page or, where a footer is wrong, a row can be missing.
+            .same_reads = i == usual,
+            // Where a best-first read stops depends on how far its workers are, and with a wrong footer so do the rows.
+            .same_rows = i == usual and for (one.steps) |step| {
+                if (step.op == .read and step.op.read.best_first != null) break false;
+            } else true,
         });
         one.edges = edges.items;
     }

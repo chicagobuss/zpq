@@ -671,6 +671,29 @@ test "plan: a part of a query that nobody reads is refused by its name" {
     }
 }
 
+test "plan: only the same reads can go on after rows that are out" {
+    // For each attempt: whether the one after it reads the same, and gives the same rows whatever the footers say.
+    for ([_]struct { []const u8, []const [2]bool }{
+        .{ "SELECT a FROM t WHERE b = 'x'", &.{.{ true, true }} },
+        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", &.{.{ true, true }} },
+        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", &.{ .{ false, false }, .{ true, true } } },
+        .{ "SELECT a FROM t ORDER BY a LIMIT 5", &.{.{ true, false }} },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const bound = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0]);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = 1 << 20 });
+        try t.expectEqual(case[1].len + 1, plan.attempts.len);
+        for (plan.attempts[0..case[1].len], case[1]) |attempt, want| {
+            for (attempt.edges) |edge| try t.expectEqual(want, .{ edge.same_reads, edge.same_rows });
+        }
+        try t.expectEqual(0, plan.attempts[case[1].len].edges.len);
+    }
+}
+
 test "plan: beside a star, a column whose name is taken gets one of its own" {
     for ([_]struct { []const u8, []const u8 }{
         .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k", "k name rate k_1 name_1 rate_1" },

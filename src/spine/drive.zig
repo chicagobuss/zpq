@@ -26,9 +26,9 @@ pub const Host = struct {
 };
 
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
-/// the next one. All of them give the same rows in the same order, so where rows are out already that nobody can take
-/// back, the next one writes only what comes after them. For that every source has to be the same as before, which only
-/// a known version tells. Incorrect data is never a reason to try again.
+/// the next one. If rows are out already that nobody can take back, that one writes only what comes after them. For
+/// this the plan has to promise the same rows, and every source has to be the same as before, which only a known
+/// version tells. Incorrect data is never a reason to try again.
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
@@ -38,7 +38,7 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
         } else |err| {
             sink.abort(sink.ctx);
             if (sink.staged) r.written = 0;
-            if (r.torn or r.written > 0 and !pinned(r.plan.bound.sources)) return err;
+            if (r.torn) return err;
             r.attempt = next(r, spec, err) orelse return err;
         }
     }
@@ -57,6 +57,7 @@ fn next(r: *const c.Run, spec: *const c.Attempt, err: anyerror) ?usize {
         else => return null,
     };
     for (spec.edges) |edge| if (edge.reason == reason) {
+        if (r.written > 0 and !(edge.same_rows and pinned(r.plan.bound.sources))) return null;
         // A page too large for one attempt's limit is too large for another that reads it the same way.
         const hopeless = edge.same_reads and r.beyond(&r.plan.attempts[edge.target]) != null;
         return if (hopeless) null else edge.target;
@@ -226,6 +227,14 @@ const RunningAttempt = struct {
         return a.host.open(a.host.transport, a.lease(), source, plan, a.spec.workers, cuts);
     }
 
+    fn write(a: *RunningAttempt, offer: c.Offer) !void {
+        const new = try a.unwritten(offer) orelse return;
+        a.query.torn = !a.sink.staged;
+        try a.sink.write(a.sink.ctx, new);
+        a.query.torn = false;
+        a.query.written += kept(new);
+    }
+
     /// What is left of an offer without the rows that earlier attempts wrote.
     fn unwritten(a: *RunningAttempt, offer: c.Offer) !?c.Offer {
         if (a.skip == 0) return offer;
@@ -309,14 +318,11 @@ const RunningPhase = struct {
         const a = p.output orelse return error.OutputBeforeLastPhase;
         p.writing.lockUncancelable(blocking.io);
         defer p.writing.unlock(blocking.io);
-        const new = try a.unwritten(offer) orelse return;
-        a.query.torn = !a.sink.staged;
-        a.sink.write(a.sink.ctx, new) catch |err| {
+        if (p.unwritten) |err| return err; // what comes later must not follow a gap
+        a.write(offer) catch |err| {
             p.unwritten = err;
             return err;
         };
-        a.query.torn = false;
-        a.query.written += kept(new);
     }
 };
 

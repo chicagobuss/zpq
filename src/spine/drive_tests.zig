@@ -343,6 +343,7 @@ const Out = struct {
     staged: bool = true,
     writes: usize = none, // how many succeed
     failure: anyerror = error.NoSpaceLeft,
+    again: bool = false, // only one write fails
     commits: usize = 0,
 
     fn sink(out: *Out) c.Sink {
@@ -350,7 +351,10 @@ const Out = struct {
     }
     fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
-        if (out.writes == 0) return out.failure;
+        if (out.writes == 0) {
+            if (out.again) out.writes = none;
+            return out.failure;
+        }
         if (out.writes != none) out.writes -= 1;
         for (offer.tile.columns[0].data.int, 0..) |row, lane| {
             if (c.isSet(offer.tile.keep, lane)) try out.rows.append(std.testing.allocator, row);
@@ -753,7 +757,10 @@ test "an attempt that proves nothing or runs out of memory is followed by the on
 }
 
 test "rows that are out stay out, and the next attempt writes only what comes after them" {
-    const edges = [_][1]c.Edge{ .{.{ .reason = .capacity, .target = 1 }}, .{.{ .reason = .capacity, .target = 2 }} };
+    const edges = [_][1]c.Edge{
+        .{.{ .reason = .capacity, .target = 1, .same_rows = true }},
+        .{.{ .reason = .capacity, .target = 2, .same_rows = true }},
+    };
     const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     for (each_worker_count) |workers| for ([_]bool{ false, true }) |staged| {
         const attempts = [_]c.Attempt{
@@ -769,24 +776,36 @@ test "rows that are out stay out, and the next attempt writes only what comes af
                 try std.testing.expectEqual(3, bench.last_steps);
             }
         };
-        // Without a known version nobody can say that the next attempt would read the same rows.
-        for ([_]usize{ 0, 4 }) |first| {
-            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sources = &unpinned, .runs_out_after = &.{first} };
+        // It has to be certain that they are the same rows: the plan says so, and the source has a known version.
+        const other = [_]c.Attempt{ attemptOf(in_order, workers, &.{.{ .reason = .capacity, .target = 1 }}), attempts[2] };
+        for ([_]usize{ 0, 4 }) |first| for ([_]bool{ true, false }) |promised| {
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .runs_out_after = &.{first} };
+            if (promised) bench.sources = &unpinned;
             bench.out.staged = staged;
-            try often(&bench, &attempts, if (first > 0 and !staged) error.OutOfMemory else all);
-        }
+            const want: anyerror![]const i64 = if (first > 0 and !staged) error.OutOfMemory else all;
+            try often(&bench, if (promised) &attempts else &other, want);
+        };
         // What fails in the middle of a write leaves nothing to go on from, unless all of it can be taken back.
         var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
         bench.out = .{ .staged = staged, .writes = 2, .failure = error.OutOfMemory };
         defer bench.out.rows.deinit(std.testing.allocator);
         try std.testing.expectError(error.OutOfMemory, bench.run(&attempts));
         try std.testing.expectEqual(@as(usize, if (staged) 3 else 1), bench.last_steps);
+        // Nor does what another worker could still write.
+        bench.disk.opened = .init(0);
+        const at_once: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(3) }};
+        for (0..200) |_| {
+            bench.out = .{ .staged = staged, .rows = bench.out.rows, .writes = 0, .again = true, .failure = error.OutOfMemory };
+            const ran = bench.run(&.{ attemptOf(at_once, workers, &edges[0]), attemptOf(in_order, 1, &.{}) });
+            if (staged) try ran else try std.testing.expectError(error.OutOfMemory, ran);
+            try std.testing.expectEqualSlices(i64, if (staged) all else &.{}, bench.out.rows.items);
+        }
     };
 }
 
 test "a source with fewer rows than are out already has changed" {
     const the_other: Shape = &.{.{ .arms = &.{.{ .read = .of(2), .steps = &.{} }}, .into = .of(4) }};
-    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1 }};
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = true }};
     for (each_worker_count) |workers| for ([_]File{ &.{&.{rowsOf(&.{ 1, 2, 3 })}}, &.{&.{rowsOf(&.{ 1, 2 })}} }, 3..) |now, rows| {
         var bench: Bench = .{ .disk = .{ .files = &.{ numbers, now } }, .runs_out_after = &.{3} };
         bench.out.staged = false;

@@ -117,9 +117,7 @@ pub const Bound = struct {
 
 pub const Plan = struct {
     bound: *const Bound,
-    /// Enter at zero, edges point strictly forward. All of them give the same
-    /// rows in the same order, so one can go on where another had to stop.
-    attempts: []const Attempt,
+    attempts: []const Attempt, // enter at zero, edges point strictly forward
 };
 pub const Attempt = struct {
     steps: []const Step, // dependency order
@@ -131,8 +129,12 @@ pub const Attempt = struct {
 pub const Reason = enum { proof, capacity };
 /// target indexes Plan.attempts. same_reads promises that the target reads what
 /// this attempt reads, with the same cuts, and differs only in its workers. A
-/// page too large for its limit then ends the query. If in doubt, leave it out.
-pub const Edge = struct { reason: Reason, target: usize, same_reads: bool = false };
+/// page too large for its limit then ends the query. same_rows promises more:
+/// whatever this attempt has handed out when it fails, the target hands out the
+/// same rows first and in the same order, even if a file says something false
+/// about itself. Only then can it go on after rows that nobody can take back.
+/// If in doubt, leave either out.
+pub const Edge = struct { reason: Reason, target: usize, same_reads: bool = false, same_rows: bool = false };
 pub const Budget = struct {
     /// Simultaneously live bytes, including retained products and in-flight I/O.
     peak: usize,

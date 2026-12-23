@@ -70,7 +70,7 @@ const Files = struct {
             for (as, bs, cs, 0..) |*x, *y, *z, i| {
                 x.* = @intCast(i / 2);
                 y.* = if (i % 2 == 0) "even" else "odd";
-                z.* = try std.fmt.allocPrint(a, "number {d}", .{i});
+                z.* = try std.fmt.allocPrint(a, "somebody number {d}", .{i});
             }
             break :wide .{ as, bs, cs };
         }, 6000);
@@ -183,6 +183,18 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, p.owes, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, p.owes ORDER BY n DESC LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT s.id, p.name, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY s.id, p.name ORDER BY n DESC, s.id LIMIT 40", .twice = 1 },
     .{ .sql = "SELECT p.k, p.name, w.name AS place, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k LEFT JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name ORDER BY n DESC LIMIT 30", .twice = 2 },
+    // The second table is asked by a text of the first, which is late itself.
+    .{ .sql = "SELECT p.k, p.name, w.b, count(*) AS n FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {wide} w ON p.name = w.name GROUP BY p.k, p.name, w.b ORDER BY n DESC LIMIT 10", .twice = 2 },
+    // Nobody asks for the key that says whose name it is. So it comes along to the end, past a HAVING too, and into the
+    // answer it doesn't come.
+    .{ .sql = "SELECT p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10", .twice = 1, .limits = true },
+    .{ .sql = "SELECT count(*) AS n, p.name" ++ by_person ++ "HAVING sum(s.v) > 20 ORDER BY n DESC LIMIT 20", .twice = 1 },
+    .{ .sql = "SELECT * FROM (SELECT p.name, max(s.v) - min(s.v) AS apart" ++ by_person ++ ") x WHERE apart > 1 ORDER BY apart LIMIT 25", .twice = 1 },
+    .{ .sql = "SELECT p.name, count(*) AS n FROM {sold} s LEFT JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY n DESC LIMIT 10", .twice = 1 },
+    .{ .sql = "SELECT p.name, w.name AS place, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name ORDER BY total DESC LIMIT 10", .twice = 2 },
+    .{ .sql = "SELECT w.name, count(*) AS n FROM {sold} s JOIN {wide} w ON s.id = w.a AND w.b = CASE WHEN s.v > 1 THEN 'odd' ELSE 'even' END GROUP BY w.a, w.b, w.name ORDER BY n DESC LIMIT 10", .twice = 1 },
+    .{ .sql = "SELECT s.n, p.name FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY s.n LIMIT 10", .twice = 1 },
+    .{ .sql = "SELECT p.name, sum(s.v) AS total FROM {sold} s JOIN {same} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1, .falls = true },
     // Without groups, and with an order by the table's own column.
     .{ .sql = "SELECT s.n, p.k, p.name FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY s.v DESC, s.n LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT s.n, s.id, p.name, p.owes FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY p.owes DESC LIMIT 10", .twice = 1 },
@@ -205,8 +217,6 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY p.name DESC, total LIMIT 10" },
     .{ .sql = "SELECT p.name, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k GROUP BY p.name ORDER BY total DESC LIMIT 10" },
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "HAVING p.name LIKE '%7' ORDER BY total DESC LIMIT 10" },
-    // Nothing says whose name it is.
-    .{ .sql = "SELECT s.n, p.name FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY s.n LIMIT 10" },
     // All rows are wanted, or many, or none.
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC, p.k" },
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 3000" },

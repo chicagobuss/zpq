@@ -83,6 +83,9 @@ const Later = struct {
         /// A sort: the tables that are read once more for its rows, and by column of the sort where it is found then.
         fetched: []const Fetch = &.{},
         columns: []const ?Found = &.{},
+        /// Rows worked out from others: the columns of those that it hands on behind its own, since a sort above asks a
+        /// table for them.
+        more: []const usize = &.{},
     };
 
     const Fetch = struct {
@@ -92,7 +95,8 @@ const Later = struct {
         keys: []const Found,
     };
 
-    /// A column of a sort's rows, or of a table that has been fetched for them, by its place among those.
+    /// A column of a sort's rows, those from `Change.more` among them, or of a table that has been fetched for them, by
+    /// its place there.
     const Found = struct { fetch: ?usize = null, slot: usize };
 
     /// What a column of the last rows is a copy of.
@@ -157,7 +161,7 @@ const Later = struct {
         }
 
         // A text is what it is worth waiting for. The key of its own table is what that is asked for.
-        var f: Fetching = .{ .l = l, .origins = origins, .late = try l.arena.alloc(bool, width) };
+        var f: Fetching = .{ .l = l, .base = base, .origins = origins, .late = try l.arena.alloc(bool, width) };
         for (f.late, origins, can_wait, sort.schema) |*late, origin, can, field| {
             late.* = can and field.lane() == .bytes and !l.isKey(origin.?);
         }
@@ -182,7 +186,9 @@ const Later = struct {
         }
         l.changes[id.index()] = .{ .fetched = f.list.items, .columns = columns };
         for (f.list.items) |one| l.changes[one.join.index()].once = true;
+        for (try l.handOn(input, f.more.items), width..) |there, slot| std.debug.assert(there == slot);
         if (free) |keys| {
+            for (f.more.items) |slot| keys[slot] = false;
             for (try l.readOf(input, early), 0..) |is_read, slot| if (slot < keys.len and is_read) {
                 keys[slot] = false;
             };
@@ -190,6 +196,18 @@ const Later = struct {
             for (found.?.once) |join| l.changes[join.index()].once = true;
         }
         return true;
+    }
+
+    /// Let these columns of the relation below, as `below` finds it, come along to `id`. Where they are there then.
+    fn handOn(l: *Later, id: c.RelationId, slots: []const usize) ![]const usize {
+        const relation = l.relationAt(id);
+        if (relation.does != .rows or slots.len == 0) return slots;
+        const there = try l.handOn(relation.inputs[0], slots);
+        if (relation.does.rows.project == null) return there;
+        l.changes[id.index()].more = there;
+        const behind = try l.arena.alloc(usize, slots.len);
+        for (behind, relation.schema.len..) |*slot, at| slot.* = at;
+        return behind;
     }
 
     /// The relation whose rows come to `id` one by one, each worked out from one, if nobody else reads them on the way.
@@ -279,10 +297,14 @@ const Later = struct {
     /// The tables to read once more, each after those that it takes a key from.
     const Fetching = struct {
         l: *Later,
+        /// What the last rows are worked out from: a grouping or a join.
+        base: c.RelationId,
         origins: []const ?Origin,
         /// By column of the last rows: it isn't there yet when they are found.
         late: []bool,
         list: std.ArrayList(Fetch) = .empty,
+        /// Columns of `base` that only a table is asked for by. The last rows get them behind their own.
+        more: std.ArrayList(usize) = .empty,
 
         fn placeOf(f: *const Fetching, join: c.RelationId) ?usize {
             return for (f.list.items, 0..) |one, i| {
@@ -309,11 +331,11 @@ const Later = struct {
             if (l.rowsOf(relation.inputs[1]) == null) return null;
             const keys = try l.arena.alloc(Found, join.right_keys.len);
             for (keys, join.left_keys, join.right_keys) |*key, left, right| {
-                key.* = (if (l.columnOf(right)) |slot| f.find(.{ .relation = id, .held = true, .slot = slot }) else null) orelse other: {
-                    // What the row was asked with is the same, unless it is a zero: there are two.
-                    const slot = l.columnOf(left) orelse return null;
-                    const from = l.originOf(relation.inputs[0], slot) orelse return null;
-                    if (f.find(from)) |there| break :other there;
+                const own: ?Origin = if (l.columnOf(right)) |slot| .{ .relation = id, .held = true, .slot = slot } else null;
+                // What the row was asked with is the same, unless it is a zero: there are two.
+                const asked_with = if (l.columnOf(left)) |slot| l.originOf(relation.inputs[0], slot) else null;
+                key.* = f.find(own) orelse f.find(asked_with) orelse try f.bring(own) orelse try f.bring(asked_with) orelse other: {
+                    const from = asked_with orelse return null;
                     if (!from.held) return null;
                     break :other .{ .fetch = try f.fetch(from.relation) orelse return null, .slot = from.slot };
                 };
@@ -322,10 +344,29 @@ const Later = struct {
             return f.list.items.len - 1;
         }
 
-        fn find(f: *const Fetching, wanted: Origin) ?Found {
+        /// Among the columns that the last rows have.
+        fn find(f: *const Fetching, wanted: ?Origin) ?Found {
+            const it = wanted orelse return null;
             return for (f.origins, f.late, 0..) |origin, late, slot| {
-                if (!late and origin != null and origin.?.eql(wanted)) break .{ .slot = slot };
+                if (!late and origin != null and origin.?.eql(it)) break .{ .slot = slot };
             } else null;
+        }
+
+        /// Nobody reads it later. But if it is there before the last rows are found, it can come along to them. Not if it
+        /// waits itself: then its table is asked first.
+        fn bring(f: *Fetching, wanted: ?Origin) !?Found {
+            const it = wanted orelse return null;
+            for (f.origins, f.late) |origin, late| if (late and origin.?.eql(it)) return null;
+            const l = f.l;
+            const base = l.relationAt(f.base);
+            const width = if (base.does == .group) base.does.group.keys.len else base.schema.len;
+            const there = for (0..width) |slot| {
+                const origin = l.originOf(f.base, slot) orelse continue;
+                if (origin.eql(it)) break slot;
+            } else return null;
+            const at = std.mem.indexOfScalar(usize, f.more.items, there) orelse f.more.items.len;
+            if (at == f.more.items.len) try f.more.append(l.arena, there);
+            return .{ .slot = f.origins.len + at };
         }
     };
 
@@ -337,11 +378,21 @@ const Later = struct {
             const inputs = try l.arena.alloc(c.RelationId, relation.inputs.len);
             for (inputs, relation.inputs) |*input, old| input.* = l.now[old.index()];
             var does = relation.does;
-            if (does == .join) does.join.once = change.once;
+            var schema = relation.schema;
+            switch (does) {
+                .join => |*join| join.once = change.once,
+                .rows => |*rows| if (change.more.len > 0) {
+                    rows.project, schema = try l.withMore(relation, inputs[0], change.more);
+                } else if (rows.project == null) {
+                    schema = l.relations.items[inputs[0].index()].schema;
+                },
+                .sort => schema = l.relations.items[inputs[0].index()].schema,
+                else => {},
+            }
             now.* = if (change.dropped) |dropped|
                 try l.fewerKeys(inputs, relation, dropped)
             else
-                try l.add(inputs, relation.schema, does);
+                try l.add(inputs, schema, does);
             if (change.fetched.len > 0) now.* = try l.fetched(now.*, change);
         }
         var out = l.bound.*;
@@ -349,6 +400,26 @@ const Later = struct {
         out.scalars = &.{};
         out.root = l.now[l.bound.root.index()];
         return out;
+    }
+
+    /// What a relation of rows works out, and behind that these columns of its input as they are.
+    fn withMore(
+        l: *Later,
+        relation: c.Bound.Relation,
+        input: c.RelationId,
+        more: []const usize,
+    ) !struct { []const c.ProgramId, c.Schema } {
+        const from = l.relations.items[input.index()].schema;
+        const programs = try l.arena.alloc(c.ProgramId, more.len);
+        const fields = try l.arena.alloc(c.Field, more.len);
+        for (programs, fields, more) |*program, *field, slot| {
+            program.* = try l.programs.column(from, slot);
+            field.* = from[slot];
+        }
+        return .{
+            try std.mem.concat(l.arena, c.ProgramId, &.{ relation.does.rows.project.?, programs }),
+            try std.mem.concat(l.arena, c.Field, &.{ relation.schema, fields }),
+        };
     }
 
     /// The groups without those keys. In their places stands NULL, so that all others stay where they are.
@@ -375,10 +446,10 @@ const Later = struct {
         return l.add(try l.arena.dupe(c.RelationId, &.{groups}), relation.schema, .{ .rows = .{ .project = project } });
     }
 
-    /// The rows of `id` with their late columns, all in their places. Of each table only the rows with their keys are
-    /// read, and each of these rows finds the one that it has found before.
+    /// The rows of `id` with their late columns, all in their places, and nothing behind them. Of each table only the
+    /// rows with their keys are read, and each of these rows finds the one that it has found before.
     fn fetched(l: *Later, id: c.RelationId, change: Change) !c.RelationId {
-        const last_rows = l.relations.items[id.index()].schema;
+        const last_rows = l.relations.items[id.index()].schema[0..change.columns.len];
         const starts = try l.arena.alloc(usize, change.fetched.len);
         var rows = id;
         for (change.fetched, starts) |one, *start| {

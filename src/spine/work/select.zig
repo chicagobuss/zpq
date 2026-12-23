@@ -130,6 +130,7 @@ test "select: rows before one that fails go out, and the error comes only when m
     const step: c.Step = .{
         .relation = .of(0),
         .schema = &.{},
+        .inputs = &.{},
         .op = .{ .rows = .{ .filter = .of(0), .project = &.{.of(1)} } },
     };
     const lent: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };

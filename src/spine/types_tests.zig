@@ -2189,12 +2189,12 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     };
     const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
 
-    // 1. All 5 legal DECIMAL + lane signatures + literal + NULL + negative guards (DOUBLE / `-`).
+    // 1. All 5 legal DECIMAL + lane signatures + literal + NULL + negative guards (DOUBLE / `*`).
     var p: Programs = .{ .arena = aa, .parse = parse };
     const b = try bind.bind(aa, &p, .{ .describe = opened1.describe },
-        "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 - bi AS sub_fallback FROM t", .{});
+        "SELECT d9 + d9 AS narrow, d18 + bi AS cross_lane, d20 + bi AS wl, bi + d20 AS wr, d20 + d20 AS ww, d18 + 1.25 AS lit, d18 + NULL AS nul, d18 + fl AS flt, d18 * bi AS mul_fallback FROM t", .{});
     const proj = b.relations[1].does.rows.project.?;
-    // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL - BIGINT stay on fallback.
+    // First 7 are tile-native; DECIMAL + DOUBLE and DECIMAL * BIGINT stay on fallback.
     for (0..7) |i| {
         const prog = p.of(proj[i]);
         try t.expect(eval_arith.canEvaluateExpr(prog.does.value, prog.read_meanings));
@@ -2291,4 +2291,40 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
         try t.expectEqual(@as(usize, 2), fail.row);
         try t.expectEqual(error.DecimalOverflow, fail.err);
     }
+
+    // 3. DECIMAL `-`: non-commutative sign check across all 5 lanes, `0 - d18`, and negative overflow.
+    var p_sub: Programs = .{ .arena = aa, .parse = parse };
+    const b_sub = try bind.bind(aa, &p_sub, .{ .describe = opened1.describe },
+        "SELECT d9 - d9 AS n, d18 - bi AS l_minus_r, bi - d18 AS r_minus_l, d20 - bi AS wl, bi - d20 AS wr, 0 - d18 AS zero_minus, d20 - d20 AS ww FROM t", .{});
+    const sub_proj = b_sub.relations[1].does.rows.project.?;
+    for (sub_proj) |id| try t.expect(eval_arith.canEvaluateExpr(p_sub.of(id).does.value, p_sub.of(id).read_meanings));
+    const ev_sub = p_sub.evaluator();
+    try t.expectEqual(@as(i64, 0), (try ev_sub.eval(sub_proj[0], tile, scratch)).data.int[0]);
+    const lr = (try ev_sub.eval(sub_proj[1], tile, scratch)).data.wide[1];
+    const rl = (try ev_sub.eval(sub_proj[2], tile, scratch)).data.wide[1];
+    try t.expectEqual(@as(i128, 50 - (-10) * 100), lr);
+    try t.expectEqual(-lr, rl);
+    try t.expectEqual(@as(i128, -250 - (-10) * 1000), (try ev_sub.eval(sub_proj[3], tile, scratch)).data.wide[1]);
+    try t.expectEqual(@as(i128, (-10) * 1000 - (-250)), (try ev_sub.eval(sub_proj[4], tile, scratch)).data.wide[1]);
+    try t.expectEqual(@as(i128, -d18_max), (try ev_sub.eval(sub_proj[5], tile, scratch)).data.wide[0]);
+    try t.expectEqual(@as(i128, 0), (try ev_sub.eval(sub_proj[6], tile, scratch)).data.wide[0]);
+
+    var p_sub_ov: Programs = .{ .arena = aa, .parse = parse };
+    const b_sub_ov = try bind.bind(aa, &p_sub_ov, .{ .describe = opened2.describe }, "SELECT d38 - 1.0 AS s FROM t", .{});
+    const sub_ov_id = b_sub_ov.relations[1].does.rows.project.?[0];
+    const neg_dict = [_]i128{ 50, -max38 };
+    const tile_sub_bad: C.Tile = .{
+        .len = 4,
+        .keep = &keep_ok,
+        .columns = &.{
+            .{ .valid = &valid_dirty, .data = .{ .dictionary = .{ .values = .{ .wide = &neg_dict }, .codes = &dict_codes_bad } } },
+            .{ .data = .{ .wide = &.{ 0, 0, 0, 0 } } },
+            .{ .data = .{ .int = &.{ 0, 0, 0, 0 } } },
+            .{ .data = .{ .wide = &.{ 0, 0, 0, 0 } } },
+        },
+    };
+    try t.expectError(error.DecimalOverflow, p_sub_ov.evaluator().eval(sub_ov_id, tile_sub_bad, scratch));
+    const sub_fail = (try p_sub_ov.firstFailure(sub_ov_id, tile_sub_bad, scratch)).?;
+    try t.expectEqual(@as(usize, 2), sub_fail.row);
+    try t.expectEqual(error.DecimalOverflow, sub_fail.err);
 }

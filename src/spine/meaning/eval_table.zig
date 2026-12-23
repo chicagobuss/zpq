@@ -669,16 +669,16 @@ fn bindDecAdd(comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
     }.f;
 }
 
-fn decAdd(comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
+fn decAddSub(comptime op: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
     return struct {
         fn f(ctx: DecAddCtx, a: L, b: R) anyerror!Out {
             const sx = std.math.mul(i128, @as(i128, a), ctx.l_factor) catch return error.DecimalOverflow;
             if (@abs(sx) >= ctx.l_bound) return error.DecimalOverflow;
             const sy = std.math.mul(i128, @as(i128, b), ctx.r_factor) catch return error.DecimalOverflow;
             if (@abs(sy) >= ctx.r_bound) return error.DecimalOverflow;
-            const sum = std.math.add(i128, sx, sy) catch return error.DecimalOverflow;
-            if (@abs(sum) >= ctx.bound) return error.DecimalOverflow;
-            return @intCast(sum);
+            const res = (if (op == .add) std.math.add(i128, sx, sy) else std.math.sub(i128, sx, sy)) catch return error.DecimalOverflow;
+            if (@abs(res) >= ctx.bound) return error.DecimalOverflow;
+            return @intCast(res);
         }
     }.f;
 }
@@ -719,13 +719,13 @@ const WideFamily = struct {
     }
 };
 
-const DecAddFamily = struct {
+const DecAddSubFamily = struct {
     pub const tag: FamilyTag = .decimal;
     pub fn bind(comptime _: ast.Op, comptime _: type, comptime _: type, comptime Out: type) fn (Operand, Operand) ?BindResult(DecAddCtx) {
         return bindDecAdd(Out);
     }
-    pub fn kernel(comptime _: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
-        return decAdd(L, R, Out);
+    pub fn kernel(comptime op: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
+        return decAddSub(op, L, R, Out);
     }
 };
 
@@ -752,8 +752,8 @@ pub const bin_rules = concatRules(.{
     // Wide `i128` (`+ - * // %`)
     family(&.{ .add, .sub, .mul, .intdiv, .mod }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
 
-    // DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` e.g. `DECIMAL(18,2) + BIGINT`)
-    family(&.{.add}, &dec_sigs, DecAddFamily, .{ .scalar_only = .wide_128 }),
+    // DECIMAL (all 5 legal lane signatures, including cross-lane `(.int, .int) -> .wide` e.g. `DECIMAL(18,2) +/- BIGINT`)
+    family(&.{ .add, .sub }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
 });
 
 pub const RefusedOp = struct { op: ast.Op, reason: []const u8 };
@@ -766,7 +766,6 @@ pub const refused_bin_ops = [_]RefusedOp{
 
 /// Every `ast.Op` must either be covered by `.decimal` rules in `bin_rules` or be explicitly refused here by name.
 pub const dec_refused_ops = [_]RefusedOp{
-    .{ .op = .sub, .reason = "pending next commit" },
     .{ .op = .mul, .reason = "pending next commit" },
     .{ .op = .div, .reason = "DECIMAL / promotes to DOUBLE (decimalToDouble not yet in table)" },
     .{ .op = .intdiv, .reason = "DECIMAL // promotes to DOUBLE (decimalToDouble not yet in table)" },

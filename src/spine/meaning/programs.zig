@@ -801,6 +801,19 @@ pub const Programs = struct {
         };
     }
 
+    /// Whether a grouping can fail on some rows, so that it matters which ones it gets.
+    pub fn groupCanFail(p: *const Programs, group: c.Grouping) bool {
+        for (group.keys) |key| if (p.canFail(key)) return true;
+        for (group.calls) |call| {
+            if (call.filter) |filter| if (p.canFail(filter)) return true;
+            if (call.arg2) |arg2| if (p.canFail(arg2)) return true;
+            const arg = call.arg orelse continue;
+            // The sum of numbers this wide may not fit.
+            if (p.canFail(arg) or p.of(arg).field.lane() == .wide) return true;
+        }
+        return false;
+    }
+
     fn computes(filter: filter_ast.Filter, meanings: []const c.Meaning) bool {
         return switch (filter) {
             .and_filter, .or_filter => |all| for (all.children) |one| {

@@ -837,7 +837,7 @@ const Planner = struct {
             const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
             if (!source.canReplayPinned() or !p.comesFrom(p.relationAt(found.id).inputs[0], place.relation)) continue;
             // The groups that nobody wants aren't made, so nothing may depend on whether one of them would fail.
-            if (p.groupCanFail(group)) continue;
+            if (p.programs.groupCanFail(group)) continue;
             if (try few(source, place.column, wanted)) continue;
             const by = sort.keys[0];
             return .{
@@ -876,18 +876,6 @@ const Planner = struct {
     fn comesFrom(p: *const Planner, id: c.RelationId, source: c.RelationId) bool {
         const relation = p.relationAt(id);
         return id == source or (relation.does == .rows and p.readers[id.index()] == 1 and relation.inputs[0] == source);
-    }
-
-    fn groupCanFail(p: *const Planner, group: c.Grouping) bool {
-        for (group.keys) |key| if (p.programs.canFail(key)) return true;
-        for (group.calls) |call| {
-            if (call.filter) |filter| if (p.programs.canFail(filter)) return true;
-            if (call.arg2) |arg2| if (p.programs.canFail(arg2)) return true;
-            const arg = call.arg orelse continue;
-            // The sum of numbers this wide may not fit.
-            if (p.programs.canFail(arg) or p.programs.of(arg).field.lane() == .wide) return true;
-        }
-        return false;
     }
 
     /// The first rows by a source's column are wanted. Let the read begin where the footers promise the best values, so

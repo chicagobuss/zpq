@@ -1,6 +1,7 @@
 //! Subqueries that give one value and read the query around them.
 const std = @import("std");
 const files = @import("join_order_tests.zig");
+const query = @import("query.zig");
 const t = std.testing;
 
 /// A key of 0 stands for NULL. Of the subquery's table, key 1 has 20 and key 2 has 10 and 40. Nothing has key 3.
@@ -71,6 +72,54 @@ test "correlated subquery: the rows come in the order they have without it" {
         const sql = try std.mem.concat(t.allocator, u8, &.{ all, more, " LIMIT 1" });
         defer t.allocator.free(sql);
         try files.expect(&.{ a, b, s }, sql, "{\"k\":2}\n");
+    }
+}
+
+/// In how many places the plan keeps only rows whose key another table has.
+pub fn keepsOf(q: *const query.Query) usize {
+    var n: usize = 0;
+    for (q.plan.attempts[0].steps) |step| n += @intFromBool(step.op == .probe and step.op.probe.does == .keep);
+    return n;
+}
+
+fn keepsIn(tables: []const files.Table, sql: []const u8) !usize {
+    var q: query.Query = undefined;
+    var dir: files.Files = try .init(tables, sql);
+    defer dir.deinit();
+    try q.init(t.allocator, dir.sql, .{ .workers = 1 }, null, null);
+    defer q.deinit();
+    return keepsOf(&q);
+}
+
+test "correlated subquery: only the groups that a condition elsewhere leaves are worked out" {
+    // Row n has the value n, and its key goes from 1 to 8 and then once more.
+    const l: files.Table = .{
+        .name = "l",
+        .k = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8 },
+        .v = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 },
+    };
+    const p: files.Table = .{ .name = "p", .k = &.{ 1, 2, 3 }, .v = &.{ 7, 7, 0 } };
+    const joined = "SELECT l.v FROM $l JOIN $p ON p.k = l.k WHERE ";
+    const low = "{\"v\":1}\n{\"v\":2}\n";
+    for ([_]struct { sql: []const u8, want: []const u8, keeps: usize }{
+        .{ .sql = joined ++ "p.v = 7 AND l.v < (SELECT avg(l.v) FROM $l WHERE l.k = p.k)", .want = low, .keeps = 1 },
+        // The key is that of `l`, but `p` has the same one.
+        .{ .sql = joined ++ "p.v = 7 AND l.v < (SELECT avg(x.v) FROM (SELECT v, k FROM $l) AS x WHERE x.k = l.k)", .want = low, .keeps = 1 },
+        // Below a join of the subquery's own, of which only `l` has fewer rows.
+        .{ .sql = joined ++ "p.v = 7 AND l.v = (SELECT min(l.v) FROM $l JOIN $s ON s.k = l.k WHERE l.k = p.k)", .want = low, .keeps = 1 },
+        // A key that a semi join has asked for. That one keeps rows too.
+        .{ .sql = "SELECT l.v FROM $l WHERE l.k IN (SELECT p.k FROM $p WHERE p.v = 7) AND " ++
+            "l.v < (SELECT avg(x.v) FROM (SELECT k, v FROM $l) AS x WHERE x.k = l.k)", .want = low, .keeps = 2 },
+        // Whether these fail would go by which rows there are.
+        .{ .sql = joined ++ "p.v = 7 AND l.v < (SELECT avg(1000 // l.v) FROM $l WHERE l.k = p.k)", .want = low ++ "{\"v\":9}\n{\"v\":10}\n", .keeps = 0 },
+        .{ .sql = joined ++ "p.v + 1 = 8 AND l.v < (SELECT avg(l.v) FROM $l WHERE l.k = p.k)", .want = low, .keeps = 0 },
+        // Without a condition, or from a table that isn't much smaller, there is little to be gained.
+        .{ .sql = joined ++ "l.v < (SELECT avg(l.v) FROM $l WHERE l.k = p.k)", .want = low ++ "{\"v\":3}\n", .keeps = 0 },
+        .{ .sql = "SELECT p.v FROM $p JOIN $l ON p.k = l.k WHERE l.v = 3 AND p.v <= (SELECT max(p.v) FROM $p WHERE p.k = l.k)", .want = "{\"v\":0}\n", .keeps = 0 },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        try files.expect(&.{ l, p, s }, case.sql, case.want);
+        try t.expectEqual(case.keeps, try keepsIn(&.{ l, p, s }, case.sql));
     }
 }
 

@@ -1219,6 +1219,54 @@ test "spine types: keys of two types are equal where a condition says so, and ot
     }
 }
 
+test "spine types: a correlated subquery's rows are grouped as its equality compares their keys" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeParquetFile(a, tmp.dir, "a.parquet", &.{
+        .{ .name = "n", .meaning = C.Meaning.int64 },
+        .{ .name = "f", .meaning = C.Meaning.float32 },
+        .{ .name = "name", .meaning = .text },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 12, .scale = 2 } } },
+    }, .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2 } } },
+        .{ .data = .{ .double = &.{ 16777216, 5 } } },
+        .{ .data = .{ .bytes = &.{ "x", "y" } } },
+        .{ .data = .{ .int = &.{ 1677721600, 550 } } },
+    } });
+    try writeParquetFile(a, tmp.dir, "b.parquet", &.{
+        .{ .name = "k", .meaning = C.Meaning.int64 },
+        .{ .name = "raw", .meaning = .{ .binary = .{} } },
+        .{ .name = "v", .meaning = C.Meaning.int64 },
+    }, .{ .len = 8, .columns = &.{
+        .{ .data = .{ .int = &.{ 16777216, 16777217, 5, 6, 6, 6, 6, 6 } } },
+        .{ .data = .{ .bytes = &.{ "x", "x", "z", "z", "z", "z", "z", "z" } } },
+        .{ .data = .{ .int = &.{ 1, 2, 40, 50, 50, 50, 50, 50 } } },
+    } });
+    const dir = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+    // As FLOATs two of the keys are the same. They are one group then, or the row would come twice. If `a` has a
+    // condition, only the groups of its keys are asked for, as far as they are the keys that the groups have.
+    for ([_]struct { where: []const u8, want: []const u8, asks: usize }{
+        .{ .where = "(SELECT sum(b.v) FROM $b b WHERE b.k = a.f) = 3", .want = "{\"n\":1}\n", .asks = 1 },
+        .{ .where = "(SELECT count(*) FROM $b b WHERE a.f = b.k) = 2", .want = "{\"n\":1}\n", .asks = 1 },
+        .{ .where = "(SELECT sum(b.v) FROM $b b WHERE b.raw = a.name) = 3", .want = "{\"n\":1}\n", .asks = 0 },
+        .{ .where = "(SELECT count(*) FROM $b b WHERE b.raw = a.name) = 0", .want = "{\"n\":2}\n", .asks = 0 },
+        .{ .where = "(SELECT sum(b.v) FROM $b b WHERE b.k = a.d) = 1", .want = "{\"n\":1}\n", .asks = 0 },
+    }) |case| for ([_][]const u8{ "", "a.n < 9 AND " }) |condition| {
+        const sql = try inDir(a, dir, try std.mem.concat(a, u8, &.{ "SELECT a.n FROM $a a WHERE ", condition, case.where }));
+        errdefer std.debug.print("{s}\n", .{sql});
+        for ([_]usize{ 1, 4 }) |workers| try t.expectEqualStrings(case.want, try runJsonl(a, sql, workers));
+        var q: Query = undefined;
+        try q.init(a, sql, .{ .workers = 1 }, null, null);
+        defer q.deinit();
+        try t.expectEqual(if (condition.len > 0) case.asks else 0, @import("correlated_tests.zig").keepsOf(&q));
+    };
+}
+
 /// `sql` with `$a` and `$b` as the files of that name in `dir`.
 fn inDir(a: std.mem.Allocator, dir: []const u8, sql: []const u8) ![]u8 {
     const first = try std.mem.replaceOwned(u8, a, sql, "$a", try std.fmt.allocPrint(a, "'{s}/a.parquet'", .{dir}));

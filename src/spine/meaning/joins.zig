@@ -10,7 +10,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const order = @import("../../core/expr/join_order.zig");
 const bind = @import("bind.zig");
-const askedFirst = @import("semi_joins.zig").askedFirst;
+const semi_joins = @import("semi_joins.zig");
 const Programs = @import("programs.zig").Programs;
 const Place = @import("programs.zig").Place;
 
@@ -19,7 +19,9 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
     for (bound.relations) |relation| {
         if (relation.does == .join) break;
     } else return bound;
-    var out = try askedFirst(arena, programs, try inOrder(arena, programs, bound));
+    var out = try inOrder(arena, programs, bound);
+    out = try semi_joins.askedFirst(arena, programs, out);
+    out = try semi_joins.fewerGroups(arena, programs, out);
     const relations = try arena.dupe(c.Bound.Relation, out.relations);
     for (relations) |*relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
         // Without an equality every row of the other side is a match, and so it is with a key that all rows share.

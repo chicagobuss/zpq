@@ -680,11 +680,14 @@ test "plan: a part of a query that nobody reads is refused by its name" {
         .{ "SELECT a FROM main.t", "SCHEMA" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
         .{ "WITH x(z) AS (SELECT a FROM t) SELECT z FROM x", "COLUMNS" },
-        .{ "SELECT max(a) AS m FROM t", "max" },
-        .{ "SELECT b, avg(a) AS m FROM t GROUP BY b", "avg" },
-        .{ "SELECT b FROM t GROUP BY b HAVING Min(a) > 1", "Min" },
-        .{ "SELECT count(DISTINCT a) AS n FROM t", "DISTINCT" },
-        .{ "SELECT sum(a) FILTER (WHERE a > 1) AS s FROM t", "FILTER" },
+        .{ "SELECT median(a) AS m FROM t", "median" },
+        .{ "SELECT quantile_cont(a, 0.5) AS m FROM t", "quantile_cont" },
+        .{ "SELECT string_agg(b, ',') AS s FROM t", "string_agg" },
+        .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
+        .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
+        .{ "SELECT approx_count_distinct(a) AS n FROM t", "approx_count_distinct" },
+        .{ "SELECT arg_max(a, b) AS m FROM t", "arg_max" },
+        .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
         .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
         .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
         .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
@@ -1553,7 +1556,15 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     try t.expectError(error.GroupKeyAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id + 1", .aggregate = "count(*)" }, &diag));
 
     // 6. Unbuilt aggregates remain refused by name.
-    for ([_][]const u8{ "min(v)", "max(v)", "avg(v)", "count_distinct(v)", "avg_state(v)", "bool_or(v)", "count(*) FILTER (WHERE v > 1)" }) |agg_spec| {
+    for ([_][]const u8{
+        "avg_state(v)",
+        "var_samp(v)",
+        "stddev_pop(v)",
+        "median(v)",
+        "string_agg(s, ',')",
+        "approx_count_distinct(v)",
+        "arg_max(v, id)",
+    }) |agg_spec| {
         diag = .{};
         try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
         try t.expect(diag.detail == .unsupported);
@@ -1571,4 +1582,90 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     try t.expect(saw_sort_lim);
     const sql_with_lim = try admit.parseOne(a, parse, "SELECT id FROM ft LIMIT 2", .{});
     try t.expectError(error.LimitConflict, tree.attachLimit(a, parse, sql_with_lim, 3));
+}
+
+test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names, HAVING, and ORDER BY" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "i", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "u", .meaning = c.Meaning.uint64, .nullable = true },
+            .{ .name = "f", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 4 } }, .nullable = true },
+            .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 10 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // Result types and ungrouped single names.
+    const b_types = try bind.bind(a, &programs, .{ .describe = Tbl.desc },
+        \\SELECT min(i), max(u), avg(i), avg(d9) AS ad9, avg(d18) AS ad18, avg(d38) AS ad38, bool_and(b), bool_or(b), count(DISTINCT i), sum(i) FILTER (WHERE b) FROM tbl
+    , .{});
+    const ts = b_types.relations[b_types.root.index()].schema;
+    try t.expectEqualStrings("min", ts[0].name);
+    try t.expect(ts[0].meaning.eql(c.Meaning.int64));
+    try t.expectEqualStrings("max", ts[1].name);
+    try t.expect(ts[1].meaning.eql(c.Meaning.uint64));
+    try t.expectEqualStrings("avg", ts[2].name);
+    try t.expect(ts[2].meaning.eql(c.Meaning.float64));
+    try t.expect(ts[3].meaning.eql(.{ .decimal = .{ .precision = 13, .scale = 6 } }));
+    try t.expect(ts[4].meaning.eql(.{ .decimal = .{ .precision = 22, .scale = 8 } }));
+    try t.expect(ts[5].meaning.eql(.{ .decimal = .{ .precision = 38, .scale = 10 } }));
+    try t.expectEqualStrings("bool_and", ts[6].name);
+    try t.expect(ts[6].meaning.eql(.boolean));
+    try t.expectEqualStrings("bool_or", ts[7].name);
+    try t.expect(ts[7].meaning.eql(.boolean));
+    try t.expectEqualStrings("count", ts[8].name);
+    try t.expect(ts[8].meaning.eql(c.Meaning.int64));
+    try t.expectEqualStrings("sum", ts[9].name);
+    try t.expect(ts[9].meaning.eql(c.Meaning.int128));
+
+    // Ungrouped name collision falls back to call text; grouped always uses call text.
+    const b_coll = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT count(*), count(i), min(i) + 1 FROM tbl", .{});
+    const cs = b_coll.relations[b_coll.root.index()].schema;
+    try t.expectEqualStrings("count(*)", cs[0].name);
+    try t.expectEqualStrings("count(i)", cs[1].name);
+    try t.expectEqualStrings("min(i) + 1", cs[2].name);
+
+    const b_grp = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT g, min(i), max(i) AS hi, min(i) AS lo FROM tbl GROUP BY g HAVING bool_and(b) ORDER BY hi - lo", .{});
+    const gs = b_grp.relations[b_grp.root.index()].schema;
+    try t.expectEqualStrings("g", gs[0].name);
+    try t.expectEqualStrings("min(i)", gs[1].name);
+    try t.expectEqualStrings("hi", gs[2].name);
+    try t.expectEqualStrings("lo", gs[3].name);
+
+    // Type and arity refusals.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT bool_and(i) FROM tbl", error.TypeMismatch },
+        .{ "SELECT bool_or(g) FROM tbl", error.TypeMismatch },
+        .{ "SELECT avg(g) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT avg(dt) FROM tbl", error.TypeMismatch },
+        .{ "SELECT min(iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT max(iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT count(DISTINCT iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT count(DISTINCT *) FROM tbl", error.WrongArity },
+        .{ "SELECT sum(*) FROM tbl", error.WrongArity },
+        .{ "SELECT min(*) FROM tbl", error.WrongArity },
+        .{ "SELECT sum(count(i)) FROM tbl", error.UnsupportedQuery },
+        .{ "SELECT count(*) FILTER (WHERE sum(i) > 0) FROM tbl", error.UnsupportedQuery },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
 }

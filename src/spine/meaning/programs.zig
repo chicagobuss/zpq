@@ -992,6 +992,11 @@ fn coercePlain(
             return .{ .double = out };
         },
         .int => {
+            if (from == .null_only and to.lane() == .int) {
+                const out = try a.alloc(i64, plainLen(src));
+                @memset(out, 0);
+                return .{ .int = out };
+            }
             if (to.lane() == .int and src == .int) return src;
             if (to.lane() == .wide and src == .int) {
                 const out = try a.alloc(i128, src.int.len);

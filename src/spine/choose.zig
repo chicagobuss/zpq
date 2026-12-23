@@ -427,6 +427,30 @@ const Planner = struct {
                             answer.* = .{ .of = of, .count = cnt, .as = .mean };
                         }
                     },
+                    .date, .time, .timestamp => {
+                        const of = try addTotal(&totals, p.arena, .{
+                            .keep = .int,
+                            .arg = call.arg,
+                            .filter = call.filter,
+                            .distinct = distinct_lane,
+                        });
+                        const cnt = try addTotal(&totals, p.arena, .{
+                            .keep = .count,
+                            .arg = call.arg,
+                            .filter = call.filter,
+                            .distinct = distinct_lane,
+                        });
+                        answer.* = .{ .of = of, .count = cnt, .as = .mean };
+                    },
+                    .int96 => {
+                        const of = try addTotal(&totals, p.arena, .{
+                            .keep = .wide,
+                            .arg = call.arg,
+                            .filter = call.filter,
+                            .distinct = distinct_lane,
+                        });
+                        answer.* = .{ .of = of, .as = .mean };
+                    },
                     .float => {
                         const of = try addTotal(&totals, p.arena, .{
                             .keep = .double,

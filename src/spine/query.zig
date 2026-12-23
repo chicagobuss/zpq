@@ -14,6 +14,7 @@ const drive = @import("drive.zig");
 const read = @import("read.zig");
 const work = @import("work.zig");
 
+pub const contract = c;
 pub const Admit = admit.Admit;
 pub const FlagQuery = flags.FlagQuery;
 pub const Explain = @import("explain.zig").Explain;

@@ -42,7 +42,9 @@ pub const Error = error{
     SchemaMismatch,
     SelectAliasRequired,
     SqlParseError,
+    TypeMismatch,
     UnknownColumn,
+    UnsupportedAggType,
     UnsupportedColumn,
     UnsupportedQuery,
 };
@@ -457,7 +459,7 @@ const Binder = struct {
 
         const column_set = b.root_columns;
         b.root_columns = null;
-        const items = try b.selectList(input, s.result_columns, column_set);
+        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0);
         const keys = list(s.group_by);
         const order = list(s.order_by);
         for (items) |item| try b.resolve(item.node, input.columns, &.{});
@@ -468,7 +470,7 @@ const Binder = struct {
         if (s.having != null) try b.resolve(s.having, input.columns, items);
         for (order) |term| {
             const expr: *Node = (try b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" })).expr;
-            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items)) try b.resolve(expr, input.columns, &.{});
+            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items)) try b.resolve(expr, input.columns, items);
         }
 
         // From here on `after` are the expressions still to be computed, in terms of whatever relation comes last.
@@ -1117,18 +1119,59 @@ const Binder = struct {
                     return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnNotInGroupBy else .children;
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.texts.len + i);
-                const arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
+                if (call.arg) |expr| {
+                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
+                }
+                if (call.filter) |f_node| {
+                    if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("Nested aggregate");
+                }
+                var arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
+                const filt: ?c.ProgramId = if (call.filter) |f_node| try r.b.condition(r.input, f_node) else null;
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields);
-                try r.out.append(r.b.arena, switch (call.kind) {
-                    .count => .{ .name = called, .meaning = c.Meaning.int64 },
-                    .sum => .{
-                        .name = called,
-                        .meaning = try sumMeaning(r.b.programs.of(arg.?).field.meaning, r.b.programs.rules),
-                        .nullable = true,
+                const diag = r.b.programs.diag;
+                const rules = r.b.programs.rules;
+                const out_field: c.Field = switch (call.kind) {
+                    .count => blk: {
+                        if (call.distinct and r.b.programs.of(arg.?).field.meaning == .interval) {
+                            setIntervalMismatch(diag, "count", r.b.programs.of(arg.?).field.meaning);
+                            return error.TypeMismatch;
+                        }
+                        break :blk .{ .name = called, .meaning = c.Meaning.int64 };
                     },
-                    else => return error.UnsupportedQuery,
-                });
-                try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg });
+                    .sum => blk: {
+                        const m = r.b.programs.of(arg.?).field.meaning;
+                        if (m == .null_only) {
+                            arg = try r.b.programs.coerce(arg.?, c.Meaning.int64);
+                            break :blk .{ .name = called, .meaning = c.Meaning.int128, .nullable = true };
+                        }
+                        break :blk .{ .name = called, .meaning = try sumMeaning(m, rules, diag), .nullable = true };
+                    },
+                    .avg => blk: {
+                        const m = r.b.programs.of(arg.?).field.meaning;
+                        if (m == .null_only) {
+                            arg = try r.b.programs.coerce(arg.?, c.Meaning.int64);
+                            break :blk .{ .name = called, .meaning = c.Meaning.float64, .nullable = true };
+                        }
+                        break :blk .{ .name = called, .meaning = try avgMeaning(m, rules, diag), .nullable = true };
+                    },
+                    .min, .max => blk: {
+                        const m = r.b.programs.of(arg.?).field.meaning;
+                        if (call.boolean_only) {
+                            if (m != .boolean) {
+                                setBoolAggMismatch(diag, if (call.kind == .min) "bool_and" else "bool_or", m);
+                                return error.TypeMismatch;
+                            }
+                            break :blk .{ .name = called, .meaning = .boolean, .nullable = true };
+                        }
+                        if (m == .interval) {
+                            setIntervalMismatch(diag, @tagName(call.kind), m);
+                            return error.TypeMismatch;
+                        }
+                        break :blk .{ .name = called, .meaning = m, .nullable = true };
+                    },
+                };
+                try r.out.append(r.b.arena, out_field);
+                try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg, .filter = filt, .distinct = call.distinct });
                 try r.call_texts.append(r.b.arena, text);
                 return r.b.becomes(node, grouped_slot + r.texts.len + r.calls.items.len - 1);
             }
@@ -1278,7 +1321,7 @@ const Binder = struct {
                     if (args.len != 1) return error.WrongArity;
                     const arg = try b.value(relation, args[0]);
                     const summed = b.programs.of(arg).field;
-                    const out_meaning = try sumMeaning(summed.meaning, b.programs.rules);
+                    const out_meaning = try sumMeaning(summed.meaning, b.programs.rules, b.programs.diag);
                     try calls.append(b.arena, .{ .partition_sum = arg });
                     const called = try std.fmt.allocPrint(b.arena, "sum({s}) over", .{summed.name});
                     try fields.append(b.arena, .{ .name = called, .meaning = out_meaning, .nullable = true });
@@ -1320,9 +1363,10 @@ const Binder = struct {
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
     /// a `*` nobody can say what a column is to be called, so there it takes a free name. Any other name given twice is
     /// refused, in a subquery too.
-    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8) ![]const Item {
+    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8, has_group_by: bool) ![]const Item {
         if (column_set) |wanted| return b.selectColumnSet(input, wanted);
         var items: std.ArrayList(Item) = .empty;
+        var default_names: std.ArrayList(?[]const u8) = .empty;
         const starred = for (list(columns)) |column| {
             if (expression(column).kind == lp.LP_EXPR_STAR) break true;
         } else false;
@@ -1341,19 +1385,54 @@ const Binder = struct {
                     try b.use(name);
                     const free = try b.freeName(items.items, name.column);
                     try items.append(b.arena, .{ .node = one, .name = free, .column = name.column });
+                    try default_names.append(b.arena, null);
                 }
                 continue;
             }
             const alias = if (wrapped) column.u.result_column.alias else null;
             var item: Item = .{ .node = node, .name = undefined };
+            var dflt: ?[]const u8 = null;
             if (alias) |given| {
                 item.name = unquoted(given);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
                 item.name = unquoted(node.u.column_ref.column);
                 if (starred) item.column = item.name;
                 if (starred) item.name = try b.freeName(items.items, item.name);
-            } else item.name = try sql_names.of(b.arena, node);
+            } else if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
+                aggregates.get(std.mem.span(node.u.function.name)) != null)
+            {
+                const text = try b.textOf(node);
+                if (has_group_by) {
+                    item.name = text;
+                } else {
+                    item.name = std.mem.span(node.u.function.name);
+                    dflt = text;
+                }
+            } else {
+                item.name = sql_names.of(b.arena, node) catch |err| switch (err) {
+                    error.Unnameable => if (has_group_by or try b.anyAggregate(&.{node}))
+                        try b.textOf(node)
+                    else
+                        return err,
+                    else => return err,
+                };
+            }
             try items.append(b.arena, item);
+            try default_names.append(b.arena, dflt);
+        }
+        const fall_back = try b.arena.alloc(bool, items.items.len);
+        for (items.items, default_names.items, fall_back, 0..) |item, dflt, *r, i| {
+            r.* = false;
+            if (dflt == null) continue;
+            for (items.items, 0..) |other, j| {
+                if (i != j and std.ascii.eqlIgnoreCase(item.name, other.name)) {
+                    r.* = true;
+                    break;
+                }
+            }
+        }
+        for (items.items, default_names.items, fall_back) |*item, dflt, r| {
+            if (r) item.name = dflt.?;
         }
         for (items.items, 0..) |item, i| for (items.items[0..i]) |other| {
             if (!std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
@@ -1640,12 +1719,21 @@ const Binder = struct {
     fn aggregate(b: *Binder, node: *const Node) !?Aggregate {
         if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over != null) return null;
         const name = std.mem.span(node.u.function.name);
-        const kind = (aggregates.get(name) orelse return null) orelse return b.unsupported(name);
-        const args = list((try b.parts(node.u.function, &.{ "name", "args" })).args);
-        const rows = args.len == 0 or args.len == 1 and args[0].kind == lp.LP_EXPR_STAR;
-        if (rows and kind == .count) return .{ .kind = .count, .arg = null };
+        const entry = (aggregates.get(name) orelse return null) orelse return b.unsupported(name);
+        const f = try b.parts(node.u.function, &.{ "name", "args", "distinct", "filter" });
+        const args = list(f.args);
+        const is_distinct = f.distinct != 0;
+        const rows = args.len == 0 or (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR);
+        if (rows and entry.kind == .count and !is_distinct)
+            return .{ .kind = .count, .arg = null, .filter = f.filter };
         if (rows or args.len != 1) return error.WrongArity;
-        return .{ .kind = kind, .arg = args[0] };
+        return .{
+            .kind = entry.kind,
+            .arg = args[0],
+            .filter = f.filter,
+            .distinct = is_distinct,
+            .boolean_only = entry.boolean_only,
+        };
     }
 
     /// The number after LIMIT or OFFSET.
@@ -1684,15 +1772,28 @@ fn usualFrame(spec: *const Node) bool {
         start.u.frame_bound.type == lp.LP_BOUND_UNBOUNDED_PRECEDING and end.u.frame_bound.type == lp.LP_BOUND_CURRENT_ROW;
 }
 
-const Aggregate = struct { kind: @FieldType(c.Call, "kind"), arg: ?*Node };
+const Aggregate = struct {
+    kind: @FieldType(c.Call, "kind"),
+    arg: ?*Node,
+    filter: ?*Node = null,
+    distinct: bool = false,
+    boolean_only: bool = false,
+};
+
+const AggEntry = struct {
+    kind: @FieldType(c.Call, "kind"),
+    boolean_only: bool = false,
+};
 
 /// Every aggregate function by name. Null for those that no step computes yet.
-const aggregates = std.StaticStringMapWithEql(?@FieldType(c.Call, "kind"), std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
-    .{ "count", .count },
-    .{ "sum", .sum },
-    .{ "min", null },
-    .{ "max", null },
-    .{ "avg", null },
+const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{ "count", AggEntry{ .kind = .count } },
+    .{ "sum", AggEntry{ .kind = .sum } },
+    .{ "min", AggEntry{ .kind = .min } },
+    .{ "max", AggEntry{ .kind = .max } },
+    .{ "avg", AggEntry{ .kind = .avg } },
+    .{ "bool_and", AggEntry{ .kind = .min, .boolean_only = true } },
+    .{ "bool_or", AggEntry{ .kind = .max, .boolean_only = true } },
     .{ "avg_state", null },
     .{ "var_samp", null },
     .{ "var_pop", null },
@@ -1707,23 +1808,105 @@ const aggregates = std.StaticStringMapWithEql(?@FieldType(c.Call, "kind"), std.s
     .{ "group_concat", null },
     .{ "listagg", null },
     .{ "arg_max", null },
-    .{ "arg_min", null },
+    .{ "argmax", null },
     .{ "max_by", null },
+    .{ "arg_min", null },
+    .{ "argmin", null },
     .{ "min_by", null },
-    .{ "bool_or", null },
-    .{ "bool_and", null },
 });
 
-fn sumMeaning(arg: c.Meaning, rules: Programs.Rules) error{UnsupportedType}!c.Meaning {
+fn meaningLabel(m: c.Meaning) []const u8 {
+    return switch (m) {
+        .boolean => "BOOLEAN",
+        .int => |i| if (i.signed) switch (i.bits) {
+            8 => "TINYINT",
+            16 => "SMALLINT",
+            32 => "INTEGER",
+            64 => "BIGINT",
+            else => "INT128",
+        } else switch (i.bits) {
+            8 => "UTINYINT",
+            16 => "USMALLINT",
+            32 => "UINTEGER",
+            64 => "UBIGINT",
+            else => "UINT128",
+        },
+        .float => |f| if (f == .f64) "DOUBLE" else "FLOAT",
+        .decimal => "DECIMAL",
+        .date => "DATE",
+        .time => "TIME",
+        .timestamp => "TIMESTAMP",
+        .int96 => "INT96",
+        .text => "VARCHAR",
+        .binary => "BLOB",
+        .uuid => "UUID",
+        .interval => "INTERVAL",
+        .null_only => "NULL",
+    };
+}
+
+fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
+    const d = diag orelse return;
+    var what = Diag.Text.of(func_name);
+    what.append("(");
+    what.append(meaningLabel(arg));
+    what.append(")");
+    d.detail = .{ .type_mismatch = .{ .what = what, .hint = hint } };
+}
+
+fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
+    setTypeMismatch(diag, func_name, arg, "bool_and and bool_or take a BOOLEAN");
+}
+
+fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
+    setTypeMismatch(diag, func_name, arg, "INTERVAL values can only be selected, counted, or checked for NULL");
+}
+
+fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {
+    return rules.temporalAgg(switch (kind) {
+        .sum => .sum,
+        .avg => .avg,
+    }) == .raw_ticks;
+}
+
+fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
     return switch (arg) {
         .int => c.Meaning.int128,
         .float => c.Meaning.float64,
         .decimal => |d| .{ .decimal = .{ .precision = 38, .scale = d.scale } },
-        .date, .time, .timestamp, .int96 => if (rules.temporalAgg(.sum) == .raw_ticks)
+        .date, .time, .timestamp, .int96 => if (temporalAggRaw(.sum, rules))
             c.Meaning.int128
-        else
-            error.UnsupportedType,
-        else => return error.UnsupportedType,
+        else {
+            setTypeMismatch(diag, "sum", arg, "not supported for these types");
+            return error.TypeMismatch;
+        },
+        .interval => {
+            setIntervalMismatch(diag, "sum", arg);
+            return error.TypeMismatch;
+        },
+        else => return error.UnsupportedAggType,
+    };
+}
+
+fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
+    return switch (arg) {
+        .int => c.Meaning.float64,
+        .float => c.Meaning.float64,
+        .decimal => |d| blk: {
+            const grow: u8 = @min(4, 38 - d.precision);
+            break :blk .{ .decimal = .{ .precision = d.precision + grow, .scale = d.scale + grow } };
+        },
+        .date, .time, .timestamp, .int96 => if (temporalAggRaw(.avg, rules))
+            c.Meaning.float64
+        else {
+            setTypeMismatch(diag, "avg", arg, "not supported for these types");
+            return error.TypeMismatch;
+        },
+        .interval => {
+            setIntervalMismatch(diag, "avg", arg);
+            return error.TypeMismatch;
+        },
+        else => return error.UnsupportedAggType,
     };
 }
 

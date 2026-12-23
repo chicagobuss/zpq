@@ -1,0 +1,272 @@
+//! Range admission is ordered. Completion is independent. A worker has the same claim path
+//! as a pump, so no progress depends on a speculative task having started.
+const std = @import("std");
+const C = @import("../contract.zig");
+const io = @import("../../core/blocking.zig").io;
+const remote = @import("remote.zig");
+const Group = @import("parquet.zig").Group;
+const schema = @import("../../core/schema.zig");
+const Arena = std.heap.ArenaAllocator;
+const Piece = struct {
+    object: remote.Object,
+    group: Group,
+    state: enum { pending, fetching, ready, borrowed, done } = .pending,
+    skip: bool = false,
+    bytes: []u8 = &.{},
+    issued: usize = 0,
+    active: usize = 0,
+    err: ?anyerror = null,
+    failed_at: usize = std.math.maxInt(usize),
+};
+const Job = struct { piece: *Piece, offset: usize, len: usize };
+const Worker = struct { scratch: Arena, n: ?usize = null, from: usize = 0, borrowed: bool = false };
+const State = struct {
+    arena: Arena,
+    workers: []Worker = &.{},
+    pieces: []Piece = &.{},
+    plan: C.ReadPlan,
+    initial: C.Feedback,
+    lock: std.Io.Mutex = .init,
+    change: std.Io.Condition = .init,
+    closed: bool = false,
+    paused: bool = false,
+    front: usize = 0,
+    serial: bool = false,
+    jobs: usize = 0,
+    live: usize = 0,
+    bytes: usize = 0,
+
+    fn get(ctx: *anyopaque) *State {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn deinit(ctx: *anyopaque) void {
+        const r = get(ctx);
+        const a = r.arena.child_allocator;
+        for (r.pieces) |p| a.free(p.bytes);
+        for (r.workers) |*w| w.scratch.deinit();
+        r.arena.deinit();
+        a.destroy(r);
+    }
+    fn close(ctx: *anyopaque) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        r.closed = true;
+        r.change.broadcast(io);
+    }
+    fn pause(ctx: *anyopaque, on: bool) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        r.paused = on;
+        if (!on) {
+            // Joined. Keep the original validators and any deferred failure, but
+            // surrender all speculative payloads before resuming in cursor order.
+            r.serial = true;
+            for (r.pieces) |*p| {
+                if (p.state != .ready and p.state != .fetching) continue;
+                r.release(p);
+                p.issued = 0;
+                p.state = if (p.err == null) .pending else .ready;
+            }
+        }
+        r.change.broadcast(io);
+    }
+    fn giveBack(r: *State, w: *Worker) void {
+        if (w.borrowed) {
+            r.release(&r.pieces[w.n.?]);
+            w.borrowed = false;
+        }
+        w.n = null;
+    }
+    fn segment(ctx: *anyopaque, id: usize, n: usize, row: u64) !bool {
+        const r = get(ctx);
+        const w = &r.workers[id];
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        if (r.paused) {
+            _ = w.scratch.reset(.free_all);
+            r.giveBack(w);
+            return true;
+        }
+        if (w.borrowed) return error.UnreleasedTile;
+        w.n = null;
+        if (n >= r.pieces.len or r.closed) return false;
+        w.n = n;
+        if (row > r.pieces[n].group.rg.num_rows) return error.BadCursor;
+        w.from = @intCast(row);
+        if (r.serial) r.front = n;
+        return true;
+    }
+    // All transitions except the transfer and decode run under lock. A canceled request
+    // still owns both its slot and the target until the last writer returns.
+    fn release(r: *State, p: *Piece) void {
+        std.debug.assert(p.active == 0);
+        if (p.bytes.len != 0) {
+            r.live -= 1;
+            r.bytes -= p.bytes.len;
+            r.arena.child_allocator.free(p.bytes);
+            p.bytes = &.{};
+        }
+        p.state = .done;
+        r.change.broadcast(io);
+    }
+    fn narrow(r: *State, fb: C.Feedback) void {
+        if (fb.lower == null and fb.upper == null and fb.membership == null) return;
+        for (r.pieces) |*p| {
+            if (p.state == .borrowed or p.state == .done or p.skip) continue;
+            if (!p.group.skip(r.plan.key, fb)) continue;
+            p.skip = true;
+            if (p.active == 0) r.release(p);
+        }
+    }
+    fn claim(r: *State, worker: ?usize) ?Job {
+        const win = r.plan.window;
+        const parallel = if (r.serial) 1 else @max(1, win.jobs);
+        if (r.jobs >= parallel) return null;
+        while (r.front < r.pieces.len) : (r.front += 1) {
+            const i = r.front;
+            const p = &r.pieces[i];
+            if (p.state != .pending and p.state != .fetching) continue;
+            if (p.skip or p.err != null) continue;
+            const n = p.group.bytes.len;
+            if (p.state == .fetching and p.issued == n) continue;
+            if (worker) |w| if (i != w) return null;
+            if (p.state == .pending) {
+                if (n > win.bytes) {
+                    p.err = error.WindowTooSmall;
+                    p.state = .ready;
+                    r.change.broadcast(io);
+                    continue;
+                }
+                if (n == 0) {
+                    p.state = .ready;
+                    r.change.broadcast(io);
+                    continue;
+                }
+                if (r.live >= win.segments or n > win.bytes - r.bytes) return null;
+                p.bytes = r.arena.child_allocator.alloc(u8, n) catch |err| {
+                    p.err = err;
+                    p.state = .ready;
+                    r.change.broadcast(io);
+                    continue;
+                };
+                r.bytes += n;
+                r.live += 1;
+                p.state = .fetching;
+            }
+            // Even one remaining segment can use more than one range request.
+            const split = r.serial or win.segments == 1 or n > win.bytes / 2;
+            const size = if (split) (n - 1) / parallel + 1 else n;
+            const j = Job{ .piece = p, .offset = p.issued, .len = @min(size, n - p.issued) };
+            p.issued += j.len;
+            if (p.issued == n) r.front += 1;
+            p.active += 1;
+            r.jobs += 1;
+            r.change.broadcast(io);
+            return j;
+        }
+        return null;
+    }
+    fn fetch(r: *State, j: Job) !void {
+        var scratch = Arena.init(r.arena.child_allocator);
+        defer scratch.deinit();
+        const p = j.piece;
+        const body = try p.object.fetch(scratch.allocator(), p.group.bytes.start + j.offset, j.len);
+        @memcpy(p.bytes[j.offset..][0..j.len], body);
+    }
+    fn transfer(r: *State, j: Job) void {
+        r.lock.unlock(io);
+        const result = r.fetch(j);
+        r.lock.lockUncancelable(io);
+        const p = j.piece;
+        r.jobs -= 1;
+        p.active -= 1;
+        result catch |err| {
+            if (j.offset < p.failed_at) {
+                p.err = err;
+                p.failed_at = j.offset;
+            }
+        };
+        if (p.active == 0) {
+            if (p.skip) r.release(p) else if (p.err != null or p.issued == p.bytes.len) p.state = .ready;
+        }
+        r.change.broadcast(io);
+    }
+    fn pump(ctx: *anyopaque) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        while (!r.closed and !r.paused and !r.serial) {
+            if (r.claim(null)) |job| {
+                r.transfer(job);
+                continue;
+            }
+            if (r.front == r.pieces.len) return;
+            r.change.waitUncancelable(io, &r.lock);
+        }
+    }
+    fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Offer {
+        const r = get(ctx);
+        const w = &r.workers[id];
+        _ = w.scratch.reset(.free_all);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        const n = w.n orelse return null;
+        const p = &r.pieces[n];
+        if (!fb.stop and !r.closed and !r.paused) r.narrow(fb);
+        if (w.borrowed or r.paused or r.closed) {
+            r.giveBack(w);
+            return null;
+        }
+        if (fb.stop or w.from == p.group.rg.num_rows) {
+            p.skip = true;
+            if (p.active == 0) r.release(p);
+            w.n = null;
+            return null;
+        }
+        while (!r.closed and !r.paused) {
+            if (p.skip or p.state == .done) break;
+            if (p.state == .ready) {
+                if (p.err) |err| return err;
+                p.state = .borrowed;
+                w.borrowed = true;
+                r.lock.unlock(io);
+                defer r.lock.lockUncancelable(io);
+                return try p.group.offer(w.scratch.allocator(), r.plan, p.bytes, n, w.from, if (fb.text_keys != null) fb else r.initial);
+            }
+            if (r.claim(w.n)) |job| {
+                r.transfer(job);
+                continue;
+            }
+            if (p.state != .ready) r.change.waitUncancelable(io, &r.lock);
+        }
+        w.n = null;
+        return null;
+    }
+};
+
+pub fn open(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, workers: usize, initial: C.Feedback) !C.Reader {
+    const t: *const remote.Transport = @ptrCast(@alignCast(ctx orelse return error.NoTransport));
+    if (plan.window.segments == 0) return error.WindowTooSmall;
+    const r = try lease.allocator.create(State);
+    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .initial = initial, .closed = initial.stop };
+    if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
+    errdefer State.deinit(r);
+    const a = r.arena.allocator();
+    const paths = if (src.paths.len == 0) &[_][]const u8{src.name} else src.paths;
+    var pieces: std.ArrayList(Piece) = .empty;
+    for (paths) |path| {
+        const meta = try a.create(schema.FileMetaData);
+        const obj = try remote.Object.open(t, a, path, meta);
+        for (meta.row_groups.items) |*rg| {
+            const group = try Group.init(meta, rg, obj.len, plan);
+            const skip = rg.num_rows == 0 or group.skip(plan.key, initial);
+            try pieces.append(a, .{ .object = obj, .group = group, .state = if (skip) .done else .pending });
+        }
+    }
+    r.pieces = pieces.items;
+    r.workers = try a.alloc(Worker, workers);
+    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator) };
+    return .{ .ctx = r, .vtable = &.{ .segment = State.segment, .nextTile = State.next, .pump = State.pump, .pause = State.pause, .close = State.close, .deinit = State.deinit } };
+}

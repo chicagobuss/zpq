@@ -629,7 +629,7 @@ test "a plan that would lose its answer is refused, not committed" {
         bench.drains_a_row = false;
         try std.testing.expectError(error.AnswerNotHandedOut, bench.run(&.{attemptOf(summed[0..1], workers, &.{})}));
         const streams_twice: Shape = &.{ in_order[0], limited[0] };
-        try std.testing.expectError(error.NothingSealed, bench.run(&.{attemptOf(streams_twice, workers, &.{})}));
+        try std.testing.expectError(error.OutputBeforeLastPhase, bench.run(&.{attemptOf(streams_twice, workers, &.{})}));
         try std.testing.expectEqual(0, bench.out.commits);
         bench.out.rows.deinit(std.testing.allocator);
     }

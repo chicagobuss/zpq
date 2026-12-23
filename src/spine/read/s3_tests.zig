@@ -1,0 +1,123 @@
+const std = @import("std");
+const t = std.testing;
+const C = @import("../contract.zig");
+const read = @import("../read.zig");
+const drive = @import("../drive.zig");
+const s3 = @import("../../io/s3.zig");
+
+const url = "s3://bkt/obj";
+const Fixture = struct {
+    server: @import("../../io/fake_s3.zig").FakeS3,
+    pool: s3.Pool(4),
+    bytes: []u8,
+    endpoint: [64]u8,
+    transport: read.Transport,
+
+    fn start(f: *Fixture) !void {
+        f.bytes = try @import("../../local_fs.zig").readFile(t.allocator, "ci/fixtures/parquet/bloom_keys.parquet");
+        errdefer t.allocator.free(f.bytes);
+        try f.server.start(t.allocator);
+        errdefer f.server.deinit();
+        try f.server.serveBytes("obj", f.bytes);
+        try f.pool.init(t.allocator);
+        errdefer f.pool.deinit();
+        f.transport = .{ .io = t.io, .pool = s3.AnyPool.of(&f.pool), .credentials = .{
+            .access_key = "fake-access",
+            .secret_key = "fake-secret",
+            .region = "us-east-1",
+            .endpoint = try std.fmt.bufPrint(&f.endpoint, "http://127.0.0.1:{d}", .{f.server.port}),
+        } };
+    }
+    fn deinit(f: *Fixture) void {
+        f.pool.deinit();
+        f.server.deinit();
+        t.allocator.free(f.bytes);
+    }
+};
+
+const fields: C.Schema = &.{.{ .name = "id", .ty = .int }};
+const source = C.Source{ .name = url, .schema = fields, .replayable = true };
+fn plan(segments: usize) C.ReadPlan {
+    return .{ .source = 0, .columns = &.{0}, .key = 0, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 }, .pressure = .serial_once };
+}
+
+// The file has eight groups. In group g, row j holds 16*j + 2*g.
+// Check each physical position, then publish the row count on the last arrival.
+const Count = struct {
+    a: std.mem.Allocator,
+    workers: []Worker,
+    seen: std.atomic.Value(u32) = .init(0),
+    count: std.atomic.Value(i64) = .init(0),
+    result: [1]i64 = undefined,
+    columns: [1]C.Column = undefined,
+
+    pub const Worker = struct {
+        owner: *Count,
+
+        pub fn tile(w: *Worker, x: C.Tile) !C.Reply {
+            if (x.first != 0 or x.len != 500 or x.segment >= 8) return error.BadPosition;
+            const values = x.columns[0].data.int;
+            for (values, 0..) |v, j| if (v != 16 * j + 2 * x.segment) return error.WrongRow;
+            const bit = @as(u32, 1) << @intCast(x.segment);
+            const s = w.owner;
+            _ = s.count.fetchAdd(@intCast(x.len), .monotonic);
+            const seen = s.seen.fetchOr(bit, .acq_rel);
+            if (seen & bit != 0) return error.Replayed;
+            var reply = C.Reply{ .tight = x.segment == 0 };
+            if (seen | bit != 255) return reply;
+            s.result[0] = s.count.load(.monotonic);
+            s.columns[0] = .{ .data = .{ .int = &s.result } };
+            reply.output = .{ .tile = .{ .len = 1, .columns = &s.columns } };
+            return reply;
+        }
+    };
+    fn start(_: C.Step, _: []const C.Product, lease: C.Lease, workers: usize, _: C.Evaluator) !C.Store {
+        const a = lease.allocator;
+        const s = try a.create(Count);
+        errdefer a.destroy(s);
+        s.* = .{ .a = a, .workers = try a.alloc(Worker, workers) };
+        for (s.workers) |*w| w.* = .{ .owner = s };
+        return @import("../stage.zig").store(Count, s);
+    }
+    pub fn seal(_: *Count) !C.Outcome {
+        return .streamed;
+    }
+    pub fn deinit(s: *Count) void {
+        s.a.free(s.workers);
+        s.a.destroy(s);
+    }
+    fn evaluate(_: *const anyopaque, _: C.Id, _: C.Tile, _: C.Lease) !C.Column {
+        unreachable;
+    }
+    fn write(ctx: *anyopaque, x: C.Offer) !void {
+        const total: *i64 = @ptrCast(@alignCast(ctx));
+        total.* += x.tile.columns[0].data.int[0];
+    }
+    fn commit(_: *anyopaque) !void {}
+    fn abort(_: *anyopaque) void {}
+};
+
+test "spine read: driver pauses S3 with one segment of credit, joins pumps and resumes once" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const bound: C.Bound = .{ .sources = &.{source}, .relations = &.{}, .root = 0, .evaluator = .{ .ctx = "", .evaluate = Count.evaluate } };
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const steps = [_]C.Step{
+            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .read = plan(1) } },
+            .{ .relation = 0, .schema = fields, .inputs = &.{}, .op = .{ .group = .{ .keys = &.{}, .calls = &.{} } } },
+        };
+        const attempt: C.Attempt = .{
+            .steps = &steps,
+            .workers = workers,
+            .root = 1,
+            .budget = .{ .peak = 4 << 20 },
+            .phases = &.{.{ .arms = &.{.{ .read = 0, .steps = &.{} }}, .into = 1 }},
+        };
+        const spec: C.Plan = .{ .bound = &bound, .attempts = &.{attempt} };
+        var run: C.Run = .{ .plan = &spec };
+        var total: i64 = 0;
+        try drive.run(.{ .allocator = t.allocator, .open = read.open, .transport = &f.transport, .start = Count.start }, &run, .{ .ctx = &total, .write = Count.write, .commit = Count.commit, .abort = Count.abort, .staged = true });
+        try t.expectEqual(4000, total);
+    }
+}

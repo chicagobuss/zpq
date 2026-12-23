@@ -254,7 +254,7 @@ const Phase = struct {
 
     /// The keeper sees to it that one worker at a time gets here.
     fn publish(p: *Phase, offer: c.Offer) !void {
-        const a = p.output.?;
+        const a = p.output orelse return error.OutputBeforeLastPhase;
         a.query.published = true;
         a.sink.write(a.sink.ctx, offer) catch |err| {
             p.unwritten = err;

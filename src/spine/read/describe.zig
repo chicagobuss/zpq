@@ -4,21 +4,31 @@ const C = @import("../contract.zig");
 const fs = @import("../../local_fs.zig");
 const schema = @import("../../core/schema.zig");
 const csv = @import("../../engine/csv_write.zig");
+const remote = @import("remote.zig");
 const A = std.mem.Allocator;
 
-pub fn describe(_: ?*anyopaque, arena: A, name: []const u8) !C.Source {
+pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const io = std.Io.Threaded.global_single_threaded.io();
-    if (std.mem.startsWith(u8, name, "s3://")) return error.NoTransport;
-    const paths = try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
+    const cloud: ?*const remote.Transport = if (std.mem.startsWith(u8, name, "s3://"))
+        @ptrCast(@alignCast(transport orelse return error.NoTransport))
+    else
+        null;
+    const paths = if (cloud) |t| try remote.expand(t, arena, name) else try @import("../../frontend.zig").expandGlob(arena, io, name, .empty, null);
     if (paths.len == 0) return error.NoFiles;
     var fields: []C.Field = &.{};
     for (paths, 0..) |path, i| {
-        const file = try fs.mapFile(path);
-        defer file.unmap();
-        const next = if (std.ascii.endsWithIgnoreCase(path, ".csv"))
-            try csvFields(arena, file.bytes)
-        else
-            try parquetFields(arena, try @import("../../core/scan/footers.zig").parseFooter(arena, file.bytes));
+        const next = if (cloud) |t| blk: {
+            var meta: schema.FileMetaData = undefined;
+            _ = try remote.Object.open(t, arena, path, &meta);
+            break :blk try parquetFields(arena, meta);
+        } else blk: {
+            const file = try fs.mapFile(path);
+            defer file.unmap();
+            break :blk if (std.ascii.endsWithIgnoreCase(path, ".csv"))
+                try csvFields(arena, file.bytes)
+            else
+                try parquetFields(arena, try @import("../../core/scan/footers.zig").parseFooter(arena, file.bytes));
+        };
         if (i == 0) fields = next else try merge(fields, next);
     }
     return .{ .name = try arena.dupe(u8, name), .schema = fields, .paths = paths, .replayable = true };

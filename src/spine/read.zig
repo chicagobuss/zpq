@@ -3,5 +3,13 @@ const C = @import("contract.zig");
 const local = @import("read/local.zig");
 pub const ParquetFrame = @import("read/parquet.zig").Group;
 
-pub const open: C.Open = local.open;
+pub const Transport = @import("read/remote.zig").Transport;
+pub const open: C.Open = dispatch;
+
+fn dispatch(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, workers: usize, initial: C.Feedback) !C.Reader {
+    const path = if (src.paths.len == 0) src.name else src.paths[0];
+    if (@import("std").mem.startsWith(u8, path, "s3://"))
+        return @import("read/s3.zig").open(ctx, lease, src, plan, workers, initial);
+    return local.open(ctx, lease, src, plan, workers, initial);
+}
 pub const describe = @import("read/describe.zig").describe;

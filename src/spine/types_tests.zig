@@ -1659,8 +1659,24 @@ test "spine types: no program reads a lane that the tile leaves out" {
         };
         try std.testing.expectEqual(@as(i64, 2), got_i64);
     }
-    try std.testing.expectEqualStrings("XY", (try eval.eval(projected[5], left, scratch)).data.bytes[0]);
-    try std.testing.expectEqual(2, (try eval.eval(projected[6], left, scratch)).data.int[0]);
+    {
+        const out_col = try eval.eval(projected[5], left, scratch);
+        const got_s: []const u8 = switch (out_col.data) {
+            .bytes => |vs| vs[0],
+            .dictionary => |d| d.values.bytes[d.codes[0]],
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings("XY", got_s);
+    }
+    {
+        const out_col = try eval.eval(projected[6], left, scratch);
+        const got_i: i64 = switch (out_col.data) {
+            .int => |vs| vs[0],
+            .dictionary => |d| d.values.int[d.codes[0]],
+            else => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqual(@as(i64, 2), got_i);
+    }
     for (projected[7..]) |program| _ = try eval.eval(program, left, scratch);
 }
 
@@ -3650,7 +3666,7 @@ test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
     var p: Programs = .{ .arena = aa, .parse = parse };
     const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN s IS NOT NULL THEN strlen(s) ELSE 0 END AS z FROM t", .{});
     const pid = b.relations[1].does.rows.project.?[0];
-    try t.expect(!p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+    try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
 
     const dict_vals = [_]C.Text{"a"};
     var codes: [129]u32 = @splat(0);
@@ -6175,4 +6191,298 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
     try t.expectEqual(@as(i64, -1), try calendar.temporalCast(true, .ts_ns, null, true, -1)); // TIMESTAMPTZ_NS floors -1 ns -> 1969-12-31
     try t.expectEqual(@as(i64, 0), try calendar.temporalCast(true, .ts_ns, null, false, -1)); // TIMESTAMP_NS rounds -1 ns -> 0 us -> 1970-01-01
     try t.expectError(error.ConversionOutOfRange, calendar.temporalCast(false, .ts_ms, null, false, std.math.maxInt(i64) - 1));
+}
+
+test "spine types: Step E native text & regex parity, dictionary memoization, refusals, firstFailure, and OOM propagation" {
+    const t = std.testing;
+    const expressions = @import("../core/expr/parser.zig");
+    const expr_eval = @import("../core/expr/eval.zig");
+    const filter_eval = @import("../core/filter/eval.zig");
+    const Lower = @import("../core/expr/sql_lower.zig").Lower;
+    const resolver_mod = @import("../core/resolver.zig");
+    const rows_mod = @import("work/rows.zig");
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(256 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const fields = [_]C.Field{
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "s2", .meaning = .text, .nullable = true },
+        .{ .name = "b", .meaning = .{ .binary = .{} }, .nullable = true },
+        .{ .name = "j", .meaning = .json, .nullable = true },
+        .{ .name = "u", .meaning = .uuid, .nullable = true },
+        .{ .name = "cp", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i64_v", .meaning = C.Meaning.int64, .nullable = true },
+    };
+    const Opened = struct {
+        fn describe(_: ?*anyopaque, alloc: std.mem.Allocator, _: []const u8) anyerror!C.Source {
+            return .{ .name = "t", .schema = try alloc.dupe(C.Field, &fields), .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    var s_vals = [_]C.Text{ "  héllo wörld  ", "foo_123_bar", "\u{a0}straße\u{3000}", "" };
+    var s2_vals = [_]C.Text{ "a,b,c", "日本語😀", "ȺȺ", "" };
+    var b_vals = [_]C.Text{ "hello", "é日本", "\xff\x80", "" }; // row 2: invalid UTF-8
+    var j_vals = [_]C.Text{ "{\"a\":1}", "[]", "null", "" };
+    var u_vals = [_]C.Text{ "0123456789abcdef", "0123456789abcdef", "0123456789abcdef", "" };
+    var cp_vals = [_]i64{ 65, 0x20AC, 0xD800, 0 }; // row 2: invalid surrogate
+    var i64_vals = [_]i64{ 65, 66, 67, 0 };
+    const v3 = [_]u64{0b0111};
+    const dict_codes = [_]u32{ 0, 1, 2, 0 };
+    const tile_all = [_]C.Column{
+        .{ .valid = &v3, .data = .{ .dictionary = .{ .values = .{ .bytes = &s_vals }, .codes = &dict_codes } } },
+        .{ .valid = &v3, .data = .{ .bytes = &s2_vals } },
+        .{ .valid = &v3, .data = .{ .bytes = &b_vals } },
+        .{ .valid = &v3, .data = .{ .bytes = &j_vals } },
+        .{ .valid = &v3, .data = .{ .bytes = &u_vals } },
+        .{ .valid = &v3, .data = .{ .int = &cp_vals } },
+        .{ .valid = &v3, .data = .{ .int = &i64_vals } },
+    };
+    const keep_01 = [_]u64{0b1011};
+    const keep_all = [_]u64{0b1111};
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    // 1. Native parity against core/expr/eval across all Step E text & regex functions.
+    const parity_sqls = [_]struct { sql: []const u8, mask: u64 }{
+        .{ .sql = "SELECT s || '-' || s2 AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT b || s AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT j || s AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT concat_ws('|', s, s2, 'end') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT concat_ws('-', b, s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT concat_ws(',', CAST(NULL AS VARCHAR), s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strlen(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strlen(b) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT length(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT length(s2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT ascii(s2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT chr(cp) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT chr(ascii(s2)) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT decode(b) AS r FROM t", .mask = 0b1011 },
+        .{ .sql = "SELECT decode(NULL) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strpos(s, 'ö') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT instr(s2, '日本') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strpos(s, NULL) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strpos(NULL, 'a') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT strpos(NULL, NULL) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT starts_with(s, '  h') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT prefix(s, 'foo') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT ends_with(s, 'bar') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT suffix(s2, 'c') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT contains(s, '123') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT starts_with(NULL, NULL) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT contains(s, NULL) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT substring(s, 3, 5) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT substr(s, -5, -2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT substring(s2, 2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT left(s2, 2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT left(s2, -2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT right(s2, 2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT right(s2, -1) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT upper(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT ucase(s2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT lower(s2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT lcase(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT trim(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT ltrim(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT rtrim(s) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT replace(s, 'l', 'LL') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT lpad(s2, 8, '*-') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT rpad(s2, 8, '日本') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT split_part(s2, ',', 2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT split_part(s2, '', -1) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT repeat(s2, 2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT repeat(s2, 0) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT regexp_replace(s, '[0-9]+', 'NUM', 'g') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT regexp_replace(s, '([a-z]+)_([0-9]+)', '\\2-\\1') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT regexp_extract(s, '([a-z]+)_([0-9]+)', 2) AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT regexp_extract(s, 'HELLO', 0, 'i') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT regexp_matches(s, '[0-9]+') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT regexp_matches(s, 'foo|BAR', 'i') AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT CAST(NULL AS VARCHAR) || s AS r FROM t", .mask = 0b1111 },
+        .{ .sql = "SELECT s || CAST(NULL AS VARCHAR) AS r FROM t", .mask = 0b1111 },
+    };
+
+    const def3 = [_]u32{ 1, 1, 1, 0 };
+    const bcols = [_]filter_eval.Batch.Column{
+        .{ .string = .{ .values = &s_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        .{ .string = .{ .values = &s2_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        .{ .string = .{ .values = &b_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        .{ .string = .{ .values = &j_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        .{ .string = .{ .values = &u_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        .{ .i64 = .{ .values = &cp_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+        .{ .i64 = .{ .values = &i64_vals, .def_levels = &def3, .max_def = 1, .has_nulls = true } },
+    };
+    const lookup = [_]?usize{ 0, 1, 2, 3, 4, 5, 6 };
+
+    for (parity_sqls) |tc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, tc.sql, .{});
+        const pid = bound.relations[1].does.rows.project.?[0];
+        const prog = p.of(pid);
+        try t.expect(prog.does == .value);
+        try t.expect(prog.does.value.isNative(prog.read_meanings));
+
+        const src_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, src_cols.len);
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const keep_mask = [_]u64{tc.mask};
+        const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_mask, .columns = tile_cols }, scratch);
+
+        const parsed = try @import("meaning/admit.zig").parseOne(aa, parse, tc.sql, .{});
+        const expr_node = parsed.u.select.result_columns.items[0].*.u.result_column.expr;
+        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
+        const syn = try lower.expression(expr_node, 0);
+        const sr = resolver_mod.SchemaResolver.init(&fields);
+        const leg_ast = try expressions.bindSyntaxWith(aa, syn, sr.resolver(), .sql, null);
+        try t.expectEqual(try leg_ast.meaning(), prog.field.meaning);
+
+        var sel = try @import("../core/filter/selection.zig").SelectionVector.init(aa, 4);
+        sel.mask[0] = tc.mask;
+        const batch: filter_eval.Batch = .{ .cols = &bcols, .num_rows = 4, .sel = &sel };
+        const lcol = try expr_eval.evalGroupKeyExpr(aa, &batch, &lookup, leg_ast);
+
+        for (0..4) |row| {
+            if ((tc.mask & (@as(u64, 1) << @intCast(row))) == 0) continue;
+            const sv = rows_mod.value(scol, row);
+            const l_null = switch (lcol) {
+                inline else => |flat| flat.def_levels != null and flat.def_levels.?[row] < flat.max_def,
+            };
+            if (l_null) {
+                try t.expectEqual(@as(?rows_mod.Value, null), sv);
+            } else switch (lcol) {
+                .i64 => |fl| if (prog.field.meaning == .boolean)
+                    try t.expectEqual(fl.values[row] != 0, sv.?.boolean)
+                else
+                    try t.expectEqual(fl.values[row], sv.?.int),
+                .string => |fl| try t.expectEqualStrings(fl.values[row], sv.?.bytes),
+                else => return error.TestUnexpectedResult,
+            }
+        }
+    }
+
+    // 2. Bind-time refusals (NULL || ..., UUID || s, contains(NULL, NULL), chr(i64), decode(text), concat_ws(NULL), invalid regex).
+    for ([_][]const u8{
+        "SELECT NULL || s AS r FROM t",
+        "SELECT s || NULL AS r FROM t",
+        "SELECT NULL || 1 AS r FROM t",
+        "SELECT 1 || NULL AS r FROM t",
+        "SELECT NULL || NULL AS r FROM t",
+        "SELECT NULL || 1e0 AS r FROM t",
+        "SELECT NULL || i64_v AS r FROM t",
+        "SELECT i64_v || NULL AS r FROM t",
+        "SELECT u || s AS r FROM t",
+        "SELECT strlen(u) AS r FROM t",
+        "SELECT contains(NULL, NULL) AS r FROM t",
+        "SELECT chr(i64_v) AS r FROM t",
+        "SELECT chr(NULL) AS r FROM t",
+        "SELECT decode(s) AS r FROM t",
+        "SELECT concat_ws(',', NULL, s) AS r FROM t",
+        "SELECT regexp_extract(s, 'a', 10) AS r FROM t",
+    }) |bad_ty| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.TypeMismatch, bind.bind(aa, &p, .{ .describe = Opened.describe }, bad_ty, .{}));
+    }
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.InvalidRegex, bind.bind(aa, &p, .{ .describe = Opened.describe }, "SELECT regexp_matches(s, '[unclosed') AS r FROM t", .{}));
+    }
+    for ([_][]const u8{
+        "SELECT regexp_extract(s, 'HÉLLO', 0, 'i') AS r FROM t",
+        "SELECT regexp_matches(s, 'STRASSE|STRAẞE', 'i') AS r FROM t",
+    }) |non_ascii_re| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.UnsupportedRegex, bind.bind(aa, &p, .{ .describe = Opened.describe }, non_ascii_re, .{}));
+    }
+
+    // 3. Row-level faults & firstFailure row order (decode invalid UTF-8, chr invalid surrogate, lpad empty pad, repeat overflow).
+    for ([_]struct { sql: []const u8, err: anyerror, row: usize }{
+        .{ .sql = "SELECT decode(b) AS r FROM t", .err = error.DecodeInvalidUtf8, .row = 2 },
+        .{ .sql = "SELECT chr(cp) AS r FROM t", .err = error.ConversionOutOfRange, .row = 2 },
+        .{ .sql = "SELECT lpad(s2, 10, '') AS r FROM t", .err = error.InsufficientPadding, .row = 0 },
+        .{ .sql = "SELECT repeat(s2, 2147483647) AS r FROM t", .err = error.ConversionOutOfRange, .row = 0 },
+    }) |fc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, fc.sql, .{});
+        const pid = bound.relations[1].does.rows.project.?[0];
+        const src_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, src_cols.len);
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        if (fc.row == 2) {
+            _ = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_01, .columns = tile_cols }, scratch);
+        }
+        try t.expectError(fc.err, p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch));
+        const fail = (try p.firstFailure(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch)).?;
+        try t.expectEqual(fc.row, fail.row);
+        try t.expectEqual(fc.err, fail.err);
+    }
+
+    // 4. OOM during regex compilation must propagate OutOfMemory (never fall back to legacy).
+    for ([_][]const u8{
+        "SELECT regexp_replace(s, '([a-z]+)_([0-9]+)', '\\2-\\1', 'g') AS r FROM t",
+        "SELECT regexp_extract(s, '([a-z]+)_([0-9]+)', 1) AS r FROM t",
+        "SELECT regexp_matches(s, '[a-z]+_[0-9]+') AS r FROM t",
+    }) |re_sql| {
+        var probe: std.testing.FailingAllocator = .init(t.allocator, .{});
+        {
+            var arena_probe: std.heap.ArenaAllocator = .init(probe.allocator());
+            defer arena_probe.deinit();
+            var p: Programs = .{ .arena = arena_probe.allocator(), .parse = parse };
+            _ = try bind.bind(arena_probe.allocator(), &p, .{ .describe = Opened.describe }, re_sql, .{});
+        }
+        var saw_oom = false;
+        for (0..probe.alloc_index) |fail_at| {
+            var fa: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = fail_at });
+            var arena_fa: std.heap.ArenaAllocator = .init(fa.allocator());
+            defer arena_fa.deinit();
+            var p: Programs = .{ .arena = arena_fa.allocator(), .parse = parse };
+            const res = bind.bind(arena_fa.allocator(), &p, .{ .describe = Opened.describe }, re_sql, .{});
+            if (res) |_| {} else |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                saw_oom = true;
+            }
+        }
+        try t.expect(saw_oom);
+    }
+
+    // 5. Pike-VM regex scratch is reused across all rows of a tile (never allocated per lane on the tile arena).
+    //    1,024 distinct plain strings of 400 'x's + suffix against 'x{800}' would blow past 62 MiB if allocated per row;
+    //    reusing one regex.Scratch per tile keeps all three regex functions well inside a 4 MiB scratch budget.
+    {
+        const n_rows: usize = 1024;
+        const big_s = try aa.alloc(C.Text, n_rows);
+        const prefix: [400]u8 = @splat('x');
+        for (0..n_rows) |i| big_s[i] = try std.fmt.allocPrint(aa, "{s}_{d}", .{ &prefix, i });
+        const big_keep: [n_rows / 64]u64 = @splat(~@as(u64, 0));
+        const big_cols = [_]C.Column{.{ .data = .{ .bytes = big_s } }};
+        const big_tile: C.Tile = .{ .len = n_rows, .keep = &big_keep, .columns = &big_cols };
+        const budget = try t.allocator.alloc(u8, 4 * 1024 * 1024);
+        defer t.allocator.free(budget);
+
+        for ([_][]const u8{
+            "SELECT regexp_matches(s, 'x{800}') AS r FROM t",
+            "SELECT regexp_extract(s, 'x{800}') AS r FROM t",
+            "SELECT regexp_replace(s, 'x{800}', 'Y') AS r FROM t",
+        }) |sql_pike| {
+            var p: Programs = .{ .arena = aa, .parse = parse };
+            const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, sql_pike, .{});
+            const pid = bound.relations[1].does.rows.project.?[0];
+            var fba = std.heap.FixedBufferAllocator.init(budget);
+            const fba_lease: C.Lease = .{ .allocator = fba.allocator(), .bytes = budget.len };
+            const out_col = try p.evaluator().eval(pid, big_tile, fba_lease);
+            try t.expect(fba.end_index < 2 * 1024 * 1024);
+            for (0..n_rows) |i| {
+                const v = rows_mod.value(out_col, i).?;
+                if (std.mem.indexOf(u8, sql_pike, "regexp_matches") != null) {
+                    try t.expectEqual(false, v.boolean);
+                } else if (std.mem.indexOf(u8, sql_pike, "regexp_extract") != null) {
+                    try t.expectEqualStrings("", v.bytes);
+                } else {
+                    try t.expectEqualStrings(big_s[i], v.bytes);
+                }
+            }
+        }
+    }
 }

@@ -573,11 +573,8 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\FROM t
     , .{});
     const proj = bound.relations[1].does.rows.project.?;
-    for (proj, 0..) |pid, idx| {
-        if (idx == 16)
-            try t.expect(!programs.of(pid).does.value.isNative(programs.of(pid).read_meanings))
-        else
-            try t.expect(programs.of(pid).does.value.isNative(programs.of(pid).read_meanings));
+    for (proj) |pid| {
+        try t.expect(programs.of(pid).does.value.isNative(programs.of(pid).read_meanings));
     }
     const ev = programs.evaluator();
 

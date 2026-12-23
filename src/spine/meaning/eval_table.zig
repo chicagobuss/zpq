@@ -18,6 +18,8 @@ const calendar = @import("../../core/expr/calendar.zig");
 const expr_eval = @import("../../core/expr/eval.zig");
 const text_cast = @import("../../core/expr/text_cast.zig");
 const text_format = @import("../../core/expr/text_format.zig");
+const text_ops = @import("../../core/expr/text_ops.zig");
+const regex = @import("../../core/expr/regex.zig");
 const eval_tile = @import("eval_tile.zig");
 
 pub const ExecMode = eval_tile.ExecMode;
@@ -43,6 +45,8 @@ pub const OpId = union(enum) {
     cast_temporal,
     /// Shared `epoch_ms`/`epoch_us`/`epoch_ns` on DATE, TIMESTAMP, and INT96 instants.
     to_epoch,
+    /// Shared unary `bytes -> bytes` string transforms (substring, left/right, case, trim, replace, pad, split_part, repeat).
+    text_fn,
     func: ast.Func,
 
     pub fn eql(a: OpId, b: OpId) bool {
@@ -50,10 +54,26 @@ pub const OpId = union(enum) {
         return switch (a) {
             .unary => |v| v == b.unary,
             .bin => |v| v == b.bin,
-            .dec_float_bin, .cast_int, .cast_temporal, .to_epoch => true,
+            .dec_float_bin, .cast_int, .cast_temporal, .to_epoch, .text_fn => true,
             .func => |v| v == b.func,
         };
     }
+};
+
+pub const TextFn = union(enum) {
+    substring: struct { start: i64, len: ?i64 },
+    left: i64,
+    right: i64,
+    upper,
+    lower,
+    trim,
+    ltrim,
+    rtrim,
+    replace: struct { from: []const u8, to: []const u8 },
+    lpad: struct { width: i64, pad: []const u8 },
+    rpad: struct { width: i64, pad: []const u8 },
+    split_part: struct { sep: []const u8, n: i64 },
+    repeat: i64,
 };
 
 /// Bind-time parameters forwarded to function / shared-operator binders (tagged union; no silent defaults).
@@ -72,6 +92,12 @@ pub const CallExtra = union(enum) {
     diff_part: ast.DiffPart,
     date_name_dow: bool,
     strftime: calendar.Format,
+    text_fn: TextFn,
+    str_lit: []const u8,
+    str_test: struct { kind: ast.StrTest, needle: []const u8 },
+    re_replace: *const regex.Replace,
+    re_extract: *const regex.Extract,
+    re_match: *const regex.Match,
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -406,11 +432,15 @@ pub fn rule(
     comptime vec_helper: anytype,
 ) type {
     const k_info = @typeInfo(@TypeOf(kernel_fn)).@"fn";
-    const needs_scratch_val = comptime blk: {
+    const needs_re_scratch_val = comptime blk: {
         const n = k_info.param_types.len;
+        break :blk n >= 3 and k_info.param_types[n - 1].? == *regex.Scratch;
+    };
+    const needs_scratch_val = comptime blk: {
+        const n = k_info.param_types.len - @intFromBool(needs_re_scratch_val);
         break :blk n >= 3 and k_info.param_types[n - 1].? == std.mem.Allocator;
     };
-    const arity_val = comptime k_info.param_types.len - 1 - @intFromBool(needs_scratch_val);
+    const arity_val = comptime k_info.param_types.len - 1 - @intFromBool(needs_scratch_val) - @intFromBool(needs_re_scratch_val);
     const b_info = @typeInfo(@TypeOf(bind_fn)).@"fn";
     const bind_takes_extra = comptime (b_info.param_types.len == arity_val + 1);
     comptime {
@@ -481,15 +511,36 @@ pub fn rule(
             };
         }
 
-        pub inline fn call(ctx: Ctx, a0: A0T, a1: A1T, a2: A2T, scratch: std.mem.Allocator) anyerror!?OutT {
+        pub inline fn callWith(ctx: Ctx, a0: A0T, a1: A1T, a2: A2T, scratch: std.mem.Allocator, re_scratch: *regex.Scratch) anyerror!?OutT {
             const raw = switch (arity_val) {
-                1 => if (needs_scratch_val) kernel_fn(ctx, a0, scratch) else kernel_fn(ctx, a0),
-                2 => if (needs_scratch_val) kernel_fn(ctx, a0, a1, scratch) else kernel_fn(ctx, a0, a1),
-                3 => if (needs_scratch_val) kernel_fn(ctx, a0, a1, a2, scratch) else kernel_fn(ctx, a0, a1, a2),
+                1 => if (needs_re_scratch_val)
+                    (if (needs_scratch_val) kernel_fn(ctx, a0, scratch, re_scratch) else kernel_fn(ctx, a0, re_scratch))
+                else if (needs_scratch_val)
+                    kernel_fn(ctx, a0, scratch)
+                else
+                    kernel_fn(ctx, a0),
+                2 => if (needs_re_scratch_val)
+                    (if (needs_scratch_val) kernel_fn(ctx, a0, a1, scratch, re_scratch) else kernel_fn(ctx, a0, a1, re_scratch))
+                else if (needs_scratch_val)
+                    kernel_fn(ctx, a0, a1, scratch)
+                else
+                    kernel_fn(ctx, a0, a1),
+                3 => if (needs_re_scratch_val)
+                    (if (needs_scratch_val) kernel_fn(ctx, a0, a1, a2, scratch, re_scratch) else kernel_fn(ctx, a0, a1, a2, re_scratch))
+                else if (needs_scratch_val)
+                    kernel_fn(ctx, a0, a1, a2, scratch)
+                else
+                    kernel_fn(ctx, a0, a1, a2),
                 else => comptime unreachable,
             };
             const val = if (is_fallible) try raw else raw;
             return if (is_optional) val else @as(?OutT, val);
+        }
+
+        pub inline fn call(ctx: Ctx, a0: A0T, a1: A1T, a2: A2T, scratch: std.mem.Allocator) anyerror!?OutT {
+            var re_scratch: regex.Scratch = .init(scratch);
+            defer re_scratch.deinit();
+            return callWith(ctx, a0, a1, a2, scratch, &re_scratch);
         }
 
         /// Tight block loop monomorphized per rule: 1 indirect call per tile / dictionary / gather chunk,
@@ -503,6 +554,7 @@ pub fn rule(
             out: []OutT,
             out_valid: ?[]u64,
             scratch: std.mem.Allocator,
+            re_scratch: *regex.Scratch,
         ) anyerror!void {
             const ctx: Ctx = if (Ctx == void) {} else if (@sizeOf(Ctx) == 0) .{} else std.mem.bytesToValue(Ctx, ctx_bytes[0..@sizeOf(Ctx)]);
             if (active == null) {
@@ -510,7 +562,7 @@ pub fn rule(
                     if (s0.idx_mask != 0) {
                         const p0 = s0.ptr;
                         for (0..out.len) |i| {
-                            if (try call(ctx, p0[i], {}, {}, scratch)) |v| {
+                            if (try callWith(ctx, p0[i], {}, {}, scratch, re_scratch)) |v| {
                                 out[i] = v;
                             } else {
                                 out[i] = zeroOf(OutT);
@@ -524,7 +576,7 @@ pub fn rule(
                         const p0 = s0.ptr;
                         const p1 = s1.ptr;
                         for (0..out.len) |i| {
-                            if (try call(ctx, p0[i], p1[i], {}, scratch)) |v| {
+                            if (try callWith(ctx, p0[i], p1[i], {}, scratch, re_scratch)) |v| {
                                 out[i] = v;
                             } else {
                                 out[i] = zeroOf(OutT);
@@ -538,7 +590,7 @@ pub fn rule(
                     const a0 = s0.at(i);
                     const a1 = if (comptime arity_val >= 2) s1.at(i) else {};
                     const a2 = if (comptime arity_val >= 3) s2.at(i) else {};
-                    if (try call(ctx, a0, a1, a2, scratch)) |v| {
+                    if (try callWith(ctx, a0, a1, a2, scratch, re_scratch)) |v| {
                         out[i] = v;
                     } else {
                         out[i] = zeroOf(OutT);
@@ -558,7 +610,7 @@ pub fn rule(
                     const a0 = s0.at(idx);
                     const a1 = if (comptime arity_val >= 2) s1.at(idx) else {};
                     const a2 = if (comptime arity_val >= 3) s2.at(idx) else {};
-                    if (try call(ctx, a0, a1, a2, scratch)) |v| {
+                    if (try callWith(ctx, a0, a1, a2, scratch, re_scratch)) |v| {
                         out[idx] = v;
                     } else {
                         out[idx] = zeroOf(OutT);
@@ -2585,17 +2637,208 @@ pub const rules = blk: {
 
             rule(.bytes, .{ .func = .strftime }, bindStrftimeI64, strftimeI64Kernel, .{ .scalar_only = .variable_bytes }, null),
             rule(.bytes, .{ .func = .strftime }, bindStrftimeInt96, strftimeInt96Kernel, .{ .scalar_only = .variable_bytes }, null),
+
+            // Text & regex operations (||, strlen, length, strpos, ascii, chr, decode, str_test,
+            // unified text_fn, regexp_replace, regexp_extract, regexp_matches).
+            rule(.bytes, .{ .bin = .concat }, bindConcat, concatKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.int, .{ .func = .strlen }, bindStrlen, strlenKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.int, .{ .func = .length }, bindLength, lengthKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.int, .{ .func = .strpos }, bindStrpos, strposKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.int, .{ .func = .ascii }, bindAscii, asciiKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .chr }, bindChr, chrKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .decode }, bindDecode, decodeKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.boolean, .{ .func = .str_test }, bindStrTest, strTestKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .text_fn, bindTextFnRule, textFnKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .regexp_replace }, bindRegexpReplace, regexpReplaceKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .regexp_extract }, bindRegexpExtract, regexpExtractKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.boolean, .{ .func = .regexp_matches }, bindRegexpMatches, regexpMatchesKernel, .{ .scalar_only = .variable_bytes }, null),
         },
         family(&.{.{ .func = .math }}, &math2_sigs, Math2Family, .{ .scalar_only = .division }),
     });
 };
+
+// ============================================================
+// Text & regex kernels (`||`, strlen/length/strpos/ascii/chr/decode, str_test, text_fn, regexp_*)
+// ============================================================
+
+fn isTextOrBlob(m: c.Meaning) bool {
+    return m == .text or m == .binary or m == .json;
+}
+
+fn textOutMeaning(m: c.Meaning) c.Meaning {
+    return if (m == .binary) .{ .binary = .{} } else .text;
+}
+
+fn bindConcat(l: Operand, r: Operand) ?BindResult(void) {
+    if (!isTextOrBlob(l.meaning) or !isTextOrBlob(r.meaning)) return null;
+    return .{ .meaning = if (l.meaning == .binary or r.meaning == .binary) .{ .binary = .{} } else .text, .ctx = {} };
+}
+
+fn concatKernel(_: void, a: c.Text, b: c.Text, scratch: std.mem.Allocator) anyerror!c.Text {
+    if (a.len == 0) return b;
+    if (b.len == 0) return a;
+    const buf = try scratch.alloc(u8, a.len + b.len);
+    @memcpy(buf[0..a.len], a);
+    @memcpy(buf[a.len..], b);
+    return buf;
+}
+
+fn bindStrlen(a: Operand) ?BindResult(void) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = {} };
+}
+
+fn strlenKernel(_: void, s: c.Text) i64 {
+    return @intCast(s.len);
+}
+
+fn bindLength(a: Operand) ?BindResult(void) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    return .{ .meaning = c.Meaning.int64, .ctx = {} };
+}
+
+fn lengthKernel(_: void, s: c.Text) i64 {
+    return @intCast(text_ops.charCount(s));
+}
+
+fn bindStrpos(a: Operand, extra: CallExtra) ?BindResult([]const u8) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    const needle = switch (extra) {
+        .str_lit => |v| v,
+        else => return null,
+    };
+    return .{ .meaning = c.Meaning.int64, .ctx = needle };
+}
+
+fn strposKernel(needle: []const u8, s: c.Text) i64 {
+    return text_ops.strpos(s, needle);
+}
+
+fn bindAscii(a: Operand) ?BindResult(void) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    return .{ .meaning = c.Meaning.int32, .ctx = {} };
+}
+
+fn asciiKernel(_: void, s: c.Text) i64 {
+    return text_ops.firstCodePoint(s);
+}
+
+fn bindChr(a: Operand) ?BindResult(void) {
+    if (a.meaning != .int) return null;
+    const ok = if (a.meaning.int.signed) a.meaning.int.bits <= 32 else a.meaning.int.bits <= 16;
+    if (!ok) return null;
+    return .{ .meaning = .text, .ctx = {} };
+}
+
+fn chrKernel(_: void, v: i64, scratch: std.mem.Allocator) anyerror!c.Text {
+    var buf: [4]u8 = undefined;
+    const text = text_ops.codePointText(&buf, v) orelse return error.ConversionOutOfRange;
+    return try scratch.dupe(u8, text);
+}
+
+fn bindDecode(a: Operand) ?BindResult(void) {
+    if (a.meaning != .binary) return null;
+    return .{ .meaning = .text, .ctx = {} };
+}
+
+fn decodeKernel(_: void, s: c.Text) anyerror!c.Text {
+    if (!std.unicode.utf8ValidateSlice(s)) return error.DecodeInvalidUtf8;
+    return s;
+}
+
+const StrTestCtx = struct { kind: ast.StrTest, needle: []const u8 };
+
+fn bindStrTest(a: Operand, extra: CallExtra) ?BindResult(StrTestCtx) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    const st = switch (extra) {
+        .str_test => |v| v,
+        else => return null,
+    };
+    return .{ .meaning = .boolean, .ctx = .{ .kind = st.kind, .needle = st.needle } };
+}
+
+fn strTestKernel(ctx: StrTestCtx, s: c.Text) bool {
+    return ctx.kind.holds(s, ctx.needle);
+}
+
+fn bindTextFnRule(a: Operand, extra: CallExtra) ?BindResult(TextFn) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    const tf = switch (extra) {
+        .text_fn => |v| v,
+        else => return null,
+    };
+    return .{ .meaning = textOutMeaning(a.meaning), .ctx = tf };
+}
+
+fn textFnKernel(ctx: TextFn, s: c.Text, scratch: std.mem.Allocator) anyerror!c.Text {
+    var bytes: std.ArrayList(u8) = .empty;
+    const mapped: text_ops.Mapped = switch (ctx) {
+        .substring => |sub| .{ .text = text_ops.substring(s, sub.start, if (sub.len) |l| l else null) },
+        .left => |k| .{ .text = text_ops.left(s, k) },
+        .right => |k| .{ .text = text_ops.right(s, k) },
+        .upper => try text_ops.mapCase(true, scratch, &bytes, s),
+        .lower => try text_ops.mapCase(false, scratch, &bytes, s),
+        .trim => .{ .text = text_ops.trim(.both, s) },
+        .ltrim => .{ .text = text_ops.trim(.start, s) },
+        .rtrim => .{ .text = text_ops.trim(.end, s) },
+        .replace => |rp| try text_ops.replace(scratch, &bytes, s, rp.from, rp.to),
+        .lpad => |pd| try text_ops.pad(true, scratch, &bytes, s, pd.width, pd.pad),
+        .rpad => |pd| try text_ops.pad(false, scratch, &bytes, s, pd.width, pd.pad),
+        .split_part => |sp| .{ .text = text_ops.splitPart(s, sp.sep, sp.n) },
+        .repeat => |n| try text_ops.repeat(scratch, &bytes, s, n),
+    };
+    return mapped.slice(bytes.items);
+}
+
+fn bindRegexpReplace(a: Operand, extra: CallExtra) ?BindResult(*const regex.Replace) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    const re = switch (extra) {
+        .re_replace => |v| v,
+        else => return null,
+    };
+    return .{ .meaning = textOutMeaning(a.meaning), .ctx = re };
+}
+
+fn regexpReplaceKernel(re: *const regex.Replace, s: c.Text, rs: *regex.Scratch) anyerror!c.Text {
+    var bytes: std.ArrayList(u8) = .empty;
+    return switch (try re.applyBorrowing(rs, &bytes, s)) {
+        .unchanged => s,
+        .borrowed => |v| v,
+        .built => |b| bytes.items[b[0]..b[1]],
+    };
+}
+
+fn bindRegexpExtract(a: Operand, extra: CallExtra) ?BindResult(*const regex.Extract) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    const re = switch (extra) {
+        .re_extract => |v| v,
+        else => return null,
+    };
+    return .{ .meaning = textOutMeaning(a.meaning), .ctx = re };
+}
+
+fn regexpExtractKernel(re: *const regex.Extract, s: c.Text, rs: *regex.Scratch) anyerror!c.Text {
+    return try re.apply(rs, s);
+}
+
+fn bindRegexpMatches(a: Operand, extra: CallExtra) ?BindResult(*const regex.Match) {
+    if (!isTextOrBlob(a.meaning)) return null;
+    const re = switch (extra) {
+        .re_match => |v| v,
+        else => return null,
+    };
+    return .{ .meaning = .boolean, .ctx = re };
+}
+
+fn regexpMatchesKernel(re: *const regex.Match, s: c.Text, rs: *regex.Scratch) anyerror!bool {
+    return try re.apply(rs, s);
+}
 
 pub const RefusedOp = struct { op: ast.Op, reason: []const u8 };
 
 /// Every `ast.Op` must either appear as a `.bin` rule in `rules` or be explicitly refused here by name.
 pub const refused_bin_ops = [_]RefusedOp{
     .{ .op = .neg, .reason = "unary operator registered under OpId.unary.neg" },
-    .{ .op = .concat, .reason = "string concatenation (bytes family not yet in table)" },
 };
 
 /// Every `ast.Op` must either be covered by `.decimal` rules in `rules` or be explicitly refused here by name.
@@ -2724,6 +2967,10 @@ pub fn bindCastTemporal(a0: Operand, to_date: bool, lenient: bool) ?BoundRule {
 
 pub fn bindToEpoch(a0: Operand, unit: calendar.EpochUnit) ?BoundRule {
     return bindRuleArity(.to_epoch, 1, .{ a0, undefined, undefined }, .{ .epoch_unit = unit });
+}
+
+pub fn bindTextFn(a0: Operand, tf: TextFn) ?BoundRule {
+    return bindRuleArity(.text_fn, 1, .{ a0, undefined, undefined }, .{ .text_fn = tf });
 }
 
 /// True iff `bound` is a binary numeric operator other than `/` (`.add`, `.sub`, `.mul`, `.intdiv`, `.mod`).
@@ -3047,6 +3294,7 @@ fn ScalarDispatch(
         []Out,
         ?[]u64,
         std.mem.Allocator,
+        *regex.Scratch,
     ) anyerror!void;
 
     return struct {
@@ -3069,6 +3317,9 @@ fn ScalarDispatch(
         ) anyerror!Val {
             if (!hasAnyKept(keep, len)) return .null_const;
 
+            var re_scratch: regex.Scratch = .init(a);
+            defer re_scratch.deinit();
+
             const c0 = valAsConst(A0, args[0]);
             const c1 = valAsConst(A1, args[1]);
             const c2 = valAsConst(A2, args[2]);
@@ -3087,6 +3338,7 @@ fn ScalarDispatch(
                     &out_one,
                     if (comptime optional) &valid_one else null,
                     a,
+                    &re_scratch,
                 );
                 if (comptime optional) {
                     if ((valid_one[0] & 1) == 0) return .null_const;
@@ -3096,24 +3348,24 @@ fn ScalarDispatch(
 
             if (comptime arity == 1) {
                 if (args[0] == .column and args[0].column.data == .dictionary) {
-                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 0, args[0].column, {}, {}, len, keep) };
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, &re_scratch, 0, args[0].column, {}, {}, len, keep) };
                 }
             } else if (comptime arity == 2) {
                 if (args[0] == .column and args[0].column.data == .dictionary and c1 != null) {
-                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 0, args[0].column, c1.?, {}, len, keep) };
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, &re_scratch, 0, args[0].column, c1.?, {}, len, keep) };
                 }
                 if (args[1] == .column and args[1].column.data == .dictionary and c0 != null) {
-                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 1, args[1].column, c0.?, {}, len, keep) };
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, &re_scratch, 1, args[1].column, c0.?, {}, len, keep) };
                 }
             } else {
                 if (args[0] == .column and args[0].column.data == .dictionary and c1 != null and c2 != null) {
-                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 0, args[0].column, c1.?, c2.?, len, keep) };
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, &re_scratch, 0, args[0].column, c1.?, c2.?, len, keep) };
                 }
                 if (args[1] == .column and args[1].column.data == .dictionary and c0 != null and c2 != null) {
-                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 1, args[1].column, c0.?, c2.?, len, keep) };
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, &re_scratch, 1, args[1].column, c0.?, c2.?, len, keep) };
                 }
                 if (args[2] == .column and args[2].column.data == .dictionary and c0 != null and c1 != null) {
-                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, 2, args[2].column, c0.?, c1.?, len, keep) };
+                    return .{ .column = try evalOneDict(run_slice, ctx_bytes, a, &re_scratch, 2, args[2].column, c0.?, c1.?, len, keep) };
                 }
             }
 
@@ -3129,7 +3381,7 @@ fn ScalarDispatch(
             if (comptime arity == 1) {
                 if (active != null) @memset(out, zeroOf(Out));
                 const s0 = SliceArg(A0).slice(plainSlice(A0, args[0].column.data).?[0..len]);
-                try run_slice(ctx_bytes, s0, {}, {}, active, out, out_valid_mut, a);
+                try run_slice(ctx_bytes, s0, {}, {}, active, out, out_valid_mut, a, &re_scratch);
             } else if (comptime arity == 2) {
                 const p0 = if (args[0] == .column) plainSlice(A0, args[0].column.data) else null;
                 const p1 = if (args[1] == .column) plainSlice(A1, args[1].column.data) else null;
@@ -3139,9 +3391,9 @@ fn ScalarDispatch(
                     const sc1 = c1 orelse zeroOf(A1);
                     const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else SliceArg(A0).slice(p0.?[0..len]);
                     const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else SliceArg(A1).slice(p1.?[0..len]);
-                    try run_slice(ctx_bytes, s0, s1, {}, active, out, out_valid_mut, a);
+                    try run_slice(ctx_bytes, s0, s1, {}, active, out, out_valid_mut, a, &re_scratch);
                 } else {
-                    try runGathered2(run_slice, ctx_bytes, args[0].column, args[1].column, active, out, out_valid_mut, a);
+                    try runGathered2(run_slice, ctx_bytes, args[0].column, args[1].column, active, out, out_valid_mut, a, &re_scratch);
                 }
             } else {
                 const p0 = if (args[0] == .column) plainSlice(A0, args[0].column.data) else null;
@@ -3155,9 +3407,9 @@ fn ScalarDispatch(
                     const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else SliceArg(A0).slice(p0.?[0..len]);
                     const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else SliceArg(A1).slice(p1.?[0..len]);
                     const s2 = if (c2 != null) SliceArg(A2).scalar(&sc2) else SliceArg(A2).slice(p2.?[0..len]);
-                    try run_slice(ctx_bytes, s0, s1, s2, active, out, out_valid_mut, a);
+                    try run_slice(ctx_bytes, s0, s1, s2, active, out, out_valid_mut, a, &re_scratch);
                 } else {
-                    try runGathered3(run_slice, ctx_bytes, args, active, out, out_valid_mut, a);
+                    try runGathered3(run_slice, ctx_bytes, args, active, out, out_valid_mut, a, &re_scratch);
                 }
             }
             return .{ .column = .{ .valid = out_valid, .data = wrapColData(Out, out) } };
@@ -3167,6 +3419,7 @@ fn ScalarDispatch(
             run_slice: BlockFn,
             ctx_bytes: *const [max_ctx_size]u8,
             a: std.mem.Allocator,
+            re_scratch: *regex.Scratch,
             comptime dict_slot: usize,
             col: c.Column,
             other_a: anytype,
@@ -3201,17 +3454,18 @@ fn ScalarDispatch(
                     dst: []Out,
                     dst_valid: ?[]u64,
                     scratch: std.mem.Allocator,
+                    rs: *regex.Scratch,
                 ) anyerror!void {
                     switch (arity) {
-                        1 => try f(cb, SliceArg(A0).slice(src), {}, {}, mask, dst, dst_valid, scratch),
+                        1 => try f(cb, SliceArg(A0).slice(src), {}, {}, mask, dst, dst_valid, scratch, rs),
                         2 => if (dict_slot == 0)
-                            try f(cb, SliceArg(A0).slice(src), SliceArg(A1).scalar(oa), {}, mask, dst, dst_valid, scratch)
+                            try f(cb, SliceArg(A0).slice(src), SliceArg(A1).scalar(oa), {}, mask, dst, dst_valid, scratch, rs)
                         else
-                            try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).slice(src), {}, mask, dst, dst_valid, scratch),
+                            try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).slice(src), {}, mask, dst, dst_valid, scratch, rs),
                         3 => switch (dict_slot) {
-                            0 => try f(cb, SliceArg(A0).slice(src), SliceArg(A1).scalar(oa), SliceArg(A2).scalar(ob), mask, dst, dst_valid, scratch),
-                            1 => try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).slice(src), SliceArg(A2).scalar(ob), mask, dst, dst_valid, scratch),
-                            2 => try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).scalar(ob), SliceArg(A2).slice(src), mask, dst, dst_valid, scratch),
+                            0 => try f(cb, SliceArg(A0).slice(src), SliceArg(A1).scalar(oa), SliceArg(A2).scalar(ob), mask, dst, dst_valid, scratch, rs),
+                            1 => try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).slice(src), SliceArg(A2).scalar(ob), mask, dst, dst_valid, scratch, rs),
+                            2 => try f(cb, SliceArg(A0).scalar(oa), SliceArg(A1).scalar(ob), SliceArg(A2).slice(src), mask, dst, dst_valid, scratch, rs),
                             else => comptime unreachable,
                         },
                         else => comptime unreachable,
@@ -3240,7 +3494,7 @@ fn ScalarDispatch(
                         k += 1;
                         if (k == gather_chunk) {
                             var v_chunk: [gather_chunk / 64]u64 = @splat(~@as(u64, 0));
-                            try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a);
+                            try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a, re_scratch);
                             for (0..k) |j| {
                                 const r = row_buf[j];
                                 out[r] = out_buf[j];
@@ -3256,7 +3510,7 @@ fn ScalarDispatch(
                 }
                 if (k > 0) {
                     var v_chunk: [gather_chunk / 64]u64 = @splat(~@as(u64, 0));
-                    try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a);
+                    try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a, re_scratch);
                     for (0..k) |j| {
                         const r = row_buf[j];
                         out[r] = out_buf[j];
@@ -3299,7 +3553,7 @@ fn ScalarDispatch(
                 break :blk dv;
             } else null;
 
-            callChunk(run_slice, ctx_bytes, dvals, &oa_val, &ob_val, used_mask, dict_out, dvalid, a) catch |err| {
+            callChunk(run_slice, ctx_bytes, dvals, &oa_val, &ob_val, used_mask, dict_out, dvalid, a, re_scratch) catch |err| {
                 if (err == error.OutOfMemory or err == error.Canceled) return err;
                 // Cold error path: dictionary-order evaluation faulted; re-evaluate active rows in row order
                 // so the first active failing row wins even when callers invoke `evaluateExpr` directly.
@@ -3312,7 +3566,7 @@ fn ScalarDispatch(
                         const bi: u6 = @intCast(@ctz(bits));
                         const code = d.codes[base + bi];
                         var one_valid = [1]u64{1};
-                        try callChunk(run_slice, ctx_bytes, dvals[code..][0..1], &oa_val, &ob_val, null, &one_out, if (comptime optional) &one_valid else null, a);
+                        try callChunk(run_slice, ctx_bytes, dvals[code..][0..1], &oa_val, &ob_val, null, &one_out, if (comptime optional) &one_valid else null, a, re_scratch);
                     }
                 }
                 return err;
@@ -3345,6 +3599,7 @@ fn ScalarDispatch(
             out: []Out,
             out_valid: ?[]u64,
             scratch: std.mem.Allocator,
+            re_scratch: *regex.Scratch,
         ) anyerror!void {
             shapes.mark(.eval_arith_gathered, out.len);
             var lbuf: [gather_chunk]A0 = undefined;
@@ -3359,7 +3614,7 @@ fn ScalarDispatch(
                 if (sub_active != null) @memset(out[start..][0..n], zeroOf(Out));
                 gatherChunk(A0, lc, start, n, sub_active, lbuf[0..n]);
                 gatherChunk(A1, rc, start, n, sub_active, rbuf[0..n]);
-                try run_slice(ctx_bytes, SliceArg(A0).slice(lbuf[0..n]), SliceArg(A1).slice(rbuf[0..n]), {}, sub_active, out[start..][0..n], sub_valid, scratch);
+                try run_slice(ctx_bytes, SliceArg(A0).slice(lbuf[0..n]), SliceArg(A1).slice(rbuf[0..n]), {}, sub_active, out[start..][0..n], sub_valid, scratch, re_scratch);
                 start += n;
             }
         }
@@ -3372,6 +3627,7 @@ fn ScalarDispatch(
             out: []Out,
             out_valid: ?[]u64,
             scratch: std.mem.Allocator,
+            re_scratch: *regex.Scratch,
         ) anyerror!void {
             shapes.mark(.eval_arith_gathered, out.len);
             var b0: [gather_chunk]A0 = undefined;
@@ -3403,7 +3659,7 @@ fn ScalarDispatch(
                     gatherChunk(A2, args[2].column, start, n, sub_active, b2[0..n]);
                     break :blk SliceArg(A2).slice(b2[0..n]);
                 };
-                try run_slice(ctx_bytes, s0, s1, s2, sub_active, out[start..][0..n], sub_valid, scratch);
+                try run_slice(ctx_bytes, s0, s1, s2, sub_active, out[start..][0..n], sub_valid, scratch, re_scratch);
                 start += n;
             }
         }
@@ -3635,6 +3891,7 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
         bool => &.{.boolean},
         i64 => &.{
             c.Meaning.int64,
+            c.Meaning.int32,
             .{ .decimal = .{ .precision = 9, .scale = 2 } },
             .{ .decimal = .{ .precision = 18, .scale = 0 } },
             .{ .decimal = .{ .precision = 18, .scale = 2 } },
@@ -3650,7 +3907,7 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
             .int96,
         },
         f64 => &.{c.Meaning.float64},
-        c.Text => &.{ .text, .interval },
+        c.Text => &.{ .text, .{ .binary = .{} }, .interval },
         else => @compileError("unsupported sample meaning"),
     };
 }
@@ -3687,7 +3944,28 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
             .{ .epoch_unit = .us },
             .{ .epoch_unit = .ns },
         },
+        .text_fn => &.{
+            .{ .text_fn = .{ .substring = .{ .start = 1, .len = 2 } } },
+            .{ .text_fn = .{ .left = 1 } },
+            .{ .text_fn = .{ .right = 1 } },
+            .{ .text_fn = .upper },
+            .{ .text_fn = .lower },
+            .{ .text_fn = .trim },
+            .{ .text_fn = .ltrim },
+            .{ .text_fn = .rtrim },
+            .{ .text_fn = .{ .replace = .{ .from = "4", .to = "X" } } },
+            .{ .text_fn = .{ .lpad = .{ .width = 4, .pad = "0" } } },
+            .{ .text_fn = .{ .rpad = .{ .width = 4, .pad = "0" } } },
+            .{ .text_fn = .{ .split_part = .{ .sep = "-", .n = 1 } } },
+            .{ .text_fn = .{ .repeat = 2 } },
+        },
         .func => |f| switch (f) {
+            .strpos => &.{.{ .str_lit = "2" }},
+            .str_test => &.{
+                .{ .str_test = .{ .kind = .contains, .needle = "4" } },
+                .{ .str_test = .{ .kind = .starts_with, .needle = "4" } },
+                .{ .str_test = .{ .kind = .ends_with, .needle = "2" } },
+            },
             .date_part => &.{ .{ .date_part = .year }, .{ .date_part = .month }, .{ .date_part = .dow } },
             .date_trunc => &.{ .{ .date_part = .day }, .{ .date_part = .month }, .{ .date_part = .year } },
             .date_diff => &.{ .{ .diff_part = .day }, .{ .diff_part = .month }, .{ .diff_part = .hour } },
@@ -3771,8 +4049,22 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
     const keep = [_]u64{ 0xAAAA_5555_F0F0_0F0F, 0x0000_0000_0000_0055 };
     const valid = [_]u64{ 0xFFFF_FFFF_0FFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF }; // dirty bits beyond len=71
 
+    const re_rep = try regex.Replace.compile(a, "[0-9]+", "N", "g");
+    const re_ext = try regex.Extract.compile(a, "([0-9]+)", 1, "");
+    const re_mat = try regex.Match.compile(a, "[0-9]+", "");
+    const rt_re_rep = [_]CallExtra{.{ .re_replace = &re_rep }};
+    const rt_re_ext = [_]CallExtra{.{ .re_extract = &re_ext }};
+    const rt_re_mat = [_]CallExtra{.{ .re_match = &re_mat }};
+
     inline for (rules) |Rule| {
-        const extras = comptime sampleExtras(Rule);
+        const extras: []const CallExtra = if (comptime Rule.op == .func and Rule.op.func == .regexp_replace)
+            &rt_re_rep
+        else if (comptime Rule.op == .func and Rule.op.func == .regexp_extract)
+            &rt_re_ext
+        else if (comptime Rule.op == .func and Rule.op.func == .regexp_matches)
+            &rt_re_mat
+        else
+            comptime sampleExtras(Rule);
         for (extras) |extra| {
             var exercised = false;
             if (comptime Rule.arity == 1) {
@@ -3785,11 +4077,19 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
                     try t.expectEqual(Rule.out_lane, bound.meaning.lane());
 
                     var p0: [len]Rule.A0 = undefined;
-                    for (0..len) |i| p0[i] = sampleVal(Rule.A0, i);
+                    for (0..len) |i| p0[i] = if (comptime Rule.op == .func and Rule.op.func == .chr)
+                        65 + @as(i64, @intCast(i % 26))
+                    else
+                        sampleVal(Rule.A0, i);
                     const col0: c.Column = .{ .valid = &valid, .data = wrapColData(Rule.A0, &p0) };
                     const res_p = try evalTileRule(bound, a, .{ .{ .column = col0 }, .null_const, .null_const }, len, &keep);
 
-                    var dvals = [_]Rule.A0{ sampleVal(Rule.A0, 1), sampleVal(Rule.A0, 2), sampleVal(Rule.A0, 3), sampleVal(Rule.A0, 4) };
+                    var dvals = [_]Rule.A0{
+                        if (comptime Rule.op == .func and Rule.op.func == .chr) 65 else sampleVal(Rule.A0, 1),
+                        if (comptime Rule.op == .func and Rule.op.func == .chr) 66 else sampleVal(Rule.A0, 2),
+                        if (comptime Rule.op == .func and Rule.op.func == .chr) 67 else sampleVal(Rule.A0, 3),
+                        if (comptime Rule.op == .func and Rule.op.func == .chr) 68 else sampleVal(Rule.A0, 4),
+                    };
                     var codes: [len]u32 = undefined;
                     for (0..len) |i| codes[i] = if (c.isSet(&keep, i) and c.isSet(&valid, i)) @intCast(i % 3) else 3;
                     const d_col: c.Column = .{

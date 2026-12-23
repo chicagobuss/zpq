@@ -44,6 +44,7 @@ const rules = [_]Rule{
             "core/expr/syntax.zig",
             "core/expr/text_cast.zig",
             "core/expr/text_format.zig",
+            "core/expr/text_ops.zig",
             "core/filter/",
             "core/diag.zig",
         },

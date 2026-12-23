@@ -115,6 +115,7 @@ fn evalBoundVal(
         .case_ => |cs| return .{ .column = try evalCase(a, cs, reads, read_meanings, tile, keep, bridge) },
         .coalesce => |co| return .{ .column = try evalCoalesce(a, co, reads, read_meanings, tile, keep, bridge) },
         .least_greatest => |lg| return .{ .column = try evalLeastGreatest(a, lg, reads, read_meanings, tile, keep, bridge) },
+        .concat_ws => |cw| return .{ .column = try evalConcatWs(a, cw, reads, read_meanings, tile, keep, bridge) },
         .legacy => |leg| {
             if (!eval_table.hasAnyKept(keep, tile.len)) return .null_const;
             return .{ .column = try bridge.eval_legacy(bridge.ctx, a, leg.expr, leg.meaning, tile, keep) };
@@ -193,6 +194,18 @@ fn evalScalarBound(
                 }
             }
             return best;
+        },
+        .concat_ws => |cw| {
+            var bytes: std.ArrayList(u8) = .empty;
+            var first = true;
+            for (cw.args) |arg| {
+                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                if (v == .null_) continue;
+                if (!first) try bytes.appendSlice(row_a, cw.sep);
+                try bytes.appendSlice(row_a, v.bytes);
+                first = false;
+            }
+            return .{ .bytes = bytes.items };
         },
         .legacy => |leg| {
             const col = try bridge.eval_legacy(bridge.ctx, row_a, leg.expr, leg.meaning, tile, probe_keep);
@@ -494,6 +507,61 @@ fn orderScalarRow(lane: c.Lane, a: ScalarRow, b: ScalarRow) std.math.Order {
         .double => cmp.orderScalar(f64, a.double, b.double),
         .bytes => cmp.orderScalar(c.Text, a.bytes, b.bytes),
     };
+}
+
+fn evalConcatWs(
+    a: std.mem.Allocator,
+    cw: bound_expr.BoundExpr.ConcatWs,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    keep: []const u64,
+    bridge: Bridge,
+) anyerror!c.Column {
+    const out = try a.alloc(c.Text, tile.len);
+    @memset(out, "");
+    if (!eval_table.hasAnyKept(keep, tile.len)) {
+        return .{ .valid = &.{}, .data = .{ .bytes = out } };
+    }
+    const vals = try a.alloc(Val, cw.args.len);
+    for (cw.args, vals) |arg, *dst| {
+        dst.* = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep, bridge);
+    }
+    var bytes: std.ArrayList(u8) = .empty;
+    const ranges = try a.alloc([2]usize, tile.len);
+    @memset(ranges, .{ 0, 0 });
+    const words = wordCount(tile.len);
+    for (0..words) |w| {
+        const base = w * 64;
+        const rem = @min(64, tile.len - base);
+        var bits = fullMask(rem);
+        if (keep.len > 0) bits &= keep[w];
+        while (bits != 0) : (bits &= bits - 1) {
+            const row = base + @ctz(bits);
+            const start = bytes.items.len;
+            var first = true;
+            for (vals) |v| {
+                const s: ?c.Text = switch (v) {
+                    .null_const => null,
+                    .bytes_const => |t| t,
+                    .column => |col| if (col.valid.len > 0 and !c.isSet(col.valid, row)) null else switch (col.data) {
+                        .bytes => |sl| sl[row],
+                        .dictionary => |d| d.values.bytes[d.codes[row]],
+                        else => return error.TypeMismatch,
+                    },
+                    else => return error.TypeMismatch,
+                };
+                if (s) |txt| {
+                    if (!first) try bytes.appendSlice(a, cw.sep);
+                    try bytes.appendSlice(a, txt);
+                    first = false;
+                }
+            }
+            ranges[row] = .{ start, bytes.items.len };
+        }
+    }
+    for (ranges, out) |rg, *dst| dst.* = bytes.items[rg[0]..rg[1]];
+    return .{ .valid = &.{}, .data = .{ .bytes = out } };
 }
 
 // ============================================================

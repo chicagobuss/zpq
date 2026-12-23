@@ -8,6 +8,7 @@ const std = @import("std");
 const c = @import("../contract.zig");
 const ast = @import("../../core/expr/ast.zig");
 const calendar = @import("../../core/expr/calendar.zig");
+const regex = @import("../../core/expr/regex.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const expressions = @import("../../core/expr/parser.zig");
 const filters = @import("../../core/filter/parser.zig");
@@ -27,6 +28,7 @@ pub const BoundExpr = union(enum) {
     case_: Case,
     coalesce: Coalesce,
     least_greatest: LeastGreatest,
+    concat_ws: ConcatWs,
     /// Opaque fallback to `core/expr` for unmigrated functions/casts/temporal/text.
     legacy: Legacy,
 
@@ -74,6 +76,13 @@ pub const BoundExpr = union(enum) {
         depth: u32,
     };
 
+    pub const ConcatWs = struct {
+        meaning: c.Meaning,
+        sep: []const u8,
+        args: []const *const BoundExpr,
+        depth: u32,
+    };
+
     pub const Legacy = struct {
         expr: ast.Expr,
         meaning: c.Meaning,
@@ -88,6 +97,7 @@ pub const BoundExpr = union(enum) {
             .case_ => |cs| cs.meaning,
             .coalesce => |co| co.meaning,
             .least_greatest => |lg| lg.meaning,
+            .concat_ws => |cw| cw.meaning,
             .legacy => |leg| leg.meaning,
         };
     }
@@ -118,6 +128,7 @@ pub const BoundExpr = union(enum) {
             .case_ => |cs| cs.depth,
             .coalesce => |co| co.depth,
             .least_greatest => |lg| lg.depth,
+            .concat_ws => |cw| cw.depth,
             .legacy => |leg| leg.expr.depth(),
         };
     }
@@ -143,6 +154,9 @@ pub const BoundExpr = union(enum) {
             .least_greatest => |lg| for (lg.args) |arg| {
                 if (arg.involvesFloat()) break true;
             } else false,
+            .concat_ws => |cw| for (cw.args) |arg| {
+                if (arg.involvesFloat()) break true;
+            } else false,
             .legacy => |leg| leg.expr.involvesFloat(),
         };
     }
@@ -166,6 +180,9 @@ pub const BoundExpr = union(enum) {
                 if (!arg.isNative(read_meanings)) break false;
             } else true,
             .least_greatest => |lg| for (lg.args) |arg| {
+                if (!arg.isNative(read_meanings)) break false;
+            } else true,
+            .concat_ws => |cw| for (cw.args) |arg| {
                 if (!arg.isNative(read_meanings)) break false;
             } else true,
             .legacy => false,
@@ -264,7 +281,6 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
         },
         .binary => |b| {
             if (b.op == .neg) return error.BadOperator;
-            if (b.op == .concat) return ctx.legacy(syn, depth);
             const lhs = try bindNode(ctx, b.left.*, depth + 1);
             const rhs = try bindNode(ctx, b.right.*, depth + 1);
             const lm = lhs.meaning();
@@ -274,6 +290,7 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             // Only fold when the sibling cannot fault (`.literal`/`.col`); otherwise keep a `.call` node
             // so strict evaluation evaluates every child before NULL propagation.
             if (lm == .null_only or rm == .null_only) {
+                if (b.op == .concat) return error.TypeMismatch;
                 const other = if (lm == .null_only) rhs else lhs;
                 const res_m = bindNullBinOp(b.op, lhs, rhs) orelse return ctx.legacy(syn, depth);
                 const h = try ctx.checkHeight(@max(lhs.depth(), rhs.depth()));
@@ -417,6 +434,78 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             }
             if (std.ascii.eqlIgnoreCase(call.name, "strftime")) {
                 return bindStrftime(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "strlen")) {
+                return bindSimpleUnary(ctx, syn, .strlen, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "length")) {
+                return bindSimpleUnary(ctx, syn, .length, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "ascii")) {
+                return bindSimpleUnary(ctx, syn, .ascii, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "chr")) {
+                return bindSimpleUnary(ctx, syn, .chr, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "decode")) {
+                return bindDecode(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "strpos") or std.ascii.eqlIgnoreCase(call.name, "instr")) {
+                return bindStrpos(ctx, syn, call.args, depth);
+            }
+            if (ast.StrTest.parse(call.name)) |st| {
+                return bindStrTest(ctx, syn, st, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "concat_ws")) {
+                return bindConcatWs(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "substring") or std.ascii.eqlIgnoreCase(call.name, "substr")) {
+                return bindSubstring(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "left")) {
+                return bindTextInt1(ctx, syn, .left, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "right")) {
+                return bindTextInt1(ctx, syn, .right, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "repeat")) {
+                return bindTextInt1(ctx, syn, .repeat, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "upper") or std.ascii.eqlIgnoreCase(call.name, "ucase")) {
+                return bindTextUnary(ctx, syn, .upper, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "lower") or std.ascii.eqlIgnoreCase(call.name, "lcase")) {
+                return bindTextUnary(ctx, syn, .lower, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "trim")) {
+                return bindTextUnary(ctx, syn, .trim, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "ltrim")) {
+                return bindTextUnary(ctx, syn, .ltrim, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "rtrim")) {
+                return bindTextUnary(ctx, syn, .rtrim, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "replace")) {
+                return bindReplace(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "lpad")) {
+                return bindPad(ctx, syn, true, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "rpad")) {
+                return bindPad(ctx, syn, false, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "split_part")) {
+                return bindSplitPart(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "regexp_replace")) {
+                return bindRegexpReplace(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "regexp_extract")) {
+                return bindRegexpExtract(ctx, syn, call.args, depth);
+            }
+            if (std.ascii.eqlIgnoreCase(call.name, "regexp_matches")) {
+                return bindRegexpMatches(ctx, syn, call.args, depth);
             }
             return ctx.legacy(syn, depth);
         },
@@ -607,7 +696,7 @@ fn isIntegerArg(e: BoundExpr) bool {
             for (co.args) |arg| if (arg.meaning() != .null_only and !isIntegerArg(arg.*)) return false;
             return true;
         },
-        .least_greatest, .legacy => false,
+        .least_greatest, .concat_ws, .legacy => false,
     };
 }
 
@@ -775,6 +864,228 @@ fn bindStrftime(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.
         error.InvalidFormat => return error.TypeMismatch,
     };
     if (eval_table.bindFuncWith(.strftime, &.{child.operand()}, .{ .strftime = fmt })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn isTextOrBlobMeaning(m: c.Meaning) bool {
+    return m == .text or m == .binary or m == .json;
+}
+
+fn parseIntLitArg(ctx: BindCtx, raw: *const syntax.Expr, depth: u32) anyerror!?i64 {
+    const node = try bindNode(ctx, raw.*, depth + 1);
+    if (node != .literal or node.literal.int_lit == null or node.meaning() != .int) return null;
+    return std.math.cast(i64, node.literal.int_lit.?);
+}
+
+fn bindSimpleUnary(ctx: BindCtx, syn: syntax.Expr, func: ast.Func, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindFunc(func, &.{child.operand()})) |bound| {
+        const h = try ctx.checkHeight(child.depth());
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindDecode(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const h = try ctx.checkHeight(child.depth());
+    if (child.meaning() == .null_only) {
+        return .{ .literal = .{ .meaning = .text, .val = .null_const, .depth = h } };
+    }
+    if (eval_table.bindFunc(.decode, &.{child.operand()})) |bound| {
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindStrpos(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2) return ctx.legacy(syn, depth);
+    const a0 = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const a0_null = a0.meaning() == .null_only;
+    if (!a0_null and !isTextOrBlobMeaning(a0.meaning())) return ctx.legacy(syn, depth);
+    if (raw_args[1].* == .null_) {
+        const h = try ctx.checkHeight(@max(1, a0.depth()));
+        return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const, .depth = h } };
+    }
+    if (raw_args[1].* != .string) return ctx.legacy(syn, depth);
+    const h = try ctx.checkHeight(@max(1, a0.depth()));
+    if (a0_null) {
+        return .{ .literal = .{ .meaning = c.Meaning.int64, .val = .null_const, .depth = h } };
+    }
+    if (eval_table.bindFuncWith(.strpos, &.{a0.operand()}, .{ .str_lit = raw_args[1].string })) |bound| {
+        return wrapCall1(ctx, bound, a0, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindStrTest(ctx: BindCtx, syn: syntax.Expr, st: ast.StrTest, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2) return ctx.legacy(syn, depth);
+    const a0 = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const a0_null = a0.meaning() == .null_only;
+    if (!a0_null and !isTextOrBlobMeaning(a0.meaning())) return ctx.legacy(syn, depth);
+    const a1_null = raw_args[1].* == .null_;
+    if (st == .contains and a0_null and a1_null) return error.TypeMismatch;
+    if (!a1_null and raw_args[1].* != .string) return ctx.legacy(syn, depth);
+    const h = try ctx.checkHeight(@max(1, a0.depth()));
+    if (a0_null or a1_null) {
+        return .{ .literal = .{ .meaning = .boolean, .val = .null_const, .depth = h } };
+    }
+    if (eval_table.bindFuncWith(.str_test, &.{a0.operand()}, .{ .str_test = .{ .kind = st, .needle = raw_args[1].string } })) |bound| {
+        return wrapCall1(ctx, bound, a0, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindConcatWs(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len < 2 or raw_args[0].* != .string) return ctx.legacy(syn, depth);
+    const sep = raw_args[0].string;
+    const args = try ctx.arena.alloc(*const BoundExpr, raw_args.len - 1);
+    var deepest: u32 = 1;
+    var any_blob = false;
+    for (raw_args[1..], args) |raw, *dst| {
+        const b = try bindNode(ctx, raw.*, depth + 1);
+        if (!isTextOrBlobMeaning(b.meaning())) return ctx.legacy(syn, depth);
+        if (b.meaning() == .binary) any_blob = true;
+        deepest = @max(deepest, b.depth());
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = b;
+        dst.* = ptr;
+    }
+    const h = try ctx.checkHeight(deepest);
+    return .{ .concat_ws = .{
+        .meaning = if (any_blob) .{ .binary = .{} } else .text,
+        .sep = sep,
+        .args = args,
+        .depth = h,
+    } };
+}
+
+fn bindTextUnary(ctx: BindCtx, syn: syntax.Expr, tf: eval_table.TextFn, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindTextFn(child.operand(), tf)) |bound| {
+        const h = try ctx.checkHeight(child.depth());
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindTextInt1(ctx: BindCtx, syn: syntax.Expr, kind: enum { left, right, repeat }, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const k = try parseIntLitArg(ctx, raw_args[1], depth) orelse return ctx.legacy(syn, depth);
+    const tf: eval_table.TextFn = switch (kind) {
+        .left => .{ .left = k },
+        .right => .{ .right = k },
+        .repeat => .{ .repeat = k },
+    };
+    if (eval_table.bindTextFn(child.operand(), tf)) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindSubstring(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2 and raw_args.len != 3) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const start = try parseIntLitArg(ctx, raw_args[1], depth) orelse return ctx.legacy(syn, depth);
+    const len_opt: ?i64 = if (raw_args.len == 3)
+        (try parseIntLitArg(ctx, raw_args[2], depth) orelse return ctx.legacy(syn, depth))
+    else
+        null;
+    if (eval_table.bindTextFn(child.operand(), .{ .substring = .{ .start = start, .len = len_opt } })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindReplace(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 3 or raw_args[1].* != .string or raw_args[2].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (eval_table.bindTextFn(child.operand(), .{ .replace = .{ .from = raw_args[1].string, .to = raw_args[2].string } })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindPad(ctx: BindCtx, syn: syntax.Expr, is_left: bool, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 3 or raw_args[2].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const w = try parseIntLitArg(ctx, raw_args[1], depth) orelse return ctx.legacy(syn, depth);
+    const tf: eval_table.TextFn = if (is_left)
+        .{ .lpad = .{ .width = w, .pad = raw_args[2].string } }
+    else
+        .{ .rpad = .{ .width = w, .pad = raw_args[2].string } };
+    if (eval_table.bindTextFn(child.operand(), tf)) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindSplitPart(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 3 or raw_args[1].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const n = try parseIntLitArg(ctx, raw_args[2], depth) orelse return ctx.legacy(syn, depth);
+    if (eval_table.bindTextFn(child.operand(), .{ .split_part = .{ .sep = raw_args[1].string, .n = n } })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindRegexpReplace(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 3 and raw_args.len != 4) return ctx.legacy(syn, depth);
+    if (raw_args[1].* != .string or raw_args[2].* != .string) return ctx.legacy(syn, depth);
+    if (raw_args.len == 4 and raw_args[3].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (!isTextOrBlobMeaning(child.meaning())) return ctx.legacy(syn, depth);
+    const re = try ctx.arena.create(regex.Replace);
+    re.* = try .compile(ctx.arena, raw_args[1].string, raw_args[2].string, if (raw_args.len == 4) raw_args[3].string else "");
+    if (eval_table.bindFuncWith(.regexp_replace, &.{child.operand()}, .{ .re_replace = re })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindRegexpExtract(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len < 2 or raw_args.len > 4 or raw_args[1].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (!isTextOrBlobMeaning(child.meaning())) return ctx.legacy(syn, depth);
+    var group: u32 = 0;
+    if (raw_args.len >= 3) {
+        const g = try parseIntLitArg(ctx, raw_args[2], depth) orelse return ctx.legacy(syn, depth);
+        if (g < 0 or g > 9) return ctx.legacy(syn, depth);
+        group = @intCast(g);
+    }
+    if (raw_args.len == 4 and raw_args[3].* != .string) return ctx.legacy(syn, depth);
+    const re = try ctx.arena.create(regex.Extract);
+    re.* = try .compile(ctx.arena, raw_args[1].string, group, if (raw_args.len == 4) raw_args[3].string else "");
+    if (eval_table.bindFuncWith(.regexp_extract, &.{child.operand()}, .{ .re_extract = re })) |bound| {
+        const h = try ctx.checkHeight(@max(1, child.depth()));
+        return wrapCall1(ctx, bound, child, h);
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindRegexpMatches(ctx: BindCtx, syn: syntax.Expr, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len != 2 and raw_args.len != 3) return ctx.legacy(syn, depth);
+    if (raw_args[1].* != .string) return ctx.legacy(syn, depth);
+    if (raw_args.len == 3 and raw_args[2].* != .string) return ctx.legacy(syn, depth);
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    if (!isTextOrBlobMeaning(child.meaning())) return ctx.legacy(syn, depth);
+    const re = try ctx.arena.create(regex.Match);
+    re.* = try .compile(ctx.arena, raw_args[1].string, if (raw_args.len == 3) raw_args[2].string else "");
+    if (eval_table.bindFuncWith(.regexp_matches, &.{child.operand()}, .{ .re_match = re })) |bound| {
         const h = try ctx.checkHeight(@max(1, child.depth()));
         return wrapCall1(ctx, bound, child, h);
     }
@@ -1014,6 +1325,7 @@ fn decCompatOperand(e: BoundExpr, other_is_decimal: bool) Operand {
 }
 
 fn bindNullBinOp(op: ast.Op, lhs: BoundExpr, rhs: BoundExpr) ?c.Meaning {
+    if (op == .concat) return null;
     const lm = lhs.meaning();
     const rm = rhs.meaning();
     const other = if (lm == .null_only) rm else lm;

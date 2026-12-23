@@ -354,14 +354,12 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 671,
         } },
         .join_by_code => .{ .by = .{
-            .sql = "SELECT a.k, count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN (SELECT k FROM " ++ F ++
-                "group_order.parquet' GROUP BY k) b ON a.k = b.k GROUP BY a.k ORDER BY a.k LIMIT 2",
+            .sql = "SELECT count(*) AS n FROM " ++ F ++ "mixed_text_join.parquet' AS m JOIN " ++ F ++
+                "mixed_text_dim.parquet' AS d ON m.k = d.k",
             .answer =
-            \\{"k":"alpha","n":2233}
-            \\{"k":"beta","n":1067}
+            \\{"n":20016}
             ,
-            .rows = 12_000,
-            .also = .group_by_code,
+            .rows = 10_000,
         } },
         .join_by_hash => .{ .by = .{
             .sql = "SELECT count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN " ++ F ++

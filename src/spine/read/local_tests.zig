@@ -1,6 +1,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const read = @import("../read.zig");
+const rows = @import("../work/rows.zig");
 const tools = @import("footer_tools.zig");
 const none = @import("tiles_tests.zig").none;
 const schema = @import("../../core/schema.zig");
@@ -23,10 +24,10 @@ test "spine read: local projection, independent workers and repeated files" {
     try t.expect(try r.nextTile(1, .{ .stop = true }) == null);
     try t.expect(try r.segment(1, 2));
     const y = (try r.nextTile(1, .{})).?.offer.tile;
-    try t.expectEqualStrings("B", y.columns[1].data.bytes[0]);
+    try t.expectEqualStrings("B", rows.value(y.columns[1], 0).?.bytes);
     try t.expect(!try r.segment(1, 4));
     try t.expect(try r.nextTile(1, .{}) == null);
-    try t.expectEqualStrings("a", x.columns[1].data.bytes[1]);
+    try t.expectEqualStrings("a", rows.value(x.columns[1], 1).?.bytes);
     try t.expect(try r.nextTile(0, .{}) == null);
     try t.expect(!try r.segment(0, 4));
     try t.expect(try r.nextTile(0, .{ .stop = true }) == null);
@@ -231,10 +232,10 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     const nulls: Stats = .{ .null_count = 10 };
     const doubles: C.Schema = &.{.{ .name = "c", .meaning = .{ .float = .f64 }, .nullable = true }};
     const from = struct {
-        fn from(metas: []const schema.FileMetaData, rows: u64) !C.ColumnFacts {
+        fn from(metas: []const schema.FileMetaData, n: u64) !C.ColumnFacts {
             var sum: @import("facts.zig").Sum = .{};
             for (metas) |*meta| for (meta.row_groups.items) |*rg| try sum.add(meta, rg, 0, doubles[0]);
-            return sum.finish(.double, rows);
+            return sum.finish(.double, n);
         }
     }.from;
     try t.expectEqual(16, (try from(&.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, 30)).distinct_upper.?);
@@ -300,5 +301,36 @@ test "spine read: columns behind one of an unknown type are read from their own 
     const x = (try r.nextTile(0, .{})).?.offer.tile;
     try t.expectEqual(60, x.len);
     try t.expectEqualSlices(f64, &.{ 0.5, 1.5, 2.5, 0.5 }, x.columns[0].data.double[0..4]);
-    try t.expectEqualStrings("name1", x.columns[1].data.bytes[2]);
+    try t.expectEqualStrings("name1", rows.value(x.columns[1], 2).?.bytes);
+}
+
+fn mixedKey(buf: []u8, row: usize) []const u8 {
+    if (row < 20_000) return std.fmt.bufPrint(buf, "k{d}", .{row % 8}) catch unreachable;
+    const i = row - 20_000;
+    if (i < 16) return std.fmt.bufPrint(buf, "k{d}", .{i % 8}) catch unreachable;
+    return std.fmt.bufPrint(buf, "plain-{d:0>4}-{s}", .{ i, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" }) catch unreachable;
+}
+
+test "spine read: a text column keeps codes, then plain texts in the same row group" {
+    const src = C.Source{ .name = "ci/fixtures/parquet/mixed_text_join.parquet", .schema = &.{} };
+    const r = try read.open(null, lease, src, .{ .source = .of(0), .columns = &.{.of(0)} }, 1, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0));
+    var saw_dict = false;
+    var saw_plain = false;
+    var at: usize = 0;
+    var buf: [80]u8 = undefined;
+    while (try r.nextTile(0, .{})) |step| {
+        const col = step.offer.tile.columns[0];
+        if (col.data == .dictionary) saw_dict = true;
+        if (col.data == .bytes) saw_plain = true;
+        for (0..step.offer.tile.len) |i| {
+            try t.expectEqualStrings(mixedKey(&buf, at + i), rows.value(col, i).?.bytes);
+        }
+        at += step.offer.tile.len;
+    }
+    try t.expect(saw_dict);
+    try t.expect(saw_plain);
+    try t.expectEqual(@as(usize, 28_192), at);
 }

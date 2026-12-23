@@ -6,6 +6,7 @@ const c = @import("contract.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const scratch = @import("../test_scratch.zig");
+const shapes = @import("shapes.zig");
 const t = std.testing;
 
 /// Tables with a key and a value. A key of 0 stands for NULL.
@@ -478,4 +479,58 @@ test "join: all orders of three WHERE conditions give the same answer, including
         "SELECT a.k FROM $a, $b WHERE a.k = b.k AND a.v * 2 > 0 AND 10 // (a.v - a.v) > 0",
         error.IntegerOverflowMul,
     );
+}
+
+fn runJoinJsonl(sql: []const u8) ![]u8 {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 1, .all_workers = true }, null, null);
+    defer q.deinit();
+    var aw: std.Io.Writer.Allocating = .init(t.allocator);
+    errdefer aw.deinit();
+    var sink = query.jsonl.Sink.init(q.schema(), &aw.writer, null);
+    _ = try q.run(t.allocator, sink.sink());
+    return aw.toOwnedSlice();
+}
+
+test "join order: a text key that is codes then plain texts, on both sides" {
+    const mixed = "ci/fixtures/parquet/mixed_text_join.parquet";
+    const dim = "ci/fixtures/parquet/mixed_text_dim.parquet";
+    const left = try std.fmt.allocPrint(t.allocator, "SELECT count(*) AS n FROM '{s}' AS m JOIN '{s}' AS d ON m.k = d.k", .{ mixed, dim });
+    defer t.allocator.free(left);
+    const right = try std.fmt.allocPrint(t.allocator, "SELECT count(*) AS n FROM '{s}' AS d JOIN '{s}' AS m ON m.k = d.k", .{ dim, mixed });
+    defer t.allocator.free(right);
+    const plains = try std.fmt.allocPrint(t.allocator, "SELECT m.v FROM '{s}' AS m JOIN '{s}' AS d ON m.k = d.k WHERE m.v >= 20000 ORDER BY m.v", .{ mixed, dim });
+    defer t.allocator.free(plains);
+    const got_left = try runJoinJsonl(left);
+    defer t.allocator.free(got_left);
+    const by_code = shapes.rowsBy(.join_by_code);
+    const by_hash = shapes.rowsBy(.join_by_hash);
+    const got_right = try runJoinJsonl(right);
+    defer t.allocator.free(got_right);
+    const got_plains = try runJoinJsonl(plains);
+    defer t.allocator.free(got_plains);
+    try t.expectEqualStrings("{\"n\":20016}\n", got_left);
+    try t.expectEqualStrings("{\"n\":20016}\n", got_right);
+    // Dictionary tiles of the mixed file go by code; the plain tiles after them go by hash.
+    try t.expect(by_code > 0);
+    try t.expect(by_hash > 0);
+    try t.expectEqualStrings(
+        \\{"v":20000}
+        \\{"v":20001}
+        \\{"v":20002}
+        \\{"v":20003}
+        \\{"v":20004}
+        \\{"v":20005}
+        \\{"v":20006}
+        \\{"v":20007}
+        \\{"v":20008}
+        \\{"v":20009}
+        \\{"v":20010}
+        \\{"v":20011}
+        \\{"v":20012}
+        \\{"v":20013}
+        \\{"v":20014}
+        \\{"v":20015}
+        \\
+    , got_plains);
 }

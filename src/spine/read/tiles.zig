@@ -363,7 +363,6 @@ pub const Tiles = struct {
             const asked = for (plan.tests[0..t.lookups.len]) |one| {
                 if (std.mem.indexOfScalar(C.ColumnId, one.columns, id) != null) break true;
             } else false;
-            const codes = plan.mode == .codes or slot.wants == .value and asked;
             if (slot.wants != .value) col.level = try g.level(slot);
             const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
                 col.full = try g.full(slot);
@@ -379,6 +378,8 @@ pub const Tiles = struct {
                 col.cast = try .init(&own.element, &settled);
                 col.texts = col.cast.lane == .bytes and !col.null_type;
             }
+            // Texts stay codes wherever the file has a dictionary, so a join or a later GROUP BY can use them.
+            const codes = plan.mode == .codes or slot.wants == .value and (asked or col.texts);
             var first: usize = 0;
             const src: RGSrc = switch (file) {
                 .parts => |parts| src: {

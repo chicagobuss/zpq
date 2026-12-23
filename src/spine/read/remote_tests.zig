@@ -669,7 +669,12 @@ test "spine read: a column only the filter needs is not fetched where the whole 
                 const offer = next.offer;
                 const x = offer.tile;
                 rows += x.len;
-                try t.expectEqual(500, x.columns[0].data.bytes.len);
+                const n0 = switch (x.columns[0].data) {
+                    .bytes => |b| b.len,
+                    .dictionary => |d| d.codes.len,
+                    else => 0,
+                };
+                try t.expectEqual(500, n0);
                 try t.expectEqual(@as(?C.ProgramId, .of(9)), x.passed_filter);
                 try t.expectEqual(g >= 3, x.keep.len == 0); // else it was evaluated
                 try t.expectEqual(g >= 3 and !awaited, x.columns[1].data == .omitted);

@@ -1,5 +1,4 @@
-//! Row groups from any store: fetched ahead under one window, What a store is, object.zig
-//! says.
+//! Row groups from any store, fetched ahead under one window. What a store is, object.zig says.
 //!
 //! Requests go out in the order of the pieces, which is the file's unless the best row groups go first, and come back in
 //! any order. Pumps send them ahead of the workers. A worker whose row group is next in line sends its requests itself,

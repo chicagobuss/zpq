@@ -1,7 +1,11 @@
 //! What an error says of the file that it is about, for whoever has to find out which of a thousand it was.
 const std = @import("std");
 const t = std.testing;
+const c = @import("contract.zig");
+const drive = @import("drive.zig");
 const query = @import("query.zig");
+const read = @import("read.zig");
+const work = @import("work.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const schema = @import("../core/schema.zig");
 const thrift = @import("../core/thrift.zig");
@@ -97,6 +101,85 @@ test "spine errors: what nobody needs leaves no trace, whatever is the matter wi
         const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, &diag);
         try t.expectEqual(case[1], std.mem.countScalar(u8, got, '\n'));
         try t.expect(diag.input == null and diag.detail == .none);
+    };
+}
+
+/// A reader of files one of which changes while a worker has the first rows of segment `n` of it.
+const Changing = struct {
+    file: std.Io.File,
+    n: usize,
+    /// The segment that each worker is in.
+    at: [4]usize = undefined,
+    changed: std.atomic.Value(bool) = .init(false),
+    inner: c.Reader = undefined,
+    vtable: c.Reader.VTable = undefined,
+
+    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut, evaluator: c.Evaluator, lent: c.Lent) !c.Reader {
+        const r = of(ctx.?);
+        r.inner = try read.open(null, lease, source, plan, workers, cuts, evaluator, lent);
+        r.vtable = .{ .segment = segment, .nextTile = nextTile, .close = close, .deinit = deinit };
+        return .{ .ctx = r, .vtable = &r.vtable };
+    }
+    fn of(ctx: *anyopaque) *Changing {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
+        const r = of(ctx);
+        r.at[worker] = n;
+        return r.inner.segment(worker, n);
+    }
+    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
+        const r = of(ctx);
+        const next = try r.inner.nextTile(worker, feedback) orelse return null;
+        if (next == .offer and r.at[worker] == r.n and !r.changed.swap(true, .acq_rel)) {
+            try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
+            try r.file.writePositionalAll(t.io, "P", 0);
+        }
+        return next;
+    }
+    fn close(ctx: *anyopaque) void {
+        of(ctx).inner.close();
+    }
+    fn deinit(ctx: *anyopaque) void {
+        of(ctx).inner.deinit();
+    }
+};
+
+test "spine errors: a file that changes under the last rows of a LIMIT, or under a step that fails, is named" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const names = [_][]const u8{ "a.parquet", "b.parquet" };
+    // Each has eight row groups of 500 rows.
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "ci/fixtures/parquet/bloom_keys.parquet", a, .unlimited);
+    for (names) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = bytes });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    for ([_]struct { []const u8, usize, usize }{
+        .{ "SELECT * FROM '{s}/*.parquet' LIMIT 4200", 8, 1 },
+        .{ "SELECT 1 / (id - 16) AS v FROM '{s}/*.parquet'", 0, 0 },
+    }) |case| for ([_]usize{ 1, 4 }) |workers| {
+        errdefer std.debug.print("{s}, {d} workers\n", .{ case[0], workers });
+        const file = try tmp.dir.openFile(t.io, names[case[2]], .{ .mode = .read_write });
+        defer file.close(t.io);
+        var changing: Changing = .{ .file = file, .n = case[1] };
+        var q: query.Query = undefined;
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "{s}", dir);
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        var state: c.Run = .{ .plan = &q.plan };
+        const host: drive.Host = .{
+            .allocator = t.allocator,
+            .held = q.keeps(),
+            .open = Changing.open,
+            .transport = &changing,
+            .start = work.start,
+        };
+        try t.expectError(error.SourceChanged, drive.run(host, &state, sink.sink()));
+        try t.expectEqual(case[2], state.failed.?.at.file);
     };
 }
 

@@ -202,79 +202,11 @@ pub fn avgDecMean(call: AggCall, st: DecSum) expr_eval.Error!?i128 {
     return st.meanAt(arg.avg().scale - arg.scale);
 }
 
-/// An exact DECIMAL sum. Wide enough that no run of i128 values can overflow it before 2^64 of them, so only the
-/// final sum has to fit 38 digits — as in Trino, a sum may pass through larger values and come back.
-pub const DecSum = struct {
-    /// A 192-bit two's-complement sum split in two, so the state is 32 bytes like the other accumulators': no run of
-    /// fewer than 2^64 values under 2^127 reaches 2^191.
-    lo: u128 = 0,
-    hi: i64 = 0,
-    n: u64 = 0,
-
-    pub fn get(self: DecSum) i192 {
-        return (@as(i192, self.hi) << 128) | self.lo;
-    }
-
-    pub fn add(self: *DecSum, v: i192, n: u64) void {
-        const sum = self.get() + v;
-        self.lo = @truncate(@as(u192, @bitCast(sum)));
-        self.hi = @intCast(sum >> 128);
-        self.n += n;
-    }
-
-    /// The exact sum at any width (up to 192 bits), null over no values: what an avg reports beside its mean.
-    pub fn wide(self: DecSum) ?i192 {
-        return if (self.n == 0) null else self.get();
-    }
-
-    /// The sum as a 38-digit DECIMAL: null over no values, an error past 38 digits rather than a wrapped value.
-    pub fn result(self: DecSum) expr_eval.Error!?i128 {
-        if (self.n == 0) return null;
-        return try fit38(self.get());
-    }
-
-    /// The mean at `shift` more digits of scale (at most 4), rounded half away from zero: `meanOf` of the sum.
-    pub fn meanAt(self: DecSum, shift: u8) expr_eval.Error!?i128 {
-        if (self.n == 0) return null;
-        return try meanOf(self.get(), self.n, shift);
-    }
-};
-
-/// `sum / n` at `shift` more digits of scale than the sum's (at most 4), rounded once, half away from zero, for `n > 0`
-/// values. |sum| * 10^shift can pass 192 bits, so it divides the whole quotient first: the remainder is under 2^64, its
-/// shifted double under 2^79. The one finalization every avg shares: the aggregate, its avg_state pair, an expression
-/// over either, and a window frame.
-pub fn meanOf(sum: i192, n: u64, shift: u8) expr_eval.Error!i128 {
-    std.debug.assert(shift <= 4 and n > 0);
-    // A sum under 2^64 rounds the same in u128, without the software 192-bit divide.
-    if (@abs(sum) <= std.math.maxInt(u64)) {
-        const abs: u128 = @intCast(@abs(sum));
-        const scale: u128 = @intCast(expr_ast.pow10(shift));
-        const q = abs / n;
-        const r = abs % n;
-        const x: i128 = @intCast(q * scale + (2 * r * scale + n) / (2 * @as(u128, n)));
-        return try fit38(if (sum < 0) -x else x);
-    }
-    return meanWide(sum, n, shift);
-}
-
-fn meanWide(sum: i192, n: u64, shift: u8) expr_eval.Error!i128 {
-    const d: u192 = n;
-    const q = @abs(sum) / d;
-    const r: u128 = @intCast(@abs(sum) % d);
-    const scale: u128 = @intCast(expr_ast.pow10(shift));
-    const frac = (2 * r * scale + n) / (2 * @as(u128, n));
-    const whole = std.math.mul(u192, q, scale) catch return error.DecimalOverflow;
-    const m = std.math.add(u192, whole, frac) catch return error.DecimalOverflow;
-    const x = std.math.cast(i192, m) orelse return error.DecimalOverflow;
-    return try fit38(if (sum < 0) -x else x);
-}
-
-fn fit38(v: i192) expr_eval.Error!i128 {
-    const bound: i192 = expr_ast.pow10(expr_ast.Dec.max_precision);
-    if (v >= bound or v <= -bound) return error.DecimalOverflow;
-    return @intCast(v);
-}
+const dec_sum = @import("../../dec_sum.zig");
+pub const DecSum = dec_sum.DecSum;
+pub const meanOf = dec_sum.meanOf;
+const meanWide = dec_sum.meanWide;
+const fit38 = dec_sum.fit38;
 
 test "meanOf rounds a sum under 2^64 as the 192-bit path does" {
     var prng = std.Random.DefaultPrng.init(0x5eed);

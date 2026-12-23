@@ -11,15 +11,15 @@ const Explain = @import("explain.zig").Explain;
 const t = std.testing;
 
 const columns: c.Schema = &.{
-    .{ .name = "a", .ty = .int, .nullable = true },
-    .{ .name = "b", .ty = .text, .nullable = true },
-    .{ .name = "d", .ty = .double, .nullable = true },
-    .{ .name = "f", .ty = .boolean, .nullable = true },
+    .{ .name = "a", .meaning = .{ .int = .{} }, .nullable = true },
+    .{ .name = "b", .meaning = .text, .nullable = true },
+    .{ .name = "d", .meaning = .{ .float = .f64 }, .nullable = true },
+    .{ .name = "f", .meaning = .boolean, .nullable = true },
 };
 const dim: c.Schema = &.{
-    .{ .name = "k", .ty = .int },
-    .{ .name = "name", .ty = .text },
-    .{ .name = "rate", .ty = .double, .nullable = true },
+    .{ .name = "k", .meaning = .{ .int = .{} } },
+    .{ .name = "name", .meaning = .text },
+    .{ .name = "rate", .meaning = .{ .float = .f64 }, .nullable = true },
 };
 const tables = [_]c.Source{
     .{ .name = "t", .schema = columns, .versions = &.{"1"}, .replayable = true },
@@ -33,10 +33,10 @@ const tables = [_]c.Source{
         .{},
     } } },
     .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
-        .{ .name = "id", .ty = .int },
-        .{ .name = "price", .ty = .text },
-        .{ .name = "tags.list.element", .ty = .text, .nullable = true },
-        .{ .name = "after", .ty = .text },
+        .{ .name = "id", .meaning = .{ .int = .{} } },
+        .{ .name = "price", .meaning = .text },
+        .{ .name = "tags.list.element", .meaning = .text, .nullable = true },
+        .{ .name = "after", .meaning = .text },
     }, .unsupported = &.{
         .{ .column = .of(1), .type = "DECIMAL(9, 2)" },
         .{ .column = .of(2), .type = "LIST" },

@@ -36,7 +36,7 @@ const Fixture = struct {
     }
 };
 
-const fields: C.Schema = &.{.{ .name = "id", .ty = .int }};
+const fields: C.Schema = &.{.{ .name = "id", .meaning = .{ .int = .{} } }};
 const source = C.Source{ .name = url, .schema = fields, .replayable = true };
 fn plan(segments: usize) C.ReadPlan {
     return .{ .source = .of(0), .columns = &.{.of(0)}, .window = .{ .segments = segments, .jobs = 2, .bytes = 128 << 10 } };
@@ -297,10 +297,10 @@ const Dump = struct {
                     continue;
                 }
                 switch (col.data) {
-                    .text => |v| try d.text.print(a, "{x}|", .{v[i]}),
+                    .bytes => |v| try d.text.print(a, "{x}|", .{v[i]}),
                     .double => |v| try d.text.print(a, "{x}|", .{@as(u64, @bitCast(v[i]))}),
                     .dictionary => |dict| switch (dict.values) {
-                        .text => |v| try d.text.print(a, "{x}|", .{v[dict.codes[i]]}),
+                        .bytes => |v| try d.text.print(a, "{x}|", .{v[dict.codes[i]]}),
                         .double => |v| try d.text.print(a, "{x}|", .{@as(u64, @bitCast(v[dict.codes[i]]))}),
                         inline else => |v| try d.text.print(a, "{}|", .{v[dict.codes[i]]}),
                     },
@@ -556,7 +556,7 @@ test "spine read: a column only the filter needs is not fetched where the whole 
             while (try r.nextTile(0, .{})) |offer| {
                 const x = offer.tile;
                 rows += x.len;
-                try t.expectEqual(500, x.columns[0].data.text.len);
+                try t.expectEqual(500, x.columns[0].data.bytes.len);
                 try t.expectEqual(@as(?C.ProgramId, if (g >= 3) .of(9) else null), x.passed_filter);
                 try t.expectEqual(g >= 3 and !awaited, x.columns[1].data == .omitted);
             }

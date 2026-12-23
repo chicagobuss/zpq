@@ -67,25 +67,7 @@ fn writeFloat(writer: anytype, f: anytype, is_jsonl: bool) !void {
     }
 }
 
-/// `unscaled` (any signed integer width, an avg's 192-bit sum included) as decimal text with `scale` digits after the
-/// point, every one printed: `-0.05`, `300.00`.
-fn writeDecimal(writer: anytype, unscaled: anytype, scale: i32) !void {
-    if (scale <= 0) {
-        try writer.print("{d}", .{unscaled});
-        return;
-    }
-    var buf: [64]u8 = undefined;
-    const digits = try std.fmt.bufPrint(&buf, "{d}", .{@abs(unscaled)});
-    const s: usize = @intCast(scale);
-    if (unscaled < 0) try writer.writeByte('-');
-    if (digits.len > s) {
-        try writer.print("{s}.{s}", .{ digits[0 .. digits.len - s], digits[digits.len - s ..] });
-    } else {
-        try writer.writeAll("0.");
-        for (0..s - digits.len) |_| try writer.writeByte('0');
-        try writer.writeAll(digits);
-    }
-}
+const writeDecimal = json_string.writeDecimal;
 
 /// `s` as an RFC 4180 field: quoted when it holds a comma, quote or line break, and when empty, which an unquoted
 /// empty field (NULL) would not tell apart.

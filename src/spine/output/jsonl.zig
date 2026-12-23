@@ -49,7 +49,7 @@ pub const Sink = struct {
                 if (!C.isSet(col.valid, r)) {
                     try w.writeAll("null");
                 } else {
-                    try writeCell(w, col, r);
+                    try writeCell(w, field.meaning, col, r);
                 }
             }
             try w.writeAll("}\n");
@@ -78,22 +78,51 @@ pub const Stdout = struct {
     }
 };
 
-fn writeCell(w: *std.Io.Writer, col: C.Column, row: usize) !void {
+fn writeCell(w: *std.Io.Writer, meaning: C.Meaning, col: C.Column, row: usize) !void {
     switch (col.data) {
-        .boolean => |s| try w.writeAll(if (s[row]) "true" else "false"),
-        .int => |s| try w.print("{d}", .{s[row]}),
-        .double => |s| try json_string.writeJsonFloat(w, s[row]),
-        .text => |s| try writeJsonTextQuoted(w, s[row]),
-        .dictionary => |d| {
-            const code = d.codes[row];
-            switch (d.values) {
-                .boolean => |v| try w.writeAll(if (v[code]) "true" else "false"),
-                .int => |v| try w.print("{d}", .{v[code]}),
-                .double => |v| try json_string.writeJsonFloat(w, v[code]),
-                .text => |v| try writeJsonTextQuoted(w, v[code]),
-            }
-        },
+        .dictionary => |d| try writePlainCell(w, meaning, d.values, d.codes[row]),
         .omitted => return error.ColumnNotRead,
+        inline else => |s, tag| try writePlainCell(w, meaning, @unionInit(C.Plain, @tagName(tag), s), row),
+    }
+}
+
+fn writePlainCell(w: *std.Io.Writer, meaning: C.Meaning, values: C.Plain, idx: usize) !void {
+    switch (meaning) {
+        .decimal => |d| {
+            const unscaled: i128 = switch (values) {
+                .int => |s| s[idx],
+                .wide => |s| s[idx],
+                else => return error.SchemaMismatch,
+            };
+            try json_string.writeDecimal(w, unscaled, d.scale);
+        },
+        .boolean, .null_only => switch (values) {
+            .boolean => |s| try w.writeAll(if (s[idx]) "true" else "false"),
+            else => return error.SchemaMismatch,
+        },
+        .int => switch (values) {
+            .int => |s| try w.print("{d}", .{s[idx]}),
+            .wide => |s| try w.print("{d}", .{s[idx]}),
+            else => return error.SchemaMismatch,
+        },
+        .float => |fl| switch (values) {
+            .double => |s| if (fl == .f32)
+                try json_string.writeJsonFloat(w, @as(f32, @floatCast(s[idx])))
+            else
+                try json_string.writeJsonFloat(w, s[idx]),
+            else => return error.SchemaMismatch,
+        },
+        .text => switch (values) {
+            .bytes => |s| try writeJsonTextQuoted(w, s[idx]),
+            else => return error.SchemaMismatch,
+        },
+        else => switch (values) {
+            .boolean => |s| try w.writeAll(if (s[idx]) "true" else "false"),
+            .int => |s| try w.print("{d}", .{s[idx]}),
+            .wide => |s| try w.print("{d}", .{s[idx]}),
+            .double => |s| try json_string.writeJsonFloat(w, s[idx]),
+            .bytes => |s| try writeJsonTextQuoted(w, s[idx]),
+        },
     }
 }
 
@@ -110,10 +139,10 @@ fn writeJsonTextQuoted(w: *std.Io.Writer, s: C.Text) !void {
 
 fn runJsonlScenario(a: std.mem.Allocator) !void {
     const schema = [_]C.Field{
-        .{ .name = "ok", .ty = .boolean, .nullable = true },
-        .{ .name = "n", .ty = .int, .nullable = true },
-        .{ .name = "x", .ty = .double, .nullable = true },
-        .{ .name = "a\"b", .ty = .text, .nullable = true },
+        .{ .name = "ok", .meaning = .boolean, .nullable = true },
+        .{ .name = "n", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "x", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "a\"b", .meaning = .text, .nullable = true },
     };
     var aw: std.Io.Writer.Allocating = .init(a);
     defer aw.deinit();
@@ -132,7 +161,7 @@ fn runJsonlScenario(a: std.mem.Allocator) !void {
         .{ .valid = &ok_v, .data = .{ .boolean = &ok } },
         .{ .valid = &ns_v, .data = .{ .int = &ns } },
         .{ .data = .{ .double = &xs } },
-        .{ .data = .{ .dictionary = .{ .values = .{ .text = &dict }, .codes = &codes } } },
+        .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict }, .codes = &codes } } },
     };
 
     s.write(s.ctx, .{ .tile = .{ .columns = &cols, .len = 4, .keep = &keep } }) catch |err|
@@ -152,14 +181,14 @@ test "jsonl: all types, dictionaries, NULLs, keep mask, escaping, NaN/Inf, and O
 }
 
 test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with errors, empty writes nothing" {
-    const schema = [_]C.Field{.{ .name = "s", .ty = .text }};
+    const schema = [_]C.Field{.{ .name = "s", .meaning = .text }};
     var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer aw.deinit();
     var out = Sink.init(&schema, &aw.writer);
     const s = out.sink();
 
     // Empty tile writes nothing
-    try s.write(s.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .text = &.{} } }}, .len = 0 } });
+    try s.write(s.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .bytes = &.{} } }}, .len = 0 } });
     try s.commit(s.ctx);
     try std.testing.expectEqualStrings("", aw.written());
 
@@ -177,7 +206,7 @@ test "jsonl: invalid UTF-8 fails, frames and schema mismatches are refused with 
     // Invalid UTF-8 in text value fails with InvalidUtf8 (matching engine/json_string.writeJsonText)
     const bad = [_]C.Text{"\xff"};
     try std.testing.expectError(error.InvalidUtf8, s.write(s.ctx, .{ .tile = .{
-        .columns = &.{.{ .data = .{ .text = &bad } }},
+        .columns = &.{.{ .data = .{ .bytes = &bad } }},
         .len = 1,
     } }));
 }

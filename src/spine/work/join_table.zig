@@ -20,7 +20,7 @@ pub const JoinIndex = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
     schema: C.Schema,
-    key_types: []C.Type,
+    key_types: []C.Lane,
     key_count: usize,
     row_count: usize,
     non_null_key_rows: usize,
@@ -74,7 +74,7 @@ pub const JoinIndex = struct {
 
         const kset = keys orelse return error.KeyCountMismatch;
         idx.key_tile = try R.gather(a, .{ .set = kset }, .{ .rows = perm }, .{});
-        idx.key_types = try a.alloc(C.Type, idx.key_tile.columns.len);
+        idx.key_types = try a.alloc(C.Lane, idx.key_tile.columns.len);
         for (idx.key_tile.columns, idx.key_types) |kc, *dst| dst.* = R.columnType(kc);
 
         // Group non-NULL keys preserving ascending build input order.
@@ -188,11 +188,11 @@ pub const JoinIndex = struct {
             var ti: usize = 0;
             for (groups) |g| {
                 if (!g.used) continue;
-                sorted[ti] = idx.key_tile.columns[0].data.text[g.rep];
+                sorted[ti] = idx.key_tile.columns[0].data.bytes[g.rep];
                 ti += 1;
             }
             std.mem.sortUnstable(C.Text, sorted, {}, C.textBefore);
-            idx.key_set = .{ .keys = .{ .text = sorted } };
+            idx.key_set = .{ .keys = .{ .bytes = sorted } };
         }
 
         return idx;
@@ -203,7 +203,7 @@ pub const JoinIndex = struct {
     }
 
     pub fn isSingleTextKey(self: *const JoinIndex) bool {
-        return self.key_count == 1 and self.key_types.len == 1 and self.key_types[0] == .text;
+        return self.key_count == 1 and self.key_types.len == 1 and self.key_types[0] == .bytes;
     }
 
     /// The build rows whose key equals that of `probe_row`, in the order of the input. `hash` is null for a key with a

@@ -197,11 +197,28 @@ const Binder = struct {
         const r = b.schemaOf(right.relation);
         if (l.len != r.len) return b.unsupported("UNION ALL of different numbers of columns");
         const schema = try b.arena.dupe(c.Field, l);
-        for (schema, r) |*field, other| {
-            if (field.ty != other.ty) return b.unsupported("UNION ALL of different types");
-            field.nullable = field.nullable or other.nullable;
+        var coerce_l = false;
+        var coerce_r = false;
+        for (schema, l, r) |*field, lf, rf| {
+            const common = commonMeaning(lf.meaning, rf.meaning) orelse return b.unsupported("UNION ALL of different types");
+            field.meaning = common;
+            field.nullable = lf.nullable or rf.nullable;
+            if (Programs.needsCoerce(lf.meaning, common)) coerce_l = true;
+            if (Programs.needsCoerce(rf.meaning, common)) coerce_r = true;
         }
-        return .{ .relation = try b.add(&.{ left.relation, right.relation }, schema, .union_all), .columns = left.columns };
+        const l_rel = if (coerce_l) try b.coerceRelation(left.relation, schema) else left.relation;
+        const r_rel = if (coerce_r) try b.coerceRelation(right.relation, schema) else right.relation;
+        return .{ .relation = try b.add(&.{ l_rel, r_rel }, schema, .union_all), .columns = left.columns };
+    }
+
+    fn coerceRelation(b: *Binder, input: c.RelationId, target: c.Schema) !c.RelationId {
+        const src = b.schemaOf(input);
+        const proj = try b.arena.alloc(c.ProgramId, target.len);
+        for (proj, target, 0..) |*dst, field, slot| {
+            const col = try b.programs.column(src, slot);
+            dst.* = try b.programs.coerce(col, field.meaning);
+        }
+        return b.add(&.{input}, target, .{ .rows = .{ .project = proj } });
     }
 
     fn select(b: *Binder, node: *Node) !Table {
@@ -284,12 +301,15 @@ const Binder = struct {
         if (order.len == 0 and limit == null) return .{ .relation = relation, .columns = names };
 
         const sort_keys = try b.arena.alloc(c.SortKey, order.len);
-        for (order, sort_keys, places) |term, *key, slot| key.* = .{
-            .expr = try b.programs.column(all, slot),
-            .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
-            // The parser writes NULLS FIRST as ascending. Unless a query says so, NULLs come last in either direction.
-            .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
-        };
+        for (order, sort_keys, places) |term, *key, slot| {
+            if (all[slot].meaning == .interval) return b.unsupported("ORDER BY INTERVAL");
+            key.* = .{
+                .expr = try b.programs.column(all, slot),
+                .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
+                // The parser writes NULLS FIRST as ascending. Unless a query says so, NULLs come last in either direction.
+                .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
+            };
+        }
         var sort: c.SortPlan = .{ .keys = sort_keys };
         if (limit) |l| {
             const how = try b.parts(l.u.limit, &.{ "count", "offset" });
@@ -394,8 +414,17 @@ const Binder = struct {
                 },
                 .right => r = try b.filter(r, try b.shifted(node, width)),
                 .both => if (try b.equality(node, width)) |sides| {
-                    try left_keys.append(b.arena, try b.value(l, sides[0]));
-                    try right_keys.append(b.arena, try b.value(r, try b.shifted(sides[1], width)));
+                    var lk = try b.value(l, sides[0]);
+                    var rk = try b.value(r, try b.shifted(sides[1], width));
+                    const lm = b.programs.of(lk).field.meaning;
+                    const rm = b.programs.of(rk).field.meaning;
+                    if (!lm.eql(rm)) {
+                        const common = commonMeaning(lm, rm) orelse return error.UnsupportedType;
+                        lk = try b.programs.coerce(lk, common);
+                        rk = try b.programs.coerce(rk, common);
+                    }
+                    try left_keys.append(b.arena, lk);
+                    try right_keys.append(b.arena, rk);
                 } else {
                     residual = try tree.both(b.programs.parse, residual, node);
                 },
@@ -542,14 +571,14 @@ const Binder = struct {
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.texts.len + i);
                 const arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
-                if (call.kind == .sum) switch (r.b.programs.of(arg.?).field.ty) {
-                    .int, .double => {},
-                    else => return error.UnsupportedType,
-                };
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields);
                 try r.out.append(r.b.arena, switch (call.kind) {
-                    .count => .{ .name = called, .ty = .int },
-                    .sum => .{ .name = called, .ty = r.b.programs.of(arg.?).field.ty, .nullable = true },
+                    .count => .{ .name = called, .meaning = c.Meaning.int64 },
+                    .sum => .{
+                        .name = called,
+                        .meaning = try sumMeaning(r.b.programs.of(arg.?).field.meaning),
+                        .nullable = true,
+                    },
                 });
                 try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg });
                 try r.call_texts.append(r.b.arena, text);
@@ -639,14 +668,13 @@ const Binder = struct {
                     if (args.len != 1) return error.WrongArity;
                     const arg = try b.value(relation, args[0]);
                     const summed = b.programs.of(arg).field;
-                    const ty = summed.ty;
-                    if (ty != .int and ty != .double) return error.UnsupportedType;
+                    const out_meaning = try sumMeaning(summed.meaning);
                     try calls.append(b.arena, .{ .partition_sum = arg });
                     const called = try std.fmt.allocPrint(b.arena, "sum({s}) over", .{summed.name});
-                    try fields.append(b.arena, .{ .name = called, .ty = ty, .nullable = true });
+                    try fields.append(b.arena, .{ .name = called, .meaning = out_meaning, .nullable = true });
                 } else if (std.ascii.eqlIgnoreCase(name, "rank") and args.len == 0) {
                     try calls.append(b.arena, .rank);
-                    try fields.append(b.arena, .{ .name = "rank", .ty = .int });
+                    try fields.append(b.arena, .{ .name = "rank", .meaning = c.Meaning.int64 });
                 } else return b.unsupported(try std.fmt.allocPrint(b.arena, "{s} over a window", .{name}));
                 _ = try b.becomes(f.node, fields.items.len - 1);
                 _ = find.found.orderedRemove(i);
@@ -981,3 +1009,72 @@ const aggregates = std.StaticStringMapWithEql(?@FieldType(c.Call, "kind"), std.s
     .{ "max_by", null },
     .{ "min_by", null },
 });
+
+fn sumMeaning(arg: c.Meaning) error{UnsupportedType}!c.Meaning {
+    return switch (arg) {
+        .int => c.Meaning.int128,
+        .float => c.Meaning.float64,
+        .decimal => |d| .{ .decimal = .{ .precision = 38, .scale = d.scale } },
+        else => return error.UnsupportedType,
+    };
+}
+
+fn intDigitsForBits(i: c.Meaning.Int) u16 {
+    return switch (i.bits) {
+        8 => 3,
+        16 => 5,
+        32 => 10,
+        else => if (i.signed) 19 else 20,
+    };
+}
+
+fn commonDecimal(a_whole: u16, a_scale: i8, b_whole: u16, b_scale: i8) ?c.Meaning {
+    const scale = @max(a_scale, b_scale);
+    const whole = @max(a_whole, b_whole);
+    const prec = whole + @as(u16, @intCast(scale));
+    if (prec > 38) return null;
+    return .{ .decimal = .{ .precision = @intCast(@max(prec, 1)), .scale = scale } };
+}
+
+fn commonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
+    if (a.eql(b)) return a;
+    switch (a) {
+        .int => |ai| switch (b) {
+            .int => |bi| {
+                if (ai.signed == bi.signed) return .{ .int = .{ .bits = @max(ai.bits, bi.bits), .signed = ai.signed } };
+                if ((!ai.signed and ai.bits == 64) or (!bi.signed and bi.bits == 64)) return null;
+                return c.Meaning.int64;
+            },
+            .decimal => |bd| return commonDecimal(
+                intDigitsForBits(ai),
+                0,
+                @as(u16, bd.precision) - @as(u16, @intCast(bd.scale)),
+                bd.scale,
+            ),
+            .float => return c.Meaning.float64,
+            else => return null,
+        },
+        .decimal => |ad| switch (b) {
+            .decimal => |bd| return commonDecimal(
+                @as(u16, ad.precision) - @as(u16, @intCast(ad.scale)),
+                ad.scale,
+                @as(u16, bd.precision) - @as(u16, @intCast(bd.scale)),
+                bd.scale,
+            ),
+            .int => |bi| return commonDecimal(
+                @as(u16, ad.precision) - @as(u16, @intCast(ad.scale)),
+                ad.scale,
+                intDigitsForBits(bi),
+                0,
+            ),
+            .float => return c.Meaning.float64,
+            else => return null,
+        },
+        .float => |af| switch (b) {
+            .float => |bf| return .{ .float = if (af == .f64 or bf == .f64) .f64 else if (af == .f32 or bf == .f32) .f32 else .f16 },
+            .int, .decimal => return c.Meaning.float64,
+            else => return null,
+        },
+        else => return null,
+    }
+}

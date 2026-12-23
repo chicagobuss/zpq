@@ -3,6 +3,8 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const fs = @import("../../local_fs.zig");
 const schema = @import("../../core/schema.zig");
+const column_types = @import("../../core/parquet/column_types.zig");
+const decimal = @import("../../core/parquet/decimal.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const csv = @import("../../engine/csv_write.zig");
 const store = @import("object.zig");
@@ -21,32 +23,40 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
     const metas = try arena.alloc(schema.FileMetaData, paths.len);
     var all: Columns = undefined;
     var footers = true;
+    var any_csv = false;
     for (paths, files, metas, 0..) |path, *kept, *meta, i| {
-        const next = if (cloud) |t| blk: {
+        if (cloud) |t| {
             const obj = try store.Object.open(t, arena, path, meta, null);
             versions[i] = obj.version;
             kept.* = .{ .meta = meta, .len = obj.len };
-            break :blk try parquetColumns(arena, meta);
-        } else blk: {
+        } else {
             const file = try fs.mapFile(path);
             defer file.unmap();
             versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
             kept.* = .{ .len = file.bytes.len };
-            const columns = if (std.ascii.endsWithIgnoreCase(path, ".csv")) csv: {
+            if (std.ascii.endsWithIgnoreCase(path, ".csv")) {
                 footers = false;
+                any_csv = true;
                 const fields = try csvFields(arena, file.bytes);
                 const types = try arena.alloc(?[]const u8, fields.len);
                 @memset(types, null);
-                break :csv Columns{ .fields = fields, .unsupported = types };
-            } else parquet: {
+                const next: Columns = .{ .fields = fields, .unsupported = types };
+                if (i == 0) all = next else try all.merge(next);
+            } else {
                 meta.* = try parse(arena, try footerOf(arena, file.bytes));
                 kept.meta = meta;
-                break :parquet try parquetColumns(arena, meta);
-            };
+            }
             file.intact(path) catch return error.SourceChanged;
-            break :blk columns;
-        };
-        if (i == 0) all = next else try all.merge(next);
+        }
+    }
+    if (any_csv and footers) return error.SchemaMismatch;
+    const settled = if (footers) try column_types.settle(arena, metas) else metas;
+    if (footers) {
+        for (settled, files, 0..) |*meta, *kept, i| {
+            kept.meta = meta;
+            const next = try parquetColumns(arena, meta);
+            if (i == 0) all = next else try all.merge(next);
+        }
     }
     var unsupported: std.ArrayList(C.Source.Unsupported) = .empty;
     for (all.unsupported, 0..) |ty, id| if (ty) |name_in_file| {
@@ -62,7 +72,7 @@ pub fn describe(transport: ?*anyopaque, arena: A, name: []const u8) !C.Source {
         .versions = versions,
         .opened = snapshot,
         // A footer can be too damaged for facts and still good for the columns a query reads.
-        .facts = if (footers) facts.from(arena, metas, all.fields, all.unsupported) catch |err| switch (err) {
+        .facts = if (footers) facts.from(arena, settled, all.fields, all.unsupported) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => null,
         } else null,
@@ -90,7 +100,7 @@ const Columns = struct {
         for (all.fields, all.unsupported, next.fields, next.unsupported) |*f, *ty, g, other| {
             if (!std.mem.eql(u8, f.name, g.name)) return error.SchemaMismatch;
             ty.* = ty.* orelse other;
-            if (ty.* == null and f.ty != g.ty) return error.SchemaMismatch;
+            if (ty.* == null and !f.meaning.eql(g.meaning)) return error.SchemaMismatch;
             f.nullable = f.nullable or g.nullable;
         }
     }
@@ -106,30 +116,44 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     while (leaves.next()) |leaf| {
         const i = leaf.index;
         const top = &meta.schema.items[leaf.top];
-        const ty: ?C.Type = if (labels.nested[i] or top.repetition_type == .REPEATED) null else typeOf(leaf.element);
+        const meaning: ?C.Meaning = if (labels.nested[i] or top.repetition_type == .REPEATED) null else meaningOf(leaf.element);
         // Only two columns with the same path have no name of their own. Then naming either is ambiguous.
         const label = labels.names[i] orelse try std.mem.join(a, ".", leaf.path);
         out.fields[i] = .{
             .name = try a.dupe(u8, label),
-            .ty = ty orelse .text,
+            .meaning = meaning orelse .text,
             .nullable = top.repetition_type != .REQUIRED,
         };
-        out.unsupported[i] = if (ty == null) try nameOf(a, top) else null;
+        out.unsupported[i] = if (meaning == null) try nameOf(a, top) else null;
     }
     return out;
 }
 
-fn typeOf(e: *const schema.SchemaElement) ?C.Type {
+fn meaningOf(e: *const schema.SchemaElement) ?C.Meaning {
+    if (decimal.kindFromSchema(e)) |k| {
+        if (k.precision < 1 or k.precision > 38 or k.scale < 0 or k.scale > k.precision) return null;
+        switch (k.physical) {
+            .INT32, .INT64, .BYTE_ARRAY => {},
+            .FIXED_LEN_BYTE_ARRAY => if (k.byte_width == 0 or k.byte_width > decimal.MAX_FLBA_BYTE_WIDTH) return null,
+            else => return null,
+        }
+        return .{ .decimal = .{ .precision = @intCast(k.precision), .scale = @intCast(k.scale) } };
+    }
     if (e.effectiveLogicalType()) |lt| return switch (lt) {
         .STRING => if (e.type == .BYTE_ARRAY) .text else null,
-        .INTEGER => |i| if (i.isSigned and (e.type == .INT32 or e.type == .INT64)) .int else null,
+        .INTEGER => |i| if (i.isSigned and (e.type == .INT32 or e.type == .INT64))
+            .{ .int = .{ .bits = if (e.type == .INT64) 64 else @intCast(i.bitWidth), .signed = true } }
+        else
+            null,
         else => null,
     };
     if (e.converted_type != null) return null; // INTERVAL has no logical type
-    return switch (e.type.?) {
+    return switch (e.type orelse return null) {
         .BOOLEAN => .boolean,
-        .INT32, .INT64 => .int,
-        .FLOAT, .DOUBLE => .double,
+        .INT32 => C.Meaning.int32,
+        .INT64 => C.Meaning.int64,
+        .FLOAT => C.Meaning.float32,
+        .DOUBLE => C.Meaning.float64,
         else => null,
     };
 }
@@ -152,10 +176,10 @@ fn csvFields(a: A, bytes: []const u8) ![]C.Field {
     const p = try csv.plan(a, bytes, .{ .header = true, .delimiter = ',', .sample_bytes = bytes.len }, &failure);
     const fields = try a.alloc(C.Field, p.names.len);
     for (fields, p.names, p.types) |*f, name, t| {
-        f.* = .{ .name = name, .nullable = true, .ty = switch (t.kind) {
+        f.* = .{ .name = name, .nullable = true, .meaning = switch (t.kind) {
             .boolean => .boolean,
-            .int64 => .int,
-            .float64 => .double,
+            .int64 => C.Meaning.int64,
+            .float64 => C.Meaning.float64,
             .null_only, .string => .text,
             else => return error.UnsupportedColumn,
         } };
@@ -168,7 +192,7 @@ test "spine read: CSV inference uses all nonempty values" {
     defer arena.deinit();
     const f = try csvFields(arena.allocator(), "k1,k2,v\n1,2,\n,word,3\n");
     try std.testing.expectEqualStrings("k2", f[1].name);
-    try std.testing.expect(f[0].ty == .int and f[1].ty == .text and f[2].ty == .int and f[2].nullable);
+    try std.testing.expect(f[0].lane() == .int and f[1].lane() == .bytes and f[2].lane() == .int and f[2].nullable);
 }
 
 test "spine read: a column of an unknown type keeps its place and says what it is" {
@@ -179,12 +203,11 @@ test "spine read: a column of an unknown type keeps its place and says what it i
     const Case = struct { file: []const u8, columns: []const u8 };
     for ([_]Case{
         .{ .file = "nested_key_shape", .columns = "tags.key_value.key: MAP, tags.key_value.value: MAP, ts: TIMESTAMP, " ++
-            "flag boolean, name text, ratio double, " },
+            "flag boolean, name bytes, ratio double, " },
         .{ .file = "dotted_twin", .columns = "a.b int, \"a\".\"b\": a group of fields, " },
         .{ .file = "list_int64", .columns = "id int, l.list.element: LIST, " },
         .{ .file = "mixed_int96", .columns = "h: INT96, g int, " },
-        .{ .file = "decimal_exact", .columns = "k text, i int, d9: DECIMAL(9, 2), d18: DECIMAL(18, 4), " ++
-            "d38: DECIMAL(38, 10), big: DECIMAL(38, 0), dn: DECIMAL(15, 2), " },
+        .{ .file = "decimal_exact", .columns = "k bytes, i int, d9 int, d18 int, d38 wide, big wide, dn int, " },
     }) |case| {
         const src = try describe(null, a, try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case.file}));
         var text: std.ArrayList(u8) = .empty;
@@ -193,7 +216,7 @@ test "spine read: a column of an unknown type keeps its place and says what it i
             if (left.len > 0 and left[0].column.index() == id) {
                 try text.print(a, "{s}: {s}, ", .{ f.name, left[0].type });
                 left = left[1..];
-            } else try text.print(a, "{s} {t}, ", .{ f.name, f.ty });
+            } else try text.print(a, "{s} {t}, ", .{ f.name, f.lane() });
         }
         try t.expectEqualStrings(case.columns, text.items[0..@min(text.items.len, case.columns.len)]);
         try t.expect(src.facts != null);

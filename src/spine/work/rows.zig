@@ -15,29 +15,32 @@ pub const block = 1024;
 
 pub const Nulls = enum { equal, distinct };
 
-pub const Value = union(C.Type) {
+pub const Value = union(C.Lane) {
     boolean: bool,
     int: i64,
+    wide: i128,
     double: f64,
-    text: C.Text,
+    bytes: C.Text,
 
     pub fn equal(a: Value, b: Value) bool {
-        if (@as(C.Type, a) != @as(C.Type, b)) return false;
+        if (@as(C.Lane, a) != @as(C.Lane, b)) return false;
         return switch (a) {
             .boolean => |av| av == b.boolean,
             .int => |av| av == b.int,
+            .wide => |av| av == b.wide,
             .double => |av| canonDoubleBits(av) == canonDoubleBits(b.double),
-            .text => |av| bytes.keyEql(av, b.text),
+            .bytes => |av| bytes.keyEql(av, b.bytes),
         };
     }
 
     pub fn order(a: Value, b: Value) std.math.Order {
-        std.debug.assert(@as(C.Type, a) == @as(C.Type, b));
+        std.debug.assert(@as(C.Lane, a) == @as(C.Lane, b));
         return switch (a) {
             .boolean => |av| std.math.order(@intFromBool(av), @intFromBool(b.boolean)),
             .int => |av| std.math.order(av, b.int),
+            .wide => |av| std.math.order(av, b.wide),
             .double => |av| orderDouble(av, b.double),
-            .text => |av| bytes.keyOrder(av, b.text),
+            .bytes => |av| bytes.keyOrder(av, b.bytes),
         };
     }
 };
@@ -53,7 +56,7 @@ pub const Source = union(enum) {
         };
     }
 
-    fn colType(self: Source, col_idx: usize) C.Type {
+    fn colType(self: Source, col_idx: usize) C.Lane {
         return switch (self) {
             .columns => |cols| columnType(cols[col_idx]),
             .set => |s| s.cols[col_idx].ty,
@@ -157,17 +160,19 @@ inline fn clearBit(bits: []u64, row: usize) void {
 
 pub const valid = C.isSet;
 
-pub fn columnType(col: C.Column) C.Type {
+pub fn columnType(col: C.Column) C.Lane {
     return switch (col.data) {
         .boolean => .boolean,
         .int => .int,
+        .wide => .wide,
         .double => .double,
-        .text => .text,
+        .bytes => .bytes,
         .dictionary => |d| switch (d.values) {
             .boolean => .boolean,
             .int => .int,
+            .wide => .wide,
             .double => .double,
-            .text => .text,
+            .bytes => .bytes,
         },
         .omitted => unreachable, // only the filter that is settled reads it
     };
@@ -180,15 +185,17 @@ pub fn value(col: C.Column, row: usize) ?Value {
     return switch (col.data) {
         .boolean => |s| .{ .boolean = s[row] },
         .int => |s| .{ .int = s[row] },
+        .wide => |s| .{ .wide = s[row] },
         .double => |s| .{ .double = s[row] },
-        .text => |s| .{ .text = s[row] },
+        .bytes => |s| .{ .bytes = s[row] },
         .dictionary => |d| {
             const code = d.codes[row];
             return switch (d.values) {
                 .boolean => |s| .{ .boolean = s[code] },
                 .int => |s| .{ .int = s[code] },
+                .wide => |s| .{ .wide = s[code] },
                 .double => |s| .{ .double = s[code] },
-                .text => |s| .{ .text = s[code] },
+                .bytes => |s| .{ .bytes = s[code] },
             };
         },
         .omitted => unreachable,
@@ -252,7 +259,7 @@ fn storageOf(src: Source, ci: usize) ColStorage {
     };
 }
 
-fn resolveColEq(a_st: ColStorage, b_st: ColStorage, ty: C.Type, nulls: Nulls) Source.Matcher.ColEq {
+fn resolveColEq(a_st: ColStorage, b_st: ColStorage, ty: C.Lane, nulls: Nulls) Source.Matcher.ColEq {
     switch (a_st) {
         inline else => |as| switch (b_st) {
             inline else => |bs| switch (ty) {
@@ -272,14 +279,15 @@ inline fn readValid(comptime st: ColStorage, src: Source, ci: usize, row: usize)
     };
 }
 
-inline fn readTyped(comptime st: ColStorage, comptime ty: C.Type, src: Source, ci: usize, row: usize) @FieldType(Value, @tagName(ty)) {
+inline fn readTyped(comptime st: ColStorage, comptime ty: C.Lane, src: Source, ci: usize, row: usize) @FieldType(Value, @tagName(ty)) {
     return switch (st) {
         .set => switch (ty) {
             .boolean => src.set.cols[ci].data.boolean.items[row],
             .int => src.set.cols[ci].data.int.items[row],
+            .wide => src.set.cols[ci].data.wide.items[row],
             .double => src.set.cols[ci].data.double.items[row],
-            .text => blk: {
-                const sp = src.set.cols[ci].data.text.items[row];
+            .bytes => blk: {
+                const sp = src.set.cols[ci].data.bytes.items[row];
                 break :blk src.set.text_bytes.items[sp.start .. sp.start + sp.len];
             },
         },
@@ -291,18 +299,18 @@ inline fn readTyped(comptime st: ColStorage, comptime ty: C.Type, src: Source, c
     };
 }
 
-inline fn scalarEqual(comptime ty: C.Type, a: @FieldType(Value, @tagName(ty)), b: @FieldType(Value, @tagName(ty))) bool {
+inline fn scalarEqual(comptime ty: C.Lane, a: @FieldType(Value, @tagName(ty)), b: @FieldType(Value, @tagName(ty))) bool {
     return switch (ty) {
-        .boolean, .int => a == b,
+        .boolean, .int, .wide => a == b,
         .double => canonDoubleBits(a) == canonDoubleBits(b),
-        .text => bytes.keyEql(a, b),
+        .bytes => bytes.keyEql(a, b),
     };
 }
 
 fn colEqFn(
     comptime a_st: ColStorage,
     comptime b_st: ColStorage,
-    comptime ty: C.Type,
+    comptime ty: C.Lane,
     comptime nulls: Nulls,
 ) fn (Source, Source, usize, usize, usize) bool {
     return struct {
@@ -332,12 +340,18 @@ inline fn writeHash(comptime first: bool, dst: *u64, h: u64) void {
     dst.* = if (first) h else combineHash(dst.*, h);
 }
 
-inline fn hashScalar(comptime ty: C.Type, val: @FieldType(Value, @tagName(ty))) u64 {
+inline fn hashScalar(comptime ty: C.Lane, val: @FieldType(Value, @tagName(ty))) u64 {
     return switch (ty) {
         .boolean => mix64(@as(u64, 1) + @intFromBool(val)),
         .int => mix64(@bitCast(val)),
+        .wide => blk: {
+            const u: u128 = @bitCast(val);
+            const lo: u64 = @truncate(u);
+            const hi: u64 = @truncate(u >> 64);
+            break :blk combineHash(mix64(lo), mix64(hi));
+        },
         .double => mix64(canonDoubleBits(val)),
-        .text => std.hash.Wyhash.hash(hash_seed, val),
+        .bytes => std.hash.Wyhash.hash(hash_seed, val),
     };
 }
 
@@ -386,7 +400,7 @@ fn hashLoop(
 }
 
 fn hashPlainCol(
-    comptime ty: C.Type,
+    comptime ty: C.Lane,
     comptime first: bool,
     comptime nulls: Nulls,
     vals: []const @FieldType(Value, @tagName(ty)),
@@ -412,7 +426,7 @@ fn hashPlainCol(
 }
 
 fn hashDictCol(
-    comptime ty: C.Type,
+    comptime ty: C.Lane,
     comptime first: bool,
     comptime nulls: Nulls,
     dict_vals: []const @FieldType(Value, @tagName(ty)),
@@ -462,7 +476,7 @@ fn hashDictCol(
 }
 
 fn hashSetCol(
-    comptime ty: C.Type,
+    comptime ty: C.Lane,
     comptime first: bool,
     comptime nulls: Nulls,
     set: *const RowSet,
@@ -502,13 +516,15 @@ fn hashOneColumn(
             switch (col.data) {
                 .boolean => |v| hashPlainCol(.boolean, first, nulls, v, col.valid, indices, out, valid_out),
                 .int => |v| hashPlainCol(.int, first, nulls, v, col.valid, indices, out, valid_out),
+                .wide => |v| hashPlainCol(.wide, first, nulls, v, col.valid, indices, out, valid_out),
                 .double => |v| hashPlainCol(.double, first, nulls, v, col.valid, indices, out, valid_out),
-                .text => |v| hashPlainCol(.text, first, nulls, v, col.valid, indices, out, valid_out),
+                .bytes => |v| hashPlainCol(.bytes, first, nulls, v, col.valid, indices, out, valid_out),
                 .dictionary => |d| switch (d.values) {
                     .boolean => |v| hashDictCol(.boolean, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
                     .int => |v| hashDictCol(.int, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
+                    .wide => |v| hashDictCol(.wide, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
                     .double => |v| hashDictCol(.double, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
-                    .text => |v| hashDictCol(.text, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
+                    .bytes => |v| hashDictCol(.bytes, first, nulls, v, d.codes, col.valid, indices, out, valid_out),
                 },
                 .omitted => unreachable,
             }
@@ -516,8 +532,9 @@ fn hashOneColumn(
         .set => |set| switch (set.cols[ci].ty) {
             .boolean => hashSetCol(.boolean, first, nulls, set, ci, indices, out, valid_out),
             .int => hashSetCol(.int, first, nulls, set, ci, indices, out, valid_out),
+            .wide => hashSetCol(.wide, first, nulls, set, ci, indices, out, valid_out),
             .double => hashSetCol(.double, first, nulls, set, ci, indices, out, valid_out),
-            .text => hashSetCol(.text, first, nulls, set, ci, indices, out, valid_out),
+            .bytes => hashSetCol(.bytes, first, nulls, set, ci, indices, out, valid_out),
         },
     }
 }
@@ -564,20 +581,22 @@ pub const Hashes = struct {
     }
 };
 
-const ColumnBuf = union(C.Type) {
+const ColumnBuf = union(C.Lane) {
     boolean: std.ArrayList(bool),
     int: std.ArrayList(i64),
+    wide: std.ArrayList(i128),
     double: std.ArrayList(f64),
-    text: std.ArrayList(Span),
+    bytes: std.ArrayList(Span),
 
     const Span = struct { start: usize, len: usize };
 
-    fn init(ty: C.Type) ColumnBuf {
+    fn init(ty: C.Lane) ColumnBuf {
         return switch (ty) {
             .boolean => .{ .boolean = .empty },
             .int => .{ .int = .empty },
+            .wide => .{ .wide = .empty },
             .double => .{ .double = .empty },
-            .text => .{ .text = .empty },
+            .bytes => .{ .bytes = .empty },
         };
     }
 
@@ -595,12 +614,12 @@ const ColumnBuf = union(C.Type) {
 };
 
 const OwnedCol = struct {
-    ty: C.Type,
+    ty: C.Lane,
     valid_bits: std.ArrayList(u64) = .empty,
     has_null: bool = false,
     data: ColumnBuf,
 
-    fn init(ty: C.Type) OwnedCol {
+    fn init(ty: C.Lane) OwnedCol {
         return .{ .ty = ty, .data = .init(ty) };
     }
 
@@ -666,7 +685,7 @@ pub const RowSet = struct {
 
     pub fn initSchema(alloc: Allocator, schema: C.Schema) !RowSet {
         const cols = try alloc.alloc(OwnedCol, schema.len);
-        for (schema, cols) |f, *c| c.* = .init(f.ty);
+        for (schema, cols) |f, *c| c.* = .init(f.lane());
         return .{ .allocator = alloc, .cols = cols };
     }
 
@@ -719,8 +738,9 @@ pub const RowSet = struct {
                 switch (dst.data) {
                     .boolean => |*l| try l.append(alloc, false),
                     .int => |*l| try l.append(alloc, 0),
+                    .wide => |*l| try l.append(alloc, 0),
                     .double => |*l| try l.append(alloc, 0),
-                    .text => |*l| try l.append(alloc, .{ .start = 0, .len = 0 }),
+                    .bytes => |*l| try l.append(alloc, .{ .start = 0, .len = 0 }),
                 }
                 continue;
             };
@@ -728,11 +748,12 @@ pub const RowSet = struct {
             switch (val) {
                 .boolean => |b| try dst.data.boolean.append(alloc, b),
                 .int => |x| try dst.data.int.append(alloc, x),
+                .wide => |x| try dst.data.wide.append(alloc, x),
                 .double => |x| try dst.data.double.append(alloc, x),
-                .text => |s| {
+                .bytes => |s| {
                     const start_off = self.text_bytes.items.len;
                     try self.text_bytes.appendSlice(alloc, s);
-                    try dst.data.text.append(alloc, .{ .start = start_off, .len = s.len });
+                    try dst.data.bytes.append(alloc, .{ .start = start_off, .len = s.len });
                 },
             }
         }
@@ -803,10 +824,11 @@ pub const RowSet = struct {
             switch (dst.data) {
                 .boolean => |*l| try l.appendSlice(alloc, src.data.boolean.items),
                 .int => |*l| try l.appendSlice(alloc, src.data.int.items),
+                .wide => |*l| try l.appendSlice(alloc, src.data.wide.items),
                 .double => |*l| try l.appendSlice(alloc, src.data.double.items),
-                .text => |*l| {
-                    try l.ensureUnusedCapacity(alloc, src.data.text.items.len);
-                    for (src.data.text.items) |sp| {
+                .bytes => |*l| {
+                    try l.ensureUnusedCapacity(alloc, src.data.bytes.items.len);
+                    for (src.data.bytes.items) |sp| {
                         l.appendAssumeCapacity(.{
                             .start = if (sp.len == 0) 0 else base + sp.start,
                             .len = sp.len,
@@ -824,25 +846,27 @@ pub const RowSet = struct {
         return switch (col.data) {
             .boolean => |l| .{ .boolean = l.items[row] },
             .int => |l| .{ .int = l.items[row] },
+            .wide => |l| .{ .wide = l.items[row] },
             .double => |l| .{ .double = l.items[row] },
-            .text => |l| blk: {
+            .bytes => |l| blk: {
                 const sp = l.items[row];
-                break :blk .{ .text = self.text_bytes.items[sp.start .. sp.start + sp.len] };
+                break :blk .{ .bytes = self.text_bytes.items[sp.start .. sp.start + sp.len] };
             },
         };
     }
 };
 
 /// Build a column of `n` values where `from.at(i)` returns `?Value`.
-pub fn columnFrom(alloc: Allocator, ty: C.Type, n: usize, from: anytype, copy_text: bool) !C.Column {
+pub fn columnFrom(alloc: Allocator, ty: C.Lane, n: usize, from: anytype, copy_text: bool) !C.Column {
     if (n == 0) {
         return .{
             .valid = &.{},
             .data = switch (ty) {
                 .boolean => .{ .boolean = &.{} },
                 .int => .{ .int = &.{} },
+                .wide => .{ .wide = &.{} },
                 .double => .{ .double = &.{} },
-                .text => .{ .text = &.{} },
+                .bytes => .{ .bytes = &.{} },
             },
         };
     }
@@ -854,13 +878,13 @@ pub fn columnFrom(alloc: Allocator, ty: C.Type, n: usize, from: anytype, copy_te
             any_null = true;
             continue;
         };
-        if (ty == .text and copy_text) text_len += v.text.len;
+        if (ty == .bytes and copy_text) text_len += v.bytes.len;
     }
 
     const valid_bits: []u64 = if (any_null) try alloc.alloc(u64, wordCount(n)) else &.{};
     errdefer if (valid_bits.len > 0) alloc.free(valid_bits);
     if (any_null) @memset(valid_bits, 0);
-    const text_blob: []u8 = if (ty == .text and copy_text and text_len > 0) try alloc.alloc(u8, text_len) else &.{};
+    const text_blob: []u8 = if (ty == .bytes and copy_text and text_len > 0) try alloc.alloc(u8, text_len) else &.{};
     errdefer if (text_blob.len > 0) alloc.free(text_blob);
     var used: usize = 0;
 
@@ -887,6 +911,17 @@ pub fn columnFrom(alloc: Allocator, ty: C.Type, n: usize, from: anytype, copy_te
             };
             return .{ .valid = valid_bits, .data = .{ .int = out } };
         },
+        .wide => {
+            const out = try alloc.alloc(i128, n);
+            errdefer alloc.free(out);
+            for (0..n) |i| if (from.at(i)) |v| {
+                out[i] = v.wide;
+                if (any_null) setBit(valid_bits, i);
+            } else {
+                out[i] = 0;
+            };
+            return .{ .valid = valid_bits, .data = .{ .wide = out } };
+        },
         .double => {
             const out = try alloc.alloc(f64, n);
             errdefer alloc.free(out);
@@ -898,23 +933,23 @@ pub fn columnFrom(alloc: Allocator, ty: C.Type, n: usize, from: anytype, copy_te
             };
             return .{ .valid = valid_bits, .data = .{ .double = out } };
         },
-        .text => {
+        .bytes => {
             const out = try alloc.alloc(C.Text, n);
             errdefer alloc.free(out);
             for (0..n) |i| if (from.at(i)) |v| {
-                if (copy_text and v.text.len > 0) {
-                    const dst = text_blob[used..][0..v.text.len];
-                    @memcpy(dst, v.text);
-                    used += v.text.len;
+                if (copy_text and v.bytes.len > 0) {
+                    const dst = text_blob[used..][0..v.bytes.len];
+                    @memcpy(dst, v.bytes);
+                    used += v.bytes.len;
                     out[i] = dst;
                 } else {
-                    out[i] = v.text;
+                    out[i] = v.bytes;
                 }
                 if (any_null) setBit(valid_bits, i);
             } else {
                 out[i] = "";
             };
-            return .{ .valid = valid_bits, .data = .{ .text = out } };
+            return .{ .valid = valid_bits, .data = .{ .bytes = out } };
         },
     }
 }
@@ -1009,8 +1044,8 @@ test "text equality, ordering, framing, and NULL rules across columns and RowSet
     };
     for (samples) |a| {
         for (samples) |b| {
-            const va: Value = .{ .text = a };
-            const vb: Value = .{ .text = b };
+            const va: Value = .{ .bytes = a };
+            const vb: Value = .{ .bytes = b };
             try t.expectEqual(std.mem.eql(u8, a, b), va.equal(vb));
             try t.expectEqual(std.mem.order(u8, a, b), va.order(vb));
         }
@@ -1021,13 +1056,13 @@ test "text equality, ordering, framing, and NULL rules across columns and RowSet
         .{ .valid = &.{0b01}, .data = .{ .dictionary = .{ .values = .{ .boolean = &.{true} }, .codes = &.{ 0, 9999 } } } },
         .{ .valid = &.{0b01}, .data = .{ .dictionary = .{ .values = .{ .int = &.{42} }, .codes = &.{ 0, 9999 } } } },
         .{ .valid = &.{0b01}, .data = .{ .dictionary = .{ .values = .{ .double = &.{-0.0} }, .codes = &.{ 0, 9999 } } } },
-        .{ .valid = &.{0b01}, .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999 } } } },
+        .{ .valid = &.{0b01}, .data = .{ .dictionary = .{ .values = .{ .bytes = &.{"ok"} }, .codes = &.{ 0, 9999 } } } },
     };
     const plain_cols = [_]C.Column{
         .{ .data = .{ .boolean = &.{ true, false } } },
         .{ .data = .{ .int = &.{ 42, -7 } } },
         .{ .data = .{ .double = &.{ 0.0, 2.0 } } },
-        .{ .data = .{ .text = &.{ "ok", "" } } },
+        .{ .data = .{ .bytes = &.{ "ok", "" } } },
     };
     var set = try RowSet.initColumns(t.allocator, &plain_cols);
     defer set.deinit();
@@ -1066,8 +1101,8 @@ test "text equality, ordering, framing, and NULL rules across columns and RowSet
     try t.expect(hd_eq[1] != hp_eq[1]);
 
     // Composite text framing distinguishes ("ab","c") from ("a","bc").
-    const f1 = [_]C.Column{ .{ .data = .{ .text = &.{"ab"} } }, .{ .data = .{ .text = &.{"c"} } } };
-    const f2 = [_]C.Column{ .{ .data = .{ .text = &.{"a"} } }, .{ .data = .{ .text = &.{"bc"} } } };
+    const f1 = [_]C.Column{ .{ .data = .{ .bytes = &.{"ab"} } }, .{ .data = .{ .bytes = &.{"c"} } } };
+    const f2 = [_]C.Column{ .{ .data = .{ .bytes = &.{"a"} } }, .{ .data = .{ .bytes = &.{"bc"} } } };
     var hf1: [1]u64 = undefined;
     var hf2: [1]u64 = undefined;
     hash(.{ .columns = &f1 }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &hf1, null);
@@ -1089,8 +1124,8 @@ test "text equality, ordering, framing, and NULL rules across columns and RowSet
 test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and allocation failure" {
     const t = std.testing;
     const schema: C.Schema = &.{
-        .{ .name = "k", .ty = .int, .nullable = true },
-        .{ .name = "s", .ty = .text, .nullable = true },
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
     };
     var set_a = try RowSet.initSchema(t.allocator, schema);
     defer set_a.deinit();
@@ -1109,7 +1144,7 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
         .segment = 2,
         .first = 10,
         .len = 70,
-        .columns = &.{ .{ .data = .{ .int = &a_ints } }, .{ .data = .{ .text = &a_strs } } },
+        .columns = &.{ .{ .data = .{ .int = &a_ints } }, .{ .data = .{ .bytes = &a_strs } } },
     }));
     try t.expect(!set_a.cols[0].has_null);
     try t.expectEqual(@as(u64, 2), set_a.positions.items[0].segment);
@@ -1122,21 +1157,21 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
         .keep = &.{0b10110},
         .columns = &.{
             .{ .valid = &.{0b00110}, .data = .{ .int = &.{ 999, 101, 102, 999, 104 } } },
-            .{ .valid = &.{0b00010}, .data = .{ .dictionary = .{ .values = .{ .text = &.{"kept"} }, .codes = &.{ 9999, 0, 9999, 9999, 9999 } } } },
+            .{ .valid = &.{0b00010}, .data = .{ .dictionary = .{ .values = .{ .bytes = &.{"kept"} }, .codes = &.{ 9999, 0, 9999, 9999, 9999 } } } },
         },
     }));
     try t.expect(set_b.cols[0].has_null and set_b.cols[1].has_null);
 
     try set_a.appendSet(&set_b);
     try t.expectEqual(@as(usize, 73), set_a.len);
-    try t.expectEqualStrings("kept", set_a.value(1, 70).?.text);
+    try t.expectEqualStrings("kept", set_a.value(1, 70).?.bytes);
     try t.expect(set_a.value(1, 71) == null and set_a.value(0, 72) == null);
 
     try set_c.appendSet(&set_b);
     try set_c.appendSet(&set_a);
     try t.expectEqual(@as(usize, 76), set_c.len);
     try t.expect(set_c.value(1, 1) == null);
-    try t.expectEqualStrings("kept", set_c.value(1, 73).?.text);
+    try t.expectEqualStrings("kept", set_c.value(1, 73).?.bytes);
     try t.expect(set_c.value(1, 75) == null);
 
     const saved_len = set_c.len;
@@ -1144,7 +1179,7 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
     _ = try set_c.append(.{
         .segment = 9,
         .len = 1,
-        .columns = &.{ .{ .valid = &.{0}, .data = .{ .int = &.{0} } }, .{ .data = .{ .text = &.{"extra"} } } },
+        .columns = &.{ .{ .valid = &.{0}, .data = .{ .int = &.{0} } }, .{ .data = .{ .bytes = &.{"extra"} } } },
     });
     set_c.rollback(saved_len, saved_bytes);
     try t.expectEqual(saved_len, set_c.len);
@@ -1162,7 +1197,7 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
         .segment = 0,
         .first = std.math.maxInt(u64),
         .len = 2,
-        .columns = &.{ .{ .data = .{ .int = &.{ 1, 2 } } }, .{ .data = .{ .text = &.{ "a", "b" } } } },
+        .columns = &.{ .{ .data = .{ .int = &.{ 1, 2 } } }, .{ .data = .{ .bytes = &.{ "a", "b" } } } },
     }));
 
     try t.checkAllAllocationFailures(t.allocator, struct {
@@ -1171,19 +1206,19 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
             defer dst.deinit();
             var src = try RowSet.initSchema(alloc, schema);
             defer src.deinit();
-            _ = try dst.append(.{ .len = 2, .columns = &.{ .{ .data = .{ .int = &.{ 1, 2 } } }, .{ .data = .{ .text = &.{ "aa", "bb" } } } } });
+            _ = try dst.append(.{ .len = 2, .columns = &.{ .{ .data = .{ .int = &.{ 1, 2 } } }, .{ .data = .{ .bytes = &.{ "aa", "bb" } } } } });
             _ = try src.append(.{
                 .len = 3,
                 .keep = &.{0b101},
                 .columns = &.{
                     .{ .valid = &.{0b001}, .data = .{ .int = &.{ 3, 99, 99 } } },
-                    .{ .valid = &.{0b100}, .data = .{ .text = &.{ "", "", "cc" } } },
+                    .{ .valid = &.{0b100}, .data = .{ .bytes = &.{ "", "", "cc" } } },
                 },
             });
             try dst.appendSet(&src);
             try t.expectEqual(@as(usize, 4), dst.len);
             try t.expect(dst.value(0, 3) == null);
-            try t.expectEqualStrings("cc", dst.value(1, 3).?.text);
+            try t.expectEqualStrings("cc", dst.value(1, 3).?.bytes);
         }
     }.run, .{});
 }
@@ -1196,13 +1231,13 @@ test "gather supports rows, opt padding, range, empty sources, and copy_text ind
 
     const cols = [_]C.Column{
         .{ .data = .{ .int = &.{ 10, 20, 30 } } },
-        .{ .valid = &.{0b011}, .data = .{ .dictionary = .{ .values = .{ .text = &.{ "x", "yy" } }, .codes = &.{ 0, 1, 9999 } } } },
+        .{ .valid = &.{0b011}, .data = .{ .dictionary = .{ .values = .{ .bytes = &.{ "x", "yy" } }, .codes = &.{ 0, 1, 9999 } } } },
     };
     const by_rows = try gather(a, .{ .columns = &cols }, .{ .rows = &.{ 1, 0 } }, .{ .segment = 4, .first = 8, .copy_text = false });
     try t.expectEqual(@as(usize, 0), by_rows.columns[0].valid.len);
     try t.expectEqual(@as(usize, 0), by_rows.columns[1].valid.len);
     try t.expectEqual(@as(i64, 20), by_rows.columns[0].data.int[0]);
-    try t.expectEqualStrings("yy", by_rows.columns[1].data.text[0]);
+    try t.expectEqualStrings("yy", by_rows.columns[1].data.bytes[0]);
 
     const padded = try gather(a, .{ .columns = &cols }, .{ .opt = &.{ 0, null, 2 } }, .{ .copy_text = false });
     try t.expect(valid(padded.columns[0].valid, 0) and !valid(padded.columns[0].valid, 1) and valid(padded.columns[0].valid, 2));
@@ -1211,17 +1246,17 @@ test "gather supports rows, opt padding, range, empty sources, and copy_text ind
     const empty_cols = [_]C.Column{
         .{ .data = .{ .boolean = &.{} } },
         .{ .data = .{ .double = &.{} } },
-        .{ .data = .{ .text = &.{} } },
+        .{ .data = .{ .bytes = &.{} } },
     };
     const empty_pad = try gather(a, .{ .columns = &empty_cols }, .{ .opt = &.{ null, null } }, .{});
     for (empty_pad.columns) |col| {
         try t.expect(!valid(col.valid, 0) and !valid(col.valid, 1));
     }
 
-    var set = try RowSet.initSchema(t.allocator, &.{.{ .name = "s", .ty = .text, .nullable = true }});
+    var set = try RowSet.initSchema(t.allocator, &.{.{ .name = "s", .meaning = .text, .nullable = true }});
     _ = try set.append(.{
         .len = 3,
-        .columns = &.{.{ .valid = &.{0b101}, .data = .{ .text = &.{ "alpha", "", "gamma" } } }},
+        .columns = &.{.{ .valid = &.{0b101}, .data = .{ .bytes = &.{ "alpha", "", "gamma" } } }},
     });
     const ranged = try gather(a, .{ .set = &set }, .{ .range = .{ .start = 1, .len = 2 } }, .{ .segment = 2, .first = 1, .copy_text = true });
     set.deinit();
@@ -1229,5 +1264,54 @@ test "gather supports rows, opt padding, range, empty sources, and copy_text ind
     try t.expectEqual(@as(u64, 2), ranged.segment);
     try t.expectEqual(@as(u64, 1), ranged.first);
     try t.expect(!valid(ranged.columns[0].valid, 0));
-    try t.expectEqualStrings("gamma", ranged.columns[0].data.text[1]);
+    try t.expectEqualStrings("gamma", ranged.columns[0].data.bytes[1]);
+}
+
+test "wide (i128) lane equality, ordering, hashing, dictionaries, RowSet, and gather" {
+    const t = std.testing;
+    const big_pos: i128 = 90_000_000_000_000_000_000_000_000_000_000_000_000; // 9e37
+    const big_neg: i128 = -big_pos;
+    const u64_max: i128 = std.math.maxInt(u64);
+
+    try t.expectEqual(std.math.Order.lt, order(.{ .wide = big_neg }, .{ .wide = 0 }, false, true));
+    try t.expectEqual(std.math.Order.lt, order(.{ .wide = std.math.maxInt(i64) }, .{ .wide = u64_max }, false, true));
+    try t.expectEqual(std.math.Order.lt, order(.{ .wide = u64_max }, .{ .wide = big_pos }, false, true));
+
+    const plain_cols = [_]C.Column{.{
+        .valid = &.{0b1011},
+        .data = .{ .wide = &.{ big_neg, u64_max, 0, big_pos } },
+    }};
+    const dict_cols = [_]C.Column{.{
+        .valid = &.{0b1011},
+        .data = .{ .dictionary = .{
+            .values = .{ .wide = &.{ u64_max, big_pos, big_neg } },
+            .codes = &.{ 2, 0, 9999, 1 },
+        } },
+    }};
+
+    var set = try RowSet.initSchema(t.allocator, &.{.{ .name = "w", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true }});
+    defer set.deinit();
+    _ = try set.append(.{ .columns = &plain_cols, .len = 4 });
+
+    const sp: Source = .{ .columns = &plain_cols };
+    const sd: Source = .{ .columns = &dict_cols };
+    const ss: Source = .{ .set = &set };
+    var hp: [4]u64 = undefined;
+    var hd: [4]u64 = undefined;
+    var hs: [4]u64 = undefined;
+    hash(sp, .{ .range = .{ .start = 0, .len = 4 } }, .equal, &hp, null);
+    hash(sd, .{ .range = .{ .start = 0, .len = 4 } }, .equal, &hd, null);
+    hash(ss, .{ .range = .{ .start = 0, .len = 4 } }, .equal, &hs, null);
+    try t.expectEqualSlices(u64, &hp, &hd);
+    try t.expectEqualSlices(u64, &hp, &hs);
+
+    const m = Source.Matcher.init(sd, ss, .equal);
+    for (0..4) |r| try t.expect(m.equal(r, r));
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const g = try gather(arena.allocator(), ss, .{ .opt = &.{ 3, null, 1 } }, .{});
+    try t.expectEqual(big_pos, g.columns[0].data.wide[0]);
+    try t.expect(!valid(g.columns[0].valid, 1));
+    try t.expectEqual(u64_max, g.columns[0].data.wide[2]);
 }

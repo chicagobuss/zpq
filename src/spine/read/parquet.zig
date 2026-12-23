@@ -2,7 +2,10 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
+const column_types = @import("../../core/parquet/column_types.zig");
+const decimal = @import("../../core/parquet/decimal.zig");
 const frame = @import("../../core/parquet/frame.zig");
+const filter_eval = @import("../../core/filter/eval.zig");
 const Segment = @import("cuts.zig").Segment;
 const lanesKept = @import("cuts.zig").lanesKept;
 const forFilterOnly = @import("cuts.zig").forFilterOnly;
@@ -79,6 +82,7 @@ pub const RowGroup = struct {
                 .BOOLEAN => 1,
                 .INT32, .FLOAT => 4 + 8, // as it is stored, then widened
                 .INT64, .DOUBLE => 8,
+                .FIXED_LEN_BYTE_ARRAY => @sizeOf(i128),
                 else => @sizeOf(C.Text),
             };
             const level = 4; // whether it is NULL
@@ -98,7 +102,7 @@ pub const RowGroup = struct {
     ) !C.Offer {
         const n = g.segment.rows;
         if (from >= n) return error.BadCursor;
-        if (plan.mode == .raw and from == 0 and g.segment.judge(cuts) == .every) {
+        if (plan.mode == .raw and from == 0 and g.segment.judge(cuts) == .every and !column_types.converted(g.meta, null)) {
             const start = g.spans[0].start;
             const buf = parts[0];
             const desc = try a.create(frame.RawRowGroup);
@@ -152,8 +156,33 @@ pub const RowGroup = struct {
             if (span.start > want.start or want.start - span.start + want.len > span.len) continue;
             break .{ .bytes = bytes, .byte_origin = span.start };
         } else return error.BadRange;
+        const cm = g.rg.columns.items[id.index()].meta_data orelse return error.BadMetadata;
+        const settled_elem = g.meta.settledSchema(cm.path_in_schema.items);
         const all = try decode.decodeWriteColumnMaybeCoded(a, g.rg, g.meta, src, id.index(), options, null);
-        switch (try all.sliceRows(from, n)) {
+        const sliced = try all.sliceRows(from, n);
+        if (settled_elem) |se| if (decimal.kindFromSchema(&se)) |k| {
+            const col = switch (sliced) {
+                .f64 => |c| c,
+                else => return error.UnsupportedColumn,
+            };
+            if (col.max_rep != 0) return error.UnsupportedColumn;
+            const valid = try validity(a, col.def_levels, col.max_def, n);
+            const narrow = k.precision <= 18;
+            if (col.codes) |list| {
+                const du = col.dict_unscaled orelse return error.UnsupportedColumn;
+                return .{ .valid = valid, .data = .{ .dictionary = .{
+                    .values = try decimalPlain(a, narrow, du, &.{}),
+                    .codes = list,
+                } } };
+            }
+            const u = col.unscaled orelse return error.UnsupportedColumn;
+            return .{ .valid = valid, .data = switch (try decimalPlain(a, narrow, u, valid)) {
+                .int => |v| .{ .int = v },
+                .wide => |v| .{ .wide = v },
+                else => unreachable,
+            } };
+        };
+        switch (sliced) {
             inline else => |col, tag| {
                 if (col.max_rep != 0) return error.UnsupportedColumn;
                 const valid = try validity(a, col.def_levels, col.max_def, n);
@@ -179,19 +208,59 @@ fn validity(a: A, levels: ?[]const u32, present: u32, n: usize) ![]const u64 {
     return bits;
 }
 
+fn decimalPlain(a: A, narrow: bool, exact: filter_eval.Exact, valid: []const u64) !C.Plain {
+    if (narrow) {
+        return switch (exact) {
+            .i64 => |vals| .{ .int = vals },
+            .i32 => |vals| blk: {
+                const out = try a.alloc(i64, vals.len);
+                for (out, vals, 0..) |*dst, v, i| if (C.isSet(valid, i)) {
+                    dst.* = v;
+                } else {
+                    dst.* = 0;
+                };
+                break :blk .{ .int = out };
+            },
+            .i128 => |vals| blk: {
+                const out = try a.alloc(i64, vals.len);
+                for (out, vals, 0..) |*dst, v, i| if (C.isSet(valid, i)) {
+                    dst.* = std.math.cast(i64, v) orelse return error.Overflow;
+                } else {
+                    dst.* = 0;
+                };
+                break :blk .{ .int = out };
+            },
+        };
+    }
+    return switch (exact) {
+        .i128 => |vals| .{ .wide = vals },
+        inline .i32, .i64 => |vals| blk: {
+            const out = try a.alloc(i128, vals.len);
+            for (out, vals, 0..) |*dst, v, i| if (C.isSet(valid, i)) {
+                dst.* = v;
+            } else {
+                dst.* = 0;
+            };
+            break :blk .{ .wide = out };
+        },
+    };
+}
+
 fn plain(a: A, comptime tag: anytype, values: anytype, valid: []const u64) !C.Plain {
     return switch (tag) {
         .i64 => .{ .int = values },
+        .i128 => .{ .wide = values },
         .f64 => .{ .double = values },
-        .string => .{ .text = values },
+        .string => .{ .bytes = values },
         .boolean => .{ .boolean = values },
         .i32, .f32 => blk: {
             const wide = try a.alloc(if (tag == .i32) i64 else f64, values.len);
-            for (wide, 0..) |*v, i| if (valid.len == 0 or valid[i / 64] & (@as(u64, 1) << @intCast(i % 64)) != 0) {
+            for (wide, 0..) |*v, i| if (C.isSet(valid, i)) {
                 v.* = values[i];
+            } else {
+                v.* = 0;
             };
             break :blk if (tag == .i32) .{ .int = wide } else .{ .double = wide };
         },
-        else => error.UnsupportedColumn,
     };
 }

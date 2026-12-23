@@ -14,12 +14,12 @@ fn column(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, _: c.Lease) anyerr
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = column };
 
 const schema: c.Schema = &.{
-    .{ .name = "name", .ty = .text, .nullable = true },
-    .{ .name = "size", .ty = .double, .nullable = true },
-    .{ .name = "count(*)", .ty = .int },
-    .{ .name = "count(v)", .ty = .int },
-    .{ .name = "sum(v)", .ty = .int, .nullable = true },
-    .{ .name = "sum(d)", .ty = .double, .nullable = true },
+    .{ .name = "name", .meaning = .text, .nullable = true },
+    .{ .name = "size", .meaning = .{ .float = .f64 }, .nullable = true },
+    .{ .name = "count(*)", .meaning = .{ .int = .{} } },
+    .{ .name = "count(v)", .meaning = .{ .int = .{} } },
+    .{ .name = "sum(v)", .meaning = .{ .int = .{} }, .nullable = true },
+    .{ .name = "sum(d)", .meaning = .{ .float = .f64 }, .nullable = true },
 };
 const by_two: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .group = .{
     .keys = &.{ .of(0), .of(1) },
@@ -70,7 +70,7 @@ fn tileOf(scratch: std.mem.Allocator, input: []const Row, segment: u64, first: u
             if (set) setBit(valid[k * words ..][0..words], i);
     }
     const columns = try scratch.dupe(c.Column, &.{
-        .{ .valid = valid[0..words], .data = .{ .dictionary = .{ .values = .{ .text = values }, .codes = codes } } },
+        .{ .valid = valid[0..words], .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = codes } } },
         .{ .valid = valid[words..][0..words], .data = if (segment % 2 == 0)
             .{ .dictionary = .{ .values = .{ .double = &sizes_of }, .codes = size_codes } }
         else
@@ -177,7 +177,7 @@ test "groups come in order of first appearance with the same totals for any numb
                 }
                 try doubles.add(t.allocator, other.d);
             };
-            try expectValue(if (row.name) |name| .{ .text = names[name] } else null, got.columns[0], next);
+            try expectValue(if (row.name) |name| .{ .bytes = names[name] } else null, got.columns[0], next);
             if (keys > 1) try expectValue(if (row.size) |x| .{ .double = asKey(x) } else null, got.columns[1], next);
             const calls = got.columns[keys..];
             try expectValue(.{ .int = count }, calls[0], next);
@@ -200,7 +200,7 @@ fn expectValue(want: ?rows.Value, from: c.Column, i: usize) !void {
     const got = rows.value(from, i);
     try t.expectEqual(want == null, got == null);
     if (want) |value| switch (value) {
-        .text => |text| try t.expectEqualStrings(text, got.?.text),
+        .bytes => |text| try t.expectEqualStrings(text, got.?.bytes),
         .double => |x| try t.expectEqual(@as(u64, @bitCast(x)), @as(u64, @bitCast(got.?.double))),
         else => try t.expectEqual(value, got.?),
     };
@@ -226,7 +226,7 @@ test "keys go by their codes only if all have some, and never where the slots wo
     defer arena.deinit();
     const a = arena.allocator();
     const codes = [_]u32{ 0, 1 };
-    const few: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .text = &.{ "a", "b" } }, .codes = &codes } } };
+    const few: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &.{ "a", "b" } }, .codes = &codes } } };
     const plain: c.Column = .{ .data = .{ .int = &.{ 1, 2 } } };
     const values = try a.alloc(i64, 40);
     const more: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = &codes } } };
@@ -321,7 +321,7 @@ fn countIn(store: c.RunningStep, segment: u64, texts: []const c.Text, counts: []
     for (0..present) |i| setBit(valid, i);
     const names_of: c.Column = .{
         .valid = valid,
-        .data = .{ .dictionary = .{ .values = .{ .text = texts }, .codes = codes.items } },
+        .data = .{ .dictionary = .{ .values = .{ .bytes = texts }, .codes = codes.items } },
     };
     const tile: c.Tile = .{ .columns = &.{names_of}, .len = codes.items.len, .segment = segment };
     const worker = store.worker(store.ctx, segment % 2);
@@ -365,7 +365,7 @@ test "candidates need a dictionary that names each text once, and count NULL as 
         defer store.deinit(store.ctx);
         try t.expectEqual(.proof, (try countIn(store, 0, &.{ "a", "b", "a" }, &.{ 1, 1, 1 }, 0)).flow.not_proven);
         const worker = store.worker(store.ctx, 0);
-        const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .text = &.{ "a", "a" } } }}, .len = 2 };
+        const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .bytes = &.{ "a", "a" } } }}, .len = 2 };
         try t.expectEqual(.proof, (try worker.tile(worker.ctx, plain)).flow.not_proven);
     }
     const store = try start(countOf(2), &.{}, lease, 2, evaluator);
@@ -379,7 +379,7 @@ test "candidates need a dictionary that names each text once, and count NULL as 
     try t.expectEqual(3, table.len);
     for (0..3) |i| {
         const key = rows.value(got.columns[0], i);
-        const want: i64 = if (key) |text| (if (text.text.len == 0) 3 else 1) else 6;
+        const want: i64 = if (key) |text| (if (text.bytes.len == 0) 3 else 1) else 6;
         try expectValue(.{ .int = want }, got.columns[1], i);
     }
 }
@@ -418,10 +418,10 @@ test "shared Accum owns NULL, overflow, exact double, and partial merges" {
         .calls = &.{ .{ .kind = .count }, .{ .kind = .sum, .arg = .of(1) }, .{ .kind = .sum, .arg = .of(2) } },
     };
     const part_schema: c.Schema = &.{
-        .{ .name = "k", .ty = .int },
-        .{ .name = "c", .ty = .int },
-        .{ .name = "si", .ty = .int, .nullable = true },
-        .{ .name = "sd", .ty = .double, .nullable = true },
+        .{ .name = "k", .meaning = .{ .int = .{} } },
+        .{ .name = "c", .meaning = .{ .int = .{} } },
+        .{ .name = "si", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "sd", .meaning = .{ .float = .f64 }, .nullable = true },
     };
     var part = try groups.Part.init(a, step_plan, part_schema);
     defer part.deinit();

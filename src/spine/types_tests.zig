@@ -1,0 +1,444 @@
+//! End-to-end tests for the spine Types Foundation (`Lane` vs `Meaning`, `INT32` width,
+//! expression booleans, drifted globs & raw copy, and 192-bit wide DECIMAL sums).
+const std = @import("std");
+const C = @import("contract.zig");
+const Query = @import("query.zig").Query;
+const jsonl = @import("output/jsonl.zig");
+const parquet_out = @import("output/parquet.zig");
+const metadata = @import("../core/parquet/metadata.zig");
+const schema = @import("../core/schema.zig");
+const decimal = @import("../core/parquet/decimal.zig");
+const dec_sum = @import("../core/dec_sum.zig");
+const fastpath = @import("../core/writer/fastpath.zig");
+const frame = @import("../core/parquet/frame.zig");
+
+const futex_io = std.Io.Threaded.global_single_threaded.io();
+
+fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
+    const ps = try parquet_out.ParquetSink.init(a, fields);
+    defer ps.deinit();
+    const s = ps.sink();
+    try s.write(s.ctx, .{ .tile = tile });
+    try s.commit(s.ctx);
+    var file = try dir.createFile(futex_io, name, .{ .truncate = true });
+    defer file.close(futex_io);
+    try file.writeStreamingAll(futex_io, ps.committed);
+}
+
+fn runJsonl(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]u8 {
+    var q: Query = undefined;
+    try q.init(a, sql, .{ .workers = workers }, null, null);
+    defer q.deinit();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    errdefer aw.deinit();
+    var sink = jsonl.Sink.init(q.schema(), &aw.writer);
+    _ = try q.run(a, sink.sink());
+    return try aw.toOwnedSlice();
+}
+
+fn runParquet(a: std.mem.Allocator, sql: []const u8, copies: bool, workers: usize) !struct {
+    bytes: []u8,
+    raw_rgs: usize,
+    tile_rgs: usize,
+} {
+    var q: Query = undefined;
+    try q.init(a, sql, .{ .workers = workers, .copies = copies }, null, null);
+    defer q.deinit();
+    const ps = try parquet_out.ParquetSink.init(a, q.schema());
+    defer ps.deinit();
+    _ = try q.run(a, ps.sink());
+    return .{
+        .bytes = try a.dupe(u8, ps.committed),
+        .raw_rgs = ps.raw_rgs_copied,
+        .tile_rgs = ps.tile_rgs_encoded,
+    };
+}
+
+test "spine types: INT32 overflow on sum(p + r) and p * r, plus INT32 preserved in Parquet output" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "p", .meaning = C.Meaning.int32 },
+        .{ .name = "r", .meaning = C.Meaning.int32 },
+    };
+    const ps = [_]i64{ std.math.maxInt(i32), 10 };
+    const rs = [_]i64{ 2, 3 };
+    try writeParquetFile(a, tmp.dir, "i32.parquet", &fields, .{
+        .len = 2,
+        .columns = &.{ .{ .data = .{ .int = &ps } }, .{ .data = .{ .int = &rs } } },
+    });
+
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "i32.parquet", a);
+    defer a.free(path);
+
+    // sum(p + r) and p * r must refuse on 32-bit overflow rather than widening to INT64.
+    const sql_sum = try std.fmt.allocPrint(a, "SELECT sum(p + r) AS s FROM '{s}'", .{path});
+    defer a.free(sql_sum);
+    try t.expectError(error.IntegerOverflowAdd, runJsonl(a, sql_sum, 1));
+
+    const sql_mul = try std.fmt.allocPrint(a, "SELECT p * r AS m FROM '{s}'", .{path});
+    defer a.free(sql_mul);
+    try t.expectError(error.IntegerOverflowMul, runJsonl(a, sql_mul, 1));
+
+    // Selecting p, r into Parquet (decoded tiles, not raw copy) preserves physical INT32!
+    const sql_sel = try std.fmt.allocPrint(a, "SELECT p, r FROM '{s}'", .{path});
+    defer a.free(sql_sel);
+    const out = try runParquet(a, sql_sel, false, 1);
+    defer a.free(out.bytes);
+    var meta = try metadata.open(a, out.bytes);
+    defer meta.deinit(a);
+    try t.expectEqual(@as(usize, 3), meta.schema.items.len);
+    try t.expectEqual(schema.Type.INT32, meta.schema.items[1].type.?);
+    try t.expectEqual(schema.Type.INT32, meta.schema.items[2].type.?);
+}
+
+test "spine types: nullable INT32 x, x > 0 boolean, and numeric 0/1 through JSONL and Parquet" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "x", .meaning = C.Meaning.int32, .nullable = true },
+    };
+    const xs = [_]i64{ -5, 0, 7, 0 };
+    const xv = [_]u64{0b0111}; // row 3 is NULL
+    try writeParquetFile(a, tmp.dir, "bools.parquet", &fields, .{
+        .len = 4,
+        .columns = &.{.{ .valid = &xv, .data = .{ .int = &xs } }},
+    });
+
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "bools.parquet", a);
+    defer a.free(path);
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT x, CASE WHEN x > 0 THEN TRUE WHEN x <= 0 THEN FALSE END AS pos, CASE WHEN x > 0 THEN 1 ELSE 0 END AS flag, TRUE AS t FROM '{s}'",
+        .{path},
+    );
+    defer a.free(sql);
+
+    const got = try runJsonl(a, sql, 2);
+    defer a.free(got);
+    const want =
+        "{\"x\":-5,\"pos\":false,\"flag\":0,\"t\":true}\n" ++
+        "{\"x\":0,\"pos\":false,\"flag\":0,\"t\":true}\n" ++
+        "{\"x\":7,\"pos\":true,\"flag\":1,\"t\":true}\n" ++
+        "{\"x\":null,\"pos\":null,\"flag\":0,\"t\":true}\n";
+    try t.expectEqualStrings(want, got);
+
+    // Round-trip through Parquet output: verify physical types AND read back via JSONL.
+    const pq = try runParquet(a, sql, false, 2);
+    defer a.free(pq.bytes);
+    {
+        var meta = try metadata.open(a, pq.bytes);
+        defer meta.deinit(a);
+        try t.expectEqual(schema.Type.INT32, meta.schema.items[1].type.?);
+        try t.expectEqual(schema.Type.BOOLEAN, meta.schema.items[2].type.?);
+        try t.expectEqual(schema.Type.BOOLEAN, meta.schema.items[4].type.?);
+    }
+    var f_out = try tmp.dir.createFile(futex_io, "bools_out.parquet", .{ .truncate = true });
+    defer f_out.close(futex_io);
+    try f_out.writeStreamingAll(futex_io, pq.bytes);
+    const out_path = try tmp.dir.realPathFileAlloc(futex_io, "bools_out.parquet", a);
+    defer a.free(out_path);
+    const roundtrip_sql = try std.fmt.allocPrint(a, "SELECT x, pos, flag, t FROM '{s}'", .{out_path});
+    defer a.free(roundtrip_sql);
+    const rt = try runJsonl(a, roundtrip_sql, 1);
+    defer a.free(rt);
+    try t.expectEqualStrings(want, rt);
+}
+
+test "spine types: drifted DECIMAL glob (1.0 vs 1.00) in cuts, JOIN, and SELECT * -o in both file orders" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const schema_a = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64 },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 9, .scale = 1 } } },
+    };
+    const schema_b = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64 },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } } },
+    };
+    const ka = [_]i64{ 1, 2 };
+    const da = [_]i64{ 10, 25 }; // 1.0, 2.5
+    const kb = [_]i64{ 3, 4 };
+    const db = [_]i64{ 100, 325 }; // 1.00, 3.25
+
+    // Order 1: A (scale 1, converted) then B (scale 2, raw-copyable)
+    try tmp.dir.createDir(futex_io, "ord1", .default_dir);
+    var d1 = try tmp.dir.openDir(futex_io, "ord1", .{});
+    defer d1.close(futex_io);
+    try writeParquetFile(a, d1, "0_a.parquet", &schema_a, .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &ka } }, .{ .data = .{ .int = &da } } } });
+    try writeParquetFile(a, d1, "1_b.parquet", &schema_b, .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &kb } }, .{ .data = .{ .int = &db } } } });
+
+    // Order 2: B (scale 2, raw-copyable) then A (scale 1, converted)
+    try tmp.dir.createDir(futex_io, "ord2", .default_dir);
+    var d2 = try tmp.dir.openDir(futex_io, "ord2", .{});
+    defer d2.close(futex_io);
+    try writeParquetFile(a, d2, "0_b.parquet", &schema_b, .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &kb } }, .{ .data = .{ .int = &db } } } });
+    try writeParquetFile(a, d2, "1_a.parquet", &schema_a, .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &ka } }, .{ .data = .{ .int = &da } } } });
+
+    const p1_dir = try tmp.dir.realPathFileAlloc(futex_io, "ord1", a);
+    defer a.free(p1_dir);
+    const p2_dir = try tmp.dir.realPathFileAlloc(futex_io, "ord2", a);
+    defer a.free(p2_dir);
+
+    // 1. Filter WHERE d = 1.00 across drifted glob must keep BOTH file A's 1.0 and file B's 1.00!
+    const sql_cut = try std.fmt.allocPrint(a, "SELECT k, d FROM '{s}/*.parquet' WHERE d = 1.00 ORDER BY k", .{p1_dir});
+    defer a.free(sql_cut);
+    const cut_out = try runJsonl(a, sql_cut, 2);
+    defer a.free(cut_out);
+    try t.expectEqualStrings("{\"k\":1,\"d\":1.00}\n{\"k\":3,\"d\":1.00}\n", cut_out);
+
+    // 2. Cross-scale JOIN (1.0 = 1.00) via binder scale coercion.
+    const sql_join = try std.fmt.allocPrint(
+        a,
+        "SELECT a.k AS ak, a.d AS ad, b.k AS bk, b.d AS bd FROM '{s}/0_a.parquet' a JOIN '{s}/1_b.parquet' b ON a.d = b.d",
+        .{ p1_dir, p1_dir },
+    );
+    defer a.free(sql_join);
+    const join_out = try runJsonl(a, sql_join, 2);
+    defer a.free(join_out);
+    try t.expectEqualStrings("{\"ak\":1,\"ad\":1.0,\"bk\":3,\"bd\":1.00}\n", join_out);
+
+    // 3. SELECT * -o on drifted glob in BOTH file orders: mixes tiles from converted A and raw frames from B!
+    for ([_][]const u8{ p1_dir, p2_dir }, [_][]const u8{
+        "{\"k\":1,\"d\":1.00}\n{\"k\":2,\"d\":2.50}\n{\"k\":3,\"d\":1.00}\n{\"k\":4,\"d\":3.25}\n",
+        "{\"k\":3,\"d\":1.00}\n{\"k\":4,\"d\":3.25}\n{\"k\":1,\"d\":1.00}\n{\"k\":2,\"d\":2.50}\n",
+    }, 0..) |dir_path, want_jsonl, idx| {
+        const sql_copy = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql_copy);
+        const pq = try runParquet(a, sql_copy, true, 2);
+        defer a.free(pq.bytes);
+        // File B matches settled DECIMAL(10, 2) -> raw copied; File A was DECIMAL(9, 1) -> decoded tile!
+        try t.expectEqual(@as(usize, 1), pq.raw_rgs);
+        try t.expectEqual(@as(usize, 1), pq.tile_rgs);
+
+        var meta = try metadata.open(a, pq.bytes);
+        defer meta.deinit(a);
+        const dk = decimal.kindFromSchema(&meta.schema.items[2]).?;
+        try t.expectEqual(@as(i32, 10), dk.precision);
+        try t.expectEqual(@as(i32, 2), dk.scale);
+
+        const out_name = if (idx == 0) "merged1.parquet" else "merged2.parquet";
+        var f_out = try tmp.dir.createFile(futex_io, out_name, .{ .truncate = true });
+        defer f_out.close(futex_io);
+        try f_out.writeStreamingAll(futex_io, pq.bytes);
+        const out_path = try tmp.dir.realPathFileAlloc(futex_io, out_name, a);
+        defer a.free(out_path);
+        const check_sql = try std.fmt.allocPrint(a, "SELECT k, d FROM '{s}'", .{out_path});
+        defer a.free(check_sql);
+        const got = try runJsonl(a, check_sql, 1);
+        defer a.free(got);
+        try t.expectEqualStrings(want_jsonl, got);
+    }
+
+    // 4. ParquetSink rejects an incompatible raw frame (DECIMAL(9, 1) frame fed to DECIMAL(10, 2) sink).
+    {
+        const a_bytes = try d1.readFileAlloc(futex_io, "0_a.parquet", a, .limited(1 << 20));
+        defer a.free(a_bytes);
+        var a_meta = try metadata.open(a, a_bytes);
+        defer a_meta.deinit(a);
+        const rg = &a_meta.row_groups.items[0];
+        const span = (try fastpath.rowGroupByteRange(rg, a_bytes.len)).?;
+        const desc: frame.RawRowGroup = .{ .meta = &a_meta, .rg = rg, .byte_origin = span.start };
+        const ps = try parquet_out.ParquetSink.init(a, &schema_b);
+        defer ps.deinit();
+        const s = ps.sink();
+        try t.expectError(error.SchemaMismatch, s.write(s.ctx, .{ .frame = .{
+            .ordinal = 0,
+            .rows = @intCast(rg.num_rows),
+            .format = frame.format,
+            .metadata = &desc,
+            .bytes = a_bytes[span.start .. span.start + span.len],
+        } }));
+    }
+}
+
+test "spine types: wide DECIMAL(38,0) 192-bit SUM recovery, overflow, narrow DECIMAL(18,2) SUM, and window SUM" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "k", .meaning = .text },
+        .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 2 } } },
+        .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } } },
+    };
+    const m: i128 = 9 * dec_sum.pow10(37); // 9e37: M + M > maxInt(i128), M + M - M = M!
+    const ks = [_]C.Text{ "ok", "ok", "ok", "over", "over" };
+    const d18s = [_]i64{ 5_000_000_000_000_000_00, 5_000_000_000_000_000_00, 123_45, 100, 200 };
+    const d38s = [_]i128{ m, m, -m, m, m };
+    try writeParquetFile(a, tmp.dir, "dec.parquet", &fields, .{
+        .len = 5,
+        .columns = &.{
+            .{ .data = .{ .bytes = &ks } },
+            .{ .data = .{ .int = &d18s } },
+            .{ .data = .{ .wide = &d38s } },
+        },
+    });
+
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "dec.parquet", a);
+    defer a.free(path);
+
+    // 1. SUM(d38) over (M, M, -M) recovers to M via 192-bit DecSum; SUM(d18) widens past i64 to DECIMAL(38, 2)!
+    const sql_ok = try std.fmt.allocPrint(a, "SELECT k, count(*) AS n, sum(d18) AS s18, sum(d38) AS s38 FROM '{s}' WHERE k = 'ok' GROUP BY k", .{path});
+    defer a.free(sql_ok);
+    const got_ok = try runJsonl(a, sql_ok, 2);
+    defer a.free(got_ok);
+    try t.expectEqualStrings(
+        "{\"k\":\"ok\",\"n\":3,\"s18\":10000000000000123.45,\"s38\":90000000000000000000000000000000000000}\n",
+        got_ok,
+    );
+
+    // Verify Parquet output writes DECIMAL(38, 2) and DECIMAL(38, 0) as 16-byte FLBA.
+    const pq_ok = try runParquet(a, sql_ok, false, 2);
+    defer a.free(pq_ok.bytes);
+    {
+        var meta = try metadata.open(a, pq_ok.bytes);
+        defer meta.deinit(a);
+        const k18 = decimal.kindFromSchema(&meta.schema.items[3]).?;
+        const k38 = decimal.kindFromSchema(&meta.schema.items[4]).?;
+        try t.expectEqual(@as(i32, 38), k18.precision);
+        try t.expectEqual(@as(i32, 2), k18.scale);
+        try t.expectEqual(@as(i32, 38), k38.precision);
+        try t.expectEqual(@as(i32, 0), k38.scale);
+    }
+
+    // 2. SUM(d38) over (M, M) overflows 38 digits cleanly with error.DecimalOverflow.
+    const sql_over = try std.fmt.allocPrint(a, "SELECT k, sum(d38) AS s FROM '{s}' WHERE k = 'over' GROUP BY k", .{path});
+    defer a.free(sql_over);
+    try t.expectError(error.DecimalOverflow, runJsonl(a, sql_over, 2));
+
+    // 3. Window SUM(d38) OVER (PARTITION BY k) shares the same 192-bit DecSum through groups.Accum.
+    const sql_win = try std.fmt.allocPrint(a, "SELECT k, sum(d38) OVER (PARTITION BY k) AS w38 FROM '{s}' WHERE k = 'ok'", .{path});
+    defer a.free(sql_win);
+    const got_win = try runJsonl(a, sql_win, 2);
+    defer a.free(got_win);
+    try t.expectEqualStrings(
+        "{\"k\":\"ok\",\"w38\":90000000000000000000000000000000000000}\n" ++
+            "{\"k\":\"ok\",\"w38\":90000000000000000000000000000000000000}\n" ++
+            "{\"k\":\"ok\",\"w38\":90000000000000000000000000000000000000}\n",
+        got_win,
+    );
+}
+
+test "spine types: wide BIGINT sum answers in JSONL and refuses AggIntTooWide in Parquet" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.int64 }};
+    const vs = [_]i64{
+        3_000_000_000_000_000_000, 3_000_000_000_000_000_000,
+        3_000_000_000_000_000_000, 3_000_000_000_000_000_000,
+        3_000_000_000_000_000_000, 3_000_000_000_000_000_000,
+        3_000_000_000_000_000_000, 3_000_000_000_000_000_000,
+    };
+    try writeParquetFile(a, tmp.dir, "wide.parquet", &fields, .{ .len = 8, .columns = &.{.{ .data = .{ .int = &vs } }} });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "wide.parquet", a);
+    defer a.free(path);
+
+    const sql = try std.fmt.allocPrint(a, "SELECT sum(v) AS s FROM '{s}'", .{path});
+    defer a.free(sql);
+
+    const got = try runJsonl(a, sql, 2);
+    defer a.free(got);
+    try t.expectEqualStrings("{\"s\":24000000000000000000}\n", got);
+
+    try t.expectError(error.AggIntTooWide, runParquet(a, sql, false, 2));
+}
+
+test "spine types: drifted INT32 + nullable DOUBLE glob settles to DOUBLE, inexact INT64 refuses IntegerNotDouble" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // 1. INT32 + nullable DOUBLE -> settles to nullable DOUBLE and answers cleanly.
+    {
+        try tmp.dir.createDir(futex_io, "i32_f64", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "i32_f64", .{});
+        defer d.close(futex_io);
+        const s0 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.int32 }};
+        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.float64, .nullable = true }};
+        const v0 = [_]i64{ 10, -2 };
+        const v1 = [_]f64{ 1.5, 0.0 };
+        const v1_valid = [_]u64{0b01};
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 2, .columns = &.{.{ .data = .{ .int = &v0 } }} });
+        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 2, .columns = &.{.{ .valid = &v1_valid, .data = .{ .double = &v1 } }} });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "i32_f64", a);
+        defer a.free(dir_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql);
+        const got = try runJsonl(a, sql, 2);
+        defer a.free(got);
+        try t.expectEqualStrings("{\"v\":10}\n{\"v\":-2}\n{\"v\":1.5}\n{\"v\":null}\n", got);
+    }
+
+    // 2. INT64 holding (1 << 53) + 1 + nullable DOUBLE -> refuses with error.IntegerNotDouble.
+    {
+        try tmp.dir.createDir(futex_io, "i64x_f64", .default_dir);
+        var d = try tmp.dir.openDir(futex_io, "i64x_f64", .{});
+        defer d.close(futex_io);
+        const s0 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.int64 }};
+        const s1 = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.float64, .nullable = true }};
+        const v0 = [_]i64{(@as(i64, 1) << 53) + 1};
+        const v1 = [_]f64{1.5};
+        try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &v0 } }} });
+        try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = 1, .columns = &.{.{ .data = .{ .double = &v1 } }} });
+        const dir_path = try tmp.dir.realPathFileAlloc(futex_io, "i64x_f64", a);
+        defer a.free(dir_path);
+        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}/*.parquet'", .{dir_path});
+        defer a.free(sql);
+        try t.expectError(error.IntegerNotDouble, runJsonl(a, sql, 1));
+    }
+}
+
+test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and CAST(f AS VARCHAR)" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "f", .meaning = C.Meaning.float32 },
+        .{ .name = "i", .meaning = C.Meaning.int64 },
+    };
+    const tenth: f32 = 0.1;
+    const big: i64 = 16_777_217; // 2^24 + 1: rounds to 16777216.0 in f32, exact in f64!
+    const f_big: f32 = @floatFromInt(big);
+    const fs = [_]f64{ tenth, f_big };
+    const is = [_]i64{ 0, big };
+    try writeParquetFile(a, tmp.dir, "flt.parquet", &fields, .{
+        .len = 2,
+        .columns = &.{ .{ .data = .{ .double = &fs } }, .{ .data = .{ .int = &is } } },
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "flt.parquet", a);
+    defer a.free(path);
+
+    // 1. JSONL prints f32 0.1 as "0.1" (not 0.10000000149011612) and CAST(f AS VARCHAR) gives "0.1".
+    const sql_txt = try std.fmt.allocPrint(a, "SELECT f, CAST(f AS VARCHAR) AS s FROM '{s}' WHERE i = 0", .{path});
+    defer a.free(sql_txt);
+    const got_txt = try runJsonl(a, sql_txt, 1);
+    defer a.free(got_txt);
+    try t.expectEqualStrings("{\"f\":0.1,\"s\":\"0.1\"}\n", got_txt);
+
+    // 2. WHERE f = i on FLOAT(16777216.0) vs BIGINT(16777217): both widen to f32 in SQL/DuckDB or compare per core/filter!
+    // Check f = 16777216 matches row 1 and f = 16777217 (comparing FLOAT against BIGINT column i):
+    const sql_cmp = try std.fmt.allocPrint(a, "SELECT i FROM '{s}' WHERE f = i", .{path});
+    defer a.free(sql_cmp);
+    const got_cmp = try runJsonl(a, sql_cmp, 1);
+    defer a.free(got_cmp);
+    // In DuckDB & zpq core/filter, comparing FLOAT against BIGINT promotes BIGINT to FLOAT (f32), so 16777217 == 16777216.0f!
+    try t.expectEqualStrings("{\"i\":16777217}\n", got_cmp);
+}

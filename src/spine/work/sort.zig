@@ -116,7 +116,7 @@ fn orderBy(key: C.SortKey, a: ?rows.Value, b: ?rows.Value) std.math.Order {
 fn checkSchema(schema: C.Schema, cols: []const C.Column) error{SchemaMismatch}!void {
     if (cols.len != schema.len) return error.SchemaMismatch;
     for (schema, cols) |f, col| {
-        if (f.ty != rows.columnType(col)) return error.SchemaMismatch;
+        if (f.lane() != rows.columnType(col)) return error.SchemaMismatch;
     }
 }
 
@@ -259,7 +259,7 @@ pub const SortStore = struct {
             const slice = wanted[at..@min(at + tile_rows, wanted.len)];
             const columns = try arena.alloc(C.Column, s.schema.len);
             for (s.schema, columns, 0..) |field, *column, slot| {
-                column.* = try rows.columnFrom(arena, field.ty, slice.len, Picked{ .refs = slice, .slot = slot }, true);
+                column.* = try rows.columnFrom(arena, field.lane(), slice.len, Picked{ .refs = slice, .slot = slot }, true);
             }
             tile.* = .{ .columns = columns, .len = slice.len, .first = at };
         }
@@ -356,9 +356,9 @@ const col_eval: C.Evaluator = .{ .ctx = &col_eval, .evaluate = ColEval.eval };
 
 fn runSortScenario(a: Allocator) !void {
     const schema = [_]C.Field{
-        .{ .name = "k", .ty = .int, .nullable = true },
-        .{ .name = "tag", .ty = .text, .nullable = true },
-        .{ .name = "v", .ty = .double, .nullable = true },
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+        .{ .name = "v", .meaning = .{ .float = .f64 }, .nullable = true },
     };
     const keys = [_]C.SortKey{
         .{ .expr = .of(0), .direction = .desc, .nulls = .last },
@@ -379,7 +379,7 @@ fn runSortScenario(a: Allocator) !void {
     const t2_v = [_]f64{ 5.0, 6.0 };
     const t2_cols = [_]C.Column{
         .{ .data = .{ .int = &t2_k } },
-        .{ .data = .{ .text = &t2_tag } },
+        .{ .data = .{ .bytes = &t2_tag } },
         .{ .data = .{ .double = &t2_v } },
     };
     const w2 = st.worker(st.ctx, 2);
@@ -391,7 +391,7 @@ fn runSortScenario(a: Allocator) !void {
     const t1_v = [_]f64{ 2.0, 3.0, 4.0 };
     const t1_cols = [_]C.Column{
         .{ .data = .{ .int = &t1_k } },
-        .{ .data = .{ .dictionary = .{ .values = .{ .text = &dict1 }, .codes = &t1_tag_codes } } },
+        .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict1 }, .codes = &t1_tag_codes } } },
         .{ .data = .{ .double = &t1_v } },
     };
     const w1 = st.worker(st.ctx, 1);
@@ -406,7 +406,7 @@ fn runSortScenario(a: Allocator) !void {
     const t0_keep = [_]u64{0b1101};
     const t0_cols = [_]C.Column{
         .{ .valid = &t0_k_valid, .data = .{ .int = &t0_k } },
-        .{ .valid = &t0_tag_valid, .data = .{ .dictionary = .{ .values = .{ .text = &dict0 }, .codes = &t0_tag_codes } } },
+        .{ .valid = &t0_tag_valid, .data = .{ .dictionary = .{ .values = .{ .bytes = &dict0 }, .codes = &t0_tag_codes } } },
         .{ .data = .{ .double = &t0_v } },
     };
     const w0 = st.worker(st.ctx, 0);
@@ -418,11 +418,11 @@ fn runSortScenario(a: Allocator) !void {
     const t = tiles[0];
     try std.testing.expectEqual(@as(usize, 5), t.len);
     try std.testing.expectEqualSlices(i64, &.{ 20, 10, 10, 10, 10 }, t.columns[0].data.int);
-    try std.testing.expectEqualStrings("gamma", t.columns[1].data.text[0]);
+    try std.testing.expectEqualStrings("gamma", t.columns[1].data.bytes[0]);
     try std.testing.expect(!rows.valid(t.columns[1].valid, 1));
-    try std.testing.expectEqualStrings("alpha", t.columns[1].data.text[2]);
-    try std.testing.expectEqualStrings("beta", t.columns[1].data.text[3]);
-    try std.testing.expectEqualStrings("beta", t.columns[1].data.text[4]);
+    try std.testing.expectEqualStrings("alpha", t.columns[1].data.bytes[2]);
+    try std.testing.expectEqualStrings("beta", t.columns[1].data.bytes[3]);
+    try std.testing.expectEqualStrings("beta", t.columns[1].data.bytes[4]);
     try std.testing.expectEqual(@as(f64, 1.5), t.columns[2].data.double[3]);
     try std.testing.expectEqual(@as(f64, 5.0), t.columns[2].data.double[4]);
 }
@@ -433,8 +433,8 @@ test "sort: ordered multi-tile, out-of-order segments, NULLs, ties, dicts, limit
 
 fn runBoundedCompactionScenario(a: Allocator) !void {
     const schema = [_]C.Field{
-        .{ .name = "k", .ty = .int },
-        .{ .name = "s", .ty = .text },
+        .{ .name = "k", .meaning = .{ .int = .{} } },
+        .{ .name = "s", .meaning = .text },
     };
     const keys = [_]C.SortKey{.{ .expr = .of(0), .direction = .desc, .nulls = .last }};
     const step: C.Step = .{
@@ -460,7 +460,7 @@ fn runBoundedCompactionScenario(a: Allocator) !void {
         }
         const cols = [_]C.Column{
             .{ .data = .{ .int = &ks } },
-            .{ .data = .{ .text = &ss } },
+            .{ .data = .{ .bytes = &ss } },
         };
         _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 50, .segment = @intCast(ti), .first = 0 });
     }
@@ -468,8 +468,8 @@ fn runBoundedCompactionScenario(a: Allocator) !void {
     const t = out.sealed.rows.tiles[0];
     try std.testing.expectEqual(@as(usize, 5), t.len);
     try std.testing.expectEqualSlices(i64, &.{ 197, 196, 195, 194, 193 }, t.columns[0].data.int);
-    try std.testing.expectEqualStrings("row_0197", t.columns[1].data.text[0]);
-    try std.testing.expectEqualStrings("row_0193", t.columns[1].data.text[4]);
+    try std.testing.expectEqualStrings("row_0197", t.columns[1].data.bytes[0]);
+    try std.testing.expectEqualStrings("row_0193", t.columns[1].data.bytes[4]);
 }
 
 test "sort: bounded top-N compaction OOM safety" {
@@ -521,9 +521,9 @@ const Tracked = struct {
 test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segments" {
     var tracked: Tracked = .{ .inner = std.testing.allocator };
     const schema = [_]C.Field{
-        .{ .name = "k", .ty = .int },
-        .{ .name = "id", .ty = .int },
-        .{ .name = "payload", .ty = .text },
+        .{ .name = "k", .meaning = .{ .int = .{} } },
+        .{ .name = "id", .meaning = .{ .int = .{} } },
+        .{ .name = "payload", .meaning = .text },
     };
     const keys = [_]C.SortKey{.{ .expr = .of(0), .direction = .desc, .nulls = .last }};
     const step: C.Step = .{
@@ -555,7 +555,7 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
         const cols = [_]C.Column{
             .{ .data = .{ .int = &ks } },
             .{ .data = .{ .int = &ids } },
-            .{ .data = .{ .text = &ps } },
+            .{ .data = .{ .bytes = &ps } },
         };
         const w = st.worker(st.ctx, ti % 2);
         _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 250, .segment = @intCast(seg), .first = 0 });
@@ -572,7 +572,7 @@ test "sort: bounded top-N keeps memory tiny over 100k rows with ties across segm
 }
 
 test "sort: empty keys seals rows in logical Position order (reusable CTE materialization)" {
-    const schema = [_]C.Field{.{ .name = "id", .ty = .int }};
+    const schema = [_]C.Field{.{ .name = "id", .meaning = .{ .int = .{} } }};
     const step: C.Step = .{
         .relation = .of(0),
         .inputs = &.{},
@@ -594,7 +594,7 @@ test "sort: empty keys seals rows in logical Position order (reusable CTE materi
 }
 
 test "sort: computed key via Evaluator, limit 0, offset past end, and empty input" {
-    const schema = [_]C.Field{.{ .name = "k", .ty = .int }};
+    const schema = [_]C.Field{.{ .name = "k", .meaning = .{ .int = .{} } }};
     const keys = [_]C.SortKey{.{ .expr = .of(99), .direction = .asc, .nulls = .last }};
     const step: C.Step = .{
         .relation = .of(0),
@@ -653,7 +653,7 @@ const Early = struct { rows: []const i64, enough: ?u64 };
 /// The first rows by value, and by place where that is equal. The segments end in the order `ends`, each at the worker
 /// that comes with it. A row's second column says where it was in the file: its segment times 100, and its row.
 fn firstOf(a: Allocator, plan: C.SortPlan, visits: []const Stop, ends: []const usize, workers: usize) !Early {
-    const schema: C.Schema = &.{ .{ .name = "v", .ty = .int, .nullable = true }, .{ .name = "at", .ty = .int } };
+    const schema: C.Schema = &.{ .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "at", .meaning = .{ .int = .{} } } };
     const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .sort = plan } };
     const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
     defer st.deinit(st.ctx);
@@ -792,7 +792,7 @@ test "sort: what failed while visits were put together is not taken up again" {
     const step: C.Step = .{
         .relation = .of(0),
         .inputs = &.{},
-        .schema = &.{ .{ .name = "v", .ty = .int, .nullable = true }, .{ .name = "at", .ty = .int } },
+        .schema = &.{ .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "at", .meaning = .{ .int = .{} } } },
         .op = .{ .sort = .{ .keys = smallest, .limit = 2 } },
     };
     var fails: usize = 0;
@@ -815,7 +815,7 @@ test "sort: visits that never settle the matter take no memory once they are in"
     const step: C.Step = .{
         .relation = .of(0),
         .inputs = &.{},
-        .schema = &.{ .{ .name = "v", .ty = .int, .nullable = true }, .{ .name = "at", .ty = .int } },
+        .schema = &.{ .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "at", .meaning = .{ .int = .{} } } },
         .op = .{ .sort = .{ .keys = smallest, .limit = 1 } },
     };
     const st = try start(step, &.{}, .{ .allocator = tracked.allocator(), .bytes = 1 << 20 }, 1, col_eval);

@@ -60,7 +60,7 @@ fn materializeWithWindows(
             };
             cols[in_cols + wi] = try rows.columnFrom(
                 arena,
-                output_schema[in_cols + wi].ty,
+                output_schema[in_cols + wi].lane(),
                 take,
                 Picker{ .vals = vals, .slice = slice },
                 true,
@@ -233,8 +233,8 @@ pub const WindowStore = struct {
                         const col_idx = n_part + n_ord + sum_arg_idx;
                         sum_arg_idx += 1;
                         const ce = &combined_evals.?;
-                        const out_ty = self.output_schema[self.input_schema.len + ci].ty;
-                        var acc = try groups.Accum.init(.sum, out_ty);
+                        const out_lane = self.output_schema[self.input_schema.len + ci].lane();
+                        var acc = try groups.Accum.init(.sum, out_lane);
                         defer acc.deinit(a);
                         for (part) |r| try acc.add(a, ce.value(col_idx, r));
                         const val = try acc.finish();
@@ -344,11 +344,11 @@ const col_eval: C.Evaluator = .{ .ctx = &col_eval, .evaluate = ColEval.eval };
 
 fn runWindowScenario(a: Allocator) !void {
     const out_schema = [_]C.Field{
-        .{ .name = "dept", .ty = .text, .nullable = true },
-        .{ .name = "item", .ty = .text },
-        .{ .name = "rev", .ty = .int, .nullable = true },
-        .{ .name = "dept_rev", .ty = .int, .nullable = true },
-        .{ .name = "rk", .ty = .int },
+        .{ .name = "dept", .meaning = .text, .nullable = true },
+        .{ .name = "item", .meaning = .text },
+        .{ .name = "rev", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "dept_rev", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "rk", .meaning = .{ .int = .{} } },
     };
     const part = [_]C.ProgramId{.of(0)};
     const order = [_]C.SortKey{
@@ -375,8 +375,8 @@ fn runWindowScenario(a: Allocator) !void {
     const t1_rev = [_]i64{ 100, 200, 200, 0 };
     const t1_rev_valid = [_]u64{0b0111};
     const t1_cols = [_]C.Column{
-        .{ .valid = &t1_dept_valid, .data = .{ .text = &t1_dept } },
-        .{ .data = .{ .text = &t1_item } },
+        .{ .valid = &t1_dept_valid, .data = .{ .bytes = &t1_dept } },
+        .{ .data = .{ .bytes = &t1_item } },
         .{ .valid = &t1_rev_valid, .data = .{ .int = &t1_rev } },
     };
     const w1 = st.worker(st.ctx, 1);
@@ -388,8 +388,8 @@ fn runWindowScenario(a: Allocator) !void {
     const t0_rev = [_]i64{ 100, 50, 0 };
     const t0_rev_valid = [_]u64{0b011};
     const t0_cols = [_]C.Column{
-        .{ .valid = &t0_dept_valid, .data = .{ .text = &t0_dept } },
-        .{ .data = .{ .text = &t0_item } },
+        .{ .valid = &t0_dept_valid, .data = .{ .bytes = &t0_dept } },
+        .{ .data = .{ .bytes = &t0_item } },
         .{ .valid = &t0_rev_valid, .data = .{ .int = &t0_rev } },
     };
     const w0 = st.worker(st.ctx, 0);
@@ -399,13 +399,13 @@ fn runWindowScenario(a: Allocator) !void {
     const t = out.sealed.rows.tiles[0];
     try std.testing.expectEqual(@as(usize, 7), t.len);
     // Input Position order preserved: seg 0 (a, b, z) then seg 1 (c, e1, e2, e3).
-    try std.testing.expectEqualStrings("a", t.columns[1].data.text[0]);
-    try std.testing.expectEqualStrings("b", t.columns[1].data.text[1]);
-    try std.testing.expectEqualStrings("z", t.columns[1].data.text[2]);
-    try std.testing.expectEqualStrings("c", t.columns[1].data.text[3]);
-    try std.testing.expectEqualStrings("e1", t.columns[1].data.text[4]);
-    try std.testing.expectEqualStrings("e2", t.columns[1].data.text[5]);
-    try std.testing.expectEqualStrings("e3", t.columns[1].data.text[6]);
+    try std.testing.expectEqualStrings("a", t.columns[1].data.bytes[0]);
+    try std.testing.expectEqualStrings("b", t.columns[1].data.bytes[1]);
+    try std.testing.expectEqualStrings("z", t.columns[1].data.bytes[2]);
+    try std.testing.expectEqualStrings("c", t.columns[1].data.bytes[3]);
+    try std.testing.expectEqualStrings("e1", t.columns[1].data.bytes[4]);
+    try std.testing.expectEqualStrings("e2", t.columns[1].data.bytes[5]);
+    try std.testing.expectEqualStrings("e3", t.columns[1].data.bytes[6]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[0]);
     try std.testing.expectEqual(@as(i64, 250), t.columns[3].data.int[1]);
     try std.testing.expect(!rows.valid(t.columns[3].valid, 2));
@@ -421,9 +421,9 @@ test "window: partition_sum + rank with NULL partitions, cross-segment ties, all
 
 test "window: empty input, rank without ORDER BY, and double partition_sum with NULLs" {
     const out_schema = [_]C.Field{
-        .{ .name = "x", .ty = .double, .nullable = true },
-        .{ .name = "sx", .ty = .double, .nullable = true },
-        .{ .name = "rk", .ty = .int },
+        .{ .name = "x", .meaning = .{ .float = .f64 }, .nullable = true },
+        .{ .name = "sx", .meaning = .{ .float = .f64 }, .nullable = true },
+        .{ .name = "rk", .meaning = .{ .int = .{} } },
     };
     const calls = [_]C.WindowCall{ .{ .partition_sum = .of(0) }, .rank };
     const step: C.Step = .{

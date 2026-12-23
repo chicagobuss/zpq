@@ -138,16 +138,16 @@ test "spine read: text and boolean cuts, and several cuts together" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const f: Fixture = .{ .a = arena.allocator(), .ty = .BYTE_ARRAY, .min = "b", .max = "d" };
-    try f.expect(.none, .{ .keys = .{ .text = &.{ "a", "e" } } }, false);
-    try f.expect(.some, .{ .keys = .{ .text = &.{ "a", "c" } } }, false);
-    try f.expect(.every, .{ .range = .{ .text = .{ .lower = "b" } } }, false);
+    try f.expect(.none, .{ .keys = .{ .bytes = &.{ "a", "e" } } }, false);
+    try f.expect(.some, .{ .keys = .{ .bytes = &.{ "a", "c" } } }, false);
+    try f.expect(.every, .{ .range = .{ .bytes = .{ .lower = "b" } } }, false);
     const b: Fixture = .{ .a = f.a, .ty = .BOOLEAN, .min = &.{1}, .max = &.{1} };
     try b.expect(.none, .{ .keys = .{ .boolean = &.{false} } }, false);
     try b.expect(.some, .{ .keys = .{ .boolean = &.{true} } }, false);
 
-    const range: C.Range = .{ .text = .{ .lower = "b" } };
+    const range: C.Range = .{ .bytes = .{ .lower = "b" } };
     const from: C.Cut = .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };
-    const key: C.Cut = .{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } };
+    const key: C.Cut = .{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .bytes = &.{"a"} } }, .keep_null = false } };
     try std.testing.expectEqual(.every, f.judge(&.{}));
     try std.testing.expectEqual(.every, f.judge(&.{ from, from }));
     try std.testing.expectEqual(.none, f.judge(&.{ from, key }));
@@ -177,5 +177,111 @@ test "spine read: keys the plan waited for keep their rows in values and codes a
         try std.testing.expectEqual(0, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys)).len);
         plan.cuts = &.{.{ .keys_of = .{ .producer = .of(1), .column = .of(7) } }};
         try std.testing.expectEqual(0b01110, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys))[0]);
+    }
+}
+
+test "spine read: cuts scale drifted DECIMAL stats and honor unsigned INT32 modern bounds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. File stores DECIMAL(9, 1) raw 10..10 (value 1.0), settled at DECIMAL(10, 2) (cut 1.00 = 100).
+    {
+        var path: std.ArrayList([]const u8) = .empty;
+        try path.append(a, "d");
+        var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
+        try rg.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
+            .type = .INT32,
+            .encodings = .empty,
+            .path_in_schema = path,
+            .codec = .UNCOMPRESSED,
+            .num_values = 4,
+            .total_uncompressed_size = 0,
+            .total_compressed_size = 0,
+            .data_page_offset = 0,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
+            .statistics = .{ .min_value = le(@as(i32, 10)), .max_value = le(@as(i32, 10)), .null_count = 0 },
+        } });
+        const root: schema.SchemaElement = .{
+            .type = null, .type_length = null, .repetition_type = null, .name = "schema",
+            .num_children = 1, .scale = null, .precision = null, .field_id = null,
+        };
+        const stored_leaf: schema.SchemaElement = .{
+            .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "d",
+            .num_children = null, .scale = 1, .precision = 9, .field_id = null,
+            .logical_type = .{ .DECIMAL = .{ .scale = 1, .precision = 9 } },
+        };
+        const settled_leaf: schema.SchemaElement = .{
+            .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "d",
+            .num_children = null, .scale = 2, .precision = 10, .field_id = null,
+            .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 10 } },
+        };
+        var settled_elems: std.ArrayList(schema.SchemaElement) = .empty;
+        try settled_elems.appendSlice(a, &.{ root, settled_leaf });
+        const stored_elems = try a.dupe(schema.SchemaElement, &.{ root, stored_leaf });
+        const meta: schema.FileMetaData = .{
+            .version = 2, .schema = settled_elems, .stored = stored_elems,
+            .num_rows = 4, .created_by = null, .row_groups = .empty,
+        };
+        const seg: cuts.Segment = .{ .n = 0, .rows = 4, .footer = .{ .meta = &meta, .rg = &rg } };
+        // Cut for 1.00 (= 100 in settled scale-2) matches 1.0 (= 10 in stored scale-1) and keeps the chunk!
+        try std.testing.expectEqual(.some, seg.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{100} } }, .keep_null = false } }}));
+        // Cut for 0.10 (= 10 in settled scale-2) correctly skips!
+        try std.testing.expectEqual(.none, seg.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{10} } }, .keep_null = false } }}));
+        // Membership pushdown for {100} keeps the chunk, {10} skips it.
+        try std.testing.expectEqual(.some, seg.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .membership = .{ .sorted = &.{100} } }, .keep_null = false } }}));
+        try std.testing.expectEqual(.none, seg.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .membership = .{ .sorted = &.{10} } }, .keep_null = false } }}));
+    }
+
+    // 2. UINT_32 on physical INT32 containing UINT32_MAX: modern bounds keep 4294967295; deprecated bounds return .some.
+    {
+        var path: std.ArrayList([]const u8) = .empty;
+        try path.append(a, "u");
+        const root: schema.SchemaElement = .{
+            .type = null, .type_length = null, .repetition_type = null, .name = "schema",
+            .num_children = 1, .scale = null, .precision = null, .field_id = null,
+        };
+        const u32_leaf: schema.SchemaElement = .{
+            .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "u",
+            .num_children = null, .scale = null, .precision = null, .field_id = null,
+            .logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } },
+        };
+        var elems: std.ArrayList(schema.SchemaElement) = .empty;
+        try elems.appendSlice(a, &.{ root, u32_leaf });
+        const meta: schema.FileMetaData = .{
+            .version = 2, .schema = elems, .num_rows = 4, .created_by = null, .row_groups = .empty,
+        };
+
+        var rg_mod: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
+        try rg_mod.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
+            .type = .INT32, .encodings = .empty, .path_in_schema = path, .codec = .UNCOMPRESSED,
+            .num_values = 4, .total_uncompressed_size = 0, .total_compressed_size = 0,
+            .data_page_offset = 0, .index_page_offset = null, .dictionary_page_offset = null,
+            .statistics = .{
+                .min_value = le(@as(u32, 0)),
+                .max_value = le(@as(u32, std.math.maxInt(u32))),
+                .null_count = 0,
+            },
+        } });
+        const seg_mod: cuts.Segment = .{ .n = 0, .rows = 4, .footer = .{ .meta = &meta, .rg = &rg_mod } };
+        const max_u32: i64 = std.math.maxInt(u32);
+        try std.testing.expectEqual(.some, seg_mod.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{max_u32} } }, .keep_null = false } }}));
+        try std.testing.expectEqual(.none, seg_mod.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{max_u32 + 1} } }, .keep_null = false } }}));
+
+        // Deprecated min/max on unsigned column: ignored -> conservative .some.
+        var rg_dep: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 4 };
+        try rg_dep.columns.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = .{
+            .type = .INT32, .encodings = .empty, .path_in_schema = path, .codec = .UNCOMPRESSED,
+            .num_values = 4, .total_uncompressed_size = 0, .total_compressed_size = 0,
+            .data_page_offset = 0, .index_page_offset = null, .dictionary_page_offset = null,
+            .statistics = .{
+                .min = le(@as(i32, -1)),
+                .max = le(@as(i32, 10)),
+                .null_count = 0,
+            },
+        } });
+        const seg_dep: cuts.Segment = .{ .n = 0, .rows = 4, .footer = .{ .meta = &meta, .rg = &rg_dep } };
+        try std.testing.expectEqual(.some, seg_dep.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{max_u32} } }, .keep_null = false } }}));
     }
 }

@@ -16,7 +16,7 @@ fn noProgram(_: *const anyopaque, _: c.ProgramId, _: c.Tile, _: c.Lease) anyerro
 }
 
 const evaluator: c.Evaluator = .{ .ctx = "", .evaluate = noProgram };
-const schema: c.Schema = &.{.{ .name = "n", .ty = .int }};
+const schema: c.Schema = &.{.{ .name = "n", .meaning = .{ .int = .{} } }};
 const sources = [_]c.Source{
     .{ .name = "a", .schema = schema, .versions = &.{"1"}, .replayable = true },
     .{ .name = "b", .schema = schema, .versions = &.{"1"}, .replayable = true },

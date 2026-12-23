@@ -21,11 +21,11 @@ test "spine read: local projection, resume, pause, independent workers and repea
     try t.expect(try r.nextTile(1, .{ .stop = true }) == null);
     try t.expect(try r.segment(1, 2, 0));
     const y = (try r.nextTile(1, .{})).?.tile;
-    try t.expectEqualStrings("B", y.columns[1].data.text[0]);
+    try t.expectEqualStrings("B", y.columns[1].data.bytes[0]);
     r.pause(true);
     try t.expect(try r.segment(1, 4, 0));
     try t.expect(try r.nextTile(1, .{}) == null);
-    try t.expectEqualStrings("a", x.columns[1].data.text[0]);
+    try t.expectEqualStrings("a", x.columns[1].data.bytes[0]);
     try t.expect(try r.nextTile(0, .{}) == null);
     r.pause(false);
     try t.expect(!try r.segment(0, 4, 0));
@@ -61,7 +61,7 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
 test "spine read: text candidate holes preserve the physical cursor" {
     const wait: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) }, .cuts = &.{wait} };
-    const key = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .text = &.{"a"} } }, .keep_null = false } }};
+    const key = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .bytes = &.{"a"} } }, .keep_null = false } }};
     const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &key);
     defer r.deinit();
     defer r.close();
@@ -89,11 +89,11 @@ test "spine read: describe sorted files and reject incompatible schemas" {
     const src = try read.describe(null, a, "ci/fixtures/parquet/count_certificate_*.parquet");
     try t.expectEqual(2, src.paths.len);
     try t.expect(std.mem.lessThan(u8, src.paths[0], src.paths[1]));
-    try t.expectEqual(C.Type.int, src.schema[0].ty);
+    try t.expectEqual(C.Lane.int, src.schema[0].lane());
     try t.expect(src.schema[1].nullable);
     const single = try read.describe(null, a, file);
     try t.expectEqualStrings("s", single.schema[0].name);
-    try t.expectEqual(C.Type.text, single.schema[0].ty);
+    try t.expectEqual(C.Lane.bytes, single.schema[0].lane());
     try t.expectError(error.SchemaMismatch, read.describe(null, a, "ci/fixtures/parquet/c*.parquet"));
     try t.expectError(error.NoFiles, read.describe(null, a, "ci/fixtures/parquet/missing*.parquet"));
 }
@@ -143,7 +143,7 @@ test "spine read: a NULL prevents raw copy even inside the widest integer bounds
 }
 
 test "spine read: local count uses only footer or CSV record boundaries" {
-    const fields: C.Schema = &.{ .{ .name = "s", .ty = .text }, .{ .name = "i", .ty = .int } };
+    const fields: C.Schema = &.{ .{ .name = "s", .meaning = .text }, .{ .name = "i", .meaning = .{ .int = .{} } } };
     const csv_fields: [8]C.Field = @splat(fields[1]);
     for ([_]C.Source{
         .{ .name = file, .schema = fields },
@@ -236,7 +236,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
         .nan_count = 2,
     };
     const nulls: Stats = .{ .null_count = 10 };
-    const doubles: C.Schema = &.{.{ .name = "c", .ty = .double, .nullable = true }};
+    const doubles: C.Schema = &.{.{ .name = "c", .meaning = .{ .float = .f64 }, .nullable = true }};
     const from = @import("facts.zig").from;
 
     const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles, &.{null});
@@ -315,5 +315,5 @@ test "spine read: columns behind one of an unknown type are read from their own 
     const x = (try r.nextTile(0, .{})).?.tile;
     try t.expectEqual(60, x.len);
     try t.expectEqualSlices(f64, &.{ 0.5, 1.5, 2.5, 0.5 }, x.columns[0].data.double[0..4]);
-    try t.expectEqualStrings("name1", x.columns[1].data.text[2]);
+    try t.expectEqualStrings("name1", x.columns[1].data.bytes[2]);
 }

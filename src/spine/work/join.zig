@@ -67,7 +67,7 @@ const BuildStore = struct {
             const store = w.store;
             if (t.columns.len != store.schema.len) return error.SchemaMismatch;
             for (t.columns, store.schema) |col, field| {
-                if (R.columnType(col) != field.ty) return error.SchemaMismatch;
+                if (R.columnType(col) != field.lane()) return error.SchemaMismatch;
             }
             if (!hasKept(t)) return .{};
 
@@ -296,7 +296,7 @@ const ProbeStore = struct {
             const store = w.store;
             if (t.columns.len != store.probe_col_count) return error.SchemaMismatch;
             for (t.columns, store.out_schema[0..store.probe_col_count]) |col, field| {
-                if (R.columnType(col) != field.ty) return error.SchemaMismatch;
+                if (R.columnType(col) != field.lane()) return error.SchemaMismatch;
             }
             if (w.current_segment == null or w.current_segment.? != t.segment) {
                 w.current_segment = t.segment;
@@ -583,7 +583,7 @@ pub fn startProbeWith(
             if (step.schema.len < index.schema.len) return error.SchemaMismatch;
             const p_len = step.schema.len - index.schema.len;
             for (step.schema[p_len..], index.schema) |got, want| {
-                if (got.ty != want.ty) return error.SchemaMismatch;
+                if (got.lane() != want.lane()) return error.SchemaMismatch;
             }
             break :blk p_len;
         },
@@ -782,8 +782,8 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
     const t = std.testing;
     const eval = TestEval.evaluator();
     const dim_schema: C.Schema = &.{
-        .{ .name = "dk", .ty = .int, .nullable = true },
-        .{ .name = "dv", .ty = .int, .nullable = false },
+        .{ .name = "dk", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "dv", .meaning = .{ .int = .{} }, .nullable = false },
     };
     const build_step: C.Step = .{
         .relation = .of(0),
@@ -840,10 +840,10 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
     }
 
     const out_schema: C.Schema = &.{
-        .{ .name = "pk", .ty = .int, .nullable = true },
-        .{ .name = "pv", .ty = .int, .nullable = false },
-        .{ .name = "dk", .ty = .int, .nullable = true },
-        .{ .name = "dv", .ty = .int, .nullable = false },
+        .{ .name = "pk", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "pv", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "dk", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "dv", .meaning = .{ .int = .{} }, .nullable = false },
     };
     const probe_step: C.Step = .{
         .relation = .of(1),
@@ -950,14 +950,14 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
     const t = std.testing;
     const eval = TestEval.evaluator();
     const b_schema: C.Schema = &.{
-        .{ .name = "bk", .ty = .int, .nullable = true },
-        .{ .name = "bv", .ty = .int, .nullable = false },
+        .{ .name = "bk", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "bv", .meaning = .{ .int = .{} }, .nullable = false },
     };
     const out_schema: C.Schema = &.{
-        .{ .name = "pk", .ty = .int, .nullable = true },
-        .{ .name = "pv", .ty = .int, .nullable = false },
-        .{ .name = "bk", .ty = .int, .nullable = true },
-        .{ .name = "bv", .ty = .int, .nullable = true },
+        .{ .name = "pk", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "pv", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "bk", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "bv", .meaning = .{ .int = .{} }, .nullable = true },
     };
     const build_step: C.Step = .{
         .relation = .of(0),
@@ -1090,14 +1090,14 @@ test "join: a shared UNION ALL build probed concurrently by two independent prob
     const t = std.testing;
     const eval = TestEval.evaluator();
     const s: C.Schema = &.{
-        .{ .name = "k", .ty = .text, .nullable = false },
-        .{ .name = "v", .ty = .int, .nullable = false },
+        .{ .name = "k", .meaning = .text, .nullable = false },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
     };
     const out_s: C.Schema = &.{
-        .{ .name = "lk", .ty = .text, .nullable = false },
-        .{ .name = "lv", .ty = .int, .nullable = false },
-        .{ .name = "rk", .ty = .text, .nullable = false },
-        .{ .name = "rv", .ty = .int, .nullable = false },
+        .{ .name = "lk", .meaning = .text, .nullable = false },
+        .{ .name = "lv", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "rk", .meaning = .text, .nullable = false },
+        .{ .name = "rv", .meaning = .{ .int = .{} }, .nullable = false },
     };
     var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
     const bs = try startBuild(.{
@@ -1114,12 +1114,12 @@ test "join: a shared UNION ALL build probed concurrently by two independent prob
     _ = try w.tile(w.ctx, .{
         .segment = 0,
         .len = 2,
-        .columns = &.{ .{ .data = .{ .text = &.{ "alpha", "beta" } } }, .{ .data = .{ .int = &.{ 1, 2 } } } },
+        .columns = &.{ .{ .data = .{ .bytes = &.{ "alpha", "beta" } } }, .{ .data = .{ .int = &.{ 1, 2 } } } },
     });
     _ = try w.tile(w.ctx, .{
         .segment = 1,
         .len = 2,
-        .columns = &.{ .{ .data = .{ .text = &.{ "alpha", "gamma" } } }, .{ .data = .{ .int = &.{ 3, 4 } } } },
+        .columns = &.{ .{ .data = .{ .bytes = &.{ "alpha", "gamma" } } }, .{ .data = .{ .int = &.{ 3, 4 } } } },
     });
     const jt = (try bs.seal(bs.ctx)).sealed.lookup;
     try t.expectEqual(@as(usize, 1), jt.rows.tiles.len);
@@ -1160,7 +1160,7 @@ test "join: a shared UNION ALL build probed concurrently by two independent prob
         .tile = .{
             .segment = 0,
             .len = 1,
-            .columns = &.{ .{ .data = .{ .text = &.{"beta"} } }, .{ .data = .{ .int = &.{99} } } },
+            .columns = &.{ .{ .data = .{ .bytes = &.{"beta"} } }, .{ .data = .{ .int = &.{99} } } },
         },
         .out = &out2,
     };
@@ -1170,7 +1170,7 @@ test "join: a shared UNION ALL build probed concurrently by two independent prob
     t2.join();
 
     try t.expect(c1.ok and c2.ok);
-    const names = jt.key_set.keys.text;
+    const names = jt.key_set.keys.bytes;
     try t.expectEqual(3, names.len);
     for (names[1..], names[0 .. names.len - 1]) |name, before| try t.expect(std.mem.lessThan(u8, before, name));
     try t.expectEqual(@as(usize, 6), out1.len);
@@ -1184,8 +1184,8 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{
-            .{ .name = "k", .ty = .int, .nullable = true },
-            .{ .name = "v", .ty = .int, .nullable = false },
+            .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+            .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false },
         };
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
@@ -1238,8 +1238,8 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
 
     {
         const s: C.Schema = &.{
-            .{ .name = "a", .ty = .int, .nullable = true },
-            .{ .name = "b", .ty = .text, .nullable = true },
+            .{ .name = "a", .meaning = .{ .int = .{} }, .nullable = true },
+            .{ .name = "b", .meaning = .text, .nullable = true },
         };
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1) } } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
@@ -1247,7 +1247,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .len = 2,
             .columns = &.{
                 .{ .valid = &.{0b01}, .data = .{ .int = &.{ 1, 999 } } },
-                .{ .data = .{ .dictionary = .{ .values = .{ .text = &.{ "x", "y" } }, .codes = &.{ 0, 1 } } } },
+                .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &.{ "x", "y" } }, .codes = &.{ 0, 1 } } } },
             },
         });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
@@ -1264,18 +1264,18 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .len = 3,
             .columns = &.{
                 .{ .data = .{ .int = &.{ 1, 1, 1 } } },
-                .{ .data = .{ .text = &.{ "x", "z", "y" } } },
+                .{ .data = .{ .bytes = &.{ "x", "z", "y" } } },
             },
         }, &out);
         try t.expectEqual(@as(usize, 1), out.len);
-        try t.expectEqualStrings("z", out.value(1, 0).?.text);
+        try t.expectEqualStrings("z", out.value(1, 0).?.bytes);
     }
 
     {
         const s: C.Schema = &.{
-            .{ .name = "d", .ty = .double, .nullable = false },
-            .{ .name = "b", .ty = .boolean, .nullable = false },
-            .{ .name = "k", .ty = .int, .nullable = false },
+            .{ .name = "d", .meaning = .{ .float = .f64 }, .nullable = false },
+            .{ .name = "b", .meaning = .boolean, .nullable = false },
+            .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = false },
         };
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{ .of(0), .of(1), .of(102) } } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
@@ -1311,7 +1311,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
     }
 
     {
-        const s: C.Schema = &.{.{ .name = "s", .ty = .text, .nullable = true }};
+        const s: C.Schema = &.{.{ .name = "s", .meaning = .text, .nullable = true }};
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{
@@ -1319,7 +1319,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .keep = &.{0b101},
             .columns = &.{.{
                 .valid = &.{0b001},
-                .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
+                .data = .{ .dictionary = .{ .values = .{ .bytes = &.{"ok"} }, .codes = &.{ 0, 9999, 9999 } } },
             }},
         });
         const jt = (try bs.seal(bs.ctx)).sealed.lookup;
@@ -1338,15 +1338,15 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
             .keep = &.{0b101},
             .columns = &.{.{
                 .valid = &.{0b001},
-                .data = .{ .dictionary = .{ .values = .{ .text = &.{"ok"} }, .codes = &.{ 0, 8888, 8888 } } },
+                .data = .{ .dictionary = .{ .values = .{ .bytes = &.{"ok"} }, .codes = &.{ 0, 8888, 8888 } } },
             }},
         }, &out);
         try t.expectEqual(@as(usize, 1), out.len);
-        try t.expectEqualStrings("ok", out.value(0, 0).?.text);
+        try t.expectEqualStrings("ok", out.value(0, 0).?.bytes);
     }
 
     {
-        const s: C.Schema = &.{.{ .name = "k", .ty = .int, .nullable = true }};
+        const s: C.Schema = &.{.{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true }};
         const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } };
         const bs1 = try startBuild(step, &.{}, bl.lease(), 1, eval);
         defer bs1.deinit(bs1.ctx);
@@ -1358,7 +1358,7 @@ test "join edge cases: SEMI, ANTI, NOT IN, computed keys, dict/double/bool, keep
     }
 
     {
-        const s: C.Schema = &.{.{ .name = "k", .ty = .int }};
+        const s: C.Schema = &.{.{ .name = "k", .meaning = .{ .int = .{} } }};
         const bs = try startBuild(.{ .relation = .of(0), .inputs = &.{}, .schema = s, .op = .{ .build = .{ .keys = &.{.of(0)} } } }, &.{}, bl.lease(), 1, eval);
         defer bs.deinit(bs.ctx);
         try t.expectError(error.UnexpectedFrame, bs.worker(bs.ctx, 0).frame(bs.worker(bs.ctx, 0).ctx, .{ .ordinal = 0, .rows = 0 }));

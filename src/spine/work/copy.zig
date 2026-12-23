@@ -71,7 +71,7 @@ const DummyEval = struct {
 const dummy_eval: C.Evaluator = .{ .ctx = &dummy_eval, .evaluate = DummyEval.eval };
 
 fn runCopyScenario(a: Allocator) !void {
-    const schema = [_]C.Field{.{ .name = "id", .ty = .int }};
+    const schema = [_]C.Field{.{ .name = "id", .meaning = C.Meaning.int64 }};
     const step: C.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = &schema, .op = .copy };
     const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, dummy_eval);
     defer st.deinit(st.ctx);

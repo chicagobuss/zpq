@@ -304,7 +304,7 @@ const Planner = struct {
         if (grouping.keys.len == 0 or grouping.keys.len > 2 or from.len == 0) return false;
         const relation = p.relationAt(id);
         for (grouping.calls, relation.schema[grouping.keys.len..]) |call, field| {
-            if (call.kind == .sum and field.ty != .int and field.ty != .double) return false;
+            if (call.kind == .sum and field.lane() != .int and field.lane() != .double) return false;
         }
         for (grouping.keys) |key_id| {
             const key = p.programs.of(key_id);
@@ -343,7 +343,7 @@ const Planner = struct {
             if (slot != 1 or group.keys.len != 1 or group.calls.len != 1) continue;
             if (group.calls[0].kind != .count or group.calls[0].arg != null) continue;
             const key = p.programs.of(group.keys[0]);
-            if (key.does != .column or key.field.ty != .text) continue;
+            if (key.does != .column or key.field.lane() != .bytes) continue;
             const place = p.origin(p.relationAt(id).inputs[0], key.does.column) orelse continue;
             const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
             // The counts of the first read say nothing about a file that changed before the second.

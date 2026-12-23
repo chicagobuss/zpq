@@ -3,8 +3,9 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
+const dec_sum = @import("../../core/dec_sum.zig");
+const decimal = @import("../../core/parquet/decimal.zig");
 const stats = @import("../../core/parquet/statistics.zig");
-const prune = @import("../../core/filter/prune.zig");
 const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
 
@@ -47,8 +48,8 @@ fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, r
         nulls = if (nulls != null and missing != null) nulls.? + @as(u64, @intCast(missing.?)) else null;
         // A chunk of nothing but NULLs has no bounds and no NaN, and takes nothing away from the others'.
         if (missing == rg.num_rows) continue;
-        bounds.widen(range(field.ty, rg, id, m, st));
-        if (field.ty == .double and nan != .yes) {
+        bounds.widen(range(field.meaning, rg, id, m, st));
+        if (field.lane() == .double and nan != .yes) {
             const count: ?i64 = if (rg.columns.items[id].nan_free) 0 else if (cm.statistics) |s| s.nan_count else null;
             if (count == null or count.? < 0) nan = .unknown else if (count.? > 0) nan = .yes;
         }
@@ -57,14 +58,14 @@ fn column(a: A, metas: []const schema.FileMetaData, field: C.Field, id: usize, r
         .none, .unknown => null,
         .is => |r| switch (r) {
             // The footer these point into may go before the query does.
-            .text => |x| .{ .text = .{ .lower = try a.dupe(u8, x.lower.?), .upper = try a.dupe(u8, x.upper.?) } },
+            .bytes => |x| .{ .bytes = .{ .lower = try a.dupe(u8, x.lower.?), .upper = try a.dupe(u8, x.upper.?) } },
             else => r,
         },
     };
     return .{
         .bytes = bytes,
         .null_count = nulls,
-        .distinct_upper = distinct(field.ty, out, rows - (nulls orelse 0)),
+        .distinct_upper = distinct(field.lane(), out, rows - (nulls orelse 0)),
         .bounds = out,
         .has_nan = switch (nan) {
             .no => false,
@@ -101,8 +102,78 @@ const Bounds = union(enum) {
     }
 };
 
+/// Trusted exact bounds of chunk `id` in settled integer/decimal units, carrying source-to-settled scaling and
+/// widening (e.g. DECIMAL(9,1) raw `10` -> settled scale-2 `100`, unsigned INT32/INT64 using modern bounds only).
+/// Returns null whenever physical bounds are absent or cannot prove settled lane order.
+pub fn exactRange(
+    rg: *const schema.RowGroup,
+    id: usize,
+    m: *const schema.FileMetaData,
+    st: stats.ChunkStats,
+) ?[2]i128 {
+    if (id >= rg.columns.items.len) return null;
+    const cm = rg.columns.items[id].meta_data orelse return null;
+    const b = st.bounds orelse blk: {
+        if (m.stored == null) return null;
+        const own = m.asStored();
+        break :blk stats.chunkStats(rg, id, &own, .corroborated).bounds orelse return null;
+    };
+    const path = cm.path_in_schema.items;
+    const settled_elem = m.settledSchema(path) orelse return null;
+    const stored = m.storedSchema(path) orelse return null;
+    const raw = storedExactRange(cm, stored.element, b) orelse return null;
+
+    if (decimal.kindFromSchema(&settled_elem)) |to_dec| {
+        const from_scale: i32 = if (decimal.kindFromSchema(&stored.element)) |from_dec| from_dec.scale else 0;
+        if (to_dec.scale < from_scale or to_dec.scale - from_scale > dec_sum.max_precision) return null;
+        const shift: u8 = @intCast(to_dec.scale - from_scale);
+        if (shift == 0) return raw;
+        const factor = dec_sum.pow10(shift);
+        const lo = std.math.mul(i128, raw[0], factor) catch return null;
+        const hi = std.math.mul(i128, raw[1], factor) catch return null;
+        return .{ lo, hi };
+    }
+    return raw;
+}
+
+fn storedExactRange(cm: schema.ColumnMetaData, elem: schema.SchemaElement, b: stats.Bounds) ?[2]i128 {
+    if (decimal.kindFromSchema(&elem)) |k| {
+        const lo = decimal.statToI128(b.min, k) orelse return null;
+        const hi = decimal.statToI128(b.max, k) orelse return null;
+        return .{ lo, hi };
+    }
+    if (schema.isUnsignedInt(elem)) {
+        // Ignore deprecated signed min/max on unsigned columns: only modern min_value/max_value use unsigned order.
+        const s = cm.statistics orelse return null;
+        if (s.min_value == null or s.max_value == null) return null;
+        return switch (cm.type) {
+            .INT32 => if (b.min.len >= 4 and b.max.len >= 4) .{
+                std.mem.readInt(u32, b.min[0..4], .little),
+                std.mem.readInt(u32, b.max[0..4], .little),
+            } else null,
+            .INT64 => if (b.min.len >= 8 and b.max.len >= 8) .{
+                std.mem.readInt(u64, b.min[0..8], .little),
+                std.mem.readInt(u64, b.max[0..8], .little),
+            } else null,
+            else => null,
+        };
+    }
+    if (!stats.signedIntOrder(elem)) return null;
+    return switch (cm.type) {
+        .INT32 => if (b.min.len >= 4 and b.max.len >= 4) .{
+            std.mem.readInt(i32, b.min[0..4], .little),
+            std.mem.readInt(i32, b.max[0..4], .little),
+        } else null,
+        .INT64 => if (b.min.len >= 8 and b.max.len >= 8) .{
+            std.mem.readInt(i64, b.min[0..8], .little),
+            std.mem.readInt(i64, b.max[0..8], .little),
+        } else null,
+        else => null,
+    };
+}
+
 fn range(
-    ty: C.Type,
+    meaning: C.Meaning,
     rg: *const schema.RowGroup,
     id: usize,
     m: *const schema.FileMetaData,
@@ -110,11 +181,17 @@ fn range(
 ) ?C.Range {
     const b = st.bounds orelse return null;
     const cm = rg.columns.items[id].meta_data.?;
-    switch (ty) {
+    switch (meaning.lane()) {
         .boolean => return null,
         .int => {
-            const r = prune.integerRange(rg, id, m) orelse return null;
-            return .{ .int = .{ .lower = r[0], .upper = r[1] } };
+            const r = exactRange(rg, id, m, st) orelse return null;
+            const lo = std.math.cast(i64, r[0]) orelse return null;
+            const hi = std.math.cast(i64, r[1]) orelse return null;
+            return .{ .int = .{ .lower = lo, .upper = hi } };
+        },
+        .wide => {
+            const r = exactRange(rg, id, m, st) orelse return null;
+            return .{ .wide = .{ .lower = r[0], .upper = r[1] } };
         },
         .double => {
             const lo = number(cm.type, b.min) orelse return null;
@@ -122,7 +199,10 @@ fn range(
             if (std.math.isNan(lo) or std.math.isNan(hi)) return null;
             return .{ .double = .{ .lower = lo, .upper = hi } };
         },
-        .text => return .{ .text = .{ .lower = b.min, .upper = b.max } },
+        .bytes => {
+            if (m.widened(cm.path_in_schema.items) != null) return null;
+            return .{ .bytes = .{ .lower = b.min, .upper = b.max } };
+        },
     }
 }
 
@@ -135,11 +215,16 @@ fn number(ty: schema.Type, v: []const u8) ?f64 {
 }
 
 /// No more distinct values than rows that have one, nor than the bounds have room for.
-fn distinct(ty: C.Type, bounds: ?C.Range, present: u64) u64 {
-    const room: u64 = switch (ty) {
+fn distinct(lane: C.Lane, bounds: ?C.Range, present: u64) u64 {
+    const room: u64 = switch (lane) {
         .boolean => 2,
         .int => if (bounds) |b| (@as(u64, @bitCast(b.int.upper.? -% b.int.lower.?)) +| 1) else return present,
-        .double, .text => return present,
+        .wide => if (bounds) |b| blk: {
+            const span: u128 = @bitCast(b.wide.upper.? -% b.wide.lower.?);
+            if (span >= std.math.maxInt(u64)) return present;
+            break :blk @as(u64, @intCast(span)) +| 1;
+        } else return present,
+        .double, .bytes => return present,
     };
     return @min(room, present);
 }

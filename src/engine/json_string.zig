@@ -67,6 +67,26 @@ pub fn writeJsonFloat(writer: anytype, f: anytype) !void {
     }
 }
 
+/// `unscaled` (any signed integer width, an avg's 192-bit sum included) as decimal text with `scale` digits after the
+/// point, every one printed: `-0.05`, `300.00`.
+pub fn writeDecimal(writer: anytype, unscaled: anytype, scale: i32) !void {
+    if (scale <= 0) {
+        try writer.print("{d}", .{unscaled});
+        return;
+    }
+    var buf: [64]u8 = undefined;
+    const digits = try std.fmt.bufPrint(&buf, "{d}", .{@abs(unscaled)});
+    const s: usize = @intCast(scale);
+    if (unscaled < 0) try writer.writeByte('-');
+    if (digits.len > s) {
+        try writer.print("{s}.{s}", .{ digits[0 .. digits.len - s], digits[digits.len - s ..] });
+    } else {
+        try writer.writeAll("0.");
+        for (0..s - digits.len) |_| try writer.writeByte('0');
+        try writer.writeAll(digits);
+    }
+}
+
 test "writeJsonString: escapes, and replaces invalid UTF-8 with U+FFFD per byte" {
     const cases = [_]struct { in: []const u8, want: []const u8 }{
         .{ .in = "a\"b\\c\n\x01", .want = "a\\\"b\\\\c\\n\\u0001" },

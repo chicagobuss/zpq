@@ -16,15 +16,15 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
         .lookup => |table| return .{ .set = table.key_set, .with_null = false, .seen = false },
         .groups => |groups| {
             const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
-            if (keys.data != .text) return error.UnsupportedPlan;
+            if (keys.data != .bytes) return error.UnsupportedPlan;
             const present = try lease.allocator.alloc(c.Text, groups.len);
             var n: usize = 0;
-            for (keys.data.text, 0..) |key, i| if (c.isSet(keys.valid, i)) {
+            for (keys.data.bytes, 0..) |key, i| if (c.isSet(keys.valid, i)) {
                 present[n] = key;
                 n += 1;
             };
             std.mem.sortUnstable(c.Text, present[0..n], {}, c.textBefore);
-            return .{ .set = .{ .keys = .{ .text = present[0..n] } }, .with_null = n < groups.len, .seen = true };
+            return .{ .set = .{ .keys = .{ .bytes = present[0..n] } }, .with_null = n < groups.len, .seen = true };
         },
         .rows => return error.UnsupportedPlan,
     }

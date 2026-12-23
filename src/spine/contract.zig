@@ -36,8 +36,80 @@ fn Id(comptime list: []const u8) type {
     };
 }
 
-pub const Type = enum { boolean, int, double, text };
-pub const Field = struct { name: []const u8, ty: Type, nullable: bool = false };
+/// Storage lane: all `work/` ever sees. Five physical layouts in tiles and row sets.
+pub const Lane = enum { boolean, int, wide, double, bytes };
+
+/// Logical SQL/Parquet meaning of a column, carried on `Field` for `read/`, `meaning/`, and `output/`.
+pub const Meaning = union(enum) {
+    boolean,
+    int: Int,
+    float: Float,
+    decimal: Decimal,
+    date,
+    time: Clock,
+    timestamp: Clock,
+    int96,
+    text,
+    binary,
+    uuid,
+    interval,
+    null_only,
+
+    pub const Int = struct { bits: u8 = 64, signed: bool = true };
+    pub const Float = enum { f16, f32, f64 };
+    pub const Decimal = struct { precision: u8, scale: i8 };
+    pub const TimeUnit = enum { millis, micros, nanos };
+    pub const Clock = struct { unit: TimeUnit, utc: bool = true };
+
+    pub const int8: Meaning = .{ .int = .{ .bits = 8, .signed = true } };
+    pub const int16: Meaning = .{ .int = .{ .bits = 16, .signed = true } };
+    pub const int32: Meaning = .{ .int = .{ .bits = 32, .signed = true } };
+    pub const int64: Meaning = .{ .int = .{ .bits = 64, .signed = true } };
+    pub const int128: Meaning = .{ .int = .{ .bits = 128, .signed = true } };
+    pub const uint8: Meaning = .{ .int = .{ .bits = 8, .signed = false } };
+    pub const uint16: Meaning = .{ .int = .{ .bits = 16, .signed = false } };
+    pub const uint32: Meaning = .{ .int = .{ .bits = 32, .signed = false } };
+    pub const uint64: Meaning = .{ .int = .{ .bits = 64, .signed = false } };
+    pub const float16: Meaning = .{ .float = .f16 };
+    pub const float32: Meaning = .{ .float = .f32 };
+    pub const float64: Meaning = .{ .float = .f64 };
+
+    pub fn lane(m: Meaning) Lane {
+        return switch (m) {
+            .boolean, .null_only => .boolean,
+            .int => |i| if (i.bits > 64 or (!i.signed and i.bits == 64)) .wide else .int,
+            .float => .double,
+            .decimal => |d| if (d.precision <= 18) .int else .wide,
+            .date, .time, .timestamp => .int,
+            .int96 => .wide,
+            .text, .binary, .uuid, .interval => .bytes,
+        };
+    }
+
+    pub fn eql(a: Meaning, b: Meaning) bool {
+        return std.meta.eql(a, b);
+    }
+
+    pub fn ofLane(l: Lane) Meaning {
+        return switch (l) {
+            .boolean => .boolean,
+            .int => int64,
+            .wide => .{ .decimal = .{ .precision = 38, .scale = 0 } },
+            .double => float64,
+            .bytes => .text,
+        };
+    }
+};
+
+pub const Field = struct {
+    name: []const u8,
+    meaning: Meaning,
+    nullable: bool = false,
+
+    pub fn lane(f: Field) Lane {
+        return f.meaning.lane();
+    }
+};
 pub const Schema = []const Field;
 pub const Source = struct {
     name: []const u8,
@@ -55,7 +127,7 @@ pub const Source = struct {
     opened: ?*const anyopaque = null,
     schema: Schema,
     /// Columns whose type no step can handle yet, in order. Such a field has a
-    /// name and a place, and its ty means nothing. The binder refuses a query
+    /// name and a place, and its meaning is unused. The binder refuses a query
     /// that uses one, so neither steps nor readers see it.
     unsupported: []const Unsupported = &.{},
     /// Bound owns these facts and any borrowed text for the query lifetime.
@@ -318,8 +390,9 @@ pub fn textBefore(_: void, a: Text, b: Text) bool {
 pub const Plain = union(enum) {
     boolean: []const bool,
     int: []const i64,
+    wide: []const i128,
     double: []const f64,
-    text: []const Text,
+    bytes: []const Text,
 };
 /// Codes are local to these values. Equal keys can have different codes.
 pub const Dictionary = struct {
@@ -339,8 +412,9 @@ pub const Column = struct {
     data: union(enum) {
         boolean: []const bool,
         int: []const i64,
+        wide: []const i128,
         double: []const f64,
-        text: []const Text,
+        bytes: []const Text,
         dictionary: Dictionary,
         /// A slot used only by Tile.passed_filter. Never a SQL NULL.
         omitted,
@@ -441,8 +515,9 @@ fn Interval(comptime T: type) type {
 }
 pub const Range = union(enum) {
     int: Interval(i64),
+    wide: Interval(i128),
     double: Interval(f64),
-    text: Interval(Text),
+    bytes: Interval(Text),
 };
 
 /// Non-NULL values only. Borrowed key storage must outlive every reader and pump.
@@ -773,7 +848,7 @@ test "a repeat scan needs a known version for every path" {
 
 test "source facts follow the full schema and may be unknown" {
     comptime {
-        const source: Source = .{ .name = "a", .schema = &.{.{ .name = "x", .ty = .double }}, .facts = .{
+        const source: Source = .{ .name = "a", .schema = &.{.{ .name = "x", .meaning = Meaning.float64 }}, .facts = .{
             .rows = 8,
             .bytes = 512,
             .columns = &.{.{
@@ -797,10 +872,10 @@ test "a range and sealed keys narrow one read while preserving requested NULLs" 
         } };
         const initial: []const Cut = &.{
             plan.cuts[0],
-            .{ .column = .{ .id = .of(7), .set = .{ .keys = .{ .text = &.{ "", "x" } } }, .keep_null = true } },
+            .{ .column = .{ .id = .of(7), .set = .{ .keys = .{ .bytes = &.{ "", "x" } } }, .keep_null = true } },
         };
         std.debug.assert(initial[1].column.id == plan.cuts[1].keys_of.column);
-        std.debug.assert(initial[1].column.keep_null and initial[1].column.set.keys.text[0].len == 0);
+        std.debug.assert(initial[1].column.keep_null and initial[1].column.set.keys.bytes[0].len == 0);
     }
 }
 
@@ -837,11 +912,35 @@ test "a sealed text build lends its key set directly to a column cut" {
         const table: JoinTable = .{
             .rows = .{ .tiles = &.{} },
             .index = "stub",
-            .key_set = .{ .keys = .{ .text = &.{ "", "tea" } } },
+            .key_set = .{ .keys = .{ .bytes = &.{ "", "tea" } } },
         };
         const cut: Cut = .{ .column = .{ .id = .of(7), .set = table.key_set, .keep_null = false } };
-        std.debug.assert(cut.column.set.keys.text[0].len == 0 and !cut.column.keep_null);
+        std.debug.assert(cut.column.set.keys.bytes[0].len == 0 and !cut.column.keep_null);
         const unknown: JoinTable = .{ .rows = table.rows, .index = table.index };
         std.debug.assert(unknown.key_set == .all);
+    }
+}
+
+test "Meaning projects to the five storage lanes" {
+    comptime {
+        std.debug.assert((@as(Meaning, .boolean)).lane() == .boolean);
+        std.debug.assert((@as(Meaning, .null_only)).lane() == .boolean);
+        std.debug.assert(Meaning.int32.lane() == .int);
+        std.debug.assert(Meaning.int64.lane() == .int);
+        std.debug.assert(Meaning.uint32.lane() == .int);
+        std.debug.assert(Meaning.uint64.lane() == .wide);
+        std.debug.assert((Meaning{ .decimal = .{ .precision = 18, .scale = 2 } }).lane() == .int);
+        std.debug.assert((Meaning{ .decimal = .{ .precision = 19, .scale = 2 } }).lane() == .wide);
+        std.debug.assert(Meaning.float16.lane() == .double);
+        std.debug.assert(Meaning.float32.lane() == .double);
+        std.debug.assert(Meaning.float64.lane() == .double);
+        std.debug.assert((@as(Meaning, .date)).lane() == .int);
+        std.debug.assert((Meaning{ .time = .{ .unit = .micros } }).lane() == .int);
+        std.debug.assert((Meaning{ .timestamp = .{ .unit = .nanos } }).lane() == .int);
+        std.debug.assert((@as(Meaning, .int96)).lane() == .wide);
+        std.debug.assert((@as(Meaning, .text)).lane() == .bytes);
+        std.debug.assert((@as(Meaning, .binary)).lane() == .bytes);
+        std.debug.assert((@as(Meaning, .uuid)).lane() == .bytes);
+        std.debug.assert((@as(Meaning, .interval)).lane() == .bytes);
     }
 }

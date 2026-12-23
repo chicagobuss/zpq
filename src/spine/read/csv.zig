@@ -51,11 +51,12 @@ pub const Batch = struct {
             if (id.index() >= b.schema.len) return error.BadColumn;
             const bits = try a.alloc(u64, (n + 63) / 64);
             @memset(bits, 0);
-            col.* = .{ .valid = bits, .data = switch (b.schema[id.index()].ty) {
+            col.* = .{ .valid = bits, .data = switch (b.schema[id.index()].lane()) {
                 .int => .{ .int = try a.alloc(i64, n) },
                 .double => .{ .double = try a.alloc(f64, n) },
-                .text => .{ .text = try a.alloc(C.Text, n) },
+                .bytes => .{ .bytes = try a.alloc(C.Text, n) },
                 .boolean => .{ .boolean = try a.alloc(bool, n) },
+                .wide => return error.UnsupportedColumn,
             } };
         }
         var s = scan.Scanner.init(b.bytes, 0, true, .{});
@@ -74,8 +75,8 @@ pub const Batch = struct {
                         .int => |x| @constCast(x)[i] = types.parseInt(v.bytes) orelse return error.BadInt,
                         .boolean => |x| @constCast(x)[i] = types.parseBool(v.bytes) orelse return error.BadBool,
                         .double => |x| @constCast(x)[i] = types.parseFloat(v.bytes) orelse return error.BadDouble,
-                        .text => |x| @constCast(x)[i] = if (v.quoted) try a.dupe(u8, v.bytes) else v.bytes,
-                        .dictionary, .omitted => unreachable,
+                        .bytes => |x| @constCast(x)[i] = if (v.quoted) try a.dupe(u8, v.bytes) else v.bytes,
+                        .wide, .dictionary, .omitted => unreachable,
                     }
                 };
             }

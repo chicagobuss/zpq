@@ -6,22 +6,22 @@ test "spine read: CSV quoted delimiters, escapes, NULL and empty text" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const fields: C.Schema = &.{ .{ .name = "k", .ty = .int }, .{ .name = "t", .ty = .text, .nullable = true } };
+    const fields: C.Schema = &.{ .{ .name = "k", .meaning = .{ .int = .{} } }, .{ .name = "t", .meaning = .text, .nullable = true } };
     const batches = try csv.Batch.split(a, "k,t\r\n1,\"a,b\"\"c\"\r\n2,\r\n3,\"\"\r\n4,\"d\ne\"", fields);
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
     const tile = (try batches[0].offer(a, plan, 0, &.{})).tile;
     try t.expectEqual(4, tile.len);
     try t.expectEqual(13, tile.columns[0].valid[0]);
-    try t.expectEqualStrings("a,b\"c", tile.columns[0].data.text[0]);
-    try t.expectEqualStrings("", tile.columns[0].data.text[2]);
-    try t.expectEqualStrings("d\ne", tile.columns[0].data.text[3]);
+    try t.expectEqualStrings("a,b\"c", tile.columns[0].data.bytes[0]);
+    try t.expectEqualStrings("", tile.columns[0].data.bytes[2]);
+    try t.expectEqualStrings("d\ne", tile.columns[0].data.bytes[3]);
     try t.expectEqualSlices(i64, &.{ 1, 2, 3, 4 }, tile.columns[1].data.int);
 }
 test "spine read: CSV projection through the driver contract" {
     const fields: C.Schema = &.{
-        .{ .name = "id", .ty = .int },  .{ .name = "k", .ty = .int, .nullable = true }, .{ .name = "s", .ty = .text },
-        .{ .name = "u", .ty = .int },   .{ .name = "f", .ty = .double },                .{ .name = "dec", .ty = .text },
-        .{ .name = "ts", .ty = .text }, .{ .name = "c", .ty = .text },
+        .{ .name = "id", .meaning = .{ .int = .{} } },  .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true }, .{ .name = "s", .meaning = .text },
+        .{ .name = "u", .meaning = .{ .int = .{} } },   .{ .name = "f", .meaning = .{ .float = .f64 } },                .{ .name = "dec", .meaning = .text },
+        .{ .name = "ts", .meaning = .text }, .{ .name = "c", .meaning = .text },
     };
     const r = try @import("../read.zig").open(null, .{ .allocator = t.allocator, .bytes = 1 << 20 }, .{ .name = "tools/check/goldens/limit_filter/nulls.csv", .schema = fields }, .{ .source = .of(0), .columns = &.{ .of(0), .of(1), .of(2) } }, 1, &.{});
     defer r.deinit();
@@ -30,6 +30,6 @@ test "spine read: CSV projection through the driver contract" {
     const tile = (try r.nextTile(0, .{})).?.tile;
     try t.expectEqual(44, tile.columns[0].data.int[0]);
     try t.expectEqual(0, tile.columns[1].valid[0] & 1);
-    try t.expectEqualStrings("s0483-xxxx", tile.columns[2].data.text[0]);
+    try t.expectEqualStrings("s0483-xxxx", tile.columns[2].data.bytes[0]);
     try t.expect(try r.nextTile(0, .{}) == null);
 }

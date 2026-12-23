@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
+const dec_sum = @import("../../core/dec_sum.zig");
 const exact = @import("exact.zig");
 const rows = @import("rows.zig");
 const Allocator = std.mem.Allocator;
@@ -55,7 +56,7 @@ fn gather(ctx: *const anyopaque, indices: []const usize, lease: c.Lease) anyerro
     const columns = try a.alloc(c.Column, parts.schema.len);
     for (columns, parts.schema, 0..) |*column, field, i| {
         const cells: Cells = .{ .parts = parts, .indices = indices, .column = i };
-        column.* = try rows.columnFrom(a, field.ty, indices.len, cells, false);
+        column.* = try rows.columnFrom(a, field.lane(), indices.len, cells, false);
     }
     return .{ .columns = columns, .len = indices.len };
 }
@@ -94,7 +95,12 @@ pub const Part = struct {
         for (part.totals, plan.calls, schema[plan.keys.len..]) |*totals, call, field| {
             totals.* = .{ .is = switch (call.kind) {
                 .count => .count,
-                .sum => if (field.ty == .int) .int else .double,
+                .sum => switch (field.lane()) {
+                    .int => .int,
+                    .wide => .wide,
+                    .double => .double,
+                    else => return error.UnsupportedAggregate,
+                },
             } };
         }
         return part;
@@ -192,16 +198,18 @@ pub const Part = struct {
 pub const Accum = union(enum) {
     count: u64,
     int: Int,
+    wide: dec_sum.DecSum,
     double: Double,
 
     pub const Int = struct { seen: u64 = 0, sum: i128 = 0 };
     pub const Double = struct { seen: u64 = 0, sum: exact.Sum = .{} };
 
-    pub fn init(kind: @FieldType(c.Call, "kind"), ty: c.Type) error{UnsupportedAggregate}!Accum {
+    pub fn init(kind: @FieldType(c.Call, "kind"), lane: c.Lane) error{UnsupportedAggregate}!Accum {
         return switch (kind) {
             .count => .{ .count = 0 },
-            .sum => switch (ty) {
+            .sum => switch (lane) {
                 .int => .{ .int = .{} },
+                .wide => .{ .wide = .{} },
                 .double => .{ .double = .{} },
                 else => return error.UnsupportedAggregate,
             },
@@ -220,6 +228,14 @@ pub const Accum = union(enum) {
             .int => |*s| {
                 s.seen += 1;
                 s.sum += v.int;
+            },
+            .wide => |*s| {
+                const x: i192 = switch (v) {
+                    .int => |i| i,
+                    .wide => |w| w,
+                    else => return error.UnsupportedAggregate,
+                };
+                s.add(x, 1);
             },
             .double => |*s| {
                 s.seen += 1;
@@ -240,6 +256,9 @@ pub const Accum = union(enum) {
                 s.seen += more.int.seen;
                 s.sum += more.int.sum;
             },
+            .wide => |*s| {
+                if (more.wide.n > 0) s.add(more.wide.get(), more.wide.n);
+            },
             .double => |*s| {
                 s.seen += more.double.seen;
                 if (more.double.seen > 0) try s.sum.merge(a, more.double.sum);
@@ -247,12 +266,13 @@ pub const Accum = union(enum) {
         }
     }
 
-    pub fn finish(acc: Accum) error{SumOverflow}!?rows.Value {
+    pub fn finish(acc: Accum) error{ SumOverflow, DecimalOverflow }!?rows.Value {
         return switch (acc) {
             .count => |n| .{ .int = @intCast(n) },
             .int => |s| if (s.seen == 0) null else .{
                 .int = std.math.cast(i64, s.sum) orelse return error.SumOverflow,
             },
+            .wide => |s| if (try s.result()) |v| .{ .wide = v } else null,
             .double => |s| if (s.seen == 0) null else .{ .double = s.sum.value() },
         };
     }
@@ -260,16 +280,18 @@ pub const Accum = union(enum) {
 
 /// What one call has come to, for every group.
 pub const Totals = struct {
-    is: enum { count, int, double },
+    is: enum { count, int, wide, double },
     /// How many rows counted: all of them for COUNT(*), else those with a value.
     seen: std.ArrayList(u64) = .empty,
     /// Wide enough that no order of adding overflows on the way to a total that fits.
     int: std.ArrayList(i128) = .empty,
+    wide: std.ArrayList(dec_sum.DecSum) = .empty,
     double: std.ArrayList(exact.Sum) = .empty,
 
     fn deinit(t: *Totals, a: Allocator) void {
         t.seen.deinit(a);
         t.int.deinit(a);
+        t.wide.deinit(a);
         for (t.double.items) |*sum| sum.deinit(a);
         t.double.deinit(a);
     }
@@ -279,6 +301,7 @@ pub const Totals = struct {
         switch (t.is) {
             .count => {},
             .int => try t.int.append(a, 0),
+            .wide => try t.wide.append(a, .{}),
             .double => try t.double.append(a, .{}),
         }
         t.seen.appendAssumeCapacity(0);
@@ -324,6 +347,50 @@ pub const Totals = struct {
                     sums[group] += value.int;
                 }
             },
+            .wide => {
+                const sums = t.wide.items;
+                switch (column.data) {
+                    .int => |vals| {
+                        if (column.valid.len == 0) {
+                            for (groups, lanes) |group, lane| {
+                                seen[group] += 1;
+                                sums[group].add(vals[lane], 1);
+                            }
+                        } else {
+                            for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
+                                seen[group] += 1;
+                                sums[group].add(vals[lane], 1);
+                            };
+                        }
+                        return;
+                    },
+                    .wide => |vals| {
+                        if (column.valid.len == 0) {
+                            for (groups, lanes) |group, lane| {
+                                seen[group] += 1;
+                                sums[group].add(vals[lane], 1);
+                            }
+                        } else {
+                            for (groups, lanes) |group, lane| if (rows.valid(column.valid, lane)) {
+                                seen[group] += 1;
+                                sums[group].add(vals[lane], 1);
+                            };
+                        }
+                        return;
+                    },
+                    else => {},
+                }
+                for (groups, lanes) |group, lane| {
+                    const value = rows.value(column, lane) orelse continue;
+                    const x: i192 = switch (value) {
+                        .int => |i| i,
+                        .wide => |w| w,
+                        else => return error.UnsupportedAggregate,
+                    };
+                    seen[group] += 1;
+                    sums[group].add(x, 1);
+                }
+            },
             .double => {
                 const sums = t.double.items;
                 if (column.data == .double) {
@@ -358,6 +425,10 @@ pub const Totals = struct {
                 t.seen.items[group] += partial.int.seen;
                 t.int.items[group] += partial.int.sum;
             },
+            .wide => {
+                t.seen.items[group] += partial.wide.n;
+                if (partial.wide.n > 0) t.wide.items[group].add(partial.wide.get(), partial.wide.n);
+            },
             .double => {
                 t.seen.items[group] += partial.double.seen;
                 if (partial.double.seen > 0) try t.double.items[group].merge(a, partial.double.sum);
@@ -373,13 +444,14 @@ pub const Totals = struct {
         return switch (t.is) {
             .count => .{ .count = t.seen.items[group] },
             .int => .{ .int = .{ .seen = t.seen.items[group], .sum = t.int.items[group] } },
+            .wide => .{ .wide = t.wide.items[group] },
             .double => .{ .double = .{ .seen = t.seen.items[group], .sum = t.double.items[group] } },
         };
     }
 
-    /// Whether every total can be handed out. Only a sum of integers may not fit.
+    /// Whether every total can be handed out. Only integer or decimal sums may not fit.
     pub fn check(t: Totals) !void {
-        if (t.is == .int) for (0..t.seen.items.len) |group| {
+        if (t.is == .int or t.is == .wide) for (0..t.seen.items.len) |group| {
             _ = try t.slot(group).finish();
         };
     }

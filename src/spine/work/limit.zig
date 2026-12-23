@@ -208,8 +208,8 @@ fn drainReplies(alloc: Allocator, w: C.StepWorker, first: C.Reply, out_ids: *std
 
 fn runStreamingLimitScenario(a: Allocator) !void {
     const schema = [_]C.Field{
-        .{ .name = "id", .ty = .int },
-        .{ .name = "tag", .ty = .text, .nullable = true },
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
     };
     const step: C.Step = .{
         .relation = .of(0),
@@ -229,7 +229,7 @@ fn runStreamingLimitScenario(a: Allocator) !void {
 
     const s2_id = [_]i64{ 50, 60, 70 };
     const s2_tag = [_]C.Text{ "e", "f", "g" };
-    try drainReplies(a, w2, try w2.tile(w2.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .text = &s2_tag } } }, .len = 3, .segment = 2 }), &got_ids, &enough);
+    try drainReplies(a, w2, try w2.tile(w2.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s2_id } }, .{ .data = .{ .bytes = &s2_tag } } }, .len = 3, .segment = 2 }), &got_ids, &enough);
     try drainReplies(a, w2, try w2.endSegment(w2.ctx, 2, null), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
@@ -237,14 +237,14 @@ fn runStreamingLimitScenario(a: Allocator) !void {
     const s1_id = [_]i64{ 30, 40 };
     const s1_tag = [_]C.Text{ "c", "" };
     const s1_v = [_]u64{0b01};
-    try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .text = &s1_tag } } }, .len = 2, .segment = 1 }), &got_ids, &enough);
+    try drainReplies(a, w1, try w1.tile(w1.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s1_id } }, .{ .valid = &s1_v, .data = .{ .bytes = &s1_tag } } }, .len = 2, .segment = 1 }), &got_ids, &enough);
     try drainReplies(a, w1, try w1.endSegment(w1.ctx, 1, null), &got_ids, &enough);
     try std.testing.expectEqual(@as(usize, 0), got_ids.items.len);
     try std.testing.expectEqual(@as(?u64, null), enough);
 
     const s0_id = [_]i64{ 10, 20 };
     const s0_tag = [_]C.Text{ "a", "b" };
-    try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .text = &s0_tag } } }, .len = 2, .segment = 0 }), &got_ids, &enough);
+    try drainReplies(a, w0, try w0.tile(w0.ctx, .{ .columns = &.{ .{ .data = .{ .int = &s0_id } }, .{ .data = .{ .bytes = &s0_tag } } }, .len = 2, .segment = 0 }), &got_ids, &enough);
     try drainReplies(a, w0, try w0.endSegment(w0.ctx, 0, null), &got_ids, &enough);
 
     try std.testing.expectEqualSlices(i64, &.{ 20, 30, 40 }, got_ids.items);
@@ -258,7 +258,7 @@ test "limit: out-of-order segments, offset, Reply.enough after last row, and OOM
 
 test "limit: unbounded ordered passthrough, zero-arm limit 0, and empty input" {
     const a = std.testing.allocator;
-    const schema = [_]C.Field{.{ .name = "id", .ty = .int }};
+    const schema = [_]C.Field{.{ .name = "id", .meaning = .{ .int = .{} } }};
 
     // Unbounded ordered passthrough (limit = null, offset = 0)
     {

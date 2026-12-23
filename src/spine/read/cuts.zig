@@ -7,6 +7,7 @@ const schema = @import("../../core/schema.zig");
 const stats = @import("../../core/parquet/statistics.zig");
 const prune = @import("../../core/filter/prune.zig");
 const ast = @import("../../core/filter/ast.zig");
+const facts = @import("facts.zig");
 const A = std.mem.Allocator;
 
 /// `none`: no row passes. `every`: all rows do. `some`: only the rows can tell.
@@ -96,7 +97,7 @@ fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64
     // A dictionary's entries are tested once each, not once per row.
     const entries: ?[]const u64 = switch (col.data) {
         .dictionary => |d| try match(a, d.values, &.{}, keys),
-        inline .boolean, .int, .double, .text => |v, tag| blk: {
+        inline .boolean, .int, .wide, .double, .bytes => |v, tag| blk: {
             const hits = try match(a, @unionInit(C.Plain, @tagName(tag), v), col.valid, keys);
             @memcpy(bits, hits);
             break :blk null;
@@ -221,18 +222,10 @@ pub const Footer = struct {
                 .some
             else
                 g.ask(.{ .string = .{ .col_idx = id, .op = op, .value = value } }),
-            i64 => switch (ty) {
-                .INT64 => g.ask(.{ .int64 = .{ .col_idx = id, .op = op, .value = value } }),
-                .INT32 => if (std.math.cast(i32, value)) |v|
-                    g.ask(.{ .int32 = .{ .col_idx = id, .op = op, .value = v } })
-                else switch (op) {
-                    // Every INT32 lies on one side of it.
-                    .Eq => .none,
-                    .NotEq => g.present(id),
-                    .Gt, .GtEq => if (value < 0) g.present(id) else .none,
-                    .Lt, .LtEq => if (value > 0) g.present(id) else .none,
-                },
-                else => .some,
+            i64, i128 => blk: {
+                const st = stats.chunkStats(g.rg, id, g.meta, .corroborated);
+                const r = facts.exactRange(g.rg, id, g.meta, st) orelse break :blk .some;
+                break :blk g.compareExactRange(id, r[0], r[1], op, @as(i128, value));
             },
             f64 => switch (ty) {
                 .DOUBLE => g.ask(.{ .double = .{ .col_idx = id, .op = op, .value = value } }),
@@ -240,6 +233,17 @@ pub const Footer = struct {
                 else => .some,
             },
             else => comptime unreachable,
+        };
+    }
+
+    fn compareExactRange(g: Footer, id: usize, lo: i128, hi: i128, op: ast.Operator, v: i128) Verdict {
+        return switch (op) {
+            .Eq => if (v < lo or v > hi) .none else if (lo == v and hi == v) g.present(id) else .some,
+            .NotEq => if (lo == v and hi == v) .none else if (v < lo or v > hi) g.present(id) else .some,
+            .Gt => if (hi <= v) .none else if (lo > v) g.present(id) else .some,
+            .GtEq => if (hi < v) .none else if (lo >= v) g.present(id) else .some,
+            .Lt => if (lo >= v) .none else if (hi < v) g.present(id) else .some,
+            .LtEq => if (lo > v) .none else if (hi <= v) g.present(id) else .some,
         };
     }
 
@@ -257,12 +261,11 @@ pub const Footer = struct {
     }
 
     fn member(g: Footer, id: usize, m: C.Membership) Verdict {
-        if (g.physical(id) == null) return .some;
-        const path = g.rg.columns.items[id].meta_data.?.path_in_schema.items;
-        const elem = g.meta.storedSchema(path) orelse return .some;
-        if (!stats.signedIntOrder(elem.element)) return .some;
-        const r = prune.integerRange(g.rg, id, g.meta) orelse return .some;
-        return if (m.mayContain(r[0], r[1])) .some else .none;
+        const st = stats.chunkStats(g.rg, id, g.meta, .corroborated);
+        const r = facts.exactRange(g.rg, id, g.meta, st) orelse return .some;
+        const lo = std.math.cast(i64, r[0]) orelse return .some;
+        const hi = std.math.cast(i64, r[1]) orelse return .some;
+        return if (m.mayContain(lo, hi)) .some else .none;
     }
 
     fn physical(g: Footer, id: usize) ?schema.Type {

@@ -53,11 +53,11 @@ const Candidates = struct {
             const a = w.scratch.allocator();
             const key = try s.evaluator.eval(s.plan.keys[0], input, .{ .allocator = a, .bytes = s.lease.bytes });
             if (key.data != .dictionary) return no_proof;
-            const texts: [1]c.Column = .{.{ .data = .{ .text = key.data.dictionary.values.text } }};
+            const texts: [1]c.Column = .{.{ .data = .{ .bytes = key.data.dictionary.values.bytes } }};
 
             // A text with two codes would have its rows split between them. Two texts with one hash look the same
             // here, which costs a proof but never makes one.
-            const hashes = try a.alloc(u64, texts[0].data.text.len);
+            const hashes = try a.alloc(u64, texts[0].data.bytes.len);
             rows.hash(.{ .columns = &texts }, .{ .range = .{ .start = 0, .len = hashes.len } }, .equal, hashes, null);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             try seen.ensureTotalCapacity(a, @intCast(hashes.len));
@@ -83,7 +83,7 @@ const Candidates = struct {
                 if (counts[code] > 0) try w.keep(.{ .columns = &texts }, code, hashes[code], counts[code], at);
             if (room < order.len) w.missed += counts[order[room]];
             if (nulls > 0) {
-                const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .text = &.{""} } }};
+                const absent: [1]c.Column = .{.{ .valid = &.{0}, .data = .{ .bytes = &.{""} } }};
                 var h: [1]u64 = undefined;
                 rows.hash(.{ .columns = &absent }, .{ .range = .{ .start = 0, .len = 1 } }, .equal, &h, null);
                 try w.keep(.{ .columns = &absent }, 0, h[0], nulls, at);

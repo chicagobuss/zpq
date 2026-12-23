@@ -211,21 +211,19 @@ fn encodedQuestionLen(s: []const u8, idx: usize) usize {
 ///   or JSON-escaped), even if the SAS is damaged or incomplete; preserves literal `?` when no `sig=` follows.
 pub fn stripQuery(path: []const u8) []const u8 {
     if (std.ascii.startsWithIgnoreCase(path, "https://") or std.ascii.startsWithIgnoreCase(path, "http://")) {
-        const trimmed = if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path;
-        var i: usize = 0;
-        while (i < trimmed.len) : (i += 1) {
-            const ql = encodedQuestionLen(trimmed, i);
-            if (ql > 0 and containsSigParam(trimmed[i + ql ..])) return trimmed[0..i];
-        }
-        return trimmed;
+        return withoutEncodedQuery(if (std.mem.indexOfScalar(u8, path, '?')) |q| path[0..q] else path);
     }
     if (std.mem.indexOfScalar(u8, path, '?')) |q| {
         if (containsSigParam(path[q + 1 ..])) return path[0..q];
     }
-    var i: usize = 0;
-    while (i < path.len) : (i += 1) {
+    return withoutEncodedQuery(path);
+}
+
+/// Up to the first `%3f` or `\u003f` if `sig=` follows it. If none does, none follows a later one either.
+fn withoutEncodedQuery(path: []const u8) []const u8 {
+    for (0..path.len) |i| {
         const ql = encodedQuestionLen(path, i);
-        if (ql > 0 and containsSigParam(path[i + ql ..])) return path[0..i];
+        if (ql > 0) return if (containsSigParam(path[i + ql ..])) path[0..i] else path;
     }
     return path;
 }
@@ -264,15 +262,8 @@ pub const RedactedSlices = struct {
         return k;
     }
 
-    fn precededByHttpScheme(s: []const u8, q_idx: usize) bool {
-        var k = q_idx;
-        while (k > 0) {
-            k -= 1;
-            if (isStop(s[k]) or isBackslashStop(s, k)) return false;
-            if (k + 8 <= q_idx and std.ascii.startsWithIgnoreCase(s[k..], "https://")) return true;
-            if (k + 7 <= q_idx and std.ascii.startsWithIgnoreCase(s[k..], "http://")) return true;
-        }
-        return false;
+    fn isHttpScheme(s: []const u8) bool {
+        return std.ascii.startsWithIgnoreCase(s, "https://") or std.ascii.startsWithIgnoreCase(s, "http://");
     }
 
     pub fn next(self: *RedactedSlices) ?[]const u8 {
@@ -280,21 +271,24 @@ pub const RedactedSlices = struct {
         if (self.pos >= s.len) return null;
         const start = self.pos;
         var i = start;
+        // Whether an HTTP(S) address has begun in the token that `i` is in. Every token is looked at once, however many
+        // `?` it has: where no signature follows one of them, none follows a later one, up to the token's end.
+        var is_http = false;
+        var token_end = start;
         while (i < s.len) {
             const ql = questionLen(s, i);
-            if (ql > 0) {
-                const end = scanTokenEnd(s, i + ql);
-                const query = s[i + ql .. end];
-                const is_sig = containsSigParam(query);
-                const is_http = ql != 3 and precededByHttpScheme(s, i);
-                if (is_sig or is_http) {
-                    self.pos = end;
-                    return s[start..i];
-                }
-                i += ql;
+            if (ql == 0) {
+                if (isStop(s[i]) or isBackslashStop(s, i)) is_http = false else is_http = is_http or isHttpScheme(s[i..]);
+                i += 1;
                 continue;
             }
-            i += 1;
+            const first = i >= token_end;
+            if (first) token_end = scanTokenEnd(s, i + ql);
+            if ((is_http and ql != 3) or (first and containsSigParam(s[i + ql .. token_end]))) {
+                self.pos = token_end;
+                return s[start..i];
+            }
+            i += ql;
         }
         self.pos = s.len;
         return s[start..];
@@ -744,6 +738,12 @@ test "remote URL classification covers S3 and Azure Blob schemes" {
         );
         try testing.expect(std.mem.startsWith(u8, Capture.out.items, pad));
         try testing.expectEqualStrings("'az://c/edge.parquet' tail", Capture.out.items[pad.len..]);
+
+        // A megabyte of `?` that no signature follows is looked through once, not once for each.
+        const marks = try testing.allocator.alloc(u8, 1 << 20);
+        defer testing.allocator.free(marks);
+        @memset(marks, '?');
+        try testing.expectEqual(marks.len, redactInPlace(marks).len);
 
         // Truncated fallback: even when `sig=` was cut off past the buffer edge, the trailing `?` is cut.
         const trunc = try testing.allocator.dupe(u8, "ok 'az://c/edge.parquet?sv=2023-11-03&sp=r&si");

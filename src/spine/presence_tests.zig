@@ -101,6 +101,7 @@ test "spine presence: files may disagree on the type of a column that is only as
                 "(SELECT @k AS k, @h AS v FROM $ WHERE @k < 4) y ON x.k = y.k",
             "SELECT count(*) AS n FROM (SELECT @k AS k FROM $) x JOIN (SELECT @k AS k, @h AS v FROM $) y ON x.k = y.k " ++
                 "AND (y.v IS NULL OR x.k > 1)",
+            "SELECT count(v) AS n FROM (SELECT @h AS v FROM $ ORDER BY CASE WHEN v IS NULL THEN 1 ELSE 0 END, @k LIMIT 3) q",
             // Or no one asks for it at all.
             "SELECT sum(@k) AS s FROM (SELECT * FROM $) q",
         }) |text| {
@@ -136,6 +137,11 @@ test "spine presence: anyone who needs the value has it refused, whoever else on
         "SELECT @h AS v, count(*) AS n FROM $ GROUP BY @h",
         "SELECT @h AS v, count(*) AS n FROM $ GROUP BY 1",
         "SELECT @k FROM $ ORDER BY @h",
+        // By an alias too.
+        "SELECT @h AS v FROM $ ORDER BY v",
+        "SELECT @h AS v FROM $ ORDER BY v + 1",
+        "SELECT @h AS v, count(*) AS n FROM $ GROUP BY v + 1",
+        "SELECT @h AS v, @k AS k FROM $ GROUP BY k HAVING sum(v) > 0",
         "SELECT count(v) AS n FROM (SELECT DISTINCT @h AS v FROM $) q",
         "SELECT count(v) AS n FROM (SELECT @h AS v FROM $ ORDER BY @h LIMIT 2) q",
         "SELECT count(v) AS n FROM (SELECT @h AS v FROM $ ORDER BY 1 LIMIT 2) q",

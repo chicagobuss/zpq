@@ -524,7 +524,7 @@ const Binder = struct {
         if (s.having != null) try b.resolve(s.having, input.columns, items);
         for (order) |term| {
             const expr: *Node = (try b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" })).expr;
-            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items)) try b.resolve(expr, input.columns, items);
+            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items, .value)) try b.resolve(expr, input.columns, items);
         }
 
         // From here on `after` are the expressions still to be computed, in terms of whatever relation comes last.
@@ -1595,11 +1595,12 @@ const Binder = struct {
                 else => return .children,
             }
             if (slotOf(node) != null) return .skip;
+            const wants: c.ReadSlot.Wants = if (node == l.asked) .presence else .value;
             const slot = try l.slotOfName(node) orelse slot: {
-                if (try l.b.pickName(node, l.items)) return .skip;
+                if (try l.b.pickName(node, l.items, wants)) return .skip;
                 break :slot try l.slotFor(node) orelse return l.unknown(node);
             };
-            try l.b.use(l.names[slot], if (node == l.asked) .presence else .value);
+            try l.b.use(l.names[slot], wants);
             return l.b.becomes(node, slot);
         }
 
@@ -1751,7 +1752,7 @@ const Binder = struct {
     }
 
     /// An item by its name. Two columns that are called the same in their tables stay two, whatever they are called here.
-    fn pickName(b: *Binder, node: *Node, items: []const Item) !bool {
+    fn pickName(b: *Binder, node: *Node, items: []const Item, wants: c.ReadSlot.Wants) !bool {
         if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
         const name = std.mem.span(node.u.column_ref.column);
         const found = for (items) |item| {
@@ -1766,6 +1767,7 @@ const Binder = struct {
             Diag.setColumn(b.programs.diag, name);
             return error.AmbiguousColumn;
         }
+        if (found.conflicting) try b.use(.{ .column = found.name, .conflicting = true }, wants);
         try b.standsFor(node, found.node);
         return true;
     }

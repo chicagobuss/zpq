@@ -65,8 +65,11 @@ const Local = struct {
         const r = get(ctx);
         const w = &r.workers[id];
         w.letGo();
-        if (r.paused.load(.acquire)) return true;
-        if (n >= r.pieces.len or r.closed.load(.acquire)) return false;
+        const paused = r.paused.load(.acquire);
+        if (paused or n >= r.pieces.len or r.closed.load(.acquire)) {
+            w.scratch.release();
+            return paused;
+        }
         const p = &r.pieces[n];
         if (row > p.segment.rows) return error.BadCursor;
         w.n = n;
@@ -88,6 +91,7 @@ const Local = struct {
             w.from == p.segment.rows or p.segment.judge(r.cuts) == .none)
         {
             w.letGo();
+            if (r.paused.load(.acquire)) w.scratch.release();
             return null;
         }
         try p.file.map.intact(p.file.path);
@@ -110,7 +114,7 @@ const Local = struct {
             };
             return offer catch |err| {
                 if (err != error.OutOfMemory or !r.alone.load(.acquire)) return err;
-                w.scratch.clear();
+                w.scratch.release();
                 if (w.strip) |s| {
                     if (!s.shrink(w.from)) {
                         w.need = s.need(w.from);
@@ -129,7 +133,11 @@ const Local = struct {
     }
     fn pause(ctx: *anyopaque, on: bool) void {
         const r = get(ctx);
-        if (!on) r.alone.store(true, .release);
+        if (!on) {
+            r.alone.store(true, .release);
+            // From here on nothing is kept that isn't in use.
+            for (r.workers) |*w| w.scratch.most = 0;
+        }
         r.paused.store(on, .release);
     }
     fn close(ctx: *anyopaque) void {
@@ -215,7 +223,7 @@ pub fn open(ctx: ?*anyopaque, lease: C.Lease, source: C.Source, plan: C.ReadPlan
         }
     }
     r.workers = try a.alloc(Worker, workers);
-    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator) };
+    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, r.share / 8) };
     return .{ .ctx = r, .vtable = &.{
         .segment = Local.segment,
         .nextTile = Local.next,

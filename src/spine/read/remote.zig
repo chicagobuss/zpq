@@ -118,6 +118,8 @@ const Remote = struct {
     /// stay. Only a request that ran out of memory says nothing about the data.
     fn goOnAlone(r: *Remote) void {
         r.mode = .alone;
+        // From here on nothing is kept that isn't in use.
+        for (r.workers) |*w| w.scratch.most = 0;
         for (r.pieces) |*p| if (p.state == .failed and p.err.? == error.OutOfMemory) r.drop(p, .waiting);
     }
     fn running(r: *const Remote) bool {
@@ -305,7 +307,7 @@ const Remote = struct {
             r.giveBack(p);
             p.state = .here; // nothing was handed out, so it can be decoded again
             if (err != error.OutOfMemory or r.mode != .alone) return err;
-            w.scratch.clear();
+            w.scratch.release();
             if (r.dropOthers(p)) return null;
             if (p.strip) |s| {
                 if (s.shrink(w.from)) return null;
@@ -336,14 +338,17 @@ const Remote = struct {
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
         if (r.mode == .paused) {
-            w.scratch.clear();
+            w.scratch.release();
             r.takeBack(w);
             w.n = null;
             return true;
         }
         if (w.lent) return error.UnreleasedTile;
         w.n = null;
-        if (n >= r.pieces.len or r.mode == .closed) return false;
+        if (n >= r.pieces.len or r.mode == .closed) {
+            w.scratch.release();
+            return false;
+        }
         if (row > r.pieces[n].group.segment.rows) return error.BadCursor;
         w.n = n;
         w.from = @intCast(row);
@@ -506,7 +511,8 @@ pub fn open(
     r.pieces = pieces.items;
     try join(r);
     r.workers = try a.alloc(Worker, workers);
-    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator) };
+    const kept = lease.bytes / 16 / @max(1, workers);
+    for (r.workers) |*w| w.* = .{ .scratch = .init(lease.allocator, kept) };
     return .{ .ctx = r, .vtable = &.{
         .segment = Remote.segment,
         .nextTile = Remote.next,

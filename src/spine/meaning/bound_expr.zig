@@ -119,6 +119,31 @@ pub const BoundExpr = union(enum) {
         };
     }
 
+    /// True iff any non-cast sub-expression reads a `FLOAT` (`f32`) column (matching `ast.Expr.involvesFloat`).
+    pub fn involvesFloat(self: BoundExpr) bool {
+        return switch (self) {
+            .literal => false,
+            .col => |col| col.meaning == .float and col.meaning.float == .f32,
+            .call => |cl| blk: {
+                if (eval_table.isCastRule(cl.bound)) break :blk false;
+                for (cl.args) |arg| if (arg.involvesFloat()) break :blk true;
+                break :blk false;
+            },
+            .case_ => |cs| blk: {
+                for (cs.whens) |w| if (w.then) |th| if (th.involvesFloat()) break :blk true;
+                if (cs.else_) |el| if (el.involvesFloat()) break :blk true;
+                break :blk false;
+            },
+            .coalesce => |co| for (co.args) |arg| {
+                if (arg.involvesFloat()) break true;
+            } else false,
+            .least_greatest => |lg| for (lg.args) |arg| {
+                if (arg.involvesFloat()) break true;
+            } else false,
+            .legacy => |leg| leg.expr.involvesFloat(),
+        };
+    }
+
     /// True iff no `.legacy` fallback node or non-tile `CASE WHEN` filter exists anywhere in this tree.
     pub fn isNative(self: BoundExpr, read_meanings: []const c.Meaning) bool {
         return switch (self) {
@@ -344,10 +369,138 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 }
                 return bindAtan2(ctx, syn, call.args, depth);
             }
+            if (parseCastTarget(call.name)) |ct| {
+                return bindCastCall(ctx, syn, ct.kind, ct.lenient, call.args, depth);
+            }
             return ctx.legacy(syn, depth);
         },
-        .cast_text => return ctx.legacy(syn, depth),
+        .cast_text => |inner| return bindCastTextNode(ctx, syn, inner, false, depth),
     }
+}
+
+const CastKind = enum { i8, i16, i32, i64, double, dec, text, date, timestamp, bool_ };
+
+fn parseCastTarget(name: []const u8) ?struct { kind: CastKind, lenient: bool } {
+    const lenient = name.len > 4 and std.ascii.eqlIgnoreCase(name[0..4], "try_");
+    const rest = if (lenient) name[4..] else name;
+    if (std.ascii.eqlIgnoreCase(rest, "cast$tinyint")) return .{ .kind = .i8, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$smallint")) return .{ .kind = .i16, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$integer")) return .{ .kind = .i32, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$bigint")) return .{ .kind = .i64, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$double")) return .{ .kind = .double, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$decimal")) return .{ .kind = .dec, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$varchar")) return .{ .kind = .text, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$date")) return .{ .kind = .date, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$timestamp")) return .{ .kind = .timestamp, .lenient = lenient };
+    if (std.ascii.eqlIgnoreCase(rest, "cast$boolean")) return .{ .kind = .bool_, .lenient = lenient };
+    return null;
+}
+
+fn bindCastTextNode(
+    ctx: BindCtx,
+    syn: syntax.Expr,
+    raw_arg: *const syntax.Expr,
+    lenient: bool,
+    depth: u32,
+) anyerror!BoundExpr {
+    const child = try bindNode(ctx, raw_arg.*, depth + 1);
+    const h = try ctx.checkHeight(child.depth());
+    if (child.meaning() == .null_only) {
+        return .{ .literal = .{ .meaning = .text, .val = .null_const, .depth = h } };
+    }
+    const bare_col = child == .col;
+    if (!bare_col and child.involvesFloat()) return ctx.legacy(syn, depth);
+    if (eval_table.bindFuncWith(.cast_text, &.{child.operand()}, .{ .cast_text = .{ .lenient = lenient, .bare_col = bare_col } })) |bound| {
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = child;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+    }
+    return ctx.legacy(syn, depth);
+}
+
+fn bindCastCall(
+    ctx: BindCtx,
+    syn: syntax.Expr,
+    kind: CastKind,
+    lenient: bool,
+    raw_args: []const *const syntax.Expr,
+    depth: u32,
+) anyerror!BoundExpr {
+    if (kind == .dec) {
+        if (raw_args.len != 3) return ctx.legacy(syn, depth);
+        const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+        const p_node = try bindNode(ctx, raw_args[1].*, depth + 1);
+        const sc_node = try bindNode(ctx, raw_args[2].*, depth + 1);
+        if (p_node != .literal or p_node.literal.int_lit == null) return ctx.legacy(syn, depth);
+        if (sc_node != .literal or sc_node.literal.int_lit == null) return ctx.legacy(syn, depth);
+        const p_i = p_node.literal.int_lit.?;
+        const sc_i = sc_node.literal.int_lit.?;
+        if (p_i < 1 or p_i > ast.Dec.max_precision or sc_i < 0 or sc_i > p_i) return ctx.legacy(syn, depth);
+        const dec: ast.Dec = .{ .precision = @intCast(p_i), .scale = @intCast(sc_i) };
+        const deepest = @max(child.depth(), @max(p_node.depth(), sc_node.depth()));
+        const h = try ctx.checkHeight(deepest);
+        if (child.meaning() == .null_only) {
+            return .{ .literal = .{
+                .meaning = .{ .decimal = .{ .precision = dec.precision, .scale = @intCast(dec.scale) } },
+                .val = .null_const,
+                .depth = h,
+            } };
+        }
+        if (eval_table.bindFuncWith(.cast_dec, &.{child.operand()}, .{ .cast_dec = .{ .dec = dec, .lenient = lenient } })) |bound| {
+            const ptr = try ctx.arena.create(BoundExpr);
+            ptr.* = child;
+            const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+            return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+        }
+        return ctx.legacy(syn, depth);
+    }
+
+    if (raw_args.len != 1) return ctx.legacy(syn, depth);
+    if (kind == .text) return bindCastTextNode(ctx, syn, raw_args[0], lenient, depth);
+
+    // String-literal temporal casts (`DATE '...'`, `TIMESTAMP '...'`) stay on `.legacy` until Step D moves `parseMoment`.
+    if ((kind == .date or kind == .timestamp) and raw_args[0].* == .string) {
+        return ctx.legacy(syn, depth);
+    }
+
+    const child = try bindNode(ctx, raw_args[0].*, depth + 1);
+    const h = try ctx.checkHeight(child.depth());
+
+    if (child.meaning() == .null_only) {
+        const null_m: c.Meaning = switch (kind) {
+            .i8 => c.Meaning.int8,
+            .i16 => c.Meaning.int16,
+            .i32 => c.Meaning.int32,
+            .i64 => c.Meaning.int64,
+            .double => c.Meaning.float64,
+            .date => .date,
+            .timestamp => .{ .timestamp = .{ .unit = .micros, .utc = false } },
+            .bool_ => .boolean,
+            .dec, .text => unreachable,
+        };
+        return .{ .literal = .{ .meaning = null_m, .val = .null_const, .depth = h } };
+    }
+
+    const bound_opt: ?eval_table.BoundRule = switch (kind) {
+        .i8 => eval_table.bindCastInt(child.operand(), .i8, lenient),
+        .i16 => eval_table.bindCastInt(child.operand(), .i16, lenient),
+        .i32 => eval_table.bindCastInt(child.operand(), .i32, lenient),
+        .i64 => eval_table.bindCastInt(child.operand(), .i64, lenient),
+        .double => eval_table.bindFuncWith(.cast_double, &.{child.operand()}, .{ .cast_double = .{ .lenient = lenient } }),
+        .date => eval_table.bindCastTemporal(child.operand(), true, lenient),
+        .timestamp => eval_table.bindCastTemporal(child.operand(), false, lenient),
+        .bool_ => eval_table.bindFunc(.cast_bool, &.{child.operand()}),
+        .dec, .text => unreachable,
+    };
+
+    if (bound_opt) |bound| {
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = child;
+        const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
+        return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
+    }
+    return ctx.legacy(syn, depth);
 }
 
 const MultiKind = enum { coalesce, least, greatest };

@@ -3005,14 +3005,10 @@ test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision
     , .{});
     const proj = b.relations[1].does.rows.project.?;
 
-    // First 8 and last 2 are 100% native; indices 8,9 wrap a `.legacy` CAST leaf inside native CASE/COALESCE.
-    for (0..8) |i| try t.expect(p.of(proj[i]).does.value.isNative(p.of(proj[i]).read_meanings));
-    try t.expect(!p.of(proj[8]).does.value.isNative(p.of(proj[8]).read_meanings));
+    // All 12 projections (including UINT64 -> DECIMAL(38, 0) CAST inside CASE/COALESCE) are 100% native.
+    for (0..12) |i| try t.expect(p.of(proj[i]).does.value.isNative(p.of(proj[i]).read_meanings));
     try t.expect(p.of(proj[8]).does.value == .case_);
-    try t.expect(!p.of(proj[9]).does.value.isNative(p.of(proj[9]).read_meanings));
     try t.expect(p.of(proj[9]).does.value == .coalesce);
-    try t.expect(p.of(proj[10]).does.value.isNative(p.of(proj[10]).read_meanings));
-    try t.expect(p.of(proj[11]).does.value.isNative(p.of(proj[11]).read_meanings));
 
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 9, .scale = 2 } }, p.of(proj[0]).field.meaning);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 5, .scale = 2 } }, p.of(proj[1]).field.meaning);
@@ -3472,22 +3468,22 @@ test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
     const opened = struct {
         fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
             return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = &.{
-                .{ .name = "i", .meaning = C.Meaning.int32, .nullable = true },
+                .{ .name = "s", .meaning = .text, .nullable = true },
             } };
         }
     };
     var p: Programs = .{ .arena = aa, .parse = parse };
-    const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN i >= 0 THEN CAST(i AS BIGINT) ELSE 0 END AS z FROM t", .{});
+    const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN s IS NOT NULL THEN strlen(s) ELSE 0 END AS z FROM t", .{});
     const pid = b.relations[1].does.rows.project.?[0];
     try t.expect(!p.of(pid).does.value.isNative(p.of(pid).read_meanings));
 
-    const dict_vals = [_]i64{1};
+    const dict_vals = [_]C.Text{"a"};
     var codes: [129]u32 = @splat(0);
     // Unused trailing codes past tile.len = 65 carry out-of-range indices; keep is absent so `taken` has 2 words.
     for (codes[65..]) |*cd| cd.* = std.math.maxInt(u32);
     const tile: C.Tile = .{
         .len = 65,
-        .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &dict_vals }, .codes = &codes } } }},
+        .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict_vals }, .codes = &codes } } }},
     };
     const out = try p.evaluator().eval(pid, tile, scratch);
     for (0..65) |row| try t.expectEqual(@as(i64, 1), rows_mod.value(out, row).?.int);
@@ -3876,12 +3872,19 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         try checkBorder(aa, parse, sr, coal_deep, error.ExpressionTooDeep);
     }
 
-    // 5. Native expression (`a + 1 + ...`) inside `.legacy` outer call (`CAST(... AS VARCHAR)`):
-    //    30 adds inside CAST (height 32) answers; 31 adds inside CAST (height 33) refuses.
+    // 5. Native expression (`a + 1 + ...`) inside `.legacy` outer call (`upper(CAST(... AS VARCHAR))`):
+    //    29 adds inside CAST+upper (height 32) answers; 30 adds (height 33) refuses.
+    //    Also pin native `CAST(a + 1 + ... AS VARCHAR)` directly (30 ok / 31 refused).
     {
         var inner: std.ArrayList(u8) = .empty;
         try inner.appendSlice(aa, "a");
-        for (0..30) |_| try inner.appendSlice(aa, " + 1");
+        for (0..29) |_| try inner.appendSlice(aa, " + 1");
+        const ok_leg = try std.fmt.allocPrint(aa, "upper(CAST({s} AS VARCHAR))", .{inner.items});
+        try checkBorder(aa, parse, sr, ok_leg, null);
+        try inner.appendSlice(aa, " + 1");
+        const bad_leg = try std.fmt.allocPrint(aa, "upper(CAST({s} AS VARCHAR))", .{inner.items});
+        try checkBorder(aa, parse, sr, bad_leg, error.ExpressionTooDeep);
+
         const ok_cast = try std.fmt.allocPrint(aa, "CAST({s} AS VARCHAR)", .{inner.items});
         try checkBorder(aa, parse, sr, ok_cast, null);
         try inner.appendSlice(aa, " + 1");
@@ -4668,5 +4671,298 @@ test "spine types: DECIMAL modulo follows result type on zero divisor (exact rai
         const got = rows_mod.value(col, 0).?.double;
         try t.expect(std.math.isNan(got));
         try t.expect(std.math.signbit(got));
+    }
+}
+
+test "spine types: Step C native CAST and TRY_CAST parity across all targets, UINT64, INT96, dict NULLs, and OOM" {
+    const t = std.testing;
+    const expr_eval = @import("../core/expr/eval.zig");
+    const expr_parser = @import("../core/expr/parser.zig");
+    const Lower = @import("../core/expr/sql_lower.zig").Lower;
+    const admit_mod = @import("meaning/admit.zig");
+    const resolver_mod = @import("../core/resolver.zig");
+    const filter_eval = @import("../core/filter/eval.zig");
+    const rows_mod = @import("work/rows.zig");
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const fields: C.Schema = &.{
+        .{ .name = "i32_v", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "i64_v", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "u64_v", .meaning = C.Meaning.uint64, .nullable = true },
+        .{ .name = "f4_v", .meaning = C.Meaning.float32, .nullable = true },
+        .{ .name = "f8_v", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+        .{ .name = "d20", .meaning = .{ .decimal = .{ .precision = 20, .scale = 3 } }, .nullable = true },
+        .{ .name = "b_v", .meaning = .boolean, .nullable = true },
+        .{ .name = "s_v", .meaning = .text, .nullable = true },
+        .{ .name = "blob_v", .meaning = .{ .binary = .{} }, .nullable = true },
+        .{ .name = "uuid_v", .meaning = .uuid, .nullable = true },
+        .{ .name = "dt_v", .meaning = .date, .nullable = true },
+        .{ .name = "ts_ms", .meaning = .{ .timestamp = .{ .unit = .millis, .utc = false } }, .nullable = true },
+        .{ .name = "ts_us", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+        .{ .name = "ts_ns", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = false } }, .nullable = true },
+        .{ .name = "ts_ns_utc", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } }, .nullable = true },
+        .{ .name = "tm_us", .meaning = .{ .time = .{ .unit = .micros, .utc = false } }, .nullable = true },
+        .{ .name = "i96_v", .meaning = .int96, .nullable = true },
+    };
+    const opened = struct {
+        fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !C.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = fields };
+        }
+    };
+
+    const big_u64: i128 = @as(i128, std.math.maxInt(u64)); // 18446744073709551615 > maxInt(i64)
+    const uuid_bytes: []const u8 = &.{ 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe };
+    const blob_bytes: []const u8 = &.{ 'A', 0x00, 0xff, 'z' };
+    const i96_ok: i128 = @as(i128, 1_700_000_000) * std.time.ns_per_s + 123_456_789;
+    const i96_oob: i128 = @as(i128, std.math.maxInt(i64)) * std.time.ns_per_us + std.time.ns_per_us;
+
+    const tile_all = [_]C.Column{
+        .{ .data = .{ .int = &.{ 42, 300, -129, 0 } } }, // i32_v
+        .{ .data = .{ .int = &.{ -123456, 70000, 0, 1 } } }, // i64_v
+        .{ .data = .{ .wide = &.{ big_u64, 42, 0, big_u64 } } }, // u64_v
+        .{ .data = .{ .double = &.{ 2.5, 3.5, -1.25, std.math.nan(f64) } } }, // f4_v
+        .{ .data = .{ .double = &.{ 2.5, 3.5, 1e30, std.math.nan(f64) } } }, // f8_v
+        .{ .data = .{ .int = &.{ -1255, 250, 99999999, 0 } } }, // d9 (-12.55, 2.50, ...)
+        .{ .data = .{ .wide = &.{ -12550, 4500, 999999999999, 0 } } }, // d20 (-12.550, 4.500, ...)
+        .{ .data = .{ .boolean = &.{ true, false, true, false } } }, // b_v
+        .{ .data = .{ .bytes = &.{ "  +42 ", "-12.5", "not_a_num", "999" } } }, // s_v
+        .{ .data = .{ .bytes = &.{ blob_bytes, "hi", "", blob_bytes } } }, // blob_v
+        .{ .data = .{ .bytes = &.{ uuid_bytes, uuid_bytes, uuid_bytes, uuid_bytes } } }, // uuid_v
+        .{ .data = .{ .int = &.{ 19723, std.math.maxInt(i32), -std.math.maxInt(i32), 0 } } }, // dt_v
+        .{ .data = .{ .int = &.{ 1_700_000_000_123, std.math.maxInt(i64) - 1, 0, -500 } } }, // ts_ms
+        .{ .data = .{ .int = &.{ 1_700_000_000_123_456, std.math.maxInt(i64), 0, -1 } } }, // ts_us
+        .{ .data = .{ .int = &.{ 1_700_000_000_123_456_789, 500, -500, 0 } } }, // ts_ns
+        .{ .data = .{ .int = &.{ 1_700_000_000_123_456_789, -1, 0, 86_400_000_000_000 } } }, // ts_ns_utc
+        .{ .data = .{ .int = &.{ 3_661_000_500, 0, 123, 456 } } }, // tm_us
+        .{ .data = .{ .wide = &.{ i96_ok, i96_oob, 0, i96_ok } } }, // i96_v
+    };
+    const keep_row0 = [_]u64{0b0001};
+
+    var leg_i32 = [_]i32{42};
+    var leg_i64 = [_]i64{-123456};
+    var leg_u64 = [_]i64{@bitCast(@as(u64, std.math.maxInt(u64)))};
+    var leg_f4 = [_]f32{2.5};
+    var leg_f8 = [_]f64{2.5};
+    var leg_d9 = [_]i128{-1255};
+    var leg_d20 = [_]i128{-12550};
+    var leg_b = [_]bool{true};
+    var leg_s = [_][]const u8{"  +42 "};
+    var leg_blob = [_][]const u8{blob_bytes};
+    var leg_uuid = [_][]const u8{uuid_bytes};
+    var leg_dt = [_]i32{19723};
+    var leg_ts_ms = [_]i64{1_700_000_000_123};
+    var leg_ts_us = [_]i64{1_700_000_000_123_456};
+    var leg_ts_ns = [_]i64{1_700_000_000_123_456_789};
+    var leg_ts_ns_utc = [_]i64{1_700_000_000_123_456_789};
+    var leg_tm_us = [_]i64{3_661_000_500};
+    var leg_i96 = [_]i128{i96_ok};
+    var legacy_cols = [_]filter_eval.Batch.Column{
+        .{ .i32 = .{ .values = &leg_i32 } },
+        .{ .i64 = .{ .values = &leg_i64 } },
+        .{ .i64 = .{ .values = &leg_u64 } },
+        .{ .f32 = .{ .values = &leg_f4 } },
+        .{ .f64 = .{ .values = &leg_f8 } },
+        .{ .i128 = .{ .values = &leg_d9 } },
+        .{ .i128 = .{ .values = &leg_d20 } },
+        .{ .boolean = .{ .values = &leg_b } },
+        .{ .string = .{ .values = &leg_s } },
+        .{ .string = .{ .values = &leg_blob } },
+        .{ .string = .{ .values = &leg_uuid } },
+        .{ .i32 = .{ .values = &leg_dt } },
+        .{ .i64 = .{ .values = &leg_ts_ms } },
+        .{ .i64 = .{ .values = &leg_ts_us } },
+        .{ .i64 = .{ .values = &leg_ts_ns } },
+        .{ .i64 = .{ .values = &leg_ts_ns_utc } },
+        .{ .i64 = .{ .values = &leg_tm_us } },
+        .{ .i128 = .{ .values = &leg_i96 } },
+    };
+    var lookup: [fields.len]?usize = undefined;
+    for (&lookup, 0..) |*slot, idx| slot.* = idx;
+    const legacy_batch: filter_eval.Batch = .{ .cols = &legacy_cols, .num_rows = 1 };
+    const sr = resolver_mod.SchemaResolver.init(fields);
+
+    const cases = [_][]const u8{
+        "CAST(i32_v AS TINYINT)",
+        "CAST(i32_v AS SMALLINT)",
+        "CAST(i32_v AS INTEGER)",
+        "CAST(i32_v AS BIGINT)",
+        "CAST(i32_v AS DOUBLE)",
+        "CAST(i32_v AS DECIMAL(10, 2))",
+        "CAST(i32_v AS DECIMAL(22, 3))",
+        "CAST(i32_v AS VARCHAR)",
+        "CAST(i64_v AS INTEGER)",
+        "CAST(i64_v AS DECIMAL(20, 2))",
+        "CAST(i64_v AS VARCHAR)",
+        "CAST(u64_v AS DECIMAL(20, 0))",
+        "CAST(u64_v AS DECIMAL(22, 2))",
+        "TRY_CAST(u64_v AS DECIMAL(10, 0))",
+        "CAST(f4_v AS INTEGER)",
+        "CAST(f4_v AS DOUBLE)",
+        "CAST(f4_v AS DECIMAL(10, 2))",
+        "CAST(f4_v AS VARCHAR)",
+        "CAST(f8_v AS TINYINT)",
+        "CAST(f8_v AS BIGINT)",
+        "CAST(f8_v AS DECIMAL(10, 2))",
+        "CAST(f8_v AS DECIMAL(25, 4))",
+        "CAST(f8_v AS VARCHAR)",
+        "CAST(d9 AS TINYINT)",
+        "CAST(d9 AS BIGINT)",
+        "CAST(d9 AS DOUBLE)",
+        "CAST(d9 AS DECIMAL(10, 1))",
+        "CAST(d9 AS DECIMAL(22, 4))",
+        "CAST(d9 AS VARCHAR)",
+        "CAST(d20 AS INTEGER)",
+        "CAST(d20 AS DOUBLE)",
+        "CAST(d20 AS DECIMAL(10, 1))",
+        "CAST(d20 AS DECIMAL(24, 5))",
+        "CAST(d20 AS VARCHAR)",
+        "CAST(b_v AS BOOLEAN)",
+        "CAST(b_v AS VARCHAR)",
+        "CAST(s_v AS TINYINT)",
+        "CAST(s_v AS BIGINT)",
+        "CAST(s_v AS DOUBLE)",
+        "CAST(s_v AS VARCHAR)",
+        "TRY_CAST(s_v AS INTEGER)",
+        "TRY_CAST(s_v AS DOUBLE)",
+        "CAST(blob_v AS VARCHAR)",
+        "CAST(uuid_v AS VARCHAR)",
+        "CAST(dt_v AS DATE)",
+        "CAST(dt_v AS TIMESTAMP)",
+        "CAST(dt_v AS VARCHAR)",
+        "CAST(ts_ms AS DATE)",
+        "CAST(ts_ms AS TIMESTAMP)",
+        "CAST(ts_ms AS VARCHAR)",
+        "CAST(ts_us AS DATE)",
+        "CAST(ts_us AS TIMESTAMP)",
+        "CAST(ts_us AS VARCHAR)",
+        "CAST(ts_ns AS DATE)",
+        "CAST(ts_ns AS TIMESTAMP)",
+        "CAST(ts_ns AS VARCHAR)",
+        "CAST(ts_ns_utc AS DATE)",
+        "CAST(ts_ns_utc AS VARCHAR)",
+        "CAST(tm_us AS VARCHAR)",
+        "CAST(i96_v AS DATE)",
+        "CAST(i96_v AS TIMESTAMP)",
+        "CAST(i96_v AS VARCHAR)",
+        "CAST(NULL AS TINYINT)",
+        "CAST(NULL AS DOUBLE)",
+        "CAST(NULL AS DECIMAL(10, 2))",
+        "CAST(NULL AS DATE)",
+        "CAST(NULL AS TIMESTAMP)",
+        "CAST(NULL AS BOOLEAN)",
+        "CAST(NULL AS VARCHAR)",
+        "CAST(CAST(f4_v AS DOUBLE) AS VARCHAR)",
+    };
+
+    for (cases) |expr_sql| {
+        errdefer std.debug.print("Step C cast parity failed for: {s}\n", .{expr_sql});
+        const sql = try std.fmt.allocPrint(aa, "SELECT {s} AS r FROM t", .{expr_sql});
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
+        const pid = b.relations[1].does.rows.project.?[0];
+        try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+
+        const scan_cols = b.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_row0, .columns = tile_cols }, scratch);
+
+        const root = try admit_mod.parseOne(aa, parse, sql, .{});
+        const col_node = root.u.select.result_columns.items[0];
+        const expr_node = if (col_node.*.kind == lp.LP_RESULT_COLUMN) col_node.*.u.result_column.expr else col_node;
+        var lower: Lower = .{ .arena = aa, .lp_arena = parse };
+        const leg_ast = try expr_parser.bindSyntaxWith(aa, try lower.expression(expr_node, 0), sr.resolver(), .sql, null);
+        try t.expectEqual(try leg_ast.meaning(), p.of(pid).field.meaning);
+        const lcol = try expr_eval.evalGroupKeyExpr(aa, &legacy_batch, &lookup, leg_ast);
+
+        const sv = rows_mod.value(scol, 0);
+        const l_null = switch (lcol) {
+            inline else => |flat| flat.def_levels != null and flat.def_levels.?[0] < flat.max_def,
+        };
+        if (l_null) {
+            try t.expectEqual(@as(?rows_mod.Value, null), sv);
+        } else switch (lcol) {
+            .i64 => |fl| if (sv.? == .boolean)
+                try t.expectEqual(fl.values[0] != 0, sv.?.boolean)
+            else
+                try t.expectEqual(fl.values[0], sv.?.int),
+            .i32 => |fl| try t.expectEqual(@as(i64, fl.values[0]), sv.?.int),
+            .i128 => |fl| if (sv.? == .int)
+                try t.expectEqual(@as(i128, sv.?.int), fl.values[0])
+            else
+                try t.expectEqual(fl.values[0], sv.?.wide),
+            .f64 => |fl| try t.expectEqual(@as(u64, @bitCast(fl.values[0])), @as(u64, @bitCast(sv.?.double))),
+            .string => |fl| try t.expectEqualStrings(fl.values[0], sv.?.bytes),
+            else => return error.TestUnexpectedResult,
+        }
+    }
+
+    // Bind-time refusals preserved identically (FLOAT expression -> VARCHAR, TIMESTAMPTZ_NS -> TIMESTAMP, UINT64 -> BIGINT).
+    for ([_][]const u8{
+        "SELECT CAST(f4_v + 1 AS VARCHAR) AS r FROM t",
+        "SELECT CAST(ts_ns_utc AS TIMESTAMP) AS r FROM t",
+        "SELECT CAST(s_v AS DECIMAL(9, 2)) AS r FROM t",
+    }) |bad_sql| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.TypeMismatch, bind.bind(aa, &p, .{ .describe = opened.describe }, bad_sql, .{}));
+    }
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(error.Unsigned64Operand, bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CAST(u64_v AS BIGINT) AS r FROM t", .{}));
+    }
+
+    // Row-level errors for CAST vs NULL for TRY_CAST on row 1/2/3, including INT96 out-of-range and text parse failures.
+    const fault_cases = [_]struct { cast_sql: []const u8, try_sql: []const u8, row: usize, err: anyerror }{
+        .{ .cast_sql = "SELECT CAST(i32_v AS TINYINT) AS r FROM t", .try_sql = "SELECT TRY_CAST(i32_v AS TINYINT) AS r FROM t", .row = 1, .err = error.ConversionOutOfRange },
+        .{ .cast_sql = "SELECT CAST(s_v AS TINYINT) AS r FROM t", .try_sql = "SELECT TRY_CAST(s_v AS TINYINT) AS r FROM t", .row = 2, .err = error.ConversionInvalid },
+        .{ .cast_sql = "SELECT CAST(s_v AS DOUBLE) AS r FROM t", .try_sql = "SELECT TRY_CAST(s_v AS DOUBLE) AS r FROM t", .row = 2, .err = error.ConversionInvalid },
+        .{ .cast_sql = "SELECT CAST(i96_v AS TIMESTAMP) AS r FROM t", .try_sql = "SELECT TRY_CAST(i96_v AS TIMESTAMP) AS r FROM t", .row = 1, .err = error.Int96CastTimestampOutOfRange },
+        .{ .cast_sql = "SELECT CAST(i96_v AS VARCHAR) AS r FROM t", .try_sql = "SELECT TRY_CAST(i96_v AS VARCHAR) AS r FROM t", .row = 1, .err = error.Int96CastVarcharOutOfRange },
+    };
+    const keep_all = [_]u64{0b1111};
+    for (fault_cases) |fc| {
+        var pc: Programs = .{ .arena = aa, .parse = parse };
+        const bc = try bind.bind(aa, &pc, .{ .describe = opened.describe }, fc.cast_sql, .{});
+        const pid_c = bc.relations[1].does.rows.project.?[0];
+        const sc_c = bc.relations[0].does.source.columns;
+        const tc_c = try aa.alloc(C.Column, sc_c.len);
+        for (sc_c, tc_c) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        try t.expectError(fc.err, pc.evaluator().eval(pid_c, .{ .len = 4, .keep = &keep_all, .columns = tc_c }, scratch));
+        const fail = (try pc.firstFailure(pid_c, .{ .len = 4, .keep = &keep_all, .columns = tc_c }, scratch)).?;
+        try t.expectEqual(fc.row, fail.row);
+        try t.expectEqual(fc.err, fail.err);
+
+        var pt: Programs = .{ .arena = aa, .parse = parse };
+        const bt = try bind.bind(aa, &pt, .{ .describe = opened.describe }, fc.try_sql, .{});
+        const pid_t = bt.relations[1].does.rows.project.?[0];
+        const sc_t = bt.relations[0].does.source.columns;
+        const tc_t = try aa.alloc(C.Column, sc_t.len);
+        for (sc_t, tc_t) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        const tcol = try pt.evaluator().eval(pid_t, .{ .len = 4, .keep = &keep_all, .columns = tc_t }, scratch);
+        try t.expect(rows_mod.value(tcol, 0) != null);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(tcol, fc.row));
+    }
+
+    // TRY_CAST(text AS DOUBLE) must propagate OutOfMemory from inside the kernel rather than returning NULL.
+    {
+        var pt: Programs = .{ .arena = aa, .parse = parse };
+        const bt = try bind.bind(aa, &pt, .{ .describe = opened.describe }, "SELECT TRY_CAST(s_v AS DOUBLE) AS r FROM t", .{});
+        const pid_t = bt.relations[1].does.rows.project.?[0];
+        var failing = std.testing.FailingAllocator.init(aa, .{ .fail_index = 3 });
+        const sc_t = bt.relations[0].does.source.columns;
+        const tc_t = try aa.alloc(C.Column, sc_t.len);
+        for (sc_t, tc_t) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        try t.expectError(error.OutOfMemory, pt.evaluator().eval(
+            pid_t,
+            .{ .len = 4, .keep = &keep_row0, .columns = tc_t },
+            .{ .allocator = failing.allocator(), .bytes = 1024 },
+        ));
     }
 }

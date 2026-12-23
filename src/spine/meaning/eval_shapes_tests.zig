@@ -561,17 +561,20 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\  CASE WHEN b THEN x ELSE -x END AS neg_branch,
         \\  CASE WHEN x > 5 THEN TRUE ELSE b END AS bool_case,
         \\  COALESCE(w, x) AS coal_wide,
-        \\  CASE WHEN x >= 0 THEN CAST(x AS BIGINT) ELSE 0 END AS legacy_arm,
+        \\  CASE WHEN x >= 0 THEN CAST(x AS BIGINT) ELSE 0 END AS cast_arm,
         \\  ABS(x - 10) AS abs_x,
         \\  ROUND(d, 1) AS round_d,
         \\  SIGN(d) AS sign_d,
         \\  SQRT(y) AS sqrt_y,
-        \\  ATAN2(x, y) AS atan2_xy
+        \\  ATAN2(x, y) AS atan2_xy,
+        \\  TRY_CAST(s AS INTEGER) AS try_s,
+        \\  CAST(b AS VARCHAR) AS b_str,
+        \\  CASE WHEN x >= 0 THEN strlen(s) ELSE 0 END AS legacy_arm
         \\FROM t
     , .{});
     const proj = bound.relations[1].does.rows.project.?;
     for (proj, 0..) |pid, idx| {
-        if (idx == 8)
+        if (idx == 16)
             try t.expect(!programs.of(pid).does.value.isNative(programs.of(pid).read_meanings))
         else
             try t.expect(programs.of(pid).does.value.isNative(programs.of(pid).read_meanings));
@@ -667,6 +670,12 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
                                 }).atan2(@as(f64, @floatFromInt(xv.?.int)), @as(f64, @floatFromInt(yv.?.int))) }
                             else
                                 null,
+                            14 => null, // `s` pool holds alphabetic strings -> TRY_CAST(s AS INTEGER) is NULL
+                            15 => if (bv) |b| .{ .bytes = if (b.boolean) "true" else "false" } else null,
+                            16 => if (xv != null and xv.?.int >= 0)
+                                (if (sv) |s| .{ .int = @intCast(s.bytes.len) } else null)
+                            else
+                                .{ .int = 0 },
                             else => unreachable,
                         };
                         try t.expect(sameValue(want, rows.value(out_col, lane)));

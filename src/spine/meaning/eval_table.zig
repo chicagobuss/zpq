@@ -14,7 +14,10 @@ const builtin = @import("builtin");
 const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const ast = @import("../../core/expr/ast.zig");
+const calendar = @import("../../core/expr/calendar.zig");
 const expr_eval = @import("../../core/expr/eval.zig");
+const text_cast = @import("../../core/expr/text_cast.zig");
+const text_format = @import("../../core/expr/text_format.zig");
 const eval_tile = @import("eval_tile.zig");
 
 pub const ExecMode = eval_tile.ExecMode;
@@ -34,6 +37,10 @@ pub const OpId = union(enum) {
     bin: ast.Op,
     /// Shared DECIMAL-to-DOUBLE binary op family (`DECIMAL op DOUBLE`, `DECIMAL / //`, overflowing `DECIMAL %`).
     dec_float_bin,
+    /// Shared CAST / TRY_CAST to signed integer widths (`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`).
+    cast_int,
+    /// Shared CAST / TRY_CAST between DATE, TIMESTAMP, and INT96 instants.
+    cast_temporal,
     func: ast.Func,
 
     pub fn eql(a: OpId, b: OpId) bool {
@@ -41,7 +48,7 @@ pub const OpId = union(enum) {
         return switch (a) {
             .unary => |v| v == b.unary,
             .bin => |v| v == b.bin,
-            .dec_float_bin => true,
+            .dec_float_bin, .cast_int, .cast_temporal => true,
             .func => |v| v == b.func,
         };
     }
@@ -53,6 +60,11 @@ pub const CallExtra = union(enum) {
     bin_op: ast.Op,
     round_digits: i32,
     math_fn: ast.MathFn,
+    cast_int: struct { target: ast.IntType, lenient: bool },
+    cast_double: struct { lenient: bool },
+    cast_dec: struct { dec: ast.Dec, lenient: bool },
+    cast_temporal: struct { to_date: bool, lenient: bool },
+    cast_text: struct { lenient: bool, bare_col: bool },
 };
 
 /// Metadata supplied to every rule's `bind` function.
@@ -374,7 +386,7 @@ pub fn runPureVec(comptime op: ast.Op, lhs: anytype, rhs: anytype, out: []f64) v
 // Single compile-time rule generator across arities 1, 2, and 3
 // ============================================================
 
-pub const FamilyTag = enum { int, double, wide, decimal };
+pub const FamilyTag = enum { int, double, wide, decimal, temporal, boolean, bytes };
 
 pub fn rule(
     comptime family_val: FamilyTag,
@@ -1555,6 +1567,459 @@ const Math2Family = struct {
     }
 };
 
+// ============================================================
+// CAST / TRY_CAST rules (int, double, decimal, temporal, bool, text)
+// ============================================================
+
+fn roundHalfEven(x: f64) f64 {
+    const t = @trunc(x);
+    if (@abs(x - t) != 0.5) return @round(x);
+    return if (@mod(t, 2) == 0) t else @round(x);
+}
+
+fn divRoundHalfAway(v: i128, d: i128) i128 {
+    const q = @divTrunc(v, d);
+    const r = @rem(v, d);
+    if (@as(u128, @abs(r)) * 2 < @as(u128, @intCast(d))) return q;
+    return if (v < 0) q - 1 else q + 1;
+}
+
+fn doubleToIntChecked(target: ast.IntType, x: f64) ?i64 {
+    if (!std.math.isFinite(x)) return null;
+    const r = roundHalfEven(x);
+    const low: f64 = @floatFromInt(target.minValue());
+    const high: f64 = @floatFromInt(target.maxValue() + 1);
+    if (!(r >= low and r < high)) return null;
+    return @intFromFloat(r);
+}
+
+const CastIntCtx = struct {
+    target: ast.IntType,
+    scale: u8 = 0,
+    is_dec: bool = false,
+    lenient: bool = false,
+};
+
+fn bindCastIntNum(comptime T: type) fn (Operand, CallExtra) ?BindResult(CastIntCtx) {
+    return struct {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(CastIntCtx) {
+            const ci = switch (extra) {
+                .cast_int => |v| v,
+                else => return null,
+            };
+            if (ci.target != .i8 and ci.target != .i16 and ci.target != .i32 and ci.target != .i64) return null;
+            if (!isPlainNum(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{
+                .meaning = meaningOfIntType(ci.target),
+                .ctx = .{
+                    .target = ci.target,
+                    .scale = if (a.meaning == .decimal) @intCast(a.meaning.decimal.scale) else 0,
+                    .is_dec = a.meaning == .decimal,
+                    .lenient = ci.lenient,
+                },
+            };
+        }
+    }.f;
+}
+
+fn castIntNumKernel(comptime T: type) fn (CastIntCtx, T) anyerror!?i64 {
+    return struct {
+        fn f(ctx: CastIntCtx, x: T) anyerror!?i64 {
+            if (T == f64) {
+                if (doubleToIntChecked(ctx.target, x)) |v| return v;
+                return if (ctx.lenient) null else error.ConversionOutOfRange;
+            }
+            const q: i128 = if (ctx.is_dec) divRoundHalfAway(x, ast.pow10(ctx.scale)) else x;
+            if (ctx.target.holds(q)) return @intCast(q);
+            return if (ctx.lenient) null else error.ConversionOutOfRange;
+        }
+    }.f;
+}
+
+fn bindCastIntText(a: Operand, extra: CallExtra) ?BindResult(CastIntCtx) {
+    const ci = switch (extra) {
+        .cast_int => |v| v,
+        else => return null,
+    };
+    if (ci.target != .i8 and ci.target != .i16 and ci.target != .i32 and ci.target != .i64) return null;
+    if (a.meaning != .text) return null;
+    return .{
+        .meaning = meaningOfIntType(ci.target),
+        .ctx = .{ .target = ci.target, .lenient = ci.lenient },
+    };
+}
+
+fn castIntTextKernel(ctx: CastIntCtx, s: c.Text) anyerror!?i64 {
+    if (text_cast.parseInt(s)) |v| {
+        if (ctx.target.holds(v)) return v;
+    }
+    return if (ctx.lenient) null else error.ConversionInvalid;
+}
+
+const CastDoubleCtx = struct {
+    scale: u8 = 0,
+    is_dec: bool = false,
+    lenient: bool = false,
+};
+
+fn bindCastDoubleNum(comptime T: type) fn (Operand, CallExtra) ?BindResult(CastDoubleCtx) {
+    return struct {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(CastDoubleCtx) {
+            const cd = switch (extra) {
+                .cast_double => |v| v,
+                else => return null,
+            };
+            if (!isPlainNum(a.meaning) or a.meaning.lane() != laneOf(T)) return null;
+            return .{
+                .meaning = c.Meaning.float64,
+                .ctx = .{
+                    .scale = if (a.meaning == .decimal) @intCast(a.meaning.decimal.scale) else 0,
+                    .is_dec = a.meaning == .decimal,
+                    .lenient = cd.lenient,
+                },
+            };
+        }
+    }.f;
+}
+
+fn castDoubleNumKernel(comptime T: type) fn (CastDoubleCtx, T) f64 {
+    return struct {
+        fn f(ctx: CastDoubleCtx, x: T) f64 {
+            return numToF64(T, x, ctx.is_dec, ctx.scale);
+        }
+    }.f;
+}
+
+fn bindCastDoubleText(a: Operand, extra: CallExtra) ?BindResult(CastDoubleCtx) {
+    const cd = switch (extra) {
+        .cast_double => |v| v,
+        else => return null,
+    };
+    if (a.meaning != .text) return null;
+    return .{
+        .meaning = c.Meaning.float64,
+        .ctx = .{ .lenient = cd.lenient },
+    };
+}
+
+fn castDoubleTextKernel(ctx: CastDoubleCtx, s: c.Text, scratch: std.mem.Allocator) anyerror!?f64 {
+    var digits: std.ArrayList(u8) = .empty;
+    defer digits.deinit(scratch);
+    // Pre-reserve so OutOfMemory propagates cleanly instead of collapsing into parse failure.
+    try digits.ensureTotalCapacity(scratch, s.len + 4);
+    if (text_cast.parseDouble(&digits, scratch, s)) |v| return v;
+    return if (ctx.lenient) null else error.ConversionInvalid;
+}
+
+const CastDecCtx = struct {
+    src_scale: u8,
+    dst_precision: u8,
+    dst_scale: u8,
+    lenient: bool,
+};
+
+fn bindCastDec(comptime In: type, comptime Out: type) fn (Operand, CallExtra) ?BindResult(CastDecCtx) {
+    return struct {
+        fn f(a: Operand, extra: CallExtra) ?BindResult(CastDecCtx) {
+            const cd = switch (extra) {
+                .cast_dec => |v| v,
+                else => return null,
+            };
+            const m = a.meaning;
+            // Unlike other operators, CAST(x AS DECIMAL(p, s)) accepts UINT64 (stored as exact non-negative i128 in `.wide`).
+            const ok = (m == .int or m == .float or m == .decimal) and m.lane() == laneOf(In);
+            if (!ok) return null;
+            const out_m: c.Meaning = .{ .decimal = .{ .precision = cd.dec.precision, .scale = @intCast(cd.dec.scale) } };
+            if (out_m.lane() != laneOf(Out)) return null;
+            return .{
+                .meaning = out_m,
+                .ctx = .{
+                    .src_scale = if (m == .decimal) @intCast(m.decimal.scale) else 0,
+                    .dst_precision = cd.dec.precision,
+                    .dst_scale = cd.dec.scale,
+                    .lenient = cd.lenient,
+                },
+            };
+        }
+    }.f;
+}
+
+fn castDecKernel(comptime In: type, comptime Out: type) fn (CastDecCtx, In) anyerror!?Out {
+    return struct {
+        fn f(ctx: CastDecCtx, x: In) anyerror!?Out {
+            if (In == f64) {
+                const factor = ast.double_powers_of_ten[ctx.dst_scale];
+                const bound = ast.double_powers_of_ten[ctx.dst_precision];
+                const scaled = @round(x * factor);
+                if (@abs(scaled) < bound) {
+                    const wide: i128 = @intFromFloat(scaled);
+                    return @intCast(wide);
+                }
+                return if (ctx.lenient) null else error.ConversionOutOfRange;
+            }
+            const raw: i128 = x;
+            const scaled: ?i128 = if (ctx.dst_scale >= ctx.src_scale)
+                std.math.mul(i128, raw, ast.pow10(ctx.dst_scale - ctx.src_scale)) catch null
+            else
+                divRoundHalfAway(raw, ast.pow10(ctx.src_scale - ctx.dst_scale));
+            const bound: u128 = @intCast(ast.pow10(ctx.dst_precision));
+            if (scaled != null and @abs(scaled.?) < bound) return @intCast(scaled.?);
+            return if (ctx.lenient) null else error.ConversionOutOfRange;
+        }
+    }.f;
+}
+
+const CastTemporalCtx = struct {
+    src_unit: ast.Temporal,
+    src_utc: bool,
+    to_date: bool,
+    lenient: bool,
+};
+
+fn temporalOfMeaning(m: c.Meaning) ?struct { unit: ast.Temporal, utc: bool } {
+    return switch (m) {
+        .date => .{ .unit = .date, .utc = false },
+        .timestamp => |cl| .{
+            .unit = switch (cl.unit) {
+                .millis => .ts_ms,
+                .micros => .ts_us,
+                .nanos => .ts_ns,
+            },
+            .utc = cl.utc,
+        },
+        .time => |cl| .{
+            .unit = switch (cl.unit) {
+                .millis => .time_ms,
+                .micros => .time_us,
+                .nanos => .time_ns,
+            },
+            .utc = cl.utc,
+        },
+        else => null,
+    };
+}
+
+fn bindCastTemporalI64(a: Operand, extra: CallExtra) ?BindResult(CastTemporalCtx) {
+    const ct = switch (extra) {
+        .cast_temporal => |v| v,
+        else => return null,
+    };
+    const tinfo = temporalOfMeaning(a.meaning) orelse return null;
+    if (tinfo.unit.isTimeOfDay()) return null;
+    // TIMESTAMPTZ_NS casts to DATE but not to TIMESTAMP.
+    if (!ct.to_date and tinfo.unit == .ts_ns and tinfo.utc) return null;
+    return .{
+        .meaning = if (ct.to_date) .date else .{ .timestamp = .{ .unit = .micros, .utc = false } },
+        .ctx = .{ .src_unit = tinfo.unit, .src_utc = tinfo.utc, .to_date = ct.to_date, .lenient = ct.lenient },
+    };
+}
+
+fn castTemporalI64Kernel(ctx: CastTemporalCtx, v: i64) anyerror!?i64 {
+    const ts_inf: i64 = std.math.maxInt(i64);
+    const date_inf: i64 = std.math.maxInt(i32);
+    const us_per_day: i64 = 86_400_000_000;
+    const ns_per_day: i64 = 86_400_000_000_000;
+    if (ctx.src_unit == .date) {
+        if (ctx.to_date) return v;
+        if (v == date_inf) return ts_inf;
+        if (v == -date_inf) return -ts_inf;
+        return std.math.mul(i64, v, us_per_day) catch
+            return if (ctx.lenient) null else error.ConversionOutOfRange;
+    }
+    if (v == ts_inf) return if (ctx.to_date) date_inf else ts_inf;
+    if (v == -ts_inf) return if (ctx.to_date) -date_inf else -ts_inf;
+    if (ctx.src_unit == .ts_ns and ctx.src_utc and ctx.to_date) return @divFloor(v, ns_per_day);
+    const us: i64 = switch (ctx.src_unit) {
+        .ts_us => v,
+        .ts_ms => std.math.mul(i64, v, 1000) catch
+            return if (ctx.lenient) null else error.ConversionOutOfRange,
+        .ts_ns => calendar.roundDivAway(v, 1000),
+        .date, .time_ms, .time_us, .time_ns => unreachable,
+    };
+    return if (ctx.to_date) @divFloor(us, us_per_day) else us;
+}
+
+const CastInt96Ctx = struct { to_date: bool, lenient: bool };
+
+fn bindCastTemporalInt96(a: Operand, extra: CallExtra) ?BindResult(CastInt96Ctx) {
+    const ct = switch (extra) {
+        .cast_temporal => |v| v,
+        else => return null,
+    };
+    if (a.meaning != .int96) return null;
+    return .{
+        .meaning = if (ct.to_date) .date else .{ .timestamp = .{ .unit = .micros, .utc = false } },
+        .ctx = .{ .to_date = ct.to_date, .lenient = ct.lenient },
+    };
+}
+
+fn castTemporalInt96Kernel(ctx: CastInt96Ctx, v: i128) anyerror!?i64 {
+    const ns_per_day: i128 = 86_400_000_000_000;
+    const inf: i128 = if (ctx.to_date) std.math.maxInt(i32) else std.math.maxInt(i64);
+    const ticks = if (ctx.to_date) @divFloor(v, ns_per_day) else @divFloor(v, std.time.ns_per_us);
+    if (ticks > -inf and ticks < inf) return @intCast(ticks);
+    if (ctx.lenient) return null;
+    return if (ctx.to_date) error.Int96CastDateOutOfRange else error.Int96CastTimestampOutOfRange;
+}
+
+fn bindCastBool(a: Operand) ?BindResult(void) {
+    if (a.meaning != .boolean) return null;
+    return .{ .meaning = .boolean, .ctx = {} };
+}
+
+fn castBoolKernel(_: void, v: bool) bool {
+    return v;
+}
+
+const CastTextI64Ctx = struct {
+    kind: enum { int, dec, date, ts, time },
+    unit: ast.Temporal = .date,
+    utc: bool = false,
+    scale: u8 = 0,
+};
+
+fn bindCastTextBool(a: Operand, extra: CallExtra) ?BindResult(void) {
+    if (extra != .cast_text) return null;
+    if (a.meaning != .boolean) return null;
+    return .{ .meaning = .text, .ctx = {} };
+}
+
+fn castTextBoolKernel(_: void, v: bool) c.Text {
+    return if (v) "true" else "false";
+}
+
+fn bindCastTextI64(a: Operand, extra: CallExtra) ?BindResult(CastTextI64Ctx) {
+    if (extra != .cast_text) return null;
+    if (a.meaning.lane() != .int) return null;
+    return switch (a.meaning) {
+        .int => |i| if (i.bits == 64 and !i.signed) null else .{ .meaning = .text, .ctx = .{ .kind = .int } },
+        .decimal => |d| .{ .meaning = .text, .ctx = .{ .kind = .dec, .scale = @intCast(d.scale) } },
+        .date => .{ .meaning = .text, .ctx = .{ .kind = .date, .unit = .date } },
+        .timestamp => |cl| .{ .meaning = .text, .ctx = .{
+            .kind = .ts,
+            .unit = switch (cl.unit) {
+                .millis => .ts_ms,
+                .micros => .ts_us,
+                .nanos => .ts_ns,
+            },
+            .utc = cl.utc,
+        } },
+        .time => |cl| .{ .meaning = .text, .ctx = .{
+            .kind = .time,
+            .unit = switch (cl.unit) {
+                .millis => .time_ms,
+                .micros => .time_us,
+                .nanos => .time_ns,
+            },
+            .utc = cl.utc,
+        } },
+        else => null,
+    };
+}
+
+fn castTextI64Kernel(ctx: CastTextI64Ctx, v: i64, scratch: std.mem.Allocator) anyerror!c.Text {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(scratch, 40);
+    switch (ctx.kind) {
+        .int => try text_format.writeInt(&out, scratch, v),
+        .dec => try text_format.writeDecimal(&out, scratch, v, ctx.scale),
+        .date => try text_format.writeDate(&out, scratch, v),
+        .ts => try text_format.writeTimestamp(&out, scratch, ctx.unit, ctx.utc, v),
+        .time => try text_format.writeTime(&out, scratch, ctx.unit, ctx.utc, v),
+    }
+    return out.items;
+}
+
+const CastTextI128Ctx = struct {
+    kind: enum { int128, dec, int96 },
+    scale: u8 = 0,
+    lenient: bool = false,
+};
+
+fn bindCastTextI128(a: Operand, extra: CallExtra) ?BindResult(CastTextI128Ctx) {
+    const ct = switch (extra) {
+        .cast_text => |v| v,
+        else => return null,
+    };
+    if (a.meaning.lane() != .wide) return null;
+    return switch (a.meaning) {
+        .int => |i| if (i.bits == 64 and !i.signed) null else .{ .meaning = .text, .ctx = .{ .kind = .int128 } },
+        .decimal => |d| .{ .meaning = .text, .ctx = .{ .kind = .dec, .scale = @intCast(d.scale) } },
+        .int96 => .{ .meaning = .text, .ctx = .{ .kind = .int96, .lenient = ct.lenient } },
+        else => null,
+    };
+}
+
+fn castTextI128Kernel(ctx: CastTextI128Ctx, v: i128, scratch: std.mem.Allocator) anyerror!?c.Text {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(scratch, 48);
+    switch (ctx.kind) {
+        .int128 => try text_format.writeInt(&out, scratch, v),
+        .dec => try text_format.writeDecimal(&out, scratch, v, ctx.scale),
+        .int96 => {
+            const inf: i128 = std.math.maxInt(i64);
+            const ticks = @divFloor(v, std.time.ns_per_us);
+            if (!(ticks > -inf and ticks < inf)) {
+                return if (ctx.lenient) null else error.Int96CastVarcharOutOfRange;
+            }
+            try text_format.writeTimestamp(&out, scratch, .ts_us, false, @intCast(ticks));
+        },
+    }
+    return out.items;
+}
+
+const CastTextFloatCtx = struct { is_f32: bool };
+
+fn bindCastTextFloat(a: Operand, extra: CallExtra) ?BindResult(CastTextFloatCtx) {
+    const ct = switch (extra) {
+        .cast_text => |v| v,
+        else => return null,
+    };
+    if (a.meaning != .float or a.meaning.float == .f16) return null;
+    if (a.meaning.float == .f32 and !ct.bare_col) return null;
+    return .{ .meaning = .text, .ctx = .{ .is_f32 = a.meaning.float == .f32 } };
+}
+
+fn castTextFloatKernel(ctx: CastTextFloatCtx, v: f64, scratch: std.mem.Allocator) anyerror!c.Text {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(scratch, 32);
+    if (ctx.is_f32)
+        try text_format.writeFloat(&out, scratch, f32, @floatCast(v))
+    else
+        try text_format.writeFloat(&out, scratch, f64, v);
+    return out.items;
+}
+
+const CastTextBytesCtx = struct { kind: enum { text, blob, uuid } };
+
+fn bindCastTextBytes(a: Operand, extra: CallExtra) ?BindResult(CastTextBytesCtx) {
+    if (extra != .cast_text) return null;
+    return switch (a.meaning) {
+        .text => .{ .meaning = .text, .ctx = .{ .kind = .text } },
+        .binary => .{ .meaning = .text, .ctx = .{ .kind = .blob } },
+        .uuid => .{ .meaning = .text, .ctx = .{ .kind = .uuid } },
+        else => null,
+    };
+}
+
+fn castTextBytesKernel(ctx: CastTextBytesCtx, v: c.Text, scratch: std.mem.Allocator) anyerror!c.Text {
+    switch (ctx.kind) {
+        .text => return v,
+        .blob => {
+            var out: std.ArrayList(u8) = .empty;
+            try out.ensureTotalCapacity(scratch, v.len);
+            try text_format.writeBlob(&out, scratch, v);
+            return out.items;
+        },
+        .uuid => {
+            var out: std.ArrayList(u8) = .empty;
+            try out.ensureTotalCapacity(scratch, 36);
+            try text_format.writeUuid(&out, scratch, v);
+            return out.items;
+        },
+    }
+}
+
 const double_vec_sigs = [_]Sig2{ .{ f64, f64, f64 }, .{ i64, f64, f64 }, .{ f64, i64, f64 } };
 const double_wide_sigs = [_]Sig2{ .{ i128, f64, f64 }, .{ f64, i128, f64 } };
 const wide_div_sigs = [_]Sig2{ .{ i128, i128, f64 }, .{ i128, i64, f64 }, .{ i64, i128, f64 } };
@@ -1645,6 +2110,35 @@ pub const rules = blk: {
             rule(.double, .{ .func = .math }, bindMath1(i64), math1Kernel(i64), .{ .scalar_only = .division }, null),
             rule(.double, .{ .func = .math }, bindMath1(i128), math1Kernel(i128), .{ .scalar_only = .wide_128 }, null),
             rule(.double, .{ .func = .math }, bindMath1(f64), math1Kernel(f64), .{ .scalar_only = .division }, null),
+
+            // CAST / TRY_CAST rules across all 5 lanes (22 shared rules covering all 10 cast targets)
+            rule(.int, .cast_int, bindCastIntNum(i64), castIntNumKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.int, .cast_int, bindCastIntNum(i128), castIntNumKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.int, .cast_int, bindCastIntNum(f64), castIntNumKernel(f64), .{ .scalar_only = .division }, null),
+            rule(.int, .cast_int, bindCastIntText, castIntTextKernel, .{ .scalar_only = .variable_bytes }, null),
+
+            rule(.double, .{ .func = .cast_double }, bindCastDoubleNum(i64), castDoubleNumKernel(i64), .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .cast_double }, bindCastDoubleNum(i128), castDoubleNumKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.double, .{ .func = .cast_double }, bindCastDoubleNum(f64), castDoubleNumKernel(f64), .{ .scalar_only = .division }, null),
+            rule(.double, .{ .func = .cast_double }, bindCastDoubleText, castDoubleTextKernel, .{ .scalar_only = .variable_bytes }, null),
+
+            rule(.decimal, .{ .func = .cast_dec }, bindCastDec(i64, i64), castDecKernel(i64, i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .cast_dec }, bindCastDec(i64, i128), castDecKernel(i64, i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .cast_dec }, bindCastDec(i128, i64), castDecKernel(i128, i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .cast_dec }, bindCastDec(i128, i128), castDecKernel(i128, i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .cast_dec }, bindCastDec(f64, i64), castDecKernel(f64, i64), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .cast_dec }, bindCastDec(f64, i128), castDecKernel(f64, i128), .{ .scalar_only = .wide_128 }, null),
+
+            rule(.temporal, .cast_temporal, bindCastTemporalI64, castTemporalI64Kernel, .{ .scalar_only = .division }, null),
+            rule(.temporal, .cast_temporal, bindCastTemporalInt96, castTemporalInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+
+            rule(.boolean, .{ .func = .cast_bool }, bindCastBool, castBoolKernel, .{ .scalar_only = .division }, null),
+
+            rule(.bytes, .{ .func = .cast_text }, bindCastTextBool, castTextBoolKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .cast_text }, bindCastTextI64, castTextI64Kernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .cast_text }, bindCastTextI128, castTextI128Kernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .cast_text }, bindCastTextFloat, castTextFloatKernel, .{ .scalar_only = .variable_bytes }, null),
+            rule(.bytes, .{ .func = .cast_text }, bindCastTextBytes, castTextBytesKernel, .{ .scalar_only = .variable_bytes }, null),
         },
         family(&.{.{ .func = .math }}, &math2_sigs, Math2Family, .{ .scalar_only = .division }),
     });
@@ -1771,6 +2265,32 @@ pub fn bindFuncWith(func: ast.Func, args: []const Operand, extra: CallExtra) ?Bo
         3 => bindRuleArity(.{ .func = func }, 3, .{ args[0], args[1], args[2] }, extra),
         else => null,
     };
+}
+
+pub fn bindCastInt(a0: Operand, target: ast.IntType, lenient: bool) ?BoundRule {
+    return bindRuleArity(.cast_int, 1, .{ a0, undefined, undefined }, .{ .cast_int = .{ .target = target, .lenient = lenient } });
+}
+
+pub fn bindCastTemporal(a0: Operand, to_date: bool, lenient: bool) ?BoundRule {
+    return bindRuleArity(.cast_temporal, 1, .{ a0, undefined, undefined }, .{ .cast_temporal = .{ .to_date = to_date, .lenient = lenient } });
+}
+
+/// True iff `bound` is any `CAST` / `TRY_CAST` rule (used by `BoundExpr.involvesFloat`).
+pub fn isCastRule(bound: BoundRule) bool {
+    @setEvalBranchQuota(20_000);
+    inline for (rules, 0..) |Rule, idx| {
+        if (bound.rule_idx == idx) {
+            return switch (Rule.op) {
+                .cast_int, .cast_temporal => true,
+                .func => |f| switch (f) {
+                    .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double, .cast_dec, .cast_text, .cast_date, .cast_timestamp, .cast_bool => true,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+    }
+    return false;
 }
 
 // ============================================================
@@ -2254,13 +2774,13 @@ fn ScalarDispatch(
                         row_buf[k] = row;
                         k += 1;
                         if (k == gather_chunk) {
-                            var v_chunk = [1]u64{~@as(u64, 0)};
+                            var v_chunk: [gather_chunk / 64]u64 = @splat(~@as(u64, 0));
                             try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a);
                             for (0..k) |j| {
                                 const r = row_buf[j];
                                 out[r] = out_buf[j];
                                 if (comptime optional) {
-                                    if ((v_chunk[0] & (@as(u64, 1) << @intCast(j))) == 0) {
+                                    if ((v_chunk[j / 64] & (@as(u64, 1) << @intCast(j % 64))) == 0) {
                                         out_valid_mut.?[r / 64] &= ~(@as(u64, 1) << @intCast(r % 64));
                                     }
                                 }
@@ -2270,13 +2790,13 @@ fn ScalarDispatch(
                     }
                 }
                 if (k > 0) {
-                    var v_chunk = [1]u64{~@as(u64, 0)};
+                    var v_chunk: [gather_chunk / 64]u64 = @splat(~@as(u64, 0));
                     try callChunk(run_slice, ctx_bytes, in_buf[0..k], &oa_val, &ob_val, null, out_buf[0..k], if (comptime optional) &v_chunk else null, a);
                     for (0..k) |j| {
                         const r = row_buf[j];
                         out[r] = out_buf[j];
                         if (comptime optional) {
-                            if ((v_chunk[0] & (@as(u64, 1) << @intCast(j))) == 0) {
+                            if ((v_chunk[j / 64] & (@as(u64, 1) << @intCast(j % 64))) == 0) {
                                 out_valid_mut.?[r / 64] &= ~(@as(u64, 1) << @intCast(r % 64));
                             }
                         }
@@ -2614,7 +3134,7 @@ fn sampleVal(comptime T: type, idx: usize) T {
         i64 => @as(i64, @intCast((idx % 13) + 1)) - 6,
         i128 => @as(i128, @intCast((idx % 13) + 1)) - 6,
         f64 => @as(f64, @floatFromInt(@as(i64, @intCast((idx % 13) + 1)) - 6)) + 0.25,
-        c.Text => if (idx % 2 == 0) "alpha" else "beta",
+        c.Text => if (idx % 2 == 0) "42" else "-7",
         else => @compileError("unsupported sample type"),
     };
 }
@@ -2636,12 +3156,16 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
             .{ .decimal = .{ .precision = 9, .scale = 2 } },
             .{ .decimal = .{ .precision = 18, .scale = 0 } },
             .{ .decimal = .{ .precision = 18, .scale = 2 } },
+            .date,
+            .{ .timestamp = .{ .unit = .micros, .utc = false } },
         },
         i128 => &.{
             c.Meaning.int128,
+            c.Meaning.uint64,
             .{ .decimal = .{ .precision = 20, .scale = 2 } },
             .{ .decimal = .{ .precision = 38, .scale = 1 } },
             .{ .decimal = .{ .precision = 20, .scale = 3 } },
+            .int96,
         },
         f64 => &.{c.Meaning.float64},
         c.Text => &.{.text},
@@ -2657,6 +3181,16 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
             &.{ .{ .bin_op = .div }, .{ .bin_op = .intdiv }, .{ .bin_op = .mod } }
         else
             &.{ .{ .bin_op = .div }, .{ .bin_op = .intdiv } },
+        .cast_int => &.{
+            .{ .cast_int = .{ .target = .i8, .lenient = false } },
+            .{ .cast_int = .{ .target = .i16, .lenient = true } },
+            .{ .cast_int = .{ .target = .i32, .lenient = false } },
+            .{ .cast_int = .{ .target = .i64, .lenient = true } },
+        },
+        .cast_temporal => &.{
+            .{ .cast_temporal = .{ .to_date = true, .lenient = false } },
+            .{ .cast_temporal = .{ .to_date = false, .lenient = true } },
+        },
         .func => |f| switch (f) {
             .round => if (Rule.family == .decimal)
                 (if (Rule.A0 == i64 and Rule.Out == i128)
@@ -2681,6 +3215,24 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
                 }
             else
                 &.{.{ .math_fn = .atan2 }},
+            .cast_double => &.{
+                .{ .cast_double = .{ .lenient = false } },
+                .{ .cast_double = .{ .lenient = true } },
+            },
+            .cast_dec => if (Rule.Out == i64)
+                &.{
+                    .{ .cast_dec = .{ .dec = .{ .precision = 10, .scale = 2 }, .lenient = false } },
+                    .{ .cast_dec = .{ .dec = .{ .precision = 10, .scale = 1 }, .lenient = true } },
+                }
+            else
+                &.{
+                    .{ .cast_dec = .{ .dec = .{ .precision = 22, .scale = 3 }, .lenient = false } },
+                    .{ .cast_dec = .{ .dec = .{ .precision = 22, .scale = 1 }, .lenient = true } },
+                },
+            .cast_text => &.{
+                .{ .cast_text = .{ .lenient = false, .bare_col = true } },
+                .{ .cast_text = .{ .lenient = true, .bare_col = true } },
+            },
             else => &.{.none},
         },
         else => &.{.none},
@@ -2691,6 +3243,10 @@ fn expectSameOut(comptime T: type, exp: T, got: T) !void {
     if (T == f64) {
         if (std.math.isNan(exp) and std.math.isNan(got)) return;
         try std.testing.expectEqual(@as(u64, @bitCast(exp)), @as(u64, @bitCast(got)));
+        return;
+    }
+    if (T == c.Text) {
+        try std.testing.expectEqualStrings(exp, got);
         return;
     }
     try std.testing.expectEqual(exp, got);
@@ -2743,10 +3299,18 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
 
                     for (0..len) |i| {
                         if (!c.isSet(&keep, i) or !c.isSet(&valid, i)) continue;
-                        const exp_p = (try Rule.call(bound_res.ctx, p0[i], {}, {}, a)).?;
-                        try expectSameOut(Rule.Out, exp_p, readOutAt(Rule.Out, res_p.column, i));
-                        const exp_d = (try Rule.call(bound_res.ctx, dvals[codes[i]], {}, {}, a)).?;
-                        try expectSameOut(Rule.Out, exp_d, readOutAt(Rule.Out, res_d.column, i));
+                        if (try Rule.call(bound_res.ctx, p0[i], {}, {}, a)) |exp_p| {
+                            try t.expect(c.isSet(res_p.column.valid, i));
+                            try expectSameOut(Rule.Out, exp_p, readOutAt(Rule.Out, res_p.column, i));
+                        } else {
+                            try t.expect(!c.isSet(res_p.column.valid, i));
+                        }
+                        if (try Rule.call(bound_res.ctx, dvals[codes[i]], {}, {}, a)) |exp_d| {
+                            try t.expect(c.isSet(res_d.column.valid, i));
+                            try expectSameOut(Rule.Out, exp_d, readOutAt(Rule.Out, res_d.column, i));
+                        } else {
+                            try t.expect(!c.isSet(res_d.column.valid, i));
+                        }
                     }
                     break;
                 }

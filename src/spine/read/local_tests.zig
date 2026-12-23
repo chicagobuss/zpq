@@ -95,7 +95,6 @@ test "spine read: describe sorted files and reject incompatible schemas" {
     try t.expectEqualStrings("s", single.schema[0].name);
     try t.expectEqual(C.Type.text, single.schema[0].ty);
     try t.expectError(error.SchemaMismatch, read.describe(null, a, "ci/fixtures/parquet/c*.parquet"));
-    try t.expectError(error.UnsupportedColumn, read.describe(null, a, "ci/fixtures/parquet/decimal_exact.parquet"));
     try t.expectError(error.NoFiles, read.describe(null, a, "ci/fixtures/parquet/missing*.parquet"));
 }
 
@@ -240,7 +239,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     const doubles: C.Schema = &.{.{ .name = "c", .ty = .double, .nullable = true }};
     const from = @import("facts.zig").from;
 
-    const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles);
+    const all = try from(a, &.{ try footer(a, &.{ low, nulls }), try footer(a, &.{high}) }, doubles, &.{null});
     try t.expectEqual(30, all.rows.?);
     const c = all.columns[0];
     try t.expectEqual(14, c.null_count.?);
@@ -249,7 +248,7 @@ test "spine read: facts cover all files, and what one row group leaves open stay
     try t.expectEqual(3, c.bounds.?.double.upper.?);
     try t.expectEqual(true, c.has_nan.?);
 
-    const open = (try from(a, &.{try footer(a, &.{ low, .{} })}, doubles)).columns[0];
+    const open = (try from(a, &.{try footer(a, &.{ low, .{} })}, doubles, &.{null})).columns[0];
     try t.expectEqual(null, open.null_count);
     try t.expectEqual(null, open.bounds);
     try t.expectEqual(null, open.has_nan);
@@ -301,4 +300,20 @@ fn footer(a: std.mem.Allocator, groups: []const schema.Statistics) !schema.FileM
         try m.row_groups.append(a, rg);
     }
     return m;
+}
+
+test "spine read: columns behind one of an unknown type are read from their own place" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const src = try read.describe(null, arena.allocator(), "ci/fixtures/parquet/nested_key_shape.parquet");
+    // 0 and 1 are the keys and values of a map, 2 is a timestamp.
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(5), .of(4) } };
+    const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 1 << 30 }, src, plan, 1, &.{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0, 0));
+    const x = (try r.nextTile(0, .{})).?.tile;
+    try t.expectEqual(60, x.len);
+    try t.expectEqualSlices(f64, &.{ 0.5, 1.5, 2.5, 0.5 }, x.columns[0].data.double[0..4]);
+    try t.expectEqualStrings("name1", x.columns[1].data.text[2]);
 }

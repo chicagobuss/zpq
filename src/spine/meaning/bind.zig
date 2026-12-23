@@ -11,6 +11,7 @@ const lp = @import("liteparser_c");
 const sql_names = @import("../../core/expr/sql_names.zig");
 const Programs = @import("programs.zig").Programs;
 const tree = @import("tree.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 
 const Node = tree.Node;
 const Nodes = tree.Nodes;
@@ -32,6 +33,7 @@ pub const Error = error{
     DuplicateTable,
     SqlParseError,
     UnknownColumn,
+    UnsupportedColumn,
     UnsupportedQuery,
 };
 
@@ -96,8 +98,14 @@ const Table = struct {
     relation: c.RelationId,
     columns: []const Name,
 
-    /// `named`: where to note that a source's column was looked up.
-    const Name = struct { table: []const u8 = "", column: []const u8, named: ?*bool = null };
+    const Name = struct {
+        table: []const u8 = "",
+        column: []const u8,
+        /// Where to note that a source's column was looked up.
+        named: ?*bool = null,
+        /// The type of a column that no query can use yet, as its file calls it.
+        unsupported: ?[]const u8 = null,
+    };
 };
 
 const Does = @FieldType(c.Bound.Relation, "does");
@@ -284,7 +292,10 @@ const Binder = struct {
         for (read.source.schema, read.named, 0..) |field, *named, i| if (b.known == null or named.*) {
             try columns.append(b.arena, .of(i));
             try fields.append(b.arena, field);
-            try names.append(b.arena, .{ .table = called, .column = field.name, .named = named });
+            const refused = for (read.source.unsupported) |one| {
+                if (one.column.index() == i) break one.type;
+            } else null;
+            try names.append(b.arena, .{ .table = called, .column = field.name, .named = named, .unsupported = refused });
         };
         const does: Does = .{ .source = .{ .id = .of(id), .columns = columns.items } };
         return .{ .relation = try b.add(&.{}, fields.items, does), .columns = names.items };
@@ -586,7 +597,7 @@ const Binder = struct {
                     if (only) |table| if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
                     const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
                     _ = try b.becomes(one, slot);
-                    if (name.named) |named| named.* = true;
+                    try b.use(name);
                     try items.append(b.arena, .{ .node = one, .name = name.column });
                 }
                 continue;
@@ -630,12 +641,15 @@ const Binder = struct {
             }
             const ref = node.u.column_ref;
             if (slotOf(node) != null) return .skip;
-            const slot = try find(l.names[l.inner..], ref) orelse {
-                if (l.inner > 0) if (try find(l.names[0..l.inner], ref)) |outer| return l.b.becomes(node, outer);
-                if (try l.b.pickName(node, l.items)) return .skip;
-                return error.UnknownColumn;
-            };
-            return l.b.becomes(node, l.inner + slot);
+            const slot = if (try find(l.names[l.inner..], ref)) |inner|
+                l.inner + inner
+            else
+                try find(l.names[0..l.inner], ref) orelse {
+                    if (try l.b.pickName(node, l.items)) return .skip;
+                    return error.UnknownColumn;
+                };
+            try l.b.use(l.names[slot]);
+            return l.b.becomes(node, slot);
         }
 
         fn find(names: []const Table.Name, ref: anytype) !?usize {
@@ -647,12 +661,18 @@ const Binder = struct {
                 if (found != null) return error.AmbiguousColumn;
                 found = slot;
             }
-            if (found) |slot| if (names[slot].named) |named| {
-                named.* = true;
-            };
             return found;
         }
     };
+
+    /// The query uses this column.
+    fn use(b: *Binder, name: Table.Name) !void {
+        if (name.unsupported) |ty| {
+            Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
+            return error.UnsupportedColumn;
+        }
+        if (name.named) |named| named.* = true;
+    }
 
     /// `ORDER BY 2`, `GROUP BY 1`: the item itself.
     fn pickItem(b: *Binder, node: *Node, items: []const Item) !bool {

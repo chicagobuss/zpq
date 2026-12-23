@@ -17,13 +17,19 @@ pub const Options = struct {
     summary: bool,
 };
 
-pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, transport: ?*spine.Transport) !void {
+pub fn run(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    options: Options,
+    transport: ?*spine.Transport,
+    diag: *zpq.core.diag.Diag,
+) !void {
     var q: spine.Query = undefined;
     try q.init(gpa, options.sql, .{
         .workers = options.workers,
         .memory = options.memory,
         .copies = options.output != null,
-    }, transport);
+    }, transport, diag);
     defer q.deinit();
 
     if (options.explain) {

@@ -98,6 +98,8 @@ pub const Detail = union(enum) {
     /// types (`DATE - TIMESTAMP`, `date_diff(VARCHAR, DATE, DATE)`), `hint` (static, may be empty) what to write
     /// instead.
     type_mismatch: struct { what: Text, hint: []const u8 = "" },
+    /// The query uses `Diag.column`, whose type can't be read yet. The type is named as its file names it.
+    unsupported_type: Text,
     /// A TIME column holds a value outside 00:00:00..24:00:00 in its unit.
     invalid_time: struct { value: i128 },
     /// Where this thread last decoded when the query failed: input `input`, row group `row_group` (0 the first), leaf

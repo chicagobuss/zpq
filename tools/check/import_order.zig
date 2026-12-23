@@ -34,7 +34,7 @@ const rules = [_]Rule{
         &.{"spine/drive.zig"},
         &.{ contract, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/spawn.zig" },
     },
-    .{ &.{"spine/query.zig"}, &.{"spine/"} },
+    .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig" } },
 };
 
 /// The first import in `text`, the file `path` under src/, that breaks a rule.

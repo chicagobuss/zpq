@@ -1094,6 +1094,7 @@ fn printDetail(diag: *const Diag) void {
                 "  expression or LIKE ... ESCAPE)\n",
             .{name},
         ),
+        .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
         // Printed with the error itself.
         .nested_selected, .type_mismatch, .invalid_time => {},
         .bare_non_boolean => |b| diagnosticPrint(

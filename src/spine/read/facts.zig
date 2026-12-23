@@ -8,8 +8,14 @@ const prune = @import("../../core/filter/prune.zig");
 const chunkRange = @import("../../core/writer/fastpath.zig").chunkRange;
 const A = std.mem.Allocator;
 
-/// `metas` holds one footer per path. Text bounds are copied into `a`.
-pub fn from(a: A, metas: []const schema.FileMetaData, fields: C.Schema) !C.Facts {
+/// `metas` holds one footer per path. Text bounds are copied into `a`. Of a column in `unsupported` only the size is
+/// known: its statistics are in an order that we don't know either.
+pub fn from(
+    a: A,
+    metas: []const schema.FileMetaData,
+    fields: C.Schema,
+    unsupported: []const ?[]const u8,
+) !C.Facts {
     const columns = try a.alloc(C.ColumnFacts, fields.len);
     var rows: u64 = 0;
     var bytes: u64 = 0;
@@ -19,6 +25,7 @@ pub fn from(a: A, metas: []const schema.FileMetaData, fields: C.Schema) !C.Facts
     };
     for (columns, fields, 0..) |*out, field, id| {
         out.* = try column(a, metas, field, id, rows);
+        if (unsupported[id] != null) out.* = .{ .bytes = out.bytes };
         bytes = try std.math.add(u64, bytes, out.bytes.?);
     }
     return .{ .rows = rows, .bytes = bytes, .columns = columns };

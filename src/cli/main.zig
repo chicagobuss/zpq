@@ -826,11 +826,17 @@ fn runQuery(
     defer pool.deinit();
     var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };
     if (options.query != null) options.pool_registry = &registry;
-    if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, &pool);
+    if (build_options.enable_sql and options.spine) return runSpine(init, gpa, &options, &pool, diag);
     try runParsed(init, &options, diag, arena);
 }
 
-fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const QueryOptions, pool: *QueryPool) !void {
+fn runSpine(
+    init: std.process.Init,
+    gpa: std.mem.Allocator,
+    options: *const QueryOptions,
+    pool: *QueryPool,
+    diag: *Diag,
+) !void {
     const env = init.minimal.environ;
     const sql = options.query orelse return error.BadArgs;
     var transport: zpq.spine.Transport = undefined;
@@ -846,7 +852,7 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
         .memory = options.max_memory,
         .explain = options.explain,
         .summary = options.summary,
-    }, if (remote) &transport else null);
+    }, if (remote) &transport else null, diag);
 }
 
 /// The query `options` describe. A set operation runs its branches through here too, on copies of the options.

@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("contract.zig");
 const lp = @import("liteparser_c");
+const Diag = @import("../core/diag.zig").Diag;
 const bind = @import("meaning/bind.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
@@ -24,14 +25,21 @@ pub const Query = struct {
     plan: c.Plan,
     transport: ?*Transport,
 
-    /// `transport`: how to reach files that are not on this machine.
-    pub fn init(q: *Query, allocator: std.mem.Allocator, sql: []const u8, settings: choose.Settings, transport: ?*Transport) !void {
+    /// `transport`: how to reach files that are not on this machine. `diag`: what an error was about.
+    pub fn init(
+        q: *Query,
+        allocator: std.mem.Allocator,
+        sql: []const u8,
+        settings: choose.Settings,
+        transport: ?*Transport,
+        diag: ?*Diag,
+    ) !void {
         q.arena = .init(allocator);
         errdefer q.arena.deinit();
         const arena = q.arena.allocator();
         q.parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         errdefer lp.arena_destroy(q.parse);
-        q.programs = .{ .arena = arena, .parse = q.parse };
+        q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
         q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);

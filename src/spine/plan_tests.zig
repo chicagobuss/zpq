@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("contract.zig");
 const lp = @import("liteparser_c");
+const Diag = @import("../core/diag.zig").Diag;
 const bind = @import("meaning/bind.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
@@ -31,6 +32,15 @@ const tables = [_]c.Source{
         .{},
         .{},
     } } },
+    .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
+        .{ .name = "id", .ty = .int },
+        .{ .name = "price", .ty = .text },
+        .{ .name = "tags.list.element", .ty = .text, .nullable = true },
+        .{ .name = "after", .ty = .text },
+    }, .unsupported = &.{
+        .{ .column = .of(1), .type = "DECIMAL(9, 2)" },
+        .{ .column = .of(2), .type = "LIST" },
+    } },
 };
 
 fn describe(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
@@ -54,6 +64,18 @@ fn expect(sql: []const u8, settings: choose.Settings, want: []const u8) !void {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     try t.expectEqualStrings(want, try explained(arena.allocator(), parse, sql, settings));
+}
+
+/// What is said about a query that is refused with `want`.
+fn refusal(sql: []const u8, want: anyerror) !Diag {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = arena.allocator(), .parse = parse, .diag = &diag };
+    try t.expectError(want, bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql));
+    return diag;
 }
 
 test "plan: every comparison with a constant is a cut, on any type" {
@@ -463,4 +485,55 @@ test "plan: LIMIT 0 reads nothing, and any other LIMIT keeps the input order" {
         \\
         ,
     );
+}
+
+test "plan: a column of a type that can't be read yet refuses only a query that uses it" {
+    try expect("SELECT count(*) AS n FROM odd", .{},
+        \\0: odd ()
+        \\1: 0 -> group: count(*)
+        \\2: 1 -> select count(*)
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] odd ()
+        \\    =>    [1] group: count(*), general loop
+        \\  phase 1
+        \\    from [1] what it holds
+        \\    [2] select count(*)
+        \\    =>    [3] in input order
+        \\
+    );
+    try expect("SELECT after, id AS price FROM odd WHERE id > 3 ORDER BY price", .{},
+        \\0: odd (id, after)
+        \\1: 0 -> where id > 3
+        \\2: 1 -> select after, id
+        \\3: 2 -> order by price asc nulls last
+        \\attempt 0: 1 worker, no memory limit
+        \\  phase 0
+        \\    from [0] odd (id, after), id > 3; the filter asks no more than this
+        \\    [1] where id > 3
+        \\    [2] select after, id
+        \\    =>    [3] order by price asc nulls last
+        \\  phase 1
+        \\    from [3] what it holds
+        \\    =>    [4] in input order
+        \\
+    );
+    const Case = struct { []const u8, []const u8, []const u8 };
+    for ([_]Case{
+        .{ "SELECT * FROM odd", "price", "DECIMAL(9, 2)" },
+        .{ "SELECT o.* FROM t JOIN odd AS o ON t.a = o.id", "price", "DECIMAL(9, 2)" },
+        .{ "SELECT id FROM odd WHERE price > 3", "price", "DECIMAL(9, 2)" },
+        .{ "SELECT id FROM odd ORDER BY price", "price", "DECIMAL(9, 2)" },
+        .{ "SELECT count(PRICE) AS n FROM odd", "price", "DECIMAL(9, 2)" },
+        .{ "SELECT t.a FROM t JOIN odd AS o ON t.b = o.price", "price", "DECIMAL(9, 2)" },
+        .{ "SELECT \"tags.list.element\" FROM odd", "tags.list.element", "LIST" },
+    }) |case| {
+        const diag = try refusal(case[0], error.UnsupportedColumn);
+        try t.expectEqualStrings(case[1], diag.column.get());
+        try t.expectEqualStrings(case[2], diag.detail.unsupported_type.get());
+    }
+    // Which column is meant comes first.
+    _ = try refusal("SELECT price FROM odd JOIN odd AS o ON odd.id = o.id", error.AmbiguousColumn);
+    // A dot between names is not a dot in a name.
+    _ = try refusal("SELECT tags.element FROM odd", error.UnknownColumn);
 }

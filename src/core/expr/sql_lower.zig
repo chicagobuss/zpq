@@ -409,6 +409,7 @@ pub const Lower = struct {
     /// spells: a comparison binds that side as the expression it is instead.
     fn literalOrNull(self: *Lower, node: *const c.LpNode) !?syntax.Literal {
         switch (node.kind) {
+            c.LP_EXPR_FLAG_TOKEN => return .{ .flag = try self.copy(std.mem.span(node.u.literal.value)) },
             c.LP_EXPR_LITERAL_NULL => return .sql_null,
             c.LP_EXPR_LITERAL_BOOL => return .{
                 .sql_bool = std.ascii.eqlIgnoreCase(std.mem.span(node.u.literal.value), "true"),

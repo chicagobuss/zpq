@@ -1,0 +1,597 @@
+//! CLI flag queries translated directly into the parser's `LP_STMT_SELECT` tree.
+//!
+//! No SQL text is generated and no type decisions live here: `--filter`, `--select`, `--group-by`, and `--aggregate`
+//! parse through the existing flag fragment parsers into `core/expr/syntax.zig` and convert directly to `tree.Node`s.
+//! Filter literals travel as `LP_EXPR_FLAG_TOKEN` so `bind` and `Programs` apply `Rules.flags` cleanly.
+
+const std = @import("std");
+const lp = @import("liteparser_c");
+const Diag = @import("../../core/diag.zig").Diag;
+const expr_ast = @import("../../core/expr/ast.zig");
+const expr_parser = @import("../../core/expr/parser.zig");
+const filter_ast = @import("../../core/filter/ast.zig");
+const filter_parser = @import("../../core/filter/parser.zig");
+const syntax = @import("../../core/expr/syntax.zig");
+const tree = @import("tree.zig");
+
+const Node = tree.Node;
+const Memory = tree.Memory;
+
+pub const FlagQuery = struct {
+    inputs: []const []const u8,
+    columns: ?[]const u8 = null,
+    select: ?[]const u8 = null,
+    filter: ?[]const u8 = null,
+    group_by: ?[]const u8 = null,
+    aggregate: ?[]const u8 = null,
+    column_order: ?[]const u8 = null,
+    limit: ?usize = null,
+};
+
+pub const Built = struct {
+    node: *Node,
+    /// Set for `--columns`: settled against the source's full schema in file order (deduplicated) inside `bind`.
+    column_set: ?[]const []const u8 = null,
+};
+
+pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) !Built {
+    if (q.columns != null and q.select != null) return error.AggregateMutexWithSelect;
+    if ((q.aggregate != null or q.group_by != null) and (q.select != null or q.columns != null)) {
+        return error.AggregateMutexWithSelect;
+    }
+    if (q.column_order != null and q.group_by == null) return error.BadArgs;
+    if (q.inputs.len == 0) return error.NoFiles;
+
+    const sel = try allocNode(mem, lp.LP_STMT_SELECT);
+    const from = try allocNode(mem, lp.LP_FROM_TABLE);
+    from.u = .{ .from_table = .{
+        .name = (try arena.dupeSentinel(u8, q.inputs[0], 0)).ptr,
+        .schema = null,
+        .alias = null,
+        .indexed_by = null,
+        .not_indexed = 0,
+        .func_args = emptyList(),
+        .single_quoted = 1,
+    } };
+    sel.u.select.from = from;
+
+    if (q.filter) |fs| {
+        if (fs.len > 0) {
+            const pred = try filter_parser.parseSyntaxWithDiag(arena, fs, diag);
+            sel.u.select.where = try fromPredicate(arena, mem, pred);
+        }
+    }
+
+    var column_set: ?[]const []const u8 = null;
+    if (q.group_by != null or q.aggregate != null) {
+        const items = try buildAggregate(arena, mem, sel, q.group_by, q.aggregate, q.column_order, diag);
+        sel.u.select.result_columns = try makeList(arena, items);
+    } else if (q.select) |spec| {
+        const pref = try expr_parser.parseSelectSyntaxPrefix(arena, spec);
+        if (pref.tail_err) |te| {
+            if (diag) |d| d.* = te.diag;
+            return te.err;
+        }
+        const items = try arena.alloc(*Node, pref.items.len);
+        for (pref.items, items) |item, *dst| {
+            if (item.expr != .column and item.alias == null) return error.SelectAliasRequired;
+            dst.* = try makeResultCol(arena, mem, try fromExpr(arena, mem, item.expr), item.alias);
+        }
+        sel.u.select.result_columns = try makeList(arena, items);
+    } else if (q.columns) |csv| {
+        const cols = try splitCsv(arena, csv);
+        if (cols.len == 0) return error.EmptyColumnList;
+        column_set = cols;
+        const star = try allocNode(mem, lp.LP_EXPR_STAR);
+        star.u = .{ .star = .{ .table = null } };
+        sel.u.select.result_columns = try makeList(arena, &.{star});
+    } else {
+        const star = try allocNode(mem, lp.LP_EXPR_STAR);
+        star.u = .{ .star = .{ .table = null } };
+        sel.u.select.result_columns = try makeList(arena, &.{star});
+    }
+
+    if (q.limit) |lim| try tree.attachLimit(arena, mem, sel, lim);
+    return .{ .node = sel, .column_set = column_set };
+}
+
+fn buildAggregate(
+    arena: std.mem.Allocator,
+    mem: Memory,
+    sel: *Node,
+    group_by_opt: ?[]const u8,
+    aggregate_opt: ?[]const u8,
+    column_order_opt: ?[]const u8,
+    diag: ?*Diag,
+) ![]const *Node {
+    const key_items: []const syntax.SelectItem = if (group_by_opt) |gb| blk: {
+        const pref = try expr_parser.parseSelectSyntaxPrefix(arena, gb);
+        if (pref.tail_err) |te| {
+            if (diag) |d| d.* = te.diag;
+            return te.err;
+        }
+        break :blk pref.items;
+    } else &.{};
+
+    var calls: []syntax.Aggregate = &.{};
+    if (aggregate_opt) |agg_str| {
+        const trimmed = std.mem.trim(u8, agg_str, " \t\r\n");
+        if (!(group_by_opt != null and trimmed.len == 0)) {
+            const pref = try expr_parser.parseAggSyntaxPrefix(arena, agg_str);
+            if (pref.tail_err) |te| {
+                if (diag) |d| d.* = te.diag;
+                return te.err;
+            }
+            calls = try arena.dupe(syntax.Aggregate, pref.calls);
+        }
+    }
+    if (calls.len == 0 and group_by_opt == null) return error.EmptyAggregate;
+
+    const key_labels = try arena.alloc([]const u8, key_items.len);
+    const key_sources = try arena.alloc([]const u8, key_items.len);
+    const group_nodes = try arena.alloc(*Node, key_items.len);
+    for (key_items, key_labels, key_sources, group_nodes) |item, *lbl, *src, *gn| {
+        if (item.expr != .column and item.alias == null) return error.GroupKeyAliasRequired;
+        const source_name = if (item.expr == .column) try tree.unquoteColumnName(arena, item.expr.column) else "";
+        src.* = if (item.expr == .column) source_name else item.alias.?;
+        lbl.* = item.alias orelse source_name;
+        gn.* = try fromExpr(arena, mem, item.expr);
+    }
+    if (group_nodes.len > 0) sel.u.select.group_by = try makeList(arena, group_nodes);
+
+    try resolveUnaliasedAggNames(arena, calls, key_labels, key_sources);
+    for (calls, 0..) |call, i| {
+        for (calls[0..i]) |prev| {
+            if (std.ascii.eqlIgnoreCase(call.alias, prev.alias)) {
+                Diag.setColumn(diag, call.alias);
+                return error.DuplicateOutputColumn;
+            }
+        }
+    }
+
+    if (column_order_opt) |order_csv| {
+        const names = try splitCsv(arena, order_csv);
+        if (names.len == 0) return error.UnknownColumn;
+        const out = try arena.alloc(*Node, names.len);
+        for (names, out) |raw, *dst| {
+            const spec = expr_ast.SelectColumn.parse(raw);
+            const expr_name = spec.expr;
+            const alias_name = spec.alias orelse spec.expr;
+
+            var matched_key: ?usize = null;
+            for ([_][]const u8{ expr_name, alias_name }) |cand| {
+                for (key_labels, key_sources, 0..) |lbl, src, k| {
+                    if (std.ascii.eqlIgnoreCase(cand, lbl) or std.ascii.eqlIgnoreCase(cand, src)) {
+                        matched_key = k;
+                        break;
+                    }
+                }
+                if (matched_key != null) break;
+            }
+            var matched_agg: ?usize = null;
+            for (calls, 0..) |call, a_idx| {
+                if (std.ascii.eqlIgnoreCase(alias_name, call.alias) or std.ascii.eqlIgnoreCase(expr_name, call.alias)) {
+                    matched_agg = a_idx;
+                    break;
+                }
+                if (call.default_name) |text| {
+                    if (std.ascii.eqlIgnoreCase(expr_name, text)) {
+                        matched_agg = a_idx;
+                        break;
+                    }
+                }
+            }
+            if (matched_key != null and matched_agg != null) {
+                Diag.setColumn(diag, expr_name);
+                return error.AmbiguousOutputColumn;
+            }
+            if (matched_key) |k| {
+                const key_node = try fromExpr(arena, mem, key_items[k].expr);
+                const out_name = spec.alias orelse key_labels[k];
+                dst.* = try makeResultCol(arena, mem, key_node, out_name);
+            } else if (matched_agg) |a_idx| {
+                const call = calls[a_idx];
+                const agg_node = try fromAgg(arena, mem, call);
+                const out_name = spec.alias orelse call.alias;
+                dst.* = try makeResultCol(arena, mem, agg_node, out_name);
+            } else {
+                Diag.setColumn(diag, expr_name);
+                return error.UnknownColumn;
+            }
+        }
+        return out;
+    }
+
+    const out = try arena.alloc(*Node, key_items.len + calls.len);
+    for (key_items, out[0..key_items.len]) |item, *dst| {
+        const key_node = try fromExpr(arena, mem, item.expr);
+        dst.* = try makeResultCol(arena, mem, key_node, item.alias);
+    }
+    for (calls, out[key_items.len..]) |call, *dst| {
+        const agg_node = try fromAgg(arena, mem, call);
+        dst.* = try makeResultCol(arena, mem, agg_node, call.alias);
+    }
+    return out;
+}
+
+/// Mirror `core/scan/binding.zig:nameUnaliasedAggs`: an unaliased aggregate uses its function name (`sum`, `count`, ...)
+/// unless another aggregate or a group key already claims that name case-insensitively, then uses its call text.
+fn resolveUnaliasedAggNames(
+    arena: std.mem.Allocator,
+    calls: []syntax.Aggregate,
+    key_labels: []const []const u8,
+    key_sources: []const []const u8,
+) !void {
+    const taken = try arena.alloc(bool, calls.len);
+    for (calls, taken, 0..) |call, *t, i| {
+        t.* = false;
+        if (call.default_name == null) continue;
+        for (calls, 0..) |other, j| {
+            if (i != j and std.ascii.eqlIgnoreCase(call.alias, other.alias)) t.* = true;
+        }
+        for (key_labels, key_sources) |lbl, src| {
+            if (std.ascii.eqlIgnoreCase(call.alias, lbl) or std.ascii.eqlIgnoreCase(call.alias, src)) t.* = true;
+        }
+    }
+    for (calls, taken) |*call, t| {
+        if (t) call.alias = call.default_name.?;
+    }
+}
+
+fn fromExpr(arena: std.mem.Allocator, mem: Memory, expr: syntax.Expr) anyerror!*Node {
+    switch (expr) {
+        .number => |n| {
+            const node = try allocNode(mem, if (n.floating) lp.LP_EXPR_LITERAL_FLOAT else lp.LP_EXPR_LITERAL_INT);
+            node.u = .{ .literal = .{ .value = (try arena.dupeSentinel(u8, n.token, 0)).ptr } };
+            return node;
+        },
+        .string => |s| {
+            const node = try allocNode(mem, lp.LP_EXPR_LITERAL_STRING);
+            node.u = .{ .literal = .{ .value = (try arena.dupeSentinel(u8, s, 0)).ptr } };
+            return node;
+        },
+        .bool_ => |b| {
+            const node = try allocNode(mem, lp.LP_EXPR_LITERAL_BOOL);
+            node.u = .{ .literal = .{ .value = (try cstr(arena, if (b) "TRUE" else "FALSE")).ptr } };
+            return node;
+        },
+        .null_ => return allocNode(mem, lp.LP_EXPR_LITERAL_NULL),
+        .column => |name| return makeColumnRef(arena, mem, name),
+        .negate => |inner| {
+            const node = try allocNode(mem, lp.LP_EXPR_UNARY_OP);
+            node.u = .{ .unary = .{ .op = lp.LP_UOP_MINUS, .operand = try fromExpr(arena, mem, inner.*) } };
+            return node;
+        },
+        .plus => |inner| {
+            const node = try allocNode(mem, lp.LP_EXPR_UNARY_OP);
+            node.u = .{ .unary = .{ .op = lp.LP_UOP_PLUS, .operand = try fromExpr(arena, mem, inner.*) } };
+            return node;
+        },
+        .binary => |b| {
+            if (b.op == .intdiv) {
+                const node = try allocNode(mem, lp.LP_EXPR_FUNCTION);
+                const args = try arena.alloc(*Node, 2);
+                args[0] = try fromExpr(arena, mem, b.left.*);
+                args[1] = try fromExpr(arena, mem, b.right.*);
+                node.u = .{ .function = .{
+                    .name = (try cstr(arena, "//")).ptr,
+                    .args = try makeList(arena, args),
+                    .distinct = 0,
+                    .is_ctime_kw = 0,
+                    .keyword_form = 0,
+                    .order_by = emptyList(),
+                    .filter = null,
+                    .over = null,
+                } };
+                return node;
+            }
+            const op: lp.LpBinOp = switch (b.op) {
+                .add => lp.LP_OP_ADD,
+                .sub => lp.LP_OP_SUB,
+                .mul => lp.LP_OP_MUL,
+                .div => lp.LP_OP_DIV,
+                .concat => lp.LP_OP_CONCAT,
+                .mod => lp.LP_OP_MOD,
+                .neg => return error.BadOperator,
+                .intdiv => unreachable,
+            };
+            const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            node.u = .{ .binary = .{
+                .op = op,
+                .left = try fromExpr(arena, mem, b.left.*),
+                .right = try fromExpr(arena, mem, b.right.*),
+                .escape = null,
+            } };
+            return node;
+        },
+        .call => |call| {
+            const node = try allocNode(mem, lp.LP_EXPR_FUNCTION);
+            const args = try arena.alloc(*Node, call.args.len);
+            for (call.args, args) |arg, *dst| dst.* = try fromExpr(arena, mem, arg.*);
+            node.u = .{ .function = .{
+                .name = (try arena.dupeSentinel(u8, call.name, 0)).ptr,
+                .args = try makeList(arena, args),
+                .distinct = 0,
+                .is_ctime_kw = 0,
+                .keyword_form = 0,
+                .order_by = emptyList(),
+                .filter = null,
+                .over = null,
+            } };
+            return node;
+        },
+        .cast_text => |inner| {
+            const node = try allocNode(mem, lp.LP_EXPR_CAST);
+            node.u = .{ .cast = .{
+                .expr = try fromExpr(arena, mem, inner.*),
+                .type_name = (try cstr(arena, "VARCHAR")).ptr,
+                .is_try = 0,
+            } };
+            return node;
+        },
+        .case_ => |cs| {
+            const whens = try arena.alloc(*Node, cs.whens.len * 2);
+            for (cs.whens, 0..) |w, i| {
+                whens[i * 2] = try fromPredicate(arena, mem, w.cond);
+                whens[i * 2 + 1] = if (w.then) |then_expr|
+                    try fromExpr(arena, mem, then_expr.*)
+                else
+                    try allocNode(mem, lp.LP_EXPR_LITERAL_NULL);
+            }
+            const node = try allocNode(mem, lp.LP_EXPR_CASE);
+            node.u = .{ .case_ = .{
+                .operand = null,
+                .when_exprs = try makeList(arena, whens),
+                .else_expr = if (cs.else_) |el| try fromExpr(arena, mem, el.*) else null,
+            } };
+            return node;
+        },
+    }
+}
+
+fn fromPredicate(arena: std.mem.Allocator, mem: Memory, pred: syntax.Predicate) anyerror!*Node {
+    switch (pred) {
+        .and_, .or_ => |terms| {
+            if (terms.len == 0) return error.BadOperator;
+            const op: lp.LpBinOp = if (pred == .and_) lp.LP_OP_AND else lp.LP_OP_OR;
+            var acc = try fromPredicate(arena, mem, terms[0]);
+            for (terms[1..]) |term| {
+                const bin = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+                bin.u = .{ .binary = .{
+                    .op = op,
+                    .left = acc,
+                    .right = try fromPredicate(arena, mem, term),
+                    .escape = null,
+                } };
+                acc = bin;
+            }
+            return acc;
+        },
+        .not_ => |inner| {
+            const node = try allocNode(mem, lp.LP_EXPR_UNARY_OP);
+            node.u = .{ .unary = .{ .op = lp.LP_UOP_NOT, .operand = try fromPredicate(arena, mem, inner.*) } };
+            return node;
+        },
+        .comparison => |cmp| {
+            const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            node.u = .{ .binary = .{
+                .op = binOpOf(cmp.op),
+                .left = try fromOperand(arena, mem, cmp.operand),
+                .right = try flagToken(arena, mem, cmp.value),
+                .escape = null,
+            } };
+            return node;
+        },
+        .null_check => |nc| {
+            const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            node.u = .{ .binary = .{
+                .op = if (nc.is_not) lp.LP_OP_ISNOT else lp.LP_OP_IS,
+                .left = try makeColumnRef(arena, mem, nc.column),
+                .right = try allocNode(mem, lp.LP_EXPR_LITERAL_NULL),
+                .escape = null,
+            } };
+            return node;
+        },
+        .like => |lk| {
+            if (lk.fold) return error.BadOperator;
+            const like_node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            like_node.u = .{ .binary = .{
+                .op = lp.LP_OP_LIKE,
+                .left = try makeColumnRef(arena, mem, lk.column),
+                .right = try flagToken(arena, mem, lk.pattern),
+                .escape = null,
+            } };
+            if (!lk.negate) return like_node;
+            const not_node = try allocNode(mem, lp.LP_EXPR_UNARY_OP);
+            not_node.u = .{ .unary = .{ .op = lp.LP_UOP_NOT, .operand = like_node } };
+            return not_node;
+        },
+        .in_list => |il| {
+            const values = try arena.alloc(*Node, il.values.len);
+            for (il.values, values) |v, *dst| dst.* = try flagToken(arena, mem, v);
+            const node = try allocNode(mem, lp.LP_EXPR_IN);
+            node.u = .{ .in = .{
+                .expr = try fromOperand(arena, mem, il.operand),
+                .values = try makeList(arena, values),
+                .select = null,
+                .is_not = @intFromBool(il.negate),
+            } };
+            return node;
+        },
+        .between => |bt| {
+            const node = try allocNode(mem, lp.LP_EXPR_BETWEEN);
+            node.u = .{ .between = .{
+                .expr = try fromOperand(arena, mem, bt.operand),
+                .low = try flagToken(arena, mem, bt.low),
+                .high = try flagToken(arena, mem, bt.high),
+                .is_not = @intFromBool(bt.negate),
+            } };
+            return node;
+        },
+        .boolean => |col| return makeColumnRef(arena, mem, col),
+        .expr_compare => |ec| {
+            const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            node.u = .{ .binary = .{
+                .op = binOpOf(ec.op),
+                .left = try fromExpr(arena, mem, ec.left.*),
+                .right = try fromExpr(arena, mem, ec.right.*),
+                .escape = null,
+            } };
+            return node;
+        },
+        .expr_like => |el| {
+            if (el.fold) return error.BadOperator;
+            const like_node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            like_node.u = .{ .binary = .{
+                .op = lp.LP_OP_LIKE,
+                .left = try fromExpr(arena, mem, el.expr.*),
+                .right = try flagToken(arena, mem, el.pattern),
+                .escape = null,
+            } };
+            if (!el.negate) return like_node;
+            const not_node = try allocNode(mem, lp.LP_EXPR_UNARY_OP);
+            not_node.u = .{ .unary = .{ .op = lp.LP_UOP_NOT, .operand = like_node } };
+            return not_node;
+        },
+        .expr_in => |ei| {
+            const values = try arena.alloc(*Node, ei.values.len);
+            for (ei.values, values) |v, *dst| dst.* = try fromExpr(arena, mem, v);
+            const node = try allocNode(mem, lp.LP_EXPR_IN);
+            node.u = .{ .in = .{
+                .expr = try fromExpr(arena, mem, ei.expr.*),
+                .values = try makeList(arena, values),
+                .select = null,
+                .is_not = @intFromBool(ei.negate),
+            } };
+            return node;
+        },
+        .expr_null_check => |en| {
+            const node = try allocNode(mem, lp.LP_EXPR_BINARY_OP);
+            node.u = .{ .binary = .{
+                .op = if (en.is_not) lp.LP_OP_ISNOT else lp.LP_OP_IS,
+                .left = try fromExpr(arena, mem, en.expr.*),
+                .right = try allocNode(mem, lp.LP_EXPR_LITERAL_NULL),
+                .escape = null,
+            } };
+            return node;
+        },
+    }
+}
+
+fn fromAgg(arena: std.mem.Allocator, mem: Memory, call: syntax.Aggregate) !*Node {
+    const fn_name: []const u8 = if (call.state)
+        "avg_state"
+    else if (call.boolean_only)
+        if (call.func == .max) "bool_or" else "bool_and"
+    else if (call.func == .count_distinct)
+        "count"
+    else
+        @tagName(call.func);
+
+    var args: std.ArrayList(*Node) = .empty;
+    if (call.arg) |arg| {
+        try args.append(arena, try fromExpr(arena, mem, arg));
+    } else {
+        const star = try allocNode(mem, lp.LP_EXPR_STAR);
+        star.u = .{ .star = .{ .table = null } };
+        try args.append(arena, star);
+    }
+    if (call.arg2) |arg2| try args.append(arena, try fromExpr(arena, mem, arg2));
+
+    const node = try allocNode(mem, lp.LP_EXPR_FUNCTION);
+    node.u = .{ .function = .{
+        .name = (try arena.dupeSentinel(u8, fn_name, 0)).ptr,
+        .args = try makeList(arena, args.items),
+        .distinct = @intFromBool(call.func == .count_distinct),
+        .is_ctime_kw = 0,
+        .keyword_form = 0,
+        .order_by = emptyList(),
+        .filter = if (call.where) |w| try fromPredicate(arena, mem, w) else null,
+        .over = null,
+    } };
+    return node;
+}
+
+fn fromOperand(arena: std.mem.Allocator, mem: Memory, op: syntax.Operand) !*Node {
+    const col = try makeColumnRef(arena, mem, op.column);
+    if (!op.make_date) return col;
+    const node = try allocNode(mem, lp.LP_EXPR_FUNCTION);
+    node.u = .{ .function = .{
+        .name = (try cstr(arena, "make_date")).ptr,
+        .args = try makeList(arena, &.{col}),
+        .distinct = 0,
+        .is_ctime_kw = 0,
+        .keyword_form = 0,
+        .order_by = emptyList(),
+        .filter = null,
+        .over = null,
+    } };
+    return node;
+}
+
+fn cstr(arena: std.mem.Allocator, s: []const u8) ![:0]u8 {
+    return arena.dupeSentinel(u8, s, 0);
+}
+
+fn flagToken(arena: std.mem.Allocator, mem: Memory, lit: syntax.Literal) !*Node {
+    const node = try allocNode(mem, lp.LP_EXPR_FLAG_TOKEN);
+    node.u = .{ .literal = .{ .value = (try arena.dupeSentinel(u8, lit.text(), 0)).ptr } };
+    return node;
+}
+
+fn makeColumnRef(arena: std.mem.Allocator, mem: Memory, raw: []const u8) !*Node {
+    const name = try tree.unquoteColumnName(arena, raw);
+    const node = try allocNode(mem, lp.LP_EXPR_COLUMN_REF);
+    node.u = .{ .column_ref = .{
+        .schema = null,
+        .table = null,
+        .column = (try arena.dupeSentinel(u8, name, 0)).ptr,
+        .quoted = 0,
+    } };
+    return node;
+}
+
+fn makeResultCol(arena: std.mem.Allocator, mem: Memory, expr: *Node, alias: ?[]const u8) !*Node {
+    const node = try allocNode(mem, lp.LP_RESULT_COLUMN);
+    node.u = .{ .result_column = .{
+        .expr = expr,
+        .alias = if (alias) |al| (try arena.dupeSentinel(u8, al, 0)).ptr else null,
+    } };
+    return node;
+}
+
+fn binOpOf(op: filter_ast.Operator) lp.LpBinOp {
+    return switch (op) {
+        .Eq => lp.LP_OP_EQ,
+        .NotEq => lp.LP_OP_NE,
+        .Lt => lp.LP_OP_LT,
+        .LtEq => lp.LP_OP_LE,
+        .Gt => lp.LP_OP_GT,
+        .GtEq => lp.LP_OP_GE,
+    };
+}
+
+fn splitCsv(arena: std.mem.Allocator, csv: []const u8) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, csv, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t\r\n");
+        if (trimmed.len > 0) try out.append(arena, trimmed);
+    }
+    return out.items;
+}
+
+fn allocNode(mem: Memory, kind: lp.LpNodeKind) !*Node {
+    return lp.lp_node_alloc(mem, kind) orelse error.OutOfMemory;
+}
+
+fn emptyList() lp.LpNodeList {
+    return .{ .items = null, .count = 0, .capacity = 0 };
+}
+
+fn makeList(arena: std.mem.Allocator, nodes: []const *Node) !lp.LpNodeList {
+    if (nodes.len == 0) return emptyList();
+    const items = try arena.alloc([*c]Node, nodes.len);
+    for (nodes, items) |n, *dst| dst.* = n;
+    return .{ .items = items.ptr, .count = @intCast(nodes.len), .capacity = @intCast(nodes.len) };
+}

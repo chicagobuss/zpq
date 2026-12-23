@@ -7,6 +7,7 @@ const std = @import("std");
 const c = @import("liteparser_c");
 const stack_guard = @import("../stack_guard.zig");
 const limits = @import("../limits.zig");
+const remote_url = @import("../remote_url.zig");
 
 /// Stack a parse must have left, beyond the guard's margin: the parser keeps its own stack on the heap and every walk
 /// it makes is a loop, so what it takes is a fixed number of frames whatever the query (`stack_tests.zig` measures
@@ -41,13 +42,17 @@ pub const Admit = struct {
     };
 };
 
+pub noinline fn emitRedacted(report: ?*const fn ([]const u8) void, comptime fmt: []const u8, args: anytype) void {
+    var buffer: [8192]u8 = undefined;
+    var shown: [8192]u8 = undefined;
+    var fw: std.Io.Writer = .fixed(&buffer);
+    fw.print(fmt, args) catch {};
+    const text = remote_url.redactQueriesBuf(&shown, fw.buffered());
+    if (report) |cb| cb(text) else std.debug.print("{s}", .{text});
+}
+
 fn emit(report: ?*const fn ([]const u8) void, comptime fmt: []const u8, args: anytype) void {
-    if (report) |cb| {
-        var buf: [512]u8 = undefined;
-        cb(std.fmt.bufPrint(&buf, fmt, args) catch return);
-    } else {
-        std.debug.print(fmt, args);
-    }
+    emitRedacted(report, fmt, args);
 }
 
 /// The one way into the C parser. A query that nests past the parser's own stack, or a parse on a thread with too

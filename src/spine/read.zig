@@ -14,3 +14,4 @@ fn dispatch(ctx: ?*anyopaque, lease: C.Lease, src: C.Source, plan: C.ReadPlan, w
     return local.open(ctx, lease, src, plan, workers, cuts);
 }
 pub const describe = @import("read/describe.zig").describe;
+pub const describeMany = @import("read/describe.zig").describeMany;

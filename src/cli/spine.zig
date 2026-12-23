@@ -8,7 +8,9 @@ const spine = zpq.spine;
 pub const Format = enum { jsonl, json, csv, parquet };
 
 pub const Options = struct {
-    sql: []const u8,
+    sql: ?[]const u8 = null,
+    flags: ?spine.FlagQuery = null,
+    limit: ?usize = null,
     /// A destination path, or `null` / `"-"` for standard output.
     output: ?[]const u8,
     format: Format = .jsonl,
@@ -37,15 +39,28 @@ pub fn run(
         return error.BadArgs;
     }
 
+    const source: spine.Query.Source = if (options.sql) |sql|
+        .{ .sql = sql }
+    else if (options.flags) |fq|
+        .{ .flags = fq }
+    else
+        return error.BadArgs;
+
     var q: spine.Query = undefined;
-    try q.init(gpa, options.sql, .{
+    q.initSource(gpa, source, options.limit, .{
         .workers = options.workers,
         .all_workers = options.all_workers,
         .memory = options.memory,
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,
         .admit = options.admit,
-    }, transport, diag);
+    }, transport, diag) catch |err| {
+        if (err == error.LimitConflict) {
+            std.debug.print("zpq query: --limit conflicts with SQL LIMIT\n", .{});
+            return error.BadArgs;
+        }
+        return err;
+    };
     defer q.deinit();
 
     if (options.explain) {
@@ -463,4 +478,710 @@ test "spine cli: zero-column projection under count(*) reads only filter column 
     const out_bytes = try tmp.dir.readFileAlloc(io, "out.jsonl", a, .limited(1 << 20));
     defer a.free(out_bytes);
     try std.testing.expectEqualStrings("{\"n\":2}\n", out_bytes);
+}
+
+test "spine cli: SELECT DISTINCT, comma joins, and JOIN USING run end to end" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const a_path = try std.fs.path.join(a, &.{ dir_path, "a.csv" });
+    defer a.free(a_path);
+    const b_path = try std.fs.path.join(a, &.{ dir_path, "b.csv" });
+    defer a.free(b_path);
+    const c_path = try std.fs.path.join(a, &.{ dir_path, "c.csv" });
+    defer a.free(c_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.csv", .data = "ax,k,av\n10,1,x\n20,2,y\n30,,z\n40,1,x\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = "bx,k,bv\n100,1,b1\n200,3,b3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.csv", .data = "cx,cy,cv\n10,100,c1\n40,100,c2\n" });
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    const runQuery = struct {
+        fn go(alloc: std.mem.Allocator, io_: std.Io, tmp_: *std.testing.TmpDir, dir_: []const u8, sql_: []const u8, tr: *spine.Transport, dg: *zpq.core.diag.Diag) ![]u8 {
+            const out_p = try std.fs.path.join(alloc, &.{ dir_, "res.jsonl" });
+            defer alloc.free(out_p);
+            try run(alloc, io_, .{ .sql = sql_, .output = out_p, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, tr, dg);
+            return tmp_.dir.readFileAlloc(io_, "res.jsonl", alloc, .limited(1 << 20));
+        }
+    }.go;
+
+    // 1. SELECT DISTINCT without ORDER BY: verify as an unordered set of lines.
+    const sql_dist_set = try std.fmt.allocPrint(a, "SELECT DISTINCT k, av FROM '{s}'", .{a_path});
+    defer a.free(sql_dist_set);
+    const out_dist_set = try runQuery(a, io, &tmp, dir_path, sql_dist_set, &transport, &diag);
+    defer a.free(out_dist_set);
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(a);
+    var it = std.mem.tokenizeScalar(u8, out_dist_set, '\n');
+    while (it.next()) |ln| try lines.append(a, ln);
+    try std.testing.expectEqual(@as(usize, 3), lines.items.len);
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    try std.testing.expectEqualStrings("{\"k\":1,\"av\":\"x\"}", lines.items[0]);
+    try std.testing.expectEqualStrings("{\"k\":2,\"av\":\"y\"}", lines.items[1]);
+    try std.testing.expectEqualStrings("{\"k\":null,\"av\":\"z\"}", lines.items[2]);
+
+    // 2. SELECT DISTINCT with ORDER BY + LIMIT, over expression, and over aggregate result.
+    const sql_dist_expr = try std.fmt.allocPrint(a, "SELECT DISTINCT ax + 1 AS x FROM '{s}' ORDER BY x DESC LIMIT 2", .{a_path});
+    defer a.free(sql_dist_expr);
+    const out_dist_expr = try runQuery(a, io, &tmp, dir_path, sql_dist_expr, &transport, &diag);
+    defer a.free(out_dist_expr);
+    try std.testing.expectEqualStrings("{\"x\":41}\n{\"x\":31}\n", out_dist_expr);
+
+    const sql_dist_agg = try std.fmt.allocPrint(a, "SELECT DISTINCT count(*) AS n FROM '{s}' GROUP BY k ORDER BY n", .{a_path});
+    defer a.free(sql_dist_agg);
+    const out_dist_agg = try runQuery(a, io, &tmp, dir_path, sql_dist_agg, &transport, &diag);
+    defer a.free(out_dist_agg);
+    try std.testing.expectEqualStrings("{\"n\":1}\n{\"n\":2}\n", out_dist_agg);
+
+    // 3. 2-table and 3-table (out-of-order) comma joins + unconnected refusal.
+    const sql_comma2 = try std.fmt.allocPrint(a, "SELECT a.ax, b.bv FROM '{s}' a, '{s}' b WHERE a.k = b.k ORDER BY a.ax", .{ a_path, b_path });
+    defer a.free(sql_comma2);
+    const out_comma2 = try runQuery(a, io, &tmp, dir_path, sql_comma2, &transport, &diag);
+    defer a.free(out_comma2);
+    try std.testing.expectEqualStrings("{\"ax\":10,\"bv\":\"b1\"}\n{\"ax\":40,\"bv\":\"b1\"}\n", out_comma2);
+
+    const sql_comma3 = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a, '{s}' c, '{s}' b WHERE a.ax = c.cx AND c.cy = b.bx ORDER BY a.ax", .{ a_path, c_path, b_path });
+    defer a.free(sql_comma3);
+    const out_comma3 = try runQuery(a, io, &tmp, dir_path, sql_comma3, &transport, &diag);
+    defer a.free(out_comma3);
+    try std.testing.expectEqualStrings(
+        "{\"ax\":10,\"k\":1,\"av\":\"x\",\"cx\":10,\"cy\":100,\"cv\":\"c1\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\"}\n" ++
+            "{\"ax\":40,\"k\":1,\"av\":\"x\",\"cx\":40,\"cy\":100,\"cv\":\"c2\",\"bx\":100,\"k_1\":1,\"bv\":\"b1\"}\n",
+        out_comma3,
+    );
+
+    const sql_cartesian = try std.fmt.allocPrint(a, "SELECT a.ax FROM '{s}' a, '{s}' b WHERE a.ax = 10", .{ a_path, b_path });
+    defer a.free(sql_cartesian);
+    // Until joins.ordered merges, empty-key inner joins leave bind and fail at execution with EmptyJoinKeys.
+    try std.testing.expectError(error.EmptyJoinKeys, runQuery(a, io, &tmp, dir_path, sql_cartesian, &transport, &diag));
+
+    // 4. INNER and LEFT JOIN ... USING including SELECT * and qualified/unqualified key refs.
+    const sql_using_star = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' a JOIN '{s}' b USING (k) ORDER BY ax", .{ a_path, b_path });
+    defer a.free(sql_using_star);
+    const out_using_star = try runQuery(a, io, &tmp, dir_path, sql_using_star, &transport, &diag);
+    defer a.free(out_using_star);
+    try std.testing.expectEqualStrings(
+        "{\"ax\":10,\"k\":1,\"av\":\"x\",\"bx\":100,\"bv\":\"b1\"}\n" ++
+            "{\"ax\":40,\"k\":1,\"av\":\"x\",\"bx\":100,\"bv\":\"b1\"}\n",
+        out_using_star,
+    );
+
+    const sql_using_left = try std.fmt.allocPrint(a, "SELECT ax, k, a.k AS ak, b.k AS bk FROM '{s}' a LEFT JOIN '{s}' b USING (k) ORDER BY ax", .{ a_path, b_path });
+    defer a.free(sql_using_left);
+    const out_using_left = try runQuery(a, io, &tmp, dir_path, sql_using_left, &transport, &diag);
+    defer a.free(out_using_left);
+    try std.testing.expectEqualStrings(
+        "{\"ax\":10,\"k\":1,\"ak\":1,\"bk\":1}\n" ++
+            "{\"ax\":20,\"k\":2,\"ak\":2,\"bk\":null}\n" ++
+            "{\"ax\":30,\"k\":null,\"ak\":null,\"bk\":null}\n" ++
+            "{\"ax\":40,\"k\":1,\"ak\":1,\"bk\":1}\n",
+        out_using_left,
+    );
+}
+
+test "spine cli: flag queries match SQL byte-for-byte and keep flags-only semantics" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const p1 = try std.fs.path.join(a, &.{ dir_path, "p1.csv" });
+    defer a.free(p1);
+    const p2 = try std.fs.path.join(a, &.{ dir_path, "p2.csv" });
+    defer a.free(p2);
+    const out_a = try std.fs.path.join(a, &.{ dir_path, "out_a" });
+    defer a.free(out_a);
+    const out_b = try std.fs.path.join(a, &.{ dir_path, "out_b" });
+    defer a.free(out_b);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "p1.csv", .data = "k,s,v,code\n1,hi,10,123\n2,bye,20,456\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "p2.csv", .data = "k,s,v,code\n1,hi,30,123\n3,ok,40,789\n" });
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    // 1. Byte-for-byte parity between flags and SQL across formats (jsonl, json, csv).
+    for ([_]Format{ .jsonl, .json, .csv }) |fmt| {
+        const sql = try std.fmt.allocPrint(a, "SELECT k, v + 1 AS vp FROM '{s}' WHERE v >= 20 LIMIT 1", .{p1});
+        defer a.free(sql);
+        try run(a, io, .{ .sql = sql, .output = out_a, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .select = "k, v + 1 AS vp", .filter = "v >= 20" }, .limit = 1, .output = out_b, .format = fmt, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+        const bytes_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+        defer a.free(bytes_sql);
+        const bytes_flags = try tmp.dir.readFileAlloc(io, "out_b", a, .limited(1 << 20));
+        defer a.free(bytes_flags);
+        try std.testing.expectEqualStrings(bytes_sql, bytes_flags);
+    }
+
+    // 2. Multi-file parity (Parquet output re-read as JSONL for comparison).
+    const sql_multi = try std.fmt.allocPrint(a, "SELECT count(*) AS count, sum(v) AS sum FROM '{s}/p*.csv'", .{dir_path});
+    defer a.free(sql_multi);
+    try run(a, io, .{ .sql = sql_multi, .output = out_a, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .flags = .{ .inputs = &.{ p1, p2 }, .aggregate = "count(*), sum(v)" }, .output = out_b, .format = .parquet, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const out_ja = try std.fs.path.join(a, &.{ dir_path, "ja.jsonl" });
+    defer a.free(out_ja);
+    const out_jb = try std.fs.path.join(a, &.{ dir_path, "jb.jsonl" });
+    defer a.free(out_jb);
+    const read_a = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_a});
+    defer a.free(read_a);
+    const read_b = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_b});
+    defer a.free(read_b);
+    try run(a, io, .{ .sql = read_a, .output = out_ja, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .sql = read_b, .output = out_jb, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const ja = try tmp.dir.readFileAlloc(io, "ja.jsonl", a, .limited(1 << 20));
+    defer a.free(ja);
+    const jb = try tmp.dir.readFileAlloc(io, "jb.jsonl", a, .limited(1 << 20));
+    defer a.free(jb);
+    try std.testing.expectEqualStrings("{\"count\":4,\"sum\":100}\n", ja);
+    try std.testing.expectEqualStrings(ja, jb);
+
+    // 3. Real Parquet fixture parity.
+    const pq_path = "ci/fixtures/parquet/bloom_keys.parquet";
+    const sql_pq = try std.fmt.allocPrint(a, "SELECT count(*) AS count FROM '{s}'", .{pq_path});
+    defer a.free(sql_pq);
+    try run(a, io, .{ .sql = sql_pq, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    try run(a, io, .{ .flags = .{ .inputs = &.{pq_path}, .aggregate = "count(*)" }, .output = out_b, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const pq_sql = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(pq_sql);
+    const pq_flags = try tmp.dir.readFileAlloc(io, "out_b", a, .limited(1 << 20));
+    defer a.free(pq_flags);
+    try std.testing.expectEqualStrings(pq_sql, pq_flags);
+
+    // 4. Flags-only behaviors: --columns file-order dedup, bare-word filter, VARCHAR vs number, --limit 0 scalar agg,
+    //    and --group-by with empty --aggregate "".
+    try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .columns = "v,k,v", .filter = "s = hi" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_cols = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_cols);
+    try std.testing.expectEqualStrings("{\"k\":1,\"v\":10}\n", got_cols);
+
+    // Make code explicitly text in a CSV so Rules.flags text comparison is exercised at runtime.
+    const txt_path = try std.fs.path.join(a, &.{ dir_path, "txt.csv" });
+    defer a.free(txt_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "txt.csv", .data = "k,code\n1,123\n2,abc\n" });
+    try run(a, io, .{ .flags = .{ .inputs = &.{txt_path}, .columns = "k", .filter = "code = 123" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_vchar = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_vchar);
+    try std.testing.expectEqualStrings("{\"k\":1}\n", got_vchar);
+
+    try run(a, io, .{ .flags = .{ .inputs = &.{p1}, .aggregate = "count(*)" }, .limit = 0, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_lim0 = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_lim0);
+    try std.testing.expectEqualStrings("", got_lim0);
+
+    try run(a, io, .{ .flags = .{ .inputs = &.{ p1, p2 }, .group_by = "k", .aggregate = "" }, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag);
+    const got_keys = try tmp.dir.readFileAlloc(io, "out_a", a, .limited(1 << 20));
+    defer a.free(got_keys);
+    var key_lines: std.ArrayList([]const u8) = .empty;
+    defer key_lines.deinit(a);
+    var kit = std.mem.tokenizeScalar(u8, got_keys, '\n');
+    while (kit.next()) |ln| try key_lines.append(a, ln);
+    try std.testing.expectEqual(@as(usize, 3), key_lines.items.len);
+
+    // 5. --limit conflicts with SQL LIMIT.
+    const sql_conflict = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' LIMIT 1", .{p1});
+    defer a.free(sql_conflict);
+    try std.testing.expectError(error.BadArgs, run(a, io, .{ .sql = sql_conflict, .limit = 2, .output = out_a, .format = .jsonl, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag));
+}
+
+test "spine cli: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT match today's engine across types and workers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const p1 = try std.fs.path.join(a, &.{ dir_path, "p1.parquet" });
+    defer a.free(p1);
+    const p2 = try std.fs.path.join(a, &.{ dir_path, "p2.parquet" });
+    defer a.free(p2);
+    const glob = try std.fmt.allocPrint(a, "{s}/p*.parquet", .{dir_path});
+    defer a.free(glob);
+
+    const fields = [_]spine.contract.Field{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int64, .nullable = true },
+        .{ .name = "i", .meaning = spine.contract.Meaning.int64, .nullable = true },
+        .{ .name = "u64", .meaning = spine.contract.Meaning.uint64, .nullable = true },
+        .{ .name = "f", .meaning = spine.contract.Meaning.float64, .nullable = true },
+        .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+        .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 6 } }, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "dt", .meaning = .date, .nullable = true },
+        .{ .name = "b", .meaning = .boolean, .nullable = true },
+        .{ .name = "n_i64", .meaning = spine.contract.Meaning.int64, .nullable = true },
+        .{ .name = "n_bool", .meaning = .boolean, .nullable = true },
+        .{ .name = "n_null", .meaning = .null_only, .nullable = true },
+    };
+
+    const writeTile = struct {
+        fn go(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, schema: spine.contract.Schema, tile: spine.contract.Tile) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema);
+            defer ps.deinit();
+            const sink = ps.sink();
+            try sink.write(sink.ctx, .{ .tile = tile });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const hi_u64: i128 = 10_000_000_000_000_000_000;
+    const all_null_4 = [_]u64{0};
+    const false_4 = [_]bool{ false, false, false, false };
+    const zero_i64_4 = [_]i64{ 0, 0, 0, 0 };
+
+    // File 1: 4 rows covering g=1 (all-true b, positive i), g=2 (mixed b, neg/pos i), g=3 (all-false b, non-positive i).
+    try writeTile(a, io, tmp.dir, "p1.parquet", &fields, .{
+        .len = 4,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2, 2, 3 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .int = &.{ 10, -5, 10, 0 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .wide = &.{ 5, hi_u64, hi_u64, 0 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .double = &.{ 1.5, -0.0, 2.5, 1.5 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .int = &.{ 123, -456, 123, 0 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .wide = &.{ 1_000_000, -2_000_000, 1_000_000, 500_000 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .bytes = &.{ "beta", "alpha", "beta", "gamma" } } },
+            .{ .valid = &.{0b1111}, .data = .{ .int = &.{ 19000, 19001, 19000, 18999 } } },
+            .{ .valid = &.{0b1111}, .data = .{ .boolean = &.{ true, true, false, false } } },
+            .{ .valid = &all_null_4, .data = .{ .int = &zero_i64_4 } },
+            .{ .valid = &all_null_4, .data = .{ .boolean = &false_4 } },
+            .{ .valid = &all_null_4, .data = .{ .boolean = &false_4 } },
+        },
+    });
+
+    // File 2: 4 rows covering g=1 (duplicate i/s/dt, NULLs), g=2 (NULLs), g=3 (negative i), and g=NULL (all-NULL b).
+    try writeTile(a, io, tmp.dir, "p2.parquet", &fields, .{
+        .len = 4,
+        .columns = &.{
+            .{ .valid = &.{0b0111}, .data = .{ .int = &.{ 1, 2, 3, 0 } } },
+            .{ .valid = &.{0b1101}, .data = .{ .int = &.{ 20, 0, -3, 7 } } },
+            .{ .valid = &.{0b1011}, .data = .{ .wide = &.{ hi_u64 + 2, 7, 0, hi_u64 } } },
+            .{ .valid = &.{0b0111}, .data = .{ .double = &.{ 0.0, 2.5, -3.5, 0.0 } } },
+            .{ .valid = &.{0b1110}, .data = .{ .int = &.{ 0, 200, -456, 300 } } },
+            .{ .valid = &.{0b1101}, .data = .{ .wide = &.{ 3_000_000, 0, 1_500_000, -500_000 } } },
+            .{ .valid = &.{0b1011}, .data = .{ .bytes = &.{ "alpha", "delta", "", "beta" } } },
+            .{ .valid = &.{0b1101}, .data = .{ .int = &.{ 19005, 0, 19002, 19000 } } },
+            .{ .valid = &.{0b0011}, .data = .{ .boolean = &.{ true, false, false, false } } },
+            .{ .valid = &all_null_4, .data = .{ .int = &zero_i64_4 } },
+            .{ .valid = &all_null_4, .data = .{ .boolean = &false_4 } },
+            .{ .valid = &all_null_4, .data = .{ .boolean = &false_4 } },
+        },
+    });
+
+    const Helpers = struct {
+        fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, opts: Options) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            if (opts.sql) |sql| {
+                try q.initSource(alloc, .{ .sql = sql }, opts.limit, .{ .workers = opts.workers }, &tr, &dg);
+            } else {
+                try q.initSource(alloc, .{ .flags = opts.flags.? }, opts.limit, .{ .workers = opts.workers }, &tr, &dg);
+            }
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodaySql(alloc: std.mem.Allocator, io_: std.Io, paths: []const []const u8, sql: []const u8) ![]u8 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const pq = try zpq.core.expr.sql_parser.parseSqlQuery(aa, sql);
+            defer pq.deinit(aa);
+            const parsed = try aa.create(zpq.core.meaning.ParsedQuery);
+            parsed.* = zpq.core.meaning.ParsedQuery.fromSyntax(pq.syntax.?, zpq.core.meaning.Rules.sql, pq.result_order, null);
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = paths,
+                .plan_source = zpq.engine.meaning_plan.source(parsed),
+                .select_cols = pq.select_cols,
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+
+        fn runTodayFlags(alloc: std.mem.Allocator, io_: std.Io, fq: spine.FlagQuery) ![]u8 {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            const parsed = try aa.create(zpq.core.meaning.ParsedQuery);
+            parsed.* = try zpq.core.meaning.ParsedQuery.parseFlags(aa, .{
+                .aggregate = fq.aggregate,
+                .group_by = fq.group_by,
+                .filter = fq.filter,
+                .column_order = fq.column_order,
+                .rules = zpq.core.meaning.Rules.flags,
+            });
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = alloc, .env = .empty, .io = io_ };
+            var res = try zpq.engine.runQuery(ctx, .{
+                .inputs = fq.inputs,
+                .plan_source = zpq.engine.meaning_plan.source(parsed),
+                .text_output = .{ .format = .jsonl, .sink = &aw.writer },
+                .parallelism = 1,
+                .diag = &dg,
+            });
+            res.deinit(alloc);
+            return aw.toOwnedSlice();
+        }
+    };
+
+    const inputs = [_][]const u8{ p1, p2 };
+    const sql_queries = [_][]const u8{
+        // Ungrouped MIN, MAX, AVG across int, u64, DOUBLE, DECIMAL(9,2), DECIMAL(38,6), text, DATE, bool, all-NULL.
+        try std.fmt.allocPrint(a, "SELECT min(i) AS mn_i, max(i) AS mx_i, avg(i) AS av_i, min(u64) AS mn_u, max(u64) AS mx_u, avg(u64) AS av_u, min(f) AS mn_f, max(f) AS mx_f, avg(f) AS av_f FROM '{s}'", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT min(d9) AS mn_d9, max(d9) AS mx_d9, avg(d9) AS av_d9, min(d38) AS mn_d38, max(d38) AS mx_d38, avg(d38) AS av_d38 FROM '{s}'", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT min(s) AS mn_s, max(s) AS mx_s, min(dt) AS mn_dt, max(dt) AS mx_dt, bool_and(b) AS ba, bool_or(b) AS bo FROM '{s}'", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT min(n_i64) AS mn_ni, max(n_i64) AS mx_ni, avg(n_i64) AS av_ni, sum(n_i64) AS sm_ni, bool_and(n_bool) AS ba_nb, bool_or(n_bool) AS bo_nb, min(n_null) AS mn_nn, max(n_null) AS mx_nn, avg(n_null) AS av_nn, sum(n_null) AS sm_nn, count(n_null) AS c_nn, count(DISTINCT n_null) AS cd_nn FROM '{s}'", .{glob}),
+        // Unaliased SQL naming (single, collision, derived).
+        try std.fmt.allocPrint(a, "SELECT min(i), max(i), avg(i) FROM '{s}'", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT count(*), count(i), count(DISTINCT i) FROM '{s}'", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT avg(i) + 1 FROM '{s}'", .{glob}),
+        // COUNT(DISTINCT ...) across types.
+        try std.fmt.allocPrint(a, "SELECT count(DISTINCT i) AS di, count(DISTINCT u64) AS du, count(DISTINCT f) AS df, count(DISTINCT d9) AS dd, count(DISTINCT s) AS ds, count(DISTINCT dt) AS ddt, count(DISTINCT n_i64) AS dni FROM '{s}'", .{glob}),
+        // Grouped MIN, MAX, AVG, bool_and, bool_or, FILTER (including group 3 where all rows fail i > 0), DISTINCT, HAVING, ORDER BY.
+        try std.fmt.allocPrint(a, "SELECT g, min(i), max(i), avg(i), min(s) AS mn_s, max(dt) AS mx_dt, bool_and(b) AS ba, bool_or(b) AS bo, count(DISTINCT i) AS di FROM '{s}' GROUP BY g ORDER BY g", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT g, count(*) FILTER (WHERE i > 0) AS cf, sum(i) FILTER (WHERE i > 0) AS sf, min(i) FILTER (WHERE i > 0) AS mnf, max(i) FILTER (WHERE i > 0) AS mxf, avg(i) FILTER (WHERE i > 0) AS avf, bool_and(b) FILTER (WHERE i > 0) AS baf, bool_or(b) FILTER (WHERE i > 0) AS bof, count(DISTINCT i) FILTER (WHERE i > 0) AS cdf FROM '{s}' GROUP BY g ORDER BY g", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT g, max(i) AS hi, min(i) AS lo FROM '{s}' GROUP BY g HAVING max(i) >= 0 ORDER BY hi - lo, g", .{glob}),
+        try std.fmt.allocPrint(a, "SELECT g, bool_and(b) AS ba FROM '{s}' GROUP BY g HAVING bool_and(b) ORDER BY g", .{glob}),
+    };
+    defer for (sql_queries) |q| a.free(q);
+
+    for (sql_queries) |sql| {
+        const want = try Helpers.runTodaySql(a, io, &inputs, sql);
+        defer a.free(want);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{
+                .sql = sql,
+                .output = null,
+                .workers = workers,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // Flag-based aggregate parity (including Rules.flags raw_ticks AVG over DATE).
+    const flag_queries = [_]spine.FlagQuery{
+        .{ .inputs = &inputs, .aggregate = "min(i), max(u64), avg(i), avg(d9), bool_and(b), bool_or(b), count(DISTINCT s), count(*) FILTER (WHERE i > 0)" },
+        .{ .inputs = &inputs, .aggregate = "avg(dt) AS av_dt" },
+    };
+    for (flag_queries) |fq| {
+        const want = try Helpers.runTodayFlags(a, io, fq);
+        defer a.free(want);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            const got = try Helpers.runSpineJsonl(a, io, .{
+                .flags = fq,
+                .output = null,
+                .workers = workers,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            });
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        }
+    }
+
+    // DISTINCT inside SUM/AVG/MIN/MAX (unsupported by today's engine; verify exact answer across 1, 3, 8 workers).
+    const distinct_sql = try std.fmt.allocPrint(
+        a,
+        "SELECT sum(DISTINCT i) AS sdi, avg(DISTINCT i) AS adi, min(DISTINCT i) AS mndi, max(DISTINCT i) AS mxdi, sum(DISTINCT d9) AS sdd, avg(DISTINCT u64) AS adu FROM '{s}'",
+        .{glob},
+    );
+    defer a.free(distinct_sql);
+    var first_distinct: ?[]u8 = null;
+    defer if (first_distinct) |buf| a.free(buf);
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const got = try Helpers.runSpineJsonl(a, io, .{
+            .sql = distinct_sql,
+            .output = null,
+            .workers = workers,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        });
+        errdefer a.free(got);
+        if (first_distinct) |want| {
+            defer a.free(got);
+            try std.testing.expectEqualStrings(want, got);
+        } else {
+            first_distinct = got;
+        }
+    }
+    // Distinct i values across p1+p2: {10, -5, 0, 20, -3, 7} -> sum=29, min=-5, max=20.
+    // Distinct d9 values: {1.23, -4.56, 0.00, 2.00, 3.00} -> sum=1.67.
+    try std.testing.expect(std.mem.indexOf(u8, first_distinct.?, "\"sdi\":29") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_distinct.?, "\"mndi\":-5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_distinct.?, "\"mxdi\":20") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_distinct.?, "\"sdd\":1.67") != null);
+
+    // Type refusals match today's engine error tags.
+    const bad_cases = [_]struct { fmt_sql: []const u8, err: anyerror }{
+        .{ .fmt_sql = "SELECT bool_and(i) FROM '{s}'", .err = error.TypeMismatch },
+        .{ .fmt_sql = "SELECT bool_or(i) FROM '{s}'", .err = error.TypeMismatch },
+        .{ .fmt_sql = "SELECT avg(s) FROM '{s}'", .err = error.UnsupportedAggType },
+        .{ .fmt_sql = "SELECT avg(dt) FROM '{s}'", .err = error.TypeMismatch },
+    };
+    for (bad_cases) |bc| {
+        const sql = try std.fmt.allocPrint(a, bc.fmt_sql, .{glob});
+        defer a.free(sql);
+        try std.testing.expectError(bc.err, Helpers.runSpineJsonl(a, io, .{
+            .sql = sql,
+            .output = null,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }));
+    }
+}
+
+test "spine cli: IN and NOT IN coerce mixed keys and preserve NULL semantics across workers" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeOne = struct {
+        fn go(alloc: std.mem.Allocator, io_: std.Io, dir: std.Io.Dir, name: []const u8, schema: spine.contract.Schema, tile: ?spine.contract.Tile) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema);
+            defer ps.deinit();
+            const sink = ps.sink();
+            if (tile) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const s_i32 = [_]spine.contract.Field{.{ .name = "id", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = true }};
+    const s_i64 = [_]spine.contract.Field{.{ .name = "k", .meaning = spine.contract.Meaning.int64, .nullable = true }};
+    const s_dec = [_]spine.contract.Field{.{ .name = "k", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true }};
+
+    try writeOne(a, io, tmp.dir, "left_i32.parquet", &s_i32, .{
+        .len = 4,
+        .columns = &.{.{ .valid = &.{0b0111}, .data = .{ .int = &.{ 1, 2, 3, 0 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_i64_no_null.parquet", &s_i64, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b11}, .data = .{ .int = &.{ 2, 4 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_i64_with_null.parquet", &s_i64, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b01}, .data = .{ .int = &.{ 2, 0 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_i64_empty.parquet", &s_i64, null);
+    try writeOne(a, io, tmp.dir, "right_dec_no_null.parquet", &s_dec, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b11}, .data = .{ .int = &.{ 200, 400 } } }},
+    });
+    try writeOne(a, io, tmp.dir, "right_dec_with_null.parquet", &s_dec, .{
+        .len = 2,
+        .columns = &.{.{ .valid = &.{0b01}, .data = .{ .int = &.{ 200, 0 } } }},
+    });
+
+    const cases = [_]struct { right: []const u8, want: []const u8 }{
+        .{ .right = "right_i64_no_null.parquet", .want = "{\"id\":1}\n{\"id\":3}\n" },
+        .{ .right = "right_i64_with_null.parquet", .want = "" },
+        .{ .right = "right_i64_empty.parquet", .want = "{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":null}\n" },
+        .{ .right = "right_dec_no_null.parquet", .want = "{\"id\":1}\n{\"id\":3}\n" },
+        .{ .right = "right_dec_with_null.parquet", .want = "" },
+    };
+
+    for (cases) |tc| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}/left_i32.parquet' WHERE id NOT IN (SELECT k FROM '{s}/{s}') ORDER BY id", .{ dir_path, dir_path, tc.right });
+        defer a.free(sql);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            try q.initSource(a, .{ .sql = sql }, null, .{ .workers = workers }, &tr, &dg);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(a);
+            defer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer);
+            _ = try q.run(a, sink.sink());
+            try std.testing.expectEqualStrings(tc.want, aw.written());
+        }
+    }
+}
+
+test "spine cli: 100,000 coded text groups across 8 workers with no filter preserve total row count and aggregates" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const num_files: usize = 10;
+    const priv_keys: usize = 10_000;
+    const shared_keys: usize = 2_000;
+    const keys_per_file: usize = priv_keys + shared_keys;
+    const reps: usize = 5;
+    const rows_per_file: usize = keys_per_file * reps; // 60,000 rows, 12,000 distinct (20% <= 25% -> RLE_DICTIONARY)
+    const total_groups: u64 = num_files * priv_keys; // 100,000 distinct groups
+    const total_rows: u64 = num_files * rows_per_file; // 600,000 rows (80k with count=5, 20k with count=10)
+
+    const schema = [_]spine.contract.Field{
+        .{ .name = "k", .meaning = .text, .nullable = false },
+        .{ .name = "v", .meaning = spine.contract.Meaning.int64, .nullable = false },
+    };
+
+    for (0..num_files) |fi| {
+        const key_buf = try a.alloc(u8, rows_per_file * 8);
+        defer a.free(key_buf);
+        const keys = try a.alloc(spine.contract.Text, rows_per_file);
+        defer a.free(keys);
+        const vals = try a.alloc(i64, rows_per_file);
+        defer a.free(vals);
+
+        var row_i: usize = 0;
+        for (0..keys_per_file) |ki| {
+            const key_id: usize = if (ki < priv_keys)
+                fi * priv_keys + ki
+            else
+                ((fi + 1) % num_files) * priv_keys + (ki - priv_keys);
+            for (0..reps) |rep| {
+                const slot = key_buf[row_i * 8 ..][0..8];
+                _ = try std.fmt.bufPrint(slot, "k_{d:0>6}", .{key_id});
+                keys[row_i] = slot;
+                vals[row_i] = @intCast(key_id * 10 + rep);
+                row_i += 1;
+            }
+        }
+        std.debug.assert(row_i == rows_per_file);
+
+        const ps = try spine.parquet.ParquetSink.init(a, &schema);
+        defer ps.deinit();
+        const sink = ps.sink();
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = rows_per_file,
+            .columns = &.{
+                .{ .data = .{ .bytes = keys } },
+                .{ .data = .{ .int = vals } },
+            },
+        } });
+        try sink.commit(sink.ctx);
+
+        var name_buf: [32]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "coded_{d}.parquet", .{fi});
+        var f = try tmp.dir.createFile(io, name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, ps.committed);
+    }
+
+    const sql = try std.fmt.allocPrint(
+        a,
+        "SELECT k, count(*) AS c, min(v) AS mn, max(v) AS mx, avg(v) AS av FROM '{s}/coded_*.parquet' GROUP BY k",
+        .{dir_path},
+    );
+    defer a.free(sql);
+
+    var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer tr.deinit();
+    var q: spine.Query = undefined;
+    var dg: zpq.core.diag.Diag = .{};
+    try q.initSource(a, .{ .sql = sql }, null, .{ .workers = 8 }, &tr, &dg);
+    defer q.deinit();
+
+    var saw_codes_read = false;
+    var saw_coded_group = false;
+    for (q.plan.attempts[0].steps) |step| switch (step.op) {
+        .read => |r| if (r.mode == .codes) {
+            saw_codes_read = true;
+        },
+        .group => |g| if (g.loop == .coded) {
+            saw_coded_group = true;
+        },
+        else => {},
+    };
+    try std.testing.expect(saw_codes_read);
+    try std.testing.expect(saw_coded_group);
+
+    const Checker = struct {
+        groups: u64 = 0,
+        sum_counts: u64 = 0,
+        bad: bool = false,
+
+        fn write(ctx: *anyopaque, offer: spine.contract.Offer) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const tile = switch (offer) {
+                .tile => |tl| tl,
+                .frame => return error.UnexpectedFrame,
+            };
+            const counts = tile.columns[1].data.int;
+            const mins = tile.columns[2].data.int;
+            const maxs = tile.columns[3].data.int;
+            const avgs = tile.columns[4].data.double;
+            for (0..tile.len) |r| {
+                if (!spine.contract.isSet(tile.keep, r)) continue;
+                const cnt = counts[r];
+                const mn = mins[r];
+                const mx = maxs[r];
+                const av = avgs[r];
+                self.groups += 1;
+                self.sum_counts += @intCast(cnt);
+                if ((cnt != 5 and cnt != 10) or mx != mn + 4 or av != @as(f64, @floatFromInt(mn)) + 2.0) {
+                    self.bad = true;
+                }
+            }
+        }
+        fn commit(_: *anyopaque) anyerror!void {}
+        fn abort(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.groups = 0;
+            self.sum_counts = 0;
+            self.bad = false;
+        }
+    };
+
+    var checker: Checker = .{};
+    _ = try q.run(a, .{
+        .ctx = &checker,
+        .mode = .resumable,
+        .write = Checker.write,
+        .commit = Checker.commit,
+        .abort = Checker.abort,
+    });
+    try std.testing.expect(!checker.bad);
+    try std.testing.expectEqual(total_groups, checker.groups);
+    try std.testing.expectEqual(total_rows, checker.sum_counts);
 }

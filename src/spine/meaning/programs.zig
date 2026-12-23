@@ -61,6 +61,7 @@ pub const Program = struct {
 
 pub const Programs = struct {
     pub const Admit = @import("admit.zig").Admit;
+    pub const Rules = expressions.Rules;
 
     pub const ProgramInput = enum { first, second, both };
     pub const ProgramUse = struct {
@@ -88,6 +89,7 @@ pub const Programs = struct {
     arena: std.mem.Allocator,
     parse: *lp.arena_t,
     diag: ?*Diag = null,
+    rules: Rules = Rules.sql,
     list: std.ArrayList(Program) = .empty,
 
     pub fn evaluator(p: *const Programs) c.Evaluator {
@@ -354,9 +356,10 @@ pub const Programs = struct {
     /// `node`, whose column references are slot names (`slotName`) of an input with these `fields`.
     pub fn value(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
         if (node.kind == lp.LP_EXPR_COLUMN_REF) return p.column(fields, reads[0]);
+        try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const meta = try p.footerFor(fields);
-        const bound = try expressions.bindSyntax(p.arena, try lower.expression(node, 0), meta, p.diag);
+        const bound = try expressions.bindSyntaxWithRules(p.arena, try lower.expression(node, 0), meta, p.rules, p.diag);
         const meaning = try exprMeaning(meta, bound);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
@@ -368,9 +371,10 @@ pub const Programs = struct {
     }
 
     pub fn condition(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
+        try checkFlagStringColumnClash(p.arena, fields, node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const meta = try p.footerFor(fields);
-        const bound = try filters.bindSyntax(p.arena, try lower.predicate(node, 0), meta, p.diag);
+        const bound = try filters.bindSyntaxWithRules(p.arena, try lower.predicate(node, 0), meta, p.rules, p.diag);
         const read_meanings = try p.meaningsFor(fields, reads);
         return p.add(.{
             .does = .{ .condition = bound },
@@ -378,6 +382,64 @@ pub const Programs = struct {
             .reads = reads,
             .read_meanings = read_meanings,
         });
+    }
+
+    /// Reject `--filter` tokens on string/binary columns that are not single-quoted and match a column name
+    /// (`s = t` or `s = "t"`), matching `core/filter/parser.zig:stringValue`.
+    fn checkFlagStringColumnClash(arena: std.mem.Allocator, fields: c.Schema, root: *const tree.Node, diag: ?*Diag) !void {
+        const checkPair = struct {
+            fn go(fs: c.Schema, lhs: ?*const tree.Node, rhs: ?*const tree.Node, dg: ?*Diag) !void {
+                const l = lhs orelse return;
+                const r = rhs orelse return;
+                if (r.kind != lp.LP_EXPR_FLAG_TOKEN) return;
+                const slot = tree.slotOf(l) orelse return;
+                if (slot >= fs.len) return;
+                const m = fs[slot].meaning;
+                if (m != .text and m != .binary) return;
+                const tok = std.mem.span(r.u.literal.value);
+                if (tok.len == 0 or tok[0] == '\'' or std.ascii.eqlIgnoreCase(tok, "NULL")) return;
+                const unq = tree.unquoteIdent(tok);
+                for (fs) |f| {
+                    if (std.mem.eql(u8, f.name, unq)) {
+                        Diag.set(dg, fs[slot].name, .non_literal_value);
+                        return error.BadValue;
+                    }
+                }
+            }
+        }.go;
+
+        var stack: std.ArrayList(*const tree.Node) = .empty;
+        defer stack.deinit(arena);
+        try stack.append(arena, root);
+        while (stack.pop()) |cur| {
+            switch (cur.kind) {
+                lp.LP_EXPR_BINARY_OP => {
+                    const b = cur.u.binary;
+                    switch (b.op) {
+                        lp.LP_OP_EQ, lp.LP_OP_NE, lp.LP_OP_LT, lp.LP_OP_LE, lp.LP_OP_GT, lp.LP_OP_GE, lp.LP_OP_LIKE => {
+                            try checkPair(fields, b.left, b.right, diag);
+                        },
+                        lp.LP_OP_AND, lp.LP_OP_OR => {
+                            if (b.right) |rn| try stack.append(arena, rn);
+                            if (b.left) |ln| try stack.append(arena, ln);
+                        },
+                        else => {},
+                    }
+                },
+                lp.LP_EXPR_UNARY_OP => if (cur.u.unary.operand) |op| try stack.append(arena, op),
+                lp.LP_EXPR_BETWEEN => {
+                    try checkPair(fields, cur.u.between.expr, cur.u.between.low, diag);
+                    try checkPair(fields, cur.u.between.expr, cur.u.between.high, diag);
+                },
+                lp.LP_EXPR_IN => for (tree.list(cur.u.in.values)) |v| try checkPair(fields, cur.u.in.expr, v, diag),
+                lp.LP_EXPR_CASE => {
+                    for (tree.list(cur.u.case_.when_exprs)) |w| try stack.append(arena, w);
+                    if (cur.u.case_.else_expr) |el| try stack.append(arena, el);
+                },
+                lp.LP_EXPR_FUNCTION => for (tree.list(cur.u.function.args)) |arg| try stack.append(arena, arg),
+                else => {},
+            }
+        }
     }
 
     fn meaningsFor(p: *Programs, fields: c.Schema, reads: []const usize) ![]const c.Meaning {
@@ -931,6 +993,11 @@ fn coercePlain(
             return .{ .double = out };
         },
         .int => {
+            if (from == .null_only and to.lane() == .int) {
+                const out = try a.alloc(i64, plainLen(src));
+                @memset(out, 0);
+                return .{ .int = out };
+            }
             if (to.lane() == .int and src == .int) return src;
             if (to.lane() == .wide and src == .int) {
                 const out = try a.alloc(i128, src.int.len);

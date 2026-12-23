@@ -12,7 +12,8 @@ const sql_names = @import("../../core/expr/sql_names.zig");
 const Programs = @import("programs.zig").Programs;
 const admit = @import("admit.zig");
 const tree = @import("tree.zig");
-const Diag = @import("../../core/diag.zig").Diag;
+const diag_mod = @import("../../core/diag.zig");
+const Diag = diag_mod.Diag;
 
 pub const Admit = admit.Admit;
 
@@ -32,20 +33,27 @@ pub const Catalog = struct {
 
 pub const Error = error{
     AmbiguousColumn,
+    AmbiguousOutputColumn,
     ColumnNotInGroupBy,
     CteDuplicate,
     DuplicateOutputColumn,
     DuplicateTable,
+    EmptyColumnList,
+    GroupKeyAliasRequired,
+    SchemaMismatch,
+    SelectAliasRequired,
     SqlParseError,
+    TypeMismatch,
     UnknownColumn,
+    UnsupportedAggType,
     UnsupportedColumn,
     UnsupportedQuery,
 };
 
 /// Everything in the result lives in `arena`, and the expressions in `programs`.
 ///
-/// The query is parsed and bound once against full source schemas so `*` (and future column-selection clauses) expand
-/// against every name before `prune` drops unused columns and compacts slot indices.
+/// The query is parsed and bound once against full source schemas so `*` (and `--columns` / future column-selection
+/// clauses) expand against every name before `prune` drops unused columns and compacts slot indices.
 pub fn bind(
     arena: std.mem.Allocator,
     programs: *Programs,
@@ -53,8 +61,19 @@ pub fn bind(
     sql: []const u8,
     admit_opts: ?Admit,
 ) !c.Bound {
-    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog };
-    const table = try b.query(try admit.parseOne(arena, programs.parse, sql, admit_opts));
+    return bindNode(arena, programs, catalog, try admit.parseOne(arena, programs.parse, sql, admit_opts), null);
+}
+
+/// Bind an already-parsed `LP_STMT_SELECT` / `LP_COMPOUND_SELECT` tree (from SQL or CLI flags).
+pub fn bindNode(
+    arena: std.mem.Allocator,
+    programs: *Programs,
+    catalog: Catalog,
+    root: *Node,
+    column_set: ?[]const []const u8,
+) !c.Bound {
+    var b: Binder = .{ .arena = arena, .programs = programs, .catalog = catalog, .root_columns = column_set };
+    const table = try b.query(root);
     const relations = try needed(arena, b.relations.items, table.relation);
     try prune(arena, relations, programs);
     return .{
@@ -284,6 +303,14 @@ const Table = struct {
         column: []const u8,
         /// The type of a column that no query can use yet, as its file calls it.
         unsupported: ?[]const u8 = null,
+        /// Why `unsupported` is refused when referenced.
+        unsupported_reason: c.Source.Unsupported.Reason = .unsupported,
+        /// Hidden from unqualified lookup and unqualified `SELECT *` after `JOIN ... USING`.
+        using_hidden: bool = false,
+        /// Which leaf table/subquery in FROM produced this column.
+        origin: usize = 0,
+        /// True if a LEFT or RIGHT JOIN may leave this column's table without a match.
+        optional: bool = false,
     };
 };
 
@@ -300,6 +327,9 @@ const Binder = struct {
     /// The condition of every relation that `filter` made, so that the next condition for the same place joins it.
     filters: std.AutoHashMapUnmanaged(c.RelationId, *Node) = .empty,
     with: ?*const With = null,
+    /// Set once for flag `--columns`: resolved against the root SELECT's source schema in file order, deduplicated.
+    root_columns: ?[]const []const u8 = null,
+    next_origin: usize = 0,
 
     // ---- what is refused ----
 
@@ -406,7 +436,7 @@ const Binder = struct {
 
     fn select(b: *Binder, node: *Node) !Table {
         const s = try b.parts(node.u.select, &.{
-            "with", "result_columns", "from", "where", "group_by", "having", "order_by", "limit",
+            "with", "distinct", "result_columns", "from", "where", "group_by", "having", "order_by", "limit",
         });
         const outer = b.with;
         defer b.with = outer;
@@ -423,10 +453,19 @@ const Binder = struct {
             b.with = named;
         };
 
-        var input = try b.from(s.from orelse return b.unsupported("SELECT without FROM"));
-        if (s.where != null) input.relation = try b.where(input, s.where);
+        var where_conj: Nodes = .empty;
+        if (s.where != null) try b.conjuncts(s.where, &where_conj);
+        const used_where = try b.arena.alloc(bool, where_conj.items.len);
+        @memset(used_where, false);
 
-        const items = try b.selectList(input, s.result_columns);
+        var input = try b.fromWithWhere(s.from orelse return b.unsupported("SELECT without FROM"), where_conj.items, used_where);
+        var remaining: Nodes = .empty;
+        for (where_conj.items, used_where) |cond, used| if (!used) try remaining.append(b.arena, cond);
+        if (remaining.items.len > 0) input.relation = try b.whereList(input, remaining.items);
+
+        const column_set = b.root_columns;
+        b.root_columns = null;
+        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0);
         const keys = list(s.group_by);
         const order = list(s.order_by);
         for (items) |item| try b.resolve(item.node, input.columns, &.{});
@@ -437,7 +476,7 @@ const Binder = struct {
         if (s.having != null) try b.resolve(s.having, input.columns, items);
         for (order) |term| {
             const expr: *Node = (try b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" })).expr;
-            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items)) try b.resolve(expr, input.columns, &.{});
+            if (!try b.pickItem(expr, items) and !try b.pickName(expr, items)) try b.resolve(expr, input.columns, items);
         }
 
         // From here on `after` are the expressions still to be computed, in terms of whatever relation comes last.
@@ -452,6 +491,7 @@ const Binder = struct {
         _ = if (s.having != null) after.pop();
         if (having) |program| relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = program } });
         relation = try b.windows(relation, after.items);
+        if (s.distinct != 0) relation = try b.distinct(relation, items, order);
 
         return b.result(relation, items, order, s.limit);
     }
@@ -511,6 +551,10 @@ const Binder = struct {
     // ---- tables and joins ----
 
     fn from(b: *Binder, node: *Node) !Table {
+        return b.fromWithWhere(node, &.{}, &.{});
+    }
+
+    fn fromWithWhere(b: *Binder, node: *Node, where_conj: []const *Node, used_where: []bool) anyerror!Table {
         switch (node.kind) {
             lp.LP_FROM_TABLE => {
                 const table = try b.parts(node.u.from_table, &.{ "name", "alias", "single_quoted" });
@@ -525,7 +569,8 @@ const Binder = struct {
                 return b.rename(try b.query(inner.select), if (inner.alias) |alias| unquoted(alias) else "");
             },
             lp.LP_JOIN_CLAUSE => {
-                const j = try b.parts(node.u.join, &.{ "left", "right", "join_type", "on_expr" });
+                if (try b.isCommaCluster(node)) return b.commaJoin(node, where_conj, used_where);
+                const j = try b.parts(node.u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
                 const is_right = j.join_type == lp.LP_JOIN_RIGHT or j.join_type == (lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER);
                 const kind: c.Join.Kind = switch (j.join_type) {
                     lp.LP_JOIN_INNER => .inner,
@@ -533,22 +578,207 @@ const Binder = struct {
                     lp.LP_JOIN_RIGHT, lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER => .left,
                     else => return b.unsupported("A join other than INNER, LEFT and RIGHT"),
                 };
-                if (j.on_expr == null) return b.unsupported("A join without ON");
-                const left = try b.from(j.left);
-                const right = try b.from(j.right);
+                if (j.using_columns.count != 0) {
+                    if (is_right) return b.unsupported("RIGHT JOIN with USING");
+                    if (j.on_expr != null) return error.SqlParseError;
+                    const left = try b.fromWithWhere(j.left, where_conj, used_where);
+                    const right = try b.fromWithWhere(j.right, if (kind == .inner) where_conj else &.{}, if (kind == .inner) used_where else &.{});
+                    return b.joinUsing(kind, left, right, list(j.using_columns));
+                }
+                const left = try b.fromWithWhere(j.left, if (is_right) &.{} else where_conj, if (is_right) &.{} else used_where);
+                const right = try b.fromWithWhere(j.right, if (kind == .inner) where_conj else &.{}, if (kind == .inner) used_where else &.{});
                 var on: Nodes = .empty;
-                try b.conjuncts(j.on_expr, &on);
+                if (j.on_expr != null) try b.conjuncts(j.on_expr, &on);
                 if (is_right) return b.rightJoin(left, right, on.items);
-                return b.join(kind, left, right, on.items);
+                return b.join(kind, left, right, on.items, &.{});
             },
-            lp.LP_COMPOUND_SELECT => return b.unionAll(node),
+            lp.LP_COMPOUND_SELECT => return b.rename(try b.unionAll(node), ""),
             else => return b.unsupported("What stands in FROM"),
         }
+    }
+
+    fn isCommaCluster(b: *Binder, root: *Node) !bool {
+        var stack: Nodes = .empty;
+        try stack.append(b.arena, root);
+        while (stack.pop()) |cur| {
+            if (cur.kind != lp.LP_JOIN_CLAUSE) continue;
+            const j = cur.u.join;
+            if (j.join_type != lp.LP_JOIN_INNER or j.using_columns.count != 0) continue;
+            if (j.on_expr == null) return true;
+            try stack.append(b.arena, j.left);
+            try stack.append(b.arena, j.right);
+        }
+        return false;
+    }
+
+    fn hasSubquery(root: *Node) !bool {
+        const Find = struct {
+            found: bool = false,
+            pub fn enter(f: *@This(), n: *Node) !Walk {
+                switch (n.kind) {
+                    lp.LP_EXPR_SUBQUERY, lp.LP_EXPR_EXISTS => {
+                        f.found = true;
+                        return .stop;
+                    },
+                    lp.LP_EXPR_IN => if (n.u.in.select != null) {
+                        f.found = true;
+                        return .stop;
+                    },
+                    else => {},
+                }
+                return .children;
+            }
+        };
+        var find: Find = .{};
+        try walk(root, &find);
+        return find.found;
+    }
+
+    fn findUsingColumn(columns: []const Table.Name, col_name: []const u8) !usize {
+        var found: ?usize = null;
+        for (columns, 0..) |name, slot| {
+            if (name.using_hidden) continue;
+            if (!std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
+            if (found != null) return error.AmbiguousColumn;
+            found = slot;
+        }
+        return found orelse error.UnknownColumn;
+    }
+
+    fn joinUsing(b: *Binder, kind: c.Join.Kind, left: Table, right: Table, using_cols: []const *Node) !Table {
+        const hidden_seen = try b.arena.alloc(bool, right.columns.len);
+        @memset(hidden_seen, false);
+        var on: Nodes = .empty;
+        var right_hidden: std.ArrayList(usize) = .empty;
+        for (using_cols) |uc| {
+            if (uc.kind != lp.LP_EXPR_COLUMN_REF) return error.SqlParseError;
+            const col_name = unquoted(uc.u.column_ref.column);
+            const l_slot = findUsingColumn(left.columns, col_name) catch |err| {
+                if (err == error.UnknownColumn) Diag.setColumn(b.programs.diag, col_name);
+                return err;
+            };
+            const r_slot = findUsingColumn(right.columns, col_name) catch |err| {
+                if (err == error.UnknownColumn) Diag.setColumn(b.programs.diag, col_name);
+                return err;
+            };
+            if (hidden_seen[r_slot]) return error.AmbiguousColumn;
+            hidden_seen[r_slot] = true;
+            try b.use(left.columns[l_slot]);
+            try b.use(right.columns[r_slot]);
+            const l_node: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+            try tree.setSlot(b.arena, l_node, l_slot);
+            const r_node: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+            try tree.setSlot(b.arena, r_node, left.columns.len + r_slot);
+            const eq: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_BINARY_OP) orelse return error.OutOfMemory;
+            eq.u = .{ .binary = .{ .op = lp.LP_OP_EQ, .left = l_node, .right = r_node, .escape = null } };
+            try on.append(b.arena, eq);
+            try right_hidden.append(b.arena, r_slot);
+        }
+        return b.join(kind, left, right, on.items, right_hidden.items);
+    }
+
+    fn singleTableFactor(b: *Binder, node: *Node, all_cols: []const Table.Name, slot_factor: []const usize) !?usize {
+        const used = try b.slots(node);
+        if (used.len == 0) return null;
+        const first = used[0];
+        if (all_cols[first].optional) return null;
+        const origin = all_cols[first].origin;
+        const factor = slot_factor[first];
+        for (used[1..]) |s| {
+            if (all_cols[s].optional or all_cols[s].origin != origin or slot_factor[s] != factor) return null;
+        }
+        return factor;
+    }
+
+    fn whereJoinKey(b: *Binder, node: *Node, step_i: usize, all_cols: []const Table.Name, slot_factor: []const usize) !bool {
+        if (node.kind != lp.LP_EXPR_BINARY_OP or node.u.binary.op != lp.LP_OP_EQ) return false;
+        const lf = try b.singleTableFactor(node.u.binary.left, all_cols, slot_factor) orelse return false;
+        const rf = try b.singleTableFactor(node.u.binary.right, all_cols, slot_factor) orelse return false;
+        return (lf < step_i and rf == step_i) or (rf < step_i and lf == step_i);
+    }
+
+    fn withinStep(b: *Binder, node: *Node, step_i: usize, slot_factor: []const usize) !bool {
+        for (try b.slots(node)) |s| {
+            if (slot_factor[s] > step_i) return false;
+        }
+        return true;
+    }
+
+    /// Flatten a contiguous INNER join cluster containing at least one comma join (`on_expr == null`) and emit
+    /// inner joins in `FROM` order with no top projection. `joins.ordered` chooses the execution order and refuses
+    /// any join that remains without a key.
+    fn commaJoin(b: *Binder, root: *Node, where_conj: []const *Node, used_where: []bool) !Table {
+        var stack: Nodes = .empty;
+        var factor_nodes: Nodes = .empty;
+        var inner_on: Nodes = .empty;
+        try stack.append(b.arena, root);
+        while (stack.pop()) |cur| {
+            if (cur.kind == lp.LP_JOIN_CLAUSE and cur.u.join.join_type == lp.LP_JOIN_INNER and cur.u.join.using_columns.count == 0) {
+                const j = try b.parts(cur.u.join, &.{ "left", "right", "join_type", "on_expr", "using_columns" });
+                if (j.on_expr != null) try b.conjuncts(j.on_expr, &inner_on);
+                try stack.append(b.arena, j.right);
+                try stack.append(b.arena, j.left);
+                continue;
+            }
+            try factor_nodes.append(b.arena, cur);
+        }
+
+        const m = factor_nodes.items.len;
+        const factors = try b.arena.alloc(Table, m);
+        var all_cols_list: std.ArrayList(Table.Name) = .empty;
+        var slot_factor_list: std.ArrayList(usize) = .empty;
+        for (factor_nodes.items, factors, 0..) |fn_node, *tbl, fi| {
+            tbl.* = try b.fromWithWhere(fn_node, where_conj, used_where);
+            for (tbl.columns) |col| {
+                try all_cols_list.append(b.arena, col);
+                try slot_factor_list.append(b.arena, fi);
+            }
+        }
+        const all_cols = all_cols_list.items;
+        const slot_factor = slot_factor_list.items;
+
+        const Candidate = struct { node: *Node, where_idx: ?usize, used: bool = false };
+        var cands: std.ArrayList(Candidate) = .empty;
+        for (inner_on.items) |cond| {
+            try b.resolve(cond, all_cols, &.{});
+            try cands.append(b.arena, .{ .node = cond, .where_idx = null });
+        }
+        for (where_conj, used_where, 0..) |cond, already, wi| {
+            if (already) continue;
+            if (cond.kind != lp.LP_EXPR_BINARY_OP or cond.u.binary.op != lp.LP_OP_EQ) continue;
+            if (try hasSubquery(cond)) continue;
+            const clone_node = try tree.clone(b.programs.parse, cond);
+            b.resolve(clone_node, all_cols, &.{}) catch |err| switch (err) {
+                error.UnknownColumn => continue,
+                else => return err,
+            };
+            try cands.append(b.arena, .{ .node = clone_node, .where_idx = wi });
+        }
+
+        var current = factors[0];
+        for (1..m) |step_i| {
+            var step_on: Nodes = .empty;
+            for (cands.items) |*cand| {
+                if (cand.used) continue;
+                const take = if (cand.where_idx != null)
+                    try b.whereJoinKey(cand.node, step_i, all_cols, slot_factor)
+                else
+                    try b.withinStep(cand.node, step_i, slot_factor);
+                if (!take) continue;
+                cand.used = true;
+                if (cand.where_idx) |wi| used_where[wi] = true;
+                try step_on.append(b.arena, cand.node);
+            }
+            current = try b.join(.inner, current, factors[step_i], step_on.items, &.{});
+        }
+        return current;
     }
 
     /// A table read from outside, bound once with all its columns; `prune` drops unused ones afterward.
     fn source(b: *Binder, name: []const u8, called: []const u8) !Table {
         const id = b.sources.items.len;
+        const origin = b.next_origin;
+        b.next_origin += 1;
         const described = try b.catalog.describe(b.catalog.ctx, b.arena, name);
         try b.sources.append(b.arena, described);
 
@@ -557,17 +787,29 @@ const Binder = struct {
         for (described.schema, columns, names, 0..) |field, *col, *nm, i| {
             col.* = .of(i);
             const refused = for (described.unsupported) |one| {
-                if (one.column.index() == i) break one.type;
+                if (one.column.index() == i) break one;
             } else null;
-            nm.* = .{ .table = called, .column = field.name, .unsupported = refused };
+            nm.* = .{
+                .table = called,
+                .column = field.name,
+                .unsupported = if (refused) |one| one.type else null,
+                .unsupported_reason = if (refused) |one| one.reason else .unsupported,
+                .origin = origin,
+            };
         }
         const does: Does = .{ .source = .{ .id = .of(id), .columns = columns } };
         return .{ .relation = try b.add(&.{}, described.schema, does), .columns = names };
     }
 
     fn rename(b: *Binder, table: Table, called: []const u8) !Table {
+        const origin = b.next_origin;
+        b.next_origin += 1;
         const columns = try b.arena.dupe(Table.Name, table.columns);
-        for (columns) |*column| column.table = called;
+        for (columns) |*column| {
+            column.table = called;
+            column.origin = origin;
+            column.optional = false;
+        }
         return .{ .relation = table.relation, .columns = columns };
     }
 
@@ -575,7 +817,7 @@ const Binder = struct {
     /// That preserves B's row order (then A within B) independent of file sizes and worker count, keeps B-only ON
     /// predicates in residual while pushing A-only ON predicates below A, and marks A's output columns nullable.
     fn rightJoin(b: *Binder, left: Table, right_: Table, on: []const *Node) !Table {
-        const swapped = try b.join(.left, right_, left, on);
+        const swapped = try b.join(.left, right_, left, on, &.{});
         const lw = left.columns.len;
         const rw = right_.columns.len;
         const swapped_fields = b.schemaOf(swapped.relation);
@@ -591,6 +833,7 @@ const Binder = struct {
             proj[lw + i] = try b.programs.column(swapped_fields, i);
         }
         const columns = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        for (columns[0..lw]) |*name| name.optional = true;
         return .{
             .relation = try b.add(&.{swapped.relation}, fields, .{ .rows = .{ .project = proj } }),
             .columns = columns,
@@ -599,11 +842,12 @@ const Binder = struct {
 
     /// `on` may read both sides. An equality of one side with the other is a key. A condition on one side alone
     /// filters that side first, unless it is the side whose rows stay without a match. The rest is tested on each pair.
-    fn join(b: *Binder, kind: c.Join.Kind, left: Table, right_: Table, on: []const *Node) !Table {
+    fn join(b: *Binder, kind: c.Join.Kind, left: Table, right_: Table, on: []const *Node, right_hidden: []const usize) !Table {
         var l = left.relation;
         var r = right_.relation;
         const width = left.columns.len;
         const pair = try std.mem.concat(b.arena, Table.Name, &.{ left.columns, right_.columns });
+        for (right_hidden) |r_slot| pair[width + r_slot].using_hidden = true;
         const fields = try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(l), b.schemaOf(r) });
         var left_keys: std.ArrayList(c.ProgramId) = .empty;
         var right_keys: std.ArrayList(c.ProgramId) = .empty;
@@ -619,26 +863,19 @@ const Binder = struct {
                 },
                 .right => r = try b.filter(r, try b.shifted(node, width)),
                 .both => if (try b.equality(node, width)) |sides| {
-                    var lk = try b.value(l, sides[0]);
-                    var rk = try b.value(r, try b.shifted(sides[1], width));
-                    const lm = b.programs.of(lk).field.meaning;
-                    const rm = b.programs.of(rk).field.meaning;
-                    if (!lm.eql(rm)) {
-                        const common = commonMeaning(lm, rm) orelse return b.unsupported("A join of columns of these types");
-                        lk = try b.programs.coerce(lk, common);
-                        rk = try b.programs.coerce(rk, common);
-                    }
-                    try left_keys.append(b.arena, lk);
-                    try right_keys.append(b.arena, rk);
+                    const pair_keys = try b.alignKeys(try b.value(l, sides[0]), try b.value(r, try b.shifted(sides[1], width)));
+                    try left_keys.append(b.arena, pair_keys[0]);
+                    try right_keys.append(b.arena, pair_keys[1]);
                 } else {
                     residual = try tree.both(b.programs.parse, residual, node);
                 },
             }
         }
         const rest: ?c.ProgramId = if (residual) |node| try b.programs.condition(fields, node, try b.slots(node)) else null;
-        if (kind == .left) for (fields[width..]) |*field| {
-            field.nullable = true;
-        };
+        if (kind == .left) {
+            for (fields[width..]) |*field| field.nullable = true;
+            for (pair[width..]) |*name| name.optional = true;
+        }
         const keeps_right = kind == .inner or kind == .left;
         return .{
             .relation = try b.add(&.{ l, r }, if (keeps_right) fields else fields[0..width], .{ .join = .{
@@ -649,6 +886,20 @@ const Binder = struct {
             } }),
             .columns = if (keeps_right) pair else left.columns,
         };
+    }
+
+    fn alignKeys(b: *Binder, left: c.ProgramId, right: c.ProgramId) ![2]c.ProgramId {
+        var lk = left;
+        var rk = right;
+        const lm = b.programs.of(lk).field.meaning;
+        const rm = b.programs.of(rk).field.meaning;
+        if (lm == .interval or rm == .interval) return b.unsupported("JOIN on INTERVAL");
+        if (!lm.eql(rm)) {
+            const common = commonMeaning(lm, rm) orelse return b.unsupported("A join of columns of these types");
+            lk = try b.programs.coerce(lk, common);
+            rk = try b.programs.coerce(rk, common);
+        }
+        return .{ lk, rk };
     }
 
     /// `a = b` where one reads the left side only and the other the right side only, in that order.
@@ -665,12 +916,10 @@ const Binder = struct {
 
     // ---- conditions ----
 
-    fn where(b: *Binder, table: Table, node: *Node) !c.RelationId {
-        var all: Nodes = .empty;
-        try b.conjuncts(node, &all);
+    fn whereList(b: *Binder, table: Table, all: []const *Node) !c.RelationId {
         var now = table;
         var pending: ?*Node = null;
-        for (all.items) |one| {
+        for (all) |one| {
             const negated = one.kind == lp.LP_EXPR_UNARY_OP and one.u.unary.op == lp.LP_UOP_NOT;
             const inner: *Node = if (negated) one.u.unary.operand else one;
             const is_subquery = inner.kind == lp.LP_EXPR_EXISTS or (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null);
@@ -709,8 +958,8 @@ const Binder = struct {
                     lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT => {},
                     lp.LP_EXPR_COLUMN_REF => {
                         const ref = expr.u.column_ref;
-                        if (try Lookup.find(right.columns, ref) != null) continue;
-                        if (try Lookup.find(table.columns, ref) != null) continue;
+                        if (try Lookup.find(right.columns, ref, b.programs.diag) != null) continue;
+                        if (try Lookup.find(table.columns, ref, b.programs.diag) != null) continue;
                         Diag.setColumn(b.programs.diag, unquoted(ref.column));
                         return error.UnknownColumn;
                     },
@@ -720,17 +969,18 @@ const Binder = struct {
             }
             var on: Nodes = .empty;
             if (sub.where != null) try b.conjuncts(sub.where, &on);
-            return (try b.join(if (negated) .anti else .semi, table, right, on.items)).relation;
+            return (try b.join(if (negated) .anti else .semi, table, right, on.items, &.{})).relation;
         }
         if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) {
             const right = try b.query(inner.u.in.select);
             if (right.columns.len != 1) return b.unsupported("IN over several columns");
             try b.resolve(inner.u.in.expr, table.columns, &.{});
+            const pair_keys = try b.alignKeys(try b.value(table.relation, inner.u.in.expr), try b.programs.column(b.schemaOf(right.relation), 0));
             const kind: c.Join.Kind = if (negated != (inner.u.in.is_not != 0)) .not_in else .semi;
             return b.add(&.{ table.relation, right.relation }, b.schemaOf(table.relation), .{ .join = .{
                 .kind = kind,
-                .left_keys = try b.arena.dupe(c.ProgramId, &.{try b.value(table.relation, inner.u.in.expr)}),
-                .right_keys = try b.arena.dupe(c.ProgramId, &.{try b.programs.column(b.schemaOf(right.relation), 0)}),
+                .left_keys = try b.arena.dupe(c.ProgramId, &.{pair_keys[0]}),
+                .right_keys = try b.arena.dupe(c.ProgramId, &.{pair_keys[1]}),
             } });
         }
         try b.resolve(node, table.columns, &.{});
@@ -774,7 +1024,9 @@ const Binder = struct {
         for (keys, key_ids, texts) |key, *id, *text| {
             text.* = try b.textOf(key);
             id.* = try b.value(input, key);
-            try out.append(b.arena, b.programs.of(id.*).field);
+            const field = b.programs.of(id.*).field;
+            if (field.meaning == .interval) return b.unsupported("GROUP BY INTERVAL");
+            try out.append(b.arena, field);
         }
         var calls: std.ArrayList(c.Call) = .empty;
         var call_texts: std.ArrayList([]const u8) = .empty;
@@ -795,18 +1047,59 @@ const Binder = struct {
                     return if (node.kind == lp.LP_EXPR_COLUMN_REF) error.ColumnNotInGroupBy else .children;
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.texts.len + i);
-                const arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
+                if (call.arg) |expr| {
+                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
+                }
+                if (call.filter) |f_node| {
+                    if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("Nested aggregate");
+                }
+                var arg: ?c.ProgramId = if (call.arg) |expr| try r.b.value(r.input, expr) else null;
+                const filt: ?c.ProgramId = if (call.filter) |f_node| try r.b.condition(r.input, f_node) else null;
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields);
-                try r.out.append(r.b.arena, switch (call.kind) {
-                    .count => .{ .name = called, .meaning = c.Meaning.int64 },
-                    .sum => .{
-                        .name = called,
-                        .meaning = try sumMeaning(r.b.programs.of(arg.?).field.meaning),
-                        .nullable = true,
+                const diag = r.b.programs.diag;
+                const rules = r.b.programs.rules;
+                const out_field: c.Field = switch (call.kind) {
+                    .count => blk: {
+                        if (call.distinct and r.b.programs.of(arg.?).field.meaning == .interval) {
+                            setIntervalMismatch(diag, "count", r.b.programs.of(arg.?).field.meaning);
+                            return error.TypeMismatch;
+                        }
+                        break :blk .{ .name = called, .meaning = c.Meaning.int64 };
                     },
-                    else => return error.UnsupportedQuery,
-                });
-                try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg });
+                    .sum => blk: {
+                        const m = r.b.programs.of(arg.?).field.meaning;
+                        if (m == .null_only) {
+                            arg = try r.b.programs.coerce(arg.?, c.Meaning.int64);
+                            break :blk .{ .name = called, .meaning = c.Meaning.int128, .nullable = true };
+                        }
+                        break :blk .{ .name = called, .meaning = try sumMeaning(m, rules, diag), .nullable = true };
+                    },
+                    .avg => blk: {
+                        const m = r.b.programs.of(arg.?).field.meaning;
+                        if (m == .null_only) {
+                            arg = try r.b.programs.coerce(arg.?, c.Meaning.int64);
+                            break :blk .{ .name = called, .meaning = c.Meaning.float64, .nullable = true };
+                        }
+                        break :blk .{ .name = called, .meaning = try avgMeaning(m, rules, diag), .nullable = true };
+                    },
+                    .min, .max => blk: {
+                        const m = r.b.programs.of(arg.?).field.meaning;
+                        if (call.boolean_only) {
+                            if (m != .boolean) {
+                                setBoolAggMismatch(diag, if (call.kind == .min) "bool_and" else "bool_or", m);
+                                return error.TypeMismatch;
+                            }
+                            break :blk .{ .name = called, .meaning = .boolean, .nullable = true };
+                        }
+                        if (m == .interval) {
+                            setIntervalMismatch(diag, @tagName(call.kind), m);
+                            return error.TypeMismatch;
+                        }
+                        break :blk .{ .name = called, .meaning = m, .nullable = true };
+                    },
+                };
+                try r.out.append(r.b.arena, out_field);
+                try r.calls.append(r.b.arena, .{ .kind = call.kind, .arg = arg, .filter = filt, .distinct = call.distinct });
                 try r.call_texts.append(r.b.arena, text);
                 return r.b.becomes(node, grouped_slot + r.texts.len + r.calls.items.len - 1);
             }
@@ -824,6 +1117,68 @@ const Binder = struct {
         for (after) |node| try walk(node, &replace);
         for (after) |node| try b.renumber(node, grouped_slot);
         return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids, .calls = calls.items } });
+    }
+
+    /// Deduplicate output rows by grouping on all selected items with zero calls. ORDER BY expressions may only
+    /// reference selected expressions (or literals/constants nested inside expressions).
+    fn distinct(b: *Binder, input: c.RelationId, items: []const Item, order: []const *Node) !c.RelationId {
+        var key_ids: std.ArrayList(c.ProgramId) = .empty;
+        var texts: std.ArrayList([]const u8) = .empty;
+        var out: std.ArrayList(c.Field) = .empty;
+        const item_slots = try b.arena.alloc(usize, items.len);
+        for (items, item_slots) |item, *slot| {
+            const text = try b.textOf(item.node);
+            const existing = for (texts.items, 0..) |known, i| {
+                if (std.mem.eql(u8, known, text)) break i;
+            } else null;
+            if (existing) |i| {
+                slot.* = i;
+                continue;
+            }
+            const id = try b.value(input, item.node);
+            const field = b.programs.of(id).field;
+            if (field.meaning == .interval) return b.unsupported("DISTINCT on INTERVAL");
+            slot.* = key_ids.items.len;
+            try key_ids.append(b.arena, id);
+            try texts.append(b.arena, text);
+            try out.append(b.arena, field);
+        }
+
+        const DistinctReplace = struct {
+            b: *Binder,
+            root: *Node,
+            texts: []const []const u8,
+
+            pub fn enter(r: *@This(), node: *Node) !Walk {
+                if (node.kind < lp.LP_EXPR_LITERAL_INT or node.kind > lp.LP_EXPR_VECTOR) return .children;
+                const is_root = node == r.root;
+                const is_literal = switch (node.kind) {
+                    lp.LP_EXPR_LITERAL_INT,
+                    lp.LP_EXPR_LITERAL_FLOAT,
+                    lp.LP_EXPR_LITERAL_STRING,
+                    lp.LP_EXPR_LITERAL_NULL,
+                    lp.LP_EXPR_LITERAL_BOOL,
+                    lp.LP_EXPR_FLAG_TOKEN,
+                    => true,
+                    else => false,
+                };
+                if (is_root or !is_literal) {
+                    const text = try r.b.textOf(node);
+                    for (r.texts, 0..) |key, slot| {
+                        if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
+                    }
+                }
+                if (node.kind == lp.LP_EXPR_COLUMN_REF) return error.ColumnNotInGroupBy;
+                return .children;
+            }
+        };
+        for (order) |term| {
+            var replace: DistinctReplace = .{ .b = b, .root = term.u.order_term.expr, .texts = texts.items };
+            try walk(term.u.order_term.expr, &replace);
+            try b.renumber(term.u.order_term.expr, grouped_slot);
+        }
+        for (items, item_slots) |item, slot| _ = try b.becomes(item.node, slot);
+        return b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids.items, .calls = &.{} } });
     }
 
     fn anyAggregate(b: *Binder, nodes: []const *Node) !bool {
@@ -894,7 +1249,7 @@ const Binder = struct {
                     if (args.len != 1) return error.WrongArity;
                     const arg = try b.value(relation, args[0]);
                     const summed = b.programs.of(arg).field;
-                    const out_meaning = try sumMeaning(summed.meaning);
+                    const out_meaning = try sumMeaning(summed.meaning, b.programs.rules, b.programs.diag);
                     try calls.append(b.arena, .{ .partition_sum = arg });
                     const called = try std.fmt.allocPrint(b.arena, "sum({s}) over", .{summed.name});
                     try fields.append(b.arena, .{ .name = called, .meaning = out_meaning, .nullable = true });
@@ -936,8 +1291,10 @@ const Binder = struct {
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
     /// a `*` nobody can say what a column is to be called, so there it takes a free name. Any other name given twice is
     /// refused, in a subquery too.
-    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList) ![]const Item {
+    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8, has_group_by: bool) ![]const Item {
+        if (column_set) |wanted| return b.selectColumnSet(input, wanted);
         var items: std.ArrayList(Item) = .empty;
+        var default_names: std.ArrayList(?[]const u8) = .empty;
         const starred = for (list(columns)) |column| {
             if (expression(column).kind == lp.LP_EXPR_STAR) break true;
         } else false;
@@ -948,31 +1305,110 @@ const Binder = struct {
             if (node.kind == lp.LP_EXPR_STAR) {
                 const only: ?[]const u8 = if ((try b.parts(node.u.star, &.{"table"})).table) |table| unquoted(table) else null;
                 for (input.columns, 0..) |name, slot| {
-                    if (only) |table| if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
+                    if (only) |table| {
+                        if (!std.ascii.eqlIgnoreCase(table, name.table)) continue;
+                    } else if (name.using_hidden) continue;
                     const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
                     _ = try b.becomes(one, slot);
                     try b.use(name);
                     const free = try b.freeName(items.items, name.column);
                     try items.append(b.arena, .{ .node = one, .name = free, .column = name.column });
+                    try default_names.append(b.arena, null);
                 }
                 continue;
             }
             const alias = if (wrapped) column.u.result_column.alias else null;
             var item: Item = .{ .node = node, .name = undefined };
+            var dflt: ?[]const u8 = null;
             if (alias) |given| {
                 item.name = unquoted(given);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
                 item.name = unquoted(node.u.column_ref.column);
                 if (starred) item.column = item.name;
                 if (starred) item.name = try b.freeName(items.items, item.name);
-            } else item.name = try sql_names.of(b.arena, node);
+            } else if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
+                aggregates.get(std.mem.span(node.u.function.name)) != null)
+            {
+                const text = try b.textOf(node);
+                if (has_group_by) {
+                    item.name = text;
+                } else {
+                    item.name = std.mem.span(node.u.function.name);
+                    dflt = text;
+                }
+            } else {
+                item.name = sql_names.of(b.arena, node) catch |err| switch (err) {
+                    error.Unnameable => if (has_group_by or try b.anyAggregate(&.{node}))
+                        try b.textOf(node)
+                    else
+                        return error.SelectAliasRequired,
+                    else => return err,
+                };
+            }
             try items.append(b.arena, item);
+            try default_names.append(b.arena, dflt);
+        }
+        const fall_back = try b.arena.alloc(bool, items.items.len);
+        for (items.items, default_names.items, fall_back, 0..) |item, dflt, *r, i| {
+            r.* = false;
+            if (dflt == null) continue;
+            for (items.items, 0..) |other, j| {
+                if (i != j and std.ascii.eqlIgnoreCase(item.name, other.name)) {
+                    r.* = true;
+                    break;
+                }
+            }
+        }
+        for (items.items, default_names.items, fall_back) |*item, dflt, r| {
+            if (r) item.name = dflt.?;
         }
         for (items.items, 0..) |item, i| for (items.items[0..i]) |other| {
             if (!std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
             Diag.setColumn(b.programs.diag, item.name);
             return error.DuplicateOutputColumn;
         };
+        return items.items;
+    }
+
+    /// Resolve `--columns` as a file-order, deduplicated mask over `input.columns`, calling `b.use` only on kept slots.
+    fn selectColumnSet(b: *Binder, input: Table, wanted: []const []const u8) ![]const Item {
+        if (wanted.len == 0) return error.EmptyColumnList;
+        const kept = try b.arena.alloc(bool, input.columns.len);
+        @memset(kept, false);
+        for (wanted) |raw| {
+            const col_name = try tree.unquoteColumnName(b.arena, raw);
+            var matched: ?usize = null;
+            for (input.columns, 0..) |name, slot| {
+                if (!std.ascii.eqlIgnoreCase(name.column, col_name)) continue;
+                if (matched != null) {
+                    Diag.setColumn(b.programs.diag, col_name);
+                    return error.AmbiguousColumn;
+                }
+                matched = slot;
+            }
+            if (matched) |slot| {
+                kept[slot] = true;
+                continue;
+            }
+            for (input.columns) |name| {
+                if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
+                if (name.column.len > col_name.len and name.column[col_name.len] == '.' and
+                    std.ascii.eqlIgnoreCase(name.column[0..col_name.len], col_name))
+                {
+                    try b.use(name);
+                }
+            }
+            Diag.setColumn(b.programs.diag, col_name);
+            return error.UnknownColumn;
+        }
+        var items: std.ArrayList(Item) = .empty;
+        for (input.columns, kept, 0..) |name, keep, slot| {
+            if (!keep) continue;
+            try b.use(name);
+            const one = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_COLUMN_REF) orelse return error.OutOfMemory;
+            _ = try b.becomes(one, slot);
+            try items.append(b.arena, .{ .node = one, .name = name.column, .column = name.column });
+        }
         return items.items;
     }
 
@@ -1020,44 +1456,52 @@ const Binder = struct {
             }
             if (slotOf(node) != null) return .skip;
             const ref = try l.b.parts(node.u.column_ref, &.{ "table", "column", "quoted" });
-            const slot = if (try find(l.names[l.inner..], ref)) |inner|
+            const slot = if (try find(l.names[l.inner..], ref, l.b.programs.diag)) |inner|
                 l.inner + inner
             else
-                try find(l.names[0..l.inner], ref) orelse dotted: {
+                try find(l.names[0..l.inner], ref, l.b.programs.diag) orelse dotted: {
                     if (ref.table) |table| {
                         const tbl = unquoted(table);
                         const col = unquoted(ref.column);
-                        if (try findDottedUnsupported(l.names[l.inner..], tbl, col)) |inner| break :dotted l.inner + inner;
-                        if (try findDottedUnsupported(l.names[0..l.inner], tbl, col)) |outer| break :dotted outer;
+                        if (try findDottedUnsupported(l.names[l.inner..], tbl, col, l.b.programs.diag)) |inner| break :dotted l.inner + inner;
+                        if (try findDottedUnsupported(l.names[0..l.inner], tbl, col, l.b.programs.diag)) |outer| break :dotted outer;
                     }
                     if (try l.b.pickName(node, l.items)) return .skip;
+                    Diag.setColumn(l.b.programs.diag, unquoted(ref.column));
                     return error.UnknownColumn;
                 };
             try l.b.use(l.names[slot]);
             return l.b.becomes(node, slot);
         }
 
-        fn find(names: []const Table.Name, ref: anytype) !?usize {
+        fn find(names: []const Table.Name, ref: anytype, diag: ?*Diag) !?usize {
             const column = unquoted(ref.column);
             var found: ?usize = null;
             for (names, 0..) |name, slot| {
+                if (ref.table == null and name.using_hidden) continue;
                 if (!std.ascii.eqlIgnoreCase(name.column, column)) continue;
                 if (ref.table) |table| if (!std.ascii.eqlIgnoreCase(name.table, unquoted(table))) continue;
-                if (found != null) return error.AmbiguousColumn;
+                if (found != null) {
+                    Diag.setColumn(diag, column);
+                    return error.AmbiguousColumn;
+                }
                 found = slot;
             }
             return found;
         }
 
-        fn findDottedUnsupported(names: []const Table.Name, table: []const u8, column: []const u8) !?usize {
+        fn findDottedUnsupported(names: []const Table.Name, table: []const u8, column: []const u8, diag: ?*Diag) !?usize {
             var found: ?usize = null;
             for (names, 0..) |name, slot| {
-                if (name.unsupported == null) continue;
+                if (name.unsupported == null or name.unsupported_reason != .unsupported) continue;
                 if (name.column.len != table.len + 1 + column.len) continue;
                 if (name.column[table.len] != '.') continue;
                 if (!std.ascii.eqlIgnoreCase(name.column[0..table.len], table)) continue;
                 if (!std.ascii.eqlIgnoreCase(name.column[table.len + 1 ..], column)) continue;
-                if (found != null) return error.AmbiguousColumn;
+                if (found != null) {
+                    Diag.setColumn(diag, name.column);
+                    return error.AmbiguousColumn;
+                }
                 found = slot;
             }
             return found;
@@ -1066,10 +1510,16 @@ const Binder = struct {
 
     /// The query uses this column.
     fn use(b: *Binder, name: Table.Name) !void {
-        if (name.unsupported) |ty| {
-            Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
-            return error.UnsupportedColumn;
-        }
+        if (name.unsupported) |ty| switch (name.unsupported_reason) {
+            .unsupported => {
+                Diag.set(b.programs.diag, name.column, .{ .unsupported_type = .of(ty) });
+                return error.UnsupportedColumn;
+            },
+            .mismatch => {
+                Diag.setColumn(b.programs.diag, name.column);
+                return error.SchemaMismatch;
+            },
+        };
     }
 
     /// `ORDER BY 2`, `GROUP BY 1`: the item itself.
@@ -1097,7 +1547,10 @@ const Binder = struct {
             const other = if (found.column != null) item.column orelse item.name else item.name;
             alike += @intFromBool(std.ascii.eqlIgnoreCase(other, name));
         }
-        if (alike > 1) return error.AmbiguousColumn;
+        if (alike > 1) {
+            Diag.setColumn(b.programs.diag, name);
+            return error.AmbiguousColumn;
+        }
         try b.standsFor(node, found.node);
         return true;
     }
@@ -1194,12 +1647,21 @@ const Binder = struct {
     fn aggregate(b: *Binder, node: *const Node) !?Aggregate {
         if (node.kind != lp.LP_EXPR_FUNCTION or node.u.function.over != null) return null;
         const name = std.mem.span(node.u.function.name);
-        const kind = (aggregates.get(name) orelse return null) orelse return b.unsupported(name);
-        const args = list((try b.parts(node.u.function, &.{ "name", "args" })).args);
-        const rows = args.len == 0 or args.len == 1 and args[0].kind == lp.LP_EXPR_STAR;
-        if (rows and kind == .count) return .{ .kind = .count, .arg = null };
+        const entry = (aggregates.get(name) orelse return null) orelse return b.unsupported(name);
+        const f = try b.parts(node.u.function, &.{ "name", "args", "distinct", "filter" });
+        const args = list(f.args);
+        const is_distinct = f.distinct != 0;
+        const rows = args.len == 0 or (args.len == 1 and args[0].kind == lp.LP_EXPR_STAR);
+        if (rows and entry.kind == .count and !is_distinct)
+            return .{ .kind = .count, .arg = null, .filter = f.filter };
         if (rows or args.len != 1) return error.WrongArity;
-        return .{ .kind = kind, .arg = args[0] };
+        return .{
+            .kind = entry.kind,
+            .arg = args[0],
+            .filter = f.filter,
+            .distinct = is_distinct,
+            .boolean_only = entry.boolean_only,
+        };
     }
 
     /// The number after LIMIT or OFFSET.
@@ -1238,15 +1700,28 @@ fn usualFrame(spec: *const Node) bool {
         start.u.frame_bound.type == lp.LP_BOUND_UNBOUNDED_PRECEDING and end.u.frame_bound.type == lp.LP_BOUND_CURRENT_ROW;
 }
 
-const Aggregate = struct { kind: @FieldType(c.Call, "kind"), arg: ?*Node };
+const Aggregate = struct {
+    kind: @FieldType(c.Call, "kind"),
+    arg: ?*Node,
+    filter: ?*Node = null,
+    distinct: bool = false,
+    boolean_only: bool = false,
+};
+
+const AggEntry = struct {
+    kind: @FieldType(c.Call, "kind"),
+    boolean_only: bool = false,
+};
 
 /// Every aggregate function by name. Null for those that no step computes yet.
-const aggregates = std.StaticStringMapWithEql(?@FieldType(c.Call, "kind"), std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
-    .{ "count", .count },
-    .{ "sum", .sum },
-    .{ "min", null },
-    .{ "max", null },
-    .{ "avg", null },
+const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.eqlAsciiIgnoreCase).initComptime(.{
+    .{ "count", AggEntry{ .kind = .count } },
+    .{ "sum", AggEntry{ .kind = .sum } },
+    .{ "min", AggEntry{ .kind = .min } },
+    .{ "max", AggEntry{ .kind = .max } },
+    .{ "avg", AggEntry{ .kind = .avg } },
+    .{ "bool_and", AggEntry{ .kind = .min, .boolean_only = true } },
+    .{ "bool_or", AggEntry{ .kind = .max, .boolean_only = true } },
     .{ "avg_state", null },
     .{ "var_samp", null },
     .{ "var_pop", null },
@@ -1261,17 +1736,105 @@ const aggregates = std.StaticStringMapWithEql(?@FieldType(c.Call, "kind"), std.s
     .{ "group_concat", null },
     .{ "listagg", null },
     .{ "arg_max", null },
-    .{ "arg_min", null },
+    .{ "argmax", null },
     .{ "max_by", null },
+    .{ "arg_min", null },
+    .{ "argmin", null },
     .{ "min_by", null },
 });
 
-fn sumMeaning(arg: c.Meaning) error{UnsupportedType}!c.Meaning {
+fn meaningLabel(m: c.Meaning) []const u8 {
+    return switch (m) {
+        .boolean => "BOOLEAN",
+        .int => |i| if (i.signed) switch (i.bits) {
+            8 => "TINYINT",
+            16 => "SMALLINT",
+            32 => "INTEGER",
+            64 => "BIGINT",
+            else => "INT128",
+        } else switch (i.bits) {
+            8 => "UTINYINT",
+            16 => "USMALLINT",
+            32 => "UINTEGER",
+            64 => "UBIGINT",
+            else => "UINT128",
+        },
+        .float => |f| if (f == .f64) "DOUBLE" else "FLOAT",
+        .decimal => "DECIMAL",
+        .date => "DATE",
+        .time => "TIME",
+        .timestamp => "TIMESTAMP",
+        .int96 => "INT96",
+        .text => "VARCHAR",
+        .binary => "BLOB",
+        .uuid => "UUID",
+        .interval => "INTERVAL",
+        .null_only => "NULL",
+    };
+}
+
+fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
+    const d = diag orelse return;
+    var what = diag_mod.Text.of(func_name);
+    what.append("(");
+    what.append(meaningLabel(arg));
+    what.append(")");
+    d.detail = .{ .type_mismatch = .{ .what = what, .hint = hint } };
+}
+
+fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
+    setTypeMismatch(diag, func_name, arg, "bool_and and bool_or take a BOOLEAN");
+}
+
+fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
+    setTypeMismatch(diag, func_name, arg, "INTERVAL values can only be selected, counted, or checked for NULL");
+}
+
+fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {
+    return rules.temporalAgg(switch (kind) {
+        .sum => .sum,
+        .avg => .avg,
+    }) == .raw_ticks;
+}
+
+fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
     return switch (arg) {
         .int => c.Meaning.int128,
         .float => c.Meaning.float64,
         .decimal => |d| .{ .decimal = .{ .precision = 38, .scale = d.scale } },
-        else => return error.UnsupportedType,
+        .date, .time, .timestamp, .int96 => if (temporalAggRaw(.sum, rules))
+            c.Meaning.int128
+        else {
+            setTypeMismatch(diag, "sum", arg, "not supported for these types");
+            return error.TypeMismatch;
+        },
+        .interval => {
+            setIntervalMismatch(diag, "sum", arg);
+            return error.TypeMismatch;
+        },
+        else => return error.UnsupportedAggType,
+    };
+}
+
+fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
+    return switch (arg) {
+        .int => c.Meaning.float64,
+        .float => c.Meaning.float64,
+        .decimal => |d| blk: {
+            const grow: u8 = @min(4, 38 - d.precision);
+            break :blk .{ .decimal = .{ .precision = d.precision + grow, .scale = d.scale + @as(i8, @intCast(grow)) } };
+        },
+        .date, .time, .timestamp, .int96 => if (temporalAggRaw(.avg, rules))
+            c.Meaning.float64
+        else {
+            setTypeMismatch(diag, "avg", arg, "not supported for these types");
+            return error.TypeMismatch;
+        },
+        .interval => {
+            setIntervalMismatch(diag, "avg", arg);
+            return error.TypeMismatch;
+        },
+        else => return error.UnsupportedAggType,
     };
 }
 

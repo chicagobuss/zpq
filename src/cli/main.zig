@@ -848,12 +848,26 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
             return error.BadArgs;
         }
     } else {
-        if (options.inputs_raw.items.len == 0 and !has_flag_query) {
+        if (options.inputs_raw.items.len == 0) {
             diagnosticPrint("zpq query: missing <input.parquet> [more.parquet ...]\n", .{});
             return error.BadArgs;
         }
-        diagnosticPrint("zpq query --spine: flag-based queries without --query are not supported yet\n", .{});
-        return error.UnsupportedQuery;
+        if (options.columns_csv != null and options.select != null) {
+            diagnosticPrint("zpq query: --select is mutually exclusive with --columns\n", .{});
+            return error.AggregateMutexWithSelect;
+        }
+        if (options.aggregate != null and (options.select != null or options.columns_csv != null)) {
+            diagnosticPrint("zpq query: --aggregate is mutually exclusive with --select / --columns\n", .{});
+            return error.BadArgs;
+        }
+        if (options.group_by != null and (options.select != null or options.columns_csv != null)) {
+            diagnosticPrint("zpq query: --group-by is mutually exclusive with --select / --columns\n", .{});
+            return error.BadArgs;
+        }
+        if (options.column_order != null and options.group_by == null) {
+            diagnosticPrint("zpq query: --column-order requires --group-by\n", .{});
+            return error.BadArgs;
+        }
     }
 
     const fmt = options.format orelse if (options.output != null and !std.mem.eql(u8, options.output.?, "-"))
@@ -883,7 +897,7 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
     }
 
     const refused: ?[]const u8 =
-        if (options.limit != null) "--limit" else if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
+        if (options.codec != null) "--codec" else if (options.parquet_version != .v2) "--parquet-version" else if (options.compress_priority != .size) "--compress-priority" else if (options.row_group.rows != engine.default_row_group_rows) "--row-group-size" else if (options.row_group.bytes != engine.default_row_group_bytes) "--row-group-bytes" else if (!options.bloom_filters_enabled) "--no-bloom-filters" else if (options.bloom_filters.items.len > 0) "--bloom-filter" else if (options.trust_stats) "--trust-stats" else if (options.profile_out.trace_path != null) "--profile" else if (options.profile_out.summary != null) "--profile-summary" else if (options.stage_timestamps) "--stage-timestamps" else null;
     if (refused) |flag| {
         diagnosticPrint("zpq query --spine: {s} is not supported yet\n", .{flag});
         return error.UnsupportedQuery;
@@ -893,7 +907,6 @@ fn rejectUnsupportedSpineOptions(options: *const QueryOptions) !void {
 fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const QueryOptions, diag: *Diag) !void {
     try rejectUnsupportedSpineOptions(options);
     const env = init.minimal.environ;
-    const sql = options.query.?;
     const fmt = options.format orelse if (options.output != null and !std.mem.eql(u8, options.output.?, "-"))
         CliFormat.parquet
     else
@@ -916,7 +929,17 @@ fn runSpine(init: std.process.Init, gpa: std.mem.Allocator, options: *const Quer
     var admit = admission(options, env);
     admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
     try @import("spine.zig").run(gpa, init.io, .{
-        .sql = sql,
+        .sql = options.query,
+        .flags = if (options.query == null) .{
+            .inputs = options.inputs_raw.items,
+            .columns = options.columns_csv,
+            .select = options.select,
+            .filter = options.filter,
+            .group_by = options.group_by,
+            .aggregate = options.aggregate,
+            .column_order = options.column_order,
+        } else null,
+        .limit = options.limit,
         .output = options.output,
         .format = switch (fmt) {
             .jsonl => .jsonl,
@@ -2271,6 +2294,7 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
         o.unordered = true;
         o.cache = true;
         o.fast_levels = true;
+        o.limit = 10;
         o.input_format = .csv;
         o.csv.delimiter = '|';
         o.csv.header = false;
@@ -2298,11 +2322,35 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     }
     {
         var o: QueryOptions = .{ .spine = true, .filter = "x = 1" };
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-        o = .{ .spine = true };
+        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
         defer o.deinit(std.testing.allocator);
         try o.inputs_raw.append(std.testing.allocator, "a.parquet");
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
+        try rejectUnsupportedSpineOptions(&o);
+        o.columns_csv = "x";
+        o.limit = 5;
+        try rejectUnsupportedSpineOptions(&o);
+        o.select = "x AS y";
+        try std.testing.expectError(error.AggregateMutexWithSelect, rejectUnsupportedSpineOptions(&o));
+        o.columns_csv = null;
+        o.aggregate = "count(*)";
+        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
+        o.select = null;
+        o.columns_csv = "x";
+        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
+        o.columns_csv = null;
+        o.aggregate = null;
+        o.group_by = "x";
+        o.select = "x";
+        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
+        o.select = null;
+        o.columns_csv = "x";
+        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
+        o.columns_csv = null;
+        o.group_by = null;
+        o.column_order = "x";
+        try std.testing.expectError(error.BadArgs, rejectUnsupportedSpineOptions(&o));
+        o.group_by = "x";
+        try rejectUnsupportedSpineOptions(&o);
     }
 
     // Remote output & Arrow format
@@ -2326,11 +2374,6 @@ test "spine: rejectUnsupportedSpineOptions accepts implemented SQL, formats, and
     }
 
     // Every still-unimplemented option refused with UnsupportedQuery (or BadArgs for --bloom-filter without -o)
-    {
-        var o = base;
-        o.limit = 10;
-        try std.testing.expectError(error.UnsupportedQuery, rejectUnsupportedSpineOptions(&o));
-    }
     {
         var o = base;
         o.codec = .ZSTD;

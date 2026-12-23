@@ -4,14 +4,19 @@ const std = @import("std");
 const c = @import("contract.zig");
 const lp = @import("liteparser_c");
 const Diag = @import("../core/diag.zig").Diag;
+const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
+const flags = @import("meaning/flags.zig");
+const tree = @import("meaning/tree.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const read = @import("read.zig");
 const work = @import("work.zig");
 
-pub const Admit = @import("meaning/admit.zig").Admit;
+pub const contract = c;
+pub const Admit = admit.Admit;
+pub const FlagQuery = flags.FlagQuery;
 pub const Explain = @import("explain.zig").Explain;
 pub const Transport = read.Transport;
 pub const jsonl = @import("output/jsonl.zig");
@@ -26,6 +31,11 @@ test {
 
 /// A query that is bound and planned, and can run as often as you like.
 pub const Query = struct {
+    pub const Source = union(enum) {
+        sql: []const u8,
+        flags: FlagQuery,
+    };
+
     arena: std.heap.ArenaAllocator,
     parse: *lp.arena_t,
     programs: Programs,
@@ -43,6 +53,18 @@ pub const Query = struct {
         transport: ?*Transport,
         diag: ?*Diag,
     ) !void {
+        return q.initSource(allocator, .{ .sql = sql }, null, settings, transport, diag);
+    }
+
+    pub fn initSource(
+        q: *Query,
+        allocator: std.mem.Allocator,
+        source: Source,
+        limit: ?usize,
+        settings: choose.Settings,
+        transport: ?*Transport,
+        diag: ?*Diag,
+    ) !void {
         q.arena = .init(allocator);
         errdefer q.arena.deinit();
         const arena = q.arena.allocator();
@@ -50,7 +72,32 @@ pub const Query = struct {
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
-        q.bound = try bind.bind(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, sql, settings.admit);
+        switch (source) {
+            .sql => |sql| {
+                const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
+                if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
+                q.bound = try bind.bindNode(arena, &q.programs, .{ .ctx = transport, .describe = read.describe }, root, null);
+            },
+            .flags => |fq_in| {
+                var fq = fq_in;
+                if (limit) |lim| {
+                    if (fq.limit != null) return error.LimitConflict;
+                    fq.limit = lim;
+                }
+                q.programs.rules = Programs.Rules.flags;
+                const built = try flags.build(arena, q.parse, fq, diag);
+                const ManyCatalog = struct {
+                    transport: ?*Transport,
+                    inputs: []const []const u8,
+                    fn desc(ctx: ?*anyopaque, a: std.mem.Allocator, _: []const u8) anyerror!c.Source {
+                        const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+                        return read.describeMany(self.transport, a, self.inputs);
+                    }
+                };
+                var many: ManyCatalog = .{ .transport = transport, .inputs = fq.inputs };
+                q.bound = try bind.bindNode(arena, &q.programs, .{ .ctx = &many, .describe = ManyCatalog.desc }, built.node, built.column_set);
+            },
+        }
         q.plan = try choose.choose(arena, &q.bound, &q.programs, settings);
         q.answer = try answerOf(arena, &q.bound, &q.plan);
     }

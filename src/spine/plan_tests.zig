@@ -667,16 +667,17 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
 
 test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
-        .{ "SELECT DISTINCT a FROM t", "DISTINCT" },
         .{ "SELECT a FROM main.t", "SCHEMA" },
-        .{ "SELECT a FROM t JOIN t AS s USING (a)", "USING COLUMNS" },
         .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
         .{ "WITH x(z) AS (SELECT a FROM t) SELECT z FROM x", "COLUMNS" },
-        .{ "SELECT max(a) AS m FROM t", "max" },
-        .{ "SELECT b, avg(a) AS m FROM t GROUP BY b", "avg" },
-        .{ "SELECT b FROM t GROUP BY b HAVING Min(a) > 1", "Min" },
-        .{ "SELECT count(DISTINCT a) AS n FROM t", "DISTINCT" },
-        .{ "SELECT sum(a) FILTER (WHERE a > 1) AS s FROM t", "FILTER" },
+        .{ "SELECT median(a) AS m FROM t", "median" },
+        .{ "SELECT quantile_cont(a, 0.5) AS m FROM t", "quantile_cont" },
+        .{ "SELECT string_agg(b, ',') AS s FROM t", "string_agg" },
+        .{ "SELECT var_samp(a) AS v FROM t", "var_samp" },
+        .{ "SELECT stddev_pop(a) AS v FROM t", "stddev_pop" },
+        .{ "SELECT approx_count_distinct(a) AS n FROM t", "approx_count_distinct" },
+        .{ "SELECT arg_max(a, b) AS m FROM t", "arg_max" },
+        .{ "SELECT avg_state(a) AS m FROM t", "avg_state" },
         .{ "SELECT sum(a) FILTER (WHERE a > 1) OVER (PARTITION BY b) AS s FROM t", "FILTER" },
         .{ "SELECT sum(a) OVER w AS s FROM t WINDOW w AS (PARTITION BY b)", "WINDOW DEFS" },
         .{ "SELECT max(a) OVER (PARTITION BY b) AS s FROM t", "max over a window" },
@@ -857,7 +858,8 @@ test "plan: names and positions that mean nothing, or two things, are refused" {
         .{ "SELECT * FROM (SELECT k, k FROM dim) AS x", error.DuplicateOutputColumn, "k" },
         .{ "WITH x AS (SELECT k, name AS K FROM dim) SELECT count(*) AS n FROM x", error.DuplicateOutputColumn, "k" },
         .{ "SELECT k, name FROM dim UNION ALL SELECT k, k FROM dim", error.DuplicateOutputColumn, "k" },
-        .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY k", error.AmbiguousColumn, "" },
+        .{ "SELECT * FROM dim AS x JOIN dim AS y ON x.k = y.k ORDER BY k", error.AmbiguousColumn, "k" },
+        .{ "SELECT no_such_col FROM t", error.UnknownColumn, "no_such_col" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "" },
         .{ "SELECT count(a, b) AS n FROM t", error.WrongArity, "" },
         // The condition would belong to a join, and there is none.
@@ -1258,4 +1260,692 @@ test "plan: chooser shares DISTINCT totals, strips DISTINCT on MIN/MAX, and skip
     for (plan_cand.attempts[0].steps) |step| {
         if (step.op == .group) try t.expect(step.op.group.loop != .candidates);
     }
+}
+
+test "plan: SELECT DISTINCT groups by selected expressions with zero calls" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    // Single-column DISTINCT binds to a single-key grouping with zero calls.
+    const single = try explained(a, parse, "SELECT DISTINCT a FROM t", .{});
+    try t.expect(std.mem.indexOf(u8, single, "-> group by a\n") != null);
+    var p_single: Programs = .{ .arena = a, .parse = parse };
+    const b_single = try bind.bind(a, &p_single, .{ .describe = describe }, "SELECT DISTINCT a FROM t", .{});
+    try t.expectEqual(@as(usize, 1), b_single.relations[b_single.root.index()].schema.len);
+    try t.expectEqualStrings("a", b_single.relations[b_single.root.index()].schema[0].name);
+
+    // Plain DISTINCT with ORDER BY and LIMIT.
+    const plain = try explained(a, parse, "SELECT DISTINCT a, b FROM t ORDER BY b DESC, a LIMIT 5", .{});
+    try t.expect(std.mem.indexOf(u8, plain, "-> group by a, b\n") != null);
+    try t.expect(std.mem.indexOf(u8, plain, "order by b desc nulls last, a asc nulls last, limit 5") != null);
+
+    // DISTINCT over expression and alias ORDER BY.
+    const expr = try explained(a, parse, "SELECT DISTINCT a + 1 AS x FROM t ORDER BY x DESC", .{});
+    try t.expect(std.mem.indexOf(u8, expr, "-> group by a + 1\n") != null);
+
+    // DISTINCT over an aggregate result: GROUP BY runs first, DISTINCT groups the aggregate outputs.
+    const over_agg = try explained(a, parse, "SELECT DISTINCT count(*) AS c FROM t GROUP BY a ORDER BY c", .{});
+    const g1 = std.mem.indexOf(u8, over_agg, "-> group by a: count(*)\n") orelse return error.TestUnexpectedResult;
+    const g2 = std.mem.indexOfPos(u8, over_agg, g1, "-> group by count(*)\n") orelse return error.TestUnexpectedResult;
+    try t.expect(g2 > g1);
+
+    // SELECT DISTINCT * expands all columns as group keys.
+    const star = try explained(a, parse, "SELECT DISTINCT * FROM t", .{});
+    try t.expect(std.mem.indexOf(u8, star, "-> group by a, b, d, f\n") != null);
+
+    // Duplicate select expression deduplicates the grouping key list.
+    var p_dup: Programs = .{ .arena = a, .parse = parse };
+    const b_dup = try bind.bind(a, &p_dup, .{ .describe = describe }, "SELECT DISTINCT a, a AS a2 FROM t", .{});
+    const dup_grp = for (b_dup.relations) |rel| {
+        if (rel.does == .group) break rel.does.group;
+    } else return error.TestUnexpectedResult;
+    try t.expectEqual(@as(usize, 1), dup_grp.keys.len);
+    try t.expectEqual(@as(usize, 0), dup_grp.calls.len);
+    try t.expectEqual(@as(usize, 2), b_dup.relations[b_dup.root.index()].schema.len);
+
+    // ORDER BY expression over distinct columns keeps literals as literals.
+    const expr_ord = try explained(a, parse, "SELECT DISTINCT a, 1 AS one, b FROM t ORDER BY a + 1, CASE WHEN b LIKE 'x%' THEN 0 ELSE 1 END", .{});
+    try t.expect(std.mem.indexOf(u8, expr_ord, "-> group by a, 1, b\n") != null);
+    try t.expect(std.mem.indexOf(u8, expr_ord, "a + 1") != null);
+    try t.expect(std.mem.indexOf(u8, expr_ord, "LIKE 'x%'") != null);
+
+    // Unselected ORDER BY column is refused.
+    _ = try refusal("SELECT DISTINCT a FROM t ORDER BY b", error.ColumnNotInGroupBy);
+}
+
+test "plan: JOIN USING handles inner, left, chained, star visibility, and refusals" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Extra = struct {
+        const l_schema: c.Schema = &.{
+            .{ .name = "ax", .meaning = .{ .int = .{} } },
+            .{ .name = "k", .meaning = .{ .int = .{} } },
+            .{ .name = "av", .meaning = .text },
+        };
+        const r_schema: c.Schema = &.{
+            .{ .name = "bx", .meaning = .{ .int = .{} } },
+            .{ .name = "k", .meaning = .{ .int = .{} } },
+            .{ .name = "bv", .meaning = .text },
+        };
+        const c_schema: c.Schema = &.{
+            .{ .name = "k", .meaning = .{ .int = .{} } },
+            .{ .name = "ax", .meaning = .{ .int = .{} } },
+            .{ .name = "cv", .meaning = .text },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "la")) return .{ .name = "la", .schema = l_schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "lb")) return .{ .name = "lb", .schema = r_schema, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "lc")) return .{ .name = "lc", .schema = c_schema, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+        fn bindOne(alloc: std.mem.Allocator, pr: *lp.arena_t, sql: []const u8) !c.Bound {
+            var programs: Programs = .{ .arena = alloc, .parse = pr };
+            return bind.bind(alloc, &programs, .{ .describe = desc }, sql, .{});
+        }
+    };
+
+    // SELECT * hides right USING key.
+    const b_star = try Extra.bindOne(a, parse, "SELECT * FROM la JOIN lb USING (k)");
+    const star_cols = b_star.relations[b_star.root.index()].schema;
+    try t.expectEqual(@as(usize, 5), star_cols.len);
+    for (star_cols, [_][]const u8{ "ax", "k", "av", "bx", "bv" }) |f, want| {
+        try t.expectEqualStrings(want, f.name);
+    }
+
+    // SELECT b.*, a.* keeps both qualified sides' keys.
+    const b_qual = try Extra.bindOne(a, parse, "SELECT lb.*, la.* FROM la JOIN lb USING (k)");
+    const qual_cols = b_qual.relations[b_qual.root.index()].schema;
+    try t.expectEqual(@as(usize, 6), qual_cols.len);
+    for (qual_cols, [_][]const u8{ "bx", "k", "bv", "ax", "k_1", "av" }) |f, want| {
+        try t.expectEqualStrings(want, f.name);
+    }
+
+    // LEFT JOIN USING keeps unqualified k bound to left, and qualified la.k / lb.k distinct.
+    const b_left = try Extra.bindOne(a, parse, "SELECT k, la.k AS ak, lb.k AS bk FROM la LEFT JOIN lb USING (k)");
+    try t.expectEqual(@as(usize, 3), b_left.relations[b_left.root.index()].schema.len);
+    try t.expect(!b_left.relations[b_left.root.index()].schema[0].nullable);
+    try t.expect(!b_left.relations[b_left.root.index()].schema[1].nullable);
+    try t.expect(b_left.relations[b_left.root.index()].schema[2].nullable);
+
+    // Chained multi-key USING and same-file-twice USING.
+    const b_chain = try Extra.bindOne(a, parse, "SELECT * FROM la JOIN lb USING (k) JOIN lc USING (k, ax)");
+    const chain_cols = b_chain.relations[b_chain.root.index()].schema;
+    try t.expectEqual(@as(usize, 6), chain_cols.len);
+    for (chain_cols, [_][]const u8{ "ax", "k", "av", "bx", "bv", "cv" }) |f, want| {
+        try t.expectEqualStrings(want, f.name);
+    }
+    const b_self = try Extra.bindOne(a, parse, "SELECT count(*) AS n FROM lb AS x JOIN lb AS y USING (k)");
+    try t.expectEqual(@as(usize, 1), b_self.relations[b_self.root.index()].schema.len);
+
+    // Duplicate column in USING and RIGHT JOIN USING refuse.
+    var p_t: Programs = .{ .arena = a, .parse = parse };
+    const b_t_using = try bind.bind(a, &p_t, .{ .describe = Extra.desc }, "SELECT a FROM t JOIN t AS s USING (a)", .{});
+    var saw_t_join = false;
+    for (b_t_using.relations) |rel| if (rel.does == .join) {
+        saw_t_join = true;
+    };
+    try t.expect(saw_t_join);
+    try t.expectEqual(@as(usize, 1), b_t_using.relations[b_t_using.root.index()].schema.len);
+    try t.expectEqualStrings("a", b_t_using.relations[b_t_using.root.index()].schema[0].name);
+
+    var p_err: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.AmbiguousColumn, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM la JOIN lb USING (k, k)", .{}));
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_err, .{ .describe = Extra.desc }, "SELECT * FROM la RIGHT JOIN lb USING (k)", .{}));
+}
+
+test "plan: comma joins bind in FROM order with WHERE equalities attached when the second table arrives" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Extra = struct {
+        const s_a: c.Schema = &.{
+            .{ .name = "ax", .meaning = .{ .int = .{} } },
+            .{ .name = "av", .meaning = .text },
+        };
+        const s_b: c.Schema = &.{
+            .{ .name = "bx", .meaning = .{ .int = .{} } },
+            .{ .name = "by", .meaning = .{ .int = .{} } },
+            .{ .name = "bv", .meaning = .text },
+        };
+        const s_c: c.Schema = &.{
+            .{ .name = "cx", .meaning = .{ .int = .{} } },
+            .{ .name = "cy", .meaning = .{ .int = .{} } },
+            .{ .name = "cz", .meaning = .{ .int = .{} } },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "ja")) return .{ .name = "ja", .schema = s_a, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "jb")) return .{ .name = "jb", .schema = s_b, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "jc")) return .{ .name = "jc", .schema = s_c, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+        fn bindOne(alloc: std.mem.Allocator, pr: *lp.arena_t, sql: []const u8) !c.Bound {
+            var programs: Programs = .{ .arena = alloc, .parse = pr };
+            return bind.bind(alloc, &programs, .{ .describe = desc }, sql, .{});
+        }
+    };
+
+    // 2-table comma join with single-table predicate pushed down.
+    var p1: Programs = .{ .arena = a, .parse = parse };
+    const b2 = try bind.bind(a, &p1, .{ .describe = Extra.desc }, "SELECT ja.ax, jb.bv FROM ja, jb WHERE ja.ax = jb.bx AND jb.by > 2", .{});
+    var saw_join = false;
+    for (b2.relations) |rel| if (rel.does == .join) {
+        saw_join = true;
+        try t.expectEqual(c.Join.Kind.inner, rel.does.join.kind);
+        try t.expectEqual(@as(usize, 1), rel.does.join.left_keys.len);
+    };
+    try t.expect(saw_join);
+
+    // 3-table out-of-order comma join stays in FROM order with no reordering projection so joins.ordered sees the chain.
+    const b3 = try Extra.bindOne(a, parse, "SELECT * FROM ja, jb, jc WHERE ja.ax = jc.cx AND jc.cy = jb.by");
+    const cols3 = b3.relations[b3.root.index()].schema;
+    try t.expectEqual(@as(usize, 8), cols3.len);
+    for (cols3, [_][]const u8{ "ax", "av", "bx", "by", "bv", "cx", "cy", "cz" }) |f, want| {
+        try t.expectEqualStrings(want, f.name);
+    }
+    var j3_count: usize = 0;
+    for (b3.relations) |rel| if (rel.does == .join) {
+        try t.expectEqual(c.Join.Kind.inner, rel.does.join.kind);
+        if (j3_count == 0) {
+            try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            try t.expectEqual(@as(usize, 0), rel.does.join.right_keys.len);
+            try t.expectEqual(@as(?c.ProgramId, null), rel.does.join.residual);
+            // Second join consumes the first directly with no reordering projection in between.
+        } else {
+            try t.expectEqual(@as(usize, 2), rel.does.join.left_keys.len);
+            try t.expectEqual(@as(usize, 2), rel.does.join.right_keys.len);
+            try t.expect(b3.relations[rel.inputs[0].index()].does == .join);
+        }
+        j3_count += 1;
+    };
+    try t.expectEqual(@as(usize, 2), j3_count);
+
+    // Expression-side WHERE equality where each side reads one table becomes a join key.
+    const b_expr = try Extra.bindOne(a, parse, "SELECT ja.ax, jb.bx FROM ja, jb WHERE ja.ax + 1 = jb.bx * 2");
+    var saw_expr_key = false;
+    for (b_expr.relations) |rel| if (rel.does == .join) {
+        saw_expr_key = true;
+        try t.expectEqual(@as(usize, 1), rel.does.join.left_keys.len);
+    };
+    try t.expect(saw_expr_key);
+
+    // Equality whose side reads two tables stays as a filter above the last join.
+    const b_multi = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja, jb, jc WHERE ja.ax + jb.bx = jc.cx");
+    var saw_multi_filter = false;
+    var last_join_idx: usize = 0;
+    for (b_multi.relations, 0..) |rel, idx| {
+        if (rel.does == .join) {
+            try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            last_join_idx = idx;
+        } else if (rel.does == .rows and rel.does.rows.filter != null and idx > last_join_idx) {
+            saw_multi_filter = true;
+        }
+    }
+    try t.expect(saw_multi_filter);
+
+    // Equality touching the nullable side of a LEFT JOIN stays as a filter above the join,
+    // while equality touching the preserved side becomes a join key.
+    const b_outer_opt = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja LEFT JOIN jb ON ja.ax = jb.bx, jc WHERE jb.by = jc.cy");
+    var outer_joins: usize = 0;
+    var outer_filter_after = false;
+    var outer_last_join: usize = 0;
+    for (b_outer_opt.relations, 0..) |rel, idx| {
+        if (rel.does == .join) {
+            outer_joins += 1;
+            if (outer_joins == 2) try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            outer_last_join = idx;
+        } else if (rel.does == .rows and rel.does.rows.filter != null and idx > outer_last_join) {
+            outer_filter_after = true;
+        }
+    }
+    try t.expectEqual(@as(usize, 2), outer_joins);
+    try t.expect(outer_filter_after);
+
+    const b_outer_kept = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja LEFT JOIN jb ON ja.ax = jb.bx, jc WHERE ja.ax = jc.cx");
+    var kept_joins: usize = 0;
+    for (b_outer_kept.relations) |rel| if (rel.does == .join) {
+        kept_joins += 1;
+        if (kept_joins == 2) try t.expectEqual(@as(usize, 1), rel.does.join.left_keys.len);
+    };
+    try t.expectEqual(@as(usize, 2), kept_joins);
+
+    // Mixed INNER JOIN + comma and comma + EXISTS.
+    _ = try Extra.bindOne(a, parse, "SELECT ja.ax, jc.cz FROM ja JOIN jb ON ja.ax = jb.bx, jc WHERE jb.by = jc.cy");
+    _ = try Extra.bindOne(a, parse, "SELECT ja.ax FROM ja, jb WHERE ja.ax = jb.bx AND EXISTS (SELECT 1 FROM jc WHERE jc.cx = ja.ax)");
+
+    // Unconnected comma joins leave bind as empty-key inner joins; joins.ordered refuses them afterwards.
+    for ([_][]const u8{
+        "SELECT * FROM ja, jb WHERE ja.ax = 1",
+        "SELECT * FROM ja, jb",
+    }) |sql| {
+        const bu = try Extra.bindOne(a, parse, sql);
+        var saw_empty = false;
+        for (bu.relations) |rel| if (rel.does == .join) {
+            saw_empty = true;
+            try t.expectEqual(c.Join.Kind.inner, rel.does.join.kind);
+            try t.expectEqual(@as(usize, 0), rel.does.join.left_keys.len);
+            try t.expectEqual(@as(usize, 0), rel.does.join.right_keys.len);
+            try t.expectEqual(@as(?c.ProgramId, null), rel.does.join.residual);
+        };
+        try t.expect(saw_empty);
+    }
+}
+
+test "plan: INTERVAL is refused as a GROUP BY, DISTINCT, or JOIN key" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Iv = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = .{ .int = .{} } },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "ivs")) return .{ .name = "ivs", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT iv, count(*) AS n FROM ivs GROUP BY iv", .{}));
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT DISTINCT iv FROM ivs", .{}));
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT x.id FROM ivs AS x JOIN ivs AS y ON x.iv = y.iv", .{}));
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT id FROM ivs WHERE iv IN (SELECT iv FROM ivs)", .{}));
+}
+
+test "plan: multi-file type conflict is deferred until referenced as SchemaMismatch" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Mix = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = .{ .int = .{} } },
+            .{ .name = "conflict", .meaning = .text, .nullable = true },
+            .{ .name = "bad", .meaning = .text, .nullable = true },
+        };
+        const unsup: []const c.Source.Unsupported = &.{
+            .{ .column = .of(1), .type = "conflicting types", .reason = .mismatch },
+            .{ .column = .of(2), .type = "MAP", .reason = .unsupported },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "mix")) {
+                return .{ .name = "mix", .schema = schema, .unsupported = unsup, .versions = &.{"1"}, .replayable = true };
+            }
+            return describe(null, undefined, name);
+        }
+    };
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    _ = try bind.bind(a, &programs, .{ .describe = Mix.desc }, "SELECT id FROM mix", .{});
+    _ = try bind.bind(a, &programs, .{ .describe = Mix.desc }, "SELECT count(*) AS n FROM mix", .{});
+
+    diag = .{};
+    try t.expectError(error.UnsupportedColumn, bind.bind(a, &programs, .{ .describe = Mix.desc }, "SELECT bad FROM mix", .{}));
+    try t.expect(diag.detail == .unsupported_type);
+
+    for ([_][]const u8{
+        "SELECT conflict FROM mix",
+        "SELECT * FROM mix",
+        "SELECT id FROM mix WHERE conflict = 1",
+    }) |sql| {
+        diag = .{};
+        try t.expectError(error.SchemaMismatch, bind.bind(a, &programs, .{ .describe = Mix.desc }, sql, .{}));
+        try t.expectEqual(std.meta.Tag(@TypeOf(diag.detail)).none, std.meta.activeTag(diag.detail));
+        try t.expectEqualStrings("conflict", diag.column.get());
+    }
+}
+
+test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
+    const flags = @import("meaning/flags.zig");
+    const admit = @import("meaning/admit.zig");
+    const tree = @import("meaning/tree.zig");
+    const Rules = @import("../core/rules.zig").Rules;
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const FlagTbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "id", .meaning = .{ .int = .{} } },
+            .{ .name = "s", .meaning = .text, .nullable = true },
+            .{ .name = "t_col", .meaning = .text, .nullable = true },
+            .{ .name = "f32", .meaning = .{ .float = .f32 }, .nullable = true },
+            .{ .name = "d", .meaning = .date, .nullable = true },
+            .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true },
+            .{ .name = "bad", .meaning = .text, .nullable = true },
+            .{ .name = "conflict", .meaning = .text, .nullable = true },
+        };
+        const unsup: []const c.Source.Unsupported = &.{
+            .{ .column = .of(6), .type = "MAP", .reason = .unsupported },
+            .{ .column = .of(7), .type = "conflicting types", .reason = .mismatch },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "ft")) {
+                return .{ .name = "ft", .schema = schema, .unsupported = unsup, .versions = &.{"1"}, .replayable = true };
+            }
+            return describe(null, undefined, name);
+        }
+    };
+
+    const runFlags = struct {
+        fn go(alloc: std.mem.Allocator, mem: *lp.arena_t, fq: flags.FlagQuery, dg: *Diag) !struct { bound: c.Bound, programs: Programs } {
+            var p: Programs = .{ .arena = alloc, .parse = mem, .diag = dg, .rules = Rules.flags };
+            const built = try flags.build(alloc, mem, fq, dg);
+            const bound = try bind.bindNode(alloc, &p, .{ .describe = FlagTbl.desc }, built.node, built.column_set);
+            return .{ .bound = bound, .programs = p };
+        }
+    }.go;
+
+    var diag: Diag = .{};
+
+    // 1. --columns keeps file order, deduplicates, and defers unsupported/mismatched columns until named.
+    const cols_res = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "v,id,v,s" }, &diag);
+    const cols_schema = cols_res.bound.relations[cols_res.bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 3), cols_schema.len);
+    try t.expectEqualStrings("id", cols_schema[0].name);
+    try t.expectEqualStrings("s", cols_schema[1].name);
+    try t.expectEqualStrings("v", cols_schema[2].name);
+
+    diag = .{};
+    try t.expectError(error.UnsupportedColumn, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "bad" }, &diag));
+    try t.expect(diag.detail == .unsupported_type);
+    diag = .{};
+    try t.expectError(error.SchemaMismatch, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "conflict" }, &diag));
+    try t.expectEqualStrings("conflict", diag.column.get());
+
+    // 2. --select requires alias on computed expressions.
+    diag = .{};
+    try t.expectError(error.SelectAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .select = "id + 1" }, &diag));
+    _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .select = "v, id + 1 AS x" }, &diag);
+
+    // 3. --filter supports bare words, quoted strings, VARCHAR vs int, FLOAT32 rounding, DATE raw ticks, make_date,
+    //    and refuses unquoted/double-quoted RHS matching a column name on text columns.
+    _ = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "s = foo AND s != 123 AND d >= 19000 AND make_date(id) >= 19000" }, &diag);
+
+    const f32_res = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = "f32 = 0.1" }, &diag);
+    var saw_f32_leaf = false;
+    for (f32_res.programs.list.items) |prog| {
+        if (prog.does == .condition and prog.does.condition == .float) {
+            saw_f32_leaf = true;
+            try t.expectEqual(@as(f32, 0.1), prog.does.condition.float.value);
+        }
+    }
+    try t.expect(saw_f32_leaf);
+
+    for ([_][]const u8{ "s = t_col", "s = \"t_col\"" }) |bad_cmp| {
+        diag = .{};
+        try t.expectError(error.BadValue, runFlags(a, parse, .{ .inputs = &.{"ft"}, .columns = "id", .filter = bad_cmp }, &diag));
+        try t.expect(diag.detail == .non_literal_value);
+    }
+
+    // 4. SQL refuses DATE raw ticks and sum(DATE); flags accept both.
+    {
+        var p_sql: Programs = .{ .arena = a, .parse = parse, .diag = &diag, .rules = Rules.sql };
+        try t.expectError(error.TypeMismatch, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT id FROM ft WHERE d >= 19000", .{}));
+        try t.expectError(error.UnsupportedType, bind.bind(a, &p_sql, .{ .describe = FlagTbl.desc }, "SELECT sum(d) FROM ft", .{}));
+    }
+    const date_sum = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = "sum(d)" }, &diag);
+    const date_sum_schema = date_sum.bound.relations[date_sum.bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 1), date_sum_schema.len);
+    try t.expectEqualStrings("sum", date_sum_schema[0].name);
+    try t.expect(date_sum_schema[0].meaning.eql(c.Meaning.int128));
+
+    // 5. --group-by + --aggregate default names, empty --aggregate "", --column-order, AmbiguousOutputColumn.
+    const agg_dup = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "sum(id), sum(v)" }, &diag);
+    const agg_dup_s = agg_dup.bound.relations[agg_dup.bound.root.index()].schema;
+    try t.expectEqualStrings("id", agg_dup_s[0].name);
+    try t.expectEqualStrings("sum(id)", agg_dup_s[1].name);
+    try t.expectEqualStrings("sum(v)", agg_dup_s[2].name);
+
+    const agg_empty = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "" }, &diag);
+    try t.expectEqual(@as(usize, 1), agg_empty.bound.relations[agg_empty.bound.root.index()].schema.len);
+
+    const co = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id AS k", .aggregate = "count(*) AS n", .column_order = "n, id" }, &diag);
+    const co_s = co.bound.relations[co.bound.root.index()].schema;
+    try t.expectEqual(@as(usize, 2), co_s.len);
+    try t.expectEqualStrings("n", co_s[0].name);
+    try t.expectEqualStrings("k", co_s[1].name);
+
+    diag = .{};
+    try t.expectError(error.AmbiguousOutputColumn, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "count(*) AS id", .column_order = "id" }, &diag));
+    diag = .{};
+    try t.expectError(error.GroupKeyAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id + 1", .aggregate = "count(*)" }, &diag));
+
+    // 6. Unbuilt aggregates remain refused by name.
+    for ([_][]const u8{
+        "avg_state(v)",
+        "var_samp(v)",
+        "stddev_pop(v)",
+        "median(v)",
+        "string_agg(s, ',')",
+        "approx_count_distinct(v)",
+        "arg_max(v, id)",
+    }) |agg_spec| {
+        diag = .{};
+        try t.expectError(error.UnsupportedQuery, runFlags(a, parse, .{ .inputs = &.{"ft"}, .aggregate = agg_spec }, &diag));
+        try t.expect(diag.detail == .unsupported);
+    }
+
+    // 7. --limit attaches LP_LIMIT to SQL and reports LimitConflict when SQL already has LIMIT.
+    const sql_no_lim = try admit.parseOne(a, parse, "SELECT id FROM ft", .{});
+    try tree.attachLimit(a, parse, sql_no_lim, 3);
+    var p_lim: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+    const b_lim = try bind.bindNode(a, &p_lim, .{ .describe = FlagTbl.desc }, sql_no_lim, null);
+    var saw_sort_lim = false;
+    for (b_lim.relations) |rel| {
+        if (rel.does == .sort and rel.does.sort.limit == 3) saw_sort_lim = true;
+    }
+    try t.expect(saw_sort_lim);
+    const sql_with_lim = try admit.parseOne(a, parse, "SELECT id FROM ft LIMIT 2", .{});
+    try t.expectError(error.LimitConflict, tree.attachLimit(a, parse, sql_with_lim, 3));
+}
+
+test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names, HAVING, and ORDER BY" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Tbl = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "g", .meaning = .text },
+            .{ .name = "i", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "u", .meaning = c.Meaning.uint64, .nullable = true },
+            .{ .name = "f", .meaning = c.Meaning.float64, .nullable = true },
+            .{ .name = "d9", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } }, .nullable = true },
+            .{ .name = "d18", .meaning = .{ .decimal = .{ .precision = 18, .scale = 4 } }, .nullable = true },
+            .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 10 } }, .nullable = true },
+            .{ .name = "dt", .meaning = .date, .nullable = true },
+            .{ .name = "b", .meaning = .boolean, .nullable = true },
+            .{ .name = "iv", .meaning = .interval, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "tbl")) return .{ .name = "tbl", .schema = schema, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+
+    // Result types and ungrouped single names.
+    const b_types = try bind.bind(a, &programs, .{ .describe = Tbl.desc },
+        \\SELECT min(i), max(u), avg(i), avg(d9) AS ad9, avg(d18) AS ad18, avg(d38) AS ad38, bool_and(b), bool_or(b), count(DISTINCT i), sum(i) FILTER (WHERE b) FROM tbl
+    , .{});
+    const ts = b_types.relations[b_types.root.index()].schema;
+    try t.expectEqualStrings("min", ts[0].name);
+    try t.expect(ts[0].meaning.eql(c.Meaning.int64));
+    try t.expectEqualStrings("max", ts[1].name);
+    try t.expect(ts[1].meaning.eql(c.Meaning.uint64));
+    try t.expectEqualStrings("avg", ts[2].name);
+    try t.expect(ts[2].meaning.eql(c.Meaning.float64));
+    try t.expect(ts[3].meaning.eql(.{ .decimal = .{ .precision = 13, .scale = 6 } }));
+    try t.expect(ts[4].meaning.eql(.{ .decimal = .{ .precision = 22, .scale = 8 } }));
+    try t.expect(ts[5].meaning.eql(.{ .decimal = .{ .precision = 38, .scale = 10 } }));
+    try t.expectEqualStrings("bool_and", ts[6].name);
+    try t.expect(ts[6].meaning.eql(.boolean));
+    try t.expectEqualStrings("bool_or", ts[7].name);
+    try t.expect(ts[7].meaning.eql(.boolean));
+    try t.expectEqualStrings("count", ts[8].name);
+    try t.expect(ts[8].meaning.eql(c.Meaning.int64));
+    try t.expectEqualStrings("sum", ts[9].name);
+    try t.expect(ts[9].meaning.eql(c.Meaning.int128));
+
+    // Ungrouped name collision falls back to call text; grouped always uses call text.
+    const b_coll = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT count(*), count(i), min(i) + 1 FROM tbl", .{});
+    const cs = b_coll.relations[b_coll.root.index()].schema;
+    try t.expectEqualStrings("count(*)", cs[0].name);
+    try t.expectEqualStrings("count(i)", cs[1].name);
+    try t.expectEqualStrings("min(i) + 1", cs[2].name);
+
+    const b_grp = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT g, min(i), max(i) AS hi, min(i) AS lo FROM tbl GROUP BY g HAVING bool_and(b) ORDER BY hi - lo", .{});
+    const gs = b_grp.relations[b_grp.root.index()].schema;
+    try t.expectEqualStrings("g", gs[0].name);
+    try t.expectEqualStrings("min(i)", gs[1].name);
+    try t.expectEqualStrings("hi", gs[2].name);
+    try t.expectEqualStrings("lo", gs[3].name);
+
+    // Type and arity refusals.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "SELECT bool_and(i) FROM tbl", error.TypeMismatch },
+        .{ "SELECT bool_or(g) FROM tbl", error.TypeMismatch },
+        .{ "SELECT avg(g) FROM tbl", error.UnsupportedAggType },
+        .{ "SELECT avg(dt) FROM tbl", error.TypeMismatch },
+        .{ "SELECT min(iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT max(iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT count(DISTINCT iv) FROM tbl", error.TypeMismatch },
+        .{ "SELECT count(DISTINCT *) FROM tbl", error.WrongArity },
+        .{ "SELECT sum(*) FROM tbl", error.WrongArity },
+        .{ "SELECT min(*) FROM tbl", error.WrongArity },
+        .{ "SELECT sum(count(i)) FROM tbl", error.UnsupportedQuery },
+        .{ "SELECT count(*) FILTER (WHERE sum(i) > 0) FROM tbl", error.UnsupportedQuery },
+    }) |case| {
+        diag = .{};
+        try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+}
+
+test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces keys, and unaliased aggs/exprs use exact error tags" {
+    const admit = @import("meaning/admit.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const Capture = struct {
+        var bytes: [8192]u8 = undefined;
+        var len: usize = 0;
+        fn record(text: []const u8) void {
+            const n = @min(text.len, bytes.len - len);
+            @memcpy(bytes[len..][0..n], text[0..n]);
+            len += n;
+        }
+        fn get() []const u8 {
+            return bytes[0..len];
+        }
+    };
+
+    // 1. Parser error includes line:col and token like today's engine.
+    Capture.len = 0;
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELEC id FROM 'f'", .{ .report = Capture.record }));
+    try t.expectEqualStrings("sql parse error: 1:1: near \"SELEC\": syntax error\n", Capture.get());
+
+    // 2. Quoted URL containing a comma-bearing SAS signature is redacted before reporting.
+    const marker = "SAS_MARKER_DO_NOT_PRINT";
+    const sas_sql = "SELECT * 'https://exampleaccount.blob.core.windows.net/c/a.parquet?sv=2023-11-03&spr=https,http&sig=" ++ marker ++ "'";
+    var raw_msg: [*c]const u8 = null;
+    var raw_code: c_int = -1;
+    try t.expectEqual(@as([*c]lp.LpNodeList, null), lp.lp_parse_all_code(sas_sql, parse, &raw_msg, &raw_code));
+    try t.expect(raw_msg != null);
+    try t.expect(std.mem.indexOf(u8, std.mem.span(raw_msg), marker) != null);
+
+    Capture.len = 0;
+    try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sas_sql, .{ .report = Capture.record }));
+    const redacted = Capture.get();
+    try t.expect(std.mem.startsWith(u8, redacted, "sql parse error: 1:10: "));
+    try t.expect(std.mem.indexOf(u8, redacted, "https://exampleaccount.blob.core.windows.net/c/a.parquet") != null);
+    try t.expect(std.mem.indexOf(u8, redacted, marker) == null);
+    try t.expect(std.mem.indexOf(u8, redacted, "sig=") == null);
+
+    // 3. Unaliased sum(<text>) and unaliased unnameable SELECT items report exact error tags (not Unnameable).
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = describe }, "SELECT sum(b) FROM t", .{}));
+    try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT CASE WHEN a > 1 THEN 1 ELSE 0 END FROM t", .{}));
+    try t.expectError(error.SelectAliasRequired, bind.bind(a, &programs, .{ .describe = describe }, "SELECT t.a + 1 FROM t", .{}));
+
+    // 4. IN / NOT IN (SELECT ...) coerces keys through shared alignKeys / commonMeaning.
+    const Sub = struct {
+        const s_narrow: c.Schema = &.{.{ .name = "a", .meaning = .{ .int = .{ .bits = 32, .signed = true } } }};
+        const s_wide: c.Schema = &.{.{ .name = "k", .meaning = c.Meaning.int64 }};
+        const s_i64: c.Schema = &.{.{ .name = "a", .meaning = c.Meaning.int64 }};
+        const s_u64: c.Schema = &.{.{ .name = "u", .meaning = c.Meaning.uint64 }};
+        const s_dec: c.Schema = &.{.{ .name = "d", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } }};
+        const s_date: c.Schema = &.{.{ .name = "dt", .meaning = .date }};
+        const s_ts: c.Schema = &.{.{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } } }};
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            if (std.mem.eql(u8, name, "narrow")) return .{ .name = "narrow", .schema = s_narrow, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "wide")) return .{ .name = "wide", .schema = s_wide, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "signed64")) return .{ .name = "signed64", .schema = s_i64, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "wide_u64")) return .{ .name = "wide_u64", .schema = s_u64, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "dec9")) return .{ .name = "dec9", .schema = s_dec, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "dates")) return .{ .name = "dates", .schema = s_date, .versions = &.{"1"}, .replayable = true };
+            if (std.mem.eql(u8, name, "stamps")) return .{ .name = "stamps", .schema = s_ts, .versions = &.{"1"}, .replayable = true };
+            return describe(null, undefined, name);
+        }
+    };
+    var p_in: Programs = .{ .arena = a, .parse = parse };
+    const b_in = try bind.bind(a, &p_in, .{ .describe = Sub.desc }, "SELECT a FROM narrow WHERE a IN (SELECT k FROM wide)", .{});
+    var saw_semi = false;
+    for (b_in.relations) |rel| if (rel.does == .join and rel.does.join.kind == .semi) {
+        saw_semi = true;
+        try t.expect(p_in.of(rel.does.join.left_keys[0]).field.meaning.eql(c.Meaning.int64));
+        try t.expect(p_in.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.int64));
+    };
+    try t.expect(saw_semi);
+
+    var p_nin: Programs = .{ .arena = a, .parse = parse };
+    const b_nin = try bind.bind(a, &p_nin, .{ .describe = Sub.desc }, "SELECT a FROM signed64 WHERE a NOT IN (SELECT u FROM wide_u64)", .{});
+    var saw_nin = false;
+    for (b_nin.relations) |rel| if (rel.does == .join and rel.does.join.kind == .not_in) {
+        saw_nin = true;
+        try t.expect(p_nin.of(rel.does.join.left_keys[0]).field.meaning.eql(c.Meaning.int128));
+        try t.expect(p_nin.of(rel.does.join.right_keys[0]).field.meaning.eql(c.Meaning.int128));
+    };
+    try t.expect(saw_nin);
+
+    // INT32 vs DECIMAL(9, 2) coerces both keys to DECIMAL(12, 2).
+    const want_dec: c.Meaning = .{ .decimal = .{ .precision = 12, .scale = 2 } };
+    var p_dec: Programs = .{ .arena = a, .parse = parse };
+    const b_dec = try bind.bind(a, &p_dec, .{ .describe = Sub.desc }, "SELECT a FROM narrow WHERE a NOT IN (SELECT d FROM dec9)", .{});
+    var saw_dec = false;
+    for (b_dec.relations) |rel| if (rel.does == .join and rel.does.join.kind == .not_in) {
+        saw_dec = true;
+        try t.expect(p_dec.of(rel.does.join.left_keys[0]).field.meaning.eql(want_dec));
+        try t.expect(p_dec.of(rel.does.join.right_keys[0]).field.meaning.eql(want_dec));
+    };
+    try t.expect(saw_dec);
+
+    // DATE vs TIMESTAMP has no commonMeaning and is refused cleanly at bind time.
+    var p_dt: Programs = .{ .arena = a, .parse = parse };
+    try t.expectError(error.UnsupportedQuery, bind.bind(a, &p_dt, .{ .describe = Sub.desc }, "SELECT dt FROM dates WHERE dt IN (SELECT ts FROM stamps)", .{}));
 }

@@ -134,9 +134,10 @@ pub const Source = struct {
     /// through the last run. Keep transport and per-open state out of it.
     opened: ?*const anyopaque = null,
     schema: Schema,
-    /// Columns whose type no step can handle yet, in order. Such a field has a
-    /// name and a place, and its meaning is unused. The binder refuses a query
-    /// that uses one, so neither steps nor readers see it.
+    /// Columns whose type no step can handle yet, or whose files disagree on a
+    /// type, in order. Such a field has a name and a place, and its meaning is
+    /// unused. The binder refuses a query that uses one, so neither steps nor
+    /// readers see it.
     unsupported: []const Unsupported = &.{},
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
@@ -145,7 +146,13 @@ pub const Source = struct {
     remote: bool = false,
 
     /// `type` is what the file calls it, for the message.
-    pub const Unsupported = struct { column: ColumnId, type: []const u8 };
+    pub const Unsupported = struct {
+        column: ColumnId,
+        type: []const u8,
+        reason: Unsupported.Reason = .unsupported,
+
+        pub const Reason = enum { unsupported, mismatch };
+    };
 
     /// A later scan may rely on earlier results only for the same input.
     pub fn canReplayPinned(s: Source) bool {

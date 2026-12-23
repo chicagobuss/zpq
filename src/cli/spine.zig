@@ -23,6 +23,8 @@ pub const Options = struct {
     admit: ?spine.Admit = .{},
     /// Print what the query means and how it would run, and stop there.
     explain: bool,
+    /// Optional writer for `--explain` JSON (defaults to stdout when null).
+    explain_out: ?*std.Io.Writer = null,
     /// `--summary=json`: say on standard error which attempt of the plan gave the answer.
     summary: bool,
 };
@@ -65,6 +67,15 @@ pub fn run(
     defer q.deinit();
 
     if (options.explain) {
+        if (options.explain_out) |writer| {
+            const explain: spine.Explain = .{
+                .out = writer,
+                .programs = &q.programs,
+                .held = q.keeps(),
+            };
+            try explain.json(gpa, q.plan);
+            return writer.flush();
+        }
         var buffer: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writer(io, &buffer);
         const explain: spine.Explain = .{
@@ -3632,5 +3643,76 @@ test "spine cli: exact variance and stddev cover all types, Astra edge cases, wo
         const sql = try std.fmt.allocPrint(a, "SELECT {s} AS x FROM '{s}'", .{ bc.expr, bc.path });
         defer a.free(sql);
         try std.testing.expectError(bc.err, Helpers.runSpineJsonl(a, io, .{ .sql = sql, .output = null, .workers = 1, .memory = null, .explain = false, .summary = false }));
+    }
+}
+
+test "spine cli: --explain with -j 16 and -o emits one JSON object and leaves output untouched" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "in.parquet" });
+    defer a.free(in_path);
+    const missing_out = try std.fs.path.join(a, &.{ dir_path, "missing.parquet" });
+    defer a.free(missing_out);
+    const existing_out = try std.fs.path.join(a, &.{ dir_path, "existing.parquet" });
+    defer a.free(existing_out);
+
+    const src_bytes = try std.Io.Dir.cwd().readFileAlloc(io, "packaging/fixtures/tiny.parquet", a, .limited(16 << 20));
+    defer a.free(src_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = src_bytes });
+    const sentinel = "keep-existing-bytes\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.parquet", .data = sentinel });
+
+    const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
+    defer a.free(sql);
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+
+    // Case 1: missing output path is not created.
+    var out1: std.Io.Writer.Allocating = .init(a);
+    defer out1.deinit();
+    try run(a, io, .{
+        .sql = sql,
+        .output = missing_out,
+        .fsync = false,
+        .workers = 16,
+        .memory = null,
+        .explain = true,
+        .explain_out = &out1.writer,
+        .summary = false,
+    }, &transport, &diag);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "missing.parquet", .{}));
+
+    // Case 2: existing output file keeps its exact bytes.
+    var out2: std.Io.Writer.Allocating = .init(a);
+    defer out2.deinit();
+    try run(a, io, .{
+        .sql = sql,
+        .output = existing_out,
+        .fsync = false,
+        .workers = 16,
+        .memory = null,
+        .explain = true,
+        .explain_out = &out2.writer,
+        .summary = false,
+    }, &transport, &diag);
+    const kept = try tmp.dir.readFileAlloc(io, "existing.parquet", a, .limited(1024));
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(sentinel, kept);
+
+    for ([_][]const u8{ out1.written(), out2.written() }) |bytes| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .object);
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(true, obj.get("ok").?.bool);
+        try std.testing.expectEqual(true, obj.get("explain").?.bool);
+        try std.testing.expectEqualStrings("spine", obj.get("engine").?.string);
+        try std.testing.expectEqual(@as(i64, 16), obj.get("workers").?.integer);
     }
 }

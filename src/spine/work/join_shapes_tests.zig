@@ -162,19 +162,23 @@ const Held = struct {
     span: ?c.RunningStep,
 
     fn start(comptime keys: []const usize, workers: usize) !Held {
+        return startWith(lease, keys, workers);
+    }
+
+    fn startWith(own: c.Lease, comptime keys: []const usize, workers: usize) !Held {
         comptime var slots: []const ?usize = &.{};
         inline for (keys) |key| slots = slots ++ [_]?usize{key};
         const ids = comptime idsOf(keys);
         const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = .{ .keys = ids, .key_slots = slots } } };
-        const all = try join.startBuild(step, &.{}, lease, workers, evaluator);
+        const all = try join.startBuild(step, &.{}, own, workers, evaluator);
         errdefer all.deinit(all.ctx);
         var only = step;
         only.op = .{ .keys = .{ .keys = ids } };
-        const some = try join.startBuild(only, &.{}, lease, workers, evaluator);
+        const some = try join.startBuild(only, &.{}, own, workers, evaluator);
         errdefer some.deinit(some.ctx);
         only.op.keys.span = .{ .lo = -5, .hi = 2000 };
         const close = keys.len == 1 and keys[0] == kind;
-        return .{ .rows = all, .keys = some, .span = if (close) try join_span.start(only, &.{}, lease, workers, evaluator) else null };
+        return .{ .rows = all, .keys = some, .span = if (close) try join_span.start(only, &.{}, own, workers, evaluator) else null };
     }
 
     fn deinit(h: Held) void {
@@ -507,5 +511,32 @@ test "spine join: tiles with few rows left, and what if there is no memory for t
         try joinFew(t.allocator, held, probe, build, keeps, &want);
         try t.expectEqual(other == .one_each, shapes.rowsBy(.join_picks_few) > 0);
         try t.checkAllAllocationFailures(t.allocator, joinFew, .{ held, probe, build, keeps, &want });
+    }
+}
+
+fn holdAll(a: A, comptime keys: []const usize, workers: usize, tiles: []const c.Tile) !void {
+    const held: Held = try .startWith(.{ .allocator = a, .bytes = lease.bytes }, keys, workers);
+    defer held.deinit();
+    for (tiles) |tile| try held.take(workers, tile);
+    _ = try held.sealed(workers);
+}
+
+test "spine join: wherever memory runs out for the side that is held, what is there is released" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]Example{ .some_null, .one_each }) |which| {
+        const build = try example(arena.allocator(), which, 110, 6);
+        // Two segments, so that two workers have rows.
+        var tiles: [2]c.Tile = @splat(build);
+        tiles[1].segment = 1;
+        inline for (key_sets) |keys| for ([_]usize{ 1, 2 }) |workers| {
+            errdefer std.debug.print("{t}, keys {any}, {d} workers\n", .{ which, keys, workers });
+            const Of = struct {
+                fn hold(a: A, n: usize, all: []const c.Tile) !void {
+                    return holdAll(a, keys, n, all);
+                }
+            };
+            try t.checkAllAllocationFailures(t.allocator, Of.hold, .{ workers, tiles[0..workers] });
+        };
     }
 }

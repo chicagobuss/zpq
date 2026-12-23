@@ -49,11 +49,14 @@ pub const JoinIndex = struct {
         if (round >= KeyIndex.rounds) return self.sorting.?.round(round - KeyIndex.rounds, share, &self.rows);
         if (self.keys.fill(round, share)) return true;
         if (round + 1 < KeyIndex.rounds) return false; // a key's number is its row
-        if (share.n == 0) self.sorting = switch (self.keys.finder) {
-            .nothing, .set => unreachable, // neither takes so many rounds
-            .bits => |*bits| try .byBits(self.allocator, bits, self.keys.keys[0], self.keys.bounds, self.workers, &self.rows),
-            .table => |*found| try .byTable(self.allocator, found, self.workers, &self.rows),
-        };
+        if (share.n == 0) {
+            const sorting: K.Sorting = switch (self.keys.finder) {
+                .nothing, .set => unreachable, // neither takes so many rounds
+                .bits => |*bits| try .byBits(self.allocator, bits, self.keys.keys[0], self.keys.bounds, self.workers, &self.rows),
+                .table => |*found| try .byTable(self.allocator, found, self.workers, &self.rows),
+            };
+            self.sorting = sorting;
+        }
         return true;
     }
 

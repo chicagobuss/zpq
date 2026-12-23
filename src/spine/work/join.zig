@@ -594,10 +594,18 @@ const BuildStore = struct {
         for (s.workers) |*w| all = all.with(w.bounds);
         const bounds = if (s.wholeKeys() != null) all else null;
         const keys = s.key_tile.columns;
-        s.index = switch (s.wants) {
-            .keys => .{ .keys = try .init(s.alloc, keys, s.nrows, bounds, .keys, s.workers.len) },
-            .numbers => .{ .matches = try .create(s.alloc, s.schema, s.payload_tile, keys, bounds, s.workers.len) },
-        };
+        // Each is made before `index` says that it is there. With `try` inside of the union it would say so first, and
+        // `deinit` would release what memory had run out for.
+        switch (s.wants) {
+            .keys => {
+                const index: KeyIndex = try .init(s.alloc, keys, s.nrows, bounds, .keys, s.workers.len);
+                s.index = .{ .keys = index };
+            },
+            .numbers => {
+                const index: *JoinIndex = try .create(s.alloc, s.schema, s.payload_tile, keys, bounds, s.workers.len);
+                s.index = .{ .matches = index };
+            },
+        }
     }
 
     pub fn seal(s: *BuildStore) !C.Outcome {

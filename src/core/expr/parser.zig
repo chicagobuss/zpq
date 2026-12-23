@@ -2098,7 +2098,7 @@ fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8
             else => error.UnknownColumn,
         };
     };
-    if (resolved.field) |field| return bindFieldColRef(resolved.slot, field);
+    if (resolved.field) |field| return bindFieldColRef(resolved.slot, field, if (resolved.elem) |e| e.type else null);
     const col_idx = resolved.slot;
     const elem = resolved.elem orelse return error.UnsupportedColumnType;
     const phys = elem.type orelse return error.UnsupportedColumnType;
@@ -2143,7 +2143,7 @@ fn bindColumnWith(arena: std.mem.Allocator, resolver: Resolver, name: []const u8
     };
 }
 
-fn bindFieldColRef(col_idx: usize, field: types.Field) Error!ast.Expr {
+fn bindFieldColRef(col_idx: usize, field: types.Field, elem_phys: ?schema.Type) Error!ast.Expr {
     var cr: ast.ColRef = .{
         .col_idx = col_idx,
         .physical_type = .INT64,
@@ -2179,7 +2179,7 @@ fn bindFieldColRef(col_idx: usize, field: types.Field) Error!ast.Expr {
             if (!ast.Dec.valid(d.precision, d.scale)) return error.InvalidDecimalType;
             cr.expr_type = .dec;
             cr.dec = .{ .precision = d.precision, .scale = @intCast(d.scale) };
-            cr.physical_type = cr.dec.?.physical();
+            cr.physical_type = elem_phys orelse cr.dec.?.physical();
         },
         .text => {
             cr.physical_type = .BYTE_ARRAY;
@@ -2234,11 +2234,12 @@ fn bindFieldColRef(col_idx: usize, field: types.Field) Error!ast.Expr {
         },
         .int96 => {
             cr.physical_type = .INT96;
-            cr.expr_type = .i64;
+            cr.expr_type = .dec;
+            cr.dec = .{ .precision = 38, .scale = 0 };
             cr.temporal = .ts_ns;
         },
         .null_only => {
-            cr.physical_type = .INT32;
+            cr.physical_type = elem_phys orelse .INT32;
             cr.expr_type = .i64;
         },
     }

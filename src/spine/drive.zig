@@ -215,7 +215,12 @@ const RunningAttempt = struct {
         for (cuts, plan.cuts) |*cut, planned| if (planned == .keys_of) {
             const wanted = planned.keys_of;
             const keys = try stored.keysOf(a.products[wanted.producer.index()].?, .{ .allocator = a.arena, .bytes = 0 });
-            cut.* = .{ .column = .{ .id = wanted.column, .set = keys.set, .keep_null = keys.with_null } };
+            cut.* = .{ .column = .{
+                .id = wanted.column,
+                .set = keys.set,
+                .keep_null = keys.with_null,
+                .seen = keys.seen,
+            } };
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
         return a.host.open(a.host.transport, a.lease(), source, plan, a.spec.workers, cuts);

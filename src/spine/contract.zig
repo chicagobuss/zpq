@@ -465,6 +465,9 @@ pub const Cut = union(enum) {
         id: ColumnId,
         set: KeySet,
         keep_null: bool, // none + true means IS NULL
+        /// The keys were found by reading this very column. A footer that says
+        /// a chunk has none of them can only be wrong, so the values decide.
+        seen: bool = false,
     },
     /// Plan only. The keys that an earlier phase will have sealed, a join
     /// table's or the candidate groups'. The driver makes it a column cut

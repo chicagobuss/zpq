@@ -151,6 +151,12 @@ test "spine read: text and boolean cuts, and several cuts together" {
     try std.testing.expectEqual(.every, f.judge(&.{}));
     try std.testing.expectEqual(.every, f.judge(&.{ from, from }));
     try std.testing.expectEqual(.none, f.judge(&.{ from, key }));
+    // Whoever has seen a key in this column knows better than the footer. No key at all is still none.
+    var seen = key;
+    seen.column.seen = true;
+    try std.testing.expectEqual(.some, f.judge(&.{ from, seen }));
+    seen.column.set = .none;
+    try std.testing.expectEqual(.none, f.judge(&.{ from, seen }));
 }
 
 test "spine read: keys the plan waited for keep their rows in values and codes alike" {

@@ -6,13 +6,14 @@ const c = @import("contract.zig");
 /// Groups are gathered this many at a time. Each gathering is a segment, so workers can share them.
 const groups_per_segment = 2048;
 
-pub const Keys = struct { set: c.KeySet, with_null: bool };
+/// `seen`: they are not another table's, but were found where they will be looked for.
+pub const Keys = struct { set: c.KeySet, with_null: bool, seen: bool };
 
 /// What another read is cut by once `product` is sealed: a join table's keys, or the keys of the groups that are
 /// candidates. Lives as long as `lease` and `product`.
 pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
     switch (product) {
-        .lookup => |table| return .{ .set = table.key_set, .with_null = false },
+        .lookup => |table| return .{ .set = table.key_set, .with_null = false, .seen = false },
         .groups => |groups| {
             const keys = (try gather(groups, 0, groups.len, lease)).columns[0];
             if (keys.data != .text) return error.UnsupportedPlan;
@@ -23,7 +24,7 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
                 n += 1;
             };
             std.mem.sortUnstable(c.Text, present[0..n], {}, c.textBefore);
-            return .{ .set = .{ .keys = .{ .text = present[0..n] } }, .with_null = n < groups.len };
+            return .{ .set = .{ .keys = .{ .text = present[0..n] } }, .with_null = n < groups.len, .seen = true };
         },
         .rows => return error.UnsupportedPlan,
     }

@@ -34,7 +34,9 @@ pub const Segment = struct {
         var out: Verdict = .every;
         for (cuts) |cut| {
             out = out.both(switch (cut) {
-                .column => |c| if (s.footer) |f| f.column(c) else if (c.set == .none and !c.keep_null) .none else .some,
+                .column => |c| if (c.set == .none and !c.keep_null)
+                    .none
+                else if (c.seen or s.footer == null) .some else s.footer.?.column(c),
                 .keys_of => .some,
             });
             if (out == .none) return .none;

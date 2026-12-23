@@ -101,6 +101,9 @@ const Remote = struct {
     front: usize = 0,
     /// Nothing from here on is asked for ahead of time. No limit once a worker has come this far.
     ahead: usize = std.math.maxInt(usize),
+    /// The first piece that can't be had, and why. Workers take the pieces in order, so whoever gets as far as a later
+    /// one has this one before it, and the query doesn't need the later one any more.
+    failed: struct { n: usize = std.math.maxInt(usize), why: anyerror = error.Unexpected } = .{},
     /// Requests under way, pieces that hold part of the window, and how much of it they hold.
     requests: usize = 0,
     held: usize = 0,
@@ -197,6 +200,10 @@ const Remote = struct {
         r.drop(p);
         p.err = err;
         p.state = .failed;
+        r.failedAt(p - r.pieces.ptr, err);
+    }
+    fn failedAt(r: *Remote, n: usize, err: anyerror) void {
+        if (n < r.failed.n) r.failed = .{ .n = n, .why = err };
     }
     /// One of its requests has ended.
     fn arrive(r: *Remote, q: Request, result: anyerror!void) void {
@@ -204,6 +211,7 @@ const Remote = struct {
         r.requests -= 1;
         p.active -= 1;
         result catch |err| if (q.from < p.err_at) {
+            r.failedAt(p - r.pieces.ptr, err);
             p.err = err;
             p.err_at = q.from;
         };
@@ -271,6 +279,7 @@ const Remote = struct {
             const p = &r.pieces[r.front];
             if (p.state != .waiting and p.state != .coming) continue;
             if (p.state == .coming and (p.err != null or p.asked == p.bytes.len)) continue;
+            if (r.front > r.failed.n) return null;
             if (mine) |n| {
                 if (r.front != n) return null;
             } else if (r.front >= r.ahead) return null;
@@ -389,6 +398,10 @@ const Remote = struct {
         return r.goOn(w, n, fb) catch |err| {
             const p = &r.pieces[n];
             r.from_steps.fail(id, parquet.placeOf(err, p.path, p.at));
+            r.lock.lockUncancelable(io);
+            defer r.lock.unlock(io);
+            r.failedAt(n, err);
+            r.change.broadcast(io); // for whoever waits for a later one
             return err;
         };
     }
@@ -404,6 +417,7 @@ const Remote = struct {
             .here => if (try r.lend(w, p)) |step| return step,
             .failed => return p.err.?,
             .waiting, .coming => {
+                if (n > r.failed.n) return r.failed.why;
                 if (r.claim(n)) |q| {
                     r.send(q);
                     continue;
@@ -426,7 +440,7 @@ const Remote = struct {
         while (!r.closed) {
             if (r.claim(null)) |q| {
                 r.send(q);
-            } else if (r.front == r.pieces.len) {
+            } else if (r.front == r.pieces.len or r.front > r.failed.n) {
                 return;
             } else r.change.waitUncancelable(io, &r.lock);
         }

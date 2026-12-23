@@ -909,6 +909,35 @@ test "spine read: what S3 says when it refuses something is told of the file tha
     try t.expect(other.detail == .none);
 }
 
+test "spine read: once a row group can't be had, S3 isn't asked for any behind it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, url);
+    const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, plan(1), 2, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expect(try r.segment(0, 0));
+    try t.expect(try r.nextTile(0, .{}) != null);
+    try t.expect(try r.segment(1, 1));
+    f.server.fail_status = 403;
+    f.server.fail_code = "AccessDenied";
+    f.server.fail = "GET /bkt/obj";
+    f.server.fails_left = 1000;
+    // The first worker still has its row group, so the window has no room for the second.
+    try t.expectEqual(null, try r.nextTile(0, .{ .stop = true }));
+    try t.expectError(error.AccessDenied, r.nextTile(1, .{}));
+    const asked = f.server.fails_left;
+    try t.expectEqual(999, asked);
+    // Whoever has gone on to a later one doesn't wait, and nobody fetches one ahead.
+    try t.expect(try r.segment(0, 2));
+    try t.expectError(error.AccessDenied, r.nextTile(0, .{}));
+    r.pump();
+    try t.expectEqual(asked, f.server.fails_left);
+}
+
 test "spine read: no more tiles are lent at once than leave room for the steps" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

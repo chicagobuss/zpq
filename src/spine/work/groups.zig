@@ -512,8 +512,9 @@ pub const Part = struct {
         const found = buffer[0..lanes.len];
         @memset(found, false);
         // Most rows have a group that is there, in the first place where their hash fits. So that is looked at for all
-        // of them, one step after the other, and only what is left goes the long way.
-        if (part.slots.len > 0) {
+        // of them, one step after the other, and only what is left goes the long way. There are no slots after a refusal,
+        // and no groups if the first one was refused.
+        if (part.slots.len > 0 and part.len() > 0) {
             const mask = part.slots.len - 1;
             for (hashes, groups, found) |hash, *group, *known| {
                 var slot: usize = @truncate(hash);

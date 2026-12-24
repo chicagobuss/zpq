@@ -136,7 +136,7 @@ const Way = struct { root: c.RelationId, top: ?Top = null };
 const Top = struct { group: c.RelationId, key: ?usize = 0, loop: c.GroupPlan.Loop };
 
 /// A column as it stands in a source, which `relation` reads.
-const Origin = struct { relation: c.RelationId, column: c.ColumnId };
+const Origin = struct { relation: c.RelationId, slot: c.ReadSlot };
 
 const Draft = struct {
     read: c.StepId,
@@ -165,6 +165,8 @@ const Planner = struct {
     sealed: []?c.StepId = &.{},
     /// By relation: whether each that reads it reads the files again, and nothing is held.
     again: []bool,
+    /// By relation, if it is a join: the step that holds its right side.
+    held: []?c.StepId = &.{},
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
@@ -188,6 +190,8 @@ const Planner = struct {
         p.phases = .empty;
         p.sealed = try p.arena.alloc(?c.StepId, p.bound.relations.len);
         @memset(p.sealed, null);
+        p.held = try p.arena.alloc(?c.StepId, p.bound.relations.len);
+        @memset(p.held, null);
         p.scalar_steps = try p.arena.alloc(?c.StepId, p.bound.scalars.len);
         @memset(p.scalar_steps, null);
         for (p.bound.scalars, 0..) |sc, i| {
@@ -341,6 +345,7 @@ const Planner = struct {
                 const right_from = vals.pop().?;
                 const does = try p.buildOtherSide(f.join, relation.inputs[1], right_from, &.{ f.out, f.reads });
                 const probe: c.ProbePlan = .{ .keys = f.join.left_keys, .does = does, .out = f.out, .reads = f.reads };
+                p.held[f.id.index()] = probe.held();
                 try frames.append(p.arena, .{ .finish_join_left = .{ .id = f.id, .join = f.join, .probe = probe } });
                 try frames.append(p.arena, .{ .visit = relation.inputs[0] });
             },
@@ -444,8 +449,8 @@ const Planner = struct {
         while (true) switch (p.relationAt(at).does) {
             .source => |read_| {
                 const source = p.sourceAt(read_.id);
-                for (read_.columns) |slot| if (slot.wants == .value) {
-                    if (std.mem.indexOfScalar(c.ColumnId, source.may_not_fit, slot.column) != null) return false;
+                for (read_.columns) |slot| if (slot.physical()) |own| if (own.wants == .value) {
+                    if (std.mem.indexOfScalar(c.ColumnId, source.may_not_fit, own.id) != null) return false;
                 };
                 return source.canReplayPinned();
             },
@@ -491,7 +496,11 @@ const Planner = struct {
     /// the columns in `used` are ever looked at.
     fn buildOtherSide(p: *Planner, join: c.Join, id: c.RelationId, from: []const Draft, used: []const []const c.ProbePlan.From) !c.ProbePlan.Does {
         if (join.asksOnlyForKeys()) {
-            const plan: c.KeysPlan = .{ .keys = join.right_keys, .span = try p.spanOf(id, join.right_keys) };
+            const plan: c.KeysPlan = .{
+                .keys = join.right_keys,
+                .span = try p.spanOf(id, join.right_keys),
+                .listed = join.complete,
+            };
             const keys: c.Sealed(c.Keys) = .{ .step = try p.phase(from, id, &.{}, .{ .keys = plan }) };
             return .{ .keep = .{ .table = keys, .when = whenOf(join.kind) } };
         }
@@ -508,8 +517,11 @@ const Planner = struct {
             .holds = holds.items,
             .key_slots = try p.slotsOf(join.right_keys, needed),
             .once = join.once,
+            // What the SEMI JOIN below has asked with.
+            .expects = if (join.complete) .{ .step = p.held[id.index()].? } else null,
         };
-        const matches: c.Sealed(c.Matches) = .{ .step = try p.phase(from, id, &.{}, .{ .build = plan }) };
+        const inputs = try p.arena.dupe(c.StepId, if (plan.expects) |keys| &.{keys.step} else &.{});
+        const matches: c.Sealed(c.Matches) = .{ .step = try p.phase(from, id, inputs, .{ .build = plan }) };
         return switch (join.kind) {
             .inner => .{ .pair = .{ .table = matches, .unmatched = .drop, .also = join.residual } },
             .left => .{ .pair = .{ .table = matches, .unmatched = .nulls, .also = join.residual } },
@@ -534,8 +546,9 @@ const Planner = struct {
         const key = p.programs.of(keys[0]);
         if (key.does != .column or key.field.lane() != .int) return null;
         const place = p.origin(id, key.does.column) orelse return null;
+        const from = place.slot.physical() orelse return null;
         const facts = p.sourceAt(p.relationAt(place.relation).does.source.id).facts orelse return null;
-        const span = (try facts.column(place.column)).bounds orelse return null;
+        const span = (try facts.column(from.id)).bounds orelse return null;
         if (span.lo > span.hi) return null;
         const bytes = @as(u64, @bitCast(span.hi -% span.lo)) / 8;
         return if (bytes <= @max(1 << 20, facts.rows orelse 0)) span else null;
@@ -693,10 +706,11 @@ const Planner = struct {
             const facts: c.Facts = source.facts orelse .{};
             var known: u64 = 0;
             const bytes: ?u64 = for (plan.columns) |slot| {
-                if (slot.wants == .group) continue; // read along with a column below it
-                const id = slot.column.index();
+                const own = slot.physical() orelse continue;
+                if (own.wants == .group) continue; // read along with a column below it
+                const id = own.id.index();
                 const unpacked = if (id < facts.unpacked.len) facts.unpacked[id] else null;
-                const lane: c.Lane = if (slot.wants == .value) source.schema[id].lane() else .boolean;
+                const lane: c.Lane = if (own.wants == .value) source.schema[id].lane() else .boolean;
                 known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
             } else known;
             most = @max(most, c.workersFor(if (helped) null else facts.segments, bytes));
@@ -771,7 +785,7 @@ const Planner = struct {
         while (true) {
             const relation = p.relationAt(id);
             switch (relation.does) {
-                .source => |source| return .{ .relation = id, .column = source.columns[slot].column },
+                .source => |source| return .{ .relation = id, .slot = source.columns[slot] },
                 .rows => |rows| {
                     if (rows.project) |proj| {
                         const program = p.programs.of(proj[slot]);
@@ -804,13 +818,15 @@ const Planner = struct {
             for (demands.list.items) |d| {
                 const place = p.origin(id, d.slot) orelse continue;
                 if (target.relation != place.relation) continue;
-                cuts.appendAssumeCapacity(.{ .column = .{ .id = place.column, .set = d.set, .keep_null = d.keep_null } });
+                const own = place.slot.physical() orelse continue;
+                cuts.appendAssumeCapacity(.{ .column = .{ .id = own.id, .set = d.set, .keep_null = d.keep_null } });
             }
             for (demands.scalars.items) |d| {
                 const producer = p.scalar_steps[d.scalar.index()] orelse return error.MissingScalarProducer;
                 const place = p.origin(id, d.slot) orelse continue;
                 if (target.relation != place.relation) continue;
-                cuts.appendAssumeCapacity(.{ .scalar_cmp = .{ .producer = producer, .column = place.column, .op = d.op } });
+                const own = place.slot.physical() orelse continue;
+                cuts.appendAssumeCapacity(.{ .scalar_cmp = .{ .producer = producer, .column = own.id, .op = d.op } });
                 if (std.mem.indexOfScalar(c.StepId, target.inputs, producer) == null) {
                     target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{producer} });
                 }
@@ -826,7 +842,10 @@ const Planner = struct {
         for (from) |one| {
             const target = p.readOf(one) orelse continue;
             if (target.relation != place.relation) continue;
-            const cut: c.Cut = .{ .keys_of = .{ .producer = held, .column = place.column, .seen = seen } };
+            const cut: c.Cut = .{ .keys_of = .{ .producer = held, .seen = seen, .at = switch (place.slot) {
+                .column => |own| .{ .column = own.id },
+                .position => .position,
+            } } };
             target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{held} });
             target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
@@ -842,8 +861,10 @@ const Planner = struct {
             if (program.does != .column) return;
             const place = p.origin(id, program.does.column) orelse return;
             if (target.relation != place.relation) return;
+            // Of positions the cut leaves nothing to ask.
+            const own = place.slot.physical() orelse return;
             column.* = for (plan.columns) |slot| {
-                if (slot.column == place.column and slot.wants == .value) break place.column;
+                if (slot.isValueOf(own.id)) break own.id;
             } else return;
         }
         const keep = &p.stepAt(probe).op.probe.does.keep;
@@ -863,7 +884,7 @@ const Planner = struct {
         const reads = try p.arena.alloc(c.ColumnId, slots.len);
         var only: std.ArrayList(c.ColumnId) = .empty;
         for (slots, reads) |slot, *column| {
-            column.* = columns[slot].column;
+            column.* = (columns[slot].physical() orelse return).id;
             const wanted = if (rows.project) |proj| for (proj) |program| {
                 if (std.mem.indexOfScalar(usize, p.programs.of(program).reads, slot) != null) break true;
             } else false else true;
@@ -1280,7 +1301,7 @@ const Planner = struct {
             if (!source.canReplayPinned()) continue;
             const wanted = sort.limit.? +| sort.offset;
             // With so few keys, counting all of them once is less work than reading twice.
-            if (try few(source, place.column, wanted)) continue;
+            if (try few(source, (place.slot.physical() orelse continue).id, wanted)) continue;
             return .{ .group = id, .loop = .{ .candidates = wanted } };
         }
         return null;
@@ -1357,7 +1378,7 @@ const Planner = struct {
         if (program.does != .column) return null;
         const place = p.origin(id, program.does.column) orelse return null;
         const facts = p.sourceOf(place.relation).facts orelse return std.math.maxInt(u64);
-        return (try facts.column(place.column)).distinct_upper orelse std.math.maxInt(u64);
+        return (try facts.column((place.slot.physical() orelse return null).id)).distinct_upper orelse std.math.maxInt(u64);
     }
 
     /// The groups that a sort's first key comes from, and which of their columns it is, or none for a LIMIT that goes
@@ -1470,7 +1491,7 @@ const Planner = struct {
         const program = p.programs.of(key);
         if (program.does != .column) return null;
         const place = p.origin(id, program.does.column) orelse return null;
-        return .{ p.sourceOf(place.relation).facts orelse return null, place.column.index() };
+        return .{ p.sourceOf(place.relation).facts orelse return null, (place.slot.physical() orelse return null).id.index() };
     }
 
     /// The first rows by a source's column are wanted. Let the read begin where the footers promise the best values, so
@@ -1490,7 +1511,7 @@ const Planner = struct {
         const plan = &target.op.read;
         const all = p.keepsAll(from[0]);
         plan.best_first = .{
-            .column = place.column,
+            .column = (place.slot.physical() orelse return).id,
             .direction = sort.keys[0].direction,
             .nulls = sort.keys[0].nulls,
             .wanted = if (all) limit +| sort.offset else null,
@@ -1621,10 +1642,11 @@ const Planner = struct {
         } else looks[p.programs.of(key).does.column] = true;
         var none: std.ArrayList(c.ColumnId) = .empty;
         for (columns, 0..) |slot, i| {
+            const own = slot.physical() orelse continue;
             const other = for (columns, looks) |one, look| {
-                if (look and one.column == slot.column) break true;
+                if (look and one.reads(own.id)) break true;
             } else false;
-            if (!looks[i] and !other) try none.append(p.arena, slot.column);
+            if (!looks[i] and !other) try none.append(p.arena, own.id);
         }
         return none.items;
     }
@@ -1660,8 +1682,9 @@ const Planner = struct {
     /// Whether `slot` of the answer is a column of its file just as it is, `depth` groups deep there too.
     fn addColumn(p: *const Planner, root: c.RelationId, slot: usize, depth: usize, to: *std.ArrayList(c.ColumnId)) !bool {
         const place = p.origin(root, slot) orelse return false;
-        try to.append(p.arena, place.column);
-        for (p.sourceOf(place.relation).nested) |one| if (one.column == place.column) return one.path.len == depth + 1;
+        const own = (place.slot.physical() orelse return false).id;
+        try to.append(p.arena, own);
+        for (p.sourceOf(place.relation).nested) |one| if (one.column == own) return one.path.len == depth + 1;
         return depth == 0;
     }
 
@@ -1737,8 +1760,9 @@ const Planner = struct {
         if (plan.filter) |filter| if (filter.only.len > 0) return false;
         var n: usize = 0;
         for (plan.columns) |slot| {
-            if (slot.wants != .value or std.mem.indexOfScalar(c.ColumnId, plan.unread, slot.column) != null) continue;
-            if (n == columns.len or slot.column != columns[n]) return false;
+            const own = slot.physical() orelse return false;
+            if (own.wants != .value or std.mem.indexOfScalar(c.ColumnId, plan.unread, own.id) != null) continue;
+            if (n == columns.len or own.id != columns[n]) return false;
             n += 1;
         }
         return n == columns.len;
@@ -1752,7 +1776,7 @@ const Planner = struct {
         if (!demands.exact or demands.scalars.items.len > 0) return false;
         if (demands.list.items.len == 0 or demands.list.items.len != plan.cuts.len) return false;
         return for (demands.list.items, plan.cuts) |asked, cut| {
-            if (cut != .column or cut.column.id != slots[asked.slot].column) break false;
+            if (cut != .column or !slots[asked.slot].reads(cut.column.id)) break false;
             if (cut.column.keep_null != asked.keep_null or std.meta.activeTag(cut.column.set) != asked.set) break false;
         } else true;
     }

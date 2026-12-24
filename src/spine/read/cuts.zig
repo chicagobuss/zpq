@@ -24,11 +24,25 @@ pub const Verdict = enum {
     }
 };
 
+/// Counts the rows of a source, group by group.
+pub const Places = struct {
+    next: ?i64 = 0,
+
+    /// The position of the first of `rows` more. Null if not all of them have one, and then nobody behind them has.
+    pub fn take(p: *Places, rows: i64) ?i64 {
+        const first = p.next orelse return null;
+        p.next = std.math.add(i64, first, rows) catch null;
+        return if (p.next == null) null else first;
+    }
+};
+
 /// One segment before it is read. CSV has no footer, so there only empty sets decide.
 pub const Segment = struct {
     n: usize,
     rows: usize,
     footer: ?Footer = null,
+    /// Its first row's `ReadSlot.position`, if anybody has counted (`Places`).
+    first: ?i64 = null,
 
     /// All cuts together. Until the driver knows the keys of a `keys_of`, it restricts nothing.
     pub fn judge(s: Segment, cuts: []const C.Cut) Verdict {
@@ -38,6 +52,10 @@ pub const Segment = struct {
                 .column => |c| if (c.set == .none and !c.keep_null)
                     .none
                 else if (c.seen or s.footer == null) .some else s.footer.?.column(c),
+                .positions => |all| if (s.first) |first|
+                    if (theirs(all, first, s.rows).len > 0) .some else .none
+                else
+                    .some,
                 .keys_of, .scalar_cmp => .some,
             });
             if (out == .none) return .none;
@@ -65,17 +83,37 @@ pub fn count(footer_says: Verdict, lent: C.Lent, id: usize) void {
     lent.seen[id].groups_full += @intFromBool(footer_says == .every);
 }
 
-/// Which of `len` lanes the cuts keep; empty for all. Keys the plan waited for (a second read's candidates) are applied
-/// here, since no filter after the reader knows them. Any other cut repeats a predicate evaluated later.
-pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cuts: []const C.Cut) ![]const u64 {
+/// Those of the ascending `all` that `n` rows from position `first` on have.
+fn theirs(all: []const i64, first: i64, n: usize) []const i64 {
+    const sides = struct {
+        fn before(at: i64, one: i64) std.math.Order {
+            return std.math.order(at, one);
+        }
+    }.before;
+    const from = all[std.sort.lowerBound(i64, all, first, sides)..];
+    const end = std.math.add(i64, first, std.math.cast(i64, n) orelse return from) catch return from;
+    return from[0..std.sort.lowerBound(i64, from, end, sides)];
+}
+
+/// Which of `len` lanes the cuts keep; empty for all. `first` is the position of the first one, if anybody has counted.
+/// Keys the plan waited for (a second read's candidates) are applied here, since no filter after the reader knows them.
+/// Any other cut repeats a predicate evaluated later.
+pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cuts: []const C.Cut, first: ?i64) ![]const u64 {
     var keep: []u64 = &.{};
     for (cuts) |cut| switch (cut) {
         .column => |c| if (c.set == .keys and awaited(plan, c.id)) {
             const col = for (plan.columns, cols) |slot, col| {
-                if (slot.column == c.id) break col;
+                if (slot.reads(c.id)) break col;
             } else continue;
             if (col.data == .omitted) continue;
             keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
+        },
+        .positions => |all| {
+            const from = first orelse return error.UnsupportedColumn;
+            const bits = try a.alloc(u64, (len + 63) / 64);
+            @memset(bits, 0);
+            for (theirs(all, from, len)) |at| set(bits, @intCast(at - from));
+            keep = both(keep, bits);
         },
         .keys_of, .scalar_cmp => {},
     };
@@ -105,7 +143,7 @@ pub fn decidesOrTests(plan: C.ReadPlan, id: C.ColumnId, passed: bool) bool {
 
 /// Whether keys of column `id` that the plan waited for are matched here.
 fn awaited(plan: C.ReadPlan, id: C.ColumnId) bool {
-    for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.column == id) {
+    for (plan.cuts) |cut| if (cut == .keys_of and cut.keys_of.at == .column and cut.keys_of.at.column == id) {
         // Whoever makes that test looks at the same keys, and at each row that the filter leaves.
         for (plan.tests) |one| {
             if (one.held == cut.keys_of.producer and one.columns.len == 1 and one.columns[0] == id) break;

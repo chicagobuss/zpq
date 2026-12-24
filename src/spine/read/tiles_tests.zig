@@ -102,11 +102,11 @@ pub const Text = struct {
     fn whole(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan) !Text {
         var d: Text = .{};
         const cols = try a.alloc(C.Column, plan.columns.len);
-        for (cols, plan.columns) |*col, slot| col.* = wholeColumn(a, f, g, slot.column) catch |err| {
+        for (cols, plan.columns) |*col, slot| col.* = wholeColumn(a, f, g, slot.column.id) catch |err| {
             d.failed = err;
             return d;
         };
-        for (cols, plan.columns) |*col, slot| if (slot.wants == .presence) {
+        for (cols, plan.columns) |*col, slot| if (slot.column.wants == .presence) {
             const yes = try a.alloc(bool, g.segment.rows);
             @memset(yes, true);
             col.data = .{ .boolean = yes };
@@ -315,7 +315,7 @@ const Compared = struct {
     fn levels(seen: *Compared, a: A, f: File, values: C.ReadPlan, n: usize) !void {
         var plan = values;
         const slots = try a.dupe(C.ReadSlot, values.columns);
-        for (slots) |*slot| slot.wants = .presence;
+        for (slots) |*slot| slot.column.wants = .presence;
         plan.columns = slots;
         const g = try f.group(a, plan, n);
         const want: Text = try .whole(a, f, g, plan);
@@ -351,16 +351,16 @@ test "spine read: which rows have a group comes out of one reading of a column b
     const f: File = try .open(arena.allocator(), "struct_fields.parquet");
     const id: C.ReadSlot = .of(0);
     const x: C.ReadSlot = .of(3); // st.deep.x
-    const st: C.ReadSlot = .{ .column = x.column, .wants = .{ .group = 1 } };
-    const deep: C.ReadSlot = .{ .column = x.column, .wants = .{ .group = 2 } };
-    const no_value: C.ReadSlot = .{ .column = .of(1), .wants = .{ .group = 1 } }; // st, by way of st.a
-    const required: C.ReadSlot = .{ .column = .of(7), .wants = .{ .group = 1 } }; // req, by way of req.o
+    const st: C.ReadSlot = .{ .column = .{ .id = x.column.id, .wants = .{ .group = 1 } } };
+    const deep: C.ReadSlot = .{ .column = .{ .id = x.column.id, .wants = .{ .group = 2 } } };
+    const no_value: C.ReadSlot = .{ .column = .{ .id = .of(1), .wants = .{ .group = 1 } } }; // st, by way of st.a
+    const required: C.ReadSlot = .{ .column = .{ .id = .of(7), .wants = .{ .group = 1 } } }; // req, by way of req.o
     // With how many columns are read for them.
     for ([_]struct { []const C.ReadSlot, usize }{
         .{ &.{ id, st, x, deep }, 2 },
         .{ &.{ deep, st, id }, 2 },
         .{ &.{ no_value, x, id, required, st }, 3 },
-        .{ &.{ id, .{ .column = x.column, .wants = .presence }, st, deep }, 2 },
+        .{ &.{ id, .{ .column = .{ .id = x.column.id, .wants = .presence } }, st, deep }, 2 },
         .{ &.{ id, required }, 1 },
     }) |case| for (0..3) |n| for ([_]usize{ 16 << 10, 64, 8 }) |most| for ([_]bool{ false, true }) |fed| for ([_]usize{ 0, 37 }) |from| {
         var own: std.heap.ArenaAllocator = .init(t.allocator);
@@ -388,13 +388,13 @@ test "spine read: which rows have a group comes out of one reading of a column b
                 const has_x = has_deep and row % 6 != 1;
                 for (plan.columns, tile.columns) |slot, col| {
                     const got = rows.value(col, i);
-                    const has = switch (slot.wants) {
-                        .group => |names| if (slot.column == required.column) true else if (names == 1) has_st else has_deep,
-                        else => slot.column == id.column or has_x,
+                    const has = switch (slot.column.wants) {
+                        .group => |names| if (slot.column.id == required.column.id) true else if (names == 1) has_st else has_deep,
+                        else => slot.column.id == id.column.id or has_x,
                     };
                     try t.expectEqual(has, got != null);
-                    if (got) |v| switch (slot.wants) {
-                        .value => try t.expectEqual(if (slot.column == id.column) row else 10 * row, @as(usize, @intCast(v.int))),
+                    if (got) |v| switch (slot.column.wants) {
+                        .value => try t.expectEqual(if (slot.column.id == id.column.id) row else 10 * row, @as(usize, @intCast(v.int))),
                         else => try t.expect(v.boolean),
                     };
                 }
@@ -405,9 +405,9 @@ test "spine read: which rows have a group comes out of one reading of a column b
     // Its number of names leaves out the column's own, and there is at least one.
     const a = arena.allocator();
     for ([_]C.ReadSlot{
-        .{ .column = x.column, .wants = .{ .group = 0 } },
-        .{ .column = x.column, .wants = .{ .group = 3 } },
-        .{ .column = id.column, .wants = .{ .group = 1 } },
+        .{ .column = .{ .id = x.column.id, .wants = .{ .group = 0 } } },
+        .{ .column = .{ .id = x.column.id, .wants = .{ .group = 3 } } },
+        .{ .column = .{ .id = id.column.id, .wants = .{ .group = 1 } } },
     }) |slot| try t.expectError(error.BadColumn, f.group(a, .{ .source = .of(0), .columns = &.{slot} }, 0));
 }
 
@@ -486,7 +486,7 @@ test "spine read: tiles hold a column's values in the type that all files agree 
         const settled = try column_types.settle(a, &metas);
         f.meta = &settled[0];
         for (f.columns) |slot| {
-            const path = f.meta.row_groups.items[0].columns.items[slot.column.index()].meta_data.?.path_in_schema.items;
+            const path = f.meta.row_groups.items[0].columns.items[slot.column.id.index()].meta_data.?.path_in_schema.items;
             if (f.meta.widened(path) != null) converted[@backingInt(other)] += 1;
         }
         errdefer std.debug.print("{t}: ", .{other});
@@ -571,6 +571,41 @@ test "spine read: tiles go on from any row" {
 
 /// Two row groups of 20,000 rows. A page of texts has 8,193 of them, and the last text of the first is very long.
 pub const texts = "text_page_ends.parquet";
+
+test "spine read: however many rows the files before it claim to have, a row group can be read" {
+    const Places = @import("cuts.zig").Places;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f: File = try .open(a, "mixed_codec.parquet");
+    const usual_plan: C.ReadPlan = .{ .source = .of(0), .columns = f.columns };
+    const placed: C.ReadPlan = .{ .source = .of(0), .columns = try std.mem.concat(a, C.ReadSlot, &.{ f.columns[0..1], &.{.position} }) };
+    const usual = try f.group(a, usual_plan, 0);
+    const want: Text = try .tiles(a, f, usual, usual_plan, 64, 0);
+    try t.expectEqual(null, want.failed);
+    const n: i64 = @intCast(usual.segment.rows);
+    try t.expect(n > 64);
+    const most = std.math.maxInt(i64);
+    // With one row more before it, its last row has no position any more, and without them all it is as ever.
+    for ([_]i64{ most - n, most - n + 1, most - 65, most }) |before| {
+        errdefer std.debug.print("{d} rows before it\n", .{before});
+        var places: Places = .{};
+        try t.expectEqual(0, places.take(before));
+        var g = try f.group(a, usual_plan, 0);
+        g.segment.first = places.take(n);
+        const got: Text = try .tiles(a, f, g, usual_plan, 64, 0);
+        try t.expectEqual(null, got.failed);
+        try t.expectEqualStrings(want.out.items, got.out.items);
+        const fits = before == most - n;
+        try t.expectEqual(if (fits) before else null, g.segment.first);
+        g = try f.group(a, placed, 0);
+        g.segment.first = if (fits) before else null;
+        const counted: Text = try .tiles(a, f, g, placed, 64, 0);
+        try t.expectEqual(if (fits) null else @as(?anyerror, error.UnsupportedColumn), counted.failed);
+        // Nobody behind it has one either.
+        if (!fits) try t.expectEqual(null, places.take(1));
+    }
+}
 
 test "spine read: a page of plain texts ends a tile too, and in smaller tiles it still does" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

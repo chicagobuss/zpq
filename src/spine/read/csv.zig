@@ -451,12 +451,14 @@ pub const Reading = struct {
         const leads = try a.alloc(usize, plan.columns.len);
         @memset(reads, false);
         for (plan.columns, leads) |slot, *lead| {
-            if (slot.column.index() >= schema.len) return error.BadColumn;
-            reads[slot.column.index()] = true;
+            // Nobody counts a CSV file's rows before they are read. After this no slot asks for a position.
+            const id = (slot.physical() orelse return error.UnsupportedColumn).id;
+            if (id.index() >= schema.len) return error.BadColumn;
+            reads[id.index()] = true;
             lead.* = for (plan.columns, 0..) |other, i| {
-                if (other.column == slot.column and other.wants != .presence) break i;
+                if (other.reads(id) and other.column.wants != .presence) break i;
             } else for (plan.columns, 0..) |other, i| {
-                if (other.column == slot.column) break i;
+                if (other.reads(id)) break i;
             } else unreachable;
         }
         settleRuns(unread, reads);
@@ -487,11 +489,11 @@ pub const Reading = struct {
         }
         if (try from.take(a, r.unread, &fill, n) != n) return error.CsvFieldCount;
         for (r.plan.columns, r.leads, columns, 0..) |slot, lead, *column, i| {
-            if (lead != i) column.data = if (slot.wants == .presence) .{ .boolean = trues(n) } else columns[lead].data;
-            const into = fill.into[slot.column.index()];
+            if (lead != i) column.data = if (slot.column.wants == .presence) .{ .boolean = trues(n) } else columns[lead].data;
+            const into = fill.into[slot.column.id.index()];
             column.valid = if (into.nulls) into.valid else &.{};
         }
-        const keep = try lanesKept(a, r.plan, columns, n, cuts);
+        const keep = try lanesKept(a, r.plan, columns, n, cuts, null);
         return .{ .tile = .{ .columns = columns, .len = n, .first = first, .keep = keep } };
     }
 
@@ -501,8 +503,8 @@ pub const Reading = struct {
         var cfg = r.cfg;
         cfg.header = false;
         for (r.plan.columns) |slot| {
-            if (slot.wants == .presence) continue;
-            const found = firstFailure(a, r.bytes[part.start..part.end], r.schema, cfg, slot.column) orelse continue;
+            if (slot.column.wants == .presence) continue;
+            const found = firstFailure(a, r.bytes[part.start..part.end], r.schema, cfg, slot.column.id) orelse continue;
             if (first == null or found.offset < first.?.offset) first = found;
         }
         return .of((first orelse return null).column orelse return null);
@@ -534,12 +536,12 @@ const Fill = struct {
     };
 
     fn begin(f: *const Fill, slot: C.ReadSlot, n: usize) !C.Column {
-        const i = slot.column.index();
+        const i = slot.column.id.index();
         const valid = try f.a.alloc(u64, (n + 63) / 64);
         @memset(valid, std.math.maxInt(u64));
         if (n % 64 != 0) valid[n / 64] = (@as(u64, 1) << @intCast(n % 64)) - 1;
         const its = typeOf(f.reading.schema[i].meaning);
-        const to: To, const data: @FieldType(C.Column, "data") = if (slot.wants == .presence)
+        const to: To, const data: @FieldType(C.Column, "data") = if (slot.column.wants == .presence)
             .{ .presence, .{ .boolean = trues(n) } }
         else switch (f.reading.schema[i].lane()) {
             .int => int: {

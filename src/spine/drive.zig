@@ -455,12 +455,15 @@ const RunningAttempt = struct {
         for (cuts, plan.cuts) |*cut, planned| switch (planned) {
             .keys_of => |wanted| {
                 const keys = try stored.keysOf(a.products[wanted.producer.index()].?, .{ .allocator = a.arena, .bytes = 0 });
-                cut.* = .{ .column = .{
-                    .id = wanted.column,
-                    .set = keys.set,
-                    .keep_null = keys.with_null,
-                    .seen = keys.seen or wanted.seen,
-                } };
+                cut.* = switch (wanted.at) {
+                    .column => |column| .{ .column = .{
+                        .id = column,
+                        .set = keys.set,
+                        .keep_null = keys.with_null,
+                        .seen = keys.seen or wanted.seen,
+                    } },
+                    .position => .{ .positions = try keys.set.numbers() },
+                };
             },
             .scalar_cmp => |sc| {
                 const val = a.products[sc.producer.index()].?.scalar;
@@ -470,7 +473,7 @@ const RunningAttempt = struct {
                     .keep_null = false,
                 } };
             },
-            .column => {},
+            .column, .positions => {},
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
         var lent_ = try a.lent(spec, plan, workers, before);

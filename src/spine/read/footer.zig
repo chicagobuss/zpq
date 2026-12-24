@@ -202,7 +202,7 @@ pub fn wanted(a: A, plan: C.ReadPlan, cuts: []const C.Cut, meta: *const schema.F
     const need = try a.alloc(bool, metadata.leafCount(meta));
     @memset(need, false);
     for (plan.columns) |slot| {
-        const id = slot.column;
+        const id = (slot.physical() orelse continue).id;
         if (id.index() >= need.len) return error.BadColumn;
         need[id.index()] = true;
     }

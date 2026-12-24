@@ -846,7 +846,7 @@ test "spine read: a column only the filter needs is not fetched where the whole 
     const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, url);
     // Column 0 of group g begins at 2g: this passes groups 3 to 7 whole, and the others in part.
     const cuts = [_]C.Cut{within(6, null)};
-    const await0: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
+    const await0: C.Cut = .{ .keys_of = .{ .producer = .of(0), .at = .{ .column = .of(0) } } };
     for ([_]bool{ false, true }) |fed| for ([_]bool{ false, true }) |awaited| {
         var p = plan(8);
         p.columns = &.{ .of(1), .of(0) };

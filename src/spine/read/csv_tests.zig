@@ -90,7 +90,7 @@ test "spine read: a CSV column that is only asked which rows have a value may ho
     const text = "k,h\n1,10\n2,\n3,ten\n";
     var plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) } };
     try t.expectError(error.CsvTypeChanged, tileOf(a, text, fields, .{}, plan));
-    plan.columns = &.{ .{ .column = .of(1), .wants = .presence }, .of(0) };
+    plan.columns = &.{ .{ .column = .{ .id = .of(1), .wants = .presence } }, .of(0) };
     const tile = try tileOf(a, text, fields, .{}, plan);
     try t.expectEqual(0b101, tile.columns[0].valid[0]);
     try t.expectEqualSlices(bool, &.{ true, true, true }, tile.columns[0].data.boolean);
@@ -399,7 +399,7 @@ test "spine read: a CSV file's columns have the least types of their values, and
                 while (from < own.rows) {
                     const tile = (try reading.offer(a, &at, from, own.rows - from, 70, &.{})).tile;
                     for (tile.columns, slots.items) |column, slot| for (0..tile.len) |lane| {
-                        const i = slot.column.index();
+                        const i = slot.column.id.index();
                         const value = records.items[row + lane][i];
                         const there = value.quoted or value.bytes.len > 0;
                         try t.expectEqual(there, hasValue(column, lane));

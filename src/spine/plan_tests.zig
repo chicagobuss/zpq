@@ -3122,7 +3122,7 @@ test "plan: multi-file type conflict is deferred until referenced as SchemaMisma
     // Whether there is a value is no question of the type. The slot is a BOOLEAN wherever it is passed on.
     const b = try bind.bind(a, &programs, .{ .describe = Mix.desc }, "SELECT count(v) AS n FROM " ++
         "(SELECT id, conflict AS v FROM mix ORDER BY id LIMIT 2) q WHERE v IS NOT NULL", .{});
-    try t.expectEqualDeep(&[_]c.ReadSlot{ .of(0), .{ .column = .of(1), .wants = .presence } }, b.relations[0].does.source.columns);
+    try t.expectEqualDeep(&[_]c.ReadSlot{ .of(0), .{ .column = .{ .id = .of(1), .wants = .presence } } }, b.relations[0].does.source.columns);
     var passed: usize = 0;
     for (b.relations) |relation| for (relation.schema) |field| if (field.nullable) {
         try t.expect(field.meaning == .boolean);
@@ -3141,7 +3141,7 @@ test "plan: multi-file type conflict is deferred until referenced as SchemaMisma
     }) |case| {
         const one = try bind.bind(a, &programs, .{ .describe = Mix.desc }, case[0], .{});
         const read_slots = one.relations[0].does.source.columns;
-        try t.expectEqual(case[1], read_slots[read_slots.len - 1].wants);
+        try t.expectEqual(case[1], read_slots[read_slots.len - 1].column.wants);
     }
 }
 
@@ -4653,9 +4653,9 @@ test "plan: arg_max and arg_min bind aliases, share totals, prune arg2, explain,
     };
     const synth_sources = [_]c.Source{.{ .name = "tbl", .schema = Tbl.schema, .versions = &.{"1"}, .replayable = true }};
     const synth_cols = [_]c.ReadSlot{
-        .{ .column = .of(0), .wants = .value },
-        .{ .column = .of(1), .wants = .value },
-        .{ .column = .of(3), .wants = .value },
+        .of(0),
+        .of(1),
+        .of(3),
     };
     const synth_out = [_]c.Field{
         .{ .name = "a0", .meaning = .text, .nullable = true },

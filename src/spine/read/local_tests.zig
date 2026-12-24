@@ -58,7 +58,7 @@ test "spine read: dictionary, definition levels, raw bytes and bad footer" {
 }
 
 test "spine read: text candidate holes preserve the physical cursor" {
-    const wait: C.Cut = .{ .keys_of = .{ .producer = .of(0), .column = .of(0) } };
+    const wait: C.Cut = .{ .keys_of = .{ .producer = .of(0), .at = .{ .column = .of(0) } } };
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{ .of(1), .of(0) }, .cuts = &.{wait} };
     const key = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .bytes = &.{"a"} } }, .keep_null = false } }};
     const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &key, none, .{});
@@ -167,7 +167,7 @@ test "spine read: a raw copy has the chunks of its columns, with their indexes a
             try t.expectEqual(which == 0, f.bytes.len > 0);
             try t.expectEqual(columns.len, raw.chunks.len);
             for (raw.chunks, columns) |chunk, slot| {
-                try t.expectEqual(slot.column.index(), chunk.leaf);
+                try t.expectEqual(slot.column.id.index(), chunk.leaf);
                 const own = rg.columns.items[chunk.leaf];
                 const cm = own.meta_data.?;
                 const at = fast.chunkRange(&cm, bytes.len).?;

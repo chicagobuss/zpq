@@ -101,6 +101,9 @@ const BuildStore = struct {
     finished: bool = false,
     /// Whether it is of no use if a key is there twice.
     once: bool,
+    /// Whether the keys are handed out as a list, and the list that they have to be.
+    listed: bool,
+    expects: ?[]const i64,
     tile_arena: std.heap.ArenaAllocator,
     /// The columns of `holds`, and after them the keys of `computed`.
     held: HeldRows,
@@ -231,6 +234,25 @@ const BuildStore = struct {
         }
     }
 
+    /// The only key of all rows that have it, ascending, each once.
+    fn numbers(s: *BuildStore) ![]const i64 {
+        if (s.held.len == 0) return &.{};
+        const key = s.wholeKeys() orelse return error.InvalidPlan;
+        const all = try s.tile_arena.allocator().alloc(i64, s.held.len);
+        var n: usize = 0;
+        for (key.data.int[0..s.held.len], 0..) |one, i| if (C.isSet(key.valid, i)) {
+            all[n] = one;
+            n += 1;
+        };
+        std.mem.sortUnstable(i64, all[0..n], {}, std.sort.asc(i64));
+        var different: usize = 0;
+        for (all[0..n]) |one| if (different == 0 or all[different - 1] != one) {
+            all[different] = one;
+            different += 1;
+        };
+        return all[0..different];
+    }
+
     pub fn seal(s: *BuildStore) !C.Outcome {
         const first = !s.finished;
         if (first and s.workers[0].drains == 0) try s.fillAlone(0);
@@ -239,11 +261,17 @@ const BuildStore = struct {
             .not_yet => unreachable,
             .keys => |*index| {
                 if (first) try index.finish(&.{});
-                return .{ .sealed = .{ .keys = index.sealed() } };
+                var sealed = index.sealed();
+                if (s.listed) sealed.key_set = .{ .keys = .{ .int = try s.numbers() } };
+                return .{ .sealed = .{ .keys = sealed } };
             },
             .matches => |index| {
                 if (first) try index.finish();
                 const sealed = index.sealed();
+                if (first) if (s.expects) |expected| {
+                    // One more that is there twice, or one without a key, is one too many.
+                    if (s.held.len != expected.len or !std.mem.eql(i64, try s.numbers(), expected)) return error.SourceChanged;
+                };
                 return if (s.once and !sealed.once) .{ .not_proven = .proof } else .{ .sealed = .{ .matches = sealed } };
             },
         }
@@ -280,7 +308,7 @@ fn emptyTile(alloc: Allocator, schema: C.Schema) !C.Tile {
 
 pub fn startBuild(
     step: C.Step,
-    _: []const C.Product,
+    products: []const C.Product,
     lease: C.Lease,
     workers: usize,
     evaluator: C.Evaluator,
@@ -303,6 +331,11 @@ pub fn startBuild(
         .schema = step.schema,
         .holds = if (wants == .keys) &.{} else step.op.build.holds,
         .once = wants != .keys and step.op.build.once,
+        .listed = wants == .keys and step.op.keys.listed,
+        .expects = if (wants == .keys) null else if (step.op.build.expects) |sealed|
+            try (try sealed.from(step, products)).key_set.numbers()
+        else
+            null,
         .keys = keys,
         .key_slots = &.{},
         .computed = &.{},
@@ -1658,6 +1691,76 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
             try t.expect(out.value(2, i) == null and out.value(3, i) == null);
         }
     }
+}
+
+test "join: a table that has to have certain rows has each of them once, and no other" {
+    const t = std.testing;
+    const eval = TestEval.evaluator();
+    const s: C.Schema = &.{
+        .{ .name = "", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "v", .meaning = .{ .int = .{} } },
+    };
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+    // What an earlier read has found, some of it twice, and once a row that found nothing.
+    const found = try startBuild(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = s[0..1],
+        .op = .{ .keys = .{ .keys = &.{.of(0)}, .listed = true } },
+    }, &.{}, lease, 1, eval);
+    defer found.deinit(found.ctx);
+    const asked: C.Column = .{ .valid = &.{0b11101}, .data = .{ .int = &.{ 90, 0, 7, 90, 8 } } };
+    const w = found.worker(found.ctx, 0);
+    _ = try w.tile(w.ctx, .{ .len = 5, .columns = &.{asked} });
+    const keys = (try found.seal(found.ctx)).sealed;
+    try t.expectEqualSlices(i64, &.{ 7, 8, 90 }, try keys.keys.key_set.numbers());
+
+    for ([_]struct { []const i64, []const u64, bool }{
+        .{ &.{ 90, 7, 8 }, &.{}, true },
+        .{ &.{ 7, 8 }, &.{}, false },
+        .{ &.{ 7, 8, 91 }, &.{}, false }, // as many, but one is missing and one is another
+        .{ &.{ 7, 8, 8 }, &.{}, false },
+        .{ &.{ 7, 8, 90, 90 }, &.{}, false },
+        .{ &.{ 7, 8, 90, 91 }, &.{}, false },
+        .{ &.{ 7, 8, 90, 0 }, &.{0b0111}, false },
+        .{ &.{}, &.{}, false },
+    }, 0..) |case, i| for ([_]usize{ 1, 3 }) |workers| {
+        errdefer std.debug.print("case {d}, {d} workers\n", .{ i, workers });
+        const rows, const valid, const complete = case;
+        const build = try startBuild(.{
+            .relation = .of(1),
+            .inputs = &.{.of(5)},
+            .schema = s,
+            .op = .{ .build = .{ .keys = &.{.of(0)}, .holds = &.{ 0, 1 }, .key_slots = &.{0}, .expects = .{ .step = .of(5) } } },
+        }, &.{keys}, lease, workers, eval);
+        defer build.deinit(build.ctx);
+        if (rows.len > 0) {
+            const one = build.worker(build.ctx, workers - 1);
+            const own: C.Column = .{ .valid = valid, .data = .{ .int = rows } };
+            _ = try one.tile(one.ctx, .{ .len = rows.len, .columns = &.{ own, .{ .data = .{ .int = rows } } } });
+        }
+        if (!complete) {
+            try t.expectError(error.SourceChanged, build.seal(build.ctx));
+            continue;
+        }
+        const table = (try build.seal(build.ctx)).sealed;
+        // Whoever has found a row twice gets it twice, in the order of the earlier read, and nothing for nothing.
+        const both: C.Schema = &(s[0..1].* ++ s[0..2].*);
+        const probe = try startProbe(.{
+            .relation = .of(2),
+            .inputs = &.{.of(0)},
+            .schema = both,
+            .op = probeOf(1, 2, .left, &.{.of(0)}, null),
+        }, &.{table}, lease, 1, eval);
+        defer probe.deinit(probe.ctx);
+        var out = try R.RowSet.initSchema(t.allocator, both);
+        defer out.deinit();
+        try driveWorkerTile(probe.worker(probe.ctx, 0), .{ .len = 5, .columns = &.{asked} }, &out);
+        try t.expectEqual(5, out.len);
+        for ([_]?i64{ 90, null, 7, 90, 8 }, 0..) |want, row| {
+            try t.expectEqual(want, if (out.value(2, row)) |v| v.int else null);
+        }
+    };
 }
 
 test "join: a shared UNION ALL build probed concurrently by two independent probes and self-join" {

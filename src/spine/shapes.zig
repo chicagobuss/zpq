@@ -507,15 +507,15 @@ fn checkWith(tile: c.Tile, read: ?Read, gaps: bool) Illegal!void {
         const field: ?c.Field = field: {
             const from = read orelse break :field null;
             if (from.schema.len == 0) break :field null;
-            const slot = from.plan.columns[id];
-            const field = from.schema[slot.column.index()];
+            const slot = from.plan.columns[id].physical() orelse break :field .{ .name = "", .meaning = .int64 };
+            const field = from.schema[slot.id.index()];
             break :field if (slot.wants == .value) field else .{ .name = field.name, .meaning = .boolean };
         };
         switch (column.data) {
             .omitted => {
                 // Nobody reads it, or only the filter does, and the tile says that this filter is settled.
                 const from = read orelse if (gaps) continue else return error.ColumnNotRead;
-                const slot = from.plan.columns[id].column;
+                const slot = (from.plan.columns[id].physical() orelse return error.ColumnNotRead).id;
                 if (std.mem.indexOfScalar(c.ColumnId, from.plan.unread, slot) != null) continue;
                 const filter = from.plan.filter orelse return error.ColumnNotRead;
                 if (tile.passed_filter != filter.program) return error.ColumnNotRead;

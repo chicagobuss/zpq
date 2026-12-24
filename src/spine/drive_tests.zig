@@ -45,7 +45,7 @@ const steps = [_]c.Step{
     step(.{ .keys = .{ .keys = &.{.of(0)} } }, &.{}),
     step(.{ .read = .{ .source = .of(1), .columns = &.{.of(0)}, .cuts = &.{
         .{ .column = .{ .id = .of(0), .set = .all, .keep_null = false } },
-        .{ .keys_of = .{ .producer = .of(8), .column = .of(0) } },
+        .{ .keys_of = .{ .producer = .of(8), .at = .{ .column = .of(0) } } },
     } } }, &.{.of(8)}),
     // 10 and 11 are 0 with a cut, not the same one
     step(.{ .read = .{ .source = .of(0), .columns = &.{.of(0)}, .cuts = &.{

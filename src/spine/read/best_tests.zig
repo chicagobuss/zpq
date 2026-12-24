@@ -13,7 +13,7 @@ const Seen = struct { known: usize = 0, moved: usize = 0, nulls: usize = 0 };
 
 /// Read all of `src` best first. Whatever comes after a visit must be no better than the reader said there.
 fn check(a: A, src: C.Source, by: C.BestFirst, cuts: []const C.Cut, seen: *Seen) !void {
-    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.{ .column = by.column }}, .best_first = by, .cuts = cuts };
+    const p: C.ReadPlan = .{ .source = .of(0), .columns = &.{.{ .column = .{ .id = by.column } }}, .best_first = by, .cuts = cuts };
     const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 256 << 20 }, src, p, 1, cuts, none, .{});
     defer r.deinit();
     defer r.close();

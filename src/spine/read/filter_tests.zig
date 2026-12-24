@@ -49,7 +49,7 @@ const Case = struct {
     lost: std.ArrayList([2]usize) = .empty,
 
     fn init(a: A, file: File, n: usize, slot: usize) !Case {
-        const reads = try a.dupe(C.ColumnId, &.{ file.columns[slot].column, file.columns[slot].column });
+        const reads = try a.dupe(C.ColumnId, &.{ file.columns[slot].column.id, file.columns[slot].column.id });
         var plan: C.ReadPlan = .{ .source = .of(0), .columns = file.columns, .mode = .codes };
         const good: helpers.Text = try .tiles(a, file, try file.group(a, plan, n), plan, 16 << 10, 0);
         plan.filter = .{ .program = .of(0), .reads = reads, .only = &.{}, .implied = false };
@@ -194,9 +194,9 @@ test "spine read: a filter in the reader lets the same rows out, whatever is dam
         const columns = try a.dupe(C.ReadSlot, file.columns);
         const group = try file.group(a, .{ .source = .of(0), .columns = columns }, 0);
         for (columns) |*one| if (random.uintLessThan(u32, 3) == 0) {
-            one.wants = .presence;
+            one.column.wants = .presence;
             // Damage in a page that nobody reads would be no error.
-            if (try group.full(one.*)) one.wants = .value else asked += 1;
+            if (try group.full(one.column)) one.column.wants = .value else asked += 1;
         };
         file.columns = columns;
         var x: Case = try .init(a, file, random.uintLessThan(usize, 2), slot);
@@ -597,7 +597,7 @@ test "spine read: rows whose keys a join has no partner for are left out, and wh
         const picks = [_]usize{ random.uintLessThan(usize, most), random.uintLessThan(usize, most), random.uintLessThan(usize, most) };
         const share: u64 = if (round % 5 == 0) 0 else random.intRangeAtMost(u64, 20, 100);
         var some = [_]Some{ .{ .share = share }, .{ .share = 80 } };
-        const ids = [_]C.ColumnId{ file.columns[picks[0]].column, file.columns[picks[1]].column, file.columns[picks[2]].column };
+        const ids = [_]C.ColumnId{ file.columns[picks[0]].column.id, file.columns[picks[1]].column.id, file.columns[picks[2]].column.id };
         x.plan.tests = &.{
             .{ .step = .of(7), .held = .of(1), .columns = ids[0..1] },
             .{ .step = .of(9), .held = .of(2), .columns = ids[1..3] },

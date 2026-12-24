@@ -241,13 +241,13 @@ pub const Tiles = struct {
         const chunk = t.group.allocator();
         const cols = try a.alloc(C.Column, plan.columns.len);
         @memset(cols, .{ .data = .omitted });
-        try t.fill(cols, 0, a, chunk, g.segment.n, n);
+        try t.fill(cols, 0, a, chunk, g.segment.n, from, n);
         var out: C.Tile = .{
             .columns = cols,
             .len = n,
             .segment = g.segment.n,
             .first = from,
-            .keep = try judging.lanesKept(a, plan, cols, n, cuts),
+            .keep = try judging.lanesKept(a, plan, cols, n, cuts, if (g.segment.first) |first| first + @as(i64, @intCast(from)) else null),
             .passed_filter = g.passed,
         };
         var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
@@ -259,8 +259,8 @@ pub const Tiles = struct {
             any = known orelse try passing(keep, try t.evaluator.eval(filter.program, out, room), out);
             if (coded) |i| if (any) {
                 // Whoever wants its values gets them as they would have come without the filter.
-                const mine = plan.mode != .codes and !t.columns[i].texts and !t.isAsked(plan, plan.columns[i].column) and
-                    !judging.forFilterOnly(plan, plan.columns[i].column);
+                const mine = plan.mode != .codes and !t.columns[i].texts and !t.isAsked(plan, plan.columns[i].column.id) and
+                    !judging.forFilterOnly(plan, plan.columns[i].column.id);
                 if (mine) {
                     const some = try a.dupe(u64, keep);
                     if (cols[i].valid.len > 0) for (some, cols[i].valid[0..some.len]) |*word, valid| {
@@ -270,7 +270,7 @@ pub const Tiles = struct {
                     cols[i].data = try by_entry.valuesOf(a, own.values, own.codes[0..n], some);
                 }
             } else if (known != null and from + n < g.segment.rows and
-                covers(&g.rg.columns.items[plan.columns[i].column.index()].meta_data.?) and
+                covers(&g.rg.columns.items[plan.columns[i].column.id.index()].meta_data.?) and
                 try t.answers.none(t.evaluator, filter.program, room, out, i))
             {
                 const rest = try chunk.alloc(page_index.Range, 1);
@@ -286,11 +286,11 @@ pub const Tiles = struct {
         for (t.tests) |i| {
             if (!any) break;
             const one, const lookup = .{ plan.tests[i], t.lookups[i] };
-            try t.fill(cols, turn, a, chunk, g.segment.n, n);
+            try t.fill(cols, turn, a, chunk, g.segment.n, from, n);
             turn += 1;
             const keys = try a.alloc(C.Column, one.columns.len);
             for (keys, one.columns) |*key, id| key.* = for (plan.columns, cols) |slot, col| {
-                if (slot.column == id and slot.wants == .value) break col;
+                if (slot.isValueOf(id)) break col;
             } else return error.BadColumn;
             const keep = try a.alloc(u64, (n + 63) / 64);
             if (out.keep.len > 0) @memcpy(keep, out.keep) else {
@@ -311,7 +311,7 @@ pub const Tiles = struct {
             out.asked = asked;
         }
         if (any) {
-            try t.fill(cols, turn, a, chunk, g.segment.n, n);
+            try t.fill(cols, turn, a, chunk, g.segment.n, from, n);
         } else for (t.columns) |*col| if (col.turn >= turn) {
             col.behind += n;
         };
@@ -320,9 +320,9 @@ pub const Tiles = struct {
     }
 
     /// The columns whose turn it is.
-    fn fill(t: *Tiles, cols: []C.Column, turn: usize, a: A, chunk: A, segment: usize, n: usize) !void {
+    fn fill(t: *Tiles, cols: []C.Column, turn: usize, a: A, chunk: A, segment: usize, from: usize, n: usize) !void {
         for (cols, t.columns) |*to, *col| if (col.turn == turn and col.leader == null) {
-            to.* = try col.next(a, chunk, segment, n);
+            to.* = if (col.first) |first| try positions(a, first + @as(i64, @intCast(from)), n) else try col.next(a, chunk, segment, n);
         };
         for (cols, t.columns) |*to, *col| if (col.turn == turn) if (col.leader) |leader| {
             to.* = .{
@@ -355,16 +355,21 @@ pub const Tiles = struct {
         t.tests = tests.items;
         t.filtered = if (g.passed == null) onlySlot(plan) else null;
         if (t.filtered) |i| {
-            const cm = &(g.rg.columns.items[plan.columns[i].column.index()].meta_data orelse return error.BadMetadata);
+            const cm = &(g.rg.columns.items[plan.columns[i].column.id.index()].meta_data orelse return error.BadMetadata);
             if (almostAsManyEntries(cm)) t.filtered = null;
         }
         for (columns, plan.columns) |*col, slot| {
-            col.wants = slot.wants;
-            col.turn = t.turnOf(plan, slot.column, g.passed != null);
+            const own = slot.physical() orelse {
+                col.first = g.segment.first orelse return error.UnsupportedColumn;
+                col.turn = t.tests.len + 1;
+                continue;
+            };
+            col.wants = own.wants;
+            col.turn = t.turnOf(plan, own.id, g.passed != null);
         }
         try t.openThose(true, g, file, plan, from);
         if (from == 0) for (columns, plan.columns) |*col, slot| {
-            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column, g, cuts)) return false;
+            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
         };
         if (file == .parts and g.passed == null) {
             defer scratch.clear();
@@ -394,8 +399,8 @@ pub const Tiles = struct {
         const filter = plan.filter orelse return null;
         if (filter.reads.len != 1) return null;
         var one: ?usize = null;
-        for (plan.columns, 0..) |slot, i| if (slot.column == filter.reads[0]) {
-            if (one != null or slot.wants != .value) return null;
+        for (plan.columns, 0..) |slot, i| if (slot.reads(filter.reads[0])) {
+            if (one != null or slot.column.wants != .value) return null;
             one = i;
         };
         return one;
@@ -447,8 +452,9 @@ pub const Tiles = struct {
     /// Open the readers of the columns that decide which rows are wanted, or of the others, whose turn is the last.
     fn openThose(t: *Tiles, decide: bool, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         const a = t.group.allocator();
-        for (t.columns, plan.columns, 0..) |*col, slot, i| if ((col.turn <= t.tests.len) == decide) {
-            const id = slot.column;
+        for (t.columns, plan.columns, 0..) |*col, any, i| if ((col.turn <= t.tests.len) == decide) {
+            const slot = any.physical() orelse continue;
+            const id = slot.id;
             if (slot.wants != .value) col.level = try g.level(slot);
             const span = try g.chunk(plan, i, std.math.maxInt(usize)) orelse {
                 col.full = try g.full(slot);
@@ -581,9 +587,18 @@ const Pages = struct {
     }
 };
 
+/// Whether they are wanted or not: it takes less to say so for all.
+fn positions(a: A, first: i64, n: usize) !C.Column {
+    const all = try a.alloc(i64, n);
+    for (all, 0..) |*one, i| one.* = first + @as(i64, @intCast(i));
+    return .{ .data = .{ .int = all } };
+}
+
 const Column = struct {
     /// Null if nobody will look at it.
     reader: ?SliceReader = null,
+    /// If it isn't read but counted: the position of the row group's first row.
+    first: ?i64 = null,
     /// If its value is wanted.
     cast: Cast = undefined,
     wants: C.ReadSlot.Wants = .value,

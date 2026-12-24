@@ -19,7 +19,7 @@ const Files = struct {
     arena: std.heap.ArenaAllocator,
     tmp: Tmp,
 
-    const names = [_][]const u8{ "sold", "people", "same", "other", "places", "wide" };
+    const names = [_][]const u8{ "sold", "people", "same", "other", "places", "wide", "part-*" };
 
     fn init(f: *Files) !void {
         f.arena = .init(t.allocator);
@@ -132,6 +132,7 @@ const How = struct {
     memory: ?usize = null,
     /// The usual form alone, as if there were no other.
     usual: bool = false,
+    scan_all: bool = false,
     mode: c.Sink.Mode = .resumable,
     /// The footer says of every key of the people, or of every `n` in `sold`, that it is another than it is.
     misled: enum { by_none, by_people, by_sold } = .by_none,
@@ -142,6 +143,8 @@ const How = struct {
 
 const Ran = struct {
     said: []const u8,
+    /// How many columns the first attempt asks for by the place of their rows. Null if it doesn't.
+    placed: ?usize,
     /// How many tables the quicker form reads twice. Null if there is none.
     twice: ?usize,
     /// Which attempt gave the answer.
@@ -156,7 +159,7 @@ const Ran = struct {
 
 fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     var q: query.Query = undefined;
-    try q.init(t.allocator, sql, .{ .workers = how.workers, .memory = how.memory, .all_workers = true, .one_form = how.usual }, null, null);
+    try q.init(t.allocator, sql, .{ .workers = how.workers, .memory = how.memory, .all_workers = true, .one_form = how.usual, .scan_all = how.scan_all }, null, null);
     defer q.deinit();
     const has_both = q.bound.quicker != null;
     try t.expect(!(how.usual and has_both));
@@ -177,6 +180,7 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     const attempt = try q.run(t.allocator, sink);
     return .{
         .said = out.written(),
+        .placed = placedIn(q.plan.attempts[0]),
         .twice = if (has_both) readsOf(q.plan.attempts[0]) - readsOf(q.plan.attempts[1]) else null,
         .attempt = attempt,
         .held = q.held.used.load(.monotonic),
@@ -199,8 +203,9 @@ fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
                 try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} in {any} or NULL: {}\n", .{ from, one.id.index(), one.set, one.keep_null }));
             },
             .keys_of => |one| if (!one.seen) {
-                try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} in the keys of a table\n", .{ from, one.column.index() }));
+                try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} in the keys of a table\n", .{ from, one.at.column.index() }));
             },
+            .positions => {},
             .scalar_cmp => |one| try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} {t} a value\n", .{ from, one.column.index(), one.op })),
         };
         if (plan.filter) |filter| if (filter.implied) try lines.append(a, try std.fmt.allocPrint(a, "{d} is cut as its filter asks\n", .{from}));
@@ -585,4 +590,137 @@ test "last rows: a table that is made of itself many times over is looked at onc
     try q.init(t.allocator, try files.sql(with.written()), .{}, null, null);
     defer q.deinit();
     try t.expectEqual(null, q.bound.quicker);
+}
+
+/// Two files of one table, many row groups each. `n` counts their rows from 0, `k` has few values and is sometimes NULL,
+/// and the others are what nobody needs before the last rows are known.
+fn writeParts(files: *Files) !void {
+    const a = files.arena.allocator();
+    var prng: std.Random.DefaultPrng = .init(11);
+    const r = prng.random();
+    var next: i64 = 0;
+    for ([_]struct { []const u8, usize }{ .{ "part-0", 30_000 }, .{ "part-1", 25_000 } }) |part| {
+        const file, const rows = part;
+        const ns = try a.alloc(?i64, rows);
+        const ks = try a.alloc(?i64, rows);
+        const names = try a.alloc(?c.Text, rows);
+        const more = try a.alloc(?i64, rows);
+        for (ns, ks, names, more) |*n, *k, *name, *m| {
+            n.* = next;
+            k.* = if (@rem(next, 50) == 7) null else r.uintLessThan(u16, 3000);
+            name.* = if (r.uintLessThan(u8, 9) == 0) null else try std.fmt.allocPrint(a, "row number {d}", .{next});
+            m.* = if (r.uintLessThan(u8, 5) == 0) null else next * 3;
+            next += 1;
+        }
+        try files.write(file, &.{ "n", "k", "name", "more" }, &.{ whole, whole, .text, whole }, .{ ns, ks, names, more }, 4000);
+    }
+}
+
+/// How many columns wait, and how the second read is told of the rows. Null if nothing is asked for by its place.
+fn placedIn(attempt: c.Attempt) ?usize {
+    var first: usize = 0;
+    var second: ?usize = null;
+    var checked = false;
+    for (attempt.steps) |step| switch (step.op) {
+        .read => |plan| {
+            const has = for (plan.columns) |slot| {
+                if (slot == .position) break true;
+            } else false;
+            if (!has) continue;
+            const again = for (plan.cuts) |cut| {
+                if (cut == .keys_of and cut.keys_of.at == .position) break true;
+            } else false;
+            if (again) second = plan.columns.len - 1 else first += 1;
+        },
+        .build => |plan| if (plan.expects != null) {
+            checked = true;
+        },
+        else => {},
+    };
+    if (second == null) return null;
+    std.debug.assert(checked and first == 1);
+    return second;
+}
+
+test "last rows: what is asked for by its place in the files is what stood there" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    try writeParts(&files);
+    for ([_]struct { []const u8, ?usize }{
+        .{ "SELECT * FROM {part-*} ORDER BY k LIMIT 10", 3 },
+        .{ "SELECT * FROM {part-*} ORDER BY k DESC LIMIT 20 OFFSET 13", 3 },
+        .{ "SELECT * FROM {part-*} ORDER BY k NULLS FIRST LIMIT 30", 3 },
+        .{ "SELECT name, more FROM {part-*} ORDER BY k, n DESC LIMIT 10", 2 },
+        .{ "SELECT CASE WHEN name IS NULL THEN 1 ELSE 0 END AS nameless, more FROM {part-*} ORDER BY k LIMIT 10", 1 },
+        .{ "SELECT more, k, name, more AS twice FROM {part-*} ORDER BY k + 1 LIMIT 10", 2 },
+        // Whether there is one is asked before or after the rest, or a condition reads all of them anyway.
+        .{ "SELECT more FROM (SELECT * FROM {part-*} ORDER BY k LIMIT 10) x WHERE name IS NOT NULL", 2 },
+        .{ "SELECT CASE WHEN name IS NULL THEN 1 ELSE 0 END AS nameless, name, more FROM {part-*} ORDER BY k LIMIT 10", 1 },
+        .{ "SELECT name, CASE WHEN name LIKE '%7' THEN 1 ELSE 0 END AS seven, more FROM {part-*} ORDER BY k LIMIT 10", 1 },
+        // The first look leaves row groups out, of the first file and of the second one, and then all but one row.
+        .{ "SELECT * FROM {part-*} WHERE n >= 13000 ORDER BY k LIMIT 10", 2 },
+        .{ "SELECT * FROM {part-*} WHERE n > 41000 ORDER BY k DESC LIMIT 10", 2 },
+        .{ "SELECT * FROM {part-*} WHERE n = 54999 ORDER BY k LIMIT 10", 2 },
+        .{ "SELECT * FROM {part-*} WHERE n < 0 ORDER BY k LIMIT 10", 2 },
+        .{ "SELECT * FROM {part-*} WHERE name LIKE '%77' ORDER BY k, n LIMIT 10", 1 },
+        .{ "SELECT * FROM {part-*} WHERE name LIKE '%nobody%' ORDER BY k, n LIMIT 10", 1 },
+        .{ "SELECT * FROM {part-*} WHERE k < (SELECT max(v) FROM {sold}) ORDER BY k DESC, n LIMIT 10", 2 },
+        // In a subquery, and beside a table that is read twice for another reason.
+        .{ "SELECT upper(name) AS name, more + 1 AS more FROM (SELECT * FROM {part-*} ORDER BY k LIMIT 10) x WHERE more IS NOT NULL", 2 },
+        .{ "SELECT x.name, y.name AS other FROM (SELECT * FROM {part-*} ORDER BY k, n LIMIT 10) x JOIN {people} y ON x.n = y.k ORDER BY x.name", 1 },
+        .{ "WITH x AS (SELECT * FROM {part-*} ORDER BY k, n LIMIT 9) SELECT a.name, b.more FROM x a JOIN x b ON a.n = b.n", 2 },
+        // Just few enough of the 55,000 are wanted. Then too many, or all, or everything is needed for the order, or it can
+        // fail.
+        .{ "SELECT * FROM {part-*} ORDER BY k LIMIT 3437", 3 },
+        .{ "SELECT * FROM {part-*} ORDER BY k LIMIT 3438", null },
+        .{ "SELECT * FROM {part-*} ORDER BY k", null },
+        .{ "SELECT k, n FROM {part-*} ORDER BY k, n LIMIT 10", null },
+        .{ "SELECT k, 100 // (n + 1) AS z FROM {part-*} ORDER BY k LIMIT 10", null },
+        .{ "SELECT * FROM {places} ORDER BY k LIMIT 2", null },
+    }) |case| {
+        const form, const wait = case;
+        errdefer std.debug.print("in {s}\n", .{form});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const sql = try files.sql(form);
+        const want = try run(a, sql, .{ .usual = true });
+        try t.expectEqual(null, want.placed);
+        for ([_]usize{ 1, 3, 8 }) |workers| for ([_]bool{ false, true }) |little| {
+            errdefer std.debug.print("{d} workers, little memory: {}\n", .{ workers, little });
+            // With none left for the first attempt, the one with fixed sizes answers.
+            const got = try run(a, sql, .{ .workers = workers, .memory = if (little) 32 << 20 else null, .robbed = @intFromBool(little), .after = 0 });
+            try t.expectEqual(wait, got.placed);
+            try t.expectEqual(@intFromBool(little), got.attempt);
+            try t.expectEqualStrings(want.said, got.said);
+            try t.expectEqualStrings(want.trusted, got.trusted);
+        };
+        // Whoever wants all rows read gets the usual form.
+        const all = try run(a, sql, .{ .workers = 3, .scan_all = true });
+        try t.expectEqual(null, all.placed);
+        try t.expectEqualStrings(want.said, all.said);
+    }
+}
+
+test "last rows: a file that says it has other rows than those it has is no way to get another answer" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    try writeParts(&files);
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Neither read may go by what the footers say of `more`, which is asked of nobody.
+    const sql = try files.sql("SELECT * FROM {part-*} ORDER BY k, n LIMIT 10");
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = 3, .memory = null, .all_workers = true }, null, null);
+    defer q.deinit();
+    const claims: [15][2]i64 = @splat(.{ 1_000_000_000, 2_000_000_000 });
+    const want = try run(a, sql, .{ .usual = true });
+    try claim(null, a, q.plan.bound.sources[0], 3, &claims);
+    var out: std.Io.Writer.Allocating = .init(a);
+    var lines = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    _ = try q.run(t.allocator, lines.sink());
+    try t.expectEqualStrings(want.said, out.written());
 }

@@ -117,13 +117,16 @@ pub const RowGroup = struct {
             g.spans = try a.dupe(Span, &.{.{ .start = all.start, .len = all.len }});
             return g;
         }
-        const choosy = for (plan.columns) |slot| {
-            if (decidesOrTests(plan, slot.column, passed != null)) break true;
+        // A list of positions says by itself which rows are wanted, so that no column has to.
+        const choosy = for (plan.cuts) |cut| {
+            if (cut == .keys_of and cut.keys_of.at == .position) break true;
+        } else for (plan.columns) |slot| {
+            if (decidesOrTests(plan, (slot.physical() orelse continue).id, passed != null)) break true;
         } else false;
         var spans: std.ArrayList(Span) = try .initCapacity(a, plan.columns.len);
         for (0..plan.columns.len) |i| {
             var span = try g.chunk(plan, i, len) orelse continue;
-            span.decides = !choosy or decidesOrTests(plan, plan.columns[i].column, passed != null);
+            span.decides = !choosy or decidesOrTests(plan, plan.columns[i].column.id, passed != null);
             if (span.len > 0) spans.appendAssumeCapacity(span);
         }
         std.mem.sort(Span, spans.items, {}, struct {
@@ -137,7 +140,7 @@ pub const RowGroup = struct {
 
     /// Where the file of `len` bytes holds what slot `i` of the plan reads. Null when it reads nothing.
     pub fn chunk(g: RowGroup, plan: C.ReadPlan, i: usize, len: usize) !?Span {
-        const id = plan.columns[i].column.index();
+        const id = (plan.columns[i].physical() orelse return null).id.index();
         if (id >= g.rg.columns.items.len) return error.BadColumn;
         if (try g.reads(plan, i) != i) return null;
         consumer.enterChunk(g.rg, id);
@@ -156,12 +159,16 @@ pub const RowGroup = struct {
     pub fn decoded(g: RowGroup, plan: C.ReadPlan) usize {
         var n: usize = 0;
         for (plan.columns, 0..) |slot, i| {
-            const id = slot.column.index();
-            if (slot.wants != .value) n +|= g.segment.rows / 8; // the bits that are its answer
+            const own = slot.physical() orelse {
+                n +|= g.segment.rows *| @sizeOf(i64);
+                continue;
+            };
+            const id = own.id.index();
+            if (own.wants != .value) n +|= g.segment.rows / 8; // the bits that are its answer
             if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
             const cm = g.rg.columns.items[id].meta_data orelse continue;
             const se = g.meta.settledSchema(cm.path_in_schema.items);
-            const value: usize = if (slot.wants != .value) 0 else if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
+            const value: usize = if (own.wants != .value) 0 else if (se != null and decimal.kindFromSchema(&se.?) != null) blk: {
                 const k = decimal.kindFromSchema(&se.?).?;
                 const narrow = k.precision <= 18;
                 const dst: usize = if (narrow) 8 else @sizeOf(i128);
@@ -199,7 +206,7 @@ pub const RowGroup = struct {
         var n: usize = 0;
         for (plan.columns, 0..) |slot, i| {
             if ((g.reads(plan, i) catch null) != i) continue;
-            n +|= g.unpackedOf(slot.column.index());
+            n +|= g.unpackedOf(slot.column.id.index());
         }
         return n;
     }
@@ -216,7 +223,7 @@ pub const RowGroup = struct {
         if (g.segment.rows <= rows) return all;
         var pages: usize = 0;
         for (plan.columns, 0..) |slot, i| {
-            const id = slot.column.index();
+            const id = (slot.physical() orelse continue).id.index();
             if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
             const cm = g.rg.columns.items[id].meta_data orelse continue;
             pages +|= @min(1 << 20, std.math.lossyCast(usize, cm.total_uncompressed_size));
@@ -226,8 +233,8 @@ pub const RowGroup = struct {
 
     /// The columns that a raw copy hands out, in the order of the plan's slots: those whose values somebody looks at.
     fn copied(g: RowGroup, plan: C.ReadPlan, i: usize) ?usize {
-        const slot = plan.columns[i];
-        return if (slot.wants != .value or g.omits(plan, slot)) null else slot.column.index();
+        const slot = plan.columns[i].physical() orelse return null;
+        return if (slot.wants != .value or g.omits(plan, slot)) null else slot.id.index();
     }
 
     /// Whether a raw copy hands out all columns of the file, in the file's order.
@@ -318,12 +325,13 @@ pub const RowGroup = struct {
     /// The slot that reads the column's chunk for slot `i`, often itself. Null if it takes no reading to answer that
     /// slot, or nobody will look at it.
     pub fn reads(g: RowGroup, plan: C.ReadPlan, i: usize) !?usize {
-        const slot = plan.columns[i];
+        const slot = plan.columns[i].physical() orelse return null;
         if (try g.full(slot)) return null;
         if (g.omits(plan, slot)) return null;
         if (slot.wants != .group) return i;
         var first: ?usize = null;
-        for (plan.columns, 0..) |other, k| if (other.column == slot.column) {
+        for (plan.columns, 0..) |another, k| if (another.reads(slot.id)) {
+            const other = another.column;
             if (other.wants == .group) {
                 if (first == null and !try g.full(other)) first = k;
             } else if (!g.omits(plan, other) and !try g.full(other)) return k;
@@ -332,19 +340,19 @@ pub const RowGroup = struct {
     }
 
     /// Whether nobody will look at the slot. The filter never asks for a group.
-    fn omits(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot) bool {
-        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, slot.column) != null) return true;
-        return g.passed != null and forFilterOnly(plan, slot.column);
+    fn omits(g: RowGroup, plan: C.ReadPlan, slot: C.ReadSlot.Physical) bool {
+        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, slot.id) != null) return true;
+        return g.passed != null and forFilterOnly(plan, slot.id);
     }
 
     /// Whether this file's schema already says that every row has what the slot asks for.
-    pub fn full(g: RowGroup, slot: C.ReadSlot) !bool {
+    pub fn full(g: RowGroup, slot: C.ReadSlot.Physical) !bool {
         return slot.wants != .value and try g.level(slot) == 0;
     }
 
     /// The definition level from which on a row of this file has what the slot asks for.
-    pub fn level(g: RowGroup, slot: C.ReadSlot) !u32 {
-        const id = slot.column.index();
+    pub fn level(g: RowGroup, slot: C.ReadSlot.Physical) !u32 {
+        const id = slot.id.index();
         if (id >= g.rg.columns.items.len) return error.BadColumn;
         const names = switch (slot.wants) {
             .value, .presence => {
@@ -405,13 +413,14 @@ pub fn forgetPlace() void {
 /// INT96 is such a column where all rows are copied: nobody writes one from its values.
 pub fn mustCopy(source: C.Source, plan: C.ReadPlan) !bool {
     for (source.unsupported) |one| if (one.reason == .copy_only) for (plan.columns) |slot| {
-        if (slot.column == one.column) return if (plan.mode == .raw) true else error.UnsupportedColumn;
+        if (slot.reads(one.column)) return if (plan.mode == .raw) true else error.UnsupportedColumn;
     };
     if (plan.mode != .raw or plan.filter != null or plan.cuts.len > 0) return false;
     return for (plan.columns) |slot| {
-        const id = slot.column.index();
-        if (id >= source.schema.len or source.schema[id].meaning != .int96 or slot.wants != .value) continue;
-        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, slot.column) == null) break true;
+        const own = slot.physical() orelse continue;
+        const id = own.id.index();
+        if (id >= source.schema.len or source.schema[id].meaning != .int96 or own.wants != .value) continue;
+        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, own.id) == null) break true;
     } else false;
 }
 

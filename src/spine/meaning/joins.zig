@@ -16,12 +16,20 @@ const Programs = @import("programs.zig").Programs;
 const Place = @import("programs.zig").Place;
 
 /// The same query with its joins in that order, and each says which columns of its rows go on. Beside it stands a quicker
-/// form, if there is one.
+/// form, if there is one. If nothing has to be proved for that one, it stands alone.
 pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
-    const out = try arranged(arena, programs, bound) orelse return bound;
-    const usual = try bind.narrowed(arena, programs, out);
-    const quicker = try last_rows.of(arena, programs, &out) orelse return usual;
-    return beside(arena, usual, try bind.narrowed(arena, programs, quicker));
+    const own = try arranged(arena, programs, bound);
+    const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
+    const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
+    const quicker = try bind.narrowed(arena, programs, other.bound);
+    if (!other.rests_on_proof and usual.scalars.len == 0) return quicker;
+    var both = try beside(arena, usual, quicker);
+    if (!other.rests_on_proof) {
+        // There is no need of the usual form then, but for its subqueries.
+        both.root = both.quicker.?;
+        both.quicker = null;
+    }
+    return both;
 }
 
 /// The same without a quicker form.
@@ -386,7 +394,7 @@ const Orderer = struct {
             switch (relation.does) {
                 .source => |source| {
                     const facts = o.bound.sources[source.id.index()].facts orelse return unknown;
-                    return (try facts.column(source.columns[slot].column)).distinct_upper orelse unknown;
+                    return (try facts.column((source.columns[slot].physical() orelse return unknown).id)).distinct_upper orelse unknown;
                 },
                 .rows => |rows| if (rows.project) |project| switch (o.programs.of(project[slot]).does) {
                     .column => |from| slot = from,

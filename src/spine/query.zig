@@ -174,7 +174,8 @@ pub const Query = struct {
             const orig = originOf(&q.bound, &q.programs, q.bound.root, slot);
             dst.* = if (orig) |o| try read.sourceElements(arena, q.bound.sources[o.source.index()], o.column) else &.{};
         }
-        q.bound = if (chosen.one_form)
+        // Whoever wants all rows read compares that with the ordinary way to answer.
+        q.bound = if (chosen.one_form or chosen.scan_all)
             try joins.orderedAlone(arena, &q.programs, q.bound)
         else
             try joins.ordered(arena, &q.programs, q.bound);
@@ -240,7 +241,7 @@ pub const Query = struct {
         for (all, 0..) |*source, id| {
             var columns: std.ArrayList(c.ColumnId) = .empty;
             for (bound.relations) |relation| if (relation.does == .source and relation.does.source.id.index() == id)
-                for (relation.does.source.columns) |slot| try columns.append(arena, slot.column);
+                for (relation.does.source.columns) |slot| if (slot.physical()) |own| try columns.append(arena, own.id);
             source.* = try read.learn(transport, arena, allocator, source.*, columns.items, diag);
         }
         return all;
@@ -289,7 +290,10 @@ pub const Query = struct {
         const rel = bound.relations[id.index()];
         return switch (rel.does) {
             // What says where a group is there isn't a column of the file.
-            .source => |s| if (s.columns[slot].wants == .group) null else .{ .source = s.id, .column = s.columns[slot].column },
+            .source => |s| own: {
+                const own = s.columns[slot].physical() orelse break :own null;
+                break :own if (own.wants == .group) null else .{ .source = s.id, .column = own.id };
+            },
             .rows => |r| blk: {
                 const proj = r.project orelse break :blk originOf(bound, programs, rel.inputs[0], slot);
                 const prog = programs.of(proj[slot]);
@@ -323,12 +327,12 @@ pub const Query = struct {
             const id = relation.does.source.id;
             const source = q.bound.sources[id.index()];
             for (source.unsupported) |one| for (relation.does.source.columns) |slot| {
-                if (one.reason != .copy_only or one.column != slot.column) continue;
+                if (one.reason != .copy_only or !slot.reads(one.column)) continue;
                 for (q.plan.attempts) |*attempt| if (!copiesSource(attempt, id)) {
                     // Not the column but the filter is what is too much.
                     for (q.bound.relations) |other| if (other.does == .rows and other.does.rows.filter != null)
                         return error.NestedReencodeNotSupported;
-                    const name = source.schema[slot.column.index()].name;
+                    const name = source.schema[one.column.index()].name;
                     Diag.set(q.programs.diag, name, .{ .unsupported_type = .of(one.type) });
                     return error.UnsupportedColumn;
                 };

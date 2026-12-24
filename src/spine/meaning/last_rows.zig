@@ -9,6 +9,10 @@
 //! before a row of the other side is read. So this is a second form of the query beside the first, and each join that
 //! it rests on says so (`Join.once`). If one of them is no such join, the first form is run.
 //!
+//! The columns of a file that is sorted itself, or of the rows that a condition leaves of it, are left for later in the
+//! same way. There the first read hands on which row of the file each one is (`ReadSlot.position`), and the second one
+//! asks for these. No two rows are the same one, so nothing has to be proved.
+//!
 //! The second read finds the rows that the first one has found, whatever the footers say of its keys.
 //!
 //! The rows come in the same order, as the last ones are put in theirs before anything is added to them.
@@ -25,6 +29,12 @@ const most_wanted = 4096;
 const least_rows = 1 << 14;
 const least_times = 16;
 
+pub const Form = struct {
+    bound: c.Bound,
+    /// Whether it is the same query only if each table has its keys once.
+    rests_on_proof: bool,
+};
+
 /// The query in that form, or null if it has no such columns. `bound` has its joins in their order, but none of them says
 /// yet which columns it passes on.
 ///
@@ -32,7 +42,7 @@ const least_times = 16;
 /// the rest of the query reads too, there is no new form. In the usual one that is worked out once for both, and what
 /// only one of them asks for doesn't get to the files. Here it would be done for each, so it would be more work, and a
 /// footer that says something false could leave rows out that the usual form has.
-pub fn of(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound) !?c.Bound {
+pub fn of(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound) !?Form {
     const all = bound.relations;
     for (all) |relation| {
         if (relation.does == .sort and wantedOf(relation.does.sort) != null) break;
@@ -66,7 +76,11 @@ pub fn of(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound) 
     for (all, l.readers, 0..) |relation, readers, i| {
         if (readers > 0 and relation.does == .sort) any = try l.look(.of(i)) or any;
     }
-    return if (any) try l.done() else null;
+    if (!any) return null;
+    const rests = for (l.changes) |change| {
+        if (change.once) break true;
+    } else false;
+    return .{ .bound = try l.done(), .rests_on_proof = rests };
 }
 
 /// How many rows a sort looks for, if that is a few.
@@ -101,11 +115,17 @@ const Later = struct {
         /// Rows worked out from others: the columns of those that it hands on behind its own, since a sort above asks a
         /// table for them.
         more: []const usize = &.{},
+        /// A source: behind its columns comes which row it is.
+        placed: bool = false,
     };
 
     const Fetch = struct {
-        /// The join that has held this table before.
-        join: c.RelationId,
+        from: union(enum) {
+            /// The join that has held this table before.
+            join: c.RelationId,
+            /// The source that the rows come from. The key is which row of it each one is.
+            source: c.RelationId,
+        },
         /// Where the last rows have each of its keys.
         keys: []const Found,
     };
@@ -146,6 +166,7 @@ const Later = struct {
 
         // Straight below the sort: the joins, or a grouping of what they give.
         const base = l.below(input) orelse return false;
+        if (l.relationAt(base).does == .source) return l.lookInFile(id, base, wanted);
         const group: ?c.Grouping = switch (l.relationAt(base).does) {
             .group => |group| group,
             .join => null,
@@ -167,7 +188,7 @@ const Later = struct {
         for (sort.does.sort.keys) |key| for (l.programs.of(key.expr).reads) |slot| {
             ordered[slot] = true;
         };
-        const read = try l.readOf(input, ordered);
+        const read = try l.readOf(input, try l.neededFirst(input, ordered));
         const origins = try l.arena.alloc(?Origin, width);
         const can_wait = try l.arena.alloc(bool, width);
         for (origins, can_wait, 0..) |*origin, *can, slot| {
@@ -202,7 +223,7 @@ const Later = struct {
             is_early.* = !late;
         }
         l.changes[id.index()] = .{ .fetched = f.list.items, .columns = columns };
-        for (f.list.items) |one| l.changes[one.join.index()].once = true;
+        for (f.list.items) |one| l.changes[one.from.join.index()].once = true;
         for (try l.handOn(input, f.more.items), width..) |there, slot| std.debug.assert(there == slot);
         if (free) |keys| {
             for (f.more.items) |slot| keys[slot] = false;
@@ -212,6 +233,45 @@ const Later = struct {
             l.changes[base.index()].dropped = keys;
             for (found.?.once) |join| l.changes[join.index()].once = true;
         }
+        return true;
+    }
+
+    /// The same if the rows come straight from the source `base`.
+    fn lookInFile(l: *Later, id: c.RelationId, base: c.RelationId, wanted: usize) !bool {
+        const from = l.relationAt(base);
+        const source = l.bound.sources[from.does.source.id.index()];
+        // A store is asked for each column of a row group once more, which can take longer than all of it at once.
+        if (source.remote or !source.canReplayPinned()) return false;
+        const rows = (source.facts orelse return false).rows orelse return false;
+        if (rows > std.math.maxInt(i64) or rows < @max(least_rows, wanted *| least_times)) return false;
+
+        const sort = l.relationAt(id);
+        const input = sort.inputs[0];
+        const ordered = try l.arena.alloc(bool, sort.schema.len);
+        @memset(ordered, false);
+        for (sort.does.sort.keys) |key| for (l.programs.of(key.expr).reads) |slot| {
+            ordered[slot] = true;
+        };
+        const read = try l.readOf(input, try l.neededFirst(input, ordered));
+        const columns = try l.arena.alloc(?Found, sort.schema.len);
+        var any = false;
+        for (columns, ordered, 0..) |*column, is_ordered, slot| {
+            column.* = null;
+            if (is_ordered) continue;
+            const own = l.passed(input, slot) orelse continue;
+            if (read[own] or l.risky[base.index()][own]) continue;
+            column.* = .{ .fetch = 0, .slot = own };
+            any = true;
+        }
+        if (!any) return false;
+        // Behind the columns of the source, and then behind those of the sort.
+        const place = try l.handOn(input, try l.arena.dupe(usize, &.{from.schema.len}));
+        const keys = try l.arena.dupe(Found, &.{.{ .slot = place[0] }});
+        l.changes[base.index()].placed = true;
+        l.changes[id.index()] = .{
+            .fetched = try l.arena.dupe(Fetch, &.{.{ .from = .{ .source = base }, .keys = keys }}),
+            .columns = columns,
+        };
         return true;
     }
 
@@ -246,6 +306,14 @@ const Later = struct {
         return l.passed(relation.inputs[0], slot);
     }
 
+    /// The columns of the sort's rows that are worked out before it: those that it goes by, and those that are no copy of
+    /// another one. What these read is there then, and nobody has to get it once more.
+    fn neededFirst(l: *const Later, input: c.RelationId, ordered: []const bool) ![]const bool {
+        const first = try l.arena.dupe(bool, ordered);
+        for (first, 0..) |*one, slot| one.* = one.* or l.passed(input, slot) == null;
+        return first;
+    }
+
     /// Which columns of that relation are read if those in `wanted` are wanted of `id`, or whatever is wanted of it.
     fn readOf(l: *const Later, id: c.RelationId, wanted: []const bool) ![]const bool {
         const relation = l.relationAt(id);
@@ -278,7 +346,7 @@ const Later = struct {
             const under: []const bool = if (relation.inputs.len > 0) all[relation.inputs[0].index()] else &.{};
             switch (relation.does) {
                 .source => |source| for (l.bound.sources[source.id.index()].may_not_fit) |id| {
-                    for (can, source.columns) |*one, slot| one.* = one.* or slot.column == id;
+                    for (can, source.columns) |*one, slot| one.* = one.* or slot.reads(id);
                 },
                 .rows => |rows| if (rows.project) |project| l.risksOf(project, under, can) else @memcpy(can, under),
                 .group => |group| {
@@ -366,7 +434,7 @@ const Later = struct {
 
         fn placeOf(f: *const Fetching, join: c.RelationId) ?usize {
             return for (f.list.items, 0..) |one, i| {
-                if (one.join == join) break i;
+                if (one.from.join == join) break i;
             } else null;
         }
 
@@ -398,7 +466,7 @@ const Later = struct {
                     break :other .{ .fetch = try f.fetch(from.relation) orelse return null, .slot = from.slot };
                 };
             }
-            try f.list.append(l.arena, .{ .join = id, .keys = keys });
+            try f.list.append(l.arena, .{ .from = .{ .join = id }, .keys = keys });
             return f.list.items.len - 1;
         }
 
@@ -445,6 +513,9 @@ const Later = struct {
                     schema = l.relations.items[inputs[0].index()].schema;
                 },
                 .sort => schema = l.relations.items[inputs[0].index()].schema,
+                .source => if (change.placed) {
+                    does, schema = try l.placed(relation);
+                },
                 else => {},
             }
             now.* = if (change.dropped) |dropped|
@@ -458,6 +529,18 @@ const Later = struct {
         out.scalars = &.{};
         out.root = l.now[l.bound.root.index()];
         return out;
+    }
+
+    /// A source, and behind its columns which row it is.
+    fn placed(l: *Later, relation: c.Bound.Relation) !struct { @FieldType(c.Bound.Relation, "does"), c.Schema } {
+        const from = relation.does.source;
+        return .{
+            .{ .source = .{
+                .id = from.id,
+                .columns = try std.mem.concat(l.arena, c.ReadSlot, &.{ from.columns, &.{.position} }),
+            } },
+            try std.mem.concat(l.arena, c.Field, &.{ relation.schema, &.{.{ .name = "", .meaning = .int64, .nullable = false }} }),
+        };
     }
 
     /// What a relation of rows works out, and behind that these columns of its input as they are.
@@ -513,21 +596,35 @@ const Later = struct {
         for (change.fetched, starts) |one, *start| {
             const before = l.relations.items[rows.index()].schema;
             start.* = before.len;
-            const held = l.relationAt(one.join);
-            const join = held.does.join;
-            const fields = held.schema[l.relationAt(held.inputs[0]).schema.len..];
+            const table, const right_keys, const kind = switch (one.from) {
+                .join => |id_| held: {
+                    const held = l.relationAt(id_);
+                    break :held .{ try l.again(held.inputs[1]), held.does.join.right_keys, held.does.join.kind };
+                },
+                .source => |id_| file: {
+                    // Whatever a condition says of its rows, these are known to meet it.
+                    const does, const schema = try l.placed(l.relationAt(id_));
+                    const place = try l.programs.column(schema, schema.len - 1);
+                    break :file .{ try l.add(&.{}, schema, does), try l.arena.dupe(c.ProgramId, &.{place}), .inner };
+                },
+            };
+            const fields = l.relations.items[table.index()].schema;
             const keys = try l.arena.alloc(c.ProgramId, one.keys.len);
             for (keys, one.keys) |*key, from| {
                 key.* = try l.programs.column(before, from.slot + if (from.fetch) |n| starts[n] else 0);
             }
-            const table = try l.again(held.inputs[1]);
-            const few = try l.add(try l.arena.dupe(c.RelationId, &.{ table, rows }), l.relations.items[table.index()].schema, .{
-                .join = .{ .kind = .semi, .left_keys = join.right_keys, .right_keys = keys, .again = true },
+            const few = try l.add(try l.arena.dupe(c.RelationId, &.{ table, rows }), fields, .{
+                .join = .{ .kind = .semi, .left_keys = right_keys, .right_keys = keys, .again = true, .complete = one.from == .source },
             });
             rows = try l.add(
                 try l.arena.dupe(c.RelationId, &.{ rows, few }),
                 try std.mem.concat(l.arena, c.Field, &.{ before, fields }),
-                .{ .join = .{ .kind = join.kind, .left_keys = keys, .right_keys = join.right_keys } },
+                .{ .join = .{
+                    .kind = kind,
+                    .left_keys = keys,
+                    .right_keys = right_keys,
+                    .complete = one.from == .source,
+                } },
             );
         }
         const all = l.relations.items[rows.index()].schema;

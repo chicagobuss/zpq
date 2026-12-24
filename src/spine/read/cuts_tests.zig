@@ -180,9 +180,9 @@ test "spine read: keys the plan waited for keep their rows in values and codes a
     } } };
     for ([_]C.Column{ values, codes }) |col| {
         plan.cuts = &.{};
-        try std.testing.expectEqual(0, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys)).len);
-        plan.cuts = &.{.{ .keys_of = .{ .producer = .of(1), .column = .of(7) } }};
-        try std.testing.expectEqual(0b01110, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys))[0]);
+        try std.testing.expectEqual(0, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys, null)).len);
+        plan.cuts = &.{.{ .keys_of = .{ .producer = .of(1), .at = .{ .column = .of(7) } } }};
+        try std.testing.expectEqual(0b01110, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys, null))[0]);
     }
 }
 
@@ -193,7 +193,7 @@ test "spine read: every lane is asked by itself, however many there are and what
     const plan: C.ReadPlan = .{
         .source = .of(0),
         .columns = &.{.of(7)},
-        .cuts = &.{.{ .keys_of = .{ .producer = .of(1), .column = .of(7) } }},
+        .cuts = &.{.{ .keys_of = .{ .producer = .of(1), .at = .{ .column = .of(7) } } }},
     };
     var random: std.Random.DefaultPrng = .init(7);
     const r = random.random();
@@ -215,7 +215,7 @@ test "spine read: every lane is asked by itself, however many there are and what
             .{ .valid = bits, .data = .{ .int = values } },
             .{ .valid = bits, .data = .{ .dictionary = .{ .values = .{ .int = entries }, .codes = coded } } },
         }) |col| {
-            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys);
+            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys, null);
             for (values, 0..) |v, i| {
                 const want = if (C.isSet(bits, i)) v == 10 or v == 40 else keep_null;
                 try std.testing.expectEqual(want, C.isSet(keep, i));

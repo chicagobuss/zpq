@@ -735,6 +735,9 @@ pub const Join = struct {
     /// The right side's keys are some that an earlier read has found in this very column of the left side, as with
     /// `Cut.column.seen`.
     again: bool = false,
+    /// The right side is a SEMI JOIN by the same key that leaves just the rows an earlier read of its source has found.
+    /// Each of them has to be there, and once. Otherwise that is no longer the same source.
+    complete: bool = false,
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
     /// compare each of them if one is NULL.
@@ -767,6 +770,8 @@ pub const KeysPlan = struct {
     /// Where all keys lie, by the footers, if it takes little to have a bit for each value in between. Then no key is
     /// held, not even while the rows are read.
     span: ?Span = null,
+    /// They are few whole numbers, and `Keys.key_set` has to be a list of them.
+    listed: bool = false,
 
     /// Whole numbers, both ends included.
     pub const Span = struct { lo: i64, hi: i64 };
@@ -783,6 +788,9 @@ pub const BuildPlan = struct {
     key_slots: []const ?usize,
     /// If a complete key is there twice, it seals nothing and reports a failed proof.
     once: bool = false,
+    /// The rows' only key has to be each of these once, and nothing else. If it isn't, their source has changed since
+    /// the keys were read there, and that ends the query. The keys are `KeysPlan.listed`.
+    expects: ?Sealed(Keys) = null,
 };
 pub const ProbePlan = struct {
     keys: []const ProgramId,
@@ -825,9 +833,15 @@ pub const ProbePlan = struct {
     }
 };
 /// A column of a source as a query uses it.
-pub const ReadSlot = struct {
-    column: ColumnId,
-    wants: Wants = .value,
+pub const ReadSlot = union(enum) {
+    column: Physical,
+    /// Which row of the source it is: a whole number, never NULL. The first row of the first file is 0, and each file
+    /// goes on where the one before it ended, by the row counts in their footers, also over what is never read. So it is
+    /// the same in every read of these files. READ alone makes it, for a pinned source without remote files whose rows
+    /// have been counted. No query can name it, and no answer has it.
+    position,
+
+    pub const Physical = struct { id: ColumnId, wants: Wants = .value };
 
     /// Presence: every use of the slot only asks whether a row has a value. It
     /// is a nullable BOOLEAN, TRUE where the row has one and NULL where it or
@@ -844,8 +858,19 @@ pub const ReadSlot = struct {
     /// Inline for the same reason as in `Id`.
     pub inline fn of(index: usize) ReadSlot {
         // A name for it, or it would be written to where the result goes, which is that stack.
-        const slot: ReadSlot = .{ .column = ColumnId.of(index) };
+        const slot: ReadSlot = .{ .column = .{ .id = ColumnId.of(index) } };
         return slot;
+    }
+
+    pub fn physical(slot: ReadSlot) ?Physical {
+        return if (slot == .column) slot.column else null;
+    }
+    /// Whether it asks the column for anything.
+    pub fn reads(slot: ReadSlot, id: ColumnId) bool {
+        return slot == .column and slot.column.id == id;
+    }
+    pub fn isValueOf(slot: ReadSlot, id: ColumnId) bool {
+        return slot.reads(id) and slot.column.wants == .value;
     }
 };
 pub const ReadPlan = struct {
@@ -1132,6 +1157,15 @@ pub const KeySet = union(enum) {
 
     pub const Cmp = enum { eq, ne, lt, le, gt, ge };
 
+    /// The whole numbers that it is, if a step was told to list them (`KeysPlan.listed`).
+    pub fn numbers(set: KeySet) error{InvalidPlan}![]const i64 {
+        return switch (set) {
+            .none => &.{},
+            .keys => |all| if (all == .int) all.int else error.InvalidPlan,
+            else => error.InvalidPlan,
+        };
+    }
+
     /// The non-NULL values that pass `<col> <op> <val>`, or `.all` when no tighter cut applies.
     pub fn compared(arena: std.mem.Allocator, val: ScalarValue, op: Cmp) !KeySet {
         return switch (val) {
@@ -1177,9 +1211,11 @@ pub const Cut = union(enum) {
     },
     /// Plan only. The keys that an earlier phase will have sealed, a join
     /// table's or the candidate groups'. The driver makes it a column cut
-    /// before it opens the reader.
+    /// before it opens the reader, or `positions`.
     /// `seen`: as in a column cut. Keys of candidate groups always are.
-    keys_of: struct { producer: StepId, column: ColumnId, seen: bool = false },
+    keys_of: struct { producer: StepId, at: union(enum) { column: ColumnId, position }, seen: bool = false },
+    /// The rows with these positions and no others, ascending, each once. No footer has a say in it.
+    positions: []const i64,
     /// Plan only. A comparison with a sealed scalar product resolved before opening the reader.
     scalar_cmp: struct { producer: StepId, column: ColumnId, op: KeySet.Cmp },
 };
@@ -1617,13 +1653,13 @@ test "a range and sealed keys narrow one read while preserving requested NULLs" 
     comptime {
         const plan: ReadPlan = .{ .source = .of(0), .columns = &.{ .of(7), .of(2) }, .cuts = &.{
             .{ .column = .{ .id = .of(2), .set = .{ .range = .{ .int = .{ .lower = 200, .upper = 399 } } }, .keep_null = false } },
-            .{ .keys_of = .{ .producer = .of(3), .column = .of(7) } },
+            .{ .keys_of = .{ .producer = .of(3), .at = .{ .column = .of(7) } } },
         } };
         const initial: []const Cut = &.{
             plan.cuts[0],
             .{ .column = .{ .id = .of(7), .set = .{ .keys = .{ .bytes = &.{ "", "x" } } }, .keep_null = true } },
         };
-        std.debug.assert(initial[1].column.id == plan.cuts[1].keys_of.column);
+        std.debug.assert(initial[1].column.id == plan.cuts[1].keys_of.at.column);
         std.debug.assert(initial[1].column.keep_null and initial[1].column.set.keys.bytes[0].len == 0);
     }
 }

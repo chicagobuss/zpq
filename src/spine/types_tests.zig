@@ -3794,7 +3794,7 @@ test "spine types: integer width edges across all widths, operators, and legacy 
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
         for (scan_cols, tile_cols) |cid, *dst| {
-            const cell = try aa.dupe(i64, &.{vals[cid.column.index()]});
+            const cell = try aa.dupe(i64, &.{vals[cid.column.id.index()]});
             dst.* = .{ .data = .{ .int = cell } };
         }
         const tile: C.Tile = .{ .len = 1, .columns = tile_cols };
@@ -4119,7 +4119,7 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
 
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const tile: C.Tile = .{ .len = 4, .keep = &keep_safe, .columns = tile_cols };
         const spine_res = p.evaluator().eval(pid, tile, scratch);
 
@@ -4183,7 +4183,7 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
         try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const tile: C.Tile = .{ .len = 4, .keep = &keep_all, .columns = tile_cols };
         try t.expectError(fc.err, p.evaluator().eval(pid, tile, scratch));
         const fail = (try p.firstFailure(pid, tile, scratch)).?;
@@ -5125,7 +5125,7 @@ test "spine types: DECIMAL modulo follows result type on zero divisor (exact rai
         try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 9, .scale = 2 } }, p.of(pid).field.meaning);
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         try t.expectError(error.DivisionByZero, p.evaluator().eval(pid, .{ .len = 1, .columns = tile_cols }, scratch));
     }
 
@@ -5137,7 +5137,7 @@ test "spine types: DECIMAL modulo follows result type on zero divisor (exact rai
         try t.expectEqual(C.Meaning.float64, p.of(pid).field.meaning);
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const col = try p.evaluator().eval(pid, .{ .len = 1, .columns = tile_cols }, scratch);
         const got = rows_mod.value(col, 0).?.double;
         try t.expect(std.math.isNan(got));
@@ -5342,7 +5342,7 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
 
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
-        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_row0, .columns = tile_cols }, scratch);
 
         const root = try admit_mod.parseOne(aa, parse, sql, .{});
@@ -5404,7 +5404,7 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
         const pid_c = bc.relations[1].does.rows.project.?[0];
         const sc_c = bc.relations[0].does.source.columns;
         const tc_c = try aa.alloc(C.Column, sc_c.len);
-        for (sc_c, tc_c) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (sc_c, tc_c) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         try t.expectError(fc.err, pc.evaluator().eval(pid_c, .{ .len = 4, .keep = &keep_all, .columns = tc_c }, scratch));
         const fail = (try pc.firstFailure(pid_c, .{ .len = 4, .keep = &keep_all, .columns = tc_c }, scratch)).?;
         try t.expectEqual(fc.row, fail.row);
@@ -5415,7 +5415,7 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
         const pid_t = bt.relations[1].does.rows.project.?[0];
         const sc_t = bt.relations[0].does.source.columns;
         const tc_t = try aa.alloc(C.Column, sc_t.len);
-        for (sc_t, tc_t) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (sc_t, tc_t) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const tcol = try pt.evaluator().eval(pid_t, .{ .len = 4, .keep = &keep_all, .columns = tc_t }, scratch);
         try t.expect(rows_mod.value(tcol, 0) != null);
         try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(tcol, fc.row));
@@ -5429,7 +5429,7 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
         var failing = std.testing.FailingAllocator.init(aa, .{ .fail_index = 3 });
         const sc_t = bt.relations[0].does.source.columns;
         const tc_t = try aa.alloc(C.Column, sc_t.len);
-        for (sc_t, tc_t) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (sc_t, tc_t) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         try t.expectError(error.OutOfMemory, pt.evaluator().eval(
             pid_t,
             .{ .len = 4, .keep = &keep_row0, .columns = tc_t },
@@ -6246,7 +6246,7 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
 
         const src_cols = bound.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, src_cols.len);
-        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const keep_mask = [_]u64{tc.mask};
         const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_mask, .columns = tile_cols }, scratch);
 
@@ -6354,7 +6354,7 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
 
             const src_cols = bound.relations[0].does.source.columns;
             const tile_cols = try aa.alloc(C.Column, src_cols.len);
-            for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+            for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
             const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch);
             try t.expectEqual(ic.r0, rows_mod.value(scol, 0).?.int);
             try t.expectEqual(ic.r1, rows_mod.value(scol, 1).?.int);
@@ -6449,7 +6449,7 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
         const pid = bound.relations[1].does.rows.project.?[0];
         const src_cols = bound.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, src_cols.len);
-        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         _ = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_01, .columns = tile_cols }, scratch);
         try t.expectError(fc.err, p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch));
         const fail = (try p.firstFailure(pid, .{ .len = 4, .keep = &keep_all, .columns = tile_cols }, scratch)).?;
@@ -6599,7 +6599,7 @@ test "spine types: Step E native text & regex parity, dictionary memoization, re
 
         const src_cols = bound.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, src_cols.len);
-        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         const keep_mask = [_]u64{tc.mask};
         const scol = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_mask, .columns = tile_cols }, scratch);
 
@@ -6681,7 +6681,7 @@ test "spine types: Step E native text & regex parity, dictionary memoization, re
         const pid = bound.relations[1].does.rows.project.?[0];
         const src_cols = bound.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, src_cols.len);
-        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.index()];
+        for (src_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
         if (fc.row == 2) {
             _ = try p.evaluator().eval(pid, .{ .len = 4, .keep = &keep_01, .columns = tile_cols }, scratch);
         }

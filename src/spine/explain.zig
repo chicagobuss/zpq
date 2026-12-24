@@ -143,15 +143,20 @@ pub const Explain = struct {
                 try e.out.print("{s} (", .{source.name});
                 var before: []const u8 = "";
                 for (read.columns) |slot| {
-                    if (std.mem.indexOfScalar(c.ColumnId, read.unread, slot.column) != null) continue;
+                    const own = slot.physical() orelse {
+                        try e.out.print("{s}which row it is", .{before});
+                        before = ", ";
+                        continue;
+                    };
+                    if (std.mem.indexOfScalar(c.ColumnId, read.unread, own.id) != null) continue;
                     try e.out.print("{s}{s}{s}", .{
                         before,
-                        switch (slot.wants) {
+                        switch (own.wants) {
                             .value => "",
                             .presence => "nulls of ",
                             .group => "group of ",
                         },
-                        source.schema[slot.column.index()].name,
+                        source.schema[own.id.index()].name,
                     });
                     before = ", ";
                 }
@@ -212,6 +217,7 @@ pub const Explain = struct {
                         try e.out.print("{s}{s}", .{ if (i > 0) ", " else " with ", one.schema[slot].name });
                     }
                     if (build.once) try e.out.writeAll("; each key has to be there once");
+                    if (build.expects) |found| try e.out.print("; it has to have every row of [{d}]", .{found.step.index()});
                 },
                 .probe => |probe| {
                     const kind = switch (probe.does) {
@@ -239,9 +245,13 @@ pub const Explain = struct {
     fn leftOut(e: Explain, source: c.Source, one: c.Cut) !void {
         switch (one) {
             .keys_of => |keys_| try e.out.print(", {s} only as found in [{d}]", .{
-                source.schema[keys_.column.index()].name,
+                switch (keys_.at) {
+                    .column => |id| source.schema[id.index()].name,
+                    .position => "rows",
+                },
                 keys_.producer.index(),
             }),
+            .positions => |all| try e.out.print(", only {d} rows by their place", .{all.len}),
             .scalar_cmp => |sc| try e.out.print(", {s} {s} scalar from [{d}]", .{
                 source.schema[sc.column.index()].name,
                 switch (sc.op) {

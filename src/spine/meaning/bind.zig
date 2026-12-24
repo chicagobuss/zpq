@@ -362,13 +362,15 @@ fn prune(
                 const columns = try arena.alloc(c.ReadSlot, kept);
                 for (src.columns, map.*) |one, to| if (to) |place| {
                     columns[place.slot] = one;
-                    if (one.wants != .group) columns[place.slot].wants = if (place.presence) .presence else .value;
+                    if (one == .column and one.column.wants != .group) {
+                        columns[place.slot].column.wants = if (place.presence) .presence else .value;
+                    }
                 };
                 src.columns = columns;
                 const from = sources[src.id.index()];
                 belowGroups(from.nested, columns);
                 for (from.unsupported) |one| for (columns) |slot| {
-                    if (slot.column != one.column or slot.wants == .group) continue;
+                    if (!slot.reads(one.column) or slot.column.wants == .group) continue;
                     const name = from.schema[one.column.index()].name;
                     switch (one.reason) {
                         .unsupported => {
@@ -377,7 +379,7 @@ fn prune(
                         },
                         // Every other use was refused where the query names it.
                         .copy_only => {},
-                        .mismatch => |conflict| if (slot.wants != .presence) return disagree(programs.diag, name, from.paths, conflict),
+                        .mismatch => |conflict| if (slot.column.wants != .presence) return disagree(programs.diag, name, from.paths, conflict),
                     }
                 };
             },
@@ -466,13 +468,14 @@ fn prune(
 
 /// Whether a group is there can be seen from any column below it. If one is read anyway, take that.
 fn belowGroups(nested: []const c.Source.Nested, columns: []c.ReadSlot) void {
-    for (columns) |*slot| if (slot.wants == .group) {
-        const own = pathOfColumn(nested, slot.column)[0..slot.wants.group];
-        for (columns) |other| {
+    for (columns) |*slot| if (slot.* == .column and slot.column.wants == .group) {
+        const own = pathOfColumn(nested, slot.column.id)[0..slot.column.wants.group];
+        for (columns) |another| {
+            const other = another.physical() orelse continue;
             if (other.wants == .group) continue;
-            const path = pathOfColumn(nested, other.column);
+            const path = pathOfColumn(nested, other.id);
             if (path.len <= own.len or !samePath(path[0..own.len], own)) continue;
-            slot.column = other.column;
+            slot.column.id = other.id;
             break;
         }
     };
@@ -1587,7 +1590,7 @@ const Binder = struct {
                     .there = true,
                     .origin = origin,
                 });
-                try columns.append(b.arena, .{ .column = .of(i), .wants = .{ .group = @intCast(depth) } });
+                try columns.append(b.arena, .{ .column = .{ .id = .of(i), .wants = .{ .group = @intCast(depth) } } });
                 const nullable = std.mem.indexOfScalar(bool, nm.lacks[0..depth], true) != null;
                 try schema.append(b.arena, .{ .name = label, .meaning = .boolean, .nullable = nullable });
             }

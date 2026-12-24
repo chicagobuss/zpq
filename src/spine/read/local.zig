@@ -121,6 +121,8 @@ const Piece = struct {
     n: usize,
     at: usize,
     csv: ?csv.Part = null,
+    /// The position of its first row, if the rows before it are known and can be counted.
+    first: ?i64 = null,
     /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
     nothing: bool = false,
 };
@@ -223,6 +225,7 @@ const Local = struct {
         } else {
             _ = w.group_arena.reset(.free_all);
             w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.backing.slice().len, r.plan);
+            w.group.segment.first = p.first;
             w.segment = w.group.segment;
             segments.count(if (w.group.passed != null) .every else .some, r.lent, id);
         }
@@ -417,8 +420,10 @@ pub fn open(
     var before: usize = 0;
     // So many pieces, the first ones, may be enough for a LIMIT.
     var sufficient: ?usize = null;
+    var places: segments.Places = .{};
     for (files, 0..) |*f, path| {
         if (f.csv) |reading| {
+            places.next = null;
             for (reading.cfg.parts.?, 0..) |part, at| {
                 // CSV has no footers to go by.
                 const segment: Segment = .{ .n = i, .rows = part.rows };
@@ -434,14 +439,24 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const by_footer = f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
+            const kept = f.footer.kept.groups[at];
+            const rows = kept.count() catch |err| {
                 lent.fail(0, P.placeOf(err, path, at));
                 return err;
             };
-            const by_bloom = by_footer != null and ruled_out.has(path, at);
+            const first = places.take(kept.rows);
+            const none = for (cuts) |cut| {
+                if (cut == .positions and (Segment{ .n = i, .rows = rows, .first = first }).judge(&.{cut}) == .none) break true;
+            } else false;
+            // If an entry is damaged, that is an error here too.
+            const by_footer = if (none and kept.sound) null else f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
+                lent.fail(0, P.placeOf(err, path, at));
+                return err;
+            };
+            const by_bloom = !none and by_footer != null and ruled_out.has(path, at);
             if (by_bloom) counts.add(.ruled_out_by_bloom);
-            const left = if (by_bloom) null else by_footer;
-            r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = left == null };
+            const left = if (none or by_bloom) null else by_footer;
+            r.pieces[i] = .{ .file = f, .n = i, .at = at, .first = first, .nothing = left == null };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;

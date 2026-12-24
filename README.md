@@ -155,7 +155,8 @@ longer, and [Benchmarks](https://zpq.chicagobuss.dev/numbers.html) for the metho
   and encoded output. The binary, thread stacks, mapped input pages and what the allocator keeps back come on top: up to
   8 MiB in our sorts with 1 to 16 workers. A query whose memory runs out starts over with one worker and the smallest
   pieces, and is refused only if that doesn't fit either. For a hard ceiling, run zpq under a cgroup `memory.max` or
-  `ulimit -v`.
+  `ulimit -v`. In a container, leave `--max-memory` out: zpq then takes at most three quarters of the container's
+  limit (cgroup v2). Set to the whole limit, it can get the query killed.
 - SQL covers filters, CTEs, derived tables, `GROUP BY` / `ROLLUP` / `CUBE` / `GROUPING SETS`, set operations (`UNION`,
   `UNION ALL`, `INTERSECT`, `EXCEPT`; `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused), `SELECT`
   window functions and frames (including `FLOAT`/`DOUBLE` `SUM`/`AVG` and `QUALIFY`; `GROUPS`, `EXCLUDE`, `IGNORE NULLS`,

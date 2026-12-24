@@ -509,13 +509,17 @@ from one budget before they are allocated:
 
 What the process holds beside the limit: the binary, thread stacks, mapped input, and what its allocator keeps back.
 With 1 to 16 workers, a sort at its limit took up to 8 MiB more than that. For a hard ceiling, run zpq under a
-cgroup `memory.max` or `ulimit -v`. The default limit
-(`src/core/system.zig`) is three quarters of the memory size on Lambda; on Linux, 80% of available memory, but at
-least 40 MiB before applying the cap of three quarters of a cgroup v2 `memory.max`; on macOS, half of physical memory; and
-512 MiB where none of these
-can be read. Give it as bytes, or as a number (fractions allowed) followed by `K`, `M`, `G` or `T`, with or without a
-`B`, in any case, all powers of 1024: `--max-memory 2GB`, `--max-memory 1.5g`, `--max-memory 1073741824`. A space,
-an exponent (`1e9`) or a `MiB` spelling is refused (exit 2).
+cgroup `memory.max` or `ulimit -v`.
+
+`--max-memory` has to stay well below such a ceiling, because it doesn't cover everything the process and the kernel
+hold for it: with `--max-memory 512M` in a container of 512 MiB, the kernel can kill the query. In a container it's best
+to leave the option out. zpq then takes at most three quarters of the container's limit (cgroup v2).
+
+The default limit (`src/core/system.zig`) is three quarters of the memory size on Lambda; on Linux, 80% of available
+memory, but at least 40 MiB before applying the cap of three quarters of a cgroup v2 `memory.max`; on macOS, half of
+physical memory; and 512 MiB where none of these can be read. Give it as bytes, or as a number (fractions allowed)
+followed by `K`, `M`, `G` or `T`, with or without a `B`, in any case, all powers of 1024: `--max-memory 2GB`,
+`--max-memory 1.5g`, `--max-memory 1073741824`. A space, an exponent (`1e9`) or a `MiB` spelling is refused (exit 2).
 
 Environment settings are documented in [settings from the environment](execution_knobs.md).
 

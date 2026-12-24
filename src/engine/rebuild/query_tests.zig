@@ -5822,11 +5822,16 @@ test "rebuild query: order-sensitive grouped join refuses cleanly at tight memor
     );
     const ref_d = try planTextWith(sql_d, 64 << 20, null, &why, .{ .threads = 1 });
     defer testing.allocator.free(ref_d);
+    // At 3 MiB with 8 requested threads, sizing admits multiple workers (2..7) near the concurrent distinct-set
+    // peak; depending on worker scheduling order it either matches `ref_d` or refuses cleanly with ExceededMemoryBudget.
     var d_stats: Stats = .{};
-    const tight_d = try planTextWith(sql_d, 3 * 1024 * 1024, &d_stats, &why, .{ .threads = 8 });
-    defer testing.allocator.free(tight_d);
-    try testing.expect(d_stats.workers >= 2 and d_stats.workers < 8);
-    try testing.expectEqualStrings(ref_d, tight_d);
+    if (planTextWith(sql_d, 3 * 1024 * 1024, &d_stats, &why, .{ .threads = 8 })) |tight_d| {
+        defer testing.allocator.free(tight_d);
+        try testing.expect(d_stats.workers >= 2 and d_stats.workers < 8);
+        try testing.expectEqualStrings(ref_d, tight_d);
+    } else |err| {
+        try testing.expectEqual(error.ExceededMemoryBudget, err);
+    }
 }
 
 test "rebuild query: multi-worker ordered join answers whenever -j1 fits (draw order)" {

@@ -454,7 +454,11 @@ const RunningAttempt = struct {
         var lent_ = try a.lent(spec, plan, workers, before);
         lent_.failed = places;
         if (a.query.timed and a.countsRead(id, plan.source)) lent_.seen = seen;
-        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
+        var csv_rows: u64 = 0;
+        if (a.query.timed and a.countsRead(id, plan.source) and source.facts == null) lent_.csv_rows = &csv_rows;
+        const reader = try a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
+        a.query.summary.rows_in += csv_rows;
+        return reader;
     }
 
     /// Count this read unless a later arm of the attempt reads the same source again.
@@ -499,35 +503,58 @@ const RunningAttempt = struct {
         a.query.summary.row_groups_full_match += full;
         // The first WHERE may sit on the read, on the first rows step, or on both.
         // Select.count adds nothing for a tile the reader already filtered, so the
-        // two counts add. A later WHERE replaces that sum, including when it is zero.
+        // two counts add. A later WHERE on the same source rows replaces that sum,
+        // including when it is zero. A WHERE after a probe counts partners, not source rows.
+        var paired = false;
         for (spec.steps, steps[0..spec.steps.len]) |id, step| {
-            const rows = switch (a.spec.steps[id.index()].op) {
-                .rows => |rows| rows,
-                else => continue,
-            };
-            if (!a.whereStep(a.spec.steps[id.index()])) continue;
-            var one_matched: u64 = 0;
-            for (step.seen) |one| one_matched += one.matched;
-            if (plan.filter) |filter| if (rows.filter == filter.program) {
-                matched += one_matched;
-                continue;
-            };
-            matched = one_matched;
+            switch (a.spec.steps[id.index()].op) {
+                .probe => {
+                    paired = true;
+                    continue;
+                },
+                .rows => |rows| {
+                    if (paired or !a.whereStep(a.spec.steps[id.index()])) continue;
+                    var one_matched: u64 = 0;
+                    for (step.seen) |one| one_matched += one.matched;
+                    if (plan.filter) |filter| if (rows.filter == filter.program) {
+                        matched += one_matched;
+                        continue;
+                    };
+                    matched = one_matched;
+                },
+                else => {},
+            }
         }
         a.query.summary.rows_scanned += scanned;
-        // A WHERE is counted where it ran. A table read only for its keys adds nothing then.
-        // No WHERE: every row the reader went on by is kept. HAVING is not a WHERE.
+        // A WHERE on the source rows is counted where it ran. A table read only for its keys adds nothing then.
+        // No source WHERE: every row the reader went on by is kept. HAVING is not a WHERE. A WHERE after a join
+        // filters the answer, which stays in `written`.
         if (a.armFilters(spec, plan)) {
             a.query.summary.rows_matched += matched;
-        } else if (!a.queryHasWhere()) {
+        } else if (!a.queryHasSourceWhere()) {
             a.query.summary.rows_matched += scanned;
         }
     }
 
-    /// Whether this arm has a WHERE, on the read or on a later rows step. HAVING sits on a stored arm.
+    /// Whether this arm has a WHERE on its source rows, on the read or on a rows step before a probe.
     fn armFilters(a: *const RunningAttempt, spec: c.Arm, plan: c.ReadPlan) bool {
         if (plan.filter != null) return true;
-        for (spec.steps) |id| if (a.whereStep(a.spec.steps[id.index()])) return true;
+        for (spec.steps) |id| {
+            if (a.spec.steps[id.index()].op == .probe) return false;
+            if (a.whereStep(a.spec.steps[id.index()])) return true;
+        }
+        return false;
+    }
+
+    /// Whether any source has a WHERE on its own rows. A WHERE after a join does not count here.
+    fn queryHasSourceWhere(a: *const RunningAttempt) bool {
+        for (a.spec.phases) |phase| for (phase.arms) |one| {
+            const plan = switch (a.spec.steps[one.read.index()].op) {
+                .read => |plan| plan,
+                else => continue,
+            };
+            if (a.armFilters(one, plan)) return true;
+        };
         return false;
     }
 

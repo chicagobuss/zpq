@@ -514,6 +514,7 @@ pub const ParquetSink = struct {
                 &self.byte_copy,
                 &self.chunks_recompressed,
             );
+            self.copied_group.?.encode_ns = if (self.timed) &self.encode_ns else null;
         }
         return &self.copied_group.?;
     }

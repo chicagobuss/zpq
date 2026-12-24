@@ -582,9 +582,54 @@ test "summary: a CSV WHERE is counted by the rows step" {
     defer a.free(path);
     const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id >= 5", .{path});
     defer a.free(sql);
-    for ([_]bool{ false, true }) |scan_all| {
-        const got = try countedScan(a, sql, 1, scan_all);
+    for ([_]usize{ 1, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+        const got = try countedScan(a, sql, workers, scan_all);
+        try t.expectEqual(@as(u64, 10), got.rows_in);
         try t.expectEqual(@as(u64, 10), got.rows_scanned);
         try t.expectEqual(@as(u64, 5), got.rows_matched);
+        try t.expect(got.rows_matched <= got.rows_scanned and got.rows_scanned <= got.rows_in);
+    };
+    const limited = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id >= 5 LIMIT 1", .{path});
+    defer a.free(limited);
+    const cut = try countedScan(a, limited, 1, false);
+    try t.expectEqual(@as(u64, 10), cut.rows_in);
+}
+
+test "summary: a WHERE after a join counts source rows, not partners" {
+    const t = std.testing;
+    const a = t.allocator;
+    const path = "packaging/fixtures/tiny.parquet";
+    const sql = try std.fmt.allocPrint(a, "SELECT a.id FROM '{s}' a LEFT JOIN '{s}' b ON a.id % 1 = b.id % 1 WHERE b.id IS NOT NULL", .{ path, path });
+    defer a.free(sql);
+    for ([_]usize{ 1, 8 }) |workers| {
+        var q: Query = undefined;
+        try q.init(a, sql, .{ .workers = workers, .all_workers = true }, null, null);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+        const ran = try q.runInto(a, sink.sink(), true);
+        try t.expectEqual(@as(u64, 6), ran.summary.rows_in);
+        try t.expectEqual(@as(u64, 6), ran.summary.rows_scanned);
+        try t.expectEqual(@as(u64, 6), ran.summary.rows_matched);
+        try t.expectEqual(@as(u64, 9), ran.written);
+        try t.expect(ran.summary.rows_matched <= ran.summary.rows_scanned);
+        try t.expect(ran.summary.rows_scanned <= ran.summary.rows_in);
     }
+}
+
+test "summary: one worker counts serial recompression as encoding" {
+    const t = std.testing;
+    const a = t.allocator;
+    const sql = "SELECT * FROM 'packaging/fixtures/tiny.parquet'";
+    var q: Query = undefined;
+    try q.init(a, sql, .{ .workers = 1, .all_workers = true, .copies = true }, null, null);
+    defer q.deinit();
+    const file = try parquet.ParquetSink.init(a, q.schema(), q.parquetLayout());
+    defer file.deinit();
+    file.options.codec = .GZIP;
+    file.timed = true;
+    _ = try q.runInto(a, file.sink(), true);
+    try t.expect(file.chunks_recompressed > 0);
+    try t.expect(file.encode_ns > 0);
 }

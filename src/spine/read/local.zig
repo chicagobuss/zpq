@@ -417,7 +417,7 @@ pub fn open(
             total += cfg.parts.?.len;
             continue;
         }
-        f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts);
+        f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts, source.trusted);
         total += f.footer.kept.groups.len;
     }
     const ruled_out = try askBloom(a, lease, files, plan, cuts, lent);

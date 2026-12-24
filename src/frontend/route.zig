@@ -35,7 +35,6 @@ pub const Gap = enum {
     compress_priority,
     row_group_size,
     row_group_bytes,
-    trust_stats,
     row_groups,
     profile,
     profile_summary,
@@ -53,7 +52,6 @@ pub const Gap = enum {
             .compress_priority => "The option compress-priority",
             .row_group_size => "The option row-group-size",
             .row_group_bytes => "The option row-group-bytes",
-            .trust_stats => "The option trust-stats",
             .row_groups => "The option row-groups",
             .profile => "The option profile",
             .profile_summary => "The option profile-summary",
@@ -197,7 +195,7 @@ test "an exception lets through nothing but itself, in whatever order gaps are f
 
 test "a query with an exception in it goes to today's engine whole" {
     if (!build_options.enable_sql) return error.SkipZigTest;
-    const exceptions: Exceptions = .{ .gaps = .initOne(.trust_stats), .forms = &.{.{ .function = "median" }} };
+    const exceptions: Exceptions = .{ .gaps = .initOne(.profile_summary), .forms = &.{.{ .function = "median" }} };
     const nothing = "SELECT x FROM 't'";
     const median = "SELECT median(x) AS m FROM 't'";
     // var_samp is none, and median takes it along, whichever comes first.
@@ -218,7 +216,7 @@ test "a query with an exception in it goes to today's engine whole" {
     try expect(.{ .choice = today("CSV input") }, csv, .empty, "SELECT x FROM 't.csv'");
     try expect(.{ .choice = spine }, csv, .empty, nothing);
     // An option that is one is enough by itself.
-    try expect(.{ .choice = today(Gap.trust_stats.name()) }, exceptions, .initOne(.trust_stats), nothing);
+    try expect(.{ .choice = today(Gap.profile_summary.name()) }, exceptions, .initOne(.profile_summary), nothing);
     // What is no statement ends here. With no form to look for, nobody reads it.
     const broken: Statement = .{ .query = .{ .sql = "SELEC x" }, .admit = .{ .report = quiet } };
     try t.expectError(error.SqlParseError, decide(t.allocator, .spine, exceptions, .empty, broken, null));

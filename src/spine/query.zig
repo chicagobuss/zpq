@@ -12,6 +12,7 @@ const flags = @import("meaning/flags.zig");
 pub const forms = @import("meaning/forms.zig");
 const tree = @import("meaning/tree.zig");
 const joins = @import("meaning/joins.zig");
+const told = @import("meaning/told.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
@@ -167,7 +168,9 @@ pub const Query = struct {
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
             },
         }
-        q.bound.sources = try learned(arena, brief, q.transport, &q.bound, q.programs.diag);
+        const trusted = chosen.trust_stats and !chosen.scan_all;
+        q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, q.programs.diag);
+        if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
         const sources = try arena.alloc([]const parquet.Element, q.bound.relations[q.bound.root.index()].schema.len);
         for (sources, 0..) |*dst, slot| {
@@ -235,6 +238,7 @@ pub const Query = struct {
         allocator: std.mem.Allocator,
         transport: ?*Transport,
         bound: *const c.Bound,
+        trusted: bool,
         diag: ?*Diag,
     ) ![]const c.Source {
         const all = try arena.dupe(c.Source, bound.sources);
@@ -242,6 +246,7 @@ pub const Query = struct {
             var columns: std.ArrayList(c.ColumnId) = .empty;
             for (bound.relations) |relation| if (relation.does == .source and relation.does.source.id.index() == id)
                 for (relation.does.source.columns) |slot| if (slot.physical()) |own| try columns.append(arena, own.id);
+            source.trusted = trusted;
             source.* = try read.learn(transport, arena, allocator, source.*, columns.items, diag);
         }
         return all;

@@ -52,6 +52,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
                 return invalid(diag, source.paths[i], err)
         else
             try footerOf(ctx, a, brief, source, i, described, ids, diag);
+        f.footer.?.kept.trusted = source.trusted;
         if (f.kept) |own| own.endings.footerRead(own.ending);
         const entries = f.footer.?.kept;
         for (ids, entries.unpacked, entries.dictionaries) |id, bytes, dictionary| {

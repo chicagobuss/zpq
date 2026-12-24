@@ -86,6 +86,9 @@ pub const Source = struct {
     copies_all: bool = false,
     /// The planner can overlap remote requests without interpreting paths.
     remote: bool = false,
+    /// Whoever asks vouches for the statistics of its files (`--trust-stats`). They may answer then, and a FLOAT or
+    /// DOUBLE that has bounds and no count of NaN is read as if it had none.
+    trusted: bool = false,
 
     pub const Unsupported = struct {
         column: ColumnId,
@@ -162,6 +165,27 @@ pub const ColumnFacts = struct {
     distinct_upper: ?u64 = null, // non-NULL values
     /// Of a column of whole numbers. The values may lie closer together.
     bounds: ?KeysPlan.Span = null,
+    /// Null unless the source is trusted.
+    told: ?Told = null,
+
+    /// What the footers say of all values of a column, exact enough to be an answer.
+    pub const Told = struct {
+        /// Rows without a value. Null if a footer doesn't say.
+        nulls: ?u64,
+        /// NaN aside, which is above any other value.
+        least: End,
+        /// Not known if there may be a NaN.
+        greatest: End,
+
+        pub const End = union(enum) {
+            unknown,
+            /// No row has a value.
+            none,
+            /// In the units of the column's meaning.
+            whole: i128,
+            double: f64,
+        };
+    };
 };
 
 /// Programs are immutable. A shared relation may feed several consumers, including both sides of a join.

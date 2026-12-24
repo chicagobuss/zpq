@@ -204,6 +204,7 @@ pub fn forOpen(
     len: usize,
     plan: C.ReadPlan,
     cuts: []const C.Cut,
+    trusted: bool,
 ) !Footer {
     const described = if (seen) |f| f.meta.? else blk: {
         const meta = try a.create(schema.FileMetaData);
@@ -212,7 +213,9 @@ pub fn forOpen(
     };
     const ids = try wanted(a, plan, cuts, described);
     if (seen) |f| if (f.footer) |footer| if (footer.has(ids)) return footer;
-    return .read(a, brief, described, try bytes, len, ids);
+    var footer: Footer = try .read(a, brief, described, try bytes, len, ids);
+    footer.kept.trusted = trusted;
+    return footer;
 }
 
 /// The columns whose footer entries a read asks for, ascending.
@@ -274,6 +277,8 @@ pub const Kept = struct {
     dictionaries: []const ?u64,
     created_by: ?[]const u8,
     column_orders: ?[]const i16,
+    /// `C.Source.trusted`.
+    trusted: bool = false,
 
     /// Read `bytes`, the footer of a file of `len` bytes, without its trailer. What stays comes from `a`, also the
     /// copies of entries, so `bytes` may go. A row group is parsed in memory from `brief`, which gets all of it back.
@@ -368,6 +373,10 @@ pub const Kept = struct {
         var reader: thrift.Reader = .init(kept.entries[if (i == 0) 0 else kept.ends[i - 1]..kept.ends[i]]);
         schema.ColumnChunk.readInto(a, &reader, chunk) catch |err| return damaged(err);
         const cm = if (chunk.meta_data) |*cm| cm else return;
+        // Only for ruling rows out. Whoever answers with a bound goes by the count itself.
+        if (k.trusted) if (cm.statistics) |said| if (said.nan_count == null) {
+            chunk.nan_free = true;
+        };
         const leaf = own.leaf_index.?.leaves.items[k.columns[i]];
         // Checked when it was kept: it says the same, or may be left out.
         cm.path_in_schema = .fromOwnedSlice(@constCast(leaf.path));

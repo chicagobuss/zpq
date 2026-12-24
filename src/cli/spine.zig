@@ -18,6 +18,7 @@ pub const Options = struct {
     bloom_filters: []const zpq.engine.BloomSpec = &.{},
     fsync: bool = zpq.output_publication.default_fsync,
     scan_all: bool = false,
+    trust_stats: bool = false,
     workers: usize,
     all_workers: bool = false,
     /// Null for as much as the machine has available, and that is a limit like any other.
@@ -71,6 +72,7 @@ pub fn run(
         .memory = memory,
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,
+        .trust_stats = options.trust_stats,
         .admit = options.admit,
     }, transport, diag) catch |err| {
         if (err == error.LimitConflict) {

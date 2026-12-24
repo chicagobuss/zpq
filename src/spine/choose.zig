@@ -23,6 +23,8 @@ pub const Settings = struct {
     all_workers: bool = false,
     /// Disable metadata shortcuts, pushdown cuts, and best-first ordering (`--scan-all`).
     scan_all: bool = false,
+    /// Answer from the files' statistics where they can (`--trust-stats`). Not with `scan_all`.
+    trust_stats: bool = false,
     /// Don't look for a quicker form of a query with joins. For tests that compare the two.
     one_form: bool = false,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.

@@ -55,13 +55,96 @@ pub const About = struct {
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
         var sum: Sum = .{};
+        var told: Told = .{};
         for (s.files) |f| for (0..f.footer.?.kept.groups.len) |n| {
             // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
             _ = arena.reset(.free_all);
             const rg = try f.footer.?.kept.group(arena.allocator(), f.footer.?.meta, n, &.{id});
             try sum.add(f.footer.?.meta, &rg, id, s.source.schema[id]);
+            if (s.source.trusted) try told.add(f.footer.?.meta, &rg, id, s.source.schema[id]);
         };
-        return sum.finish(s.source.schema[id].lane(), s.rows);
+        var out = sum.finish(s.source.schema[id].lane(), s.rows);
+        if (s.source.trusted) out.told = .{ .nulls = told.nulls, .least = told.least, .greatest = told.greatest };
+        return out;
+    }
+};
+
+/// The same for answers. There are more rules for these than for a plan or for ruling rows out: a bound has to be a
+/// value that is there, and what a footer leaves open or contradicts is unknown.
+const Told = struct {
+    nulls: ?u64 = 0,
+    least: End = .none,
+    greatest: End = .none,
+
+    const End = C.ColumnFacts.Told.End;
+
+    fn add(t: *Told, m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) !void {
+        const rows = std.math.cast(u64, rg.num_rows) orelse return error.BadMetadata;
+        if (rows == 0) return;
+        if (id >= rg.columns.items.len) return error.BadMetadata;
+        const cm = rg.columns.items[id].meta_data orelse return error.BadMetadata;
+        // As the file has them. `range` takes them to what the query reads the column as.
+        const own = m.asStored();
+        const st = stats.chunkStats(rg, id, &own, .plausible);
+        const said: schema.Statistics = cm.statistics orelse .{};
+        // In this file each row has a value then. A footer that counts NULLs all the same isn't one to answer with.
+        const always = own.storedLevels(cm.path_in_schema.items).max_def == 0;
+        const nulls: ?u64 = if (always) 0 else if (st.null_count) |n| std.math.cast(u64, n) else null;
+        const present = if (nulls) |n| rows - @min(n, rows) else rows;
+        // Whoever gave a bound saw a value, whether we can read that bound or not.
+        const any_bound = said.min_value != null or said.max_value != null or said.min != null or said.max != null;
+        const nans: u64 = if (said.nan_count) |n| std.math.cast(u64, n) orelse std.math.maxInt(u64) else 0;
+        if (always and (said.null_count orelse 0) != 0 or nans > present or present == 0 and any_bound) {
+            // One of those claims is false, and nobody knows which.
+            t.* = .{ .nulls = null, .least = .unknown, .greatest = .unknown };
+            return;
+        }
+        t.nulls = if (t.nulls != null and nulls != null) try std.math.add(u64, t.nulls.?, nulls.?) else null;
+        if (present == 0) return;
+
+        var least: End = .unknown;
+        var greatest: End = .unknown;
+        const sound = if (st.bounds) |b| isOneValue(&own, &cm, b.min) and isOneValue(&own, &cm, b.max) else false;
+        if (sound) if (range(field.meaning, rg, id, m, st)) |bounds| switch (bounds) {
+            inline .int, .wide => |b| {
+                least = .{ .whole = b.lower.? };
+                greatest = .{ .whole = b.upper.? };
+            },
+            .double => |b| {
+                // There are bounds, but every value is said to be a NaN.
+                if (nans < present) least = .{ .double = b.lower.? };
+                if (said.nan_count == 0) greatest = .{ .double = b.upper.? };
+            },
+            .bytes => {},
+        };
+        t.least = further(t.least, if (st.min_exact) least else .unknown, .lt);
+        t.greatest = further(t.greatest, if (st.max_exact) greatest else .unknown, .gt);
+    }
+
+    /// Whether a bound has as many bytes as a value of the column. To rule rows out, the first ones of them would do.
+    fn isOneValue(m: *const schema.FileMetaData, cm: *const schema.ColumnMetaData, bound: []const u8) bool {
+        return switch (cm.type) {
+            .INT32, .FLOAT => bound.len == 4,
+            .INT64, .DOUBLE => bound.len == 8,
+            .FIXED_LEN_BYTE_ARRAY => {
+                const element = m.settledSchema(cm.path_in_schema.items) orelse return false;
+                return element.type_length != null and bound.len == element.type_length.?;
+            },
+            .BYTE_ARRAY => true,
+            .BOOLEAN, .INT96 => false,
+        };
+    }
+
+    /// The one of the two that is further out.
+    fn further(one: End, other: End, out: std.math.Order) End {
+        if (one == .unknown or other == .none) return one;
+        if (other == .unknown or one == .none) return other;
+        const order = switch (one) {
+            .whole => |x| std.math.order(x, other.whole),
+            .double => |x| std.math.order(x, other.double),
+            .none, .unknown => unreachable,
+        };
+        return if (order == out) one else other;
     }
 };
 

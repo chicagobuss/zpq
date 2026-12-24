@@ -504,17 +504,22 @@ pub const Programs = struct {
 
     /// The number `x` in every row, or NULL.
     pub fn constant(p: *Programs, meaning: c.Meaning, x: ?i64) !c.ProgramId {
+        return p.literal(
+            meaning,
+            if (x) |n| .{ .int_const = n } else .null_const,
+            if (x) |n| try std.fmt.allocPrint(p.arena, "{d}", .{n}) else "NULL",
+        );
+    }
+
+    /// The same for a value of any lane, which has to be that of `meaning`.
+    pub fn literal(p: *Programs, meaning: c.Meaning, val: eval_table.Val, name: []const u8) !c.ProgramId {
         return p.add(.{
             .does = .{ .value = .{ .literal = .{
                 .meaning = meaning,
-                .val = if (x) |n| .{ .int_const = n } else .null_const,
-                .int_lit = if (x) |n| n else null,
+                .val = val,
+                .int_lit = if (val == .int_const) val.int_const else null,
             } } },
-            .field = .{
-                .name = if (x) |n| try std.fmt.allocPrint(p.arena, "{d}", .{n}) else "NULL",
-                .meaning = meaning,
-                .nullable = x == null,
-            },
+            .field = .{ .name = name, .meaning = meaning, .nullable = val == .null_const },
             .reads = &.{},
             .read_meanings = &.{},
         });

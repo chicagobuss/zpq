@@ -609,13 +609,13 @@ pub fn open(
             const ready = one.footer != null and one.footer.?.has(ids);
             const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, lease.allocator, src, i);
             defer lease.allocator.free(bytes);
-            f.footer = try footers.forOpen(a, lease.allocator, one, bytes, f.object.len, plan, cuts);
+            f.footer = try footers.forOpen(a, lease.allocator, one, bytes, f.object.len, plan, cuts, src.trusted);
             f.footer_at = one.len - 8 - one.footer_len;
         } else {
             const end: store.End = try .fetch(t, lease.allocator, addr, pinned);
             defer end.deinit();
             f.object = try .open(t, addr, try a.dupe(u8, end.version), end.len(), null);
-            f.footer = try footers.forOpen(a, lease.allocator, null, end.footer(), end.len(), plan, cuts);
+            f.footer = try footers.forOpen(a, lease.allocator, null, end.footer(), end.len(), plan, cuts, src.trusted);
             f.footer_at = end.footerAt();
         }
     }

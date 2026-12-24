@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const query = @import("query.zig");
 const parquet = @import("output/parquet.zig");
+const metadata = @import("../core/parquet/metadata.zig");
 const fs = @import("../local_fs.zig");
 const FakeS3 = @import("../io/fake_s3.zig").FakeS3;
 const t = std.testing;
@@ -374,5 +375,99 @@ test "spine query: nor again at all if a store can't tell two versions of an obj
             else => return err,
         }
         try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
+    };
+}
+
+/// Writes one row of integers with these elements, a group before its own.
+fn writeWithIds(dir: std.Io.Dir, name: []const u8, elements: []const parquet.Element, leaves: []const parquet.Layout.Leaf) !void {
+    const one: [1]i64 = .{7};
+    const every: c.Column = .{ .data = .{ .int = &one } };
+    const field: c.Field = .{ .name = "", .meaning = c.Meaning.int64, .nullable = false };
+    var fields: [4]c.Field = @splat(field);
+    const columns: [4]c.Column = @splat(every);
+    for (leaves) |leaf| fields[leaf.slot].name = leaf.path[leaf.path.len - 1];
+    const made = try parquet.ParquetSink.init(t.allocator, fields[0..leaves.len], .{ .elements = elements, .leaves = leaves });
+    defer made.deinit();
+    const sink = made.sink();
+    try sink.write(sink.ctx, .{ .tile = .{ .len = 1, .columns = columns[0..leaves.len] } });
+    try sink.commit(sink.ctx);
+    try dir.writeFile(t.io, .{ .sub_path = name, .data = made.committed });
+}
+
+test "field IDs: a file has those of one table, each once, or none" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const group: parquet.Element = .{ .type = null, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = 2, .converted_type = null, .scale = null, .precision = null, .field_id = 2 };
+    const Of = struct {
+        fn column(name: []const u8, id: ?i32) parquet.Element {
+            return .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = name, .num_children = null, .converted_type = null, .scale = null, .precision = null, .field_id = id };
+        }
+        fn root(columns: i32) parquet.Element {
+            var e = group;
+            e.repetition_type = null;
+            e.name = "schema";
+            e.num_children = columns;
+            e.field_id = null;
+            return e;
+        }
+        const two = [_]parquet.Layout.Leaf{
+            .{ .slot = 0, .element = 1, .path = &.{"k"}, .nullable = false },
+            .{ .slot = 1, .element = 2, .path = &.{"v"}, .nullable = false },
+        };
+    };
+    try writeWithIds(tmp.dir, "a", &.{ Of.root(3), Of.column("k", 1), group, Of.column("x", 3), Of.column("y", 4), Of.column("w", null) }, &.{
+        .{ .slot = 0, .element = 1, .path = &.{"k"}, .nullable = false },
+        .{ .slot = 1, .element = 3, .path = &.{ "s", "x" }, .nullable = false },
+        .{ .slot = 2, .element = 4, .path = &.{ "s", "y" }, .nullable = false },
+        .{ .slot = 3, .element = 5, .path = &.{"w"}, .nullable = false },
+    });
+    try writeWithIds(tmp.dir, "b", &.{ Of.root(2), Of.column("k", 1), Of.column("v", 9) }, &Of.two);
+    try writeWithIds(tmp.dir, "none", &.{ Of.root(2), Of.column("k", null), Of.column("v", null) }, &Of.two);
+    try writeWithIds(tmp.dir, "same", &.{ Of.root(2), Of.column("k", 1), Of.column("v", 1) }, &Of.two);
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+
+    // Each element after the root with its ID, and 0 for none. `$` stands for the folder.
+    const cases = [_]struct { sql: []const u8, ids: []const i32 }{
+        .{ .sql = "SELECT * FROM '$/a'", .ids = &.{ 1, 2, 3, 4, 0 } },
+        .{ .sql = "SELECT * FROM '$/a' WHERE k = 7 ORDER BY w LIMIT 3", .ids = &.{ 1, 2, 3, 4, 0 } },
+        .{ .sql = "SELECT s, k AS renamed FROM '$/a'", .ids = &.{ 2, 3, 4, 1 } },
+        .{ .sql = "SELECT k, w + 1 AS more FROM '$/a'", .ids = &.{ 1, 0 } },
+        // One column twice, a group twice, and a file that says it itself.
+        .{ .sql = "SELECT k, k AS again FROM '$/a'", .ids = &.{ 0, 0 } },
+        .{ .sql = "SELECT s, k, s AS again FROM '$/a'", .ids = &.{ 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .sql = "SELECT * FROM '$/same'", .ids = &.{ 0, 0 } },
+        // Two tables, also where their IDs differ, and a table with itself.
+        .{ .sql = "SELECT * FROM '$/a' CROSS JOIN '$/b'", .ids = &.{ 0, 0, 0, 0, 0, 0, 0 } },
+        .{ .sql = "SELECT l.k, r.v FROM '$/a' l JOIN '$/b' r ON l.k = r.k", .ids = &.{ 0, 0 } },
+        .{ .sql = "SELECT l.s, r.v FROM '$/a' l JOIN '$/b' r ON l.k = r.k", .ids = &.{ 0, 0, 0, 0 } },
+        .{ .sql = "SELECT l.*, r.v AS other FROM '$/b' l JOIN '$/b' r ON l.k = r.k", .ids = &.{ 0, 0, 0 } },
+        // One side alone, or the other has none.
+        .{ .sql = "SELECT r.* FROM '$/a' l JOIN '$/b' r ON l.k = r.k", .ids = &.{ 1, 9 } },
+        .{ .sql = "SELECT l.k, r.v FROM '$/a' l LEFT JOIN '$/none' r ON l.k = r.k", .ids = &.{ 1, 0 } },
+        .{ .sql = "SELECT * FROM '$/b' WHERE k IN (SELECT k FROM '$/a')", .ids = &.{ 1, 9 } },
+        // A column of groups isn't the table's.
+        .{ .sql = "SELECT max(k) AS k, 7 AS v FROM '$/b'", .ids = &.{ 0, 0 } },
+        .{ .sql = "SELECT k, max(v) AS v FROM '$/b' GROUP BY k", .ids = &.{ 0, 0 } },
+        .{ .sql = "SELECT k FROM '$/b' UNION ALL SELECT k FROM '$/a'", .ids = &.{0} },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |scan_all| {
+        const sql = try std.mem.replaceOwned(u8, a, case.sql, "$", dir);
+        defer a.free(sql);
+        errdefer std.debug.print("{s}, scan_all {}\n", .{ case.sql, scan_all });
+        var q: query.Query = undefined;
+        try q.init(a, sql, .{ .workers = 2, .all_workers = true, .copies = true, .scan_all = scan_all }, null, null);
+        defer q.deinit();
+        const made = try parquet.ParquetSink.init(a, q.schema(), q.parquetLayout());
+        defer made.deinit();
+        _ = try q.runInto(a, made.sink(), true);
+        var meta = try metadata.open(a, made.committed);
+        defer meta.deinit(a);
+        var got: [8]i32 = undefined;
+        const elements = meta.schema.items[1..];
+        for (got[0..elements.len], elements) |*to, element| to.* = element.field_id orelse 0;
+        try t.expectEqualSlices(i32, case.ids, got[0..elements.len]);
+        try t.expectEqual(@as(i64, 1) + @intFromBool(std.mem.indexOf(u8, case.sql, "UNION") != null), meta.num_rows);
     };
 }

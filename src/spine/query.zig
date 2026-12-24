@@ -219,9 +219,20 @@ pub const Query = struct {
         if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
         const sources = try arena.alloc([]const parquet.Element, q.bound.relations[q.bound.root.index()].schema.len);
+        // An ID in a file says which column of its table that is. So the answer has those of one table, or none, and a
+        // column of groups, like a maximum, isn't the table's column any more.
+        var ids_of: ?c.SourceId = null;
+        var keep_ids = true;
         for (sources, 0..) |*dst, slot| {
-            const orig = originOf(&q.bound, &q.programs, q.bound.root, slot);
-            dst.* = if (orig) |o| try read.sourceElements(arena, q.bound.sources[o.source.index()], o.column) else &.{};
+            const orig = originOf(&q.bound, &q.programs, q.bound.root, slot) orelse {
+                dst.* = &.{};
+                continue;
+            };
+            dst.* = try read.sourceElements(arena, q.bound.sources[orig.source.index()], orig.column);
+            for (dst.*) |element| if (element.field_id != null) {
+                if (orig.grouped or (ids_of orelse orig.source) != orig.source) keep_ids = false;
+                ids_of = orig.source;
+            };
         }
         // Whoever wants all rows read compares that with the ordinary way to answer.
         q.bound = if (chosen.one_form or chosen.scan_all)
@@ -242,7 +253,11 @@ pub const Query = struct {
             read.rootName(q.bound.sources[0]) orelse "schema"
         else
             "schema";
-        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, plain_copy, root_name);
+        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, .{
+            .plain_copy = plain_copy,
+            .root_name = root_name,
+            .keep_ids = keep_ids,
+        });
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
         if (settings.timed) q.parse_ns = since(began) -| q.open_ns;
@@ -366,6 +381,18 @@ pub const Query = struct {
         return q.parquet_layout;
     }
 
+    const Origin = struct {
+        source: c.SourceId,
+        column: c.ColumnId,
+        /// Whether rows were put into groups on the way.
+        grouped: bool = false,
+
+        fn throughGroups(o: ?Origin) ?Origin {
+            const from = o orelse return null;
+            return .{ .source = from.source, .column = from.column, .grouped = true };
+        }
+    };
+
     /// Unlike `choose.Planner.origin`, which follows only the left side of a join because it uses the result to skip
     /// rows, this follows both sides because it only looks up physical storage and annotations; nullability still comes
     /// from the plan's schema.
@@ -374,7 +401,7 @@ pub const Query = struct {
         programs: *const Programs,
         id: c.RelationId,
         slot: usize,
-    ) ?struct { source: c.SourceId, column: c.ColumnId } {
+    ) ?Origin {
         const rel = bound.relations[id.index()];
         return switch (rel.does) {
             // What says where a group is there isn't a column of the file.
@@ -407,12 +434,13 @@ pub const Query = struct {
                     };
                 };
                 const prog = programs.of(prog_id);
-                break :blk if (prog.does == .column) originOf(bound, programs, rel.inputs[0], prog.does.column) else null;
+                if (prog.does != .column) break :blk null;
+                break :blk Origin.throughGroups(originOf(bound, programs, rel.inputs[0], prog.does.column));
             },
-            .regroup => |g| if (slot < g.keys.len)
+            .regroup => |g| Origin.throughGroups(if (slot < g.keys.len)
                 originOf(bound, programs, rel.inputs[0], g.keys[slot])
             else
-                originOf(bound, programs, rel.inputs[0], g.calls[slot - g.keys.len]),
+                originOf(bound, programs, rel.inputs[0], g.calls[slot - g.keys.len])),
             .union_all => null,
         };
     }

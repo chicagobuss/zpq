@@ -846,11 +846,10 @@ pub fn buildLayout(
     out_schema: C.Schema,
     shape: ?[]const C.Bound.Shape,
     sources: []const []const Element,
-    plain_copy: bool,
-    root_name: []const u8,
+    how: How,
 ) !Layout {
     std.debug.assert(sources.len == out_schema.len);
-    var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources, .plain_copy = plain_copy };
+    var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources, .plain_copy = how.plain_copy };
     const all = shape orelse flat: {
         const all = try arena.alloc(C.Bound.Shape, out_schema.len);
         for (all, out_schema, 0..) |*one, field, slot|
@@ -859,16 +858,36 @@ pub fn buildLayout(
     };
     var root_children: usize = 0;
     for (all) |one| root_children += if (one.is == .avg_state) 2 else 1;
-    try build.elements.append(arena, groupElement(root_name, null, root_children));
+    try build.elements.append(arena, groupElement(how.root_name, null, root_children));
     for (all) |one| _ = try build.add(one);
-    return .{ .elements = build.elements.items, .leaves = build.leaves.items, .coalesce = plain_copy };
+    const elements = build.elements.items;
+    if (!how.keep_ids or try repeatsAnId(arena, elements)) for (elements) |*element| {
+        element.field_id = null;
+    };
+    return .{ .elements = elements, .leaves = build.leaves.items, .coalesce = how.plain_copy };
+}
+
+pub const How = struct {
+    plain_copy: bool = true,
+    root_name: []const u8 = "schema",
+    /// Whether columns and groups may keep the field IDs they have in `sources`. If one would be there twice, none stays:
+    /// whoever reads by ID would get one column's values as another's.
+    keep_ids: bool = true,
+};
+
+fn repeatsAnId(arena: Allocator, elements: []const Element) !bool {
+    var seen: std.AutoHashMapUnmanaged(i32, void) = .empty;
+    for (elements) |element| if (element.field_id) |id| {
+        if ((try seen.getOrPut(arena, id)).found_existing) return true;
+    };
+    return false;
 }
 
 /// For an answer none of whose columns come from a file.
 fn flatLayout(arena: Allocator, out_schema: C.Schema) !Layout {
     const none = try arena.alloc([]const Element, out_schema.len);
     @memset(none, &.{});
-    return buildLayout(arena, out_schema, null, none, true, "schema");
+    return buildLayout(arena, out_schema, null, none, .{});
 }
 
 const Build = struct {
@@ -2574,7 +2593,7 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
     };
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    const layout = try buildLayout(arena.allocator(), &out_schema, &shape, &.{ &.{}, &.{} }, false, "schema");
+    const layout = try buildLayout(arena.allocator(), &out_schema, &shape, &.{ &.{}, &.{} }, .{ .plain_copy = false });
     try t.expectEqual(@as(usize, 3), layout.elements.len);
     try t.expectEqualStrings("st__sum", layout.elements[1].name);
     try t.expectEqual(@as(?i32, 38), layout.elements[1].precision);

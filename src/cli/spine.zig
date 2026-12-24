@@ -193,8 +193,9 @@ fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, started: i128) !vo
     else
         try w.print("\"{s}\"", .{@tagName(ran.codec orelse .SNAPPY)});
     try w.print(
-        ",\"membership\":{{\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0,\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n",
+        ",\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0,\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n",
         .{
+            s.bloom_pruned,
             s.dict_pruned,
             memory,
             @divTrunc(total_ns, std.time.ns_per_ms),

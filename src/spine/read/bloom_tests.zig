@@ -8,7 +8,7 @@ const counts = @import("counts.zig");
 
 const path = "ci/fixtures/parquet/bloom_keys.parquet";
 
-const Answer = struct { text: []const u8, by_bloom: u64, gets: u32 };
+const Answer = struct { text: []const u8, by_bloom: u64, said: u64, gets: u32 };
 
 /// `requests` are those that a stand-in for a store has had. Only what comes after the footers counts.
 fn answer(
@@ -25,10 +25,11 @@ fn answer(
     var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
     const before = if (requests) |n| n.* else 0;
     _ = counts.take(.ruled_out_by_bloom);
-    _ = try q.run(t.allocator, sink.sink());
+    const summary = (try q.runInto(t.allocator, sink.sink(), true)).summary;
     return .{
         .text = out.written(),
         .by_bloom = counts.take(.ruled_out_by_bloom),
+        .said = summary.bloom_pruned,
         .gets = if (requests) |n| n.* - before else 0,
     };
 }
@@ -65,6 +66,9 @@ fn expectSpared(a: std.mem.Allocator, from: []const u8, transport: ?*read.Transp
         try t.expectEqualStrings(want.text, got.text);
         try t.expectEqual(0, want.by_bloom);
         try t.expectEqual(case.spared, got.by_bloom);
+        // A summary says the same, each row group once, whoever got it.
+        try t.expectEqual(0, want.said);
+        try t.expectEqual(case.spared, got.said);
         if (requests == null) continue;
         if (case.spared == 0) try t.expectEqual(want.gets, got.gets);
         if (case.requests) |n| try t.expectEqual(n, got.gets);

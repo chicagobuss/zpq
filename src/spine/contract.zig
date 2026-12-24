@@ -311,8 +311,10 @@ pub const Run = struct {
 pub const Seen = struct {
     scanned: u64 = 0,
     matched: u64 = 0,
-    /// Row groups gone by without opening: footer, dictionary, or a join's keys. Includes `dict_pruned`.
+    /// Row groups gone by without opening: footer, Bloom filter, dictionary, or a join's keys. Includes the next two.
     groups_pruned: u64 = 0,
+    /// Row groups a Bloom filter ruled out where the footer couldn't.
+    bloom_pruned: u64 = 0,
     /// Row groups a dictionary ruled out before any of their rows were looked at.
     dict_pruned: u64 = 0,
     /// Row groups whose footer proves the whole WHERE.

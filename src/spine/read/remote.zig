@@ -55,6 +55,8 @@ const Piece = struct {
     raw: bool,
     /// What the footer says of its rows: whether the cuts leave none, or all of them pass the WHERE.
     footer_says: segments.Verdict,
+    /// It leaves some, and a Bloom filter none. Then `footer_says` is `none` too.
+    by_bloom: bool,
     /// About how much its tile takes while it is lent.
     decoded: usize,
     state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
@@ -258,6 +260,7 @@ const Remote = struct {
             .size = p.size,
             .raw = p.raw,
             .footer_says = p.footer_says,
+            .by_bloom = p.by_bloom,
             .decoded = p.decoded,
             .state = .gone,
         };
@@ -397,7 +400,7 @@ const Remote = struct {
         }
         w.n = n;
         w.from = 0;
-        segments.count(r.pieces[n].footer_says, r.from_steps, id);
+        segments.count(r.pieces[n].footer_says, r.pieces[n].by_bloom, r.from_steps, id);
         if (n >= r.ahead) {
             r.ahead = std.math.maxInt(usize);
             r.change.broadcast(io);
@@ -641,6 +644,7 @@ pub fn open(
                 .size = sizeOf(spans),
                 .raw = raw,
                 .footer_says = if (left) |g| (if (g.passed != null) .every else .some) else .none,
+                .by_bloom = by_bloom,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,

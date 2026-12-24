@@ -90,10 +90,11 @@ pub const Segment = struct {
 };
 
 /// Worker `id` gets a row group of which its footer says this: `none` if the cuts leave none of its rows, and `every`
-/// if all of them pass the WHERE.
-pub fn count(footer_says: Verdict, lent: C.Lent, id: usize) void {
+/// if all of them pass the WHERE. `by_bloom`: it was a Bloom filter that left none.
+pub fn count(footer_says: Verdict, by_bloom: bool, lent: C.Lent, id: usize) void {
     if (id >= lent.seen.len) return;
     lent.seen[id].groups_pruned += @intFromBool(footer_says == .none);
+    lent.seen[id].bloom_pruned += @intFromBool(by_bloom);
     lent.seen[id].groups_full += @intFromBool(footer_says == .every);
 }
 

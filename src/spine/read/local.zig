@@ -126,6 +126,8 @@ const Piece = struct {
     first: ?i64 = null,
     /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
     nothing: bool = false,
+    /// It was the Bloom filter.
+    by_bloom: bool = false,
 };
 const Worker = struct {
     scratch: Scratch,
@@ -219,7 +221,7 @@ const Local = struct {
         w.piece = p;
         if (p.nothing) {
             w.segment = .{ .n = p.n, .rows = 0 };
-            if (p.csv == null) segments.count(.none, r.lent, id);
+            if (p.csv == null) segments.count(.none, p.by_bloom, r.lent, id);
         } else if (p.csv) |part| {
             w.segment = .{ .n = p.n, .rows = part.rows };
             w.records = p.file.csv.?.records(part);
@@ -228,7 +230,7 @@ const Local = struct {
             w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.backing.slice().len, r.plan);
             w.group.segment.first = p.first;
             w.segment = w.group.segment;
-            segments.count(if (w.group.passed != null) .every else .some, r.lent, id);
+            segments.count(if (w.group.passed != null) .every else .some, false, r.lent, id);
         }
         w.from = 0;
         w.len = 0;
@@ -466,7 +468,7 @@ pub fn open(
             const by_bloom = !none and by_footer != null and ruled_out.has(path, at);
             if (by_bloom) counts.add(.ruled_out_by_bloom);
             const left = if (none or by_bloom) null else by_footer;
-            r.pieces[i] = .{ .file = f, .n = i, .at = at, .first = first, .nothing = left == null };
+            r.pieces[i] = .{ .file = f, .n = i, .at = at, .first = first, .nothing = left == null, .by_bloom = by_bloom };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;

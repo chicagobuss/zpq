@@ -510,16 +510,19 @@ const RunningAttempt = struct {
         var scanned: u64 = 0;
         var matched: u64 = 0;
         var pruned: u64 = 0;
+        var bloom: u64 = 0;
         var dict: u64 = 0;
         var full: u64 = 0;
         for (seen) |one| {
             scanned += one.scanned;
             matched += one.matched;
             pruned += one.groups_pruned;
+            bloom += one.bloom_pruned;
             dict += one.dict_pruned;
             full += one.groups_full;
         }
         a.query.summary.row_groups_pruned += pruned;
+        a.query.summary.bloom_pruned += bloom;
         a.query.summary.dict_pruned += dict;
         a.query.summary.row_groups_full_match += full;
         // The first WHERE may sit on the read, on the first rows step, or on both.

@@ -101,14 +101,17 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 5628,
         } },
-        .group_counted => .{ .by = .{
-            .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' GROUP BY k ORDER BY n, k LIMIT 2",
-            .answer =
-            \\{"k":0,"n":500}
-            \\{"k":1000000007,"n":500}
-            ,
-            .rows = 100_000,
-        } },
+        .group_counted => .{
+            .by = .{
+                // Without a WHERE on another column the dictionary alone would say it.
+                .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "duckdb_v1_dictionary.parquet' WHERE v >= 0 GROUP BY k ORDER BY n, k LIMIT 2",
+                .answer =
+                \\{"k":0,"n":500}
+                \\{"k":1000000007,"n":500}
+                ,
+                .rows = 100_000,
+            },
+        },
         .group_count_bits => .{ .by = .{
             .sql = "SELECT count(*) AS n, count(k) AS nk FROM " ++ F ++ "group_order.parquet' WHERE i < 300",
             .answer =

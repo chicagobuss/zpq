@@ -2092,7 +2092,11 @@ test "profile: retry records max failed ledger peak, logical prune once, and pro
     const profiled_sources = [_]c.Source{
         .{ .name = "a", .schema = schema, .versions = &.{"1"}, .replayable = true, .facts = .{ .rows = 12, .segments = 4 } },
     };
-    const profiled_bound: c.Bound = .{ .sources = &profiled_sources, .relations = &.{}, .evaluator = evaluator, .root = .of(0) };
+    // A profile counts the rows that matched, by the relations that they go through.
+    const read_a = [_]c.Bound.Relation{
+        .{ .inputs = &.{}, .schema = schema, .does = .{ .source = .{ .id = .of(0), .columns = &.{.of(0)} } } },
+    };
+    const profiled_bound: c.Bound = .{ .sources = &profiled_sources, .relations = &read_a, .evaluator = evaluator, .root = .of(0) };
 
     // 1. Larger failed attempt peak followed by smaller succeeding attempt.
     {

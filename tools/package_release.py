@@ -264,8 +264,12 @@ def main():
                 print(f"{target + suffix} build elapsed: {time.monotonic() - started:.1f}s", flush=True)
         windows = target == "x86_64-windows-gnu"
         binary = prefix / ("bin/zpq.exe" if windows else "bin/zpq")
-        if revision.encode() not in binary.read_bytes():
+        content = binary.read_bytes()
+        if revision.encode() not in content:
             raise SystemExit("binary lacks its manifest revision; refusing to package stale output")
+        # What `zpq fanout` compares with a Lambda function that its user built from the same commit.
+        if f"{version}+{revision[:12]}".encode() not in content or f"{version}+{revision}".encode() in content:
+            raise SystemExit("binary would refuse a Lambda function built from its own commit (tools/build_revision.zig)")
         if target == "x86_64-linux-musl":
             version_output = subprocess.check_output([str(binary), "--version"], text=True, timeout=10)
             if version_output != f"zpq {version} ({revision})\n":

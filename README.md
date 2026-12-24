@@ -50,7 +50,7 @@ The default Linux x86_64 build needs AVX2. On older CPUs, use the `-compat` buil
 build fetches checksum-pinned BoringSSL prebuilts. Cross-compiling takes one flag.
 
 ```bash
-git clone https://github.com/chicagobuss/zpq && cd zpq
+git clone --branch v0.7.0 https://github.com/chicagobuss/zpq && cd zpq
 zig build cli -Doptimize=ReleaseFast                                  # zig-out/bin/zpq
 zig build cli -Doptimize=ReleaseFast -Dtarget=aarch64-linux-musl      # a static arm64 Linux binary, from anywhere
 ```

@@ -78,8 +78,17 @@ Lambda Invoke path; a URL with a path uses that path verbatim. Local endpoint re
 uses the same HTTP/TLS pool and SigV4 signer as S3; function ARNs and qualifiers are preserved. AWS mode requires
 `--region` or `AWS_REGION` / `AWS_DEFAULT_REGION` and execution-role credentials in the environment.
 
-Use the same build for the coordinator and all workers. Upgrade them together. If you invoke workers
-yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`
+A release has no Lambda function to download. Build it from the release's tag:
+
+```bash
+git clone --branch v0.7.0 https://github.com/chicagobuss/zpq && cd zpq
+zig build lambda -Doptimize=ReleaseFast -Dstrip=true -Dtarget=aarch64-linux-musl   # zig-out/bin/zpq-lambda
+```
+
+Workers refuse a coordinator built from another version or commit (`OtherProgram`), including a later
+commit of `main`. Upgrade the program and the function together.
+
+If you invoke workers yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`
 (version 1). The original `partial_aggregate` protocol uses version 2, carrying `avg_decimal` for
 DECIMAL averages. Workers accept both nested structured plans (v1) and flat node lists (v2).
 

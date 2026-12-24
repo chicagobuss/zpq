@@ -1359,7 +1359,7 @@ fn addCoreModule(
     opts.addOption(bool, "expr_parity", options.expr_parity);
     opts.addOption(bool, "engine_switch", options.engine_switch);
     opts.addOption([]const u8, "version", deps.version);
-    opts.addOption([]const u8, "program", b.fmt("{s}+{s}", .{ deps.version, options.revision }));
+    opts.addOption([]const u8, "program", b.fmt("{s}+{s}", .{ deps.version, @import("tools/build_revision.zig").identity(options.revision) }));
     opts.addOption(bool, "use_mimalloc", deps.mimalloc != null);
     const opts_mod = opts.createModule();
 

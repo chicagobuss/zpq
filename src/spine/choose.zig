@@ -258,10 +258,7 @@ const Planner = struct {
                 const from = try p.arms(relation.inputs[0]);
                 for (from) |*one| {
                     const asks = try p.step(id, &.{held}, .{ .probe = probe });
-                    // What the read leaves out never comes to the steps in between, so they can't fail on it either.
-                    const early = !p.scan_all and for (one.steps.items) |before| {
-                        if (p.canFail(p.stepAt(before).op)) break false;
-                    } else true;
+                    const early = !p.scan_all and !p.canHaveFailed(one.*);
                     if (early and (join.kind == .inner or join.kind == .semi) and join.left_keys.len == 1) {
                         const key = p.programs.of(join.left_keys[0]);
                         if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held);
@@ -474,7 +471,7 @@ const Planner = struct {
     fn narrow(p: *Planner, from: []const Draft, id: c.RelationId, demands: Programs.Demands) !void {
         for (from) |one| {
             const target = p.stepAt(one.read);
-            if (target.op != .read) continue;
+            if (target.op != .read or p.canHaveFailed(one)) continue;
             const plan = &target.op.read;
             // All in one list, since a condition can have thousands of parts.
             var cuts: std.ArrayList(c.Cut) = try .initCapacity(p.arena, plan.cuts.len + demands.list.items.len + demands.scalars.items.len);
@@ -1064,7 +1061,7 @@ const Planner = struct {
         const place = p.origin(id, key.does.column) orelse return;
         const target = p.stepAt(from[0].read);
         if (target.op != .read or target.relation != place.relation) return;
-        for (from[0].steps.items) |one| if (p.canFail(p.stepAt(one).op)) return;
+        if (p.canHaveFailed(from[0])) return;
         const plan = &target.op.read;
         const all = plan.cuts.len == 0 and plan.filter == null and for (from[0].steps.items) |one| {
             const op = p.stepAt(one).op;
@@ -1076,6 +1073,13 @@ const Planner = struct {
             .nulls = sort.keys[0].nulls,
             .wanted = if (all) limit +| sort.offset else null,
         };
+    }
+
+    /// Whether one of the steps so far can fail on a row. What a read leaves out never comes to them, so nothing that
+    /// comes after them may make it leave out more.
+    fn canHaveFailed(p: *const Planner, one: Draft) bool {
+        for (one.steps.items) |before| if (p.canFail(p.stepAt(before).op)) return true;
+        return false;
     }
 
     fn canFail(p: *const Planner, op: c.Step.Op) bool {

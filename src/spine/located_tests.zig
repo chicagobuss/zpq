@@ -337,6 +337,37 @@ test "spine errors: two sides of a UNION ALL that don't fit are told apart" {
     }
 }
 
+test "spine errors: a condition from outside doesn't hide what fails before it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Ids from 0 to 7998 in eight row groups, so the footer rules all of them out for -5. But the rows that come before the
+    // condition do fail, and nobody may leave those unread.
+    const file = "'ci/fixtures/parquet/bloom_keys.parquet'";
+    for ([_][]const u8{
+        "SELECT id FROM (SELECT id FROM " ++ file ++ " WHERE id // 0 > 0) s WHERE id = -5",
+        "SELECT count(*) AS n FROM (SELECT id FROM " ++ file ++ " WHERE id // 0 > 0) s WHERE id = -5",
+        "SELECT id FROM (SELECT id FROM " ++ file ++ " WHERE id // 0 > 0) s WHERE id > (SELECT max(id) FROM " ++ file ++ ")",
+        "SELECT id FROM (SELECT id FROM " ++ file ++ " WHERE id // 0 > 0) s WHERE id = -5 AND id + 1 < 9",
+        "SELECT z FROM (SELECT id, id // 0 AS z FROM " ++ file ++ ") s WHERE id = -5 AND id + 1 < 9",
+        "SELECT id FROM (SELECT id FROM " ++ file ++ " WHERE id // 0 > 0 UNION ALL SELECT id FROM " ++ file ++ ") s WHERE id = -5",
+        "SELECT s.id FROM (SELECT id FROM " ++ file ++ " WHERE id // 0 > 0) s JOIN " ++ file ++ " b ON s.id = b.id WHERE s.id = -5",
+    }) |sql| for ([_]usize{ 1, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        var diag: Diag = .{};
+        try t.expectError(error.DivisionByZero, answer(a, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }, &diag));
+    };
+    // Conditions of one WHERE have no order, and what nobody asks for can't fail.
+    for ([_][]const u8{
+        "SELECT id FROM " ++ file ++ " WHERE id // 0 > 0 AND id = -5",
+        "SELECT id // 0 AS z FROM " ++ file ++ " WHERE id = -5",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        var diag: Diag = .{};
+        try t.expectEqualStrings("", try answer(a, sql, .{ .workers = 1 }, &diag));
+    }
+}
+
 test "spine errors: a subquery used as a value says that it has too many rows" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

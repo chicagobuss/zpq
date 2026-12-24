@@ -307,6 +307,12 @@ const BindCtx = struct {
         if (h > self.rules.limits.recursion) return error.ExpressionTooDeep;
         return h;
     }
+
+    /// Add what `syn` is, one level below `depth`.
+    fn meet(self: BindCtx, to: *std.ArrayList(why.Unfit), syn: *const syntax.Expr, depth: u32) !void {
+        const bound = try bindNode(self, syn.*, depth + 1);
+        try to.append(self.arena, .{ .meaning = bound.meaning(), .text = if (syn.* == .string) syn.string else null });
+    }
 };
 
 const bind_levels_per_group: u32 = 3;
@@ -536,7 +542,7 @@ pub fn bindSyntaxWith(
         .post_agg = post_agg,
     };
     const res = try bindNode(ctx, syn, 0);
-    if (res == .literal and res.literal.interval_lit != null) return error.IntervalNotSupported;
+    if (isIntervalLit(res)) return noteTypes(ctx, syn, 0, error.IntervalNotSupported);
     return res;
 }
 
@@ -1019,7 +1025,58 @@ fn isIntervalLit(e: BoundExpr) bool {
     return e == .literal and e.literal.interval_lit != null;
 }
 
+/// `syn` and all below it. Of types that don't go together, `ctx.diag` names the innermost: that failure comes by here
+/// first, and nothing is added to what is said already.
 fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
+    return bindOne(ctx, syn, depth) catch |err| switch (err) {
+        error.TypeMismatch, error.IntervalNotSupported => noteTypes(ctx, syn, depth, err),
+        else => err,
+    };
+}
+
+/// Say in `ctx.diag` why `syn` failed with `err`: which types met there. To know them, what is below is bound again.
+noinline fn noteTypes(ctx: BindCtx, syn: syntax.Expr, depth: u32, err: anyerror) anyerror {
+    const d = ctx.diag orelse return err;
+    if (d.detail != .none) return err;
+    if (err == error.IntervalNotSupported) {
+        Diag.refuse(d, "INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP", .{});
+        return err;
+    }
+    var quiet = ctx;
+    quiet.diag = null;
+    var below: std.ArrayList(why.Unfit) = .empty;
+    switch (syn) {
+        .null_, .bool_, .string, .number, .column => return err,
+        .plus, .negate => |inner| try quiet.meet(&below, inner, depth),
+        .cast_text => |inner| try quiet.meet(&below, inner, depth),
+        .binary => |b| for ([_]*const syntax.Expr{ b.left, b.right }) |side| try quiet.meet(&below, side, depth),
+        .call => |call| for (call.args) |arg| try quiet.meet(&below, arg, depth),
+        .case_ => |cs| {
+            for (cs.whens) |when| if (when.then) |then| try quiet.meet(&below, then, depth);
+            if (cs.else_) |last| try quiet.meet(&below, last, depth);
+        },
+    }
+    const met = below.items;
+    switch (syn) {
+        .null_, .bool_, .string, .number, .column => unreachable,
+        .plus => why.unfitSigned(d, "+", met[0]),
+        .negate => why.unfitSigned(d, "-", met[0]),
+        .cast_text => why.unfitCall(d, "cast$varchar", met),
+        .binary => |b| why.unfitOperands(d, b.op, met[0], met[1]),
+        .call => |call| why.unfitCall(d, call.name, met),
+        .case_ => {
+            var n: usize = 0;
+            for (met) |one| if (one.meaning != .null_only) {
+                met[n] = one;
+                n += 1;
+            };
+            why.unfitBranches(d, met[0..n]);
+        },
+    }
+    return err;
+}
+
+fn bindOne(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
     if (depth > ctx.rules.limits.recursion) return error.ExpressionTooDeep;
     switch (syn) {
         .null_ => return .{ .literal = .{ .meaning = .null_only, .val = .null_const } },

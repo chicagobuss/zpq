@@ -374,6 +374,72 @@ test "plan: where values are to be encoded anew, only what can't be is copied" {
     }
 }
 
+test "bind: types that don't go together are named, the innermost first" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const Files = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "i", .meaning = c.Meaning.int32 },
+            .{ .name = "s", .meaning = .text },
+            .{ .name = "u", .meaning = .uuid },
+            .{ .name = "d", .meaning = .date },
+            .{ .name = "tm", .meaning = .{ .time = .{ .unit = .micros, .utc = false } } },
+            .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } } },
+            .{ .name = "t96", .meaning = .int96 },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "f", .schema = schema, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+    var diag: Diag = .{};
+    var programs: Programs = .{ .arena = a, .parse = parse, .diag = &diag };
+    for ([_][3][]const u8{
+        .{ "d + d", "DATE + DATE", "a DATE takes only" },
+        .{ "1 + (2 * (d + d))", "DATE + DATE", "a DATE takes only" },
+        .{ "tm - tm", "TIME - TIME", "a TIME takes no arithmetic" },
+        .{ "d - ts", "DATE - TIMESTAMP", "DuckDB gives an INTERVAL" },
+        .{ "s + 1", "VARCHAR + INTEGER", "" },
+        .{ "i || 'x'", "INTEGER || 'x'", "|| joins text" },
+        .{ "-tm", "-TIME", "a TIME takes no arithmetic" },
+        .{ "-s", "-VARCHAR", "" },
+        .{ "+d", "+DATE", "a DATE takes only" },
+        .{ "CAST(s AS DATE)", "CAST(VARCHAR AS DATE)", "only a DATE" },
+        .{ "TRY_CAST(d AS BIGINT)", "TRY_CAST(DATE AS BIGINT)", "" },
+        .{ "TRY_CAST(s AS DECIMAL(10, 2))", "TRY_CAST(VARCHAR AS DECIMAL)", "" },
+        .{ "CAST('abc' AS DATE)", "CAST('abc' AS DATE)", "the text is not a valid date" },
+        .{ "upper(lower(i))", "lower(INTEGER)", "" },
+        .{ "upper(u)", "upper(UUID)", "does not take UUID" },
+        .{ "coalesce(u, s)", "coalesce(UUID, VARCHAR)", "UUID does not mix" },
+        .{ "date_diff('day', '2024-01-01', d)", "date_diff('day', '2024-01-01', DATE)", "a constant time is typed" },
+        .{ "last_day('2024-01-01')", "last_day('2024-01-01')", "a constant time is typed" },
+        .{ "CASE WHEN i > 1 THEN u ELSE s END", "CASE mixes UUID with another type", "use CAST" },
+        .{ "CASE WHEN i > 1 THEN NULL WHEN i > 0 THEN d ELSE tm END", "CASE branches have different temporal types", "" },
+        .{ "CASE WHEN i > 1 THEN t96 ELSE i END", "CASE mixes INT96 and INTEGER", "" },
+        .{ "CASE WHEN i > 1 THEN d + d ELSE d END", "DATE + DATE", "a DATE takes only" },
+        .{ "sum(d + d)", "DATE + DATE", "a DATE takes only" },
+    }) |case| for ([_][2][]const u8{ .{ "SELECT ", " AS v FROM f" }, .{ "SELECT i FROM f WHERE (", ") IS NULL" } }, 0..) |around, i| {
+        if (i == 1 and std.mem.startsWith(u8, case[0], "sum(")) continue;
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        diag = .{};
+        const sql = try std.mem.concat(a, u8, &.{ around[0], case[0], around[1] });
+        try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Files.desc }, sql, .{}));
+        try t.expect(diag.detail == .type_mismatch);
+        try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
+        const hint = diag.detail.type_mismatch.hint;
+        try t.expect(if (case[2].len == 0) hint.len == 0 else std.mem.startsWith(u8, hint, case[2]));
+    };
+    for ([_][]const u8{ "i + INTERVAL 1 DAY", "INTERVAL 1 DAY", "-(INTERVAL 1 DAY)" }) |expr| {
+        errdefer std.debug.print("{s}\n", .{expr});
+        diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS v FROM f", .{expr});
+        try t.expectError(error.IntervalNotSupported, bind.bind(a, &programs, .{ .describe = Files.desc }, sql, .{}));
+        try t.expect(std.mem.startsWith(u8, diag.detail.refused.get(), "INTERVAL is supported only"));
+    }
+}
+
 test "plan: row groups are copied undecoded only if the cuts are the whole filter" {
     try expect(
         "SELECT * FROM t WHERE a = 5 AND b > 'k'",

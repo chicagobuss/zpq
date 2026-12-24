@@ -56,6 +56,18 @@ pub const Op = enum {
     /// `-x` of a DOUBLE: the right operand with its sign bit flipped, a zero or a NaN included (`0 - x` leaves a zero's
     /// sign, and `-0.0 - x` a NaN's). The left operand is a placeholder. Negating an integer or a DECIMAL stays `0 - x`.
     neg,
+
+    pub fn text(op: Op) []const u8 {
+        return switch (op) {
+            .add => "+",
+            .sub, .neg => "-",
+            .mul => "*",
+            .div => "/",
+            .intdiv => "//",
+            .mod => "%",
+            .concat => "||",
+        };
+    }
 };
 
 /// The value type an expression evaluates to. Three lanes — i64, f64,
@@ -558,6 +570,23 @@ pub const Func = enum {
     chr,
     /// `repeat(s, n)`: `s` `n` times, empty for an `n` that is not positive; `n` is a constant.
     repeat,
+
+    /// The type that this function casts to, null if it does something else.
+    pub fn castTarget(func: Func) ?[]const u8 {
+        return switch (func) {
+            .cast_date => "DATE",
+            .cast_timestamp => "TIMESTAMP",
+            .cast_bool => "BOOLEAN",
+            .cast_text => "VARCHAR",
+            .cast_i8 => "TINYINT",
+            .cast_i16 => "SMALLINT",
+            .cast_i32 => "INTEGER",
+            .cast_i64 => "BIGINT",
+            .cast_double => "DOUBLE",
+            .cast_dec => "DECIMAL",
+            else => null,
+        };
+    }
 };
 
 /// The string tests `Func.str_test` stands for.
@@ -644,6 +673,45 @@ pub const Temporal = enum {
     }
 };
 
+/// The arguments of a call that a function doesn't take, as far as they lead to something better to write.
+pub const Unfit = struct {
+    n: usize = 0,
+    interval: bool = false,
+    uuid: bool = false,
+    /// Whether the query writes the first one, or a later one, as a text.
+    first_text: bool = false,
+    later_text: bool = false,
+
+    pub fn add(a: *Unfit, is: Comparand, constant_text: bool) void {
+        if (is == .interval) a.interval = true;
+        if (is == .uuid) a.uuid = true;
+        if (constant_text and a.n == 0) a.first_text = true;
+        if (constant_text and a.n > 0) a.later_text = true;
+        a.n += 1;
+    }
+
+    /// What to write instead. Empty if nobody knows.
+    pub fn hint(a: Unfit, func: Func) []const u8 {
+        const untyped = "a constant time is typed: write DATE '2024-01-01' or\n" ++
+            "  TIMESTAMP '2024-01-01 10:00:00', not the bare text";
+        if (a.interval) return Comparand.interval_hint;
+        if (a.uuid) return switch (func) {
+            .coalesce, .least, .greatest => "UUID does not mix with another type; use CAST(u AS VARCHAR)",
+            else => "does not take UUID; use CAST(u AS VARCHAR)",
+        };
+        return switch (func) {
+            .cast_date, .cast_timestamp => if (a.n == 1 and a.first_text)
+                "the text is not a valid date or timestamp (YYYY-MM-DD [HH:MM:SS])"
+            else
+                "only a DATE, a TIMESTAMP or a constant text casts to DATE or TIMESTAMP",
+            // The part comes first and the times after it; the other functions take the time first.
+            .date_diff, .date_trunc, .date_part => if (a.later_text) untyped else "",
+            .strftime, .epoch, .epoch_ms, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .date_name, .last_day => if (a.first_text) untyped else "",
+            else => "",
+        };
+    }
+};
+
 /// What a value is to a comparison. Numbers compare with numbers, text with text, and a date or time only with one of
 /// its own type and unit: zpq converts neither, and DuckDB refuses a number beside it.
 pub const Comparand = enum {
@@ -670,6 +738,29 @@ pub const Comparand = enum {
         "  and a TIME with its text (`t > '12:00:00'`); epoch_us(ts) is a TIMESTAMP as a number";
 
     pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+
+    const date_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
+        "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";
+    const time_hint = "a TIME takes no arithmetic; compare it with its text (`t > '12:00:00'`)";
+
+    /// What to write instead of `l op r`, which have no such operator. Empty if nobody knows.
+    pub fn arithmetic(op: Op, l: Comparand, r: Comparand) []const u8 {
+        if (l == .interval or r == .interval) return interval_hint;
+        if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
+        if (l.isTimeOfDay() or r.isTimeOfDay()) return time_hint;
+        if (l.isTime() and r.isTime() and op == .sub) return if (l == .date or r == .date)
+            "DuckDB gives an INTERVAL, which zpq does not compute; cast both to\n" ++
+                "  DATE for whole days, or use date_diff('unit', start, end)"
+        else
+            "DuckDB gives an INTERVAL, which zpq does not compute; use\n" ++
+                "  date_diff('unit', start, end)";
+        return if (l.isTime() or r.isTime()) date_hint else "";
+    }
+
+    /// The same for `-x`.
+    pub fn negation(x: Comparand) []const u8 {
+        return if (x == .interval) interval_hint else if (x.isTimeOfDay()) time_hint else if (x.isTime()) date_hint else "";
+    }
 
     pub fn ofMeaning(m: types.Meaning) Comparand {
         return switch (m) {

@@ -483,7 +483,7 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resol
         .plus => |inner| blk: {
             var cur = inner.*;
             while (cur == .plus) cur = cur.plus.*;
-            break :blk bindPlus(try bindSyntaxAtWith(arena, cur, resolver, rules, diag, depth));
+            break :blk bindPlus(file, diag, try bindSyntaxAtWith(arena, cur, resolver, rules, diag, depth));
         },
         // `.neg` is the binder's own form of unary negation (`bindNegate`), not an operator a frontend writes; a plan that
         // carries it as a binary one is refused here, whichever wire version brought it.
@@ -594,7 +594,7 @@ fn noteAggError(err: Error, diag: ?*Diag, file: ?*const schema.FileMetaData, fun
             appendType(&d.what, file, s);
         }
         d.what.append(")");
-        d.hint = interval_hint;
+        d.hint = ast.Comparand.interval_hint;
         return error.TypeMismatch;
     }
     if (err == error.UnsupportedAggType and arg != null and (arg.?.isInt96() or
@@ -799,7 +799,7 @@ fn parseFactor(comptime bound: bool, arena: std.mem.Allocator, lex: *Lexer, file
             if (lex.depth > MAX_EXPR_DEPTH) return error.ExpressionTooDeep;
             const inner = try parseFactor(bound, arena, lex, file);
             lex.depth -= 1;
-            return if (bound) bindPlus(inner) else plusNode(arena, inner);
+            return if (bound) bindPlus(file, lex.diag, inner) else plusNode(arena, inner);
         },
         .number_int => return if (bound) bindNumber(tk.text, false) else .{ .number = .{ .token = tk.text, .floating = false } },
         .number_float => return if (bound) bindNumber(tk.text, true) else .{ .number = .{ .token = tk.text, .floating = true } },
@@ -1495,30 +1495,21 @@ fn bindBinop(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, diag: 
         if (err != error.TypeMismatch) return err;
         const d = noteMismatch(diag) orelse return err;
         appendType(&d.what, file, l);
-        d.what.append(switch (op) {
-            .add => " + ",
-            .sub => " - ",
-            .mul => " * ",
-            .div => " / ",
-            .intdiv => " // ",
-            .mod => " % ",
-            .concat => " || ",
-            .neg => " - ",
-        });
+        for ([_][]const u8{ " ", op.text(), " " }) |part| d.what.append(part);
         appendType(&d.what, file, r);
-        d.hint = binopHint(op, l, r);
+        d.hint = ast.Comparand.arithmetic(op, .of(l), .of(r));
         return err;
     };
 }
 
 /// DuckDB's unary `+` is the number itself, and no function of a string, a date or a timestamp.
-fn bindPlus(inner: ast.Expr) Error!ast.Expr {
-    if (inner.temporal() != null or inner.isBoolean()) return error.TypeMismatch;
+fn bindPlus(file: ?*const schema.FileMetaData, diag: ?*Diag, inner: ast.Expr) Error!ast.Expr {
+    if (inner.temporal() != null or inner.isBoolean()) return noteSign(diag, file, "+", inner);
     switch (inner) {
-        .literal => |lit| if (lit == .str) return error.TypeMismatch,
+        .literal => |lit| if (lit == .str) return noteSign(diag, file, "+", inner),
         else => {
             try rejectUnsigned64Operand(inner);
-            if ((ast.Type.promote(.i64, inner.typeOf()) orelse return error.TypeMismatch) == .str) return error.TypeMismatch;
+            if ((ast.Type.promote(.i64, inner.typeOf()) orelse .str) == .str) return noteSign(diag, file, "+", inner);
         },
     }
     return inner;
@@ -1527,20 +1518,17 @@ fn bindPlus(inner: ast.Expr) Error!ast.Expr {
 /// `negateIn`, a type mismatch named in `diag`. DuckDB has no `-` of a DATE or TIMESTAMP, and zpq's would negate the
 /// stored integer.
 fn bindNegate(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, diag: ?*Diag, inner: ast.Expr) Error!ast.Expr {
-    const e = if (inner.temporal() != null) error.TypeMismatch else negateIn(arena, file, inner);
-    return e catch |err| {
-        if (err != error.TypeMismatch) return err;
-        const d = noteMismatch(diag) orelse return err;
-        d.what.set("-");
-        appendType(&d.what, file, inner);
-        d.hint = if (inner.isInterval())
-            interval_hint
-        else if (inner.temporal() != null and inner.temporal().?.isTimeOfDay())
-            time_hint
-        else
-            temporal_hint;
-        return err;
-    };
+    if (inner.temporal() != null) return noteSign(diag, file, "-", inner);
+    return negateIn(arena, file, inner) catch |err| if (err == error.TypeMismatch) noteSign(diag, file, "-", inner) else err;
+}
+
+/// A sign before a value of a type that has none.
+fn noteSign(diag: ?*Diag, file: ?*const schema.FileMetaData, sign: []const u8, inner: ast.Expr) error{TypeMismatch} {
+    const d = noteMismatch(diag) orelse return error.TypeMismatch;
+    d.what.set(sign);
+    appendType(&d.what, file, inner);
+    d.hint = ast.Comparand.negation(.of(inner));
+    return error.TypeMismatch;
 }
 
 /// The type mismatch `diag` names, set up empty; null without a `diag` or when it already describes the query's first
@@ -1560,20 +1548,7 @@ pub fn noteCall(err: Error, diag: ?*Diag, file: ?*const schema.FileMetaData, nam
             if (a.isInt96()) break true;
         } else false)) return err;
     const d = noteMismatch(diag) orelse return err;
-    const cast_target: ?[]const u8 = switch (func) {
-        .cast_date => "DATE",
-        .cast_timestamp => "TIMESTAMP",
-        .cast_bool => "BOOLEAN",
-        .cast_text => "VARCHAR",
-        .cast_i8 => "TINYINT",
-        .cast_i16 => "SMALLINT",
-        .cast_i32 => "INTEGER",
-        .cast_i64 => "BIGINT",
-        .cast_double => "DOUBLE",
-        .cast_dec => "DECIMAL",
-        else => null,
-    };
-    if (cast_target) |target| {
+    if (func.castTarget()) |target| {
         d.what.append(if (isTryCast(name)) "TRY_CAST(" else "CAST(");
         if (args.len > 0) appendType(&d.what, file, args[0].*);
         d.what.append(" AS ");
@@ -1588,7 +1563,9 @@ pub fn noteCall(err: Error, diag: ?*Diag, file: ?*const schema.FileMetaData, nam
         }
         d.what.append(")");
     }
-    d.hint = if (err == error.UnsupportedDatePart) "unsupported date part" else callHint(func, args);
+    var unfit: ast.Unfit = .{};
+    for (args) |a| unfit.add(.of(a.*), isStrLiteral(a.*));
+    d.hint = if (err == error.UnsupportedDatePart) "unsupported date part" else unfit.hint(func);
     return err;
 }
 
@@ -1640,55 +1617,6 @@ fn appendType(t: *diag_mod.Text, file: ?*const schema.FileMetaData, e: ast.Expr)
             .u32 => "UINTEGER",
             .u64 => "UBIGINT",
         }),
-    }
-}
-
-const temporal_hint = "a DATE takes only - DATE (whole days) and + or - an integer; a\n" ++
-    "  TIMESTAMP takes no arithmetic: use date_diff, date_trunc or date_part";
-
-const time_hint = "a TIME takes no arithmetic; compare it with its text (`t > '12:00:00'`)";
-
-const interval_hint = ast.Comparand.interval_hint;
-
-fn binopHint(op: ast.Op, l: ast.Expr, r: ast.Expr) []const u8 {
-    if (l.isInterval() or r.isInterval()) return interval_hint;
-    if (op == .concat) return "|| joins text; cast the other side with CAST(x AS VARCHAR)";
-    const lt = l.temporal();
-    const rt = r.temporal();
-    for ([_]?ast.Temporal{ lt, rt }) |t| if (t != null and t.?.isTimeOfDay()) return time_hint;
-    if (lt != null and rt != null and op == .sub) return if (lt == .date or rt == .date)
-        "DuckDB gives an INTERVAL, which zpq does not compute; cast both to\n" ++
-            "  DATE for whole days, or use date_diff('unit', start, end)"
-    else
-        "DuckDB gives an INTERVAL, which zpq does not compute; use\n" ++
-            "  date_diff('unit', start, end)";
-    if (lt != null or rt != null) return temporal_hint;
-    return "";
-}
-
-const untyped_time_hint = "a constant time is typed: write DATE '2024-01-01' or\n" ++
-    "  TIMESTAMP '2024-01-01 10:00:00', not the bare text";
-
-fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
-    for (args) |a| if (a.isInterval()) return interval_hint;
-    for (args) |a| if (a.isUuid()) return switch (func) {
-        .coalesce, .least, .greatest => "UUID does not mix with another type; use CAST(u AS VARCHAR)",
-        else => "does not take UUID; use CAST(u AS VARCHAR)",
-    };
-    switch (func) {
-        .cast_date, .cast_timestamp => if (args.len == 1 and isStrLiteral(args[0].*))
-            return "the text is not a valid date or timestamp (YYYY-MM-DD [HH:MM:SS])"
-        else
-            return "only a DATE, a TIMESTAMP or a constant text casts to DATE or TIMESTAMP",
-        // The part comes first and the times after it; the other functions take the time first.
-        .date_diff, .date_trunc, .date_part => {
-            for (args[@min(1, args.len)..]) |a| if (isStrLiteral(a.*)) return untyped_time_hint;
-            return "";
-        },
-        .strftime, .epoch, .epoch_ms, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .date_name, .last_day => {
-            return if (args.len > 0 and isStrLiteral(args[0].*)) untyped_time_hint else "";
-        },
-        else => return "",
     }
 }
 
@@ -2584,7 +2512,7 @@ pub fn bindCase(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, dia
         if (v.isInterval()) {
             if (noteMismatch(diag)) |d| {
                 d.what.append("CASE with INTERVAL");
-                d.hint = interval_hint;
+                d.hint = ast.Comparand.interval_hint;
             }
             return error.TypeMismatch;
         }

@@ -361,7 +361,7 @@ const QueryOptions = struct {
             return error.BadArgs;
         };
         if (!self.explain and self.outputFormat() != .parquet and zpq.core.remote_url.isRemoteUrl(output)) {
-            diagnosticPrint("zpq query: text output does not support remote destinations\n", .{});
+            diagnosticPrint("zpq query: only Parquet can be written to a remote destination\n", .{});
             return error.BadArgs;
         }
     }

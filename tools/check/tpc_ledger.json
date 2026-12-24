@@ -1008,10 +1008,10 @@
       "n": 51,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "order": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two"
+      "j1": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
+      "j16": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
+      "mem": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
+      "order": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
     },
     {
       "suite": "ds",
@@ -1598,9 +1598,9 @@
       "n": 97,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "j16": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two",
-      "mem": "refused:a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two"
+      "j1": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
+      "j16": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
+      "mem": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
     },
     {
       "suite": "ds",

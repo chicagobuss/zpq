@@ -441,7 +441,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             .{diag.input orelse "S3"},
         ),
         error.UnsupportedJoin => diagnosticPrint(
-            "zpq query: a join is a tree of N:1 tables, each joined by one key to the largest or to a table joined to it (comma, INNER or LEFT JOIN ... ON, or a two-table RIGHT JOIN ... ON), or [NOT] IN (SELECT ...)\n",
+            "zpq query: FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING\n",
             .{},
         ),
         error.JoinTooManyTables => diagnosticPrint(

@@ -566,7 +566,7 @@ const Group = struct {
             if (s.plan.keys.len > 0 or s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
             for (s.plan.counts, 0..) |slot, which|
                 try w.own.addCounted(which, 0, input.rows, if (slot) |i| input.columns[i] else null);
-            mark(.group_by_times, input.rows);
+            mark(.group_by_times, std.math.lossyCast(usize, input.rows));
             return .{};
         }
 

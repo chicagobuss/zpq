@@ -188,7 +188,7 @@ pub fn describeMany(
         const like: ?*const schema.FileMetaData = if (i > 0 and files[i - 1].meta != null) &metas[i - 1] else null;
         const place: ?Endings.Kept = if (endings) |all| .{ .endings = all, .ending = &places[i] } else null;
         if (cloud != null) {
-            const end = (ahead.take(i) catch |err| return switch (err) {
+            var end = (ahead.take(i) catch |err| return switch (err) {
                 error.TooSmall, error.BadMagic, error.BadMetadata, error.FooterTooLarge => footer.invalid(diag, path, err),
                 else => err,
             }).?;
@@ -196,6 +196,9 @@ pub fn describeMany(
             versions[i] = try arena.dupe(u8, end.version);
             // A local file's version is what the file system says of it.
             if (store.isRemote(path) and !store.isExact(end.version)) exact = false;
+            // What came before the footer is kept for as long as nobody needs the memory, and reading the footer may.
+            if (endings) |all| all.keep(&places[i], end.bytes, end.start, end.footerAt());
+            end.trim();
             meta.* = footer.schemaOf(arena, end.footer(), like) catch |err| return footer.invalid(diag, path, err);
             kept.* = .{
                 .meta = meta,
@@ -204,7 +207,6 @@ pub fn describeMany(
                 .kept = place,
                 .address = all_addrs.items[i],
             };
-            if (endings) |all| all.keep(&places[i], end.bytes, end.start, end.footerAt());
             continue;
         }
         const file = warm.map(path) catch |err|

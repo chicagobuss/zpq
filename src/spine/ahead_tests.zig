@@ -104,6 +104,22 @@ const World = struct {
     }
 };
 
+/// The file `bytes` with a gap of `gap` bytes before its footer, and a footer that has `more` bytes in addition.
+fn stretched(a: std.mem.Allocator, bytes: []const u8, gap: usize, more: usize) ![]const u8 {
+    var meta = try metadata.open(a, bytes);
+    const name = try a.alloc(u8, more);
+    @memset(name, 'x');
+    meta.created_by = name;
+    var out: thrift.Writer = .init(a);
+    try meta.write(&out);
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(out.bytes().len), .little);
+    const data = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
+    const zeros = try a.alloc(u8, gap);
+    @memset(zeros, 0);
+    return std.mem.concat(a, u8, &.{ data, zeros, out.bytes(), &len, "PAR1" });
+}
+
 const Case = struct { []const u8, []const u8 };
 const cases = [_]Case{
     .{ "SELECT count(*) AS n", "" },
@@ -227,16 +243,7 @@ test "ahead: what is kept of the files never costs a query its memory" {
     const bytes = try fs.readFile(a, small);
     for (0..12) |_| try w.add(bytes);
     // The last footer is a large one, and comes when the others are here.
-    var meta = try metadata.open(a, bytes);
-    const name = try a.alloc(u8, 300 << 10);
-    @memset(name, 'x');
-    meta.created_by = name;
-    var out: thrift.Writer = .init(a);
-    try meta.write(&out);
-    var len: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len, @intCast(out.bytes().len), .little);
-    const data = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
-    try w.add(try std.mem.concat(a, u8, &.{ data, out.bytes(), &len, "PAR1" }));
+    try w.add(try stretched(a, bytes, 0, 300 << 10));
 
     const usual = .{ w.transport.room, w.transport.tail };
     var cache: MetaCache = undefined;
@@ -285,4 +292,54 @@ test "ahead: what is kept of the files never costs a query its memory" {
                 }
             }
         };
+}
+
+test "a footer of 600 KiB comes with one request, and what a listing says of a file asks for no more than it needs" {
+    var w: World = undefined;
+    try w.start();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    const bytes = try fs.readFile(a, small);
+    const usual = w.transport.tail;
+    const Ask = struct { of: []const u8, footer: usize = 0, tail: usize, requests: u32, bytes: ?u64 };
+    for (0..3) |_| try w.add(try stretched(a, bytes, 3 << 20, 0));
+    for ([_]Ask{
+        .{ .of = "*", .tail = usual, .requests = 3, .bytes = 3 * (64 << 10) },
+        .{ .of = "0001", .tail = usual, .requests = 1, .bytes = 1 << 20 },
+        // Now with a fourth file.
+        .{ .of = "0003", .footer = 600 << 10, .tail = usual, .requests = 1, .bytes = 1 << 20 },
+        .{ .of = "0003", .tail = 64 << 10, .requests = 2, .bytes = null },
+    }) |ask| {
+        if (ask.footer > 0) try w.add(try stretched(a, bytes, 1 << 20, ask.footer));
+        w.transport.tail = ask.tail;
+        const before = .{ w.server.gets, w.server.get_bytes };
+        var q: query.Query = undefined;
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM 's3://bkt/{s}.parquet'", .{ask.of});
+        try q.init(t.allocator, sql, .{}, &w.transport, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var to: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, to.sink());
+        errdefer std.debug.print("{s}, {d} at first\n", .{ ask.of, ask.tail });
+        try t.expectEqual(ask.requests, w.server.gets - before[0]);
+        if (ask.bytes) |n| try t.expectEqual(n, w.server.get_bytes - before[1]);
+    }
+}
+
+test "how much of a file's end comes at first" {
+    var env = [_:null]?[*:0]const u8{"ZPQ_S3_FOOTER_PROBE=100000"};
+    var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .empty };
+    const any = std.math.maxInt(usize);
+    for ([_][3]usize{
+        // How long the file is, how much there may be, and what is asked for.
+        .{ 10 << 20, any, 64 << 10 },
+        .{ 500 << 20, any, 500 << 10 },
+        .{ 2 << 30, any, 1 << 20 },
+        .{ 500 << 20, 120 << 10, 120 << 10 },
+        .{ 500 << 20, 0, 64 << 10 },
+    }) |case| try t.expectEqual(case[2], transport.first(case[0], case[1]));
+    try t.expectEqual(1 << 20, transport.first(null, any));
+    try t.expectEqual(120 << 10, transport.first(null, 120 << 10));
+    transport.env = .{ .block = .{ .slice = &env } };
+    for ([_]?usize{ null, 10 << 20, 2 << 30 }) |len| try t.expectEqual(100_000, transport.first(len, 0));
 }

@@ -454,12 +454,12 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
 
     // 1. Mirror remote_tests.zig: footer takes 1 HEAD + 1 GET and brings the last six row groups along, short tail
-    // takes 1 HEAD + 2 GETs, and an object smaller than t.tail comes whole with 0 data GETs after open.
+    // takes 1 HEAD + 2 GETs. The HEAD says that the object is small, so no more than 64 KiB is ever asked for at first.
     const Case = struct { tail: usize, open_heads: u32, open_gets: u32, all_gets: u32 };
     for ([_]Case{
         .{ .tail = 64 << 10, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 2 },
         .{ .tail = 100, .open_heads = 1, .open_gets = 2, .all_gets = 2 + 8 },
-        .{ .tail = 1 << 20, .open_heads = 1, .open_gets = 1, .all_gets = 1 },
+        .{ .tail = 1 << 20, .open_heads = 1, .open_gets = 1, .all_gets = 1 + 2 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -482,7 +482,7 @@ test "spine azure: tail read, small object kept whole (< t.tail), and empty blob
         try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
     }
 
-    // 2. Object strictly smaller than default Transport.tail (64 KiB): dict_index_ok.parquet (217 bytes).
+    // 2. Object strictly smaller than what is asked for at first (64 KiB or more): dict_index_ok.parquet (217 bytes).
     {
         const small_path = "ci/fixtures/parquet/dict_index_ok.parquet";
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -721,7 +721,7 @@ test "spine azure: az://, abfss://, https:// with SAS, * globs, shared connectio
     }
 
     // 2. SharedKey: az:// and abfss:// single + * glob share one connection and match S3 answers and GET counts
-    // (with +1 HEAD per opened file at default t.tail = 64 KiB).
+    // (with +1 HEAD per opened file at t.tail = 64 KiB).
     {
         var f: Fixture = undefined;
         try f.start();

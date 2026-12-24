@@ -34,6 +34,8 @@ pub const Ahead = struct {
     at_once: usize = 0,
     /// A file found no room. Nobody asks for more until that one is due.
     tight: bool = false,
+    /// How much of a file's end to ask for at most while nobody knows how long its footer is.
+    most: usize = std.math.maxInt(usize),
 
     pub const Wanted = struct {
         address: store.Address,
@@ -42,9 +44,13 @@ pub const Ahead = struct {
         /// Its bytes are here already.
         here: bool = false,
 
-        fn fetch(w: Wanted, t: *store.Transport, a: A) !store.End {
-            const known = w.known orelse return .fetch(t, a, w.address, null);
+        fn fetch(w: Wanted, t: *store.Transport, a: A, most: usize) !store.End {
+            const known = w.known orelse return .fetch(t, a, w.address, most, null);
             return .again(t, a, w.address, known.version, known.len, known.footer_len);
+        }
+        /// How much memory that takes for its bytes. What comes with an unknown length is copied once.
+        fn bytes(w: Wanted, t: *const store.Transport, most: usize) usize {
+            return if (w.known) |known| known.footer_len + 8 else 2 * t.first(w.address.len, most);
         }
     };
 
@@ -55,13 +61,20 @@ pub const Ahead = struct {
         h.transport = t;
         h.wanted = wanted;
         const kept = endings orelse return;
-        if (kept.most == 0) return;
         var n: usize = 0;
         for (wanted) |one| n += @intFromBool(!one.here);
         const budget = kept.charged.budget;
         // Together they may take a quarter of what is free. A request needs this much beside the bytes that it gets.
-        const each = 2 * h.transport.first() + (16 << 10);
-        const most = @min(n, h.transport.atOnce(), budget.available() / 4 / each);
+        const beside = 16 << 10;
+        const free = budget.available() / 4;
+        // Many files are read sooner with a little of each at once than with much of a few.
+        h.most = (free / @max(1, @min(n, t.atOnce())) -| beside) / 2;
+        if (kept.most == 0) return;
+        var each: usize = 0;
+        for (wanted) |one| if (!one.here) {
+            each = @max(each, one.bytes(t, h.most) + beside);
+        };
+        const most = @min(n, t.atOnce(), free / @max(1, each));
         if (n < 2 or most == 0) return;
         h.files = try h.brief.alloc(File, wanted.len);
         errdefer h.brief.free(h.files);
@@ -92,7 +105,7 @@ pub const Ahead = struct {
     pub fn take(h: *Ahead, i: usize) !?store.End {
         if (h.wanted[i].here) return null;
         if (h.endings != null) if (try h.arrived(i)) |end| return end;
-        return try h.wanted[i].fetch(h.transport, h.brief);
+        return try h.wanted[i].fetch(h.transport, h.brief, h.most);
     }
 
     /// Null if it has to be asked for now.
@@ -129,7 +142,7 @@ pub const Ahead = struct {
             };
             const at_once = h.at_once;
             h.lock.unlock(io);
-            const end = h.wanted[i].fetch(h.transport, h.charged.allocator());
+            const end = h.wanted[i].fetch(h.transport, h.charged.allocator(), h.most);
             h.lock.lockUncancelable(io);
             h.busy -= 1;
             h.files[i] = if (end) |got| .{ .here = got } else |err| switch (err) {

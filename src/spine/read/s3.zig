@@ -108,7 +108,7 @@ pub const Object = struct {
             if (std.mem.indexOfScalar(u8, key[prefix.len..], '/') != null or !std.mem.endsWith(u8, key, tail)) continue;
             if (key.len == 0 or key[key.len - 1] == '/') continue;
             const own = try std.fmt.allocPrint(a, "s3://{s}/{s}", .{ url.bucket, key });
-            try out.append(a, .{ .public = own, .open = own });
+            try out.append(a, .{ .public = own, .open = own, .len = std.math.cast(usize, entry.size) });
         }
         if (out.items.len == 0) return error.NoFiles;
         std.mem.sort(store.Address, out.items, {}, struct {

@@ -33,9 +33,10 @@ pub const Transport = struct {
     input_format: @import("snapshot.zig").InputFormat = .auto,
     /// Local CSV reader options (`--csv-*`).
     csv: @import("../../engine/csv_write.zig").Options = .{},
-    /// How much of an object's end to ask for at first. Nearly every footer fits in this, and a small object does as a
-    /// whole. A longer footer costs a second request.
-    tail: usize = 64 << 10,
+    /// How much of an object's end to ask for at first, if nothing is known about it. One request brings the footer of
+    /// most files up to a few GB, and a small object as a whole. A longer footer costs a second request, and that takes
+    /// longer than all of this.
+    tail: usize = 1 << 20,
     /// How much of the files' ends a query keeps at most while nobody needs the memory. With none, nothing is asked for
     /// ahead of time either.
     room: usize = Endings.usual,
@@ -53,6 +54,9 @@ pub const Transport = struct {
     /// What records the query that asks, if anything does. The query sets it, and it holds only until that query ends:
     /// queries that share a `Transport` run one after another.
     profiler: ?*profile.Profiler = null,
+
+    /// So much of an object's end is hardly slower to come than one byte of it.
+    const little = 64 << 10;
 
     const Refusal = struct { err: anyerror, failure: S3Failure };
 
@@ -137,9 +141,13 @@ pub const Transport = struct {
         return t.asked(at_once) != null;
     }
 
-    /// How much of an object's end to ask for at first.
-    pub fn first(t: *const Transport) usize {
-        return @max(8, t.asked(probe) orelse t.tail);
+    /// How much of the end of an object of `len` bytes to ask for at first, if the environment doesn't say. A footer
+    /// that is more than a thousandth of its file is nearly always a short one. Never more than `most`, unless that is
+    /// less than `little`.
+    pub fn first(t: *const Transport, len: ?usize, most: usize) usize {
+        if (t.asked(probe)) |n| return @max(8, n);
+        const least = @min(little, t.tail);
+        return std.math.clamp(if (len) |n| n / 1024 else t.tail, least, std.math.clamp(most, least, t.tail));
     }
 
     /// How many bytes to hold of files that are fetched and decoded, if the environment says so.
@@ -173,6 +181,8 @@ pub const Transport = struct {
 pub const Address = struct {
     public: []const u8,
     open: []const u8,
+    /// How long a listing says it is. It may have been replaced since, so this is good only to choose what to ask for.
+    len: ?usize = null,
 
     pub fn of(path: []const u8) Address {
         return .{ .public = publicName(path), .open = path };
@@ -181,7 +191,8 @@ pub const Address = struct {
     pub fn dupe(own: Address, a: A) !Address {
         const open = try a.dupe(u8, own.open);
         const same = own.public.ptr == own.open.ptr;
-        return .{ .public = if (same) open[0..own.public.len] else try a.dupe(u8, own.public), .open = open };
+        const public = if (same) open[0..own.public.len] else try a.dupe(u8, own.public);
+        return .{ .public = public, .open = open, .len = own.len };
     }
 
     pub fn format(self: Address, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -313,10 +324,10 @@ pub const End = struct {
     start: usize,
     footer_len: usize,
 
-    /// Ask for the last `t.tail` bytes of an object, and for the rest of its footer if that is longer. With `expected`,
-    /// any other version is SourceChanged, from the first request on. Without, what an earlier query read will do if
-    /// the object is still the same.
-    pub fn fetch(t: *Transport, a: A, addr: Address, expected: ?[]const u8) !End {
+    /// Ask for the last bytes of an object, as many as `Transport.first` says with `most`, and for the rest of its
+    /// footer if that is longer. With `expected`, any other version is SourceChanged, from the first request on.
+    /// Without, what an earlier query read will do if the object is still the same.
+    pub fn fetch(t: *Transport, a: A, addr: Address, most: usize, expected: ?[]const u8) !End {
         const store: Store = try .open(t, addr);
         var arena: std.heap.ArenaAllocator = .init(a);
         defer arena.deinit();
@@ -325,7 +336,7 @@ pub const End = struct {
         const cache = if (store == .disk) null else t.known;
         const memory: ?Memory = if (cache) |known| try .of(known, t.io, names.allocator(), store) else null;
         const before = if (expected != null) null else if (memory) |m| try m.recall(a) else null;
-        const last = t.first();
+        const last = t.first(addr.len, most);
         const part = if (before) |end| changed: {
             errdefer end.deinit();
             const now = switch (store) {
@@ -384,6 +395,22 @@ pub const End = struct {
         e.a.free(e.block);
     }
 
+    /// Give back what came before the footer, if there is memory to do so.
+    pub fn trim(e: *End) void {
+        const from = e.footerAt();
+        if (from == e.start) return;
+        const block = std.mem.concat(e.a, u8, &.{ e.version, e.bytes[from - e.start ..] }) catch return;
+        e.deinit();
+        e.* = .{
+            .a = e.a,
+            .block = block,
+            .version = block[0..e.version.len],
+            .bytes = block[e.version.len..],
+            .start = from,
+            .footer_len = e.footer_len,
+        };
+    }
+
     /// Where in the object the footer begins.
     pub fn footerAt(e: End) usize {
         return e.len() - 8 - e.footer_len;
@@ -440,7 +467,9 @@ const Memory = struct {
     /// for other bytes too: that nothing changed would say nothing.
     fn remember(m: Memory, end: End) void {
         if (end.start == 0 or !isExact(end.version)) return m.cache.invalidate(m.io, m.scope, m.key);
-        m.cache.put(m.io, m.scope, m.key, end.version, end.len(), end.start, end.bytes) catch {};
+        // The footer, and before it only what is little: all objects share the room.
+        const from = @max(end.start, @min(end.footerAt(), end.len() -| Transport.little));
+        m.cache.put(m.io, m.scope, m.key, end.version, end.len(), from, end.bytes[from - end.start ..]) catch {};
     }
 };
 

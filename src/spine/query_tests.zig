@@ -322,6 +322,7 @@ test "spine query: nor into another version of an object" {
     };
     var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
     defer transport.deinit();
+    transport.tail = 8; // or all of the object comes with its footer, and nothing is asked for again
     var want: [4000]i64 = undefined;
     for (&want, 0..) |*row, n| row.* = @intCast(16 * (n % 500) + 2 * (n / 500));
     var world: World = .{ .path = "s3://bkt/obj", .old = bytes, .new = bytes[1..], .server = &server };

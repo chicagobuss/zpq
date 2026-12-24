@@ -170,7 +170,7 @@ pub const Object = struct {
             .total = 0,
             .version = head.version,
         };
-        const take = @min(n, head.len);
+        const take = @min(o.transport.first(head.len, n), head.len);
         const span_into = if (into) |buf| blk: {
             if (buf.len < take) return error.BadRange;
             break :blk buf[0..take];

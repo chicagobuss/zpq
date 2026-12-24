@@ -11,6 +11,7 @@ pub fn doing(op: c.Step.Op) []const u8 {
         .rows => "working out expressions",
         .group => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
         .regroup => |plan| if (plan.keys.len == 0) "aggregating" else "grouping",
+        .cells => "grouping",
         .keys, .build => "making the table of a join",
         .probe => "joining",
         .sort => "sorting",
@@ -131,7 +132,19 @@ pub const Explain = struct {
         const others = for (p.attempts, 0..) |one, i| {
             if (one.budget.fixed) break i;
         } else unreachable;
-        return if (p.attempts[n].phases.len == p.attempts[n - others].phases.len) n - others else null;
+        for (p.attempts[0..others], 0..) |one, i| if (alike(one, p.attempts[n])) return i;
+        return null;
+    }
+
+    /// Whether two attempts have the same kinds of steps to end their phases with.
+    fn alike(one: c.Attempt, other: c.Attempt) bool {
+        if (one.phases.len != other.phases.len) return false;
+        return for (one.phases, other.phases) |phase, same| {
+            const x = one.steps[phase.into.index()].op;
+            const y = other.steps[same.into.index()].op;
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) break false;
+            if (x == .group and std.meta.activeTag(x.group.loop) != std.meta.activeTag(y.group.loop)) break false;
+        } else true;
     }
 
     fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.StepId, from: bool) !void {
@@ -191,8 +204,17 @@ pub const Explain = struct {
                     }
                     try e.out.writeAll(switch (g.order) {
                         .appearance => "",
+                        .kept => ", in the order they are made",
                         .told => ", in any order and with their places",
                         .any => ", in any order",
+                    });
+                    if (g.few != null) try e.out.writeAll(", as long as they are few");
+                    if (g.only) |only| try e.out.print(", only what can be of the {d} largest by [{d}]{s}", .{
+                        only.wanted, only.cells.step.index(),
+                        switch (only.ties) {
+                            .open => "",
+                            .by_position => ", and of equal ones the first",
+                        },
                     });
                     if (g.enough) |enough| {
                         for (enough.keys, 0..) |key, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "; ", e.text(g.keys[key]) });
@@ -209,6 +231,13 @@ pub const Explain = struct {
                     try e.list(plan.keys);
                     try e.out.writeAll(" there are");
                     if (plan.span) |span| try e.out.print(", a bit for each from {d} to {d}", .{ span.lo, span.hi });
+                },
+                .cells => |plan| {
+                    try e.out.writeAll(switch (plan.how) {
+                        .in_cells => "about how many rows there are of each ",
+                        .written => "how many rows there are of each ",
+                    });
+                    try e.list(plan.keys);
                 },
                 .build => |build| {
                     try e.out.writeAll("table of ");

@@ -6,6 +6,7 @@ const c = @import("contract.zig");
 const Settings = @import("choose.zig").Settings;
 const Diag = @import("../core/diag.zig").Diag;
 const drive = @import("drive.zig");
+const fs = @import("../local_fs.zig");
 const jsonl = @import("output/jsonl.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
@@ -20,21 +21,24 @@ const fields: c.Schema = &.{
     .{ .name = "name", .meaning = .text },
     .{ .name = "few", .meaning = .text, .nullable = true },
     .{ .name = "x", .meaning = c.Meaning.float64 },
+    .{ .name = "near", .meaning = .{ .int = .{} } },
 };
 const rows_in_all = 12_000;
 const rows_per_group = 3_000;
 
 /// One of eight rows has a name of its own, and all others have the same. With many more of their own the writer would
-/// store no dictionary, which the quick way needs.
+/// store no dictionary, which the quick way needs. `near` is there twice in each hundred rows, and otherwise once.
 fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
     const ids = try a.alloc(i64, rows_in_all);
     const names = try a.alloc(c.Text, rows_in_all);
     const few = try a.alloc(c.Text, rows_in_all);
     const xs = try a.alloc(f64, rows_in_all);
+    const nears = try a.alloc(i64, rows_in_all);
     const valid = try a.alloc(u64, (rows_in_all + 63) / 64);
     @memset(valid, 0);
-    for (ids, names, few, xs, 0..) |*id, *name, *one, *x, i| {
+    for (ids, nears, names, few, xs, 0..) |*id, *near, *name, *one, *x, i| {
         id.* = @intCast(i);
+        near.* = @intCast(if (i % 100 == 99) i - 1 else i);
         name.* = if (i % 8 != 0) "the hot one" else try std.fmt.allocPrint(a, "a name of its own: {d}", .{i});
         one.* = ([_]c.Text{ "red", "green", "blue", "" })[i % 4];
         x.* = @as(f64, @floatFromInt((i * 7919) % 1000)) / 8;
@@ -54,6 +58,7 @@ fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir) !void {
             .{ .data = .{ .bytes = names } },
             .{ .valid = valid, .data = .{ .bytes = few } },
             .{ .data = .{ .double = xs } },
+            .{ .data = .{ .int = nears } },
         } } });
     }
     try sink.commit(sink.ctx);
@@ -81,6 +86,7 @@ const queries = [_][]const u8{
     "SELECT b.few, count(*) AS n FROM '{s}' a JOIN '{s}' b ON a.name = b.name WHERE a.id < 30 GROUP BY b.few",
     twice,
     beside,
+    nearly,
 };
 /// It takes less to read this table again than to keep it,
 const twice = "WITH w AS (SELECT id, name FROM '{s}' WHERE x > 20) " ++
@@ -90,6 +96,10 @@ const beside = "WITH w AS (SELECT id FROM '{long}' WHERE name <> '') " ++
     "SELECT id, count(*) AS n FROM (SELECT id FROM w UNION ALL SELECT id FROM w) AS u GROUP BY id";
 /// One name is certain to win, so this needs far fewer groups than there are names.
 const hot = "SELECT name, count(*) AS n FROM '{s}' GROUP BY name ORDER BY n DESC LIMIT 1";
+/// Nearly each row is a group, and the wanted ones have two. They are found by counting rows in cells first, where the
+/// filter and what else is asked of the groups change nothing.
+const nearly = "SELECT near, count(*) AS n, min(x) AS m FROM '{s}' WHERE id % 7 < 6 " ++
+    "GROUP BY near ORDER BY n DESC LIMIT 10 OFFSET 3";
 /// Each row is a group.
 const own = "SELECT id, name, min(few) AS m, sum(x) AS s FROM '{s}' GROUP BY id, name ORDER BY s, id LIMIT 5";
 
@@ -113,7 +123,7 @@ fn writeLong(a: std.mem.Allocator, dir: std.Io.Dir) !void {
 }
 
 /// How a plan ends.
-const Ran = struct { peak: usize, text: anyerror![]const u8, stopped: ?c.Stopped };
+pub const Ran = struct { peak: usize, text: anyerror![]const u8, stopped: ?c.Stopped };
 
 /// `held`: what counts towards the limit beside the attempts.
 fn whole(a: std.mem.Allocator, q: *const query.Query, plan: *const c.Plan, held: usize) Ran {
@@ -126,14 +136,14 @@ fn whole(a: std.mem.Allocator, q: *const query.Query, plan: *const c.Plan, held:
 }
 
 /// The same if one of its attempts is all there is.
-fn alone(a: std.mem.Allocator, q: *const query.Query, n: usize, limit: usize) Ran {
+pub fn alone(a: std.mem.Allocator, q: *const query.Query, n: usize, limit: usize) Ran {
     var attempts = [_]c.Attempt{q.plan.attempts[n]};
     attempts[0].edges = &.{};
     attempts[0].budget.peak = limit;
     return whole(a, q, &.{ .bound = q.plan.bound, .attempts = &attempts }, 0);
 }
 
-fn answer(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8 {
+pub fn answer(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8 {
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, settings, null, null);
     defer q.deinit();
@@ -307,8 +317,9 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
     defer tmp.cleanup();
     for (queries, try prepare(arena.allocator(), &tmp)) |form, sql| {
         errdefer std.debug.print("in {s}\n", .{form});
-        // By attempt: what it needs, with whatever settings the plan was made.
+        // By attempt: what it needs, with whatever settings the plan was made. The usual one is the last.
         var needs: [4]?usize = @splat(null);
+        var usual: usize = 0;
         var held: ?usize = null;
         for ([_]Settings{
             .{ .workers = 1, .memory = 2 << 20 },
@@ -320,14 +331,16 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
             defer q.deinit();
             if (held) |before| try t.expectEqual(before, q.held.used.load(.monotonic));
             held = q.held.used.load(.monotonic);
-            const first = for (q.plan.attempts, 0..) |attempt, n| {
+            const all_of_them = q.plan.attempts;
+            const fixed = for (all_of_them, 0..) |attempt, n| {
                 if (attempt.budget.fixed) break n;
             } else unreachable;
-            for (first..q.plan.attempts.len, needs[0 .. q.plan.attempts.len - first]) |n, *need| {
+            usual = all_of_them.len - fixed - 1;
+            for (fixed..all_of_them.len, needs[0 .. usual + 1]) |n, *need| {
                 var scratch: std.heap.ArenaAllocator = .init(t.allocator);
                 defer scratch.deinit();
                 const a = scratch.allocator();
-                try t.expect(q.plan.attempts[n].budget.fixed);
+                try t.expect(all_of_them[n].budget.fixed);
                 const all = alone(a, &q, n, none);
                 const want = all.text catch |err| {
                     try t.expectEqual(error.NotProven, err);
@@ -347,7 +360,8 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
             }
         }
         // Without the quick way's own fixed attempt a limit that is enough for that alone would be so only by luck.
-        if (form.ptr == hot.ptr) try t.expect(needs[0] != null and needs[1] != null);
+        if (form.ptr == hot.ptr or form.ptr == nearly.ptr) try t.expect(needs[0] != null and needs[usual] != null);
+        if (form.ptr == nearly.ptr) try t.expect(needs[0].? < needs[usual].? / 2);
         // Of a table that is kept, or else read again, each way takes less for one of these two.
         if (form.ptr == twice.ptr) try t.expect(needs[0].? > needs[1].?);
         if (form.ptr == beside.ptr) try t.expect(needs[0].? < needs[1].?);
@@ -603,4 +617,97 @@ test "spine limits: first_tile LIMIT handles small first row group, pruned prefi
         defer r.close();
         try t.expectEqual(@as(?c.Reader.Promising, .{ .segments = 2 }), r.promising);
     }
+}
+
+/// Opens files as a query does, but before the second time another one has taken this one's place.
+const Swapped = struct {
+    var opened: usize = 0;
+    var from: []const u8 = undefined;
+    var to: []const u8 = undefined;
+
+    fn open(
+        transport: ?*anyopaque,
+        lease: c.Lease,
+        source: c.Source,
+        plan: c.ReadPlan,
+        workers: usize,
+        cuts: []const c.Cut,
+        evaluator: c.Evaluator,
+        lent: c.Lent,
+    ) !c.Reader {
+        opened += 1;
+        if (opened == 2) try fs.rename(from, to);
+        return read.open(transport, lease, source, plan, workers, cuts, evaluator, lent);
+    }
+};
+
+test "spine limits: an attempt that reads a file twice doesn't take another one for it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ hot, nearly }) |form| {
+        errdefer std.debug.print("in {s}\n", .{form});
+        try writeFile(a, tmp.dir);
+        Swapped.to = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+        Swapped.from = try std.fs.path.join(a, &.{ tmp.path, "y.parquet" });
+        // It holds the same, but nobody can know that.
+        const bytes = try tmp.dir.readFileAlloc(t.io, "x.parquet", a, .unlimited);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "y.parquet", .data = bytes });
+        const sql = try std.mem.replaceOwned(u8, a, form, "{s}", Swapped.to);
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30 }, null, null);
+        defer q.deinit();
+        const n = for (q.plan.attempts, 0..) |attempt, n| {
+            if (attempt.budget.fixed) break n;
+        } else unreachable;
+        try t.expect((try alone(a, &q, n, none).text).len > 0);
+        var attempts = [_]c.Attempt{q.plan.attempts[n]};
+        attempts[0].edges = &.{};
+        const plan: c.Plan = .{ .bound = q.plan.bound, .attempts = &attempts };
+        var state: c.Run = .{ .plan = &plan };
+        var text: std.Io.Writer.Allocating = .init(a);
+        var sink: jsonl.Sink = .init(q.schema(), &text.writer, null);
+        Swapped.opened = 0;
+        const host: drive.Host = .{ .allocator = t.allocator, .open = Swapped.open, .start = work.start };
+        try t.expectError(error.SourceChanged, drive.run(host, &state, sink.sink()));
+        try t.expectEqual(2, Swapped.opened);
+        try t.expectEqualStrings("", text.written());
+    }
+}
+
+test "spine limits: rows that nobody can take back come from an attempt that needs no other" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    for (queries, try prepare(a, &tmp)) |form, sql| if (form.ptr == hot.ptr or form.ptr == nearly.ptr) {
+        errdefer std.debug.print("in {s}\n", .{form});
+        const need, const want = usual: {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30 }, null, null);
+            defer q.deinit();
+            const last = alone(a, &q, q.plan.attempts.len - 1, none);
+            break :usual .{ q.keeps() + last.peak, try last.text };
+        };
+        for ([_]usize{ 1, 8 }) |workers| for ([_]?usize{ need - 1, need, 2 * need, null }) |limit| {
+            errdefer std.debug.print("{?d} of {d} bytes, {d} workers\n", .{ limit, need, workers });
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .memory = limit, .all_workers = true }, null, null);
+            defer q.deinit();
+            var text: std.Io.Writer.Allocating = .init(a);
+            var lines: jsonl.Sink = .init(q.schema(), &text.writer, null);
+            var sink = lines.sink();
+            sink.mode = .irreversible;
+            if (limit == need - 1) {
+                try t.expectError(error.ExceededMemoryBudget, q.run(t.allocator, sink));
+                try t.expectEqualStrings("", text.written());
+            } else {
+                _ = try q.run(t.allocator, sink);
+                try t.expectEqualStrings(want, text.written());
+            }
+        };
+    };
 }

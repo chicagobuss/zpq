@@ -260,6 +260,9 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_settled,
             // Only a plan with a join leaves keys out. `enough_tests.zig` has some.
             .group_by_enough,
+            // Only a plan for the largest counts does. `cells_tests.zig` has some.
+            .group_leaves_out,
+            .cells_written,
             // Tiles this short never have so many values. `group_tests.zig` has some that do.
             .distinct_shared,
             // They take what an earlier step has made, and no tiles.

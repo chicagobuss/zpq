@@ -33,7 +33,7 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
                 },
             }
         },
-        .rows, .mergeable, .shares, .scalar => return error.UnsupportedPlan,
+        .rows, .mergeable, .shares, .cells, .scalar => return error.UnsupportedPlan,
     }
 }
 
@@ -65,7 +65,7 @@ pub fn workersFor(product: c.Product, schema: c.Schema) usize {
         },
         inline .groups, .shares => |groups| rows = groups.len,
         .mergeable => |groups| rows = groups.view.len,
-        .keys, .scalar => return 0,
+        .keys, .cells, .scalar => return 0,
     }
     var width: u64 = 0;
     for (schema) |field| width += field.lane().width();
@@ -79,7 +79,7 @@ fn segmentsOf(product: c.Product) usize {
         .groups => |groups| segmentsIn(groups),
         .mergeable => |groups| segmentsIn(groups.view),
         .shares => |shares| shares.segments,
-        .keys, .scalar => 0,
+        .keys, .cells, .scalar => 0,
     };
 }
 
@@ -133,7 +133,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
         .matches => |table| table.rows.tiles[n],
         .groups => |groups| try gatherSegment(groups, n, at, s.lease),
         .mergeable => |groups| try gatherSegment(groups.view, n, at, s.lease),
-        .shares, .keys, .scalar => unreachable,
+        .shares, .keys, .cells, .scalar => unreachable,
     };
     tile.first = 0;
     return .{ .offer = .{ .tile = tile } };

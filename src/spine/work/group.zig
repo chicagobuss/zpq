@@ -27,6 +27,7 @@ const rows = @import("rows.zig");
 const groups_of = @import("groups.zig");
 const group_coded = @import("group_coded.zig");
 const Codes = group_coded.Codes;
+const cells_of = @import("cells.zig");
 const Part = groups_of.Part;
 const mark = @import("../shapes.zig").mark;
 const Settled = @import("settled.zig").Settled;
@@ -185,6 +186,16 @@ fn startFrom(
             s.layout.onlyBy(enough.keys);
         }
     }
+    if (plan.only) |only| {
+        // Another loop would look up a key's group before it asks for its cell.
+        std.debug.assert(plan.loop == .general);
+        std.debug.assert(std.meta.eql(plan.totals[only.total], .{ .keep = .count })); // all rows, each once
+        std.debug.assert(only.ties == .open or plan.order != .any);
+        s.cells = try only.cells.from(step, products);
+        s.singles = only.ties == .by_position and s.cells.?.least == 2;
+        s.in_order = only.ties == .by_position;
+    }
+    s.in_order = s.in_order or plan.order == .kept;
     s.workers = try a.alloc(Group.Worker, workers);
     for (s.workers, 0..) |*w, n| w.* = .{
         .shared = s,
@@ -193,10 +204,14 @@ fn startFrom(
         .own = .init(a, &s.layout),
         .programs = .{ .evaluator = evaluator },
         .stage = if (finer == null) .sort else .regroup,
+        .singles = if (s.singles) plan.only.?.wanted else 0,
+    };
+    if (s.cells != null) for (s.workers) |*w| {
+        w.hasher = try .init(a, plan.keys.len);
     };
     // Groups that others are made of say to those where they begin.
     std.debug.assert(!plan.for_regroup or plan.order == .appearance);
-    s.layout.positions = plan.order != .any;
+    s.layout.positions = plan.order == .appearance or plan.order == .told;
     s.layout.least = lease.least;
     if (finer == null) {
         var programs: std.ArrayList(c.ProgramId) = .empty;
@@ -220,6 +235,8 @@ fn startFrom(
     if (waits) s.form = try .init(a, &s.layout, plan.totals);
     const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
     s.sizes = sizes orelse .of(s.form, lease.bytes, workers, s.parts.list.len, cache);
+    // The groups of several workers, or those of lists, are made in another order than their first rows came.
+    std.debug.assert(plan.order != .kept or workers == 1 and s.sizes.lists == null);
     if (workers > 1) {
         s.locks = try a.alloc(turns_of.Lock, s.parts.list.len);
         @memset(s.locks, .{});
@@ -322,7 +339,15 @@ const Group = struct {
     layout: groups_of.Layout,
     /// The keys that tell the groups apart, if not all are needed for that.
     by: ?[]const u32 = null,
+    /// Which rows can be of a group that is wanted, if not all are.
+    cells: ?c.Cells = null,
+    /// Whether the first rows that are the only ones of their keys settle what is missing.
+    singles: bool = false,
+    /// Whether it matters that each worker gets its rows in the order of their positions.
+    in_order: bool = false,
     workers: []Worker,
+    /// The rows that all workers have had, if the plan is only for few groups.
+    seen: std.atomic.Value(usize) = .init(0),
     /// The finished groups, a part for each share.
     parts: groups_of.Parts,
     /// By share. None with one worker.
@@ -394,19 +419,35 @@ const Group = struct {
         stage: Stage = .sort,
         /// Of the coded loop, until there are too many of them.
         codes: ?Codes = null,
+        /// The last row that has come, if their order matters.
+        last: ?c.Position = null,
+        /// How many more rows stay because they are the only ones of their keys, and the first of those.
+        singles: usize = 0,
+        /// With `Group.cells`, the hashes of keys that are texts.
+        hasher: cells_of.Hasher = .{ .a = undefined, .seen = &.{} },
 
-        pub fn tile(w: *Worker, input: c.Tile) !Reply {
-            if (input.len == 0) return .{};
+        pub fn tile(w: *Worker, whole: c.Tile) !Reply {
+            if (whole.len == 0) return .{};
             const s = w.shared;
+            // A step before may hand on a tile in several pieces, each with the rows of the others left out.
+            if (s.in_order) if (firstKeptLane(whole)) |first| {
+                std.debug.assert(whole.positions.len == 0);
+                if (w.last) |last| std.debug.assert(last.before(try whole.position(first)));
+                w.last = try whole.position(lastKeptLane(whole).?);
+            };
             w.scratch.clear();
             const a = w.scratch.allocator();
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
             for (keys, s.plan.keys) |*key, program| {
-                key.* = w.programs.eval(program, input, lease) catch |err| {
-                    return resolveTileError(s, input, lease, err);
+                key.* = w.programs.eval(program, whole, lease) catch |err| {
+                    return resolveTileError(s, whole, lease, err);
                 };
             }
+            // Nothing else is worked out for rows that are left out, and nothing in them can fail.
+            var input = whole;
+            if (s.cells) |cells| input.keep = try cells_of.heavy(cells, a, &w.hasher, keys, whole, &w.singles) orelse
+                return .{};
 
             const by = if (s.by) |enough| blk: {
                 mark(.group_by_enough, input.len);
@@ -517,6 +558,7 @@ const Group = struct {
 
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
         fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
+            if (w.shared.plan.few != null) _ = w.shared.seen.fetchAdd(@intCast(countBits(input.keep, &.{}, input.len)), .monotonic);
             if (w.waits) return w.wait(keys, by, brought, input, 0);
             const all = if (w.codes != null) countBits(input.keep, &.{}, input.len) else 0;
             if (w.codes) |*codes| codes.seen +|= @intCast(all);
@@ -564,6 +606,13 @@ const Group = struct {
                     s.sizes.closeBy()
                 else
                     s.sizes.own;
+                if (s.plan.few) |enough| {
+                    if (w.own.size() <= @min(most, s.sizes.own)) continue;
+                    // It's only worth it to begin again if what has been read is a small part of what there is.
+                    const early = s.seen.load(.monotonic) < enough and w.own.size() <= s.lease.bytes / 8 / s.workers.len;
+                    if (early) continue;
+                    return .{ .flow = .{ .not_proven = .proof } };
+                }
                 if (w.own.size() <= most) continue;
                 if (s.sizes.lists) |plan| {
                     if (w.close and w.repeats()) {
@@ -1110,6 +1159,7 @@ const Group = struct {
             w.names.clearAndFree(w.shared.lease.allocator);
             w.scratch.release();
             w.programs.deinit(w.shared.lease.allocator);
+            if (w.hasher.seen.len > 0) w.hasher.deinit();
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
             w.shared.lease.allocator.free(w.settled);
@@ -1244,8 +1294,9 @@ const Group = struct {
     /// nothing can fail in one that would be read after others are through. The same for all workers, since none has
     /// more to come.
     fn leavesShares(s: *const Group) bool {
-        if (s.plan.order == .appearance or s.begun_shares.load(.monotonic)) return false;
-        if (s.layout.distinct.len > 0 or s.layout.hasLast()) return false;
+        if (s.plan.order == .appearance or s.plan.order == .kept or s.begun_shares.load(.monotonic)) return false;
+        // Nor may a reader have any before it's sure that these are the ones.
+        if (s.layout.distinct.len > 0 or s.layout.hasLast() or s.cells != null) return false;
         return for (s.layout.answers) |answer| {
             if (s.layout.canFail(answer)) break false;
         } else true;
@@ -1569,6 +1620,7 @@ const Group = struct {
     pub fn seal(s: *Group) !c.Outcome {
         const left = s.leavesShares() and s.workers[0].shares != null;
         if (!left) for (s.workers) |*w| w.free();
+        if (s.cells) |cells| if (!s.singles and !s.enoughHave(cells.least)) return .{ .not_proven = .proof };
         if (s.plan.for_regroup) {
             s.parts.values = s.pairs;
             return .{ .sealed = .{ .mergeable = s.parts.mergeable() } };
@@ -1599,6 +1651,16 @@ const Group = struct {
             }
         }
         return .{ .sealed = .{ .shares = .{ .ctx = s, .len = len, .segments = s.source().segments(), .open = open } } };
+    }
+
+    /// Whether as many groups as are wanted have so many rows. A key that was left out has fewer than any of these.
+    fn enoughHave(s: *const Group, least: u64) bool {
+        const only = s.plan.only.?;
+        var n: usize = 0;
+        for (s.parts.list) |*part| for (0..part.len()) |group| {
+            n += @intFromBool(part.total(.count, only.total, group).n >= least);
+        };
+        return n >= only.wanted;
     }
 
     /// What a reader takes that doesn't mind the order.
@@ -1651,6 +1713,15 @@ fn countBits(keep: []const u64, valid: []const u64, len: usize) u64 {
         if (rem != 0) n += @popCount(keep[full] & valid[full] & tail_mask);
     }
     return n;
+}
+
+fn firstKeptLane(input: c.Tile) ?usize {
+    if (input.keep.len == 0) return if (input.len > 0) 0 else null;
+    for (input.keep[0 .. (input.len + 63) / 64], 0..) |word, n| if (word != 0) {
+        const lane = n * 64 + @ctz(word);
+        return if (lane < input.len) lane else null;
+    };
+    return null;
 }
 
 fn lastKeptLane(input: c.Tile) ?usize {

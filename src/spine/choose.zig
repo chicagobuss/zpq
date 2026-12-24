@@ -60,6 +60,8 @@ const least_ahead_bytes = 1 << 20;
 const most_again = 16;
 /// Up to how many wanted rows a sort may ask for the best row groups first.
 const most_held = 4096;
+/// To make the groups of so many rows takes less time than to begin again and read the file twice.
+const rows_at_once = 1 << 20;
 /// Sets for the values of each group are quick as long as the groups themselves stay in a worker's own cache. That is
 /// so with up to about so many different keys in each row group. All together have a few times as many.
 const most_with_sets = 4096;
@@ -98,15 +100,49 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     // the proof has failed doesn't try it once more. Once rows are out the proof has held, and the same files can't fail
     // it later. So no rows go on after a failed one. Reading again is for the usual one alone then: nothing would lead
     // to the quick one but the usual one that has just had too little.
-    var both = [_]Way{ .{ .root = bound.root }, .{ .root = bound.root } };
+    //
+    // Largest counts are another exception. To look for them takes far less memory than to have all groups, but often
+    // more time. So with fixed sizes there can be two quick ways, also if there is none before, and each leads to the
+    // next. The one that counts by cells has proven what it hands out, and like the usual one it goes by nothing that
+    // the footers say of the keys.
+    //
+    // Where reading twice costs little, that one comes before the usual one too, with all workers. It takes less time
+    // than to make all groups, unless they are so few that each worker can keep its own. Nobody knows that before, so
+    // the first way is the usual one for as long as they are. No row goes out before it is through. If the footers say
+    // that what it writes down is more than the memory, it isn't tried at all.
+    const usual: Way = .{ .root = bound.root };
+    var quick: std.ArrayList(Way) = .empty;
+    var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
+    var counts = false;
     if (!p.scan_all) {
-        both[0].top = try p.topCounts() orelse try p.firstKeys();
-        if (both[0].top == null) if (bound.quicker) |root| {
-            both[0].root = root;
+        const cells = try p.topCells();
+        const twice = if (cells) |top| p.readsQuickly(top.group) and p.canWriteAll(top.group) else false;
+        if (try p.topCounts()) |top| {
+            if (!twice and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
+            try spare.append(arena, .{ .root = bound.root, .top = top });
+            counts = true;
+        } else if (try p.firstKeys()) |top| {
+            try quick.append(arena, .{ .root = bound.root, .top = top });
+            try spare.append(arena, quick.items[0]);
+        }
+        if (counts or quick.items.len == 0) if (cells) |top| {
+            var exact = top;
+            exact.loop.cells.how = .written;
+            if (twice) for ([_]Top{ .{ .group = top.group, .loop = .few }, exact }) |one|
+                try quick.append(arena, .{ .root = bound.root, .top = one });
+            // Cells take the least memory, but tell too little apart if hardly any key has more rows than others.
+            try spare.append(arena, .{ .root = bound.root, .top = top });
+            if (twice) try spare.append(arena, .{ .root = bound.root, .top = exact });
+            counts = true;
+        };
+        if (spare.items.len == 0) if (bound.quicker) |root| {
+            try quick.append(arena, .{ .root = root });
+            try spare.append(arena, quick.items[0]);
         };
     }
-    const has_quick = both[0].top != null or both[0].root != bound.root;
-    const ways = if (has_quick) both[0..] else both[1..];
+    try quick.append(arena, usual);
+    try spare.append(arena, usual);
+    var ways: std.ArrayList(Way) = .empty;
     var attempts: std.ArrayList(c.Attempt) = .empty;
     const once = p.workers == 1 and settings.memory == null;
     for ([_]enum { free, fixed, again }{ .free, .fixed, .again }) |sizes| {
@@ -116,33 +152,30 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
             p.fixed = true;
         }
         if (sizes == .again and !p.readAgain()) break;
-        for (ways) |way| {
+        for (if (sizes == .free) quick.items else spare.items) |way| {
             if (sizes == .again and way.root != bound.root) continue;
             p.top = way.top;
             p.root = way.root;
             p.count();
+            try ways.append(arena, way);
             try attempts.append(arena, try p.attempt());
         }
     }
-    const len = attempts.items.len;
-    for (attempts.items, 0..) |*one, i| {
+    const len = ways.items.len;
+    for (attempts.items, ways.items, 0..) |*one, way, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
-        if (ways[0].root != bound.root) {
-            // The quick one, the usual one, both with fixed sizes, and perhaps the usual one that reads again.
-            const quick = i % 2 == 0 and i < 4;
-            if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
-            const next = if (i < 2) i + 2 else i + 1;
-            if (next < len) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
-            one.edges = edges.items;
-            continue;
-        }
-        const quick = i % ways.len + 1 < ways.len;
-        if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
-        const same = i + ways.len;
-        const stays = if (ways[0].top) |top| top.loop == .first else false;
-        if (i + 1 < @min(len, same) and !stays) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
-        // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where a
-        // best-first read stops is no exception: the steps settle its visits in order.
+        const next = i + 1;
+        if (way.top != null or way.root != usual.root) try edges.append(arena, .{
+            .reason = .proof,
+            .target = next,
+            .same_rows = way.top != null and !way.asksFooters(),
+        });
+        // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where
+        // a best-first read stops is no exception: the steps settle its visits in order.
+        const same = for (next..len) |other| {
+            if (attempts.items[other].budget.fixed and way.leadsTo(ways.items[other], usual)) break other;
+        } else len;
+        if (counts and next < same) try edges.append(arena, .{ .reason = .capacity, .target = next });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         one.edges = edges.items;
     }
@@ -151,11 +184,42 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
 }
 
 /// One way to answer: from which relation, and whether only some of its groups are made.
-const Way = struct { root: c.RelationId, top: ?Top = null };
+const Way = struct {
+    root: c.RelationId,
+    top: ?Top = null,
+
+    /// Whether `other` can go on after rows that are out, whatever a footer says, and has a chance where this one ran
+    /// out of memory.
+    fn leadsTo(way: Way, other: Way, usual: Way) bool {
+        if (std.meta.eql(way, other)) return true;
+        return !way.asksFooters() and !other.asksFooters() and other.root == usual.root;
+    }
+
+    /// Whether the rows it reads go by what the footers say of the keys.
+    fn asksFooters(way: Way) bool {
+        const top = way.top orelse return false;
+        return switch (top.loop) {
+            .few, .cells => false,
+            .candidates, .first => true,
+        };
+    }
+};
 
 /// Only some of the groups in relation `group` are wanted, and a first look at the column of this one key says which.
 /// Or, without a `key`, a look at all of them, if the groups are nothing else: then those that it finds are the answer.
-const Top = struct { group: c.RelationId, key: ?usize = 0, loop: c.GroupPlan.Loop };
+const Top = struct {
+    group: c.RelationId,
+    key: ?usize = 0,
+    loop: union(enum) {
+        /// No look, but all groups, as long as they are few.
+        few,
+        candidates: usize,
+        first: c.GroupPlan.First,
+        /// The look is at all keys, and says which rows can be of one of so many largest groups. `call` counts those,
+        /// and `alone` says that among groups with the same number the first are wanted.
+        cells: struct { wanted: usize, call: usize, alone: bool, how: c.CellsPlan.How = .in_cells },
+    },
+};
 
 /// A column as it stands in a source, which `relation` reads.
 const Origin = struct { relation: c.RelationId, slot: c.ReadSlot };
@@ -238,6 +302,7 @@ const Planner = struct {
         }
         if (last.limit.limit) |most| p.mayStop(arms_, most +| last.limit.offset);
         _ = try p.phase(arms_, p.root, &.{}, last);
+        p.keepOrder();
         return .{
             .steps = p.steps.items,
             .phases = p.phases.items,
@@ -245,6 +310,32 @@ const Planner = struct {
             .budget = .{ .peak = p.peak, .fixed = p.fixed },
             .reads_again = std.mem.indexOfScalar(bool, p.again, true) != null,
         };
+    }
+
+    /// A worker reads one segment after the other, so if nothing below changes the order of the rows, it gets them in the
+    /// order of their positions. And the one worker of an attempt with fixed sizes makes the groups in the order of
+    /// their first ones.
+    fn keepOrder(p: *Planner) void {
+        for (p.phases.items) |one| {
+            const into = p.stepAt(one.into);
+            if (into.op != .group or one.arms.len != 1) continue;
+            const plan = &into.op.group;
+            if (plan.order == .any or plan.for_regroup or (plan.loop != .general and plan.loop != .coded)) continue;
+            const in_order = switch (p.stepAt(one.arms[0].read).op) {
+                .read => |from| from.best_first == null,
+                .group => |below| below.order == .kept,
+                else => false,
+            };
+            const stays = for (one.arms[0].steps) |id| {
+                if (p.stepAt(id).op != .rows) break false;
+            } else in_order;
+            if (!stays) continue;
+            if (p.fixed) plan.order = .kept;
+            if (plan.only) |*only| if (p.top.?.loop.cells.alone) {
+                only.ties = .by_position;
+                p.stepAt(only.cells.step).op.cells.must_repeat = false;
+            };
+        }
     }
 
     // ---- relations to arms ----
@@ -400,14 +491,20 @@ const Planner = struct {
             },
             .finish_group => |f| {
                 const from = vals.pop().?;
-                if (f.top) |one| try p.onlyTop(one, from);
+                const cells = if (f.top) |one| if (one.loop == .cells) one.loop.cells else null else null;
+                const only_few = if (f.top) |one| one.loop == .few else false;
+                var inputs: std.ArrayList(c.StepId) = .empty;
+                if (cells != null)
+                    try inputs.append(p.arena, try p.firstLook(f.top.?))
+                else if (f.top != null and !only_few)
+                    try p.onlyTop(f.top.?, from);
                 const fewer = if (f.over == f.id) try p.enoughFor(f.id, from) else null;
                 const by = if (fewer) |found| some: {
                     const some = try p.arena.alloc(c.ProgramId, found.keys.len);
                     for (some, found.keys) |*one, key| one.* = f.grouping.keys[key];
                     break :some some;
                 } else f.grouping.keys;
-                const coded = by.len > 0 and by.len <= 2 and p.canCode(f.over, from, by);
+                const coded = cells == null and by.len > 0 and by.len <= 2 and p.canCode(f.over, from, by);
                 // Few different values are quick to tell apart by their codes too. And once a MIN or MAX of all rows is as
                 // good as all that a dictionary has, none of its rows matters.
                 const values = for (f.grouping.calls) |call| {
@@ -418,16 +515,20 @@ const Planner = struct {
                 const under = p.relationAt(f.over).inputs[0];
                 var plan = try p.grouped(f.grouping, p.relationAt(under).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
+                if (only_few) plan.few = if (p.all_workers) 0 else rows_at_once;
                 for (plan.keys) |key| p.askForCodes(from, under, key);
                 for (plan.totals) |total| for ([_]?c.ProgramId{ total.filter, total.arg, total.arg2 }) |program| {
                     if (program) |one| p.askForCodes(from, under, one);
                 };
                 if (coded) plan.size = p.sizeOf(from);
                 plan.enough = fewer;
-                const tables = if (plan.enough) |found| found.once else &.{};
-                const inputs = try p.arena.alloc(c.StepId, tables.len);
-                for (inputs, tables) |*input, table| input.* = table.step;
-                const done = try p.phase(from, f.id, inputs, .{ .group = plan });
+                if (cells) |asked_for| plan.only = .{
+                    .cells = .{ .step = inputs.items[0] },
+                    .total = plan.answers[asked_for.call].of,
+                    .wanted = asked_for.wanted,
+                };
+                if (plan.enough) |found| for (found.once) |table| try inputs.append(p.arena, table.step);
+                const done = try p.phase(from, f.id, inputs.items, .{ .group = plan });
                 p.sealed[f.id.index()] = done;
                 try vals.append(p.arena, try p.arm(done));
             },
@@ -1467,6 +1568,49 @@ const Planner = struct {
         return null;
     }
 
+    /// `SELECT ..., count(*) ... GROUP BY ... ORDER BY count(*) DESC, ... LIMIT n` over one source, whatever else is
+    /// asked of the groups. If nearly every row makes a group, that takes far less memory than to have them all.
+    fn topCells(p: *const Planner) !?Top {
+        for (p.bound.relations, p.readers) |relation, readers| {
+            if (readers == 0 or relation.does != .sort) continue;
+            const sort = relation.does.sort;
+            const wanted = (sort.limit orelse continue) +| sort.offset;
+            if (sort.limit == 0 or sort.keys.len == 0 or sort.keys[0].direction != .desc) continue;
+            const found = p.groupsBelow(relation) orelse continue;
+            if (found.id != found.wanted) continue;
+            const group = p.relationAt(found.id).does.group;
+            const slot = found.slot.?;
+            if (group.keys.len == 0 or slot < group.keys.len) continue;
+            const call = group.calls[slot - group.keys.len];
+            if (call.kind != .count or call.arg != null or call.filter != null or call.distinct) continue;
+            // Groups that can't be among the largest aren't made, so nobody would hear of it if one of them failed. And
+            // the keys are read once before all else, so they mustn't fail before something else in an earlier row.
+            if (p.programs.groupCanFail(group)) continue;
+            const from = p.relationAt(found.id).inputs[0];
+            const source = p.sourceOf(p.sourceBelow(from) orelse continue);
+            // The counts of the first read say nothing about a file that changed before the second.
+            if (!source.canReplayPinned()) continue;
+            var most: u64 = 1;
+            for (group.keys) |key| most *|= try p.different(from, key) orelse std.math.maxInt(u64);
+            // With so few groups, making all of them takes less.
+            if (most <= wanted *| 4) continue;
+            return .{ .group = found.id, .loop = .{ .cells = .{
+                .wanted = wanted,
+                .call = slot - group.keys.len,
+                .alone = sort.keys.len == 1,
+            } } };
+        }
+        return null;
+    }
+
+    /// Whether it costs little to read the rows of a group twice. From elsewhere they'd have to come twice, and a file
+    /// without a footer has to be taken apart twice.
+    fn readsQuickly(p: *const Planner, group: c.RelationId) bool {
+        const source = p.sourceOf(p.sourceBelow(p.relationAt(group).inputs[0]).?);
+        const facts = source.facts orelse return false;
+        return !source.remote and facts.rows != null;
+    }
+
     /// `GROUP BY ... LIMIT n` over one source, or the same with `ORDER BY key, ...`. The first n groups have no more
     /// than n different values of any one key, and those are the first n that there are, by value or as they appear. So
     /// the key has to be a column of the source, by which a read can leave rows out.
@@ -1518,6 +1662,23 @@ const Planner = struct {
         if (relation.does == .source) return id;
         if (relation.does != .rows or p.readers[id.index()] != 1) return null;
         return if (p.relationAt(relation.inputs[0]).does == .source) relation.inputs[0] else null;
+    }
+
+    /// Whether there is room for what is written down of each row that comes to the groups, as far as anybody knows. If
+    /// something can take rows out before, nobody does. And with so few rows that it takes no time to find out, the
+    /// memory doesn't change the plan.
+    fn canWriteAll(p: *const Planner, group: c.RelationId) bool {
+        var id = p.relationAt(group).inputs[0];
+        const rows = while (true) {
+            const relation = p.relationAt(id);
+            switch (relation.does) {
+                .source => |source| break (p.sourceAt(source.id).facts orelse return true).rows orelse return true,
+                .rows => |rows| if (rows.filter != null) return true,
+                else => return true,
+            }
+            id = relation.inputs[0];
+        };
+        return rows <= rows_at_once or rows <= @as(u64, p.peak) / @sizeOf(u64);
     }
 
     /// Whether source `id` can be read once more after this look, if only because that didn't find enough. If what it
@@ -1722,7 +1883,7 @@ const Planner = struct {
         var check: Check = .{ .programs = p.programs };
         switch (op) {
             .rows, .probe => Programs.forEachStepProgram(op, &check) catch unreachable,
-            .read, .group, .regroup, .keys, .build, .sort, .limit, .window, .scalar => return true,
+            .read, .group, .regroup, .keys, .cells, .build, .sort, .limit, .window, .scalar => return true,
         }
         return check.fails;
     }
@@ -1732,6 +1893,17 @@ const Planner = struct {
         const facts = source.facts orelse return false;
         const most = (try facts.column(column)).distinct_upper orelse return false;
         return most <= wanted *| 4;
+    }
+
+    /// Whether counting all values of a text column takes less time than to look first for those with the largest
+    /// counts, and then to count again: if the dictionaries are small beside the rows, nearly each of these only needs
+    /// its code. That says nothing for certain, so it decides no more than which way is tried first.
+    fn countsAtOnce(p: *const Planner, top: Top) !bool {
+        const group = p.relationAt(top.group);
+        const facts, const column = p.storedAs(group.inputs[0], group.does.group.keys[top.key.?]) orelse return false;
+        if (column >= facts.dictionaries.len) return false;
+        const bytes = facts.dictionaries[column] orelse return false;
+        return bytes <= (facts.rows orelse return false) / 2;
     }
 
     /// Look at the key alone, in a read of its own before `from`, to find which groups can be among those that are
@@ -1749,12 +1921,32 @@ const Planner = struct {
         const group = p.relationAt(top.group);
         const input = group.inputs[0];
         const grouping = group.does.group;
-        const keys = if (top.key) |key| try p.arena.dupe(c.ProgramId, grouping.keys[key..][0..1]) else grouping.keys;
+        const keys = if (top.key != null and top.loop != .cells)
+            try p.arena.dupe(c.ProgramId, grouping.keys[top.key.?..][0..1])
+        else
+            grouping.keys;
         const from = try p.arms(input);
         for (keys) |key| if (p.programs.of(key).field.lane() == .bytes) p.readCodes(from);
         const first = switch (top.loop) {
             .first => |first| first,
-            else => return p.phase(from, top.group, &.{}, .{ .group = try p.grouped(grouping, p.relationAt(input).schema, top.loop) }),
+            .candidates => |wanted| {
+                const plan = try p.grouped(grouping, p.relationAt(input).schema, .{ .candidates = wanted });
+                return p.phase(from, top.group, &.{}, .{ .group = plan });
+            },
+            .cells => |asked| {
+                // The next read leaves out no row, so what can fail in it has to fail here too, if it comes first.
+                for (from) |one| {
+                    const read_ = &p.stepAt(one.read).op.read;
+                    read_.unread = try p.unread(input, keys, p.sourceAt(read_.source).may_not_fit);
+                }
+                return p.phase(from, top.group, &.{}, .{ .cells = .{
+                    .keys = keys,
+                    .rows = if (p.sizeOf(from)) |size| size.rows else null,
+                    .how = asked.how,
+                    .wanted = asked.wanted,
+                } });
+            },
+            .few => unreachable, // there is none
         };
         switch (first.order) {
             .by_value => |by| p.bestFirst(from, input, .{
@@ -1765,7 +1957,7 @@ const Planner = struct {
         }
         for (from) |one| {
             const read_ = &p.stepAt(one.read).op.read;
-            if (top.key != null) read_.unread = try p.unread(input, keys[0]);
+            if (top.key != null) read_.unread = try p.unread(input, keys, &.{});
             // It is keys that are counted, not rows.
             if (read_.best_first) |*by| by.wanted = null;
             if (first.order == .appearance) {
@@ -1774,39 +1966,51 @@ const Planner = struct {
                 if (p.sourceAt(read_.source).remote) read_.window = .{ .segments = 1, .bytes = least_ahead_bytes };
             }
         }
-        const plan: c.GroupPlan = .{ .keys = keys, .totals = &.{}, .loop = top.loop };
+        const plan: c.GroupPlan = .{ .keys = keys, .totals = &.{}, .loop = .{ .first = first } };
         const found = try p.phase(from, top.group, &.{}, .{ .group = plan });
         if (top.key) |key| p.stepAt(found).schema = group.schema[key..][0..1];
         return found;
     }
 
-    /// The columns of a source that nobody looks at if all that is wanted of relation `id` is this one key.
-    fn unread(p: *const Planner, id: c.RelationId, key: c.ProgramId) ![]const c.ColumnId {
+    /// The columns of a source that nobody looks at if all that is wanted of relation `id` are these keys. `except`
+    /// those that are to be read all the same.
+    fn unread(
+        p: *const Planner,
+        id: c.RelationId,
+        keys: []const c.ProgramId,
+        except: []const c.ColumnId,
+    ) ![]const c.ColumnId {
         const relation = p.relationAt(id);
         const source = if (relation.does == .source) relation else p.relationAt(relation.inputs[0]);
         const columns = source.does.source.columns;
         const looks = try p.arena.alloc(bool, columns.len);
         @memset(looks, false);
-        if (relation.does == .rows) {
-            const rows = relation.does.rows;
-            if (rows.filter) |filter| for (p.programs.of(filter).reads) |slot| {
+        const project = if (relation.does == .rows) relation.does.rows.project else null;
+        if (relation.does == .rows) if (relation.does.rows.filter) |filter| {
+            for (p.programs.of(filter).reads) |slot| looks[slot] = true;
+        };
+        // Those that only pass a column on don't look at it.
+        if (project) |all| for (all) |program| if (p.programs.of(program).does != .column) {
+            for (p.programs.of(program).reads) |slot| looks[slot] = true;
+        };
+        for (keys) |key| for (p.programs.of(key).reads) |slot| {
+            const all = project orelse {
                 looks[slot] = true;
+                continue;
             };
-            if (rows.project) |project| {
-                // Those that only pass a column on don't look at it.
-                for (project) |program| if (p.programs.of(program).does != .column) {
-                    for (p.programs.of(program).reads) |slot| looks[slot] = true;
-                };
-                looks[p.programs.of(project[p.programs.of(key).does.column]).does.column] = true;
-            } else looks[p.programs.of(key).does.column] = true;
-        } else looks[p.programs.of(key).does.column] = true;
-        var none: std.ArrayList(c.ColumnId) = .empty;
-        for (columns, 0..) |slot, i| {
+            for (p.programs.of(all[slot]).reads) |below| looks[below] = true;
+        };
+        for (columns, looks) |slot, *look| {
             const own = slot.physical() orelse continue;
-            const other = for (columns, looks) |one, look| {
+            if (std.mem.indexOfScalar(c.ColumnId, except, own.id) != null) look.* = true;
+        }
+        var none: std.ArrayList(c.ColumnId) = .empty;
+        for (columns) |slot| {
+            const own = slot.physical() orelse continue;
+            const looked = for (columns, looks) |one, look| {
                 if (look and one.reads(own.id)) break true;
             } else false;
-            if (!looks[i] and !other) try none.append(p.arena, own.id);
+            if (!looked) try none.append(p.arena, own.id);
         }
         return none.items;
     }

@@ -42,11 +42,12 @@ comptime {
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 12);
-    std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 8);
+    std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 10);
     std.debug.assert(@typeInfo(c.Regrouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.RegroupPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.KeysPlan).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.CellsPlan).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
@@ -254,7 +255,7 @@ pub const Programs = struct {
                     try forEachOptId(.visit, total.filter, .{ .input = .first }, cb);
                 }
             },
-            .keys => |k| _ = try forEachIds(.visit, {}, k.keys, .first, cb),
+            inline .keys, .cells => |k| _ = try forEachIds(.visit, {}, k.keys, .first, cb),
             .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
             .probe => |pr| {
                 _ = try forEachIds(.visit, {}, pr.keys, .first, cb);

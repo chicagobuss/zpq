@@ -56,6 +56,15 @@ const tables = [_]c.Source{
         .unpacked = &.{ 900_000, 200_000, 2_500_000, 3_100_000, 8_600_000, 2_000_001, 3_000_000, 4_000_000 },
         .dictionaries = &.{ 60_000, 4000, 1_200_000, 1_500_000, 2_400_000, 800_000, 1_000_000, null },
     } },
+    // Half a byte of dictionary for each row, and one byte more.
+    .{ .name = "coded", .versions = &.{"1"}, .replayable = true, .schema = &.{
+        .{ .name = "name", .meaning = .text },
+        .{ .name = "other", .meaning = .text },
+    }, .facts = .{ .rows = 1000, .dictionaries = &.{ 500, 501 } } },
+    .{ .name = "coded_far", .versions = &.{"1"}, .replayable = true, .remote = true, .schema = &.{
+        .{ .name = "name", .meaning = .text },
+        .{ .name = "other", .meaning = .text },
+    }, .facts = .{ .rows = 1000, .dictionaries = &.{ 500, 501 } } },
     .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "id", .meaning = .{ .int = .{} } },
         .{ .name = "price", .meaning = .text },
@@ -826,7 +835,23 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\    from [4] what it holds
         \\    =>    [5] in input order
         \\attempt 2: as attempt 0 with the smallest sizes, 1 worker, no memory limit, then attempt 3 if the quick way turns out not to be allowed, then attempt 3 if memory runs out
-        \\attempt 3: as attempt 1 with the smallest sizes, 1 worker, no memory limit
+        \\attempt 3: 1 worker, no memory limit, then attempt 4 if the quick way turns out not to be allowed, then attempt 4 if memory runs out
+        \\  phase 0
+        \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
+        \\    [3] where a > 1 select b
+        \\    =>    [4] about how many rows there are of each b
+        \\  phase 1
+        \\    from [0] t (a, b), a > 1; the filter asks no more than this
+        \\    [1] where a > 1 select b
+        \\    =>    [5] group by b: count(*), general loop, in any order, only what can be of the 7 largest by [4]
+        \\  phase 2
+        \\    from [5] what it holds
+        \\    [6] select b, count(*)
+        \\    =>    [7] order by n desc nulls last, b asc nulls last, limit 5, offset 2
+        \\  phase 3
+        \\    from [7] what it holds
+        \\    =>    [8] in input order
+        \\attempt 4: as attempt 1 with the smallest sizes, 1 worker, no memory limit
         \\
         ,
     );
@@ -1783,6 +1808,76 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
         &.{},
     };
+    // The way by cells asks the footers nothing about the keys, so its rows are those of the usual one. That can go on
+    // even if it proves nothing after an earlier one has handed out some. The one by candidates does ask them.
+    const counted: []const []const E = &.{
+        &.{.{ .reason = .capacity, .target = 1, .same_rows = true }},
+        &.{
+            .{ .reason = .proof, .target = 2, .same_rows = true },
+            .{ .reason = .capacity, .target = 2, .same_rows = true },
+        },
+        &.{},
+    };
+    const both: []const []const E = &.{
+        quick[0],
+        quick[1],
+        quick[2],
+        &.{
+            .{ .reason = .proof, .target = 4, .same_rows = true },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{},
+    };
+    // Where the dictionaries say that it is as well to count all at once, that comes first.
+    const at_once: []const []const E = &.{
+        &.{
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 2, .same_rows = true },
+        },
+        &.{ .{ .reason = .proof, .target = 2 }, .{ .reason = .capacity, .target = 2 } },
+        &.{
+            .{ .reason = .proof, .target = 3, .same_rows = true },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
+        },
+        &.{},
+    };
+    // Where it costs little to read twice, all groups are made only as long as they are few. Otherwise their rows are
+    // counted by all workers before.
+    const twice: []const []const E = &.{
+        &.{
+            .{ .reason = .proof, .target = 1, .same_rows = true },
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 2, .same_rows = true },
+            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
+        },
+        &.{.{ .reason = .capacity, .target = 3, .same_rows = true }},
+        &.{
+            .{ .reason = .proof, .target = 4, .same_rows = true },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 5, .same_rows = true },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
+        },
+        &.{},
+    };
+    // With little memory a look at the candidates still comes before a look at all keys.
+    const twice_both: []const []const E = &.{
+        &.{ twice[0][0], twice[0][1], .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{ twice[1][0], twice[1][1], .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{ .{ .reason = .capacity, .target = 3 }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 4 }, .{ .reason = .capacity, .target = 4 } },
+        twice[4],
+        &.{
+            .{ .reason = .proof, .target = 6, .same_rows = true },
+            .{ .reason = .capacity, .target = 6, .same_rows = true },
+        },
+        &.{},
+    };
     // Where the footers may decide which groups there are, too little memory doesn't lead to a way that asks no footer.
     const first: []const []const E = &.{
         &.{ .{ .reason = .proof, .target = 1 }, .{ .reason = .capacity, .target = 2, .same_rows = true } },
@@ -1793,12 +1888,19 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     for ([_]struct { []const u8, []const []const E }{
         .{ "SELECT a FROM t WHERE b = 'x'", usual },
         .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", usual },
-        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", quick },
+        .{ "SELECT x.b, count(*) FROM t AS x LEFT JOIN dim ON x.a = dim.k GROUP BY 1 ORDER BY 2 DESC LIMIT 5", quick },
+        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", both },
+        .{ "SELECT name, count(*) AS n FROM coded_far GROUP BY name ORDER BY n DESC LIMIT 5", at_once },
+        .{ "SELECT other, count(*) AS n FROM coded_far GROUP BY other ORDER BY n DESC LIMIT 5", both },
+        .{ "SELECT name, count(*) AS n FROM coded GROUP BY name ORDER BY n DESC LIMIT 5", twice_both },
+        .{ "SELECT other, count(*) AS n FROM coded GROUP BY other ORDER BY n DESC LIMIT 5", twice_both },
+        .{ "SELECT o_custkey, count(*), min(o_orderkey) FROM orders GROUP BY 1 ORDER BY 2 DESC LIMIT 5", twice },
+        .{ "SELECT a, count(*) AS n, min(d) AS m FROM t GROUP BY a ORDER BY n DESC LIMIT 5", counted },
         .{ "SELECT a FROM t ORDER BY a LIMIT 5", usual }, // where a best-first read stops is just as certain
         .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", first },
     }) |case| for ([_]choose.Settings{
-        .{ .workers = 3, .memory = 1 << 20 },
-        .{ .workers = 1, .memory = 1 << 20 },
+        .{ .workers = 3, .memory = 1 << 30 },
+        .{ .workers = 1, .memory = 1 << 30 },
         .{ .workers = 3 },
         .{ .workers = 1 },
     }) |settings| {
@@ -1810,11 +1912,15 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
+        // The usual way is the last one, and before it the last without fixed sizes: the first that asks for no proof.
+        const free = for (case[1], 1..) |edges, i| {
+            if (edges.len == 0 or edges[0].reason == .capacity) break i;
+        } else unreachable;
         // With one worker and no limit there is nothing that could go better another time.
         const once = settings.workers == 1 and settings.memory == null;
-        try t.expectEqual(if (once) case[1].len / 2 else case[1].len, plan.attempts.len);
+        try t.expectEqual(if (once) free else case[1].len, plan.attempts.len);
         for (plan.attempts, 0..) |attempt, i| {
-            const fixed = i >= case[1].len / 2;
+            const fixed = i >= free;
             try t.expectEqual(fixed, attempt.budget.fixed);
             try t.expectEqual(if (fixed) 1 else settings.workers, attempt.workers);
             if (!once) try t.expectEqualDeep(case[1][i], attempt.edges);
@@ -2505,6 +2611,29 @@ test "plan: groups are only numbered for who goes by that, and nobody who could 
     }
 }
 
+test "plan: the last attempt has no place for each group's first row if one worker gets the rows in order" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, c.GroupPlan.Order }{
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a", .kept },
+        .{ "SELECT a + 1 AS x, sum(d) AS s FROM t WHERE d > 1 GROUP BY a + 1 ORDER BY s LIMIT 5", .kept },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .kept },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY s, a", .any },
+        // The groups below come in that order too, and then those that are made of them.
+        .{ "SELECT n, count(*) AS m FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x GROUP BY n", .kept },
+        // What comes out of a join or of several tables says itself where it stood.
+        .{ "SELECT x.b, count(*) AS n FROM t AS x JOIN dim ON x.a = dim.k GROUP BY x.b", .appearance },
+        .{ "SELECT a, count(*) AS n FROM (SELECT a FROM t UNION ALL SELECT k FROM dim) AS x GROUP BY a", .appearance },
+        // Finer groups are put together by where each of them began.
+        .{ "SELECT a, b, sum(d) AS s FROM t GROUP BY ROLLUP (a, b)", .appearance },
+    }) |case| {
+        const sql, const want = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectEqual(want, (try firstGrouping(arena.allocator(), sql, .last)).order);
+        try t.expect((try firstGrouping(arena.allocator(), sql, .usual)).order != .kept);
+    }
+}
+
 test "plan: groups in no order are looked for in the first rows, and that is all if they are nothing but keys" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -2706,6 +2835,136 @@ test "plan: groups are left out only where nobody can tell" {
     }) |case| {
         errdefer std.debug.print("in {s}\n", .{case[0]});
         try t.expectEqual(case[1], try quickLoop(case[0]));
+    }
+}
+
+test "plan: rows are counted before they are grouped only where nobody can tell" {
+    for ([_]struct { []const u8, bool }{
+        .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n DESC LIMIT 5", true },
+        .{ "SELECT a, b, min(d), count(*) FROM t WHERE a > 1 GROUP BY a, b ORDER BY 4 DESC, 3 LIMIT 5 OFFSET 2", true },
+        .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n DESC, a LIMIT 5", true },
+        .{ "SELECT b, sum(d) AS s FROM t GROUP BY b ORDER BY count(*) DESC LIMIT 5", true },
+        .{ "SELECT a, count(*) AS n, count(DISTINCT b) AS m FROM t GROUP BY a ORDER BY n DESC LIMIT 5", true },
+        // What fails below the groups fails for all rows, and in either read for the same one first.
+        .{ "SELECT a, count(*) AS n FROM t WHERE 1 // a > 0 GROUP BY a ORDER BY n DESC LIMIT 5", true },
+        .{ "SELECT o_custkey, count(*), sum(o_orderkey) FROM orders GROUP BY 1 ORDER BY 2 DESC LIMIT 5", true },
+        // Something could fail for a group that isn't wanted, or for a row of one.
+        .{ "SELECT a, count(*) AS n, sum(a::DECIMAL(38, 0)) AS s FROM t GROUP BY a ORDER BY n DESC LIMIT 1", false },
+        .{ "SELECT a, count(*) AS n, sum(1 // a) AS s FROM t GROUP BY a ORDER BY n DESC LIMIT 5", false },
+        .{ "SELECT a, count(*) AS n, 1 // count(*) AS x FROM t GROUP BY a ORDER BY n DESC LIMIT 5", false },
+        .{ "SELECT 1 // a AS k, count(*) AS n FROM t GROUP BY 1 // a ORDER BY n DESC LIMIT 5", false },
+        // Another order, or another count.
+        .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n LIMIT 5", false },
+        .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n DESC", false },
+        .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n DESC LIMIT 0", false },
+        .{ "SELECT a, count(b) AS n FROM t GROUP BY a ORDER BY n DESC LIMIT 5", false },
+        .{ "SELECT a, count(*) FILTER (WHERE d > 1) AS n FROM t GROUP BY a ORDER BY n DESC LIMIT 5", false },
+        .{ "SELECT a, count(*) AS n, sum(d) AS s FROM t GROUP BY a ORDER BY s DESC, n DESC LIMIT 5", false },
+        // Some that are counted drop out later, or there are few, or the rows may be others the next time.
+        .{ "SELECT a, count(*) AS n FROM t GROUP BY a HAVING count(*) < 9 ORDER BY n DESC LIMIT 5", false },
+        .{ "SELECT b, count(*) AS n FROM few GROUP BY b ORDER BY n DESC LIMIT 10", false },
+        .{ "SELECT a, count(*) AS n FROM unpinned GROUP BY a ORDER BY n DESC LIMIT 5", false },
+        .{ "SELECT a, count(*) AS n FROM once GROUP BY a ORDER BY n DESC LIMIT 5", false },
+    }) |case| {
+        errdefer std.debug.print("in {s}\n", .{case[0]});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2 });
+        // With fixed sizes always, and before that where it costs little to read twice, if the groups aren't few.
+        const quickly = std.mem.indexOf(u8, case[0], "FROM orders") != null;
+        const looks: []const ?c.CellsPlan.How = if (quickly)
+            &.{ null, .written, null, .in_cells, .written, null }
+        else
+            &.{ .in_cells, null };
+        for (plan.attempts, 0..) |attempt, i| {
+            const counted = for (attempt.steps) |step| {
+                if (step.op == .cells) break step.op.cells;
+            } else null;
+            const here = counted != null;
+            const after = plan.attempts.len - 1 - i;
+            const look: ?c.CellsPlan.How = if (case[1] and after < looks.len) looks[looks.len - 1 - after] else null;
+            try t.expectEqual(look, if (counted) |one| one.how else null);
+            for (attempt.steps) |step| if (step.op == .group)
+                try t.expectEqual(case[1] and quickly and i == 0, step.op.group.few != null);
+            const only = for (attempt.steps) |step| {
+                if (step.op == .group and step.op.group.only != null) break step;
+            } else null;
+            try t.expectEqual(here, only != null);
+            if (!here) continue;
+            const fixed = !quickly or i > 1;
+            try t.expectEqual(fixed, attempt.budget.fixed);
+            try t.expectEqual(@as(usize, if (fixed) 1 else 2), attempt.workers);
+            const group = only.?.op.group;
+            const total = group.totals[group.only.?.total];
+            try t.expectEqual(c.Total{ .keep = .count }, total);
+            try t.expect(std.mem.indexOfScalar(c.StepId, only.?.inputs, group.only.?.cells.step) != null);
+            // Among equal ones the first are wanted, unless the sort has a second key.
+            const alone = std.mem.indexOf(u8, case[0], "DESC, ") == null;
+            const ties: c.GroupPlan.Only.Ties = if (alone) .by_position else .open;
+            try t.expectEqual(ties, group.only.?.ties);
+            try t.expectEqual(!alone, counted.?.must_repeat);
+            try t.expectEqual(group.only.?.wanted, counted.?.wanted);
+            if (alone) try t.expectEqual(@as(c.GroupPlan.Order, if (fixed) .kept else .told), group.order);
+        }
+    }
+}
+
+test "plan: rows are written down only if there can be room for all of them" {
+    const huge = comptime huge: {
+        var source = keyed("huge", 1, &.{.{ "k", .int64, null }});
+        source.facts.?.rows = 1 << 62;
+        break :huge source;
+    };
+    const Of = struct {
+        fn describe_(ctx: ?*anyopaque, a: std.mem.Allocator, name: []const u8) !c.Source {
+            return if (std.mem.eql(u8, name, "huge")) huge else describe(ctx, a, name);
+        }
+    };
+    const all = 1_500_000 * @sizeOf(u64);
+    for ([_]struct { []const u8, ?usize, bool }{
+        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", null, true },
+        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", all, true },
+        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", all - 1, false },
+        .{ "SELECT k, count(*) AS n FROM (SELECT o_custkey AS k FROM orders) GROUP BY k ORDER BY n DESC LIMIT 10", all - 1, false },
+        // Nobody knows how many are left of these.
+        .{ "SELECT o_custkey, count(*) AS n FROM orders WHERE o_orderkey > 9 GROUP BY o_custkey ORDER BY n DESC LIMIT 10", 1 << 20, true },
+        // More bytes than there are addresses.
+        .{ "SELECT k, count(*) AS n FROM huge GROUP BY k ORDER BY n DESC LIMIT 10", 1 << 30, false },
+    }) |case| {
+        const sql, const memory, const writes = case;
+        errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = Of.describe_ }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2, .memory = memory });
+        var looks: [2]usize = .{ 0, 0 }; // by how they count
+        var few: usize = 0;
+        for (plan.attempts, 0..) |attempt, i| {
+            for (attempt.steps) |step| switch (step.op) {
+                .cells => |cells| looks[@backingInt(cells.how)] += 1,
+                .group => |group| few += @intFromBool(group.few != null),
+                else => {},
+            };
+            // Whatever is left out, each leads to the next one that is there.
+            if (i + 1 < plan.attempts.len) {
+                const next = for (attempt.edges) |edge| {
+                    if (edge.reason == .capacity) break edge.target;
+                } else return error.NoEdge;
+                try t.expectEqual(i + 1, next);
+            }
+        }
+        try t.expectEqual(1, looks[@backingInt(c.CellsPlan.How.in_cells)]);
+        try t.expectEqual(@as(usize, if (writes) 2 else 0), looks[@backingInt(c.CellsPlan.How.written)]);
+        try t.expectEqual(@intFromBool(writes), few);
     }
 }
 

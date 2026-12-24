@@ -1246,6 +1246,31 @@ test "a sink that holds rows back says how many are out, and the next attempt go
     }
 }
 
+test "a quick way that proves nothing after rows are out leaves the rest to the next one" {
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    for (each_worker_count) |workers| for ([_]bool{ true, false }) |staged| for ([_]bool{ true, false }) |promised| {
+        const attempts = [_]c.Attempt{
+            attemptOf(in_order, workers, &.{.{ .reason = .capacity, .target = 1, .same_rows = true }}),
+            attemptOf(summed, 1, &.{
+                .{ .reason = .proof, .target = 2, .same_rows = promised },
+                .{ .reason = .capacity, .target = 2, .same_rows = true },
+            }),
+            attemptOf(in_order, 1, &.{}),
+        };
+        for ([_]usize{ 0, 1, 5, 11 }) |rows| {
+            var bench: Bench = .{
+                .disk = .{ .files = &.{numbers} },
+                .runs_out_after = &.{rows},
+                .failing = 1,
+                .failure = .not_proven,
+            };
+            bench.out.staged = staged;
+            const want: anyerror![]const i64 = if (staged or promised or rows == 0) all else error.NotProven;
+            try often(&bench, &attempts, want);
+        }
+    };
+}
+
 test "whether an answer fits the limit doesn't depend on which segment was read first" {
     // Either of the two long segments fits, but not both, and rows are out before the first of them is read.
     const file: File = &.{ &.{rowsOf(&.{1})}, &.{rowsOf(&.{ 2, 3, 4 })}, &.{rowsOf(&.{ 5, 6, 7 })} };

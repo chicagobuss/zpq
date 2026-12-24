@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const rows = @This();
 
 const hash_seed: u64 = 0x9e37_79b9_7f4a_7c15;
-const null_hash: u64 = 0x517c_c1b7_2722_0a95;
+pub const null_hash: u64 = 0x517c_c1b7_2722_0a95;
 const dict_hash_stack_max: usize = 1024;
 
 /// How many rows a loop takes at a time, so that what it needs for each has room on the stack.
@@ -716,6 +716,19 @@ fn countUp(out: []u32, first: u32) void {
         some +%= @splat(32);
     }
     for (out[n..], n..) |*to, i| to.* = first + @as(u32, @intCast(i));
+}
+
+/// The hashes of some keys and one more, for rows that already have those of the others. `first`: there are no others.
+pub fn hashNext(first: bool, column: C.Column, lanes: Lanes, out: []u64) void {
+    const source: Source = .{ .columns = &.{column} };
+    switch (first) {
+        inline else => |only| hashOneColumn(only, .equal, source, 0, lanes.indices(), out, null),
+    }
+}
+
+/// What a text has as its hash, if it is the only key.
+pub fn hashText(text: C.Text) u64 {
+    return hashScalar(.bytes, text);
 }
 
 /// The next kept rows of a tile from `from` on, at most a block of them.

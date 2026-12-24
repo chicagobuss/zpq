@@ -189,6 +189,28 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 8000,
             .memory = 8 << 20,
         } },
+        // Nearly every key has a row of its own, and there isn't enough memory for all of them.
+        .group_leaves_out => .{ .by = .{
+            .sql = "SELECT t, count(*) AS n, min(u) AS a, max(u) AS b, min(s) AS c, max(s) AS d FROM " ++ F ++
+                "census_topk.parquet' GROUP BY t ORDER BY n DESC, t LIMIT 2",
+            .answer =
+            \\{"t":1000000000,"n":5,"a":153397367155,"b":704581746135,"c":"key-000153397367155","d":"key-000704581746135"}
+            \\{"t":1000000001,"n":5,"a":615404660079,"b":929695189342,"c":"key-000615404660079","d":"key-000929695189342"}
+            ,
+            .rows = 7500,
+            .memory = 1 << 20,
+        } },
+        // As above, but there is room for the hashes of all rows, and with eight workers each has little for its groups.
+        .cells_written => .{ .by = .{
+            .sql = "SELECT t, count(*) AS n FROM " ++ F ++ "census_topk.parquet' GROUP BY t ORDER BY n DESC LIMIT 2",
+            .answer =
+            \\{"t":1000000000,"n":5}
+            \\{"t":1000000003,"n":5}
+            ,
+            .rows = 7500,
+            .workers = 8,
+            .memory = 3 << 19,
+        } },
         .group_share_read => .{ .by = .{
             .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
             .answer =

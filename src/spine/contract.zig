@@ -493,6 +493,7 @@ pub const Step = struct {
         /// Has no arms. What it reads is there already.
         regroup: RegroupPlan,
         keys: KeysPlan,
+        cells: CellsPlan,
         build: BuildPlan,
         probe: ProbePlan,
         /// Always holds and seals rows. Empty keys preserve logical input order.
@@ -739,10 +740,39 @@ pub const GroupPlan = struct {
     /// Fewer keys that make the same groups.
     enough: ?Enough = null,
     order: Order = .appearance,
+    /// Leave out rows that belong to none of the largest groups. Only for the general loop.
+    only: ?Only = null,
+    /// Report a failed proof as soon as the groups of a worker are more than it keeps to itself, but not before so many
+    /// rows have come. For a query that has another way then.
+    few: ?u64 = null,
     /// What there is to read before any row is left out, if the files say so. For the coded loop, to tell early whether
     /// codes are worth it.
     size: ?struct { rows: u64, segments: u64 } = null,
 
+    /// Which groups the only reader wants: so many of those with the most rows. An earlier look at the keys of the same
+    /// rows says which can't be among them. It has to be the same rows, so the sources must be pinned, and nothing may
+    /// be able to fail for a group that isn't made.
+    pub const Only = struct {
+        /// By the hash of all of `GroupPlan.keys`.
+        cells: Sealed(Cells),
+        /// Which of `GroupPlan.totals` counts all rows of a group.
+        total: u32,
+        /// LIMIT and OFFSET together. If fewer groups than that have `Cells.least` rows, report a failed proof: one that
+        /// was left out may be among them.
+        wanted: usize,
+        ties: Ties = .open,
+
+        pub const Ties = enum {
+            /// The reader goes by more than the number of rows, or nobody makes sure of the order in which they come.
+            open,
+            /// The reader goes by the number of rows alone and then by where the first one stood, and each worker gets
+            /// its rows in the order of their positions. If all groups with two rows or more are there, the next ones
+            /// are the first that have a single row. So with a `Cells.least` of two each worker lets as many of the
+            /// first rows in other cells stay as groups are wanted, and there is nothing left to prove: before one that
+            /// it leaves out, it has had enough others.
+            by_position,
+        };
+    };
     pub const Enough = struct {
         /// Indices of `GroupPlan.keys`, in order, at least one.
         keys: []const u32,
@@ -754,6 +784,10 @@ pub const GroupPlan = struct {
     pub const Order = enum {
         /// They are numbered as their first rows came.
         appearance,
+        /// The same without writing down where those stood: one worker gets the rows in the order of their positions,
+        /// so the groups are made in this order. Only in a plan that makes sure of it, and the step holds every tile to
+        /// it.
+        kept,
         /// They come in any order, and each says in `Tile.positions` where its first row stood. Only for a sort that
         /// goes by that among equals, and for groups that are made of them.
         told,
@@ -829,6 +863,25 @@ pub const KeysPlan = struct {
 
     /// Whole numbers, both ends included.
     pub const Span = struct { lo: i64, hi: i64 };
+};
+/// Seals `Cells`, or reports a failed proof if too many rows would be left. None of the keys may be able to fail.
+pub const CellsPlan = struct {
+    keys: []const ProgramId,
+    /// No more rows than this come, if the files say so. Only how memory is divided goes by it.
+    rows: ?u64 = null,
+    how: How,
+    /// `GroupPlan.Only.wanted` of who groups the rows after this.
+    wanted: usize,
+    /// Whether that one needs as many keys with two rows or more. If they aren't there, that is a failed proof too.
+    must_repeat: bool = true,
+
+    pub const How = enum {
+        /// One worker counts in cells that several keys may share. For attempts with fixed sizes.
+        in_cells,
+        /// All workers write down the hash of each row's key, and then count how often each comes, up to 255 times. Two
+        /// keys whose hashes share the first 56 bits are counted as one, so a key never gets fewer rows than it has.
+        written,
+    };
 };
 /// Seals `Matches`.
 pub const BuildPlan = struct {
@@ -1477,6 +1530,15 @@ pub const Matches = struct {
     /// Whether no row can find more than one, since each complete key is there once, from all workers together.
     once: bool = false,
 };
+/// Which keys may have at least so many rows, by the hash of the key. There are a power of two of cells, and
+/// `cells.cellOf` says which one a hash has. Exactly one step reads it, over the rows that were counted.
+pub const Cells = struct {
+    /// A bit for each cell. Where it isn't set, none of the cell's keys has `least` rows. Where it is, one of them may:
+    /// several can share a cell, or have been counted as one, so nobody may take that for a count.
+    heavy: []const u64,
+    /// Two or more.
+    least: u64,
+};
 pub const ScalarValue = union(enum) {
     null_,
     boolean: bool,
@@ -1491,6 +1553,7 @@ pub const Product = union(enum) {
     mergeable: MergeableGroups,
     shares: Shares,
     keys: Keys,
+    cells: Cells,
     matches: Matches,
     scalar: ScalarValue,
 };

@@ -33,6 +33,16 @@ pub const Form = struct {
     words: std.EnumArray(More, usize),
     keys: usize,
 
+    /// A row is nothing but the hash of its key.
+    pub const hashes: Form = .{
+        .prefix = 1,
+        .values = &.{},
+        .of_total = &.{},
+        .position = null,
+        .words = .initFill(1),
+        .keys = 0,
+    };
+
     pub const More = enum(u32) {
         nothing,
         /// Which keys and values are absent.
@@ -318,6 +328,13 @@ pub const Lists = struct {
             }
         }
         return count;
+    }
+
+    /// Add rows of which nothing is asked but their hash.
+    pub fn addHashes(l: *Lists, hashes: []const u64) !void {
+        var room: [rows.block][*]u64 = undefined;
+        try l.placeAll(hashes, l.form.words.get(.nothing), room[0..hashes.len]);
+        l.rows += hashes.len;
     }
 
     /// How many rows to add at once, at least one.

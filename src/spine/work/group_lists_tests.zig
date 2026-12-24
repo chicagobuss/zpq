@@ -294,7 +294,7 @@ fn compare(
             errdefer std.debug.print("group {s}\n", .{name});
             const index = m.groups.getIndex(name) orelse return error.TestUnexpectedResult;
             const want = m.groups.values()[index];
-            if (order == .appearance) try t.expectEqual(seen.count(), index);
+            if (order == .appearance or order == .kept) try t.expectEqual(seen.count(), index);
             if (order == .told) {
                 const at = try tile.position(i);
                 try t.expectEqual(want.row, (at.segment - start.segment) * per_segment + (at.row - start.row));
@@ -344,6 +344,7 @@ test "groups of rows that waited are the same as of rows that didn't, in every o
         const m: Model = try .of(a, input, whole);
         for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 1, totals.len }) |count| {
             for (std.enums.values(c.GroupPlan.Order)) |order| for ([_]usize{ 0, 24 << 10, 1 << 30 }) |waiting| {
+                if (order == .kept and (workers > 1 or waiting > 0)) continue;
                 errdefer std.debug.print("input {d}, {d} workers, {d} totals, {t}, {d} bytes wait\n", .{
                     which, workers, count, order, waiting,
                 });
@@ -524,7 +525,7 @@ test "running out of memory while rows wait, or while shares are read, loses not
     }) |input| {
         var whole = try input.tile(a);
         whole.len = 800;
-        for (std.enums.values(c.GroupPlan.Order)) |order| for ([_]usize{ 8 << 10, 1 << 30 }) |waiting| {
+        for ([_]c.GroupPlan.Order{ .appearance, .told, .any }) |order| for ([_]usize{ 8 << 10, 1 << 30 }) |waiting| {
             shapes.forget();
             try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting });
             try t.expectEqual(input.close, shapes.rowsBy(.group_sets_aside) > 0);

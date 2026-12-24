@@ -243,6 +243,26 @@ const Worker = struct {
     }
 };
 
+/// Whether column `ci` of `rg` holds no NaN, by the values in `file`, all of the file's bytes. That is known at once if
+/// the footer says so. False too for a chunk that would have to be decompressed first, or can't be read.
+pub fn nanFree(
+    a: std.mem.Allocator,
+    fm: *const schema.FileMetaData,
+    rg: *const schema.RowGroup,
+    ci: usize,
+    file: []const u8,
+) error{OutOfMemory}!bool {
+    var t = target(fm, rg, 0, 0, ci) orelse return ci < rg.columns.items.len and rg.columns.items[ci].nan_free;
+    if (t.codec != .UNCOMPRESSED or t.span.end > file.len) return false;
+    t.bytes = file[@intCast(t.span.start)..@intCast(t.span.end)];
+    const free = switch (t.physical) {
+        .FLOAT => chunkNanFree(f32, a, t),
+        .DOUBLE => chunkNanFree(f64, a, t),
+        else => false,
+    };
+    return free catch |err| if (err == error.OutOfMemory) error.OutOfMemory else false;
+}
+
 /// Whether the chunk `t.bytes` holds no NaN, read page by page until the first NaN. False also for anything the probe
 /// does not read: an encoding other than PLAIN and dictionary, levels it cannot step over, a short or ragged stream. And
 /// if the pages are those of more or fewer rows than there are: the rest may be NaN, even if the chunk ends with a page.

@@ -15,6 +15,7 @@ const counts = @import("counts.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
 const bloom = @import("bloom.zig");
+const nans = @import("nans.zig");
 const Coming = @import("coming.zig");
 const Arena = std.heap.ArenaAllocator;
 
@@ -246,6 +247,14 @@ const Local = struct {
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
+        if (p.csv == null and !p.nothing and w.group.passed == null and
+            try nans.ruleOut(w.scratch.allocator(), w.segment, r.cuts, p.file.backing.slice()))
+        {
+            // That has to be true of the file that was opened.
+            try p.file.backing.intact(p.file.path);
+            counts.add(.ruled_out_by_nan);
+            w.segment = .{ .n = p.n, .rows = 0 };
+        }
         return true;
     }
     fn tellAhead(r: *Local, w: *Worker) void {

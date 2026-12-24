@@ -11,6 +11,8 @@ pub const What = enum {
     ruled_out_by_page,
     /// Row groups that weren't read, because a Bloom filter has none of the wanted values though the footer allows them.
     ruled_out_by_bloom,
+    /// Row groups that weren't read, because their footer leaves only a NaN and their values have none.
+    ruled_out_by_nan,
     /// Chunks that weren't in memory and that the kernel was told of before anybody read them.
     told_ahead,
     /// How often a local file was opened.

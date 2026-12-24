@@ -364,13 +364,67 @@ pub const Tiles = struct {
             out.asked = asked;
         }
         if (any) {
-            try t.fill(cols, turn, a, chunk, g.segment.n, from, n);
+            const some = Stretch.of(out.keep, n);
+            if (some.from > 0 or some.to < n) {
+                for (cols, t.columns) |*to, *col| if (col.turn < turn) {
+                    to.* = some.in(to.*);
+                } else {
+                    col.behind += some.from;
+                };
+                out.keep = out.keep[some.from / 64 ..][0 .. (some.to - some.from + 63) / 64];
+                out.first += some.from;
+                out.len = some.to - some.from;
+                counts.add(.stretches);
+            }
+            try t.fill(cols, turn, a, chunk, g.segment.n, from + some.from, out.len);
+            for (t.columns) |*col| if (col.turn >= turn) {
+                col.behind += n - some.to;
+            };
         } else for (t.columns) |*col| if (col.turn >= turn) {
             col.behind += n;
         };
         t.at = from + n;
         return if (any) out else null;
     }
+
+    /// The rows of a tile from the first that is wanted to the last. Where that is few of them, a tile has no others,
+    /// and the columns that are read last pass over these.
+    const Stretch = struct {
+        from: usize,
+        to: usize,
+
+        /// It begins with a word of `keep`, and ends with one or with the tile.
+        fn of(keep: []const u64, n: usize) Stretch {
+            const all: Stretch = .{ .from = 0, .to = n };
+            if (keep.len == 0) return all;
+            const words = keep[0 .. (n + 63) / 64];
+            const first = std.mem.indexOfNone(u64, words, &.{0}) orelse return all;
+            const last = std.mem.lastIndexOfNone(u64, words, &.{0}).?;
+            const some: Stretch = .{ .from = first * 64, .to = @min(n, (last + 1) * 64) };
+            // To go on inside a page twice isn't worth it for a few rows less.
+            return if (some.to - some.from <= n / 2) some else all;
+        }
+
+        /// These rows of a column that has been read.
+        fn in(s: Stretch, column: C.Column) C.Column {
+            return .{
+                .valid = if (column.valid.len == 0) &.{} else column.valid[s.from / 64 ..][0 .. (s.to - s.from + 63) / 64],
+                .data = switch (column.data) {
+                    .omitted => .omitted,
+                    .dictionary => |d| .{ .dictionary = .{
+                        .values = d.values,
+                        .codes = d.codes[s.from..s.to],
+                        .id = d.id,
+                    } },
+                    inline else => |values, lane| @unionInit(
+                        @FieldType(C.Column, "data"),
+                        @tagName(lane),
+                        values[s.from..s.to],
+                    ),
+                },
+            };
+        }
+    };
 
     /// The columns whose turn it is.
     fn fill(t: *Tiles, cols: []C.Column, turn: usize, a: A, chunk: A, segment: usize, from: usize, n: usize) !void {

@@ -27,6 +27,8 @@ pub const What = enum {
     keys_asked,
     /// Reads that made several segments of a row group.
     divided,
+    /// Tiles with fewer rows than were looked at, since none of the others is wanted.
+    stretches,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

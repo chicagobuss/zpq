@@ -265,6 +265,8 @@ const Compared = struct {
     failed: usize = 0,
     ids: usize = 0,
     presence: usize = 0,
+    /// Tiles with fewer rows than were gone through.
+    short: usize = 0,
     /// Any error will do, as long as there is one.
     lax: bool = false,
 
@@ -307,8 +309,57 @@ const Compared = struct {
                     seen.same += 1;
                 }
                 if (mode == .codes and want.failed == null and g.segment.rows > 0) try seen.levels(a, f, plan, n);
+                if (want.failed == null and g.segment.rows > 0) try seen.few(a, f, plan, n, want);
             }
         };
+    }
+
+    /// The same rows if only some places are asked for, near each other or not. Of a tile that has few of them no more
+    /// than the stretch around them comes out, and what is read next goes on in the right place.
+    fn few(seen: *Compared, a: A, f: File, all_of: C.ReadPlan, n: usize, want: Text) !void {
+        var g = try f.group(a, all_of, n);
+        g.segment.first = 1000;
+        const last = g.segment.rows - 1;
+        for ([_][]const usize{
+            &.{0}, &.{last}, &.{ last / 2, last / 2 + 1 }, &.{ 63, 64, 129, 700, 5000, 5001 }, &.{ 0, last },
+        }) |asked| {
+            var places: std.ArrayList(i64) = .empty;
+            for (asked, 0..) |row, i| if (row <= last and (i == 0 or row > asked[i - 1]))
+                try places.append(a, @intCast(1000 + row));
+            for ([_]usize{ 16 << 10, 256 }) |most| for ([_]bool{ false, true }) |fed| {
+                const feeds: ?*Feeds = if (fed) try .init(t.allocator, .{ .mapped = f.bytes }, g, all_of, 1, false) else null;
+                defer if (feeds) |one| one.deinit();
+                var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1, none);
+                defer x.deinit();
+                var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+                defer scratch.deinit();
+                var got: Text = .{};
+                var expected: std.ArrayList(u8) = .empty;
+                var row: usize = 0;
+                while (row <= last) {
+                    scratch.clear();
+                    const from: From = if (feeds) |one| .{ .feeds = one } else f.parts();
+                    const step = try x.offer(&scratch, g, from, all_of, row, &.{.{ .positions = places.items }});
+                    defer row += step.rows;
+                    const tile = if (step.next == .offer) step.next.offer.tile else continue;
+                    try t.expect(tile.first >= row and tile.first + tile.len <= row + step.rows);
+                    seen.short += @intFromBool(tile.len < step.rows);
+                    var one: Text = .{};
+                    try one.add(a, .{ .columns = tile.columns, .len = tile.len });
+                    for (0..tile.len) |i| if (C.isSet(tile.keep, i)) {
+                        const at = tile.first + i;
+                        const until = if (at < last) want.starts.items[at + 1] else want.out.items.len;
+                        try expected.appendSlice(a, want.out.items[want.starts.items[at]..until]);
+                        const end = if (i + 1 < tile.len) one.starts.items[i + 1] else one.out.items.len;
+                        try got.out.appendSlice(a, one.out.items[one.starts.items[i]..end]);
+                        try got.starts.append(a, at);
+                    };
+                }
+                try t.expectEqual(places.items.len, got.starts.items.len);
+                for (places.items, got.starts.items) |place, at| try t.expectEqual(place, @as(i64, @intCast(1000 + at)));
+                try t.expectEqualStrings(expected.items, got.out.items);
+            };
+        }
     }
 
     /// Asked only which rows have a value, a column whose values can be read says that, also from the middle on.
@@ -343,6 +394,7 @@ test "spine read: tiles hold the values of the whole row group, whatever their s
         try seen.all(f);
     }
     try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100 and seen.presence > 1000);
+    try t.expect(seen.short > 1000);
 }
 
 test "spine read: which rows have a group comes out of one reading of a column below it" {

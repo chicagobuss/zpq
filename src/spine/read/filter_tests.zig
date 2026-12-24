@@ -116,7 +116,12 @@ const Case = struct {
                 try t.expect(std.mem.indexOfScalar(bool, f.keep[first..row], true) == null);
                 continue;
             };
-            try t.expect(tile.first == first and tile.len == step.rows);
+            // All of them, or the words around those that are kept if that is no more than half.
+            const some = std.mem.trim(bool, f.keep[first..row], &.{false});
+            const before = some.ptr - f.keep[first..].ptr;
+            const least = [2]usize{ before / 64 * 64, @min(step.rows, std.mem.alignForward(usize, before + some.len, 64)) };
+            const around = if (least[1] - least[0] <= step.rows / 2) least else [2]usize{ 0, step.rows };
+            try t.expectEqual(around, [2]usize{ tile.first - first, tile.first - first + tile.len });
             try t.expectEqual(x.plan.filter.?.program, tile.passed_filter.?);
             var one: helpers.Text = .{};
             try one.starts.appendNTimes(x.a, 0, @intCast(tile.first));

@@ -47,7 +47,7 @@ comptime {
     std.debug.assert(@typeInfo(c.RegroupPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Total).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.KeysPlan).@"struct".field_names.len == 3);
-    std.debug.assert(@typeInfo(c.CellsPlan).@"struct".field_names.len == 5);
+    std.debug.assert(@typeInfo(c.CellsPlan).@"struct".field_names.len == 6);
     std.debug.assert(@typeInfo(c.BuildPlan).@"struct".field_names.len == 5);
     std.debug.assert(@typeInfo(c.ProbePlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.LimitPlan).@"struct".field_names.len == 2);
@@ -255,7 +255,10 @@ pub const Programs = struct {
                     try forEachOptId(.visit, total.filter, .{ .input = .first }, cb);
                 }
             },
-            inline .keys, .cells => |k| _ = try forEachIds(.visit, {}, k.keys, .first, cb),
+            .keys => |k| _ = try forEachIds(.visit, {}, k.keys, .first, cb),
+            .cells => |k| for ([_][]const c.ProgramId{ k.keys, k.can_fail }) |ids| {
+                _ = try forEachIds(.visit, {}, ids, .first, cb);
+            },
             .build => |b| _ = try forEachIds(.visit, {}, b.keys, .first, cb),
             .probe => |pr| {
                 _ = try forEachIds(.visit, {}, pr.keys, .first, cb);
@@ -930,7 +933,12 @@ pub const Programs = struct {
     /// Whether a grouping can fail on some rows, so that it matters which ones it gets.
     pub fn groupCanFail(p: *const Programs, group: c.Grouping) bool {
         for (group.keys) |key| if (p.canFail(key)) return true;
-        for (group.calls) |call| {
+        return p.callsCanFail(group.calls);
+    }
+
+    /// The same for its calls alone.
+    pub fn callsCanFail(p: *const Programs, calls: []const c.Call) bool {
+        for (calls) |call| {
             if (call.filter) |filter| if (p.canFail(filter)) return true;
             if (call.arg2) |arg2| if (p.canFail(arg2)) return true;
             const arg = call.arg orelse continue;

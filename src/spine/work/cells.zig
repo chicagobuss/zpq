@@ -15,6 +15,7 @@ const Codes = @import("block.zig").Codes;
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const PerEntry = @import("../per_entry.zig").PerEntry;
+const Remembering = @import("results_by_entry.zig").Remembering;
 const mark = @import("../shapes.zig").mark;
 
 /// Groups that can't win cost memory. With no more than one of so many it's worth it to read everything twice.
@@ -79,11 +80,18 @@ pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Eval
     const a = lease.allocator;
     const s = try a.create(Counting);
     errdefer a.destroy(s);
-    s.* = .{ .plan = step.op.cells, .evaluator = evaluator, .lease = lease, .size = size, .workers = undefined };
+    s.* = .{ .plan = step.op.cells, .lease = lease, .size = size, .workers = undefined };
     s.words = try a.alloc(u64, (size.len() << size.log2_width) / 64);
     @memset(s.words, 0);
     errdefer a.free(s.words);
-    s.workers = .{.{ .shared = s, .scratch = .of(a, lease.bytes, workers), .hasher = try .init(a, step.op.cells.keys.len) }};
+    var asked: Asked = try .init(a, evaluator, s.plan, lease.bytes, workers);
+    errdefer asked.deinit(a);
+    s.workers = .{.{
+        .shared = s,
+        .scratch = .of(a, lease.bytes, workers),
+        .asked = asked,
+        .hasher = try .init(a, s.plan.keys.len),
+    }};
     return stage.running(Counting, s);
 }
 
@@ -91,7 +99,6 @@ const Counting = struct {
     const Reply = stage.Reply(@This());
     pub const can_run_ahead = true;
     plan: c.CellsPlan,
-    evaluator: c.Evaluator,
     lease: c.Lease,
     size: Size,
     /// The cells, side by side. Once it's sealed, one bit for each.
@@ -101,15 +108,14 @@ const Counting = struct {
     pub const Worker = struct {
         shared: *Counting,
         scratch: Scratch,
+        asked: Asked,
         hasher: Hasher,
 
         pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             w.scratch.clear();
             const a = w.scratch.allocator();
-            const keys = try a.alloc(c.Column, s.plan.keys.len);
-            const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
-            for (keys, s.plan.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
+            const keys = try w.asked.keys(s.plan, input, .{ .allocator = a, .bytes = s.lease.bytes });
             const width = s.size.log2_width;
             const full = s.size.full();
             var from: usize = 0;
@@ -131,6 +137,7 @@ const Counting = struct {
 
     pub fn seal(s: *Counting) !c.Outcome {
         s.workers[0].scratch.release();
+        s.workers[0].asked.deinit(s.lease.allocator);
         s.workers[0].hasher.deinit();
         const size = s.size;
         const width = size.log2_width;
@@ -160,6 +167,7 @@ const Counting = struct {
     pub fn deinit(s: *Counting) void {
         const a = s.lease.allocator;
         s.workers[0].scratch.deinit();
+        s.workers[0].asked.deinit(a);
         s.workers[0].hasher.deinit();
         a.free(s.words);
         a.destroy(s);
@@ -301,6 +309,38 @@ pub fn ByCode(comptime T: type) type {
         }
     };
 }
+
+/// What both ways to count ask of each row before they count it. One worker's.
+pub const Asked = struct {
+    programs: Remembering,
+
+    pub fn init(a: std.mem.Allocator, evaluator: c.Evaluator, plan: c.CellsPlan, memory: usize, workers: usize) !Asked {
+        const programs = try std.mem.concat(a, c.ProgramId, &.{ plan.keys, plan.can_fail });
+        defer a.free(programs);
+        return .{ .programs = try .init(a, evaluator, programs, memory, workers) };
+    }
+
+    pub fn deinit(q: *Asked, a: std.mem.Allocator) void {
+        q.programs.deinit(a);
+    }
+
+    /// The keys that are counted, if none of the grouping's fails for any of these rows.
+    pub fn keys(q: *Asked, plan: c.CellsPlan, input: c.Tile, lease: c.Lease) ![]const c.Column {
+        return q.evaluated(plan, input, lease) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled, error.ColumnNotRead => err,
+            else => if (try q.programs.evaluator.earliest(plan.can_fail, input, lease)) |first| first.err else err,
+        };
+    }
+
+    fn evaluated(q: *Asked, plan: c.CellsPlan, input: c.Tile, lease: c.Lease) ![]const c.Column {
+        const columns = try lease.allocator.alloc(c.Column, plan.keys.len);
+        for (columns, plan.keys) |*column, program| column.* = try q.programs.eval(program, input, lease);
+        for (plan.can_fail) |program| {
+            if (std.mem.indexOfScalar(c.ProgramId, plan.keys, program) == null) _ = try q.programs.eval(program, input, lease);
+        }
+        return columns;
+    }
+};
 
 /// The codes of the only key. Null if there are more keys or it doesn't come as codes, or if they have no name: what is
 /// known of a dictionary that only one tile has is of no use to the next.

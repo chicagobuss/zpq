@@ -84,7 +84,7 @@ pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Eval
     const a = lease.allocator;
     const s = try a.create(Writing);
     errdefer a.destroy(s);
-    s.* = .{ .plan = step.op.cells, .evaluator = evaluator, .lease = lease, .workers = undefined };
+    s.* = .{ .plan = step.op.cells, .lease = lease, .workers = undefined };
     s.workers = try a.alloc(Writing.Worker, workers);
     errdefer a.free(s.workers);
     for (s.workers, 0..) |*w, n| {
@@ -92,6 +92,7 @@ pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Eval
         w.* = .{
             .shared = s,
             .scratch = .of(a, lease.bytes, workers),
+            .asked = undefined,
             .lists = undefined,
             .hasher = undefined,
             .hashes = .{ .a = a },
@@ -99,6 +100,8 @@ pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Eval
         w.lists = try .init(a, &form, sizes.lists, 0);
         errdefer w.lists.deinit();
         w.hasher = try .init(a, s.plan.keys.len);
+        errdefer w.hasher.deinit();
+        w.asked = try .init(a, evaluator, s.plan, lease.bytes, workers);
     }
     return stage.running(Writing, s);
 }
@@ -107,7 +110,6 @@ const Writing = struct {
     const Reply = stage.Reply(@This());
     pub const can_run_ahead = true;
     plan: c.CellsPlan,
-    evaluator: c.Evaluator,
     lease: c.Lease,
     workers: []Worker,
     /// The shares that somebody counts or has counted.
@@ -120,6 +122,7 @@ const Writing = struct {
     pub const Worker = struct {
         shared: *Writing,
         scratch: Scratch,
+        asked: cells.Asked,
         lists: Lists,
         hasher: cells.Hasher,
         /// Of the values in the dictionary that the only key has now.
@@ -138,9 +141,7 @@ const Writing = struct {
             const s = w.shared;
             w.scratch.clear();
             const a = w.scratch.allocator();
-            const keys = try a.alloc(c.Column, s.plan.keys.len);
-            const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
-            for (keys, s.plan.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
+            const keys = try w.asked.keys(s.plan, input, .{ .allocator = a, .bytes = s.lease.bytes });
             if (cells.codesOf(keys)) |codes| {
                 try w.countCodes(keys[0], codes, input);
                 return .{};
@@ -278,6 +279,7 @@ const Writing = struct {
         fn freeKeys(w: *Worker) void {
             const a = w.shared.lease.allocator;
             w.scratch.release();
+            w.asked.deinit(a);
             w.hasher.deinit();
             w.hasher = .{ .a = a, .seen = &.{} };
             w.hashes.deinit();

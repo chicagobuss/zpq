@@ -239,6 +239,10 @@ pub const Explain = struct {
                     });
                     try e.list(plan.keys);
                     if (plan.how == .in_cells) try e.out.print(", in at most {Bi}", .{plan.how.in_cells});
+                    if (plan.can_fail.len > 0) {
+                        try e.out.writeAll(", unless a row fails in ");
+                        try e.list(plan.can_fail);
+                    }
                 },
                 .build => |build| {
                     try e.out.writeAll("table of ");

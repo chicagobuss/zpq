@@ -1539,13 +1539,8 @@ const Group = struct {
             return initial_err;
         }
         if (s.evaluator.first_failure == null) return initial_err;
-        var best: ?c.Failure = null;
-        for (s.plan.keys) |prog| {
-            if (try s.evaluator.firstFailure(prog, input, lease)) |f| {
-                if (best == null or f.row < best.?.row) best = f;
-                if (best.?.row == 0) return best.?.err;
-            }
-        }
+        var best = try s.evaluator.earliest(s.plan.keys, input, lease);
+        if (best) |first| if (first.row == 0) return first.err;
         for (s.plan.totals) |total| {
             var eval_tile = input;
             var have_eval_tile = true;

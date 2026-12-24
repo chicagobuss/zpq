@@ -2881,11 +2881,14 @@ test "plan: rows are counted before they are grouped only where nobody can tell"
         // What fails below the groups fails for all rows, and in either read for the same one first.
         .{ "SELECT a, count(*) AS n FROM t WHERE 1 // a > 0 GROUP BY a ORDER BY n DESC LIMIT 5", true },
         .{ "SELECT o_custkey, count(*), sum(o_orderkey) FROM orders GROUP BY 1 ORDER BY 2 DESC LIMIT 5", true },
+        // So do keys, whether they are counted or follow from those that are: the look works them out for all rows.
+        .{ "SELECT 1 // a AS k, count(*) AS n FROM t GROUP BY 1 // a ORDER BY n DESC LIMIT 5", true },
+        .{ "SELECT a, a - 1 AS b, 1 // a AS c, count(*) AS n FROM t GROUP BY a, a - 1, 1 // a ORDER BY n DESC LIMIT 5", true },
+        .{ "SELECT o_custkey - 1 AS k, count(*) AS n FROM orders GROUP BY o_custkey - 1 ORDER BY n DESC LIMIT 5", true },
         // Something could fail for a group that isn't wanted, or for a row of one.
         .{ "SELECT a, count(*) AS n, sum(a::DECIMAL(38, 0)) AS s FROM t GROUP BY a ORDER BY n DESC LIMIT 1", false },
         .{ "SELECT a, count(*) AS n, sum(1 // a) AS s FROM t GROUP BY a ORDER BY n DESC LIMIT 5", false },
         .{ "SELECT a, count(*) AS n, 1 // count(*) AS x FROM t GROUP BY a ORDER BY n DESC LIMIT 5", false },
-        .{ "SELECT 1 // a AS k, count(*) AS n FROM t GROUP BY 1 // a ORDER BY n DESC LIMIT 5", false },
         // Another order, or another count.
         .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n LIMIT 5", false },
         .{ "SELECT a, count(*) AS n FROM t GROUP BY a ORDER BY n DESC", false },
@@ -2945,6 +2948,16 @@ test "plan: rows are counted before they are grouped only where nobody can tell"
             if (alone) try t.expectEqual(@as(c.GroupPlan.Order, if (fixed) .kept else .told), group.order);
         }
     }
+}
+
+test "plan: the look at the keys says which of them can fail" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const sql = "SELECT a, a - 1 AS b, count(*) AS n FROM t GROUP BY a, a - 1 ORDER BY n DESC LIMIT 5";
+    const said = try explained(arena.allocator(), parse, sql, .{ .workers = 2 });
+    try t.expect(std.mem.indexOf(u8, said, "about how many rows there are of each a, in at most 64MiB, unless a row fails in a - 1\n") != null);
 }
 
 test "plan: rows are written down only if there can be room for all of them" {

@@ -750,8 +750,9 @@ pub const GroupPlan = struct {
     size: ?struct { rows: u64, segments: u64 } = null,
 
     /// Which groups the only reader wants: so many of those with the most rows. An earlier look at the keys of the same
-    /// rows says which can't be among them. It has to be the same rows, so the sources must be pinned, and nothing may
-    /// be able to fail for a group that isn't made.
+    /// rows says which can't be among them. It has to be the same rows, so the sources must be pinned, and no total may
+    /// be able to fail for a group that isn't made. Its keys may: that look has worked them out for every row
+    /// (`CellsPlan.can_fail`).
     pub const Only = struct {
         /// By the hash of `GroupPlan.enough.keys`, or of all keys if there is no such thing.
         cells: Sealed(Cells),
@@ -864,9 +865,12 @@ pub const KeysPlan = struct {
     /// Whole numbers, both ends included.
     pub const Span = struct { lo: i64, hi: i64 };
 };
-/// Seals `Cells`, or reports a failed proof if too many rows would be left. None of the keys may be able to fail.
+/// Seals `Cells`, or reports a failed proof if too many rows would be left.
 pub const CellsPlan = struct {
     keys: []const ProgramId,
+    /// All of the grouping's keys that can fail, in its order, whether they are counted or only follow from those that
+    /// are. They are worked out for every row: whoever leaves out rows after this never asks them about those.
+    can_fail: []const ProgramId = &.{},
     /// No more rows than this come, if the files say so. Only how memory is divided goes by it.
     rows: ?u64 = null,
     how: How,
@@ -1616,6 +1620,17 @@ pub const Evaluator = struct {
     pub fn firstFailure(e: Evaluator, program: ProgramId, tile: Tile, scratch: Lease) !?Failure {
         const f = e.first_failure orelse return null;
         return f(e.ctx, program, tile, scratch);
+    }
+
+    /// The first row that one of these programs fails in, and of those that do the first one. If several are evaluated
+    /// over a tile, that is what the query ends with. Otherwise it would depend on how many rows a tile has.
+    pub fn earliest(e: Evaluator, programs: []const ProgramId, tile: Tile, scratch: Lease) !?Failure {
+        var best: ?Failure = null;
+        for (programs) |program| if (try e.firstFailure(program, tile, scratch)) |found| {
+            if (best == null or found.row < best.?.row) best = found;
+            if (best.?.row == 0) break;
+        };
+        return best;
     }
 
     pub fn onlySlot(e: Evaluator, program: ProgramId) ?usize {

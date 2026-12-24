@@ -181,6 +181,78 @@ test "spine: a tile that comes in pieces has its rows in order, up to the one th
     }
 }
 
+test "spine: a key that fails ends the query with the same error, whether or not its group is among the largest" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // Five values are there again and again, and all others once. With `bad`, one row has -7, a later one the smallest
+    // value there is, and some after it nearly the largest. All of them could stand in the same tile.
+    const n = 4000;
+    const names = [_][]const u8{ "good.parquet", "bad.parquet" };
+    for (names, [_]bool{ false, true }) |name, bad| {
+        const ks = try a.alloc(i64, n);
+        for (ks, 0..) |*k, i| k.* = @intCast(if (i % 10 == 0) i % 50 else 1000 + i);
+        if (bad) {
+            ks[2501] = -7;
+            ks[2503] = std.math.minInt(i64);
+            for ([_]usize{ 2504, 3100, 3999 }) |row| ks[row] = std.math.maxInt(i64) - @as(i64, @intCast(row));
+        }
+        const out = try parquet.ParquetSink.init(a, &.{.{ .name = "k", .meaning = .{ .int = .{} } }}, null);
+        defer out.deinit();
+        out.options.cuts.rows = 500;
+        const sink = out.sink();
+        var parts = std.mem.window(i64, ks, 500, 500);
+        while (parts.next()) |part| try sink.write(sink.ctx, .{ .tile = .{ .len = part.len, .columns = &.{.{ .data = .{ .int = part } }} } });
+        try sink.commit(sink.ctx);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });
+    }
+    var looks: usize = 0;
+    for ([_]struct { []const u8, ?anyerror }{
+        .{ "k, k - 1", error.IntegerOverflowSub },
+        .{ "k - 1", error.IntegerOverflowSub },
+        .{ "k, k * 10", error.IntegerOverflowMul },
+        // The first key that fails in a row, and before that the first row.
+        .{ "k - 1, k * 10, k", error.IntegerOverflowSub },
+        .{ "k * 10, k - 1", error.IntegerOverflowMul },
+        .{ "k * 10, 100 // (k + 7), k", error.DivisionByZero },
+    }) |case| for (names, [_]bool{ false, true }) |name, bad| for ([_][]const u8{ "", "WHERE k > 0" }) |filter| {
+        const keys, const fails = case;
+        const sql = try std.fmt.allocPrint(
+            a,
+            "SELECT {0s}, count(*) AS n FROM '{1s}/{2s}' {3s} GROUP BY {0s} ORDER BY n DESC LIMIT 7",
+            .{ keys, tmp.path, name, filter },
+        );
+        errdefer std.debug.print("in {s}\n", .{sql});
+        const want = limits.answer(a, sql, .{ .workers = 1, .scan_all = true });
+        // The last ones alone are greater than zero.
+        const mul = std.mem.indexOf(u8, keys, "* 10") != null;
+        const err: ?anyerror = if (!bad) null else if (filter.len == 0) fails else if (mul) error.IntegerOverflowMul else null;
+        if (err) |one| try t.expectError(one, want) else _ = try want;
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true }, null, null);
+            defer q.deinit();
+            for (q.plan.attempts, 0..) |attempt, i| {
+                errdefer std.debug.print("attempt {d}, {d} workers\n", .{ i, workers });
+                for (attempt.steps) |step| looks += @intFromBool(step.op == .cells);
+                const got = limits.alone(a, &q, i, 1 << 30).text;
+                if (err) |one| {
+                    try t.expectError(one, got);
+                } else if (got) |text| try t.expectEqualStrings(try want, text) else |e| try t.expectEqual(error.NotProven, e);
+            }
+            for ([_]usize{ 200 << 10, 600 << 10, 4 << 20 }) |memory| {
+                const got = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+                if (got) |text| try t.expectEqualStrings(try want, text) else |e| if (e != error.ExceededMemoryBudget)
+                    try t.expectEqual(err orelse return e, e);
+            }
+        }
+    };
+    // Written and in cells, for each query and number of workers.
+    try t.expect(looks >= 6 * 2 * 2 * 3 * 2);
+}
+
 test "spine: the look at the keys reads nothing else, unless a value may have no place in its column" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

@@ -1608,9 +1608,9 @@ const Planner = struct {
             if (group.keys.len == 0 or slot < group.keys.len) continue;
             const call = group.calls[slot - group.keys.len];
             if (call.kind != .count or call.arg != null or call.filter != null or call.distinct) continue;
-            // Groups that can't be among the largest aren't made, so nobody would hear of it if one of them failed. And
-            // the keys are read once before all else, so they mustn't fail before something else in an earlier row.
-            if (p.programs.groupCanFail(group)) continue;
+            // Groups that can't be among the largest aren't made, so nobody would hear of it if a total of one failed.
+            // The look before works out each row's keys, and says which row is the first to fail.
+            if (p.programs.callsCanFail(group.calls)) continue;
             const from = p.relationAt(found.id).inputs[0];
             const source = p.sourceOf(p.sourceBelow(from) orelse continue);
             // The counts of the first read say nothing about a file that changed before the second.
@@ -1987,13 +1987,18 @@ const Planner = struct {
                     break :blk all;
                 } else keys;
                 if (p.countsByCode(top.group, from, its)) p.readCodes(from);
+                var can_fail: std.ArrayList(c.ProgramId) = .empty;
+                for (keys) |key| if (p.programs.canFail(key)) try can_fail.append(p.arena, key);
+                const asked_for = try std.mem.concat(p.arena, c.ProgramId, &.{ its, can_fail.items });
+                for (asked_for) |key| p.askForCodes(from, input, key);
                 // The next read leaves out no row, so what can fail in it has to fail here too, if it comes first.
                 for (from) |one| {
                     const read_ = &p.stepAt(one.read).op.read;
-                    read_.unread = try p.unread(input, its, p.sourceAt(read_.source).may_not_fit);
+                    read_.unread = try p.unread(input, asked_for, p.sourceAt(read_.source).may_not_fit);
                 }
                 return p.phase(from, top.group, &.{}, .{ .cells = .{
                     .keys = its,
+                    .can_fail = can_fail.items,
                     .rows = p.rowsBelow(top.group),
                     .how = asked.how,
                     .wanted = asked.wanted,

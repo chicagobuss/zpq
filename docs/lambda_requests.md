@@ -143,7 +143,7 @@ cache hits from earlier invocations appear only when Lambda reuses a sandbox, wh
 | `max_idle_ms` | The longest any idle connection had waited when a request looked at it. |
 | `acquire_wait_ms`, `acquire_lock_ms` | Time spent waiting for a connection permit, and holding the pool lock. |
 
-**`profile`** (aggregate and write responses, when the request set `profile` or `profile_url`): the profile summary
+**`profile`** (every response to a query, when the request set `profile` or `profile_url`): the profile summary
 described in [profiling.md](profiling.md), as one object: `total_ns`, `idle_ns`, `threads`, `events`, `dropped`,
 `event_cap`; `cpu` (this run's `user_ns`, `sys_ns`, `minor_faults`, `major_faults`; `peak_rss`, this invocation's peak
 resident memory, `start_rss`, the resident memory when it began, and `peak_rss_scope`, how it was measured: `run`,
@@ -161,6 +161,10 @@ filter column → row groups its statistics skipped); `workers` (`count`, `user_
 nanoseconds); and `peak_buffered_bytes`. Times are nanoseconds. The member's size does not grow with the query (names
 are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so it stays a few KB, far under Lambda's 6
 MB response limit; the trace itself never rides in the response.
+
+Only a request that is part of a fan-out has all of that. The others leave out what the new engine doesn't record yet:
+`chunks`, `chunk_ns`, `top_chunks`, `io`, `peak_buffered_bytes`, and `read_ns` in `engine`. [profiling.md](profiling.md)
+has the whole list.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
 the Chrome trace to `U` with one PUT over the invocation's connection pool, or `{"url": U, "error": E}` when the upload

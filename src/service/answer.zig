@@ -24,6 +24,8 @@ pub const Setting = struct {
     scan_all: bool,
     trust_stats: bool,
     admit: spine.Admit,
+    /// What records the query, if the request asks for that. Its own memory isn't part of `memory`.
+    profiler: ?*zpq.profile.Profiler,
     diag: *Diag,
 };
 
@@ -42,7 +44,7 @@ const Running = struct {
             .known = setting.pool.metaCache().?,
         };
         errdefer r.transport.deinit();
-        try r.q.initSource(setting.gpa, asked, null, .{
+        try r.q.initSourceProfiled(setting.gpa, asked, null, .{
             .workers = setting.workers,
             .memory = setting.memory,
             .copies = file != null,
@@ -51,7 +53,12 @@ const Running = struct {
             .trust_stats = setting.trust_stats,
             .admit = setting.admit,
             .timed = true,
-        }, &r.transport, setting.diag);
+        }, &r.transport, setting.diag, setting.profiler);
+    }
+
+    /// The query's rows into `sink`, recorded if the request asks for that.
+    fn run(r: *const Running, setting: Setting, sink: spine.contract.Sink, timed: bool) !spine.contract.Run {
+        return r.q.runIntoProfiled(setting.gpa, sink, timed, setting.profiler);
     }
 
     fn deinit(r: *Running) void {
@@ -70,7 +77,7 @@ pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: spine.Query.Sou
     defer names.deinit();
     const columns: spine.arrow.Columns = try .of(names.allocator(), q.schema(), q.shape(), setting.diag);
     var sink: spine.arrow.Sink = .init(columns, out, setting.diag);
-    _ = try q.run(setting.gpa, sink.sink());
+    _ = try running.run(setting, sink.sink(), false);
     return memory.dupe(u8, "{}");
 }
 
@@ -86,7 +93,7 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
     defer response.out.deinit();
     var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), &response.rows.writer, setting.diag);
     sink.restart = response.restart();
-    _ = q.run(setting.gpa, sink.sink()) catch |err| return noRoom(err);
+    _ = running.run(setting, sink.sink(), false) catch |err| return noRoom(err);
     const w = response.end() catch |err| return noRoom(err);
     writeDecimalNames(w, q) catch |err| return noRoom(err);
     w.writeByte('}') catch |err| return noRoom(err);
@@ -110,11 +117,11 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     const state = (if (asked.group_by == null) rows: {
         var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
-        break :rows q.runInto(setting.gpa, sink.sink(), true);
+        break :rows running.run(setting, sink.sink(), true);
     } else rows: {
         var sink = spine.json.Sink.initShape(q.schema(), q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
-        break :rows q.runInto(setting.gpa, sink.sink(), true);
+        break :rows running.run(setting, sink.sink(), true);
     }) catch |err| return noRoom(err);
     // Both end with a newline, for a terminal.
     out.shrinkRetainingCapacity(out.written().len - 1);
@@ -197,6 +204,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), remote.target());
         file.options = how;
         file.timed = true;
+        file.profiler = setting.profiler;
         defer file.deinit();
 
         var prepared: PreparedWriteResponse = .{
@@ -220,8 +228,9 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         });
         defer remote.deinit();
 
-        try q.runIntoAt(setting.gpa, file.sink(), true, null, &state);
+        try q.runIntoAt(setting.gpa, file.sink(), true, setting.profiler, &state);
         file.addTo(&state.summary);
+        if (setting.profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
         return prepared.finish();
     }
 
@@ -240,9 +249,11 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target.target());
     file.options = how;
     file.timed = true;
+    file.profiler = setting.profiler;
     defer file.deinit();
-    var state = try q.runInto(setting.gpa, file.sink(), true);
+    var state = try running.run(setting, file.sink(), true);
     file.addTo(&state.summary);
+    if (setting.profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
 
     // The response is built and size-checked before the file gets its name: if memory or max_result_bytes
     // fails, an earlier file stays untouched.

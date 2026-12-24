@@ -50,7 +50,6 @@ test "what the new engine can't do of a request is refused by name" {
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
     for ([_][2][]const u8{
-        .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"profile\":true}", "\"message\":\"The option profile can't be run here yet\\nUnsupportedQuery\"}" },
         .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\\nUnsupportedQuery\"}" },
     }) |case| {
         const got = try ask(a, &pool, "ZPQ_ENGINE=spine", case[0]);
@@ -62,6 +61,37 @@ test "what the new engine can't do of a request is refused by name" {
     try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "for a part of an aggregate can't") != null);
     const unknown = try ask(a, &pool, "ZPQ_ENGINE=other", "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}");
     try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownEngine\"}", unknown);
+}
+
+test "a request that asks for a profile gets the new engine's beside its answer" {
+    if (!zpq.profile.enabled) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "out.parquet" });
+    const written = try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"output_url\":\"{s}\",\"parallelism\":2,\"profile\":true}}", .{out});
+    const bodies = [_][]const u8{
+        "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"parallelism\":2,\"profile\":true}",
+        "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"sum(id) AS s\",\"parallelism\":2,\"profile\":true}",
+        written,
+    };
+    for (bodies, [_][]const u8{ "ndjson", "agg", "output" }) |body, answer| {
+        const got = try said(a, &pool, "ZPQ_ENGINE=spine", body);
+        try t.expect(got.get("ok").?.bool and got.get(answer) != null);
+        const profile = got.get("profile").?.object;
+        const meta = profile.get("meta").?.object;
+        try t.expectEqualStrings("spine", meta.get("engine").?.string);
+        try t.expectEqualStrings("2", meta.get("parallelism").?.number_string);
+        try t.expect(profile.get("phases").?.object.get("decode") != null);
+        try t.expect(!std.mem.eql(u8, "0", profile.get("cpu").?.object.get("ledger_peak").?.number_string));
+    }
+    // An error has one too.
+    const refused = try said(a, &pool, "ZPQ_ENGINE=spine", "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\",\"profile\":true}");
+    try t.expect(refused.get("error") != null and refused.get("profile") != null);
 }
 
 /// A response as JSON.

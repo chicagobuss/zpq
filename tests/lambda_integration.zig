@@ -646,20 +646,13 @@ test "lambda labels a nested GROUP BY key by its quoted path when a top-level co
 
 const Event = struct { body: []const u8, want: []const u8 };
 
-fn expectResponses(tag: []const u8, events: []const Event) !void {
-    return expectResponsesWith(tag, &.{}, events);
-}
-
-/// The new engine has no profile of a request yet.
-const for_profile: []const [2][]const u8 = &.{.{ "ZPQ_ENGINE", "today" }};
-
 /// Send each event in turn to one lambda process and require every response to be valid JSON containing `want`.
-fn expectResponsesWith(tag: []const u8, env: []const [2][]const u8, events: []const Event) !void {
+fn expectResponses(tag: []const u8, events: []const Event) !void {
     var server = try FakeServer.start();
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "127.0.0.1:{d}", .{server.port});
     defer std.testing.allocator.free(endpoint);
-    var child = try spawnLambdaWithEnv(std.testing.allocator, endpoint, env);
+    var child = try spawnLambda(std.testing.allocator, endpoint);
     defer killChild(&child);
 
     for (events) |ev| {
@@ -695,17 +688,17 @@ test "lambda returns a bounded profile summary inline when asked" {
     const quoted_out = try std.json.Stringify.valueAlloc(scratch, out, .{});
     defer std.Io.Dir.cwd().deleteFile(std.testing.io, out) catch {};
     // The request is echoed cut to 512 bytes; put an `é` across that byte. The cut must fall before it.
-    // This process has a region and no keys, so pre-connect skips and those fields follow the cut query.
+    // This process has a region and no keys, so it opens no connections early, and nothing about them follows the query.
     const note = agg ++ ",\"note\":\"";
     const straddle = note ++ @as([511 - note.len]u8, @splat('a')) ++ "\u{e9}\"}";
-    try expectResponsesWith("lambda profile", for_profile, &.{
-        .{ .body = straddle, .want = "aaaa\",\"s3_preconnect_ns\":null,\"s3_preconnect_opened\":0},\"phases\":{" },
+    try expectResponses("lambda profile", &.{
+        .{ .body = straddle, .want = "aaaa\"},\"phases\":{" },
         // The event cap is 1/32 of the memory budget, in 72-byte events.
         .{ .body = agg ++ ",\"max_memory\":\"64MB\"}", .want = "\"dropped\":0,\"event_cap\":29127," },
         // The answer is untouched; the summary joins it, phases and engine sums included.
         .{ .body = agg ++ "}", .want = "\"agg\":{\"n\":3," },
         .{ .body = agg ++ "}", .want = "\"profile\":{\"total_ns\":" },
-        .{ .body = agg ++ "}", .want = "\"engine\":{\"read_ns\":" },
+        .{ .body = agg ++ "}", .want = "\"engine\":{\"parse_ns\":" },
         .{ .body = agg ++ "}", .want = "\"zpq_version\":" },
         // A trace URL that is not S3 is reported, not fatal.
         .{
@@ -1293,10 +1286,23 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaForS3(a, endpoint, &s3, "today");
+    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
     defer killChild(&child);
 
-    const body = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true}";
+    const plain = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true";
+    // The new engine doesn't record its requests yet, and says nothing about them. It does say how it connected.
+    {
+        const resp = try invoke(&server, a, plain ++ "}");
+        defer a.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, resp, .{});
+        defer parsed.deinit();
+        const prof = parsed.value.object.get("profile").?.object;
+        try std.testing.expect(prof.get("phases").?.object.get("decode") != null);
+        try std.testing.expect(prof.get("io") == null);
+        try std.testing.expect(prof.get("meta").?.object.get("s3_preconnect_ns").? == .integer);
+    }
+    // With `row_groups` it is part of a fan-out, which has another engine.
+    const body = plain ++ ",\"row_groups\":[null,null]}";
     // Cold, then warm: the second revalidates its cached footers.
     for (0..2) |_| {
         const resp = try invoke(&server, a, body);
@@ -1324,7 +1330,7 @@ test "lambda profile honors the request memory budget without changing the answe
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
     defer a.free(endpoint);
-    var child = try spawnLambdaWithEnv(a, endpoint, for_profile);
+    var child = try spawnLambda(a, endpoint);
     defer killChild(&child);
     const resp = try invoke(&server, a, "{\"inputs\":[\"ci/fixtures/parquet/json_escape.parquet\"]," ++
         "\"aggregate\":\"count(*) AS n\",\"profile\":true,\"max_memory\":1048576}");

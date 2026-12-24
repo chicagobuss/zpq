@@ -349,6 +349,10 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
+            if (runs_on == .spine) {
+                meta.engine = "spine";
+                meta.parallelism = workersOf(req.parallelism, env);
+            }
             // Read, not stored: requests on one pool may run at once (libzpq).
             if (pool.initialized.load(.acquire))
                 meta.s3_preconnect_opened = pool.inner.preconnect_parked.load(.monotonic);
@@ -483,7 +487,13 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             return attachProfile(io, allocator, env, pool, prof, req.profile_url, budget, response);
         }
         // A request that asks for nothing is the same to both engines: it ends at the bottom.
-        if (runs_on == .spine and runs) return runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged);
+        if (runs_on == .spine and runs) {
+            const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
+            const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged);
+            whole.end(.query, zpq.profile.args(.{}));
+            const p = profiler orelse return response;
+            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+        }
         if (req.sql) |sql| {
             const response = try runSql(io, allocator, env, pool, qa, sql, result_cap);
             const p = profiler orelse return response;
@@ -608,10 +618,11 @@ fn runSpine(
             .connections = try pool.ensure(allocator),
             .pool = pool,
             .memory = options.max_memory,
-            .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
+            .workers = workersOf(options.parallelism, env),
             .scan_all = options.scan_all,
             .trust_stats = options.trust_stats,
             .admit = spineAdmission(pool, env, options.max_memory),
+            .profiler = options.profiler,
             .diag = &diag,
         };
         const grouped = req.aggregate != null or req.group_by != null;
@@ -731,8 +742,12 @@ fn gapsOf(req: *const request.Request) zpq.route.Gaps {
     return .init(.{
         // Its answer would have to go into the response and into the file.
         .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null),
-        .profile = req.profile,
     });
+}
+
+/// How many workers the new engine gets: as many as the request says, or else what the computer has.
+fn workersOf(asked: usize, env: std.process.Environ) usize {
+    return if (asked > 0) asked else zpq.core.system.discoverAvailableParallelism(env);
 }
 
 /// How one SQL text of a request runs, beyond the request's own options.
@@ -2742,9 +2757,6 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
     const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
-    // Only today's engine makes a profile.
-    const profiled_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount", "ZPQ_ENGINE=today" };
-    const profiled: std.process.Environ = .{ .block = .{ .slice = &profiled_lines } };
 
     var pool: PersistentPool = .sized(256 << 20);
     defer pool.deinit();
@@ -2756,7 +2768,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n, sum(val) AS s\",\"profile\":true,\"profile_url\":\"{s}\"}}",
             .{ good_url, trace_url },
         );
-        const resp = try handle(std.testing.io, gpa, profiled, body, &pool, null);
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
         defer gpa.free(resp);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
@@ -2779,7 +2791,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             "{{\"inputs\":[\"{s}\"],\"output_url\":\"{s}\",\"profile\":true}}",
             .{ good_url, out_url },
         );
-        const resp = try handle(std.testing.io, gpa, profiled, body, &pool, null);
+        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
         defer gpa.free(resp);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"output\":\"" ++ out_clean ++ "\"") != null);
@@ -2923,7 +2935,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
         };
         for (sql_cases) |sql_text| for ([_]bool{ false, true }) |profile| {
             const body = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\",\"profile\":{}}}", .{ sql_text, profile });
-            const resp = try handle(std.testing.io, gpa, if (profile) profiled else env, body, &pool, null);
+            const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
             defer gpa.free(resp);
             try std.testing.expect(std.mem.indexOf(u8, resp, "\"error\":\"engine\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);

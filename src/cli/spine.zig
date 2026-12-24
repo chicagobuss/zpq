@@ -84,6 +84,7 @@ pub fn run(
         .all_workers = options.all_workers,
         .memory = memory,
         .copies = options.format == .parquet,
+        .encodes = options.parquet_version == .v1,
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
         .admit = options.admit,
@@ -6133,6 +6134,40 @@ test "spine cli: --row-group-size, --row-group-bytes, --parquet-version, and --c
                 }
             }
         }
+    }
+
+    // The same from a file with other encodings, whose row groups could be copied: v1 is asked for, so they aren't.
+    {
+        const p_v2 = try std.fs.path.join(a, &.{ dir_path, "asked_v2.parquet" });
+        defer a.free(p_v2);
+        const p_v1 = try std.fs.path.join(a, &.{ dir_path, "asked_v1.parquet" });
+        defer a.free(p_v1);
+        const again = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{p_v2});
+        defer a.free(again);
+        var newer = [_]usize{ 0, 0 };
+        for ([_][]const u8{ "SELECT id, s, cat FROM '" ++ src_path ++ "'", again }, [_][]const u8{ p_v2, p_v1 }, &newer, 0..) |sql, out, *n, i| {
+            var dg: zpq.core.diag.Diag = .{};
+            try run(a, io, .{
+                .sql = sql,
+                .output = out,
+                .format = .parquet,
+                .parquet_version = if (i == 0) .v2 else .v1,
+                .fsync = false,
+                .workers = 2,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &dg);
+            const bytes = try tmp.dir.readFileAlloc(io, std.fs.path.basename(out), a, .limited(16 << 20));
+            defer a.free(bytes);
+            var meta = try zpq.core.parquet.metadata.open(a, bytes);
+            defer meta.deinit(a);
+            for (meta.row_groups.items) |rg| for (rg.columns.items) |col| for (col.meta_data.?.encodings.items) |enc| {
+                if (enc == .RLE_DICTIONARY or enc == .DELTA_BINARY_PACKED) n.* += 1;
+            };
+        }
+        try t.expect(newer[0] > 0);
+        try t.expectEqual(0, newer[1]);
     }
 
     // 5. --compress-priority speed vs size with --codec zstd produces valid ZSTD output matching today's compressed sizes.

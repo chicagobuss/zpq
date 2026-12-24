@@ -342,6 +342,38 @@ test "plan: a condition from outside is no cut if a step that comes before it ca
     }
 }
 
+test "plan: where values are to be encoded anew, only what can't be is copied" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const admit = @import("meaning/admit.zig");
+    const Files = struct {
+        const id: c.Field = .{ .name = "id", .meaning = c.Meaning.int64 };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            var source: c.Source = .{ .name = "", .schema = &.{ id, .{ .name = "s", .meaning = .text } }, .versions = &.{"1"}, .replayable = true, .copies_all = true };
+            if (std.mem.eql(u8, name, "old")) source.schema = &.{ id, .{ .name = "at", .meaning = .int96 } };
+            if (std.mem.eql(u8, name, "half")) source.schema = &.{ id, .{ .name = "f", .meaning = c.Meaning.float16 } };
+            if (std.mem.eql(u8, name, "lists")) source.unsupported = &.{.{ .column = .of(1), .type = "LIST", .reason = .copy_only }};
+            source.name = name;
+            return source;
+        }
+    };
+    for ([_]struct { []const u8, bool }{ .{ "plain", false }, .{ "old", true }, .{ "half", true }, .{ "lists", true } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        for ([_]bool{ false, true }) |encodes| {
+            var programs: Programs = .{ .arena = a, .parse = parse, .diag = null };
+            const sql = try std.fmt.allocPrint(a, "SELECT * FROM {s}", .{case[0]});
+            const bound = try a.create(c.Bound);
+            bound.* = try bind.bindNode(a, &programs, .{ .describe = Files.desc }, try admit.parseOne(a, parse, sql, .{}), null, true);
+            const plan = try choose.choose(a, bound, &programs, .{ .copies = true, .encodes = encodes });
+            for (plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .read)
+                try t.expectEqual(case[1] or !encodes, step.op.read.mode == .raw);
+        }
+    }
+}
+
 test "plan: row groups are copied undecoded only if the cuts are the whole filter" {
     try expect(
         "SELECT * FROM t WHERE a = 5 AND b > 'k'",

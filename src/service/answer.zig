@@ -32,8 +32,8 @@ const Running = struct {
     transport: spine.Transport,
     q: spine.Query,
 
-    /// `copies`: whether row groups may go into the answer as they are, which only a Parquet file can use.
-    fn init(r: *Running, setting: Setting, asked: spine.Query.Source, copies: bool) !void {
+    /// `file`: the version of the Parquet file that the answer goes to, or null if it goes elsewhere.
+    fn init(r: *Running, setting: Setting, asked: spine.Query.Source, file: ?zpq.core.schema.ParquetVersion) !void {
         r.transport = .{
             .gpa = setting.gpa,
             .io = setting.io,
@@ -45,7 +45,8 @@ const Running = struct {
         try r.q.initSource(setting.gpa, asked, null, .{
             .workers = setting.workers,
             .memory = setting.memory,
-            .copies = copies,
+            .copies = file != null,
+            .encodes = file == .v1,
             .scan_all = setting.scan_all,
             .trust_stats = setting.trust_stats,
             .admit = setting.admit,
@@ -62,7 +63,7 @@ const Running = struct {
 /// The answer in columns, for whoever takes them as they come. The response is an empty object.
 pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: spine.Query.Source, out: spine.arrow.Out) ![]u8 {
     var running: Running = undefined;
-    try running.init(setting, asked, false);
+    try running.init(setting, asked, null);
     defer running.deinit();
     const q = &running.q;
     var names: std.heap.ArenaAllocator = .init(setting.gpa);
@@ -77,7 +78,7 @@ pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: spine.Query.Sou
 /// `{"ok":true,"ndjson":"{\"n\":1}\n"}`, and `"decimal"` with the names of the columns that are DECIMAL.
 pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 {
     var running: Running = undefined;
-    try running.init(setting, .{ .sql = text }, false);
+    try running.init(setting, .{ .sql = text }, null);
     defer running.deinit();
     const q = &running.q;
     var response: Response = undefined;
@@ -99,7 +100,7 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
-    try running.init(setting, .{ .flags = asked }, false);
+    try running.init(setting, .{ .flags = asked }, null);
     defer running.deinit();
     const q = &running.q;
     var out: std.Io.Writer.Allocating = .init(memory);
@@ -156,7 +157,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
-    try running.init(setting, .{ .flags = asked }, true);
+    try running.init(setting, .{ .flags = asked }, to.parquet_version);
     defer running.deinit();
     const q = &running.q;
     var arena: std.heap.ArenaAllocator = .init(setting.gpa);

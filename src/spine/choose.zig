@@ -17,6 +17,9 @@ pub const Settings = struct {
     memory: ?usize = null,
     /// The answer goes where whole row groups can be copied as they are.
     copies: bool = false,
+    /// But only where values can't be written as they are in the file: `--parquet-version v1` asks for encodings that
+    /// a copy needn't have.
+    encodes: bool = false,
     /// The columns were asked for as those of the file, with `--columns`. So a copy may have only some of them.
     some_columns: bool = false,
     /// Start every worker, however little there is to do.
@@ -80,6 +83,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         .bound = bound,
         .programs = programs,
         .copies = settings.copies,
+        .encodes = settings.encodes,
         .some_columns = settings.some_columns,
         .scan_all = settings.scan_all,
         .workers = @max(1, settings.workers),
@@ -251,6 +255,7 @@ const Planner = struct {
     bound: *const c.Bound,
     programs: *Programs,
     copies: bool,
+    encodes: bool,
     some_columns: bool,
     scan_all: bool,
     workers: usize,
@@ -2126,6 +2131,7 @@ const Planner = struct {
             .source => |source| {
                 const s = p.sourceAt(source.id);
                 if (columns.len != s.schema.len and !p.copiesSome(s, columns)) return false;
+                if (p.encodes and !needsCopy(s, columns)) return false;
                 if (filter) |one| {
                     if (columns.len != s.schema.len or !try p.isWholeFilter(source.columns, plan, one)) return false;
                 } else if (plan.filter != null or plan.cuts.len > 0) return false;
@@ -2146,6 +2152,17 @@ const Planner = struct {
             },
             else => return false,
         };
+    }
+
+    /// Whether one of these columns is written as another type, or not at all, unless it is copied.
+    fn needsCopy(source: c.Source, columns: []const c.ColumnId) bool {
+        for (source.unsupported) |one| if (std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) return true;
+        for (source.nested) |one| if (std.mem.indexOfScalar(c.ColumnId, columns, one.column) != null) return true;
+        return for (columns) |column| switch (source.schema[column.index()].meaning) {
+            .int96 => break true,
+            .float => |float| if (float == .f16) break true,
+            else => {},
+        } else false;
     }
 
     /// Whether these columns are copied though the file has more: if they were asked for with `--columns`, or if there are

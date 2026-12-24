@@ -73,6 +73,9 @@ pub const Program = struct {
     reads: []const usize,
     /// Meaning of each slot in `reads` (parallel to `reads`), used to bridge tiles to `core/expr` and `core/filter`.
     read_meanings: []const c.Meaning = &.{},
+    /// Which slots in `reads` say that they are never NULL (parallel to `reads`, or empty). If the field says so of itself,
+    /// it may be because of them.
+    never_null: []const bool = &.{},
     /// What it wants of each slot in `reads` (parallel to `reads`). A `column` wants what its result is wanted for.
     wants: []const Wants = &.{},
     /// Sealed scalar slots read by this program (appended after `reads` when evaluating).
@@ -437,6 +440,7 @@ pub const Programs = struct {
             .field = field,
             .reads = reads,
             .read_meanings = read_meanings,
+            .never_null = prog.never_null,
             .wants = prog.wants,
             .scalars = prog.scalars,
             .scalar_meanings = prog.scalar_meanings,
@@ -547,6 +551,7 @@ pub const Programs = struct {
             .does = .{ .coerce = .{ .input = input, .from = src.field.meaning, .to = to, .beyond = beyond } },
             .field = .{ .name = src.field.name, .meaning = to, .nullable = src.field.nullable },
             .reads = src.reads,
+            .never_null = src.never_null,
             .read_meanings = src.read_meanings,
             .wants = src.wants,
             .scalars = src.scalars,
@@ -629,11 +634,14 @@ pub const Programs = struct {
         const meaning = bound.resultMeaning();
         const read_nullable = try p.arena.alloc(bool, rw.reads.len);
         for (rw.reads, read_nullable) |slot, *dst| dst.* = rw.fields[slot].nullable;
+        const never_null = try p.arena.alloc(bool, reads.len);
+        for (never_null, read_nullable[0..reads.len]) |*never, nullable| never.* = !nullable;
         return p.add(.{
             .does = .{ .value = bound },
             .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = meaning, .nullable = bound.mayBeNull(read_nullable) },
             .reads = reads,
             .read_meanings = read_meanings[0..reads.len],
+            .never_null = never_null,
             .wants = try p.wantsOf(node, reads),
             .scalars = rw.scalars,
             .scalar_meanings = rw.scalar_meanings,
@@ -1584,7 +1592,14 @@ fn evaluateWith(
     };
     // Most of the ways to work it out go by what is in the tile, and the steps rely on it.
     std.debug.assert(column.data == .omitted or column.lane() == p.of(id).field.lane());
-    if (std.debug.runtime_safety and !p.of(id).field.nullable) std.debug.assert(!hasNull(column, tile));
+    const program = p.of(id);
+    if (std.debug.runtime_safety and !program.field.nullable) {
+        // Someone may ask what would become of a NULL, though no row has one (`work/results_by_entry.zig`).
+        const real = if (program.never_null.len == 0) true else for (program.reads, program.never_null) |slot, never| {
+            if (never and hasNull(tile.columns[slot], tile)) break false;
+        } else true;
+        if (real) std.debug.assert(!hasNull(column, tile));
+    }
     return column;
 }
 

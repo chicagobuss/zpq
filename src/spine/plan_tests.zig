@@ -1766,6 +1766,7 @@ test "plan: what is said about an expression is what is wrong with it" {
         .{ "SELECT a IS NULL AS x FROM t", error.UnexpectedChar, "`a IS NULL` is a condition" },
         .{ "SELECT CASE WHEN a = 1 THEN a > 2 ELSE FALSE END AS x FROM t", error.UnexpectedChar, "`a > 2` is a condition" },
         .{ "SELECT a FROM t WHERE sum(a) > 1", error.AggregateInWhere, "aggregates are not allowed in WHERE" },
+        .{ "SELECT * FROM t GROUP BY ALL", error.ColumnMustBeGrouped, "GROUP BY ALL can't have SELECT *" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "two CTEs of one WITH have the same name" },
         .{ "SELECT * FROM read_parquet('t.parquet')", error.UnsupportedQuery, "and not by read_parquet(...)" },
     }) |case| {
@@ -3141,7 +3142,14 @@ test "plan: SELECT DISTINCT groups by selected expressions with zero calls" {
     try t.expect(std.mem.indexOf(u8, expr_ord, "LIKE 'x%'") != null);
 
     // Unselected ORDER BY column is refused.
-    _ = try refusal("SELECT DISTINCT a FROM t ORDER BY b", error.ColumnMustBeGrouped);
+    for ([_][2][]const u8{
+        .{ "SELECT DISTINCT a FROM t ORDER BY b", "ORDER BY b must be in the SELECT DISTINCT list" },
+        .{ "SELECT DISTINCT a FROM t ORDER BY a, a + b DESC", "ORDER BY a + b must be in the SELECT DISTINCT list" },
+        .{ "SELECT DISTINCT a + 1 AS x FROM t ORDER BY x, a", "ORDER BY a must be in the SELECT DISTINCT list" },
+    }) |case| {
+        const diag = try refusal(case[0], error.ColumnMustBeGrouped);
+        try t.expectEqualStrings(case[1], diag.detail.refused.get());
+    }
     _ = try refusal("SELECT a, count(*) FROM t GROUP BY b", error.ColumnMustBeGrouped);
 }
 
@@ -3730,6 +3738,20 @@ test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names
     }) |case| {
         diag = .{};
         try t.expectError(case[1], bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));
+    }
+
+    // Two results that don't compare are named by their types.
+    for ([_][3][]const u8{
+        .{ "min(i) < max(dt)", "BIGINT < DATE", "compare a DATE or TIMESTAMP with one of its own type" },
+        .{ "max(dt) <> max(d9)", "DATE <> DECIMAL(9,2)", "compare a DATE or TIMESTAMP with one of its own type" },
+        .{ "min(g) IN (count(*))", "VARCHAR = BIGINT", "" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT g FROM tbl GROUP BY g HAVING {s}", .{case[0]});
+        try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{}));
+        try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
+        try t.expect(std.mem.startsWith(u8, diag.detail.type_mismatch.hint, case[2]));
     }
 }
 

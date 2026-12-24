@@ -1041,7 +1041,9 @@ const Binder = struct {
         const column_set = b.root_columns;
         b.root_columns = null;
         if (s.group_by_all != 0) for (list(s.result_columns)) |col| {
-            if (expression(col).kind == lp.LP_EXPR_STAR) return error.ColumnMustBeGrouped;
+            if (expression(col).kind != lp.LP_EXPR_STAR) continue;
+            Diag.refuse(b.programs.diag, "GROUP BY ALL can't have SELECT *; name the columns", .{});
+            return error.ColumnMustBeGrouped;
         };
         const joined = s.from != null and withoutParentheses(s.from).kind == lp.LP_JOIN_CLAUSE;
         const several = try sets_.read(b.arena, list(s.group_by), b.programs.diag);
@@ -2946,6 +2948,7 @@ const Binder = struct {
             b: *Binder,
             root: *Node,
             texts: []const []const u8,
+            as_written: []const u8,
 
             pub fn enter(r: *@This(), node: *Node) !Walk {
                 if (node.kind < lp.LP_EXPR_LITERAL_INT or node.kind > lp.LP_EXPR_VECTOR) return .children;
@@ -2967,12 +2970,19 @@ const Binder = struct {
                     }
                 }
                 if (slotOf(node)) |slot| if (slot >= scalar_slot) return .skip;
-                if (node.kind == lp.LP_EXPR_COLUMN_REF) return error.ColumnMustBeGrouped;
-                return .children;
+                if (node.kind != lp.LP_EXPR_COLUMN_REF) return .children;
+                const sentence = "ORDER BY {s} must be in the SELECT DISTINCT list";
+                Diag.refuse(r.b.programs.diag, sentence, .{r.as_written});
+                return error.ColumnMustBeGrouped;
             }
         };
         for (order) |term| {
-            var replace: DistinctReplace = .{ .b = b, .root = term.u.order_term.expr, .texts = texts.items };
+            var replace: DistinctReplace = .{
+                .b = b,
+                .root = term.u.order_term.expr,
+                .texts = texts.items,
+                .as_written = try tree.readable(b.arena, b.programs.parse, term.u.order_term.expr, b.schemaOf(input), try b.scalarFields()),
+            };
             try walk(term.u.order_term.expr, &replace);
             try b.renumber(term.u.order_term.expr, grouped_slot);
         }
@@ -4322,29 +4332,11 @@ fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict:
     return error.SchemaMismatch;
 }
 
-/// The type as a query writes it, with what tells it from others of that name.
-fn appendType(what: *diag_mod.Text, meaning: c.Meaning) void {
-    what.append(meaning.name());
-    var buf: [16]u8 = undefined;
-    switch (meaning) {
-        .decimal => |d| what.append(std.fmt.bufPrint(&buf, "({d},{d})", .{ d.precision, d.scale }) catch unreachable),
-        .time, .timestamp => |clock| {
-            what.append(switch (clock.unit) {
-                .millis => if (meaning == .timestamp) "_MS" else "",
-                .micros => "",
-                .nanos => "_NS",
-            });
-            if (clock.utc) what.append(" WITH TIME ZONE");
-        },
-        else => {},
-    }
-}
-
 fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
     const d = diag orelse return;
     var what = diag_mod.Text.of(func_name);
     what.append("(");
-    appendType(&what, arg);
+    why.appendType(&what, arg);
     what.append(")");
     d.detail = .{ .type_mismatch = .{ .what = what, .hint = hint } };
 }
@@ -4369,9 +4361,9 @@ fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, v
     const d = diag orelse return;
     var what = diag_mod.Text.of(func_name);
     what.append("(");
-    appendType(&what, arg);
+    why.appendType(&what, arg);
     what.append(", ");
-    appendType(&what, val);
+    why.appendType(&what, val);
     what.append(")");
     d.detail = .{ .type_mismatch = .{
         .what = what,

@@ -28,6 +28,18 @@ pub const Operator = enum {
         };
     }
 
+    /// As a query writes it.
+    pub fn text(self: Operator) []const u8 {
+        return switch (self) {
+            .Eq => "=",
+            .NotEq => "<>",
+            .Lt => "<",
+            .LtEq => "<=",
+            .Gt => ">",
+            .GtEq => ">=",
+        };
+    }
+
     pub fn negate(self: Operator) Operator {
         return switch (self) {
             .Eq => .NotEq,

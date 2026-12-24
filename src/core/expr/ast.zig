@@ -669,6 +669,8 @@ pub const Comparand = enum {
     pub const hint = "compare a DATE or TIMESTAMP with one of its own type (`ts > TIMESTAMP '2024-01-31 12:00:00'`)\n" ++
         "  and a TIME with its text (`t > '12:00:00'`); epoch_us(ts) is a TIMESTAMP as a number";
 
+    pub const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+
     pub fn ofMeaning(m: types.Meaning) Comparand {
         return switch (m) {
             .boolean => .boolean,
@@ -747,9 +749,25 @@ pub const Comparand = enum {
         };
     }
 
+    pub fn isTimeOfDay(self: Comparand) bool {
+        return self == .time_ms or self == .time_us or self == .time_ns;
+    }
+
     pub fn comparable(a: Comparand, b: Comparand) bool {
         if (a == .interval or b == .interval) return false;
         return a == b or !(a.isTime() or b.isTime() or a == .string or b == .string or a == .uuid or b == .uuid);
+    }
+
+    /// What to write in place of a comparison of two that aren't comparable, if there's something to say.
+    pub fn instead(a: Comparand, b: Comparand) []const u8 {
+        if (a == .interval or b == .interval) return interval_hint;
+        if (a == .uuid or b == .uuid)
+            return "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`)";
+        if (a.isTime() and b.isTime()) return if (a.isTimeOfDay() or b.isTimeOfDay())
+            "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
+        else
+            "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP";
+        return if (a.isTime() or b.isTime()) hint else "";
     }
 
     /// Its SQL type, where that is one.

@@ -1648,7 +1648,7 @@ const temporal_hint = "a DATE takes only - DATE (whole days) and + or - an integ
 
 const time_hint = "a TIME takes no arithmetic; compare it with its text (`t > '12:00:00'`)";
 
-const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+const interval_hint = ast.Comparand.interval_hint;
 
 fn binopHint(op: ast.Op, l: ast.Expr, r: ast.Expr) []const u8 {
     if (l.isInterval() or r.isInterval()) return interval_hint;
@@ -1696,31 +1696,10 @@ fn callHint(func: ast.Func, args: []const *ast.Expr) []const u8 {
 /// named in `diag` by the comparison over the sides' types.
 pub fn noteCompare(diag: ?*Diag, file: ?*const schema.FileMetaData, op: filter_ast.Operator, l: ast.Expr, r: ast.Expr) error{TypeMismatch} {
     const d = noteMismatch(diag) orelse return error.TypeMismatch;
-    const lt = ast.Comparand.of(l);
-    const rt = ast.Comparand.of(r);
     appendType(&d.what, file, l);
-    d.what.append(switch (op) {
-        .Eq => " = ",
-        .NotEq => " <> ",
-        .Lt => " < ",
-        .LtEq => " <= ",
-        .Gt => " > ",
-        .GtEq => " >= ",
-    });
+    for ([_][]const u8{ " ", op.text(), " " }) |part| d.what.append(part);
     appendType(&d.what, file, r);
-    const any_tod = (l.temporal() != null and l.temporal().?.isTimeOfDay()) or
-        (r.temporal() != null and r.temporal().?.isTimeOfDay());
-    if (lt == .interval or rt == .interval)
-        d.hint = interval_hint
-    else if (lt == .uuid or rt == .uuid)
-        d.hint = "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`)"
-    else if (lt.isTime() and rt.isTime())
-        d.hint = if (any_tod)
-            "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
-        else
-            "times compare only in one unit; cast both sides to DATE or both to TIMESTAMP"
-    else if (lt.isTime() or rt.isTime())
-        d.hint = ast.Comparand.hint;
+    d.hint = ast.Comparand.of(l).instead(.of(r));
     return error.TypeMismatch;
 }
 

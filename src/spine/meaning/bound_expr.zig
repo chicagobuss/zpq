@@ -14,6 +14,7 @@ const filters = @import("../../core/filter/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const resolver_mod = @import("../../core/resolver.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const why = @import("why.zig");
 const eval_table = @import("eval_table.zig");
 
 const Operand = eval_table.Operand;
@@ -373,7 +374,7 @@ fn bindPredicateAt(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!Bo
         .expr_compare => |x| blk: {
             const l = try bindNode(ctx, x.left.*, level);
             const r = try bindNode(ctx, x.right.*, level);
-            const is_f32 = if (x.left.* == .null_ or x.right.* == .null_) false else try checkExprCompare(l, r);
+            const is_f32 = if (x.left.* == .null_ or x.right.* == .null_) false else try checkExprCompare(ctx.diag, x.op, l, r);
             const lp = try ctx.arena.create(BoundExpr);
             const rp = try ctx.arena.create(BoundExpr);
             lp.* = l;
@@ -394,7 +395,7 @@ fn bindPredicateAt(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!Bo
             const children = try ctx.arena.alloc(BoundFilter, il.values.len);
             for (il.values, children) |val, *dst| {
                 const bm = try bindNode(ctx, val, level);
-                const is_f32 = if (il.expr.* == .null_ or val == .null_) false else try checkExprCompare(lhs, bm);
+                const is_f32 = if (il.expr.* == .null_ or val == .null_) false else try checkExprCompare(ctx.diag, op, lhs, bm);
                 const rp = try ctx.arena.create(BoundExpr);
                 rp.* = bm;
                 dst.* = .{ .expr = .{ .op = op, .left = lp, .right = rp, .float32 = is_f32 } };
@@ -436,7 +437,7 @@ fn bindPredicateAt(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!Bo
     };
 }
 
-fn checkExprCompare(l: BoundExpr, r: BoundExpr) error{TypeMismatch}!bool {
+fn checkExprCompare(diag: ?*Diag, op: filter_ast.Operator, l: BoundExpr, r: BoundExpr) error{TypeMismatch}!bool {
     const lm = l.meaning();
     const rm = r.meaning();
     if (lm == .null_only or rm == .null_only) return false;
@@ -452,7 +453,7 @@ fn checkExprCompare(l: BoundExpr, r: BoundExpr) error{TypeMismatch}!bool {
     if (lm == .date and rm == .date) return false;
     if (lm == .timestamp and rm == .timestamp and lm.timestamp.unit == rm.timestamp.unit and lm.timestamp.utc == rm.timestamp.utc) return false;
     if (lm == .time and rm == .time and lm.time.unit == rm.time.unit) return false;
-    return error.TypeMismatch;
+    return why.incomparable(diag, op, lm, rm);
 }
 
 fn joinBoundFilter(arena: std.mem.Allocator, conjunction: bool, operands: []const BoundFilter) std.mem.Allocator.Error!BoundFilter {

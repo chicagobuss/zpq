@@ -7,7 +7,10 @@ const bind = @import("bind.zig");
 const tree = @import("tree.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const Lower = @import("../../core/expr/sql_lower.zig").Lower;
-const Diag = @import("../../core/diag.zig").Diag;
+const Comparand = @import("../../core/expr/ast.zig").Comparand;
+const Operator = @import("../../core/filter/ast.zig").Operator;
+const diag_mod = @import("../../core/diag.zig");
+const Diag = diag_mod.Diag;
 
 const Node = tree.Node;
 const Walk = tree.Walk;
@@ -73,3 +76,32 @@ const Look = struct {
         return tree.readable(l.arena, l.memory, node, l.fields, l.scalars);
     }
 };
+
+/// Two values that `op` doesn't compare, where nothing but their types is known, as of two results in HAVING.
+pub fn incomparable(diag: ?*Diag, op: Operator, l: c.Meaning, r: c.Meaning) error{TypeMismatch} {
+    const d = diag orelse return error.TypeMismatch;
+    var what: diag_mod.Text = .{};
+    appendType(&what, l);
+    for ([_][]const u8{ " ", op.text(), " " }) |part| what.append(part);
+    appendType(&what, r);
+    d.detail = .{ .type_mismatch = .{ .what = what, .hint = Comparand.ofMeaning(l).instead(.ofMeaning(r)) } };
+    return error.TypeMismatch;
+}
+
+/// The type as a query writes it, with what tells it from others of that name.
+pub fn appendType(what: *diag_mod.Text, meaning: c.Meaning) void {
+    what.append(meaning.name());
+    var buf: [16]u8 = undefined;
+    switch (meaning) {
+        .decimal => |d| what.append(std.fmt.bufPrint(&buf, "({d},{d})", .{ d.precision, d.scale }) catch unreachable),
+        .time, .timestamp => |clock| {
+            what.append(switch (clock.unit) {
+                .millis => if (meaning == .timestamp) "_MS" else "",
+                .micros => "",
+                .nanos => "_NS",
+            });
+            if (clock.utc) what.append(" WITH TIME ZONE");
+        },
+        else => {},
+    }
+}

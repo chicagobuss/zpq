@@ -98,6 +98,11 @@ pub const File = struct {
     leaves: []const Leaf,
     options: Options,
 
+    /// How often the Bloom filter of leaf `n` may be wrong, if one was asked for.
+    fn falsePositives(file: File, n: usize) ?f64 {
+        return if (n < file.options.bloom_fpp.len) file.options.bloom_fpp[n] else null;
+    }
+
     /// Column `n` of a row group. What this returns is in `kept`, and borrows nothing else but the file's schema.
     pub fn encode(file: File, scratch: Allocator, kept: Allocator, n: usize, values: Encoded) !encoder.EncodedColumn {
         const leaf = file.leaves[n];
@@ -108,7 +113,7 @@ pub const File = struct {
             .in_optional_group = leaf.around.len > 0,
             .codec = file.options.codec orelse .SNAPPY,
             .zstd = file.options.zstd,
-            .bloom_fpp = if (n < file.options.bloom_fpp.len) file.options.bloom_fpp[n] else null,
+            .bloom_fpp = file.falsePositives(n),
             .dictionary_bloom = file.options.dictionary_bloom,
         });
         const pages = try scratch.alloc(encoder.BuiltPage, plan.pageCount());
@@ -176,6 +181,9 @@ const Column = struct {
     values: Lists,
     /// Text that comes in codes is in here, and not in `values`.
     coded: ?Coded = null,
+    /// Whether text has to come by row whatever it comes in. A Bloom filter that someone asked for has all entries of the
+    /// dictionary that the encoder gets, and some of them may be in none of a row group's rows.
+    by_row: bool = false,
     /// The definition level of each row, or nothing as long as each has the highest.
     levels: std.ArrayList(u32) = .empty,
 
@@ -297,10 +305,11 @@ pub const Rows = struct {
     pub fn init(a: Allocator, file: File) !Rows {
         const columns = try a.alloc(Column, file.leaves.len);
         errdefer a.free(columns);
-        for (columns, file.leaves) |*column, leaf| {
+        for (columns, file.leaves, 0..) |*column, leaf, n| {
             const elem = &file.elements[leaf.element];
             const form: Form = if (leaf.avg_decimal_scale != null) .decimal_wide_24 else try .of(file.out_schema[leaf.slot], elem);
             column.* = .init(form, leaf.maxLevel(), elem);
+            column.by_row = file.falsePositives(n) != null;
         }
         return .{ .allocator = a, .leaves = file.leaves, .cuts = file.options.cuts, .columns = columns, .text = .init(a) };
     }
@@ -477,7 +486,7 @@ pub const Rows = struct {
     /// Take in text by its codes in a dictionary, or say that it has to come by row. That is so once some of the column
     /// has, and where a row group can't have so many different texts that the file gets a dictionary too.
     fn takeCodes(r: *Rows, column: *Column, dictionary: []const []const u8, codes: []const u32) !bool {
-        if (r.len == 0 and column.coded == null) column.coded = .{};
+        if (r.len == 0 and column.coded == null and !column.by_row) column.coded = .{};
         const coded = if (column.coded) |*coded| coded else return false;
         const a = r.allocator;
         if (dictionary.len > r.cuts.rows) {
@@ -759,12 +768,14 @@ test "parquet rows: text in codes makes the same chunk as text by row, from one 
     const n = 4096;
     // So many different texts: one, a few, just as many as a row group's dictionary may have, one more, and more than
     // are left alone here.
-    for ([_]usize{ 1, 7, n / 4, n / 4 + 1, n / 2, 2 * n }) |different| for ([_]usize{ 1, 3 }) |sources| {
+    for ([_]usize{ 1, 7, n / 4, n / 4 + 1, n / 2, 2 * n }) |different| for ([_]usize{ 1, 3 }) |sources| for ([_]?f64{ null, 0.01 }) |filter| {
+        errdefer std.debug.print("{d} different texts from {d} sources, filter {any}\n", .{ different, sources, filter });
+        const stay = different <= n / 4 and filter == null;
         const file: File = .{
             .out_schema = &.{.{ .name = "s", .meaning = .text, .nullable = true }},
             .elements = &.{elem},
             .leaves = &.{.{ .slot = 0, .element = 0, .path = &.{"s"}, .nullable = true }},
-            .options = .{ .cuts = .{ .rows = n } },
+            .options = .{ .cuts = .{ .rows = n }, .bloom_fpp = &.{filter} },
         };
         // Each source has a dictionary of its own, with every text once.
         var chunks: [3][]const u8 = undefined;
@@ -792,7 +803,7 @@ test "parquet rows: text in codes makes the same chunk as text by row, from one 
                     .valid = valid,
                     .data = if (way == 0) .{ .bytes = by_row } else .{ .dictionary = .{ .values = .{ .bytes = texts }, .codes = codes } },
                 }} }, &from));
-                if (!some_missing) try t.expectEqual(way > 0 and different <= n / 4, rows.columns[0].coded != null);
+                if (!some_missing) try t.expectEqual(way > 0 and stay, rows.columns[0].coded != null);
             }
             // Side by side, or all taken in by one more, with an odd row left out at each end.
             var together: Rows = try .init(t.allocator, file);
@@ -804,13 +815,14 @@ test "parquet rows: text in codes makes the same chunk as text by row, from one 
             }
             const from: []const Part = if (way == 2) &.{.{ .rows = &together, .from = 0, .to = together.len }} else parts[0..sources];
             const values = try encodable(a, from, 0);
-            if (!some_missing) try t.expectEqual(way > 0 and different <= n / 4, values.string.codes != null);
+            if (!some_missing) try t.expectEqual(way > 0 and stay, values.string.codes != null);
             var bits: u64 = 0;
             for (from) |part| bits += part.rows.before(part.to) - part.rows.before(part.from);
             const made = try file.encode(a, a, 0, values);
             const bytes = if (made.segments.len == 0) made.bytes else try std.mem.concat(a, u8, made.segments);
             try t.expectEqual(made.byteLen(), bytes.len);
-            chunk.* = try std.fmt.allocPrint(a, "{d} {any} {s}", .{ bits, made.meta.encodings, bytes });
+            if (filter != null) try t.expect(made.bloom.len > 0);
+            chunk.* = try std.fmt.allocPrint(a, "{d} {any} {s} {s}", .{ bits, made.meta.encodings, bytes, made.bloom });
         }
         try t.expectEqualStrings(chunks[0], chunks[1]);
         try t.expectEqualStrings(chunks[0], chunks[2]);

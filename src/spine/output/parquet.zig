@@ -1721,8 +1721,17 @@ test "parquet output: a file is the same however its rows come and however much 
             mixed,
         };
 
+        const Texts = struct {
+            /// How often the Bloom filter that was asked for may be wrong.
+            filter: ?f64 = null,
+            words: *const [7]C.Text = &words_,
+            /// How many rows in a row have the same text.
+            run: usize = 1,
+            nulls: bool = true,
+        };
+
         /// Every other row, of `rows` in each tile.
-        fn file(a: Allocator, cuts: Cuts, lease: usize, rows: usize, form: Form) !struct { bytes: []const u8, peak: usize } {
+        fn file(a: Allocator, cuts: Cuts, lease: usize, rows: usize, form: Form, in: Texts) !struct { bytes: []const u8, peak: usize } {
             var budget: ledger.SharedBudget = .{ .limit = std.math.maxInt(usize) };
             var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
             var target: Memory = .{};
@@ -1730,6 +1739,7 @@ test "parquet output: a file is the same however its rows come and however much 
             var ps = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Memory.write });
             defer ps.deinit();
             ps.options.cuts = cuts;
+            ps.options.bloom_fpp = &.{ null, in.filter };
             const s = ps.sink();
             try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = lease });
 
@@ -1738,7 +1748,7 @@ test "parquet output: a file is the same however its rows come and however much 
             while (from < count) : (from += rows) {
                 const len = @min(rows, count - from);
                 const turn = if (form == .turning) from / rows % words_.len else 0;
-                for (&turned, 0..) |*to, i| to.* = words_[(i + turn) % words_.len];
+                for (&turned, 0..) |*to, i| to.* = in.words[(i + turn) % words_.len];
                 const words = (len + 63) / 64;
                 const keep = try a.alloc(u64, words);
                 @memset(keep, 0);
@@ -1753,11 +1763,13 @@ test "parquet output: a file is the same however its rows come and however much 
                     const row = from + lane;
                     const bit = @as(u64, 1) << @intCast(lane % 64);
                     if (row % 2 == 0) keep[lane / 64] |= bit;
-                    if (row % 5 != 0) valid[lane / 64] |= bit;
+                    const there = row % 5 != 0 or !in.nulls;
+                    if (there) valid[lane / 64] |= bit;
                     // What is left out may be anything.
                     n[lane] = if (row % 2 == 0) @intCast(row * 7919) else std.math.maxInt(i64);
-                    text[lane] = words_[row % words_.len];
-                    codes[lane] = if (row % 2 == 0 and row % 5 != 0) @intCast((row + words_.len - turn) % words_.len) else 999;
+                    const word = row / in.run % words_.len;
+                    text[lane] = in.words[word];
+                    codes[lane] = if (row % 2 == 0 and there) @intCast((word + words_.len - turn) % words_.len) else 999;
                     flags[lane] = row % 3 == 0;
                     wide[lane] = @as(i128, @intCast(row)) << 60;
                 }
@@ -1812,7 +1824,7 @@ test "parquet output: a file is the same however its rows come and however much 
         .{ .bytes = 1 },
     }) |cuts| {
         const small = cuts.rows == 1 or cuts.bytes == 1;
-        const first = try Way.file(a, cuts, 64 << 10, 1024, .plain);
+        const first = try Way.file(a, cuts, 64 << 10, 1024, .plain, .{});
         var meta = try metadata.open(t.allocator, first.bytes);
         defer meta.deinit(t.allocator);
         const ends = try Way.ends(a, cuts);
@@ -1827,7 +1839,20 @@ test "parquet output: a file is the same however its rows come and however much 
         }
         try t.expectEqualSlices(i16, &@as([4]i16, @splat(schema.COLUMN_ORDER_TYPE_DEFINED)), meta.column_orders.?.items);
         for (if (small) &[_]usize{4096} else &[_]usize{ 1, 3, 64, 704, 4096, count }) |rows| for (std.enums.values(Way.Form)) |form| {
-            const again = try Way.file(a, cuts, 1 << 30, rows, form);
+            const again = try Way.file(a, cuts, 1 << 30, rows, form, .{});
+            try t.expectEqualSlices(u8, first.bytes, again.bytes);
+        };
+    }
+    // A Bloom filter that was asked for has the texts of its row group and no others: neither one that stands for NULL,
+    // nor one of a tile whose later rows are in the next group.
+    const words = [_]C.Text{ "a", "zz", "and a longer one", "bc", "déjà", "x", "yy" };
+    for ([_]struct { Cuts, Way.Texts }{
+        .{ .{}, .{ .filter = 0.01, .words = &words } },
+        .{ .{ .bytes = 3000 }, .{ .filter = 0.01, .words = &words, .run = 400, .nulls = false } },
+    }) |case| {
+        const first = try Way.file(a, case[0], 64 << 10, 1024, .plain, case[1]);
+        for ([_]usize{ 1, 64, 1024, count }) |rows| for (std.enums.values(Way.Form)) |form| {
+            const again = try Way.file(a, case[0], 1 << 30, rows, form, case[1]);
             try t.expectEqualSlices(u8, first.bytes, again.bytes);
         };
     }

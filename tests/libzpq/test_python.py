@@ -39,8 +39,8 @@ def test_binding(z):
     # U+0085 is a Unicode line boundary but stays unescaped in NDJSON strings: rows split only at "\n".
     check(z.query(f"SELECT 'a\u0085b' AS \"n\u0085m\" FROM '{FIX}' LIMIT 2") == [{"n\u0085m": "a\u0085b"}] * 2,
           "SQL rows with U+0085")
-    prof = z.run({"sql": f"SELECT count(*) AS n FROM '{FIX}'", "profile": True})
-    check(prof["ndjson"] == '{"n":48000}\n' and "profile" in prof, "SQL profile")
+    prof = z.run({"sql": f"SELECT count(*) AS n FROM '{FIX}'", "profile": True}, check=False)
+    check(prof.get("reason") == "UnsupportedQuery" and "option profile" in prof.get("message", ""), f"SQL profile {prof}")
     # JSON text and bytes work too.
     r2 = z.run(json.dumps({"inputs": [FIX], "aggregate": "count(*) AS n"}).encode())
     check(r2["agg"] == {"n": 48000}, f"bytes request {r2}")

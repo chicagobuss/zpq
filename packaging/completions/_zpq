@@ -47,6 +47,7 @@ _arguments '*:file:_files' \
   '--scan-all[zpq option]' \
   '--select[zpq option]' \
   '--sign-endpoints[zpq option]' \
+  '--sql[zpq option]' \
   '--summary=json[zpq option]' \
   '--threads[zpq option]' \
   '--trust-stats[zpq option]' \

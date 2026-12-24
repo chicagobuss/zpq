@@ -45,6 +45,7 @@ complete -c zpq -l row-group-size
 complete -c zpq -l scan-all
 complete -c zpq -l select
 complete -c zpq -l sign-endpoints
+complete -c zpq -l sql
 complete -c zpq -l threads
 complete -c zpq -l trust-stats
 complete -c zpq -l unordered

@@ -133,7 +133,7 @@ const SplitHeap = struct {
         // Blocks move between heaps of different thresholds: group tables and their DISTINCT accumulators, and an
         // unbudgeted query's buffers freed by the process heap after it. An unbudgeted query's heap blocks have any
         // size, and a mapping is never smaller than the lowest threshold. mimalloc's page map knows its own blocks.
-        if (comptime use_mimalloc) return memory.len >= tight_distinct_threshold and !mi_is_in_heap_region(memory.ptr);
+        if (comptime use_mimalloc) return memory.len >= limited_heap_threshold and !mi_is_in_heap_region(memory.ptr);
         return memory.len >= self.threshold;
     }
 
@@ -181,8 +181,11 @@ const SplitHeap = struct {
 const group_heap_threshold = 16 * 1024;
 const process_heap_threshold = 32 * 1024;
 const tight_distinct_threshold = 8 * 1024;
+/// The lowest of all: a page.
+const limited_heap_threshold = 4 * 1024;
 const relaxed_distinct_threshold = 1024 * 1024;
 var split_process_heap: SplitHeap = .{ .small = mimalloc, .threshold = process_heap_threshold };
+var split_limited_heap: SplitHeap = .{ .small = mimalloc, .threshold = limited_heap_threshold };
 var split_group_heap: SplitHeap = .{ .small = mimalloc, .threshold = group_heap_threshold };
 var split_tight_distinct_heap: SplitHeap = .{ .small = mimalloc, .threshold = tight_distinct_threshold };
 var split_distinct_heap: SplitHeap = .{ .small = mimalloc, .threshold = relaxed_distinct_threshold };
@@ -219,6 +222,41 @@ fn queryHeap(process: *SplitHeap, unbudgeted: *SplitHeap, parent: std.mem.Alloca
     const p = process.allocator();
     if (budgeted or parent.vtable != p.vtable or parent.ptr != p.ptr) return parent;
     return unbudgeted.allocator();
+}
+
+/// The heap of a query that counts all it asks for against `limit`. Every thread's heap keeps pages back that have
+/// nothing in them, or little, for each size of block. Nobody counts those, and with many workers and a small limit they
+/// weigh as much as a good part of it. So a block that fills a page is a mapping there, and goes back when it's freed.
+pub fn limitedAllocator(parent: std.mem.Allocator, limit: ?usize) std.mem.Allocator {
+    if (comptime !use_mimalloc) return parent;
+    const process = split_process_heap.allocator();
+    if (parent.vtable != process.vtable or parent.ptr != process.ptr or !isSmall(limit)) return parent;
+    return if (std.heap.pageSize() == limited_heap_threshold) split_limited_heap.allocator() else parent;
+}
+
+/// With 16 workers the heaps of a sort kept 7 or 8 MiB back at limits of 40, 64 and 128, and with this about half of it.
+/// Above that a few MiB are a small part of the limit, and they aren't worth the price: mapping every block takes a
+/// window a tenth more instructions, and a join a twentieth.
+fn isSmall(limit: ?usize) bool {
+    return if (limit) |bytes| bytes <= 128 << 20 else false;
+}
+
+test "only a query with a small limit maps every block that fills a page" {
+    try std.testing.expect(isSmall(40 << 20) and isSmall(128 << 20) and !isSmall((128 << 20) + 1) and !isSmall(null));
+    // Another parent, such as a test's, is the caller's.
+    const a = limitedAllocator(std.testing.allocator, 1 << 20);
+    try std.testing.expect(a.ptr == std.testing.allocator.ptr and a.vtable == std.testing.allocator.vtable);
+    if (comptime !use_mimalloc) return;
+    // Blocks of both heaps can be freed by the other one.
+    const process = split_process_heap.allocator();
+    const limited = limitedAllocator(process, 1 << 20);
+    if (std.heap.pageSize() != limited_heap_threshold) return;
+    for ([_]usize{ 100, 4095, 4096, 20_000, 40_000 }) |len| {
+        const x = try limited.alloc(u8, len);
+        try std.testing.expectEqual(len < 4096, mi_is_in_heap_region(x.ptr));
+        process.free(x);
+        limited.free(try process.alloc(u8, len));
+    }
 }
 
 test "an unbudgeted query keeps fresh buffers on the heap and maps the ones that grow" {

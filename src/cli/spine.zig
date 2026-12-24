@@ -30,7 +30,7 @@ pub const Options = struct {
 };
 
 pub fn run(
-    gpa: std.mem.Allocator,
+    process: std.mem.Allocator,
     io: std.Io,
     options: Options,
     transport: *spine.Transport,
@@ -49,11 +49,13 @@ pub fn run(
     else
         return error.BadArgs;
 
+    const memory = options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env);
+    const gpa = zpq.core.memory.limitedAllocator(process, memory);
     var q: spine.Query = undefined;
     q.initSource(gpa, source, options.limit, .{
         .workers = options.workers,
         .all_workers = options.all_workers,
-        .memory = options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env),
+        .memory = memory,
         .copies = options.format == .parquet,
         .scan_all = options.scan_all,
         .admit = options.admit,

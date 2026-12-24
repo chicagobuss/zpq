@@ -180,6 +180,10 @@ pub fn ExtremeBool(comptime is_max: bool) type {
         pub fn add(t: *Self, _: Allocator, x: bool) !void {
             t.state = @max(t.state, encode(x));
         }
+        /// Whether it would say something else with this value too.
+        pub fn changedBy(t: Self, x: bool) bool {
+            return encode(x) > t.state;
+        }
         pub fn addAll(t: *Self, _: Allocator, values: []const bool) !void {
             // Bytes, of which many are looked at in one instruction.
             var wins: u8 = 0;
@@ -204,8 +208,12 @@ pub fn ExtremeInt(comptime is_max: bool) type {
         const Self = @This();
         pub const Arg = i64;
 
+        /// Whether it would say something else with this value too.
+        pub fn changedBy(t: Self, x: i64) bool {
+            return t.has == 0 or (if (is_max) x > t.val else x < t.val);
+        }
         pub fn add(t: *Self, _: Allocator, x: i64) !void {
-            if (t.has == 0 or (if (is_max) x > t.val else x < t.val)) {
+            if (t.changedBy(x)) {
                 t.val = x;
                 t.has = 1;
             }
@@ -237,8 +245,12 @@ pub fn ExtremeWide(comptime is_max: bool) type {
         const Self = @This();
         pub const Arg = i128;
 
+        /// Whether it would say something else with this value too.
+        pub fn changedBy(t: Self, x: i128) bool {
+            return t.has == 0 or (if (is_max) x > t.val else x < t.val);
+        }
         pub fn add(t: *Self, _: Allocator, x: i128) !void {
-            if (t.has == 0 or (if (is_max) x > t.val else x < t.val)) {
+            if (t.changedBy(x)) {
                 t.val = x;
                 t.has = 1;
             }
@@ -278,6 +290,10 @@ pub fn ExtremeDouble(comptime is_max: bool) type {
             const bits: u64 = @bitCast(if (std.math.isNan(x)) std.math.nan(f64) else x);
             const ordered = if (bits & sign != 0) ~bits else bits | sign;
             return if (is_max) ordered else ~ordered;
+        }
+        /// Whether it would say something else with this value too.
+        pub fn changedBy(t: Self, x: f64) bool {
+            return encode(x) > t.state;
         }
         pub fn add(t: *Self, _: Allocator, x: f64) !void {
             t.state = @max(t.state, encode(x));
@@ -355,8 +371,12 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
             t.cap_flag = (@as(u64, new_cap) << 1) | 1;
         }
 
+        /// Whether it would say something else with this value too.
+        pub fn changedBy(t: Self, x: c.Text) bool {
+            return !t.has() or beats(x, t.slice());
+        }
         pub fn add(t: *Self, a: Allocator, x: c.Text) !void {
-            if (!t.has() or beats(x, t.slice())) try t.set(a, x);
+            if (t.changedBy(x)) try t.set(a, x);
         }
 
         pub fn addAll(t: *Self, a: Allocator, values: []const c.Text) !void {

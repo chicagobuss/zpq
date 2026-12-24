@@ -69,6 +69,13 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 64_000,
         } },
+        .group_settled => .{ .by = .{
+            .sql = "SELECT min(i) AS a, max(i) AS b, max(k) AS c FROM " ++ F ++ "group_order.parquet'",
+            .answer =
+            \\{"a":199,"b":498,"c":"zeta"}
+            ,
+            .rows = 30_000,
+        } },
         // The other keys follow from an order's own.
         .group_by_enough => .{ .by = .{
             .sql = "SELECT o.o_orderkey, o.o_shippriority, o.o_custkey, count(*) AS n FROM " ++ T ++

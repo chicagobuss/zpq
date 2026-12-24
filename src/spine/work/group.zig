@@ -28,6 +28,7 @@ const groups_of = @import("groups.zig");
 const Codes = @import("group_coded.zig").Codes;
 const Part = groups_of.Part;
 const mark = @import("../shapes.zig").mark;
+const Settled = @import("settled.zig").Settled;
 const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
 const turns_of = @import("turns.zig");
@@ -211,6 +212,13 @@ fn startFrom(
         s.locks = try a.alloc(turns_of.Lock, s.parts.list.len);
         @memset(s.locks, .{});
     }
+    if (width == 0 and finer == null) for (plan.totals) |total| if (Settled.takes(total.keep)) {
+        for (s.workers) |*w| {
+            w.settled = try a.alloc(Settled, plan.totals.len);
+            @memset(w.settled, .{});
+        }
+        break;
+    };
     if (s.layout.distinct.len > 0) {
         for (s.workers) |*w| {
             w.pairs = try a.alloc(distinct.Set, s.layout.distinct.len);
@@ -280,6 +288,8 @@ const Brought = union(enum) {
         keeps: []const []const u64,
         /// Where lane 0 stands.
         base: c.Position,
+        /// By total, whether these rows leave it as it is. Empty if none is known to stay.
+        settled: []const bool = &.{},
     },
     /// They are finer groups themselves, those from `first` on, and bring what they have come to.
     totals: struct { of: *const Part, first: usize },
@@ -342,6 +352,8 @@ const Group = struct {
         pairs: []distinct.Set = &.{},
         /// By the same, what makes most rows with few values short work. None once the groups aren't its own.
         marks: []distinct.Marks = &.{},
+        /// By total, without groups: which rows can't change it. Empty if there is none to know that of.
+        settled: []Settled = &.{},
         /// What its own groups are called in the shares, as far as anybody had to know yet.
         names: std.ArrayList(u32) = .empty,
         /// Whether its rows go straight to the shares, because there are too many groups to have them more than once.
@@ -608,9 +620,24 @@ const Group = struct {
             const s = w.shared;
             var needs_lanes = w.pairs.len > 0;
             var any_fast_count = false;
+            const settled = try w.scratch.allocator().alloc(bool, w.settled.len);
+            @memset(settled, false);
+            const kept = if (settled.len > 0) countBits(input.keep, &.{}, input.len) else 0;
             for (s.plan.totals, args, 0..) |total, arg, which| {
                 if (s.layout.isDistinct(which)) continue;
                 if (total.keep != .count) {
+                    if (settled.len > 0) {
+                        settled[which] = if (arg) |column| switch (total.keep) {
+                            inline else => |keep| if (comptime Settled.takes(keep))
+                                w.settled[which].is(w.own.total(keep, which, 0).*, column, input.segment, kept)
+                            else
+                                false,
+                        } else false;
+                        if (settled[which]) {
+                            mark(.group_settled, input.len);
+                            continue;
+                        }
+                    }
                     needs_lanes = true;
                     continue;
                 }
@@ -630,6 +657,7 @@ const Group = struct {
                 .args2 = args2,
                 .keeps = filter_keeps,
                 .base = .{ .segment = input.segment, .row = input.first },
+                .settled = settled,
             } };
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
@@ -1066,6 +1094,8 @@ const Group = struct {
             w.scratch.release();
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
+            w.shared.lease.allocator.free(w.settled);
+            w.settled = &.{};
             w.freeOwn();
         }
 
@@ -1356,6 +1386,7 @@ const Group = struct {
         for (values.args, 0..) |arg, which| {
             if (s.layout.isDistinct(which)) continue;
             if (groups == null and s.plan.totals[which].keep == .count) continue; // `tileUngrouped` has counted them
+            if (values.settled.len > 0 and values.settled[which]) continue;
             const mask = if (values.keeps.len > 0) values.keeps[which] else &.{};
             const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
             const arg2 = if (values.args2.len > 0) values.args2[which] else null;

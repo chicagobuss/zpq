@@ -250,13 +250,14 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_by_code, .group_shared_by_code => said.data == .codes,
             // What was looked up for one tile helps the next one only if the dictionary has a name.
             .group_counted => said.data == .codes and said.data.codes.named,
-            // Ungrouped counts are checked in their own test below.
+            // Ungrouped counts are checked in their own test below, and what settles a MIN or MAX in `settled.zig`.
             .group_count_bits,
             // What becomes of rows that wait doesn't go by the tile they came in. `group_lists_tests.zig` has more.
             .group_begins_lists,
             .group_gives_rows,
             .group_sets_aside,
             .group_share_read,
+            .group_settled,
             // Only a plan with a join leaves keys out. `enough_tests.zig` has some.
             .group_by_enough,
             // Tiles this short never have so many values. `group_tests.zig` has some that do.

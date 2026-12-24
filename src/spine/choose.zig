@@ -369,9 +369,11 @@ const Planner = struct {
                 const from = vals.pop().?;
                 if (f.top) |one| try p.onlyTop(one, from);
                 const coded = f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.over, from, f.grouping.keys);
-                // Few different values are quick to tell apart by their codes too.
+                // Few different values are quick to tell apart by their codes too. And once a MIN or MAX of all rows is as
+                // good as all that a dictionary has, none of its rows matters.
                 const values = for (f.grouping.calls) |call| {
-                    if (call.distinct and call.arg != null and p.canCode(f.over, from, &.{call.arg.?})) break true;
+                    const extreme = f.grouping.keys.len == 0 and (call.kind == .min or call.kind == .max);
+                    if ((call.distinct or extreme) and call.arg != null and p.canCode(f.over, from, &.{call.arg.?})) break true;
                 } else false;
                 if (coded or values) for (from) |one| {
                     const target = p.stepAt(one.read);

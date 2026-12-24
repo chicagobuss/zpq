@@ -395,7 +395,6 @@ const QueryOptions = struct {
     /// What is asked for beside the query that not every engine can do.
     fn gaps(self: *const QueryOptions) zpq.route.Gaps {
         return .init(.{
-            .remote_output = if (self.output) |path| zpq.core.remote_url.isRemoteUrl(path) else false,
             .stage_timestamps = self.stage_timestamps,
             .parquet_output = self.outputFormat() == .parquet,
         });
@@ -2414,7 +2413,6 @@ test "each option that is a gap is told as that one and no other" {
         switch (gap) {
             .fanout_command, .fan_out, .aggregate_to_file, .row_groups, .profile => continue, // no CLI query gap
             .parquet_output => continue, // as it stands
-            .remote_output => o.output = "s3://b/k.parquet",
             .stage_timestamps => o.stage_timestamps = true,
         }
         try o.checkTogether();
@@ -2422,9 +2420,9 @@ test "each option that is a gap is told as that one and no other" {
         want.setPresent(.parquet_output, o.outputFormat() == .parquet);
         try std.testing.expectEqual(want, o.gaps());
     }
-    for ([_][]const u8{ "az://c/k.parquet", "abfs://c@a/k.parquet" }) |output| {
+    for ([_][]const u8{ "s3://b/k.parquet", "az://c/k.parquet", "abfs://c@a/k.parquet" }) |output| {
         const o: QueryOptions = .{ .output = output };
-        try std.testing.expectEqual(Gaps.init(.{ .remote_output = true, .parquet_output = true }), o.gaps());
+        try std.testing.expectEqual(Gaps.initOne(.parquet_output), o.gaps());
     }
 }
 
@@ -2694,16 +2692,17 @@ test "CLI outlet hides SAS across spine -o, window trace, percent-encoded 404, s
 
     // 1. `zpq query --spine -q "SELECT * FROM 'az://c/p.parquet'" -o "az://c/o.parquet?sv=...&sig=MARKER"`
     {
-        const o: QueryOptions = .{
-            .query = "SELECT * FROM 'az://c/p.parquet'",
-            .output = "az://c/o.parquet?" ++ sas,
-        };
         var diag: Diag = .{};
-        try std.testing.expectError(error.UnsupportedQuery, zpq.route.choose(gpa, .spine, o.gaps(), null, &diag));
+        var remote_dst: zpq.spine.output_remote.Target = .{};
+        defer remote_dst.deinit();
+        try std.testing.expectError(
+            error.DamagedAzureSas,
+            remote_dst.open(gpa, std.testing.io, .empty, "az://c/o.parquet?sv=2024-11-04&sig=bad/raw=" ++ marker, .{ .diag = &diag }),
+        );
         machine_diagnostics = false;
         StderrCap.len = 0;
-        zpq.frontend.queryError(error.UnsupportedQuery, &diag);
-        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "Output to S3 or Azure") != null);
+        zpq.frontend.queryError(error.DamagedAzureSas, &diag);
+        try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), "az://c/o.parquet") != null);
         try std.testing.expect(std.mem.indexOf(u8, StderrCap.text(), marker) == null);
     }
 

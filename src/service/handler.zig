@@ -730,7 +730,6 @@ fn gapsOf(req: *const request.Request) zpq.route.Gaps {
         .fan_out = fan_out,
         // Its answer would have to go into the response and into the file.
         .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null) and !fan_out,
-        .remote_output = if (req.output_url) |url| zpq.core.remote_url.isRemoteUrl(url) else false,
         .row_groups = req.row_groups != null,
         .profile = req.profile,
     });

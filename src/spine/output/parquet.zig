@@ -72,6 +72,12 @@ pub const Target = struct {
     /// Optional descriptor duplication/close hooks for pinning borrowed fds of retained frames.
     dup_fd: ?*const fn (*anyopaque, std.posix.fd_t) ?std.posix.fd_t = null,
     close_fd: ?*const fn (*anyopaque, std.posix.fd_t) void = null,
+    /// Optional attempt lifecycle hooks for staged targets that buffer bytes under the query's
+    /// memory budget (e.g. S3/Azure multipart uploads): `begin` attaches the attempt's counted
+    /// allocator, `commit` publishes and frees staged memory, and `abort` cancels and frees it.
+    begin: ?*const fn (*anyopaque, Allocator) anyerror!void = null,
+    commit: ?*const fn (*anyopaque) anyerror!void = null,
+    abort: ?*const fn (*anyopaque) void = null,
 };
 
 /// Written Bloom filter counts and byte totals for `--summary=json` reporting.
@@ -438,6 +444,7 @@ pub const ParquetSink = struct {
 
         // Checked truncate+rewind before any write; failure stops publication. No external output here.
         try self.resetTarget();
+        if (self.ext_target) |t| if (t.begin) |b| try b(t.ctx, lease.allocator);
         _ = try self.resolvedSchema(); // `keep` can't change anything in here any more
     }
 
@@ -694,6 +701,7 @@ pub const ParquetSink = struct {
         defer self.write_lock.unlock(futex_io);
 
         const had_output = self.dirty or self.bytes_written > 0;
+        if (self.ext_target) |t| if (t.abort) |ab| ab(t.ctx);
         self.freeAttemptState();
         self.bytes_written = 0;
         self.total_rows = 0;
@@ -733,38 +741,42 @@ pub const ParquetSink = struct {
             for (group.columns.items) |*chunk| schema.dropForeignDeprecatedBounds(chunk);
         };
 
-        var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
-        defer footer_buf_arena.deinit();
-        const fmd: schema.FileMetaData = .{
-            .version = self.options.parquet_version.footer(),
-            .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(out_elems),
-            .num_rows = self.total_rows,
-            .created_by = switch (self.writer) {
-                .other => |name| name,
-                .nobody, .zpq => schema.ZPQ_CREATED_BY,
-            },
-            .row_groups = self.row_groups,
-            .column_orders = if (self.type_ordered)
-                try schema.FileMetaData.outputColumnOrders(footer_buf_arena.allocator(), self.leaves.len, null, &.{})
-            else
-                null,
-        };
-        var tw = thrift.Writer.init(footer_buf_arena.allocator());
-        defer tw.deinit();
-        try fmd.write(&tw);
-        var len_le: [4]u8 = undefined;
-        std.mem.writeInt(u32, &len_le, std.math.cast(u32, tw.bytes().len) orelse return error.TooLarge, .little);
-        try self.emitBytesKind(tw.bytes(), .footer_write);
-        try self.emitBytesKind(&len_le, .footer_write);
-        try self.emitBytesKind(&magic, .footer_write);
+        {
+            var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
+            defer footer_buf_arena.deinit();
+            const fmd: schema.FileMetaData = .{
+                .version = self.options.parquet_version.footer(),
+                .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(out_elems),
+                .num_rows = self.total_rows,
+                .created_by = switch (self.writer) {
+                    .other => |name| name,
+                    .nobody, .zpq => schema.ZPQ_CREATED_BY,
+                },
+                .row_groups = self.row_groups,
+                .column_orders = if (self.type_ordered)
+                    try schema.FileMetaData.outputColumnOrders(footer_buf_arena.allocator(), self.leaves.len, null, &.{})
+                else
+                    null,
+            };
+            var tw = thrift.Writer.init(footer_buf_arena.allocator());
+            defer tw.deinit();
+            try fmd.write(&tw);
+            var len_le: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_le, std.math.cast(u32, tw.bytes().len) orelse return error.TooLarge, .little);
+            try self.emitBytesKind(tw.bytes(), .footer_write);
+            try self.emitBytesKind(&len_le, .footer_write);
+            try self.emitBytesKind(&magic, .footer_write);
+        }
         self.settleCodec();
         if (profile.enabled) if (self.profiler) |p| p.noteSinkClocks(self.encode_ns, self.sink_ns);
 
         if (self.ext_target == null) {
             self.committed = self.mem_buf.items;
         }
-        // Release all attempt-charged memory so `budget.used == 0` on normal exit.
+        // Release all attempt-charged memory before finalizing any external staged target,
+        // so `commit` has full budget headroom and `budget.used == 0` on normal exit.
         self.freeAttemptState();
+        if (self.ext_target) |t| if (t.commit) |cm| try cm(t.ctx);
         if (on) self.footer_ns = @intCast(@max(0, clock.monoNs() - began));
     }
 

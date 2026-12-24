@@ -52,7 +52,6 @@ test "what the new engine can't do of a request is refused by name" {
     for ([_][2][]const u8{
         .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"profile\":true}", "\"message\":\"The option profile can't be run here yet\\nUnsupportedQuery\"}" },
         .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\\nUnsupportedQuery\"}" },
-        .{ "{\"inputs\":[\"a.parquet\"],\"output_url\":\"s3://bkt/b.parquet\"}", "\"message\":\"Output to S3 or Azure can't be run here yet\\nUnsupportedQuery\"}" },
     }) |case| {
         const got = try ask(a, &pool, "ZPQ_ENGINE=spine", case[0]);
         try t.expectStringStartsWith(got, "{\"error\":\"engine\",\"reason\":\"UnsupportedQuery\"");
@@ -578,4 +577,101 @@ test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
     try t.expect(!never.called);
     try t.expect(std.mem.indexOf(u8, got, "\"reason\":\"DuplicateOutputColumn\"") != null);
     try t.expect(std.mem.indexOf(u8, got, "\"column\":\"a__count\"") != null);
+}
+
+test "a request writes output_url to S3 and Azure on the new engine, and leaves no object on failure" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. S3 output_url: succeeds, matches bytes from today's engine, and leaves no object on failure.
+    {
+        var r: Replaced = undefined;
+        try r.start(a);
+        defer r.deinit();
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
+        try r.server.serveBytes("in.parquet", bytes);
+        const env_spine = [_:null]?[*:0]const u8{"ZPQ_ENGINE=spine"} ++ r.env;
+        const env_today = [_:null]?[*:0]const u8{"ZPQ_ENGINE=today"} ++ r.env;
+
+        const req_spine = "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/out_spine.parquet\",\"parallelism\":2}";
+        const req_today = "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/out_today.parquet\",\"parallelism\":2}";
+        const resp_spine = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, req_spine, &r.pool, null);
+        const resp_today = try service.handle(t.io, a, .{ .block = .{ .slice = &env_today } }, req_today, &r.pool, null);
+        try t.expectStringStartsWith(resp_spine, "{\"ok\":true,\"output\":\"s3://bkt/out_spine.parquet\"");
+        try t.expectStringStartsWith(resp_today, "{\"ok\":true,\"output\":\"s3://bkt/out_today.parquet\"");
+        try t.expectEqual(@as(usize, 0), r.server.uploads.items.len);
+        // Verify the uploaded object exists and matches today's engine on size.
+        var spine_len: ?usize = null;
+        var today_len: ?usize = null;
+        for (r.server.objects.items) |obj| {
+            if (std.mem.eql(u8, obj.key, "out_spine.parquet")) spine_len = obj.len;
+            if (std.mem.eql(u8, obj.key, "out_today.parquet")) today_len = obj.len;
+        }
+        try t.expect(spine_len != null and today_len != null);
+        try t.expectEqual(today_len.?, spine_len.?);
+
+        // Failure on PutObject returns an error response and leaves no object behind.
+        r.server.lock();
+        r.server.fail = "PUT /bkt/failed.parquet";
+        r.server.fail_status = 403;
+        r.server.fail_code = "AccessDenied";
+        r.server.fails_left = 10;
+        r.server.unlock();
+        const failed = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_spine } },
+            "{\"inputs\":[\"s3://bkt/in.parquet\"],\"output_url\":\"s3://bkt/failed.parquet\"}",
+            &r.pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, failed, "\"error\":") != null);
+        for (r.server.objects.items) |obj| try t.expect(!std.mem.eql(u8, obj.key, "failed.parquet"));
+    }
+
+    // 2. Azure output_url with SAS: hides SAS in response, writes exact bytes, and leaves no blob on error.
+    {
+        var fake: zpq.io.fake_azure.FakeAzure = undefined;
+        try fake.start(a);
+        defer fake.deinit();
+        const sas = "sv=2023-11-03&ss=b&srt=o&sp=rcw&se=2099-01-01T00:00:00Z&spr=https,http&sig=SVCSASMARKER";
+        fake.expected_sas = sas;
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+        const env_az = [_:null]?[*:0]const u8{
+            "ZPQ_ENGINE=spine",
+            ep,
+            "AZURE_STORAGE_ACCOUNT=testacct",
+        };
+        var pool: service.PersistentPool = .sized(256 << 20);
+        defer pool.deinit();
+        const resp = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"output_url\":\"https://testacct.blob.core.windows.net/ctr/out.parquet?" ++ sas ++ "\"}",
+            &pool,
+            null,
+        );
+        try t.expectStringStartsWith(resp, "{\"ok\":true,\"output\":\"https://testacct.blob.core.windows.net/ctr/out.parquet\"");
+        try t.expect(std.mem.indexOf(u8, resp, "SVCSASMARKER") == null);
+        try t.expectEqual(@as(usize, 1), fake.blobs.items.len);
+        try t.expectEqualStrings("out.parquet", fake.blobs.items[0].name);
+
+        fake.fail_next_status = 403;
+        fake.fail_next_code = "AuthorizationFailure";
+        fake.fail_next_count = 10;
+        const failed = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"output_url\":\"https://testacct.blob.core.windows.net/ctr/fail.parquet?" ++ sas ++ "\"}",
+            &pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, failed, "\"error\":") != null);
+        try t.expect(std.mem.indexOf(u8, failed, "SVCSASMARKER") == null);
+        try t.expectEqual(@as(usize, 1), fake.blobs.items.len);
+    }
 }

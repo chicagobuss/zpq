@@ -22,6 +22,8 @@ pub const Options = struct {
     row_group: zpq.engine.RowGroupTarget = .{},
     bloom_filters_enabled: bool = true,
     bloom_filters: []const zpq.engine.BloomSpec = &.{},
+    /// Optional multipart part/block size override for remote `-o` uploads (0 uses default 8 MiB).
+    remote_part_size: usize = 0,
     fsync: bool = zpq.output_publication.default_fsync,
     scan_all: bool = false,
     trust_stats: bool = false,
@@ -53,6 +55,7 @@ pub fn run(
     diag: *zpq.core.diag.Diag,
 ) !void {
     const to_stdout = options.output == null or std.mem.eql(u8, options.output.?, "-");
+    const to_remote = !to_stdout and zpq.core.remote_url.isRemoteUrl(options.output.?);
     const binary: ?[]const u8 = switch (options.format) {
         .parquet => "Parquet",
         .arrow => "Arrow",
@@ -62,6 +65,11 @@ pub fn run(
         diagnosticPrint("zpq query: refusing to write {s} to a terminal\n", .{name});
         return error.BadArgs;
     };
+
+    if (to_remote and !options.explain and options.format != .parquet) {
+        zpq.core.remote_url.stderrPrint("zpq query: writing {s} to S3 or Azure is not supported; use Parquet output\n", .{@tagName(options.format)});
+        return error.BadArgs;
+    }
 
     if (options.bloom_filters.len > 0 and (options.format != .parquet or options.limit != null)) {
         diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
@@ -170,7 +178,12 @@ pub fn run(
         .dictionary_bloom = options.bloom_filters_enabled,
         .bloom_fpp = bloom_fpp,
     };
-    const ran = try if (to_stdout) toStdout(gpa, io, &q, options, how, diag) else toFile(gpa, io, &q, options, how, diag);
+    const ran = try if (to_stdout)
+        toStdout(gpa, io, &q, options, how, diag)
+    else if (to_remote)
+        toRemote(gpa, io, &q, options, how, memory, diag)
+    else
+        toFile(gpa, io, &q, options, how, diag);
     const done_ns = if (options.summary) monoNs() else 0;
     if (options.before_summary) |hook| try hook.call(hook.ctx);
     if (options.summary) try writeSummary(&q, if (to_stdout) null else options.output, ran, memory, done_ns - started);
@@ -570,6 +583,49 @@ fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, options: Op
         ran.output_ns = @intCast(monoNs() - started);
     }
     return ran;
+}
+
+/// Upload Parquet output directly to S3 or Azure: nothing is visible before `commit()` completes,
+/// part memory counts under `--max-memory`, and any failure aborts parts already sent.
+fn toRemote(
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    q: *const spine.Query,
+    options: Options,
+    how: spine.parquet.Options,
+    memory: usize,
+    diag: *zpq.core.diag.Diag,
+) !Ran {
+    const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
+    var dst: spine.output_remote.Target = .{};
+    try dst.open(gpa, io, env, options.output.?, .{
+        .memory = memory,
+        .target_part_size = options.remote_part_size,
+        .profiler = options.profiler,
+        .diag = diag,
+    });
+    defer dst.deinit();
+    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
+    file.options = how;
+    file.timed = options.summary or (zpq.profile.enabled and options.profiler != null);
+    file.profiler = options.profiler;
+    defer file.deinit();
+    var state = try q.runIntoProfiled(gpa, file.sink(), options.summary, options.profiler);
+    file.addTo(&state.summary);
+    if (zpq.profile.enabled) if (options.profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
+    const output_ns: u64 = if (!options.summary) 0 else blk: {
+        const started = if (file.output_started_ns != 0) file.output_started_ns else @as(i64, @intCast(monoNs()));
+        break :blk @intCast(monoNs() - started);
+    };
+    return .{
+        .state = state,
+        .bytes_out = file.bytes_written,
+        .output_ns = output_ns,
+        .output_started = file.output_started_ns,
+        .parquet = true,
+        .codec = file.codec_seen,
+        .codec_mixed = file.codec_mixed,
+    };
 }
 
 test "spine cli: Parquet for a pipe is made aside, by several workers, and without room there by one" {
@@ -6760,6 +6816,425 @@ test "regression: spine cli: standard output goes on behind what the file alread
                 const got = try shell.block(a, sql, false, format, false, append);
                 try t.expect(std.mem.startsWith(u8, got, begin) and std.mem.endsWith(u8, got, "after\n"));
             }
+        }
+    }
+}
+
+test "spine cli: -o to S3 and Azure writes atomically, matches local bytes across -j, counts part memory, and aborts on failure" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    // Build a multi-row-group Parquet input (~100 KB, 8000 rows across 4 row groups of 2000 rows)
+    // so multipart uploads with small part sizes span multiple parts and multiple row groups.
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "in.parquet" });
+    defer a.free(in_path);
+    {
+        const n: usize = 8000;
+        const fields = [_]spine.contract.Field{
+            .{ .name = "id", .meaning = .int64 },
+            .{ .name = "val", .meaning = .text },
+        };
+        const ids = try a.alloc(i64, n);
+        defer a.free(ids);
+        const vals = try a.alloc(spine.contract.Text, n);
+        defer a.free(vals);
+        var txt_arena = std.heap.ArenaAllocator.init(a);
+        defer txt_arena.deinit();
+        for (0..n) |i| {
+            ids[i] = @intCast(i);
+            vals[i] = try std.fmt.allocPrint(txt_arena.allocator(), "payload-{d:0>6}-abcdefghijklmnop", .{i});
+        }
+        const made = try spine.parquet.ParquetSink.init(a, &fields, null);
+        defer made.deinit();
+        made.options.codec = .UNCOMPRESSED;
+        made.options.cuts = .{ .rows = 2000 };
+        const to = made.sink();
+        try to.write(to.ctx, .{ .tile = .{
+            .len = n,
+            .columns = &.{ .{ .data = .{ .int = ids } }, .{ .data = .{ .bytes = vals } } },
+        } });
+        try to.commit(to.ctx);
+        try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = made.committed });
+    }
+
+    const sql = try std.fmt.allocPrint(a, "SELECT id, val FROM '{s}' WHERE id >= 0", .{in_path});
+    defer a.free(sql);
+
+    // Reference local output produced by spine.
+    const local_ref = try std.fs.path.join(a, &.{ dir_path, "local_ref.parquet" });
+    defer a.free(local_ref);
+    {
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = local_ref,
+            .format = .parquet,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg);
+    }
+    const ref_bytes = try tmp.dir.readFileAlloc(io, "local_ref.parquet", a, .limited(16 << 20));
+    defer a.free(ref_bytes);
+    try t.expect(ref_bytes.len > 16384); // spans >4 parts at 4096 B
+
+    // 1. S3: PutObject, multi-part (-j1 and -j4), UploadPart error, mid-query failure abort,
+    // --max-memory accounting for parts, and staged retry reset.
+    {
+        var fake: zpq.io.fake_s3.FakeS3 = undefined;
+        try fake.start(a);
+        defer fake.deinit();
+        const ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
+        defer a.free(ep);
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AWS_ACCESS_KEY_ID=fake-access",
+            "AWS_SECRET_ACCESS_KEY=sk",
+            "AWS_REGION=us-east-1",
+            "ZPQ_S3_PATH_STYLE=1",
+        };
+        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = env };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+
+        // 1a. Single-object PutObject (default 8 MiB part size > ref_bytes.len).
+        try run(a, io, .{
+            .sql = sql,
+            .output = "s3://bkt/single.parquet",
+            .format = .parquet,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg);
+        try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+        try t.expectEqual(@as(u32, 0), fake.creates);
+        try t.expectEqual(@as(usize, 1), fake.objects.items.len);
+        try t.expectEqualStrings("single.parquet", fake.objects.items[0].key);
+        try t.expectEqual(ref_bytes.len, fake.objects.items[0].len);
+
+        // Compute the exact S3 multipart ETag for `ref_bytes` split into 4096-byte parts.
+        const want_mp_etag = blk: {
+            var outer = std.crypto.hash.Md5.init(.{});
+            var pos: usize = 0;
+            var parts: usize = 0;
+            while (pos < ref_bytes.len) {
+                const end = @min(pos + 4096, ref_bytes.len);
+                var part_md5: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+                std.crypto.hash.Md5.hash(ref_bytes[pos..end], &part_md5, .{});
+                outer.update(&part_md5);
+                pos = end;
+                parts += 1;
+            }
+            var digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+            outer.final(&digest);
+            break :blk try std.fmt.allocPrint(a, "{x}-{d}", .{ digest, parts });
+        };
+        defer a.free(want_mp_etag);
+
+        // 1b. Multi-part upload at -j1 and -j4 (4 KiB part size): exact multipart ETag match, no open uploads.
+        for ([_]struct { key: []const u8, w: usize }{
+            .{ .key = "multi_j1.parquet", .w = 1 },
+            .{ .key = "multi_j4.parquet", .w = 4 },
+        }) |case| {
+            const url = try std.fmt.allocPrint(a, "s3://bkt/{s}", .{case.key});
+            defer a.free(url);
+            try run(a, io, .{
+                .sql = sql,
+                .output = url,
+                .format = .parquet,
+                .remote_part_size = 4096,
+                .fsync = false,
+                .workers = case.w,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg);
+            try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+            const last = fake.objects.items[fake.objects.items.len - 1];
+            try t.expectEqualStrings(case.key, last.key);
+            try t.expectEqualStrings(want_mp_etag, last.etag);
+        }
+        try t.expectEqual(@as(u32, 2), fake.creates);
+        const objs_before_fail = fake.objects.items.len;
+
+        // 1c. UploadPart failure aborts the upload, leaves zero partial object, and never retries twice.
+        fake.fail = "PUT /bkt/aborted.parquet";
+        fake.fail_status = 403;
+        fake.fail_code = "AccessDenied";
+        fake.fails_left = 100;
+        try t.expectError(error.AccessDenied, run(a, io, .{
+            .sql = sql,
+            .output = "s3://bkt/aborted.parquet",
+            .format = .parquet,
+            .remote_part_size = 4096,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg));
+        try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+        try t.expectEqual(objs_before_fail, fake.objects.items.len);
+        try t.expectEqual(@as(u32, 3), fake.creates);
+        fake.fail = null;
+        fake.fails_left = 0;
+
+        // 1d. Part memory counts under `--max-memory` (SharedBudget): staging and part buffers draw from
+        // the attempt budget, refuse with ExceededMemoryBudget when over limit, still abort already-sent
+        // parts while the budget is exhausted, and release every counted byte back to zero.
+        {
+            const creates_before = fake.creates;
+            var budget: zpq.core.memory.SharedBudget = .{ .limit = 48 * 1024 };
+            var charged: zpq.core.memory.Charged = .{ .child = a, .budget = &budget };
+            var dst: spine.output_remote.Target = .{};
+            try dst.open(a, io, env, "s3://bkt/over_budget.parquet", .{
+                .memory = 48 * 1024,
+                .target_part_size = 4096,
+            });
+            defer dst.deinit();
+            const tgt = dst.target();
+            try tgt.begin.?(tgt.ctx, charged.allocator());
+            try tgt.write(tgt.ctx, ref_bytes[0..9000]); // sends 2 parts, opens multipart upload
+            try t.expect(budget.peak.load(.monotonic) >= 4096);
+            try t.expect(fake.creates > creates_before);
+            try t.expectEqual(@as(usize, 1), fake.uploads.items.len);
+            // Force budget exhaustion with a write larger than the remaining budget.
+            const big = try a.alloc(u8, 64 * 1024);
+            defer a.free(big);
+            @memset(big, 'x');
+            // Pin remaining budget so the next part allocation is refused by SharedBudget.
+            const pinned = budget.available();
+            if (pinned > 2048) _ = budget.drawExact(pinned - 2048);
+            const write_err = tgt.write(tgt.ctx, big);
+            if (write_err) |_| return error.TestUnexpectedResult else |e| {
+                try t.expectEqual(error.ExceededMemoryBudget, charged.refusal(e));
+            }
+            // Abort must still succeed with AbortMultipartUpload even while the budget is exhausted.
+            tgt.abort.?(tgt.ctx);
+            if (pinned > 2048) budget.release(pinned - 2048);
+            try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+            try t.expectEqual(objs_before_fail, fake.objects.items.len);
+        }
+
+        // 1e. End-to-end mid-query failure AFTER parts were already sent to S3:
+        // RG 0 flushes multiple 4 KiB parts (CreateMultipartUpload + UploadPart), then a later row hits
+        // DivisionByZero; spine aborts the open multipart upload and leaves no object behind.
+        {
+            const creates_before = fake.creates;
+            const fail_sql = try std.fmt.allocPrint(
+                a,
+                "SELECT id, 1000 // (id - 7999) AS q, val FROM '{s}'",
+                .{in_path},
+            );
+            defer a.free(fail_sql);
+            try t.expectError(error.DivisionByZero, run(a, io, .{
+                .sql = fail_sql,
+                .output = "s3://bkt/mid_query_abort.parquet",
+                .format = .parquet,
+                .row_group = .{ .rows = 2000 },
+                .remote_part_size = 4096,
+                .fsync = false,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg));
+            try t.expect(fake.creates > creates_before); // parts really were sent before failure
+            try t.expectEqual(@as(usize, 0), fake.uploads.items.len); // already-sent parts aborted
+            try t.expectEqual(objs_before_fail, fake.objects.items.len); // zero object visible
+        }
+
+        // 1f. Spine retry (`reset` + `begin`) after bytes were staged aborts the prior upload,
+        // keeps zero objects visible until `commit()`, and publishes exact bytes once (never doubled).
+        {
+            var dst: spine.output_remote.Target = .{};
+            try dst.open(a, io, env, "s3://bkt/retried.parquet", .{ .target_part_size = 4096 });
+            defer dst.deinit();
+            const tgt = dst.target();
+            try tgt.begin.?(tgt.ctx, a);
+            try tgt.write(tgt.ctx, ref_bytes[0..@min(ref_bytes.len, 5000)]);
+            try t.expectEqual(objs_before_fail, fake.objects.items.len);
+            try tgt.reset.?(tgt.ctx);
+            try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+            try t.expectEqual(objs_before_fail, fake.objects.items.len);
+            try tgt.begin.?(tgt.ctx, a);
+            try tgt.write(tgt.ctx, ref_bytes);
+            try tgt.commit.?(tgt.ctx);
+            try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+            try t.expectEqual(objs_before_fail + 1, fake.objects.items.len);
+            const last = fake.objects.items[fake.objects.items.len - 1];
+            try t.expectEqualStrings("retried.parquet", last.key);
+            try t.expectEqualStrings(want_mp_etag, last.etag);
+        }
+    }
+
+    // 2. Azure: PutBlob (SharedKey), multi-block PutBlock+PutBlockList (SAS) across -j1 and -j4
+    // with exact byte-for-byte equality, read-back integrity, failure leaves no blob, and refusals.
+    {
+        var fake: zpq.io.fake_azure.FakeAzure = undefined;
+        try fake.start(a);
+        defer fake.deinit();
+        const key_b64 = "dGVzdC1zaGFyZWQta2V5LWJ5dGVzLTAxMjM0NTY3ODkwMTIzNDU2Nzg5MDEyMzQ1Njc4OTA=";
+        const sas = "sv=2023-11-03&ss=b&srt=o&sp=rcw&se=2099-01-01T00:00:00Z&spr=https,http&sig=REMOTEOUTSIG";
+        fake.expected_shared_key = key_b64;
+        fake.expected_sas = sas;
+
+        const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
+        defer a.free(ep);
+        const az_key_env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=testacct",
+            "AZURE_STORAGE_KEY=" ++ key_b64,
+        };
+        const az_sas_env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AZURE_STORAGE_ACCOUNT=testacct",
+        };
+        const az_key_env: std.process.Environ = .{ .block = .{ .slice = &az_key_env_lines } };
+        const az_sas_env: std.process.Environ = .{ .block = .{ .slice = &az_sas_env_lines } };
+
+        // 2a. Single-blob PutBlob via SharedKey -> exact byte equality with local reference.
+        {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = az_key_env };
+            defer tr.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            try run(a, io, .{
+                .sql = sql,
+                .output = "az://ctr/single.parquet",
+                .format = .parquet,
+                .fsync = false,
+                .workers = 2,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg);
+            try t.expectEqual(@as(u32, 1), fake.puts);
+            try t.expectEqual(@as(usize, 1), fake.blobs.items.len);
+            try t.expectEqualStrings("single.parquet", fake.blobs.items[0].name);
+            try t.expectEqualSlices(u8, ref_bytes, fake.blobs.items[0].data);
+        }
+
+        // 2b. Multi-block PutBlock + PutBlockList via SAS at -j1 and -j4 -> byte-for-byte identical
+        // to each other and to local reference, plus readable back through spine.
+        {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = az_sas_env };
+            defer tr.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            for ([_]struct { name: []const u8, w: usize }{
+                .{ .name = "multi_j1.parquet", .w = 1 },
+                .{ .name = "multi_j4.parquet", .w = 4 },
+            }) |case| {
+                const url = try std.fmt.allocPrint(a, "https://testacct.blob.core.windows.net/ctr/{s}?{s}", .{ case.name, sas });
+                defer a.free(url);
+                try run(a, io, .{
+                    .sql = sql,
+                    .output = url,
+                    .format = .parquet,
+                    .remote_part_size = 4096,
+                    .fsync = false,
+                    .workers = case.w,
+                    .memory = null,
+                    .explain = false,
+                    .summary = false,
+                }, &tr, &dg);
+                const last = fake.blobs.items[fake.blobs.items.len - 1];
+                try t.expectEqualStrings(case.name, last.name);
+                try t.expectEqualSlices(u8, ref_bytes, last.data);
+            }
+            try t.expect(fake.put_blocks >= 4);
+            try t.expectEqual(@as(u32, 2), fake.put_block_lists);
+
+            // Read back the uploaded blob through spine to verify round-trip integrity.
+            const rb_out = try std.fs.path.join(a, &.{ dir_path, "rb_count.jsonl" });
+            defer a.free(rb_out);
+            try run(a, io, .{
+                .sql = "SELECT count(*) AS n FROM 'https://testacct.blob.core.windows.net/ctr/multi_j4.parquet?" ++ sas ++ "'",
+                .output = rb_out,
+                .format = .jsonl,
+                .fsync = false,
+                .workers = 2,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg);
+            const got_count = try tmp.dir.readFileAlloc(io, "rb_count.jsonl", a, .limited(1024));
+            defer a.free(got_count);
+            try t.expectEqualStrings("{\"n\":8000}\n", got_count);
+        }
+
+        // 2c. Failure during upload leaves NO visible blob in FakeAzure.
+        {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = az_key_env };
+            defer tr.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            const blobs_before = fake.blobs.items.len;
+            fake.fail_next_status = 403;
+            fake.fail_next_code = "AuthorizationFailure";
+            fake.fail_next_count = 100;
+            try t.expectError(error.AccessDenied, run(a, io, .{
+                .sql = sql,
+                .output = "az://ctr/never_visible.parquet",
+                .format = .parquet,
+                .remote_part_size = 4096,
+                .fsync = false,
+                .workers = 2,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg));
+            try t.expectEqual(blobs_before, fake.blobs.items.len);
+            fake.fail_next_count = 0;
+        }
+
+        // 2d. Refusals: text format to remote URL -> BadArgs; ?snapshot= on -o -> BadOutputUrl; damaged SAS -> DamagedAzureSas.
+        {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = az_key_env };
+            defer tr.deinit();
+            var dg: zpq.core.diag.Diag = .{};
+            try t.expectError(error.BadArgs, run(a, io, .{
+                .sql = sql,
+                .output = "az://ctr/out.jsonl",
+                .format = .jsonl,
+                .fsync = false,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg));
+            try t.expectError(error.BadOutputUrl, run(a, io, .{
+                .sql = sql,
+                .output = "https://testacct.blob.core.windows.net/ctr/out.parquet?snapshot=2024-01-01T00:00:00.0000000Z",
+                .format = .parquet,
+                .fsync = false,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg));
+            try t.expectError(error.DamagedAzureSas, run(a, io, .{
+                .sql = sql,
+                .output = "az://ctr/out.parquet?sv=2023-11-03&sig=bad/raw=",
+                .format = .parquet,
+                .fsync = false,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &dg));
         }
     }
 }

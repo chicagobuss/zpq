@@ -90,6 +90,11 @@ const rules = [_]Rule{
         &.{"spine/output/file.zig"},
         &.{ "spine/output/parquet.zig", "core/writer/fastpath.zig", "core/remote_url.zig", "core/system.zig", "local_fs.zig" },
     },
+    // The one place that writes Parquet to S3 or Azure; gated by `host.zig` so wasm32 never sees `io/`.
+    .{
+        &.{"spine/output/remote.zig"},
+        &.{ "spine/output/parquet.zig", "spine/read/host.zig", "core/diag.zig", "core/system.zig", "profile.zig", "io/" },
+    },
     .{
         &.{"spine/output/"},
         &.{ contract, "spine/stage.zig", "spine/work/rows.zig", "spine/output/", "core/", "engine/json_string.zig", "profile.zig", "clock.zig" },

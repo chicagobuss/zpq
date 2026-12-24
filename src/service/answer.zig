@@ -152,6 +152,16 @@ pub const Written = struct {
     staged: ?*zpq.output_publication.OutputPublication,
 };
 
+fn ensurePoolOutput(
+    ctx: *anyopaque,
+    gpa: std.mem.Allocator,
+    creds: spine.output_remote.Credentials,
+    bucket: []const u8,
+) anyerror!*spine.output_remote.OutputLane {
+    const self: *handler.PersistentPool = @ptrCast(@alignCast(ctx));
+    return self.ensureOutput(gpa, creds, bucket);
+}
+
 /// Writes a Parquet file. It is there in full or not at all, and then the response says what was written.
 pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery, to: Written) ![]u8 {
     const started = nowNs();
@@ -163,6 +173,36 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     var arena: std.heap.ArenaAllocator = .init(setting.gpa);
     defer arena.deinit();
     const blooms = try spine.parquet.resolveBlooms(arena.allocator(), q.schema(), q.parquetLayout(), to.blooms, setting.diag);
+    const how: spine.parquet.Options = .{
+        .codec = to.codec,
+        .zstd = .{ .lambda = to.compress_priority.lambda() },
+        .parquet_version = to.parquet_version,
+        .cuts = .under(.{
+            .rows = std.math.cast(usize, to.row_group.rows) orelse std.math.maxInt(usize),
+            .bytes = to.row_group.bytes,
+        }, to.limit),
+        .dictionary_bloom = to.dictionary_blooms,
+        .bloom_fpp = blooms,
+    };
+
+    if (zpq.core.remote_url.isRemoteUrl(to.path)) {
+        var remote: spine.output_remote.Target = .{};
+        try remote.open(setting.gpa, setting.io, setting.env, to.path, .{
+            .memory = setting.memory,
+            .ensure_output = .{ .ctx = @ptrCast(setting.pool), .ensure = ensurePoolOutput },
+            .diag = setting.diag,
+        });
+        defer remote.deinit();
+        var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), remote.target());
+        file.options = how;
+        file.timed = true;
+        defer file.deinit();
+        var state = try q.runInto(setting.gpa, file.sink(), true);
+        file.addTo(&state.summary);
+        return writtenResponse(setting, memory, to.path, state.summary, file.bytes_written, remote.stats, started) catch |err|
+            return noRoom(err);
+    }
+
     var inputs = try spine.output_file.inputPaths(setting.gpa, q.bound.sources);
     defer inputs.deinit(setting.gpa);
 
@@ -179,24 +219,14 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         .share = try spine.output_file.sharesBlocks(setting.env, inputs.items, fd),
     };
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target.target());
-    file.options = .{
-        .codec = to.codec,
-        .zstd = .{ .lambda = to.compress_priority.lambda() },
-        .parquet_version = to.parquet_version,
-        .cuts = .under(.{
-            .rows = std.math.cast(usize, to.row_group.rows) orelse std.math.maxInt(usize),
-            .bytes = to.row_group.bytes,
-        }, to.limit),
-        .dictionary_bloom = to.dictionary_blooms,
-        .bloom_fpp = blooms,
-    };
+    file.options = how;
     file.timed = true;
     defer file.deinit();
     var state = try q.runInto(setting.gpa, file.sink(), true);
     file.addTo(&state.summary);
 
     // The response is there before the file gets its name: if there is no memory for it, an earlier file stays.
-    const response = writtenResponse(setting, memory, to.path, state.summary, file.bytes_written, started) catch |err|
+    const response = writtenResponse(setting, memory, to.path, state.summary, file.bytes_written, .{}, started) catch |err|
         return noRoom(err);
     if (to.staged == null) publication.commit(setting.io) catch |err| {
         memory.free(response);
@@ -212,6 +242,7 @@ fn writtenResponse(
     path: []const u8,
     s: spine.contract.Summary,
     bytes: u64,
+    mp_stats: spine.output_remote.Stats,
     started: i64,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(memory);
@@ -221,7 +252,12 @@ fn writtenResponse(
     try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(path));
     try writeCounts(w, s);
     try w.print(",\"bytes_out\":{d},\"row_groups_kept\":{d}", .{ bytes, s.row_groups_in - s.row_groups_pruned });
-    try writeTimes(w, s, started, ",\"mp_await\":0,\"mp_complete\":0");
+    var mp_buf: [96]u8 = undefined;
+    const more_wall = std.fmt.bufPrint(&mp_buf, ",\"mp_await\":{d},\"mp_complete\":{d}", .{
+        mp_stats.await_ns / std.time.ns_per_ms,
+        mp_stats.complete_ns / std.time.ns_per_ms,
+    }) catch unreachable;
+    try writeTimes(w, s, started, more_wall);
     const known = setting.pool.metaCache().?.snapshotStats();
     try w.print(",\"meta_cache\":{{\"hits\":{d},\"misses\":{d},\"revalidations\":{d},\"invalidations\":{d},\"inserts\":{d},\"evictions\":{d}}}", .{
         known.hits, known.misses, known.revalidations, known.invalidations, known.inserts, known.evictions,

@@ -869,14 +869,26 @@ pub fn writeJson(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
             try by.end();
             try prune.end();
         }
-    } else if (p.logical_prune) |lp| if (lp.row_groups > 0) {
-        var prune = try o.object("prune");
-        try prune.int("row_groups", lp.row_groups);
-        try prune.int("skipped", lp.skipped);
-        try prune.int("full_match", lp.full_match);
-        try prune.int("dict_pruned", lp.dict_pruned);
-        try prune.end();
-    };
+    } else {
+        if (s.io.requests() > 0) {
+            var io = try o.object("io");
+            // What is known about local files isn't measured here, so it isn't named either.
+            inline for (.{ "gets", "puts", "bytes", "ttfb_ns", "body_ns", "acquire_ns", "reused", "retries", "errors", "ranges", "merged", "fetch_jobs" }) |name| {
+                try io.int(name, @field(s.io, name));
+            }
+            try io.int("peak_in_flight", s.peak_requests_in_flight);
+            try io.int("peak_bytes_in_flight", s.peak_bytes_in_flight);
+            try io.end();
+        }
+        if (p.logical_prune) |lp| if (lp.row_groups > 0) {
+            var prune = try o.object("prune");
+            try prune.int("row_groups", lp.row_groups);
+            try prune.int("skipped", lp.skipped);
+            try prune.int("full_match", lp.full_match);
+            try prune.int("dict_pruned", lp.dict_pruned);
+            try prune.end();
+        };
+    }
     if (!is_spine or s.workers > 0) {
         var workers = try o.object("workers");
         try workers.int("count", s.workers);

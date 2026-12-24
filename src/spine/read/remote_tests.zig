@@ -9,6 +9,8 @@ const drive = @import("../drive.zig");
 const query = @import("../query.zig");
 const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 const Diag = @import("../../core/diag.zig").Diag;
+const profile = @import("../../profile.zig");
+const profile_summary = @import("../../profile_summary.zig");
 
 const FakeS3 = @import("../../io/fake_s3.zig").FakeS3;
 
@@ -918,6 +920,53 @@ test "spine read: connections and keys are asked for when a source needs them" {
     try t.expect(f.transport.pool == null);
     _ = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
     try t.expect(f.transport.pool != null);
+}
+
+test "spine read: a profile counts the requests and bytes that the store saw, and what was tried again" {
+    if (!profile.enabled) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    f.server.fail_status = 503;
+    f.server.fail_after_gets = 1; // the footer comes at once
+    for ([_]u32{ 0, 1 }) |fails| {
+        f.server.gets = 0;
+        f.server.get_bytes = 0;
+        f.server.fail = if (fails > 0) "GET /bkt/obj" else null;
+        f.server.fails_left = fails;
+        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine" });
+        defer p.destroy();
+        var q: query.Query = undefined;
+        try q.initSourceProfiled(t.allocator, .{ .sql = "SELECT sum(id) AS s FROM '" ++ url ++ "'" }, null, .{ .workers = 2 }, &f.transport, null, p);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        _ = try q.runIntoProfiled(t.allocator, sink.sink(), false, p);
+        p.finish();
+        const summary = try profile_summary.compute(t.allocator, p);
+        const io = summary.io;
+        try t.expect(f.server.gets > 1);
+        try t.expectEqual(f.server.gets, io.gets);
+        try t.expectEqual(f.server.get_bytes, io.bytes);
+        try t.expectEqual(fails, io.retries);
+        try t.expectEqual(0, io.errors);
+        try t.expectEqual(8, io.ranges); // the column of each row group
+        try t.expect(io.merged <= io.fetch_jobs and io.fetch_jobs < io.gets);
+        out.clearRetainingCapacity();
+        try profile_summary.writeJson(summary, p, &out.writer);
+        const said = try std.json.parseFromSlice(std.json.Value, t.allocator, out.written(), .{});
+        defer said.deinit();
+        const told = said.value.object.get("io").?.object;
+        try t.expectEqual(@as(i64, @intCast(io.gets)), told.get("gets").?.integer);
+        try t.expectEqual(@as(i64, @intCast(io.bytes)), told.get("bytes").?.integer);
+        try t.expect(told.get("peak_in_flight").?.integer > 0);
+        try t.expect(told.get("local_bytes") == null);
+        // Who asks without a profile afterwards isn't recorded in this one.
+        const before = io.gets;
+        _ = try q.runInto(t.allocator, sink.sink(), false);
+        try t.expectEqual(before, (try profile_summary.compute(t.allocator, p)).io.gets);
+    }
 }
 
 test "spine read: a pattern is listed and its files are read over one shared connection" {

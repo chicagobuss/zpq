@@ -78,7 +78,7 @@ const rules = [_]Rule{
     // Globs and the types of a CSV file are still worked out inside the older path: hence the last two.
     .{
         &.{ "spine/read.zig", "spine/read/" },
-        &.{ contract, passing, per_entry, "spine/read/", "core/", "io/", "local_fs.zig", "frontend.zig", "engine/csv_write.zig" },
+        &.{ contract, passing, per_entry, "spine/read/", "core/", "io/", "local_fs.zig", "frontend.zig", "engine/csv_write.zig", "profile.zig" },
     },
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{

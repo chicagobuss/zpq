@@ -15,6 +15,7 @@ const http = @import("../../io/http.zig");
 const system = @import("../../core/system.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
+const profile = @import("../../profile.zig");
 const Endings = @import("endings.zig").Endings;
 const diag_mod = @import("../../core/diag.zig");
 const Diag = diag_mod.Diag;
@@ -49,6 +50,9 @@ pub const Transport = struct {
     /// What a store answered instead of an object, or why no answer came: the last of each name. The files are asked
     /// for side by side, so whoever reports an error looks here for the file that it is about.
     refusals: std.StringHashMapUnmanaged(Refusal) = .empty,
+    /// What records the query that asks, if anything does. The query sets it, and it holds only until that query ends:
+    /// queries that share a `Transport` run one after another.
+    profiler: ?*profile.Profiler = null,
 
     const Refusal = struct { err: anyerror, failure: S3Failure };
 
@@ -59,6 +63,11 @@ pub const Transport = struct {
         const pool = t.pool orelse return;
         pool.deinit();
         t.gpa.destroy(pool);
+    }
+
+    /// Where a request is recorded, for the thread that sends it.
+    pub fn recorder(t: *const Transport) ?*profile.Thread {
+        return profile.threadOf(t.profiler, .fetch);
     }
 
     pub fn of(ctx: ?*anyopaque) !*Transport {

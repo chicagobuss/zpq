@@ -117,6 +117,10 @@ pub const Object = struct {
         return s3.requestViaPool(o.io, o.pool, a, criteria, .{
             .idempotent = true,
             .method = method,
+            // A HEAD counts as a GET, as it does on the bill.
+            .prof = o.transport.recorder(),
+            .tag = if (range) |r| .{ r.start, r.end + 1 } else .{ 0, 0 },
+            .bytes = if (range) |r| r.end + 1 - r.start else 0,
         }, Send{
             .io = o.io,
             .az = az,

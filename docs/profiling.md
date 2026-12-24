@@ -25,13 +25,16 @@ counts that the new engine measures directly, reusing the same monotonic clock s
   `filter`, `aggregate`, `merge`, `finalize`, `phase_wait`, `encode`, `copy_rg`, `sink_write`, `footer_write`,
   process CPU/RSS, `cpu.ledger_peak` (maximum across every attempt, including failed ones before a retry),
   `cpu.ledger_limit` (when bounded), and answering-attempt logical row-group pruning totals (`prune.row_groups`,
-  `prune.skipped`, `prune.full_match`, `prune.dict_pruned`).
+  `prune.skipped`, `prune.full_match`, `prune.dict_pruned`), and for files in S3 and Azure Blob every
+  request but listings (`http_get`), how the ranges wanted from row groups that are fetched whole were planned as
+  requests (`plan_ranges`), and the requests in flight. A HEAD counts as a GET. A query that ends early, as with a
+  LIMIT, sends fewer than were planned, and row groups that are read page by page aren't part of that plan.
 - **Omitted (absent from text and JSON, never reported as `0`):** per-page `decompress`, per-`column_chunk` /
-  `chunks` / `chunk_ns` / `top_chunks`, S3/Azure HTTP and local-reader `io` breakdown (`open_inputs`, `open_file`,
-  `footer_batch`, `footer_fetch`, `footer_parse`, `plan_ranges`, `fetch`, `http_get`, `http_put`, `local_read`,
-  `local_backend`, `io_choice`, `requests_in_flight`, `bytes_in_flight`), `zstd_plan`, `prune.filtered` /
-  `prune.pages` / `prune.pages_skipped` / `prune.stats_answered` / `prune.skipped_by`, `engine.read_ns`,
-  `peak_buffered_bytes`, and unset `s3_preconnect_ns` / `s3_preconnect_opened`.
+  `chunks` / `chunk_ns` / `top_chunks`, the breakdown of opening and reading files (`open_inputs`, `open_file`,
+  `footer_batch`, `footer_fetch`, `footer_parse`, `fetch`, `local_read`, `local_backend`, `io_choice`), and with it
+  the local fields of `io`, `zstd_plan`, `prune.filtered` / `prune.pages` / `prune.pages_skipped` /
+  `prune.stats_answered` / `prune.skipped_by`, `engine.read_ns`, `peak_buffered_bytes`, and unset
+  `s3_preconnect_ns` / `s3_preconnect_opened`. Without a request to a store there is no `io` at all.
 
 ## The trace
 
@@ -52,7 +55,7 @@ JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it wit
 | `plan` | plan | Building the scan's work list and sizing its workers. | `work_items`, `workers`, `row_groups` |
 | `plan_ranges` | plan | The S3 range plan: row-group pruning, coalescing, compact-buffer layout. | `ranges` (chunk ranges wanted), `merged` (after coalescing), `fetch_jobs` (requests, after splitting big ranges), `bytes`, `row_groups`, `row_groups_pruned` |
 | `fetch` | wait | The coordinator waiting for the range fetches. | `jobs`, `bytes` |
-| `http_get`, `http_put` | io | One S3 request, every retry included. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
+| `http_get`, `http_put` | io | One request to S3 or Azure Blob, every retry included. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
 | `scan` | wait | The coordinator waiting for the scan workers. Same timestamps as `wall_ms.scan`. | `workers` |
 | `scan_worker` | other | One worker's life. | `worker`, `items`, `user_ns`, `sys_ns`, `minor_faults`, `major_faults` (this thread's CPU and page faults, from `getrusage(RUSAGE_THREAD)`) |
 | `worker_release` | other | A worker freeing its decode arena and scratch after its last row group. | `worker` |

@@ -46,6 +46,7 @@ pub const Object = struct {
                 .span => |r| .span(r.start, r.start + r.len - 1),
             },
             .into = into,
+            .prof = o.transport.recorder(),
         }) catch |err| return o.unanswered(err);
         // Gone, or shorter than it was.
         if (version != null and (resp.status == 404 or resp.status == 416)) return error.SourceChanged;
@@ -68,7 +69,7 @@ pub const Object = struct {
     /// (206), and others the whole object, as if no range had been asked for (200). A large one is refused as soon as
     /// its length is known, and the connection is closed. Then the end is asked for by itself.
     pub fn newer(o: Object, a: A, n: usize, version: []const u8, _: usize) !?store.Part {
-        const ask: s3.GetOpts = .{ .range = .suffix(n), .if_none_match = version };
+        const ask: s3.GetOpts = .{ .range = .suffix(n), .if_none_match = version, .prof = o.transport.recorder() };
         const answer = s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, ask) catch |err| switch (err) {
             error.BodyTooLarge => null,
             else => return o.unanswered(err),

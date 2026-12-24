@@ -15,6 +15,8 @@ const fs = @import("../../local_fs.zig");
 const test_skip = @import("../../test_skip.zig");
 const frontend = @import("../../frontend.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const profile = @import("../../profile.zig");
+const profile_summary = @import("../../profile_summary.zig");
 
 const az_url = "az://ctr/obj";
 
@@ -423,6 +425,29 @@ test "spine azure: a file that didn't change takes one HEAD, and a replaced one 
         try t.expectEqual(@as(u32, 1), f.server.gets - len); // without `endings` the footer is asked for again
     }
     try t.expectEqual(@as(usize, 1), cache.len);
+}
+
+test "spine azure: a profile counts the requests and bytes that the store saw" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    if (!profile.enabled) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine" });
+    defer p.destroy();
+    var q: query.Query = undefined;
+    try q.initSourceProfiled(t.allocator, .{ .sql = "SELECT count(DISTINCT id) AS n FROM '" ++ az_url ++ "'" }, null, .{ .workers = 2 }, &f.transport, null, p);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+    _ = try q.runIntoProfiled(t.allocator, sink.sink(), false, p);
+    p.finish();
+    const io = (try profile_summary.compute(t.allocator, p)).io;
+    try t.expect(f.server.heads == 1 and f.server.gets > 1);
+    try t.expectEqual(f.requests(), io.gets);
+    try t.expectEqual(f.server.get_bytes, io.bytes);
+    try t.expectEqual(0, io.errors);
 }
 
 test "spine azure: tail read, small object kept whole (< t.tail), and empty blob" {

@@ -36,6 +36,7 @@ const footers = @import("footer.zig");
 const bloom = @import("bloom.zig");
 const counts = @import("counts.zig");
 const segments = @import("cuts.zig");
+const profile = @import("../../profile.zig");
 const Arena = std.heap.ArenaAllocator;
 const A = std.mem.Allocator;
 
@@ -668,7 +669,8 @@ fn place(spans: []const parquet.Span, at: usize) parquet.Span {
 /// Decide which chunks are fetched together. Touching ones always are. While there are more requests than go out at
 /// once, the smallest gaps are read too: none longer than a connection moves in the time a request takes, and no more
 /// in all than the bytes that are wanted.
-fn join(r: *Remote) !void {
+fn join(r: *Remote, prof: ?*profile.Thread) !void {
+    const planning = profile.Span.begin(prof);
     var scratch = Arena.init(r.memory());
     defer scratch.deinit();
     const a = scratch.allocator();
@@ -702,6 +704,12 @@ fn join(r: *Remote) !void {
         r.pieces[x.group].spans = all[from..to];
         from = to;
     }
+    if (planning.t == null) return;
+    var requests: usize = 0;
+    for (all) |span| requests += if (r.part == 0) 1 else std.math.divCeil(usize, span.len, r.part) catch unreachable;
+    var gone: usize = 0;
+    for (r.pieces) |p| gone += @intFromBool(p.state == .gone);
+    planning.end(.plan_ranges, profile.args(.{ chunks.items.len, all.len, requests, wanted, r.pieces.len, gone }));
 }
 
 /// The filters' bytes take no more than the window that the row groups get later.
@@ -838,7 +846,7 @@ pub fn open(
     // A little that is wanted comes in smaller parts, so that all connections have a share in it.
     const window = r.plan.window;
     r.part = std.math.clamp(soon / @max(1, window.jobs), @min(least_part, window.part), window.part);
-    try join(r);
+    try join(r, profile.threadOf(t.profiler, .main));
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),

@@ -352,15 +352,16 @@ const windows = std.StaticStringMap(void).initComptime(.{
 });
 
 const known = std.StaticStringMap(void).initComptime(.{
-    .{"abs"},       .{"ascii"},     .{"atan2"},      .{"cbrt"},           .{"ceil"},           .{"ceiling"},        .{"chr"},        .{"concat"},    .{"concat_ws"},
-    .{"contains"},  .{"date_diff"}, .{"date_part"},  .{"date_trunc"},     .{"datediff"},       .{"datepart"},       .{"day"},        .{"dayname"},   .{"dayofmonth"},
-    .{"dayofweek"}, .{"dayofyear"}, .{"decode"},    .{"degrees"},    .{"ends_with"},      .{"epoch"},          .{"epoch_ms"},       .{"epoch_ns"},   .{"epoch_us"},  .{"floor"},
-    .{"greatest"},  .{"hour"},      .{"instr"},      .{"isodow"},         .{"last_day"},       .{"lcase"},          .{"least"},      .{"left"},      .{"length"},
-    .{"lower"},     .{"lpad"},      .{"ltrim"},      .{"make_date"},      .{"minute"},         .{"mod"},            .{"month"},      .{"monthname"}, .{"nullif"},
-    .{"prefix"},    .{"quarter"},   .{"radians"},    .{"regexp_extract"}, .{"regexp_matches"}, .{"regexp_replace"}, .{"repeat"},     .{"replace"},   .{"right"},
-    .{"round"},     .{"rpad"},      .{"rtrim"},      .{"second"},         .{"sign"},           .{"sinh"},           .{"split_part"}, .{"sqrt"},      .{"starts_with"},
-    .{"strftime"},  .{"strlen"},    .{"strpos"},     .{"substr"},         .{"substring"},      .{"suffix"},         .{"trim"},       .{"trunc"},     .{"ucase"},
-    .{"upper"},     .{"week"},      .{"weekofyear"}, .{"year"},
+    .{"abs"},            .{"acos"},           .{"ascii"},      .{"asin"},       .{"atan"},        .{"atan2"},     .{"cbrt"},      .{"ceil"},       .{"ceiling"},
+    .{"chr"},            .{"concat"},         .{"concat_ws"},  .{"contains"},   .{"cosh"},        .{"date_diff"}, .{"date_part"}, .{"date_trunc"}, .{"datediff"},
+    .{"datepart"},       .{"day"},            .{"dayname"},    .{"dayofmonth"}, .{"dayofweek"},   .{"dayofyear"}, .{"decode"},    .{"degrees"},    .{"ends_with"},
+    .{"epoch"},          .{"epoch_ms"},       .{"epoch_ns"},   .{"epoch_us"},   .{"floor"},       .{"greatest"},  .{"hour"},      .{"instr"},      .{"isodow"},
+    .{"last_day"},       .{"lcase"},          .{"least"},      .{"left"},       .{"length"},      .{"lower"},     .{"lpad"},      .{"ltrim"},      .{"make_date"},
+    .{"minute"},         .{"mod"},            .{"month"},      .{"monthname"},  .{"nullif"},      .{"prefix"},    .{"quarter"},   .{"radians"},    .{"regexp_extract"},
+    .{"regexp_matches"}, .{"regexp_replace"}, .{"repeat"},     .{"replace"},    .{"right"},       .{"round"},     .{"rpad"},      .{"rtrim"},      .{"second"},
+    .{"sign"},           .{"sinh"},           .{"split_part"}, .{"sqrt"},       .{"starts_with"}, .{"strftime"},  .{"strlen"},    .{"strpos"},     .{"substr"},
+    .{"substring"},      .{"suffix"},         .{"tanh"},       .{"trim"},       .{"trunc"},       .{"ucase"},     .{"upper"},     .{"week"},       .{"weekofyear"},
+    .{"year"},
 });
 
 const Spelling = union(enum) {
@@ -415,6 +416,26 @@ test "DECIMAL cast names match DuckDB spelling with no leaks" {
         defer p.deinit();
         const rc = p.root.u.select.result_columns.items[0];
         const got = try ofJoin(t.allocator, rc.*.u.result_column.expr);
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(case[1], got);
+    }
+}
+
+test "trig and hyperbolic function names match DuckDB spelling" {
+    const t = std.testing;
+    const sql_join = @import("sql_join.zig");
+    const cases = [_]struct { [:0]const u8, []const u8 }{
+        .{ "SELECT asin(x) FROM t", "asin(x)" },
+        .{ "SELECT acos(x) FROM t", "acos(x)" },
+        .{ "SELECT atan(x) FROM t", "atan(x)" },
+        .{ "SELECT cosh(x) FROM t", "cosh(x)" },
+        .{ "SELECT tanh(x) FROM t", "tanh(x)" },
+    };
+    for (cases) |case| {
+        const p = try sql_join.parse(case[0]);
+        defer p.deinit();
+        const rc = p.root.u.select.result_columns.items[0];
+        const got = try of(t.allocator, rc.*.u.result_column.expr);
         defer t.allocator.free(got);
         try t.expectEqualStrings(case[1], got);
     }

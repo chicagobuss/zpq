@@ -73,6 +73,11 @@ pub const Source = struct {
     /// one literal name, even if that contains a dot. Field.name is a label to
     /// show, and queries name such a column by its path. Bound owns the names.
     nested: []const Nested = &.{},
+    /// Columns that some file stores as another type, or in a wider form, so
+    /// that a value may have no place in the column's own. Reading that value
+    /// is an error, however sound the file is. So nobody may put off such a
+    /// column until fewer rows are left.
+    may_not_fit: []const ColumnId = &.{},
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
     replayable: bool = false,

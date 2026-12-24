@@ -52,6 +52,28 @@ pub const Cast = struct {
         return out;
     }
 
+    /// Whether a value that `own` allows can have no place in the lane. `own` is what `c` was made from.
+    pub fn canFail(c: Cast, own: *const schema.SchemaElement) bool {
+        if (c.null_type) return false;
+        const bytes = own.type_length orelse std.math.maxInt(i32);
+        return switch (c.lane) {
+            .boolean, .bytes => false,
+            .double => switch (own.type orelse return true) {
+                .INT32, .FLOAT, .DOUBLE => false,
+                else => c.bytes != .float16,
+            },
+            .int, .wide => c.up != 1 or switch (own.type orelse return true) {
+                .INT32 => false,
+                .INT64 => c.unsigned and c.lane == .int,
+                .FIXED_LEN_BYTE_ARRAY => if (c.lane == .wide)
+                    bytes > 16
+                else
+                    bytes > 8 or c.least > std.math.minInt(i64),
+                else => true,
+            },
+        };
+    }
+
     /// The lane of `values`, which are as the file has them. It is `values` itself where nothing changes. What a row
     /// without a value gets has no meaning, but it is set.
     pub fn of(c: Cast, a: A, values: anytype, valid: []const u64) !C.Plain {
@@ -151,6 +173,49 @@ pub const Cast = struct {
         }
     }
 };
+
+test "spine read: which types have values that may not fit" {
+    const t = std.testing;
+    const E = schema.SchemaElement;
+    const plain = struct {
+        fn of(ty: schema.Type) E {
+            return .{ .type = ty, .type_length = null, .repetition_type = .OPTIONAL, .name = "v", .num_children = null, .scale = null, .precision = null, .field_id = null };
+        }
+        fn dec(ty: schema.Type, length: ?i32, digits: i32, scale: i32) E {
+            var e = of(ty);
+            e.type_length = length;
+            e.converted_type = .DECIMAL;
+            e.precision = digits;
+            e.scale = scale;
+            return e;
+        }
+    };
+    var unsigned = plain.of(.INT64);
+    unsigned.converted_type = .UINT_64;
+    for ([_]struct { E, E, bool }{
+        .{ plain.of(.INT32), plain.of(.INT32), false },
+        .{ plain.of(.INT32), plain.of(.INT64), false },
+        .{ plain.of(.INT32), plain.of(.DOUBLE), false },
+        .{ plain.of(.FLOAT), plain.of(.DOUBLE), false },
+        .{ plain.of(.DOUBLE), plain.of(.DOUBLE), false },
+        .{ plain.of(.INT64), plain.of(.INT64), false },
+        .{ plain.of(.INT64), plain.of(.DOUBLE), true },
+        .{ unsigned, plain.of(.INT64), true },
+        .{ unsigned, plain.of(.DOUBLE), true },
+        .{ plain.of(.INT96), plain.of(.INT96), true },
+        .{ plain.of(.BYTE_ARRAY), plain.of(.BYTE_ARRAY), false },
+        .{ plain.dec(.INT64, null, 15, 2), plain.dec(.INT64, null, 15, 2), false },
+        .{ plain.dec(.INT64, null, 15, 2), plain.dec(.INT64, null, 17, 4), true },
+        .{ plain.dec(.FIXED_LEN_BYTE_ARRAY, 7, 15, 2), plain.dec(.FIXED_LEN_BYTE_ARRAY, 7, 15, 2), false },
+        .{ plain.dec(.FIXED_LEN_BYTE_ARRAY, 16, 38, 2), plain.dec(.FIXED_LEN_BYTE_ARRAY, 16, 38, 2), false },
+        .{ plain.dec(.FIXED_LEN_BYTE_ARRAY, 16, 15, 2), plain.dec(.FIXED_LEN_BYTE_ARRAY, 16, 15, 2), true },
+        .{ plain.dec(.BYTE_ARRAY, null, 15, 2), plain.dec(.BYTE_ARRAY, null, 15, 2), true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        const own, const settled, const can = case;
+        try t.expectEqual(can, (try Cast.init(&own, &settled)).canFail(&own));
+    }
+}
 
 test "spine read: converting a lane without a value leaves one that can be loaded" {
     const t = std.testing;

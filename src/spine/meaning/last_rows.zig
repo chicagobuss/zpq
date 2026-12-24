@@ -277,7 +277,9 @@ const Later = struct {
             @memset(can, false);
             const under: []const bool = if (relation.inputs.len > 0) all[relation.inputs[0].index()] else &.{};
             switch (relation.does) {
-                .source => {},
+                .source => |source| for (l.bound.sources[source.id.index()].may_not_fit) |id| {
+                    for (can, source.columns) |*one, slot| one.* = one.* or slot.column == id;
+                },
                 .rows => |rows| if (rows.project) |project| l.risksOf(project, under, can) else @memcpy(can, under),
                 .group => |group| {
                     @memset(can[group.keys.len..], true); // Nobody has looked into the calls.

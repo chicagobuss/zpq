@@ -67,7 +67,9 @@ fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *S
     @memset(types, null);
     const conflicts = try arena.alloc(?C.Source.Conflict, described.fields.len);
     @memset(conflicts, null);
-    return .{ .fields = described.fields, .unsupported = types, .conflicts = conflicts };
+    const may_not_fit = try arena.alloc(bool, described.fields.len);
+    @memset(may_not_fit, false); // Every value was looked at.
+    return .{ .fields = described.fields, .unsupported = types, .conflicts = conflicts, .may_not_fit = may_not_fit };
 }
 
 /// The files of several names, in the order of the names, as one source. What stays comes from `arena`; all that is
@@ -255,6 +257,9 @@ fn finishDescribe(
     source.schema = all.fields;
     source.unsupported = unsupported.items;
     source.nested = all.nested;
+    var may_not_fit: std.ArrayList(C.ColumnId) = .empty;
+    for (all.may_not_fit, 0..) |may_not, id| if (may_not) try may_not_fit.append(arena, .of(id));
+    source.may_not_fit = may_not_fit.items;
     return source;
 }
 
@@ -316,6 +321,8 @@ const Columns = struct {
     unsupported: []?[]const u8,
     /// Where files that can all be read disagree on the type.
     conflicts: []?C.Source.Conflict,
+    /// Which of them `C.Source.may_not_fit` is about.
+    may_not_fit: []bool,
     nested: []const C.Source.Nested = &.{},
 
     /// The files' own may be shared.
@@ -324,6 +331,7 @@ const Columns = struct {
             .fields = try a.dupe(C.Field, c.fields),
             .unsupported = try a.dupe(?[]const u8, c.unsupported),
             .conflicts = try a.dupe(?C.Source.Conflict, c.conflicts),
+            .may_not_fit = try a.dupe(bool, c.may_not_fit),
             .nested = nested: {
                 const nested = try a.dupe(C.Source.Nested, c.nested);
                 for (nested) |*one| one.optional = try a.dupe(bool, one.optional);
@@ -372,6 +380,7 @@ const Columns = struct {
         for (all.nested, next.nested) |x, y| {
             for (@constCast(x.optional), y.optional) |*to, optional| to.* = to.* or optional;
         }
+        for (all.may_not_fit, next.may_not_fit) |*may_not, other| may_not.* = may_not.* or other;
         for (all.fields, all.unsupported, all.conflicts, next.fields, next.unsupported) |*f, *ty, *conflict, g, other| {
             // That a type can't be read at all comes first, whichever file it is in.
             if (ty.* == null) ty.* = other;
@@ -392,8 +401,10 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
         .fields = try a.alloc(C.Field, labels.names.len),
         .unsupported = try a.alloc(?[]const u8, labels.names.len),
         .conflicts = try a.alloc(?C.Source.Conflict, labels.names.len),
+        .may_not_fit = try a.alloc(bool, labels.names.len),
     };
     @memset(out.conflicts, null);
+    const stored = meta.stored orelse meta.schema.items;
     var nested: std.ArrayList(C.Source.Nested) = .empty;
     var leaves: schema.LeafIterator = .init(meta.schema.items);
     while (leaves.next()) |leaf| {
@@ -410,6 +421,8 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
             // NULL if it or any group around it is.
             .nullable = leaf.max_def > 0,
         };
+        const own = &stored[leaves.pos - 1];
+        out.may_not_fit[i] = meaning != null and (try Cast.init(own, leaf.element)).canFail(own);
         out.unsupported[i] = if (meaning == null) try nameOf(a, if (repeated) top else leaf.element) else null;
         if (labels.nested[i]) {
             const path = try a.alloc([]const u8, leaf.path.len);
@@ -417,9 +430,9 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
             var level: u8 = 0;
             for (path, optional, leaf.path, 0..) |*to, *may_lack, name, k| {
                 to.* = try a.dupe(u8, name);
-                const own = if (k + 1 < path.len) leaves.group_levels[k][0] else leaf.max_def;
-                may_lack.* = own > level;
-                level = own;
+                const depth = if (k + 1 < path.len) leaves.group_levels[k][0] else leaf.max_def;
+                may_lack.* = depth > level;
+                level = depth;
             }
             const nameless = if (labels.names[i] == null and !labels.repeated[i]) try metadata.quotePath(a, leaf.path) else null;
             try nested.append(a, .{ .column = .of(i), .path = path, .optional = optional, .repeated = repeated, .nameless = nameless });
@@ -429,6 +442,7 @@ fn parquetColumns(a: A, meta: *const schema.FileMetaData) !Columns {
     return out;
 }
 
+const Cast = @import("cast.zig").Cast;
 const canCopyMeta = @import("parquet.zig").canCopyMeta;
 pub const meaningOf = @import("../../core/parquet/meaning.zig").meaningOf;
 
@@ -592,6 +606,7 @@ test "spine read: a type that no query can use comes before files that disagree,
                 .fields = try a.dupe(C.Field, &.{.{ .name = "h", .meaning = kinds[kind][0] }}),
                 .unsupported = try a.dupe(?[]const u8, &.{kinds[kind][1]}),
                 .conflicts = try a.dupe(?C.Source.Conflict, &.{null}),
+                .may_not_fit = try a.dupe(bool, &.{false}),
             };
             if (i == 0) all = try one.dupe(a) else all.merge(one, i);
             // Of the first two, either one can't be used or they disagree.
@@ -631,6 +646,8 @@ test "spine read: a name in other letters is the same column, unless another col
             @memset(unsupported, null);
             const conflicts = try aa.alloc(?C.Source.Conflict, paths.len);
             @memset(conflicts, null);
+            const may_not_fit = try aa.alloc(bool, paths.len);
+            @memset(may_not_fit, false);
             var nested: std.ArrayList(C.Source.Nested) = .empty;
             for (fields, paths, 0..) |*field, path, i| {
                 field.* = .{ .name = try std.mem.join(aa, ".", path), .meaning = .int64 };
@@ -639,7 +656,7 @@ test "spine read: a name in other letters is the same column, unless another col
                 @memset(optional, false);
                 try nested.append(aa, .{ .column = .of(i), .path = path, .optional = optional });
             }
-            return .{ .fields = fields, .unsupported = unsupported, .conflicts = conflicts, .nested = nested.items };
+            return .{ .fields = fields, .unsupported = unsupported, .conflicts = conflicts, .may_not_fit = may_not_fit, .nested = nested.items };
         }
     }.columns;
     for ([_]struct { []const Path, []const Path, ?usize }{

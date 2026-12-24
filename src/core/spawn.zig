@@ -195,7 +195,7 @@ pub const Pool = struct {
                 if (state == exit_state) return;
                 freshThreadState();
                 s.job(s.arg);
-                s.state.store(idle_state, .release);
+                if (builtin.is_test) if (late_ns) |ns| @import("../clock.zig").sleepNs(ns);
                 release(s);
             }
         }
@@ -283,6 +283,9 @@ pub const Pool = struct {
         cancel(arg);
     }
 
+    /// Test-only: so long a thread takes from the end of its job, which may be the region's, to being idle.
+    var late_ns: ?u64 = null;
+
     /// Test-only: every thread a region obtains counts as a spawn, warm or fresh, so injected failures stay exact.
     fn injectedFailure() bool {
         if (!builtin.is_test) return false;
@@ -292,9 +295,13 @@ pub const Pool = struct {
         return true;
     }
 
+    /// A thread back from its job. The region may have ended with that job, and then the pool may have been given up
+    /// before the thread gets here: it has been told to exit, and nobody may find it in a list any more.
     fn release(s: *Slot) void {
         lock.lockUncancelable(blocking.io);
         defer lock.unlock(blocking.io);
+        if (s.state.load(.monotonic) == exit_state) return;
+        s.state.store(idle_state, .release);
         s.next_idle = idle;
         idle = s;
     }
@@ -338,10 +345,12 @@ pub fn releasePool() bool {
     var list = Pool.all;
     Pool.all = null;
     Pool.idle = null;
+    // While the lock is held: `Pool.release` goes by it.
+    var next = list;
+    while (next) |s| : (next = s.next_all) s.state.store(Pool.exit_state, .release);
     Pool.lock.unlock(blocking.io);
     while (list) |s| {
         list = s.next_all;
-        s.state.store(Pool.exit_state, .release);
         blocking.io.futexWake(u32, &s.state.raw, 1);
         s.thread.join();
         std.heap.page_allocator.destroy(s);
@@ -427,6 +436,28 @@ test "eachTask runs every task once whichever spawns fail" {
             eachTask(Task, tasks[0..len], .{}, Task.bump);
             for (tasks[0..len]) |*t| try std.testing.expectEqual(@as(usize, 1), t.runs.load(.monotonic));
         }
+    }
+}
+
+test "the pool can be given up while threads are still on their way back from a job" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const Ctx = struct {
+        ran: bool = false,
+        fn run(c: *@This()) void {
+            c.ran = true;
+        }
+    };
+    Pool.late_ns = 2 * std.time.ns_per_ms;
+    defer Pool.late_ns = null;
+    for (0..10) |_| {
+        retainPool();
+        var ctxs: [4]Ctx = @splat(.{});
+        const started = runTree(Ctx, &ctxs, .{}, Ctx.run);
+        // Its threads are gone once this returns. One that is still listed would be used by the next region.
+        try std.testing.expect(releasePool());
+        try std.testing.expectEqual(null, Pool.idle);
+        try std.testing.expect(started);
+        for (ctxs) |c| try std.testing.expect(c.ran);
     }
 }
 

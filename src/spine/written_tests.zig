@@ -676,3 +676,142 @@ test "written files: a worker brings its rows before it helps, and nobody leaves
         to.abort(to.ctx);
     }
 }
+
+/// A row group lent to the first of two workers, and a helper that is held where it has begun a run of its pages.
+const Loan = struct {
+    own: c.OutputKeeper = undefined,
+    to: c.Sink,
+    lent: c.Frame,
+    /// The bytes of `lent`. They're gone as soon as it is given back.
+    pages: []u8,
+    /// Whether the helper runs out of memory once it goes on.
+    fails: bool,
+    helper: std.atomic.Value(std.Thread.Id) = .init(0),
+    at_work: std.atomic.Value(bool) = .init(false),
+    let_go: std.atomic.Value(bool) = .init(false),
+    back: std.atomic.Value(bool) = .init(false),
+    said: [2]?anyerror = .{ null, null },
+
+    fn allocator(l: *Loan) std.mem.Allocator {
+        return .{ .ptr = l, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    /// The helper asks for memory only when it has a run. The owner gives it some time to take one.
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const l: *Loan = @ptrCast(@alignCast(ctx));
+        const helper = l.helper.load(.acquire);
+        if (std.Thread.getCurrentId() == helper) {
+            l.at_work.store(true, .release);
+            while (!l.let_go.load(.acquire)) std.Thread.yield() catch {};
+            if (l.fails) return null;
+        } else if (helper != 0) for (0..200) |_| {
+            if (l.at_work.load(.acquire)) break;
+            std.Thread.yield() catch {};
+        };
+        return t.allocator.rawAlloc(len, alignment, ret);
+    }
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        return t.allocator.rawResize(memory, alignment, len, ret);
+    }
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        return t.allocator.rawRemap(memory, alignment, len, ret);
+    }
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        t.allocator.rawFree(memory, alignment, ret);
+    }
+
+    fn lend(l: *Loan) void {
+        const w = l.own.step.worker(l.own.step.ctx, 0);
+        const reply = w.frame(w.ctx, l.lent);
+        @memset(l.pages, 0xff);
+        l.back.store(true, .release);
+        Hands.follow(w, l.to, reply catch |err| return l.says(0, err)) catch |err| l.says(0, err);
+    }
+
+    fn help(l: *Loan) void {
+        l.helper.store(std.Thread.getCurrentId(), .release);
+        const w = l.own.step.worker(l.own.step.ctx, 1);
+        while (!l.at_work.load(.acquire) and !l.back.load(.acquire))
+            Hands.follow(w, l.to, w.more(w.ctx) catch |err| return l.says(1, err)) catch |err| return l.says(1, err);
+    }
+
+    fn says(l: *Loan, who: usize, err: anyerror) void {
+        l.said[who] = err;
+    }
+
+    /// Whether the helper had a run while the owner was through with all others.
+    fn run(l: *Loan) !bool {
+        const owner: std.Thread = try .spawn(.{}, lend, .{l});
+        const helper: std.Thread = std.Thread.spawn(.{}, help, .{l}) catch |err| {
+            owner.join();
+            return err;
+        };
+        while (!l.at_work.load(.acquire) and !l.back.load(.acquire)) std.Thread.yield() catch {};
+        // Nobody sleeps in there when it's over, so this only says whether there is a run that nobody has begun.
+        const over: std.atomic.Value(bool) = .init(true);
+        while (l.at_work.load(.acquire) and l.own.wait(l.own.step.ctx, &over)) std.Thread.yield() catch {};
+        for (0..5000) |_| std.Thread.yield() catch {};
+        const early = l.back.load(.acquire);
+        const held = l.at_work.load(.acquire);
+        l.let_go.store(true, .release);
+        owner.join();
+        helper.join();
+        l.helper.store(0, .release);
+        if (held) try t.expect(!early);
+        return held;
+    }
+};
+
+test "written files: a row group isn't given back while a helper has some of its pages" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = try fileOf(a, &.{50_000});
+    const meta = try metadata.open(a, source);
+    const rg = &meta.row_groups.items[0];
+    const span = (try fastpath.rowGroupByteRange(rg, source.len)).?;
+    const raw: frame.RawRowGroup = .{ .meta = &meta, .rg = rg, .byte_origin = span.start };
+    const options: typed.Options = .{ .codec = .ZSTD, .recoded_at_once = 1 };
+    var lent: c.Frame = .{ .rows = 50_000, .format = frame.format, .metadata = &raw, .bytes = source[span.start..][0..span.len], .retain = Hands.retain };
+    const want = want: {
+        const sink = try parquet.ParquetSink.init(t.allocator, fields, null);
+        defer sink.deinit();
+        sink.options = options;
+        const to = sink.sink();
+        try to.write(to.ctx, .{ .frame = lent });
+        try to.commit(to.ctx);
+        break :want try a.dupe(u8, sink.committed);
+    };
+    for ([_]bool{ false, true }) |fails| {
+        // The owner may be through before the helper has come. Then nothing has been shown.
+        for (0..100) |_| {
+            const sink = try parquet.ParquetSink.init(t.allocator, fields, null);
+            defer sink.deinit();
+            sink.options = options;
+            const to = sink.sink();
+            const pages = try a.dupe(u8, source[span.start..][0..span.len]);
+            lent.bytes = pages;
+            var loan: Loan = .{ .to = to, .lent = lent, .pages = pages, .fails = fails };
+            try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+            loan.own = (try to.keep.?(to.ctx, .{ .allocator = loan.allocator(), .bytes = 1 << 20 }, 2)).?;
+            const step = loan.own.step;
+            defer step.deinit(step.ctx);
+            const held = try loan.run();
+            try t.expectEqual(null, loan.said[1]);
+            if (held and fails) {
+                try t.expectEqual(error.OutOfMemory, loan.said[0].?);
+                to.abort(to.ctx);
+                break;
+            }
+            try t.expectEqual(null, loan.said[0]);
+            const w = step.worker(step.ctx, 0);
+            try Hands.follow(w, to, try w.endSegment(w.ctx, 0, null));
+            for (0..2) |n| try t.expectEqual(c.Drained.done, try step.worker(step.ctx, n).drain(step.worker(step.ctx, n).ctx));
+            while (try loan.own.nextFrame(step.ctx)) |next| try to.write(to.ctx, .{ .frame = next });
+            try t.expectEqual(c.Outcome.streamed, try step.seal(step.ctx));
+            try to.commit(to.ctx);
+            try t.expectEqualSlices(u8, want, sink.committed);
+            if (held) break;
+        } else return error.HelperNeverCame;
+    }
+}

@@ -44,7 +44,7 @@ comptime {
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.SortKey).@"struct".field_names.len == 3);
-    std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 10);
+    std.debug.assert(@typeInfo(c.ReadPlan).@"struct".field_names.len == 11);
     std.debug.assert(@typeInfo(c.GroupPlan).@"struct".field_names.len == 8);
     std.debug.assert(@typeInfo(c.Regrouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.RegroupPlan).@"struct".field_names.len == 4);

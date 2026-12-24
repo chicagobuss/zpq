@@ -422,6 +422,8 @@ pub fn open(
     // The end of what is read, and how many rows there are up to it.
     var end: usize = 0;
     var before: usize = 0;
+    // So many pieces, the first ones, may be enough for a LIMIT.
+    var sufficient: ?usize = null;
     for (files, 0..) |*f, path| {
         if (f.csv) |reading| {
             for (reading.cfg.parts.?, 0..) |part, at| {
@@ -432,6 +434,7 @@ pub fn open(
                 i += 1;
                 if (plan.reaches(before)) end = i;
                 if (!r.pieces[i - 1].nothing) before +|= part.rows;
+                if (sufficient == null and plan.satisfied(before)) sufficient = i;
             }
             continue;
         }
@@ -450,6 +453,7 @@ pub fn open(
             i += 1;
             if (plan.reaches(before)) end = i;
             if (left) |segment| before +|= segment.rows;
+            if (sufficient == null and plan.satisfied(before)) sufficient = i;
         }
     }
     r.pieces = r.pieces[0..end];
@@ -462,7 +466,8 @@ pub fn open(
         }
     };
     r.coming = try .init(a, total, workers);
-    if (r.visits) |visits| r.coming.promising = visits.promising orelse r.coming.promising;
+    const promising = if (r.visits) |visits| visits.promising else sufficient;
+    r.coming.promising = promising orelse r.coming.promising;
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),
@@ -470,6 +475,6 @@ pub fn open(
         .group_arena = .init(lease.allocator),
     };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
-    const visits = r.visits orelse return .{ .ctx = r, .vtable = &Local.vtable };
-    return .{ .ctx = r, .vtable = &Local.best_first, .promising = visits.promising };
+    const vtable = if (r.visits == null) &Local.vtable else &Local.best_first;
+    return .{ .ctx = r, .vtable = vtable, .promising = promising };
 }

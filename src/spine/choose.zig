@@ -182,6 +182,7 @@ const Planner = struct {
             const target = p.stepAt(arms_[0].read);
             if (target.op == .read and try p.whole(p.root, target.op.read)) target.op.read.mode = .raw;
         }
+        if (last.limit.limit) |most| p.mayStop(arms_, most +| last.limit.offset);
         _ = try p.phase(arms_, p.root, &.{}, last);
         return .{
             .steps = p.steps.items,
@@ -1373,10 +1374,7 @@ const Planner = struct {
         if (target.op != .read or target.relation != place.relation) return;
         if (p.canHaveFailed(from[0])) return;
         const plan = &target.op.read;
-        const all = plan.cuts.len == 0 and plan.filter == null and for (from[0].steps.items) |one| {
-            const op = p.stepAt(one).op;
-            if (op != .rows or op.rows.filter != null) break false;
-        } else true;
+        const all = p.keepsAll(from[0]);
         plan.best_first = .{
             .column = place.column,
             .direction = sort.keys[0].direction,
@@ -1390,6 +1388,28 @@ const Planner = struct {
     fn canHaveFailed(p: *const Planner, one: Draft) bool {
         for (one.steps.items) |before| if (p.canFail(p.stepAt(before).op)) return true;
         return false;
+    }
+
+    /// Tell each read after how many rows a LIMIT without an order may be met. Where not every row counts it takes more
+    /// of them, and nobody knows how many. To try with a few first is still right for a file far away, since each row
+    /// group is a lot to fetch. One that is here loses more by it if they aren't enough than it saves if they are.
+    fn mayStop(p: *Planner, from: []const Draft, rows: usize) void {
+        for (from) |one| {
+            const target = p.stepAt(one.read);
+            if (target.op != .read) continue;
+            const plan = &target.op.read;
+            if (plan.best_first != null or plan.first_rows != null) continue;
+            if (p.keepsAll(one) or p.sourceAt(plan.source).remote) plan.wanted = rows;
+        }
+    }
+
+    /// Whether every row that the read of an arm finds goes on to the arm's keeper.
+    fn keepsAll(p: *Planner, one: Draft) bool {
+        const plan = p.stepAt(one.read).op.read;
+        return plan.cuts.len == 0 and plan.filter == null and for (one.steps.items) |id| {
+            const op = p.stepAt(id).op;
+            if (op != .rows or op.rows.filter != null) break false;
+        } else true;
     }
 
     fn canFail(p: *const Planner, op: c.Step.Op) bool {

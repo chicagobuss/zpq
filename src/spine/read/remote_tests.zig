@@ -298,6 +298,90 @@ test "spine read: S3 fetches nothing ahead of time that may not be needed, and a
         r.close();
     }
 }
+test "spine read: a reader says after how many row groups a LIMIT may be met, those counted that it passes over" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    // The second leaves nothing of the first row group.
+    const none_cut: []const C.Cut = &.{};
+    const first_cut: []const C.Cut = &.{within(7986, null)};
+    for ([_][]const u8{ url, "ci/fixtures/parquet/bloom_keys.parquet" }) |name| {
+        const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, name);
+        for ([_]struct { ?usize, []const C.Cut, ?usize }{
+            .{ null, none_cut, null },
+            .{ 1, none_cut, 1 },
+            .{ 500, none_cut, 1 },
+            .{ 501, none_cut, 2 },
+            .{ 4000, none_cut, 8 },
+            .{ 4001, none_cut, null },
+            .{ 1, first_cut, 2 },
+            .{ 501, first_cut, 3 },
+        }) |case| {
+            const wanted, const cuts, const promising = case;
+            errdefer std.debug.print("{s}, {?d} rows\n", .{ name, wanted });
+            var p = plan(8);
+            p.wanted = wanted;
+            const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+            const r = try read.open(&f.transport, lease, src, p, 1, cuts, none, .{});
+            defer r.deinit();
+            defer r.close();
+            try t.expectEqual(promising, r.promising);
+            // It is a hint: all of them can still be read.
+            for (0..8) |n| {
+                try t.expect(try r.segment(0, n));
+                while (try r.nextTile(0, .{})) |_| {}
+            }
+            try t.expect(!try r.segment(0, 8));
+        }
+    }
+}
+
+test "spine read: a LIMIT asks S3 at first for the row groups that may be enough, and for more if they weren't" {
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const from = "FROM '" ++ url ++ "' ";
+    // With how many requests for data, if that is certain.
+    for ([_]struct { []const u8, ?usize, []const u8 }{
+        .{ "SELECT id " ++ from ++ "LIMIT 2", 1, "{\"id\":0}\n{\"id\":16}\n" },
+        .{ "SELECT id " ++ from ++ "LIMIT 2 OFFSET 498", 1, "{\"id\":7968}\n{\"id\":7984}\n" },
+        .{ "SELECT id " ++ from ++ "LIMIT 2 OFFSET 499", 2, "{\"id\":7984}\n{\"id\":2}\n" },
+        // The footer rules the first row group out, and those after it have one such row each.
+        .{ "SELECT id " ++ from ++ "WHERE id >= 7986 LIMIT 1", 1, "{\"id\":7986}\n" },
+        .{ "SELECT id " ++ from ++ "WHERE id >= 7986 LIMIT 3", null, "{\"id\":7986}\n{\"id\":7988}\n{\"id\":7990}\n" },
+        // Only the sixth has any.
+        .{ "SELECT id " ++ from ++ "WHERE id >= 7986 AND id % 16 = 10 LIMIT 2", null, "{\"id\":7994}\n" },
+        .{ "SELECT id " ++ from ++ "WHERE id % 16 = 10 LIMIT 2", null, "{\"id\":10}\n{\"id\":26}\n" },
+        .{
+            "SELECT x.id FROM '" ++ url ++ "' x " ++
+                "JOIN (SELECT id " ++ from ++ "WHERE id % 16 = 10) y ON x.id = y.id LIMIT 2",
+            null,
+            "{\"id\":10}\n{\"id\":26}\n",
+        },
+    }) |case| for ([_]usize{ 1, 3, 8 }) |workers| {
+        const sql, const gets, const want = case;
+        errdefer std.debug.print("{d} workers: {s}\n", .{ workers, sql });
+        const Settings = @import("../choose.zig").Settings;
+        const settings: Settings = .{ .workers = workers, .all_workers = true, .memory = 64 << 20 };
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, settings, &f.transport, null);
+        defer q.deinit();
+        for (0..10) |_| {
+            const before = f.server.gets;
+            var out: std.Io.Writer.Allocating = .init(a);
+            var lines: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+            _ = try q.run(t.allocator, lines.sink());
+            try t.expectEqualStrings(want, out.written());
+            if (gets) |n| try t.expectEqual(n, f.server.gets - before);
+        }
+    };
+}
+
 fn within(lower: ?i64, upper: ?i64) C.Cut {
     const range: C.Range = .{ .int = .{ .lower = lower, .upper = upper } };
     return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };

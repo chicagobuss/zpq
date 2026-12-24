@@ -1751,6 +1751,47 @@ test "plan: a fixed attempt asks a store for one row group at a time, and as muc
     };
 }
 
+test "plan: a read is told how many rows may be enough only if a LIMIT without an order takes its own" {
+    // For each read, in the order of the steps.
+    for ([_]struct { []const u8, []const ?usize }{
+        .{ "SELECT a FROM t", &.{null} },
+        .{ "SELECT a FROM t LIMIT 4", &.{4} },
+        .{ "SELECT a + 1 AS n FROM far LIMIT 4 OFFSET 3", &.{7} },
+        .{ "SELECT a FROM t OFFSET 3", &.{null} },
+        .{ "SELECT a FROM t UNION ALL SELECT a FROM far LIMIT 4", &.{ 4, 4 } },
+        // Not every row counts. What is here is read by all workers at once then.
+        .{ "SELECT a FROM t WHERE a > 1 LIMIT 4", &.{null} },
+        .{ "SELECT a FROM far WHERE a > 1 LIMIT 4", &.{4} },
+        // The other side of a join, or what is grouped or put in order, is read whole.
+        .{ "SELECT far.a FROM far JOIN dim ON far.a = dim.k LIMIT 4", &.{ null, 4 } },
+        .{ "SELECT a, count(*) AS n FROM far GROUP BY a LIMIT 4", &.{null} },
+        .{ "SELECT a FROM far ORDER BY a LIMIT 4", &.{null} },
+        .{ "SELECT a FROM (SELECT a FROM far LIMIT 9) LIMIT 4", &.{null} },
+    }) |case| {
+        const sql, const want = case;
+        errdefer std.debug.print("in {s}\n", .{sql});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 3, .memory = 1 << 30 });
+        for (plan.attempts) |attempt| {
+            var n: usize = 0;
+            for (attempt.steps) |step| if (step.op == .read) {
+                const read = step.op.read;
+                // Some attempts read a source once more.
+                try t.expectEqual(want[@min(n, want.len - 1)], read.wanted);
+                try t.expect(read.wanted == null or read.best_first == null and read.first_rows == null);
+                n += 1;
+            };
+            try t.expect(n >= want.len);
+        }
+    }
+}
+
 test "plan: how much memory there is doesn't decide whether a file is read best first" {
     // With a wrong footer the two have different rows.
     const best = "SELECT a FROM t ORDER BY a LIMIT 5";

@@ -591,6 +591,8 @@ pub fn open(
     // So many of the pieces are read, and so many rows are in those so far.
     var reached: usize = 0;
     var before: usize = 0;
+    // So many pieces, the first ones, may be enough for a LIMIT.
+    var sufficient: ?usize = null;
     for (files, paths, 0..) |*f, _, i| {
         errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         _ = brief_arena.reset(.free_all);
@@ -647,6 +649,7 @@ pub fn open(
                 try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
             if (plan.reaches(before)) reached = n + 1;
             if (left) |g| before +|= g.segment.rows;
+            if (sufficient == null and plan.satisfied(before)) sufficient = n + 1;
         }
     }
     r.pieces = pieces.items[0..reached];
@@ -663,7 +666,8 @@ pub fn open(
         .group_arena = .init(lease.allocator),
     };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
-    const visits = r.visits orelse return .{ .ctx = r, .vtable = &Remote.vtable };
-    r.ahead = visits.promising orelse r.ahead;
-    return .{ .ctx = r, .vtable = &Remote.best_first, .promising = visits.promising };
+    const promising = if (r.visits) |visits| visits.promising else sufficient;
+    r.ahead = promising orelse r.ahead;
+    const vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first;
+    return .{ .ctx = r, .vtable = vtable, .promising = promising };
 }

@@ -837,6 +837,12 @@ pub const ReadPlan = struct {
     /// proof, since it can't tell this end from that of the source. Never
     /// together with best_first.
     first_rows: ?usize = null,
+    /// About how many of its rows may be enough for a LIMIT without an order.
+    /// READ says in Reader.promising which segments have so many by their
+    /// footers. It may delay later visits and what they fetch, and nothing
+    /// else: only the keeper can say that it has enough. Never with best_first
+    /// or first_rows.
+    wanted: ?usize = null,
     cuts: []const Cut = &.{},
     /// The filter of the rows step right after this read. READ may evaluate it
     /// on the columns it reads, and then leave the others undecoded where no
@@ -880,6 +886,11 @@ pub const ReadPlan = struct {
     /// Whether the segment is read that has so many rows before it.
     pub fn reaches(plan: ReadPlan, rows: usize) bool {
         return if (plan.first_rows) |most| rows < most else true;
+    }
+
+    /// Whether so many rows may be enough for a LIMIT.
+    pub fn satisfied(plan: ReadPlan, rows: usize) bool {
+        return if (plan.wanted) |most| rows >= most else false;
     }
 };
 pub const KeyTest = struct {
@@ -1199,8 +1210,8 @@ pub const Lent = struct {
 pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
-    /// So many visits, the first ones, look sufficient for BestFirst.wanted by
-    /// their footers. It is positive, counts in this arm's visiting order, and
+    /// So many visits, the first ones, look sufficient for BestFirst.wanted or
+    /// ReadPlan.wanted by their footers. It is positive, counts in this arm's visiting order, and
     /// is a hint, not a promise about the answer: a footer can be incorrect.
     /// Until all of them are through, the driver starts none after them, and
     /// the reader fetches none of their data ahead of time. Then the others

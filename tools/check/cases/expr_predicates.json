@@ -1135,7 +1135,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "a comparison takes a literal on its right"
+    "diag": "invalid value in filter"
    }
   },
   {
@@ -1154,9 +1154,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 2",
-    "diag": "a comparison takes a literal on its right"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) FILTER (WHERE a < b) AS n FROM '{fixture:exprfix}'"
    }
   },
   {

@@ -95,8 +95,8 @@
       "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY L.iv", "--summary=json"],
       "refuse": {"error": "TypeMismatch", "diag": "INTERVAL", "exit": 2}
     },
-    {"id": "interval:refuse:join-n1-order-by-build", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY R.riv"], "refuse": {"error": "exit 2", "diag": "ORDER BY INTERVAL can't be run here yet", "exit": 2}},
-    {"id": "interval:refuse:join-hash-order-by-j22", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id, L.iv FROM '{path}' L JOIN '{fixture:iv_r_dup}' R ON L.id = R.id ORDER BY L.iv"], "refuse": {"error": "exit 2", "diag": "ORDER BY INTERVAL can't be run here yet", "exit": 2}},
+    {"id": "interval:refuse:join-n1-order-by-build", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.id = R.id ORDER BY R.riv", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}},
+    {"id": "interval:refuse:join-hash-order-by-j22", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id, L.iv FROM '{path}' L JOIN '{fixture:iv_r_dup}' R ON L.id = R.id ORDER BY L.iv", "--summary=json"], "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}},
     {"id": "interval:refuse:join-key", "fixture": "iv_tbl", "cli": ["query", "--query", "SELECT L.id FROM '{path}' L JOIN '{fixture:iv_r_uniq}' R ON L.iv = R.riv"], "refuse": {"error": "exit 2", "diag": "JOIN on INTERVAL can't be run here yet", "exit": 2}},
     {
       "id": "interval:refuse:group-by",
@@ -227,14 +227,14 @@
     {
       "id": "interval:refuse:window",
       "fixture": "iv_tbl",
-      "cli": ["query", "--query", "SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM '{path}'"],
-      "refuse": {"error": "exit 2", "diag": "INTERVAL", "exit": 2}
+      "cli": ["query", "--query", "SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM '{path}'", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}
     },
     {
       "id": "interval:refuse:cte-window",
       "fixture": "iv_tbl",
-      "cli": ["query", "--query", "WITH w AS (SELECT id, iv FROM '{path}') SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM w"],
-      "refuse": {"error": "exit 2", "diag": "INTERVAL", "exit": 2}
+      "cli": ["query", "--query", "WITH w AS (SELECT id, iv FROM '{path}') SELECT id, lag(iv) OVER (ORDER BY id) AS v FROM w", "--summary=json"],
+      "refuse": {"error": "TypeMismatch", "diag": "INTERVAL values can only be selected, counted, or checked for NULL", "exit": 2}
     }
   ]
 }

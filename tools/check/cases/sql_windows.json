@@ -1210,13 +1210,8 @@
   {
    "id": "sql_windows:refuse:sum-bigint-past-64-bits",
    "fixture": "ww",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'",
-    "--summary=json"
-   , "-o", "{out}"],
-   "oracle": {"compare": "written_sql", "sql": "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'"}
+   "cli": ["query", "--query", "SELECT id, sum(v) OVER (PARTITION BY g) AS s FROM '{fixture:ww}'", "--summary=json", "-o", "{out}"],
+   "refuse": {"error": "AggIntTooWide", "diag": "a SUM over integers exceeds INT64", "exit": 1, "no_output": true}
   },
   {
    "id": "sql_windows:refuse:sum-decimal38-frame-past-38-digits",
@@ -1853,13 +1848,8 @@
   {
    "id": "sql_windows:refuse:star-qualified",
    "fixture": "wn",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t",
-    "--summary=json"
-   , "-o", "{out}"],
-   "oracle": {"compare": "written_sql", "sql": "SELECT t.* REPLACE (dt - DATE '1970-01-01' AS dt), row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t"}
+   "cli": ["query", "--query", "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT t.*, row_number() OVER (ORDER BY id) AS q FROM '{fixture:wn}' t"}
   },
   {
    "id": "sql_windows:refuse:qualify-without-window",
@@ -1890,13 +1880,8 @@
   {
    "id": "sql_windows:refuse:qualify-group-by-rollup",
    "fixture": "wn",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3",
-    "--summary=json"
-   ],
-   "refuse": {"error": "UnknownFunction", "diag": "unknown scalar function in expression", "exit": 2}
+   "cli": ["query", "--query", "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT g, sum(v) AS s FROM '{fixture:wn}' GROUP BY ROLLUP (g) QUALIFY rank() OVER (ORDER BY sum(v)) <= 3"}
   },
   {
    "id": "sql_windows:qualify-column-before-output-name",

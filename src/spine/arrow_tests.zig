@@ -37,8 +37,7 @@ test "spine arrow: the rows are the same whether the workers or the sink make th
     const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = true }};
     const rows_of = struct {
         fn run(bench: *Bench, workers: usize, peak: usize, list: *List) !void {
-            var sink: arrow.Sink = .init(t.allocator, .all(drive_tests.schema), list.out(), null);
-            defer sink.deinit();
+            var sink: arrow.Sink = .init(.all(drive_tests.schema), list.out(), null);
             bench.sink = sink.sink();
             var attempts = [_]c.Attempt{ attemptOf(handed_out, workers, edges), attemptOf(handed_out, 1, &.{}) };
             for (&attempts) |*attempt| attempt.budget.peak = peak;
@@ -342,8 +341,7 @@ test "arrow: small batches that the workers made are joined, and large ones go o
     }) |case| {
         errdefer std.debug.print("{any}\n", .{case.each});
         var compared: Compared = .{ .schema = &everything, .want = plain };
-        var sink: arrow.Sink = .init(t.allocator, .all(&everything), compared.out(), null);
-        defer sink.deinit();
+        var sink: arrow.Sink = .init(.all(&everything), compared.out(), null);
         const s = sink.sink();
         try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = case.memory });
         try inPieces(t.allocator, s, plain, case.each);
@@ -365,8 +363,7 @@ test "arrow: a batch has 65,536 rows, and says which are NULL once one is" {
     valid[40_001 / 64] &= ~(@as(u64, 1) << (40_001 % 64));
     const plain: c.Tile = .{ .columns = &.{.{ .valid = valid, .data = .{ .int = values } }}, .len = n };
     var compared: Compared = .{ .schema = &schema, .want = plain };
-    var sink: arrow.Sink = .init(t.allocator, .all(&schema), compared.out(), null);
-    defer sink.deinit();
+    var sink: arrow.Sink = .init(.all(&schema), compared.out(), null);
     const s = sink.sink();
     try s.begin.?(s.ctx, plenty);
     try s.write(s.ctx, .{ .tile = plain });
@@ -380,8 +377,7 @@ test "arrow: an answer without rows has its columns, and one that failed before 
     const schema = [_]c.Field{.{ .name = "x", .meaning = .int64 }};
     const none: c.Tile = .{ .columns = &.{.{ .data = .{ .int = &.{} } }}, .len = 0 };
     var compared: Compared = .{ .schema = &schema, .want = none };
-    var sink: arrow.Sink = .init(t.allocator, .all(&schema), compared.out(), null);
-    defer sink.deinit();
+    var sink: arrow.Sink = .init(.all(&schema), compared.out(), null);
     const s = sink.sink();
     try s.begin.?(s.ctx, plenty);
     try s.write(s.ctx, .{ .tile = none });
@@ -399,8 +395,7 @@ test "arrow: with little memory a sink keeps few rows" {
     for (values, 0..) |*x, i| x.* = @intCast(i);
     const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .int = values } }}, .len = values.len };
     var compared: Compared = .{ .schema = &schema, .want = plain };
-    var sink: arrow.Sink = .init(t.allocator, .all(&schema), compared.out(), null);
-    defer sink.deinit();
+    var sink: arrow.Sink = .init(.all(&schema), compared.out(), null);
     const s = sink.sink();
     try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = c.Lease.least_bytes, .least = true });
     try s.write(s.ctx, .{ .tile = plain });
@@ -443,8 +438,7 @@ test "arrow: a long text that a dictionary repeats is counted before it is copie
         var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
         const lease: c.Lease = .{ .allocator = charged.allocator(), .bytes = if (fixed) c.Lease.least_bytes else limit, .least = fixed };
         var counted: Counted = .{};
-        var sink: arrow.Sink = .init(t.allocator, .all(&schema), counted.out(), null);
-        defer sink.deinit();
+        var sink: arrow.Sink = .init(.all(&schema), counted.out(), null);
         const s = sink.sink();
         try s.begin.?(s.ctx, lease);
         if (workers == 0) try s.write(s.ctx, .{ .tile = tile }) else {
@@ -468,31 +462,7 @@ test "arrow: a long text that a dictionary repeats is counted before it is copie
     };
 }
 
-test "arrow: rows that an attempt leaves go out before the next one starts, and none if there is no other" {
-    const schema = [_]c.Field{ .{ .name = "n", .meaning = .int64 }, .{ .name = "s", .meaning = .text, .nullable = true } };
-    const plain: c.Tile = .{ .columns = &.{
-        .{ .data = .{ .int = &.{ 1, 2, 3, 4 } } },
-        .{ .valid = &.{0b1101}, .data = .{ .bytes = &.{ "one", "", "three", "four" } } },
-    }, .len = 4 };
-    var budget: ledger.SharedBudget = .{ .limit = 1 << 20 };
-    var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
-    const lease: c.Lease = .{ .allocator = charged.allocator(), .bytes = 1 << 20 };
-    var compared: Compared = .{ .schema = &schema, .want = plain };
-    var sink: arrow.Sink = .init(t.allocator, .all(&schema), compared.out(), null);
-    defer sink.deinit();
-    const s = sink.sink();
-    for ([_]u64{ 0b0011, 0b0100, 0b1000 }, [_]usize{ 0, 2, 3 }) |keep, before| {
-        try s.begin.?(s.ctx, lease);
-        try t.expectEqual(0, budget.used.load(.monotonic));
-        try t.expectEqual(before, compared.rows);
-        try s.write(s.ctx, .{ .tile = .{ .columns = plain.columns, .len = 4, .keep = &.{keep} } });
-        s.abort(s.ctx);
-        try t.expectEqual(0, budget.used.load(.monotonic));
-        try t.expectEqual(before, compared.rows);
-    }
-}
-
-test "arrow: a sink whose memory ran out says how many rows it took, and the next attempt goes on after them" {
+test "arrow: a sink whose memory ran out says how many rows are out, and drops the others" {
     const schema = [_]c.Field{.{ .name = "s", .meaning = .text }};
     var texts: [600]c.Text = undefined;
     var bytes: [600 * 700]u8 = undefined;
@@ -503,34 +473,55 @@ test "arrow: a sink whose memory ran out says how many rows it took, and the nex
     // One that needs more memory than all the batches before it.
     texts[500] = bytes[0 .. 300 * 700];
     const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .bytes = &texts } }}, .len = texts.len };
-    var stopped: usize = 0;
-    var target: usize = 0;
-    while (true) : (target += 1) {
+    var budget: ledger.SharedBudget = .{ .limit = 1 << 20 };
+    var in_batches: usize = 0; // how often a batch was out before memory ended
+    for (0..200) |target| {
         var compared: Compared = .{ .schema = &schema, .want = plain };
-        var memory: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = target, .resize_fail_index = 0 });
-        var sink: arrow.Sink = .init(t.allocator, .all(&schema), compared.out(), null);
-        defer sink.deinit();
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        var memory: std.testing.FailingAllocator = .init(charged.allocator(), .{ .fail_index = target, .resize_fail_index = 0 });
+        var sink: arrow.Sink = .init(.all(&schema), compared.out(), null);
         const s = sink.sink();
         try s.begin.?(s.ctx, .{ .allocator = memory.allocator(), .bytes = c.Lease.least_bytes, .least = true });
-        if (s.write(s.ctx, .{ .tile = plain })) |_| {
-            try s.commit(s.ctx);
-            try t.expectEqual(plain.len, compared.rows);
-            break;
-        } else |err| {
+        const came = if (s.write(s.ctx, .{ .tile = plain })) |_| true else |err| blk: {
             try t.expectEqual(error.OutOfMemory, err);
-            const took = s.took.?(s.ctx).?;
-            stopped += @intFromBool(took > 0);
-            s.abort(s.ctx);
-            try s.begin.?(s.ctx, plenty);
-            try t.expectEqual(took, compared.rows);
-            var keep: [arrow.wordsFor(texts.len)]u64 = @splat(0);
-            for (@intCast(took)..texts.len) |lane| keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
-            try s.write(s.ctx, .{ .tile = .{ .columns = plain.columns, .len = plain.len, .keep = &keep } });
-            try s.commit(s.ctx);
-            try t.expectEqual(plain.len, compared.rows);
+            break :blk false;
+        };
+        const out = s.resumeAt.?(s.ctx).?;
+        try t.expectEqual(compared.rows, out);
+        try t.expect(out < plain.len); // the last ones aren't a batch yet
+        s.abort(s.ctx);
+        try t.expectEqual(0, budget.used.load(.monotonic));
+        try t.expectEqual(out, compared.rows);
+        in_batches += @intFromBool(!came and out > 0);
+        // The next attempt begins after them.
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = 1 << 20 });
+        var keep: [arrow.wordsFor(texts.len)]u64 = @splat(0);
+        for (@intCast(out)..texts.len) |lane| keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
+        try s.write(s.ctx, .{ .tile = .{ .columns = plain.columns, .len = plain.len, .keep = &keep } });
+        try s.commit(s.ctx);
+        try t.expectEqual(plain.len, compared.rows);
+        try t.expectEqual(0, budget.used.load(.monotonic));
+        if (came) break;
+    } else return error.TestUnexpectedResult;
+    try t.expect(in_batches > 0);
+}
+
+test "arrow: nothing follows a batch that may be out in part" {
+    const Breaks = struct {
+        fn schema(_: *anyopaque, _: c.Schema) anyerror!void {}
+        fn batch(_: *anyopaque, _: Batch) anyerror!void {
+            return error.OutOfMemory;
         }
-    }
-    try t.expect(stopped > 0);
+    };
+    const schema = [_]c.Field{.{ .name = "n", .meaning = .int64 }};
+    const values: [20 << 10]i64 = @splat(7);
+    var nobody: u8 = 0;
+    var sink: arrow.Sink = .init(.all(&schema), .{ .ctx = &nobody, .schema = Breaks.schema, .batch = Breaks.batch }, null);
+    const s = sink.sink();
+    try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = c.Lease.least_bytes });
+    try t.expectError(error.OutOfMemory, s.write(s.ctx, .{ .tile = .{ .columns = &.{.{ .data = .{ .int = &values } }}, .len = values.len } }));
+    try t.expectEqual(null, s.resumeAt.?(s.ctx));
+    s.abort(s.ctx);
 }
 
 test "arrow: a value that has no room is an error with the column's name, and the rows before it stay" {
@@ -551,8 +542,7 @@ test "arrow: a value that has no room is an error with the column's name, and th
         const fine = case[2] != error.SchemaMismatch;
         var compared: Compared = .{ .schema = &schema, .want = plain };
         var diag: Diag = .{};
-        var sink: arrow.Sink = .init(t.allocator, .all(&schema), compared.out(), &diag);
-        defer sink.deinit();
+        var sink: arrow.Sink = .init(.all(&schema), compared.out(), &diag);
         const s = sink.sink();
         try s.begin.?(s.ctx, plenty);
         if (fine) try s.write(s.ctx, .{ .tile = .{ .columns = plain.columns, .len = 2 } });
@@ -604,8 +594,7 @@ test "arrow: the state of an average is two columns, wherever a tile has its sum
     const decimals: c.Column = .{ .valid = &.{0b101}, .data = .{ .wide = &.{ 12_345, 0, -most } } };
     var compared: Compared = .{ .schema = columns.fields, .want = .{ .columns = &.{ decimals, counts, groups, doubles, counts }, .len = 3 } };
     var diag: Diag = .{};
-    var sink: arrow.Sink = .init(t.allocator, columns, compared.out(), &diag);
-    defer sink.deinit();
+    var sink: arrow.Sink = .init(columns, compared.out(), &diag);
     const s = sink.sink();
     try s.begin.?(s.ctx, plenty);
     // The last sum has 39 digits. It's an error only if somebody wants its row.
@@ -631,8 +620,7 @@ test "arrow: there may be no memory at any point" {
     for ([_]bool{ false, true }) |by_workers| try t.checkAllAllocationFailures(t.allocator, struct {
         fn run(a: Allocator, tile: c.Tile, in_pieces: bool) !void {
             var compared: Compared = .{ .schema = &everything, .want = tile };
-            var sink: arrow.Sink = .init(a, .all(&everything), compared.out(), null);
-            defer sink.deinit();
+            var sink: arrow.Sink = .init(.all(&everything), compared.out(), null);
             const s = sink.sink();
             errdefer s.abort(s.ctx);
             try s.begin.?(s.ctx, .{ .allocator = a, .bytes = std.math.maxInt(usize) });

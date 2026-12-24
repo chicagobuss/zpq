@@ -482,15 +482,6 @@ pub const Rows = struct {
 
 fn retain(frame: C.Frame, a: Allocator) !C.Frame {
     const batch: *const Batch = @ptrCast(@alignCast(frame.metadata.?));
-    const own = try kept(batch.*, a);
-    var held = frame;
-    held.metadata = own;
-    held.bytes = own.body;
-    return held;
-}
-
-/// A copy, all of it from `a`, which is an arena.
-fn kept(batch: Batch, a: Allocator) !*const Batch {
     const own = try a.create(Batch);
     own.* = .{
         .rows = batch.rows,
@@ -501,7 +492,10 @@ fn kept(batch: Batch, a: Allocator) !*const Batch {
             break :blk body;
         },
     };
-    return own;
+    var kept = frame;
+    kept.metadata = own;
+    kept.bytes = own.body;
+    return kept;
 }
 
 /// Bytes that values of up to `alignment` bytes can lie in.
@@ -657,8 +651,8 @@ pub const Out = struct {
     batch: *const fn (*anyopaque, Batch) anyerror!void,
 };
 
-/// Hands on batches of rows. All that it holds comes from the attempt at hand and counts there. What is not yet a batch
-/// when that ends goes out before the next one starts, so that this one has as much memory as if it were the only one.
+/// Hands on batches of rows. All that it holds comes from the attempt at hand and counts there. What isn't a batch yet
+/// when that fails is dropped, and the next one makes it again.
 pub const Sink = struct {
     columns: Columns,
     out: Out,
@@ -666,60 +660,36 @@ pub const Sink = struct {
     rows: Rows,
     enough: usize = batch_bytes,
     begun: bool = false,
-    /// How many rows of the last offer it has taken.
-    taken: u64 = 0,
-    /// Whoever gets the batches failed, and may have a part of one.
-    broken: bool = false,
-    /// Between two attempts the query holds nothing else, and this is in nobody's budget.
-    between: std.heap.ArenaAllocator,
-    left: union(enum) { nothing, batch: *const Batch, lost } = .nothing,
+    /// How many rows are out. Null if a batch may be out in part.
+    given: ?u64 = 0,
 
-    /// `between`: memory for the rows that an attempt leaves.
-    pub fn init(between: Allocator, columns: Columns, out: Out, diag: ?*Diag) Sink {
-        return .{ .columns = columns, .out = out, .diag = diag, .rows = .init(.failing, columns), .between = .init(between) };
-    }
-
-    pub fn deinit(s: *Sink) void {
-        s.between.deinit();
+    pub fn init(columns: Columns, out: Out, diag: ?*Diag) Sink {
+        return .{ .columns = columns, .out = out, .diag = diag, .rows = .init(.failing, columns) };
     }
 
     pub fn sink(s: *Sink) C.Sink {
-        return .{ .ctx = s, .begin = begin, .encode = encode, .write = write, .took = took, .commit = commit, .abort = abort };
+        return .{ .ctx = s, .begin = begin, .encode = encode, .write = write, .resumeAt = resumeAt, .commit = commit, .abort = abort };
     }
 
     fn begin(ctx: *anyopaque, lease: C.Lease) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         s.rows = .init(lease.allocator, s.columns);
         s.enough = @min(batch_bytes, @max(C.Lease.least_bytes, lease.bytes / frames.small_part));
-        switch (s.left) {
-            .nothing => return,
-            .lost => return error.OutOfMemory,
-            .batch => |batch| try s.give(batch.*),
-        }
-        s.left = .nothing;
-        _ = s.between.reset(.free_all);
     }
 
     fn write(ctx: *anyopaque, offer: C.Offer) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
-        s.taken = 0;
         switch (offer) {
             .tile => |tile| {
                 if (tile.columns.len != s.columns.width) return error.SchemaMismatch;
                 var lane: usize = 0;
                 while (true) {
-                    const before = s.rows.rows;
                     const filled = s.rows.fill(tile, lane, s.enough);
-                    s.taken += s.rows.rows - before;
                     lane = filled.lane;
                     switch (filled.why) {
                         .end => return,
                         .enough => try s.handOn(),
-                        .refused => { // and this says why
-                            const some = s.rows.rows;
-                            lane = try s.rows.take(tile, lane, s.enough, s.diag);
-                            s.taken += s.rows.rows - some;
-                        },
+                        .refused => lane = try s.rows.take(tile, lane, s.enough, s.diag), // which says why
                     }
                 }
             },
@@ -734,9 +704,9 @@ pub const Sink = struct {
         }
     }
 
-    fn took(ctx: *anyopaque) ?u64 {
+    fn resumeAt(ctx: *anyopaque) ?u64 {
         const s: *const Sink = @ptrCast(@alignCast(ctx));
-        return if (s.broken) null else s.taken;
+        return s.given;
     }
 
     fn handOn(s: *Sink) !void {
@@ -745,30 +715,30 @@ pub const Sink = struct {
         s.rows.clear();
     }
 
-    fn give(s: *Sink, batch: ?Batch) !void {
-        if (s.broken) return error.WriteFailed;
-        errdefer s.broken = true;
-        if (!s.begun) try s.out.schema(s.out.ctx, s.columns.fields);
+    fn give(s: *Sink, batch: Batch) !void {
+        const before = s.given.?;
+        s.given = null;
+        try s.start();
+        try s.out.batch(s.out.ctx, batch);
+        s.given = before + batch.rows;
+    }
+
+    fn start(s: *Sink) !void {
+        if (s.begun) return;
+        try s.out.schema(s.out.ctx, s.columns.fields);
         s.begun = true;
-        if (batch) |some| try s.out.batch(s.out.ctx, some);
     }
 
     fn commit(ctx: *anyopaque) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         try s.handOn();
-        try s.give(null);
-        s.empty();
-    }
-
-    fn abort(ctx: *anyopaque) void {
-        const s: *Sink = @ptrCast(@alignCast(ctx));
-        if (s.rows.rows > 0 and !s.broken)
-            s.left = if (kept(s.rows.lend(), s.between.allocator())) |batch| .{ .batch = batch } else |_| .lost;
-        s.empty();
+        try s.start();
+        abort(ctx);
     }
 
     /// The attempt gets its memory back.
-    fn empty(s: *Sink) void {
+    fn abort(ctx: *anyopaque) void {
+        const s: *Sink = @ptrCast(@alignCast(ctx));
         s.rows.deinit();
         s.rows = .init(.failing, s.columns);
     }

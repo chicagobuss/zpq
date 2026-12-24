@@ -1134,60 +1134,82 @@ test "rows that are out stay out, and the next attempt writes only what comes af
     };
 }
 
-test "a sink that ran out of memory can say which rows it took, and the next attempt goes on after them" {
-    const Some = struct {
-        out: Out = .{ .staged = false },
-        /// The offer that it has no memory for, and how many rows of it it takes.
-        at: usize,
-        takes: usize,
-        can_say: bool = true,
-        taken: u64 = 0,
+test "a sink that holds rows back says how many are out, and the next attempt goes on after them" {
+    const Holds = struct {
+        rows: std.ArrayList(i64) = .empty,
+        /// What isn't out yet. A batch goes out once it has so many rows.
+        held: std.ArrayList(i64) = .empty,
+        each: usize,
+        /// Before which row its own memory runs out, once.
+        memory_ends: usize = none,
+        seen: usize = 0,
+        broken: bool = false,
+        fails_to_finish: bool = false,
 
         fn sink(s: *@This()) c.Sink {
-            var made = s.out.sink();
-            made.ctx = s;
-            made.write = write;
-            made.took = took;
-            made.commit = commit;
-            made.abort = abort;
-            return made;
+            return .{ .ctx = s, .mode = .resumable, .write = write, .resumeAt = resumeAt, .commit = commit, .abort = abort };
         }
         fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
             const s: *@This() = @ptrCast(@alignCast(ctx));
-            defer s.at -%= 1;
-            if (s.at != 0) return Out.write(&s.out, offer);
-            s.taken = 0;
-            for (offer.tile.columns[0].data.int, 0..) |row, lane| if (c.isSet(offer.tile.keep, lane) and s.taken < s.takes) {
-                try s.out.rows.append(std.testing.allocator, row);
-                s.taken += 1;
+            for (offer.tile.columns[0].data.int, 0..) |row, lane| if (c.isSet(offer.tile.keep, lane)) {
+                defer s.seen += 1;
+                if (s.seen == s.memory_ends) return error.OutOfMemory;
+                try s.held.append(std.testing.allocator, row);
+                if (s.held.items.len == s.each) try s.handOn();
             };
-            return error.OutOfMemory;
         }
-        fn took(ctx: *anyopaque) ?u64 {
+        fn handOn(s: *@This()) !void {
+            try s.rows.appendSlice(std.testing.allocator, s.held.items);
+            s.held.clearRetainingCapacity();
+        }
+        fn resumeAt(ctx: *anyopaque) ?u64 {
             const s: *const @This() = @ptrCast(@alignCast(ctx));
-            return if (s.can_say) s.taken else null;
+            return if (s.broken) null else s.rows.items.len;
         }
-        fn commit(_: *anyopaque) anyerror!void {}
-        fn abort(_: *anyopaque) void {}
+        fn commit(ctx: *anyopaque) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            if (s.fails_to_finish) return error.OutOfMemory;
+            try s.handOn();
+        }
+        fn abort(ctx: *anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            s.held.clearRetainingCapacity();
+        }
+        fn deinit(s: *@This()) void {
+            s.rows.deinit(std.testing.allocator);
+            s.held.deinit(std.testing.allocator);
+        }
     };
     const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = true }};
     const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
-    for (each_worker_count) |workers| for (0..4) |at| for (0..3) |takes| for ([_]bool{ true, false }) |can_say| {
-        for (0..20) |_| {
-            var some: Some = .{ .at = at, .takes = takes, .can_say = can_say };
-            defer some.out.rows.deinit(std.testing.allocator);
-            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sink = some.sink() };
-            const ran = bench.run(&.{ attemptOf(in_order, workers, edges), attemptOf(in_order, 1, &.{}) });
-            const failed = some.at > at; // it has counted past zero
-            if (can_say or !failed) {
-                try ran;
-                try std.testing.expectEqualSlices(i64, all, some.out.rows.items);
-            } else {
-                try std.testing.expectError(error.OutOfMemory, ran);
-                try std.testing.expect(some.out.rows.items.len < all.len);
+    for (each_worker_count) |workers| {
+        const attempts = [_]c.Attempt{ attemptOf(in_order, workers, edges), attemptOf(in_order, 1, &.{}) };
+        for (1..all.len + 2) |each| for (0..all.len) |after| for ([_]bool{ false, true }) |by_sink| for (0..5) |_| {
+            // Either a step before it runs out of memory, when it has written those rows or only holds them, or the sink.
+            var holds: Holds = .{ .each = each, .memory_ends = if (by_sink) after else none };
+            defer holds.deinit();
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sink = holds.sink() };
+            if (!by_sink) bench.runs_out_after = &.{after};
+            try bench.run(&attempts);
+            try std.testing.expectEqual(2, bench.last_steps);
+            try std.testing.expectEqualSlices(i64, all, holds.rows.items);
+        };
+        // Nothing follows if a row may be out in part, or if all rows were there and the sink can't finish.
+        for ([_]bool{ false, true }) |finish| {
+            var holds: Holds = .{ .each = 5, .broken = true, .memory_ends = if (finish) none else 7, .fails_to_finish = finish };
+            defer holds.deinit();
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sink = holds.sink() };
+            try std.testing.expectError(error.OutOfMemory, bench.run(&attempts));
+            try std.testing.expectEqual(1, bench.last_steps);
+            holds.broken = false;
+            if (finish) {
+                bench.disk.opened = .init(0);
+                holds.rows.clearRetainingCapacity();
+                try std.testing.expectError(error.OutOfMemory, bench.run(&attempts));
+                try std.testing.expectEqual(1, bench.last_steps);
             }
         }
-    };
+    }
 }
 
 test "whether an answer fits the limit doesn't depend on which segment was read first" {

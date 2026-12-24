@@ -1479,8 +1479,7 @@ pub const Sink = struct {
     ctx: *anyopaque,
     mode: Mode = .resumable,
     /// Optional per-attempt setup receiving the attempt's charged `Lease`.
-    /// Must write no external bytes, except that a resumable sink hands on here what it took from the attempt before;
-    /// a staged file sink performs checked truncate+rewind here.
+    /// Must write no external bytes; a staged file sink performs checked truncate+rewind here.
     begin: ?*const fn (*anyopaque, Lease) anyerror!void = null,
     /// Optional: a step in which the workers turn tiles into frames of this
     /// sink's format, so that only writing is left to do one at a time. It
@@ -1495,10 +1494,10 @@ pub const Sink = struct {
     keep: ?*const fn (*const anyopaque, Lease, usize) anyerror!?OutputKeeper = null,
     /// Offers arrive one at a time, in the order of the answer.
     write: *const fn (*anyopaque, Offer) anyerror!void,
-    /// Optional, for a resumable sink that takes memory from its lease: asked after `write` failed, how many rows of
-    /// that offer it has taken, from the first on. They count as written, and another attempt can go on after them.
-    /// Null if it can't take any more.
-    took: ?*const fn (*anyopaque) ?u64 = null,
+    /// Optional, for a resumable sink that holds rows back or takes memory from its lease. Asked when an attempt has
+    /// failed, before `abort`, which drops the rows it still holds: how many rows are out, over all attempts together.
+    /// The next one goes on after them. Null if one of them may be out in part, so that nothing can follow.
+    resumeAt: ?*const fn (*anyopaque) ?u64 = null,
     commit: *const fn (*anyopaque) anyerror!void,
     abort: *const fn (*anyopaque) void,
 

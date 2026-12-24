@@ -294,8 +294,7 @@ fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t,
     defer arena.deinit();
     var stream: @import("arrow_ipc.zig").Stream = .{ .arena = arena.allocator(), .diag = diag, .writer = .{ .fd = fd }, .timed = timed };
     errdefer stream.abort();
-    var out: spine.arrow.Sink = .init(gpa, try .of(arena.allocator(), q.schema(), q.shape()), stream.batches(), diag);
-    defer out.deinit();
+    var out: spine.arrow.Sink = .init(try .of(arena.allocator(), q.schema(), q.shape()), stream.batches(), diag);
     var state = try q.runInto(gpa, out.sink(), timed);
     try stream.finish();
     state.summary.sink_ns += stream.sink_ns;

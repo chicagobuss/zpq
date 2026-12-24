@@ -164,6 +164,7 @@ fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     };
     a.answer() catch |err| {
         const refused = refusal.last;
+        a.goOnAfter();
         sink.abort(sink.ctx);
         if (err != error.OutOfMemory and err != error.ExceededMemoryBudget) return err;
         r.stopped = a.stopped(refused orelse return err); // or it wasn't the budget that had no more
@@ -196,14 +197,26 @@ const RunningAttempt = struct {
     workers: usize = 1,
     /// How far the arm came that ended the attempt.
     through: ?c.Stopped.Through = null,
+    /// All rows are with the sink. If that fails to finish, no other attempt follows.
+    finishing: bool = false,
 
     fn answer(a: *RunningAttempt) !void {
         const sink = a.sink;
         if (sink.begin) |begin| try begin(sink.ctx, a.lease(null));
         try a.run();
+        a.finishing = true;
         if (sink.mode != .staged) a.query.torn = true;
         try sink.commit(sink.ctx);
         if (sink.mode == .resumable) a.query.torn = false;
+    }
+
+    /// The attempt has failed. A sink that holds rows back knows better than `write` how many of them are out.
+    fn goOnAfter(a: *RunningAttempt) void {
+        const resumeAt = a.sink.resumeAt orelse return;
+        if (a.finishing) return;
+        a.query.torn = true;
+        a.query.written = resumeAt(a.sink.ctx) orelse return;
+        a.query.torn = false;
     }
 
     fn stopped(a: *const RunningAttempt, last: ledger.Refusal.Request) c.Stopped {
@@ -626,12 +639,7 @@ const RunningAttempt = struct {
             return;
         }
         a.query.torn = a.sink.mode != .staged;
-        a.sink.write(a.sink.ctx, new) catch |err| {
-            const took = a.sink.took orelse return err;
-            a.query.written += took(a.sink.ctx) orelse return err;
-            a.query.torn = false;
-            return err;
-        };
+        try a.sink.write(a.sink.ctx, new);
         a.query.torn = false;
         a.query.written += kept(new);
     }

@@ -70,6 +70,11 @@ test "what the new engine can't do of a request is refused by name" {
         errdefer std.debug.print("{s}\n", .{got});
         try t.expect(std.mem.indexOf(u8, got, case[1]) != null);
     }
+    // Fan-out goes to today's engine, which would answer and write no file.
+    const sliced = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"row_groups\":[[0,1]],\"aggregate\":\"count(*) AS n\"";
+    try t.expect(std.mem.indexOf(u8, try service.handle(t.io, a, .empty, sliced ++ "}", &pool, null), "\"agg\":{\"n\":3}") != null);
+    const to_file = sliced ++ ",\"output_url\":\"no-such-dir/b.parquet\"}";
+    try t.expect(std.mem.indexOf(u8, try service.handle(t.io, a, .empty, to_file, &pool, null), "An aggregate with output_url can't be run here yet") != null);
     const part = "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"a\"],\"aggregate\":\"count(*) AS n\"}}";
     try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "for a part of an aggregate can't") != null);
     const unknown = try ask(a, &pool, "ZPQ_ENGINE=other", "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}");
@@ -349,6 +354,11 @@ test "the new engine answers in columns without SQL too" {
             try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, body, &pool, null, null, taken.columns()));
         try t.expect(got[0].rows > 0);
         try t.expectEqualDeep(got[0], got[1]);
+        // Whoever takes columns gets no profile, since there is no answer to put it into, and no error for asking.
+        var beside: Taken = .{ .arena = a };
+        const profiled = try std.fmt.allocPrint(a, "{{\"profile\":true,{s}", .{by_sql[1..]});
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, profiled, &pool, null, null, beside.columns()));
+        try t.expectEqualDeep(got[0], beside);
         if (case[2].len > 0) try t.expectEqualStrings(case[2], got[1].names);
     }
 }

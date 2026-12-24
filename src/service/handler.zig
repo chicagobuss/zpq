@@ -488,6 +488,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
             const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged);
             whole.end(.query, zpq.profile.args(.{}));
+            // Whoever takes columns gets the rows by another way, and the response only says whether that went well.
+            if (columns != null) return response;
             const p = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
         }
@@ -734,9 +736,11 @@ fn engineFor(
 
 /// What a request asks for beside its query that not every engine can do.
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
-    // One thing with whatever comes along with it. `row_groups` is fan-out too, for whoever splits a query themselves.
-    if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial() or req.row_groups != null) return .initOne(.fan_out);
+    // What a coordinator sends is one thing with whatever comes along with it.
+    if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) return .initOne(.fan_out);
     return .init(.{
+        // Fan-out too, by somebody who splits a query themselves.
+        .fan_out = req.row_groups != null,
         // Its answer would have to go into the response and into the file.
         .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null),
     });

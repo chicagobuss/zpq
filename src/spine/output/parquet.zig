@@ -156,6 +156,25 @@ pub const Chunk = union(enum) {
 
 pub const Options = typed.Options;
 
+/// The memory for the rows of a row group, for encoding one of its columns, and for its encoded columns. Each keeps its
+/// large blocks for the next row group: taken from the system again, every page of them would be a fault.
+const Room = struct {
+    rows: Scratch,
+    work: Scratch,
+    encoded: Scratch,
+
+    fn of(a: Allocator, bytes: usize) Room {
+        const one: Scratch = .of(a, bytes, 3);
+        return .{ .rows = one, .work = one, .encoded = one };
+    }
+
+    fn release(room: *Room) void {
+        room.rows.release();
+        room.work.release();
+        room.encoded.release();
+    }
+};
+
 pub const ParquetSink = struct {
     /// Non-null only for `ParquetSink.init(a, ...)` heap/memory-backed test instances.
     fallback_alloc: ?Allocator = null,
@@ -182,6 +201,8 @@ pub const ParquetSink = struct {
     row_groups: std.ArrayList(schema.RowGroup) = .empty,
     /// The rows of the next row group.
     rows: ?typed.Rows = null,
+    /// What one row group after another is made in.
+    room: ?Room = null,
     /// Pending consecutive copied row groups (coalesced when small).
     copied_group: ?copied.Group = null,
     /// Per-attempt dup'd descriptor cache for retained copied frames; closed on both commit and abort.
@@ -350,6 +371,8 @@ pub const ParquetSink = struct {
         if (a_opt) |a| {
             if (self.rows) |*r| r.deinit();
             self.rows = null;
+            if (self.room) |*room| room.release();
+            self.room = null;
 
             self.row_groups.deinit(a);
             self.row_groups = .empty;
@@ -547,7 +570,10 @@ pub const ParquetSink = struct {
     fn collect(self: *ParquetSink, t: C.Tile) !void {
         var from: usize = 0;
         while (true) {
-            if (self.rows == null) self.rows = try .init(self.alloc(), try self.file());
+            if (self.rows == null) {
+                if (self.room == null) self.room = .of(self.alloc(), if (self.lease) |lease| lease.bytes else 0);
+                self.rows = try .init(self.room.?.rows.allocator(), try self.file());
+            }
             if (try self.rows.?.fill(t, &from) == .all_in) return;
             try self.endRowGroup();
         }
@@ -559,25 +585,22 @@ pub const ParquetSink = struct {
         if (collected.len > 0) try self.encodeRows(collected);
         collected.deinit();
         self.rows = null;
+        self.room.?.rows.clear();
     }
 
     fn encodeRows(self: *ParquetSink, collected: *typed.Rows) !void {
         const began = if (self.timed) monoNs() else 0;
-        const a = self.alloc();
         const its = try self.file();
         const n = collected.len;
-        var kept: Scratch = .init(a, 0);
-        defer kept.deinit();
+        const work = &self.room.?.work;
+        const kept = &self.room.?.encoded;
+        defer kept.clear();
         const encoded = try kept.allocator().alloc(encoder.EncodedColumn, its.leaves.len);
-        {
-            var scratch: Scratch = .of(a, if (self.lease) |lease| lease.bytes else 0, 1);
-            defer scratch.deinit();
-            for (encoded, 0..) |*to, i| {
-                defer scratch.clear();
-                const values = try typed.encodable(scratch.allocator(), &.{.{ .rows = collected, .from = 0, .to = n }}, i);
-                to.* = try its.encode(scratch.allocator(), kept.allocator(), i, values);
-                collected.done(i);
-            }
+        for (encoded, 0..) |*to, i| {
+            defer work.clear();
+            const values = try typed.encodable(work.allocator(), &.{.{ .rows = collected, .from = 0, .to = n }}, i);
+            to.* = try its.encode(work.allocator(), kept.allocator(), i, values);
+            collected.done(i);
         }
         if (self.timed) self.encode_ns += @intCast(monoNs() - began);
         try self.placeBuilt(n, encoded);

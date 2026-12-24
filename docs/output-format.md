@@ -235,7 +235,7 @@ worker's run fits. `--explain` lists both attempts, and the most workers that ea
 An UPDATE's summary has `"statement":"update"` and its own fields: `output` (the file written, null when no value
 changed and nothing was), `rows_in`, `row_groups_pruned` (by the WHERE's statistics), `rows_matched`,
 `values_changed` (matched rows whose value differed, over every SET column), `pages_rewritten`, `bytes_out`, then
-`byte_copy`, and `total_ms` / `total_us`. `byte_copy` says how the input's bytes got into the file:
+`byte_copy` if a file was written, and `total_ms` / `total_us`. `byte_copy` says how the input's bytes got into the file:
 
 | Field | Counts |
 |---|---|

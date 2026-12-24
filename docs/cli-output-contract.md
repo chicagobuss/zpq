@@ -51,6 +51,9 @@ An S3 `-o` takes Parquet copies and filtered writes only: text formats, Arrow IP
 to S3 are unsupported. `--explain` still prints one aggregate plan JSON object without executing or writing an answer,
 even when `-o` is supplied.
 
+An UPDATE prints no rows. It writes the edited file in place, or to `-o FILE`, which can't be `-`, and nothing at all if no
+value changes. `--format` and `--limit` are refused (exit 2).
+
 `--limit N` caps final result rows for every format and destination, after grouping and ordering. SQL LIMIT has the
 same semantics; combining it with `--limit` is an error. LIMIT 0 validates the query and schema without decoding data
 pages. Empty NDJSON is zero bytes, empty JSON is `[]` followed by a newline, and empty Parquet retains its schema.

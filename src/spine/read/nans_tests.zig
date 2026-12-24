@@ -157,10 +157,13 @@ test "spine read: a row group is passed over once it is seen that no NaN is in i
                     var out: std.Io.Writer.Allocating = .init(a);
                     var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
                     _ = counts.take(.ruled_out_by_nan);
-                    _ = try q.run(t.allocator, sink.sink());
+                    const scanned = (try q.runInto(t.allocator, sink.sink(), true)).summary.rows_scanned;
                     n.* = std.hash.Wyhash.hash(0, out.written());
                     const looks = !all and !counted and codec == .UNCOMPRESSED;
-                    try t.expectEqual(if (looks) case.spared else 0, counts.take(.ruled_out_by_nan));
+                    const spared: u64 = if (looks) case.spared else 0;
+                    try t.expectEqual(spared, counts.take(.ruled_out_by_nan));
+                    // Nobody goes through their rows after that.
+                    try t.expect(scanned <= (3 - spared) * each);
                 }
                 try t.expectEqual(rows[1], rows[0]);
             }

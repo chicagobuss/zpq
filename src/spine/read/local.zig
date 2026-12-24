@@ -302,13 +302,15 @@ const Local = struct {
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
-        if (p.csv == null and !p.nothing and w.group.passed == null and
+        if (p.csv == null and !nothing and w.group.passed == null and
             try nans.ruleOut(w.scratch.allocator(), w.segment, r.cuts, p.file.backing.slice()))
         {
             // That has to be true of the file that was opened.
             try p.file.backing.intact(p.file.path);
             counts.add(.ruled_out_by_nan);
             w.segment = .{ .n = p.n, .rows = 0 };
+            w.from = 0;
+            w.to = 0;
         }
         return true;
     }

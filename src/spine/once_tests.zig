@@ -1,5 +1,6 @@
 //! Calls that take each value of a group once go over groups themselves, those of the keys and the value. They say the
-//! same as beside a call that takes every row, where a set for each group finds out which values are new.
+//! same as beside a call that takes every row, where a set for each group finds out which values are new. And every call
+//! says the same if several workers have a part of each group.
 const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
@@ -77,4 +78,35 @@ test "spine: calls over the different values alone say the same as beside a call
             try t.expectEqualStrings(want, try answer(a, long, workers, memory));
         };
     }
+}
+
+test "spine: every kind of call over groups says the same, whoever puts a group together" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each by itself: what one of them needs once the last row is in would hide that another needs it too.
+    for ([_][]const u8{
+        "count(*)",                     "count(" ++ some ++ ")",           "count(DISTINCT x)",                  "sum(i)",
+        "sum(x)",                       "sum(CAST(i AS DECIMAL(30, 2)))",  "avg(i)",                             "avg(CAST(i AS DECIMAL(9, 2)))",
+        "min(i)",                       "max(k)",                          "min(CAST(k AS VARCHAR))",            "max(x)",
+        "median(i)",                    "median(x)",                       "quantile_cont(i, 0.9)",              "quantile_cont(CAST(i AS DOUBLE), 0.5)",
+        "var_samp(i)",                  "var_pop(x)",                      "stddev_samp(i)",                     "stddev_pop(x)",
+        "arg_min(i, x)",                "arg_max(k, i)",                   "approx_count_distinct(i)",           "string_agg(CAST(k AS VARCHAR), '-')",
+        "sum(i) FILTER (WHERE i > 40)", "median(i) FILTER (WHERE i > 40)", "quantile_cont(" ++ some ++ ", 0.1)",
+    }) |call| for ([_][]const u8{ "k", "i" }) |key| {
+        const groups = try std.mem.concat(a, u8, &.{ "SELECT ", key, " AS key, ", call, " AS call", from, " GROUP BY 1" });
+        for ([_][]const []const u8{
+            &.{groups},
+            &.{ groups, " ORDER BY 1" },
+            &.{ "SELECT count(*) AS n, min(call) AS least, max(call) AS most FROM (", groups, ")" },
+        }) |parts| {
+            const sql = try std.mem.concat(a, u8, parts);
+            errdefer std.debug.print("{s}\n", .{sql});
+            const want = try answer(a, sql, 1, null);
+            try t.expect(want.len > 0);
+            for ([_]usize{ 3, 8 }) |workers| for ([_]?usize{ null, 40 << 20 }) |memory| {
+                try t.expectEqualStrings(want, try answer(a, sql, workers, memory));
+            };
+        }
+    };
 }

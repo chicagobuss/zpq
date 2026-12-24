@@ -363,9 +363,12 @@ pub const Layout = struct {
         return answer.as == .dec_mean or (answer.as == .itself and layout.totals[answer.of].keep == .wide);
     }
 
-    /// Whether something is left to do with a group once no more rows come.
+    /// Whether something is left to do with a group once no more rows come, which is what `Part.finish` does.
     pub fn hasLast(layout: *const Layout) bool {
-        if (layout.joined_count + layout.dec_sum_count > 0) return true;
+        for (layout.answers) |answer| switch (answer.as) {
+            .joined, .quantile, .dec_sum_bytes => return true,
+            .itself, .mean, .dec_mean, .double_sum, .wide_count, .var_samp, .var_pop, .stddev_samp, .stddev_pop => {},
+        };
         return for (layout.totals) |own| switch (own.keep) {
             inline else => |keep| if (@hasDecl(totals_of.Of(keep), "finish")) break true,
         } else false;

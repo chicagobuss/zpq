@@ -376,6 +376,12 @@ test "on pairs: what fails outside of a join is no reason to go there, and fails
         .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND 1 // (a.id - 11) < b.g + 9 AND a.n + 1 = b.n + 2", null },
         .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 2 " ++
             "LEFT JOIN $d ON d.id = a.id AND 1 // (d.id - 11) < a.n", null },
+        .{ "SELECT a.id, b.x FROM $a LEFT JOIN $b ON a.id = b.id AND 1 // (b.id - 11) < a.n AND a.n + 1 = b.n + 2", null },
+        // Of two conditions above a join, the later one drops the row before the join that the first one fails on.
+        .{ "SELECT a.id FROM $a WHERE EXISTS (SELECT 1 FROM $b WHERE a.id = b.id AND a.n + 1 = b.n + 1) " ++
+            "AND 1 // (a.id - 11) < 9 AND a.n + 1 < 5", null },
+        .{ "SELECT q.id FROM (SELECT * FROM (SELECT a.id, a.n FROM $a LEFT JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 1) " ++
+            "WHERE 1 // (id - 11) < 9) q WHERE q.n + 1 < 5", error.DivisionByZero },
     }) |case| {
         const text, const wanted = case;
         errdefer std.debug.print("{s}\n", .{text});

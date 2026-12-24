@@ -2002,8 +2002,6 @@ const Planner = struct {
         for (phases) |*its| {
             const now = try p.arena.dupe(c.Arm, its.arms);
             for (now) |*one| {
-                const first = one_attempt.steps[one.read.index()].op;
-                if (first == .read) if (first.read.filter) |filter| if (p.programs.canFail(filter.program)) continue;
                 var drops: std.ArrayList(c.StepId) = .empty;
                 for (one.steps) |id| switch (one_attempt.steps[id.index()].op) {
                     .probe => |probe| if (switch (probe.does) {

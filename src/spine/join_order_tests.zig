@@ -145,6 +145,22 @@ test "join order: every match of a row comes in the order of the table that is h
     );
 }
 
+test "join order: a key that can fail doesn't decide it beside one that can't" {
+    // By the second key `c` could come right after `a`. The form that tests it on pairs of rows would have no key then.
+    const a: Table = .{ .name = "a", .k = &.{ 1, 3, 3, 3, 3 }, .v = &.{ 1, 2, 2, 2, 2 } };
+    const b: Table = .{ .name = "b", .k = &.{ 1, 1, 2 }, .v = &.{ 1, 2, 3 } };
+    const small: Table = .{ .name = "c", .k = &.{ 1, 1 }, .v = &.{ 5, 7 } };
+    try expect(
+        &.{ a, b, small },
+        "SELECT b.v, c.v AS w FROM $a JOIN $b ON a.k = b.k JOIN $c ON c.k = b.k AND c.v % 2 = a.v % 2",
+        \\{"v":1,"w":5}
+        \\{"v":1,"w":7}
+        \\{"v":2,"w":5}
+        \\{"v":2,"w":7}
+        \\
+    );
+}
+
 test "join order: a table that only an outer join connects with the first one is never read" {
     const b: Table = .{ .name = "b", .k = &.{ 1, 2 }, .v = &.{ 1, 2 } };
     const large: Table = .{ .name = "c", .k = &.{ 1, 2, 3 }, .v = &.{ 1, 2, 3 } };

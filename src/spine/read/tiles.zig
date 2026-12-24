@@ -276,7 +276,9 @@ pub const Tiles = struct {
     }
 
     fn countThose(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Counted {
-        if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, &.{})) return null;
+        if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, plan.cuts)) return null;
+        // The rows leave out the pages that the page index rules out, also if it says something false. A count has all pages.
+        if (t.out.len > 0) return null;
         const a = t.group.allocator();
         const columns = try a.alloc(C.Counted.Counts, t.columns.len);
         // All of them are asked first, since the pages of one are for nothing if another can't be counted.
@@ -285,7 +287,11 @@ pub const Tiles = struct {
             const r = if (col.reader) |*r| r else return null;
             r.enter();
             const sure = covers(&g.rg.columns.items[slot.column.id.index()].meta_data.?);
-            const taken = if (sure) try r.takeDictionary() else try r.takeDictionaryOfEveryPage();
+            // The cuts may have asked it already.
+            const loaded = switch (r.raw.*) {
+                inline else => |*own| own.dictionary != null,
+            };
+            const taken = if (sure) loaded or try r.takeDictionary() else try r.takeDictionaryOfEveryPage();
             if (!taken) return null;
             const entries = switch (r.raw.*) {
                 inline else => |*own| own.dictionary.?.len,
@@ -319,6 +325,8 @@ pub const Tiles = struct {
             }
         }
         const filter = plan.filter orelse return .{ .rows = g.to, .columns = columns };
+        // The statistics say that every row passes, and the rows aren't asked either.
+        if (g.passed) |id| return .{ .rows = g.to, .columns = columns, .passed_filter = id };
         // A NULL has no entry that the filter could be asked about.
         if (columns.len != 1 or columns[0].absent > 0) return null;
         const own = &columns[0];

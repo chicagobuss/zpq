@@ -389,6 +389,47 @@ test "counts by dictionary: a damaged page is reported as it is by the rows" {
     try t.expect(failed > 0);
 }
 
+test "counts by dictionary: a false statistic makes no difference between counts and rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const rows: []const Row = &.{ .{ .i = -12345 }, .{ .i = 23456 }, .{ .i = 23457 }, .{ .i = 23458 } };
+    _ = try made(a, &tmp, "good", &.{ rows, rows }, 60_000);
+    const from = try std.fmt.allocPrint(a, "'{s}/x.parquet'", .{try tmp.dir.realPathFileAlloc(io, ".", a)});
+    const good = try tmp.dir.readFileAlloc(io, "good", a, .unlimited);
+    const footer = good.len - 8 - std.mem.readInt(u32, good[good.len - 8 ..][0..4], .little);
+    // Every row of a row group passes, or no row of a page does. The rows are read by both, so the counts have to be.
+    for ([_]enum { none, least_of_groups, largest_of_page }{ .none, .least_of_groups, .largest_of_page }) |false_one| {
+        const bytes = try a.dupe(u8, good);
+        switch (false_one) {
+            .none => {},
+            .least_of_groups => try t.expect(std.mem.replace(u8, good[footer..], &std.mem.toBytes(@as(i32, -12345)), &std.mem.toBytes(@as(i32, 12345)), bytes[footer..]) >= 2),
+            .largest_of_page => {
+                const at = std.mem.lastIndexOf(u8, good[0..footer], &std.mem.toBytes(@as(i32, 23458))).?;
+                bytes[at..][0..4].* = std.mem.toBytes(@as(i32, -1));
+            },
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = bytes });
+        // A total of the column besides the count is only taken from rows.
+        const by_rows = try std.fmt.allocPrint(a, "SELECT i, count(i) AS n FROM {s} WHERE i > 0 GROUP BY i", .{from});
+        const by_counts = try std.fmt.allocPrint(a, "SELECT i, count(*) AS n FROM {s} WHERE i > 0 GROUP BY i", .{from});
+        const right = try ask(a, by_rows, .{});
+        try t.expectEqual(0, right.counted);
+        const truth = try ask(a, by_rows, .{ .scan_all = true });
+        try t.expectEqual(false_one == .none, std.mem.eql(u8, right.text, truth.text));
+        var counted: u64 = 0;
+        for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 40 << 20 }) |memory| {
+            errdefer std.debug.print("{t}, {d} workers, memory {?d}\n", .{ false_one, workers, memory });
+            const got = try ask(a, by_counts, .{ .workers = workers, .memory = memory, .all_workers = true });
+            try t.expectEqualStrings(right.text, got.text);
+            counted += got.counted;
+        };
+        try t.expect(counted > 0);
+    }
+}
+
 test "counts by dictionary: every way for a column not to add up is noticed" {
     const values: c.Plain = .{ .int = &.{ 7, 8 } };
     const good: c.Counted = .{ .rows = 5, .columns = &.{.{ .values = values, .times = &.{ 2, 2 }, .absent = 1 }} };

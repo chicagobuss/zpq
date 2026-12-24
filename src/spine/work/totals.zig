@@ -92,16 +92,32 @@ pub const Int = struct {
         t.twice = t.twice + 2 * @as(i128, x) | 1;
     }
     pub fn addAll(t: *Int, _: Allocator, values: []const i64) !void {
+        t.twice = t.twice + 2 * sumOf(values) | @intFromBool(values.len > 0);
+    }
+    /// The upper halves of so few values can't overflow. They say what the sum is but for less than a `block` times 2^32,
+    /// and the lowest 64 bits of the sum, which wraps, say the rest.
+    fn sumOf(values: []const i64) i128 {
         std.debug.assert(values.len <= rows.block);
-        // Halves of so few can't overflow, and several of them are added in one instruction.
-        var low: u64 = 0;
-        var high: i64 = 0;
-        for (values) |x| {
-            low += @as(u32, @truncate(@as(u64, @bitCast(x))));
-            high += x >> 32;
+        const Some = @Vector(16, u64);
+        // Several can be shifted in one instruction only without a sign, so each is made larger by 2^63.
+        const more: u64 = 1 << 63;
+        var sums: Some = @splat(0);
+        var tops: Some = @splat(0);
+        var n: usize = 0;
+        while (n + 16 <= values.len) : (n += 16) {
+            const some: Some = @bitCast(values[n..][0..16].*);
+            sums +%= some;
+            tops += (some ^ @as(Some, @splat(more))) >> @splat(32);
         }
-        const sum = (@as(i128, high) << 32) + low;
-        t.twice = t.twice + 2 * sum | @intFromBool(values.len > 0);
+        var sum = @reduce(.Add, sums);
+        var top = @reduce(.Add, tops);
+        for (values[n..]) |x| {
+            const one: u64 = @bitCast(x);
+            sum +%= one;
+            top += (one ^ more) >> 32;
+        }
+        const high = @as(i64, @intCast(top)) - @as(i64, @intCast(values.len << 31));
+        return (@as(i128, high) << 32) + (sum -% (@as(u64, @bitCast(high)) << 32));
     }
     pub fn merge(t: *Int, _: Allocator, more: *const Int) !void {
         const any = (t.twice | more.twice) & 1;
@@ -853,6 +869,33 @@ test "totals: many values at once are the same as one after the other" {
         try expectSame(ExtremeBytes(is_max), &texts);
         try expectSame(ExtremeBool(is_max), &flags);
     };
+}
+
+test "totals: a block of integers adds up to the same as one after the other, however large they are" {
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+    const most = std.math.maxInt(i64);
+    const least = std.math.minInt(i64);
+    const ends = [_]i64{ least, least + 1, most, -1, 0, 1, 1 << 32, -1 << 32, (1 << 32) - 1, (1 << 31) - 1, -1 << 31 };
+    var room: [rows.block]i64 = undefined;
+    for (0..700) |round| {
+        const values = room[0..if (round < 80) round else if (round < 90) room.len else random.uintAtMost(usize, room.len)];
+        for (values) |*x| x.* = switch (round % 5) {
+            0 => random.int(i64),
+            1 => ends[random.uintLessThan(usize, ends.len)],
+            2 => random.int(i16),
+            3 => least,
+            else => most,
+        };
+        var want: i128 = 0;
+        for (values) |x| want += x;
+        var t: Int = .{};
+        try t.addAll(std.testing.allocator, values);
+        try std.testing.expectEqual(want, t.twice >> 1);
+        try std.testing.expectEqual(values.len > 0, t.twice & 1 == 1);
+        try t.addAll(std.testing.allocator, values);
+        try std.testing.expectEqual(2 * want, t.twice >> 1);
+    }
 }
 
 fn expectSame(comptime Total: type, values: []const Total.Arg) !void {

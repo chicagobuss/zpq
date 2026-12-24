@@ -706,12 +706,24 @@ pub fn hash(src: Source, indices: Indices, nulls: Nulls, out: []u64, valid_out: 
     }
 }
 
+/// `first` and the numbers after it. Without a filter every block of rows begins with this, so many are written at once.
+fn countUp(out: []u32, first: u32) void {
+    const Some = @Vector(32, u32);
+    var some = std.simd.iota(u32, 32) + @as(Some, @splat(first));
+    var n: usize = 0;
+    while (n + 32 <= out.len) : (n += 32) {
+        out[n..][0..32].* = some;
+        some +%= @splat(32);
+    }
+    for (out[n..], n..) |*to, i| to.* = first + @as(u32, @intCast(i));
+}
+
 /// The next kept rows of a tile from `from` on, at most a block of them.
 pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
     var n: usize = 0;
     if (input.keep.len == 0) {
         n = @min(buffer.len, input.len - from.*);
-        for (buffer[0..n], from.*..) |*lane, row| lane.* = @intCast(row);
+        countUp(buffer[0..n], @intCast(from.*));
         from.* += n;
     } else while (from.* < input.len and n < buffer.len) {
         // Word by word, since a filter or a join may have left only few of them.

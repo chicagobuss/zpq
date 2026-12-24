@@ -290,7 +290,8 @@ pub const Codes = struct {
         var buffer: [rows.block]u32 = undefined;
         if (by.len == 1) {
             const known = &codes.known[0];
-            codes.asked += try lookUp(known.by_code, placesOf(known, lanes, &buffer), part, keys, by, input, lanes, groups);
+            const places = placesOf(known, lanes, &buffer);
+            codes.asked +|= try lookUp(known.by_code, places, part, keys, by, input, lanes, groups);
             return true;
         }
         const places = try codes.placesInGrid(part, by, input, lanes, &buffer) orelse return false;

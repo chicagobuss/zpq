@@ -1338,21 +1338,25 @@ const Planner = struct {
 
     /// Whether column `slot` of relation `id` may come in codes: a source's column as its file has it, or a column that a
     /// join holds, which has its row's number for a code, or that of the key that it was found by.
-    fn comesInCodes(p: *const Planner, id: c.RelationId, slot: usize) bool {
-        const relation = p.relationAt(id);
-        switch (relation.does) {
-            .source => |source| return (p.sourceAt(source.id).facts orelse return false).segments != null,
-            .rows => |rows| {
-                const project = rows.project orelse return p.comesInCodes(relation.inputs[0], slot);
-                const program = p.programs.of(project[slot]);
-                return program.does == .column and p.comesInCodes(relation.inputs[0], program.does.column);
-            },
-            .join => |join| {
-                const left = relation.inputs[0];
-                const at = join.out.?[slot];
-                return at >= p.relationAt(left).schema.len or p.comesInCodes(left, at);
-            },
-            else => return false,
+    fn comesInCodes(p: *const Planner, id_: c.RelationId, slot_: usize) bool {
+        var id = id_;
+        var slot = slot_;
+        while (true) {
+            const relation = p.relationAt(id);
+            switch (relation.does) {
+                .source => |source| return (p.sourceAt(source.id).facts orelse return false).segments != null,
+                .rows => |rows| if (rows.project) |project| {
+                    const program = p.programs.of(project[slot]);
+                    if (program.does != .column) return false;
+                    slot = program.does.column;
+                },
+                .join => |join| {
+                    slot = join.out.?[slot];
+                    if (slot >= p.relationAt(relation.inputs[0]).schema.len) return true;
+                },
+                else => return false,
+            }
+            id = relation.inputs[0];
         }
     }
 

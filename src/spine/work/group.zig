@@ -954,7 +954,7 @@ const Group = struct {
                 }
             };
             mark(.group_by_key, lanes.each.len);
-            if (w.codes) |*codes| codes.asked += lanes.each.len;
+            if (w.codes) |*codes| codes.asked +|= lanes.each.len;
             var room: [rows.block]u64 = undefined;
             const hashes = room[0..lanes.each.len];
             rows.hash(.{ .columns = by }, lanes.indices(), .equal, hashes, null);

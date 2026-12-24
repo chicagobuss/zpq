@@ -70,7 +70,9 @@ pub const Entries = struct {
 
         if (name == null or !std.meta.eql(e.waiting, name)) e.rows = 0;
         e.waiting = name;
-        e.rows += n;
+        // A dictionary that is too large stays here for as long as its segment goes on, and a join before this one can
+        // make any number of rows out of that.
+        e.rows +|= n;
         const entries = switch (codes.dictionary.values) {
             inline else => |values| values.len,
         };
@@ -173,8 +175,9 @@ pub const Entries = struct {
                 .dictionary = .{
                     .values = held.values,
                     .codes = codes.dictionary.codes,
-                    // These are other values than the key's, and the held rows themselves go by 0 as long as this isn't worth it.
-                    .id = if (codes.dictionary.id) |id| id + 1 else null,
+                    // These are other values than the key's, and the held rows themselves go by 0 as long as this isn't
+                    // worth it. So the last name there is has none after it.
+                    .id = if (codes.dictionary.id) |id| std.math.add(u64, id, 1) catch null else null,
                 },
             },
         };
@@ -204,3 +207,34 @@ pub const Entries = struct {
         }
     }
 };
+
+test "join: the rows of a dictionary that is too large to look up can be any number" {
+    const t = std.testing;
+    var e: Entries = .init(t.allocator, 1, 0);
+    defer e.deinit();
+    const ten: C.Dictionary = .{ .values = .{ .int = &.{ 10, 20 } }, .codes = &.{ 1, 0 }, .id = 7 };
+    const key: C.Column = .{ .data = .{ .dictionary = ten } };
+    // Nothing is looked up, so nobody asks these.
+    var finder: find.Finder = undefined;
+    var hits: find.Hits = undefined;
+    try t.expectEqual(null, try e.of(key, 2, 1, &finder, &hits, &.{}, &.{}));
+    e.rows = std.math.maxInt(usize) - 1;
+    for (0..2) |_| try t.expectEqual(null, try e.of(key, 2, 1, &finder, &hits, &.{}, &.{}));
+    try t.expectEqual(std.math.maxInt(usize), e.rows);
+}
+
+test "join: what the entries of a dictionary found has a name that no other has, or none" {
+    const t = std.testing;
+    var e: Entries = .init(t.allocator, 1, 0);
+    defer e.deinit();
+    e.held = &.{.{ .values = .{ .int = &.{ 3, 4 } } }};
+    const last = std.math.maxInt(u64);
+    for ([_][2]?u64{ .{ null, null }, .{ 0, 1 }, .{ last - 1, last }, .{ last, null } }) |case| {
+        const name, const want = case;
+        const ten: C.Dictionary = .{ .values = .{ .int = &.{ 10, 20 } }, .codes = &.{ 1, 0 }, .id = name };
+        const key: C.Column = .{ .data = .{ .dictionary = ten } };
+        const held = try e.beside(t.allocator, 0, block.Codes.of(key).?, .{ .words = &.{} }, false);
+        try t.expectEqual(want, held.data.dictionary.id);
+        try t.expectEqualSlices(i64, &.{ 3, 4 }, held.data.dictionary.values.int);
+    }
+}

@@ -186,7 +186,9 @@ all first-round results.
 
 S3 access: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` (on Lambda, the execution
 role's). `S3_`-prefixed variables of the same names, plus `S3_ENDPOINT_URL`, take precedence and target S3-compatible
-stores such as R2 or RustFS. `S3_NO_SIGN_REQUEST=1` sends requests unsigned, for buckets that allow public reads; like
+stores such as R2 or RustFS. Google Cloud Storage works through its S3-compatible interface: use `s3://` URLs with
+`S3_ENDPOINT_URL=https://storage.googleapis.com`, `S3_REGION=auto` and an HMAC key in `S3_ACCESS_KEY_ID` and
+`S3_SECRET_ACCESS_KEY`. `S3_NO_SIGN_REQUEST=1` sends requests unsigned, for buckets that allow public reads; like
 signed requests, these need `AWS_REGION` or `S3_REGION`, and zpq reports a missing region as such.
 
 Every S3 connection has deadlines, in milliseconds, each overridable from the environment:

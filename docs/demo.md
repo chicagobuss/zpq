@@ -268,7 +268,7 @@ What zpq is for:
   disk, R2, RustFS, S3 — and query it. No Glue, no DDL, no partition
   registration. Same UX as `duckdb -c "SELECT * FROM 'data/*.parquet'"`.
 * **The data doesn't have to be in S3.** Cloudflare R2, RustFS,
-  GCS-compat — same code, same speed envelope, no migration to AWS.
+  GCS-compat — same code, no migration to AWS.
 * **Writes stream S3-to-S3.** zpq Lambda filters, projects and
   re-encodes straight into a multipart upload; multi-file compaction
   is the iceberg-maintenance shape it was designed for.

@@ -1580,6 +1580,10 @@ test "plan: a form of SQL that says something in another way means the same" {
 test "plan: a form of SQL that can't be run says which one it is" {
     for ([_]struct { []const u8, anyerror, []const u8 }{
         .{ "SELECT DISTINCT ON (a) a, b FROM t", error.DistinctNotSupported, "DISTINCT ON" },
+        .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", error.CteRecursive, "WITH RECURSIVE" },
+        .{ "SELECT a FROM t LIMIT -1", error.LimitNotSupported, "LIMIT and OFFSET" },
+        .{ "SELECT a FROM t LIMIT 1 + 1", error.LimitNotSupported, "LIMIT and OFFSET" },
+        .{ "SELECT a FROM (SELECT a FROM t LIMIT 1 OFFSET a) AS s", error.LimitNotSupported, "LIMIT and OFFSET" },
         .{ "SELECT x.v FROM t, LATERAL (SELECT t.a AS v FROM dim) x", error.LateralNotSupported, "LATERAL" },
         .{ "SELECT a FROM t INTERSECT ALL SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
         .{ "SELECT a FROM t UNION BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
@@ -1626,7 +1630,6 @@ test "plan: a form of SQL that can't be run says which one it is" {
 test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },
-        .{ "WITH RECURSIVE x AS (SELECT a FROM t) SELECT a FROM x", "RECURSIVE" },
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
             "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t AS s WHERE s.a = t.a)",

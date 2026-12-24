@@ -47,6 +47,7 @@ pub const Error = error{
     ColumnMustBeGrouped,
     CteCircular,
     CteDuplicate,
+    CteRecursive,
     DistinctNotSupported,
     DuplicateOutputColumn,
     DuplicateTable,
@@ -55,6 +56,7 @@ pub const Error = error{
     GroupKeyAliasRequired,
     JoinKeyType,
     JoinKeyTypeMismatch,
+    LimitNotSupported,
     MixedSelectNotSupported,
     ModuloNotSupported,
     SchemaMismatch,
@@ -924,6 +926,10 @@ const Binder = struct {
         if (s.distinct_on.count > 0) {
             Diag.refuse(b.programs.diag, "DISTINCT ON is not supported yet", .{});
             return error.DistinctNotSupported;
+        }
+        if (s.with != null and s.with.*.u.with.recursive != 0) {
+            Diag.refuse(b.programs.diag, "WITH RECURSIVE is not supported", .{});
+            return error.CteRecursive;
         }
         if (s.where != null and try hasWindow(s.where))
             return b.refusedWindow("a window function in WHERE is not supported", .{});
@@ -3834,7 +3840,8 @@ const Binder = struct {
         if (node.kind == lp.LP_EXPR_LITERAL_INT) {
             if (std.fmt.parseInt(usize, std.mem.span(node.u.literal.value), 10)) |n| return n else |_| {}
         }
-        return b.unsupported("LIMIT or OFFSET other than a number");
+        Diag.refuse(b.programs.diag, "LIMIT and OFFSET must be non-negative integer literals", .{});
+        return error.LimitNotSupported;
     }
 
     /// The conditions that all have to hold for `node` to hold.

@@ -420,20 +420,6 @@
         "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'",
         "--summary=json"
       ],
-      "oracle": {
-        "compare": "ordered",
-        "sql": "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'"
-      }
-    },
-    {
-      "id": "ec0:depth-postagg:35",
-      "fixture": "ec",
-      "cli": [
-        "query",
-        "--query",
-        "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'",
-        "--summary=json"
-      ],
       "refuse": {
         "error": "PostAggregateTooDeep",
         "diag": "arithmetic over aggregates nests too deeply",

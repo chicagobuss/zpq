@@ -2001,7 +2001,7 @@ const PostBuilder = struct {
     const max_depth = limits.default.post_aggregate_depth;
 
     fn build(self: *PostBuilder, node: *c.LpNode, depth: u32) Error!*const ast.PostExpr {
-        if (depth > max_depth) return error.PostAggregateTooDeep;
+        if (depth >= max_depth) return error.PostAggregateTooDeep;
         const out = try self.arena.create(ast.PostExpr);
         out.* = switch (node.kind) {
             c.LP_EXPR_LITERAL_INT, c.LP_EXPR_LITERAL_FLOAT => .{

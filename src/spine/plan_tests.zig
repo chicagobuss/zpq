@@ -1783,6 +1783,7 @@ test "plan: what is said about an expression is what is wrong with it" {
         .{ "SELECT CASE WHEN a = 1 THEN a > 2 ELSE FALSE END AS x FROM t", error.UnexpectedChar, "`a > 2` is a condition" },
         .{ "SELECT a FROM t WHERE sum(a) > 1", error.AggregateInWhere, "aggregates are not allowed in WHERE" },
         .{ "SELECT * FROM t GROUP BY ALL", error.ColumnMustBeGrouped, "GROUP BY ALL can't have SELECT *" },
+        .{ "SELECT 1 AS one, count(*) AS n FROM t GROUP BY ALL", error.MixedSelectNotSupported, "a constant beside an aggregate" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "two CTEs of one WITH have the same name" },
         .{ "SELECT * FROM read_parquet('t.parquet')", error.UnsupportedQuery, "and not by read_parquet(...)" },
     }) |case| {

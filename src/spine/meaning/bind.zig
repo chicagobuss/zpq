@@ -1106,7 +1106,10 @@ const Binder = struct {
                     any_const = true;
                 }
             }
-            if (!any_key and any_const and any_agg) return error.MixedSelectNotSupported;
+            if (!any_key and any_const and any_agg) {
+                Diag.refuse(b.programs.diag, "GROUP BY ALL with a constant beside an aggregate is not supported yet", .{});
+                return error.MixedSelectNotSupported;
+            }
         }
         for (explicit_keys) |key| {
             _ = try b.pickItem(key, items);

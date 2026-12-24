@@ -36,6 +36,8 @@ pub const Spec = struct {
     csv_types: ?[]const []const u8 = null,
     /// `summary`: exactly this many row groups ruled out by statistics (`row_groups_pruned`).
     rg_pruned: ?usize = null,
+    /// `summary`: exactly this many rows in the row groups that were read, over all inputs (`rows_scanned`).
+    rows_scanned: ?usize = null,
     /// `bloom`: which chunks carry a filter. "dictionary": exactly the chunks with a dictionary page, plus `names`;
     /// "names": exactly `names`. Null: at least `names`, and some filter.
     bloom_on: ?[]const u8 = null,
@@ -3645,6 +3647,10 @@ fn modeSummary(in: Inputs, spec: Spec) !Reason {
         } else true;
         if (!same) return fail(in, "summary csv.types aren't {s}", .{try std.mem.join(in.arena, ", ", want)});
     }
+    if (spec.rows_scanned) |n| if (try num(v.get("rows_scanned").?) != n) return fail(in, "summary rows_scanned {d}, want {d}", .{
+        try num(v.get("rows_scanned").?),
+        n,
+    });
     if (spec.pruned) {
         const m = (v.get("membership") orelse return fail(in, "summary has no membership", .{})).object;
         if (try num(m.get("bloom_pruned").?) + try num(m.get("dict_pruned").?) == 0) return fail(

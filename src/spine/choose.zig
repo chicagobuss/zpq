@@ -17,6 +17,8 @@ pub const Settings = struct {
     workers: usize = 1,
     /// Bytes for the whole query, or null for no limit.
     memory: ?usize = null,
+    /// `memory` is what the machine has, and nobody has set a limit.
+    memory_found: bool = false,
     /// The answer goes where whole row groups can be copied as they are.
     copies: bool = false,
     /// But only where values can't be written as they are in the file: `--parquet-version v1` asks for encodings that

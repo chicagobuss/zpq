@@ -208,7 +208,11 @@ pub const Query = struct {
             .endings = &q.endings,
             .diag = q.programs.diag,
             .open_ns = if (settings.timed) &q.open_ns else null,
-            .use = .{ .workers = @max(1, settings.workers), .all_workers = settings.all_workers },
+            .use = .{
+                .workers = @max(1, settings.workers),
+                .all_workers = settings.all_workers,
+                .limited = settings.memory != null and !settings.memory_found,
+            },
         };
         const parse_span = profile.Span.begin(prof);
         const text: asked.Text = switch (source) {

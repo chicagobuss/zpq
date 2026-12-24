@@ -35,7 +35,8 @@ pub const CsvConfig = struct {
 /// One per path, in order.
 pub const Snapshot = struct {
     files: []const File,
-    /// How many threads the query may use, for `learn`.
+    /// How many threads may read footers in `learn`. One if somebody has set a limit for the query's memory: what is
+    /// read early leaves the arena with other blocks, and near a limit a query has to need the same as with one thread.
     workers: usize = 1,
 
     /// The rows and row groups of all files. A CSV file has rows alone.

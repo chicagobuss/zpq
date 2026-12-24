@@ -136,20 +136,16 @@ const Early = struct {
         workers: usize,
         columns: []const u32,
     ) void {
+        if (workers < 2) return;
         var bytes: usize = 0;
         var largest: usize = 0;
         for (files) |f| {
-            bytes +|= f.footer_len;
+            bytes = std.math.add(usize, bytes, f.footer_len) catch return;
             largest = @max(largest, f.footer_len);
         }
         const n = @min(workers, files.len, bytes / least);
         if (n < 2) return;
-        // What stays is some of the bytes. A row group that is parsed takes several times what it has in the file.
-        // Whatever doesn't fit is read in its turn.
-        const stays = std.mem.alignForward(usize, 2 *| (bytes / n) +| largest, at);
-        const each = std.mem.alignForward(usize, stays +| 8 *| largest +| (64 << 10), at);
-        const own = std.mem.alignForward(usize, files.len * @sizeOf(?Footer) + n * @sizeOf(Reader), at);
-        const all = own +| n *| each;
+        const own, const stays, const each, const all = sizes(usize, files.len, n, bytes, largest) catch return;
         e.room = brief.alignedAlloc(u8, .fromByteUnits(at), all) catch return;
         var first: std.heap.FixedBufferAllocator = .init(e.room[0..own]);
         const readers = first.allocator().alloc(Reader, n) catch return e.deinit(brief);
@@ -164,6 +160,23 @@ const Early = struct {
         // If none starts, all is read in its turn.
         _ = runTree(Reader, readers, .{}, Reader.run);
         e.footers = footers;
+    }
+
+    /// The bytes for the lists, for what a thread hands over, for all that a thread has, and of the block. What stays of a
+    /// footer is some of its bytes, and a row group that is parsed takes several times what it has in the file. Whatever
+    /// doesn't fit is read in its turn.
+    fn sizes(comptime N: type, files: N, threads: N, bytes: N, largest: N) error{Overflow}![4]N {
+        const add = std.math.add;
+        const mul = std.math.mul;
+        const lists = try add(N, try mul(N, files, @sizeOf(?Footer)), try mul(N, threads, @sizeOf(Reader)));
+        const own = try whole(N, lists);
+        const stays = try whole(N, try add(N, try mul(N, 2, bytes / threads), largest));
+        const each = try whole(N, try add(N, try add(N, stays, try mul(N, 8, largest)), 64 << 10));
+        return .{ own, stays, each, try add(N, own, try mul(N, threads, each)) };
+    }
+
+    fn whole(comptime N: type, n: N) error{Overflow}!N {
+        return (try std.math.add(N, n, at - 1)) & ~@as(N, at - 1);
     }
 
     /// The reader opens all files at once. When Linux has no more room in its table of a process's open files, it makes
@@ -290,4 +303,17 @@ fn idsOf(a: A, columns: []const C.ColumnId, len: usize) ![]const u32 {
     var ids: std.ArrayList(u32) = .empty;
     for (need, 0..) |one, id| if (one) try ids.append(a, @intCast(id));
     return ids.items;
+}
+
+test "reading footers early: sizes that don't fit in an address are no sizes" {
+    // Two footers of 400 MiB in 32 bits: each part fits, and all of them together don't.
+    try std.testing.expectError(error.Overflow, Early.sizes(u32, 2, 2, 800 << 20, 400 << 20));
+    for ([_]u32{ 2, 8 }) |threads| {
+        var largest: u32 = std.math.maxInt(u32);
+        while (largest > 0) : (largest /= 2) {
+            const own, const stays, const each, const all = Early.sizes(u32, 100, threads, largest, largest) catch continue;
+            const more = try Early.sizes(u64, 100, threads, largest, largest);
+            try std.testing.expectEqual([4]u64{ own, stays, each, all }, more);
+        }
+    }
 }

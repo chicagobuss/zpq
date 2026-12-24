@@ -41,6 +41,8 @@ pub const Use = struct {
     workers: usize = 1,
     /// Use them for a small file too.
     all_workers: bool = false,
+    /// Somebody has set a limit for the query's memory.
+    limited: bool = false,
     /// For whoever has only a part of a table. By name that is asked for: which part of the file is meant, and in which
     /// version. All of any if there are none.
     pieces: []const Piece = &.{},
@@ -265,7 +267,7 @@ pub fn describeMany(
         file.intact(path) catch return error.SourceChanged;
         warm.described(i);
     }
-    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, use.workers, diag);
+    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, if (use.limited) 1 else use.workers, diag);
 }
 
 /// A local file that can't be opened, by the few names that frontends know. `Diag.cause` says why.

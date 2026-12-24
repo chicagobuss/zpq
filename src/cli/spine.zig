@@ -91,6 +91,7 @@ pub fn run(
         .workers = options.workers,
         .all_workers = options.all_workers,
         .memory = memory,
+        .memory_found = options.memory == null,
         .copies = options.format == .parquet,
         .encodes = options.parquet_version == .v1,
         .scan_all = options.scan_all,

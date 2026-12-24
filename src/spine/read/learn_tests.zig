@@ -371,14 +371,7 @@ test "spine read: with several threads for the footers of many files all is as w
                 least = enough;
             } else {
                 try t.expect(!try fits(brief, &budget, src, least - 1));
-                var early: [2]bool = @splat(false);
-                var more: usize = 0;
-                while (least + more < 40 << 20) : (more += more / 8 + 64) {
-                    errdefer std.debug.print("{d} and {d} more\n", .{ least, more });
-                    try t.expect(try fits(brief, &budget, src, least + more));
-                    early[@intFromBool(counts.take(.footer_read_early) > 0)] = true;
-                }
-                try t.expectEqual([2]bool{ true, true }, early);
+                try t.expect(try fits(brief, &budget, src, least));
             }
         }
     }
@@ -394,4 +387,46 @@ fn fits(brief: A, budget: *@import("../../core/ledger.zig").SharedBudget, src: C
         return false;
     };
     return true;
+}
+
+test "spine read: with a memory limit, several threads need what one does over many files" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const groups: [500]Most = @splat(1);
+    try write(a, tmp.dir, "00.parquet", .signed, &groups);
+    const one = try tmp.dir.readFileAlloc(t.io, "00.parquet", a, .unlimited);
+    for (1..75) |i| {
+        var name: [16]u8 = undefined;
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.bufPrint(&name, "{d:0>2}.parquet", .{i}), .data = one });
+    }
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    // The footers rule out every row, and there are none in these files.
+    const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(y) AS s FROM '{s}/*.parquet' WHERE x > 5", .{folder});
+    const query = @import("../query.zig");
+    var want: ?[]const u8 = null;
+    for ([_]struct { memory: ?usize, found: bool = false, early: bool }{
+        .{ .memory = 40 << 20, .early = false },
+        .{ .memory = 1 << 30, .early = false },
+        .{ .memory = 1 << 30, .found = true, .early = true },
+        .{ .memory = null, .early = true },
+    }) |case| {
+        var held: [2]usize = undefined;
+        for ([_]usize{ 1, 8 }, &held) |workers, *now| {
+            errdefer std.debug.print("{any}, {d} workers\n", .{ case, workers });
+            _ = counts.take(.footer_read_early);
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .memory = case.memory, .memory_found = case.found }, null, null);
+            defer q.deinit();
+            now.* = q.held.used.load(.monotonic);
+            try t.expectEqual(case.early and workers > 1, counts.take(.footer_read_early) > 0);
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+            _ = try q.run(t.allocator, sink.sink());
+            if (want) |text| try t.expectEqualStrings(text, out.written()) else want = out.written();
+        }
+        if (!case.early) try t.expectEqual(held[0], held[1]);
+    }
 }

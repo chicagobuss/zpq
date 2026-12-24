@@ -179,6 +179,8 @@ pub fn describeMany(
         try ahead.start(t, endings, wanted);
     }
     var exact = true;
+    var warm: @import("warm.zig").Warm = .init(if (cloud == null) paths else &.{});
+    defer warm.deinit();
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);
         errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
@@ -204,7 +206,7 @@ pub fn describeMany(
             if (endings) |all| all.keep(&places[i], end.bytes, end.start, end.footerAt());
             continue;
         }
-        const file = @import("local.zig").map(path, null) catch |err|
+        const file = warm.map(path) catch |err|
             return if (err == error.EmptyFile and input_format == .csv) error.CsvEmpty else unopened(diag, path, err);
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
@@ -225,6 +227,7 @@ pub fn describeMany(
             }
         }
         file.intact(path) catch return error.SourceChanged;
+        warm.described(i);
     }
     return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, diag);
 }

@@ -59,6 +59,7 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Order and names.** Without `ORDER BY`, [join order](docs/output-format.md#join-order) normally
   follows the largest eligible input by row count, then its matches in input order. Specify the
   order you need. Give computed and window columns explicit aliases if you depend on their spelling.
+  An exact match takes precedence when column names differ only by case.
 - **Errors.** Unsupported queries refused before execution exit 2, including incompatible join keys,
   `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` and incompatible set operations. File and
   execution errors can exit 1. An error can arrive before the header. `WITH … UPDATE` is refused
@@ -74,20 +75,22 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
   38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,
   averages, variances and standard deviations round only at the end. Results can differ substantially
-  for values that nearly cancel or have little spread around a large mean.
+  for values that nearly cancel or have little spread around a large mean. FLOAT grouping keys
+  and extrema now print at FLOAT precision.
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
   CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
-  duplicate names. Use `avg` inside expressions and scalar subqueries. For integer totals beyond
+  names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.
+  Use `avg` inside expressions and scalar subqueries. For integer totals beyond
   2^53, merge separate `sum` and `count` results to keep the low bits.
 - **Memory.** Try `--max-memory 40MB`. This working budget includes remote upload buffers and
   decoded structured plans. Large joins, groups or writes may need a higher limit. Leave room for
   the binary, thread stacks, mapped pages and allocator overhead. A small limit can slow uploads.
 - **Parquet.** Listing every column in file order can copy pages with their existing encodings and
-  filters. Ask for `--parquet-version v1` to re-encode where possible. If a group's bounds imply
-  every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
+  filters, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
+  where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
-  SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream
+- **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream
   refuses `profile_url`.
 - **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.
   Check [environment settings](docs/execution_knobs.md) for obsolete overrides. Build from source
@@ -129,6 +132,8 @@ excluded from the totals above.
   keeps the integer type. Unsigned arithmetic over extrema checks the unsigned range.
 - Fixed mixed numeric comparisons and conversions near precision limits, overflowing intermediate
   sums, duplicate keys in IN subqueries and name collisions in windows and set operations.
+  A constant-false WHERE over dictionary groups produces no groups. Structured plans reject a
+  binary `neg` operator.
   A FLOAT or DOUBLE `>` or `>=` filter could miss a damaged file whose footer overstated its rows.
 - Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS
   caller threads with 4 MiB of free stack.

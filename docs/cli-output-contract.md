@@ -76,8 +76,8 @@ Exit status is 0 for success, 1 for read/decode/write failure, 2 for invalid or 
 when a consumer closes stdout. The 2 is for a query refused before it starts to run, whichever of its parts is
 refused: a CTE, a derived table, a join, a window or a set operation. Errors that a running query can end with too exit
 with 1 even where they show earlier: a value that overflows or can't be converted, also in a constant, too little
-memory, and a `sum` past 64 bits under `-o` (`AggIntTooWide`). So does what is wrong with a file: it is missing,
-damaged or encrypted, or its columns don't fit those of the first file.
+memory, and a `sum` past 64 bits under `-o` (`AggIntTooWide`). Missing, damaged or encrypted files and
+incompatible input schemas also give exit 1.
 Disk-full errors remain failures. Named local outputs use an exclusive sibling
 temporary file and atomic rename: failures remove the temporary and preserve the old target. Input/output aliases,
 including hard links, are rejected. This guarantees atomic visibility, not crash durability. S3 success follows PUT

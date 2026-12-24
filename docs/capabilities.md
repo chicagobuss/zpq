@@ -218,10 +218,11 @@ nearest microsecond (as DuckDB 2.0 does: `2023-12-31 23:59:59.999999999` gives `
 
 A computed column of a row query that has no `AS` is named as DuckDB names it: the expression printed back, every binary
 operation in parentheses (`(n + 1)`, `((n * 2) + 1)`, `(-(n))`), function names in lower case and in double quotes when they
-are keywords (`abs(n)`, `"year"(d)`, `"left"(s, 2)`), `coalesce` and `ifnull` as `COALESCE(...)`, a cast as `CAST(x AS
-BIGINT)` (also for `x::INT`), and literals and names as written. Aggregate and GROUP BY outputs keep their own long-standing names (`sum`,
+are keywords (`abs(n)`, `"year"(d)`, `"left"(s, 2)`), `coalesce` and `ifnull` as `COALESCE(...)`, a cast with its type
+(`x::INT` becomes `CAST(x AS INTEGER)`, `CAST(x AS DECIMAL(8,2))` becomes `CAST(x AS DECIMAL(8, 2))`).
+A DATE or TIMESTAMP literal also takes a CAST name. A plain `t.x` gives `x`. Aggregate and GROUP BY outputs keep their own long-standing names (`sum`,
 `count`, a key's text as written). A row column that DuckDB prints another way, or that zpq rewrites before it reads (`CASE`,
-`//`, `EXTRACT`, `POSITION`, `TRY_CAST`, typed literals, a qualified column, a DECIMAL or sized cast) is
+`//`, `EXTRACT`, `POSITION`, `TRY_CAST`, a calculation such as `t.x + 1` or a cast to `VARCHAR(20)`) is
 refused as `SelectAliasRequired` until it is given an alias (`substring(x FROM ...)` gets a default name). That is decided item by item: a rewrite in the WHERE (an ILIKE, a
 `position(..)`, a `DATE '..'`) or another item's qualifier does not stop `n + 1` being named `(n + 1)`.
 
@@ -248,8 +249,8 @@ FOLLOWING` written as a whole number or a decimal, or `INTERVAL ..` on a DATE or
 type the offset reaches (an integer, DECIMAL, DOUBLE, DATE or TIMESTAMP; an INTERVAL needs a DATE or TIMESTAMP, and a number is
 everything but a TIMESTAMP). The key and the offset add in the key's type, as DuckDB adds them: a TINYINT key with `1 FOLLOWING`
 at 127 is `WindowRangeOverflow`, `200 PRECEDING` on it adds in INTEGER, a decimal offset is rounded half away from zero to the
-scale the key's 38 digits leave, and a key that is NULL frames its own NULL peers (`WindowRangeKey` names an offset the key does not take, `WindowRangeOffset` a bound that reaches the wrong
-way, `WindowRangeCast` a key or an offset needing more than 38 digits once both are at one scale). DuckDB's limits hold: a
+scale the key's 38 digits leave, and a key that is NULL frames its own NULL peers (`WindowRangeKey` names an offset the key does not take, `WindowRangeOffset` a bound in the incorrect
+direction, `WindowRangeCast` a key or an offset needing more than 38 digits once both are at one scale). DuckDB's limits hold: a
 DECIMAL key's bound is checked against 38 digits, an integer key with a fractional offset is cast to `DECIMAL(38, scale)`
 first, a DATE's day delta stays within the days a DATE holds, and a DATE takes only an INTEGER offset (`3000000000 PRECEDING`
 leaves the days a DATE holds and is `WindowRangeOverflow`; DuckDB binds no `-(DATE, BIGINT)`).
@@ -463,13 +464,13 @@ aggregate with a digit count) keeps the argument's integer type in Parquet, matc
 Post-aggregate expressions in `SELECT`, `HAVING`, and `ORDER BY` share the full scalar expression evaluator (`%`, `//`,
 `||`, `CASE`, `coalesce`, casts, and scalar functions over aggregates and grouping keys); `FLOAT` arithmetic stays
 refused (`TypeMismatch`), `min`/`max` over `UINT64` supports `+`, `-`, `*`, and `round` (with overflow checked in
-`UINT64`), and an ungrouped column beside an aggregate remains `ColumnMustBeGrouped` (exit 2). A HAVING term is evaluated only for the groups
-it keeps, and a SELECT item before the ranking reads it. `SELECT DISTINCT a, b`
+`UINT64`), and an ungrouped column beside an aggregate remains `ColumnMustBeGrouped` (exit 2). HAVING filters the groups before ranking. `SELECT DISTINCT a, b`
 is `GROUP BY a, b` (NULLs one group), `GROUP BY ALL` groups by the SELECT items that are no aggregate (a constant is no key
 of its own: constants alone keep one row per input row, and a constant beside only aggregates is refused by name), and `ORDER BY`
-takes `NULLS FIRST` or `NULLS LAST`, NULLs last by default in either direction as in DuckDB. `DISTINCT` with an aggregate,
-a GROUP BY or `*`, and `DISTINCT ON`, are refused by name. Plain
-rows take `ORDER BY` columns with a `LIMIT`, keeping the first rows by those keys, ties by input position.
+takes `NULLS FIRST` or `NULLS LAST`, NULLs last by default in either direction as in DuckDB. `SELECT DISTINCT` can use `*`, aggregates
+and GROUP BY. Its ORDER BY items must appear in the SELECT list. `DISTINCT ON` is refused. A plain
+row query can order by a column it doesn't print or by an expression, with or without LIMIT.
+Ties keep input order.
 As in SQL, `sum / min / max / avg` over no non-null values are NULL (JSON `null`, a null cell in `-o` parquet;
 avg_state's pair becomes `{"sum": null, "count": 0}`) while `count` is 0.
 `avg(x)` is the mean, one value in every format: DOUBLE for integer and floating `x` (the sum, its integers summed

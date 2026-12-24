@@ -33,7 +33,7 @@ twice. After a join of tables with IDs, a GROUP BY or an aggregate, it has none,
 take one column for another. A column that is computed has none either.
 
 The JSON output has no whitespace between tokens. Each row object has one key per output column, in column order:
-- for `--columns`, the order of the file's schema;
+- for `--columns`, schema order on Parquet input and the order given on CSV input;
 - for `--select` and SQL, the order of the list;
 - for an aggregate, the GROUP BY keys and then the aggregates, in the order given, or in SQL's SELECT order.
 

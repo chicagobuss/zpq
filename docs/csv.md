@@ -19,7 +19,7 @@ A file whose first and last four bytes are `PAR1` is Parquet, whatever its name.
 is named `.csv`, `.tsv` or `.txt` (any case), or when `--input-format csv` is given; anything else is read as Parquet
 and refused as Parquet when it is not.
 
-Several files, by a glob or by name, are read in order as one table. They need the same columns in the same order and with the
+Several files, by a glob or by name, are read in order as one table. They need the same columns in the same order and
 compatible types for the values the query reads. Each file is typed separately. If `v` is BIGINT in one
 and DECIMAL in another, `SELECT v` is refused, but `SELECT count(v)` can still count the non-NULL values.
 `--csv-types` settles it, or a SELECT for each file with a CAST, combined with UNION ALL.

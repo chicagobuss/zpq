@@ -1637,16 +1637,20 @@ const Planner = struct {
         return false;
     }
 
-    /// Tell each read after how many rows a LIMIT without an order may be met. Where not every row counts it takes more
-    /// of them, and nobody knows how many. To try with a few first is still right for a file far away, since each row
-    /// group is a lot to fetch. One that is here loses more by it if they aren't enough than it saves if they are.
+    /// Tell each read after how many rows a LIMIT without an order may be met. Where every row counts or the file is
+    /// remote, the reader delays later segments until enough rows by footer are through (`.segments`). For local
+    /// filtered or joined reads, later workers wait only for the first surviving nonempty segment's first tile
+    /// (`.first_tile`) so a selective query loses at most one tile while a quick LIMIT starts only one worker.
     fn mayStop(p: *Planner, from: []const Draft, rows: usize) void {
         for (from) |one| {
             const target = p.stepAt(one.read);
             if (target.op != .read) continue;
             const plan = &target.op.read;
             if (plan.best_first != null or plan.first_rows != null) continue;
-            if (p.keepsAll(one) or p.sourceAt(plan.source).remote) plan.wanted = rows;
+            plan.wanted = .{
+                .rows = rows,
+                .first_tile = !(p.keepsAll(one) or p.sourceAt(plan.source).remote),
+            };
         }
     }
 

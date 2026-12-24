@@ -133,7 +133,7 @@ test "spine read: a footer that promises the best rows falsely costs time and no
             const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 64 << 20 }, q.bound.sources[0], step.op.read, workers, &.{}, none, .{});
             defer r.deinit();
             defer r.close();
-            try t.expectEqual(1, r.promising);
+            try t.expectEqual(@as(?C.Reader.Promising, .{ .segments = 1 }), r.promising);
         };
         for (0..20) |_| {
             var first: First = .{};

@@ -489,3 +489,118 @@ test "spine limits: a query succeeds from one limit on, the same for any number 
         };
     }
 }
+
+test "spine limits: first_tile LIMIT handles small first row group, pruned prefix, UNION ALL second arm, and raw copy" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const schema: c.Schema = &.{
+        .{ .name = "id", .meaning = c.Meaning.int64, .nullable = false },
+    };
+    const writeGroups = struct {
+        fn go(alloc: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, groups: []const []const i64) !void {
+            const sink = try parquet.ParquetSink.init(alloc, schema, null);
+            defer sink.deinit();
+            sink.options.cuts.rows = 1; // flush each tile as its own row group by setting cuts.rows per group below
+            const s = sink.sink();
+            for (groups) |g| {
+                sink.options.cuts.rows = g.len;
+                try s.write(s.ctx, .{ .tile = .{
+                    .len = g.len,
+                    .columns = &.{.{ .data = .{ .int = g } }},
+                } });
+            }
+            try s.commit(s.ctx);
+            try dir.writeFile(t.io, .{ .sub_path = name, .data = sink.committed });
+        }
+    }.go;
+
+    // RG 0 has 3 rows (smaller than OFFSET 2 + LIMIT 5 = 7), RG 1 has 10 rows, RG 2 has 10 rows.
+    try writeGroups(a, tmp.dir, "small_first.parquet", &.{
+        &.{ 1, 2, 3 },
+        &.{ 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 },
+        &.{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 },
+    });
+    // Arm 2 for UNION ALL: 3 row groups of 4 rows each.
+    try writeGroups(a, tmp.dir, "arm2.parquet", &.{
+        &.{ 101, 102, 103, 104 },
+        &.{ 105, 106, 107, 108 },
+        &.{ 109, 110, 111, 112 },
+    });
+    const f1 = try std.fs.path.join(a, &.{ tmp.path, "small_first.parquet" });
+    const f2 = try std.fs.path.join(a, &.{ tmp.path, "arm2.parquet" });
+
+    // 1. First row group smaller than OFFSET + LIMIT: promising is `.{ .first_tile = 1 }`, answers match across -j.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id > 0 LIMIT 5 OFFSET 2", .{f1});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 4, .all_workers = true, .memory = 64 << 20 }, null, null);
+        defer q.deinit();
+        const rstep = q.plan.attempts[0].steps[0].op.read;
+        try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 7, .first_tile = true }), rstep.wanted);
+        const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 4 << 20 }, q.bound.sources[0], rstep, 4, rstep.cuts, q.programs.evaluator(), .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(@as(?c.Reader.Promising, .{ .first_tile = 1 }), r.promising);
+        for ([_]usize{ 1, 4, 8 }) |workers| {
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 });
+            try t.expectEqualStrings("{\"id\":3}\n{\"id\":11}\n{\"id\":12}\n{\"id\":13}\n{\"id\":14}\n", got);
+        }
+    }
+
+    // 2. Pruned prefix (RG 0 ruled out by min/max cut): promising is `.{ .first_tile = 2 }`.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id > 10 LIMIT 3", .{f1});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 4, .all_workers = true, .memory = 64 << 20 }, null, null);
+        defer q.deinit();
+        const rstep = q.plan.attempts[0].steps[0].op.read;
+        const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 4 << 20 }, q.bound.sources[0], rstep, 4, rstep.cuts, q.programs.evaluator(), .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(@as(?c.Reader.Promising, .{ .first_tile = 2 }), r.promising);
+        for ([_]usize{ 1, 4, 8 }) |workers| {
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 });
+            try t.expectEqualStrings("{\"id\":11}\n{\"id\":12}\n{\"id\":13}\n", got);
+        }
+    }
+
+    // 3. Second UNION ALL arm with only 1 row still wanted (arm 1 yields 3 rows, LIMIT 4).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id <= 3 UNION ALL SELECT id FROM '{s}' WHERE id > 100 LIMIT 4", .{ f1, f2 });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 4, .all_workers = true, .memory = 64 << 20 }, null, null);
+        defer q.deinit();
+        var reads_seen: usize = 0;
+        for (q.plan.attempts[0].steps) |step| if (step.op == .read) {
+            try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 4, .first_tile = true }), step.op.read.wanted);
+            const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 4 << 20 }, q.bound.sources[step.op.read.source.index()], step.op.read, 4, step.op.read.cuts, q.programs.evaluator(), .{});
+            defer r.deinit();
+            defer r.close();
+            try t.expectEqual(@as(?c.Reader.Promising, .{ .first_tile = 1 }), r.promising);
+            reads_seen += 1;
+        };
+        try t.expectEqual(@as(usize, 2), reads_seen);
+        for ([_]usize{ 1, 4, 8 }) |workers| {
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 });
+            try t.expectEqualStrings("{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":101}\n", got);
+        }
+    }
+
+    // 4. Plain unfiltered LIMIT keeps `.segments` (never `.first_tile`), including raw-copyable queries.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' LIMIT 5", .{f1});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 4, .all_workers = true, .memory = 64 << 20 }, null, null);
+        defer q.deinit();
+        const rstep = q.plan.attempts[0].steps[0].op.read;
+        try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 5, .first_tile = false }), rstep.wanted);
+        const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 4 << 20 }, q.bound.sources[0], rstep, 4, rstep.cuts, q.programs.evaluator(), .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(@as(?c.Reader.Promising, .{ .segments = 2 }), r.promising);
+    }
+}

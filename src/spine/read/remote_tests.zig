@@ -277,7 +277,7 @@ test "spine read: S3 fetches nothing ahead of time that may not be needed, and a
         p.best_first = .{ .column = .of(0), .direction = .asc, .nulls = .last, .wanted = wanted };
         const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, src, p, 1, &.{}, none, .{});
         defer r.deinit();
-        try t.expectEqual(promising, r.promising);
+        try t.expectEqual(if (promising) |m| C.Reader.Promising{ .segments = m } else null, r.promising);
         const before = f.server.gets;
         const pump = try std.Thread.spawn(.{}, C.Reader.pump, .{r});
         errdefer {
@@ -322,18 +322,38 @@ test "spine read: a reader says after how many row groups a LIMIT may be met, th
             const wanted, const cuts, const promising = case;
             errdefer std.debug.print("{s}, {?d} rows\n", .{ name, wanted });
             var p = plan(8);
-            p.wanted = wanted;
+            p.wanted = if (wanted) |rows| .{ .rows = rows } else null;
             const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
             const r = try read.open(&f.transport, lease, src, p, 1, cuts, none, .{});
             defer r.deinit();
             defer r.close();
-            try t.expectEqual(promising, r.promising);
+            try t.expectEqual(if (promising) |m| C.Reader.Promising{ .segments = m } else null, r.promising);
             // It is a hint: all of them can still be read.
             for (0..8) |n| {
                 try t.expect(try r.segment(0, n));
                 while (try r.nextTile(0, .{})) |_| {}
             }
             try t.expect(!try r.segment(0, 8));
+        }
+    }
+    // Local `first_tile` picks the first surviving nonempty piece's arm-local index + 1 regardless of `wanted.rows`.
+    {
+        const all_pruned: []const C.Cut = &.{within(999_999_999, null)};
+        const local_src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, "ci/fixtures/parquet/bloom_keys.parquet");
+        for ([_]struct { usize, []const C.Cut, ?C.Reader.Promising }{
+            .{ 1, none_cut, .{ .first_tile = 1 } },
+            .{ 4001, none_cut, .{ .first_tile = 1 } },
+            .{ 1, first_cut, .{ .first_tile = 2 } },
+            .{ 4001, first_cut, .{ .first_tile = 2 } },
+            .{ 1, all_pruned, null },
+        }) |case| {
+            const rows, const cuts, const expected = case;
+            var p = plan(8);
+            p.wanted = .{ .rows = rows, .first_tile = true };
+            const r = try read.open(&f.transport, .{ .allocator = t.allocator, .bytes = 4 << 20 }, local_src, p, 1, cuts, none, .{});
+            defer r.deinit();
+            defer r.close();
+            try t.expectEqual(expected, r.promising);
         }
     }
 }

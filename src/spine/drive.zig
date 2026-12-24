@@ -797,6 +797,8 @@ const RunningArm = struct {
     encoded_end: bool,
     /// Whether workers stay within 2 * workers segments of the oldest open one.
     bounded: bool = true,
+    /// For `Reader.Promising.first_tile`, set once segment `mark - 1` has finished its first tile (or left).
+    probed: bool = false,
 
     fn clockKind(arm: *const RunningArm, i: usize) ?c.Summary.Clock {
         if (i < arm.arm_steps.len) return kindOf(arm.attempt.steps[arm.arm_steps[i].index()].op);
@@ -826,7 +828,17 @@ const RunningArm = struct {
             for (arm.workers) |other| if (other.taken) |segment| {
                 oldest = @min(oldest, segment);
             };
-            const early = if (arm.reader.promising) |mark| oldest < mark and mark <= arm.next else false;
+            const early = if (arm.reader.promising) |p| switch (p) {
+                .segments => |mark| oldest < mark and mark <= arm.next,
+                .first_tile => |mark| if (mark == 0)
+                    false
+                else if (arm.next == mark - 1)
+                    oldest < arm.next
+                else if (arm.next >= mark)
+                    !arm.probed
+                else
+                    false,
+            } else false;
             if (!early and (!arm.bounded or arm.next - oldest < 2 * arm.workers.len)) break;
             arm.moved.waitUncancelable(blocking.io, &arm.lock);
         }
@@ -835,11 +847,28 @@ const RunningArm = struct {
         return w.taken;
     }
 
+    fn markProbed(arm: *RunningArm, segment: usize) void {
+        const mark = switch (arm.reader.promising orelse return) {
+            .first_tile => |m| m,
+            .segments => return,
+        };
+        if (mark == 0 or segment + 1 != mark) return;
+        arm.lock.lockUncancelable(blocking.io);
+        defer arm.lock.unlock(blocking.io);
+        if (!arm.probed) {
+            arm.probed = true;
+            arm.moved.broadcast(blocking.io);
+        }
+    }
+
     /// Worker `w` is through with its segment, or gives up on it.
     fn leave(arm: *RunningArm, w: *Worker) void {
         const over = over: {
             arm.lock.lockUncancelable(blocking.io);
             defer arm.lock.unlock(blocking.io);
+            if (w.taken) |seg| if (arm.reader.promising) |p| if (p == .first_tile and p.first_tile > 0 and seg + 1 == p.first_tile) {
+                arm.probed = true;
+            };
             w.taken = null;
             arm.moved.broadcast(blocking.io);
             for (arm.workers) |other| if (other.taken != null) break :over false;
@@ -936,6 +965,7 @@ const Worker = struct {
         if (arm.timed) w.decode_ns += @intCast(monoNs() - opened);
         const n = arm.phase.before + segment;
         var stop = false;
+        var probed_first = false;
         while (true) {
             const began = if (arm.timed) monoNs() else 0;
             const came = try arm.reader.nextTile(w.n, .{ .stop = stop }) orelse {
@@ -946,6 +976,10 @@ const Worker = struct {
             switch (came) {
                 .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
                 .passed => {},
+            }
+            if (!probed_first) {
+                probed_first = true;
+                arm.markProbed(segment);
             }
             stop = w.hasEnough() or !arm.needs(segment);
         }

@@ -919,10 +919,12 @@ pub const ReadPlan = struct {
     first_rows: ?usize = null,
     /// About how many of its rows may be enough for a LIMIT without an order.
     /// READ says in Reader.promising which segments have so many by their
-    /// footers. It may delay later visits and what they fetch, and nothing
-    /// else: only the keeper can say that it has enough. Never with best_first
-    /// or first_rows.
-    wanted: ?usize = null,
+    /// footers (`.segments`), or which first surviving nonempty segment should
+    /// run its first tile before later workers start (`.first_tile`, for local
+    /// filtered or joined reads). It may delay later visits and what they fetch,
+    /// and nothing else: only the keeper can say that it has enough. Never with
+    /// best_first or first_rows.
+    wanted: ?Wanted = null,
     cuts: []const Cut = &.{},
     /// The filter of the rows step right after this read. READ may evaluate it
     /// on the columns it reads, and then leave the others undecoded where no
@@ -980,8 +982,15 @@ pub const ReadPlan = struct {
 
     /// Whether so many rows may be enough for a LIMIT.
     pub fn satisfied(plan: ReadPlan, rows: usize) bool {
-        return if (plan.wanted) |most| rows >= most else false;
+        return if (plan.wanted) |most| rows >= most.rows else false;
     }
+
+    pub const Wanted = struct {
+        rows: usize,
+        /// Probe the first surviving nonempty segment's first tile before waking later workers.
+        /// Used for local filtered or joined reads under an unordered LIMIT.
+        first_tile: bool = false,
+    };
 };
 pub const KeyTest = struct {
     /// The probe. No step before it can fail on a row.
@@ -1319,17 +1328,35 @@ pub const Lent = struct {
 pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
-    /// So many visits, the first ones, look sufficient for BestFirst.wanted or
-    /// ReadPlan.wanted by their footers. It is positive, counts in this arm's
-    /// visiting order, and is a hint, not a promise about the answer: a footer
-    /// can be incorrect.
-    /// Until all of them are through, the driver starts none after them, and
-    /// the reader fetches none of their data ahead of time. Then the others
-    /// follow as usual if the keeper still needs them. Null is no hint.
-    promising: ?usize = null,
+    /// Hint for how much of this arm to try before waking later workers.
+    /// Positive, counted in this arm's visiting order, and a hint rather than a
+    /// promise about the answer: a footer can be incorrect.
+    /// - `.segments`: until all visits `< mark` are through, the driver starts
+    ///   none after them and the reader fetches none of their data ahead of time.
+    /// - `.first_tile`: for local filtered or joined reads under an unordered
+    ///   LIMIT, `mark - 1` is the first surviving nonempty segment; its predecessors
+    ///   finish first, and later segments wait until its first tile is through
+    ///   (or it leaves).
+    /// Null is no hint.
+    promising: ?Promising = null,
     /// Only from a reader that made several segments of a row group: for each
     /// segment, how many row groups of all files come before the one it is of.
     groups_before: []const u64 = &.{},
+
+    pub const Promising = union(enum) {
+        /// Wait until all visits `< mark` have finished before starting `>= mark`.
+        segments: usize,
+        /// Wait until predecessors `< mark - 1` have finished before starting `mark - 1`,
+        /// and until `mark - 1` has delivered its first tile (or left) before starting `>= mark`.
+        first_tile: usize,
+
+        pub fn mark(p: Promising) usize {
+            return switch (p) {
+                .segments => |m| m,
+                .first_tile => |m| m,
+            };
+        }
+    };
     pub const VTable = struct {
         segment: *const fn (*anyopaque, usize, usize) anyerror!bool,
         nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Next,

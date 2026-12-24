@@ -418,13 +418,13 @@ test "spine read: a LIMIT sends at first only for the pages that its rows may be
     defer f.deinit();
     const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
     var p = try everything(a, src, .{ .bytes = 64 << 20, .segments = 20, .jobs = 4, .part = 1_000 });
-    p.wanted = 10;
+    p.wanted = .{ .rows = 10 };
     const before = f.server.get_bytes;
     {
         const r = try opened(&f, src, p, 64);
         defer r.deinit();
         defer r.close();
-        try t.expectEqual(1, r.promising);
+        try t.expectEqual(@as(?C.Reader.Promising, .{ .segments = 1 }), r.promising);
         try t.expect(try r.segment(0, 0));
         try t.expectEqual(64, (try r.nextTile(0, .{})).?.offer.tile.len);
         try t.expectEqual(null, try r.nextTile(0, .{ .stop = true }));

@@ -111,12 +111,13 @@ const Disk = struct {
     /// How many segments were finished when the slow one went on.
     finished_early: usize = 0,
     /// What the reader says of its first segments, and how often a later one was begun before those were through.
-    promising: ?usize = null,
+    promising: ?c.Reader.Promising = null,
     /// Supply a `rest` callback on the reader vtable (best-first top-N readers).
     with_rest: bool = false,
     /// If its segments are parts of row groups: how many of those come before each.
     groups_before: []const u64 = &.{},
     too_soon: std.atomic.Value(u32) = .init(0),
+    opened_after_mark: std.atomic.Value(u32) = .init(0),
     opened: std.atomic.Value(u32) = .init(0),
     /// The first of the keys that a read was to keep to.
     key: ?i64 = null,
@@ -191,6 +192,8 @@ const Input = struct {
     /// How many columns are read: the only one, or none.
     columns: usize,
     over: std.atomic.Value(bool) = .init(false),
+    /// Set once the `first_tile` target segment (`mark - 1`) has produced its first tile or ended.
+    first_tile_released: std.atomic.Value(bool) = .init(false),
 
     const Lane = struct {
         segment: ?usize = null,
@@ -210,8 +213,20 @@ const Input = struct {
         const in = of(ctx);
         std.debug.assert(!in.over.load(.acquire));
         if (n >= in.file.len) return false;
-        if (in.disk.promising) |mark| if (n >= mark and in.oldest() < mark) {
-            _ = in.disk.too_soon.fetchAdd(1, .monotonic);
+        if (in.disk.promising) |p| switch (p) {
+            .segments => |mark| if (n >= mark and in.oldest() < mark) {
+                _ = in.disk.too_soon.fetchAdd(1, .monotonic);
+            },
+            .first_tile => |mark| if (mark > 0) {
+                if (n == mark - 1 and in.oldest() < n) {
+                    _ = in.disk.too_soon.fetchAdd(1, .monotonic);
+                } else if (n >= mark) {
+                    _ = in.disk.opened_after_mark.fetchAdd(1, .monotonic);
+                    if (!in.first_tile_released.load(.acquire)) {
+                        _ = in.disk.too_soon.fetchAdd(1, .monotonic);
+                    }
+                }
+            },
         };
         in.lanes[worker] = .{ .segment = n };
         return true;
@@ -235,6 +250,9 @@ const Input = struct {
             in.disk.finished_early = @max(in.disk.finished_early, in.closed());
         };
         if (feedback.stop or lane.piece == in.file[n].len) {
+            if (in.disk.promising) |p| if (p == .first_tile and p.first_tile > 0 and n + 1 == p.first_tile) {
+                in.first_tile_released.store(true, .release);
+            };
             in.finished(n);
             lane.segment = null;
             return null;
@@ -246,6 +264,9 @@ const Input = struct {
         }
         lane.holds = true;
         defer lane.piece += 1;
+        if (in.disk.promising) |p| if (p == .first_tile and p.first_tile > 0 and n + 1 == p.first_tile) {
+            in.first_tile_released.store(true, .release);
+        };
         switch (in.file[n][lane.piece]) {
             .damage => {
                 if (in.disk.not_before) |flag| if (flag != &in.disk.damaged) {
@@ -955,7 +976,7 @@ test "what looks sufficient is read before anything else is begun, and the rest 
             const others = @min(mark, workers) - 1;
             var bench: Bench = .{ .disk = .{
                 .files = &.{numbers},
-                .promising = mark,
+                .promising = .{ .segments = mark },
                 .slow = .{ .segment = slow, .others = others },
             } };
             try often(&bench, &.{attemptOf(in_order, workers, &.{})}, all);
@@ -965,13 +986,13 @@ test "what looks sufficient is read before anything else is begun, and the rest 
         }
         // Whoever waits is let go by an error, also if only one segment was open.
         const damaged: File = &.{ &.{ rowsOf(&.{1}), .damage }, &.{rowsOf(&.{2})}, &.{rowsOf(&.{3})}, &.{rowsOf(&.{4})} };
-        var bench: Bench = .{ .disk = .{ .files = &.{damaged}, .promising = mark } };
+        var bench: Bench = .{ .disk = .{ .files = &.{damaged}, .promising = .{ .segments = mark } } };
         try often(&bench, &.{attemptOf(in_order, workers, &.{})}, error.DamagedPage);
     };
     // The threads that start may be fewer than planned.
     defer spawn.resetFailure();
     for (0..5) |started| {
-        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .promising = 2 } };
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .promising = .{ .segments = 2 } } };
         defer bench.out.rows.deinit(std.testing.allocator);
         for (0..50) |_| {
             spawn.injectFailureAfter(started);
@@ -1718,7 +1739,7 @@ test "a keeper with can_run_ahead lets workers pass a slow head, keeps rest/prom
             const mark: usize = 6;
             var bench: Bench = .{ .disk = .{
                 .files = &.{numbers},
-                .promising = mark,
+                .promising = .{ .segments = mark },
                 .slow = .{ .segment = 0, .others = @min(mark, workers) - 1 },
             } };
             try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78});
@@ -1972,4 +1993,67 @@ test "a worker that fails without a segment doesn't hide what is wrong with one"
             try std.testing.expectEqual(2, sink.attempts);
         }
     };
+}
+
+test "first_tile waits for delayed pruned prefix, probes one tile, and releases on empty, passed, or failing target" {
+    const rest_rows: [7][]const Piece = @splat(&.{rowsOf(&.{9})});
+    for (each_worker_count) |workers| {
+        // 1. Delayed pruned prefix (segs 0 and 1 empty; seg 0 slow); seg 2's first tile satisfies LIMIT 5.
+        //    Seg 2 must not start before segs 0 and 1 finish, and segs >= 3 must never be opened.
+        {
+            const file: File = &(.{ &.{}, &.{}, &.{ rowsOf(&.{ 1, 2, 3, 4, 5 }), rowsOf(&.{6}) } } ++ rest_rows);
+            var bench: Bench = .{ .disk = .{
+                .files = &.{file},
+                .promising = .{ .first_tile = 3 },
+                .slow = .{ .segment = 0, .others = if (workers > 1) 1 else 0 },
+            } };
+            try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+            try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
+            try std.testing.expectEqual(@as(u32, 0), bench.disk.opened_after_mark.load(.monotonic));
+        }
+        // 2. First tile of target segment is `.passed` (all filtered out): releases later workers cleanly.
+        {
+            const file: File = &(.{ &.{}, &.{}, &.{ .passed, rowsOf(&.{1}) } } ++ rest_rows);
+            var bench: Bench = .{ .disk = .{
+                .files = &.{file},
+                .promising = .{ .first_tile = 3 },
+                .slow = .{ .segment = 0, .others = if (workers > 1) 1 else 0 },
+            } };
+            try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, &.{ 1, 9, 9, 9, 9 });
+            try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
+        }
+        // 3. Target segment yields zero tiles (e.g. skipped at segment entry): `leave` still releases later workers.
+        {
+            const file: File = &(.{ &.{}, &.{}, &.{} } ++ rest_rows);
+            var bench: Bench = .{ .disk = .{
+                .files = &.{file},
+                .promising = .{ .first_tile = 3 },
+            } };
+            try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, &.{ 9, 9, 9, 9, 9 });
+            try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
+        }
+        // 4. Target segment fails: waiting workers wake and exit cleanly with that error.
+        {
+            const file: File = &(.{ &.{}, &.{}, &.{.damage} } ++ rest_rows);
+            var bench: Bench = .{ .disk = .{
+                .files = &.{file},
+                .promising = .{ .first_tile = 3 },
+            } };
+            try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, error.DamagedPage);
+            try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
+        }
+    }
+    // 5. Fewer threads starting than planned never deadlocks or breaks the ordering invariant.
+    defer spawn.resetFailure();
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    for (0..5) |started| {
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers}, .promising = .{ .first_tile = 2 } } };
+        defer bench.out.rows.deinit(std.testing.allocator);
+        for (0..50) |_| {
+            spawn.injectFailureAfter(started);
+            try bench.run(&.{attemptOf(in_order, 3, &.{})});
+            try std.testing.expectEqualSlices(i64, all, bench.out.rows.items);
+        }
+        try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
+    }
 }

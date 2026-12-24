@@ -827,13 +827,13 @@ pub fn open(
         for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
         r.visits = visits;
     };
-    const promising = if (r.visits) |visits| visits.promising else sufficient;
+    const promising_mark = if (r.visits) |visits| visits.promising else sufficient;
     var soon: usize = 0;
     for (r.pieces) |p| r.largest = @max(r.largest, p.decoded);
     for (r.pieces, 0..) |*p, n| {
         p.soon = n < sufficient orelse 0;
         if (p.state == .waiting) p.share = r.shareOf(p);
-        if (n < promising orelse r.pieces.len) soon +|= p.size;
+        if (n < promising_mark orelse r.pieces.len) soon +|= p.size;
     }
     // A little that is wanted comes in smaller parts, so that all connections have a share in it.
     const window = r.plan.window;
@@ -846,7 +846,8 @@ pub fn open(
         .group_arena = .init(lease.allocator),
     };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
-    r.ahead = promising orelse r.ahead;
+    const promising: ?C.Reader.Promising = if (promising_mark) |m| .{ .segments = m } else null;
+    if (promising) |p| r.ahead = p.mark();
     const vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first;
     return .{ .ctx = r, .vtable = vtable, .promising = promising };
 }

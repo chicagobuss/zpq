@@ -560,6 +560,8 @@ pub fn open(
     // So many pieces, the first ones, may be enough for a LIMIT.
     var sufficient: ?usize = null;
     var places: segments.Places = .{};
+    // Arm-local index + 1 of the first surviving nonempty piece (for local filtered/joined `first_tile` LIMITs).
+    var first_nonempty: ?usize = null;
     for (files, 0..) |*f, path| {
         if (f.csv) |reading| {
             places.next = null;
@@ -570,7 +572,10 @@ pub fn open(
                 if (by) |one| looks[i] = try .at(a, one, source.schema, segment, cuts);
                 i += 1;
                 if (plan.reaches(before)) end = i;
-                if (!r.pieces[i - 1].nothing) before +|= part.rows;
+                if (!r.pieces[i - 1].nothing) {
+                    before +|= part.rows;
+                    if (first_nonempty == null and part.rows > 0) first_nonempty = i;
+                }
                 if (sufficient == null and plan.satisfied(before)) sufficient = i;
             }
             continue;
@@ -599,7 +604,10 @@ pub fn open(
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;
-            if (left) |segment| before +|= segment.rows;
+            if (left) |segment| {
+                before +|= segment.rows;
+                if (first_nonempty == null and segment.rows > 0) first_nonempty = i;
+            }
             if (sufficient == null and plan.satisfied(before)) sufficient = i;
         }
     }
@@ -614,8 +622,15 @@ pub fn open(
     };
     if (plan.divides() and !copies and split.allowed()) try r.divide(lease.allocator);
     r.coming = try .init(a, r.pieces.len, workers);
-    const promising = if (r.visits) |visits| visits.promising else sufficient;
-    r.coming.promising = promising orelse r.coming.promising;
+    const promising: ?C.Reader.Promising = if (r.visits) |visits|
+        if (visits.promising) |m| .{ .segments = m } else null
+    else if (plan.wanted) |w|
+        if (w.first_tile)
+            if (first_nonempty) |m| .{ .first_tile = m } else null
+        else if (sufficient) |m| .{ .segments = m } else null
+    else
+        null;
+    if (promising) |p| r.coming.promising = p.mark();
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
         .scratch = .of(lease.allocator, lease.bytes, workers),

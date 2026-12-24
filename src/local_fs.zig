@@ -596,10 +596,10 @@ pub fn removeFile(path: []const u8) void {
     _ = posix.system.unlink(&path_z);
 }
 
-/// Size of the regular file open at `fd`, whose offset stays at 0, or `error.NotAFile` for anything else. Linux
-/// checks the type with `statx` and reads the size with `lseek(SEEK_END)` (std's libc layer has no `fstat` there);
-/// elsewhere `fstat` does both, since Darwin's `mmap` answers a directory with EINVAL, which `std.posix.mmap` treats
-/// as unreachable.
+/// Size of the regular file open at `fd`, or `error.NotAFile` for anything else. Its offset stays where it is: standard
+/// output may be a file that others have written to before. Linux asks `statx` (std's libc layer has no `fstat` there),
+/// and goes to the end and back only where that fails; elsewhere `fstat` says both, since Darwin's `mmap` answers a
+/// directory with EINVAL, which `std.posix.mmap` treats as unreachable.
 pub fn fileSize(fd: fd_t) !usize {
     if (builtin.target.os.tag == .windows) {
         const st = try win.info(fd);
@@ -610,8 +610,10 @@ pub fn fileSize(fd: fd_t) !usize {
         // A directory "seeks" fine and then fails to map with a confusing error; a FIFO has no size at all.
         const linux = std.os.linux;
         var st = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true }, &st)) == .SUCCESS and
-            !linux.S.ISREG(st.mode)) return error.NotAFile;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &st)) == .SUCCESS) {
+            if (!linux.S.ISREG(st.mode)) return error.NotAFile;
+            if (st.mask.SIZE) return std.math.cast(usize, st.size) orelse error.FileTooBig;
+        }
     }
     if (builtin.target.os.tag != .linux) {
         var st: posix.system.Stat = undefined;
@@ -619,9 +621,11 @@ pub fn fileSize(fd: fd_t) !usize {
         if (!posix.S.ISREG(st.mode)) return error.NotAFile;
         return @intCast(st.size);
     }
+    const place = posix.system.lseek(fd, 0, posix.SEEK.CUR);
+    if (posix.errno(place) != .SUCCESS) return error.SeekFailed;
     const end = posix.system.lseek(fd, 0, posix.SEEK.END);
     if (posix.errno(end) != .SUCCESS) return error.SeekFailed;
-    if (posix.errno(posix.system.lseek(fd, 0, posix.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
+    if (posix.errno(posix.system.lseek(fd, place, posix.SEEK.SET)) != .SUCCESS) return error.SeekFailed;
     return @intCast(end);
 }
 
@@ -1505,6 +1509,21 @@ test "starting writeback preserves the bytes and the write position" {
     const bytes = try readFile(t.allocator, path);
     defer t.allocator.free(bytes);
     try t.expectEqualStrings("beforeafter", bytes);
+}
+
+test "regression: to ask for a file's size leaves the write position where it is" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    const file = try tmp.dir.createFile(io, "out", .{ .read = true });
+    defer file.close(io);
+    try writeAll(file.handle, "one\n");
+    try std.testing.expectEqual(4, try fileSize(file.handle));
+    try writeAll(file.handle, "two\n");
+    try std.testing.expectEqual(8, try fileSize(file.handle));
+    var got: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("one\ntwo\n", got[0..try file.readPositionalAll(io, &got, 0)]);
 }
 
 test "writeback hints leave pipe outputs usable" {

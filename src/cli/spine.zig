@@ -145,7 +145,8 @@ pub fn run(
             return;
         }
         var buffer: [4096]u8 = undefined;
-        var out = std.Io.File.stdout().writer(io, &buffer);
+        // Where others have written to before: the default writer would begin at the start of the file.
+        var out = std.Io.File.stdout().writerStreaming(io, &buffer);
         const explain: spine.Explain = .{
             .out = &out.interface,
             .programs = &q.programs,

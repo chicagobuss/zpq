@@ -18,7 +18,8 @@ the engine of zpq 0.6. Where that makes a difference, it says so below.
 | `group_by` | string | As `--group-by`. |
 | `column_order` | string | As `--column-order`. |
 | `output_url` | string | Write the result here, as `-o`. |
-| `output_codec` | string | `snappy`, `zstd`, `gzip`, `lz4`/`lz4_raw` or `uncompressed`; anything else is snappy. |
+| `output_codec` | string | `snappy`, `zstd`, `gzip`, `lz4`/`lz4_raw` or `uncompressed`, in upper or lower case; anything else is `bad_json`/`BadOutputCodec`. Absent: as `-o` without `--codec`. |
+| `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
 | `scan_all`, `trust_stats` | boolean | As `--scan-all`, `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
 | `ordered` | boolean | `false` is `--unordered`. Absent or `null`: ordered. |
@@ -150,7 +151,8 @@ resident memory, `start_rss`, the resident memory when it began, and `peak_rss_s
 `sampled` or `process`, see [profiling.md](profiling.md); `ledger_peak` and `ledger_limit`, the most the query's memory
 ledger held at once and its limit, `--max-memory`, both 0 when no ledger ran); `meta` (`zpq_version`, `build_mode`,
 `target`, `cpu_count`, `parallelism`, `memory_bytes`, `on_lambda`, `lambda_memory_mb`, `start_unix_s`, `query`, the
-request cut to 512 bytes);
+request cut to 512 bytes; `engine`, which is `spine` unless the request is part of a fan-out; and once connections were
+opened ahead of the first request, `s3_preconnect_ns` and `s3_preconnect_opened`);
 `phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `chunks`, `chunk_ns` and `top_chunks` (the
 ten costliest column chunks: `file`, `rg`, `column`, `codec`, `encoding`, `bytes_in`, `bytes_out`, `ns`,
 `decompress_ns`, `pages`); `io` (`gets`, `puts`, `bytes`, `ttfb_ns`, `body_ns`, `acquire_ns`, `reused`, `retries`,
@@ -163,8 +165,8 @@ are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so 
 MB response limit; the trace itself never rides in the response.
 
 Only a request that is part of a fan-out has all of that. The others leave out what the new engine doesn't record yet:
-`chunks`, `chunk_ns`, `top_chunks`, `io`, `peak_buffered_bytes`, and `read_ns` in `engine`. [profiling.md](profiling.md)
-has the whole list.
+`chunks`, `chunk_ns`, `top_chunks`, `peak_buffered_bytes`, `read_ns` in `engine`, and `io` if nothing was read from S3 or
+Azure. [profiling.md](profiling.md) has the whole list.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
 the Chrome trace to `U` with one PUT over the invocation's connection pool, or `{"url": U, "error": E}` when the upload

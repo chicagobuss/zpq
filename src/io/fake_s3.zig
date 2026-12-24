@@ -137,6 +137,13 @@ pub const FakeS3 = struct {
     fail_every_nth_part: u32 = 0,
     part_puts_seen: u32 = 0,
     part_5xx_sent: u32 = 0,
+    /// Substring of "METHOD target" whose next `trickle_req_left` matches read the request body in chunks of
+    /// `trickle_req_chunk`, advancing `tls`'s test clock by `trickle_req_advance_ms` per chunk.
+    trickle_req_body: ?[]const u8 = null,
+    trickle_req_chunk: usize = 0,
+    trickle_req_advance_ms: u64 = 0,
+    trickle_req_left: u32 = 1,
+    trickled_req: u32 = 0,
 
     pub const StallAt = enum {
         /// No byte of the response.
@@ -260,8 +267,13 @@ pub const FakeS3 = struct {
     fn acceptLoop(self: *FakeS3) void {
         defer _ = posix.system.write(self.stop[1], "d", 1);
         while (Connections.next(self.listen_fd, self.stop[1])) |fd| {
-            if (self.stall != null and self.stall_at == .request_body) {
-                // A small receive buffer, so a body this server does not read soon blocks the client's send.
+            const small_rcvbuf = blk: {
+                self.lock();
+                defer self.unlock();
+                break :blk (self.stall != null and self.stall_at == .request_body) or self.trickle_req_body != null;
+            };
+            if (small_rcvbuf) {
+                // A small receive buffer, so a body this server does not read (or reads slowly) soon blocks the client's send.
                 const small: c_int = 16 * 1024;
                 _ = posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVBUF, @ptrCast(&small), @sizeOf(c_int));
             }
@@ -290,7 +302,11 @@ pub const FakeS3 = struct {
                 self.holdSilent(fd);
                 return;
             }
-            while (buf.items.len < head_end + 4 + body_len) if (!readMore(self.allocator, fd, &buf)) return;
+            if (self.takeTrickleReqBody(buf.items[0..head_end])) {
+                if (!self.readTrickledBody(fd, &buf, head_end + 4 + body_len)) return;
+            } else {
+                while (buf.items.len < head_end + 4 + body_len) if (!readMore(self.allocator, fd, &buf)) return;
+            }
             // Sliced only now: reading the body may have moved `buf`.
             const request = buf.items[0 .. head_end + 4 + body_len];
             const keep = self.handle(fd, request[0..head_end], request[head_end + 4 ..]) catch false;
@@ -323,6 +339,42 @@ pub const FakeS3 = struct {
         self.stalled += 1;
         self.stalls_left -|= 1;
         if (self.stalls_left == 0) self.stall = null;
+        return true;
+    }
+
+    fn takeTrickleReqBody(self: *FakeS3, head: []const u8) bool {
+        const line_end = std.mem.indexOf(u8, head, "\r\n") orelse head.len;
+        const sp2 = std.mem.lastIndexOfScalar(u8, head[0..line_end], ' ') orelse return false;
+        self.lock();
+        defer self.unlock();
+        const pat = self.trickle_req_body orelse return false;
+        if (std.mem.indexOf(u8, head[0..sp2], pat) == null) return false;
+        self.trickled_req += 1;
+        self.trickle_req_left -|= 1;
+        if (self.trickle_req_left == 0) self.trickle_req_body = null;
+        return true;
+    }
+
+    fn readTrickledBody(self: *FakeS3, fd: posix.fd_t, buf: *std.ArrayList(u8), target_len: usize) bool {
+        const tls = @import("tls.zig");
+        const chunk = @max(1, @min(self.trickle_req_chunk, 64 * 1024));
+        const advance_ms = self.trickle_req_advance_ms;
+        var tmp: [64 * 1024]u8 = undefined;
+        var pending_bytes: usize = 0;
+        while (buf.items.len < target_len) {
+            if (self.stopping.load(.acquire)) return false;
+            const want = @min(chunk, target_len - buf.items.len);
+            const r = posix.system.read(fd, &tmp, want);
+            if (posix.errno(r) != .SUCCESS or r == 0) return false;
+            const got: usize = @intCast(r);
+            buf.appendSlice(self.allocator, tmp[0..got]) catch return false;
+            pending_bytes += got;
+            if (pending_bytes >= chunk) {
+                const steps = pending_bytes / chunk;
+                pending_bytes %= chunk;
+                tls.advanceTestClock(advance_ms * steps);
+            }
+        }
         return true;
     }
 

@@ -64,6 +64,8 @@ pub const Request = struct {
     reject_response_header: ?[]const u8 = null,
     /// Retain the status when an error document is cut short. The caller must discard the connection.
     keep_error_status: bool = false,
+    /// Enforce the sliding-window upload send-rate floor (`Timeouts.min_rate` over 10 s). Reads leave this false.
+    check_send_rate: bool = false,
 };
 
 pub const Response = struct {
@@ -104,6 +106,8 @@ pub fn sendRequest(
 ) Error!Response {
     conn.armDeadline(expectedBytes(req), req.total_ms);
     defer conn.disarmDeadline();
+    if (req.check_send_rate) conn.armSendRate();
+    defer if (req.check_send_rate) conn.disarmSendRate();
     try sendRequestBytes(arena, conn, req);
 
     return try drainBuffered(arena, conn, req.method == .HEAD, bodyCap(req), req.reject_response_header, .{

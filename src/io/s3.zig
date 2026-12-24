@@ -1228,6 +1228,7 @@ pub fn requestViaPool(
 ) !http.Response {
     var throttled: ?http.Response = null;
     var attempts: retry.Attempts = .{};
+    var avoid_addr: ?tls.Ipv4 = null;
     var trace: RequestTrace = .begin(opts);
     defer trace.end();
     while (true) {
@@ -1237,13 +1238,17 @@ pub fn requestViaPool(
         const failure: retry.Failure = blk: {
             const t_acquire = clock.monoNs();
             trace.attempts +|= 1;
-            const handle = p.acquire(io, criteria, .{ .fresh = attempts.fresh }) catch |err| {
+            const handle = p.acquire(io, criteria, .{
+                .fresh = attempts.fresh,
+                .avoid_addr = if (attempts.fresh) avoid_addr else null,
+            }) catch |err| {
                 last_err = err;
                 break :blk retry.classifyConnect(err);
             };
             const t_send = clock.monoNs();
             trace.reused = handle.reused;
             if (send(context, arena, handle.conn)) |resp| {
+                avoid_addr = null;
                 if (resp.body_failure != null) p.discard(io, handle) else p.release(io, handle);
                 var out = resp;
                 if (out.first_byte_ns != 0) {
@@ -1275,10 +1280,13 @@ pub fn requestViaPool(
                 throttled = out;
                 break :blk .transient;
             } else |err| {
+                const conn_addr = handle.conn.remote_addr;
                 p.noteS3(io, .{ .get = opts.method == .GET, .head = opts.method == .HEAD });
                 p.discard(io, handle);
                 last_err = err;
-                break :blk retry.classify(err, .{ .idempotent = opts.idempotent, .reused = handle.reused });
+                const classified = retry.classify(err, .{ .idempotent = opts.idempotent, .reused = handle.reused });
+                avoid_addr = if (classified == .stalled) conn_addr else null;
+                break :blk classified;
             }
         };
         if (failure == .fatal) return last_err;
@@ -1424,6 +1432,7 @@ fn sendPutWithIo(
             .path = auth.target,
             .headers = auth.headers,
             .body = body,
+            .check_send_rate = true,
         }), auth.secret);
     }
 
@@ -1452,6 +1461,7 @@ fn sendPutWithIo(
         .path = path,
         .headers = req_headers.items,
         .body = body,
+        .check_send_rate = true,
     }), creds);
 }
 

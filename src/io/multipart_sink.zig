@@ -563,7 +563,10 @@ fn partWorker(io: Io, ctx: *PartTaskCtx) Io.Cancelable!void {
     defer state.arenas[0].deinit();
     defer state.arenas[1].deinit();
     // UploadPart replaces the whole part, so it is idempotent: a dead pooled connection retries at once; connect
-    // failures, throttling (429/5xx) and the rest back off.
+    // failures, throttling (429/5xx) and the rest back off. Keep healthy connections pooled: testing against R2
+    // showed opening a fresh connection per part paid ~30-51 ms handshake overhead and did not prevent stalls,
+    // while `.check_send_rate` cuts stalled uploads below `min_rate` over the last 10 s and retries on a new
+    // connection (preferring another peer address).
     const opts: s3.RequestOpts = .{
         .idempotent = true,
         .prof = profile.threadOf(ctx.sink.options.profiler, .upload),
@@ -631,6 +634,7 @@ fn doUploadPart(state: *PartUploadState, _: std.mem.Allocator, conn: *tls.Connec
             .path = auth.target,
             .headers = auth.headers,
             .body = ctx.body,
+            .check_send_rate = true,
         }), auth.secret);
         state.active = next_slot;
         return resp;
@@ -659,6 +663,7 @@ fn doUploadPart(state: *PartUploadState, _: std.mem.Allocator, conn: *tls.Connec
         .path = path_with_query,
         .headers = headers.items,
         .body = ctx.body,
+        .check_send_rate = true,
     }), creds);
     state.active = next_slot;
     return resp;
@@ -1505,6 +1510,95 @@ test "an UploadPart whose body the server stops reading is sent again on a new c
     try testing.expect(elapsed_ms <= 30_000);
     try uploaded;
     try testing.expectEqual(@as(u32, 1), fake.stalled);
+    const obj = fake.object("out.parquet") orelse return error.TestUnexpectedResult;
+    var part_md5s: [32]u8 = undefined;
+    std.crypto.hash.Md5.hash(payload[0..part], part_md5s[0..16], .{});
+    std.crypto.hash.Md5.hash(payload[part..], part_md5s[16..32], .{});
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(&part_md5s, &digest, .{});
+    var etag_buf: [34]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&etag_buf, "{x}-2", .{&digest}), obj.etag);
+    try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+}
+
+test "an UploadPart that trickles below min_rate over 10 s is cut, retried on a new connection, and completes" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "loopback fixture does not bound Winsock send buffering");
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(testing.allocator);
+    defer fake.deinit();
+    fake.trickle_req_body = "PUT /bkt/out.parquet?partNumber=1&";
+    fake.trickle_req_chunk = 4096;
+    fake.trickle_req_advance_ms = 455; // ~9 KB/s, well under 64 KiB/s.
+    fake.trickle_req_left = 1;
+    tls.armTestClock();
+    defer tls.disarmTestClock();
+
+    const rate_timeouts: tls.Timeouts = .{
+        .connect_ms = 300,
+        .handshake_ms = 300,
+        .first_byte_ms = 10_000,
+        .idle_ms = 10_000,
+        .request_ms = 30_000,
+        .min_rate = 64 * 1024,
+        .clock_ms = &tls.testClockMs,
+        .test_sndbuf = 32 * 1024,
+    };
+    const part: usize = 256 * 1024;
+    const payload = try bigPayload(part);
+    defer testing.allocator.free(payload);
+
+    try writeToPort(fake.port, "out.parquet", payload, rate_timeouts, .{
+        .target_part_size = part,
+        .max_bytes_in_flight = part,
+    });
+    try testing.expectEqual(@as(u32, 1), fake.trickled_req);
+    try testing.expectEqual(tls.DeadlineCause.virtual, tls.deadlineHit() orelse return error.TestExpectedEqual);
+    try testing.expectEqual(tls.DeadlineWait.write, tls.deadlineHitWait() orelse return error.TestExpectedEqual);
+    try testing.expect(fake.conns >= 2);
+    const obj = fake.object("out.parquet") orelse return error.TestUnexpectedResult;
+    var part_md5s: [32]u8 = undefined;
+    std.crypto.hash.Md5.hash(payload[0..part], part_md5s[0..16], .{});
+    std.crypto.hash.Md5.hash(payload[part..], part_md5s[16..32], .{});
+    var digest: [16]u8 = undefined;
+    std.crypto.hash.Md5.hash(&part_md5s, &digest, .{});
+    var etag_buf: [34]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&etag_buf, "{x}-2", .{&digest}), obj.etag);
+    try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+}
+
+test "an UploadPart at a steady 100 KB/s beyond 10 s is not cut" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "loopback fixture does not bound Winsock send buffering");
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(testing.allocator);
+    defer fake.deinit();
+    fake.trickle_req_body = "PUT /bkt/out.parquet?partNumber=1&";
+    fake.trickle_req_chunk = 16 * 1000;
+    fake.trickle_req_advance_ms = 160; // 100 KB/s across 20 virtual seconds (> 10 s window).
+    fake.trickle_req_left = 1;
+    tls.armTestClock();
+    defer tls.disarmTestClock();
+
+    const rate_timeouts: tls.Timeouts = .{
+        .connect_ms = 300,
+        .handshake_ms = 300,
+        .first_byte_ms = 10_000,
+        .idle_ms = 10_000,
+        .request_ms = 30_000,
+        .min_rate = 64 * 1024,
+        .clock_ms = &tls.testClockMs,
+        .test_sndbuf = 32 * 1024,
+    };
+    const part: usize = 2 * 1000 * 1000;
+    const payload = try bigPayload(part);
+    defer testing.allocator.free(payload);
+
+    try writeToPort(fake.port, "out.parquet", payload, rate_timeouts, .{
+        .target_part_size = part,
+        .max_bytes_in_flight = part,
+    });
+    try testing.expectEqual(@as(u32, 1), fake.trickled_req);
+    try testing.expectEqual(@as(?tls.DeadlineCause, null), tls.deadlineHit());
+    try testing.expectEqual(@as(u32, 2), fake.part_puts_seen);
     const obj = fake.object("out.parquet") orelse return error.TestUnexpectedResult;
     var part_md5s: [32]u8 = undefined;
     std.crypto.hash.Md5.hash(payload[0..part], part_md5s[0..16], .{});

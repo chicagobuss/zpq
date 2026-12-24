@@ -2363,17 +2363,16 @@ test "regression: an SQL request whose rows are a join's or an IN (SELECT ...)'s
     std.Io.Dir.cwd().access(std.testing.io, fixture, .{}) catch return error.SkipZigTest;
     var pool: PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    // The row path ran the probe alone: every row came back, as if the IN were not there. The rows run as their
-    // groups now, where the IN binds: two of the six.
+    // Every row came back once, as if the IN were not there. It lets two of the six through.
     const rows = "{\"sql\":\"SELECT id FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3) ORDER BY id\"}";
     const answered = try handle(std.testing.io, a, .empty, rows, &pool, null);
     defer a.free(answered);
     try std.testing.expect(std.mem.startsWith(u8, answered, "{\"ok\":true,\"ndjson\":\"{\\\"id\\\":4}\\n{\\\"id\\\":6}\\n\""));
-    // What the lowering does not run still refuses by name.
-    const star = "{\"sql\":\"SELECT * FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3)\"}";
-    const refused = try handle(std.testing.io, a, .empty, star, &pool, null);
-    defer a.free(refused);
-    try std.testing.expect(std.mem.indexOf(u8, refused, "the rows of a join name their columns") != null);
+    const star = "{\"sql\":\"SELECT * FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3) ORDER BY id\"}";
+    const starred = try handle(std.testing.io, a, .empty, star, &pool, null);
+    defer a.free(starred);
+    try std.testing.expect(std.mem.startsWith(u8, starred, "{\"ok\":true,\"ndjson\":\"{\\\"id\\\":4,\\\"a\\\":4,"));
+    try std.testing.expect(std.mem.indexOf(u8, starred, "\\n{\\\"id\\\":6,\\\"a\\\":6,") != null);
     const counted = "{\"sql\":\"SELECT count(*) AS n FROM '" ++ fixture ++ "' WHERE a IN (SELECT id FROM '" ++ fixture ++ "' WHERE id > 3)\"}";
     const answer = try handle(std.testing.io, a, .empty, counted, &pool, null);
     defer a.free(answer);

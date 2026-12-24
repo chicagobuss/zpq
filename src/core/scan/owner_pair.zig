@@ -454,25 +454,29 @@ fn bitmapAnswer(
     const row_source: RowSource = .{ .slots = slots, .outputs = outputs, .calls = calls, .key_types = key_types, .key_exprs = keys, .accs = &.{}, .folded = false, .fixed_keys = false, .identity = &identity, .owner = .{ .ctx = &state, .key = View.key, .integer = View.integer, .value = View.value } };
     const typed = args.typed_answer and args.result_order.keys.len == 0 and args.result_order.limit == null and
         args.result_order.offset == 0 and args.result_order.having == null and args.result_order.hidden.len == 0;
-    // Charge the actual string answer allocations, including task scratch and duplicate projections.
-    const out_alloc = if (strings) charged else gpa;
-    var output_charge = if (strings) 0 else answerBytesParallel(slots, types, key_types, typed, workers) +| outputNamesBytes(outputs);
+    // Every group has a key of its own, so each output that shows it holds no more text than the dictionary.
+    var key_text: usize = 0;
+    if (strings) for (domain.axes[0].values.bytes) |value| {
+        key_text +|= std.mem.alignForward(usize, value.len, 16);
+    };
+    var output_charge = answerBytesParallel(slots, types, key_types, typed, workers) +| outputNamesBytes(outputs);
+    for (outputs) |out| output_charge +|= if (out.source == .key) key_text else 0;
     _ = ledger.drawExact(output_charge) orelse return error.ExceededMemoryBudget;
     defer ledger.release(output_charge);
     var output: AggOutput = .{};
-    errdefer output.deinit(out_alloc);
-    const names = try out_alloc.alloc([]const u8, outputs.len);
+    errdefer output.deinit(gpa);
+    const names = try gpa.alloc([]const u8, outputs.len);
     @memset(names, "");
     output.group_cols = names;
-    for (outputs, names) |out, *name| name.* = try out_alloc.dupe(u8, out.name);
+    for (outputs, names) |out, *name| name.* = try gpa.dupe(u8, out.name);
     if (typed) {
         output.typed = .{ .rows = 0, .columns = &.{} };
-        try buildGroupColumns(out_alloc, &output.typed.?, row_source, types, workers);
+        try buildGroupColumns(gpa, &output.typed.?, row_source, types, workers);
     } else {
-        const out_rows = try out_alloc.alloc([]const AggValue, n);
+        const out_rows = try gpa.alloc([]const AggValue, n);
         @memset(out_rows, &.{});
         output.group_rows = out_rows;
-        try buildGroupRows(out_alloc, &output.slab, row_source, out_rows, workers, null);
+        try buildGroupRows(gpa, &output.slab, row_source, out_rows, workers, null);
     }
     for (work) |item| freeOwnedAccumulatorStrings(gpa, item.accumulators);
     if (args.ledger != null) {

@@ -2036,8 +2036,8 @@ test "fanout replay: two shares need an exact version for a common remote path" 
         if (kind != .strong) {
             const apart = try coordinate(s, &client, pair, opts2);
             try std.testing.expectEqual(12288, try numeric(try get(try get(apart, "agg"), "s")));
-            const alone = try coordinate(s, &client, single, .{ .workers = 1 });
-            try std.testing.expectEqual(4096, try numeric(try get(try get(alone, "agg"), "s")));
+            const one_worker = try coordinate(s, &client, single, .{ .workers = 1 });
+            try std.testing.expectEqual(4096, try numeric(try get(try get(one_worker, "agg"), "s")));
             continue;
         }
         // The first round has INTEGER beside BIGINT. Both files change before the preparation.

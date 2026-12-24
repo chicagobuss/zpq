@@ -119,6 +119,17 @@ contents:
     file_info:
       mode: 0644
     packager: rpm
+  - src: share/doc/zpq/csv.md
+    dst: /usr/share/doc/zpq/csv.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/csv.md
+    dst: /usr/share/doc/zpq/csv.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
   - src: share/doc/zpq/binary-output.md
     dst: /usr/share/doc/zpq/binary-output.md
     file_info:

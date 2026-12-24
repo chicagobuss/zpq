@@ -138,9 +138,7 @@ pub const Query = struct {
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
-        if (comptime @hasField(Transport, "profiler")) if (transport) |t| {
-            t.profiler = profiler;
-        };
+        if (transport) |t| t.profiler = profiler;
         q.open_ns = 0;
         q.parse_ns = 0;
         q.prepare(source, limit, settings, profiler) catch |err| {
@@ -617,9 +615,7 @@ pub const Query = struct {
         state: *c.Run,
     ) !void {
         state.* = .{ .plan = &q.plan, .timed = timed or (profile.enabled and profiler != null) };
-        if (comptime @hasField(Transport, "profiler")) if (q.transport) |t| {
-            t.profiler = profiler;
-        };
+        if (q.transport) |t| t.profiler = profiler;
         const host: drive.Host = .{
             .allocator = allocator,
             .held = q.keeps(),

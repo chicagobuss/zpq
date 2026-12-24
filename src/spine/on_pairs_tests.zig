@@ -279,6 +279,10 @@ test "on pairs: a row that is compared with another one is an error" {
         // No row before the one that fails has a key that is wanted here.
         "SELECT a.id FROM $b JOIN $a ON CAST(a.s AS INT) = b.n WHERE b.n > 100",
         "SELECT b.id FROM $b WHERE b.n > 100 AND b.n IN (SELECT CAST(s AS INT) FROM $a)",
+        // And here the footers alone would leave out all that is read, if those were all the keys.
+        "SELECT q.id FROM (SELECT * FROM $a) q JOIN $a ON CAST(a.s AS INT) = q.n WHERE q.n > 100",
+        "SELECT q.id FROM (SELECT * FROM $a) q WHERE q.n > 100 " ++
+            "AND EXISTS (SELECT 1 FROM $a WHERE CAST(a.s AS INT) = q.n)",
         // What stands above the join is asked about every row that the join leaves.
         "SELECT 1 // (b.x - 3) AS q FROM $a JOIN $b ON a.id = b.id AND CAST(a.s AS INT) = b.x",
     }) |text| {
@@ -305,6 +309,9 @@ test "on pairs: whatever goes before leads there, also when rows are out" {
             "JOIN $b ON a.id = b.id AND " ++ same,
         "SELECT a.id FROM (SELECT id, s, count(*) AS n FROM $a GROUP BY id, s ORDER BY n DESC LIMIT 5) a " ++
             "JOIN $b ON a.id = b.id AND " ++ same,
+        // By size `d` would come before `b`, and only the key that can fail connects it with `a`.
+        "SELECT a.id FROM $a JOIN (SELECT * FROM $b ORDER BY id LIMIT 500) b ON a.id = b.id " ++
+            "JOIN (SELECT * FROM $d ORDER BY id LIMIT 400) d ON d.id = b.id AND int(a.s AS INT) = d.n",
     }) |text| {
         errdefer std.debug.print("{s}\n", .{text});
         for ([_]?usize{ null, 16 << 20 }) |memory| for ([_]usize{ 1, 8 }) |workers| {
@@ -324,6 +331,11 @@ test "on pairs: whatever goes before leads there, also when rows are out" {
                 // With one worker and no limit no attempt has fixed sizes.
                 try t.expect(leads.contains(.capacity) or (workers == 1 and memory == null));
             } else return error.NoSuchForm;
+            // Each table there has a key that connects it with those before.
+            for (attempts) |one| if (one.on_pairs) for (one.steps) |step| switch (step.op) {
+                .build => |build| try t.expect(build.key_slots.len > 0),
+                else => {},
+            };
         };
     }
 }

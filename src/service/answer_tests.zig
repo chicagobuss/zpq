@@ -316,7 +316,7 @@ const Replaced = struct {
     pool: service.PersistentPool,
     versions: [2][]const u8,
     answers: [2][]const u8,
-    env: [5:null]?[*:0]const u8,
+    env: [6:null]?[*:0]const u8,
 
     const query = "SELECT count(*) AS n, sum(k) AS k, sum(f) AS f FROM ";
     const remote = "{\"sql\":\"" ++ query ++ "'s3://bkt/one.parquet'\",\"parallelism\":2}";
@@ -340,6 +340,8 @@ const Replaced = struct {
             "AWS_SECRET_ACCESS_KEY=sk",
             "AWS_REGION=us-east-1",
             try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{r.server.port}, 0),
+            // The usual first request, for the last MiB, would bring these files whole and leave nothing to ask for.
+            "ZPQ_S3_FOOTER_PROBE=65536",
         };
         try r.server.serveBytes("one.parquet", r.versions[0]);
     }
@@ -443,10 +445,8 @@ const Silent = struct {
     fn run(s: *Silent, a: std.mem.Allocator) !void {
         try s.r.start(a);
         defer s.r.deinit();
-        // Today's engine asks for the last MiB at first, which would be the whole file.
         const env = [_:null]?[*:0]const u8{
-            s.engine,                    "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50",
-            "ZPQ_S3_FOOTER_PROBE=65536", "ZPQ_S3_IDLE_TIMEOUT_MS=50",
+            s.engine, "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50",
         } ++ s.r.env[1..].*;
         const environ: std.process.Environ = .{ .block = .{ .slice = &env } };
         s.r.server.lock();

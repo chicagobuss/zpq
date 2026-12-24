@@ -413,7 +413,10 @@ const Remote = struct {
         };
         return r.goOn(id, n, fb) catch |err| {
             const p = &r.pieces[n];
-            r.from_steps.fail(id, parquet.placeOf(err, p.path, p.at));
+            r.from_steps.fail(id, if (w.group) |g|
+                parquet.placeIn(g, r.plan, w.tiles.most, err, p.path, p.at)
+            else
+                parquet.placeOf(err, p.path, p.at));
             r.lock.lockUncancelable(io);
             defer r.lock.unlock(io);
             r.failedAt(n, err);

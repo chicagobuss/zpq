@@ -190,7 +190,8 @@ const Local = struct {
     }
     /// Worker `id` failed in the piece that it is in.
     fn note(r: *Local, id: usize, err: anyerror) anyerror {
-        const p = r.workers[id].piece;
+        const w = &r.workers[id];
+        const p = w.piece;
         const file = r.origin(p.file).file;
         r.lent.fail(id, if (p.csv) |part| .{
             .file = file,
@@ -198,7 +199,10 @@ const Local = struct {
                 p.file.csv.?.unfitColumn(r.arena.child_allocator, part)
             else
                 null,
-        } else P.placeOf(err, file, p.at));
+        } else if (w.idle)
+            P.placeOf(err, file, p.at)
+        else
+            P.placeIn(w.group, r.plan, w.tiles.most, err, file, p.at));
         return err;
     }
     fn enter(r: *Local, id: usize, n: usize) !bool {

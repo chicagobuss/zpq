@@ -4,6 +4,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const lp = @import("liteparser_c");
 const Diag = @import("../core/diag.zig").Diag;
+const MemoryStop = @import("../core/diag.zig").MemoryStop;
 const ledger = @import("../core/ledger.zig");
 const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
@@ -437,6 +438,7 @@ pub const Query = struct {
                 .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
                 .whole = if (at.step) |id| q.takesWhole(last.steps[id.index()].op) else false,
+                .page = if (state.failed) |failed| q.tooLarge(failed.source, failed.at, last.budget.peak) else null,
             } }) else if (state.failed) |failed| q.locate(allocator, err, failed.source, failed.at);
             if (err == error.SubqueryRows) Diag.refuse(q.programs.diag, "a subquery used as a value gives more than one row", .{});
             return err;
@@ -458,6 +460,18 @@ pub const Query = struct {
     /// Whether a step holds whole row groups of a remote file, to copy them as they are.
     fn takesWhole(q: *const Query, op: c.Step.Op) bool {
         return op == .read and op.read.mode == .raw and q.bound.sources[op.read.source.index()].remote;
+    }
+
+    /// The page that there was no room for, if a page of each column doesn't fit into the limit even by itself. If it
+    /// does, it's something else that takes the memory.
+    fn tooLarge(q: *const Query, id: c.SourceId, at: c.Place, limit: usize) ?MemoryStop.Page {
+        const room = at.room orelse return null;
+        if (room.all <= limit) return null;
+        return .{
+            .column = .of(q.bound.sources[id.index()].schema[at.column.?.index()].name),
+            .size = room.page,
+            .enough = limit +| room.all,
+        };
     }
 
     /// Tell the frontend which file couldn't be read, and where in it a page is damaged.

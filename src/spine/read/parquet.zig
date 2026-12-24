@@ -194,6 +194,22 @@ pub const RowGroup = struct {
         return n;
     }
 
+    /// What the pages of the wanted columns take unpacked, as the footer says.
+    pub fn unpacked(g: RowGroup, plan: C.ReadPlan) usize {
+        var n: usize = 0;
+        for (plan.columns, 0..) |slot, i| {
+            if ((g.reads(plan, i) catch null) != i) continue;
+            n +|= g.unpackedOf(slot.column.index());
+        }
+        return n;
+    }
+
+    fn unpackedOf(g: RowGroup, id: usize) usize {
+        if (id >= g.rg.columns.items.len) return 0;
+        const cm = g.rg.columns.items[id].meta_data orelse return 0;
+        return std.math.lossyCast(usize, cm.total_uncompressed_size);
+    }
+
     /// About how much a worker holds of it at a time: a tile of at most `rows` rows, and a page of each column.
     pub fn held(g: RowGroup, plan: C.ReadPlan, rows: usize) usize {
         const all = g.decoded(plan);
@@ -359,6 +375,25 @@ pub fn placeOf(err: anyerror, file: usize, at: usize) C.Place {
         .encoding = if (site.encoding) |encoding| @backingInt(encoding) else null,
         .value = site.value,
     };
+}
+
+/// The same for a reader that has the row group at hand. It also knows of a page that there was no memory for. `rows`:
+/// the most in a tile.
+pub fn placeIn(g: RowGroup, plan: C.ReadPlan, rows: usize, err: anyerror, file: usize, at: usize) C.Place {
+    var place = placeOf(err, file, at);
+    if (err != error.OutOfMemory) return place;
+    const page = consumer.refusedPage() orelse return place;
+    if (page == 0) return place;
+    const site = consumer.decodeFailure() orelse return place;
+    // Whoever wrote the file has cut all columns alike, as far as anybody can tell without reading them.
+    const all, const own = .{ g.unpacked(plan), @max(page, g.unpackedOf(site.column)) };
+    place.column = .of(site.column);
+    place.page = site.page;
+    const each = std.math.lossyCast(usize, @as(u128, all) * page / own);
+    // The texts of a tile that takes several pages are copied.
+    const tile: usize = @intCast(@as(u128, g.decoded(plan)) * @min(rows, g.segment.rows) / @max(1, g.segment.rows));
+    place.room = .{ .page = page, .all = @max(page, each) +| tile };
+    return place;
 }
 
 /// This thread begins on another row group.

@@ -102,6 +102,7 @@ pub fn enterChunk(rg: *const schema.RowGroup, column: usize) void {
     page_mod.last_page = null;
     page_mod.last_encoding = null;
     page_mod.last_value = null;
+    page_mod.last_refused = null;
 }
 
 /// This thread's decode site, with the page it last began, for a worker to hand over with its error.
@@ -111,6 +112,11 @@ pub fn decodeFailure() ?DecodeSite {
     site.encoding = page_mod.last_encoding;
     site.value = page_mod.last_value;
     return site;
+}
+
+/// What the page this thread last began takes unpacked, if there was no memory for it.
+pub fn refusedPage() ?usize {
+    return page_mod.last_refused;
 }
 
 /// The thread pool calls this between two jobs on one thread.
@@ -124,6 +130,7 @@ pub fn setDecodeFailure(site: ?DecodeSite) void {
     page_mod.last_page = if (site) |s| s.page else null;
     page_mod.last_encoding = if (site) |s| s.encoding else null;
     page_mod.last_value = if (site) |s| s.value else null;
+    page_mod.last_refused = null;
 }
 
 /// After a failure ended a query over `metas`, whose `inputs` each have a `name`: this thread's decode site as the

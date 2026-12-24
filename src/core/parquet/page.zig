@@ -473,6 +473,8 @@ pub threadlocal var last_page: ?u32 = null;
 pub threadlocal var last_value: ?i128 = null;
 /// Encoding of that page, copied into the failure site before a worker exits.
 pub threadlocal var last_encoding: ?schema.Encoding = null;
+/// What that page takes unpacked, if there was no memory for it.
+pub threadlocal var last_refused: ?usize = null;
 
 /// V1 declares level encodings independently of values; never interpret an unfamiliar one as RLE.
 pub fn checkV1LevelEncodings(header: schema.DataPageHeader, levels: schema.Levels) error{UnsupportedEncoding}!void {
@@ -571,6 +573,7 @@ pub const PageReader = struct {
         const from = try self.rest() orelse return null;
         last_page = if (self.ordinal == uncounted) null else self.ordinal;
         last_encoding = null;
+        last_refused = null;
         self.ordinal +|= 1;
 
         // Parse the thrift-encoded header. Reader.pos tells us how
@@ -612,7 +615,14 @@ pub const PageReader = struct {
 
         const payload = from[header_size..][0..csize];
         self.pos += header_size + csize;
+        return self.unpack(header, payload, usize_) catch |err| {
+            if (err == error.OutOfMemory) last_refused = usize_;
+            return err;
+        };
+    }
 
+    fn unpack(self: *PageReader, header: schema.PageHeader, payload: []const u8, usize_: usize) Error!Page {
+        const csize = payload.len;
         if (header.type == .DATA_PAGE_V2) {
             const v2 = header.data_page_header_v2 orelse return error.BadPageHeader;
             if (v2.repetition_levels_byte_length < 0 or v2.definition_levels_byte_length < 0) {

@@ -353,6 +353,13 @@ pub const Place = struct {
     encoding: ?i32 = null,
     /// An integer that the column's type can't hold.
     value: ?i128 = null,
+    /// Set if there was no memory for that page. Then `column` is set too.
+    room: ?Room = null,
+
+    /// `page` is what the page takes unpacked, in bytes. `all` is an estimate
+    /// from the footer: a page of each column that is read of this row group,
+    /// this one too, and a tile of their values.
+    pub const Room = struct { page: usize, all: usize };
 };
 /// Where an attempt ran out of memory. It says how far the attempt came, for
 /// the message, and not how much the query needs: nobody knows what the next

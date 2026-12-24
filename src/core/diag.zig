@@ -210,6 +210,10 @@ pub const MemoryStop = struct {
     row_groups: ?struct { done: u64, of: u64 } = null,
     /// It copies row groups of a remote file as they are, and holds each of them whole.
     whole: bool = false,
+    page: ?Page = null,
+
+    /// The page of a column that there was no room for, and a limit that has room for a page of each column as well.
+    pub const Page = struct { column: Text, size: usize, enough: usize };
 
     /// Two or three lines, those after the first indented as a frontend indents that one.
     pub fn format(self: MemoryStop, w: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -222,6 +226,13 @@ pub const MemoryStop = struct {
         };
         try w.print(".\n  It held {f} and requested another {f}.", .{ Size{ .bytes = self.held }, Size{ .bytes = self.requested } });
         if (self.whole) try w.writeAll("\n  A remote row group that is copied as it is has to fit whole. Raise --max-memory.");
+        if (self.page) |page| {
+            const mb = 1 << 20;
+            const enough = page.enough / mb + @intFromBool(page.enough % mb > 0);
+            const size: Size = .{ .bytes = page.size };
+            try w.print("\n  Column {s} has a page of {f}, which has to fit whole.", .{ page.column.get(), size });
+            try w.print(" Raise --max-memory to about {d}MB.", .{enough});
+        }
     }
 
     /// Rounded down, so that what was held never looks like more than the limit.
@@ -261,6 +272,15 @@ test "the message of a memory limit says what is known and leaves out the rest" 
             .{ .limit = 40 * mb, .held = mb, .requested = 128 * mb, .doing = "reading", .row_groups = .{ .done = 2, .of = 3 }, .whole = true },
             "This attempt hit the 40 MiB limit while reading, after 2 of 3 row groups.\n  It held 1 MiB and requested another 128 MiB.\n" ++
                 "  A remote row group that is copied as it is has to fit whole. Raise --max-memory.",
+        },
+        .{
+            .{ .limit = 40 * mb, .held = 25 * mb, .requested = 24 * mb, .doing = "reading", .page = .{
+                .column = .of("s2"),
+                .size = 24 * mb,
+                .enough = 90 * mb + 1,
+            } },
+            "This attempt hit the 40 MiB limit while reading.\n  It held 25 MiB and requested another 24 MiB.\n" ++
+                "  Column s2 has a page of 24 MiB, which has to fit whole. Raise --max-memory to about 91MB.",
         },
         .{
             .{ .limit = 10 * mb + 111 * 1024, .held = 0, .requested = std.math.maxInt(usize) },

@@ -348,7 +348,65 @@ test "spine limits: a refusal says what the query was doing, and after how many 
         try t.expectEqualStrings(doing, said.doing);
         try t.expectEqual(rows_in_all / rows_per_group, said.row_groups.?.of);
         try t.expect(said.row_groups.?.done > 0);
+        try t.expectEqual(null, said.page);
     };
+}
+
+test "spine limits: a page that doesn't fit is named, with a limit that has room for it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // Each text is a page. They hardly take any room in the file, so all of it is for unpacking them.
+    const mb = 1 << 20;
+    const texts = try a.alloc(c.Text, 3);
+    for (texts, 'x'..) |*text, char| {
+        const bytes = try a.alloc(u8, 4 * mb);
+        @memset(bytes, @intCast(char));
+        text.* = bytes;
+    }
+    // A row group for each row, and one for all.
+    for ([_]usize{ 1, 3 }) |rows| {
+        const out = try parquet.ParquetSink.init(a, &.{
+            .{ .name = "id", .meaning = .{ .int = .{} } },
+            .{ .name = "first", .meaning = .text },
+            .{ .name = "second", .meaning = .text },
+        }, null);
+        defer out.deinit();
+        out.options.cuts.rows = rows;
+        const to = out.sink();
+        for (0..3) |i| try to.write(to.ctx, .{ .tile = .{ .len = 1, .columns = &.{
+            .{ .data = .{ .int = &.{@intCast(i)} } },
+            .{ .data = .{ .bytes = texts[i..][0..1] } },
+            .{ .data = .{ .bytes = texts[i..][0..1] } },
+        } } });
+        try to.commit(to.ctx);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "long.parquet", .data = out.committed });
+        const path = try std.fs.path.join(a, &.{ tmp.path, "long.parquet" });
+        const sql = try std.fmt.allocPrint(a, "SELECT id, length(first) + length(second) AS n FROM '{s}'", .{path});
+        const want = try answer(a, sql, .{ .workers = 1, .memory = 1 << 30 });
+        for ([_]usize{ 3, 6 }, [_][]const u8{ "first", "second" }) |limit, column| for ([_]usize{ 1, 8 }) |workers| {
+            // Of three rows the copies of the first column are too much already, and no page is.
+            if (rows == 3 and limit == 6) continue;
+            errdefer std.debug.print("{d} in a row group, {d} workers, {d} MiB\n", .{ rows, workers, limit });
+            var settings: Settings = .{ .workers = workers, .memory = limit * mb, .all_workers = true };
+            var diag: Diag = .{};
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, settings, null, &diag);
+            defer q.deinit();
+            var text: std.Io.Writer.Allocating = .init(a);
+            var sink: jsonl.Sink = .init(q.schema(), &text.writer, null);
+            try t.expectError(error.ExceededMemoryBudget, q.run(t.allocator, sink.sink()));
+            const page = diag.detail.memory.page orelse return error.NoPage;
+            try t.expectEqualStrings(column, page.column.get());
+            try t.expectEqual(4, page.size / mb);
+            // A page of each, and copies of the texts in both columns.
+            try t.expectEqual(limit + 8 + 8 * rows, page.enough / mb);
+            settings.memory = page.enough;
+            try t.expectEqualStrings(want, try answer(a, sql, settings));
+        };
+    }
 }
 
 test "spine limits: a query succeeds from one limit on, the same for any number of workers" {

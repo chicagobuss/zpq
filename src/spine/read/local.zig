@@ -391,15 +391,21 @@ const Local = struct {
     /// Make several pieces of large row groups, if only a few are left to read. What is wrong with one is left to whoever
     /// reads it.
     fn divide(r: *Local, brief: std.mem.Allocator) error{OutOfMemory}!void {
-        // Of a few rows that have been found already there is little to read.
-        for (r.cuts) |cut| if (cut == .positions) return;
+        // Rows that have been found already: then the work is in their pages alone.
+        const wanted: ?[]const i64 = for (r.cuts) |cut| {
+            if (cut == .positions) break cut.positions;
+        } else null;
         const a = r.arena.allocator();
         var group_arena: Arena = .init(brief);
         defer group_arena.deinit();
+        var kept: Arena = .init(brief);
+        defer kept.deinit();
+        const some = try kept.allocator().alloc(?split.Some, if (wanted == null) 0 else r.pieces.len);
+        @memset(some, null);
         const each = split.least(blk: {
             var left: usize = 0;
             var all: u64 = 0;
-            for (r.pieces) |*p| {
+            for (r.pieces, 0..) |*p, nth| {
                 if (p.csv != null) return;
                 if (p.nothing) continue;
                 left += 1;
@@ -408,7 +414,12 @@ const Local = struct {
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory;
-                all +|= split.work(g, r.plan);
+                if (wanted) |rows| {
+                    const first = p.first orelse return;
+                    const own = segments.theirs(rows, first, g.segment.rows);
+                    some[nth] = try split.Some.of(kept.allocator(), g, p.file.backing.slice(), mappedOf(p), r.plan, own, first);
+                    if (some[nth]) |one| all +|= one.work();
+                } else all +|= split.work(g, r.plan);
             }
             if (all == 0) return;
             break :blk all;
@@ -416,14 +427,15 @@ const Local = struct {
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;
         for (r.pieces, 0..) |*p, nth| {
-            const starts: []const usize = if (p.nothing or !isLarge(p)) &.{} else starts: {
+            const starts: []const usize = if (p.nothing or !isLarge(p)) &.{} else if (wanted != null)
+                if (some[nth]) |one| try one.starts(a, each) else &.{}
+            else starts: {
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p) catch |err|
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
                 // Whoever has all of it looks for a NaN once.
                 if (nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
-                const mapped = if (p.file.backing == .mapped) p.file.backing.mapped else null;
-                break :starts try split.starts(a, brief, g, p.file.backing.slice(), mapped, r.plan, each);
+                break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each);
             };
             const found: ?*std.atomic.Value(Piece.Found) = if (starts.len == 0) null else try a.create(std.atomic.Value(Piece.Found));
             if (found) |own| own.* = .init(.nothing_yet);
@@ -443,6 +455,9 @@ const Local = struct {
         counts.add(.divided);
         r.pieces = pieces.items;
         r.groups_before = before.items;
+    }
+    fn mappedOf(p: *const Piece) ?fs.Mapped {
+        return if (p.file.backing == .mapped) p.file.backing.mapped else null;
     }
     /// Whether the row group has rows enough for two pieces. This takes none of its columns' entries.
     fn isLarge(p: *const Piece) bool {

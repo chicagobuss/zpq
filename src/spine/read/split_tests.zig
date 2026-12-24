@@ -264,7 +264,8 @@ test "spine read: parts of row groups keep count of the row groups, and of their
         parts = n;
         try t.expect(std.sort.isSorted(u64, r.groups_before, {}, std.sort.asc(u64)));
     }
-    // Whoever asks for a few rows by their positions gets those, and nothing is divided for them.
+    // Whoever asks for a few rows by their positions gets those. Only the pages that have one are work, and with so few of
+    // them nothing is divided.
     const some = [_]i64{ 5000, 154_999, 155_149, 155_150, 260_001, 355_349 };
     const ids = [_]i64{ 5000, 154_999, 1149, 200_000, 304_851, 400_199 };
     const found: C.Cut = .{ .positions = &some };
@@ -292,6 +293,7 @@ test "spine read: a late column of a divided row group is read from the row that
     try folder.init();
     defer folder.deinit();
     const a = folder.arena.allocator();
+    var both: usize = 0;
     // The WHERE leaves out the first row group of either file.
     try (try File.init(a, 0, &.{ 3000, 150_000 })).write(a, folder.tmp.dir, "a.parquet");
     try (try File.init(a, 1000, &.{ 100, 150_000 })).write(a, folder.tmp.dir, "b.parquet");
@@ -301,6 +303,9 @@ test "spine read: a late column of a divided row group is read from the row that
         "SELECT s, d FROM $ WHERE id > 1200 ORDER BY 0 - id LIMIT 12",
         "SELECT s FROM $ WHERE id >= 152000 AND k + 1 > 20 ORDER BY k * 2 DESC, id DESC LIMIT 40",
         "SELECT id, s, d FROM $ WHERE id > 151000 ORDER BY k + 1 NULLS FIRST LIMIT 25",
+        // Rows from everywhere: with `k`, which has one large page, that isn't divided, and without it is.
+        "SELECT * FROM $ WHERE id >= 3000 ORDER BY id * 7919 % 100003, id LIMIT 3000",
+        "SELECT id, s FROM $ WHERE id >= 3000 ORDER BY id * 7919 % 100003, id LIMIT 3000",
     }) |words| {
         const sql = try folder.with(words, "*.parquet");
         // Read at once, and then late without being divided.
@@ -312,15 +317,17 @@ test "spine read: a late column of a divided row group is read from the row that
         try t.expectEqualStrings(right.text, want.text);
         for ([_]usize{ 1, 3, 8 }) |workers| {
             errdefer std.debug.print("{s}, {d} workers\n", .{ words, workers });
-            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small / 4);
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small / 8);
             try t.expectEqual(null, got.failed);
-            // The first read alone.
+            // The first read, and the late one if its rows are worth it.
             try t.expect(got.late);
-            try t.expectEqual(1, got.divided);
+            try t.expect(got.divided == 1 or got.divided == 2);
+            both += @intFromBool(got.divided == 2);
             try t.expectEqualStrings(want.text, got.text);
             try t.expectEqual(want.said, got.said);
         }
     }
+    try t.expect(both > 0);
 }
 
 test "spine read: a divided row group gives the same answers" {

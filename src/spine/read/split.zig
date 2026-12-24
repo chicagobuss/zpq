@@ -152,7 +152,123 @@ fn walk(chunk: []const u8, rows: usize, again: []u64, all: bool) !void {
     for (again) |*one| one.* +|= dictionary;
 }
 
+/// What there is to do in a row group of which only some rows are wanted, and those are known. Only the pages that have
+/// one are unpacked.
+pub const Some = struct {
+    /// The bytes of the pages whose first wanted row is behind each multiple of `grid`, up to the next one.
+    begun: []u64,
+    /// The bytes that are unpacked again to begin there: of the pages with wanted rows on both sides.
+    again: []u64,
+
+    /// `places` are theirs, ascending, `before` rows more in each. Null if a page header can't be read:
+    /// what is the matter with it is said by whoever gets there. `a` is for both lists.
+    pub fn of(
+        a: A,
+        g: parquet.RowGroup,
+        bytes: []const u8,
+        mapped: ?Mapped,
+        plan: C.ReadPlan,
+        places: []const i64,
+        before: i64,
+    ) error{OutOfMemory}!?Some {
+        const n = most(g.segment.rows);
+        const s: Some = .{ .begun = try a.alloc(u64, n), .again = try a.alloc(u64, n) };
+        @memset(s.begun, 0);
+        @memset(s.again, 0);
+        for (0..plan.columns.len) |i| {
+            const span = (g.chunk(plan, i, bytes.len) catch return null) orelse continue;
+            const there = !(testing and absent) and
+                (mapped == null or Coming.here(mapped.?, span.start, span.start + span.len));
+            s.add(bytes[span.start..][0..span.len], g.segment.rows, places, before, there) catch return null;
+        }
+        return s;
+    }
+
+    /// The same as `walk`, for the pages of the wanted rows.
+    fn add(s: Some, chunk: []const u8, rows: usize, places: []const i64, before: i64, all: bool) !void {
+        var rest = chunk;
+        var row: usize = 0;
+        var next: usize = 0;
+        var dictionary: u64 = 0;
+        var like: ?Page = null;
+        while (next < places.len) {
+            const page = like orelse try Page.read(rest);
+            if (like == null) {
+                if (page.size > rest.len) return error.BadPageHeader;
+                rest = rest[page.size..];
+                if (page.dictionary) {
+                    dictionary = page.unpacked;
+                    continue;
+                }
+                if (page.rows > rows - row) return error.BadPageHeader;
+                if (!all and page.rows > 0) like = page;
+            }
+            row += page.rows;
+            const first = next;
+            while (next < places.len and places[next] - before < row) next += 1;
+            if (next > first) s.between(places[first] - before, places[next - 1] - before, page.unpacked);
+        }
+        if (dictionary > 0) s.between(places[0] - before, places[places.len - 1] - before, dictionary);
+    }
+
+    /// So many bytes are for the wanted rows from `first` to `last`.
+    fn between(s: Some, first: i64, last: i64, bytes: u64) void {
+        const from = @as(usize, @intCast(first)) / grid;
+        s.begun[from] +|= bytes;
+        for (s.again[from + 1 .. @as(usize, @intCast(last)) / grid + 1]) |*one| one.* +|= bytes;
+    }
+
+    pub fn work(s: Some) u64 {
+        var n: u64 = 0;
+        for (s.begun) |one| n +|= one;
+        return n;
+    }
+
+    /// See `split.starts`.
+    pub fn starts(s: Some, a: A, each: u64) error{OutOfMemory}![]const usize {
+        var out: std.ArrayList(usize) = .empty;
+        var left = s.work();
+        var own: u64 = 0;
+        // What this part has to unpack again.
+        var twice: u64 = 0;
+        for (s.begun, s.again, 0..) |begun, again, i| {
+            const enough_here = own +| twice >= @max(each, share *| twice);
+            if (i > 0 and enough_here and left +| again >= @max(each, share *| again)) {
+                try out.append(a, i * grid);
+                own = 0;
+                twice = again;
+            }
+            own +|= begun;
+            left -= begun;
+        }
+        return out.items;
+    }
+};
+
 const t = std.testing;
+
+test "spine read: a row group with some wanted rows is divided where the work for them is" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Nothing in the first half, then the same for each multiple.
+    var begun: [8]u64 = .{ 0, 0, 0, 0, 10, 10, 10, 10 };
+    var again: [8]u64 = @splat(0);
+    const s: Some = .{ .begun = &begun, .again = &again };
+    try t.expectEqual(40, s.work());
+    try t.expectEqualSlices(usize, &.{ 5 * grid, 6 * grid, 7 * grid }, try s.starts(a, 10));
+    try t.expectEqualSlices(usize, &.{6 * grid}, try s.starts(a, 20));
+    try t.expectEqualSlices(usize, &.{}, try s.starts(a, 21));
+    // To begin at the sixth costs too much again, so the part before it goes on.
+    again[6] = 8;
+    try t.expectEqualSlices(usize, &.{ 5 * grid, 7 * grid }, try s.starts(a, 10));
+    // A page of 10 bytes whose rows reach from the first place to the third.
+    begun = @splat(0);
+    again = @splat(0);
+    s.between(5, 2 * grid, 10);
+    try t.expectEqualSlices(u64, &.{ 10, 0, 0, 0, 0, 0, 0, 0 }, &begun);
+    try t.expectEqualSlices(u64, &.{ 0, 10, 10, 0, 0, 0, 0, 0 }, &again);
+}
 
 fn sizesOf(rows: usize, all: u64) Size {
     return .{ .rows = rows, .work = all };

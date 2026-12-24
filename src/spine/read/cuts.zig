@@ -99,7 +99,7 @@ pub fn count(footer_says: Verdict, by_bloom: bool, lent: C.Lent, id: usize) void
 }
 
 /// Those of the ascending `all` that `n` rows from position `first` on have.
-fn theirs(all: []const i64, first: i64, n: usize) []const i64 {
+pub fn theirs(all: []const i64, first: i64, n: usize) []const i64 {
     const sides = struct {
         fn before(at: i64, one: i64) std.math.Order {
             return std.math.order(at, one);

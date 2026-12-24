@@ -1215,7 +1215,7 @@ const Binder = struct {
                 var on: Nodes = .empty;
                 if (j.on_expr != null) try b.conjuncts(j.on_expr, &on);
                 if (is_right) return b.rightJoin(left, right, on.items);
-                return b.join(kind, left, right, on.items, &.{});
+                return b.join(kind, left, right, on.items, null, &.{});
             },
             lp.LP_COMPOUND_SELECT => return b.rename(try b.setOp(node), ""),
             else => return b.unsupported("What stands in FROM"),
@@ -1322,7 +1322,7 @@ const Binder = struct {
             try on.append(b.arena, try b.slotsEqual(l_slot, left.columns.len + r_slot));
             try right_hidden.append(b.arena, r_slot);
         }
-        return b.join(kind, left, right, on.items, right_hidden.items);
+        return b.join(kind, left, right, on.items, null, right_hidden.items);
     }
 
     /// `left = right`, two columns of one input.
@@ -1438,7 +1438,7 @@ const Binder = struct {
                 if (cand.where_idx) |wi| used_where[wi] = true;
                 try step_on.append(b.arena, cand.node);
             }
-            current = try b.join(.inner, current, factors[step_i], step_on.items, &.{});
+            current = try b.join(.inner, current, factors[step_i], step_on.items, null, &.{});
         }
         return current;
     }
@@ -1567,7 +1567,7 @@ const Binder = struct {
     /// That preserves B's row order (then A within B) independent of file sizes and worker count, keeps B-only ON
     /// predicates in residual while pushing A-only ON predicates below A, and marks A's output columns nullable.
     fn rightJoin(b: *Binder, left: Table, right_: Table, on: []const *Node) !Table {
-        const swapped = try b.join(.left, right_, left, on, &.{});
+        const swapped = try b.join(.left, right_, left, on, null, &.{});
         const lw = left.columns.len;
         const rw = right_.columns.len;
         const swapped_fields = b.schemaOf(swapped.relation);
@@ -1592,7 +1592,15 @@ const Binder = struct {
 
     /// `on` may read both sides. An equality of one side with the other is a key. A condition on one side alone
     /// filters that side first, unless it is the side whose rows stay without a match. The rest is tested on each pair.
-    fn join(b: *Binder, kind: c.Join.Kind, left: Table, right_: Table, on: []const *Node, right_hidden: []const usize) !Table {
+    fn join(
+        b: *Binder,
+        kind: c.Join.Kind,
+        left: Table,
+        right_: Table,
+        on: []const *Node,
+        last: ?*Node,
+        right_hidden: []const usize,
+    ) !Table {
         var l = left.relation;
         var r = right_.relation;
         const width = left.columns.len;
@@ -1620,6 +1628,10 @@ const Binder = struct {
                     residual = try tree.both(b.programs.parse, residual, node);
                 },
             }
+        }
+        if (last) |node| {
+            try b.resolveInner(node, pair, width);
+            residual = try tree.both(b.programs.parse, residual, node);
         }
         const rest: ?c.ProgramId = if (residual) |node|
             b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields()) catch |err|
@@ -1882,7 +1894,7 @@ const Binder = struct {
                     else => return b.unsupported("An expression in the SELECT list of EXISTS"),
                 }
             }
-            return (try b.join(if (negated) .anti else .semi, table, right, on.items, &.{})).relation;
+            return (try b.join(if (negated) .anti else .semi, table, right, on.items, null, &.{})).relation;
         }
         if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) {
             const none_of = negated != (inner.u.in.is_not != 0);
@@ -1940,7 +1952,7 @@ const Binder = struct {
 
     /// `x IN (SELECT y ...)` where the subquery reads the row that `x` is of. In a WHERE that is EXISTS with `x = y` as
     /// one more condition. If no `y` equals `x`, IN is false or NULL, and the row is dropped either way. With NOT IN it
-    /// would matter which.
+    /// would matter which. A `y` that can fail is worked out only for rows that the subquery's WHERE leaves.
     fn amongAsked(b: *Binder, table: Table, node: *Node, none_of: bool) !c.RelationId {
         const asked: *Node = node.u.in.select;
         const y = (if (none_of) null else try b.onlyValue(asked)) orelse {
@@ -1954,8 +1966,18 @@ const Binder = struct {
         equal.u = .{ .binary = .{ .op = lp.LP_OP_EQ, .left = x, .right = y, .escape = null } };
         var on: Nodes = .empty;
         const right = try b.fromAsked(asked.u.select, &on);
-        try on.append(b.arena, equal);
-        return (try b.join(.semi, table, right, on.items, &.{})).relation;
+        const last = if (try b.canFail(table, right, y)) equal else null;
+        if (last == null) try on.append(b.arena, equal);
+        return (try b.join(.semi, table, right, on.items, last, &.{})).relation;
+    }
+
+    /// Whether `node`, which stands in a subquery over `right`, can fail on a row of that beside one of `left`.
+    fn canFail(b: *Binder, left: Table, right: Table, node: *Node) !bool {
+        const names = try std.mem.concat(b.arena, Name, &.{ left.columns, right.columns });
+        const fields = try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(left.relation), b.schemaOf(right.relation) });
+        const own = try tree.clone(b.programs.parse, node);
+        try b.resolveInner(own, names, left.columns.len);
+        return b.programs.canFail(try b.programs.valueWithScalars(fields, own, try b.slots(own), try b.scalarFields()));
     }
 
     /// What a subquery has of each row of its tables that its WHERE leaves. Null if it is more than that, or not one value.

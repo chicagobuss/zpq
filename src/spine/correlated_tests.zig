@@ -70,6 +70,23 @@ test "correlated subquery: IN keeps a row if its own rows have the value" {
     try expectLeft("o.k IN (SELECT s.k FROM $s WHERE s.v > o.v) AND o.k IN (SELECT s.k FROM $s WHERE s.v = 20)", &.{5});
 }
 
+test "correlated subquery: the value of an IN is worked out only for rows that its WHERE leaves" {
+    // Two rows of `o` and `s` have the same `v`, 10. One of `s` has 100, and one of `o` has 5.
+    try expectLeft("o.k IN (SELECT 180 // (100 - s.v) FROM $s WHERE s.v = o.v)", &.{10});
+    try expectLeft("o.k IN (SELECT 10 // (o.v - 5) FROM $s WHERE s.v = o.v)", &.{10});
+    try expectLeft("o.k IN (SELECT 20 // (s.v - o.v) FROM $s WHERE s.k = o.k AND s.v <> o.v)", &.{ 5, 30 });
+    // Without an equality all pairs are looked at.
+    try expectLeft("o.k IN (SELECT 60 // (100 - s.v) FROM $s WHERE s.v > o.v AND s.v < o.v + 60)", &.{5});
+    for ([_][]const u8{
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT 180 // (10 - s.v) FROM $s WHERE s.v = o.v)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT 180 // (o.v - 10) FROM $s WHERE s.v = o.v)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT 60 // (100 - s.v) FROM $s WHERE s.v > o.v)",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        try files.expectFailure(&.{ o, s }, sql, error.DivisionByZero);
+    }
+}
+
 test "subquery in IN: its value needs no name" {
     try expectLeft("o.k IN (SELECT s.k - 1 FROM $s)", &.{5});
     try expectLeft("o.k IN (SELECT CASE WHEN s.v > 15 THEN 3 ELSE 1 END FROM $s)", &.{ 5, 9 });

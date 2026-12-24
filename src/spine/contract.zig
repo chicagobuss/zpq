@@ -866,6 +866,9 @@ pub const Join = struct {
     /// The query is put together as if no two rows of the right side had the same keys. If two have, that is no proof of
     /// anything, and `Bound.root` has to be made instead.
     once: bool = false,
+    /// In the form for rows that something fails on: this join has more keys in the query, and here pairs are tested with
+    /// them. The usual form doesn't look for these keys in the footers, so this one mustn't either.
+    had_more_keys: bool = false,
     /// The right side's keys are some that an earlier read has found in this very column of the left side, as with
     /// `Cut.column.seen`.
     again: bool = false,

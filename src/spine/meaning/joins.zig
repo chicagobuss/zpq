@@ -39,11 +39,7 @@ pub const Without = struct { one_form: bool = false, largest_read: bool = false 
 
 pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
     const needs_pairs = needsPairs(programs, bound);
-    // No other form would lead there without having the same say from the footers.
-    var out = try quickest(arena, programs, bound, if (!needs_pairs) without else .{
-        .one_form = true,
-        .largest_read = without.largest_read,
-    });
+    var out = try quickest(arena, programs, bound, without, needs_pairs);
     if (!needs_pairs) return out;
     const form: Form = .{ .largest_read = without.largest_read, .on_pairs = true };
     const other = (try arranged(arena, programs, bound, form)).?;
@@ -74,19 +70,20 @@ fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
     return key_fails and n > 1 or asks_before and (key_fails or residual_fails);
 }
 
-/// Without the form for keys that fail.
-fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
+/// Without the form for keys that fail. If there will be one, the usual form is `needed` in any case: the quicker one may
+/// not go by the same footers.
+fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without, needed: bool) !c.Bound {
     const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read });
     const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
     if (without.one_form) return usual;
     const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
     const quicker = try bind.narrowed(arena, programs, other.bound);
-    if (!other.rests_on_proof and usual.scalars.len == 0) return quicker;
+    if (!other.rests_on_proof and !needed and usual.scalars.len == 0) return quicker;
     const added = try beside(arena, usual, quicker);
     var both = usual;
     both.relations = added.relations;
     // Without a proof there is no need of the usual form, but for its subqueries.
-    if (other.rests_on_proof) both.quicker = added.root else both.root = added.root;
+    if (other.rests_on_proof or needed) both.quicker = added.root else both.root = added.root;
     return both;
 }
 
@@ -363,6 +360,7 @@ const Orderer = struct {
         }
         out.left_keys = left_keys;
         out.right_keys = right_keys;
+        out.had_more_keys = join.left_keys.len > left_keys.len;
         out.residual = other.residual;
         return out;
     }

@@ -9,6 +9,7 @@
 const std = @import("std");
 const c = @import("contract.zig");
 const enough = @import("meaning/enough.zig");
+const trust = @import("trust.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
 pub const Settings = struct {
@@ -131,7 +132,8 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
     // the others lead to it then. Whether memory has run out before that is a matter of who was first, so the last of
     // them lead to it for that too. A quick way that goes by what the footers say of the keys couldn't once rows are
-    // out, so none is tried beside this.
+    // out, so none is tried beside this. And both forms have to leave out the same because of a footer. Mostly they do.
+    // Where they wouldn't, they are planned without all that one of them could leave out and the other couldn't.
     const usual: Way = .{ .root = bound.root };
     var quick: std.ArrayList(Way) = .empty;
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
@@ -171,24 +173,20 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     }
     try quick.append(arena, usual);
     try spare.append(arena, usual);
-    var ways: std.ArrayList(Way) = .empty;
-    var attempts: std.ArrayList(c.Attempt) = .empty;
-    try p.appendWays(settings, quick.items, spare.items, &ways, &attempts);
-    const usually = ways.items.len;
-    if (bound.on_pairs) |form| {
-        const way: []const Way = &.{.{ .root = form.root }};
-        p.scalars = form.scalars;
-        try p.appendWays(settings, way, way, &ways, &attempts);
-        for (attempts.items[usually..]) |*one| {
-            one.on_pairs = true;
-            try p.markDrops(one);
-        }
+    var planned = try p.planned(settings, quick.items, spare.items);
+    if (!try planned.sameTrust(arena)) {
+        p.strict = true;
+        const usual_at = @intFromBool(quick.items[0].root != bound.root);
+        planned = try p.planned(settings, quick.items[usual_at..], spare.items[usual_at..]);
+        if (std.debug.runtime_safety) std.debug.assert(try planned.sameTrust(arena));
     }
-    for (attempts.items, ways.items, 0..) |*one, way, i| {
+    const ways = planned.ways.items;
+    const usually = planned.usually;
+    for (planned.attempts.items, ways, 0..) |*one, way, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
         const next = i + 1;
-        const len = if (i < usually) usually else ways.items.len;
-        const last = ways.items[len - 1];
+        const len = if (i < usually) usually else ways.len;
+        const last = ways[len - 1];
         if (way.top != null or way.root != last.root) try edges.append(arena, .{
             .reason = .proof,
             .target = next,
@@ -197,16 +195,16 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where
         // a best-first read stops is no exception: the steps settle its visits in order.
         const same = for (next..len) |other| {
-            if (attempts.items[other].budget.fixed and way.leadsTo(ways.items[other], last)) break other;
+            if (planned.attempts.items[other].budget.fixed and way.leadsTo(ways[other], last)) break other;
         } else len;
         if (counts and next < same) try edges.append(arena, .{ .reason = .capacity, .target = next });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
-        if (usually < ways.items.len and i < usually) {
+        if (usually < ways.len and i < usually) {
             const goes_on = !way.asksFooters();
             const to_others = for (edges.items) |edge| {
                 if (edge.reason == .capacity) break true;
             } else false;
-            if (!to_others) for (usually..ways.items.len) |other| if (attempts.items[other].budget.fixed) {
+            if (!to_others) for (usually..ways.len) |other| if (planned.attempts.items[other].budget.fixed) {
                 try edges.append(arena, .{ .reason = .capacity, .target = other, .same_rows = goes_on });
                 break;
             };
@@ -214,9 +212,27 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         }
         one.edges = edges.items;
     }
-    if (std.debug.runtime_safety) @import("plan_check.zig").check(attempts.items, programs);
-    return .{ .bound = bound, .attempts = attempts.items };
+    if (std.debug.runtime_safety) @import("plan_check.zig").check(planned.attempts.items, programs);
+    return .{ .bound = bound, .attempts = planned.attempts.items };
 }
+
+/// An attempt for each way. The first `usually` ones answer the query as it stands, the others its form on pairs.
+const Planned = struct {
+    ways: std.ArrayList(Way) = .empty,
+    attempts: std.ArrayList(c.Attempt) = .empty,
+    usually: usize = 0,
+
+    /// Whether both forms leave out the same because of a footer. One attempt of each with free sizes stands for all of
+    /// it: neither workers nor sizes have a say in that.
+    fn sameTrust(all: *const Planned, arena: std.mem.Allocator) !bool {
+        if (all.usually == all.attempts.items.len) return true;
+        const on_pairs = all.attempts.items[all.usually];
+        return for (all.ways.items[0..all.usually], all.attempts.items[0..all.usually]) |way, one| {
+            // Those that look for some groups first read more, and what they hand out goes by the same.
+            if (way.top == null and !one.budget.fixed and !try trust.same(arena, one, on_pairs)) break false;
+        } else true;
+    }
+};
 
 /// One way to answer: from which relation, and whether only some of its groups are made.
 const Way = struct {
@@ -290,11 +306,30 @@ const Planner = struct {
     sealed: []?c.StepId = &.{},
     /// By relation: whether each that reads it reads the files again, and nothing is held.
     again: []bool,
+    /// A join leaves nothing of what comes after it to the footers, nor do its keys. So two forms of a query that don't
+    /// do the same in the same join still leave out the same.
+    strict: bool = false,
     /// By relation, if it is a join: the step that holds its right side.
     held: []?c.StepId = &.{},
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
+
+    fn planned(p: *Planner, settings: Settings, quick: []const Way, spare: []const Way) !Planned {
+        var all: Planned = .{};
+        p.scalars = p.bound.scalars;
+        try p.appendWays(settings, quick, spare, &all.ways, &all.attempts);
+        all.usually = all.ways.items.len;
+        const form = p.bound.on_pairs orelse return all;
+        const way: []const Way = &.{.{ .root = form.root }};
+        p.scalars = form.scalars;
+        try p.appendWays(settings, way, way, &all.ways, &all.attempts);
+        for (all.attempts.items[all.usually..]) |*one| {
+            one.on_pairs = true;
+            try p.markDrops(one);
+        }
+        return all;
+    }
 
     /// An attempt for each of the ways, the last of which is the usual one: as quick as it can be, and with fixed sizes
     /// if there can be too little memory. Then the usual one once more that reads again, if there is anything to.
@@ -540,12 +575,18 @@ const Planner = struct {
                 const held = f.probe.held();
                 for (from) |*one| {
                     const asks = try p.step(f.id, &.{held}, .{ .probe = f.probe });
-                    const early = !p.scan_all and !p.canHaveFailed(one.*) and p.bound.on_pairs == null;
-                    if (early and (f.join.kind == .inner or f.join.kind == .semi) and f.join.left_keys.len == 1) {
+                    const early = !p.scan_all and !p.canHaveFailed(one.*);
+                    const drops = f.join.kind == .inner or f.join.kind == .semi;
+                    const narrows = drops and f.join.left_keys.len == 1 and !f.join.had_more_keys and !p.strict;
+                    if (early and narrows) {
                         const key = p.programs.of(f.join.left_keys[0]);
                         if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held, f.join.again);
                     }
-                    if (early and f.probe.does == .keep)
+                    // That a held key has failed is for the join to say, if there is a form for that.
+                    const says_failed = p.bound.on_pairs != null and for (f.join.right_keys) |key| {
+                        if (p.programs.canFail(key)) break true;
+                    } else false;
+                    if (early and !says_failed and f.probe.does == .keep)
                         try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks);
                     if (f.join.left_keys.len == 1) try p.looksUp(one.*, relation.inputs[0], f.join.left_keys[0]);
                     try one.steps.append(p.arena, asks);
@@ -1943,13 +1984,10 @@ const Planner = struct {
 
     /// Whether one of the steps so far can fail on a row. What a read leaves out never comes to them, so nothing that
     /// comes after them may make it leave out more.
-    ///
-    /// Where there is a form for that, a join is always one: the two forms don't do the same in the same step, but have
-    /// to leave out the same, or they'd have other rows if a footer isn't true.
     fn canHaveFailed(p: *const Planner, one: Draft) bool {
         for (one.steps.items) |before| {
             const op = p.stepAt(before).op;
-            if (p.canFail(op) or p.bound.on_pairs != null and isOfJoin(op)) return true;
+            if (p.canFail(op) or p.strict and isOfJoin(op)) return true;
         }
         return false;
     }

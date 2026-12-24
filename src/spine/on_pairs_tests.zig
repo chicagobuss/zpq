@@ -188,6 +188,8 @@ test "on pairs: a row that nobody is compared with is no error, whatever the wor
         .{ .needs_pairs, "SELECT a.id, d.x, b.x AS y FROM $a JOIN $d ON a.id = d.id LEFT JOIN $b " ++
             "ON b.id = a.id AND " ++ same },
         .{ .needs_pairs, "SELECT a.id FROM $a WHERE EXISTS (SELECT 1 FROM $b WHERE a.id = b.id AND " ++ same ++ ")" },
+        // Here the held side has the bad rows, and the reader of the other one could ask for the keys.
+        .{ .needs_pairs, "SELECT b.id FROM $b WHERE EXISTS (SELECT 1 FROM $a WHERE a.id = b.id AND " ++ same ++ ")" },
         .{ .needs_pairs, "SELECT a.id FROM $a WHERE NOT EXISTS (SELECT 1 FROM $b " ++
             "WHERE a.id = b.id AND int(a.s AS INT) + 1 = b.x)" },
         // What can't fail is asked first, wherever it stands.
@@ -367,6 +369,9 @@ test "on pairs: what fails outside of a join is no reason to go there, and fails
         // `e` is empty, but what a subquery asks for itself has to be asked.
         .{ "SELECT q.id FROM (SELECT id, n FROM $a WHERE 1 // (id - 1010) < 9) q " ++
             "JOIN $e ON q.id = e.id AND q.n + 1 = e.n + 1", error.DivisionByZero },
+        // The same where the read can't ask it.
+        .{ "SELECT q.id FROM (SELECT id, n FROM (SELECT id, n, id + 1 AS m FROM $a) WHERE 1 // (m - 1011) < 9) q " ++
+            "JOIN $e ON q.id = e.id AND q.n + 1 = e.n + 1", error.DivisionByZero },
         // Where the equalities are keys, the rest is only asked about pairs that have them all.
         .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND 1 // (a.id - 11) < b.g + 9 AND a.n + 1 = b.n + 2", null },
         .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 2 " ++
@@ -527,8 +532,9 @@ test "on pairs: made-up joins end the same way for every output, and both forms 
                 var q: query.Query = undefined;
                 try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
                 defer q.deinit();
-                const believed = try last_rows_tests.trusted(x.a, q.plan.attempts[0]);
-                for (q.plan.attempts) |one| if (one.on_pairs) {
+                // Without a limit and with one worker the usual form is the last before this one.
+                for (q.plan.attempts, 0..) |one, i| if (one.on_pairs) {
+                    const believed = try last_rows_tests.trusted(x.a, q.plan.attempts[i - 1]);
                     try t.expectEqualStrings(believed, try last_rows_tests.trusted(x.a, one));
                     with_form += 1;
                     break;

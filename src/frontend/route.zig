@@ -29,7 +29,6 @@ pub const default: Engine = .spine;
 pub const Gap = enum {
     fanout_command,
     fan_out,
-    aggregate_to_file,
     stage_timestamps,
     parquet_output,
 
@@ -38,7 +37,6 @@ pub const Gap = enum {
         return switch (gap) {
             .fanout_command => "The command fanout",
             .fan_out => "A request with a plan or row_groups, or for a part of an aggregate",
-            .aggregate_to_file => "An aggregate with output_url",
             .stage_timestamps => "The option stage-timestamps",
             .parquet_output => "Parquet output",
         };
@@ -202,7 +200,7 @@ test "a query with an exception in it goes to today's engine whole" {
     }) |sql| {
         try expect(.{ .choice = today("median") }, exceptions, .empty, sql);
         // An option that is no exception refuses it all the same.
-        try expect(.{ .refused = .aggregate_to_file }, exceptions, .initOne(.aggregate_to_file), sql);
+        try expect(.{ .refused = .fan_out }, exceptions, .initOne(.fan_out), sql);
     }
     try expect(.{ .choice = spine }, exceptions, .empty, nothing);
     try expect(.{ .choice = spine }, exceptions, .empty, "SELECT var_samp(x) AS v FROM 't'");

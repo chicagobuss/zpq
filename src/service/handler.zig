@@ -240,6 +240,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             return std.fmt.allocPrint(allocator, "{{\"error\":\"bad_json\",\"reason\":\"{s}\"}}", .{@errorName(err)});
         };
         defer req.deinit();
+        if (misplaced(&req, columns != null)) |it| return rejectResponse(allocator, "bad_request", it.reason, "field", it.field);
         if (req.operation == .capabilities)
             return std.json.Stringify.valueAlloc(allocator, .{
                 .structured_plan_versions = request.plan_versions,
@@ -343,7 +344,8 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
 
         var profiler: ?*zpq.profile.Profiler = null;
         defer if (profiler) |p| p.destroy();
-        if (req.profile and zpq.profile.enabled) {
+        // Whoever takes columns gets the rows by another way, and there is no answer to put a profile into.
+        if (req.profile and zpq.profile.enabled and columns == null) {
             var meta = zpq.profile.Meta.discover(env);
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
@@ -422,8 +424,17 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .column_types = settled_types,
         };
         qa.profiler = profiler;
+        var trace: ?TraceTarget = if (req.profile_url) |url| .{ .url = url } else null;
+        if (trace) |*to| {
+            const files = filesNamed(plan_storage.allocator(), &req, if (decoded_plan) |*plan| plan else null) catch |err|
+                return budgetRefusal(allocator, &plan_storage.charged, err);
+            to.keepOff(allocator, env, files) catch |err| return refusedTrace(allocator, err);
+            // The new engine says so itself, once it knows the files behind a text or a pattern. Today's doesn't.
+            to.apart = runs_on == .today and req.sql == null and for (files) |file| {
+                if (std.mem.indexOfScalar(u8, file, '*') != null) break false;
+            } else true;
+        }
         qa.columnar_sink = if (columns) |taker| taker.today else null;
-        if (columns != null and qa.output != null) return rejectResponse(allocator, "bad_request", "ArrowOutputUrlConflict", "field", "output_url");
 
         // An answer returned inline is built whole, beside the query. On Lambda it can be no larger than the 6 MB a
         // response may be (a larger one was posted and refused, with no reason given). Elsewhere the floor of 1 GiB
@@ -481,22 +492,20 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 return budgetRefusal(allocator, &plan_storage.charged, err);
             const response = try runAggregate(io, allocator, env, pool, partial.args, result_cap, partial.members);
             const prof = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, prof, req.profile_url, budget, response);
+            return attachProfile(io, allocator, env, pool, prof, trace, budget, result_cap, response);
         }
         // A request that asks for nothing is the same to both engines: it ends at the bottom.
         if (runs_on == .spine and runs) {
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
-            const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged);
+            const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged, if (trace) |*to| to else null);
             whole.end(.query, zpq.profile.args(.{}));
-            // Whoever takes columns gets the rows by another way, and the response only says whether that went well.
-            if (columns != null) return response;
             const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
         if (req.sql) |sql| {
             const response = try runSql(io, allocator, env, pool, qa, sql, result_cap);
             const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
 
         // or group-by wins, then write, then the legacy single-file diagnostics.
@@ -513,17 +522,17 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             qa.plan_source = engine.meaning_plan.source(&parsed);
             const response = try runAggregate(io, allocator, env, pool, qa, result_cap, null);
             const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
         if (qa.kind() != .rows) {
             const response = try runAggregate(io, allocator, env, pool, qa, result_cap, null);
             const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
         if (qa.output != null) {
             const response = try runWrite(io, allocator, env, pool, qa, staged);
             const p = profiler orelse return response;
-            return attachProfile(io, allocator, env, pool, p, req.profile_url, budget, response);
+            return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
         if (columns != null) {
             var registry = persistentPoolAdapter(pool);
@@ -603,6 +612,7 @@ fn runSpine(
     result_cap: ResultCap,
     columns: ?Columns,
     staged: ?*zpq.output_publication.OutputPublication,
+    trace: ?*TraceTarget,
 ) ![]u8 {
     if (comptime !has_spine) unreachable else {
         const answers = @import("answer.zig");
@@ -622,6 +632,7 @@ fn runSpine(
             .trust_stats = options.trust_stats,
             .admit = spineAdmission(pool, env, options.max_memory),
             .profiler = options.profiler,
+            .trace = trace,
             .diag = &diag,
         };
         const grouped = req.aggregate != null or req.group_by != null;
@@ -650,9 +661,45 @@ fn runSpine(
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
+            if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
             return explained(allocator, err, &diag);
         });
     }
+}
+
+/// Where the trace of a query is to go. An upload replaces what is there, so none begins before it's known that the query
+/// neither reads nor writes that object.
+pub const TraceTarget = struct {
+    url: []const u8,
+    apart: bool = false,
+
+    /// `error.ProfileUrlConflict` if one of `files` is the trace's object, however either is spelled.
+    pub fn keepOff(to: *const TraceTarget, gpa: std.mem.Allocator, env: std.process.Environ, files: []const []const u8) !void {
+        zpq.io.same_object.checkNotInput(gpa, env, to.url, files) catch |err|
+            return if (err == error.InputOutputSame) error.ProfileUrlConflict else err;
+    }
+};
+
+fn refusedTrace(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
+    if (err != error.ProfileUrlConflict) return err;
+    return rejectResponse(allocator, "bad_request", "ProfileUrlConflict", "field", "profile_url");
+}
+
+/// The files that a request names beside an SQL text: its inputs, a pattern as it stands, its joins' tables and its output.
+fn filesNamed(arena: std.mem.Allocator, req: *const request.Request, plan: ?*const engine.fanout_plan.Query) ![]const []const u8 {
+    var files: std.ArrayList([]const u8) = .empty;
+    try files.appendSlice(arena, req.inputs);
+    if (req.output_url) |output| try files.append(arena, output);
+    const joined = if (plan) |p| p.join else if (req.join) |value| try engine.fanout_plan.decodeJoin(arena, value) else null;
+    if (joined) |join| try addTables(arena, &files, join);
+    return files.items;
+}
+
+/// The files of a join, or of a table that is joined to others itself.
+fn addTables(arena: std.mem.Allocator, files: *std.ArrayList([]const u8), joined: anytype) !void {
+    if (@hasField(@TypeOf(joined), "build")) try addTables(arena, files, joined.build) else try files.append(arena, joined.path);
+    for (joined.semis) |semi| try addTables(arena, files, semi.build);
+    for (joined.dims) |dim| try addTables(arena, files, dim.build);
 }
 
 /// A request without SQL, in the words of the command line's flags.
@@ -734,6 +781,25 @@ fn engineFor(
     }
 }
 
+/// Which requests write: rows go to `output_url`, and the trace of a query to `profile_url`. Any other request with one of
+/// them is refused by name before anything is opened, so nobody gets an answer without the file, or a file and an error.
+/// (`sql` and what a coordinator sends have their own fields, and `Request.parse` lets no `output_url` stand beside them.)
+fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []const u8, field: []const u8 } {
+    const folds = req.aggregate != null or req.group_by != null or req.plan != null;
+    if (req.output_url != null) {
+        if (columns) return .{ .reason = "ArrowOutputUrlConflict", .field = "output_url" };
+        if (folds or req.operation != .query) return .{ .reason = "AggregateOutputUrlConflict", .field = "output_url" };
+    }
+    if (req.profile_url != null) {
+        if (!zpq.profile.enabled) return .{ .reason = "ProfileNotCompiledIn", .field = "profile_url" };
+        if (columns) return .{ .reason = "ArrowProfileUrlConflict", .field = "profile_url" };
+        const profiled = req.operation.isPartial() or
+            req.operation == .query and (folds or req.sql != null or req.output_url != null);
+        if (!profiled) return .{ .reason = "NothingToProfile", .field = "profile_url" };
+    }
+    return null;
+}
+
 /// What a request asks for beside its query that not every engine can do.
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
     // What a coordinator sends is one thing with whatever comes along with it.
@@ -741,8 +807,6 @@ fn gapsOf(req: *const request.Request) zpq.route.Gaps {
     return .init(.{
         // Fan-out too, by somebody who splits a query themselves.
         .fan_out = req.row_groups != null,
-        // Its answer would have to go into the response and into the file.
-        .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null),
     });
 }
 
@@ -1158,62 +1222,74 @@ const MAX_PROFILE_QUERY: usize = 4096;
 /// uploaded there and reported as `"profile_trace"`. The summary is bounded (see `profile_summary.writeJson`), a few KB
 /// against Lambda's 6 MB response limit; the trace, which grows with the query, never rides in the response and is
 /// capped at `profile.traceBytesFor(budget)`. Profiling never fails the query: whatever goes wrong here is reported
-/// in the response, or at worst the answer goes back without its profile. Consumes `response`.
+/// in the response, or at worst the answer goes back without its profile. That is also what happens if the two don't fit
+/// under `cap` together: `"profile_omitted":true` then says so, if at least that fits. Consumes `response`.
 fn attachProfile(
     io: std.Io,
     allocator: std.mem.Allocator,
     env: std.process.Environ,
     pool: *PersistentPool,
     p: *zpq.profile.Profiler,
-    profile_url: ?[]const u8,
+    trace: ?TraceTarget,
     budget: usize,
+    cap: ResultCap,
     response: []u8,
 ) []u8 {
     p.finish();
     const body = std.mem.trimEnd(u8, response, " \r\n\t");
     if (body.len == 0 or body[body.len - 1] != '}') return response;
 
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
-    writeProfiled(io, allocator, env, pool, p, profile_url, budget, body, &aw.writer) catch return response;
-    const out = aw.toOwnedSlice() catch return response;
+    const longer = writeProfiled(io, allocator, env, pool, p, trace, budget, cap, body) catch return response;
     allocator.free(response);
-    return out;
+    return longer;
 }
 
+/// `error.TooLarge` if nothing about a profile fits under `cap`.
 fn writeProfiled(
     io: std.Io,
     allocator: std.mem.Allocator,
     env: std.process.Environ,
     pool: *PersistentPool,
     p: *zpq.profile.Profiler,
-    profile_url: ?[]const u8,
+    trace: ?TraceTarget,
     budget: usize,
+    cap: ResultCap,
     body: []const u8,
-    w: *std.Io.Writer,
-) !void {
-    try w.writeAll(body[0 .. body.len - 1]);
-    try w.writeAll(",\"profile\":");
-    {
-        // Into a buffer of its own, so a failure part way leaves no half-written member behind.
-        var sw: std.Io.Writer.Allocating = .init(allocator);
-        defer sw.deinit();
-        if (summaryJson(allocator, p, &sw.writer)) {
-            try w.writeAll(sw.written());
-        } else |err| {
-            try w.print("{{\"error\":\"{s}\"}}", .{@errorName(err)});
-        }
-    }
-    if (profile_url) |url_str| {
+) ![]u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each into a buffer of its own, so a failure part way leaves no half-written member behind.
+    var profile: std.Io.Writer.Allocating = .init(arena);
+    try profile.writer.writeAll(",\"profile\":");
+    const head = profile.written().len;
+    summaryJson(allocator, p, &profile.writer) catch |err| {
+        profile.shrinkRetainingCapacity(head);
+        try profile.writer.print("{{\"error\":\"{s}\"}}", .{@errorName(err)});
+    };
+    const omitted = ",\"profile_omitted\":true";
+    var traced: std.Io.Writer.Allocating = .init(arena);
+    if (trace) |to| {
+        const w = &traced.writer;
         try w.writeAll(",\"profile_trace\":{\"url\":");
-        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(url_str));
-        if (uploadTrace(io, allocator, env, pool, p, url_str, zpq.profile.traceBytesFor(budget))) |st| {
+        try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(to.url));
+        const most = comptime std.fmt.count(",\"bytes\":{d},\"omitted_events\":{d}}}", .{ std.math.maxInt(u64), std.math.maxInt(u64) });
+        // No upload without room to tell of it.
+        if (body.len + omitted.len + traced.written().len + most > cap.bytes) {
+            traced.clearRetainingCapacity();
+        } else if (uploadTrace(io, allocator, env, pool, p, to, zpq.profile.traceBytesFor(budget))) |st| {
             try w.print(",\"bytes\":{d},\"omitted_events\":{d}}}", .{ st.bytes, st.omitted });
         } else |err| {
             try w.print(",\"error\":\"{s}\"}}", .{@errorName(err)});
         }
     }
-    try w.writeByte('}');
+    for ([_][2][]const u8{
+        .{ profile.written(), traced.written() },
+        .{ omitted, traced.written() },
+        .{ omitted, "" },
+    }) |more| if (body.len + more[0].len + more[1].len <= cap.bytes)
+        return std.mem.concat(allocator, u8, &.{ body[0 .. body.len - 1], more[0], more[1], "}" });
+    return error.TooLarge;
 }
 
 fn summaryJson(allocator: std.mem.Allocator, p: *zpq.profile.Profiler, w: *std.Io.Writer) !void {
@@ -1221,17 +1297,19 @@ fn summaryJson(allocator: std.mem.Allocator, p: *zpq.profile.Profiler, w: *std.I
     try zpq.profile_summary.writeJson(summary, p, w);
 }
 
-/// PUT the Chrome trace, cut at `max_bytes`, to `url_str` over the warm pool.
+/// PUT the Chrome trace, cut at `max_bytes`, to its target over the warm pool.
 fn uploadTrace(
     io: std.Io,
     allocator: std.mem.Allocator,
     env: std.process.Environ,
     pool: *PersistentPool,
     p: *zpq.profile.Profiler,
-    url_str: []const u8,
+    to: TraceTarget,
     max_bytes: usize,
 ) !zpq.profile.TraceStats {
-    const url = s3.Url.parse(url_str) catch return error.BadProfileUrl;
+    const url = s3.Url.parse(to.url) catch return error.BadProfileUrl;
+    // The query failed before all its files were known, so this could be one of them.
+    if (!to.apart) return error.InputsUnknown;
     var trace: std.Io.Writer.Allocating = .init(allocator);
     defer trace.deinit();
     const st = try p.writeTraceCapped(allocator, &trace.writer, max_bytes);

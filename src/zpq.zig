@@ -149,6 +149,7 @@ pub const io = struct {
     pub const fake_s3 = if (@import("builtin").is_test) @import("io/fake_s3.zig") else struct {};
     pub const http = @import("io/http.zig");
     pub const s3 = @import("io/s3.zig");
+    pub const same_object = @import("io/same_object.zig");
     pub const pool = @import("io/pool.zig");
     pub const invoke = @import("io/invoke.zig");
     pub const coalescer = @import("io/coalescer.zig");

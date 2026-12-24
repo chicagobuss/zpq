@@ -26,6 +26,8 @@ pub const Setting = struct {
     admit: spine.Admit,
     /// What records the query, if the request asks for that. Its own memory isn't part of `memory`.
     profiler: ?*zpq.profile.Profiler,
+    /// Where the trace of that goes, if anywhere.
+    trace: ?*handler.TraceTarget,
     diag: *Diag,
 };
 
@@ -54,6 +56,13 @@ const Running = struct {
             .admit = setting.admit,
             .timed = true,
         }, &r.transport, setting.diag, setting.profiler);
+        errdefer r.q.deinit();
+        const trace = setting.trace orelse return;
+        // Now every pattern and every table in the text has its files, and none of their rows has been read.
+        var files = try spine.output_file.inputPaths(setting.gpa, r.q.bound.sources);
+        defer files.deinit(setting.gpa);
+        try trace.keepOff(setting.gpa, setting.env, files.items);
+        trace.apart = true;
     }
 
     /// The query's rows into `sink`, recorded if the request asks for that.

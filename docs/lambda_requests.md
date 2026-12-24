@@ -17,7 +17,7 @@ the engine of zpq 0.6. Where that makes a difference, it says so below.
 | `aggregate` | string | As `--aggregate`. |
 | `group_by` | string | As `--group-by`. |
 | `column_order` | string | As `--column-order`. |
-| `output_url` | string | Write the result here, as `-o`. |
+| `output_url` | string | Write the rows here, as `-o`. Not with `aggregate`, `group_by` or `plan`: `bad_request`/`AggregateOutputUrlConflict`. |
 | `output_codec` | string | `snappy`, `zstd`, `gzip`, `lz4`/`lz4_raw` or `uncompressed`, in upper or lower case; anything else is `bad_json`/`BadOutputCodec`. Absent: as `-o` without `--codec`. |
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
@@ -27,7 +27,7 @@ the engine of zpq 0.6. Where that makes a difference, it says so below.
 | `plan_version`, `plan` | integer (`1` or `2`), object | Structured aggregate plan sent by a coordinator after `prepare_aggregate`; version 2 encodes expressions and predicates as a flat node list (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `column_types` | array of `{"column":0,"element":"..."}` | With `plan` only: the types the preparation settled on for the columns, by leaf index, that the query's files store as unlike types, each as a Parquet `SchemaElement` in base64. A worker reads its own files' columns as these and answers `"column_types_settled":true`. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
-| `profile_url` | string | Also upload the full profile trace to this S3 URL, as `--profile`. Implies `profile`. |
+| `profile_url` | string | Also upload the full profile trace to this S3 URL, as `--profile`. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request that runs no query can't have it (`NothingToProfile`). |
 | `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on S3 output. |
 | `bloom_filters_enabled` | bool | Automatic dictionary filters, on by default; `false` disables creation. Explicit `bloom_filters` still apply. |
 | `bloom_filters` | array of strings | As `--bloom-filter`, one `"col"` or `"col:fpp"` per entry; only with `output_url`. |
@@ -38,8 +38,8 @@ the engine of zpq 0.6. Where that makes a difference, it says so below.
 A `columns` entry is one name, commas included; entries are trimmed, and empty entries or an empty array mean no
 projection. Every field may be `null`, which means absent. Unknown fields are ignored; the parser skips them
 without building them, so they cost no memory. With `aggregate` or `group_by` the response is the aggregate JSON;
-otherwise with `output_url` it is the write summary. The two together are refused: an aggregate's answer goes into the
-response only. A request with neither gets the older single-file diagnostic answer for its first input.
+otherwise with `output_url` it is the write summary. The two together are refused before anything is opened: an
+aggregate's answer goes into the response only. A request with neither gets the older single-file diagnostic answer for its first input.
 
 ### Splitting a file across workers
 
@@ -170,9 +170,12 @@ Azure. [profiling.md](profiling.md) has the whole list.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
 the Chrome trace to `U` with one PUT over the invocation's connection pool, or `{"url": U, "error": E}` when the upload
-failed (`E` is `BadProfileUrl` for a URL that is not `s3://bucket/key`). The trace is cut at 1/16 of the memory budget
+failed (`E` is `BadProfileUrl` for a URL that is not `s3://bucket/key`). Nothing is uploaded, and `E` is `InputsUnknown`,
+if the query fails before all of its files are known, since `U` could be one of them. The trace is cut at 1/16 of the memory budget
 (1 to 256 MiB); `K` counts the events left out. A failed upload does not fail the query, and neither does a summary that
-cannot be made: `profile` is then `{"error": E}`. The trace holds the full `s3://` path of every input, the column names
+cannot be made: `profile` is then `{"error": E}`. If the answer has no room for the summary under `max_result_bytes`, or
+under the 6 MB of a Lambda response, it comes without: `"profile_omitted": true` says so. A trace is only uploaded if
+there is room for `profile_trace`. The trace holds the full `s3://` path of every input, the column names
 and the request body; see [What a profile contains](profiling.md#what-a-profile-contains).
 
 Profiling a request costs its own time (a few hundred microseconds to start the RSS sampler and summarize, and the

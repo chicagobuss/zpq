@@ -239,7 +239,8 @@ Outside the ceiling altogether:
   memory use) while a query reads them, as page cache the kernel can reclaim.
 - an answer returned in the response (SQL rows, GROUP BY rows), built once, at most the request's
   `max_result_bytes` bytes: by default the larger of the query's budget and 1 GiB, so a budget sized for the scan
-  does not refuse an answer the host can take. Past it the response is
+  does not refuse an answer the host can take. A profile that doesn't fit beside the answer is left out
+  (`"profile_omitted":true`). Past it the response is
   `{"error":"result_too_large","reason":"ResultTooLarge","max_result_bytes":N,"hint":...}`: raise
   `max_result_bytes`, or write the answer to `output_url`.
 
@@ -349,8 +350,8 @@ directory is also synced after the atomic rename on POSIX systems.
 
 `zpq_run_arrow(ctx, request, len, &stream, &error)` selects a columnar answer instead of JSON. It is an additive
 symbol in `LIBZPQ_1`; ABI version 1's existing functions and status codes retain their meanings. The request uses
-the existing SQL or structured `inputs`/`columns`/`select`/`filter`/`aggregate`/`group_by` fields. `output_url` conflicts
-with Arrow. The engine's projection, predicates, ordering, limits, and aggregate implementations are shared with
+the existing SQL or structured `inputs`/`columns`/`select`/`filter`/`aggregate`/`group_by` fields. `output_url` and
+`profile_url` conflict with Arrow (`ArrowOutputUrlConflict`, `ArrowProfileUrlConflict`), and `profile` has no effect. The engine's projection, predicates, ordering, limits, and aggregate implementations are shared with
 the JSON path. Neither Arrow C++ nor Arrow Java is linked into libzpq.
 
 The public header contains the canonical [Arrow C Data](https://arrow.apache.org/docs/format/CDataInterface.html)

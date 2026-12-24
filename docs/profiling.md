@@ -192,7 +192,8 @@ Add `"profile": true` to the request: the response gains a `"profile"` member wi
 large the query (column names are cut to 128 bytes, the query to 512). Add `"profile_url": "s3://bucket/key.json"` to
 also upload the full trace there (it implies `profile`); the response then carries
 `"profile_trace": {"url": ..., "bytes": N}`, or `{"url": ..., "error": ...}` if the upload failed, which does not fail
-the query. See [lambda_requests.md](lambda_requests.md).
+the query. The trace replaces what is at that address, so an input or `output_url` there is refused
+(`ProfileUrlConflict`). An answer that would get too long with its summary has `"profile_omitted": true` instead. See [lambda_requests.md](lambda_requests.md).
 
 ## What a profile contains
 

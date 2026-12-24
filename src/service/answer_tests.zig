@@ -62,19 +62,8 @@ test "what the new engine can't do of a request is refused by name" {
     const a = arena.allocator();
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    for ([_][2][]const u8{
-        .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\\nUnsupportedQuery\"}" },
-    }) |case| {
-        const got = try ask(a, &pool, "ZPQ_ENGINE=spine", case[0]);
-        try t.expectStringStartsWith(got, "{\"error\":\"engine\",\"reason\":\"UnsupportedQuery\"");
-        errdefer std.debug.print("{s}\n", .{got});
-        try t.expect(std.mem.indexOf(u8, got, case[1]) != null);
-    }
-    // Fan-out goes to today's engine, which would answer and write no file.
-    const sliced = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"row_groups\":[[0,1]],\"aggregate\":\"count(*) AS n\"";
-    try t.expect(std.mem.indexOf(u8, try service.handle(t.io, a, .empty, sliced ++ "}", &pool, null), "\"agg\":{\"n\":3}") != null);
-    const to_file = sliced ++ ",\"output_url\":\"no-such-dir/b.parquet\"}";
-    try t.expect(std.mem.indexOf(u8, try service.handle(t.io, a, .empty, to_file, &pool, null), "An aggregate with output_url can't be run here yet") != null);
+    const to_file = "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}";
+    try t.expectEqualStrings("{\"error\":\"bad_request\",\"reason\":\"AggregateOutputUrlConflict\",\"field\":\"output_url\"}", try service.handle(t.io, a, .empty, to_file, &pool, null));
     const part = "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"a\"],\"aggregate\":\"count(*) AS n\"}}";
     try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "for a part of an aggregate can't") != null);
     const unknown = try ask(a, &pool, "ZPQ_ENGINE=other", "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}");
@@ -807,6 +796,16 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
         );
         try t.expect(std.mem.indexOf(u8, same, "\"reason\":\"InputOutputSame\"") != null);
 
+        const traced = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"inputs\":[\"https://testacct.blob.core.windows.net/ctr/i%6e.parquet?" ++ sas ++ "\"],\"aggregate\":\"count(*) AS n\",\"profile_url\":\"az://ctr/in.parquet?" ++ sas ++ "\"}",
+            &pool,
+            null,
+        );
+        if (zpq.profile.enabled) try t.expectEqualStrings("{\"error\":\"bad_request\",\"reason\":\"ProfileUrlConflict\",\"field\":\"profile_url\"}", traced);
+
         const blobs_before = fake.blobs.items.len;
         fake.fail_next_status = 403;
         fake.fail_next_code = "AuthorizationFailure";
@@ -822,5 +821,194 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
         try t.expect(std.mem.indexOf(u8, failed, "\"error\":") != null);
         try t.expect(std.mem.indexOf(u8, failed, "SVCSASMARKER") == null);
         try t.expectEqual(blobs_before, fake.blobs.items.len);
+    }
+}
+
+test "the trace of a request never replaces what the query reads or writes" {
+    if (!zpq.profile.enabled) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
+    const released: std.process.Environ = .{ .block = .{ .slice = r.env[1..] } };
+
+    const conflict = "{\"error\":\"bad_request\",\"reason\":\"ProfileUrlConflict\",\"field\":\"profile_url\"";
+    const unknown = "\"profile_trace\":{\"url\":\"s3://bkt/in.parquet\",\"error\":\"InputsUnknown\"}";
+    const uploaded = "\"profile_trace\":{\"url\":\"s3://bkt/trace.json\",\"bytes\":";
+    const one = "\"inputs\":[\"s3://bkt/in.parquet\"],";
+    const some = "\"inputs\":[\"s3://bkt/i*.parquet\"],";
+    const count = "\"aggregate\":\"count(*) AS n\",";
+    const over = "\"profile_url\":\"s3://bkt/in.parquet\"}";
+    const beside = "\"profile_url\":\"s3://bkt/trace.json\"}";
+    const joined = "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"s3://bkt/one.parquet\"],\"row_groups\":[[0,1,1]]," ++
+        "\"aggregate\":\"count(*) AS n\",\"join\":{\"kind\":\"inner\",\"fk\":\"k\",\"build\":{\"path\":\"s3://bkt/in.parquet\",\"key\":\"id\"}}},";
+    for ([_][2][]const u8{
+        // Named outright, by either way of asking.
+        .{ "{" ++ one ++ count ++ over, conflict },
+        .{ "{" ++ one ++ "\"output_url\":\"s3://bkt/in.parquet\"," ++ over, conflict },
+        .{ "{" ++ one ++ "\"output_url\":\"s3://bkt/out.parquet\",\"profile_url\":\"s3://bkt/out.parquet\"}", conflict },
+        // Known once the query is bound: a text, a table of a subquery, patterns.
+        .{ "{\"sql\":\"SELECT count(*) AS n FROM 's3://bkt/in.parquet'\"," ++ over, conflict },
+        .{ "{\"sql\":\"SELECT count(*) AS n FROM 's3://bkt/one.parquet' WHERE k IN (SELECT id FROM 's3://bkt/in.parquet')\"," ++ over, conflict },
+        .{ "{\"sql\":\"SELECT count(*) AS n FROM 's3://bkt/i*.parquet'\"," ++ over, conflict },
+        .{ "{" ++ some ++ count ++ over, conflict },
+        .{ "{" ++ some ++ "\"output_url\":\"s3://bkt/out.parquet\"," ++ over, conflict },
+        // Failed before that.
+        .{ "{\"sql\":\"SELECT nope FROM 's3://bkt/in.parquet'\"," ++ over, unknown },
+        .{ "{\"sql\":\"SELECT count(*) AS n FROM 's3://bkt/none.parquet' a, 's3://bkt/in.parquet' b\"," ++ over, unknown },
+        .{ "{" ++ some ++ "\"aggregate\":\"sum(nope) AS n\"," ++ over, unknown },
+        // Today's engine: an input, a pattern that it opens by itself, and the table of a join.
+        .{ "{" ++ one ++ "\"row_groups\":[[0,1]]," ++ count ++ over, conflict },
+        .{ "{" ++ some ++ "\"row_groups\":[[0,1]]," ++ count ++ over, unknown },
+        .{ joined ++ over, conflict },
+        // And with a place of its own a trace gets there, also from a query that fails while it runs.
+        .{ "{" ++ one ++ count ++ beside, uploaded },
+        .{ "{" ++ some ++ count ++ beside, uploaded },
+        .{ "{\"sql\":\"SELECT 1 // (id - id) AS x FROM 's3://bkt/in.parquet'\"," ++ beside, uploaded },
+        .{ "{" ++ one ++ "\"row_groups\":[[0,1]]," ++ count ++ beside, uploaded },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try r.server.serveBytes("in.parquet", bytes);
+        const before = try a.dupe(u8, r.server.object("in.parquet").?.etag);
+        const got = try service.handle(t.io, a, released, case[0], &r.pool, null);
+        errdefer std.debug.print("{s}\n", .{got});
+        try t.expect(std.mem.indexOf(u8, got, case[1]) != null);
+        try t.expectEqualStrings(before, r.server.object("in.parquet").?.etag);
+        try t.expect(r.server.object("out.parquet") == null);
+        const trace = r.server.object("trace.json");
+        if (case[1].ptr != uploaded.ptr) {
+            try t.expect(trace == null);
+            continue;
+        }
+        try t.expect(trace.?.len > 0);
+        try r.server.serveBytes("trace.json", "");
+    }
+}
+
+/// The oldest kind of request, as the Lambda has it.
+fn oldest(gpa: std.mem.Allocator, _: std.process.Environ, _: ?[]const u8, _: ?[]const u8, _: []const u8) anyerror![]u8 {
+    return gpa.dupe(u8, "{\"ok\":true}");
+}
+
+test "a request writes the file that it names, or is refused and leaves that alone" {
+    if (!zpq.profile.enabled) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    const released: std.process.Environ = .{ .block = .{ .slice = r.env[1..] } };
+    try r.server.serveBytes("in.parquet", try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited));
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const local = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/there.parquet", .{tmp.sub_path});
+
+    const in = "\"inputs\":[\"s3://bkt/in.parquet\"]";
+    const count = "\"aggregate\":\"count(*) AS n\"";
+    const join = "\"join\":{\"kind\":\"inner\",\"fk\":\"id\",\"build\":{\"path\":\"s3://bkt/in.parquet\",\"key\":\"id\"}}";
+    const prepare = "{\"operation\":\"prepare_aggregate\"," ++ in ++ "," ++ count;
+    // What the preparation of an aligned join gives its worker.
+    const prepared = try service.handle(t.io, a, released, prepare ++ ",\"plan_version\":1,\"workers\":1," ++ join ++ "}", &r.pool, null);
+    errdefer std.debug.print("{s}\n", .{prepared});
+    const selection = (try std.json.parseFromSliceLeaky(std.json.Value, a, prepared, .{})).object.get("selections").?.array.items[0].object;
+    const aligned = try std.mem.concat(a, u8, &.{
+        "{\"operation\":\"partial_aligned_join_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ "," ++ count ++ "," ++ join ++ ",\"row_groups\":",
+        try std.json.Stringify.valueAlloc(a, selection.get("row_groups").?, .{}),
+        ",\"alignment\":",
+        try std.json.Stringify.valueAlloc(a, selection.get("alignment").?, .{}),
+        "}",
+    });
+
+    // Whether each answers as it stands, and which of the two files it writes.
+    const Kind = struct { []const u8, struct { answers: bool = true, rows: bool = false, trace: bool = false } };
+    const marker = "what was there before";
+    for ([_]Kind{
+        .{ "{\"operation\":\"capabilities\"", .{} },
+        .{ "{" ++ in, .{ .rows = true } },
+        .{ "{" ++ in ++ ",\"select\":\"id\",\"filter\":\"id > 2\"", .{ .rows = true } },
+        .{ "{" ++ in ++ ",\"row_groups\":[[0,1]]", .{ .rows = true } },
+        .{ "{" ++ in ++ "," ++ join, .{ .answers = false } },
+        .{ "{\"sql\":\"SELECT id FROM 's3://bkt/in.parquet'\"", .{ .trace = true } },
+        .{ "{" ++ in ++ "," ++ count, .{ .trace = true } },
+        .{ "{" ++ in ++ ",\"group_by\":\"id\"", .{ .trace = true } },
+        .{ "{" ++ in ++ "," ++ count ++ ",\"group_by\":\"id\"", .{ .trace = true } },
+        .{ "{" ++ in ++ "," ++ count ++ ",\"row_groups\":[[0,1]]", .{ .trace = true } },
+        .{ "{" ++ in ++ ",\"plan_version\":1,\"plan\":{\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":{\"column\":\"id\"},\"where\":null,\"alias\":\"_a0\",\"default_name\":null}]}", .{ .trace = true } },
+        .{ "{" ++ in ++ ",\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"col\",\"id\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"alias\":\"_a0\"}]}", .{ .trace = true } },
+        .{ prepare ++ ",\"plan_version\":1", .{} },
+        .{ prepare ++ ",\"plan_version\":2", .{} },
+        .{ prepare ++ ",\"plan_version\":1,\"workers\":1," ++ join, .{} },
+        .{ "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ "," ++ count ++ "}", .{ .trace = true } },
+        .{ "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ ",\"row_groups\":[[0,1]]," ++ count ++ "," ++ join ++ "}", .{ .trace = true } },
+        .{ aligned, .{ .trace = true } },
+    }) |kind| {
+        errdefer std.debug.print("{s}\n", .{kind[0]});
+        const plain = try service.handle(t.io, a, released, try std.mem.concat(a, u8, &.{ kind[0], "}" }), &r.pool, oldest);
+        errdefer std.debug.print("{s}\n", .{plain});
+        try t.expectEqual(kind[1].answers, !std.mem.startsWith(u8, plain, "{\"error\""));
+        for ([_]struct { []const u8, []const u8, bool }{
+            .{ "output_url", local, kind[1].rows },
+            .{ "output_url", "s3://bkt/there.parquet", kind[1].rows },
+            .{ "profile_url", "s3://bkt/there.parquet", kind[1].trace },
+        }) |target| for ([_][]const u8{ "", ",\"max_result_bytes\":10" }) |small| for ([_]bool{ false, true }) |columns| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "there.parquet", .data = marker });
+            try r.server.serveBytes("there.parquet", marker);
+            const before = try a.dupe(u8, r.server.object("there.parquet").?.etag);
+            const body = try std.fmt.allocPrint(a, "{s},\"{s}\":\"{s}\"{s}}}", .{ kind[0], target[0], target[1], small });
+            var taken: Taken = .{ .arena = a };
+            const got = try service.handleWithColumns(t.io, a, released, body, &r.pool, oldest, null, if (columns) taken.columns() else null);
+            errdefer std.debug.print("{s}\n{s}\n", .{ body, got });
+            const answered = !std.mem.startsWith(u8, got, "{\"error\"");
+            if (columns) try t.expect(!answered) else if (small.len == 0) try t.expectEqual(target[2], answered);
+            const after = r.server.object("there.parquet").?;
+            const kept = try tmp.dir.readFileAlloc(t.io, "there.parquet", a, .unlimited);
+            const is_local = target[1].ptr == local.ptr;
+            try t.expectEqual(!(answered and is_local), std.mem.eql(u8, marker, kept));
+            try t.expectEqual(!(answered and !is_local), std.mem.eql(u8, before, after.etag));
+        };
+    }
+}
+
+test "an answer is never longer with its profile than the request allows" {
+    if (!zpq.profile.enabled) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    const released: std.process.Environ = .{ .block = .{ .slice = r.env[1..] } };
+    try r.server.serveBytes("in.parquet", try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited));
+
+    const in = "{\"inputs\":[\"s3://bkt/in.parquet\"],";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ in ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"id\",\"profile\":true", null },
+        .{ in ++ "\"aggregate\":\"count(*) AS n\",\"profile_url\":\"s3://bkt/trace.json\"", "trace.json" },
+        .{ in ++ "\"output_url\":\"s3://bkt/out.parquet\",\"profile\":true", "out.parquet" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        // The whole profile, only that there is one, the bare answer, and no answer.
+        var seen: [4]u32 = @splat(0);
+        var cap: usize = 200;
+        while (cap <= 6000) : (cap += if (cap < 2000) 20 else 200) {
+            if (case[1]) |name| try r.server.serveBytes(name, "before");
+            const body = try std.fmt.allocPrint(a, "{s},\"max_result_bytes\":{d}}}", .{ case[0], cap });
+            const got = try service.handle(t.io, a, released, body, &r.pool, null);
+            errdefer std.debug.print("{d}: {s}\n", .{ cap, got });
+            const answer = (try std.json.parseFromSliceLeaky(std.json.Value, a, got, .{})).object;
+            const answered = answer.get("error") == null;
+            if (answered) try t.expect(got.len <= cap) else try t.expectEqualStrings("result_too_large", answer.get("error").?.string);
+            const which: usize = if (!answered) 3 else if (answer.get("profile") != null) 0 else if (answer.get("profile_omitted") != null) 1 else 2;
+            seen[which] += 1;
+            const name = case[1] orelse continue;
+            const replaced = r.server.object(name).?.len != "before".len;
+            try t.expectEqual(if (std.mem.eql(u8, name, "trace.json")) answer.get("profile_trace") != null else answered, replaced);
+        }
+        errdefer std.debug.print("{any}\n", .{seen});
+        for (seen) |n| try t.expect(n > 0);
     }
 }

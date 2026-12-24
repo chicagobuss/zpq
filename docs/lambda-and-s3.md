@@ -22,18 +22,37 @@ response format in [`docs/lambda_requests.md`](lambda_requests.md).
 
 ## Fanning one query out: `zpq fanout`
 
-The native Zig coordinator splits explicit inputs into contiguous fractional row-group runs, invokes workers in
-parallel and merges their partial states. It makes no footer or capability call before scattering explicit inputs.
-Optional `--counts` hints affect balancing, never coverage. Glob inputs first negotiate structured plan versions
-(`structured_plan_versions: [1, 2]`) and prepare the inputs through a worker.
+Use `--sql` for a grouped query or an aggregate over the whole input. The coordinator splits the driving
+table into contiguous runs of row groups. Workers apply filters and compute unfinished groups. The coordinator
+combines equal keys, then runs the rest of the query, including HAVING, expressions over aggregates, windows
+over the grouped result, ORDER BY and LIMIT. A small table used by a subquery below the grouping is read by
+each worker. SQL answers are an array in `agg`, including when the array contains just one row.
 
-The coordinator and its workers run on the engine of zpq 0.6, whatever other queries run on.
+```sh
+zpq fanout --function zpq-worker:7 --sql "
+  SELECT l_shipmode, sum(l_quantity) AS units, count(*) AS shipments
+  FROM 's3://bucket/lineitem/*.parquet'
+  WHERE l_shipdate < DATE '1998-09-01'
+  GROUP BY l_shipmode HAVING count(*) > 1000
+  ORDER BY units DESC, l_shipmode LIMIT 3"
+```
+
+The aggregate flags below use the same protocol. A request with a JSON `join` uses the original
+[aligned or replicated join protocol](#aligned-and-replicated-joins). The request form determines
+the protocol before any worker runs. A query that cannot be split fails with `CannotSplit`.
+
+Named inputs go straight to workers unless the SQL needs a join. Optional `--counts` hints affect
+balancing only. For SQL joins a worker chooses the largest table that can be split while preserving the
+row order of a single process. For a glob or a SQL join,
+one worker first expands the names, reads the footers and reports row group counts, column sizes,
+file versions and the common schema. The coordinator binds the query against those schemas before
+issuing the shares.
 
 Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, and
 files that store a column as two types), it knows the bytes of the columns the query reads: one worker for each 128 MiB,
 or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no sizes, and takes
 8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. A
-join runs on 32.
+JSON join runs on 32.
 
 `--concurrency` (128) is how many workers run at once. It also bounds the choice, but not below 32: with
 `--concurrency 10` a large query still uses 32 workers, ten at a time. Where the account or the function has fewer free
@@ -53,17 +72,34 @@ Lambda Invoke path; a URL with a path uses that path verbatim. Local endpoint re
 uses the same HTTP/TLS pool and SigV4 signer as S3; function ARNs and qualifiers are preserved. AWS mode requires
 `--region` or `AWS_REGION` / `AWS_DEFAULT_REGION` and execution-role credentials in the environment.
 
-COUNT, SUM, MIN, MAX and AVG merge with or without GROUP BY. AVG stays sum/count until finalization; DECIMAL averages
-carry their input DECIMAL types in `avg_decimal` and finalize as one DECIMAL. Numeric sums
-use checked decimal arithmetic and refuse overflow. Worker responses must carry `partial_version: 2` (and `avg_decimal`
-on `prepare_aggregate`) and agree on schema, plan and merge metadata; a coordinator refuses older `partial_version: 1`
-workers (`UnsupportedPartialVersion`), so upgrade coordinators and workers together.
-Files that store a column as two types give it the one type that holds both, as a query without fan-out does: the
-coordinator has one worker read every footer first (it does so for a glob anyway) and sends the types to the others.
-ORDER BY and LIMIT apply after merging, with NULLs last. Holistic aggregates and expressions over aggregates are
-refused by workers before input I/O. A failed worker never yields a partial answer.
+Use the same build for the coordinator and all workers. The coordinator checks the program revision,
+query, grouping, share and file versions. It emits an answer only after every share has arrived and
+passed those checks. A worker can send up to 6 MiB including the JSON envelope. The coordinator buffers
+up to four reply bodies at a time. Decoding, the merged groups and the rest of the query share
+three quarters of the Lambda function's memory, or 384 MiB for a 512 MiB function. The CLI uses
+384 MiB by default. Set `zpq fanout --max-memory SIZE` to change the CLI coordinator's allowance.
+The `max_memory` inside `request` applies to each worker. The original coordinator used for
+JSON joins keeps its fixed 512 MiB limit.
 
-The same `zpq-lambda` binary coordinates events containing `"operation":"fanout"`:
+The summary reports `coordinator_limit_bytes` and the peak charged through the final sort as
+`coordinator_peak_bytes`. Packaging the reply follows. If the coordinator returns
+`ExceededMemoryBudget`, increase its memory. More workers can help when a worker hits
+`AnswerTooLarge`. They cannot reduce the number of distinct keys the coordinator has to keep.
+
+When named files store a column used by the query as different types, the coordinator discards the
+first round, prepares the files together and asks once more with a common schema and pinned versions.
+The summary reports `rounds: 2`, the `prepare_reason` and the time spent in the first round as `discarded_ms`.
+Incompatible types fail as they do in one process. AVG and numeric sums
+keep their unfinished state through the merge so an intermediate total can exceed the final type's range.
+
+For SQL and aggregate flags, `worker_stats` lists the shares that produced the answer.
+`worker_totals` sums their `rows_in` and `row_groups_in` and reports the largest worker
+`total_ms` as `max_total_ms`. Its `pool` sums `get_requests`, `head_requests`, `bytes_fetched`
+and `retries`. These numbers exclude preparation and any discarded round. The coordinator
+itself sends Invoke requests and makes no S3 calls.
+
+The same `zpq-lambda` binary coordinates events containing `"operation":"fanout"`. For SQL, supply
+`{"sql":"SELECT ..."}` as the value of `request`. Here is an example using the aggregate flags.
 
 ```json
 {"operation":"fanout","function":"zpq-worker:7","request":{"inputs":["s3://bucket/data.parquet"],"aggregate":"count(*) AS n"}}
@@ -95,7 +131,7 @@ selections from real footers rather than count hints. Degenerate repeated keys c
 If alignment is unprovable, auto mode falls back to a replicated build. Set `"join_strategy":"aligned"` to require
 alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `AlignedJoinKeyType` or `AlignedJoinNoKeys`.
 Set `"join_strategy":"replicated"` for a known small side, skipping alignment preparation. Queries that prepare
-alignment report `footer_ms:null`; direct replicated and non-join splits retain `footer_ms:0`.
+alignment report `footer_ms:null`. Direct replicated splits report `footer_ms:0`.
 
 The fact inputs must be explicit S3 paths; joins with glob inputs are refused. Every build input must also be S3.
 Inner and left joins require unique build keys; semi joins test membership, and anti joins use `NOT IN` NULL

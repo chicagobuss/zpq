@@ -27,16 +27,16 @@ pub const default: Engine = .spine;
 /// What can be asked for beside the query itself that the new engine can't do yet, or not in full. What it can't do of
 /// a query's own meaning it refuses by name where it finds that out.
 pub const Gap = enum {
-    fanout_command,
-    fan_out,
+    fanout_json_join,
+    legacy_worker,
     stage_timestamps,
     parquet_output,
 
     /// The same words for a flag of the command line and a field of a request.
     pub fn name(gap: Gap) []const u8 {
         return switch (gap) {
-            .fanout_command => "The command fanout",
-            .fan_out => "A request with a plan or row_groups, or for a part of an aggregate",
+            .fanout_json_join => "A JSON join in a fanout request",
+            .legacy_worker => "A request with a plan or row_groups, or for a part of an aggregate",
             .stage_timestamps => "The option stage-timestamps",
             .parquet_output => "Parquet output",
         };
@@ -52,9 +52,9 @@ const Exceptions = struct {
     forms: []const forms.Form = &.{},
 };
 
-/// These are all of them: nothing else gets to today's engine by another way. Both are fan-out: the command, and what its
-/// coordinator asks of its workers. Any other name here has to be an exception that somebody decided on.
-const kept: Exceptions = .{ .gaps = .initMany(&.{ .fanout_command, .fan_out }) };
+/// These are all of them: nothing else gets to today's engine by another way. They cover JSON joins, the original worker
+/// protocol and explicit row group ranges. Any other name here has to be an exception that somebody decided on.
+const kept: Exceptions = .{ .gaps = .initMany(&.{ .fanout_json_join, .legacy_worker }) };
 
 comptime {
     for (kept.forms) |form| if (!form.missing())
@@ -77,6 +77,19 @@ pub fn choose(gpa: std.mem.Allocator, asked: ?Engine, gaps: Gaps, statement: ?St
     // A program built without the SQL parser has only the one engine.
     if (!build_options.enable_sql) return .{ .engine = .today };
     return decide(gpa, asked orelse default, if (asked == null) kept else .{}, gaps, statement, diag);
+}
+
+/// Fan-out has its own request forms. Choose once, before opening a connection.
+pub fn fanout(gpa: std.mem.Allocator, env: std.process.Environ, json_join: bool) !Engine {
+    const asked = try forTests(env);
+    if (!build_options.enable_sql and asked == .spine) return error.UnsupportedQuery;
+    const gaps: Gaps = if (json_join) .initOne(.fanout_json_join) else .empty;
+    return (try choose(gpa, asked, gaps, null, null)).engine;
+}
+
+test "fanout chooses the original protocol only for a JSON join" {
+    try std.testing.expectEqual(Engine.today, try fanout(std.testing.allocator, .empty, true));
+    if (build_options.enable_sql) try std.testing.expectEqual(default, try fanout(std.testing.allocator, .empty, false));
 }
 
 /// A gap that is no exception refuses the query, whatever else it asks for. If there are several, the one that comes
@@ -147,7 +160,7 @@ fn expect(want: union(enum) { choice: Choice, refused: Gap }, exceptions: Except
 test "the new engine runs what it can do, and the rest is refused by name" {
     if (!build_options.enable_sql) return error.SkipZigTest;
     // Another name takes a decision first.
-    try t.expect(kept.gaps.eql(.initMany(&.{ .fanout_command, .fan_out })));
+    try t.expect(kept.gaps.eql(.initMany(&.{ .fanout_json_join, .legacy_worker })));
     try t.expectEqual(0, kept.forms.len);
 
     try expect(.{ .choice = spine }, .{}, .empty, null);
@@ -200,7 +213,7 @@ test "a query with an exception in it goes to today's engine whole" {
     }) |sql| {
         try expect(.{ .choice = today("median") }, exceptions, .empty, sql);
         // An option that is no exception refuses it all the same.
-        try expect(.{ .refused = .fan_out }, exceptions, .initOne(.fan_out), sql);
+        try expect(.{ .refused = .legacy_worker }, exceptions, .initOne(.legacy_worker), sql);
     }
     try expect(.{ .choice = spine }, exceptions, .empty, nothing);
     try expect(.{ .choice = spine }, exceptions, .empty, "SELECT var_samp(x) AS v FROM 't'");

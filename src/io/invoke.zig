@@ -100,6 +100,8 @@ pub const Pool = struct {
     plan_versions: u8 = 0,
     aligned_v1: bool = false,
     changed_input: @import("../core/diag.zig").Text = .{},
+    coordinator_limit: ?usize = null,
+    worker_reason: @import("../core/diag.zig").Text = .{},
     retry_counts: [retry_names.len]std.atomic.Value(u64) = @splat(.init(0)),
     failure_mutex: std.Io.Mutex = .init,
     http_failure: ?HttpFailure = null,
@@ -121,6 +123,8 @@ pub const Pool = struct {
         defer self.failure_mutex.unlock(io);
         self.http_failure = null;
         self.changed_input.len = 0;
+        self.worker_reason.len = 0;
+        self.coordinator_limit = null;
         self.retry_start = 0;
         self.slots = .{};
         for (self.snapshotRetries()) |n| self.retry_start += n;
@@ -133,8 +137,17 @@ pub const Pool = struct {
     pub fn errorMessage(self: *Pool, io: std.Io, err: anyerror, buffer: []u8) []const u8 {
         self.failure_mutex.lockUncancelable(io);
         defer self.failure_mutex.unlock(io);
-        if (err == error.InputChanged and self.changed_input.len > 0)
-            return std.fmt.bufPrint(buffer, "InputChanged: '{s}'", .{@import("../core/remote_url.zig").stripQuery(self.changed_input.get())}) catch @errorName(err);
+        if ((err == error.InputChanged or err == error.SourceChanged) and self.changed_input.len > 0)
+            return std.fmt.bufPrint(buffer, "{s}: '{s}'", .{ @errorName(err), @import("../core/remote_url.zig").stripQuery(self.changed_input.get()) }) catch @errorName(err);
+        if (err == error.ExceededMemoryBudget) if (self.coordinator_limit) |bytes| {
+            return std.fmt.bufPrint(buffer, "ExceededMemoryBudget: the coordinator needs more memory. " ++
+                "Its limit was {d} byte{s} ({d} MiB). Increase the Lambda memory or set --max-memory on the CLI.", .{
+                bytes, if (bytes == 1) "" else "s", bytes >> 20,
+            }) catch @errorName(err);
+        };
+        if ((err == error.CannotSplit or err == error.WorkerRefused or err == error.AnswerTooLarge or
+            err == error.ExceededMemoryBudget) and self.worker_reason.len > 0)
+            return std.fmt.bufPrint(buffer, "{s}: {s}", .{ @errorName(err), self.worker_reason.get() }) catch @errorName(err);
         var total: u64 = 0;
         for (self.snapshotRetries()) |n| total += n;
         const retried = total -| self.retry_start;
@@ -230,6 +243,31 @@ pub const Endpoint = struct {
     }
 };
 
+/// An Invoke owns one buffer slot from its response headers through consumption. The receiver never
+/// needs a second slot to decode or merge. Return failed attempts' storage before any retry waits.
+pub const Reply = struct {
+    io: std.Io,
+    slots: *std.Io.Semaphore,
+    arena: std.heap.ArenaAllocator,
+    held: bool = false,
+
+    pub fn init(io: std.Io, slots: *std.Io.Semaphore, backing: A) Reply {
+        return .{ .io = io, .slots = slots, .arena = .init(backing) };
+    }
+
+    fn acquire(ctx: *anyopaque) void {
+        const r: *Reply = @ptrCast(@alignCast(ctx));
+        r.slots.waitUncancelable(r.io);
+        r.held = true;
+    }
+
+    pub fn release(r: *Reply) void {
+        _ = r.arena.reset(.free_all);
+        if (r.held) r.slots.post(r.io);
+        r.held = false;
+    }
+};
+
 pub const Client = struct {
     io: std.Io,
     env: std.process.Environ,
@@ -272,6 +310,14 @@ pub const Client = struct {
     }
     fn invoke(ctx: *anyopaque, a: A, index: usize, body: []const u8) ![]const u8 {
         const self: *Client = @ptrCast(@alignCast(ctx));
+        return self.request(a, index, body, null);
+    }
+
+    pub fn receive(self: *Client, r: *Reply, index: usize, body: []const u8) ![]const u8 {
+        return self.request(r.arena.allocator(), index, body, r);
+    }
+
+    fn request(self: *Client, a: A, index: usize, body: []const u8, reply: ?*Reply) ![]const u8 {
         if (self.endpoints.len == 0) return error.NoInvokeEndpoints;
         if (body.len > 6 << 20) return error.InvokeRequestTooLarge;
         const endpoint = self.endpoints[index % self.endpoints.len];
@@ -284,9 +330,10 @@ pub const Client = struct {
             var failure: Failure = .{};
             const started_ms = tls.deadlineFromNow(0);
             _ = self.pool.slots.running.fetchAdd(1, .acq_rel);
-            const answer = self.once(a, endpoint, index, body, fresh, deadline, attempt + 1, &failure);
+            const answer = self.once(a, endpoint, index, body, fresh, deadline, attempt + 1, &failure, reply);
             self.pool.slots.ended(self.io, if (answer) |_| true else |_| false, failure.kind == .throttle, started_ms);
             return answer catch |err| {
+                if (reply) |r| r.release();
                 if (failure.kind) |kind| if (kind == .throttle) {
                     if (try self.pool.slots.wait(self.io, deadline)) {
                         _ = self.pool.retry_counts[@backingInt(kind)].fetchAdd(1, .monotonic);
@@ -319,7 +366,7 @@ pub const Client = struct {
         _ = self.pool.retry_counts[@backingInt(kind)].fetchAdd(1, .monotonic);
         return true;
     }
-    fn once(self: *Client, a: A, endpoint: Endpoint, index: usize, body: []const u8, fresh: bool, deadline: u64, attempt: usize, failure: *Failure) ![]const u8 {
+    fn once(self: *Client, a: A, endpoint: Endpoint, index: usize, body: []const u8, fresh: bool, deadline: u64, attempt: usize, failure: *Failure, reply: ?*Reply) ![]const u8 {
         const h = self.pool.connections.acquire(self.io, .{
             .host = endpoint.host,
             .addrs = endpoint.addrs,
@@ -348,7 +395,10 @@ pub const Client = struct {
             .body = body,
             .total_ms = left,
             .reject_response_header = "X-Amz-Function-Error",
+            .response_limit = 6 << 20,
+            .on_body = if (reply) |r| .{ .ctx = r, .f = Reply.acquire } else null,
         }) catch |err| {
+            if (err == error.BodyTooLarge) return error.InvokeResponseTooLarge;
             if (err == error.RejectedResponseHeader) return error.WorkerFunctionFailed;
             const classification = retry.classify(err, .{ .idempotent = true, .reused = h.reused });
             if (classification != .fatal or err == error.ConnectionReset or err == error.UncleanClose) failure.kind = .transport;

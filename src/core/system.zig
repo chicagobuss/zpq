@@ -195,7 +195,7 @@ pub fn windowCapacity(inflight_budget: u64, avg_job_bytes: u64, job_count: usize
     return @intCast(@min(slots, @as(u64, @intCast(job_count))));
 }
 
-fn getLambdaMemory(env: ?std.process.Environ) ?usize {
+pub fn getLambdaMemory(env: ?std.process.Environ) ?usize {
     const e = env orelse return null;
     if (winEnvValue(e, "AWS_LAMBDA_FUNCTION_MEMORY_SIZE")) |val_str| {
         if (std.fmt.parseInt(usize, val_str, 10) catch null) |val| {

@@ -66,6 +66,8 @@ pub const Request = struct {
     keep_error_status: bool = false,
     /// Enforce the sliding-window upload send-rate floor (`Timeouts.min_rate` over 10 s). Reads leave this false.
     check_send_rate: bool = false,
+    response_limit: ?usize = null,
+    on_body: ?OnHeaders = null,
 };
 
 pub const Response = struct {
@@ -112,6 +114,7 @@ pub fn sendRequest(
 
     return try drainBuffered(arena, conn, req.method == .HEAD, bodyCap(req), req.reject_response_header, .{
         .keep_error_status = req.keep_error_status,
+        .on_body = req.on_body,
     });
 }
 
@@ -133,6 +136,7 @@ const range_slack: usize = 64 << 10;
 /// The body `req` can be answered with: its `Range` (`bytes=a-b` or `bytes=-n`, the forms the S3 client sends) plus
 /// slack, else `max_unranged_body`. A peer claiming more is refused, never buffered.
 fn bodyCap(req: Request) usize {
+    if (req.response_limit) |limit| return limit;
     for (req.headers) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "Range")) continue;
         if (!std.mem.startsWith(u8, h.value, "bytes=")) return max_unranged_body;
@@ -239,6 +243,7 @@ const BufferedResponse = struct {
     first_byte_ns: i64 = 0,
     received: usize = 0,
     keep_error_status: bool = false,
+    on_body: ?OnHeaders = null,
 };
 
 /// Takes ownership of any bytes already read while deciding whether to stream directly into a target.
@@ -292,6 +297,9 @@ fn drainBuffered(
                     body_failure = error.BodyTooLarge;
                     break;
                 }
+                // Synchronous invokes can all be in flight. Let their consumer bound the number of buffered
+                // answers before allocating the body, including when its length is unknown.
+                if (buffered.on_body) |gate| gate.f(gate.ctx);
                 // A declared body arrives into one buffer of its size, not one doubled as it grows.
                 if (content_length) |clen| try stream.ensureTotalCapacityPrecise(arena, i + 4 + clen);
                 chunked = parseTransferEncodingChunked(stream.items[0..i]);

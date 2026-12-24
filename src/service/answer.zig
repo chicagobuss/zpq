@@ -144,6 +144,45 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     return out.toOwnedSlice();
 }
 
+/// The groups of one worker's share, for whoever puts them together with the others':
+/// `{"partial_version":1,"groups":"<base64>","files_in":1,...}`, with the numbers that an aggregate has. All of it takes
+/// `most` bytes at most.
+pub fn partial(setting: Setting, memory: std.mem.Allocator, question: spine.partial.Question, share: spine.partial.Share, most: usize) ![]u8 {
+    const started = nowNs();
+    if (setting.pool.per_call_stats) setting.pool.resetStats();
+    var running: Running = undefined;
+    try running.init(setting, .{ .part = .{ .question = question, .files = share.files } }, null);
+    defer running.deinit();
+    const bytes, const state = try spine.partial.answer(&running.q, setting.gpa, &share, question.program, (most -| numbers_at_most) / 4 * 3, true);
+    defer setting.gpa.free(bytes);
+    var out: std.Io.Writer.Allocating = .init(memory);
+    defer out.deinit();
+    const w = &out.writer;
+    out.ensureTotalCapacityPrecise(std.base64.standard.Encoder.calcSize(bytes.len) + numbers_at_most) catch |err| return noRoom(err);
+    w.print("{{\"partial_version\":1,\"groups\":\"{b64}\"", .{bytes}) catch |err| return noRoom(err);
+    const s = state.summary;
+    writeCounts(w, s) catch |err| return noRoom(err);
+    writeTimes(w, s, started, "") catch |err| return noRoom(err);
+    writeReading(w, s, setting.pool) catch |err| return noRoom(err);
+    return out.toOwnedSlice();
+}
+
+/// What stands beside the groups in an answer.
+const numbers_at_most = 4 << 10;
+
+/// The types of a worker's files, see `partial.typesOf`.
+pub fn typesOf(setting: Setting, arena: std.mem.Allocator, files: []const spine.partial.Piece) ![]const u8 {
+    var transport: spine.Transport = .{
+        .gpa = setting.gpa,
+        .io = setting.io,
+        .env = setting.env,
+        .lent = setting.connections,
+        .known = setting.pool.metaCache().?,
+    };
+    defer transport.deinit();
+    return spine.partial.typesOf(arena, &transport, files, null);
+}
+
 const before_rows = "{\"ok\":true,\"agg\":";
 
 /// An attempt that is given up leaves nothing: the next one begins with the first row.
@@ -441,3 +480,40 @@ fn name(w: *std.Io.Writer, between: *[]const u8, text: []const u8) !void {
 }
 
 const noRoom = Response.noRoom;
+
+/// The worker that expands globs also measures the columns used by the query.
+/// No plan runs here. The other workers get the same schema and opaque versions.
+pub fn preparePartial(
+    setting: Setting,
+    memory: std.mem.Allocator,
+    question: spine.partial.Question,
+    files: []const []const u8,
+) ![]u8 {
+    const pieces = try memory.alloc(spine.Piece, files.len);
+    defer memory.free(pieces);
+    for (pieces, files) |*piece, file| piece.* = .{ .path = file };
+    var running: Running = undefined;
+    try running.init(setting, .{ .part = .{
+        .question = question,
+        .files = pieces,
+        .only_cut = true,
+    } }, null);
+    defer running.deinit();
+    const q = &running.q;
+    const prepared = q.splitFiles(q.cut.?.split) catch |err| return q.charged.refusal(err);
+    const arena = q.arena.allocator();
+    const schema = spine.partial.settled(q, arena) catch |err| return q.charged.refusal(err);
+    const enc = std.base64.standard.Encoder;
+    const encoded = arena.alloc(u8, enc.calcSize(schema.len)) catch |err| return q.charged.refusal(err);
+    return std.json.Stringify.valueAlloc(memory, .{
+        .partial_version = 1,
+        .program = question.program,
+        .split = q.cut.?.tables[q.cut.?.split.index()].name,
+        .inputs = prepared.inputs,
+        .row_group_counts = prepared.row_group_counts,
+        .read_bytes = prepared.read_bytes,
+        .versions = prepared.versions,
+        .others = prepared.others,
+        .schema = enc.encode(encoded, schema),
+    }, .{});
+}

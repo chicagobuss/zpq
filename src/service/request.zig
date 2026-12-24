@@ -24,8 +24,117 @@ pub const Operation = enum {
     partial_aggregate,
     partial_join_aggregate,
     partial_aligned_join_aggregate,
+    /// One worker's groups of a query that many of them answer together, on the new engine (`Part`).
+    partial,
+    /// What there is to split of such a query.
+    prepare_partial,
+
+    pub fn isPart(self: Operation) bool {
+        return self == .partial or self == .prepare_partial;
+    }
+    /// For today's engine.
     pub fn isPartial(self: Operation) bool {
         return self == .partial_aggregate or self == .partial_join_aggregate or self == .partial_aligned_join_aggregate;
+    }
+};
+
+/// The version of `Part` and of what is answered to it.
+pub const part_version = 1;
+
+/// The query of a `partial` or `prepare_partial`, and which part of it the worker has.
+pub const Part = struct {
+    /// `program` of whoever asks, who only understands the groups of the same one.
+    program: []const u8,
+    /// One of the two is there.
+    sql: ?[]const u8 = null,
+    flags: ?Flags = null,
+    /// A limit given beside the text.
+    limit: ?usize = null,
+    /// The table to split, as the text calls it, and what it is made of. `prepare_partial` can find it by itself.
+    name: ?[]const u8 = null,
+    files: []const File = &.{},
+    index: u32 = 0,
+    of: u32 = 1,
+    /// What all files of the table settled at, as `prepare_partial` answered it.
+    settled: ?[]const u8 = null,
+
+    pub const Flags = struct { aggregate: ?[]const u8 = null, filter: ?[]const u8 = null, group_by: ?[]const u8 = null };
+    /// From `start` up to `end` of `of` parts of a file, in the version that somebody saw before.
+    pub const File = struct { path: []const u8, start: u32 = 0, end: u32 = 1, of: u32 = 1, version: ?[]const u8 = null };
+
+    /// As they come. All that is optional may be null.
+    const Split = struct {
+        name: []const u8,
+        files: []const []const u8,
+        row_groups: ?[]const ?[3]u32 = null,
+        schema: ?[]const u8 = null,
+        share: ?[2]u32 = null,
+    };
+
+    /// The fields of a request that go with these operations. Any other is refused, since it would be of no effect.
+    fn allows(comptime name: []const u8) bool {
+        @setEvalBranchQuota(20_000);
+        for ([_][]const u8{
+            "operation",   "partial_version", "program",          "sql",        "flags", "limit",
+            "split",       "versions",        "parallelism",      "max_memory", "cache", "scan_all",
+            "trust_stats", "budget_wait_ms",  "max_result_bytes",
+        }) |one| if (std.mem.eql(u8, one, name)) return true;
+        return false;
+    }
+
+    fn parse(arena: std.mem.Allocator, f: Fields, operation: Operation) Error!Part {
+        inline for (@typeInfo(Wire).@"struct".field_names) |name| if (comptime !allows(name)) {
+            if (@field(f.wire, name)) |v| if (v != .null) {
+                f.bad_field.* = name;
+                return error.ConflictingPlanFields;
+            };
+        };
+        const version = f.wire.partial_version orelse return error.UnsupportedPlanVersion;
+        if (version != .integer or version.integer != part_version) return error.UnsupportedPlanVersion;
+        var part: Part = .{
+            .program = try f.string("program") orelse return error.MissingField,
+            .sql = try f.string("sql"),
+            .flags = try f.as(arena, "flags", Flags),
+            .limit = try f.as(arena, "limit", usize),
+        };
+        if (part.sql == null and part.flags == null) return error.MissingField;
+        if (part.sql != null and part.flags != null) return error.ConflictingSqlFields;
+        if (part.sql) |text| if (std.mem.indexOfScalar(u8, text, 0) != null) return f.bad("sql");
+        const versions = try f.as(arena, "versions", []const ?[]const u8) orelse &.{};
+        const split = try f.as(arena, "split", Split) orelse {
+            if (operation != .prepare_partial or part.sql == null) return error.MissingField;
+            return if (versions.len == 0) part else f.bad("versions");
+        };
+        part.name = split.name;
+        part.settled = if (split.schema) |text| try decode(arena, f, "split", text) else null;
+        if (split.share) |share| {
+            part.index, part.of = share;
+            if (part.index >= part.of) return f.bad("split");
+        }
+        const files = try arena.alloc(File, split.files.len);
+        if (files.len == 0) return f.bad("split");
+        if (split.row_groups) |all| if (all.len != files.len) return f.bad("split");
+        if (versions.len != 0 and versions.len != files.len) return f.bad("versions");
+        for (files, split.files, 0..) |*file, path, i| {
+            if (std.mem.indexOfScalar(u8, path, 0) != null) return f.bad("split");
+            file.* = .{ .path = path };
+            if (split.row_groups) |all| if (all[i]) |some| {
+                file.start, file.end, file.of = some;
+                if (file.start > file.end or file.end > file.of or file.of == 0) return f.bad("split");
+            };
+            if (versions.len != 0) if (versions[i]) |text| {
+                file.version = try decode(arena, f, "versions", text);
+            };
+        }
+        part.files = files;
+        return part;
+    }
+
+    fn decode(arena: std.mem.Allocator, f: Fields, name: []const u8, text: []const u8) Error![]const u8 {
+        const decoder = std.base64.standard.Decoder;
+        const bytes = try arena.alloc(u8, decoder.calcSizeForSlice(text) catch return f.bad(name));
+        decoder.decode(bytes, text) catch return f.bad(name);
+        return bytes;
     }
 };
 
@@ -80,6 +189,12 @@ const Wire = struct {
     source_snapshots: ?std.json.Value = null,
     column_types: ?std.json.Value = null,
     workers: ?std.json.Value = null,
+    partial_version: ?std.json.Value = null,
+    program: ?std.json.Value = null,
+    flags: ?std.json.Value = null,
+    limit: ?std.json.Value = null,
+    split: ?std.json.Value = null,
+    versions: ?std.json.Value = null,
 };
 
 /// The fields `partial_aggregate` takes inside its `partial` object, and only there. A worker that predates the
@@ -99,6 +214,8 @@ pub const Request = struct {
     parsed: std.json.Parsed(Wire),
     sql: ?[]const u8 = null,
     parallelism: usize = 0,
+    /// Of a `partial` or `prepare_partial`: all of its query. The fields for a query of one worker are empty then.
+    part: ?Part = null,
     /// `inputs`, or the single `s3_url`.
     inputs: []const []const u8,
     /// `columns`, names trimmed and empty ones dropped; null when absent or empty.
@@ -157,6 +274,7 @@ pub const Request = struct {
         var req: Request = .{ .parsed = parsed, .inputs = &.{} };
         if (try f.string("operation")) |op|
             req.operation = std.meta.stringToEnum(Operation, op) orelse return f.bad("operation");
+        if (req.operation.isPart()) req.part = try .parse(arena, f, req.operation);
         const has_plan = if (parsed.value.plan) |v| v != .null else false;
         const version = if (parsed.value.plan_version) |v| (if (v == .null) null else v) else null;
         if (version) |v| {
@@ -207,7 +325,7 @@ pub const Request = struct {
             break :blk &parsed.value;
         };
         const q: Fields = .{ .wire = src, .bad_field = bad_field };
-        req.sql = try f.string("sql");
+        if (req.part == null) req.sql = try f.string("sql");
         if (req.sql != null) {
             inline for (.{
                 "inputs",
@@ -245,7 +363,7 @@ pub const Request = struct {
             const one = try arena.alloc([]const u8, 1);
             one[0] = url;
             req.inputs = one;
-        } else if (req.sql == null and req.operation != .capabilities) return error.MissingField;
+        } else if (req.sql == null and req.part == null and req.operation != .capabilities) return error.MissingField;
         if (try f.strings(arena, "columns", true)) |cols| {
             if (cols.len > 0) req.columns = cols;
         }
@@ -401,6 +519,13 @@ const Fields = struct {
             .null => null,
             else => self.bad(name),
         };
+    }
+
+    /// Whatever `T` is made of.
+    fn as(self: Fields, arena: std.mem.Allocator, comptime name: []const u8, comptime T: type) Error!?T {
+        const v = @field(self.wire, name) orelse return null;
+        if (v == .null) return null;
+        return std.json.parseFromValueLeaky(T, arena, v, .{}) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else self.bad(name);
     }
 
     fn boolean(self: Fields, comptime name: []const u8) Error!bool {

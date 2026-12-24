@@ -143,12 +143,6 @@ fn runMain(init: std.process.Init) !void {
         return;
     };
     if (std.mem.eql(u8, cmd, "fanout")) {
-        // Always today's engine, or none: that is what the route's list says of it.
-        var diag: Diag = .{};
-        _ = zpq.route.choose(gpa, null, .initOne(.fanout_command), null, &diag) catch |err| {
-            zpq.frontend.queryError(err, &diag);
-            exitWith(queryExitCode(err, false));
-        };
         const result = @import("fanout.zig").run(init, &iter, gpa) catch |err| {
             zpq.core.remote_url.stderrPrint("zpq fanout: {s}\n", .{@errorName(err)});
             return err;
@@ -2416,7 +2410,7 @@ test "each option that is a gap is told as that one and no other" {
         try o.inputs_raw.append(gpa, "in.parquet");
         try std.testing.expectEqual(Gaps.initOne(.parquet_output), o.gaps());
         switch (gap) {
-            .fanout_command, .fan_out => continue, // no option of a query
+            .fanout_json_join, .legacy_worker => continue, // no option of a query
             .parquet_output => continue, // as it stands
             .stage_timestamps => o.stage_timestamps = true,
         }

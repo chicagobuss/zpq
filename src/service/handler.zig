@@ -235,7 +235,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         var bad_field: []const u8 = "";
         var req = request.Request.parse(allocator, trimmed, &bad_field) catch |err| {
             if (err == error.OutOfMemory) return err;
-            if (err == error.BadFieldType or err == error.ConflictingSqlFields)
+            if (err == error.BadFieldType or err == error.ConflictingSqlFields or bad_field.len > 0)
                 return rejectResponse(allocator, "bad_json", @errorName(err), "field", bad_field);
             return std.fmt.allocPrint(allocator, "{{\"error\":\"bad_json\",\"reason\":\"{s}\"}}", .{@errorName(err)});
         };
@@ -249,6 +249,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 .partial_join_aggregate_version = request.partial_version,
                 .replicated_join_max_bytes = @as(usize, 64 << 20),
                 .aligned_join_version = 1,
+                .part_version = @as(?u32, if (has_spine) request.part_version else null),
             }, .{});
 
         // A budget of 0 is refused below, before anything is admitted or built, as libzpq's context ceiling of 0 is: it
@@ -324,7 +325,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         };
         // A query that aggregates or writes holds its whole budget while it runs, where a gate is set.
         const runs = columns != null or req.sql != null or req.aggregate != null or req.group_by != null or req.output_url != null or
-            req.plan != null;
+            req.plan != null or req.part != null;
         const gate: ?Admission = if (runs) pool.admission else null;
         if (gate) |g| g.acquireFn(g.ctx, budget, req.budget_wait_ms) catch |err| switch (err) {
             // The caller's handle is going away: no response, the ABI reports it.
@@ -644,6 +645,14 @@ fn runSpine(
             .trace = trace,
             .diag = &diag,
         };
+        if (req.part) |*part| {
+            const answer = runPart(setting, capped.allocator(), req.operation, part, result_cap) catch |err| {
+                if (capped.hit) return resultTooLarge(allocator, result_cap);
+                if (err == error.OutOfMemory) return err;
+                return withTypes(setting, part, err, try explained(allocator, err, &diag));
+            };
+            return result_cap.admit(allocator, answer);
+        }
         const grouped = req.aggregate != null or req.group_by != null;
         const answer = if (grouped and options.bloom_filters.len > 0)
             error.BloomFilterNeedsRows
@@ -711,6 +720,62 @@ fn addTables(arena: std.mem.Allocator, files: *std.ArrayList([]const u8), joined
     for (joined.dims) |dim| try addTables(arena, files, dim.build);
 }
 
+/// One worker's part of a query, or what there is to split of it.
+fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, operation: request.Operation, part: *const request.Part, result_cap: ResultCap) ![]u8 {
+    const answers = @import("answer.zig");
+    // Before anything is read: whoever asks couldn't understand the answer.
+    if (!std.mem.eql(u8, part.program, zpq.program)) return error.OtherProgram;
+    var arena: std.heap.ArenaAllocator = .init(setting.gpa);
+    defer arena.deinit();
+    const question: zpq.spine.partial.Question = .{
+        .text = if (part.sql) |text| .{ .sql = text } else .{ .flags = .{
+            .inputs = &.{part.name.?},
+            .aggregate = part.flags.?.aggregate,
+            .filter = part.flags.?.filter,
+            .group_by = part.flags.?.group_by,
+        } },
+        .split = part.name,
+        .program = part.program,
+        .limit = part.limit,
+        .admit = setting.admit,
+        .settled = part.settled,
+    };
+    if (operation == .prepare_partial) {
+        const names = try arena.allocator().alloc([]const u8, part.files.len);
+        for (names, part.files) |*name, file| name.* = file.path;
+        return answers.preparePartial(setting, memory, question, names);
+    }
+    const files = try piecesOf(arena.allocator(), part);
+    return answers.partial(setting, memory, question, .{ .index = part.index, .of = part.of, .files = files }, result_cap.bytes);
+}
+
+fn piecesOf(arena: std.mem.Allocator, part: *const request.Part) ![]const zpq.spine.partial.Piece {
+    const pieces = try arena.alloc(zpq.spine.partial.Piece, part.files.len);
+    for (pieces, part.files) |*piece, file| piece.* = .{
+        .path = file.path,
+        .span = .{ .start = file.start, .end = file.end, .of = file.of },
+        .version = file.version,
+    };
+    return pieces;
+}
+
+/// `response` to an error, with `"schema"`: what the worker's own files store. Another worker's may store a column
+/// otherwise, and all of them settle on a type with which there is no error. Nobody is told who was given the settled
+/// types already, nor if the files can't be read.
+fn withTypes(setting: @import("answer.zig").Setting, part: *const request.Part, err: anyerror, response: []u8) ![]u8 {
+    if (part.settled != null) return response;
+    switch (err) {
+        error.OtherProgram, error.CannotSplit, error.NotPrepared, error.AnswerTooLarge, error.SourceChanged => return response,
+        else => {},
+    }
+    var arena: std.heap.ArenaAllocator = .init(setting.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const types = @import("answer.zig").typesOf(setting, a, try piecesOf(a, part)) catch return response;
+    defer setting.gpa.free(response);
+    return std.fmt.allocPrint(setting.gpa, "{s},\"schema\":\"{b64}\"}}", .{ response[0 .. response.len - 1], types });
+}
+
 /// A request without SQL, in the words of the command line's flags.
 fn flagsOf(req: *const request.Request) zpq.spine.FlagQuery {
     return .{
@@ -771,13 +836,17 @@ fn engineFor(
     req: *const request.Request,
     budget: usize,
 ) !union(enum) { engine: zpq.route.Engine, refused: []u8 } {
+    const asked = zpq.route.forTests(env) catch |err| return .{ .refused = try engineError(allocator, err, &.{}) };
+    if (req.part != null) {
+        // A partial group request is specific to the new engine.
+        return if (has_spine and asked != .today) .{ .engine = .spine } else .{ .refused = try engineError(allocator, error.UnsupportedQuery, &.{}) };
+    }
     if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
         return .{ .engine = .today };
     } else {
         const captured: Captured = .begin();
         defer captured.end();
         var diag: Diag = .{};
-        const asked = zpq.route.forTests(env) catch |err| return .{ .refused = try engineError(allocator, err, &diag) };
         const statement: zpq.route.Statement = .{
             .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req) },
             .admit = spineAdmission(pool, env, budget),
@@ -812,10 +881,10 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
 /// What a request asks for beside its query that not every engine can do.
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
     // What a coordinator sends is one thing with whatever comes along with it.
-    if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) return .initOne(.fan_out);
+    if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) return .initOne(.legacy_worker);
     return .init(.{
         // Fan-out too, by somebody who splits a query themselves.
-        .fan_out = req.row_groups != null,
+        .legacy_worker = req.row_groups != null,
     });
 }
 

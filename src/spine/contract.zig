@@ -995,9 +995,10 @@ pub const Window = struct {
     /// The driver starts this many concurrent pump calls independent of
     /// compute parallelism. Local and CSV readers need zero.
     jobs: usize = 0,
-    /// The most bytes in one request. A longer range takes several, which may
-    /// be under way together. Zero leaves every range whole. It has no say in
-    /// what is copied as it is stored.
+    /// The most bytes in one request for a row-group span or a page feed.
+    /// Separate metadata requests are outside this limit. A longer range takes
+    /// several, which may be under way together. Zero leaves every range
+    /// whole. It has no say in what is copied as it is stored.
     part: usize = 0,
 };
 

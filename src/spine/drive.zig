@@ -264,7 +264,7 @@ const RunningAttempt = struct {
             for (spec.arms) |one| try a.arm(one, spec.into, ends, &phase);
             // Memory can run out after the last row has come too, when a step puts all of them in order.
             const all = phase.enough.load(.monotonic) == std.math.maxInt(usize);
-            if (spec.arms.len == 1 and all) a.through = a.segmentsOf(spec.arms[0].read, null);
+            if (spec.arms.len == 1 and all) a.through = a.groupsOf(spec.arms[0].read, .all);
             try a.drain(keeper, spec.into);
             if (own) |it| while (try it.nextFrame(it.step.ctx)) |frame| try phase.publish(.{ .frame = frame });
             switch (try keeper.seal(keeper.ctx)) {
@@ -360,7 +360,7 @@ const RunningAttempt = struct {
         @memset(tasks[workers.len..], .{ .pump = reader });
 
         errdefer if (workers.len == 1) if (workers[0].at) |at| {
-            a.through = a.segmentsOf(spec.read, at);
+            a.through = a.groupsOf(spec.read, .{ .before = .{ .segment = at, .of = reader } });
         };
         // Threads take the tasks in order, so if only some can start, they are workers. If none can, this one works.
         if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{}, Task.run)) workers[0].run();
@@ -394,15 +394,28 @@ const RunningAttempt = struct {
         }
     }
 
-    /// So many segments, or all, of those that a read's files say they have. Null if that isn't known.
-    fn segmentsOf(a: *const RunningAttempt, id: c.StepId, some: ?usize) ?c.Stopped.Through {
+    /// How many row groups a read is through with: all that its files say they have, or those before a segment. Null if
+    /// that isn't known.
+    fn groupsOf(
+        a: *const RunningAttempt,
+        id: c.StepId,
+        which: union(enum) { all, before: struct { segment: usize, of: c.Reader } },
+    ) ?c.Stopped.Through {
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
             else => return null,
         };
         const facts = a.query.plan.bound.sources[plan.source.index()].facts orelse return null;
         const all = facts.segments orelse return null;
-        const done = some orelse return .{ .segments = all, .of = all };
+        const done = switch (which) {
+            .all => return .{ .segments = all, .of = all },
+            .before => |b| done: {
+                const groups = b.of.groups_before;
+                if (groups.len == 0) break :done b.segment;
+                // The one after the last segment has nothing left before it.
+                break :done if (b.segment < groups.len) groups[b.segment] else all;
+            },
+        };
         return if (done < all) .{ .segments = done, .of = all } else null;
     }
 

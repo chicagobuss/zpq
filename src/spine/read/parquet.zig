@@ -94,6 +94,9 @@ pub const RowGroup = struct {
     meta: *const schema.FileMetaData,
     rg: *const schema.RowGroup,
     segment: Segment,
+    /// The segment has the rows from this one on, and up to `to`. All others count from the row group's first one.
+    from: usize = 0,
+    to: usize,
     /// The filter every row is known to pass. The columns only it needs are then neither fetched nor decoded.
     passed: ?C.ProgramId = null,
     /// The parts of the file that hold what the plan wants, by offset: at first each column's chunk by itself. A reader
@@ -111,7 +114,7 @@ pub const RowGroup = struct {
         const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
         const segment: Segment = .{ .n = n, .rows = rows, .footer = .{ .meta = meta, .rg = rg } };
         const passed = segment.passes(plan);
-        var g: RowGroup = .{ .meta = meta, .rg = rg, .segment = segment, .passed = passed, .spans = &.{} };
+        var g: RowGroup = .{ .meta = meta, .rg = rg, .segment = segment, .to = rows, .passed = passed, .spans = &.{} };
         if (g.copiesAll(plan)) {
             const all = try fast.rowGroupByteRange(rg, len) orelse return error.InvalidColumnOffsets;
             g.spans = try a.dupe(Span, &.{.{ .start = all.start, .len = all.len }});

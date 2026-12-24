@@ -137,8 +137,12 @@ pub const Source = struct {
 /// Missing means unknown.
 pub const Facts = struct {
     rows: ?u64 = null,
-    /// Row groups. A read has no more segments than that.
+    /// Row groups. A read has no more segments than that, unless its reader
+    /// divides them.
     segments: ?u64 = null,
+    /// The most segments of a read whose reader may divide large row groups:
+    /// see `ReadPlan.divides`. Null if none of the source's readers does.
+    pieces: ?u64 = null,
     /// What each column of the source's schema takes without compression.
     unpacked: []const ?u64 = &.{},
     /// What its dictionaries take as they are stored, if every row group has one. That may be compressed, and a row
@@ -421,7 +425,7 @@ pub const Stopped = struct {
     /// top of it.
     held: usize,
     requested: usize,
-    /// How many of its segments the arm at hand was through with, if that was
+    /// How many of its row groups the arm at hand was through with, if that was
     /// one worker's reading of files that say how many there are. All of them
     /// if a phase's only arm was read to its end.
     through: ?Through = null,
@@ -438,14 +442,15 @@ pub const Phase = struct {
     /// products are worth, once it knows how large they are.
     workers: usize = std.math.maxInt(usize),
 };
+/// So many decoded bytes are worth a worker of their own.
+pub const worth_a_worker = 2 << 20;
 /// How many workers so much input is worth. Each costs a little: a thread, a
 /// state in every step, pages of memory that nobody has touched yet. For less
 /// than some decoded bytes that is more than it saves. What isn't known limits
 /// nothing.
 pub fn workersFor(segments: ?u64, bytes: ?u64) usize {
-    const each = 2 << 20;
     const none = std.math.maxInt(u64);
-    const by_bytes = if (bytes) |n| n / each + @intFromBool(n % each > 0) else none;
+    const by_bytes = if (bytes) |n| n / worth_a_worker + @intFromBool(n % worth_a_worker > 0) else none;
     return @max(1, std.math.lossyCast(usize, @min(segments orelse none, by_bytes)));
 }
 /// read names a source step or a product sealed by an earlier phase.
@@ -961,6 +966,13 @@ pub const ReadPlan = struct {
     best_first: ?BestFirst = null,
     window: Window = .{},
 
+    /// Whether READ may make several segments of a large row group. Not where
+    /// one is copied as it is, where the footers' bounds of whole row groups
+    /// say what to read first, or where a few rows will do.
+    pub fn divides(plan: ReadPlan) bool {
+        return plan.mode != .raw and plan.best_first == null and plan.first_rows == null and plan.wanted == null;
+    }
+
     /// Whether the segment is read that has so many rows before it.
     pub fn reaches(plan: ReadPlan, rows: usize) bool {
         return if (plan.first_rows) |most| rows < most else true;
@@ -1315,6 +1327,9 @@ pub const Reader = struct {
     /// the reader fetches none of their data ahead of time. Then the others
     /// follow as usual if the keeper still needs them. Null is no hint.
     promising: ?usize = null,
+    /// Only from a reader that made several segments of a row group: for each
+    /// segment, how many row groups of all files come before the one it is of.
+    groups_before: []const u64 = &.{},
     pub const VTable = struct {
         segment: *const fn (*anyopaque, usize, usize) anyerror!bool,
         nextTile: *const fn (*anyopaque, usize, Feedback) anyerror!?Next,

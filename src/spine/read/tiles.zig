@@ -43,6 +43,8 @@ pub const Step = struct {
     matched: usize = 0,
     /// A dictionary rules out the whole row group. Then none of its rows counts as scanned.
     ruled_out: bool = false,
+    /// Its dictionary says that no row of the whole row group is wanted, also of those that other segments have.
+    none: bool = false,
 
     /// Worker `id` hands this out, or passes over it. Rows that had to be read again are only counted here, so once.
     pub fn count(step: Step, lent: C.Lent, id: usize) void {
@@ -90,6 +92,8 @@ pub const Tiles = struct {
     out: []const page_index.Range = &.{},
     /// How many rows of the last tile the plan's filter kept, before any test.
     matched: usize = 0,
+    /// See `Step`.
+    none: bool = false,
 
     pub fn init(
         lease: C.Lease,
@@ -141,6 +145,7 @@ pub const Tiles = struct {
         t.at = null;
         t.cut = .{};
         t.out = &.{};
+        t.none = false;
         t.group.clear();
         t.pages.trimAbove(t.group.most);
     }
@@ -170,18 +175,18 @@ pub const Tiles = struct {
         from: usize,
         cuts: []const C.Cut,
     ) !Step {
-        if (from >= g.segment.rows) return error.BadCursor;
+        if (from < g.from or from >= g.to) return error.BadCursor;
         while (true) {
             errdefer t.drop();
             if (t.at != from and !try t.open(scratch, g, file, plan, from, cuts)) {
                 t.drop();
                 counts.add(.ruled_out_by_dictionary);
-                return .{ .next = .passed, .rows = g.segment.rows - from, .ruled_out = from == 0 };
+                return .{ .next = .passed, .rows = g.to - from, .ruled_out = from == g.from, .none = true };
             }
             while (t.out.len > 0 and t.out[0].to <= from) t.out = t.out[1..];
-            const wanted = if (t.out.len > 0) t.out[0].from else g.segment.rows;
+            const wanted = @min(g.to, if (t.out.len > 0) t.out[0].from else g.to);
             if (wanted <= from) {
-                const passed = t.out[0].to - from;
+                const passed = @min(g.to, t.out[0].to) - from;
                 for (t.columns) |*col| col.behind += passed;
                 t.at = from + passed;
                 counts.add(.ruled_out_by_page);
@@ -201,7 +206,12 @@ pub const Tiles = struct {
             };
             // The rows that failed may turn out not to be wanted. What follows them is as good as any.
             t.rows = @min(t.most, 2 * t.rows);
-            return .{ .next = if (out) |one| .{ .offer = .{ .tile = one } } else .passed, .rows = n, .matched = t.matched };
+            return .{
+                .next = if (out) |one| .{ .offer = .{ .tile = one } } else .passed,
+                .rows = n,
+                .matched = t.matched,
+                .none = t.none,
+            };
         }
     }
 
@@ -246,7 +256,7 @@ pub const Tiles = struct {
             .columns = cols,
             .len = n,
             .segment = g.segment.n,
-            .first = from,
+            .first = from - g.from,
             .keep = try judging.lanesKept(a, plan, cols, n, cuts, if (g.segment.first) |first| first + @as(i64, @intCast(from)) else null),
             .passed_filter = g.passed,
         };
@@ -276,6 +286,7 @@ pub const Tiles = struct {
                 const rest = try chunk.alloc(page_index.Range, 1);
                 rest[0] = .{ .from = from + n, .to = g.segment.rows };
                 t.out = rest;
+                t.none = true;
                 counts.add(.ruled_out_by_filter);
             };
             out.keep = keep;
@@ -368,7 +379,7 @@ pub const Tiles = struct {
             col.turn = t.turnOf(plan, own.id, g.passed != null);
         }
         try t.openThose(true, g, file, plan, from);
-        if (from == 0) for (columns, plan.columns) |*col, slot| {
+        if (from == g.from) for (columns, plan.columns) |*col, slot| {
             if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
         };
         if (file == .parts and g.passed == null) {

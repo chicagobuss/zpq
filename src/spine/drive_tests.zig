@@ -114,6 +114,8 @@ const Disk = struct {
     promising: ?usize = null,
     /// Supply a `rest` callback on the reader vtable (best-first top-N readers).
     with_rest: bool = false,
+    /// If its segments are parts of row groups: how many of those come before each.
+    groups_before: []const u64 = &.{},
     too_soon: std.atomic.Value(u32) = .init(0),
     opened: std.atomic.Value(u32) = .init(0),
     /// The first of the keys that a read was to keep to.
@@ -156,7 +158,7 @@ const Disk = struct {
             &with_pump
         else
             &without;
-        return .{ .ctx = input, .vtable = vtable, .promising = disk.promising };
+        return .{ .ctx = input, .vtable = vtable, .promising = disk.promising, .groups_before = disk.groups_before };
     }
 
     const Slow = struct { segment: usize, others: usize, patience: usize = 2000 };
@@ -1041,6 +1043,17 @@ test "an attempt that runs out of memory says who asked for how much, and how fa
         try std.testing.expectEqual(2 << 20, at.requested);
         try std.testing.expect(at.held > 0 and at.held <= limit and at.held + at.requested > limit);
         try std.testing.expectEqual(c.Stopped.Through{ .segments = 1, .of = file.len }, at.through);
+
+        // Two of the segments are of one row group, and none is of the third.
+        known[0].facts = .{ .segments = 3 };
+        for ([_][]const u64{ &.{ 0, 1, 1 }, &.{ 0, 0, 1 }, &.{0} }, [_]?u64{ 1, 0, null }) |groups, through| {
+            bench.disk.groups_before = groups;
+            try std.testing.expectError(error.ExceededMemoryBudget, bench.run(&attempts));
+            const want: ?c.Stopped.Through = if (through) |n| .{ .segments = n, .of = 3 } else null;
+            try std.testing.expectEqual(want, bench.stopped.?.through);
+        }
+        bench.disk.groups_before = &.{};
+        known[0].facts = .{ .segments = file.len };
 
         // The files don't say how many segments they have.
         bench.sources = &sources;

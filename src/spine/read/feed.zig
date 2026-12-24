@@ -417,6 +417,8 @@ pub const Page = struct {
     size: usize,
     /// What decompressing it takes.
     opened: usize,
+    /// How long its payload is once it is decompressed.
+    unpacked: usize,
     rows: usize,
     dictionary: bool,
     /// Its values are there themselves, not as codes.
@@ -435,7 +437,8 @@ pub const Page = struct {
         const encoding: ?schema.Encoding = if (h.data_page_header) |x|
             x.encoding
         else if (h.data_page_header_v2) |x| x.encoding else null;
-        var opened = std.math.cast(usize, h.uncompressed_page_size) orelse return error.NegativeSize;
+        const unpacked = std.math.cast(usize, h.uncompressed_page_size) orelse return error.NegativeSize;
+        var opened = unpacked;
         if (h.data_page_header_v2) |v2| {
             // Levels are never compressed.
             const levels = @as(i64, v2.definition_levels_byte_length) + v2.repetition_levels_byte_length;
@@ -445,6 +448,7 @@ pub const Page = struct {
         return .{
             .size = r.pos + payload,
             .opened = opened,
+            .unpacked = unpacked,
             .rows = std.math.cast(usize, rows) orelse return error.BadPageCount,
             .dictionary = h.type == .DICTIONARY_PAGE,
             .plain = if (encoding) |e| e != .RLE_DICTIONARY and e != .PLAIN_DICTIONARY else false,

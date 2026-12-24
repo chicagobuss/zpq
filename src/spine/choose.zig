@@ -753,7 +753,8 @@ const Planner = struct {
                 const lane: c.Lane = if (own.wants == .value) source.schema[id].lane() else .boolean;
                 known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
             } else known;
-            most = @max(most, c.workersFor(if (helped) null else facts.segments, bytes));
+            const segments = if (plan.divides()) facts.pieces orelse facts.segments else facts.segments;
+            most = @max(most, c.workersFor(if (helped) null else segments, bytes));
         }
         return most;
     }

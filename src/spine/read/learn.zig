@@ -8,6 +8,7 @@ const schema = @import("../../core/schema.zig");
 const host = @import("host.zig");
 const snapshot = @import("snapshot.zig");
 const facts = @import("facts.zig");
+const split = @import("split.zig");
 const Footer = @import("footer.zig").Footer;
 const invalid = @import("footer.zig").invalid;
 const both = @import("footer.zig").both;
@@ -31,6 +32,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     }
     var rows: ?u64 = 0;
     var segments: u64 = 0;
+    var pieces: u64 = 0;
     const kept = if (source.remote) files[0].kept else null;
     const wanted = if (kept != null) try missing(brief, source, files) else &.{};
     defer brief.free(wanted);
@@ -61,6 +63,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         }
         for (entries.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
         segments += entries.groups.len;
+        for (entries.groups) |group| pieces +|= split.most(try group.count());
     }
     const own = try a.create(snapshot.Snapshot);
     own.* = .{ .files = files };
@@ -69,6 +72,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     out.facts = if (rows) |all| .{
         .rows = all,
         .segments = segments,
+        .pieces = if (source.remote) null else pieces,
         .unpacked = unpacked,
         .dictionaries = dictionaries,
         .about = try facts.About.of(a, brief, source, files, all),

@@ -10,6 +10,7 @@ const Diag = @import("../../core/diag.zig").Diag;
 const segments = @import("cuts.zig");
 const Segment = segments.Segment;
 const tiles = @import("tiles.zig");
+const split = @import("split.zig");
 const snapshot = @import("snapshot.zig");
 const counts = @import("counts.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
@@ -116,18 +117,43 @@ const File = struct {
     /// Only of a CSV file.
     csv: ?csv.Reading = null,
 };
-/// Segment `n` of the source: row group `at` of its file, or a part of a CSV file.
+/// Segment `n` of the source: row group `at` of its file, or some of its rows, or a part of a CSV file.
 const Piece = struct {
     file: *const File,
     n: usize,
     at: usize,
     csv: ?csv.Part = null,
-    /// The position of its first row, if the rows before it are known and can be counted.
+    /// The position of its row group's first row, if the rows before that are known and can be counted.
     first: ?i64 = null,
     /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
     nothing: bool = false,
     /// It was the Bloom filter.
     by_bloom: bool = false,
+    /// If it is one of several of its row group.
+    part: ?Part = null,
+
+    const Part = struct {
+        from: usize,
+        /// Null for the last one.
+        to: ?usize,
+        /// What whoever is in one of them has found of the whole row group.
+        found: *std.atomic.Value(Found),
+    };
+
+    /// No row of a row group is wanted, says its dictionary: `ruled_out` before any was looked at, which doesn't count
+    /// as scanned, or as soon as the WHERE was worked out for all that is in it.
+    const Found = enum(u8) { nothing_yet, ruled_out, none_passes };
+
+    /// How many of its row group's rows are its own.
+    fn rows(p: Piece) !usize {
+        const all = try p.file.footer.kept.groups[p.at].count();
+        return if (p.part) |part| (part.to orelse all) - part.from else all;
+    }
+
+    /// Whether its row group began in an earlier piece.
+    fn goesOn(p: Piece) bool {
+        return if (p.part) |part| part.from > 0 else false;
+    }
 };
 const Worker = struct {
     scratch: Scratch,
@@ -139,9 +165,11 @@ const Worker = struct {
     segment: Segment = undefined,
     /// Where it is in a CSV file.
     records: csv.Records = undefined,
-    /// The row its next tile begins with, and the rows in the tile it has.
+    /// The row its next tile begins with, the rows in the tile it has, and where the segment ends. These are rows of
+    /// the row group.
     from: usize = 0,
     len: usize = 0,
+    to: usize = 0,
     tiles: tiles.Tiles,
     /// Between segments, or through with one.
     idle: bool = true,
@@ -157,6 +185,12 @@ const Worker = struct {
         w.scratch.clear();
         w.tiles.close();
         w.idle = true;
+    }
+    /// Whether its readers are just where `p` begins, since it has read the piece before.
+    fn isAt(w: *const Worker, p: *const Piece) bool {
+        const part = p.part orelse return false;
+        const at = w.tiles.at orelse return false;
+        return part.from > 0 and at == part.from and w.piece.file == p.file and w.piece.at == p.at;
     }
     fn release(w: *Worker) void {
         w.scratch.release();
@@ -178,6 +212,8 @@ const Local = struct {
     /// If it goes best first.
     visits: ?best.Visits = null,
     lent: C.Lent,
+    /// See `C.Reader`.
+    groups_before: []const u64 = &.{},
     coming: Coming = .{},
     closed: std.atomic.Value(bool) = .init(false),
 
@@ -212,27 +248,43 @@ const Local = struct {
     }
     fn enter(r: *Local, id: usize, n: usize) !bool {
         const w = &r.workers[id];
-        w.letGo();
         if (n >= r.pieces.len or r.closed.load(.acquire)) {
+            w.letGo();
             w.release();
             return false;
         }
         const p = &r.pieces[n];
+        const stays = w.isAt(p);
+        if (!stays) w.letGo();
         w.piece = p;
-        if (p.nothing) {
+        const found: Piece.Found = if (p.part) |part| part.found.load(.acquire) else .nothing_yet;
+        const nothing = p.nothing or found != .nothing_yet;
+        if (nothing) {
+            w.letGo();
             w.segment = .{ .n = p.n, .rows = 0 };
-            if (p.csv == null) segments.count(.none, p.by_bloom, r.lent, id);
+            // What has been ruled out since is counted by whoever found it.
+            if (p.nothing and p.csv == null) segments.count(.none, p.by_bloom, r.lent, id);
+            if (found == .none_passes) (tiles.Step{ .next = .passed, .rows = try p.rows() }).count(r.lent, id);
         } else if (p.csv) |part| {
             w.segment = .{ .n = p.n, .rows = part.rows };
             w.records = p.file.csv.?.records(part);
+        } else if (stays) {
+            w.group.segment.n = p.n;
+            w.segment = w.group.segment;
         } else {
             _ = w.group_arena.reset(.free_all);
-            w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.backing.slice().len, r.plan);
-            w.group.segment.first = p.first;
+            w.group = try r.groupOf(w.group_arena.allocator(), p);
             w.segment = w.group.segment;
-            segments.count(if (w.group.passed != null) .every else .some, false, r.lent, id);
+            if (!p.goesOn()) segments.count(if (w.group.passed != null) .every else .some, false, r.lent, id);
         }
         w.from = 0;
+        w.to = w.segment.rows;
+        if (p.part) |part| if (!nothing) {
+            w.from = part.from;
+            w.to = part.to orelse w.to;
+            w.group.from = w.from;
+            w.group.to = w.to;
+        };
         w.len = 0;
         w.idle = false;
         w.seen = 0;
@@ -243,7 +295,8 @@ const Local = struct {
         if (p.csv == null and p.file.backing == .mapped) {
             const file = p.file.backing.mapped;
             w.told = r.coming.stays.load(.monotonic);
-            if (!p.nothing) {
+            // Whoever took the row group's first piece tells of all of it.
+            if (!nothing and !p.goesOn()) {
                 if (r.coming.now(file, w.group.spans, true, again)) cold = true;
                 if (w.told and r.coming.now(file, w.group.spans, false, again)) cold = true;
             }
@@ -265,7 +318,7 @@ const Local = struct {
         defer w.scratch.clear();
         while (look.segment()) |n| {
             const p = &r.pieces[n];
-            if (p.nothing or p.csv != null or p.file.backing != .mapped) {
+            if (p.nothing or p.goesOn() or p.csv != null or p.file.backing != .mapped) {
                 look.pass();
                 continue;
             }
@@ -292,10 +345,13 @@ const Local = struct {
         const lent = w.len > 0;
         w.from += w.len;
         w.len = 0;
-        const over = fb.stop or r.closed.load(.acquire) or w.from == w.segment.rows;
-        if (over) {
+        const stops = fb.stop or r.closed.load(.acquire);
+        if (stops or w.from == w.to) {
             if (w.seen > 0) r.coming.stays.store(w.mostStay(), .monotonic);
-            w.letGo();
+            // The next piece may go on from here.
+            if (stops or w.to == w.segment.rows) w.letGo();
+            w.scratch.clear();
+            w.idle = true;
             // The last offer may have lent the file's own bytes, and nobody checks them after this.
             if (lent) try file.backing.intact(file.path);
             return null;
@@ -304,13 +360,18 @@ const Local = struct {
         const step = try r.decode(w);
         // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
         if (step.next == .passed) try file.backing.intact(file.path);
+        // Of several workers that find it at once, the first one counts it.
+        const again = step.none and if (w.piece.part) |part|
+            part.found.swap(if (step.ruled_out) .ruled_out else .none_passes, .acq_rel) == .ruled_out
+        else
+            false;
         w.len = step.rows;
         r.count(w, step.next);
-        step.count(r.lent, id);
+        if (!again) step.count(r.lent, id);
         return step.next;
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
-        const left = w.segment.rows - w.from;
+        const left = w.to - w.from;
         if (w.piece.file.csv) |*reading| {
             const offer = try reading.offer(w.scratch.allocator(), &w.records, w.from, left, r.rows, r.cuts);
             return .{ .next = .{ .offer = offer }, .rows = offer.tile.len };
@@ -324,6 +385,65 @@ const Local = struct {
         if (r.copies) return error.UnsupportedColumn;
         const from: tiles.From = .{ .parts = all };
         return w.tiles.offer(&w.scratch, w.group, from, r.plan, w.from, r.cuts);
+    }
+    /// Make several pieces of large row groups, if only a few are left to read. What is wrong with one is left to whoever
+    /// reads it.
+    fn divide(r: *Local, brief: std.mem.Allocator) error{OutOfMemory}!void {
+        // Of a few rows that have been found already there is little to read.
+        for (r.cuts) |cut| if (cut == .positions) return;
+        const a = r.arena.allocator();
+        var group_arena: Arena = .init(brief);
+        defer group_arena.deinit();
+        const each = split.least(blk: {
+            var left: usize = 0;
+            var bytes: u64 = 0;
+            for (r.pieces) |*p| {
+                if (p.csv != null) return;
+                if (p.nothing) continue;
+                left += 1;
+                if (left == split.enough) return;
+                _ = group_arena.reset(.free_all);
+                const g = r.groupOf(group_arena.allocator(), p) catch |err|
+                    return if (err == error.OutOfMemory) error.OutOfMemory;
+                bytes +|= g.decoded(r.plan);
+            }
+            break :blk bytes;
+        });
+        var pieces: std.ArrayList(Piece) = .empty;
+        var before: std.ArrayList(u64) = .empty;
+        for (r.pieces, 0..) |*p, nth| {
+            const starts: []const usize = if (p.nothing) &.{} else starts: {
+                _ = group_arena.reset(.free_all);
+                const g = r.groupOf(group_arena.allocator(), p) catch |err|
+                    if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
+                // Whoever has all of it looks for a NaN once.
+                if (nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
+                break :starts try split.starts(a, brief, g, p.file.backing.slice(), r.plan, each);
+            };
+            const found: ?*std.atomic.Value(Piece.Found) = if (starts.len == 0) null else try a.create(std.atomic.Value(Piece.Found));
+            if (found) |own| own.* = .init(.nothing_yet);
+            for (0..starts.len + 1) |i| {
+                var one = p.*;
+                one.n = pieces.items.len;
+                if (found) |own| one.part = .{
+                    .from = if (i == 0) 0 else starts[i - 1],
+                    .to = if (i == starts.len) null else starts[i],
+                    .found = own,
+                };
+                try pieces.append(a, one);
+                try before.append(a, nth);
+            }
+        }
+        if (pieces.items.len == r.pieces.len) return;
+        counts.add(.divided);
+        r.pieces = pieces.items;
+        r.groups_before = before.items;
+    }
+    /// What the footer says of a piece's row group, all of it in `a`.
+    fn groupOf(r: *const Local, a: std.mem.Allocator, p: *const Piece) !P.RowGroup {
+        var g = try p.file.footer.group(a, p.at, p.n, p.file.backing.slice().len, r.plan);
+        g.segment.first = p.first;
+        return g;
     }
     fn origin(r: *const Local, file: *const File) P.Origin {
         const at = (@intFromPtr(file) - @intFromPtr(r.files.ptr)) / @sizeOf(File);
@@ -485,7 +605,8 @@ pub fn open(
             r.visits = visits;
         }
     };
-    r.coming = try .init(a, total, workers);
+    if (plan.divides() and !copies and split.allowed()) try r.divide(lease.allocator);
+    r.coming = try .init(a, r.pieces.len, workers);
     const promising = if (r.visits) |visits| visits.promising else sufficient;
     r.coming.promising = promising orelse r.coming.promising;
     r.workers = try a.alloc(Worker, workers);
@@ -496,5 +617,5 @@ pub fn open(
     };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
     const vtable = if (r.visits == null) &Local.vtable else &Local.best_first;
-    return .{ .ctx = r, .vtable = vtable, .promising = promising };
+    return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before };
 }

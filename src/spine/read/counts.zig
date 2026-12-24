@@ -25,6 +25,8 @@ pub const What = enum {
     entries_asked,
     /// Tiles whose rows were looked up in the other side of a join.
     keys_asked,
+    /// Reads that made several segments of a row group.
+    divided,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

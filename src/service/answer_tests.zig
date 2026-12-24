@@ -26,6 +26,7 @@ test "a SQL request gets the same response from both engines" {
         "{\"sql\":\"SELECT count(*) AS n FROM " ++ f ++ "\",\"parallelism\":3}",
         "{\"sql\":\"SELECT CAST(id AS DECIMAL(9,2)) AS d, id, CAST(b AS DECIMAL(20,3)) AS \\\"e \\\\\\\"f\\\" FROM " ++ f ++ " ORDER BY id\"}",
         "{\"sql\":\"SELECT k, count(*) AS n FROM " ++ k ++ " GROUP BY k ORDER BY k\",\"scan_all\":true}",
+        "{\"sql\":\"SELECT min(i) AS a, max(i) AS b, count(k) AS n FROM " ++ k ++ "\",\"trust_stats\":true}",
         "{\"sql\":\"SELECT i, count(*) AS n FROM " ++ k ++ " GROUP BY i ORDER BY i\",\"max_memory\":\"32MB\",\"parallelism\":4}",
         "{\"sql\":\"SELECT k FROM " ++ k ++ "\",\"max_result_bytes\":1000}",
         "{\"sql\":\"SELECT\"}",
@@ -49,7 +50,6 @@ test "what the new engine can't do of a request is refused by name" {
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
     for ([_][2][]const u8{
-        .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"trust_stats\":true}", "\"message\":\"The option trust-stats can't be run here yet\\nUnsupportedQuery\"}" },
         .{ "{\"sql\":\"SELECT id FROM " ++ f ++ "\",\"profile\":true}", "\"message\":\"The option profile can't be run here yet\\nUnsupportedQuery\"}" },
         .{ "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}", "\"message\":\"An aggregate with output_url can't be run here yet\\nUnsupportedQuery\"}" },
         .{ "{\"inputs\":[\"a.parquet\"],\"output_url\":\"s3://bkt/b.parquet\"}", "\"message\":\"Output to S3 or Azure can't be run here yet\\nUnsupportedQuery\"}" },
@@ -483,12 +483,12 @@ test "a request over a store that goes silent makes one round of attempts" {
     r.server.stall_min_len = 1024; // the end is asked for without a length
     r.server.stalls_left = std.math.maxInt(u32);
     r.server.unlock();
-    const env = [_:null]?[*:0]const u8{ "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50" } ++ r.env;
+    const env = [_:null]?[*:0]const u8{ "ZPQ_S3_IN_FLIGHT=8", "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50" } ++ r.env;
     const body = "{\"sql\":\"SELECT sum(k) AS s FROM 's3://bkt/many.parquet'\",\"parallelism\":8}";
     const told = try service.handle(t.io, a, .{ .block = .{ .slice = &env } }, body, &r.pool, null);
     errdefer std.debug.print("{s}\n{d} requests\n", .{ told, r.server.stalled });
     try t.expectEqualStrings("FirstByteTimeout", Silent.reasonOf(told));
-    // Eight workers have at most eight requests under way.
+    // At most eight requests are under way.
     try t.expect(r.server.stalled > 0);
     try t.expect(r.server.stalled <= 8 * @as(u32, zpq.io.retry.max_attempts));
 }

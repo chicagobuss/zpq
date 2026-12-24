@@ -22,6 +22,7 @@ pub const Setting = struct {
     memory: usize,
     workers: usize,
     scan_all: bool,
+    trust_stats: bool,
     admit: spine.Admit,
     diag: *Diag,
 };
@@ -46,6 +47,7 @@ const Running = struct {
             .memory = setting.memory,
             .copies = copies,
             .scan_all = setting.scan_all,
+            .trust_stats = setting.trust_stats,
             .admit = setting.admit,
         }, &r.transport, setting.diag);
     }

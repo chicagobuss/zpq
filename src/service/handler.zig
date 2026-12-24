@@ -609,6 +609,7 @@ fn runSpine(
             .memory = options.max_memory,
             .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
             .scan_all = options.scan_all,
+            .trust_stats = options.trust_stats,
             .admit = spineAdmission(pool, env, options.max_memory),
             .diag = &diag,
         };
@@ -731,7 +732,6 @@ fn gapsOf(req: *const request.Request) zpq.route.Gaps {
         .compress_priority = if (req.compress_priority) |p| !std.mem.eql(u8, p, "size") else false,
         .row_group_size = if (req.row_group_size) |n| n != default.rows else false,
         .row_group_bytes = req.row_group_bytes != null,
-        .trust_stats = req.trust_stats,
         .row_groups = req.row_groups != null,
         .profile = req.profile,
     });

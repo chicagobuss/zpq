@@ -638,52 +638,61 @@ const Worker = struct {
 
     fn run(w: *Worker) void {
         const arm = w.arm;
-        w.work() catch |err| {
-            w.failure = err;
-            w.place = arm.places[w.n];
-            _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?, .monotonic);
-            // Give back what this worker still borrows. If that has changed meanwhile, nothing else it met counts.
-            _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch |late| if (late == error.SourceChanged) {
-                w.failure = late;
+        var going = true;
+        while (going) {
+            going = w.work() catch |err| failed: {
+                w.failure = err;
                 w.place = arm.places[w.n];
+                _ = arm.phase.failed.fetchMin(arm.phase.before + w.at.?, .monotonic);
+                // Give back what this worker still borrows. If that has changed meanwhile, nothing else it met counts.
+                _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch |late| if (late == error.SourceChanged) {
+                    w.failure = late;
+                    w.place = arm.places[w.n];
+                };
+                break :failed false;
             };
-        };
-        arm.leave(w);
-        if (w.failure == null) if (arm.phase.own) |own| w.help(own) catch |err| arm.stop(err);
+            arm.leave(w);
+            if (w.failure != null) break;
+            if (arm.phase.own) |own| w.help(own, going) catch |err| {
+                arm.stop(err);
+                break;
+            };
+        }
         // The last one out stops the pumps. If too few threads start for all workers, there are no pumps to stop.
         if (arm.busy.fetchSub(1, .acq_rel) == 1) arm.reader.close();
     }
 
-    fn work(w: *Worker) !void {
+    /// Take a segment and bring its rows to the keeper. False if there is none left for this worker.
+    fn work(w: *Worker) !bool {
         const arm = w.arm;
-        while (arm.take(w)) |segment| {
-            w.at = segment;
-            if (!try arm.reader.segment(w.n, segment)) {
-                _ = arm.count.fetchMin(segment, .monotonic);
-                return;
-            }
-            const n = arm.phase.before + segment;
-            var stop = false;
-            while (try arm.reader.nextTile(w.n, .{ .stop = stop })) |came| {
-                switch (came) {
-                    .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
-                    .passed => {},
-                }
-                stop = w.hasEnough() or !arm.needs(segment);
-            }
-            if (stop) return;
-            const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
-            for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
-            arm.leave(w);
+        const segment = arm.take(w) orelse return false;
+        w.at = segment;
+        if (!try arm.reader.segment(w.n, segment)) {
+            _ = arm.count.fetchMin(segment, .monotonic);
+            return false;
         }
+        const n = arm.phase.before + segment;
+        var stop = false;
+        while (try arm.reader.nextTile(w.n, .{ .stop = stop })) |came| {
+            switch (came) {
+                .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
+                .passed => {},
+            }
+            stop = w.hasEnough() or !arm.needs(segment);
+        }
+        if (stop) return false;
+        const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
+        for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
+        return true;
     }
 
-    /// No segment is left for this worker, but others may have theirs still. It has nothing of the reader any more, nor is
-    /// it anywhere in the answer. So it only does what the keeper has for it.
-    fn help(w: *Worker, own: c.OutputKeeper) !void {
+    /// This worker has no segment, but others may have theirs still. It has nothing of the reader any more, nor is it
+    /// anywhere in the answer. So it only does what the keeper has for it. If it is `going` on to another segment, it
+    /// doesn't wait for that.
+    fn help(w: *Worker, own: c.OutputKeeper, going: bool) !void {
         const arm = w.arm;
         const keeper = w.states[w.states.len - 1];
-        while (own.wait(own.step.ctx, &arm.over)) {
+        while (going or own.wait(own.step.ctx, &arm.over)) {
             var more = true;
             while (more) {
                 // Nothing of this attempt will be used.
@@ -697,6 +706,7 @@ const Worker = struct {
                     .not_proven => |reason| return setback(reason),
                 };
             }
+            if (going) return;
         }
     }
 

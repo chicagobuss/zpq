@@ -1281,18 +1281,20 @@ pub const StepWorker = struct {
 /// draining to make what is left ready, and then the driver alone hands that
 /// on, before it seals the step.
 ///
-/// A worker that finds no segment left in an arm helps the others until they
-/// are through: it calls the keeper's `more`, as after `wait` says so, and
-/// nothing of the reader or the steps before. It has no segment then, so what
-/// goes wrong with somebody's rows is for that worker, or for the sink, to
-/// say. All these functions get `step.ctx`.
+/// A worker that has no segment helps the others: it calls the keeper's
+/// `more`, and nothing of the reader or the steps before. Between two segments
+/// it does so until there is nothing to do. If none is left for it in the arm,
+/// it goes on as often as `wait` says so. What goes wrong with somebody's rows
+/// is for the worker that has them, or for the sink, to say. All these
+/// functions get `step.ctx`.
 pub const OutputKeeper = struct {
     step: RunningStep,
     /// The next frame, in order, until there is none. The one before is
     /// written by then.
     nextFrame: *const fn (*anyopaque) anyerror!?Frame,
     /// Wait until there is something to help with, or until `over`: then
-    /// nobody has a segment of this arm any more. False if it is over.
+    /// nobody has a segment of this arm any more. False if it is over and
+    /// there is nothing to do.
     wait: *const fn (*anyopaque, over: *const std.atomic.Value(bool)) bool,
     /// `over` has been set. Everybody who waits looks again.
     wake: *const fn (*anyopaque) void,

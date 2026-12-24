@@ -537,6 +537,7 @@ const Hands = struct {
             .end => |end| {
                 const w = workers[end.worker];
                 try follow(w, to, try w.endSegment(w.ctx, end.segment, null));
+                try follow(w, to, try w.more(w.ctx)); // it helps before it goes on
             },
         };
         for (workers) |w| try t.expectEqual(c.Drained.done, try w.drain(w.ctx));
@@ -599,6 +600,39 @@ test "written files: what can't be encoded is said in its turn" {
     const own = (try to.keep.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 2)).?;
     defer own.step.deinit(own.step.ctx);
     const w = own.step.worker(own.step.ctx, 0);
-    try t.expectError(error.DecimalValueExceedsPrecision, Hands.follow(w, to, try w.tile(w.ctx, tile)));
+    try Hands.follow(w, to, try w.tile(w.ctx, tile));
+    try Hands.follow(w, to, try w.endSegment(w.ctx, 0, null));
+    try t.expectError(error.DecimalValueExceedsPrecision, Hands.follow(w, to, try w.more(w.ctx)));
     try t.expectEqual(1, sink.tile_rgs_encoded);
+}
+
+test "written files: a worker brings its rows before it helps, and nobody leaves while there is something to do" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const tile = try tileOf(arena.allocator(), 0, 2500, false);
+    for ([_]struct { workers: usize, done: usize }{ .{ .workers = 16, .done = 0 }, .{ .workers = 4, .done = 1 } }) |case| {
+        const sink = try parquet.ParquetSink.init(t.allocator, fields, null);
+        defer sink.deinit();
+        sink.options.cuts = .{ .rows = 1000 };
+        const to = sink.sink();
+        try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+        const own = (try to.keep.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 }, case.workers)).?;
+        defer own.step.deinit(own.step.ctx);
+        var over: std.atomic.Value(bool) = .init(true);
+        try t.expect(!own.wait(own.step.ctx, &over));
+        // Two row groups with four columns each. A worker with more rows to come leaves them to the others, unless there
+        // are as many as workers.
+        const first = own.step.worker(own.step.ctx, 0);
+        try Hands.follow(first, to, try first.tile(first.ctx, tile));
+        try t.expectEqual(case.done, sink.tile_rgs_encoded);
+        try t.expect(own.wait(own.step.ctx, &over));
+        // At the end of its segment it doesn't do them either, since later segments wait for that.
+        try Hands.follow(first, to, try first.endSegment(first.ctx, 0, null));
+        try t.expectEqual(case.done, sink.tile_rgs_encoded);
+        const second = own.step.worker(own.step.ctx, 1);
+        try Hands.follow(second, to, try second.more(second.ctx));
+        try t.expectEqual(2, sink.tile_rgs_encoded);
+        try t.expect(!own.wait(own.step.ctx, &over));
+        to.abort(to.ctx);
+    }
 }

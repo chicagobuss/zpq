@@ -6,9 +6,10 @@
 //!
 //! So the file is the one that a single worker writes, which puts row after row into `ParquetSink`.
 //!
-//! Whoever hands over rows helps to encode before taking in more, so no worker can fill the memory with groups that
-//! wait. What waits for an earlier segment is held as it came, like in the keeper of any other answer. Workers that have
-//! no rows left to hand over go on helping those that have.
+//! In the middle of a segment a worker goes on with its rows, which nobody else can bring and later segments wait for. It
+//! only helps to encode if there is something to do for every worker, so that no one can fill the memory with groups that
+//! wait. Between two segments, and when no segment is left, workers help until there is nothing to do. What waits for an
+//! earlier segment is held as it came, like in the keeper of any other answer.
 //!
 //! A row group that is copied with another codec is recompressed right away, whenever its turn is, run by run of its
 //! pages. They are only lent, so its worker stays until all runs are through, and nobody has to copy them first.
@@ -182,9 +183,11 @@ const Store = struct {
     lent: std.ArrayList(*Lent) = .empty,
     /// All runs of one are through.
     through: std.Io.Condition = .init,
-    /// Whether there is anything to encode or to hand out. It saves the workers a look behind the lock.
-    calls: std.atomic.Value(bool) = .init(false),
-    /// So many workers wait for that, since they have nothing else to do.
+    /// So many columns and runs nobody has begun, and whether a group is ready. Both change behind the lock. Without it
+    /// they only save a worker the way there.
+    jobs: std.atomic.Value(usize) = .init(0),
+    ready: std.atomic.Value(bool) = .init(false),
+    /// So many workers wait for something to do.
     idle: usize = 0,
     called: std.Io.Condition = .init,
     /// Rows couldn't be put into groups, and then nobody goes on with those: they may be half made.
@@ -206,20 +209,24 @@ const Store = struct {
         piece: ?*Piece = null,
         /// What this worker is handing out.
         hands: enum { nothing, group, frame } = .nothing,
+        /// It has begun a segment that hasn't ended.
+        inside: bool = false,
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             const s = w.store;
             if (input.columns.len != s.file.out_schema.len) return error.SchemaMismatch;
+            w.inside = true;
             var from: usize = 0;
             while (true) {
                 if (w.piece == null) w.piece = try .init(s.a, s.file);
-                if (try w.piece.?.rows.fill(input, &from) == .all_in) return w.help();
+                if (try w.piece.?.rows.fill(input, &from) == .all_in) return w.goOn();
                 try w.handOver(input.segment);
             }
         }
 
         pub fn frame(w: *Worker, input: C.Frame) !Reply {
             const s = w.store;
+            w.inside = true;
             try w.handOver(input.segment);
             if (try copied.Recoded.plan(s.a, input, s.file)) |row_group| {
                 const group = group: {
@@ -230,7 +237,7 @@ const Store = struct {
                     break :group group;
                 };
                 try s.takeWhole(input.segment, group);
-                return w.help();
+                return w.goOn();
             }
             {
                 s.lock.lockUncancelable(futex_io);
@@ -242,7 +249,7 @@ const Store = struct {
                 }
             }
             try s.takeWhole(input.segment, try s.wholeOf(input));
-            return w.help();
+            return w.goOn();
         }
 
         /// The row group's pages are lent to this worker until it returns. So it doesn't before nobody has a run of them
@@ -254,6 +261,7 @@ const Store = struct {
                 s.lock.lockUncancelable(futex_io);
                 defer s.unlock();
                 if (lent.left > 0) try s.lent.append(s.a, &lent);
+                _ = s.jobs.fetchAdd(lent.left, .monotonic);
             }
             while (true) {
                 const run = run: {
@@ -287,6 +295,7 @@ const Store = struct {
                 const all = lent.row_group.runs.len;
                 if (lent.begun < all) {
                     lent.left -= all - lent.begun;
+                    _ = s.jobs.fetchSub(all - lent.begun, .monotonic);
                     lent.begun = all;
                     s.allBegun(lent);
                 }
@@ -297,17 +306,16 @@ const Store = struct {
         pub fn endSegment(w: *Worker, segment: u64, _: ?C.Rest) !Reply {
             const s = w.store;
             try w.handOver(segment);
-            {
-                s.lock.lockUncancelable(futex_io);
-                defer s.unlock();
-                (try s.segmentAt(segment)).ended = true;
-                try s.putInGroups();
-            }
-            return w.help();
+            w.inside = false;
+            s.lock.lockUncancelable(futex_io);
+            defer s.unlock();
+            (try s.segmentAt(segment)).ended = true;
+            try s.putInGroups();
+            return .{};
         }
 
         pub fn more(w: *Worker) !Reply {
-            return w.help();
+            return if (w.inside) w.goOn() else w.help();
         }
 
         /// Every segment has ended. The rows that are left make a last group, and what isn't encoded yet is now.
@@ -334,15 +342,25 @@ const Store = struct {
             try s.putInGroups();
         }
 
+        /// Hand out what's ready, do a share of what waits if there's enough for everybody, and on to the next rows.
+        fn goOn(w: *Worker) !Reply {
+            const s = w.store;
+            if (w.hands != .nothing) w.handedOut();
+            if (s.takeReady(w)) |group| return .{ .output = .{ .frame = group.frame() }, .flow = .more };
+            if (s.jobs.load(.monotonic) < s.workers.len) return .{};
+            try w.work(s.beginOne() orelse return .{});
+            return .{ .flow = .more };
+        }
+
         /// Hand out the next group if it's ready, or else encode something, until there is neither.
         fn help(w: *Worker) !Reply {
             const s = w.store;
             if (w.hands != .nothing) w.handedOut();
-            while (s.calls.load(.monotonic)) {
+            while (true) {
                 if (s.takeReady(w)) |group| return .{ .output = .{ .frame = group.frame() }, .flow = .more };
-                try w.work(s.beginOne() orelse break);
+                if (s.jobs.load(.monotonic) == 0) return .{};
+                try w.work(s.beginOne() orelse return .{});
             }
-            return .{};
         }
 
         fn work(w: *Worker, job: Job) !void {
@@ -409,28 +427,30 @@ const Store = struct {
     };
 
     fn unlock(s: *Store) void {
-        const calls = s.hasWork();
-        if (calls != s.calls.load(.monotonic)) s.calls.store(calls, .monotonic);
+        const ready = s.isReady();
+        if (ready != s.ready.load(.monotonic)) s.ready.store(ready, .monotonic);
         // One is enough: it comes by here itself when it has taken something, and wakes the next if there is more.
-        if (calls and s.idle > 0) s.called.signal(futex_io);
+        if (s.idle > 0 and s.hasWork()) s.called.signal(futex_io);
         s.lock.unlock(futex_io);
     }
 
-    fn hasWork(s: *Store) bool {
-        return s.lent.items.len > 0 or s.isReady() or s.unbegun() != null;
+    fn hasWork(s: *const Store) bool {
+        return s.jobs.load(.monotonic) > 0 or s.isReady();
     }
 
+    /// Nobody leaves while there is something to do. If one did, those that stay would have to do it all before anybody
+    /// gets to what comes after this arm.
     fn wait(ctx: *anyopaque, over: *const std.atomic.Value(bool)) bool {
         const s: *Store = @ptrCast(@alignCast(ctx));
         s.lock.lockUncancelable(futex_io);
         defer s.lock.unlock(futex_io);
         s.idle += 1;
         defer s.idle -= 1;
-        while (!over.load(.acquire)) {
-            if (s.hasWork()) return true;
+        while (!s.hasWork()) {
+            if (over.load(.acquire)) return false;
             s.called.waitUncancelable(futex_io, &s.lock);
         }
-        return false;
+        return true;
     }
 
     /// `over` was set before, and a worker looks at it under the lock before it sleeps. So none can miss this.
@@ -446,6 +466,7 @@ const Store = struct {
     }
 
     fn takeReady(s: *Store, w: *Worker) ?*Group {
+        if (!s.ready.load(.monotonic)) return null;
         s.lock.lockUncancelable(futex_io);
         defer s.unlock();
         if (!s.isReady()) return null;
@@ -471,11 +492,13 @@ const Store = struct {
         if (s.lent.items.len > 0) return .{ .run = s.beginRun(s.lent.items[0]) };
         const group = s.unbegun() orelse return null;
         group.begun += 1;
+        _ = s.jobs.fetchSub(1, .monotonic);
         return .{ .column = .{ .group = group, .column = group.begun - 1 } };
     }
 
     fn beginRun(s: *Store, lent: *Lent) Run {
         lent.begun += 1;
+        _ = s.jobs.fetchSub(1, .monotonic);
         if (lent.begun == lent.row_group.runs.len) s.allBegun(lent);
         return .{ .of = lent, .n = lent.begun - 1 };
     }
@@ -565,6 +588,7 @@ const Store = struct {
         for (group.memory) |*memory| memory.* = .init(s.a, 0);
         group.left = n;
         try s.groups.append(s.a, group);
+        _ = s.jobs.fetchAdd(n, .monotonic);
         s.open = null;
     }
 

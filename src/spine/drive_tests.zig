@@ -723,11 +723,11 @@ const Helped = struct {
         const s: *Helped = @ptrCast(@alignCast(ctx));
         s.lock.lockUncancelable(blocking.io);
         defer s.lock.unlock(blocking.io);
-        while (!over.load(.acquire)) {
-            if (s.lent.items.len > 0) return true;
+        while (s.lent.items.len == 0) {
+            if (over.load(.acquire)) return false;
             s.called.waitUncancelable(blocking.io, &s.lock);
         }
-        return false;
+        return true;
     }
     fn wake(ctx: *anyopaque) void {
         const s: *Helped = @ptrCast(@alignCast(ctx));

@@ -4,6 +4,7 @@
 const std = @import("std");
 const c = @import("contract.zig");
 const choose = @import("choose.zig");
+const claim = @import("read/best_tests.zig").claim;
 const parquet = @import("output/parquet.zig");
 const last_rows_tests = @import("last_rows_tests.zig");
 const query = @import("query.zig");
@@ -110,6 +111,20 @@ const How = struct {
     workers: usize = 1,
     memory: ?usize = null,
     mode: c.Sink.Mode = .resumable,
+    lie: ?Lie = null,
+};
+
+/// The footers of the table with this name say something false of one column. The plan is made before that.
+const Lie = struct {
+    table: u8,
+    column: usize,
+    claims: []const [2]i64,
+
+    fn tell(lie: Lie, q: *query.Query) !void {
+        for (q.bound.sources) |source| if (std.mem.endsWith(u8, source.paths[0], &.{ '/', lie.table })) {
+            try claim(null, q.arena.allocator(), source, lie.column, lie.claims);
+        };
+    }
 };
 
 const Ran = struct {
@@ -122,6 +137,7 @@ fn run(sql: []const u8, how: How) !Ran {
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, .{ .workers = how.workers, .all_workers = true, .memory = how.memory }, null, null);
     defer q.deinit();
+    if (how.lie) |lie| try lie.tell(&q);
     var out: std.Io.Writer.Allocating = .init(t.allocator);
     errdefer out.deinit();
     var text = query.jsonl.Sink.init(q.schema(), &out.writer, null);
@@ -372,6 +388,11 @@ test "on pairs: what fails outside of a join is no reason to go there, and fails
         // The same where the read can't ask it.
         .{ "SELECT q.id FROM (SELECT id, n FROM (SELECT id, n, id + 1 AS m FROM $a) WHERE 1 // (m - 1011) < 9) q " ++
             "JOIN $e ON q.id = e.id AND q.n + 1 = e.n + 1", error.DivisionByZero },
+        // A key has failed in the held table before that, and nobody asks for one. The rest of it is read all the same.
+        .{ "SELECT e.id FROM $e LEFT JOIN (SELECT * FROM $a WHERE 1 // (id - 2990) < 9) q " ++
+            "ON CAST(q.s AS INT) = e.x", error.DivisionByZero },
+        .{ "SELECT e.id FROM $e LEFT JOIN (SELECT * FROM $a WHERE 1 // (id - 2990) < 9) q " ++
+            "ON CAST(q.s AS INT) = e.x AND q.id = e.id", error.DivisionByZero },
         // Where the equalities are keys, the rest is only asked about pairs that have them all.
         .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND 1 // (a.id - 11) < b.g + 9 AND a.n + 1 = b.n + 2", null },
         .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 2 " ++
@@ -506,6 +527,16 @@ const Random = struct {
         }
     }
 
+    /// Mostly of a few numbers that some row has, but seldom one in that row group.
+    fn lie(x: Random) !Lie {
+        const claims = try x.a.alloc([2]i64, 8);
+        for (claims) |*one| {
+            const from: i64 = x.r.uintLessThan(u8, 12);
+            one.* = .{ from, from + x.r.uintLessThan(u8, 3) };
+        }
+        return .{ .table = names[x.r.uintLessThan(usize, 4)], .column = x.r.uintLessThan(usize, 4), .claims = claims };
+    }
+
     /// `text` with `L` and `R` for the names of two tables, and `K` for a number that some `id` has.
     fn on(x: Random, text: []const u8, left: u8, right: u8) ![]const u8 {
         const k = try std.fmt.allocPrint(x.a, "{d}", .{x.r.uintLessThan(usize, 60)});
@@ -567,7 +598,7 @@ const Random = struct {
     }
 };
 
-test "on pairs: made-up joins end the same way for every output, and both forms believe the same of the footers" {
+test "on pairs: made-up joins end the same way for every output, also if a footer isn't true" {
     var with_form: usize = 0;
     var answered: usize = 0;
     for (0..12) |seed| {
@@ -578,7 +609,10 @@ test "on pairs: made-up joins end the same way for every output, and both forms 
         try x.save();
         for (0..40) |_| {
             const sql = try x.sql();
-            errdefer std.debug.print("seed {d}: {s}\n", .{ seed, sql });
+            const lie = if (x.odds(50)) try x.lie() else null;
+            const own = try std.mem.replaceOwned(u8, x.a, sql, tables.tmp.path, "");
+            const short = try std.mem.replaceOwned(u8, x.a, own, " ON ", "\n ON ");
+            errdefer std.debug.print("seed {d}: {s}\n{any}\n", .{ seed, short, lie });
             {
                 var q: query.Query = undefined;
                 try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
@@ -594,8 +628,8 @@ test "on pairs: made-up joins end the same way for every output, and both forms 
             var first: ?(anyerror![]const u8) = null;
             defer if (first) |said| if (said) |rows| t.allocator.free(rows) else |_| {};
             for ([_]usize{ 1, 3 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
-                const how: How = .{ .workers = workers, .memory = memory, .mode = mode };
-                errdefer std.debug.print("{}\n", .{how});
+                const how: How = .{ .workers = workers, .memory = memory, .mode = mode, .lie = lie };
+                errdefer std.debug.print("{d} workers, {?d} bytes, {t}\n", .{ workers, memory, mode });
                 const said: anyerror![]const u8 = if (run(sql, how)) |got| got.rows else |err| err;
                 const before = first orelse {
                     first = said;

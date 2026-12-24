@@ -142,9 +142,10 @@ const BuildStore = struct {
             for (store.computed, columns[store.holds.len..]) |key, *column| {
                 column.* = store.evaluator.eval(key, t, scratch) catch |err| {
                     if (!store.evaluator.row_error(err)) return err;
-                    // Whether that matters is for the other side to say. What comes before may still fail earlier.
+                    // Whether that matters is for the other side to say. The rest is read all the same, as what fails in
+                    // the steps before this one is an error in any case.
                     w.failed = .{ .segment = t.segment, .err = err };
-                    return .{ .enough = t.segment };
+                    return .{};
                 };
             }
             try store.held.parts[w.n].append(t, columns);

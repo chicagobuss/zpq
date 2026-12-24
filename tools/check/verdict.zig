@@ -32,6 +32,8 @@ pub const Spec = struct {
     pruned: bool = false,
     /// `summary`: bytes of the input were copied as they are, and `byte_copy` says how.
     byte_copy: bool = false,
+    /// `summary`: the types found in the columns of a CSV file, in order (`csv.types`).
+    csv_types: ?[]const []const u8 = null,
     /// `summary`: exactly this many row groups ruled out by statistics (`row_groups_pruned`).
     rg_pruned: ?usize = null,
     /// `bloom`: which chunks carry a filter. "dictionary": exactly the chunks with a dictionary page, plus `names`;
@@ -3649,6 +3651,15 @@ fn modeSummary(in: Inputs, spec: Spec) !Reason {
         try num(v.get("row_groups_pruned").?),
         n,
     });
+    if (spec.csv_types) |want| {
+        const csv = v.get("csv") orelse return fail(in, "summary has no csv", .{});
+        const got = csv.object.get("types") orelse return fail(in, "summary has no csv.types", .{});
+        const types = got.object.values();
+        const same = types.len == want.len and for (types, want) |a, b| {
+            if (!std.mem.eql(u8, a.string, b)) break false;
+        } else true;
+        if (!same) return fail(in, "summary csv.types aren't {s}", .{try std.mem.join(in.arena, ", ", want)});
+    }
     if (spec.pruned) {
         const m = (v.get("membership") orelse return fail(in, "summary has no membership", .{})).object;
         if (try num(m.get("bloom_pruned").?) + try num(m.get("dict_pruned").?) == 0) return fail(

@@ -546,9 +546,11 @@ fn csvFieldsOf(
     const sampled = if (csv_opts.strict and csv_opts.sample_bytes < bytes.len) (try csv.plan(a, bytes, csv_opts, failure)).types else p.types;
     const fields = try a.alloc(C.Field, p.names.len);
     const may_not_fit = try a.alloc(bool, fields.len);
-    for (fields, may_not_fit, p.names, p.types, sampled, 0..) |*f, *may_not, name, whole, sample, i| {
+    const types = try a.alloc(csv_types.Type, fields.len);
+    for (fields, may_not_fit, types, p.names, p.types, sampled, 0..) |*f, *may_not, *own, name, whole, sample, i| {
         const same = whole.kind == sample.kind and whole.scale == sample.scale and whole.decimalInt64() == sample.decimalInt64();
-        f.* = .{ .name = name, .nullable = true, .meaning = csv_reader.meaningOf(if (same and whole.kind == .decimal) whole else sample) };
+        own.* = if (same and whole.kind == .decimal) whole else sample;
+        f.* = .{ .name = name, .nullable = true, .meaning = csv_reader.meaningOf(own.*) };
         // A type that was found in all values holds them all, and the reader goes by nothing but its meaning. One that
         // was given or found in a sample may not hold them, unless it takes any text.
         const given = i < p.pinned.len and p.pinned[i];
@@ -561,6 +563,7 @@ fn csvFieldsOf(
         .cfg = .{
             .dialect = p.dialect,
             .header = p.header,
+            .types = types,
             .nulls = nulls,
             .pinned = p.pinned,
             .strict = csv_opts.strict,

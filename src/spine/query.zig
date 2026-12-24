@@ -350,6 +350,12 @@ pub const Query = struct {
         return q.answer;
     }
 
+    /// The type found in a column of the CSV file that this query reads. Null if it reads anything else or more than one
+    /// file, or doesn't use that column.
+    pub fn csvType(q: *const Query, column: usize) ?@TypeOf(read.csvType(undefined, 0).?) {
+        return if (q.bound.sources.len == 1) read.csvType(q.bound.sources[0], column) else null;
+    }
+
     /// Output shape when the answer carries `avg_state` pairs or nested groups.
     pub fn shape(q: *const Query) ?[]const c.Bound.Shape {
         return q.bound.shape;

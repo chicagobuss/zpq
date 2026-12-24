@@ -6,6 +6,7 @@ const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
 const Footer = @import("footer.zig").Footer;
 const csv_scan = @import("../../core/csv/scan.zig");
+const csv_types = @import("../../core/csv/types.zig");
 const csv = @import("csv.zig");
 const Address = @import("host.zig").Address;
 const Endings = @import("endings.zig").Endings;
@@ -16,6 +17,8 @@ pub const InputFormat = enum { auto, parquet, csv };
 pub const CsvConfig = struct {
     dialect: csv_scan.Dialect = .{},
     header: bool = true,
+    /// Of all its columns. Nobody has looked at the values of one that isn't in `asked`.
+    types: []const csv_types.Type = &.{},
     nulls: []const []const u8 = &.{},
     /// The columns whose type was given and not inferred, by place in the file. None if empty.
     pinned: []const bool = &.{},

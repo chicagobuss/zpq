@@ -165,7 +165,7 @@ pub fn run(
     const ran = try if (to_stdout) toStdout(gpa, io, &q, options, how, diag) else toFile(gpa, io, &q, options, how, diag);
     const done_ns = if (options.summary) monoNs() else 0;
     if (options.before_summary) |hook| try hook.call(hook.ctx);
-    if (options.summary) try writeSummary(if (to_stdout) null else options.output, ran, memory, done_ns - started);
+    if (options.summary) try writeSummary(&q, if (to_stdout) null else options.output, ran, memory, done_ns - started);
 }
 
 const Ran = struct {
@@ -184,7 +184,7 @@ fn monoNs() i128 {
     return zpq.clock.monoNs();
 }
 
-fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !void {
+fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !void {
     const s = ran.state.summary;
     var buffer: [4096]u8 = undefined;
     var out = FdWriter.init(std.Io.File.stderr().handle, &buffer, false);
@@ -215,6 +215,7 @@ fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !v
         try w.writeAll("\"MIXED\"")
     else
         try w.print("\"{s}\"", .{@tagName(ran.codec orelse .SNAPPY)});
+    try writeCsvTypes(w, q);
     try w.print(
         ",\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0",
         .{ s.bloom_pruned, s.dict_pruned, memory },
@@ -240,6 +241,20 @@ fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !v
         },
     );
     try w.flush();
+}
+
+/// `"csv":{"types":{"a":"BIGINT"}}` for a query over one CSV file: the types its columns turned out to have.
+fn writeCsvTypes(w: *std.Io.Writer, q: *const spine.Query) !void {
+    var between: []const u8 = ",\"csv\":{\"types\":{\"";
+    for (q.bound.sources[0].schema, 0..) |field, column| {
+        const its = q.csvType(column) orelse continue;
+        try w.writeAll(between);
+        try zpq.engine.json_string.writeJsonString(w, field.name);
+        var buffer: [64]u8 = undefined;
+        try w.print("\":\"{s}\"", .{its.name(&buffer)});
+        between = ",\"";
+    }
+    if (between.len == 2) try w.writeAll("}}");
 }
 
 const FdWriter = struct {

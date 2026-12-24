@@ -1,3 +1,5 @@
+> Applies only to the 0.6 engine path retained for JSON `join` and legacy worker requests (`row_groups`, `plan`, and original aggregate worker operations); all other 0.7.0 queries run on `src/spine/`.
+
 # Group lookup layout
 
 Fixed-width normalized keys use eight-byte slots: a projected 32-bit hash and a 32-bit group id. The hash only

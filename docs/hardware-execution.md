@@ -55,51 +55,20 @@ Tests can set the thread-local `hw.test_cpu` fixture without affecting other
 threads. Process-wide environment overrides are read at discovery; sizes
 accept decimal bytes or uppercase `K` / `M` binary suffixes:
 
-| Knob | Meaning |
+| Setting | Meaning |
 | --- | --- |
 | `ZPQ_HW_L1D_BYTES` | Replace discovered L1 data sizes, in bytes |
 | `ZPQ_HW_L2_BYTES` | Replace discovered L2 sizes, in bytes |
 | `ZPQ_HW_L3_BYTES` | Replace discovered L3 sizes, in bytes |
-| `ZPQ_GROUP_KEY_FD` | Fault-free dependent integer GROUP BY keys; `0` groups by every key |
-| `ZPQ_EXPR_BATCH_ROWS` | Force computed DOUBLE batches; `0` evaluates a whole row group at once |
-| `ZPQ_DECODE_BATCH_ROWS` | Unset selects cache-sized decode for admitted float trees; `0`, invalid or overflowing values keep ordinary memory admission; positive values force the window path with a row cap |
-| `ZPQ_LEVEL_RUNS` | Aggregate level runs: unset chooses run-dominated pages, `1` forces streaming, `0` always expands levels |
-| `ZPQ_INTEGER_RECORDS` | Eligible integer inline aggregation; `0` selects the general executor |
-| `ZPQ_SORTED_COUNT_STREAM` | Ordered COUNT top-K streaming; `0` retains the materialized run owner |
-| `ZPQ_BYTE_RECORDS` | Eligible short-key inline aggregation; `0` selects the general executor |
-| `ZPQ_BYTE_TOP_PARTITIONS` | Short-key SUM top-H partitions; unset costs L2 fold scratch and L3 producer buffers, `0` keeps 2048, positive values force a power of two in 64–16384 |
-| `ZPQ_BYTE_TOP_BATCH_ROWS` | Short-key SUM top-H decode rows; unset uses shared cache headroom, `0` keeps ordinary decode admission, positive values force a power of two in 64–16384 |
-| `ZPQ_MSD_RECORDS` | Eligible retained-page COUNT top-k; `0` selects the general executor |
-| `ZPQ_MSD_CACHE_ROWS` | Retained-group scratch rows; unset uses shared L2, `0` keeps 4096, positive values force a bounded power of two |
-| `ZPQ_PARTAGG` | `1` forces an eligible plain GROUP BY through shared tables |
-| `ZPQ_DIRECT_HASH_FOLD` | Adaptive direct decoded-batch hash-group fold (`direct_hash_fold`, `direct_hash_fold_f64`): unset/`auto` takes the queries whose plan without it is the generic hash route (the rule reads only the plan and the footers), then a ledger headroom check that prices the fold for the workers that will run and the host's L2, so close to the memory limit the route can differ with `-j` or the machine, and the answer does not (a DOUBLE or FLOAT sum or average is priced on one worker and a fixed cache size, so its route and digits are the same at every `-j`); `0`/`off` keeps the other routes; `1`/`force` forces eligible shapes (numeric, single-string, two-key including nullable keys, expressions, `HAVING`, DECIMAL, and mixed DOUBLE `GROUP BY`). Every grouped, scalar, and window `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier compensated summation. Grouped DOUBLE SUM and AVG are the same at every `-j`. Their last digits can differ with the memory setting or the execution route, which add in different orders; where large values nearly cancel, more than the last digits can differ. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes |
-| `ZPQ_ROWS_RUN` | Parallel worker-run row sort (`row_run`): unset runs automatically for `ORDER BY ... LIMIT` with keep ≥ 65,537 and unlimited `ORDER BY` at ≥ 10,000 rows on ≥ 2 row groups and threads; `1` forces it on eligible shapes; `0` keeps the general path |
-| `ZPQ_GROUP_PIPE` | `0` writes a grouped subquery's answer and reads it back where its groups would be folded straight into the aggregate over them (`piped_groups`) |
-| `ZPQ_STAGE_REWRITE` | Guarded stage-boundary SQL rewrites across CTEs, derived tables, and windows: on by default; `0` disables them |
-| `ZPQ_MAX_EXPRESSION_DEPTH` | The service's and the Lambda's expression-depth limit (default 1000), set by the operator. libzpq's `max_expression_depth` option of `zpq_open` takes precedence; the CLI does not read it (use `--max-expression-depth`), and a request cannot set it |
-| `ZPQ_NDV_UNION` | `0` turns off the planner's dictionary-union probe |
-| `ZPQ_JOIN_BLOOM` | A hashed join build's Bloom filter: unset has probes read it where the table outgrows a worker's L2; `1` reads it always, `0` never. The filter is built either way, so the structure, the memory held, refusals and answers do not change |
-| `ZPQ_JOIN_KEYS` | Whether a hash join's larger tables are scanned for the keys of the smaller ones loaded before them: unset decides by row counts, footer ranges and a sample of four row groups; `1` always, `0` never. Answers do not change, but a join that fits `--max-memory` one way may not the other |
-| `ZPQ_EXPR_PROGRAM_PLANS` | `0` makes `FloatPlan`, `ExactPlan` and the exact tiles flatten each bound tree, as a tree with no program does, instead of planning from the query's program. Read once per query, from the query's environment |
 
-A positive `ZPQ_DECODE_BATCH_ROWS` caps windows at that many rows, rounded down
-to a multiple of 64 with a minimum of 64. Ledger admission and its measured
-64-row pilot may select a smaller window. The pilot resizes only between
-windows, after the current window has been consumed; live vectors never resize.
-The knob is parsed once from the query context as an unsigned
-decimal integer. `ZPQ_EXPR_BATCH_ROWS=0` also disables automatic cache decode.
+Which cores share a cache stays as discovered. Zero means unknown, so that a test can see what happens then, and an
+invalid value changes nothing. The size of a worker's share of L2 decides how many groups the worker keeps to itself
+before rows are put aside for a table that all workers fill. A cache size can change how the work is divided and how
+much memory it takes, but never a result, the order of rows, which error is reported, or a byte of a written file.
 
-Sharing sets remain real under size overrides. Zero means unknown, letting a
-caller test its conservative fallback. Invalid values leave discovery intact.
-Execution-specific `ZPQ_*` forced knobs belong in this table as they land;
-zero selects the general executor. Cache choices may change evaluation batches
-or partition counts, never result bytes, checked-error precedence, row-group
-boundaries, page sizes, float summation blocks or merge order. A cache size
-must never reach any choice that changes bytes or float bits.
-Retained-group admission, scratch headroom and override bounds are described in
-[aggregation execution overrides](execution_knobs.md).
+### Plans read from the program (0.6 engine path)
 
-### Plans read from the program
+The sections below apply only to the 0.6 engine path retained for JSON `join` and legacy worker requests.
 
 `FloatPlan` (computed DOUBLE and checked INT32/INT64 arguments), `ExactPlan` (a computed DECIMAL argument) and the exact tiles
 (`src/core/expr/exact_tiles.zig`) share common subtrees across a query's aggregates. An argument tied to the query's

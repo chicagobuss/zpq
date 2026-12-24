@@ -1,3 +1,5 @@
+> Applies only to the 0.6 engine path retained for JSON `join` and legacy worker requests (`row_groups`, `plan`, and original aggregate worker operations); all other 0.7.0 queries run on `src/spine/`.
+
 # Owned byte-key grouping: full answers and SUM/COUNT selection
 
 One module, `src/core/owner_groups.zig`, groups short byte keys over owned records in complete owner partitions for
@@ -45,8 +47,8 @@ needed for worst-case group/slot scratch to fit L2, then bounds active producer 
 per producer; the L3 share also leaves room for the decode window and cache headroom. A smaller count may put
 fold scratch in L3 instead of L2, but must still fit that L3 share. Unknown L3, ordinary unbounded decode windows
 or incompatible phase budgets retain the L2-based count. Skew can exceed these cost estimates without changing
-correctness. All execution overrides are documented in [hardware-execution.md](hardware-execution.md); cache
-choices never change key identity, exact sums, ties or output layout.
+correctness. Cache choices never change key identity, exact sums, ties or output layout.
+(Legacy override variables mentioned in older docs do not apply to `src/spine/`; see [execution_knobs.md](execution_knobs.md) and [hardware-execution.md](hardware-execution.md).)
 Partition counts contribute to the reservation, so cache sizes can change admission near a memory-budget
 boundary. Different hosts may choose the owned-record layout or the established executor for the same query
 and budget; decoded values, row order and output bytes remain identical.

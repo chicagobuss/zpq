@@ -1,3 +1,5 @@
+> Applies only to the 0.6 engine path retained for JSON `join` and legacy worker requests (`row_groups`, `plan`, and original aggregate worker operations); all other 0.7.0 queries run on `src/spine/`.
+
 # Integer group-state records
 
 A `GroupTable` keeps normalized key bytes and the minimum input position for each group. Its aggregate payload is

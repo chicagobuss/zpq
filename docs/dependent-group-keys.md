@@ -1,3 +1,5 @@
+> Applies only to the 0.6 engine path retained for JSON `join` and legacy worker requests (`row_groups`, `plan`, and original aggregate worker operations); all other 0.7.0 queries run on `src/spine/`.
+
 # Group keys determined by other keys
 
 A GROUP BY expression adds no equality information when the retained keys fix
@@ -27,10 +29,9 @@ the same. Canonical decode-error projection ranks use the original expressions.
 Inline integer/string/MSD executors decline reconstructed output columns until
 they support this output binding; the general aggregate path materializes them.
 
-`ZPQ_GROUP_KEY_FD=0` forces legacy grouping. The query context reads this once;
-other values enable the proof. This is a semantic rewrite, independent of cache
-sizes, and never changes row-group/page or float reduction boundaries. Execution
-knobs are listed in [hardware execution](hardware-execution.md).
+`ZPQ_GROUP_KEY_FD=0` forces legacy grouping on this 0.6 engine path (it has no effect on `src/spine/`; see
+[execution_knobs.md](execution_knobs.md)). The query context reads this once; other values enable the proof. This is a
+semantic rewrite, independent of cache sizes, and never changes row-group/page or float reduction boundaries.
 
 The comparable is DuckDB's [redundant group optimizer](https://github.com/duckdb/duckdb/blob/main/src/optimizer/remove_duplicate_groups.cpp),
 which likewise reconstructs removed expressions above the aggregate. zpq's

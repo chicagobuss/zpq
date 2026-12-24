@@ -1,3 +1,5 @@
+> Applies only to the 0.6 engine path retained for JSON `join` and legacy worker requests (`row_groups`, `plan`, and original aggregate worker operations); all other 0.7.0 queries run on `src/spine/`.
+
 # Retained-page radix COUNT top-k
 
 An unfiltered `GROUP BY string_key, signed_int32_key ORDER BY count(*) DESC LIMIT k` can avoid an all-group table.
@@ -61,10 +63,9 @@ it against every non-NULL key. After decoding joins, refinement uses the common 
 prefixes. Its length therefore depends only on the input bytes; NULL keys are excluded and an empty key forces
 zero skipped bytes. The views remain owned by retained pages. Footer statistics never establish skipped bytes.
 
-The cache-budget integration seam and forced variants are described in [execution overrides](execution_knobs.md).
 Shared hardware discovery supplies the minimum per-worker L2 budget across the process affinity mask; unknown
-topology uses `hw.default_l2_bytes_per_worker` (1 MiB on x86_64 and aarch64, 256 KiB elsewhere), while `ZPQ_MSD_CACHE_ROWS=0`
-retains the fixed 4096-record window.
+topology uses `hw.default_l2_bytes_per_worker` (1 MiB on x86_64 and aarch64, 256 KiB elsewhere). The legacy
+`ZPQ_MSD_CACHE_ROWS` override applies only to this 0.6 engine path (not `src/spine/`; see [execution_knobs.md](execution_knobs.md)).
 
 A complete leaf gives its exact count and minimum input ordinal. Each worker keeps a bounded top-H heap. Its Hth
 exact count is a safe global lower bound: a bucket containing fewer rows cannot contain a winning group. Pruning

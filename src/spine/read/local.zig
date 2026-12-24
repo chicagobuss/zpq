@@ -235,13 +235,14 @@ const Local = struct {
         w.seen = 0;
         w.left = 0;
         // Looking ahead costs the next row groups' footer entries, so it takes a sign that they aren't in memory.
-        var cold = r.coming.begin(n);
+        const again = r.coming.begin(n);
+        var cold = again;
         if (p.csv == null and p.file.backing == .mapped) {
             const file = p.file.backing.mapped;
             w.told = r.coming.stays.load(.monotonic);
             if (!p.nothing) {
-                if (r.coming.now(file, w.group.spans, true)) cold = true;
-                if (w.told and r.coming.now(file, w.group.spans, false)) cold = true;
+                if (r.coming.now(file, w.group.spans, true, again)) cold = true;
+                if (w.told and r.coming.now(file, w.group.spans, false, again)) cold = true;
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
@@ -270,7 +271,7 @@ const Local = struct {
         w.left += @intFromBool(next_is == .offer);
         if (w.told or w.left < 2 or !w.mostStay()) return;
         w.told = true;
-        _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, false);
+        _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, false, false);
     }
     fn goOn(r: *Local, id: usize, fb: C.Feedback) !?C.Next {
         const w = &r.workers[id];

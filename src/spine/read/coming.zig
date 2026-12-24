@@ -104,6 +104,8 @@ pub const Look = struct {
             const start = @max(span.start, c.from);
             if (here(file, start, end)) continue;
             const until = c.chunk(file, start, end, &c.early[n]);
+            // One that finds no room is looked at again, and one that finds some goes on later. It counts once.
+            if (start == span.start and until > start) counts.add(.told_ahead);
             if (until < end) {
                 c.from = until;
                 return false;
@@ -119,8 +121,9 @@ pub const Look = struct {
 };
 
 /// Tell of a segment that a worker is in: of the chunks that decide which rows are wanted, or of the others.
-/// Whether one of them wasn't in memory.
-pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: bool) bool {
+/// Whether one of them wasn't in memory. With `again` it was told of before it began, and what the disk hasn't brought
+/// yet isn't counted a second time.
+pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: bool, again: bool) bool {
     if (!works) return false;
     var missing = false;
     for (spans) |span| if (span.decides == decide) {
@@ -128,6 +131,7 @@ pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: boo
         if (here(file, span.start, end)) continue;
         missing = true;
         _ = c.chunk(file, span.start, end, null);
+        if (!again) counts.add(.told_ahead);
     };
     return missing;
 }
@@ -146,7 +150,6 @@ fn chunk(c: *Coming, file: fs.Mapped, start: usize, stop: usize, early: ?*Count)
     var at = std.mem.alignBackward(usize, start, page);
     const end = std.mem.alignForward(usize, stop, page);
     const base = @intFromPtr(file.bytes.ptr);
-    counts.add(.told_ahead);
     const block, const window = c.limits(file);
     while (at < end) {
         const n = @min(block, end - at);

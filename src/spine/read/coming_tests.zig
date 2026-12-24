@@ -96,6 +96,40 @@ test "spine read: the kernel is told of chunks that aren't in memory, and of non
         errdefer std.debug.print("told of {d} chunks\n", .{told});
         try t.expect(told >= case.least and told <= case.most);
     };
+
+    // A chunk that has to wait for room, and then gets it for one page after the other, is one chunk.
+    const page = std.heap.pageSize();
+    if (page != 4 << 10 or !try leaveMemory(path)) return;
+    const file = try fs.mapFile(path);
+    defer file.unmap();
+    var c: Coming = try .init(a, 4, 1);
+    c.disk.store(1 << 32 | 1, .monotonic); // a page at once, and one that waits
+    _ = c.begin(0);
+    const look = c.look().?;
+    defer look.done();
+    const middle = std.mem.alignBackward(usize, file.bytes.len / 2, page);
+    const spans = [_]@import("parquet.zig").Span{.{ .start = middle + 1, .len = 2 * page, .decides = true }};
+    _ = counts.take(.told_ahead);
+    for ([_]struct { usize, bool, usize }{
+        .{ page, false, 0 },
+        .{ page, false, 0 },
+        .{ 0, false, 1 },
+        .{ page, false, 0 },
+        .{ 0, false, 0 },
+        .{ 0, true, 0 },
+    }, 0..) |step, i| {
+        errdefer std.debug.print("look {d}\n", .{i});
+        const waiting, const all, const counted = step;
+        c.ahead.store(waiting, .monotonic);
+        try t.expectEqual(all, look.tell(file, &spans));
+        try t.expectEqual(counted, counts.take(.told_ahead));
+    }
+    // Nor is one that was told of and hasn't come yet when its row group begins. Each is at a place that nobody has read.
+    for ([_]bool{ true, false }, [_]usize{ 4 << 20, 8 << 20 }) |again, away| {
+        const other = [_]@TypeOf(spans[0]){.{ .start = middle + away, .len = page, .decides = true }};
+        try t.expect(c.now(file, &other, true, again));
+        try t.expectEqual(@intFromBool(!again), counts.take(.told_ahead));
+    }
 }
 
 test "spine read: what the kernel was told of is given back, whoever comes first" {

@@ -101,7 +101,7 @@ const Parts = struct {
 
     pub fn enter(p: *Parts, node: *Node) !Walk {
         switch (node.kind) {
-            lp.LP_EXPR_SUBQUERY, lp.LP_EXPR_EXISTS => return .skip,
+            lp.LP_STMT_SELECT, lp.LP_COMPOUND_SELECT => return .skip,
             lp.LP_EXPR_COLUMN_REF, lp.LP_EXPR_STAR => p.column = true,
             lp.LP_EXPR_FUNCTION => if (node.u.function.over != null) {
                 p.window = true;

@@ -176,6 +176,23 @@ test "correlated subquery: only the groups that a condition elsewhere leaves are
     }
 }
 
+test "subquery: aggregates and windows in it are its own, wherever it stands" {
+    try expectLeft("o.v IN (SELECT max(s.v) - 90 FROM $s)", &.{10});
+    try expectLeft("o.k IN (SELECT s.k FROM $s GROUP BY s.k HAVING count(*) > 1)", &.{ 10, 30 });
+    try expectLeft("o.k NOT IN (SELECT s.k FROM $s WHERE s.k > 0 GROUP BY s.k HAVING sum(s.v) > 20)", &.{ 5, 9 });
+    try expectLeft("o.k IN (SELECT row_number() OVER (ORDER BY s.v) - 2 FROM $s)", &.{ 5, 10, 30 });
+    try expectLeft("o.k IN (SELECT max(s.k) FROM $s UNION ALL SELECT 3 FROM $s)", &.{ 10, 30, 9 });
+    try expectLeft("o.v < (SELECT max(row_number) + 5 FROM (SELECT row_number() OVER (ORDER BY s.v) AS row_number FROM $s))", &.{ 5, 7 });
+    try files.expect(&.{ o, s }, "SELECT k, count(*) AS n FROM $o GROUP BY k HAVING k IN (SELECT rank() OVER (ORDER BY s.k) FROM $s) ORDER BY k", "{\"k\":1,\"n\":1}\n{\"k\":2,\"n\":2}\n{\"k\":3,\"n\":1}\n");
+    // Beside a query of its own they are still where they can't be.
+    for ([_][]const u8{ "max(o.v) IN (SELECT s.v FROM $s)", "sum(o.v) > 3", "EXISTS (SELECT 1 FROM $s) AND count(*) > 1" }) |where| {
+        errdefer std.debug.print("{s}\n", .{where});
+        const sql = try std.fmt.allocPrint(t.allocator, "SELECT o.v FROM $o WHERE {s}", .{where});
+        defer t.allocator.free(sql);
+        try t.expectError(error.AggregateInWhere, files.expect(&.{ o, s }, sql, ""));
+    }
+}
+
 test "correlated subquery: refused by name where it isn't possible yet" {
     for ([_][]const u8{
         "SELECT o.v, (SELECT max(s.v) FROM $s WHERE s.k = o.k) AS m FROM $o",

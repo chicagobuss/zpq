@@ -338,6 +338,11 @@ pub fn isMultiSegmentQuotedPath(name: []const u8) bool {
     return first < name.len and isQuotedPath(name);
 }
 
+/// Whether a query of its own begins here, in whatever place: in parentheses, after EXISTS or after IN.
+pub fn isQuery(node: *const Node) bool {
+    return node.kind == lp.LP_STMT_SELECT or node.kind == lp.LP_COMPOUND_SELECT;
+}
+
 pub const Walk = enum { children, skip, stop };
 
 /// Visit `root` and what lies under it, parents first. `visitor.enter` may replace the node it is given.

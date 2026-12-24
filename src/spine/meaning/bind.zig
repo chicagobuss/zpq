@@ -1812,6 +1812,7 @@ const Binder = struct {
             b: *Binder,
             found: Nodes = .empty,
             pub fn enter(f: *@This(), one: *Node) !Walk {
+                if (tree.isQuery(one)) return .skip; // of an IN
                 if (one.kind != lp.LP_EXPR_SUBQUERY) return .children;
                 try f.found.append(f.b.arena, one);
                 return .skip;
@@ -2798,7 +2799,7 @@ const Binder = struct {
         const Find = struct {
             found: bool = false,
             pub fn enter(f: *@This(), n: *Node) !Walk {
-                if (n.kind == lp.LP_EXPR_SUBQUERY or n.kind == lp.LP_EXPR_EXISTS) return .skip;
+                if (tree.isQuery(n)) return .skip;
                 if (n.kind != lp.LP_EXPR_FUNCTION or n.u.function.over == null) return .children;
                 f.found = true;
                 return .stop;
@@ -2814,7 +2815,7 @@ const Binder = struct {
             b: *Binder,
             found: bool = false,
             pub fn enter(f: *@This(), node: *Node) !Walk {
-                if (node.kind == lp.LP_EXPR_SUBQUERY or node.kind == lp.LP_EXPR_EXISTS) return .skip;
+                if (tree.isQuery(node)) return .skip;
                 if (try f.b.aggregate(node) != null) f.found = true;
                 return if (f.found) .stop else .children;
             }

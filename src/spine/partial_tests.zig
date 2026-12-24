@@ -301,7 +301,7 @@ const Table = struct {
         const a = f.arena.allocator();
         const answers = try a.alloc(Answer, shares.len);
         for (shares, answers, 0..) |own, *answer, i| {
-            answer.share = .{ .index = @intCast(i), .of = @intCast(shares.len), .files = own };
+            answer.share = .{ .round = @splat(0), .index = @intCast(i), .of = @intCast(shares.len), .files = own };
             var q: Query = undefined;
             try q.initSource(t.allocator, .{ .part = .{ .question = question, .files = own } }, null, settings, null, null);
             defer q.deinit();
@@ -432,7 +432,7 @@ test "partial: answers that don't belong together are refused" {
     try t.expectError(error.ShareMissing, table.merged(question, own, &.{ 0, 2 }));
     try t.expectError(error.OtherShare, table.merged(question, own, &.{ 0, 1, 1 }));
     // Another worker's answer, or one for other files of the same number.
-    for ([_]partial.Share{ own[2].share, .{ .index = 1, .of = 3, .files = own[2].share.files }, .{ .index = 1, .of = 4, .files = own[1].share.files } }) |share| {
+    for ([_]partial.Share{ own[2].share, .{ .round = @splat(0), .index = 1, .of = 3, .files = own[2].share.files }, .{ .round = @splat(0), .index = 1, .of = 4, .files = own[1].share.files } }) |share| {
         const mixed = try a.dupe(Table.Answer, own);
         mixed[1].share = share;
         try t.expectError(error.OtherShare, table.merged(question, mixed, &.{ 0, 1 }));
@@ -489,7 +489,7 @@ test "partial: groups that take more than an answer may have are refused with th
     var q: Query = undefined;
     try q.initSource(t.allocator, .{ .part = .{ .question = question, .files = &.{.{ .path = table.paths[0] }} } }, null, .{ .workers = 2 }, null, &diag);
     defer q.deinit();
-    const share: partial.Share = .{ .files = &.{.{ .path = table.paths[0] }} };
+    const share: partial.Share = .{ .round = @splat(0), .files = &.{.{ .path = table.paths[0] }} };
     try t.expectError(error.AnswerTooLarge, partial.answer(&q, t.allocator, &share, question.program, 10_000, false));
     try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), "10000 bytes") != null);
 }
@@ -699,7 +699,7 @@ test "partial: a worker needn't care for what is made of the groups" {
         var q: Query = undefined;
         try q.initSource(t.allocator, .{ .part = .{ .question = question, .files = files } }, null, .{ .workers = 2 }, null, null);
         defer q.deinit();
-        const share: partial.Share = .{ .files = files };
+        const share: partial.Share = .{ .round = @splat(0), .files = files };
         const bytes, _ = try partial.answer(&q, t.allocator, &share, question.program, 1 << 20, false);
         defer t.allocator.free(bytes);
         var room: Room = undefined;
@@ -741,4 +741,56 @@ test "partial: files may disagree on a type if the query only asks which rows ha
     const question = asked("SELECT max(x) AS a FROM t");
     try t.expectError(error.SplitTypesDiffer, table.merged(question, try table.answered(question, &.{ &.{0}, &.{1} }, .{ .workers = 1 }), &.{ 0, 1 }));
     try t.expectError(error.SchemaMismatch, q.initCut(t.allocator, question, &table.paths, .{}, null, null));
+}
+
+test "partial: a disagreement on types never hides a broken or foreign answer in any order" {
+    var table: Table = undefined;
+    try table.init("CAST(u % 7 AS INTEGER) AS k");
+    defer table.deinit();
+    try table.write("1.parquet", "SELECT CAST(u AS BIGINT) AS k FROM 'ci/fixtures/parquet/census_topk.parquet'");
+    const question = asked("SELECT max(k) AS biggest FROM t");
+    const shares: []const []const usize = &.{ &.{0}, &.{1}, &.{0} };
+    const parts = try table.answered(question, shares, .{ .workers = 1 });
+    var foreign = question;
+    foreign.program = "another";
+    const other = try table.answered(foreign, shares, .{ .workers = 1 });
+    try table.write("0.parquet", "SELECT CAST(u % 3 AS INTEGER) AS k FROM 'ci/fixtures/parquet/census_topk.parquet'");
+    const later = try table.answered(question, shares, .{ .workers = 1 });
+    const Case = enum { damaged, program, round, share, version };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } }) |order| {
+        for ([_]Case{ .damaged, .program, .round, .share, .version }) |case| {
+            var room: Room = undefined;
+            try room.init();
+            defer room.deinit();
+            const arena = room.arena.allocator();
+            const schemas: partial.Schemas = try .of(arena, parts[order[0]].bytes);
+            const cut = try partial.bind(arena, &room.programs, schemas.catalog(), question);
+            var merger: partial.Merger = undefined;
+            try merger.init(.{ .allocator = t.allocator, .bytes = 1 << 30 }, &cut, question.program);
+            defer merger.deinit();
+            var discarded = false;
+            const failure = for (order) |i| {
+                var part = parts[i];
+                if (i == 2) switch (case) {
+                    .damaged => part.bytes = part.bytes[0 .. part.bytes.len - 3],
+                    .program => part = other[i],
+                    .round => part.share.round = @splat(1),
+                    .share => part.share.index = 0,
+                    .version => part = later[i],
+                };
+                const result = if (discarded) merger.check(&part.share, part.bytes) else merger.add(&part.share, part.bytes);
+                result catch |err| {
+                    if (err != error.SplitTypesDiffer) break err;
+                    discarded = true;
+                };
+            } else return error.MissingFailure;
+            const want: anyerror = switch (case) {
+                .damaged => error.DamagedGroups,
+                .program => error.OtherProgram,
+                .round, .share => error.OtherShare,
+                .version => error.SourceChanged,
+            };
+            try t.expectEqual(want, failure);
+        }
+    }
 }

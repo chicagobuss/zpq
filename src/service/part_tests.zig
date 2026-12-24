@@ -8,7 +8,8 @@ const spine = zpq.spine;
 const partial = spine.partial;
 
 const file = "ci/fixtures/parquet/census_topk.parquet"; // 8 row groups
-const program = "\"program\":\"" ++ zpq.program ++ "\"";
+const round = "\"round\":\"00000000000000000000000000000000\",";
+const program = round ++ "\"program\":\"" ++ zpq.program ++ "\"";
 const start = "{\"operation\":\"partial\",\"partial_version\":1," ++ program ++ ",";
 
 const Worker = struct {
@@ -61,7 +62,7 @@ test "the parts of a query that workers answer make its answer" {
             const reply = try std.json.parseFromSliceLeaky(Reply, a, got, .{ .ignore_unknown_fields = true });
             const bytes = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(reply.groups));
             try std.base64.standard.Decoder.decode(bytes, reply.groups);
-            try merger.add(&.{ .index = i, .of = 3, .files = &.{.{ .path = file, .span = .{ .start = i, .end = i + 1, .of = 3 } }} }, bytes);
+            try merger.add(&.{ .round = @splat(0), .index = i, .of = 3, .files = &.{.{ .path = file, .span = .{ .start = i, .end = i + 1, .of = 3 } }} }, bytes);
             rows += reply.rows_in;
             try t.expect(reply.partial_version == 1 and reply.files_in == 1 and reply.bytes_in > 0);
         }
@@ -83,7 +84,7 @@ test "a worker says why it can't answer its part, and what its files store if th
     const a = w.arena.allocator();
     const split = ",\"split\":{\"name\":\"t\",\"files\":[\"" ++ file ++ "\"]}}";
     const count = "\"sql\":\"SELECT count(*) FROM t\"";
-    _ = try w.refused("{\"operation\":\"partial\",\"partial_version\":1,\"program\":\"other\"," ++ count ++ split, "OtherProgram", "");
+    _ = try w.refused("{\"operation\":\"partial\",\"partial_version\":1," ++ round ++ "\"program\":\"other\"," ++ count ++ split, "OtherProgram", "");
     const plain = try w.refused(start ++ "\"sql\":\"SELECT s FROM t\"" ++ split, "CannotSplit", "no aggregate");
     try t.expect(std.mem.indexOf(u8, plain, "\"schema\"") == null);
     _ = try w.refused(start ++ "\"sql\":\"SELECT count(*) FROM t JOIN '" ++ file ++ "' x ON t.u = x.u\"" ++ split, "NotPrepared", "");
@@ -105,6 +106,9 @@ test "a part that isn't asked for rightly is refused with the name of the field"
     defer w.deinit();
     const count = "\"sql\":\"SELECT count(*) FROM t\"";
     inline for (.{
+        .{ "{\"operation\":\"partial\",\"partial_version\":1}", "round" },
+        .{ "{\"operation\":\"prepare_partial\",\"partial_version\":1,\"round\":\"12\"}", "round" },
+        .{ "{\"operation\":\"partial\",\"partial_version\":1,\"round\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}", "round" },
         .{ start ++ count ++ "}", "MissingField" },
         .{ start ++ "\"split\":{\"name\":\"t\",\"files\":[\"a\"]}}", "MissingField" },
         .{ start ++ count ++ ",\"split\":{\"name\":\"t\",\"files\":[]}}", "split" },

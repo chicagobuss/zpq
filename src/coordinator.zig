@@ -36,6 +36,7 @@ const Request = struct {
 const Message = struct {
     operation: enum { prepare_partial, partial },
     partial_version: u32 = 1,
+    round: []const u8 = "",
     program: []const u8,
     sql: ?[]const u8 = null,
     flags: ?struct { aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8 } = null,
@@ -59,17 +60,6 @@ const Message = struct {
     fn bytes(msg: Message, a: A) ![]const u8 {
         return std.json.Stringify.valueAlloc(a, msg, .{ .emit_null_optional_fields = false });
     }
-};
-
-const Preparation = struct {
-    split: []const u8,
-    program: []const u8,
-    inputs: []const []const u8,
-    row_group_counts: []const u64,
-    read_bytes: []u64,
-    versions: []const ?[]const u8,
-    schema: []const u8,
-    others: []const spine.Query.SplitFiles.Other = &.{},
 };
 
 const PoolCounts = struct {
@@ -190,6 +180,7 @@ fn reason(v: V, err: anyerror) []const u8 {
 }
 
 const Scatter = struct {
+    round_id: [16]u8,
     client: *invoke.Client,
     charged: *ledger.Charged,
     arena: A,
@@ -281,7 +272,7 @@ const Scatter = struct {
                 .version = if (s.versions) |all| all[span.input] else null,
             };
         }
-        const share: partial.Share = .{ .index = @intCast(index), .of = @intCast(s.parts.len), .files = files };
+        const share: partial.Share = .{ .round = s.round_id, .index = @intCast(index), .of = @intCast(s.parts.len), .files = files };
         var msg = s.msg;
         msg.split.?.files = paths;
         msg.split.?.row_groups = ranges;
@@ -310,7 +301,10 @@ const Scatter = struct {
         }
         // A failed insertion can leave partially combined totals. Drain the other replies, but
         // never touch that table again and never publish it.
-        if (s.merge_failure != null) return;
+        if (s.merge_failure) |previous| {
+            if (previous == error.SplitTypesDiffer) try s.merger.check(&share, answer);
+            return;
+        }
         s.merger.add(&share, answer) catch |err| {
             s.merge_failure = err;
             if (err == error.SourceChanged and s.msg.split.?.files.len == 1)
@@ -442,6 +436,8 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
     };
 }
 
+/// One round is one snapshot. If settlement is needed, begin again using only the original
+/// request. No totals, schemas, validators or round identity survive from the discarded pass.
 fn round(
     a: A,
     charged: *ledger.Charged,
@@ -456,7 +452,12 @@ fn round(
     var round_arena = std.heap.ArenaAllocator.init(charged.allocator());
     defer round_arena.deinit();
     const tmp = round_arena.allocator();
+    // Transport retries reuse the message. A second pass over settled types starts a new round.
+    var id: [16]u8 = undefined;
+    client.io.random(&id);
+    const token = std.fmt.bytesToHex(id, .lower);
     var msg = message;
+    msg.round = &token;
     var question: partial.Question = .{
         .text = if (msg.sql) |sql| .{ .sql = sql } else .{ .flags = .{
             .inputs = msg.split.?.files[0..1],
@@ -481,7 +482,19 @@ fn round(
             client.pool.worker_reason.set(reason(result, err));
             return err;
         }
-        const files = try std.json.parseFromValueLeaky(Preparation, tmp, result, .{ .ignore_unknown_fields = true });
+        const files = std.json.parseFromValueLeaky(partial.Preparation, tmp, result, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidPreparation,
+        };
+        if (!std.mem.eql(u8, files.round, &token)) return error.InvalidPreparation;
+        var original = question;
+        if (prep.split == null) original.split = null;
+        const seal = partial.sealOf(original, if (prep.split) |split| split.files else &.{}, .{
+            .cache = prep.cache,
+            .scan_all = prep.scan_all,
+            .trust_stats = prep.trust_stats,
+        }, files);
+        if (!std.mem.eql(u8, files.seal, &std.fmt.bytesToHex(seal, .lower))) return error.InvalidPreparation;
         if (!std.mem.eql(u8, files.program, opts.program)) return error.UnsupportedPartialVersion;
         const n = files.inputs.len;
         if (n == 0 or files.row_group_counts.len != n or files.read_bytes.len != n or files.versions.len != n)
@@ -500,13 +513,14 @@ fn round(
         prepared = catalog;
         msg.versions = files.versions;
         const pins = try tmp.alloc(?[]const u8, n);
-        for (pins, files.versions, files.read_bytes) |*pin, text, *weight| {
+        const weights = try tmp.dupe(u64, files.read_bytes);
+        for (pins, files.versions, weights) |*pin, text, *weight| {
             pin.* = if (text) |v| try decode(tmp, v) else null;
             weight.* +|= shares.file_bytes;
         }
         versions = pins;
-        const workers = opts.workers orelse shares.width(try shares.totalOf(files.read_bytes, 0), opts.concurrency);
-        break :parts try shares.split(tmp, files.row_group_counts, files.read_bytes, workers);
+        const workers = opts.workers orelse shares.width(try shares.totalOf(weights, 0), opts.concurrency);
+        break :parts try shares.split(tmp, files.row_group_counts, weights, workers);
     } else parts: {
         const n = msg.split.?.files.len;
         if (opts.counts) |counts| if (counts.len != n) return error.InvalidCounts;
@@ -524,6 +538,7 @@ fn round(
     const keys = try tmp.alloc(spine.Gather.Order, orders.len);
     for (keys, orders) |*key, order| key.* = .{ .name = order.name, .desc = order.desc };
     var s: Scatter = .{
+        .round_id = id,
         .client = client,
         .charged = charged,
         .arena = tmp,

@@ -488,6 +488,8 @@ pub fn preparePartial(
     memory: std.mem.Allocator,
     question: spine.partial.Question,
     files: []const []const u8,
+    round: [16]u8,
+    options: spine.partial.ReadOptions,
 ) ![]u8 {
     const pieces = try memory.alloc(spine.Piece, files.len);
     defer memory.free(pieces);
@@ -505,8 +507,9 @@ pub fn preparePartial(
     const schema = spine.partial.settled(q, arena) catch |err| return q.charged.refusal(err);
     const enc = std.base64.standard.Encoder;
     const encoded = arena.alloc(u8, enc.calcSize(schema.len)) catch |err| return q.charged.refusal(err);
-    return std.json.Stringify.valueAlloc(memory, .{
-        .partial_version = 1,
+    const token = std.fmt.bytesToHex(round, .lower);
+    var reply: spine.partial.Preparation = .{
+        .round = &token,
         .program = question.program,
         .split = q.cut.?.tables[q.cut.?.split.index()].name,
         .inputs = prepared.inputs,
@@ -515,5 +518,8 @@ pub fn preparePartial(
         .versions = prepared.versions,
         .others = prepared.others,
         .schema = enc.encode(encoded, schema),
-    }, .{});
+    };
+    const seal = std.fmt.bytesToHex(spine.partial.sealOf(question, files, options, reply), .lower);
+    reply.seal = &seal;
+    return std.json.Stringify.valueAlloc(memory, reply, .{});
 }

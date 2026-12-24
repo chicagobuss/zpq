@@ -1408,6 +1408,7 @@ test "fanout reads the upper levels of ROLLUP and count distinct from merged gro
         };
         for ([_]u32{ 2, 1, 0 }) |i| {
             const share: partial.Share = .{
+                .round = @splat(0),
                 .index = i,
                 .of = 3,
                 .files = &.{.{ .path = path, .span = .{ .start = i, .end = i + 1, .of = 3 } }},

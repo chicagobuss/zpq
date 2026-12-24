@@ -1778,3 +1778,163 @@ test "fanout TPC-H aggregate flags and SQL top groups match DuckDB at benchmark 
         if (sql) |text| try compareSql(scratch, &fixture, text, trial.widths);
     }
 }
+
+/// A proxy in front of real workers. One request at a time gives a deterministic arrival
+/// order. Only the specified messages change, and saved responses are replayed byte for byte.
+const Replay = struct {
+    const Action = union(enum) {
+        pass,
+        save,
+        replay,
+        shorter,
+        different_sql,
+        damage,
+        edit: struct { field: []const u8, value: []const u8 },
+    };
+
+    backend: zpq.io.invoke.Client,
+    saved: ?[]u8 = null,
+    server: fake.FakeServer = undefined,
+    script: []const Action = &.{},
+    seen: usize = 0,
+    failure: ?anyerror = null,
+
+    fn deinit(r: *Replay) void {
+        if (r.saved) |bytes| a.free(bytes);
+    }
+
+    fn run(r: *Replay, scratch: std.mem.Allocator, req: V, workers: usize, script: []const Action) !V {
+        r.server = try .start();
+        defer r.server.deinit();
+        r.seen = 0;
+        r.script = script;
+        r.failure = null;
+        const url = try std.fmt.allocPrint(scratch, "http://127.0.0.1:{d}", .{r.server.port});
+        const endpoint = try zpq.io.invoke.Endpoint.init(scratch, url, "/test");
+        var pool: zpq.io.invoke.Pool = undefined;
+        try pool.init(a);
+        defer pool.deinit();
+        var client: zpq.io.invoke.Client = .{ .io = io, .env = .empty, .pool = &pool, .endpoints = &.{endpoint} };
+        const thread = try std.Thread.spawn(.{}, serve, .{r});
+        const result = coordinate(scratch, &client, req, .{ .concurrency = 1, .workers = workers });
+        r.server.stop();
+        thread.join();
+        if (r.failure) |err| return err;
+        try std.testing.expectEqual(script.len, r.seen);
+        return result;
+    }
+
+    fn serve(r: *Replay) void {
+        while (true) {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var req = r.server.acceptRequest(scratch) catch return;
+            const i = r.seen;
+            r.seen += 1;
+            const answer = r.reply(scratch, req.body, if (i < r.script.len) r.script[i] else .pass) catch |err| blk: {
+                r.failure = err;
+                break :blk "{}";
+            };
+            req.replyAndClose(scratch, 200, "", answer) catch return;
+        }
+    }
+
+    fn reply(r: *Replay, scratch: std.mem.Allocator, raw: []const u8, action: Action) ![]const u8 {
+        if (action == .replay) return r.saved orelse error.NoSavedAnswer;
+        var body = raw;
+        if (action == .shorter or action == .different_sql) {
+            var msg = try zpq.engine.fanout.parse(scratch, raw);
+            if (action == .shorter) {
+                const split = try get(msg, "split");
+                for ([_][]const u8{ "files", "row_groups" }) |key| if (split.object.getPtr(key)) |items| {
+                    items.array.items.len = 1;
+                };
+                if (msg.object.getPtr("versions")) |items| items.array.items.len = 1;
+            } else {
+                const text = try get(msg, "sql");
+                try msg.object.put(scratch, "sql", .{ .string = try std.mem.concat(scratch, u8, &.{ text.string, " WHERE k > 0" }) });
+            }
+            body = try std.json.Stringify.valueAlloc(scratch, msg, .{});
+        }
+        const tr = r.backend.transport();
+        const answer = try tr.invoke(tr.ctx, scratch, r.seen - 1, body);
+        switch (action) {
+            .save => {
+                const copy = try a.dupe(u8, answer);
+                if (r.saved) |old| a.free(old);
+                r.saved = copy;
+            },
+            .damage, .edit => {
+                var v = try zpq.engine.fanout.parse(scratch, answer);
+                if (action == .damage) {
+                    const groups = (try get(v, "groups")).string;
+                    try v.object.put(scratch, "groups", .{ .string = groups[0 .. groups.len - 4] });
+                } else {
+                    const edit = action.edit;
+                    try v.object.put(scratch, edit.field, try zpq.engine.fanout.parse(scratch, edit.value));
+                }
+                return std.json.Stringify.valueAlloc(scratch, v, .{});
+            },
+            else => {},
+        }
+        return answer;
+    }
+};
+
+test "fanout rejects a different preparation, stale shares and damaged replies in either order" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var proxy: Replay = .{ .backend = fixture.client() };
+    defer proxy.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const s = arena.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    const one = try std.fs.path.join(s, &.{ tmp.path, "a1.parquet" });
+    const two = try std.fs.path.join(s, &.{ tmp.path, "a2.parquet" });
+    const three = try std.fs.path.join(s, &.{ tmp.path, "a3.parquet" });
+    const glob = try std.fs.path.join(s, &.{ tmp.path, "a1*.parquet" });
+    const every = try std.fs.path.join(s, &.{ tmp.path, "a*.parquet" });
+    _ = try duckdb(s, try std.fmt.allocPrint(s,
+        \\COPY (SELECT 1::INTEGER k FROM range(2000)) TO '{s}' (FORMAT PARQUET);
+        \\COPY (SELECT 2::INTEGER k FROM range(3000)) TO '{s}' (FORMAT PARQUET);
+    , .{ one, two }));
+    const agg = "count(*) AS n, sum(k) AS s";
+    const named = try request(s, .{ .inputs = &.{ one, two }, .aggregate = agg });
+    const globbed = try request(s, .{ .inputs = &.{ glob, two }, .aggregate = agg });
+    const all_files = try request(s, .{ .inputs = &.{every}, .aggregate = agg });
+    const sql = try zpq.engine.fanout.parse(s, try std.json.Stringify.valueAlloc(s, .{
+        .sql = try std.fmt.allocPrint(s, "SELECT count(*) AS n FROM '{s}'", .{glob}),
+    }, .{}));
+    try std.testing.expectError(error.InvalidPreparation, proxy.run(s, globbed, 1, &.{.shorter}));
+    try std.testing.expectError(error.InvalidPreparation, proxy.run(s, sql, 1, &.{.different_sql}));
+    try std.testing.expectError(error.OtherShare, proxy.run(s, globbed, 1, &.{ .pass, .shorter }));
+    for ([_][2][]const u8{
+        .{ "inputs", "[\"another\"]" },     .{ "split", "\"another\"" },                                 .{ "program", "\"other\"" },
+        .{ "row_group_counts", "[77,88]" }, .{ "read_bytes", "[4,5]" },                                  .{ "versions", "[null,null]" },
+        .{ "schema", "\"AA==\"" },          .{ "others", "[{\"name\":\"extra\",\"schema\":\"AA==\"}]" }, .{ "seal", "\"\"" },
+        .{ "round", "\"\"" },
+    }) |edit| {
+        errdefer std.debug.print("modified {s}\n", .{edit[0]});
+        try std.testing.expectError(error.InvalidPreparation, proxy.run(s, globbed, 1, &.{.{ .edit = .{ .field = edit[0], .value = edit[1] } }}));
+    }
+    _ = try proxy.run(s, all_files, 1, &.{ .save, .pass });
+    _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 3::BIGINT k) TO '{s}' (FORMAT PARQUET)", .{three}));
+    try std.testing.expectError(error.InvalidPreparation, proxy.run(s, all_files, 1, &.{.replay}));
+
+    const before = try proxy.run(s, named, 2, &.{ .save, .pass });
+    try std.testing.expectEqual(8000, try numeric(try get(try get(before, "agg"), "s")));
+    _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 2::INTEGER k FROM range(3000)) TO '{s}' (FORMAT PARQUET)", .{one}));
+    try std.testing.expectError(error.OtherShare, proxy.run(s, named, 2, &.{ .replay, .pass }));
+    const after = try proxy.run(s, named, 2, &.{ .pass, .pass });
+    try std.testing.expectEqual(12000, try numeric(try get(try get(after, "agg"), "s")));
+
+    const mixed = try request(s, .{ .inputs = &.{ one, three }, .aggregate = agg });
+    try std.testing.expectError(error.OtherShare, proxy.run(s, mixed, 2, &.{ .save, .pass, .pass, .replay, .pass }));
+    const more = try request(s, .{ .inputs = &.{ one, three, three }, .aggregate = agg });
+    try std.testing.expectError(error.DamagedGroups, proxy.run(s, more, 3, &.{ .pass, .pass, .damage }));
+    try std.testing.expectError(error.DamagedGroups, proxy.run(s, more, 3, &.{ .damage, .pass, .pass }));
+}

@@ -743,10 +743,10 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
     if (operation == .prepare_partial) {
         const names = try arena.allocator().alloc([]const u8, part.files.len);
         for (names, part.files) |*name, file| name.* = file.path;
-        return answers.preparePartial(setting, memory, question, names);
+        return answers.preparePartial(setting, memory, question, names, part.round, part.options);
     }
     const files = try piecesOf(arena.allocator(), part);
-    return answers.partial(setting, memory, question, .{ .index = part.index, .of = part.of, .files = files }, result_cap.bytes);
+    return answers.partial(setting, memory, question, .{ .round = part.round, .index = part.index, .of = part.of, .files = files }, result_cap.bytes);
 }
 
 fn piecesOf(arena: std.mem.Allocator, part: *const request.Part) ![]const zpq.spine.partial.Piece {

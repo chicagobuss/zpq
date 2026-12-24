@@ -43,6 +43,8 @@ pub const part_version = 1;
 
 /// The query of a `partial` or `prepare_partial`, and which part of it the worker has.
 pub const Part = struct {
+    round: [16]u8,
+    options: @import("zpq").spine.partial.ReadOptions,
     /// `program` of whoever asks, who only understands the groups of the same one.
     program: []const u8,
     /// One of the two is there.
@@ -77,7 +79,7 @@ pub const Part = struct {
         for ([_][]const u8{
             "operation",   "partial_version", "program",          "sql",        "flags", "limit",
             "split",       "versions",        "parallelism",      "max_memory", "cache", "scan_all",
-            "trust_stats", "budget_wait_ms",  "max_result_bytes",
+            "trust_stats", "budget_wait_ms",  "max_result_bytes", "round",
         }) |one| if (std.mem.eql(u8, one, name)) return true;
         return false;
     }
@@ -91,7 +93,17 @@ pub const Part = struct {
         };
         const version = f.wire.partial_version orelse return error.UnsupportedPlanVersion;
         if (version != .integer or version.integer != part_version) return error.UnsupportedPlanVersion;
+        const token = try f.string("round") orelse return f.bad("round");
+        if (token.len != 32) return f.bad("round");
+        var id: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&id, token) catch return f.bad("round");
         var part: Part = .{
+            .round = id,
+            .options = .{
+                .cache = try f.as(arena, "cache", bool),
+                .scan_all = try f.as(arena, "scan_all", bool),
+                .trust_stats = try f.as(arena, "trust_stats", bool),
+            },
             .program = try f.string("program") orelse return error.MissingField,
             .sql = try f.string("sql"),
             .flags = try f.as(arena, "flags", Flags),
@@ -105,6 +117,8 @@ pub const Part = struct {
             if (operation != .prepare_partial or part.sql == null) return error.MissingField;
             return if (versions.len == 0) part else f.bad("versions");
         };
+        if (operation == .prepare_partial and
+            (split.share != null or split.row_groups != null or split.schema != null or versions.len != 0)) return f.bad("split");
         part.name = split.name;
         part.settled = if (split.schema) |text| try decode(arena, f, "split", text) else null;
         if (split.share) |share| {
@@ -191,6 +205,7 @@ const Wire = struct {
     workers: ?std.json.Value = null,
     partial_version: ?std.json.Value = null,
     program: ?std.json.Value = null,
+    round: ?std.json.Value = null,
     flags: ?std.json.Value = null,
     limit: ?std.json.Value = null,
     split: ?std.json.Value = null,

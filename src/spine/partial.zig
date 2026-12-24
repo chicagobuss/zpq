@@ -255,6 +255,41 @@ fn fingerprint(programs: *const Programs, cut: *const Cut, question: Question) [
     return h.finalResult();
 }
 
+/// The answer to a preparation. Both sides seal the same typed values, independent of JSON layout.
+pub const Preparation = struct {
+    partial_version: u32 = 1,
+    program: []const u8,
+    split: []const u8,
+    inputs: []const []const u8,
+    row_group_counts: []const u64,
+    read_bytes: []const u64,
+    versions: []const ?[]const u8,
+    others: []const Query.SplitFiles.Other,
+    schema: []const u8,
+    round: []const u8,
+    seal: []const u8 = "",
+};
+
+pub const ReadOptions = struct { cache: ?bool, scan_all: ?bool, trust_stats: ?bool };
+
+/// Include the original patterns in order as well as every field of the expanded manifest.
+/// Resource limits, admission and parallelism can refuse a query but never change its answer.
+/// A preparation precedes settlement and has neither a share nor pinned versions.
+pub fn sealOf(question: Question, paths: []const []const u8, options: ReadOptions, prepared: Preparation) [32]u8 {
+    var h: Hash = .init(.{});
+    mix(&h, @as([]const u8, "zpq preparation 1"));
+    mix(&h, question.program);
+    mix(&h, question.text);
+    mix(&h, question.limit);
+    mix(&h, question.split);
+    mix(&h, paths);
+    mix(&h, options);
+    var manifest = prepared;
+    manifest.seal = "";
+    mix(&h, manifest);
+    return h.finalResult();
+}
+
 const Hash = std.crypto.hash.sha2.Sha256;
 
 /// Each value with its length or its case before it, so that two that differ never come to the same bytes.
@@ -306,12 +341,14 @@ fn refuse(programs: *const Programs, comptime sentence: []const u8, args: anytyp
 
 /// Which part of the split table a worker has. The parts are numbered in the order of the input.
 pub const Share = struct {
+    round: [16]u8,
     index: u32 = 0,
     of: u32 = 1,
     files: []const read.Piece,
 
     fn digest(share: *const Share) [32]u8 {
         var h: Hash = .init(.{});
+        h.update(&share.round);
         mix(&h, share.files);
         return h.finalResult();
     }
@@ -542,7 +579,7 @@ pub const Schemas = struct {
 };
 
 /// Puts the groups of all shares together, one answer after the other, in whatever order they come. It keeps nothing of
-/// an answer's bytes. After an error it is of no use.
+/// an answer's bytes. After SplitTypesDiffer only check may be used. Other errors end the round.
 pub const Merger = struct {
     lease: c.Lease,
     cut: *const Cut,
@@ -565,23 +602,40 @@ pub const Merger = struct {
         m.arena.deinit();
     }
 
-    /// `share`: the part that was asked for. `error.SplitTypesDiffer` if the files of this one have a column that the
-    /// query uses as another type than the first answer's: then all of them have to be asked again, and told the types.
-    pub fn add(m: *Merger, share: *const Share, bytes: []const u8) !void {
+    /// Even when the first totals have been discarded, a failure of the checksum, identity or
+    /// sources must still abort the query. A worker bug inside a correctly checksummed payload
+    /// can only be detected when merging it. The next round asks that worker anew.
+    pub fn check(m: *Merger, share: *const Share, bytes: []const u8) !void {
         var brief: std.heap.ArenaAllocator = .init(m.lease.allocator);
         defer brief.deinit();
-        const a = brief.allocator();
-        var opened: Opened = try .open(a, bytes);
+        _ = try m.checked(brief.allocator(), share, bytes);
+    }
+
+    fn checked(m: *Merger, a: std.mem.Allocator, share: *const Share, bytes: []const u8) !Opened {
+        const opened: Opened = try .open(a, bytes);
         if (!std.mem.eql(u8, opened.program, m.program)) return error.OtherProgram;
         if (opened.index != share.index or opened.of != share.of or !std.mem.eql(u8, opened.digest, &share.digest())) return error.OtherShare;
-        try m.sameTables(a, opened.tables);
-        if (!std.mem.eql(u8, opened.fingerprint, &m.cut.fingerprint)) return error.OtherQuery;
         if (m.came.len == 0) {
             m.came = try m.arena.allocator().alloc(bool, share.of);
             @memset(m.came, false);
         }
         if (m.came.len != share.of or share.index >= share.of or m.came[share.index]) return error.OtherShare;
         m.came[share.index] = true;
+        try m.sameTables(opened.tables);
+        return opened;
+    }
+
+    /// `share`: the part that was asked for. `error.SplitTypesDiffer` if the files of this one have a column that the
+    /// query uses as another type than the first answer's: then all of them have to be asked again, and told the types.
+    pub fn add(m: *Merger, share: *const Share, bytes: []const u8) !void {
+        var brief: std.heap.ArenaAllocator = .init(m.lease.allocator);
+        defer brief.deinit();
+        const a = brief.allocator();
+        var opened = try m.checked(a, share, bytes);
+        for (m.tables, opened.tables) |first, table| {
+            if (table.is_split and !try sameTypes(a, m.cut, first.columns, table.columns)) return error.SplitTypesDiffer;
+        }
+        if (!std.mem.eql(u8, opened.fingerprint, &m.cut.fingerprint)) return error.OtherQuery;
 
         var room: std.heap.ArenaAllocator = .init(m.lease.allocator);
         defer room.deinit();
@@ -595,7 +649,7 @@ pub const Merger = struct {
         }
     }
 
-    fn sameTables(m: *Merger, brief: std.mem.Allocator, tables: []const Opened.Table) !void {
+    fn sameTables(m: *Merger, tables: []const Opened.Table) !void {
         const a = m.arena.allocator();
         if (m.tables.len == 0) {
             const own = try a.dupe(Opened.Table, tables);
@@ -621,7 +675,6 @@ pub const Merger = struct {
                 };
                 continue;
             }
-            if (!try sameTypes(brief, m.cut, first.columns, table.columns)) return error.SplitTypesDiffer;
             for (table.files) |file| {
                 const known = try m.versions.getOrPut(a, file[0]);
                 if (known.found_existing) {

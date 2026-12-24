@@ -1770,12 +1770,16 @@ const Binder = struct {
         if (!b.programs.canFail(cond)) {
             if (try b.pushBelow(relation, node, false, false, 0)) |pushed| return pushed;
         }
-        return b.attachFilter(relation, node, cond);
+        return b.attachFilter(relation, node, cond, false);
     }
 
-    fn attachFilter(b: *Binder, relation: c.RelationId, node: *Node, cond_opt: ?c.ProgramId) !c.RelationId {
+    /// `outside`: the condition is of a query around the one that `relation` belongs to. If that one's WHERE can fail, the
+    /// condition doesn't join it but comes after it: the conditions of one WHERE have no order, and one of them can keep
+    /// a row from the others.
+    fn attachFilter(b: *Binder, relation: c.RelationId, node: *Node, cond_opt: ?c.ProgramId, outside: bool) !c.RelationId {
         const r = b.relations.items[relation.index()];
-        const earlier = if (relation.index() >= b.filter_floor and !b.shared.contains(relation)) b.filters.get(relation) else null;
+        const there = if (relation.index() >= b.filter_floor and !b.shared.contains(relation)) b.filters.get(relation) else null;
+        const earlier = if (there) |some| (if (outside and some.can_fail) null else some) else null;
         const input = if (earlier == null) relation else r.inputs[0];
         const all = try tree.both(b.programs.parse, if (earlier) |some| some.all else null, node);
         const cond = cond_opt orelse try b.condition(input, node);
@@ -1864,12 +1868,12 @@ const Binder = struct {
                 const inputs = try b.arena.dupe(c.RelationId, r.inputs);
                 const side = try b.sideOf(node, width);
                 if (side == .left) {
-                    inputs[0] = try b.pushBelow(inputs[0], node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[0], node, null);
+                    inputs[0] = try b.pushBelow(inputs[0], node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[0], node, null, below_scope);
                     return try b.add(inputs, r.schema, r.does);
                 }
                 if (side == .right and j.kind == .inner) {
                     const shifted_node = try b.shifted(node, width);
-                    inputs[1] = try b.pushBelow(inputs[1], shifted_node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[1], shifted_node, null);
+                    inputs[1] = try b.pushBelow(inputs[1], shifted_node, crossed_fallible, below_scope, depth + 1) orelse try b.attachFilter(inputs[1], shifted_node, null, below_scope);
                     return try b.add(inputs, r.schema, r.does);
                 }
                 return null;
@@ -1890,7 +1894,7 @@ const Binder = struct {
                             (child.does == .rows and child.does.rows.project == null) or
                             any_expr;
                         if (!attach) return null;
-                        break :blk try b.attachFilter(r.inputs[0], remapped, null);
+                        break :blk try b.attachFilter(r.inputs[0], remapped, null, true);
                     };
                     const made = try b.add(&.{below}, r.schema, r.does);
                     if (b.filters.get(relation)) |earlier| try b.filters.put(b.arena, made, earlier);
@@ -1911,7 +1915,7 @@ const Binder = struct {
                 const read = try b.slots(node);
                 if (read.len == 0) return null;
                 const remapped = try b.remapThroughPrograms(node, read, g.keys, true) orelse return null;
-                const below = try b.pushBelow(r.inputs[0], remapped, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], remapped, null);
+                const below = try b.pushBelow(r.inputs[0], remapped, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], remapped, null, true);
                 return try b.add(&.{below}, r.schema, r.does);
             },
             .window => |w| {
@@ -1928,7 +1932,7 @@ const Binder = struct {
                     } else false;
                     if (!in_part) return null;
                 }
-                const below = try b.pushBelow(r.inputs[0], node, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], node, null);
+                const below = try b.pushBelow(r.inputs[0], node, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], node, null, true);
                 return try b.add(&.{below}, r.schema, r.does);
             },
             .union_all => {
@@ -1945,20 +1949,20 @@ const Binder = struct {
                 }
                 if (links.items.len == 0) return null;
                 const leaf_copy = try tree.clone(b.programs.parse, node);
-                var rebuilt = try b.pushBelow(cur, leaf_copy, false, true, depth + 1) orelse try b.attachFilter(cur, leaf_copy, null);
+                var rebuilt = try b.pushBelow(cur, leaf_copy, false, true, depth + 1) orelse try b.attachFilter(cur, leaf_copy, null, true);
                 var i = links.items.len;
                 while (i > 0) {
                     i -= 1;
                     const link = links.items[i];
                     const right_copy = try tree.clone(b.programs.parse, node);
-                    const right_rel = try b.pushBelow(link.right, right_copy, false, true, depth + 1) orelse try b.attachFilter(link.right, right_copy, null);
+                    const right_rel = try b.pushBelow(link.right, right_copy, false, true, depth + 1) orelse try b.attachFilter(link.right, right_copy, null, true);
                     rebuilt = try b.add(&.{ rebuilt, right_rel }, link.schema, .union_all);
                 }
                 return rebuilt;
             },
             .sort => |s| {
                 if (crossed_fallible or s.limit != null or s.offset != 0) return null;
-                const below = try b.pushBelow(r.inputs[0], node, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], node, null);
+                const below = try b.pushBelow(r.inputs[0], node, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], node, null, true);
                 return try b.add(&.{below}, r.schema, r.does);
             },
             else => return null,

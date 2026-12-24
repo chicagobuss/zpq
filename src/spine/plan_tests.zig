@@ -293,6 +293,29 @@ test "plan: a cut says less than the filter where it must, and then the filter s
     );
 }
 
+test "plan: a condition from outside is no cut if a step that comes before it can fail" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    for ([_][2][]const u8{
+        .{ "SELECT a FROM (SELECT a FROM t WHERE 1 // (a - 4) < 9) s WHERE a = 999999", "from [0] t (a)\n" },
+        .{ "SELECT a FROM (SELECT DISTINCT a FROM t WHERE 1 // (a - 4) < 9) s WHERE a = 999999", "from [0] t (a)\n" },
+        .{ "SELECT a FROM (SELECT a, count(*) OVER (PARTITION BY a) AS n FROM t WHERE 1 // (a - 4) < 9) s WHERE a = 999999", "from [0] t (a)\n" },
+        .{ "SELECT a FROM (SELECT a FROM t WHERE 1 // (a - 4) < 9 ORDER BY a) s WHERE a = 999999", "from [0] t (a)\n" },
+        .{ "SELECT a FROM (SELECT a FROM t WHERE 1 // (a - 4) < 9 UNION ALL SELECT a FROM t) s WHERE a = 999999", "from [0] t (a)\nfrom [4] t (a), a = 999999; the filter asks no more than this\n" },
+        // With only values to work out it goes below them, and conditions of one WHERE are asked together.
+        .{ "SELECT a FROM (SELECT a, 1 // (a - 4) AS z FROM t) s WHERE a = 999999", "from [0] t (a), a = 999999; the filter asks no more than this\n" },
+        .{ "SELECT a FROM t WHERE 1 // (a - 4) < 9 AND a = 999999", "from [0] t (a), a = 999999\n" },
+    }) |case| {
+        var reads: std.ArrayList(u8) = .empty;
+        var lines = std.mem.splitScalar(u8, try explained(a, parse, case[0], .{}), '\n');
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "    from [")) try reads.print(a, "{s}\n", .{line[4..]});
+        try t.expectEqualStrings(case[1], reads.items);
+    }
+}
+
 test "plan: row groups are copied undecoded only if the cuts are the whole filter" {
     try expect(
         "SELECT * FROM t WHERE a = 5 AND b > 'k'",

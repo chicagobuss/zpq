@@ -239,21 +239,23 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 4,
         } },
+        // Rows wait where a worker is through with a row group before another is with an earlier one. That takes so many
+        // rows that the first worker can't have them all read before the others begin.
         .limit_cuts_lanes, .limit_waits_whole => .{ .by = .{
-            .sql = "SELECT t FROM " ++ F ++ "census_topk.parquet' LIMIT 2 OFFSET 7500",
+            .sql = "SELECT k FROM " ++ F ++ "ordered_budget.parquet' LIMIT 2 OFFSET 150000",
             .answer =
-            \\{"t":4219213}
-            \\{"t":60085205}
+            \\{"k":"abababababababababababababababababababababababababababababababababababababababababababababababababab23592"}
+            \\{"k":"abababababababababababababababababababababababababababababababababababababababababababababababababab25301"}
             ,
             .rows = if (path == .limit_cuts_lanes) 2 else 1000,
             .workers = if (path == .limit_cuts_lanes) 1 else 8,
             .tries = if (path == .limit_cuts_lanes) 1 else 100,
         } },
         .limit_cuts_kept, .limit_waits_kept => .{ .by = .{
-            .sql = "SELECT t FROM " ++ F ++ "census_topk.parquet' WHERE t % 3 <> 1 LIMIT 2 OFFSET 4000",
+            .sql = "SELECT k FROM " ++ F ++ "ordered_budget.parquet' WHERE v % 3 <> 1 LIMIT 2 OFFSET 100000",
             .answer =
-            \\{"t":30474501}
-            \\{"t":16224288}
+            \\{"k":"abababababababababababababababababababababababababababababababababababababababababababababababababab25301"}
+            \\{"k":"abababababababababababababababababababababababababababababababababababababababababababababababababab27010"}
             ,
             .rows = if (path == .limit_cuts_kept) 2 else 100,
             .workers = if (path == .limit_cuts_kept) 1 else 8,

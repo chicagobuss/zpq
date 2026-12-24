@@ -3164,14 +3164,23 @@ fn sqlLiteral(arena: Allocator, q: *std.ArrayList(u8), v: Val, ty: []const u8) !
         .boolean => |b| return q.print(arena, "CAST({} AS {s})", .{ b, ty }),
         .text => |text| {
             try q.appendSlice(arena, "CAST('");
-            for (text) |ch| {
-                if (ch == '\'') try q.append(arena, '\'');
-                try q.append(arena, ch);
-            }
+            for (text) |ch| switch (ch) {
+                '\'' => try q.appendSlice(arena, "''"),
+                0 => try q.appendSlice(arena, "' || chr(0) || '"), // a query's text ends at the first NUL
+                else => try q.append(arena, ch),
+            };
             return q.print(arena, "' AS {s})", .{ty});
         },
         .nested => return error.NestedInTiedCut,
     }
+}
+
+test "a string of a query's text keeps its quotes and NUL bytes" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var q: std.ArrayList(u8) = .empty;
+    try sqlLiteral(arena.allocator(), &q, .{ .text = "it's a\x00b" }, "VARCHAR");
+    try std.testing.expectEqualStrings("CAST('it''s a' || chr(0) || 'b' AS VARCHAR)", q.items);
 }
 
 // ---- goldens: reviewed output, pinned byte for byte (stable text, written files as PyArrow reads them)

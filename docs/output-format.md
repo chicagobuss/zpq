@@ -217,9 +217,10 @@ $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --sum
 `rows_matched <= rows_scanned <= rows_in` always holds. A row output under a LIMIT stops reading once the limit is met,
 so its `rows_scanned` and `rows_matched` count only what was read. The counts are the same at every `-j`, except for
 a LIMIT top-N, whose workers may each read a row group before a cut passes over the rest.
-`row_groups_pruned` counts row groups that statistics, a Bloom filter, a dictionary, or a join's keys ruled out; a group the query never
-reached, because a LIMIT or a top-N cut stopped the read, is not counted as pruned. `membership` says how
-many of them a Bloom filter or a dictionary ruled out. `cols_stat_pruned` is always 0, and only there for programs that read it.
+`row_groups_pruned` counts row groups that statistics, a Bloom filter, a dictionary, or a join's keys ruled out; a group
+the query never reached, because a LIMIT or a top-N cut stopped the read, is not counted as pruned. `membership` says
+how many of them a Bloom filter or a dictionary ruled out. `cols_stat_pruned` is always 0, and only there for programs
+that read it.
 
 ### Budget
 

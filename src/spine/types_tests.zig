@@ -591,6 +591,74 @@ test "spine types: a value that the common type has no place for is an error, th
     }
 }
 
+test "spine types: a value that the common type has no place for is an error in both forms of a join" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // One table in two files. The first has one row, which no query below shows, and its integer isn't a DOUBLE. The
+    // other has DOUBLEs.
+    const n = 20_000;
+    const k = C.Field{ .name = "k", .meaning = C.Meaning.int64 };
+    const name = C.Field{ .name = "name", .meaning = .text };
+    const s0 = [_]C.Field{ k, .{ .name = "v", .meaning = C.Meaning.int64 }, name };
+    const s1 = [_]C.Field{ k, .{ .name = "v", .meaning = C.Meaning.float64, .nullable = true }, name };
+    const ks = try a.alloc(i64, 2 * n);
+    for (ks, 0..) |*one, i| one.* = @intCast(i);
+    const vs = try a.alloc(f64, n);
+    @memset(vs, 1.5);
+    const names = try a.alloc(C.Text, n);
+    @memset(names, "somebody");
+    try tmp.dir.createDir(futex_io, "held", .default_dir);
+    var d = try tmp.dir.openDir(futex_io, "held", .{});
+    defer d.close(futex_io);
+    try writeParquetFile(a, d, "0.parquet", &s0, .{ .len = 1, .columns = &.{
+        .{ .data = .{ .int = &.{n + 1} } },
+        .{ .data = .{ .int = &.{(1 << 53) + 1} } },
+        .{ .data = .{ .bytes = &.{"nobody"} } },
+    } });
+    try writeParquetFile(a, d, "1.parquet", &s1, .{ .len = n, .columns = &.{
+        .{ .data = .{ .int = ks[0..n] } },
+        .{ .data = .{ .double = vs } },
+        .{ .data = .{ .bytes = names } },
+    } });
+    // With more rows than that table it is the one that is read.
+    try writeParquetFile(a, tmp.dir, "many.parquet", &.{k}, .{ .len = 2 * n, .columns = &.{.{ .data = .{ .int = ks } }} });
+    try writeParquetFile(a, tmp.dir, "few.parquet", &.{k}, .{ .len = 3, .columns = &.{.{ .data = .{ .int = &.{ 5, 6, 7 } } }} });
+    const held = try tmp.dir.realPathFileAlloc(futex_io, "held", a);
+    const many = try tmp.dir.realPathFileAlloc(futex_io, "many.parquet", a);
+    const few = try tmp.dir.realPathFileAlloc(futex_io, "few.parquet", a);
+
+    for ([_]struct { []const u8, ?[]const u8 }{
+        // The names are read for the last row alone, but the numbers beside them for all.
+        .{ try std.fmt.allocPrint(a, "SELECT y.v, y.name FROM '{s}' x JOIN '{s}/*.parquet' y ON x.k = y.k ORDER BY x.k LIMIT 1", .{ many, held }), null },
+        .{ try std.fmt.allocPrint(a, "SELECT y.v, y.name FROM '{s}' x LEFT JOIN '{s}/*.parquet' y ON x.k = y.k ORDER BY x.k LIMIT 1", .{ few, held }), null },
+        // Nobody reads this key of the groups, and yet it can't be left out.
+        .{ try std.fmt.allocPrint(a, "SELECT y.name, count(*) AS n FROM '{s}' x JOIN '{s}/*.parquet' y ON x.k = y.k GROUP BY y.k, y.name, y.v ORDER BY n, y.k LIMIT 1", .{ many, held }), null },
+        // Nobody asks for the number.
+        .{ try std.fmt.allocPrint(a, "SELECT y.name FROM '{s}' x JOIN '{s}/*.parquet' y ON x.k = y.k ORDER BY x.k LIMIT 1", .{ many, held }), "{\"name\":\"somebody\"}\n" },
+    }) |case| {
+        const sql, const want = case;
+        errdefer std.debug.print("in {s}\n", .{sql});
+        for ([_]usize{ 1, 3 }) |workers| for ([_]bool{ true, false }) |one_form| {
+            errdefer std.debug.print("{d} workers, one form: {}\n", .{ workers, one_form });
+            var q: Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .one_form = one_form }, null, null);
+            defer q.deinit();
+            try t.expectEqual(one_form, q.bound.quicker == null);
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink = jsonl.Sink.init(q.schema(), &out.writer, null);
+            if (want) |text| {
+                _ = try q.run(t.allocator, sink.sink());
+                try t.expectEqualStrings(text, out.written());
+            } else try t.expectError(error.IntegerNotDouble, q.run(t.allocator, sink.sink()));
+        };
+    }
+}
+
 test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and CAST(f AS VARCHAR)" {
     const t = std.testing;
     const a = t.allocator;

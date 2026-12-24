@@ -1844,6 +1844,23 @@ test "plan: names and positions that mean nothing, or two things, are refused" {
         \\WITH x AS (SELECT a FROM t) SELECT a FROM (WITH x AS (SELECT a, b FROM t) SELECT a FROM x) AS y
         \\WHERE EXISTS (SELECT s.a, y.a FROM t AS s WHERE s.a = y.a)
     , .{});
+    // A CTE reading itself (directly, inside a subquery, nested WITH, case-insensitively, double-quoted, or shadowing
+    // an outer CTE) reports CteCircular; a single-quoted table name is always a file path, and a forward reference
+    // still resolves as a file path.
+    for ([_][]const u8{
+        "WITH c AS (SELECT * FROM c) SELECT * FROM c",
+        "WITH c AS (SELECT * FROM (SELECT * FROM c) s) SELECT * FROM c",
+        "WITH c AS (SELECT a FROM t WHERE a = (SELECT max(a) FROM c)) SELECT * FROM c",
+        "WITH c AS (SELECT a FROM t) SELECT * FROM (WITH c AS (SELECT * FROM c) SELECT * FROM c) s",
+        "WITH a AS (WITH b AS (SELECT a FROM a) SELECT a FROM b) SELECT * FROM a",
+        "WITH c AS (SELECT * FROM C) SELECT * FROM c",
+        "WITH c AS (SELECT * FROM \"c\") SELECT * FROM c",
+    }) |sql| {
+        const said = try refusal(sql, error.CteCircular);
+        try t.expect(std.mem.indexOf(u8, said.detail.refused.get(), "reads itself") != null);
+    }
+    _ = try refusal("WITH c AS (SELECT * FROM 'c') SELECT * FROM c", error.NoFiles);
+    _ = try refusal("WITH a AS (SELECT * FROM b), b AS (SELECT a FROM t) SELECT * FROM a", error.NoFiles);
 }
 
 test "plan: admission enforces depth, memory budget, and single statement" {

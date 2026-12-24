@@ -44,6 +44,7 @@ pub const Error = error{
     AmbiguousColumn,
     AmbiguousOutputColumn,
     ColumnMustBeGrouped,
+    CteCircular,
     CteDuplicate,
     DistinctNotSupported,
     DuplicateOutputColumn,
@@ -545,7 +546,7 @@ pub const Name = struct {
 
 const Does = @FieldType(c.Bound.Relation, "does");
 
-const With = struct { name: []const u8, table: Table, before: ?*const With };
+const With = struct { name: []const u8, table: ?Table = null, before: ?*const With };
 const OuterScope = struct { names: []const Name, parent: ?*const OuterScope = null };
 
 /// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
@@ -921,11 +922,12 @@ const Binder = struct {
                 const saved_root = b.is_root;
                 b.is_root = false;
                 defer b.is_root = saved_root;
-                named.* = .{ .name = name, .table = try b.aliasColumns(try b.query(cte.select), cte.columns), .before = b.with };
-                if (try b.countCteRefs(name, ctes[ci + 1 ..], node) >= 2) {
-                    try b.shared.put(b.arena, named.table.relation, {});
-                }
+                // The name comes before its body, so that a CTE that reads itself is found out instead of a file opened.
+                named.* = .{ .name = name, .before = b.with };
                 b.with = named;
+                const table = try b.aliasColumns(try b.query(cte.select), cte.columns);
+                named.table = table;
+                if (try b.countCteRefs(name, ctes[ci + 1 ..], node) >= 2) try b.shared.put(b.arena, table.relation, {});
             }
         }
 
@@ -1136,8 +1138,16 @@ const Binder = struct {
                 const table = try b.parts(node.u.from_table, &.{ "name", "alias", "single_quoted" });
                 const name = std.mem.span(table.name);
                 const called = if (table.alias) |alias| std.mem.span(alias) else std.fs.path.stem(name);
-                var with = b.with;
-                while (with) |w| : (with = w.before) if (std.ascii.eqlIgnoreCase(w.name, name)) return b.rename(w.table, called);
+                if (table.single_quoted == 0) {
+                    var with = b.with;
+                    while (with) |w| : (with = w.before) if (std.ascii.eqlIgnoreCase(w.name, name)) {
+                        const found = w.table orelse {
+                            Diag.refuse(b.programs.diag, "a CTE reads itself; only WITH RECURSIVE may, which is not supported", .{});
+                            return error.CteCircular;
+                        };
+                        return b.rename(found, called);
+                    };
+                }
                 return b.source(name, called);
             },
             lp.LP_FROM_SUBQUERY => {

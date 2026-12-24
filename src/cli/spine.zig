@@ -4123,3 +4123,21 @@ test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-fil
         }, &transport, &diag));
     }
 }
+
+test "spine cli: circular CTE refuses with CteCircular" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    var diag: zpq.core.diag.Diag = .{};
+    try std.testing.expectError(error.CteCircular, run(a, io, .{
+        .sql = "WITH c AS (SELECT * FROM c) SELECT * FROM c",
+        .output = null,
+        .fsync = false,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &transport, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.detail.refused.get(), "reads itself") != null);
+}

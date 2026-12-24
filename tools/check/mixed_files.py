@@ -327,10 +327,7 @@ def where_literal(types):
     return "0.1" if any(t in ("f32", "f64") for t in types) else "0"
 
 
-# A CLI refusal is "exit 1" unless the message ends in "(Name)". Schema mismatch does not.
-JOIN_KEY = set(INTS) | {"date", "tsms", "tsus", "tsns", "str"}
-
-
+# A CLI refusal is "exit 1" or "exit 2" unless the message ends in "(Name)". Schema mismatch does not.
 def error_name(types, specs):
     """IntegerNotDouble, or a schema mismatch the CLI prints without its name."""
     saw_double = False
@@ -348,29 +345,13 @@ def error_name(types, specs):
     return "double" if saw_double else "schema"
 
 
-def one_join_domain(types):
-    real = [t for t in types if t != "null"]
-    if not real:
-        return False
-    if all(t in set(INTS) for t in real):
-        return True
-    return len(set(real)) == 1 and real[0] in JOIN_KEY
-
-
 def join_refusal(types, specs):
-    """The join's message, or None when the keys compare."""
-    # The build key is the first file. DECIMALs of any scale and integers compare with each other, whichever comes first.
-    if types[0] in JOIN_KEY | set(DEC) and all(t in DEC or t in INTS or t == "null" for t in types) and any(t in DEC for t in types):
-        return None
-    # Text against files that widen to BLOB compares by the stored bytes.
-    if types[0] == "str" and set_type(types, specs) == "BLOB":
-        return None
-    # An all-null column is stored as the null type.
-    if types[0] not in JOIN_KEY or all(v is None for v in values_of(specs[0])):
-        return "key"
-    if error_name(types, specs) == "schema" and set_type(types, specs) == "refuses":
-        return "schema"
-    if not one_join_domain(types):
+    """The join's refusal, or None when the keys compare."""
+    # The files settle on one type for h first, as for every query that reads it.
+    if set_type(types, specs) == "refuses":
+        return error_name(types, specs)
+    # d.h has the type of the first file, and t.h can hold that. If that file has only NULLs, d.h has the null type.
+    if all(v is None for v in values_of(specs[0])):
         return "types"
     return None
 
@@ -392,10 +373,8 @@ def limit_hits_inexact(specs):
 def refusal(kind):
     if kind == "double":
         return {"error": "IntegerNotDouble", "diag": "cannot hold", "exit": 1}
-    if kind == "key":
-        return {"error": "exit 1", "diag": "the join's key h is not an integer", "exit": 1}
     if kind == "types":
-        return {"error": "exit 1", "diag": "a join's keys must share one", "exit": 1}
+        return {"error": "exit 2", "diag": "the join compares h with a key of another SQL type", "exit": 2}
     return {"error": "exit 1", "diag": "schema mismatch across inputs", "also": "column `h` is", "exit": 1}
 
 

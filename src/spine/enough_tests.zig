@@ -33,13 +33,15 @@ const Files = struct {
         const others = try a.alloc(?i64, rows);
         const doubles = try a.alloc(?f64, rows);
         const vs = try a.alloc(?i64, rows);
-        for (ids, others, doubles, vs) |*id, *other, *double, *v| {
+        const fews = try a.alloc(?i64, rows);
+        for (ids, others, doubles, vs, fews) |*id, *other, *double, *v, *few| {
             id.* = if (r.uintLessThan(u8, 30) == 0) null else r.intRangeLessThan(i64, -20, people + 50);
             other.* = r.intRangeLessThan(i64, 0, people);
             double.* = if (r.boolean()) -0.0 else @floatFromInt(r.intRangeLessThan(i64, 0, 5));
             v.* = r.intRangeLessThan(i64, 0, 10);
+            few.* = if (r.uintLessThan(u8, 5) == 0) null else r.intRangeLessThan(i64, 0, 5);
         }
-        try f.write("rows", &.{ "id", "other", "d", "v" }, &.{ whole, whole, .float64, whole }, .{ ids, others, doubles, vs }, 1000);
+        try f.write("rows", &.{ "id", "other", "d", "v", "few" }, &.{ whole, whole, .float64, whole, whole }, .{ ids, others, doubles, vs, fews }, 1000);
 
         for ([_][]const u8{ "people", "twice" }) |file| {
             const again = std.mem.eql(u8, file, "twice");
@@ -129,6 +131,8 @@ const Ran = struct {
     tables: usize = 0,
     /// How many rows went by those keys alone.
     rows: u64,
+    /// How many found their group by codes.
+    coded: u64,
 };
 
 /// With `all` the groups go by all keys, whatever the plan says.
@@ -136,7 +140,7 @@ fn run(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize, al
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, .{ .workers = workers, .memory = memory, .all_workers = true }, null, null);
     defer q.deinit();
-    var ran: Ran = .{ .said = "", .rows = 0 };
+    var ran: Ran = .{ .said = "", .rows = 0, .coded = 0 };
     for (q.plan.attempts) |attempt| for (@constCast(attempt.steps)) |*step| if (step.op == .group) {
         if (step.op.group.enough) |enough| {
             ran.keys = enough.keys.len;
@@ -149,6 +153,7 @@ fn run(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize, al
     shapes.forget();
     _ = try q.run(t.allocator, lines.sink());
     ran.rows = shapes.rowsBy(.group_by_enough);
+    for ([_]shapes.Path{ .group_by_code, .group_by_grid, .group_counted, .group_counted_in_grid }) |path| ran.coded += shapes.rowsBy(path);
     ran.said = out.written();
     return ran;
 }
@@ -159,11 +164,25 @@ const Case = struct {
     enough: ?struct { usize, usize } = null,
     /// The tables don't have it once, so all keys count after all.
     twice: bool = false,
+    /// The keys that are enough come as codes.
+    coded: bool = false,
 };
 
 const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, p.place, count(*) AS n, sum(r.v) AS s FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.k, p.name, p.place", .enough = .{ 1, 1 } },
     .{ .sql = "SELECT p.name, count(*) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, r.id", .enough = .{ 1, 1 } },
+    // These keys have few values, so their file has codes for them.
+    .{ .sql = "SELECT w.k, w.name, sum(r.other) AS s FROM {rows} r JOIN {places} w ON r.v = w.k GROUP BY w.k, w.name", .enough = .{ 1, 1 }, .coded = true },
+    .{ .sql = "SELECT r.v, w.name, count(*) AS n FROM {rows} r LEFT JOIN {places} w ON r.v = w.k GROUP BY r.v, w.name", .enough = .{ 1, 1 }, .coded = true },
+    .{ .sql = "SELECT w.name, r.few, r.v, sum(r.other) AS s FROM {rows} r JOIN {places} w ON r.v = w.k GROUP BY w.name, r.few, r.v", .enough = .{ 2, 1 }, .coded = true },
+    .{ .sql = "SELECT w.name, r.few, r.v, count(*) AS n FROM {rows} r LEFT JOIN {places} w ON r.v = w.k GROUP BY w.name, r.few, r.v", .enough = .{ 2, 1 }, .coded = true },
+    // One of two that are enough never comes as codes, so none counts by them.
+    .{ .sql = "SELECT w.name, r.d, r.v, count(*) AS n FROM {rows} r JOIN {places} w ON r.v = w.k GROUP BY w.name, r.d, r.v", .enough = .{ 2, 1 } },
+    // A place has more than one person. The plan can't know, so all keys count after all. Five are more
+    // than go by their codes.
+    .{ .sql = "SELECT p.place, p.name, r.v, count(*) AS n FROM {rows} r JOIN {people} p ON r.v = p.place GROUP BY p.place, p.name, r.v", .enough = .{ 1, 1 }, .twice = true },
+    .{ .sql = "SELECT p.place, p.name, p.k, r.few, r.v, count(*) AS n FROM {rows} r JOIN {people} p ON r.v = p.place GROUP BY p.place, p.name, p.k, r.few, r.v", .enough = .{ 2, 1 }, .twice = true },
+    .{ .sql = "SELECT r.v, p.name, count(*) AS n, sum(r.other) AS s FROM {rows} r JOIN {people} p ON r.v = p.place GROUP BY r.v, p.name", .enough = .{ 1, 1 }, .twice = true },
     // The values are a key too: first there is a group for each different one, and then those are counted.
     .{ .sql = "SELECT p.name, count(DISTINCT r.other) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, p.k", .enough = .{ 2, 1 } },
     // The first join's table leads to the next one's.
@@ -244,6 +263,7 @@ test "keys that follow from others: the groups are the same as by all keys" {
             try t.expectEqual(@as(?usize, keys), got.keys);
             try t.expectEqual(tables, got.tables);
             try t.expectEqual(case.enough != null and !case.twice, got.rows > 0);
+            if (case.coded) try t.expect(got.coded > 0);
         };
     }
 }

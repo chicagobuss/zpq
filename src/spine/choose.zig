@@ -378,7 +378,12 @@ const Planner = struct {
                 const from = vals.pop().?;
                 if (f.top) |one| try p.onlyTop(one, from);
                 const fewer = if (f.over == f.id) try p.enoughFor(f.id, from) else null;
-                const coded = fewer == null and f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.over, from, f.grouping.keys);
+                const by = if (fewer) |found| some: {
+                    const some = try p.arena.alloc(c.ProgramId, found.keys.len);
+                    for (some, found.keys) |*one, key| one.* = f.grouping.keys[key];
+                    break :some some;
+                } else f.grouping.keys;
+                const coded = by.len > 0 and by.len <= 2 and p.canCode(f.over, from, by);
                 // Few different values are quick to tell apart by their codes too. And once a MIN or MAX of all rows is as
                 // good as all that a dictionary has, none of its rows matters.
                 const values = for (f.grouping.calls) |call| {

@@ -452,7 +452,7 @@ test "keys go by their codes only if all have some, and never where the places w
         .{ &.{few}, 2, 8 * 3 * @sizeOf(u32) - 1, false }, // memory for one less
     }) |case| {
         const keys, const len, const memory, const want = case;
-        var by_code: Codes = try .init(a, schema[0..keys.len], 1, memory);
+        var by_code: Codes = try .init(a, schema[0..keys.len], null, 1, memory);
         var none: Part = undefined; // nothing was counted yet
         const goes = try by_code.start(&none, keys, .{ .columns = &.{}, .len = len });
         try t.expectEqual(want, goes);
@@ -461,8 +461,8 @@ test "keys go by their codes only if all have some, and never where the places w
         };
     }
     // All workers' places together take an eighth of the memory at most.
-    try t.expectEqual(0, (try Codes.init(a, schema[0..1], 8, 0)).most);
-    try t.expect((try Codes.init(a, schema[0..1], 8, 4 << 20)).most * 8 * @sizeOf(u32) <= 4 << 17);
+    try t.expectEqual(0, (try Codes.init(a, schema[0..1], null, 8, 0)).most);
+    try t.expect((try Codes.init(a, schema[0..1], null, 8, 4 << 20)).most * 8 * @sizeOf(u32) <= 4 << 17);
 }
 
 test "codes are worth many groups only while most rows are found by them, or will be" {
@@ -623,7 +623,7 @@ test "what a place of the grid has counted goes to its group before the word for
     defer layout.deinit(a);
     var own: Part = .init(a, &layout);
     defer own.deinit();
-    var codes: Codes = try .init(a, both, 1, std.math.maxInt(usize));
+    var codes: Codes = try .init(a, both, null, 1, std.math.maxInt(usize));
     defer codes.deinit();
     codes.only_counts = true;
     const values: c.Plain = .{ .bytes = &.{ "a", "b" } };
@@ -634,7 +634,7 @@ test "what a place of the grid has counted goes to its group before the word for
     const input: c.Tile = .{ .columns = &keys, .len = 3 };
     try t.expect(try codes.start(&own, &keys, input));
     var groups: [3]u32 = undefined;
-    try t.expect(try codes.findAll(&own, &keys, input, .of(&.{ 0, 1, 2 }), &groups));
+    try t.expect(try codes.findAll(&own, &keys, &keys, input, .of(&.{ 0, 1, 2 }), &groups));
     // As after so many rows with each of these keys.
     const many = std.math.maxInt(u32) - 1;
     for (codes.grid, codes.grid_counts) |known, *n| n.* = if (known > 0) many else 0;

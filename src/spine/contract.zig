@@ -682,7 +682,7 @@ pub const GroupPlan = struct {
     loop: Loop = .general,
     /// Seal `MergeableGroups`, for a step that puts them together.
     for_regroup: bool = false,
-    /// Fewer keys that make the same groups. Only for the general loop.
+    /// Fewer keys that make the same groups.
     enough: ?Enough = null,
     order: Order = .appearance,
     /// What there is to read before any row is left out, if the files say so. For the coded loop, to tell early whether

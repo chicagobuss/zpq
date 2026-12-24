@@ -25,7 +25,8 @@ const totals_of = @import("totals.zig");
 const hll = @import("hll.zig");
 const rows = @import("rows.zig");
 const groups_of = @import("groups.zig");
-const Codes = @import("group_coded.zig").Codes;
+const group_coded = @import("group_coded.zig");
+const Codes = group_coded.Codes;
 const Part = groups_of.Part;
 const mark = @import("../shapes.zig").mark;
 const Settled = @import("settled.zig").Settled;
@@ -176,8 +177,6 @@ fn startFrom(
     s.layout.for_regroup = plan.for_regroup;
     errdefer s.free();
     if (plan.enough) |enough| {
-        // The loop for codes finds its groups by all of them.
-        std.debug.assert(plan.loop != .coded);
         for (enough.once) |table| {
             if (!(try table.from(step, products)).once) break;
         } else {
@@ -236,8 +235,10 @@ fn startFrom(
         @memset(s.pairs, .{ .least = lease.least });
         if (workers > 1) for (s.pairs) |*shared| try shared.init(a);
     }
-    if (plan.loop == .coded) for (s.workers) |*w| {
-        w.codes = try .init(a, step.schema[0..plan.keys.len], workers, lease.bytes);
+    // Some of the keys can be enough for codes, and all of them, which count if a table has a row twice, too many.
+    const by_codes = plan.loop == .coded and (if (s.by) |some| some.len else plan.keys.len) <= group_coded.most_keys;
+    if (by_codes) for (s.workers) |*w| {
+        w.codes = try .init(a, step.schema[0..plan.keys.len], s.by, workers, lease.bytes);
         if (plan.size) |size| w.codes.?.coming = .{
             .rows = std.math.lossyCast(usize, size.rows / workers),
             .alike = std.math.lossyCast(usize, size.rows / @max(1, size.segments)),
@@ -396,6 +397,7 @@ const Group = struct {
             }
 
             const by = if (s.by) |enough| blk: {
+                mark(.group_by_enough, input.len);
                 const some = try a.alloc(c.Column, enough.len);
                 for (some, enough) |*column, key| column.* = keys[key];
                 break :blk some;
@@ -506,10 +508,10 @@ const Group = struct {
             if (w.waits) return w.wait(keys, by, brought, input, 0);
             const all = if (w.codes != null) countBits(input.keep, &.{}, input.len) else 0;
             if (w.codes) |*codes| codes.seen +|= @intCast(all);
-            const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
+            const by_code = if (w.codes) |*codes| try codes.start(&w.own, by, input) else false;
             if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
             if (!by_code or !w.codes.?.only_counts) return w.addOwn(by_code, keys, by, brought, input, 0);
-            const left = try w.codes.?.countKnown(w.scratch.allocator(), &w.own, keys, input) orelse {
+            const left = try w.codes.?.countKnown(w.scratch.allocator(), &w.own, by, input) orelse {
                 w.folded +|= @intCast(all);
                 return .{};
             };
@@ -571,7 +573,7 @@ const Group = struct {
                 }
                 if (s.locks.len > 0) {
                     try w.handOver();
-                    const still = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
+                    const still = if (w.codes) |*codes| try codes.start(&w.own, by, input) else false;
                     return w.lend(still, keys, by, brought, input, from);
                 }
             }
@@ -735,7 +737,7 @@ const Group = struct {
             var lane_room: [rows.block]u32 = undefined;
             while (rows.nextBlock(input, &from, &lane_room)) |all| {
                 var hash_room: [rows.block]u64 = undefined;
-                s.hashBy(by, all, hash_room[0..all.each.len]);
+                rows.hash(.{ .columns = by }, all.indices(), .equal, hash_room[0..all.each.len], null);
                 const n = try w.addKnown(keys, brought, input, all, &lane_room, &hash_room);
                 if (n > 0) {
                     mark(.group_waits, n);
@@ -894,7 +896,7 @@ const Group = struct {
                 if (codes) |known|
                     known.hashAll(some, theirs)
                 else
-                    s.hashBy(by, some, theirs);
+                    rows.hash(.{ .columns = by }, some.indices(), .equal, theirs, null);
                 @memset(ends, 0);
                 for (theirs) |hash| ends[Part.shareOf(hash, ends.len)] += 1;
                 var begin: u32 = 0;
@@ -918,7 +920,7 @@ const Group = struct {
                     const its_groups = if (groups.len > 0) groups[its_first..its_end] else groups;
                     const its_lanes = sorted_lanes[its_first..its_end];
                     const its_hashes = sorted_hashes[its_first..its_end];
-                    try s.addTo(share, codes, keys, brought, input, its_lanes, its_hashes, its_groups);
+                    try s.addTo(share, codes, keys, by, brought, input, its_lanes, its_hashes, its_groups);
                 }
                 if (groups.len == 0) continue;
                 for (0..left.len) |share| {
@@ -944,8 +946,8 @@ const Group = struct {
             groups: []u32,
         ) !void {
             if (by_code) if (w.codes) |*codes| {
-                if (try codes.findAll(&w.own, keys, input, lanes, groups))
-                    return mark(if (keys.len == 1) .group_by_code else .group_by_grid, lanes.each.len);
+                if (try codes.findAll(&w.own, keys, by, input, lanes, groups))
+                    return mark(if (by.len == 1) .group_by_code else .group_by_grid, lanes.each.len);
                 if (codes.no_grid) {
                     codes.deinit();
                     w.codes = null;
@@ -955,7 +957,7 @@ const Group = struct {
             if (w.codes) |*codes| codes.asked += lanes.each.len;
             var room: [rows.block]u64 = undefined;
             const hashes = room[0..lanes.each.len];
-            w.shared.hashBy(by, lanes, hashes);
+            rows.hash(.{ .columns = by }, lanes.indices(), .equal, hashes, null);
             try w.own.findAll(keys, input, lanes, hashes, groups);
         }
 
@@ -1324,12 +1326,6 @@ const Group = struct {
         }
     }
 
-    /// The hashes of some rows' keys.
-    fn hashBy(s: *const Group, by: []const c.Column, lanes: rows.Lanes, out: []u64) void {
-        if (s.by != null) mark(.group_by_enough, lanes.each.len);
-        rows.hash(.{ .columns = by }, lanes.indices(), .equal, out, null);
-    }
-
     /// Add rows whose keys all belong to one share. Only for who has its lock. `names`: where to say what their groups
     /// are called, if anybody asks.
     fn addTo(
@@ -1337,6 +1333,7 @@ const Group = struct {
         share: usize,
         codes: ?*Codes,
         keys: []const c.Column,
+        by: []const c.Column,
         brought: Brought,
         input: c.Tile,
         lanes: []const u32,
@@ -1353,7 +1350,7 @@ const Group = struct {
             mark(if (codes == null) .group_shared_by_key else .group_shared_by_code, groups.len);
             // With one key there is no grid that could become too large.
             if (codes) |known|
-                std.debug.assert(try known.findAll(part, keys, input, some, groups))
+                std.debug.assert(try known.findAll(part, keys, by, input, some, groups))
             else
                 try part.findAll(keys, input, some, hashes[from..to], groups);
             try s.foldBlock(part, groups, some, brought);

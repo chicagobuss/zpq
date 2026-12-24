@@ -384,6 +384,11 @@ test "partial: groups from several programs are those of one, in the same order,
         "SELECT k, arg_min(x.w, day) AS a, arg_max(y.name, day) AS b, count(*) AS n FROM $ JOIN # x ON x.id = u % 500 JOIN # y ON y.id = u % 500 GROUP BY k",
         // Only unmatched rows have a second key that cannot be cast.
         "SELECT k, count(*) AS n FROM $ JOIN # ON u = w AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = w % 8 GROUP BY k",
+        // A later join has nothing to look in, so the one before it doesn't fail on a pair.
+        "SELECT k, count(*) AS n FROM $ JOIN # x ON x.id = u % 500 AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = x.w % 8 JOIN (SELECT id FROM # WHERE w < 0) y ON y.id = u % 7 GROUP BY k",
+        "SELECT k, count(*) AS n FROM $ JOIN # x ON x.id = u % 500 AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = x.w % 8 WHERE u % 7 IN (SELECT id FROM # WHERE w < 0) GROUP BY k",
+        "SELECT k, count(*) AS n FROM $ WHERE EXISTS (SELECT 1 FROM # x WHERE x.id = u % 500 AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = x.w % 8) AND EXISTS (SELECT 1 FROM # y WHERE y.w < 0 AND y.id = u % 7 AND y.w = u) GROUP BY k",
+        "SELECT z.k AS k, count(*) AS n FROM (SELECT k, u, x.id AS id FROM $ LEFT JOIN # x ON x.id = u % 500 AND CAST(CASE WHEN u % 8 < 3 THEN '1' ELSE 'bad' END AS INT) = x.w % 8) z JOIN (SELECT id, w FROM # WHERE w < 0) y ON y.id = z.id AND y.w = z.u GROUP BY z.k",
         "SELECT k, count(name) AS n, count(*) AS m FROM $ LEFT JOIN # ON w = u GROUP BY k",
         "SELECT k, count(*) AS n FROM $ WHERE u IN (SELECT w FROM #) GROUP BY k",
         "SELECT k, count(*) AS n FROM $ WHERE u > (SELECT max(id) FROM #) AND NOT EXISTS (SELECT 1 FROM # WHERE w = u) GROUP BY k",

@@ -107,7 +107,9 @@ pub fn orderedAlone(arena: std.mem.Allocator, programs: *Programs, bound: c.Boun
 pub fn orderedFrom(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, first: ?c.SourceId) !c.Bound {
     const pairs = needsPairs(programs, bound);
     const form: Form = .{ .largest_read = true, .has_other = pairs, .on_pairs = pairs, .first = first };
-    return bind.narrowed(arena, programs, try arranged(arena, programs, bound, form) orelse return bound);
+    var out = try bind.narrowed(arena, programs, try arranged(arena, programs, bound, form) orelse return bound);
+    if (pairs) out.on_pairs = .{ .root = out.root, .scalars = out.scalars };
+    return out;
 }
 
 /// Only joins above the borrowed group are ours to arrange. Neither a SEMI JOIN nor column pruning

@@ -357,8 +357,12 @@ const Planner = struct {
 
     fn planned(p: *Planner, settings: Settings, quick: []const Way, spare: []const Way) !Planned {
         var all: Planned = .{};
-        p.scalars = p.bound.scalars;
-        try p.appendWays(settings, quick, spare, &all.ways, &all.attempts);
+        // A worker of several has only the form on pairs, if there is one.
+        const has_usual = if (p.bound.on_pairs) |form| form.root != p.bound.root else true;
+        if (has_usual) {
+            p.scalars = p.bound.scalars;
+            try p.appendWays(settings, quick, spare, &all.ways, &all.attempts);
+        }
         all.usually = all.ways.items.len;
         const form = p.bound.on_pairs orelse return all;
         const way: []const Way = &.{.{ .root = form.root }};

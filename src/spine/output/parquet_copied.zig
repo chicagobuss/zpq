@@ -169,8 +169,10 @@ pub const Chunk = struct {
             to: schema.CompressionCodec,
             zstd: compression.ZstdPlan,
             scratch: Allocator,
-            /// The chunk's pages if they are recompressed already. Then `src` has none.
+            /// The chunk's pages if they are recompressed already. Then `src` has none, and `bloom` is the filter that
+            /// was asked for.
             ready: []const Recoded.Run,
+            bloom: []const u8,
         },
         coalesced: struct {
             run: *CoalesceRun,
@@ -182,10 +184,10 @@ pub const Chunk = struct {
     /// statistics policy settled, and footer entry cloned into `kept`.
     pub fn prepare(c: *Chunk, kept: Allocator) !void {
         switch (c.mode) {
-            .whole_run => |w| try c.prepareSingle(kept, w.src, w.meta, null),
-            .chunk_run => |ch| try c.prepareSingle(kept, ch.src, ch.meta, null),
-            .policy_rewrite => |pr| try c.prepareSingle(kept, pr.src, pr.meta, null),
-            .recompress => |rc| try c.prepareSingle(kept, rc.src, rc.meta, rc.to),
+            .whole_run => |w| try c.prepareSingle(kept, w.src, w.meta, null, null),
+            .chunk_run => |ch| try c.prepareSingle(kept, ch.src, ch.meta, null, null),
+            .policy_rewrite => |pr| try c.prepareSingle(kept, pr.src, pr.meta, null, null),
+            .recompress => |rc| try c.prepareSingle(kept, rc.src, rc.meta, rc.to, if (rc.ready.len > 0) rc.bloom else null),
             .coalesced => {},
         }
     }
@@ -196,6 +198,7 @@ pub const Chunk = struct {
         src: SourceChunk,
         meta: *const schema.FileMetaData,
         target_codec: ?schema.CompressionCodec,
+        bloom_ready: ?[]const u8,
     ) !void {
         try validateChunkPages(src.bytes);
         const sm = src.col.meta_data orelse return error.InvalidColumnOffsets;
@@ -246,7 +249,10 @@ pub const Chunk = struct {
             dst.bloom_out = try c.bloom_alloc.dupe(u8, b);
             c.bloom_built = false;
         } else if (c.bloom_fpp) |fpp| {
-            dst.bloom_out = (try buildCopiedChunkBloom(c.bloom_alloc, c.scratch_alloc, src, meta, fpp)) orelse &.{};
+            dst.bloom_out = if (bloom_ready) |b|
+                try c.bloom_alloc.dupe(u8, b)
+            else
+                (try buildCopiedChunkBloom(c.bloom_alloc, c.scratch_alloc, src, meta, fpp)) orelse &.{};
             c.bloom_built = dst.bloom_out.len > 0;
         } else {
             dst.bloom_out = &.{};
@@ -488,6 +494,8 @@ pub const Recoded = struct {
     runs: []Run,
     /// Those of each chunk. A chunk that is copied as it is has none.
     chunks: [][]Run,
+    /// For each chunk with runs, the Bloom filter that somebody asked for and the source doesn't have.
+    blooms: [][]const u8 = &.{},
 
     /// Some pages of a chunk, one after another.
     pub const Run = struct {
@@ -612,10 +620,19 @@ pub const Recoded = struct {
         }
     };
 
-    /// Every run is recompressed. From here on nothing is lent any more, and the old pages are gone.
-    pub fn own(r: *Recoded) !void {
+    /// Every run is recompressed. From here on nothing is lent any more, and the old pages are gone. A Bloom filter is
+    /// made of the values in them, so those of `asked` come first.
+    pub fn own(r: *Recoded, asked: []const ?f64) !void {
         const a = r.arena.allocator();
         const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(r.whole.metadata.?));
+        const blooms = try a.alloc([]const u8, r.chunks.len);
+        for (blooms, r.chunks, 0..) |*bloom, runs, i| {
+            bloom.* = "";
+            const fpp = (if (i < asked.len) asked[i] else null) orelse continue;
+            const src = try resolveSourceChunk(r.whole, raw, i);
+            if (runs.len == 0 or validCarriedBloom(src.bloom) != null) continue;
+            bloom.* = (try buildCopiedChunkBloom(a, r.a, src, raw.meta, fpp)) orelse "";
+        }
         const chunks = try a.alloc(frame.RawRowGroup.Chunk, r.chunks.len);
         for (chunks, r.chunks, 0..) |*chunk, runs, i| {
             const src = try resolveSourceChunk(r.whole, raw, i);
@@ -635,6 +652,7 @@ pub const Recoded = struct {
         kept.* = try light.clone(a);
         r.whole.metadata = kept;
         r.whole.bytes = "";
+        r.blooms = blooms;
         for (r.runs) |*run| run.pages = "";
     }
 
@@ -950,6 +968,7 @@ pub const Group = struct {
                     .zstd = g.zstd,
                     .scratch = g.allocator,
                     .ready = if (entry.recoded) |recoded| recoded.chunks[i] else &.{},
+                    .bloom = if (entry.recoded) |recoded| if (i < recoded.blooms.len) recoded.blooms[i] else "" else "",
                 } }
             else if (whole_run) |wr|
                 .{ .whole_run = .{ .run = wr, .src = sc, .meta = raw.meta } }

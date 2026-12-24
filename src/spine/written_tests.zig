@@ -4,6 +4,7 @@ const t = std.testing;
 const c = @import("contract.zig");
 const frame = @import("../core/parquet/frame.zig");
 const metadata = @import("../core/parquet/metadata.zig");
+const bloom = @import("../core/parquet/bloom.zig");
 const fastpath = @import("../core/writer/fastpath.zig");
 const copied = @import("output/parquet_copied.zig");
 const keeper = @import("output/parquet_keeper.zig");
@@ -307,6 +308,45 @@ test "written files: a copy with another codec is the same from any number of wo
         }
     }
     try t.expect(Counted.recoded - before >= 3 * 9 * 12);
+}
+
+test "written files: a Bloom filter that a recompressed copy is asked for knows every value" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sizes = [_]usize{ 25_000, 9_000, 21_000 };
+    const source = try fileOf(a, &sizes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = source });
+    const sql = try replaced(a, "SELECT * FROM {a}", dir);
+    // The ids are all different, so the source has no filter for them.
+    for ((try metadata.open(a, source)).row_groups.items) |rg| try t.expectEqual(null, rg.columns.items[0].meta_data.?.bloom_filter_offset);
+    const asked: []const ?f64 = &.{ 0.01, null, 0.01, 0.01 };
+    for ([_]Codec{ .ZSTD, .UNCOMPRESSED }) |codec| {
+        const alone = try Copied.with(a, .{ .sql = sql }, .{ .workers = 1 }, .{ .codec = codec, .bloom_fpp = asked });
+        const meta = try metadata.open(a, alone.bytes);
+        try t.expectEqual(sizes.len, meta.row_groups.items.len);
+        var id: i64 = 0;
+        for (meta.row_groups.items, sizes) |rg, size| {
+            const chunk = rg.columns.items[0].meta_data.?;
+            const from: usize = @intCast(chunk.bloom_filter_offset.?);
+            const bits = bloom.bitset(alone.bytes[from..][0..@intCast(chunk.bloom_filter_length.?)]).?;
+            for (0..size) |_| {
+                try t.expect(bloom.mightContainScalar(bits, bloom.hashBytes(std.mem.asBytes(&std.mem.nativeToLittle(i64, id)))));
+                id += 1;
+            }
+            try t.expect(rg.columns.items[3].meta_data.?.bloom_filter_offset != null);
+        }
+        const before = Counted.recoded;
+        for ([_]usize{ 1, 1 << 20 }) |at_once| for ([_]usize{ 2, 8 }) |workers| {
+            const options: typed.Options = .{ .codec = codec, .recoded_at_once = at_once, .bloom_fpp = asked };
+            const got = try Copied.with(a, .{ .sql = sql }, .{ .workers = workers }, options);
+            try t.expectEqualSlices(u8, alone.bytes, got.bytes);
+        };
+        try t.expectEqual(4 * sizes.len, Counted.recoded - before);
+    }
 }
 
 test "written files: what a filter leaves has one codec, whatever its source has" {

@@ -273,7 +273,7 @@ const Store = struct {
                 };
                 w.recode(run);
             }
-            const err = lent.failure orelse return row_group.own();
+            const err = lent.failure orelse if (row_group.own(s.file.options.bloom_fpp)) |_| return else |err| err;
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try row_group.giveUp();
         }

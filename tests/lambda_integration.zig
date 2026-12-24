@@ -1106,6 +1106,35 @@ test "lambda reopens S3 connections the server dropped while it sat idle, withou
     try std.testing.expect(s3.idle_closes.load(.monotonic) > 0);
 }
 
+test "the connections that the lambda opens at its start serve its first query" {
+    const a = std.testing.allocator;
+    const object = try paddedParquet(a, S3_FIXTURE, 128 * 1024);
+    defer a.free(object);
+    var s3: FakeS3 = undefined;
+    try s3.start(object, 0);
+    defer s3.deinit();
+    var server = try FakeServer.start();
+    defer server.deinit();
+    const endpoint = try std.fmt.allocPrint(a, "127.0.0.1:{d}", .{server.port});
+    defer a.free(endpoint);
+    var child = try spawnLambdaForS3(a, endpoint, &s3, null);
+    defer killChild(&child);
+
+    // The runtime's first request comes once they are on their way. They need a moment to be there.
+    var poll = try server.acceptRequest(a);
+    const moment: posix.timespec = .{ .sec = 0, .nsec = 500 * std.time.ns_per_ms };
+    _ = sys.nanosleep(&moment, null);
+    try poll.replyAndClose(a, 200, "Lambda-Runtime-Aws-Request-Id: req-s3\r\nContent-Type: application/json\r\n", "{\"inputs\":[\"s3://bkt/f0.parquet\"]," ++ S3_AGG ++ "}");
+    var resp = try server.acceptRequest(a);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, resp.body, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    errdefer std.debug.print("{s}\n", .{resp.body});
+    const pool = parsed.value.object.get("pool").?.object;
+    // One that has waited for as long as that is one of those. Others may be opened beside them.
+    try std.testing.expect(pool.get("max_idle_ms").?.integer >= 400);
+    try resp.replyAndClose(a, 202, "", "");
+}
+
 const BLOOM_FIXTURE = "ci/fixtures/parquet/bloom_keys.parquet";
 
 test "lambda prunes S3 row groups on Bloom filters and reuses the filters warm" {

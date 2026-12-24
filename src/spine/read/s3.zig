@@ -3,11 +3,32 @@ const std = @import("std");
 const s3 = @import("../../io/s3.zig");
 const store = @import("object.zig");
 const S3Failure = @import("../../core/diag.zig").S3Failure;
+const system = @import("../../core/system.zig");
 const A = std.mem.Allocator;
 
 // One set of keys for every bucket, for now. A bucket with its own is settled here and nowhere else.
 fn credentialsFor(t: *const store.Transport, _: s3.Url) !s3.Credentials {
-    return .fromEnv(t.env);
+    return fromEnv(t.env);
+}
+
+/// The Lambda opens connections to the region's host before it knows a bucket. Requests go there too if they name the
+/// bucket in their path.
+fn fromEnv(env: std.process.Environ) !s3.Credentials {
+    var creds = try s3.Credentials.fromEnv(env);
+    if (system.onLambda(env)) creds.path_style = true;
+    return creds;
+}
+
+test "in the Lambda every bucket is asked for at the region's host" {
+    if (comptime @import("../../test_skip.zig").lacks(.posix)) return error.SkipZigTest;
+    const keys = .{ "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=a", "AWS_SECRET_ACCESS_KEY=sk" };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lambda = try fromEnv(s3.testEnviron(&(keys ++ .{"AWS_LAMBDA_FUNCTION_MEMORY_SIZE=1024"})));
+    try std.testing.expectEqualStrings("s3.us-east-1.amazonaws.com", try s3.hostFor(a, lambda, "bkt"));
+    const elsewhere = try fromEnv(s3.testEnviron(&keys));
+    try std.testing.expectEqualStrings("bkt.s3.us-east-1.amazonaws.com", try s3.hostFor(a, elsewhere, "bkt"));
 }
 
 pub const Object = struct {

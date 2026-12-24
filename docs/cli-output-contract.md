@@ -16,6 +16,19 @@ UTC. Bytes follow the JSON rules ([docs/binary-output.md](binary-output.md)): te
 JSON text in a quoted field. An average is one column; an `avg_state` is two, `<name>__sum` and `<name>__count`, as a
 Parquet write holds it. `--limit` and SQL `LIMIT` / `OFFSET` count rows, never the header.
 
+Nothing is written to stdout before the first rows are ready, not even a CSV header or the `[` of a JSON array: a query
+that fails before then leaves stdout empty.
+
+Without an `AS`, an aggregate is named by its call as the query has it, `sum(x)`, or only `sum` if the query has no
+GROUP BY and no other sum. Other computed columns are in [capabilities.md](capabilities.md). For aggregates and windows:
+
+- An aggregate over a join's key is named for the column it was written with: in a join `ON a.k = d.id`, `count(d.id)`
+  beside `count(*)` is `count(id)`, not `count(k)`.
+- `sum(a.x), sum(d.x)` over two tables are `sum(a.x)` and `sum(d.x)`.
+- The condition of a FILTER stands as written, `NOT (a AND b)` and `ILIKE` included.
+- A constant is named as written with `GROUP BY ALL` too: `2 * 3`, not `(2 * 3)`.
+- A window with an INTERVAL in its frame has it as written: `RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW`.
+
 ```sh
 zpq query input.parquet --limit 10                          # NDJSON rows
 zpq query input.parquet --aggregate 'count(*) AS n'          # {"n":...}

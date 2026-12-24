@@ -12,7 +12,7 @@ text when UTF-8, else `{"base64":...}`; UUIDs and INTERVALs in their own forms
 Encrypted Parquet is refused: zpq does not decrypt.
 
 **Filter** with `= != <> < <= > >=`, `IN` / `NOT IN`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `AND` /
-`OR` / `NOT` and grouping parentheses (`--filter`: at most 32 deep), plus row-group stat pruning and Hive-partition pruning
+`OR` / `NOT` and grouping parentheses (`--filter`: at most 33 deep), plus row-group stat pruning and Hive-partition pruning
 before any bytes are fetched. Keywords and parentheses inside a quoted literal are the literal's; a quote inside one is
 doubled (`'O''Reilly'`), and an unterminated quote is an error. NOT is three-valued: a row whose operand is NULL
 passes neither `p` nor `NOT p`. `ILIKE` takes a literal ASCII pattern and folds ASCII letters (and the two characters whose lower case is

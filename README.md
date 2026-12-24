@@ -177,11 +177,11 @@ where zpq is still behind.
   value side of a `WHERE` or join `ON` comparison (`WHERE id < 1 + 1 + ...`: 992 operators answer at the default and
   993 refuse; `ON`: 991 answer and 992 refuse), which zpq folds to a literal; CTE, derived-table, set-operation and
   parser nesting stay capped at 1,000 (`QueryTooDeep`). Every other computed expression—in `SELECT`, `GROUP BY`,
-  `ORDER BY`, `QUALIFY` or non-constant expressions—stays capped at 32 levels (`ExpressionTooDeep`, exit 2, not raised
+  `ORDER BY`, `QUALIFY` or non-constant expressions—stays capped at 33 levels (`ExpressionTooDeep`, exit 2, not raised
   by `--max-expression-depth`), while 994 operators (993 in a `QUALIFY` or `HAVING` comparison) are refused as
-  `QueryTooDeep` at the parser ceiling. `--filter` and `HAVING` grouping cap at 32 levels (`FilterTooDeep`, exit 2),
-  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 96 bound nodes,
-  `FilterTooDeep`), post-aggregate arithmetic caps at 32 levels (`PostAggregateTooDeep`, exit 2), and unaliased column
+  `QueryTooDeep` at the parser ceiling. `--filter` and `HAVING` grouping cap at 33 levels (`FilterTooDeep`, exit 2),
+  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 99 bound nodes,
+  `FilterTooDeep`), post-aggregate arithmetic caps at 33 levels (`PostAggregateTooDeep`, exit 2), and unaliased column
   names, grouping sets and join table counts cap at 64.
 - JSON prints DATE and TIMESTAMP as their stored integers; CSV prints ISO text.
 - On Windows, only the x86_64 CLI is built. libzpq is not built for Windows (see [docs/libzpq.md](docs/libzpq.md)).

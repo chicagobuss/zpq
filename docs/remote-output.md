@@ -1,6 +1,6 @@
 # Writing Parquet to S3 and Azure Blob Storage
 
-`zpq` streams Parquet output directly to Amazon S3, S3-compatible object stores, and Azure Blob Storage via CLI `-o`, AWS Lambda (`output_url`), and `libzpq` (`output_url`). Only Parquet is supported for remote destinations; requesting JSONL, JSON, CSV, or Arrow fails before the query runs (`BadArgs`, exit `2`: `writing <format> to S3 or Azure is not supported; use Parquet output`). Writing to the same destination as any input is refused before reading or writing (`InputOutputSame`, exit `2`) across joins, CTEs, `UNION`s, globs, and cross-scheme Azure URLs; historical `?snapshot=` / `?versionid=` inputs targeting the live key remain allowed.
+`zpq` streams Parquet output directly to Amazon S3, S3-compatible object stores, and Azure Blob Storage via CLI `-o`, AWS Lambda (`output_url`), and `libzpq` (`output_url`). Only Parquet is supported for remote destinations; requesting JSONL, JSON, CSV, or Arrow fails before the query runs with exit `2` (`zpq query: text output does not support remote destinations`). Writing to the same destination as any input is refused before reading or writing (`InputOutputSame`, exit `2`) across joins, CTEs, `UNION`s, globs, and cross-scheme Azure URLs; historical `?snapshot=` / `?versionid=` inputs targeting the live key remain allowed.
 
 Supported destination schemes:
 

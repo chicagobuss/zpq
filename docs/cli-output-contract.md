@@ -48,7 +48,7 @@ TIMESTAMP in nanoseconds and FLOAT16 as DOUBLE, a struct stays whole, and lists 
 the fields of a struct, but not the struct.
 Parquet and Arrow IPC aggregate output reject integer sums outside int64 (`AggIntTooWide`); text output retains exact i128 sums.
 An S3 or Azure `-o` destination takes Parquet output (copies, filtered writes, aggregates, and limited writes); text
-formats and Arrow IPC are refused (`writing ... to S3 or Azure is not supported; use Parquet output`, exit 2).
+formats and Arrow IPC are refused before execution with exit 2 (`text output does not support remote destinations`).
 `--explain` still prints one plan JSON object without executing or writing an answer, even when `-o` is supplied.
 
 An UPDATE prints no rows. It writes the edited file in place, or to `-o FILE`, which can't be `-`, and nothing at all if no

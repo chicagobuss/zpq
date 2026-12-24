@@ -730,7 +730,8 @@ test "WinnerCharge trims large freed winners instead of hoarding excess slack" {
 test "WinnerCharge concurrent workers never over-commit and return every byte" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var ledger: SharedBudget = .{ .limit = 256 << 10 };
+    // Less than one worker asks for by itself, so some are refused even if the workers happen to run one after the other.
+    var ledger: SharedBudget = .{ .limit = 96 << 10 };
     var root: WinnerCharge = .{ .ledger = &ledger };
     const n_threads = 8;
     const workers = try root.initWorkers(arena.allocator(), n_threads);
@@ -780,6 +781,10 @@ test "WinnerCharge concurrent workers never over-commit and return every byte" {
     }
     for (&threads) |*t| t.join();
 
+    errdefer std.debug.print("over-committed {}, refusals {d}, peak {d} of {d}, used {d}, held {d}\n", .{
+        over_committed.load(.monotonic), refusals.load(.monotonic),    ledger.peak.load(.monotonic),
+        ledger.limit,                    ledger.used.load(.monotonic), root.state.root.held.load(.monotonic),
+    });
     try testing.expect(!over_committed.load(.monotonic));
     try testing.expect(refusals.load(.monotonic) > 0);
     try testing.expect(ledger.peak.load(.monotonic) > 0);

@@ -303,9 +303,13 @@ test "spine read: a late column of a divided row group is read from the row that
         "SELECT id, s, d FROM $ WHERE id > 151000 ORDER BY k + 1 NULLS FIRST LIMIT 25",
     }) |words| {
         const sql = try folder.with(words, "*.parquet");
+        // Read at once, and then late without being divided.
+        const right = try answer(a, sql, .{ .workers = 1, .one_form = true }, null);
+        try t.expect(right.failed == null and !right.late);
         const want = try answer(a, sql, .{ .workers = 1 }, null);
-        try t.expectEqual(null, want.failed);
+        try t.expect(want.late);
         try t.expectEqual(0, want.divided);
+        try t.expectEqualStrings(right.text, want.text);
         for ([_]usize{ 1, 3, 8 }) |workers| {
             errdefer std.debug.print("{s}, {d} workers\n", .{ words, workers });
             const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small / 4);

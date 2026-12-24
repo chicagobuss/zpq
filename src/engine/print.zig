@@ -260,6 +260,18 @@ pub const StdoutWriter = struct {
         }
     }
 
+    /// One after the other, in a few calls to the system however many they are.
+    pub fn writeSegments(self: *StdoutWriter, segments: []const []const u8) !void {
+        if (self.sink != null) {
+            for (segments) |bytes| try self.writeAll(bytes);
+            return;
+        }
+        if (self.output_started_ns == 0) self.output_started_ns = nowMonoNs();
+        try self.flush();
+        try local_fs.writeSegments(self.outputFd(), segments);
+        for (segments) |bytes| self.bytes_written += bytes.len;
+    }
+
     pub fn writeByte(self: *StdoutWriter, c: u8) !void {
         try self.writeAll(&[_]u8{c});
     }

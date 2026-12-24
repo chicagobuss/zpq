@@ -148,6 +148,8 @@ pub const Stream = struct {
     types: []Type = &.{},
     rows: usize = 0,
     open: bool = false,
+    /// What is made for each batch of the new engine.
+    header: ?std.heap.ArenaAllocator = null,
     /// With the new engine, if `timed`: when the schema was written, 0 until then, and how long all writing took.
     timed: bool = false,
     profiler: ?*zpq.profile.Profiler = null,
@@ -270,44 +272,30 @@ pub const Stream = struct {
         const began = if (s.timed) zpq.clock.monoNs() else 0;
         const before = s.writer.bytes_written;
         defer s.wrote(began, s.writer.bytes_written - before);
-        var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
+        if (s.header == null) s.header = .init(s.arena);
+        _ = s.header.?.reset(.retain_capacity);
+        const a = s.header.?.allocator();
         const nulls = try a.alloc(usize, got.columns.len);
-        var spans: std.ArrayList(Span) = .empty;
+        var spans: std.ArrayList(Span) = try .initCapacity(a, 3 * got.columns.len);
+        var body: std.ArrayList([]const u8) = try .initCapacity(a, 6 * got.columns.len);
         var end: usize = 0;
         for (got.columns, nulls) |part, *null_count| {
             null_count.* = part.nulls;
             for (part.buffers[0..part.count]) |bytes| {
-                try spans.append(a, .{ .at = end, .len = bytes.len });
-                end += padded(bytes);
+                spans.appendAssumeCapacity(.{ .at = end, .len = bytes.len });
+                const next = std.mem.alignForward(usize, end + bytes.len, padding.len);
+                body.appendSliceAssumeCapacity(&.{ bytes, padding[0 .. next - end - bytes.len] });
+                end = next;
             }
         }
-        // Short buffers go out together, or a wide answer would need a call to the system for each of them.
-        const some = try a.alloc(u8, @min(end, 64 << 10));
         try s.recordHeader(a, got.rows, nulls, spans.items, end);
-        var filled: usize = 0;
-        for (got.columns) |part| for (part.buffers[0..part.count]) |bytes| {
-            if (filled + padded(bytes) > some.len) {
-                try s.writer.writeAll(some[0..filled]);
-                filled = 0;
-            }
-            const long = padded(bytes) > some.len;
-            if (long) try s.writer.writeAll(bytes) else @memcpy(some[filled..][0..bytes.len], bytes);
-            if (!long) filled += bytes.len;
-            const zeros = padded(bytes) - bytes.len;
-            @memset(some[filled..][0..zeros], 0);
-            filled += zeros;
-        };
-        try s.writer.writeAll(some[0..filled]);
+        try s.writer.writeSegments(body.items);
         s.rows += got.rows;
     }
     /// Where a buffer lies in the body of a record batch.
     const Span = struct { at: usize, len: usize };
-
-    fn padded(bytes: []const u8) usize {
-        return std.mem.alignForward(usize, bytes.len, zpq.spine.arrow.Batch.alignment);
-    }
+    /// What goes between two of them.
+    const padding: [zpq.spine.arrow.Batch.alignment]u8 = @splat(0);
 
     /// What comes before a body of so many bytes.
     fn recordHeader(s: *Stream, a: Allocator, rows: usize, nulls: []const usize, spans: []const Span, body: usize) !void {

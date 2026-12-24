@@ -117,7 +117,11 @@ pub const Footer = struct {
     /// Row group `at` of the file, which has `len` bytes, as segment `n` of the source. All of it lives in `a`.
     pub fn group(f: *const Footer, a: A, at: usize, n: usize, len: usize, plan: C.ReadPlan) !P.RowGroup {
         const rg = try a.create(schema.RowGroup);
-        rg.* = try f.kept.group(a, f.meta, at, f.kept.columns);
+        // Without any column there is no need for a table of all that the file has.
+        rg.* = if (f.kept.columns.len == 0 and plan.mode != .raw)
+            try f.kept.few(a, f.meta, at, &.{})
+        else
+            try f.kept.group(a, f.meta, at, f.kept.columns);
         return .init(a, f.meta, n, rg, len, plan);
     }
 
@@ -413,41 +417,147 @@ const Pass = struct {
         }
     }
 
+    /// What is kept or added up of a wanted column's entry.
+    const Entry = struct {
+        text: []const u8,
+        /// Null if it has no `meta_data`.
+        said: ?struct { unpacked: ?u64, dictionary: ?u64, bloom: bool, inside: bool },
+
+        fn of(text: []const u8, chunk: *const schema.ColumnChunk, len: usize) Entry {
+            const cm = if (chunk.meta_data) |*cm| cm else return .{ .text = text, .said = null };
+            const dictionary: ?i64 = if (cm.dictionary_page_offset) |from| cm.data_page_offset -| from else null;
+            return .{ .text = text, .said = .{
+                .unpacked = std.math.cast(u64, cm.total_uncompressed_size),
+                .dictionary = std.math.cast(u64, dictionary orelse -1),
+                .bloom = cm.bloom_filter_offset != null,
+                .inside = chunkRange(cm, len) != null,
+            } };
+        }
+    };
+
     fn one(p: *Pass, reader: *thrift.Reader) !Group {
         const brief = p.arena.allocator();
-        var entries: std.ArrayList([]const u8) = .empty;
-        var rg = schema.RowGroup.readNoting(brief, reader, &entries) catch |err| return damaged(err);
-        try metadata.checkReadable(&rg);
-        try metadata.checkRowGroupFields(&rg, &p.rows);
-        try p.leaves.?.reconcile(brief, &rg);
-        const parts = try brief.alloc([]const u8, p.columns.len);
-        const ends = try p.a.alloc(u32, p.columns.len);
+        const entries = try brief.alloc(Entry, p.columns.len);
+        const start = reader.*;
+        const rows, const bytes = p.usual(reader, entries) orelse whole: {
+            reader.* = start;
+            break :whole try p.any(reader, entries);
+        };
+        const parts = try brief.alloc([]const u8, entries.len);
+        const ends = try p.a.alloc(u32, entries.len);
         var end: usize = 0;
         var sound = true;
-        for (parts, ends, p.columns, p.unpacked, p.bloom, p.dictionaries) |*to, *at, id, *unpacked, *has_bloom, *dictionaries| {
-            if (id >= entries.items.len) return error.BadColumn;
-            to.* = entries.items[id];
-            end += to.len;
+        for (entries, parts, ends, 0..) |entry, *part, *at, i| {
+            const unpacked, const dictionaries = .{ &p.unpacked[i], &p.dictionaries[i] };
+            part.* = entry.text;
+            end += entry.text.len;
             at.* = std.math.cast(u32, end) orelse return error.BadMetadata;
-            const cm = if (rg.columns.items[id].meta_data) |*cm| cm else {
+            const said = entry.said orelse {
                 sound = false;
                 unpacked.* = null;
                 dictionaries.* = null;
                 continue;
             };
-            unpacked.* = both(unpacked.*, std.math.cast(u64, cm.total_uncompressed_size));
-            const dictionary: ?i64 = if (cm.dictionary_page_offset) |from| cm.data_page_offset -| from else null;
-            dictionaries.* = both(dictionaries.*, std.math.cast(u64, dictionary orelse -1));
-            if (chunkRange(cm, p.len) == null) sound = false;
-            if (cm.bloom_filter_offset != null) has_bloom.* = true;
+            unpacked.* = both(unpacked.*, said.unpacked);
+            dictionaries.* = both(dictionaries.*, said.dictionary);
+            if (!said.inside) sound = false;
+            if (said.bloom) p.bloom[i] = true;
         }
-        return .{
-            .rows = rg.num_rows,
-            .bytes = rg.total_byte_size,
-            .entries = try std.mem.concat(p.a, u8, parts),
-            .ends = ends,
-            .sound = sound,
-        };
+        const kept = try std.mem.concat(p.a, u8, parts);
+        return .{ .rows = rows, .bytes = bytes, .entries = kept, .ends = ends, .sound = sound };
+    }
+
+    /// The next row group's rows and bytes, with the entries of the wanted columns: parsed whole, then checked.
+    fn any(p: *Pass, reader: *thrift.Reader, entries: []Entry) !struct { i64, i64 } {
+        const brief = p.arena.allocator();
+        var texts: std.ArrayList([]const u8) = .empty;
+        var rg = schema.RowGroup.readNoting(brief, reader, &texts) catch |err| return damaged(err);
+        try metadata.checkReadable(&rg);
+        try metadata.checkRowGroupFields(&rg, &p.rows);
+        try p.leaves.?.reconcile(brief, &rg);
+        for (entries, p.columns) |*entry, id| {
+            if (id >= texts.items.len) return error.BadColumn;
+            entry.* = .of(texts.items[id], &rg.columns.items[id], p.len);
+        }
+        return .{ rg.num_rows, rg.total_byte_size };
+    }
+
+    /// The same for a row group as writers spell them, one entry after another in the same little room: parsed whole,
+    /// those of a hundred columns take more than 100 KiB, which the system has to clear each time. Null if anything
+    /// about it is unusual. Then `any` has to say what is the matter, if it is something.
+    fn usual(p: *Pass, reader: *thrift.Reader, entries: []Entry) ?struct { i64, i64 } {
+        const leaves = &p.leaves.?;
+        const before = reader.last_field_id;
+        reader.last_field_id = 0;
+        var room: [2048]u8 = undefined;
+        var chunk: schema.ColumnChunk = undefined;
+        var listed = false;
+        var bytes: i64 = 0;
+        var rows: i64 = 0;
+        // What all columns have that aren't repeated: as many values as the row group has rows, which comes later.
+        var values: ?i64 = null;
+        var found: usize = 0;
+        reader.readStructBegin();
+        while (true) {
+            const field = reader.readFieldBegin() catch return null;
+            switch (field.type) {
+                .Stop => break,
+                .List => {
+                    if (field.id != 1 or listed) {
+                        if (field.id <= 3) return null;
+                        reader.skip(field.type) catch return null;
+                        continue;
+                    }
+                    listed = true;
+                    const header = reader.readByte() catch return null;
+                    var size: usize = header >> 4;
+                    if (size == 0xF) size = reader.readVarInt(usize) catch return null;
+                    if (size != leaves.ends.items.len) return null;
+                    for (0..size) |i| {
+                        const at = reader.pos;
+                        var fixed: std.heap.FixedBufferAllocator = .init(&room);
+                        schema.ColumnChunk.readInto(fixed.allocator(), reader, &chunk) catch return null;
+                        // By itself it is checked like a row group that has no other.
+                        var alone: schema.RowGroup = .{
+                            .columns = .fromOwnedSlice((&chunk)[0..1]),
+                            .total_byte_size = 0,
+                            .num_rows = 0,
+                        };
+                        var none: i64 = 0;
+                        metadata.checkReadable(&alone) catch return null;
+                        metadata.checkRowGroupFields(&alone, &none) catch return null;
+                        if (chunk.meta_data) |*cm| {
+                            if (!leaves.repeated.items[i]) {
+                                if (cm.num_values != values orelse cm.num_values) return null;
+                                values = cm.num_values;
+                            }
+                            const first = if (i == 0) 0 else leaves.ends.items[i - 1];
+                            const path = leaves.names.items[first..leaves.ends.items[i]];
+                            if (cm.type != leaves.types.items[i]) return null;
+                            if (!schema.pathEql(cm.path_in_schema.items, path)) return null;
+                        }
+                        if (found < entries.len and p.columns[found] == i) {
+                            entries[found] = .of(reader.data[at..reader.pos], &chunk, p.len);
+                            found += 1;
+                        }
+                    }
+                },
+                else => switch (field.id) {
+                    1 => return null,
+                    2 => bytes = reader.readZigZag(i64) catch return null,
+                    3 => rows = reader.readZigZag(i64) catch return null,
+                    else => reader.skip(field.type) catch return null,
+                },
+            }
+        }
+        if (!listed and leaves.ends.items.len > 0 or found < entries.len or rows != values orelse rows) return null;
+        // What it adds up is only taken over if it is right.
+        var sum = p.rows;
+        var fields: schema.RowGroup = .{ .columns = .empty, .total_byte_size = bytes, .num_rows = rows };
+        metadata.checkRowGroupFields(&fields, &sum) catch return null;
+        p.rows = sum;
+        reader.last_field_id = before;
+        return .{ rows, bytes };
     }
 };
 
@@ -528,6 +638,75 @@ test "spine read: what is kept of a footer says the same as all of it, and refus
         same += @intFromBool(good);
     }
     try t.expect(same > 100);
+}
+
+/// The first row group of `footer` in both ways, and whether the short one took it.
+fn expectBothSame(a: A, footer: []const u8) !bool {
+    var reader: thrift.Reader = .init(footer);
+    reader.readStructBegin();
+    var meta = empty;
+    if (!(meta.readFields(a, &reader) catch return false) or meta.schema.items.len == 0) return false;
+    const leaves = leavesOf(a, &meta) catch return false;
+    if ((schema.FileMetaData.rowGroupCount(&reader) catch return false) == 0) return false;
+    const ids = try a.alloc(u32, leaves.ends.items.len);
+    for (ids, 0..) |*id, i| id.* = @intCast(i);
+    var arena: std.heap.ArenaAllocator = .init(a);
+    var p: [2]Pass = undefined;
+    for (&p) |*one| one.* = .{
+        .a = a,
+        .arena = &arena,
+        .len = 1 << 40,
+        .columns = ids,
+        .unpacked = &.{},
+        .bloom = &.{},
+        .dictionaries = &.{},
+        .leaves = leaves,
+    };
+    const entries: [2][]Pass.Entry = .{ try a.alloc(Pass.Entry, ids.len), try a.alloc(Pass.Entry, ids.len) };
+    var whole = reader;
+    const short = p[0].usual(&reader, entries[0]) orelse return false;
+    // What is unusual may be right or not. But what isn't has to be right, and to say the same.
+    try t.expectEqual(short, try p[1].any(&whole, entries[1]));
+    try t.expectEqualDeep(entries[1], entries[0]);
+    try t.expectEqual(whole.pos, reader.pos);
+    try t.expectEqual(whole.last_field_id, reader.last_field_id);
+    try t.expectEqual(p[1].rows, p[0].rows);
+    return true;
+}
+
+test "spine read: the short way through a row group takes nothing that the long one refuses, and says the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var dir = try std.Io.Dir.cwd().openDir(t.io, "ci/fixtures/parquet", .{ .iterate = true });
+    defer dir.close(t.io);
+    var files = dir.iterate();
+    var taken: usize = 0;
+    var asked: usize = 0;
+    var damaged_and_taken: usize = 0;
+    var prng: std.Random.DefaultPrng = .init(7);
+    while (try files.next(t.io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".parquet")) continue;
+        defer _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const bytes = try dir.readFileAlloc(t.io, entry.name, a, .limited(64 << 20));
+        const footer = footerOf(bytes) catch continue;
+        errdefer std.debug.print("{s}\n", .{entry.name});
+        asked += 1;
+        taken += @intFromBool(try expectBothSame(a, footer));
+        if (footer.len > 8 << 10) continue;
+        const other = try a.dupe(u8, footer);
+        for (0..200) |_| {
+            const at = prng.random().uintLessThan(usize, footer.len);
+            other[at] ^= @as(u8, 1) << prng.random().int(u3);
+            defer other[at] = footer[at];
+            var brief: std.heap.ArenaAllocator = .init(t.allocator);
+            defer brief.deinit();
+            damaged_and_taken += @intFromBool(try expectBothSame(brief.allocator(), other));
+        }
+    }
+    // Nearly all files are usual ones.
+    try t.expect(asked > 20 and taken > asked * 3 / 4);
+    try t.expect(damaged_and_taken > 0);
 }
 
 test "spine read: a damaged footer is refused with the columns nobody reads" {

@@ -129,6 +129,7 @@ fn planFrom(
     if (borrowed != null) {
         const only = try arena.alloc(c.Attempt, 1);
         only[0] = try p.attempt();
+        if (bound.on_pairs != null) try p.markDrops(&only[0]);
         for (only[0].steps) |step| if (step.op == .read) return error.CannotSplit;
         if (std.debug.runtime_safety) @import("plan_check.zig").check(only, programs);
         return .{ .bound = bound, .attempts = only };
@@ -368,10 +369,7 @@ const Planner = struct {
         const way: []const Way = &.{.{ .root = form.root }};
         p.scalars = form.scalars;
         try p.appendWays(settings, way, way, &all.ways, &all.attempts);
-        for (all.attempts.items[all.usually..]) |*one| {
-            one.on_pairs = true;
-            try p.markDrops(one);
-        }
+        for (all.attempts.items[all.usually..]) |*one| try p.markDrops(one);
         return all;
     }
 
@@ -2066,8 +2064,9 @@ const Planner = struct {
         return op == .probe or op == .rows and op.rows.for_join;
     }
 
-    /// See `Arm.drops`.
+    /// An attempt on pairs skips the joins of an arm that can give no rows. See `Arm.drops`.
     fn markDrops(p: *const Planner, one_attempt: *c.Attempt) !void {
+        one_attempt.on_pairs = true;
         const phases = try p.arena.dupe(c.Phase, one_attempt.phases);
         for (phases) |*its| {
             const now = try p.arena.dupe(c.Arm, its.arms);

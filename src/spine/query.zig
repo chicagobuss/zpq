@@ -1394,6 +1394,9 @@ test "fanout reads the upper levels of ROLLUP, distinct and joins from merged gr
         below ++ "SELECT x.k, x.s, y.n FROM g x JOIN g y ON x.k=y.k ORDER BY x.k",
         both ++ "x.k=y.k" ++ order,
         both ++ "x.k>y.k" ++ order,
+        // A later empty lookup discards even matching pairs that would fail the cast.
+        grouped ++ select ++ "g x JOIN g y ON x.k=y.k AND CAST(CASE WHEN x.k=2 THEN 'bad' ELSE '1' END AS INT)=y.k " ++
+            "WHERE x.k IN (SELECT k FROM g WHERE k<0)" ++ order,
         both ++ "x.k=y.k AND CAST(CASE WHEN x.k=2 THEN 'bad' ELSE '1' END AS INT)=y.k" ++ order,
         grouped ++ select ++ "(SELECT k FROM g WHERE k<>2) x JOIN g y ON x.k=y.k AND CAST(CASE WHEN y.k=2 THEN 'bad' ELSE '1' END AS INT)=x.k" ++ order,
         "SELECT count(DISTINCT k) AS n" ++ from,

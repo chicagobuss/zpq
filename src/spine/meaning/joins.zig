@@ -118,7 +118,9 @@ pub fn orderedAfter(arena: std.mem.Allocator, programs: *Programs, bound: c.Boun
     const start = group.index() + 1;
     const pairs = needsPairs(programs, bound);
     const form: Form = .{ .start = start, .largest_read = true, .has_other = pairs, .on_pairs = pairs };
-    return try arranged(arena, programs, bound, form) orelse bound;
+    var out = try arranged(arena, programs, bound, form) orelse return bound;
+    if (pairs) out.on_pairs = .{ .root = out.root, .scalars = out.scalars };
+    return out;
 }
 
 const Form = struct {

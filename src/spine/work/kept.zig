@@ -484,12 +484,13 @@ const Column = struct {
         switch (Block(C.Text).of(from, some)) {
             inline else => |given| {
                 var bytes: usize = 0;
+                // Many rows can have one and the same text, so together they may be longer than there are addresses.
                 var long: usize = 0;
                 for (0..some.each.len) |i| {
                     const len = if (given.at(i)) |text| text.len else 0;
-                    (if (len > long_text) &long else &bytes).* += len;
+                    if (len > long_text) long +|= len else bytes += len;
                 }
-                if (bytes + long > texts.left.len) {
+                if (bytes +| long > texts.left.len) {
                     var left = texts.left.len;
                     var sum = column.bytes;
                     for (0..some.each.len) |i| {
@@ -1140,4 +1141,27 @@ fn keepAndGather(a: Allocator) !void {
 
 test "spine kept: without memory nothing is lost, and no row is half there" {
     try t.checkAllAllocationFailures(t.allocator, keepAndGather, .{});
+}
+
+test "spine kept: a long text in many rows is refused by the memory there is, also where addresses are short" {
+    const long = try t.allocator.alloc(u8, 1 << 20);
+    defer t.allocator.free(long);
+    @memset(long, 'x');
+    const room = try t.allocator.alloc(u8, 6 << 20);
+    defer t.allocator.free(room);
+    var small: std.heap.FixedBufferAllocator = .init(room);
+    var k: Rows = try .init(small.allocator(), &.{.bytes}, 12);
+    defer k.deinit();
+    var each: [4096]u32 = undefined;
+    for (&each, 0..) |*lane, i| lane.* = @intCast(i);
+    var texts: [4096]C.Text = @splat("short");
+    const tile: C.Tile = .{ .len = texts.len, .columns = &.{.{ .data = .{ .bytes = &texts } }} };
+    // Each chunk has twice the room of the one before, up to 4096 rows. So the next one takes all of a tile, whose texts
+    // are 4 GiB together.
+    try k.append(tile, tile.columns, .of(&each), null);
+    try k.append(tile, tile.columns, .of(each[first_rows..]), null);
+    const before = k.len;
+    texts = @splat(long);
+    try t.expectError(error.OutOfMemory, k.append(tile, tile.columns, .of(&each), null));
+    try t.expectEqual(before, k.len);
 }

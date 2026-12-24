@@ -193,7 +193,7 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
 /// All by which the reads of an attempt leave rows out, or don't look at them again, because of what a footer says. Two
 /// forms of a query with the same have the same rows, whatever the footers say. The keys that have been found before
 /// aren't asked of the footers.
-fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
+pub fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
     for (attempt.steps) |step| if (step.op == .read) {
         const plan = step.op.read;
@@ -572,6 +572,18 @@ test "last rows: a footer has no say in one form that it doesn't have in the oth
         const got = try run(a, cut, .{ .misled = .by_sold, .memory = 24 << 20, .robbed = robbed, .after = 0 });
         try t.expectEqual(robbed + 1, got.attempt);
         try t.expectEqualStrings((try run(a, cut, .{ .usual = true, .misled = .by_sold })).said, got.said);
+    }
+    // Nor in the form for keys that fail on a row: here it has one key where the usual one has two.
+    const two_keys = "SELECT s.n FROM {sold} s JOIN {places} p ON s.n = p.k AND s.n + 1 = p.k + 1";
+    const then = " UNION ALL SELECT q.k + 100 AS n FROM {people} q JOIN {places} z " ++
+        "ON q.k = z.k AND 0 // (q.k - 6) = z.k - z.k";
+    for ([_][]const u8{ two_keys, two_keys ++ then }) |text| {
+        const both = try files.sql(text);
+        for ([_]?usize{ null, 64 << 20 }) |memory| {
+            const got = try run(a, both, .{ .misled = .by_sold, .memory = memory });
+            const from_one = try run(a, both, .{ .misled = .by_sold, .memory = memory, .mode = .irreversible });
+            try t.expectEqualStrings(from_one.said, got.said);
+        }
     }
 }
 

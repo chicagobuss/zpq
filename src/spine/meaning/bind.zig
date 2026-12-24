@@ -585,7 +585,8 @@ const Grouped = struct {
 
 /// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
 /// `can_fail` is cumulative across every merged term so an earlier fallible filter stays a barrier before `bindFilters`.
-const Filter = struct { all: *Node, bound: bool, can_fail: bool, agg_slots: AggRange = .{} };
+/// `for_join`: a join asks one of them before (`Binder.alsoBelow`), so what fails in this one is a matter of that join.
+const Filter = struct { all: *Node, bound: bool, can_fail: bool, for_join: bool = false, agg_slots: AggRange = .{} };
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -1767,7 +1768,10 @@ const Binder = struct {
                 return b.misplaced(err, node, fields)
         else
             null;
-        const on_pairs = try b.onPairs(fields, left_keys.items, right_keys.items, both.items);
+        // A NOT IN asks for more than whether a key is equal.
+        const on_pairs = if (kind == .not_in) null else other: {
+            break :other try b.onPairs(fields, left_keys.items, right_keys.items, both.items);
+        };
         if (kind == .left) {
             for (fields[width..]) |*field| field.nullable = true;
             for (pair[width..]) |*name| name.optional = true;
@@ -1800,20 +1804,28 @@ const Binder = struct {
         }
         if (left_keys.len < 2 or keys.items.len == left_keys.len) return null;
         if (keys.items.len == 0) try keys.append(b.arena, 0);
-        var sure: ?*Node = null;
-        var others: ?*Node = null;
+        var nodes: struct { sure: ?*Node = null, equal: ?*Node = null, rest: ?*Node = null } = .{};
         for (conditions) |one| {
             const node, const key = one;
             if (key) |i| if (std.mem.indexOfScalar(usize, keys.items, i) != null) continue;
-            const program = try b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields());
-            const part = if (b.programs.canFail(program)) &others else &sure;
+            const part = part: {
+                if (key != null) break :part &nodes.equal;
+                break :part if (b.programs.canFail(try b.onRows(fields, node))) &nodes.rest else &nodes.sure;
+            };
             part.* = try tree.both(b.programs.parse, part.*, node);
         }
-        const all = if (others) |node| try tree.both(b.programs.parse, sure, node) else sure.?;
-        return .{
-            .keys = keys.items,
-            .residual = try b.programs.conditionWithScalars(fields, all, try b.slots(all), try b.scalarFields()),
+        var its: c.Join.OnPairs.Parts = .{};
+        var all: ?*Node = null;
+        inline for (.{ "sure", "equal", "rest" }) |name| if (@field(nodes, name)) |node| {
+            @field(its, name) = try b.onRows(fields, node);
+            all = try tree.both(b.programs.parse, all, node);
         };
+        return .{ .keys = keys.items, .residual = try b.onRows(fields, all.?), .parts = its };
+    }
+
+    /// `node` as a condition on rows of these fields.
+    fn onRows(b: *Binder, fields: c.Schema, node: *Node) !c.ProgramId {
+        return b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields());
     }
 
     /// The two keys of an equality, as one type. They are equal where `=` is true in a condition.
@@ -2332,38 +2344,54 @@ const Binder = struct {
             if (try b.pushBelow(relation, node, false, false, 0)) |pushed| {
                 return pushed;
             }
-        } else _ = try b.alsoBelow(relation, node, 0);
-        return b.attachFilter(relation, node, cond, false);
+        }
+        const for_join = b.programs.canFail(cond) and try b.alsoBelow(relation, node, 0) == .asked;
+        const made = try b.attachFilter(relation, node, cond, false);
+        if (for_join) {
+            b.filters.getPtr(made).?.for_join = true;
+            b.relations.items[made.index()].does.rows.for_join = true;
+        }
+        return made;
     }
 
     /// Above a join a condition that can fail is asked only about rows that have a partner. But if a key fails on a row
     /// that the condition would have dropped, that row shouldn't have been compared with any. So the form of the joins
-    /// for keys that fail asks it before as well (`Join.OnPairs.before`). False if there is no join in `relation`.
-    fn alsoBelow(b: *Binder, relation: c.RelationId, node: *Node, depth: u32) !bool {
-        if (depth >= max_push_depth or relation.index() < b.filter_floor or b.shared.contains(relation)) return false;
+    /// for keys that fail asks it before as well (`Join.OnPairs.before`).
+    fn alsoBelow(b: *Binder, relation: c.RelationId, node: *Node, depth: u32) !enum { no_join, no_one_side, asked } {
+        if (depth >= max_push_depth or relation.index() < b.filter_floor) return .no_join;
+        if (b.shared.contains(relation)) return .no_join;
         const r = b.relations.items[relation.index()];
         switch (r.does) {
-            .rows => |rows| return rows.project == null and try b.alsoBelow(r.inputs[0], node, depth + 1),
+            .rows => |rows| {
+                if (rows.project != null) return .no_join;
+                return b.alsoBelow(r.inputs[0], node, depth + 1);
+            },
             .join => |here| {
                 const width = b.schemaOf(r.inputs[0]).len;
                 const side: usize = switch (try b.sideOf(node, width)) {
                     .left => 0,
-                    .right => if (here.kind == .inner) 1 else return true,
-                    .both => return true,
+                    .right => if (here.kind == .inner) 1 else return .no_one_side,
+                    .both => return .no_one_side,
                 };
                 const own = if (side == 0) node else try b.shifted(node, width);
-                if (try b.alsoBelow(r.inputs[side], own, depth + 1)) return true;
+                const below = try b.alsoBelow(r.inputs[side], own, depth + 1);
+                if (below != .no_join) return below;
                 var other = here.on_pairs orelse blk: {
                     const keys = try b.arena.alloc(usize, here.left_keys.len);
                     for (keys, 0..) |*key, i| key.* = i;
-                    break :blk c.Join.OnPairs{ .keys = keys, .residual = here.residual };
+                    const fails = if (here.residual) |residual| b.programs.canFail(residual) else false;
+                    break :blk c.Join.OnPairs{
+                        .keys = keys,
+                        .residual = here.residual,
+                        .parts = if (fails) .{ .rest = here.residual } else .{ .sure = here.residual },
+                    };
                 };
-                const asked = try b.condition(r.inputs[side], own);
+                const asked = try b.programs.passingFailed(try b.condition(r.inputs[side], own));
                 other.before[side] = try std.mem.concat(b.arena, c.ProgramId, &.{ other.before[side], &.{asked} });
                 b.relations.items[relation.index()].does.join.on_pairs = other;
-                return true;
+                return .asked;
             },
-            else => return false,
+            else => return .no_join,
         }
     }
 
@@ -2378,9 +2406,11 @@ const Binder = struct {
         const all = try tree.both(b.programs.parse, if (earlier) |some| some.all else null, node);
         const cond = cond_opt orelse try b.condition(input, node);
         const can_fail = (if (earlier) |some| some.can_fail else false) or b.programs.canFail(cond);
-        const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond } });
+        const for_join = if (earlier) |some| some.for_join else false;
+        const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond, .for_join = for_join } });
         try b.filters.put(b.arena, made, .{
             .all = all,
+            .for_join = for_join,
             .bound = earlier == null,
             .can_fail = can_fail,
             .agg_slots = if (outside) .{} else b.agg_slots,

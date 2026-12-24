@@ -39,7 +39,8 @@ pub const Host = struct {
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
 /// another, which starts from the first row. If rows are out already that nobody can take back, that one writes only
 /// what comes after them. For this the plan has to promise the same rows, and every source has to be the same as
-/// before, which only a known version tells. Incorrect data is never a reason to try again.
+/// before, which only a known version tells. Incorrect data is never a reason to try again. A row that a join can't
+/// work out a key for is one if the plan says so: there is a form then that asks for the key only if it is compared.
 ///
 /// An attempt that runs out of memory isn't helped along: whether that is enough would depend on how its workers happen
 /// to run. What each plan ends with is, which needs the same every time.
@@ -48,6 +49,7 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     r.attempt = whereToBegin(r.plan, sink);
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
+        r.in_join = false;
         const res = attempt(host, r, spec, sink);
         if (profile.enabled) if (host.profiler) |p| {
             const limit: u64 = if (spec.budget.peak == std.math.maxInt(usize)) 0 else spec.budget.peak;
@@ -78,7 +80,7 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
             const reason: c.Reason = switch (err) {
                 error.OutOfMemory, error.ExceededMemoryBudget => .capacity,
                 error.NotProven => .proof,
-                else => if (r.plan.bound.evaluator.row_error(err)) .fault else return err,
+                else => if (r.in_join and r.plan.bound.evaluator.row_error(err)) .fault else return err,
             };
             r.attempt = next(r, spec, sink, reason, r.written > 0) orelse return err;
             // What the heap still keeps of this attempt is in nobody's budget, and the next one would come on top.
@@ -290,6 +292,7 @@ const RunningAttempt = struct {
             const seal_span = profile.Span.begin(profile.threadOf(a.host.profiler, .main));
             const outcome = keeper.seal(keeper.ctx);
             seal_span.end(.finalize, profile.args(.{}));
+            errdefer a.query.in_join = a.isOfJoin(spec.into);
             switch (try outcome) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
                 .sealed => |product| if (last) return error.AnswerNotHandedOut else {
@@ -339,7 +342,7 @@ const RunningAttempt = struct {
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
     fn arm(a: *RunningAttempt, spec: c.Arm, into: c.StepId, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
-        if (a.spec.on_pairs and a.dropsAll(spec)) return;
+        if (a.dropsAll(spec)) return;
         const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
         @memcpy(steps[spec.steps.len..], ends);
@@ -405,6 +408,7 @@ const RunningAttempt = struct {
             // A LIMIT that was met in this segment has used rows of it, and they may be the changed ones.
             if (failed < enough or (failed == enough and err == error.SourceChanged)) {
                 a.misread(spec.read, w.place);
+                if (w.failed_in) |i| a.query.in_join = a.isOfJoin(if (i < spec.steps.len) spec.steps[i] else into);
                 return err;
             }
         };
@@ -412,22 +416,21 @@ const RunningAttempt = struct {
         phase.before +|= shared.count.load(.monotonic);
     }
 
-    /// Whether a join on the way finds a partner for no row, whatever that is, and drops it.
+    /// See `Arm.drops`.
     fn dropsAll(a: *const RunningAttempt, spec: c.Arm) bool {
-        return for (spec.steps) |id| {
-            const probe = switch (a.spec.steps[id.index()].op) {
-                .probe => |probe| probe,
-                else => continue,
-            };
-            const held, const drops = switch (probe.does) {
-                .pair => |pair| .{ pair.table.step, pair.unmatched == .drop },
-                inline .keep, .keep_if => |keep| .{ keep.table.step, keep.when == .there },
-            };
-            if (drops) switch (a.products[held.index()].?) {
-                inline .keys, .matches => |table| if (table.key_set == .none) break true,
-                else => {},
-            };
+        return for (spec.drops) |id| switch (a.products[a.spec.steps[id.index()].op.probe.held().index()].?) {
+            inline .keys, .matches => |table| if (table.key_set == .none) break true,
+            else => {},
         } else false;
+    }
+
+    /// Whether a step does what a join asks. See `Reason.fault`.
+    fn isOfJoin(a: *const RunningAttempt, id: c.StepId) bool {
+        return switch (a.spec.steps[id.index()].op) {
+            .build, .keys, .probe => true,
+            .rows => |rows| rows.for_join,
+            else => false,
+        };
     }
 
     /// Remember where in its source a read failed, if it was the read.
@@ -983,6 +986,8 @@ const Worker = struct {
     /// The same segment, for the others to see.
     taken: ?usize = null,
     failure: ?anyerror = null,
+    /// Which of its steps failed, if it was one.
+    failed_in: ?usize = null,
     /// Where the reader failed, if it was the reader.
     place: ?c.Place = null,
     /// This worker's times. Summed into the summary after every worker has joined.
@@ -1038,6 +1043,7 @@ const Worker = struct {
                 // Give back what this worker still borrows. If that has changed meanwhile, nothing else it met counts.
                 _ = arm.reader.nextTile(w.n, .{ .stop = true }) catch |late| if (late == error.SourceChanged) {
                     w.failure = late;
+                    w.failed_in = null;
                     w.place = arm.places[w.n];
                 };
                 break :failed false;
@@ -1090,7 +1096,7 @@ const Worker = struct {
         const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
         for (w.states, 0..) |state, i| {
             const began = if (arm.timed) clock.monoNs() else 0;
-            const reply = try state.endSegment(state.ctx, n, rest);
+            const reply = state.endSegment(state.ctx, n, rest) catch |err| return w.failIn(i, err);
             w.addClock(i, began);
             try w.follow(i, reply);
         }
@@ -1132,10 +1138,10 @@ const Worker = struct {
         if (i == w.states.len) return w.arm.phase.publish(offer);
         const state = w.states[i];
         const began = if (w.arm.timed) clock.monoNs() else 0;
-        const reply = try switch (offer) {
+        const reply = switch (offer) {
             .tile => |tile| state.tile(state.ctx, tile),
             .frame => |frame| state.frame(state.ctx, frame),
-        };
+        } catch |err| return w.failIn(i, err);
         w.addClock(i, began);
         try w.follow(i, reply);
     }
@@ -1154,9 +1160,14 @@ const Worker = struct {
                 .not_proven => |reason| return setback(reason),
             }
             const began = if (w.arm.timed) clock.monoNs() else 0;
-            reply = try w.states[i].more(w.states[i].ctx);
+            reply = w.states[i].more(w.states[i].ctx) catch |err| return w.failIn(i, err);
             w.addClock(i, began);
         }
+    }
+
+    fn failIn(w: *Worker, i: usize, err: anyerror) anyerror {
+        w.failed_in = i;
+        return err;
     }
 
     /// A LIMIT was met in this worker's segment or before it.

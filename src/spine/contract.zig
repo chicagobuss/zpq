@@ -219,6 +219,10 @@ pub const Bound = struct {
     /// usual form such a row makes the query fail, and here only if a join comes to compare it with another one. For
     /// the rest it is no better: a key that is no key any more leaves more pairs to test. Its relations are in the list
     /// too.
+    ///
+    /// An output that can't be begun again has only this form, and others have it after the usual one. So that both say
+    /// the same, nothing may fail here that the usual form has an answer for, and what it fails on outside of its joins
+    /// has to fail here too.
     on_pairs: ?struct { root: RelationId, scalars: []const Scalar } = null,
     /// How the answer is written to a format that has groups. Null if every
     /// slot of the root is a column by itself. Otherwise this alone says what
@@ -294,8 +298,7 @@ pub const Attempt = struct {
     /// Some tables that the attempts before it keep, it reads again from their files. That may take less memory than
     /// theirs, or more: it opens such a file while it already holds what the reading before that went into.
     reads_again: bool = false,
-    /// It answers `Bound.on_pairs`. If some join of an arm holds no key that a row could find, and drops the rows that
-    /// find none, the arm reads nothing, so that none of its rows can fail for nothing.
+    /// It answers `Bound.on_pairs`.
     on_pairs: bool = false,
 
     /// The driver releases a product after a phase if no remaining phase reads it.
@@ -318,7 +321,8 @@ pub const Attempt = struct {
 pub const Reason = enum {
     proof,
     capacity,
-    /// A program has failed on a row, see `Evaluator.row_error`.
+    /// A step of a join couldn't work something out for a row. Nothing else that fails is one, whatever the error: not
+    /// a condition or a value outside of the joins, nor a reader or the output.
     fault,
 };
 /// target indexes Plan.attempts. Of the edges for a reason the first that can
@@ -366,6 +370,8 @@ pub const Run = struct {
     written: u64 = 0,
     /// The sink failed inside a row or between two, so nothing can follow.
     torn: bool = false,
+    /// This attempt ended in a step of a join. See `Reason.fault`.
+    in_join: bool = false,
     /// The most memory this attempt has held at once, known when it ends.
     peak: usize = 0,
     /// Set if this attempt ended because its budget refused somebody memory.
@@ -504,7 +510,14 @@ pub fn workersFor(segments: ?u64, bytes: ?u64) usize {
 }
 /// read names a source step or a product sealed by an earlier phase.
 /// Arm-local projections perform bound coercions before the shared sink.
-pub const Arm = struct { read: StepId, steps: []const StepId };
+pub const Arm = struct {
+    read: StepId,
+    steps: []const StepId,
+    /// Joins on the way that drop a row without a partner, and before which nothing can fail but another join. If one
+    /// of them holds no key at all, the arm reads nothing, so that no row fails in the others for nothing. Only where
+    /// `Attempt.on_pairs` is set.
+    drops: []const StepId = &.{},
+};
 
 pub const Step = struct {
     relation: RelationId,
@@ -537,6 +550,9 @@ pub const Step = struct {
 pub const RowsPlan = struct {
     filter: ?ProgramId = null,
     project: ?[]const ProgramId = null,
+    /// It does a part of what a join above or below asks: a key that is worked out before, or a condition that waits.
+    /// If it fails on a row, `Bound.on_pairs` may still have an answer.
+    for_join: bool = false,
 };
 pub const SortKey = struct {
     expr: ProgramId,
@@ -864,12 +880,18 @@ pub const Join = struct {
     pub const OnPairs = struct {
         /// Which of the keys stay that, at least one: those that can't fail, or else the first.
         keys: []const usize,
-        /// What each pair of rows with the same keys is tested with: the residual and the other equalities. What can't
-        /// fail comes first, so that the rest is asked about as few pairs as can be.
+        /// What each pair of rows with the same keys is tested with: all of `parts` in their order.
         residual: ?ProgramId,
+        parts: Parts,
         /// What the rows of the left side and those of the right side have to pass before. These are conditions from
         /// above the join that can fail, and there they are asked again. A row that one drops is compared with none.
+        /// Where one can't be worked out, the row stays: whether that is an error is for the condition above to say.
         before: [2][]const ProgramId = .{ &.{}, &.{} },
+
+        /// What can't fail comes first, so that the rest is asked about as few pairs as can be. Then come the
+        /// equalities. Where they are keys they are worked out for every row, but the rest only for pairs that all of
+        /// them are true of. It must not be asked about any others here either.
+        pub const Parts = struct { sure: ?ProgramId = null, equal: ?ProgramId = null, rest: ?ProgramId = null };
     };
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to

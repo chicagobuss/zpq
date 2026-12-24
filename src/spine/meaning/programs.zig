@@ -33,11 +33,11 @@ fn sameMap(a: []const ?Place, b: []const ?Place) bool {
 
 comptime {
     // Adding a field to any plan/call struct must update the shared program visitor below.
-    std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 7);
     std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 10);
-    std.debug.assert(@typeInfo(c.Join.OnPairs).@"struct".field_names.len == 3);
+    std.debug.assert(@typeInfo(c.Join.OnPairs).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
@@ -84,6 +84,8 @@ pub const Program = struct {
     scalars: []const c.ScalarId = &.{},
     /// Meaning of each slot in `scalars` (parallel to `scalars`).
     scalar_meanings: []const c.Meaning = &.{},
+    /// Only of a condition: it is also true for a row that it can't be worked out for. So it never fails.
+    passes_failed: bool = false,
 };
 
 const Wants = c.ReadSlot.Wants;
@@ -220,21 +222,14 @@ pub const Programs = struct {
                 const left_keys = try forEachIds(mode, arena, j.left_keys, .first, cb);
                 const right_keys = try forEachIds(mode, arena, j.right_keys, .second, cb);
                 const residual = try forEachOptId(mode, j.residual, .{ .input = .both }, cb);
-                const tested: ?c.ProgramId = if (j.on_pairs) |other| other.residual else null;
-                const on_pairs = try forEachOptId(mode, tested, .{ .input = .both }, cb);
-                const before = if (j.on_pairs) |other| other.before else .{ &.{}, &.{} };
-                const left_before = try forEachIds(mode, arena, before[0], .first, cb);
-                const right_before = try forEachIds(mode, arena, before[1], .second, cb);
+                const on_pairs = if (j.on_pairs) |other| try forEachOnPairs(mode, arena, other, cb) else null;
                 if (mode != .map) return;
                 // All else about it stays, whatever that is.
                 var join = j;
                 join.left_keys = left_keys;
                 join.right_keys = right_keys;
                 join.residual = residual;
-                if (join.on_pairs) |*other| {
-                    other.residual = on_pairs;
-                    other.before = .{ left_before, right_before };
-                }
+                join.on_pairs = on_pairs;
                 return .{ .join = join };
             },
             .window => |w| {
@@ -316,6 +311,27 @@ pub const Programs = struct {
         return out;
     }
 
+    fn forEachOnPairs(
+        comptime mode: VisitMode,
+        arena: if (mode == .map) std.mem.Allocator else void,
+        other: c.Join.OnPairs,
+        cb: anytype,
+    ) anyerror!(if (mode == .map) c.Join.OnPairs else void) {
+        const pair: ProgramUse = .{ .input = .both };
+        const residual = try forEachOptId(mode, other.residual, pair, cb);
+        const sure = try forEachOptId(mode, other.parts.sure, pair, cb);
+        const equal = try forEachOptId(mode, other.parts.equal, pair, cb);
+        const rest = try forEachOptId(mode, other.parts.rest, pair, cb);
+        const left = try forEachIds(mode, arena, other.before[0], .first, cb);
+        const right = try forEachIds(mode, arena, other.before[1], .second, cb);
+        return if (mode == .map) .{
+            .keys = other.keys,
+            .residual = residual,
+            .parts = .{ .sure = sure, .equal = equal, .rest = rest },
+            .before = .{ left, right },
+        };
+    }
+
     fn forEachRows(
         comptime mode: VisitMode,
         arena: if (mode == .map) std.mem.Allocator else void,
@@ -323,14 +339,16 @@ pub const Programs = struct {
         cb: anytype,
     ) anyerror!(if (mode == .map) c.RowsPlan else void) {
         const filter = try forEachOptId(mode, rows.filter, .{ .input = .first }, cb);
-        const proj = rows.project orelse return if (mode == .map) .{ .filter = filter, .project = null } else {};
+        const proj = rows.project orelse {
+            return if (mode == .map) .{ .filter = filter, .for_join = rows.for_join } else {};
+        };
         if (mode == .visit) {
             for (proj, 0..) |id, slot| try cb.call(id, .{ .input = .first, .project_slot = slot });
             return;
         }
         const out = try arena.alloc(c.ProgramId, proj.len);
         for (proj, out, 0..) |id, *dst, slot| dst.* = try cb.call(id, .{ .input = .first, .project_slot = slot });
-        return .{ .filter = filter, .project = out };
+        return .{ .filter = filter, .project = out, .for_join = rows.for_join };
     }
 
     fn forEachCalls(
@@ -465,6 +483,7 @@ pub const Programs = struct {
             .wants = prog.wants,
             .scalars = prog.scalars,
             .scalar_meanings = prog.scalar_meanings,
+            .passes_failed = prog.passes_failed,
         });
         try cache.entries.append(p.arena, .{
             .old = id,
@@ -472,6 +491,14 @@ pub const Programs = struct {
             .new = new_id,
         });
         return new_id;
+    }
+
+    /// The condition `id`, but it lets a row through that it fails on. See `Program.passes_failed`.
+    pub fn passingFailed(p: *Programs, id: c.ProgramId) !c.ProgramId {
+        var program = p.of(id);
+        std.debug.assert(program.does == .condition);
+        program.passes_failed = true;
+        return p.add(program);
     }
 
     pub fn column(p: *Programs, fields: c.Schema, slot: usize) !c.ProgramId {
@@ -943,7 +970,7 @@ pub const Programs = struct {
             .column, .scalar => false,
             .value => |bound| bound != .literal,
             .coerce => true,
-            .condition => |filter| computes(filter),
+            .condition => |filter| !program.passes_failed and computes(filter),
         };
     }
 
@@ -985,6 +1012,11 @@ pub const Programs = struct {
         var all: Demands = .{};
         const prog = p.of(id);
         if (prog.scalars.len > 0) all.exact = false;
+        if (prog.passes_failed) {
+            // A row that it is false for may be left out, but no file can say which ones it fails on.
+            all.exact = false;
+            return all;
+        }
         try collect(a, prog.does.condition, prog.reads, prog.read_meanings, prog.scalars, prog.scalar_meanings, &all);
         return all;
     }
@@ -1744,7 +1776,39 @@ fn evaluateImpl(
     else
         .{ .tile = tile, .reads = program.reads, .meanings = program.read_meanings };
 
-    return eval_tile.evaluateFilter(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile);
+    return eval_tile.evaluateFilter(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile) catch |err| {
+        if (!program.passes_failed or !rowError(err)) return err;
+        // One row after the other, so that no other row is any different for it.
+        const words = eval_tile.wordCount(tile.len);
+        const passes = try a.alloc(bool, tile.len);
+        @memset(passes, false);
+        const one = try a.alloc(u64, words);
+        @memset(one, 0);
+        var row_arena: std.heap.ArenaAllocator = .init(a);
+        defer row_arena.deinit();
+        for (0..tile.len) |row| if (tile.keep.len == 0 or c.isSet(tile.keep, row)) {
+            const bit = @as(u64, 1) << @truncate(row);
+            one[row / 64] = bit;
+            defer one[row / 64] = 0;
+            _ = row_arena.reset(.retain_capacity);
+            var single = eval_work.tile;
+            single.keep = one;
+            const memory = row_arena.allocator();
+            const column = eval_tile.evaluateFilter(
+                memory,
+                spec.filter,
+                eval_work.reads,
+                eval_work.meanings,
+                single,
+            ) catch |failed| {
+                if (!rowError(failed)) return failed;
+                passes[row] = true;
+                continue;
+            };
+            passes[row] = column.data.boolean[row] and (column.valid.len == 0 or c.isSet(column.valid, row));
+        };
+        return .{ .data = .{ .boolean = passes } };
+    };
 }
 
 const always_false_filter: bound_expr.BoundFilter = .{ .or_filter = .{ .children = &.{}, .null_member = true } };

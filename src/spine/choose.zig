@@ -179,7 +179,10 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         const way: []const Way = &.{.{ .root = form.root }};
         p.scalars = form.scalars;
         try p.appendWays(settings, way, way, &ways, &attempts);
-        for (attempts.items[usually..]) |*one| one.on_pairs = true;
+        for (attempts.items[usually..]) |*one| {
+            one.on_pairs = true;
+            try p.markDrops(one);
+        }
     }
     for (attempts.items, ways.items, 0..) |*one, way, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
@@ -537,7 +540,7 @@ const Planner = struct {
                 const held = f.probe.held();
                 for (from) |*one| {
                     const asks = try p.step(f.id, &.{held}, .{ .probe = f.probe });
-                    const early = !p.scan_all and !p.canHaveFailed(one.*);
+                    const early = !p.scan_all and !p.canHaveFailed(one.*) and p.bound.on_pairs == null;
                     if (early and (f.join.kind == .inner or f.join.kind == .semi) and f.join.left_keys.len == 1) {
                         const key = p.programs.of(f.join.left_keys[0]);
                         if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held, f.join.again);
@@ -1940,9 +1943,43 @@ const Planner = struct {
 
     /// Whether one of the steps so far can fail on a row. What a read leaves out never comes to them, so nothing that
     /// comes after them may make it leave out more.
+    ///
+    /// Where there is a form for that, a join is always one: the two forms don't do the same in the same step, but have
+    /// to leave out the same, or they'd have other rows if a footer isn't true.
     fn canHaveFailed(p: *const Planner, one: Draft) bool {
-        for (one.steps.items) |before| if (p.canFail(p.stepAt(before).op)) return true;
+        for (one.steps.items) |before| {
+            const op = p.stepAt(before).op;
+            if (p.canFail(op) or p.bound.on_pairs != null and isOfJoin(op)) return true;
+        }
         return false;
+    }
+
+    fn isOfJoin(op: c.Step.Op) bool {
+        return op == .probe or op == .rows and op.rows.for_join;
+    }
+
+    /// See `Arm.drops`.
+    fn markDrops(p: *const Planner, one_attempt: *c.Attempt) !void {
+        const phases = try p.arena.dupe(c.Phase, one_attempt.phases);
+        for (phases) |*its| {
+            const now = try p.arena.dupe(c.Arm, its.arms);
+            for (now) |*one| {
+                const first = one_attempt.steps[one.read.index()].op;
+                if (first == .read) if (first.read.filter) |filter| if (p.programs.canFail(filter.program)) continue;
+                var drops: std.ArrayList(c.StepId) = .empty;
+                for (one.steps) |id| switch (one_attempt.steps[id.index()].op) {
+                    .probe => |probe| if (switch (probe.does) {
+                        .pair => |pair| pair.unmatched == .drop,
+                        inline .keep, .keep_if => |keep| keep.when == .there,
+                    }) try drops.append(p.arena, id),
+                    .rows => |rows| if (!rows.for_join and p.canFail(.{ .rows = rows })) break,
+                    else => break,
+                };
+                one.drops = drops.items;
+            }
+            its.arms = now;
+        }
+        one_attempt.phases = phases;
     }
 
     /// Tell each read after how many rows a LIMIT without an order may be met. Where every row counts or the file is

@@ -5,6 +5,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const choose = @import("choose.zig");
 const parquet = @import("output/parquet.zig");
+const last_rows_tests = @import("last_rows_tests.zig");
 const query = @import("query.zig");
 const scratch = @import("../test_scratch.zig");
 const t = std.testing;
@@ -44,7 +45,7 @@ const Tables = struct {
 
     fn write(tables: *Tables, name: u8) !void {
         const a = tables.arena.allocator();
-        var rows: std.MultiArrayList(struct { id: i64, g: i64, n: i64, x: i64, s: c.Text, there: bool }) = .empty;
+        var rows: std.MultiArrayList(Row) = .empty;
         const times: usize = switch (name) {
             'a' => 1,
             'd' => 2,
@@ -67,12 +68,19 @@ const Tables = struct {
                 .there = id % 11 != 0,
             });
         };
+        try tables.save(name, rows, 100);
+    }
+
+    const Row = struct { id: i64, g: i64, n: i64, x: i64, s: c.Text, there: bool };
+
+    fn save(tables: *Tables, name: u8, rows: std.MultiArrayList(Row), group: usize) !void {
+        const a = tables.arena.allocator();
         const valid = try a.alloc(u64, (rows.len + 63) / 64);
         @memset(valid, 0);
         for (rows.items(.there), 0..) |there, i| valid[i / 64] |= @as(u64, @intFromBool(there)) << @truncate(i);
         const out = try parquet.ParquetSink.init(a, fields, null);
         defer out.deinit();
-        out.options.cuts.rows = 100;
+        out.options.cuts.rows = group;
         const sink = out.sink();
         if (rows.len > 0) try sink.write(sink.ctx, .{ .tile = .{ .len = rows.len, .columns = &.{
             .{ .data = .{ .int = rows.items(.id) } },
@@ -128,6 +136,9 @@ fn run(sql: []const u8, how: How) !Ran {
 const Staged = struct {
     out: *std.Io.Writer.Allocating,
     inner: c.Sink,
+    /// The first commit fails like this, as if it were a row that did.
+    fails: ?anyerror = null,
+    commits: usize = 0,
 
     fn sink(s: *Staged) c.Sink {
         return .{ .ctx = s, .mode = .staged, .write = write, .commit = commit, .abort = abort };
@@ -138,6 +149,8 @@ const Staged = struct {
     }
     fn commit(ctx: *anyopaque) !void {
         const s: *Staged = @ptrCast(@alignCast(ctx));
+        s.commits += 1;
+        if (s.commits == 1) if (s.fails) |err| return err;
         return s.inner.commit(s.inner.ctx);
     }
     fn abort(ctx: *anyopaque) void {
@@ -338,4 +351,208 @@ test "on pairs: whatever goes before leads there, also when rows are out" {
             };
         };
     }
+}
+
+test "on pairs: what fails outside of a join is no reason to go there, and fails there too" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    // The first two are asked about a row in vain if the form for pairs asks them before the join.
+    const found = " FROM $a JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 1 ";
+    const Case = struct { []const u8, ?anyerror };
+    for ([_]Case{
+        .{ "SELECT a.id" ++ found ++ "WHERE 1 // (a.id - 1010) < 9", null },
+        .{ "SELECT a.id" ++ found ++ "WHERE CAST(a.s AS INT) >= 0", null },
+        .{ "SELECT a.id" ++ found ++ "WHERE 1 // (a.id - 11) < 9", error.DivisionByZero },
+        .{ "SELECT 1 // (a.id - 11) AS q" ++ found, error.DivisionByZero },
+        // `e` is empty, but what a subquery asks for itself has to be asked.
+        .{ "SELECT q.id FROM (SELECT id, n FROM $a WHERE 1 // (id - 1010) < 9) q " ++
+            "JOIN $e ON q.id = e.id AND q.n + 1 = e.n + 1", error.DivisionByZero },
+        // Where the equalities are keys, the rest is only asked about pairs that have them all.
+        .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND 1 // (a.id - 11) < b.g + 9 AND a.n + 1 = b.n + 2", null },
+        .{ "SELECT a.id FROM $a JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 2 " ++
+            "LEFT JOIN $d ON d.id = a.id AND 1 // (d.id - 11) < a.n", null },
+    }) |case| {
+        const text, const wanted = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        const sql = try tables.sql(text, .CAST);
+        var first: ?[]const u8 = null;
+        defer if (first) |rows| t.allocator.free(rows);
+        for ([_]usize{ 1, 3 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
+            const how: How = .{ .workers = workers, .memory = memory, .mode = mode };
+            errdefer std.debug.print("{}\n", .{how});
+            const got = run(sql, how) catch |err| {
+                try t.expectEqual(wanted orelse return err, err);
+                continue;
+            };
+            errdefer t.allocator.free(got.rows);
+            try t.expectEqual(null, wanted);
+            if (first) |rows| {
+                try t.expectEqualStrings(rows, got.rows);
+                t.allocator.free(got.rows);
+            } else first = got.rows;
+        };
+    }
+}
+
+test "on pairs: an output that fails like a row is not begun again" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    const sql = try tables.sql("SELECT a.id FROM $a JOIN $b ON a.id = b.id AND a.n + 1 = b.n + 1", .CAST);
+    for ([_]?usize{ null, 16 << 20 }) |memory| {
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = memory }, null, null);
+        defer q.deinit();
+        try t.expect(q.bound.on_pairs != null);
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var text = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        var staged: Staged = .{ .out = &out, .inner = text.sink(), .fails = error.DecimalOverflow };
+        try t.expectError(error.DecimalOverflow, q.run(t.allocator, staged.sink()));
+        try t.expectEqual(1, staged.commits);
+    }
+}
+
+/// Queries made of parts that fail on some rows, on small tables.
+const Random = struct {
+    r: std.Random,
+    a: std.mem.Allocator,
+    tables: *Tables,
+
+    const names = "abcd";
+
+    fn pick(x: Random, of: []const []const u8) []const u8 {
+        return of[x.r.uintLessThan(usize, of.len)];
+    }
+
+    fn odds(x: Random, percent: usize) bool {
+        return x.r.uintLessThan(usize, 100) < percent;
+    }
+
+    fn save(x: Random) !void {
+        for (names) |name| {
+            var rows: std.MultiArrayList(Tables.Row) = .empty;
+            const n = ([_]usize{ 0, 1, 12, 30, 60 })[x.r.uintLessThan(usize, 5)];
+            const bad = x.odds(60);
+            for (0..n) |i| {
+                const id: i64 = @intCast(if (x.odds(80)) i else x.r.uintLessThan(usize, n));
+                const v = @rem(id, 7);
+                const fails = bad and x.odds(8);
+                try rows.append(x.a, .{
+                    .id = id,
+                    .g = @rem(id, 10),
+                    .n = if (fails) std.math.maxInt(i64) else id,
+                    .x = v,
+                    .s = if (fails) "none" else try std.fmt.allocPrint(x.a, "{d}", .{v}),
+                    .there = x.odds(95),
+                });
+            }
+            try x.tables.save(name, rows, 8);
+        }
+    }
+
+    /// `text` with `L` and `R` for the names of two tables, and `K` for a number that some `id` has.
+    fn on(x: Random, text: []const u8, left: u8, right: u8) ![]const u8 {
+        const k = try std.fmt.allocPrint(x.a, "{d}", .{x.r.uintLessThan(usize, 60)});
+        var out = try std.mem.replaceOwned(u8, x.a, text, "L.", &.{ left, '.' });
+        out = try std.mem.replaceOwned(u8, x.a, out, "R.", &.{ right, '.' });
+        return std.mem.replaceOwned(u8, x.a, out, "K", k);
+    }
+
+    fn sql(x: Random) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        const n = 2 + x.r.uintLessThan(usize, 3);
+        const shown = x.pick(&.{
+            "a.id, b.id AS j, b.n AS m",    "a.id, b.x AS y",
+            "count(*) AS n, sum(b.g) AS s", "1 // (a.id - K) AS q",
+        });
+        try out.print(x.a, "SELECT {s} FROM ", .{try x.on(shown, 'a', 'b')});
+        for (names[0..n], 0..) |name, i| {
+            if (i > 0) try out.appendSlice(x.a, x.pick(&.{ " JOIN ", " JOIN ", " LEFT JOIN " }));
+            try out.print(x.a, "{s}", .{if (x.odds(85))
+                try std.fmt.allocPrint(x.a, "'{s}/{c}' {c}", .{ x.tables.tmp.path, name, name })
+            else
+                try std.fmt.allocPrint(
+                    x.a,
+                    "(SELECT * FROM '{s}/{c}' WHERE 1 // (id - {d}) < 9) {c}",
+                    .{ x.tables.tmp.path, name, x.r.uintLessThan(usize, 60), name },
+                )});
+            if (i == 0) continue;
+            for (0..1 + x.r.uintLessThan(usize, 3)) |k| {
+                const other = names[x.r.uintLessThan(usize, i)];
+                const keys: []const []const u8 = &.{
+                    "L.id = R.id",
+                    "L.id = R.id",
+                    "L.g = R.g",
+                    "R.x = L.x",
+                    "CAST(L.s AS INT) = R.x",
+                    "L.x = CAST(R.s AS INT)",
+                    "L.n + 1 = R.n + 1",
+                    "1 // (L.id - K) = R.g",
+                    "R.g = 9 // (R.id - K) + L.g",
+                };
+                const rest: []const []const u8 = &.{
+                    "L.g < R.g", "1 // (R.id - K) < L.g", "L.n + R.n < 60", "L.n + 1 < 50",
+                };
+                const text = x.pick(if (k > 0 and x.odds(30)) rest else keys);
+                try out.print(x.a, " {s} {s}", .{ if (k == 0) "ON" else "AND", try x.on(text, other, name) });
+            }
+        }
+        const wheres: []const []const u8 = &.{
+            "L.n + 1 < 50",   "CAST(L.s AS INT) >= 0", "L.id < 20", "1 // (L.id - K) < 9",
+            "L.n + R.n < 70", "L.g <> 3",
+        };
+        for (0..x.r.uintLessThan(usize, 3)) |k| {
+            const l, const r = .{ names[x.r.uintLessThan(usize, n)], names[x.r.uintLessThan(usize, n)] };
+            try out.print(x.a, " {s} {s}", .{ if (k == 0) "WHERE" else "AND", try x.on(x.pick(wheres), l, r) });
+        }
+        const ends: []const []const u8 = &.{ "", "", " LIMIT 3", " ORDER BY a.g DESC LIMIT 5" };
+        if (std.mem.startsWith(u8, shown, "a.id")) try out.appendSlice(x.a, x.pick(ends));
+        return out.items;
+    }
+};
+
+test "on pairs: made-up joins end the same way for every output, and both forms believe the same of the footers" {
+    var with_form: usize = 0;
+    var answered: usize = 0;
+    for (0..12) |seed| {
+        var tables: Tables = .{ .tmp = scratch.tmpDir(.{}), .arena = .init(t.allocator) };
+        defer tables.deinit();
+        var from: std.Random.DefaultPrng = .init(seed);
+        const x: Random = .{ .r = from.random(), .a = tables.arena.allocator(), .tables = &tables };
+        try x.save();
+        for (0..40) |_| {
+            const sql = try x.sql();
+            errdefer std.debug.print("seed {d}: {s}\n", .{ seed, sql });
+            {
+                var q: query.Query = undefined;
+                try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
+                defer q.deinit();
+                const believed = try last_rows_tests.trusted(x.a, q.plan.attempts[0]);
+                for (q.plan.attempts) |one| if (one.on_pairs) {
+                    try t.expectEqualStrings(believed, try last_rows_tests.trusted(x.a, one));
+                    with_form += 1;
+                    break;
+                };
+            }
+            var first: ?(anyerror![]const u8) = null;
+            defer if (first) |said| if (said) |rows| t.allocator.free(rows) else |_| {};
+            for ([_]usize{ 1, 3 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
+                const how: How = .{ .workers = workers, .memory = memory, .mode = mode };
+                errdefer std.debug.print("{}\n", .{how});
+                const said: anyerror![]const u8 = if (run(sql, how)) |got| got.rows else |err| err;
+                const before = first orelse {
+                    first = said;
+                    answered += @intFromBool(if (said) |_| true else |_| false);
+                    continue;
+                };
+                // Which error it is may depend on the form, but not whether there is one.
+                if (said) |rows| {
+                    defer t.allocator.free(rows);
+                    try t.expectEqualStrings(try before, rows);
+                } else |err| if (before) |_| return err else |_| {}
+            };
+        }
+    }
+    // They are of use only if many of them have both forms and an answer.
+    try t.expect(with_form > 200 and answered > 100);
 }

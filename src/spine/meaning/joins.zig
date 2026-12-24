@@ -38,8 +38,13 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
 pub const Without = struct { one_form: bool = false, largest_read: bool = false };
 
 pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
-    var out = try quickest(arena, programs, bound, without);
-    if (!needsPairs(programs, bound)) return out;
+    const needs_pairs = needsPairs(programs, bound);
+    // No other form would lead there without having the same say from the footers.
+    var out = try quickest(arena, programs, bound, if (!needs_pairs) without else .{
+        .one_form = true,
+        .largest_read = without.largest_read,
+    });
+    if (!needs_pairs) return out;
     const form: Form = .{ .largest_read = without.largest_read, .on_pairs = true };
     const other = (try arranged(arena, programs, bound, form)).?;
     const added = try beside(arena, out, try bind.narrowed(arena, programs, other));
@@ -175,7 +180,10 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
     if (!changes) return bound;
     for (old, o.now, places) |relation, *now, place| switch (place) {
         .replaced => {},
-        .chain => |*chain| now.* = try o.make(chain, relation.schema),
+        .chain => |chain| {
+            var all = chain;
+            now.* = try o.make(&all, relation.schema);
+        },
         .itself, .inside => {
             const inputs = try arena.dupe(c.RelationId, relation.inputs);
             for (inputs, 0..) |*input, side| input.* = try o.asked(o.now[input.index()], o.asksBefore(relation, side));
@@ -209,7 +217,7 @@ const Chain = struct {
     /// Conditions on the rows of several members, as they were written. None belongs to an outer join. One that can
     /// fail on a row waits for the last join: whether a row that no other table matches gets as far as that would go by
     /// the sizes of the tables, and so would whether the query fails.
-    conditions: std.ArrayList(c.ProgramId) = .empty,
+    conditions: std.ArrayList(Condition) = .empty,
     /// The relations this replaces, without the last join.
     links: []const c.RelationId = &.{},
     /// Nobody can see the order of the last join's rows, and no row can make it fail.
@@ -219,6 +227,19 @@ const Chain = struct {
     order: []usize = &.{},
     /// By column of a row before `workOutKeys`: where it is after that.
     slots: ?[]const ?Place = null,
+};
+
+const Condition = struct {
+    program: c.ProgramId,
+    /// Those of a later part are asked after all of an earlier one. See `Join.OnPairs.Parts`.
+    part: Part,
+    asked: bool = false,
+
+    const Part = enum { sure, equal, rest };
+
+    fn of(programs: *const Programs, program: c.ProgramId) Condition {
+        return .{ .program = program, .part = if (programs.canFail(program)) .rest else .sure };
+    }
 };
 
 const Member = struct {
@@ -382,7 +403,7 @@ const Orderer = struct {
             const relation = o.relationAt(steps.items[left]);
             const join = switch (relation.does) {
                 .rows => |rows| {
-                    try chain.conditions.append(o.arena, rows.filter.?);
+                    try chain.conditions.append(o.arena, .of(o.programs, rows.filter.?));
                     continue;
                 },
                 .join => |join| join,
@@ -400,7 +421,14 @@ const Orderer = struct {
             };
             // Of an inner join's rows it's all the same when they are tested, as long as all is there to test.
             if (join.kind == .inner) if (member.join.residual) |residual| {
-                try chain.conditions.append(o.arena, residual);
+                const other = if (o.on_pairs) join.on_pairs else null;
+                if (other) |form| {
+                    const its = [_]?c.ProgramId{ form.parts.sure, form.parts.equal, form.parts.rest };
+                    for (its, [_]Condition.Part{ .sure, .equal, .rest }) |program, part| try chain.conditions.append(
+                        o.arena,
+                        .{ .program = program orelse continue, .part = part },
+                    );
+                } else try chain.conditions.append(o.arena, .of(o.programs, residual));
                 member.join.residual = null;
             };
             try chain.members.append(o.arena, member);
@@ -461,7 +489,7 @@ const Orderer = struct {
         }
         // Two tables test their pairs after the last join and work out their keys on every row, whichever is read.
         const late = chain.links.len > 0 and for (chain.conditions.items) |condition| {
-            if (o.programs.canFail(condition)) break true;
+            if (condition.part != .sure) break true;
         } else false;
         const keys = members.len > 2 and !o.on_pairs and try o.workOutKeys(chain);
         return late or keys or chain.instead != null or for (chain.order, 0..) |member, i| {
@@ -671,7 +699,9 @@ const Orderer = struct {
             member.join.right_keys = right_keys;
             if (member.join.residual) |*residual| residual.* = try o.programs.remap(&o.cache, residual.*, slots);
         }
-        for (chain.conditions.items) |*condition| condition.* = try o.programs.remap(&o.cache, condition.*, slots);
+        for (chain.conditions.items) |*condition| {
+            condition.program = try o.programs.remap(&o.cache, condition.program, slots);
+        }
         chain.fields = fields.items;
         chain.slots = slots;
         return true;
@@ -694,8 +724,32 @@ const Orderer = struct {
         return all;
     }
 
+    /// The rows of `relation` that the conditions of this part are true of, as far as they are about members that are
+    /// `there` and haven't been asked yet.
+    fn ask(
+        o: *Orderer,
+        chain: *Chain,
+        relation: c.RelationId,
+        part: Condition.Part,
+        there: u64,
+        where: []const ?Place,
+    ) !c.RelationId {
+        var now = relation;
+        for (chain.conditions.items) |*condition| {
+            const reads = o.membersOf(chain.members.items, condition.program);
+            if (condition.asked or condition.part != part or reads & there != reads) continue;
+            condition.asked = true;
+            const schema = o.relations.items[now.index()].schema;
+            const filter = try o.programs.remap(&o.cache, condition.program, where);
+            now = try o.add(try o.arena.dupe(c.RelationId, &.{now}), schema, .{
+                .rows = .{ .filter = filter, .for_join = part != .sure },
+            });
+        }
+        return now;
+    }
+
     /// The joins of `chain` in its order, and then its columns as the last join had them.
-    fn make(o: *Orderer, chain: *const Chain, out: c.Schema) !c.RelationId {
+    fn make(o: *Orderer, chain: *Chain, out: c.Schema) !c.RelationId {
         const members = chain.members.items;
         // By column of the chain's row: where it is by now.
         const where = try o.arena.alloc(?Place, chain.fields.len);
@@ -729,12 +783,17 @@ const Orderer = struct {
             var relation = try o.asked(o.now[member.relation.index()], member.before);
             if (member.project) |project| {
                 const inputs = try o.arena.dupe(c.RelationId, &.{relation});
-                relation = try o.add(inputs, member.schema, .{ .rows = .{ .project = project } });
+                relation = try o.add(inputs, member.schema, .{ .rows = .{ .project = project, .for_join = true } });
             }
             if (step == 0) {
                 now = relation;
                 continue;
             }
+            // What this one asks about a pair may fail, and where the equalities are keys it isn't asked about a row
+            // that one of those before isn't true of.
+            if (member.join.residual) |residual| if (o.programs.canFail(residual)) {
+                now = try o.ask(chain, now, .equal, before, where);
+            };
             const schema = try o.arena.dupe(c.Field, fields.items);
             var join = member.join;
             join.left_keys = left_keys.items;
@@ -742,17 +801,10 @@ const Orderer = struct {
             if (step == 1) join.instead = chain.instead;
             if (join.residual) |*residual| residual.* = try o.programs.remap(&o.cache, residual.*, where);
             now = try o.add(try o.arena.dupe(c.RelationId, &.{ now, relation }), schema, .{ .join = join });
-            for ([_]bool{ false, true }) |waits| for (chain.conditions.items) |condition| {
-                if (o.programs.canFail(condition) != waits) continue;
-                const reads = o.membersOf(members, condition);
-                // Each once, as soon as all it reads is there, or after everything else.
-                if (waits) {
-                    if (step + 1 < members.len) continue;
-                } else if (reads & there != reads or (step > 1 and reads & before == reads)) continue;
-                const filter = try o.programs.remap(&o.cache, condition, where);
-                now = try o.add(try o.arena.dupe(c.RelationId, &.{now}), schema, .{ .rows = .{ .filter = filter } });
-            };
+            now = try o.ask(chain, now, .sure, there, where);
         }
+        now = try o.ask(chain, now, .equal, there, where);
+        now = try o.ask(chain, now, .rest, there, where);
         const back = try o.arena.alloc(c.ProgramId, out.len);
         for (back, 0..) |*program, i| {
             const slot = if (chain.slots) |slots| slots[i].?.slot else i;

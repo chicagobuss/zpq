@@ -6649,3 +6649,80 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         }
     }
 }
+
+test "regression: spine cli: standard output goes on behind what the file already holds" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    const system = std.posix.system;
+    const from = " FROM 'ci/fixtures/parquet/filtered_records_indexed.parquet'";
+    const Shell = struct {
+        dir: std.Io.Dir,
+
+        /// What a file holds after `{ echo before; zpq …; zpq …; echo after; } > file`, or `>> file` when it had a line.
+        fn block(s: @This(), a: std.mem.Allocator, sql: []const u8, twice: bool, format: @FieldType(Options, "format"), explain: bool, append: bool) ![]const u8 {
+            const file = try s.dir.createFile(io, "out", .{ .read = true });
+            defer file.close(io);
+            if (append) {
+                try zpq.local_fs.writeAll(file.handle, "had\n");
+                const flags = system.fcntl(file.handle, std.posix.F.GETFL, @as(c_int, 0));
+                const more: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .APPEND = true })));
+                try t.expect(system.fcntl(file.handle, std.posix.F.SETFL, @as(c_int, @intCast(flags)) | more) == 0);
+            }
+            {
+                const own = system.dup(1);
+                try t.expect(own >= 0);
+                defer _ = system.close(own);
+                try t.expect(system.dup2(file.handle, 1) == 1);
+                defer _ = system.dup2(own, 1);
+                try zpq.local_fs.writeAll(1, "before\n");
+                for (0..@as(usize, 1) + @intFromBool(twice)) |_| {
+                    var transport: spine.Transport = .{ .gpa = t.allocator, .io = io, .env = .empty };
+                    defer transport.deinit();
+                    var diag: zpq.core.diag.Diag = .{};
+                    const failed = if (run(t.allocator, io, .{
+                        .sql = sql,
+                        .output = null,
+                        .format = format,
+                        .workers = 2,
+                        .memory = null,
+                        .explain = explain,
+                        .summary = false,
+                    }, &transport, &diag)) false else |_| true;
+                    try t.expectEqual(!twice, failed);
+                }
+                try zpq.local_fs.writeAll(1, "after\n");
+            }
+            const got = try a.alloc(u8, try zpq.local_fs.fileSize(file.handle));
+            return got[0..try file.readPositionalAll(io, got, 0)];
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const shell: Shell = .{ .dir = tmp.dir };
+    for ([_]bool{ false, true }) |append| {
+        const begin = if (append) "had\nbefore\n" else "before\n";
+        // Few rows, and more than a buffer holds.
+        for ([_][]const u8{ "SELECT max(b) AS b" ++ from, "SELECT *" ++ from }) |sql| {
+            inline for (.{ .jsonl, .csv, .parquet, .arrow }) |format| for ([_]bool{ false, true }) |explain| {
+                errdefer std.debug.print("{t}, append {}, explain {}: {s}\n", .{ @as(@FieldType(Options, "format"), format), append, explain, sql });
+                const got = try shell.block(a, sql, true, format, explain, append);
+                try t.expect(std.mem.startsWith(u8, got, begin) and std.mem.endsWith(u8, got, "after\n"));
+                const both = got[begin.len .. got.len - "after\n".len];
+                try t.expect(both.len > 0 and both.len % 2 == 0);
+                try t.expectEqualSlices(u8, both[0 .. both.len / 2], both[both.len / 2 ..]);
+            };
+        }
+        // A query that fails leaves alone what was there, whether it fails before it reads or while it does.
+        for ([_][]const u8{ "SELECT nowhere" ++ from, "SELECT CAST('x' || CAST(k AS VARCHAR) AS BIGINT) AS n" ++ from }) |sql| {
+            inline for (.{ .jsonl, .csv, .parquet, .arrow }) |format| {
+                errdefer std.debug.print("{t}, append {}: {s}\n", .{ @as(@FieldType(Options, "format"), format), append, sql });
+                const got = try shell.block(a, sql, false, format, false, append);
+                try t.expect(std.mem.startsWith(u8, got, begin) and std.mem.endsWith(u8, got, "after\n"));
+            }
+        }
+    }
+}

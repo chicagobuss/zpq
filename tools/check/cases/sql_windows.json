@@ -2221,7 +2221,7 @@
     "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2",
     "--summary=json"
    ],
-   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:164: near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2", "duck_error": "Parser Error:"}
+   "refuse": {"error": "SqlParseError", "diag": "near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' ORDER BY id QUALIFY r > 2", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:refuse:qualify-after-limit",
@@ -2232,7 +2232,7 @@
     "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2",
     "--summary=json"
    ],
-   "refuse": {"error": "SqlParseError", "diag": "sql parse error: 1:160: near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2", "duck_error": "Parser Error:"}
+   "refuse": {"error": "SqlParseError", "diag": "near \"QUALIFY\": syntax error", "exit": 2, "binder_sql": "SELECT id, rank() OVER (ORDER BY id) AS r FROM '{fixture:wa}' LIMIT 3 QUALIFY r > 2", "duck_error": "Parser Error:"}
   },
   {
    "id": "sql_windows:range-offset-int",

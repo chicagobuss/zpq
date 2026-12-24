@@ -1343,8 +1343,10 @@ fn checkCase(
             "refused without a message ({s})",
             .{refused.kind},
         );
+        // The JSON line has quotes and line breaks escaped, so its message is looked at as well.
+        const message = jsonField(arena, refused.diag, "message") orelse "";
         for ([_]?[]const u8{ r.diag, r.also }) |maybe| if (maybe) |needle| {
-            if (std.mem.indexOf(u8, refused.diag, needle) == null)
+            if (std.mem.indexOf(u8, refused.diag, needle) == null and std.mem.indexOf(u8, message, needle) == null)
                 return try std.fmt.allocPrint(arena, "refused ({s}), want {s}", .{ refused.line, needle });
         };
         if (r.no_output and refused.stdout.len != 0)

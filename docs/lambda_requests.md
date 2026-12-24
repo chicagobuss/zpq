@@ -3,8 +3,8 @@
 `zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
 the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests, and `sql` works the same in both.
 
-A request with `row_groups`, `plan`, or an `operation` other than `capabilities` is part of a fan-out, and still runs on
-the engine of zpq 0.6. Where that makes a difference, it says so below.
+The `prepare_partial` and `partial` operations use the new engine. Requests with top-level `row_groups` or `plan`
+and the original aggregate worker operations still use the engine of zpq 0.6.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -59,6 +59,12 @@ The field cannot be combined with `sql`. Statistics pruning,
 Bloom filters and the response's `rows_in`/`row_groups_in` all see only the slice. `zpq fanout`
 splits inputs this way and merges the answers.
 
+### Worker traces
+
+`prepare_partial` and `partial` return their answers inline and refuse `output_url`. If you send worker requests
+directly, give each `profile_url` a unique destination outside every input path and glob in the query.
+A worker can check only the files it reads, so its trace could overwrite another worker's input.
+
 ### Partial aggregates for a fan-out coordinator
 
 `{"operation":"partial_aggregate","plan_version":1,"partial":{...}}` runs one worker's share of a fanned-out
@@ -87,9 +93,8 @@ parsing. The answer is the aggregate response plus:
 
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
-Every field below is always there, but only a request that is part of a fan-out measures all of them. In the others
-these are 0 (`false` for the two `_stopped`): `cols_stat_pruned`, and in `membership` everything but `bloom_pruned` and
-`dict_pruned`.
+Every field below is always there. The new engine reports 0 for `cols_stat_pruned` and for all fields in `membership`
+except `bloom_pruned` and `dict_pruned`. The two `_stopped` flags are `false`.
 
 **SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
 `decimal`, their names. The Lambda answers `result_too_large` in place of an answer over 6 MB, which AWS wouldn't take.
@@ -151,7 +156,7 @@ resident memory, `start_rss`, the resident memory when it began, and `peak_rss_s
 `sampled` or `process`, see [profiling.md](profiling.md); `ledger_peak` and `ledger_limit`, the most the query's memory
 ledger held at once and its limit, `--max-memory`, both 0 when no ledger ran); `meta` (`zpq_version`, `build_mode`,
 `target`, `cpu_count`, `parallelism`, `memory_bytes`, `on_lambda`, `lambda_memory_mb`, `start_unix_s`, `query`, the
-request cut to 512 bytes; `engine`, which is `spine` unless the request is part of a fan-out; and once connections were
+request cut to 512 bytes, `engine` set to `spine` for the new engine, and once connections were
 opened ahead of the first request, `s3_preconnect_ns` and `s3_preconnect_opened`);
 `phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `chunks`, `chunk_ns` and `top_chunks` (the
 ten costliest column chunks: `file`, `rg`, `column`, `codec`, `encoding`, `bytes_in`, `bytes_out`, `ns`,
@@ -164,9 +169,8 @@ nanoseconds); and `peak_buffered_bytes`. Times are nanoseconds. The member's siz
 are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so it stays a few KB, far under Lambda's 6
 MB response limit; the trace itself never rides in the response.
 
-Only a request that is part of a fan-out has all of that. The others leave out what the new engine doesn't record yet:
-`chunks`, `chunk_ns`, `top_chunks`, `peak_buffered_bytes`, `read_ns` in `engine`, and `io` if nothing was read from S3 or
-Azure. [profiling.md](profiling.md) has the whole list.
+The new engine omits `chunks`, `chunk_ns`, `top_chunks`, `peak_buffered_bytes` and `read_ns` in `engine`.
+It also omits `io` if nothing was read from S3 or Azure. [profiling.md](profiling.md) has the whole list.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
 the Chrome trace to `U` with one PUT over the invocation's connection pool, or `{"url": U, "error": E}` when the upload

@@ -176,86 +176,86 @@
   {
    "id": "sql_unnest:refuse:count",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT count(*) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT count(*) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT count(*) FROM '{fixture:su_s}' s WHERE s.k = o.k)"}
   },
   {
    "id": "sql_unnest:refuse:coalesce-empty",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT coalesce(avg(s.v), 0) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT coalesce(avg(s.v), 0) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE o.v = (SELECT coalesce(avg(s.v), 0) FROM '{fixture:su_s}' s WHERE s.k = o.k)"}
   },
   {
    "id": "sql_unnest:refuse:or",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k)"}
   },
   {
    "id": "sql_unnest:refuse:not",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))"}
   },
   {
    "id": "sql_unnest:refuse:is-null",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE (SELECT avg(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL"}
   },
   {
    "id": "sql_unnest:refuse:sum-is-null",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL"}
   },
   {
    "id": "sql_unnest:refuse:sum-coalesce",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1"}
   },
   {
    "id": "sql_unnest:refuse:sum-not",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT sum(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))"}
   },
   {
    "id": "sql_unnest:refuse:min-is-null",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL"}
   },
   {
    "id": "sql_unnest:refuse:min-coalesce",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1"}
   },
   {
    "id": "sql_unnest:refuse:min-not",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT min(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))"}
   },
   {
    "id": "sql_unnest:refuse:max-is-null",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k) IS NULL"}
   },
   {
    "id": "sql_unnest:refuse:max-coalesce",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE coalesce((SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k), 0) > 1"}
   },
   {
    "id": "sql_unnest:refuse:max-not",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "correlated scalar subquery", "exit": 2}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE NOT (o.v < (SELECT max(s.v) FROM '{fixture:su_s}' s WHERE s.k = o.k))"}
   },
   {
    "id": "sql_unnest:refuse:having-inner",
@@ -396,26 +396,26 @@
   {
    "id": "sql_unnest:refuse:complex-in-limit",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n LIMIT 2)", "--summary=json"],
-   "refuse": {"error": "SubqueryLimitNotSupported", "diag": "LIMIT or OFFSET", "exit": 1}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n ORDER BY s.k NULLS LAST LIMIT 2)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE o.k IN (SELECT s.k FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n ORDER BY s.k NULLS LAST LIMIT 2)"}
   },
   {
    "id": "sql_unnest:refuse:multi-exists-count",
    "fixture": "su_o",
    "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT count(*) FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k)", "--summary=json"],
-   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+   "refuse": {"error": "UnsupportedQuery", "diag": "An expression in the SELECT list of EXISTS can't be run here yet", "exit": 2}
   },
   {
    "id": "sql_unnest:refuse:multi-exists-residual",
    "fixture": "su_o",
-   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.v > o.v)", "--summary=json"],
-   "refuse": {"error": "ExistsSubquery", "diag": "[NOT] EXISTS takes", "exit": 1}
+   "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.v > o.v)", "--summary=json", "-o", "{out}"],
+   "oracle": {"compare": "written_sql", "sql": "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.v > o.v)"}
   },
   {
    "id": "sql_unnest:refuse:exists-under-or",
    "fixture": "su_o",
    "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.k = n.k)", "--summary=json"],
-   "refuse": {"error": "SubqueryNotSupported", "diag": "subqueries are not supported", "exit": 2}
+   "refuse": {"error": "UnsupportedQuery", "diag": "A subquery in an expression can't be run here yet", "exit": 2}
   },
   {
    "id": "sql_unnest:refuse:not-in-beside-mn-join",

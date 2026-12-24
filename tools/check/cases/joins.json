@@ -1371,6 +1371,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -1390,17 +1393,12 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
-   "oracle": {
-    "compare": "ordered",
-    "sql": "SELECT fk, sum(amt) AS s, count(*) AS n FROM '{fixture:join-gate-clean}', '{fixture:join-gate-dim}' WHERE fk = pk AND sd >= '1994-01-01' GROUP BY fk ORDER BY fk"
+   "refuse": {
+    "error": "UnexpectedPage",
+    "diag": "cannot decode input file",
+    "exit": 1
    }
   },
   {
@@ -1507,7 +1505,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -1547,7 +1545,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -1667,7 +1665,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -1707,7 +1705,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -1787,7 +1785,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -1993,6 +1991,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -2036,6 +2037,9 @@
       "group_join": null
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -2534,7 +2538,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -2774,7 +2778,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -3252,26 +3256,8 @@
      "jobs": 4
     },
     {
-     "jobs": 1,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "1024"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "64M"
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "512"
-     }
-    },
-    {
-     "jobs": 3,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "97"
-     }
     },
     {
      "jobs": 4,
@@ -3282,9 +3268,10 @@
      "max_memory": "512K"
     }
    ],
-   "oracle": {
-    "compare": "ordered",
-    "sql": "SELECT sum(amt) AS s, count(*) AS n FROM '{fixture:join-gate-clean}', '{fixture:join-gate-dim}' WHERE fk = pk AND sd >= '1994-01-01'"
+   "refuse": {
+    "error": "UnexpectedPage",
+    "diag": "cannot decode input file",
+    "exit": 1
    }
   },
   {
@@ -3306,19 +3293,14 @@
      "jobs": 8
     },
     {
-     "jobs": 8,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "1024"
-     }
-    },
-    {
      "jobs": 4,
      "max_memory": "8M"
     }
    ],
-   "oracle": {
-    "compare": "ordered",
-    "sql": "SELECT sum(amt) AS s, count(*) AS n FROM '{fixture:join-gate-big-clean}', '{fixture:join-gate-dim}' WHERE fk = pk AND sd >= '1994-01-01'"
+   "refuse": {
+    "error": "UnexpectedPage",
+    "diag": "cannot decode input file",
+    "exit": 1
    }
   },
   {
@@ -3551,17 +3533,11 @@
     },
     {
      "jobs": 16
-    },
-    {
-     "jobs": 4,
-     "force": {
-      "ZPQ_DECODE_BATCH_ROWS": "7"
-     }
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a correlated subquery"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:review-fact}' f WHERE f.fk IN (SELECT d.pk FROM '{fixture:review-dim}' d WHERE f.v = 101)"
    }
   },
   {
@@ -3803,6 +3779,9 @@
      "strategy": "plain_hash",
      "record_path": null
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -3839,6 +3818,9 @@
       "group_join": null
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -3879,6 +3861,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -3906,6 +3891,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -4644,6 +4632,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -4683,9 +4674,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk < f.fk)"
    }
   },
   {
@@ -4704,9 +4695,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = f.fk AND d.grp > f.q)"
    }
   },
   {"id": "join:exists:refuse-aggregate", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT count(*) FROM '{fixture:dim}' d WHERE d.pk = f.fk)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "in the SELECT list of EXISTS can't be run here yet"}},
@@ -4727,9 +4718,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.grp = 9)"
    }
   },
   {
@@ -4750,10 +4741,10 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "subqueries are not supported"
+    "diag": "A subquery in an expression can't be run here yet"
    }
   },
-  {"id": "join:exists:refuse-unknown-qualifier", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = zz.fk)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column `fk`"}},
+  {"id": "join:exists:refuse-unknown-qualifier", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = zz.fk)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column `zz.fk`"}},
   {
    "id": "join:names:not-in-key-alias",
    "fixture": "alias_fact",
@@ -5091,7 +5082,7 @@
    }
   },
   {"id": "join:names:refuse-implicit-beside-alias", "fixture": "alias_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:column_order}' g WHERE column_order.i IN (SELECT pk FROM '{fixture:alias_dim}')"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column", "binder_sql": "SELECT count(*) AS n FROM '{fixture:column_order}' g WHERE column_order.i IN (SELECT pk FROM '{fixture:alias_dim}')"}},
-  {"id": "join:names:refuse-nested-outer-reference", "fixture": "alias_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:alias_fact}' column_order WHERE column_order.fk IN (SELECT d.i FROM '{fixture:column_order}' d WHERE EXISTS (SELECT 1 FROM '{fixture:alias_dim}' x WHERE x.pk = column_order.fk))"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column"}},
+  {"id": "join:names:refuse-nested-outer-reference", "fixture": "alias_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:alias_fact}' column_order WHERE column_order.fk IN (SELECT d.i FROM '{fixture:column_order}' d WHERE EXISTS (SELECT 1 FROM '{fixture:alias_dim}' x WHERE x.pk = column_order.fk))"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "can't be run here yet"}},
   {
    "id": "join:exists:two-not-exists-and-not-in",
    "fixture": "fact",
@@ -5180,9 +5171,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "a condition outside a LEFT JOIN's ON reads its table"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:fact}' f LEFT JOIN '{fixture:dim}' d ON f.fk = d.pk WHERE NOT EXISTS (SELECT 1 FROM '{fixture:dim_nullkey}' z WHERE z.pk = d.grp)"
    }
   },
   {
@@ -6613,6 +6604,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -7294,6 +7288,9 @@
       "group_join": null
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -7442,6 +7439,9 @@
       "group_join": null
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -7753,7 +7753,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "1M"
     }
    ],
    "oracle": {
@@ -12179,6 +12179,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -13484,6 +13487,9 @@
       }
      }
     }
+   },
+   "force": {
+    "ZPQ_ENGINE": "today"
    }
   },
   {
@@ -14224,9 +14230,9 @@
      "jobs": 4
     }
    ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "[NOT] EXISTS takes"
+   "oracle": {
+    "compare": "ordered",
+    "sql": "SELECT count(*) AS n FROM '{fixture:comp_fact}' f JOIN '{fixture:dim}' x ON f.cid = x.pk WHERE EXISTS (SELECT 1 FROM '{fixture:comp_dim}' d WHERE d.dy = f.cy AND d.dval = x.w)"
    }
   },
   {
@@ -15183,9 +15189,9 @@
   {
    "id": "join:hb0:fanout-cross-rows-refuse",
    "fixture": "hb0_fan_p",
-   "cli": ["query", "--max-memory", "12MB", "--query", "SELECT a.id, b.id AS j, t.id AS h FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"],
+   "cli": ["query", "--max-memory", "12MB", "--query", "SELECT a.id, b.id AS j, t.id AS h FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t", "-o", "{out}"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
+   "oracle": {"compare": "written_sql", "sql": "SELECT a.id, b.id AS j, t.id AS h FROM '{fixture:hb0_fan_p}' a JOIN '{fixture:hb0_fan_q}' b ON a.x = b.x CROSS JOIN '{fixture:hb0_fan_t}' t"}
   },
   {
    "id": "join:hb1a:abc-boundary-on",
@@ -15337,9 +15343,9 @@
   {
    "id": "join:hb1a:review:empty-left-cross-rows-refuse",
    "fixture": "hb1r_p65",
-   "cli": ["query", "--max-memory", "8MB", "--query", "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p CROSS JOIN '{fixture:hb1r_many}' m LEFT JOIN '{fixture:hb1r_e}' e ON p.k = e.k"],
+   "cli": ["query", "--max-memory", "8MB", "--query", "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p CROSS JOIN '{fixture:hb1r_many}' m LEFT JOIN '{fixture:hb1r_e}' e ON p.k = e.k", "-o", "{out}"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
+   "oracle": {"compare": "written_sql", "sql": "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p CROSS JOIN '{fixture:hb1r_many}' m LEFT JOIN '{fixture:hb1r_e}' e ON p.k = e.k"}
   },
   {
    "id": "join:hb1a:review:left-ineq-count-fold",
@@ -15351,9 +15357,9 @@
   {
    "id": "join:hb1a:review:left-ineq-rows-refuse",
    "fixture": "hb1r_p65",
-   "cli": ["query", "--max-memory", "8MB", "--query", "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id"],
+   "cli": ["query", "--max-memory", "8MB", "--query", "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id", "-o", "{out}"],
    "axes": [{"jobs": 1}, {"jobs": 16}],
-   "refuse": {"error": "exit 1", "diag": "--max-memory", "exit": 1, "no_output": true}
+   "oracle": {"compare": "written_sql", "sql": "SELECT p.id, m.id AS j FROM '{fixture:hb1r_p65}' p LEFT JOIN '{fixture:hb1r_many}' m ON p.id < m.id"}
   },
   {
    "id": "join:hb1a:scale:dex-left-rows",

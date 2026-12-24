@@ -193,7 +193,7 @@ pub const Layout = struct {
     /// `follows`: from the others, so two groups that have those in common have this one too.
     const Key = struct { lane: c.Lane, in: Words, follows: bool = false };
     const Total = struct { keep: totals_of.Keep, in: Words };
-    const Words = struct { record: u3, at: usize };
+    const Words = struct { record: std.math.IntFittingRange(0, record_count - 1), at: usize };
 
     pub const Distinct = struct {
         lane: c.Lane,

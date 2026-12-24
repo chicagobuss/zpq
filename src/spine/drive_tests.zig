@@ -7,6 +7,9 @@ const spawn = @import("../core/spawn.zig");
 const blocking = @import("../core/blocking.zig");
 const stage = @import("stage.zig");
 const stored = @import("stored.zig");
+const group = @import("work/group.zig");
+const limit_step = @import("work/limit.zig");
+const rows_mod = @import("work/rows.zig");
 
 const none = std.math.maxInt(usize);
 
@@ -92,7 +95,7 @@ pub fn attemptOf(phases: Shape, workers: usize, edges: []const c.Edge) c.Attempt
 // ---- the disk ----
 
 /// `passed` rows were read and none of them is wanted. While somebody has the `changing` ones, the file changes.
-const Piece = union(enum) { rows: []const i64, changing: []const i64, damage, passed };
+const Piece = union(enum) { rows: []const i64, changing: []const i64, damage, corrupt, passed };
 pub const File = []const []const Piece;
 
 const Disk = struct {
@@ -109,6 +112,8 @@ const Disk = struct {
     finished_early: usize = 0,
     /// What the reader says of its first segments, and how often a later one was begun before those were through.
     promising: ?usize = null,
+    /// Supply a `rest` callback on the reader vtable (best-first top-N readers).
+    with_rest: bool = false,
     too_soon: std.atomic.Value(u32) = .init(0),
     opened: std.atomic.Value(u32) = .init(0),
     /// The first of the keys that a read was to keep to.
@@ -145,7 +150,12 @@ const Disk = struct {
             .done = closed,
             .columns = plan.columns.len,
         };
-        const vtable = if (plan.window.jobs > 0) &with_pump else &without;
+        const vtable = if (disk.with_rest)
+            &with_rest_vtable
+        else if (plan.window.jobs > 0)
+            &with_pump
+        else
+            &without;
         return .{ .ctx = input, .vtable = vtable, .promising = disk.promising };
     }
 
@@ -160,6 +170,11 @@ const Disk = struct {
     const with_pump = with: {
         var v = without;
         v.pump = Input.pump;
+        break :with v;
+    };
+    const with_rest_vtable = with: {
+        var v = without;
+        v.rest = Input.rest;
         break :with v;
     };
 };
@@ -231,9 +246,15 @@ const Input = struct {
         defer lane.piece += 1;
         switch (in.file[n][lane.piece]) {
             .damage => {
-                if (in.disk.not_before) |flag| while (!flag.load(.acquire)) std.Thread.yield() catch {};
+                if (in.disk.not_before) |flag| if (flag != &in.disk.damaged) {
+                    while (!flag.load(.acquire)) std.Thread.yield() catch {};
+                };
                 in.disk.damaged.store(true, .release);
                 return error.DamagedPage;
+            },
+            .corrupt => {
+                if (in.disk.not_before) |flag| while (!flag.load(.acquire)) std.Thread.yield() catch {};
+                return error.CorruptPage;
             },
             .passed => {
                 _ = in.disk.passed.fetchAdd(1, .monotonic);
@@ -248,6 +269,10 @@ const Input = struct {
                 return .{ .offer = .{ .tile = .{ .columns = columns, .len = rows.len, .first = lane.row } } };
             },
         }
+    }
+
+    fn rest(_: *anyopaque, _: usize) c.Rest {
+        return .{};
     }
 
     /// What was lent is gone: a step that kept it instead of copying it reads nonsense.
@@ -559,6 +584,7 @@ const InOrder = struct {
 /// Adds everything up in two rounds of draining: first every worker hands in, then the first one adds.
 const Sum = struct {
     const Reply = stage.Reply(@This());
+    pub const can_run_ahead = true;
     gpa: std.mem.Allocator,
     workers: []Worker,
     bench: *Bench,
@@ -1572,6 +1598,257 @@ test "nobody waits for a worker that never started, nor for one that has failed"
         var bench: Bench = .{ .disk = .{ .files = &.{&.{ &.{ rowsOf(&.{1}), .damage }, &.{rowsOf(&.{2})} }} }, .sink = sink.sink() };
         try std.testing.expectError(error.DamagedPage, bench.run(&.{attemptOf(handed_out, 3, &.{})}));
     };
+}
+
+test "a keeper with can_run_ahead lets workers pass a slow head, keeps rest/promising bounded, and earliest error wins" {
+    const file: File = &@as([40][]const Piece, @splat(&.{rowsOf(&.{1})}));
+    for ([_]usize{ 2, 3, 8 }) |workers| {
+        // 1. Slow head with latch (patience = none): all 39 other segments finish before segment 0 releases.
+        {
+            var bench: Bench = .{ .disk = .{
+                .files = &.{file},
+                .slow = .{ .segment = 0, .others = 39, .patience = none },
+            } };
+            try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{40});
+            try std.testing.expectEqual(@as(usize, 39), bench.disk.finished_early);
+        }
+        // 2. A reader with `rest != null` still bounds a willing keeper to < 2 * workers.
+        {
+            var bench: Bench = .{ .disk = .{
+                .files = &.{file},
+                .with_rest = true,
+                .slow = .{ .segment = 0, .others = 39 },
+            } };
+            try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{40});
+            try std.testing.expect(bench.disk.finished_early < 2 * workers);
+        }
+        // 3. `promising` still holds back segments >= mark even when `can_run_ahead` is true.
+        {
+            const mark: usize = 6;
+            var bench: Bench = .{ .disk = .{
+                .files = &.{numbers},
+                .promising = mark,
+                .slow = .{ .segment = 0, .others = @min(mark, workers) - 1 },
+            } };
+            try often(&bench, &.{attemptOf(summed, workers, &.{})}, &.{78});
+            try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
+        }
+        // 4. Far segment fails first (`DamagedPage`), releasing slow head 0 which fails with `CorruptPage`:
+        // the earlier segment's error (`CorruptPage`) must always win.
+        {
+            var segments: [40][]const Piece = @splat(&.{rowsOf(&.{1})});
+            segments[0] = &.{.corrupt};
+            segments[30] = &.{.damage};
+            var bench: Bench = .{ .disk = .{ .files = &.{&segments} } };
+            bench.disk.not_before = &bench.disk.damaged;
+            try often(&bench, &.{attemptOf(summed, workers, &.{})}, error.CorruptPage);
+        }
+    }
+}
+
+test "group with can_run_ahead keeps the same answer, appearance order, and bounded memory with a slowed worker" {
+    const gpa = std.testing.allocator;
+    const grp_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .int64 },
+        .{ .name = "v", .meaning = .int64 },
+    };
+    const out_schema: c.Schema = &.{
+        .{ .name = "k", .meaning = .int64 },
+        .{ .name = "s", .meaning = .int128 },
+    };
+    const seg_count: usize = 40;
+    const rows_per_seg: usize = 256;
+    const key_count: usize = 2000;
+
+    const Pair = struct { k: i64, s: i128 };
+    const Eval = struct {
+        fn eval(_: *const anyopaque, id: c.ProgramId, tile: c.Tile, _: c.Lease) anyerror!c.Column {
+            return tile.columns[id.index()];
+        }
+    };
+    const eval: c.Evaluator = .{ .ctx = "", .evaluate = Eval.eval };
+
+    const GroupReader = struct {
+        const Self = @This();
+        lease: c.Lease,
+        lanes: []Lane,
+        lock: std.Io.Mutex = .init,
+        done: [seg_count]bool = @splat(false),
+        closed_count: usize = 0,
+        slow_target: usize,
+        finished_early: *std.atomic.Value(usize),
+
+        const Lane = struct {
+            seg: ?usize = null,
+            emitted: bool = false,
+            ks: [rows_per_seg]i64 = undefined,
+            vs: [rows_per_seg]i64 = undefined,
+            cols: [2]c.Column = undefined,
+        };
+
+        fn open(ctx: ?*anyopaque, lease: c.Lease, _: c.Source, _: c.ReadPlan, workers: usize, _: []const c.Cut, _: c.Evaluator, _: c.Lent) anyerror!c.Reader {
+            const cfg: *const struct { slow_target: usize, finished_early: *std.atomic.Value(usize) } = @ptrCast(@alignCast(ctx.?));
+            const self = try lease.allocator.create(Self);
+            errdefer lease.allocator.destroy(self);
+            const lanes = try lease.allocator.alloc(Lane, workers);
+            @memset(lanes, .{});
+            self.* = .{
+                .lease = lease,
+                .lanes = lanes,
+                .slow_target = cfg.slow_target,
+                .finished_early = cfg.finished_early,
+            };
+            return .{ .ctx = self, .vtable = &vtable };
+        }
+        fn segment(ctx: *anyopaque, w: usize, n: usize) anyerror!bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (n >= seg_count) return false;
+            self.lanes[w] = .{ .seg = n };
+            return true;
+        }
+        fn nextTile(ctx: *anyopaque, w: usize, fb: c.Feedback) anyerror!?c.Next {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const lane = &self.lanes[w];
+            const n = lane.seg orelse return null;
+            if (fb.stop or lane.emitted) {
+                self.lock.lockUncancelable(blocking.io);
+                if (!self.done[n]) {
+                    self.done[n] = true;
+                    self.closed_count += 1;
+                }
+                self.lock.unlock(blocking.io);
+                lane.seg = null;
+                return null;
+            }
+            if (n == 0 and self.slow_target > 0) {
+                while (true) {
+                    self.lock.lockUncancelable(blocking.io);
+                    const done = self.closed_count;
+                    self.lock.unlock(blocking.io);
+                    if (done >= self.slow_target) {
+                        _ = self.finished_early.fetchMax(done, .monotonic);
+                        break;
+                    }
+                    std.Thread.yield() catch {};
+                }
+            }
+            for (0..rows_per_seg) |r| {
+                lane.ks[r] = @intCast((n * 97 + r * 13) % key_count);
+                lane.vs[r] = @intCast(n * 100 + r);
+            }
+            lane.cols = .{
+                .{ .data = .{ .int = &lane.ks } },
+                .{ .data = .{ .int = &lane.vs } },
+            };
+            lane.emitted = true;
+            return .{ .offer = .{ .tile = .{ .columns = &lane.cols, .len = rows_per_seg, .first = 0 } } };
+        }
+        fn close(_: *anyopaque) void {}
+        fn deinit(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.lease.allocator.free(self.lanes);
+            self.lease.allocator.destroy(self);
+        }
+        const vtable: c.Reader.VTable = .{ .segment = segment, .nextTile = nextTile, .close = close, .deinit = deinit };
+    };
+
+    const Collector = struct {
+        const Self = @This();
+        list: std.ArrayList(Pair) = .empty,
+        fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const tile = offer.tile;
+            for (0..tile.len) |r| {
+                if (!c.isSet(tile.keep, r)) continue;
+                try self.list.append(gpa, .{
+                    .k = rows_mod.value(tile.columns[0], r).?.int,
+                    .s = rows_mod.value(tile.columns[1], r).?.wide,
+                });
+            }
+        }
+        fn commit(_: *anyopaque) anyerror!void {}
+        fn abort(_: *anyopaque) void {}
+        fn sink(self: *Self) c.Sink {
+            return .{ .ctx = self, .write = write, .commit = commit, .abort = abort };
+        }
+    };
+
+    const Start = struct {
+        fn start(s: c.Step, products: []const c.Product, lease: c.Lease, workers: usize, ev: c.Evaluator) anyerror!c.RunningStep {
+            return switch (s.op) {
+                .group => group.start(s, products, lease, workers, ev),
+                .limit => limit_step.start(s, products, lease, workers, ev),
+                else => unreachable,
+            };
+        }
+    };
+
+    const src_list = [_]c.Source{.{ .name = "g", .schema = grp_schema, .versions = &.{"1"}, .replayable = true }};
+    const bnd: c.Bound = .{ .sources = &src_list, .relations = &.{}, .evaluator = eval, .root = .of(0) };
+
+    for ([_]c.GroupPlan.Order{ .appearance, .any }) |order| {
+        const grp_steps = [_]c.Step{
+            .{ .relation = .of(0), .inputs = &.{}, .schema = grp_schema, .op = .{ .read = .{ .source = .of(0), .columns = &.{ .of(0), .of(1) } } } },
+            .{ .relation = .of(0), .inputs = &.{}, .schema = out_schema, .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{.{ .keep = .int, .arg = .of(1) }},
+                .order = order,
+            } } },
+            .{ .relation = .of(0), .inputs = &.{.of(1)}, .schema = out_schema, .op = .{ .limit = .{} } },
+        };
+        const grp_phases = [_]c.Phase{
+            .{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) },
+            .{ .arms = &.{.{ .read = .of(1), .steps = &.{} }}, .into = .of(2) },
+        };
+
+        var baseline: std.ArrayList(Pair) = .empty;
+        defer baseline.deinit(gpa);
+
+        for ([_]usize{ 1, 3, 8, 16 }) |workers| {
+            const slow_modes: []const bool = if (workers == 1) &.{false} else &.{ false, true };
+            for (slow_modes) |slow| {
+                const slow_target: usize = if (slow) @min(seg_count - 1, 2 * workers + 4) else 0;
+                var finished_early: std.atomic.Value(usize) = .init(0);
+                const cfg = .{ .slow_target = slow_target, .finished_early = &finished_early };
+                var col: Collector = .{};
+                defer col.list.deinit(gpa);
+
+                const att = [_]c.Attempt{.{
+                    .steps = &grp_steps,
+                    .phases = &grp_phases,
+                    .workers = workers,
+                    .budget = .{ .peak = 8 << 20 },
+                    .edges = &.{},
+                }};
+                const plan: c.Plan = .{ .bound = &bnd, .attempts = &att };
+                var run_state: c.Run = .{ .plan = &plan };
+                const host: drive.Host = .{
+                    .allocator = gpa,
+                    .transport = @constCast(&cfg),
+                    .open = GroupReader.open,
+                    .start = Start.start,
+                };
+                try drive.run(host, &run_state, col.sink());
+
+                if (slow) {
+                    try std.testing.expect(finished_early.load(.monotonic) >= slow_target);
+                }
+                if (order == .any) {
+                    std.mem.sort(Pair, col.list.items, {}, struct {
+                        fn lt(_: void, a: Pair, b: Pair) bool {
+                            return a.k < b.k;
+                        }
+                    }.lt);
+                }
+                if (baseline.items.len == 0) {
+                    try baseline.appendSlice(gpa, col.list.items);
+                    try std.testing.expect(baseline.items.len > 1500);
+                } else {
+                    try std.testing.expectEqualSlices(Pair, baseline.items, col.list.items);
+                }
+            }
+        }
+    }
 }
 
 test "a worker that fails without a segment doesn't hide what is wrong with one" {

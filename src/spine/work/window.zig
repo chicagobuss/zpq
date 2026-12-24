@@ -360,6 +360,7 @@ const Edge = struct {
 
 pub const WindowStore = struct {
     const Reply = stage.Reply(@This());
+    pub const can_run_ahead = true;
 
     a: Allocator,
     order: []const C.SortKey,

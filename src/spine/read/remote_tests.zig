@@ -1708,3 +1708,203 @@ test "spine read: a footer that was read is known only by a strong ETag" {
         }
     }
 }
+
+test "spine read: remote stays deadlock-free with a slow head under can_run_ahead and reports segment 0 errors" {
+    const stage = @import("../stage.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+
+    // Serve 4 copies of bloom_keys.parquet (4 * 8 = 32 row groups > 2 * 4 workers).
+    for ([_][]const u8{ "d/a.parquet", "d/b.parquet", "d/c.parquet", "d/d.parquet" }) |key|
+        try f.server.serveBytes(key, f.bytes);
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, "s3://bkt/d/*.parquet");
+    const meta = try @import("../../core/parquet/metadata.zig").open(a, f.bytes);
+    const total_rows: usize = 4 * @as(usize, @intCast(meta.num_rows));
+
+    const SlowWrap = struct {
+        const Self = @This();
+        const io = @import("../../core/blocking.zig").io;
+        inner: C.Reader,
+        alloc: std.mem.Allocator,
+        lock: std.Io.Mutex = .init,
+        moved: std.Io.Condition = .init,
+        closed: usize = 0,
+        worker_seg: []?usize,
+        slow_target: usize,
+        fail_seg0: bool,
+        finished_early: *std.atomic.Value(usize),
+
+        fn segment(ctx: *anyopaque, w: usize, n: usize) anyerror!bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const ok = try self.inner.segment(w, n);
+            self.worker_seg[w] = if (ok) n else null;
+            return ok;
+        }
+        fn nextTile(ctx: *anyopaque, w: usize, fb: C.Feedback) anyerror!?C.Next {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.worker_seg[w] == 0 and !fb.stop) {
+                if (self.slow_target > 0) {
+                    self.lock.lockUncancelable(io);
+                    while (self.closed < self.slow_target) {
+                        self.moved.waitUncancelable(io, &self.lock);
+                    }
+                    const done = self.closed;
+                    self.lock.unlock(io);
+                    _ = self.finished_early.fetchMax(done, .monotonic);
+                }
+                if (self.fail_seg0) return error.DamagedPage;
+            }
+            const res = try self.inner.nextTile(w, fb);
+            if (res == null) {
+                if (self.worker_seg[w] != null) {
+                    self.worker_seg[w] = null;
+                    self.lock.lockUncancelable(io);
+                    self.closed += 1;
+                    self.moved.broadcast(io);
+                    self.lock.unlock(io);
+                }
+            }
+            return res;
+        }
+        fn pump(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.inner.pump();
+        }
+        fn close(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.inner.close();
+        }
+        fn deinit(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.inner.deinit();
+            self.alloc.free(self.worker_seg);
+            self.alloc.destroy(self);
+        }
+        const vtable: C.Reader.VTable = .{ .segment = segment, .nextTile = nextTile, .pump = pump, .close = close, .deinit = deinit };
+    };
+
+    const CountKeeper = struct {
+        const Self = @This();
+        const Reply = stage.Reply(@This());
+        pub const can_run_ahead = true;
+        alloc: std.mem.Allocator,
+        workers: []Worker,
+        out_count: *std.atomic.Value(usize),
+        pub const Worker = struct {
+            parent: *Self,
+            n: usize = 0,
+            pub fn tile(w: *Worker, input: C.Tile) !Reply {
+                w.n += input.len;
+                return .{};
+            }
+            pub fn drain(w: *Worker) !C.Drained {
+                _ = w.parent.out_count.fetchAdd(w.n, .monotonic);
+                return .done;
+            }
+        };
+        pub fn seal(_: *Self) !C.Outcome {
+            return .streamed;
+        }
+        pub fn deinit(s: *Self) void {
+            s.alloc.free(s.workers);
+            s.alloc.destroy(s);
+        }
+    };
+
+    const Cfg = struct {
+        transport: *read.Transport,
+        slow_target: usize,
+        fail_seg0: bool,
+        finished_early: *std.atomic.Value(usize),
+        out_count: *std.atomic.Value(usize),
+    };
+    const Hooks = struct {
+        fn open(ctx: ?*anyopaque, lease: C.Lease, s: C.Source, p: C.ReadPlan, workers: usize, cuts: []const C.Cut, ev: C.Evaluator, lent: C.Lent) anyerror!C.Reader {
+            const cfg: *Cfg = @ptrCast(@alignCast(ctx.?));
+            const inner = try read.open(cfg.transport, lease, s, p, workers, cuts, ev, lent);
+            const w = try lease.allocator.create(SlowWrap);
+            const ws = try lease.allocator.alloc(?usize, workers);
+            @memset(ws, null);
+            w.* = .{
+                .inner = inner,
+                .alloc = lease.allocator,
+                .worker_seg = ws,
+                .slow_target = cfg.slow_target,
+                .fail_seg0 = cfg.fail_seg0,
+                .finished_early = cfg.finished_early,
+            };
+            return .{ .ctx = w, .vtable = &SlowWrap.vtable, .promising = inner.promising };
+        }
+        fn start(s: C.Step, _: []const C.Product, lease: C.Lease, workers: usize, _: C.Evaluator) anyerror!C.RunningStep {
+            _ = s;
+            const k = try lease.allocator.create(CountKeeper);
+            const ws = try lease.allocator.alloc(CountKeeper.Worker, workers);
+            k.* = .{ .alloc = lease.allocator, .workers = ws, .out_count = current_out.? };
+            for (ws) |*w| w.* = .{ .parent = k };
+            return stage.running(CountKeeper, k);
+        }
+        var current_out: ?*std.atomic.Value(usize) = null;
+    };
+
+    const cases = [_]struct { segs: usize, bytes: usize, target: usize, fail0: bool }{
+        .{ .segs = 4, .bytes = 1 << 20, .target = 12, .fail0 = false },
+        .{ .segs = 1, .bytes = 1 << 20, .target = 0, .fail0 = false },
+        .{ .segs = 4, .bytes = 100, .target = 0, .fail0 = false }, // piece larger than window
+        .{ .segs = 4, .bytes = 1 << 20, .target = 12, .fail0 = true }, // segment 0 error after later ones finish
+    };
+    const bnd: C.Bound = .{ .sources = &.{src}, .relations = &.{}, .evaluator = none, .root = .of(0) };
+    const sink_noop = struct {
+        fn write(_: *anyopaque, _: C.Offer) anyerror!void {}
+        fn commit(_: *anyopaque) anyerror!void {}
+        fn abort(_: *anyopaque) void {}
+    };
+    for (cases) |tc| {
+        var finished_early: std.atomic.Value(usize) = .init(0);
+        var out_count: std.atomic.Value(usize) = .init(0);
+        var cfg: Cfg = .{
+            .transport = &f.transport,
+            .slow_target = tc.target,
+            .fail_seg0 = tc.fail0,
+            .finished_early = &finished_early,
+            .out_count = &out_count,
+        };
+        Hooks.current_out = &out_count;
+        const rp: C.ReadPlan = .{
+            .source = .of(0),
+            .columns = &.{.of(0)},
+            .window = .{ .segments = tc.segs, .bytes = tc.bytes, .jobs = 2 },
+        };
+        const st = [_]C.Step{
+            .{ .relation = .of(0), .inputs = &.{}, .schema = src.schema[0..1], .op = .{ .read = rp } },
+            .{ .relation = .of(0), .inputs = &.{}, .schema = src.schema[0..1], .op = .{ .limit = .{} } },
+        };
+        const ph = [_]C.Phase{.{ .arms = &.{.{ .read = .of(0), .steps = &.{} }}, .into = .of(1) }};
+        const att = [_]C.Attempt{.{
+            .steps = &st,
+            .phases = &ph,
+            .workers = 4,
+            .budget = .{ .peak = 16 << 20 },
+            .edges = &.{},
+        }};
+        const p_plan: C.Plan = .{ .bound = &bnd, .attempts = &att };
+        var run_state: C.Run = .{ .plan = &p_plan };
+        const sink: C.Sink = .{ .ctx = @constCast(&cfg), .mode = .staged, .write = sink_noop.write, .commit = sink_noop.commit, .abort = sink_noop.abort };
+        const host: drive.Host = .{
+            .allocator = t.allocator,
+            .transport = &cfg,
+            .open = Hooks.open,
+            .start = Hooks.start,
+        };
+        if (tc.fail0) {
+            try t.expectError(error.DamagedPage, drive.run(host, &run_state, sink));
+        } else {
+            try drive.run(host, &run_state, sink);
+            try t.expectEqual(total_rows, out_count.load(.monotonic));
+            if (tc.target > 0) try t.expect(finished_early.load(.monotonic) >= tc.target);
+        }
+    }
+}

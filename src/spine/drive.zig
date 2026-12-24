@@ -338,6 +338,7 @@ const RunningAttempt = struct {
             .arm_steps = spec.steps,
             .into = into,
             .encoded_end = ends.len > 1,
+            .bounded = !ends[ends.len - 1].can_run_ahead or reader.vtable.rest != null,
         };
         for (workers) |*w| w.arm = &shared;
         const pumps = if (reader.vtable.pump == null) 0 else a.window(spec.read).jobs;
@@ -762,6 +763,8 @@ const RunningArm = struct {
     into: c.StepId,
     /// The last phase put an encoder in front of the keeper.
     encoded_end: bool,
+    /// Whether workers stay within 2 * workers segments of the oldest open one.
+    bounded: bool = true,
 
     fn clockKind(arm: *const RunningArm, i: usize) ?c.Summary.Clock {
         if (i < arm.arm_steps.len) return kindOf(arm.attempt.steps[arm.arm_steps[i].index()].op);
@@ -778,20 +781,21 @@ const RunningArm = struct {
         };
     }
 
-    /// Take the next segment, or null if there is nothing left to do. What is finished early has to wait in memory for
-    /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker. And
+    /// Take the next segment, or null if there is nothing left to do. Where finished segments wait in memory for what
+    /// comes before them (`bounded`), nobody runs further ahead of the oldest open segment than two for each worker. And
     /// nobody begins what the reader thinks won't be needed before all it thinks will be is through.
     fn take(arm: *RunningArm, w: *Worker) ?usize {
         arm.lock.lockUncancelable(blocking.io);
         defer arm.lock.unlock(blocking.io);
         while (true) {
             if (!arm.needs(arm.next)) return null;
+            if (!arm.bounded and arm.reader.promising == null) break;
             var oldest = arm.next;
             for (arm.workers) |other| if (other.taken) |segment| {
                 oldest = @min(oldest, segment);
             };
             const early = if (arm.reader.promising) |mark| oldest < mark and mark <= arm.next else false;
-            if (!early and arm.next - oldest < 2 * arm.workers.len) break;
+            if (!early and (!arm.bounded or arm.next - oldest < 2 * arm.workers.len)) break;
             arm.moved.waitUncancelable(blocking.io, &arm.lock);
         }
         w.taken = arm.next;

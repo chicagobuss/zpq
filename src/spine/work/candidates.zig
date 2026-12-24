@@ -40,6 +40,7 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
 
 const Candidates = struct {
     const Reply = stage.Reply(@This());
+    pub const can_run_ahead = true;
     plan: c.GroupPlan,
     evaluator: c.Evaluator,
     lease: c.Lease,

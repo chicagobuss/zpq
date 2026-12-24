@@ -16,6 +16,7 @@ comptime {
 
 pub const Scalar = struct {
     const Reply = stage.Reply(@This());
+    pub const can_run_ahead = true;
 
     lease: c.Lease,
     workers: []Worker,

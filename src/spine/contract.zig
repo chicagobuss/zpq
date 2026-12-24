@@ -1424,6 +1424,9 @@ pub const RunningStep = struct {
     deinit: *const fn (*anyopaque) void,
     /// Where a step that still holds the filter counts the rows it kept. Empty if it does not count.
     seen: []Seen = &.{},
+    /// As keeper, permits later segments to finish arbitrarily far ahead of the oldest active one.
+    /// It needs no storage proportional to that gap. Assignment stays consecutive, increasing per worker.
+    can_run_ahead: bool = false,
 };
 /// One worker's state in one step.
 pub const StepWorker = struct {

@@ -81,6 +81,7 @@ fn residualTrue(col: C.Column, row: usize) error{ExpectedBooleanColumn}!bool {
 
 const BuildStore = struct {
     const Reply = stage.Reply(@This());
+    pub const can_run_ahead = true;
     alloc: Allocator,
     lease_bytes: usize,
     evaluator: C.Evaluator,

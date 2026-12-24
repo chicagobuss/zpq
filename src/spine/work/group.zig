@@ -299,6 +299,7 @@ const Brought = union(enum) {
 
 const Group = struct {
     const Reply = stage.Reply(@This());
+    pub const can_run_ahead = true;
     plan: c.GroupPlan,
     /// Where the groups come from if no rows do.
     finer: ?Finer,

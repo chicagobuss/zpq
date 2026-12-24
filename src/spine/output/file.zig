@@ -29,8 +29,15 @@ pub const Target = struct {
 
     fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *Target = @ptrCast(@alignCast(ctx));
-        try local_fs.writeAll(self.fd, bytes);
-        try self.writeback.advance(self.fd, bytes.len);
+        // What waits for the disk is memory that can't be taken back, and one row group may be more than a small machine
+        // has. So the disk gets its share before more is written.
+        var left = bytes;
+        while (left.len > 0) {
+            const now = left[0..@intCast(@min(left.len, self.writeback.room()))];
+            try local_fs.writeAll(self.fd, now);
+            try self.writeback.advance(self.fd, now.len);
+            left = left[now.len..];
+        }
     }
 
     fn reset(ctx: *anyopaque) anyerror!void {

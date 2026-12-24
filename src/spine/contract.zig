@@ -272,6 +272,66 @@ pub const Run = struct {
     stopped: ?Stopped = null,
     /// Set if it ended because a source could not be read.
     failed: ?struct { source: SourceId, at: Place } = null,
+    /// Measured numbers of the attempt that answered. Cleared at the start of each attempt.
+    summary: Summary = .{},
+    /// Clocks for `worker_ms` run only when this is set, once for the query.
+    timed: bool = false,
+};
+/// What one worker counted while it read. The driver sums these into `Run.summary`.
+/// Each row group is counted once, by the worker that got it. A group behind a LIMIT's stop is not counted.
+pub const Seen = struct {
+    scanned: u64 = 0,
+    matched: u64 = 0,
+    /// Row groups gone by without opening: footer, dictionary, or a join's keys. Includes `dict_pruned`.
+    groups_pruned: u64 = 0,
+    /// Row groups a dictionary ruled out before any of their rows were looked at.
+    dict_pruned: u64 = 0,
+    /// Row groups whose footer proves the whole WHERE.
+    groups_full: u64 = 0,
+};
+/// Numbers the new engine measured. A field that was not measured stays 0 here and is left out of the printed line.
+/// `copied` is where the writer reports copied bytes; `byte_copy` stays out of the line for now.
+pub const Summary = struct {
+    rows_in: u64 = 0,
+    rows_scanned: u64 = 0,
+    rows_matched: u64 = 0,
+    bytes_in: u64 = 0,
+    bytes_out: u64 = 0,
+    files_in: u64 = 0,
+    row_groups_in: u64 = 0,
+    row_groups_pruned: u64 = 0,
+    row_groups_full_match: u64 = 0,
+    dict_pruned: u64 = 0,
+    bloom_pruned: u64 = 0,
+    decode_ns: u64 = 0,
+    filter_ns: u64 = 0,
+    fold_ns: u64 = 0,
+    encode_ns: u64 = 0,
+    sink_ns: u64 = 0,
+    copied: u64 = 0,
+    /// Serializes clock adds on targets that have no 64-bit atomics.
+    clock_lock: std.atomic.Value(u8) = .init(0),
+
+    pub const Clock = enum { decode, filter, fold, encode, sink };
+
+    /// Add a time. Several workers may write at once, also on 32-bit targets.
+    pub fn addNs(s: *Summary, field: Clock, ns: u64) void {
+        const at = switch (field) {
+            .decode => &s.decode_ns,
+            .filter => &s.filter_ns,
+            .fold => &s.fold_ns,
+            .encode => &s.encode_ns,
+            .sink => &s.sink_ns,
+        };
+        if (@sizeOf(usize) >= 8) {
+            _ = @atomicRmw(u64, at, .Add, ns, .monotonic);
+            return;
+        }
+        // wasm32 has no 64-bit atomics, so the adds take turns.
+        while (s.clock_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {}
+        at.* +%= ns;
+        s.clock_lock.store(0, .release);
+    }
 };
 /// Where in a source a reader was when it failed, for the message and for
 /// nothing else, as far as that is known. All count from zero, whatever is
@@ -1112,6 +1172,9 @@ pub const Lent = struct {
     /// For each worker, room to say where a call of it failed. A reader writes there just before it returns the error,
     /// and never of a failure that nobody hears of. If `open` itself fails, it uses the first.
     failed: []?Place = &.{},
+    /// For each worker, room to count the rows it went on by and the rows the WHERE kept. Empty means nothing is
+    /// counted. Each worker owns its slot until the arm ends.
+    seen: []Seen = &.{},
 
     pub fn fail(lent: Lent, worker: usize, at: Place) void {
         if (worker < lent.failed.len) lent.failed[worker] = at;
@@ -1317,6 +1380,8 @@ pub const RunningStep = struct {
     worker: *const fn (*anyopaque, usize) StepWorker,
     seal: *const fn (*anyopaque) anyerror!Outcome,
     deinit: *const fn (*anyopaque) void,
+    /// Where a step that still holds the filter counts the rows it kept. Empty if it does not count.
+    seen: []Seen = &.{},
 };
 /// One worker's state in one step.
 pub const StepWorker = struct {

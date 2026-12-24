@@ -1124,6 +1124,54 @@ test "spine read: S3 comes back after each tile without a wanted row, and stops 
     try rejects.check(r, 8);
 }
 
+test "spine read: S3 counts the rows that it goes on by, and those that the filter keeps" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, url);
+    const evaluator = @import("local_tests.zig").AllButFirst.evaluator;
+    for ([_]enum { decoded, filtered, raw }{ .decoded, .filtered, .raw }) |how| for ([_]usize{ 1, 128 << 10 }) |bytes| {
+        errdefer std.debug.print("{t}, window of {d}\n", .{ how, bytes });
+        var p = plan(1);
+        p.window.bytes = bytes;
+        if (how == .raw) p.mode = .raw;
+        if (how == .filtered) p.filter = .{ .program = .of(0), .reads = &.{.of(0)}, .only = &.{}, .implied = false };
+        var seen: [2]C.Seen = @splat(.{});
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20, .rows = 64 };
+        const r = try read.open(&f.transport, lease, src, p, 2, &.{}, evaluator, .{ .seen = &seen });
+        defer r.deinit();
+        defer r.close();
+        var rows: usize = 0;
+        var kept: usize = 0;
+        var n: usize = 0;
+        while (try r.segment(1, n)) : (n += 1) while (try r.nextTile(1, .{})) |next| switch (next.offer) {
+            .tile => |tile| {
+                rows += tile.len;
+                if (how == .filtered) kept += tile.len - 1;
+            },
+            .frame => |frame| {
+                rows += @intCast(frame.rows);
+                kept += @intCast(frame.rows);
+            },
+        };
+        try t.expectEqual(4000, rows);
+        // A copy is one however small the window is.
+        try t.expectEqual(how != .decoded, kept > 0);
+        try t.expectEqual([2]C.Seen{ .{}, .{ .scanned = rows, .matched = kept } }, seen);
+    };
+}
+
+test "spine read: a summary counts the row groups on S3 that a footer or a dictionary decides" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f: Fixture = undefined;
+    try f.serve("ci/fixtures/parquet/skew_filter.parquet");
+    defer f.deinit();
+    try @import("filter_tests.zig").expectRowGroupsCounted(arena.allocator(), url, &f.transport);
+}
+
 test "spine read: a dictionary that rules a row group out costs S3 no request more" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

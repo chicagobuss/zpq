@@ -7,6 +7,17 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const passing = @import("../passing.zig").passing;
+
+fn kept(keep: []const u64, n: usize) u64 {
+    if (keep.len == 0) return n;
+    var total: u64 = 0;
+    for (keep, 0..) |word, i| {
+        const left = n - i * 64;
+        const bits = if (left >= 64) word else word & ((@as(u64, 1) << @intCast(left)) - 1);
+        total += @popCount(bits);
+    }
+    return total;
+}
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 
@@ -14,8 +25,17 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     const a = lease.allocator;
     const s = try a.create(Select);
     errdefer a.destroy(s);
-    s.* = .{ .plan = step.op.rows, .evaluator = evaluator, .lease = lease, .workers = try a.alloc(Select.Worker, workers) };
-    for (s.workers) |*w| w.* = .{ .shared = s, .scratch = .of(a, lease.bytes, workers) };
+    s.* = .{
+        .plan = step.op.rows,
+        .evaluator = evaluator,
+        .lease = lease,
+        .workers = try a.alloc(Select.Worker, workers),
+        .counted = try a.alloc(c.Seen, workers),
+    };
+    errdefer a.free(s.workers);
+    errdefer a.free(s.counted);
+    @memset(s.counted, .{});
+    for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n, .scratch = .of(a, lease.bytes, workers) };
     return stage.running(Select, s);
 }
 
@@ -25,9 +45,11 @@ const Select = struct {
     evaluator: c.Evaluator,
     lease: c.Lease,
     workers: []Worker,
+    counted: []c.Seen,
 
     pub const Worker = struct {
         shared: *Select,
+        n: usize,
         /// What the last result is made of. The next one takes its place.
         scratch: Scratch,
         /// The tile at hand, and how many of its rows are through.
@@ -45,11 +67,13 @@ const Select = struct {
             var n = w.input.len - w.done;
             while (true) {
                 w.scratch.clear();
-                const out = w.apply(try w.part(n)) catch |err| {
+                const some = try w.part(n);
+                const out = w.apply(some) catch |err| {
                     if (err == error.OutOfMemory or n <= 1) return err;
                     n /= 2;
                     continue;
                 };
+                w.count(some, out);
                 w.done += n;
                 return .{
                     .output = if (out) |rest| .{ .tile = rest } else null,
@@ -92,6 +116,15 @@ const Select = struct {
             return out;
         }
 
+        /// Count the WHERE matches of a part that succeeded. The reader already counted a tile it filtered itself.
+        fn count(w: *Worker, input: c.Tile, out: ?c.Tile) void {
+            const s = w.shared;
+            const filter = s.plan.filter orelse return;
+            if (input.passed_filter == filter) return;
+            const keep = if (out) |got| got.keep else return;
+            s.counted[w.n].matched += kept(keep, input.len);
+        }
+
         /// The reader has proven that all of an undecoded row group passes.
         pub fn frame(_: *Worker, input: c.Frame) !Reply {
             return .{ .output = .{ .frame = input } };
@@ -102,6 +135,7 @@ const Select = struct {
         const a = s.lease.allocator;
         for (s.workers) |*w| w.scratch.deinit();
         a.free(s.workers);
+        a.free(s.counted);
         a.destroy(s);
     }
 };

@@ -20,6 +20,20 @@ const memory = @import("../core/memory.zig");
 const blocking = @import("../core/blocking.zig");
 const stored = @import("stored.zig");
 
+fn monoNs() i64 {
+    if (builtin.os.tag == .windows) {
+        const ntdll = std.os.windows.ntdll;
+        var counter: i64 = undefined;
+        var frequency: i64 = undefined;
+        if (!ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
+        if (!ntdll.RtlQueryPerformanceFrequency(&frequency).toBool()) return 0;
+        return @intCast(@divTrunc(@as(i128, counter) * std.time.ns_per_s, frequency));
+    }
+    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
 /// What the driver is given: where memory comes from, how to open a source, and how to start a step.
 pub const Host = struct {
     allocator: std.mem.Allocator,
@@ -77,6 +91,15 @@ fn whereToBegin(plan: *const c.Plan, sink: c.Sink) usize {
     return if (again or plan.attempts[last].budget.peak == std.math.maxInt(usize)) 0 else last;
 }
 
+fn fillInputs(r: *c.Run) void {
+    for (r.plan.bound.sources) |source| {
+        r.summary.files_in += if (source.paths.len == 0) 1 else source.paths.len;
+        const facts = source.facts orelse continue;
+        if (facts.rows) |n| r.summary.rows_in += n;
+        if (facts.segments) |n| r.summary.row_groups_in += n;
+    }
+}
+
 fn pinned(sources: []const c.Source) bool {
     return for (sources) |source| {
         if (!source.canReplayPinned()) break false;
@@ -102,6 +125,8 @@ fn setback(reason: c.Reason) anyerror {
 fn attempt(host: Host, r: *c.Run, spec: *const c.Attempt, sink: c.Sink) !void {
     r.stopped = null;
     r.failed = null;
+    r.summary = .{};
+    fillInputs(r);
     shapes.forget();
     var budget: ledger.SharedBudget = .{ .limit = spec.budget.peak };
     budget.force(host.held);
@@ -215,11 +240,11 @@ const RunningAttempt = struct {
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
             const ends = if (encoder == null) both[1..] else both[0..];
             var phase: RunningPhase = .{ .output = if (last) a else null, .own = own };
-            for (spec.arms) |one| try a.arm(one, ends, &phase);
+            for (spec.arms) |one| try a.arm(one, spec.into, ends, &phase);
             // Memory can run out after the last row has come too, when a step puts all of them in order.
             const all = phase.enough.load(.monotonic) == std.math.maxInt(usize);
             if (spec.arms.len == 1 and all) a.through = a.segmentsOf(spec.arms[0].read, null);
-            try a.drain(keeper);
+            try a.drain(keeper, spec.into);
             if (own) |it| while (try it.nextFrame(it.step.ctx)) |frame| try phase.publish(.{ .frame = frame });
             switch (try keeper.seal(keeper.ctx)) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
@@ -236,6 +261,7 @@ const RunningAttempt = struct {
             a.release(done);
         }
         if (a.skip > 0) return error.SourceChanged; // or there would be as many rows as before
+        a.fillFooterCount();
     }
 
     fn worth(a: *const RunningAttempt, phase: c.Phase) usize {
@@ -267,7 +293,7 @@ const RunningAttempt = struct {
     }
 
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
-    fn arm(a: *RunningAttempt, spec: c.Arm, ends: []const c.RunningStep, phase: *RunningPhase) !void {
+    fn arm(a: *RunningAttempt, spec: c.Arm, into: c.StepId, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
         const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
@@ -281,7 +307,9 @@ const RunningAttempt = struct {
         }
         const places = try a.arena.alloc(?c.Place, a.workers);
         @memset(places, null);
-        const reader = a.open(spec, workers, phase.before, places) catch |err| {
+        const seen = try a.arena.alloc(c.Seen, a.workers);
+        @memset(seen, .{});
+        const reader = a.open(spec, workers, phase.before, places, seen) catch |err| {
             a.misread(spec.read, places[0]);
             return err;
         };
@@ -297,6 +325,11 @@ const RunningAttempt = struct {
             .workers = workers,
             .places = places,
             .busy = .init(workers.len),
+            .timed = a.query.timed,
+            .attempt = a.spec,
+            .arm_steps = spec.steps,
+            .into = into,
+            .encoded_end = ends.len > 1,
         };
         for (workers) |*w| w.arm = &shared;
         const pumps = if (reader.vtable.pump == null) 0 else a.window(spec.read).jobs;
@@ -310,7 +343,13 @@ const RunningAttempt = struct {
         // Threads take the tasks in order, so if only some can start, they are workers. If none can, this one works.
         if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{}, Task.run)) workers[0].run();
 
+        if (a.query.timed) for (workers) |w| {
+            a.query.summary.decode_ns += w.decode_ns;
+            a.query.summary.filter_ns += w.filter_ns;
+            a.query.summary.fold_ns += w.fold_ns;
+        };
         if (phase.unwritten) |err| return err;
+        a.takeSeen(spec, seen, steps);
         const failed = phase.failed.load(.monotonic);
         const enough = phase.enough.load(.monotonic);
         for (workers) |w| if (w.failure) |err| if (phase.before + w.at.? == failed) {
@@ -354,7 +393,8 @@ const RunningAttempt = struct {
 
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `again` asks for
     /// another round, which starts when every worker has ended this one.
-    fn drain(a: *RunningAttempt, keeper: c.RunningStep) !void {
+    fn drain(a: *RunningAttempt, keeper: c.RunningStep, into: c.StepId) !void {
+        const began = if (a.query.timed) monoNs() else 0;
         const shares = try a.arena.alloc(Share, a.workers);
         for (shares, 0..) |*share, n| share.* = .{ .worker = keeper.worker(keeper.ctx, n) };
         var again = true;
@@ -367,6 +407,10 @@ const RunningAttempt = struct {
                 .not_proven => |reason| return setback(reason),
             };
         }
+        if (a.query.timed) switch (a.spec.steps[into.index()].op) {
+            .group, .regroup => a.query.summary.addNs(.fold, @intCast(monoNs() - began)),
+            else => {},
+        };
     }
 
     fn start(a: *RunningAttempt, id: c.StepId) !c.RunningStep {
@@ -379,7 +423,7 @@ const RunningAttempt = struct {
     }
 
     /// An arm reads a source, or what an earlier phase sealed.
-    fn open(a: *RunningAttempt, spec: c.Arm, workers: []const Worker, before: u64, places: []?c.Place) !c.Reader {
+    fn open(a: *RunningAttempt, spec: c.Arm, workers: []const Worker, before: u64, places: []?c.Place, seen: []c.Seen) !c.Reader {
         const id = spec.read;
         const plan = switch (a.spec.steps[id.index()].op) {
             .read => |plan| plan,
@@ -409,7 +453,119 @@ const RunningAttempt = struct {
         const source = a.query.plan.bound.sources[plan.source.index()];
         var lent_ = try a.lent(spec, plan, workers, before);
         lent_.failed = places;
+        if (a.query.timed and a.countsRead(id, plan.source)) lent_.seen = seen;
         return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
+    }
+
+    /// Count this read unless a later arm of the attempt reads the same source again.
+    fn countsRead(a: *const RunningAttempt, id: c.StepId, source: c.SourceId) bool {
+        var past = false;
+        for (a.spec.phases) |phase| for (phase.arms) |one| {
+            if (one.read == id) {
+                past = true;
+                continue;
+            }
+            if (!past) continue;
+            const plan = switch (a.spec.steps[one.read.index()].op) {
+                .read => |plan| plan,
+                else => continue,
+            };
+            if (plan.source == source) return false;
+        };
+        return true;
+    }
+
+    fn takeSeen(a: *RunningAttempt, spec: c.Arm, seen: []const c.Seen, steps: []const c.RunningStep) void {
+        if (!a.query.timed) return;
+        const plan = switch (a.spec.steps[spec.read.index()].op) {
+            .read => |plan| plan,
+            else => return, // an internal product is not a logical input
+        };
+        if (!a.countsRead(spec.read, plan.source)) return;
+        var scanned: u64 = 0;
+        var matched: u64 = 0;
+        var pruned: u64 = 0;
+        var dict: u64 = 0;
+        var full: u64 = 0;
+        for (seen) |one| {
+            scanned += one.scanned;
+            matched += one.matched;
+            pruned += one.groups_pruned;
+            dict += one.dict_pruned;
+            full += one.groups_full;
+        }
+        a.query.summary.row_groups_pruned += pruned;
+        a.query.summary.dict_pruned += dict;
+        a.query.summary.row_groups_full_match += full;
+        // The first WHERE may sit on the read, on the first rows step, or on both.
+        // Select.count adds nothing for a tile the reader already filtered, so the
+        // two counts add. A later WHERE replaces that sum, including when it is zero.
+        for (spec.steps, steps[0..spec.steps.len]) |id, step| {
+            const rows = switch (a.spec.steps[id.index()].op) {
+                .rows => |rows| rows,
+                else => continue,
+            };
+            if (!a.whereStep(a.spec.steps[id.index()])) continue;
+            var one_matched: u64 = 0;
+            for (step.seen) |one| one_matched += one.matched;
+            if (plan.filter) |filter| if (rows.filter == filter.program) {
+                matched += one_matched;
+                continue;
+            };
+            matched = one_matched;
+        }
+        a.query.summary.rows_scanned += scanned;
+        // A WHERE is counted where it ran. A table read only for its keys adds nothing then.
+        // No WHERE: every row the reader went on by is kept. HAVING is not a WHERE.
+        if (a.armFilters(spec, plan)) {
+            a.query.summary.rows_matched += matched;
+        } else if (!a.queryHasWhere()) {
+            a.query.summary.rows_matched += scanned;
+        }
+    }
+
+    /// Whether this arm has a WHERE, on the read or on a later rows step. HAVING sits on a stored arm.
+    fn armFilters(a: *const RunningAttempt, spec: c.Arm, plan: c.ReadPlan) bool {
+        if (plan.filter != null) return true;
+        for (spec.steps) |id| if (a.whereStep(a.spec.steps[id.index()])) return true;
+        return false;
+    }
+
+    /// Whether the query has a WHERE. A keys-only read of the other table then adds nothing to `rows_matched`.
+    fn queryHasWhere(a: *const RunningAttempt) bool {
+        for (a.spec.steps) |step| switch (step.op) {
+            .read => |plan| if (plan.filter != null) return true,
+            else => if (a.whereStep(step)) return true,
+        };
+        return false;
+    }
+
+    /// `count(*)` from the footers reads no columns. Until the reader counts those rows, take them from `rows_in`.
+    fn fillFooterCount(a: *RunningAttempt) void {
+        if (!a.query.timed or a.query.summary.rows_scanned != 0 or a.queryHasWhere()) return;
+        var reads: usize = 0;
+        for (a.spec.steps) |step| switch (step.op) {
+            .limit => |limit| if (limit.limit != null or limit.offset != 0) return,
+            .read => |plan| {
+                reads += 1;
+                if (plan.columns.len != 0 or plan.filter != null or plan.first_rows != null) return;
+            },
+            else => {},
+        };
+        if (reads == 0 or a.query.summary.rows_in == 0) return;
+        a.query.summary.rows_scanned = a.query.summary.rows_in;
+        a.query.summary.rows_matched = a.query.summary.rows_in;
+    }
+
+    /// A rows step whose filter is a WHERE. HAVING's input is a group.
+    fn whereStep(a: *const RunningAttempt, step: c.Step) bool {
+        const rows = switch (step.op) {
+            .rows => |rows| rows,
+            else => return false,
+        };
+        if (rows.filter == null) return false;
+        const input = a.query.plan.bound.relations[step.relation.index()].inputs[0];
+        return a.query.plan.bound.relations[input.index()].does != .group;
     }
 
     /// For each worker what its own steps ask with, for the tests that the read can make in their place.
@@ -569,6 +725,27 @@ const RunningArm = struct {
     helpless: ?anyerror = null,
     /// The same, for all to see.
     stopped: std.atomic.Value(bool) = .init(false),
+    timed: bool = false,
+    attempt: *const c.Attempt,
+    arm_steps: []const c.StepId,
+    into: c.StepId,
+    /// The last phase put an encoder in front of the keeper.
+    encoded_end: bool,
+
+    fn clockKind(arm: *const RunningArm, i: usize) ?c.Summary.Clock {
+        if (i < arm.arm_steps.len) return kindOf(arm.attempt.steps[arm.arm_steps[i].index()].op);
+        const end = i - arm.arm_steps.len;
+        if (arm.encoded_end and end == 0) return .encode;
+        return kindOf(arm.attempt.steps[arm.into.index()].op);
+    }
+
+    fn kindOf(op: c.Step.Op) ?c.Summary.Clock {
+        return switch (op) {
+            .rows => .filter,
+            .group, .regroup => .fold,
+            else => null,
+        };
+    }
 
     /// Take the next segment, or null if there is nothing left to do. What is finished early has to wait in memory for
     /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker. And
@@ -636,6 +813,21 @@ const Worker = struct {
     failure: ?anyerror = null,
     /// Where the reader failed, if it was the reader.
     place: ?c.Place = null,
+    /// This worker's times. Summed into the summary after every worker has joined.
+    decode_ns: u64 = 0,
+    filter_ns: u64 = 0,
+    fold_ns: u64 = 0,
+
+    fn addClock(w: *Worker, i: usize, began: i64) void {
+        if (!w.arm.timed) return;
+        const kind = w.arm.clockKind(i) orelse return;
+        const ns: u64 = @intCast(monoNs() - began);
+        switch (kind) {
+            .filter => w.filter_ns += ns,
+            .fold => w.fold_ns += ns,
+            else => {},
+        }
+    }
 
     fn run(w: *Worker) void {
         const arm = w.arm;
@@ -668,13 +860,22 @@ const Worker = struct {
         const arm = w.arm;
         const segment = arm.take(w) orelse return false;
         w.at = segment;
+        const opened = if (arm.timed) monoNs() else 0;
         if (!try arm.reader.segment(w.n, segment)) {
+            if (arm.timed) w.decode_ns += @intCast(monoNs() - opened);
             _ = arm.count.fetchMin(segment, .monotonic);
             return false;
         }
+        if (arm.timed) w.decode_ns += @intCast(monoNs() - opened);
         const n = arm.phase.before + segment;
         var stop = false;
-        while (try arm.reader.nextTile(w.n, .{ .stop = stop })) |came| {
+        while (true) {
+            const began = if (arm.timed) monoNs() else 0;
+            const came = try arm.reader.nextTile(w.n, .{ .stop = stop }) orelse {
+                if (arm.timed) w.decode_ns += @intCast(monoNs() - began);
+                break;
+            };
+            if (arm.timed) w.decode_ns += @intCast(monoNs() - began);
             switch (came) {
                 .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
                 .passed => {},
@@ -683,7 +884,12 @@ const Worker = struct {
         }
         if (stop) return false;
         const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
-        for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
+        for (w.states, 0..) |state, i| {
+            const began = if (arm.timed) monoNs() else 0;
+            const reply = try state.endSegment(state.ctx, n, rest);
+            w.addClock(i, began);
+            try w.follow(i, reply);
+        }
         return true;
     }
 
@@ -721,10 +927,13 @@ const Worker = struct {
         }
         if (i == w.states.len) return w.arm.phase.publish(offer);
         const state = w.states[i];
-        try w.follow(i, try switch (offer) {
+        const began = if (w.arm.timed) monoNs() else 0;
+        const reply = try switch (offer) {
             .tile => |tile| state.tile(state.ctx, tile),
             .frame => |frame| state.frame(state.ctx, frame),
-        });
+        };
+        w.addClock(i, began);
+        try w.follow(i, reply);
     }
 
     fn follow(w: *Worker, i: usize, first: c.Reply) anyerror!void {
@@ -740,7 +949,9 @@ const Worker = struct {
                 .more => if (w.hasEnough()) return,
                 .not_proven => |reason| return setback(reason),
             }
+            const began = if (w.arm.timed) monoNs() else 0;
             reply = try w.states[i].more(w.states[i].ctx);
+            w.addClock(i, began);
         }
     }
 

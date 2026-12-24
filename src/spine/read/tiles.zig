@@ -33,8 +33,29 @@ const least = 4 << 10;
 /// A row group's bytes: all that are wanted, or the pages as they are read.
 pub const From = union(enum) { parts: parquet.Parts, feeds: *Feeds };
 
-/// What a reader hands out, and how many rows it has gone on by.
-pub const Step = struct { next: C.Next, rows: usize };
+/// What a reader hands out.
+pub const Step = struct {
+    next: C.Next,
+    /// How many rows the reader goes on by.
+    rows: usize,
+    /// How many of them ReadPlan.filter keeps, before any of ReadPlan.tests. Of a frame that is all. A tile without
+    /// `passed_filter` has none: the filter is still to come, and its step counts.
+    matched: usize = 0,
+    /// A dictionary rules out the whole row group. Then none of its rows counts as scanned.
+    ruled_out: bool = false,
+
+    /// Worker `id` hands this out, or passes over it. Rows that had to be read again are only counted here, so once.
+    pub fn count(step: Step, lent: C.Lent, id: usize) void {
+        if (id >= lent.seen.len) return;
+        if (step.ruled_out) {
+            lent.seen[id].groups_pruned += 1;
+            lent.seen[id].dict_pruned += 1;
+            return;
+        }
+        lent.seen[id].scanned += step.rows;
+        lent.seen[id].matched += step.matched;
+    }
+};
 
 pub const Tiles = struct {
     a: A,
@@ -67,6 +88,8 @@ pub const Tiles = struct {
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
     /// Rows still to come that no cut leaves anything of.
     out: []const page_index.Range = &.{},
+    /// How many rows of the last tile the plan's filter kept, before any test.
+    matched: usize = 0,
 
     pub fn init(
         lease: C.Lease,
@@ -153,7 +176,7 @@ pub const Tiles = struct {
             if (t.at != from and !try t.open(scratch, g, file, plan, from, cuts)) {
                 t.drop();
                 counts.add(.ruled_out_by_dictionary);
-                return .{ .next = .passed, .rows = g.segment.rows - from };
+                return .{ .next = .passed, .rows = g.segment.rows - from, .ruled_out = from == 0 };
             }
             while (t.out.len > 0 and t.out[0].to <= from) t.out = t.out[1..];
             const wanted = if (t.out.len > 0) t.out[0].from else g.segment.rows;
@@ -178,7 +201,7 @@ pub const Tiles = struct {
             };
             // The rows that failed may turn out not to be wanted. What follows them is as good as any.
             t.rows = @min(t.most, 2 * t.rows);
-            return .{ .next = if (out) |one| .{ .offer = .{ .tile = one } } else .passed, .rows = n };
+            return .{ .next = if (out) |one| .{ .offer = .{ .tile = one } } else .passed, .rows = n, .matched = t.matched };
         }
     }
 
@@ -258,6 +281,7 @@ pub const Tiles = struct {
             out.keep = keep;
             out.passed_filter = filter.program;
         };
+        t.matched = if (out.passed_filter == null) 0 else kept(out.keep, n);
         var turn: usize = 1;
         for (t.tests) |i| {
             if (!any) break;
@@ -476,6 +500,13 @@ pub const Tiles = struct {
         };
     }
 };
+
+/// How many of the first `n` lanes are kept. The bits after them mean nothing.
+fn kept(keep: []const u64, n: usize) usize {
+    if (keep.len == 0) return n;
+    const rest = if (n % 64 > 0) keep[n / 64] & ((@as(u64, 1) << @intCast(n % 64)) - 1) else 0;
+    return ones(keep[0 .. n / 64]) + @popCount(rest);
+}
 
 fn ones(bits: []const u64) usize {
     var n: usize = 0;

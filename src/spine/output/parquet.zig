@@ -51,6 +51,21 @@ pub const Layout = struct {
 };
 pub const Cuts = typed.Cuts;
 const magic: [4]u8 = .{ 'P', 'A', 'R', '1' };
+
+fn monoNs() i64 {
+    if (@import("builtin").os.tag == .windows) {
+        const ntdll = std.os.windows.ntdll;
+        var counter: i64 = undefined;
+        var frequency: i64 = undefined;
+        if (!ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
+        if (!ntdll.RtlQueryPerformanceFrequency(&frequency).toBool()) return 0;
+        return @intCast(@divTrunc(@as(i128, counter) * std.time.ns_per_s, frequency));
+    }
+    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 /// Where Parquet bytes are written. Providing `reset` makes the sink `.staged` (retryable after a
@@ -195,6 +210,14 @@ pub const ParquetSink = struct {
     chunks_recompressed: usize = 0,
     /// Count of tile row groups encoded.
     tile_rgs_encoded: usize = 0,
+    /// Clocks and the codec run only when a summary was asked for.
+    timed: bool = false,
+    /// First output byte of this attempt, or 0 if none has gone out.
+    output_started_ns: i64 = 0,
+    encode_ns: u64 = 0,
+    sink_ns: u64 = 0,
+    codec_seen: ?schema.CompressionCodec = null,
+    codec_mixed: bool = false,
     /// Byte-copy accounting (copied/kernel/pad bytes) for future summary reporting.
     byte_copy: ByteCopyStats = .{},
     /// Written Bloom filter accounting for summary reporting.
@@ -266,6 +289,8 @@ pub const ParquetSink = struct {
 
     fn emitBytes(self: *ParquetSink, bytes: []const u8) !void {
         if (bytes.len == 0) return;
+        self.stampOutput();
+        const began = if (self.timed) monoNs() else 0;
         self.dirty = true;
         if (self.ext_target) |t| {
             try t.write(t.ctx, bytes);
@@ -273,6 +298,29 @@ pub const ParquetSink = struct {
             try self.mem_buf.appendSlice(self.fallback_alloc.?, bytes);
         }
         self.bytes_written += bytes.len;
+        if (self.timed) self.sink_ns += @intCast(monoNs() - began);
+    }
+
+    fn stampOutput(self: *ParquetSink) void {
+        if (self.timed and self.output_started_ns == 0) self.output_started_ns = monoNs();
+    }
+
+    fn noteCodec(self: *ParquetSink, codec: schema.CompressionCodec) void {
+        if (self.codec_mixed) return;
+        if (self.codec_seen) |seen| {
+            if (seen != codec) self.codec_mixed = true;
+        } else self.codec_seen = codec;
+    }
+
+    /// The codec of every written chunk. An empty file still has the writer's codec.
+    fn settleCodec(self: *ParquetSink) void {
+        self.codec_seen = null;
+        self.codec_mixed = false;
+        for (self.row_groups.items) |rg| for (rg.columns.items) |chunk| {
+            const md = chunk.meta_data orelse continue;
+            self.noteCodec(md.codec);
+        };
+        if (self.codec_seen == null and !self.codec_mixed) self.codec_seen = self.options.codec orelse .SNAPPY;
     }
 
     fn resetTarget(self: *ParquetSink) !void {
@@ -362,6 +410,11 @@ pub const ParquetSink = struct {
         self.committed = &.{};
         self.type_ordered = true;
         self.writer = .nobody;
+        self.output_started_ns = 0;
+        self.encode_ns = 0;
+        self.sink_ns = 0;
+        self.codec_seen = null;
+        self.codec_mixed = false;
 
         // Checked truncate+rewind before any write; failure stops publication. No external output here.
         try self.resetTarget();
@@ -370,14 +423,14 @@ pub const ParquetSink = struct {
 
     /// One worker writes row after row just as well.
     fn keepFn(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!?C.OutputKeeper {
-        const self: *const ParquetSink = @ptrCast(@alignCast(ctx));
+        const self: *ParquetSink = @ptrCast(@alignCast(@constCast(ctx)));
         if (workers == 1) return null;
         return try keeper.start(.{
             .out_schema = self.out_schema,
             .elements = self.out_elems.?,
             .leaves = self.leaves,
             .options = self.settled(),
-        }, lease, workers);
+        }, lease, workers, self.timed, if (self.timed) &self.encode_ns else null);
     }
 
     fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {
@@ -507,6 +560,7 @@ pub const ParquetSink = struct {
     }
 
     fn encodeRows(self: *ParquetSink, collected: *typed.Rows) !void {
+        const began = if (self.timed) monoNs() else 0;
         const a = self.alloc();
         const its = try self.file();
         const n = collected.len;
@@ -523,6 +577,7 @@ pub const ParquetSink = struct {
                 collected.done(i);
             }
         }
+        if (self.timed) self.encode_ns += @intCast(monoNs() - began);
         try self.placeBuilt(n, encoded);
     }
 
@@ -619,6 +674,11 @@ pub const ParquetSink = struct {
         self.byte_copy = .{};
         self.bloom_stats = .{};
         self.committed = &.{};
+        self.output_started_ns = 0;
+        self.encode_ns = 0;
+        self.sink_ns = 0;
+        self.codec_seen = null;
+        self.codec_mixed = false;
         if (had_output) self.needs_reset = true;
     }
 
@@ -663,6 +723,7 @@ pub const ParquetSink = struct {
         try self.emitBytes(tw.bytes());
         try self.emitBytes(&len_le);
         try self.emitBytes(&magic);
+        self.settleCodec();
 
         if (self.ext_target == null) {
             self.committed = self.mem_buf.items;
@@ -701,10 +762,13 @@ pub const SinkOut = struct {
     pub fn copyRange(self: *SinkOut, fd: ?std.posix.fd_t, offset: u64, data: []const u8) !usize {
         var taken: usize = 0;
         if (fd) |f| if (self.sink.ext_target) |t| if (t.copy_range) |copy_fn| {
+            self.sink.stampOutput();
+            const began = if (self.sink.timed) monoNs() else 0;
             self.sink.dirty = true;
             taken = try copy_fn(t.ctx, f, offset, data.len, self.stamp);
             std.debug.assert(taken <= data.len);
             self.sink.bytes_written += taken;
+            if (self.sink.timed) self.sink.sink_ns += @intCast(monoNs() - began);
         };
         if (taken < data.len) try self.sink.emitBytes(data[taken..]);
         return taken;

@@ -15,6 +15,7 @@ const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const read = @import("read.zig");
+const snapshot = @import("read/snapshot.zig");
 const work = @import("work.zig");
 const explain = @import("explain.zig");
 
@@ -407,7 +408,12 @@ pub const Query = struct {
 
     /// Run it, and say which of the plan's attempts gave the answer.
     pub fn run(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink) !usize {
-        var state: c.Run = .{ .plan = &q.plan };
+        return (try q.runInto(allocator, sink, false)).attempt;
+    }
+
+    /// The same, and the measured summary of the attempt that answered. `timed` is decided once for the query.
+    pub fn runInto(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink, timed: bool) !c.Run {
+        var state: c.Run = .{ .plan = &q.plan, .timed = timed };
         const host: drive.Host = .{
             .allocator = allocator,
             .held = q.keeps(),
@@ -429,7 +435,18 @@ pub const Query = struct {
             if (err == error.SubqueryRows) Diag.refuse(q.programs.diag, "a subquery used as a value gives more than one row", .{});
             return err;
         };
-        return state.attempt;
+        fillBytes(q, &state);
+        return state;
+    }
+
+    /// File sizes known from describe, before the run. A source describe did not open stays 0.
+    fn fillBytes(q: *const Query, state: *c.Run) void {
+        var n: u64 = 0;
+        for (q.bound.sources) |source| {
+            const snap = snapshot.all(source) orelse continue;
+            for (snap.files) |file| n += file.len;
+        }
+        state.summary.bytes_in = n;
     }
 
     /// Whether a step holds whole row groups of a remote file, to copy them as they are.
@@ -456,3 +473,118 @@ pub const Query = struct {
         } };
     }
 };
+
+test "summary: matched <= scanned <= rows_in, and the same counts at 1, 3 and 8 workers" {
+    const t = std.testing;
+    const a = t.allocator;
+    const path = "packaging/fixtures/tiny.parquet";
+    const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id < 5", .{path});
+    defer a.free(sql);
+    const all = try std.fmt.allocPrint(a, "SELECT id FROM '{s}'", .{path});
+    defer a.free(all);
+    const limited = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id < 5 LIMIT 1", .{path});
+    defer a.free(limited);
+    const joined = try std.fmt.allocPrint(a, "SELECT a.id FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.id < 2", .{ path, path });
+    defer a.free(joined);
+    const having = try std.fmt.allocPrint(a, "SELECT \"group\", count(*) AS n FROM '{s}' GROUP BY \"group\" HAVING count(*) > 1", .{path});
+    defer a.free(having);
+    const footer = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{path});
+    defer a.free(footer);
+
+    var first: ?c.Summary = null;
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const got = try counted(a, sql, workers);
+        try t.expect(got.rows_matched <= got.rows_scanned);
+        try t.expect(got.rows_scanned <= got.rows_in);
+        try t.expect(got.rows_in > 0);
+        try t.expect(got.bytes_in > 0);
+        try t.expectEqual(@as(u64, 1), got.files_in);
+        if (first) |want| {
+            try t.expectEqual(want.rows_in, got.rows_in);
+            try t.expectEqual(want.rows_scanned, got.rows_scanned);
+            try t.expectEqual(want.rows_matched, got.rows_matched);
+        } else first = got;
+
+        const every = try counted(a, all, workers);
+        try t.expectEqual(every.rows_scanned, every.rows_matched);
+        try t.expect(every.rows_matched <= every.rows_in);
+
+        const cut = try counted(a, limited, workers);
+        try t.expect(cut.rows_matched <= cut.rows_scanned);
+        try t.expect(cut.rows_scanned <= cut.rows_in);
+
+        const join = try counted(a, joined, workers);
+        try t.expectEqual(@as(u64, 1), join.rows_matched);
+        try t.expect(join.rows_matched <= join.rows_scanned);
+        try t.expect(join.rows_scanned <= join.rows_in);
+
+        const grouped = try counted(a, having, workers);
+        try t.expectEqual(grouped.rows_scanned, grouped.rows_matched);
+
+        const only = try counted(a, footer, workers);
+        try t.expectEqual(only.rows_in, only.rows_scanned);
+        try t.expectEqual(only.rows_scanned, only.rows_matched);
+    }
+}
+
+fn counted(a: std.mem.Allocator, sql: []const u8, workers: usize) !c.Summary {
+    return countedScan(a, sql, workers, false);
+}
+
+fn countedScan(a: std.mem.Allocator, sql: []const u8, workers: usize, scan_all: bool) !c.Summary {
+    var q: Query = undefined;
+    try q.init(a, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }, null, null);
+    defer q.deinit();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    defer aw.deinit();
+    var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+    return (try q.runInto(a, sink.sink(), true)).summary;
+}
+
+test "summary: two WHEREs on one arm count the outer one once" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [10]i64 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const fields = [_]c.Field{.{ .name = "id", .meaning = .int64 }};
+    const ps = try parquet.ParquetSink.init(a, &fields, null);
+    defer ps.deinit();
+    const out = ps.sink();
+    try out.write(out.ctx, .{ .tile = .{ .len = ids.len, .columns = &.{.{ .data = .{ .int = &ids } }} } });
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ids.parquet", .data = ps.committed });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "ids.parquet", a);
+    defer a.free(path);
+
+    const kept = try std.fmt.allocPrint(a, "SELECT id FROM (SELECT id FROM '{s}' WHERE 1 // (id + 1) < 9) s WHERE id >= 0", .{path});
+    defer a.free(kept);
+    const none = try std.fmt.allocPrint(a, "SELECT id FROM (SELECT id FROM '{s}' WHERE 1 // (id + 1) < 9) s WHERE id = 999999", .{path});
+    defer a.free(none);
+
+    for ([_]usize{ 1, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+        const all = try countedScan(a, kept, workers, scan_all);
+        try t.expectEqual(@as(u64, 10), all.rows_scanned);
+        try t.expectEqual(@as(u64, 10), all.rows_matched);
+        const empty = try countedScan(a, none, workers, scan_all);
+        try t.expectEqual(@as(u64, 10), empty.rows_scanned);
+        try t.expectEqual(@as(u64, 0), empty.rows_matched);
+    };
+}
+
+test "summary: a CSV WHERE is counted by the rows step" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ids.csv", .data = "id\n0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n" });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "ids.csv", a);
+    defer a.free(path);
+    const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE id >= 5", .{path});
+    defer a.free(sql);
+    for ([_]bool{ false, true }) |scan_all| {
+        const got = try countedScan(a, sql, 1, scan_all);
+        try t.expectEqual(@as(u64, 10), got.rows_scanned);
+        try t.expectEqual(@as(u64, 5), got.rows_matched);
+    }
+}

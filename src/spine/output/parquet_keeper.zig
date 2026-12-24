@@ -24,6 +24,20 @@ const Allocator = std.mem.Allocator;
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
+fn monoNs() i64 {
+    if (@import("builtin").os.tag == .windows) {
+        const ntdll = std.os.windows.ntdll;
+        var counter: i64 = undefined;
+        var frequency: i64 = undefined;
+        if (!ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
+        if (!ntdll.RtlQueryPerformanceFrequency(&frequency).toBool()) return 0;
+        return @intCast(@divTrunc(@as(i128, counter) * std.time.ns_per_s, frequency));
+    }
+    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ts);
+    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
+}
+
 /// A row group whose columns are encoded, on its way to the sink.
 pub const Encoded = struct {
     pub const format = "zpq-encoded-row-group";
@@ -43,13 +57,13 @@ pub const Encoded = struct {
     }
 };
 
-pub fn start(file: typed.File, lease: C.Lease, workers: usize) !C.OutputKeeper {
+pub fn start(file: typed.File, lease: C.Lease, workers: usize, timed: bool, encode_ns: ?*u64) !C.OutputKeeper {
     const a = lease.allocator;
     const store = try a.create(Store);
     errdefer a.destroy(store);
     const all = try a.alloc(Store.Worker, workers);
     for (all) |*w| w.* = .{ .store = store, .scratch = .of(a, lease.bytes, workers) };
-    store.* = .{ .a = a, .file = file, .workers = all };
+    store.* = .{ .a = a, .file = file, .workers = all, .timed = timed, .encode_into = encode_ns };
     return .{ .step = stage.running(Store, store), .nextFrame = Store.nextFrame, .wait = Store.wait, .wake = Store.wake };
 }
 
@@ -162,6 +176,9 @@ const Store = struct {
     a: Allocator,
     file: typed.File,
     workers: []Worker,
+    timed: bool = false,
+    /// Where the summed encode time goes when the keeper is sealed. Null if clocks are off.
+    encode_into: ?*u64 = null,
 
     /// For all that follows, and for `Piece.users`.
     lock: std.Io.Mutex = .init,
@@ -211,6 +228,8 @@ const Store = struct {
         hands: enum { nothing, group, frame } = .nothing,
         /// It has begun a segment that hasn't ended.
         inside: bool = false,
+        /// This worker's encode time. Summed when the keeper is sealed.
+        encode_ns: u64 = 0,
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             const s = w.store;
@@ -281,11 +300,13 @@ const Store = struct {
         /// What goes wrong is for the worker to say that has the row group.
         fn recode(w: *Worker, run: Run) void {
             const s = w.store;
+            const began = if (s.timed) monoNs() else 0;
             const failure: ?anyerror = failure: {
                 defer w.scratch.clear();
                 run.of.row_group.recode(run.n, w.scratch.allocator()) catch |err| break :failure err;
                 break :failure null;
             };
+            if (s.timed) w.encode_ns += @intCast(monoNs() - began);
             s.lock.lockUncancelable(futex_io);
             defer s.unlock();
             const lent = run.of;
@@ -391,6 +412,7 @@ const Store = struct {
         fn encode(w: *Worker, job: Column) !void {
             const s = w.store;
             const g = job.group;
+            const began = if (s.timed) monoNs() else 0;
             const failure: ?anyerror = failure: {
                 defer w.scratch.clear();
                 const sa = w.scratch.allocator();
@@ -399,6 +421,7 @@ const Store = struct {
                     if (err == error.OutOfMemory) return err else break :failure err;
                 break :failure null;
             };
+            if (s.timed) w.encode_ns += @intCast(monoNs() - began);
             // With the last column its rows are no longer needed. Giving back memory can take long, so nobody waits for it.
             var parts: std.ArrayList(typed.Part) = .empty;
             defer parts.deinit(s.a);
@@ -607,6 +630,11 @@ const Store = struct {
 
     pub fn seal(s: *Store) !C.Outcome {
         std.debug.assert(s.front == s.groups.items.len and s.open == null);
+        if (s.encode_into) |into| {
+            var ns: u64 = 0;
+            for (s.workers) |w| ns += w.encode_ns;
+            into.* += ns;
+        }
         return .streamed;
     }
 

@@ -89,7 +89,7 @@ Every response is one JSON object. Durations are whole milliseconds; `pool`, `wa
 | `ok` | `true`. |
 | `files_in`, `rows_in`, `bytes_in` | Inputs read, their rows, and the bytes fetched or mapped. |
 | `rows_scanned`, `rows_matched` | Rows in the row groups read (not pruned), and of those the rows the filter kept, which the aggregates fold. |
-| `row_groups_in`, `row_groups_pruned`, `row_groups_full_match`, `cols_stat_pruned` | Row groups seen, skipped by statistics, known to match the filter whole; columns answered from statistics. |
+| `row_groups_in`, `row_groups_pruned`, `row_groups_full_match`, `cols_stat_pruned` | Row groups seen, skipped by statistics, known to match the filter whole; columns answered from statistics. A group the query never reached, because a LIMIT or a top-N cut stopped the read, is not counted as pruned. |
 | `agg` | The answer: an object of alias → value, or with `group_by` an array of such objects, one per group. |
 | `total_ms` | Time inside the handler. |
 | `wall_ms` | Wall-clock phases in ms: `open`, `parse`, `scan`, `footer`. |

@@ -57,6 +57,14 @@ pub const Segment = struct {
     }
 };
 
+/// Worker `id` gets a row group of which its footer says this: `none` if the cuts leave none of its rows, and `every`
+/// if all of them pass the WHERE.
+pub fn count(footer_says: Verdict, lent: C.Lent, id: usize) void {
+    if (id >= lent.seen.len) return;
+    lent.seen[id].groups_pruned += @intFromBool(footer_says == .none);
+    lent.seen[id].groups_full += @intFromBool(footer_says == .every);
+}
+
 /// Which of `len` lanes the cuts keep; empty for all. Keys the plan waited for (a second read's candidates) are applied
 /// here, since no filter after the reader knows them. Any other cut repeats a predicate evaluated later.
 pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cuts: []const C.Cut) ![]const u64 {

@@ -111,6 +111,7 @@ const Case = struct {
             try t.expect(step.rows > 0 and step.rows <= most);
             const first = row;
             row += step.rows;
+            try t.expectEqual(std.mem.count(bool, f.keep[first..row], &.{true}), step.matched);
             const tile = if (step.next == .offer) step.next.offer.tile else {
                 try t.expect(std.mem.indexOfScalar(bool, f.keep[first..row], true) == null);
                 continue;
@@ -397,6 +398,43 @@ test "spine read: a dictionary without a wanted value spares its row group, and 
     };
 }
 
+/// What a summary says of the row groups in ci/fixtures/parquet/skew_filter.parquet, read from `path`.
+pub fn expectRowGroupsCounted(a: std.mem.Allocator, path: []const u8, transport: ?*read.Transport) !void {
+    // By footer, by dictionary, whole in the filter, and the rows of what is left. Null for as many as a tile has.
+    const Said = struct { []const u8, usize, usize, usize, ?usize };
+    for ([_]Said{
+        .{ "", 0, 0, 0, 24 * 1500 },
+        .{ "WHERE k = 3", 0, 0, 0, 24 * 1500 },
+        .{ "WHERE k >= 0", 0, 0, 24, 24 * 1500 },
+        .{ "WHERE k = -5", 24, 0, 0, 0 },
+        .{ "WHERE k > 1099139536872", 21, 0, 0, 3 * 1500 },
+        .{ "WHERE k = 553607021793", 0, 23, 0, 1500 },
+        // What comes after the row group in which the read ends doesn't count.
+        .{ "WHERE k > 1099139536872 LIMIT 1", 3, 0, 0, null },
+        .{ "WHERE k >= 0 LIMIT 1", 0, 0, 1, null },
+    }) |case| for ([_]usize{ 1, 8 }) |workers| {
+        if (case[4] == null and workers > 1) continue; // others may be further by then
+        const sql = try std.fmt.allocPrint(a, "SELECT k FROM '{s}' {s}", .{ path, case[0] });
+        errdefer std.debug.print("{s}, {d} workers\n", .{ sql, workers });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, transport, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        const got = (try q.runInto(t.allocator, sink.sink(), true)).summary;
+        try t.expectEqual([_]u64{ case[1] + case[2], case[2], case[3], case[4] orelse got.rows_scanned }, [_]u64{
+            got.row_groups_pruned, got.dict_pruned, got.row_groups_full_match, got.rows_scanned,
+        });
+        if (case[4] != null) try t.expectEqual(std.mem.countScalar(u8, out.written(), '\n'), got.rows_matched);
+    };
+}
+
+test "spine read: a summary counts the row groups that a footer or a dictionary decides" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try expectRowGroupsCounted(arena.allocator(), "ci/fixtures/parquet/skew_filter.parquet", null);
+}
+
 test "spine read: a dictionary doesn't speak for NULLs, nor for values in plain pages" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -616,6 +654,8 @@ test "spine read: rows whose keys a join has no partner for are left out, and wh
                 scratch.clear();
                 const step = try tiles.offer(&scratch, x.group, from, x.plan, row, &.{});
                 defer row += step.rows;
+                // What the tests leave out is still a row that the filter kept.
+                try t.expectEqual(std.mem.count(bool, keep[row..][0..step.rows], &.{true}), step.matched);
                 const tile = if (step.next == .offer) step.next.offer.tile else {
                     try t.expect(std.mem.indexOfScalar(bool, wanted[row..][0..step.rows], true) == null);
                     continue;

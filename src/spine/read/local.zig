@@ -8,7 +8,8 @@ const P = @import("parquet.zig");
 const csv = @import("csv.zig");
 const Batch = csv.Batch;
 const Diag = @import("../../core/diag.zig").Diag;
-const Segment = @import("cuts.zig").Segment;
+const segments = @import("cuts.zig");
+const Segment = segments.Segment;
 const tiles = @import("tiles.zig");
 const snapshot = @import("snapshot.zig");
 const counts = @import("counts.zig");
@@ -177,11 +178,11 @@ const Local = struct {
     fn segment(ctx: *anyopaque, id: usize, n: usize) !bool {
         const r = get(ctx);
         P.forgetPlace();
-        return r.enter(&r.workers[id], n) catch |err| r.note(id, err);
+        return r.enter(id, n) catch |err| r.note(id, err);
     }
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
         const r = get(ctx);
-        return r.goOn(&r.workers[id], fb) catch |err| r.note(id, err);
+        return r.goOn(id, fb) catch |err| r.note(id, err);
     }
     /// Worker `id` failed in the piece that it is in.
     fn note(r: *Local, id: usize, err: anyerror) anyerror {
@@ -193,7 +194,8 @@ const Local = struct {
         } else P.placeOf(err, file, p.at));
         return err;
     }
-    fn enter(r: *Local, w: *Worker, n: usize) !bool {
+    fn enter(r: *Local, id: usize, n: usize) !bool {
+        const w = &r.workers[id];
         w.letGo();
         if (n >= r.pieces.len or r.closed.load(.acquire)) {
             w.release();
@@ -203,12 +205,14 @@ const Local = struct {
         w.piece = p;
         if (p.nothing) {
             w.segment = .{ .n = p.n, .rows = 0 };
+            if (p.csv == null) segments.count(.none, r.lent, id);
         } else if (p.csv) |b| {
             w.segment = .{ .n = p.n, .rows = b.rows };
         } else {
             _ = w.group_arena.reset(.free_all);
             w.group = try p.file.footer.group(w.group_arena.allocator(), p.at, p.n, p.file.backing.slice().len, r.plan);
             w.segment = w.group.segment;
+            segments.count(if (w.group.passed != null) .every else .some, r.lent, id);
         }
         w.from = 0;
         w.len = 0;
@@ -253,7 +257,8 @@ const Local = struct {
         w.told = true;
         _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, false);
     }
-    fn goOn(r: *Local, w: *Worker, fb: C.Feedback) !?C.Next {
+    fn goOn(r: *Local, id: usize, fb: C.Feedback) !?C.Next {
+        const w = &r.workers[id];
         w.scratch.clear();
         if (w.idle) return null;
         const file = w.piece.file;
@@ -274,6 +279,7 @@ const Local = struct {
         if (step.next == .passed) try file.backing.intact(file.path);
         w.len = step.rows;
         r.count(w, step.next);
+        step.count(r.lent, id);
         return step.next;
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
@@ -284,7 +290,7 @@ const Local = struct {
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         if (r.plan.mode == .raw) {
             if (try w.group.whole(w.scratch.allocator(), r.plan, all, r.cuts, r.origin(w.piece.file))) |frame|
-                return .{ .next = .{ .offer = frame }, .rows = left };
+                return .{ .next = .{ .offer = frame }, .rows = left, .matched = left };
         }
         if (r.copies) return error.UnsupportedColumn;
         const from: tiles.From = .{ .parts = all };

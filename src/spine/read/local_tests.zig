@@ -193,6 +193,54 @@ test "spine read: a raw copy has the chunks of its columns, with their indexes a
     try t.expect(indexes > 0 and filters > 0);
 }
 
+/// Keeps every row but the first of a tile.
+pub const AllButFirst = struct {
+    fn evaluate(_: *const anyopaque, _: C.ProgramId, tile: C.Tile, own: C.Lease) anyerror!C.Column {
+        const keep = try own.allocator.alloc(bool, tile.len);
+        for (keep, 0..) |*k, lane| k.* = lane > 0;
+        return .{ .data = .{ .boolean = keep } };
+    }
+    pub const evaluator: C.Evaluator = .{ .ctx = &{}, .evaluate = evaluate };
+};
+
+test "spine read: each worker counts the rows that it goes on by, and those that the filter keeps" {
+    const paths: []const []const u8 = &.{ file, file }; // two row groups of three rows in each
+    const src: C.Source = .{ .name = file, .schema = &.{}, .paths = paths };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const text = try read.describe(null, arena.allocator(), t.allocator, null, "tools/check/goldens/limit_filter/nulls.csv");
+    const decoded: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(1)} };
+    var filtered = decoded;
+    filtered.filter = .{ .program = .of(0), .reads = &.{.of(1)}, .only = &.{}, .implied = false };
+    var raw = decoded;
+    raw.mode = .raw;
+    const Case = struct { C.Source, C.ReadPlan, ?[2]C.Seen };
+    for ([_]Case{
+        // The step that filters counts what it keeps.
+        .{ src, decoded, .{ .{ .scanned = 9 }, .{ .scanned = 3 } } },
+        .{ src, filtered, .{ .{ .scanned = 9, .matched = 6 }, .{ .scanned = 3, .matched = 2 } } },
+        .{ src, raw, .{ .{ .scanned = 9, .matched = 9 }, .{ .scanned = 3, .matched = 3 } } },
+        .{ text, .{ .source = .of(0), .columns = &.{.of(0)} }, null },
+    }) |case| for ([_]bool{ true, false }) |counted| {
+        var seen: [2]C.Seen = @splat(.{});
+        const lent: C.Lent = if (counted) .{ .seen = &seen } else .{};
+        const r = try read.open(null, lease, case[0], case[1], 2, &.{}, AllButFirst.evaluator, lent);
+        defer r.deinit();
+        defer r.close();
+        var all: usize = 0;
+        var n: usize = 0;
+        while (try r.segment(@intFromBool(n == 3), n)) : (n += 1) while (try r.nextTile(@intFromBool(n == 3), .{})) |next| {
+            all += switch (next.offer) {
+                .tile => |tile| tile.len,
+                .frame => |frame| @intCast(frame.rows),
+            };
+        };
+        try t.expect(all > 0);
+        const want = case[2] orelse [2]C.Seen{ .{ .scanned = all }, .{} };
+        try t.expectEqual(if (counted) want else @as([2]C.Seen, @splat(.{})), seen);
+    };
+}
+
 test "spine read: a NULL prevents raw copy even inside the widest integer bounds" {
     const src = C.Source{ .name = "ci/fixtures/parquet/count_certificate_dict.parquet", .schema = &.{} };
     const plan = C.ReadPlan{ .source = .of(0), .columns = &.{.of(0)}, .mode = .raw };

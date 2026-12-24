@@ -59,7 +59,13 @@ pub fn running(comptime Shared: type, shared: *Shared) c.RunningStep {
             of(ctx).deinit();
         }
     };
-    return .{ .ctx = shared, .worker = Of.worker, .seal = Of.seal, .deinit = Of.deinit };
+    return .{
+        .ctx = shared,
+        .worker = Of.worker,
+        .seal = Of.seal,
+        .deinit = Of.deinit,
+        .seen = if (@hasField(Shared, "counted")) shared.counted else &.{},
+    };
 }
 
 fn workerOf(comptime Shared: type, worker: *Shared.Worker) c.StepWorker {

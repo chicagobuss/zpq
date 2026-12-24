@@ -30,6 +30,7 @@ const coalescer = @import("../../io/coalescer.zig");
 const footers = @import("footer.zig");
 const bloom = @import("bloom.zig");
 const counts = @import("counts.zig");
+const segments = @import("cuts.zig");
 const Arena = std.heap.ArenaAllocator;
 const A = std.mem.Allocator;
 
@@ -52,6 +53,8 @@ const Piece = struct {
     /// Whether it goes out as it is stored. That is settled by the row group and the plan's cuts alone. If the window had
     /// a say in it, a file written with less memory would be another one.
     raw: bool,
+    /// What the footer says of its rows: whether the cuts leave none, or all of them pass the WHERE.
+    footer_says: segments.Verdict,
     /// About how much its tile takes while it is lent.
     decoded: usize,
     state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
@@ -254,6 +257,7 @@ const Remote = struct {
             .spans = p.spans,
             .size = p.size,
             .raw = p.raw,
+            .footer_says = p.footer_says,
             .decoded = p.decoded,
             .state = .gone,
         };
@@ -328,7 +332,7 @@ const Remote = struct {
     ///
     /// Tiles that each fit alone can be too many together. Then a worker waits until one comes back. The first always
     /// goes out, and who waits here has none that others could be waiting for.
-    fn lend(r: *Remote, w: *Worker, p: *Piece) !?C.Next {
+    fn lend(r: *Remote, w: *Worker, p: *Piece) !?tiles.Step {
         const tile = p.decoded;
         if (r.tiles > 0 and r.paid +| r.tiles +| tile > r.cap()) {
             r.change.waitUncancelable(io, &r.lock);
@@ -344,7 +348,7 @@ const Remote = struct {
             // Also if there is no tile: the next call takes back what this one took.
             w.lent = true;
             w.len = one.rows;
-            return one.next;
+            return one;
         } else |err| {
             r.giveBack(p);
             p.state = .here; // nothing was handed out
@@ -363,7 +367,7 @@ const Remote = struct {
                 .len = p.file.object.len,
                 .ask = .{ .ctx = &p.file.object, .get = ask },
             })) |frame|
-                return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from };
+                return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from, .matched = p.rows - w.from };
         if (r.copies) return error.UnsupportedColumn;
         const from: tiles.From = if (p.feeds) |feeds|
             .{ .feeds = feeds }
@@ -393,6 +397,7 @@ const Remote = struct {
         }
         w.n = n;
         w.from = 0;
+        segments.count(r.pieces[n].footer_says, r.from_steps, id);
         if (n >= r.ahead) {
             r.ahead = std.math.maxInt(usize);
             r.change.broadcast(io);
@@ -406,7 +411,7 @@ const Remote = struct {
             w.scratch.clear();
             return null;
         };
-        return r.goOn(w, n, fb) catch |err| {
+        return r.goOn(id, n, fb) catch |err| {
             const p = &r.pieces[n];
             r.from_steps.fail(id, parquet.placeOf(err, p.path, p.at));
             r.lock.lockUncancelable(io);
@@ -416,7 +421,8 @@ const Remote = struct {
             return err;
         };
     }
-    fn goOn(r: *Remote, w: *Worker, n: usize, fb: C.Feedback) !?C.Next {
+    fn goOn(r: *Remote, id: usize, n: usize, fb: C.Feedback) !?C.Next {
+        const w = &r.workers[id];
         w.scratch.clear();
         r.lock.lockUncancelable(io);
         defer r.lock.unlock(io);
@@ -425,7 +431,10 @@ const Remote = struct {
         if (fb.stop or w.from == p.rows) r.leave(w, p);
         while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
-            .here => if (try r.lend(w, p)) |step| return step,
+            .here => if (try r.lend(w, p)) |step| {
+                step.count(r.from_steps, id);
+                return step.next;
+            },
             .failed => return p.err.?,
             .waiting, .coming => {
                 if (n > r.failed.n) return r.failed.why;
@@ -626,6 +635,7 @@ pub fn open(
                 .spans = spans,
                 .size = sizeOf(spans),
                 .raw = raw,
+                .footer_says = if (left) |g| (if (g.passed != null) .every else .some) else .none,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,

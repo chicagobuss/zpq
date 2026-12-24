@@ -27,7 +27,7 @@ pub const Options = struct {
     explain: bool,
     /// Optional writer for `--explain` JSON (defaults to stdout when null).
     explain_out: ?*std.Io.Writer = null,
-    /// `--summary=json`: say on standard error which attempt of the plan gave the answer.
+    /// `--summary=json`: one JSON line on standard error after the answer.
     summary: bool,
 };
 
@@ -58,6 +58,7 @@ pub fn run(
 
     const memory = options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env);
     const gpa = zpq.core.memory.limitedAllocator(process, memory);
+    const started = if (options.summary) monoNs() else 0;
     var q: spine.Query = undefined;
     q.initSource(gpa, source, options.limit, .{
         .workers = options.workers,
@@ -116,21 +117,107 @@ pub fn run(
         .dictionary_bloom = options.bloom_filters_enabled,
         .bloom_fpp = bloom_fpp,
     };
-    const attempt = if (to_stdout)
-        try toStdout(gpa, io, &q, options.format, how, diag)
+    const ran = (if (to_stdout)
+        toStdout(gpa, io, &q, options.format, how, diag, options.summary)
     else
-        try toFile(gpa, io, &q, options.output.?, options.format, how, options.fsync, diag);
-    if (options.summary) zpq.core.remote_url.stderrPrint("{{\"attempt\":{d}}}\n", .{attempt});
+        toFile(gpa, io, &q, options.output.?, options.format, how, options.fsync, diag, options.summary)) catch |err| {
+        if (options.summary) try writeError(err, diag);
+        return err;
+    };
+    if (options.summary) try writeSummary(if (to_stdout) null else options.output, ran, memory, started);
+}
+
+const Ran = struct {
+    state: spine.contract.Run,
+    bytes_out: u64,
+    output_ns: u64,
+    /// When the first output byte went out. 0 if none has.
+    output_started: i64 = 0,
+    parquet: bool = false,
+    codec: ?zpq.core.schema.CompressionCodec = null,
+    codec_mixed: bool = false,
+};
+
+fn monoNs() i128 {
+    return zpq.clock.monoNs();
+}
+
+fn writeError(err: anyerror, diag: *zpq.core.diag.Diag) !void {
+    var buffer: [4096]u8 = undefined;
+    var out = FdWriter.init(std.Io.File.stderr().handle, &buffer, false);
+    const w = &out.interface;
+    try w.writeAll("{\"type\":\"error\",\"ok\":false,\"code\":\"");
+    try zpq.engine.json_string.writeJsonString(w, @errorName(err));
+    try w.writeAll("\",\"message\":\"");
+    const said = if (diag.input) |path| path else @errorName(err);
+    try zpq.engine.json_string.writeRedactedJsonString(w, said);
+    try w.writeAll("\"}\n");
+    try w.flush();
+}
+
+fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, started: i128) !void {
+    const s = ran.state.summary;
+    const total_ns = monoNs() - started;
+    var buffer: [4096]u8 = undefined;
+    var out = FdWriter.init(std.Io.File.stderr().handle, &buffer, false);
+    const w = &out.interface;
+    try w.print("{{\"type\":\"summary\",\"ok\":true,\"rows\":{d},\"output\":", .{ran.state.written});
+    if (output) |path| {
+        try w.writeByte('"');
+        try zpq.engine.json_string.writeRedactedJsonString(w, zpq.core.remote_url.stripQuery(path));
+        try w.writeByte('"');
+    } else try w.writeAll("null");
+    try w.print(
+        ",\"rows_in\":{d},\"rows_scanned\":{d},\"rows_matched\":{d},\"bytes_in\":{d},\"bytes_out\":{d},\"files_in\":{d},\"row_groups_in\":{d},\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":0,\"codec\":",
+        .{
+            s.rows_in,
+            s.rows_scanned,
+            s.rows_matched,
+            s.bytes_in,
+            ran.bytes_out,
+            s.files_in,
+            s.row_groups_in,
+            s.row_groups_pruned,
+            s.row_groups_full_match,
+        },
+    );
+    if (!ran.parquet)
+        try w.writeAll("null")
+    else if (ran.codec_mixed)
+        try w.writeAll("\"MIXED\"")
+    else
+        try w.print("\"{s}\"", .{@tagName(ran.codec orelse .SNAPPY)});
+    try w.print(
+        ",\"membership\":{{\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0,\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n",
+        .{
+            s.dict_pruned,
+            memory,
+            @divTrunc(total_ns, std.time.ns_per_ms),
+            @divTrunc(total_ns, std.time.ns_per_us),
+            @divTrunc(ran.output_ns, std.time.ns_per_us),
+            s.decode_ns / std.time.ns_per_ms,
+            s.filter_ns / std.time.ns_per_ms,
+            s.fold_ns / std.time.ns_per_ms,
+            s.encode_ns / std.time.ns_per_ms,
+            s.sink_ns / std.time.ns_per_ms,
+        },
+    );
+    try w.flush();
 }
 
 const FdWriter = struct {
     fd: zpq.local_fs.fd_t,
     interface: std.Io.Writer,
     err: ?anyerror = null,
+    wrote: u64 = 0,
+    first_ns: i64 = 0,
+    sink_ns: u64 = 0,
+    timed: bool = false,
 
-    fn init(fd: zpq.local_fs.fd_t, buf: []u8) FdWriter {
+    fn init(fd: zpq.local_fs.fd_t, buf: []u8, timed: bool) FdWriter {
         return .{
             .fd = fd,
+            .timed = timed,
             .interface = .{
                 .vtable = &.{ .drain = drain },
                 .buffer = buf,
@@ -140,11 +227,17 @@ const FdWriter = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *FdWriter = @fieldParentPtr("interface", w);
+        if (self.timed and self.first_ns == 0) self.first_ns = @intCast(monoNs());
+        const began = if (self.timed) monoNs() else 0;
+        defer if (self.timed) {
+            self.sink_ns += @intCast(monoNs() - began);
+        };
         if (w.end > 0) {
             zpq.local_fs.writeAll(self.fd, w.buffer[0..w.end]) catch |e| {
                 self.err = e;
                 return error.WriteFailed;
             };
+            self.wrote += w.end;
             w.end = 0;
         }
         var consumed: usize = 0;
@@ -167,23 +260,24 @@ const FdWriter = struct {
             }
             consumed += last.len;
         }
+        self.wrote += consumed;
         return consumed;
     }
 };
 
-fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag) !usize {
+fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag, timed: bool) !spine.contract.Run {
     return switch (format) {
         .jsonl => blk: {
             var out = spine.jsonl.Sink.initShape(q.schema(), q.shape(), writer, null);
-            break :blk q.run(gpa, out.sink());
+            break :blk try q.runInto(gpa, out.sink(), timed);
         },
         .json => blk: {
             var out = spine.json.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk q.run(gpa, out.sink());
+            break :blk try q.runInto(gpa, out.sink(), timed);
         },
         .csv => blk: {
             var out = spine.csv.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk q.run(gpa, out.sink());
+            break :blk try q.runInto(gpa, out.sink(), timed);
         },
         .parquet => unreachable,
     };
@@ -320,13 +414,14 @@ fn toStdout(
     format: Format,
     how: spine.parquet.Options,
     diag: *zpq.core.diag.Diag,
-) !usize {
+    timed: bool,
+) !Ran {
     const fd = std.Io.File.stdout().handle;
-    if (format != .parquet) return textTo(gpa, q, format, fd, diag);
+    if (format != .parquet) return textTo(gpa, q, format, fd, diag, timed);
     // An empty file can be begun again when memory runs out, a pipe can't.
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
-    if (empty or !q.gainsFromAttempts()) return parquetTo(gpa, q, how, fd, empty, false);
-    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io));
+    if (empty or !q.gainsFromAttempts()) return parquetTo(gpa, q, how, fd, empty, false, timed);
+    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), timed);
 }
 
 fn parquetTo(
@@ -336,14 +431,31 @@ fn parquetTo(
     fd: zpq.local_fs.fd_t,
     seekable: bool,
     share: bool,
-) !usize {
+    timed: bool,
+) !Ran {
     var dst: FdTarget = .{ .fd = fd, .seekable = seekable, .share = share };
     var target = dst.target();
     target.bloom_alloc = gpa;
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target);
     file.options = how;
+    file.timed = timed;
     defer file.deinit();
-    return q.run(gpa, file.sink());
+    var state = try q.runInto(gpa, file.sink(), timed);
+    state.summary.encode_ns += file.encode_ns;
+    state.summary.sink_ns += file.sink_ns;
+    const output_ns: u64 = if (!timed) 0 else blk: {
+        const started = if (file.output_started_ns != 0) file.output_started_ns else @as(i64, @intCast(monoNs()));
+        break :blk @intCast(monoNs() - started);
+    };
+    return .{
+        .state = state,
+        .bytes_out = file.bytes_written,
+        .output_ns = output_ns,
+        .output_started = file.output_started_ns,
+        .parquet = true,
+        .codec = file.codec_seen,
+        .codec_mixed = file.codec_mixed,
+    };
 }
 
 /// Without a place aside, or with too little room there, only the attempt is left that is sure to come through. It has
@@ -355,15 +467,18 @@ fn toPipe(
     how: spine.parquet.Options,
     fd: zpq.local_fs.fd_t,
     place: ?Aside,
-) !usize {
+    timed: bool,
+) !Ran {
     if (place) |aside| {
         defer aside.close(io);
-        if (parquetTo(gpa, q, how, aside.out, true, false)) |attempt| {
+        if (parquetTo(gpa, q, how, aside.out, true, false, timed)) |ran| {
             try aside.copyTo(gpa, fd);
-            return attempt;
+            var out = ran;
+            if (timed and ran.output_started != 0) out.output_ns = @intCast(monoNs() - ran.output_started);
+            return out;
         } else |err| if (err != error.NoSpaceLeft) return err;
     }
-    return parquetTo(gpa, q, how, fd, false, false);
+    return parquetTo(gpa, q, how, fd, false, false, timed);
 }
 
 /// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
@@ -427,11 +542,23 @@ const Aside = struct {
     }
 };
 
-fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag) !usize {
+fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool) !Ran {
     var buffer: [4096]u8 = undefined;
-    var out = FdWriter.init(fd, &buffer);
-    return runTextToWriter(gpa, q, format, &out.interface, diag) catch |err|
-        if (err == error.WriteFailed) out.err orelse err else err;
+    var out = FdWriter.init(fd, &buffer, timed);
+    var state = runTextToWriter(gpa, q, format, &out.interface, diag, timed) catch |err|
+        return if (err == error.WriteFailed) out.err orelse err else err;
+    try out.interface.flush();
+    state.summary.sink_ns += out.sink_ns;
+    const output_ns: u64 = if (!timed) 0 else blk: {
+        const started = if (out.first_ns != 0) out.first_ns else @as(i64, @intCast(monoNs()));
+        break :blk @intCast(monoNs() - started);
+    };
+    return .{
+        .state = state,
+        .bytes_out = out.wrote,
+        .output_ns = output_ns,
+        .output_started = out.first_ns,
+    };
 }
 
 fn collectInputs(gpa: std.mem.Allocator, sources: anytype) !std.ArrayList([]const u8) {
@@ -457,20 +584,25 @@ fn toFile(
     how: spine.parquet.Options,
     fsync: bool,
     diag: *zpq.core.diag.Diag,
-) !usize {
+    timed: bool,
+) !Ran {
     var inputs = try collectInputs(gpa, q.bound.sources);
     defer inputs.deinit(gpa);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = fsync };
     defer publication.abort();
     _ = try publication.prepare(io, path, inputs.items);
     const fd = publication.fd orelse return error.BadOutputUrl;
-    const attempt = if (format == .parquet) blk: {
+    var ran = if (format == .parquet) blk: {
         const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
         const share = try probeSharesBlocks(env, inputs.items, fd);
-        break :blk try parquetTo(gpa, q, how, fd, true, share);
-    } else try textTo(gpa, q, format, fd, diag);
+        break :blk try parquetTo(gpa, q, how, fd, true, share, timed);
+    } else try textTo(gpa, q, format, fd, diag, timed);
     try publication.commit(io);
-    return attempt;
+    if (timed) {
+        const started = if (ran.output_started != 0) ran.output_started else @as(i64, @intCast(monoNs()));
+        ran.output_ns = @intCast(monoNs() - started);
+    }
+    return ran;
 }
 
 test "spine cli: Parquet for a pipe is made aside, by several workers, and without room there by one" {
@@ -507,8 +639,8 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
                         break :full .{ .in = aside.in, .out = try zpq.local_fs.createFile("/dev/full") };
                     },
                 };
-                const attempt = try toPipe(std.testing.allocator, io, &q, .{}, fd, place);
-                try std.testing.expectEqual(if (way == 1) 0 else q.plan.attempts.len - 1, attempt);
+                const ran = try toPipe(std.testing.allocator, io, &q, .{}, fd, place, false);
+                try std.testing.expectEqual(if (way == 1) 0 else q.plan.attempts.len - 1, ran.state.attempt);
             }
             bytes.* = try zpq.local_fs.readFile(a, path);
         }
@@ -3340,7 +3472,7 @@ test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide
             }
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
-            _ = try runTextToWriter(alloc, &q, opts.format, &aw.writer, &dg);
+            _ = try runTextToWriter(alloc, &q, opts.format, &aw.writer, &dg, false);
             return aw.toOwnedSlice();
         }
 

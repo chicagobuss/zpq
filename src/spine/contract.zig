@@ -875,9 +875,10 @@ pub const CellsPlan = struct {
     /// Whether that one needs as many keys with two rows or more. If they aren't there, that is a failed proof too.
     must_repeat: bool = true,
 
-    pub const How = enum {
-        /// One worker counts in cells that several keys may share. For attempts with fixed sizes.
-        in_cells,
+    pub const How = union(enum) {
+        /// One worker counts in cells that several keys may share, and that take at most so many bytes. If there can't be
+        /// many rows they take less: eight bytes for each are enough. For attempts with fixed sizes.
+        in_cells: usize,
         /// All workers write down the hash of each row's key, or of each code with its number of rows, and then count how
         /// often each comes, up to 65,535 times. Two keys whose hashes share the first 48 bits are counted as one, so a
         /// key never gets fewer rows than it has.

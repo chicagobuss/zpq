@@ -238,6 +238,7 @@ pub const Explain = struct {
                         .written => "how many rows there are of each ",
                     });
                     try e.list(plan.keys);
+                    if (plan.how == .in_cells) try e.out.print(", in at most {Bi}", .{plan.how.in_cells});
                 },
                 .build => |build| {
                     try e.out.writeAll("table of ");

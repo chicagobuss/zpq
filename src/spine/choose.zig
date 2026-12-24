@@ -29,6 +29,9 @@ pub const Settings = struct {
     one_form: bool = false,
     /// Measure how long it takes to open the files and to plan.
     timed: bool = false,
+    /// The bytes that cells take which count rows before they are grouped: at first, and then in an attempt of its own for
+    /// whoever has no room for these. Only a test has others, as it takes millions of rows to fill them.
+    cells: [2]usize = .{ most_cells, fewer_cells },
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
     admit: ?Programs.Admit = .{},
     far: Far = .{},
@@ -62,6 +65,11 @@ const most_again = 16;
 const most_held = 4096;
 /// To make the groups of so many rows takes less time than to begin again and read the file twice.
 const rows_at_once = 1 << 20;
+/// As much memory for cells as some two million groups take.
+const most_cells = 64 << 20;
+/// Still enough of them to tell keys apart that have far more rows than most, whatever number of keys there is. With half
+/// as many, over 100 million rows so many others share a cell with one of these that they take more than was saved.
+const fewer_cells = 16 << 20;
 /// Sets for the values of each group are quick as long as the groups themselves stay in a worker's own cache. That is
 /// so with up to about so many different keys in each row group. All together have a few times as many.
 const most_with_sets = 4096;
@@ -126,13 +134,19 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
             try spare.append(arena, quick.items[0]);
         }
         if (counts or quick.items.len == 0) if (cells) |top| {
-            var exact = top;
-            exact.loop.cells.how = .written;
-            if (twice) for ([_]Top{ .{ .group = top.group, .loop = .few }, exact }) |one|
+            if (twice) for ([_]Top{ .{ .group = top.group, .loop = .few }, top }) |one|
                 try quick.append(arena, .{ .root = bound.root, .top = one });
-            // Cells take the least memory, but tell too little apart if hardly any key has more rows than others.
-            try spare.append(arena, .{ .root = bound.root, .top = top });
-            if (twice) try spare.append(arena, .{ .root = bound.root, .top = exact });
+            // Cells take the least memory, but tell too little apart if hardly any key has more rows than others. How many
+            // there are must not depend on the limit, so whoever has no room for the first ones tries again with fewer.
+            // That is also where a failed proof leads, though fewer hardly prove more: what these can answer at a small
+            // limit has to be answered at a larger one too, where there was room for the first.
+            for (settings.cells, 0..) |most, n| {
+                if (n > 0 and p.cellsAreFew(top.group, most)) break;
+                var shared = top;
+                shared.loop.cells.how = .{ .in_cells = most };
+                try spare.append(arena, .{ .root = bound.root, .top = shared });
+            }
+            if (twice) try spare.append(arena, .{ .root = bound.root, .top = top });
             counts = true;
         };
         if (spare.items.len == 0) if (bound.quicker) |root| {
@@ -217,7 +231,7 @@ const Top = struct {
         first: c.GroupPlan.First,
         /// The look is at all keys, and says which rows can be of one of so many largest groups. `call` counts those,
         /// and `alone` says that among groups with the same number the first are wanted.
-        cells: struct { wanted: usize, call: usize, alone: bool, how: c.CellsPlan.How = .in_cells },
+        cells: struct { wanted: usize, call: usize, alone: bool, how: c.CellsPlan.How },
     },
 };
 
@@ -1609,9 +1623,22 @@ const Planner = struct {
                 .wanted = wanted,
                 .call = slot - group.keys.len,
                 .alone = sort.keys.len == 1,
+                .how = .written,
             } } };
         }
         return null;
+    }
+
+    /// No more rows than this come to a group over one source, if its files say how many they have. Both how many cells
+    /// there are and whether there is an attempt with fewer go by it, so these can't disagree.
+    fn rowsBelow(p: *const Planner, group: c.RelationId) ?u64 {
+        const source = p.sourceOf(p.sourceBelow(p.relationAt(group).inputs[0]).?);
+        return (source.facts orelse return null).rows;
+    }
+
+    /// Whether so many bytes have room for all the cells that the rows of a group can need.
+    fn cellsAreFew(p: *const Planner, group: c.RelationId, bytes: usize) bool {
+        return (p.rowsBelow(group) orelse return false) *| 8 <= bytes;
     }
 
     /// Whether it costs little to read the rows of a group twice. From elsewhere they'd have to come twice, and a file
@@ -1967,7 +1994,7 @@ const Planner = struct {
                 }
                 return p.phase(from, top.group, &.{}, .{ .cells = .{
                     .keys = its,
-                    .rows = if (p.sizeOf(from)) |size| size.rows else null,
+                    .rows = p.rowsBelow(top.group),
                     .how = asked.how,
                     .wanted = asked.wanted,
                 } });

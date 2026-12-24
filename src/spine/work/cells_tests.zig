@@ -32,7 +32,7 @@ const By = enum { both, first };
 fn counting(by: By, look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.Step {
     return .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .cells = .{
         .keys = if (by == .both) keys else keys[0..1],
-        .how = if (look == .fixed) .in_cells else .written,
+        .how = if (look == .fixed) .{ .in_cells = 64 << 20 } else .written,
         .wanted = wanted,
         .must_repeat = ties == .open,
     } } };
@@ -349,7 +349,7 @@ test "rows are counted by the codes of the only key as they are by its values" {
             };
         }
         const all = try allOf(a, input);
-        for ([_]Look{ .{ .fixed = .of(input.len) }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
+        for ([_]Look{ .{ .fixed = .of(input.len, 64 << 20) }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
             for ([_]usize{ 1, 7, 11 }) |wanted| for ([_]bool{ false, true }) |alone| for ([_]usize{ 40, 250 }) |per| {
                 errdefer std.debug.print("round {d}: {d} rows, {any}, {d} wanted, alone {}\n", .{
                     round, input.len, look, wanted, alone,

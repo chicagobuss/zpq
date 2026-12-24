@@ -17,8 +17,6 @@ const Scratch = @import("../../core/scratch.zig").Scratch;
 const PerEntry = @import("../per_entry.zig").PerEntry;
 const mark = @import("../shapes.zig").mark;
 
-/// The most memory that the cells take, in bits. That is as much as some two million groups do.
-const most_bits: u64 = 64 << 23;
 /// Groups that can't win cost memory. With no more than one of so many it's worth it to read everything twice.
 const part = 8;
 /// More groups than this needn't be left if some keys have far more rows than most: that many fit into a worker's cache,
@@ -36,12 +34,13 @@ pub const Size = struct {
     /// Two to the power of that is how many bits each has.
     log2_width: u3,
 
-    /// For at most so many rows, or null if nobody knows. With eight cells for a row, hardly one key of nine shares its
+    /// For at most so many rows, or null if nobody knows, in so many bytes at most. With eight cells for a row, hardly one key of nine shares its
     /// cell even if each row has its own, and then the cells take a small part of what the groups would. If the keys
     /// have ten rows each, groups take as much as these cells, so nobody needs any that count much further than that.
     /// That is another matter once there can't be so many cells.
-    pub fn of(most_rows: ?u64) Size {
+    pub fn of(most_rows: ?u64, most_bytes: usize) Size {
         const n = most_rows orelse std.math.maxInt(u64);
+        const most_bits = @as(u64, most_bytes) * 8;
         const log2_width: u3 = if (n <= most_bits / 4 / 4) 2 else 3;
         const most = std.math.log2_int(u64, most_bits >> log2_width);
         return .{
@@ -67,8 +66,10 @@ pub fn start(
     workers: usize,
     evaluator: c.Evaluator,
 ) !c.RunningStep {
-    if (step.op.cells.how == .written) return @import("cells_written.zig").start(step, products, lease, workers, evaluator);
-    return startWith(step, lease, workers, evaluator, .of(step.op.cells.rows));
+    return switch (step.op.cells.how) {
+        .written => @import("cells_written.zig").start(step, products, lease, workers, evaluator),
+        .in_cells => |most| startWith(step, lease, workers, evaluator, .of(step.op.cells.rows, most)),
+    };
 }
 
 /// `size`: instead of that which goes by the rows, so that a test has cells that several keys share, or full ones.
@@ -443,14 +444,18 @@ test "keys that share a cell don't share their places in the groups' tables" {
 
 test "there are enough cells for the rows, and never too many" {
     const t = std.testing;
-    for ([_]?u64{ 0, 1, 1000, 4_000_000, 1 << 24, (1 << 24) + 1, 1 << 25, (1 << 25) + 1, 1 << 40, null }) |n| {
-        const size: Size = .of(n);
-        const bits = size.len() << size.log2_width;
-        try t.expect(bits <= most_bits and bits >= 64);
-        const most = n orelse continue;
-        try t.expect(bits == most_bits or size.len() >= 8 * most);
+    for ([_]usize{ 64 << 20, 16 << 20, 4 << 10 }) |bytes| {
+        for ([_]?u64{ 0, 1, 1000, 4_000_000, 1 << 24, (1 << 24) + 1, 1 << 25, (1 << 25) + 1, 1 << 40, null }) |n| {
+            const size: Size = .of(n, bytes);
+            const its = (size.len() << size.log2_width) / 8;
+            try t.expect(its <= bytes and its >= 8);
+            const most = n orelse continue;
+            try t.expect(its == bytes or size.len() >= 8 * most);
+            // Eight bytes for each row are enough, so whoever has room for these needs no other size.
+            try t.expect(its <= @max(512, 8 *| most));
+        }
+        try t.expectEqual(15, Size.of(bytes / 2, bytes).full());
+        try t.expectEqual(255, Size.of(bytes / 2 + 1, bytes).full());
+        try t.expectEqual(255, Size.of(null, bytes).full());
     }
-    try t.expectEqual(15, Size.of(1 << 25).full());
-    try t.expectEqual(255, Size.of((1 << 25) + 1).full());
-    try t.expectEqual(255, Size.of(null).full());
 }

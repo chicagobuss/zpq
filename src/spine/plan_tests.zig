@@ -839,7 +839,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 0
         \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
         \\    [3] where a > 1 select b
-        \\    =>    [4] about how many rows there are of each b
+        \\    =>    [4] about how many rows there are of each b, in at most 64MiB
         \\  phase 1
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1 select b
@@ -851,7 +851,23 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 3
         \\    from [7] what it holds
         \\    =>    [8] in input order
-        \\attempt 4: as attempt 1 with the smallest sizes, 1 worker, no memory limit
+        \\attempt 4: 1 worker, no memory limit, then attempt 5 if the quick way turns out not to be allowed, then attempt 5 if memory runs out
+        \\  phase 0
+        \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
+        \\    [3] where a > 1 select b
+        \\    =>    [4] about how many rows there are of each b, in at most 16MiB
+        \\  phase 1
+        \\    from [0] t (a, b), a > 1; the filter asks no more than this
+        \\    [1] where a > 1 select b
+        \\    =>    [5] group by b: count(*), general loop, in any order, only what can be of the 7 largest by [4]
+        \\  phase 2
+        \\    from [5] what it holds
+        \\    [6] select b, count(*)
+        \\    =>    [7] order by n desc nulls last, b asc nulls last, limit 5, offset 2
+        \\  phase 3
+        \\    from [7] what it holds
+        \\    =>    [8] in input order
+        \\attempt 5: as attempt 1 with the smallest sizes, 1 worker, no memory limit
         \\
         ,
     );
@@ -1811,11 +1827,16 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
     };
     // The way by cells asks the footers nothing about the keys, so its rows are those of the usual one. That can go on
     // even if it proves nothing after an earlier one has handed out some. The one by candidates does ask them.
+    // If there may be many rows, there is a second with fewer cells, and everything that ends the first leads there.
     const counted: []const []const E = &.{
         &.{.{ .reason = .capacity, .target = 1, .same_rows = true }},
         &.{
             .{ .reason = .proof, .target = 2, .same_rows = true },
             .{ .reason = .capacity, .target = 2, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 3, .same_rows = true },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
         },
         &.{},
     };
@@ -1826,6 +1847,17 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         &.{
             .{ .reason = .proof, .target = 4, .same_rows = true },
             .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{},
+    };
+    const both_of_many: []const []const E = &.{
+        quick[0],
+        quick[1],
+        quick[2],
+        both[3],
+        &.{
+            .{ .reason = .proof, .target = 5, .same_rows = true },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
         },
         &.{},
     };
@@ -1890,7 +1922,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         .{ "SELECT a FROM t WHERE b = 'x'", usual },
         .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", usual },
         .{ "SELECT x.b, count(*) FROM t AS x LEFT JOIN dim ON x.a = dim.k GROUP BY 1 ORDER BY 2 DESC LIMIT 5", quick },
-        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", both },
+        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", both_of_many },
         .{ "SELECT name, count(*) AS n FROM coded_far GROUP BY name ORDER BY n DESC LIMIT 5", at_once },
         .{ "SELECT other, count(*) AS n FROM coded_far GROUP BY other ORDER BY n DESC LIMIT 5", both },
         .{ "SELECT name, count(*) AS n FROM coded GROUP BY name ORDER BY n DESC LIMIT 5", twice_both },
@@ -2879,9 +2911,9 @@ test "plan: rows are counted before they are grouped only where nobody can tell"
         // With fixed sizes always, and before that where it costs little to read twice, if the groups aren't few.
         const quickly = std.mem.indexOf(u8, case[0], "FROM orders") != null;
         const looks: []const ?c.CellsPlan.How = if (quickly)
-            &.{ null, .written, null, .in_cells, .written, null }
-        else
-            &.{ .in_cells, null };
+            &.{ null, .written, null, .{ .in_cells = 64 << 20 }, .written, null }
+        else // nobody knows how many rows there are
+            &.{ .{ .in_cells = 64 << 20 }, .{ .in_cells = 16 << 20 }, null };
         for (plan.attempts, 0..) |attempt, i| {
             const counted = for (attempt.steps) |step| {
                 if (step.op == .cells) break step.op.cells;
@@ -2965,11 +2997,11 @@ test "plan: rows are written down only if there can be room for all of them" {
         const written = try bind.bind(arena.allocator(), &programs, .{ .describe = Of.describe_ }, sql, .{});
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2, .memory = memory });
-        var looks: [2]usize = .{ 0, 0 }; // by how they count
+        var looks: std.EnumArray(std.meta.Tag(c.CellsPlan.How), usize) = .initFill(0);
         var few: usize = 0;
         for (plan.attempts, 0..) |attempt, i| {
             for (attempt.steps) |step| switch (step.op) {
-                .cells => |cells| looks[@backingInt(cells.how)] += 1,
+                .cells => |cells| looks.getPtr(cells.how).* += 1,
                 .group => |group| few += @intFromBool(group.few != null),
                 else => {},
             };
@@ -2981,10 +3013,55 @@ test "plan: rows are written down only if there can be room for all of them" {
                 try t.expectEqual(i + 1, next);
             }
         }
-        try t.expectEqual(1, looks[@backingInt(c.CellsPlan.How.in_cells)]);
-        try t.expectEqual(@as(usize, if (writes) 2 else 0), looks[@backingInt(c.CellsPlan.How.written)]);
+        // First as many cells as there may be, and then fewer if the rows can need more than those.
+        try t.expectEqual(@as(usize, if (std.mem.indexOf(u8, sql, "huge") != null) 2 else 1), looks.get(.in_cells));
+        try t.expectEqual(@as(usize, if (writes) 2 else 0), looks.get(.written));
         try t.expectEqual(@intFromBool(writes), few);
     }
+}
+
+test "plan: rows are counted once more in fewer cells only if these have no room for all that they can need" {
+    for ([_]struct { ?u64, []const usize }{
+        .{ 0, &.{64 << 10} },
+        .{ 1024, &.{64 << 10} },
+        .{ 1025, &.{ 64 << 10, 8 << 10 } },
+        .{ 1 << 62, &.{ 64 << 10, 8 << 10 } },
+        .{ null, &.{ 64 << 10, 8 << 10 } },
+    }) |case| for ([_]?usize{ null, 1 << 20, 1 << 30 }) |memory| for ([_]?u64{ 1, null }) |segments| {
+        errdefer std.debug.print("{?d} rows, {?d} row groups, {?d} bytes\n", .{ case[0], segments, memory });
+        const Of = struct {
+            rows: ?u64,
+            segments: ?u64,
+            fn describe_(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+                const of: *const @This() = @ptrCast(@alignCast(ctx.?));
+                var source = keyed("some", 1, &.{ .{ "k", .int64, null }, .{ "v", .int64, null } });
+                source.facts.?.rows = of.rows;
+                source.facts.?.segments = of.segments;
+                return source;
+            }
+        };
+        var of: Of = .{ .rows = case[0], .segments = segments };
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const sql = "SELECT k, v, count(*) AS n FROM some GROUP BY k, v ORDER BY n DESC LIMIT 10";
+        const written = try bind.bind(arena.allocator(), &programs, .{ .ctx = &of, .describe = Of.describe_ }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{
+            .workers = 2,
+            .memory = memory,
+            .cells = .{ 64 << 10, 8 << 10 },
+        });
+        var sizes: std.ArrayList(usize) = .empty;
+        for (plan.attempts) |attempt| for (attempt.steps) |step| if (step.op == .cells and step.op.cells.how == .in_cells) {
+            try sizes.append(arena.allocator(), step.op.cells.how.in_cells);
+            // An attempt that doesn't know the rows takes all the cells it may, and then the other one is missed.
+            try t.expectEqual(case[0], step.op.cells.rows);
+        };
+        try t.expectEqualSlices(usize, case[1], sizes.items);
+    };
 }
 
 test "plan: chooser shares DISTINCT totals, strips DISTINCT on MIN/MAX, and skips candidates on FILTER" {

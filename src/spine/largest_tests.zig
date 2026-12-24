@@ -97,7 +97,9 @@ test "spine: the largest groups are the same by every way, and among equal ones 
     const all = try someRows(a, 41);
     try writeFile(a, tmp.dir, all, per_group);
     const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
-    var by: std.EnumArray(enum { written, left_out }, usize) = .initFill(0);
+    // So few rows need no more cells than these. With half as many, those that share one are still few.
+    const cells: [2]usize = .{ 16 << 10, 8 << 10 };
+    var by: std.EnumArray(enum { written, left_out, fewer_cells }, usize) = .initFill(0);
     var refused: usize = 0;
     // With an offset the last of those that are left are far behind the first. Then most are there only once.
     for ([_][2]usize{ .{ 1, 0 }, .{ 5, 2 }, .{ 10, 60 }, .{ 7, 300 } }) |page| for ([_]bool{ false, true }) |filter| {
@@ -107,9 +109,9 @@ test "spine: the largest groups are the same by every way, and among equal ones 
         const want = try expected(a, all, filter, page[0], page[1]);
         for ([_]usize{ 1, 3, 8 }) |workers| {
             var q: query.Query = undefined;
-            try q.init(t.allocator, sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true }, null, null);
+            try q.init(t.allocator, sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true, .cells = cells }, null, null);
             defer q.deinit();
-            for (q.plan.attempts, 0..) |_, n| {
+            for (q.plan.attempts, 0..) |attempt, n| {
                 errdefer std.debug.print("attempt {d}, {d} workers\n", .{ n, workers });
                 shapes.forget();
                 const text = limits.alone(a, &q, n, 1 << 30).text catch |err| {
@@ -119,25 +121,33 @@ test "spine: the largest groups are the same by every way, and among equal ones 
                 try t.expectEqualStrings(want, text);
                 if (shapes.rowsBy(.cells_written) > 0) by.getPtr(.written).* += 1;
                 if (shapes.rowsBy(.group_leaves_out) > rows / 2) by.getPtr(.left_out).* += 1;
+                for (attempt.steps) |step| if (step.op == .cells and std.meta.eql(step.op.cells.how, .{ .in_cells = cells[1] })) {
+                    by.getPtr(.fewer_cells).* += 1;
+                };
             }
         }
         var memory: usize = 200 << 10;
+        var enough = false;
         while (memory < 8 << 20) : (memory += memory / 3) {
             var before: ?bool = null;
             for ([_]usize{ 1, 3, 8 }) |workers| {
                 errdefer std.debug.print("{d} bytes, {d} workers\n", .{ memory, workers });
-                const said = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+                const said = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true, .cells = cells });
                 if (said) |text| try t.expectEqualStrings(want, text) else |err| try t.expectEqual(error.ExceededMemoryBudget, err);
                 const answered = if (said) |_| true else |_| false;
                 try t.expectEqual(before orelse answered, answered);
                 before = answered;
                 refused += @intFromBool(!answered);
             }
+            // What is answered at one limit is at every higher one.
+            try t.expect(before.? or !enough);
+            enough = before.?;
         }
     };
     // Eight queries, three numbers of workers, and with fixed sizes again.
     try t.expectEqual(8 * 3 * 2, by.get(.written));
     try t.expect(by.get(.left_out) > by.get(.written));
+    try t.expect(by.get(.fewer_cells) >= 3);
     try t.expect(refused > 0);
 }
 

@@ -23,6 +23,8 @@ pub const Settings = struct {
     all_workers: bool = false,
     /// Disable metadata shortcuts, pushdown cuts, and best-first ordering (`--scan-all`).
     scan_all: bool = false,
+    /// Don't look for a quicker form of a query with joins. For tests that compare the two.
+    one_form: bool = false,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
     admit: ?Programs.Admit = .{},
 };
@@ -59,8 +61,12 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
     // further. It stops reading where the footers say that nothing better can follow, and with a wrong footer the usual
     // way has another answer. How much memory there is must not decide between the two.
     //
-    // If the quick way is another form of the query, it has the same rows and needs less memory than the usual one. So
-    // that isn't tried between it and the same with fixed sizes, but after both, where it is what can be relied on.
+    // If the quick way is another form of the query, it has the same rows in the same order wherever its proof holds, and
+    // that is before the first one goes out. It goes by nothing that a footer says and the usual one doesn't. So each can
+    // go on where the other one ended. It needs less memory than the usual one, so that isn't tried between it and the
+    // same with fixed sizes, but after both, where it is what can be relied on. And whoever is in the usual one because
+    // the proof has failed doesn't try it once more. Once rows are out the proof has held, and the same files can't fail
+    // it later. So no rows go on after a failed one.
     var both = [_]Way{ .{ .root = bound.root }, .{ .root = bound.root } };
     if (!p.scan_all) {
         both[0].top = try p.topCounts() orelse try p.firstKeys();
@@ -87,10 +93,15 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const 
         var edges: std.ArrayList(c.Edge) = .empty;
         const quick = i % ways.len + 1 < ways.len;
         if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
+        if (ways[0].root != bound.root) {
+            const next = if (i + ways.len < len) i + ways.len else if (quick) i + 1 else len;
+            if (next < len) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
+            one.edges = edges.items;
+            continue;
+        }
         const same = i + ways.len;
         const stays = if (ways[0].top) |top| top.loop == .first else false;
-        const skips = quick and ways[0].top == null and same < len;
-        if (i + 1 < @min(len, same) and !stays and !skips) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
+        if (i + 1 < @min(len, same) and !stays) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where a
         // best-first read stops is no exception: the steps settle its visits in order.
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
@@ -307,7 +318,7 @@ const Planner = struct {
                     const early = !p.scan_all and !p.canHaveFailed(one.*);
                     if (early and (f.join.kind == .inner or f.join.kind == .semi) and f.join.left_keys.len == 1) {
                         const key = p.programs.of(f.join.left_keys[0]);
-                        if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held);
+                        if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held, f.join.again);
                     }
                     if (early and f.probe.does == .keep) try p.askEarly(one.read, relation.inputs[0], f.join.left_keys, asks);
                     try one.steps.append(p.arena, asks);
@@ -615,13 +626,14 @@ const Planner = struct {
         }
     }
 
-    /// The same for rows whose column `slot` is none of the keys that the earlier step `held` will have sealed.
-    fn narrowToKeys(p: *Planner, from: []const Draft, id: c.RelationId, slot: usize, held: c.StepId) !void {
+    /// The same for rows whose column `slot` is none of the keys that the earlier step `held` will have sealed. `seen`:
+    /// they have been found in this column before.
+    fn narrowToKeys(p: *Planner, from: []const Draft, id: c.RelationId, slot: usize, held: c.StepId, seen: bool) !void {
         const place = p.origin(id, slot) orelse return;
         for (from) |one| {
             const target = p.stepAt(one.read);
             if (target.op != .read or target.relation != place.relation) continue;
-            const cut: c.Cut = .{ .keys_of = .{ .producer = held, .column = place.column } };
+            const cut: c.Cut = .{ .keys_of = .{ .producer = held, .column = place.column, .seen = seen } };
             target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{held} });
             target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
@@ -1235,7 +1247,7 @@ const Planner = struct {
         if (p.programs.of(key).field.lane() == .bytes) for (from) |one| {
             p.stepAt(one.read).op.read.mode = .codes;
         };
-        try p.narrowToKeys(from, group.inputs[0], p.programs.of(key).does.column, found);
+        try p.narrowToKeys(from, group.inputs[0], p.programs.of(key).does.column, found, true);
     }
 
     /// The step that holds what a first look finds.

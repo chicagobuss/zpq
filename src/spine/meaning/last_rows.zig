@@ -9,6 +9,8 @@
 //! before a row of the other side is read. So this is a second form of the query beside the first, and each join that
 //! it rests on says so (`Join.once`). If one of them is no such join, the first form is run.
 //!
+//! The second read finds the rows that the first one has found, whatever the footers say of its keys.
+//!
 //! The rows come in the same order, as the last ones are put in theirs before anything is added to them.
 
 const std = @import("std");
@@ -24,7 +26,12 @@ const least_rows = 1 << 14;
 const least_times = 16;
 
 /// The query in that form, or null if it has no such columns. `bound` has its joins in their order, but none of them says
-/// yet which columns it passes on. Subqueries that stand for a value aren't part of the new form: it uses the same.
+/// yet which columns it passes on.
+///
+/// Subqueries that stand for a value aren't part of the new form: it uses the same. If one of them reads something that
+/// the rest of the query reads too, there is no new form. In the usual one that is worked out once for both, and what
+/// only one of them asks for doesn't get to the files. Here it would be done for each, so it would be more work, and a
+/// footer that says something false could leave rows out that the usual form has.
 pub fn of(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound) !?c.Bound {
     const all = bound.relations;
     for (all) |relation| {
@@ -41,14 +48,20 @@ pub fn of(arena: std.mem.Allocator, programs: *Programs, bound: *const c.Bound) 
     @memset(l.readers, 0);
     @memset(l.changes, .{});
     l.readers[bound.root.index()] = 1;
+    const for_value = try arena.alloc(bool, all.len);
+    @memset(for_value, false);
+    for (bound.scalars) |scalar| for_value[scalar.relation.index()] = true;
     var at = all.len;
     while (at > 0) {
         at -= 1;
         // One that only a subquery reads has no readers here.
-        if (l.readers[at] > 0) for (all[at].inputs) |input| {
-            l.readers[input.index()] += 1;
-        };
+        if (l.readers[at] > 0 and for_value[at]) return null;
+        for (all[at].inputs) |input| {
+            if (l.readers[at] > 0) l.readers[input.index()] += 1;
+            if (for_value[at]) for_value[input.index()] = true;
+        }
     }
+    l.risky = try l.risks();
     var any = false;
     for (all, l.readers, 0..) |relation, readers, i| {
         if (readers > 0 and relation.does == .sort) any = try l.look(.of(i)) or any;
@@ -69,6 +82,8 @@ const Later = struct {
     /// By relation: how many others read it, or one for the root. None if it isn't part of the query without its
     /// subqueries.
     readers: []usize,
+    /// See `risks`.
+    risky: []const []const bool = &.{},
     changes: []Change,
     /// By relation: what stands for it in the new form.
     now: []c.RelationId,
@@ -136,14 +151,13 @@ const Later = struct {
             .join => null,
             else => return false,
         };
+        const risky = l.risky[base.index()];
         const found = if (group != null) try enough.of(l.arena, l.bound, l.programs, base) orelse return false else null;
         const free: ?[]bool = if (group) |own| free: {
             const free = try l.arena.alloc(bool, own.keys.len);
             @memset(free, true);
             for (found.?.keys) |key| free[key] = false;
-            for (free, 0..) |*is_free, key| if (is_free.*) {
-                is_free.* = !try l.columnCanFail(base, key);
-            };
+            for (free, risky[0..free.len]) |*is_free, can_fail| is_free.* = is_free.* and !can_fail;
             break :free free;
         } else null;
 
@@ -160,7 +174,7 @@ const Later = struct {
             const there = l.passed(input, slot);
             origin.* = if (there) |own| l.originOf(base, own) else null;
             can.* = !ordered[slot] and origin.* != null and origin.*.?.held and !read[there.?] and
-                if (free) |keys| there.? < keys.len and keys[there.?] else !try l.columnCanFail(base, there.?);
+                if (free) |keys| there.? < keys.len and keys[there.?] else !risky[there.?];
         }
 
         // A text is what it is worth waiting for. The key of its own table is what that is asked for.
@@ -250,52 +264,43 @@ const Later = struct {
         return l.readOf(relation.inputs[0], read);
     }
 
-    /// Whether something can fail where column `slot` of `id` is worked out. In the usual form that is done for every row,
-    /// and a query that fails there has to fail in this one too. So then nobody may do without the column, or have it
-    /// only for the last rows.
-    fn columnCanFail(l: *const Later, id: c.RelationId, slot: usize) !bool {
-        const wanted = try l.arena.alloc(bool, l.relationAt(id).schema.len);
-        @memset(wanted, false);
-        wanted[slot] = true;
-        return l.canFail(id, wanted);
-    }
-
-    fn canFail(l: *const Later, id: c.RelationId, wanted: []const bool) error{OutOfMemory}!bool {
-        if (std.mem.indexOfScalar(bool, wanted, true) == null) return false;
-        const relation = l.relationAt(id);
-        switch (relation.does) {
-            .source => return false,
-            .rows => |rows| return if (rows.project) |project|
-                l.oneCanFail(relation.inputs[0], project, wanted)
-            else
-                l.canFail(relation.inputs[0], wanted),
-            .group => |group| {
-                const keys = group.keys.len;
-                if (std.mem.indexOfScalar(bool, wanted[keys..], true) != null) return true;
-                return l.oneCanFail(relation.inputs[0], group.keys, wanted[0..keys]);
-            },
-            .join => {
-                const width = l.relationAt(relation.inputs[0]).schema.len;
-                if (try l.canFail(relation.inputs[0], wanted[0..width])) return true;
-                return wanted.len > width and try l.canFail(relation.inputs[1], wanted[width..]);
-            },
-            .sort => return l.canFail(relation.inputs[0], wanted),
-            .union_all => return for (relation.inputs) |input| {
-                if (try l.canFail(input, wanted)) break true;
-            } else false,
-            .regroup, .window => return true, // Not looked into.
+    /// By relation and column: whether something can fail where it is worked out, anywhere on its way from the files. In
+    /// the usual form that is done for every row, and a query that fails there has to fail in this one too. So nobody may
+    /// do without such a column, or have it only for the last rows.
+    fn risks(l: *const Later) ![]const []const bool {
+        const all = try l.arena.alloc([]const bool, l.bound.relations.len);
+        // Inputs come first.
+        for (all, l.bound.relations, l.readers) |*own, relation, readers| {
+            const can = try l.arena.alloc(bool, if (readers > 0) relation.schema.len else 0);
+            own.* = can;
+            if (readers == 0) continue;
+            @memset(can, false);
+            const under: []const bool = if (relation.inputs.len > 0) all[relation.inputs[0].index()] else &.{};
+            switch (relation.does) {
+                .source => {},
+                .rows => |rows| if (rows.project) |project| l.risksOf(project, under, can) else @memcpy(can, under),
+                .group => |group| {
+                    @memset(can[group.keys.len..], true); // Nobody has looked into the calls.
+                    l.risksOf(group.keys, under, can[0..group.keys.len]);
+                },
+                .join => {
+                    @memcpy(can[0..under.len], under);
+                    if (can.len > under.len) @memcpy(can[under.len..], all[relation.inputs[1].index()]);
+                },
+                .sort => @memcpy(can, under),
+                .union_all => for (relation.inputs) |input| for (can, all[input.index()]) |*one, other| {
+                    one.* = one.* or other;
+                },
+                .regroup, .window => @memset(can, true), // Nor into these.
+            }
         }
+        return all;
     }
 
-    /// The same for those of these programs that are wanted, and what they read of `input`.
-    fn oneCanFail(l: *const Later, input: c.RelationId, programs: []const c.ProgramId, wanted: []const bool) !bool {
-        const read = try l.arena.alloc(bool, l.relationAt(input).schema.len);
-        @memset(read, false);
-        for (programs, wanted) |program, is_wanted| if (is_wanted) {
-            if (l.programs.canFail(program)) return true;
-            for (l.programs.of(program).reads) |slot| read[slot] = true;
-        };
-        return l.canFail(input, read);
+    fn risksOf(l: *const Later, programs: []const c.ProgramId, under: []const bool, can: []bool) void {
+        for (programs, can) |program, *one| one.* = l.programs.canFail(program) or for (l.programs.of(program).reads) |slot| {
+            if (under[slot]) break true;
+        } else false;
     }
 
     /// Down from a grouping or a join along the rows that are read, not those that are held.
@@ -515,7 +520,7 @@ const Later = struct {
             }
             const table = try l.again(held.inputs[1]);
             const few = try l.add(try l.arena.dupe(c.RelationId, &.{ table, rows }), l.relations.items[table.index()].schema, .{
-                .join = .{ .kind = .semi, .left_keys = join.right_keys, .right_keys = keys },
+                .join = .{ .kind = .semi, .left_keys = join.right_keys, .right_keys = keys, .again = true },
             });
             rows = try l.add(
                 try l.arena.dupe(c.RelationId, &.{ rows, few }),

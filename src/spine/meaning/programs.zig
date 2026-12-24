@@ -36,7 +36,7 @@ comptime {
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 7);
-    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 6);
+    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 7);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
@@ -211,14 +211,13 @@ pub const Programs = struct {
                 const left_keys = try forEachIds(mode, arena, j.left_keys, .first, cb);
                 const right_keys = try forEachIds(mode, arena, j.right_keys, .second, cb);
                 const residual = try forEachOptId(mode, j.residual, .{ .input = .both }, cb);
-                return if (mode == .map) .{ .join = .{
-                    .kind = j.kind,
-                    .left_keys = left_keys,
-                    .right_keys = right_keys,
-                    .residual = residual,
-                    .out = j.out,
-                    .once = j.once,
-                } } else {};
+                if (mode != .map) return;
+                // All else about it stays, whatever that is.
+                var join = j;
+                join.left_keys = left_keys;
+                join.right_keys = right_keys;
+                join.residual = residual;
+                return .{ .join = join };
             },
             .window => |w| {
                 const partition = try forEachIds(mode, arena, w.partition, .first, cb);

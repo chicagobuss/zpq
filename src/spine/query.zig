@@ -166,7 +166,10 @@ pub const Query = struct {
             const orig = originOf(&q.bound, &q.programs, q.bound.root, slot);
             dst.* = if (orig) |o| try read.sourceElements(arena, q.bound.sources[o.source.index()], o.column) else &.{};
         }
-        q.bound = try joins.ordered(arena, &q.programs, q.bound);
+        q.bound = if (chosen.one_form)
+            try joins.orderedAlone(arena, &q.programs, q.bound)
+        else
+            try joins.ordered(arena, &q.programs, q.bound);
         q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.plan);

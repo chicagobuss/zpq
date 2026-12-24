@@ -18,9 +18,22 @@ const Place = @import("programs.zig").Place;
 /// The same query with its joins in that order, and each says which columns of its rows go on. Beside it stands a quicker
 /// form, if there is one.
 pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    const out = try arranged(arena, programs, bound) orelse return bound;
+    const usual = try bind.narrowed(arena, programs, out);
+    const quicker = try last_rows.of(arena, programs, &out) orelse return usual;
+    return beside(arena, usual, try bind.narrowed(arena, programs, quicker));
+}
+
+/// The same without a quicker form.
+pub fn orderedAlone(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    return bind.narrowed(arena, programs, try arranged(arena, programs, bound) orelse return bound);
+}
+
+/// The joins in their order, or null if there are none.
+fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !?c.Bound {
     for (bound.relations) |relation| {
         if (relation.does == .join) break;
-    } else return bound;
+    } else return null;
     var out = try inOrder(arena, programs, bound);
     out = try semi_joins.askedFirst(arena, programs, out);
     out = try semi_joins.fewerGroups(arena, programs, out);
@@ -32,9 +45,7 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
         join.right_keys = join.left_keys;
     };
     out.relations = relations;
-    const usual = try bind.narrowed(arena, programs, out);
-    const quicker = try last_rows.of(arena, programs, &out) orelse return usual;
-    return beside(arena, usual, try bind.narrowed(arena, programs, quicker));
+    return out;
 }
 
 /// The query `usual` with another form of it.

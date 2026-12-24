@@ -393,7 +393,7 @@ const RunningAttempt = struct {
                     .id = wanted.column,
                     .set = keys.set,
                     .keep_null = keys.with_null,
-                    .seen = keys.seen,
+                    .seen = keys.seen or wanted.seen,
                 } };
             },
             .scalar_cmp => |sc| {

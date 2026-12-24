@@ -2,8 +2,8 @@
 //! once more for those. Nobody may notice, whether it has each key once or not.
 const std = @import("std");
 const c = @import("contract.zig");
-const choose = @import("choose.zig");
 const parquet = @import("output/parquet.zig");
+const claim = @import("read/best_tests.zig").claim;
 const query = @import("query.zig");
 const t = std.testing;
 
@@ -127,30 +127,148 @@ const Files = struct {
     }
 };
 
+const How = struct {
+    workers: usize = 1,
+    memory: ?usize = null,
+    /// The usual form alone, as if there were no other.
+    usual: bool = false,
+    mode: c.Sink.Mode = .resumable,
+    /// The footer says of every key of the people, or of every `n` in `sold`, that it is another than it is.
+    misled: enum { by_none, by_people, by_sold } = .by_none,
+    /// So many attempts lose all memory that is left after the first write, or before it.
+    robbed: usize = 0,
+    after: usize = 1,
+};
+
 const Ran = struct {
     said: []const u8,
     /// How many tables the quicker form reads twice. Null if there is none.
     twice: ?usize,
+    /// Which attempt gave the answer.
+    attempt: usize,
+    /// What the meaning, the plans and the footers hold of the limit.
+    held: usize,
     /// Whether the quicker form gave the answer.
     quick: bool,
+    /// What the first attempt leaves out by what the footers say. See `trusted`.
+    trusted: []const u8,
 };
 
-fn run(a: std.mem.Allocator, sql: []const u8, workers: usize, memory: ?usize, usual: bool) !Ran {
-    const settings: choose.Settings = .{ .workers = workers, .memory = memory, .all_workers = true };
+fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     var q: query.Query = undefined;
-    try q.init(t.allocator, sql, settings, null, null);
+    try q.init(t.allocator, sql, .{ .workers = how.workers, .memory = how.memory, .all_workers = true, .one_form = how.usual }, null, null);
     defer q.deinit();
     const has_both = q.bound.quicker != null;
-    const twice = if (has_both) readsOf(q.plan.attempts[0]) - readsOf(q.plan.attempts[1]) else null;
-    if (usual) {
-        q.bound.quicker = null;
-        q.plan = try choose.choose(q.arena.allocator(), &q.bound, &q.programs, settings);
-    }
+    try t.expect(!(how.usual and has_both));
+    const claims: [5][2]i64 = @splat(.{ 1_000_000, 2_000_000 });
+    const what: struct { []const u8, usize } = switch (how.misled) {
+        .by_none, .by_people => .{ "people.parquet", 0 },
+        .by_sold => .{ "sold.parquet", 1 },
+    };
+    const file, const column = what;
+    if (how.misled != .by_none) for (q.plan.bound.sources) |source| {
+        if (std.mem.endsWith(u8, source.paths[0], file)) try claim(null, a, source, column, &claims);
+    };
     var out: std.Io.Writer.Allocating = .init(a);
     var lines = query.jsonl.Sink.init(q.schema(), &out.writer, null);
-    const attempt = try q.run(t.allocator, lines.sink());
-    return .{ .said = out.written(), .twice = twice, .quick = has_both and !usual and attempt % 2 == 0 };
+    var robber: Robber = .{ .inner = lines.sink(), .attempts = how.robbed, .after = how.after };
+    var sink = if (how.robbed > 0) robber.sink() else lines.sink();
+    sink.mode = how.mode;
+    const attempt = try q.run(t.allocator, sink);
+    return .{
+        .said = out.written(),
+        .twice = if (has_both) readsOf(q.plan.attempts[0]) - readsOf(q.plan.attempts[1]) else null,
+        .attempt = attempt,
+        .held = q.held.used.load(.monotonic),
+        .quick = has_both and attempt % 2 == 0,
+        .trusted = try trusted(a, q.plan.attempts[0]),
+    };
 }
+
+/// All by which the reads of an attempt leave rows out, or don't look at them again, because of what a footer says. Two
+/// forms of a query with the same have the same rows, whatever the footers say. The keys that have been found before
+/// aren't asked of the footers.
+fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (attempt.steps) |step| if (step.op == .read) {
+        const plan = step.op.read;
+        const from = plan.source.index();
+        for (plan.cuts) |cut| switch (cut) {
+            .column => |one| if (!one.seen) {
+                try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} in {any} or NULL: {}\n", .{ from, one.id.index(), one.set, one.keep_null }));
+            },
+            .keys_of => |one| if (!one.seen) {
+                try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} in the keys of a table\n", .{ from, one.column.index() }));
+            },
+            .scalar_cmp => |one| try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} {t} a value\n", .{ from, one.column.index(), one.op })),
+        };
+        if (plan.filter) |filter| if (filter.implied) try lines.append(a, try std.fmt.allocPrint(a, "{d} is cut as its filter asks\n", .{from}));
+        if (plan.best_first) |best| {
+            try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} {t} first, {?d}\n", .{ from, best.column.index(), best.direction, best.wanted }));
+        }
+        if (plan.first_rows) |n| try lines.append(a, try std.fmt.allocPrint(a, "{d} ends after {d} rows\n", .{ from, n }));
+    };
+    std.mem.sort([]const u8, lines.items, {}, struct {
+        fn before(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.before);
+    return std.mem.concat(a, u8, lines.items);
+}
+
+/// Takes all memory that an attempt has left, once it has written so often, and keeps it until the attempt ends.
+const Robber = struct {
+    inner: c.Sink,
+    attempts: usize,
+    after: usize,
+    writes: usize = 0,
+    from: std.mem.Allocator = undefined,
+    taken: [256][]u8 = undefined,
+    n: usize = 0,
+
+    fn sink(r: *Robber) c.Sink {
+        return .{ .ctx = r, .begin = begin, .write = write, .commit = commit, .abort = abort };
+    }
+    fn begin(ctx: *anyopaque, lease: c.Lease) !void {
+        const r: *Robber = @ptrCast(@alignCast(ctx));
+        if (r.inner.begin) |its| try its(r.inner.ctx, lease);
+        r.from = lease.allocator;
+        r.writes = 0;
+        r.rob();
+    }
+    fn write(ctx: *anyopaque, offer: c.Offer) !void {
+        const r: *Robber = @ptrCast(@alignCast(ctx));
+        try r.inner.write(r.inner.ctx, offer);
+        r.writes += 1;
+        r.rob();
+    }
+    fn rob(r: *Robber) void {
+        if (r.writes != r.after or r.attempts == 0) return;
+        r.attempts -= 1;
+        var size: usize = 1 << 30;
+        while (size >= 16 and r.n < r.taken.len) {
+            r.taken[r.n] = r.from.alloc(u8, size) catch {
+                size /= 2;
+                continue;
+            };
+            r.n += 1;
+        }
+    }
+    fn giveBack(r: *Robber) void {
+        for (r.taken[0..r.n]) |bytes| r.from.free(bytes);
+        r.n = 0;
+    }
+    fn commit(ctx: *anyopaque) !void {
+        const r: *Robber = @ptrCast(@alignCast(ctx));
+        r.giveBack();
+        try r.inner.commit(r.inner.ctx);
+    }
+    fn abort(ctx: *anyopaque) void {
+        const r: *Robber = @ptrCast(@alignCast(ctx));
+        r.giveBack();
+        r.inner.abort(r.inner.ctx);
+    }
+};
 
 fn readsOf(attempt: c.Attempt) usize {
     var n: usize = 0;
@@ -200,8 +318,15 @@ const cases = [_]Case{
     .{ .sql = "SELECT s.n, s.id, p.name, p.owes FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY p.owes DESC LIMIT 10", .twice = 1 },
     .{ .sql = "SELECT s.n, s.id, p.name FROM {sold} s LEFT JOIN {people} p ON s.id = p.k ORDER BY s.n LIMIT 50", .twice = 1 },
     // In a subquery, whose rows go on.
+    .{ .sql = flowing, .twice = 1, .limits = true },
     .{ .sql = "SELECT x.name, y.n FROM (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) x JOIN {sold} y ON x.k = y.id ORDER BY y.n", .twice = 1 },
     .{ .sql = "WITH best AS (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) SELECT name, total FROM best UNION ALL SELECT name, k FROM best", .twice = 1 },
+    // What the read of the first table leaves out, it leaves out in both forms.
+    .{ .sql = "SELECT s.n, p.name FROM {sold} s JOIN {people} p ON s.id = p.k WHERE s.n < 9000 AND s.v > 0 ORDER BY s.n DESC LIMIT 10", .twice = 1 },
+    .{ .sql = "SELECT s.n, p.name FROM {sold} s JOIN {people} p ON s.id = p.k WHERE s.n < (SELECT count(*) FROM {people}) ORDER BY s.v, s.n LIMIT 10", .twice = 1 },
+    // Two read the same, in both forms: from the first table, or from the held one.
+    .{ .sql = "WITH x AS (SELECT id, n FROM {sold}) SELECT s.n, p.name FROM x s JOIN {people} p ON s.id = p.k WHERE s.n < 9000 AND s.n IN (SELECT n + 1 FROM x WHERE n > 50) ORDER BY s.n LIMIT 10", .twice = 1 },
+    .{ .sql = "WITH x AS (SELECT k, name FROM {people}) SELECT s.n, a.name, b.name AS other FROM {sold} s JOIN x a ON s.id = a.k LEFT JOIN x b ON s.n = b.k ORDER BY s.n LIMIT 10", .twice = 2 },
     // What is worked out of the late column, for the last rows alone.
     .{ .sql = "SELECT upper(x.name) AS name, x.total FROM (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) x WHERE x.name IS NOT NULL", .twice = 1 },
     // A key that others tell apart, but that can fail. So it is worked out for all rows, and the name isn't.
@@ -215,6 +340,10 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {other} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY p.k LIMIT 10", .twice = 1, .falls = true },
     .{ .sql = "SELECT s.n, p.k, p.name FROM {sold} s JOIN {other} p ON s.id = p.k ORDER BY p.k, s.n LIMIT 40", .twice = 1, .falls = true },
 
+    // A subquery that stands for a value reads what the rows come from, or their table does.
+    .{ .sql = shared },
+    .{ .sql = "WITH x AS (SELECT id, n FROM {sold}) SELECT s.n, p.name FROM x s JOIN {people} p ON s.id = p.k WHERE s.n > (SELECT max(n) - 50 FROM (SELECT n FROM x WHERE n < 100) AS y) ORDER BY s.n LIMIT 10" },
+    .{ .sql = "WITH x AS (SELECT k, name FROM {people}) SELECT s.n, p.name FROM {sold} s JOIN x p ON s.id = p.k WHERE s.n < (SELECT count(*) FROM x) ORDER BY s.n LIMIT 10" },
     // The late column can fail where its table is held, and there it is worked out for all rows.
     .{ .sql = "SELECT p.k, p.z, count(*) AS n FROM {sold} s JOIN (SELECT k, CAST(1000 // (k + 1) AS VARCHAR) AS z FROM {people}) p ON s.id = p.k GROUP BY p.k, p.z ORDER BY n DESC LIMIT 10" },
     // The name is needed before: for the order, for the groups, or by a condition on them.
@@ -241,12 +370,13 @@ test "last rows: the answer is that of the usual form" {
         defer arena.deinit();
         const a = arena.allocator();
         const sql = try files.sql(case.sql);
-        const want = try run(a, sql, 1, null, true);
-        try t.expectEqual(case.twice, want.twice);
+        const want = try run(a, sql, .{ .usual = true });
         for ([_]usize{ 1, 3, 8 }) |workers| {
             errdefer std.debug.print("{d} workers\n", .{workers});
-            const got = try run(a, sql, workers, null, false);
+            const got = try run(a, sql, .{ .workers = workers });
+            try t.expectEqual(case.twice, got.twice);
             try t.expectEqualStrings(want.said, got.said);
+            try t.expectEqualStrings(want.trusted, got.trusted);
             try t.expectEqual(case.twice != null and !case.falls, got.quick);
         }
     }
@@ -272,7 +402,7 @@ test "last rows: what fails in the usual form fails in this one" {
         const sql = try files.sql(form);
         for ([_]bool{ true, false }) |usual| for ([_]usize{ 1, 3 }) |workers| {
             errdefer std.debug.print("{d} workers, the usual form: {}\n", .{ workers, usual });
-            try t.expectError(error.DivisionByZero, run(arena.allocator(), sql, workers, null, usual));
+            try t.expectError(error.DivisionByZero, run(arena.allocator(), sql, .{ .workers = workers, .usual = usual }));
         };
     }
 }
@@ -287,20 +417,138 @@ test "last rows: whatever the memory, the answer is the same, and there is one w
         defer arena.deinit();
         const a = arena.allocator();
         const sql = try files.sql(case.sql);
-        const want = try run(a, sql, 1, null, true);
-        var answered = false;
-        for ([_]usize{ 1, 2, 3, 4, 6, 8, 12, 16, 32 }) |megabytes| for ([_]usize{ 1, 3 }) |workers| {
-            errdefer std.debug.print("{d} MiB, {d} workers\n", .{ megabytes, workers });
-            const usual = run(a, sql, workers, megabytes << 20, true);
-            const got = run(a, sql, workers, megabytes << 20, false) catch |err| {
-                try t.expect(err == error.ExceededMemoryBudget or err == error.OutOfMemory);
-                try t.expect(!answered and std.meta.isError(usual));
-                continue;
-            };
-            answered = true;
-            try t.expectEqualStrings(want.said, got.said);
-            if (usual) |one| try t.expectEqualStrings(want.said, one.said) else |_| {}
-        };
-        try t.expect(answered);
+        const want = try run(a, sql, .{ .usual = true });
+        // The second form has to be written down too, beside the usual one.
+        const more = (try run(a, sql, .{})).held - want.held;
+        for ([_]struct { usize, c.Sink.Mode }{ .{ 1, .resumable }, .{ 3, .resumable }, .{ 1, .irreversible } }) |with| {
+            const workers, const mode = with;
+            var answered = false;
+            var limit: usize = 1 << 20;
+            while (limit < 48 << 20) : (limit += limit / 2) {
+                errdefer std.debug.print("{d} bytes, {d} workers, {t}\n", .{ limit, workers, mode });
+                const usual = run(a, sql, .{ .workers = workers, .mode = mode, .memory = limit - more, .usual = true });
+                const got = run(a, sql, .{ .workers = workers, .mode = mode, .memory = limit }) catch |err| {
+                    try t.expect(err == error.ExceededMemoryBudget or err == error.OutOfMemory);
+                    try t.expect(!answered and std.meta.isError(usual));
+                    continue;
+                };
+                answered = true;
+                try t.expectEqualStrings(want.said, got.said);
+                if (usual) |one| try t.expectEqualStrings(want.said, one.said) else |_| {}
+            }
+            try t.expect(answered);
+        }
     };
+}
+
+/// The last rows go into another join, whose rows go out while a file is read.
+const flowing = "SELECT y.n, x.name FROM {sold} y JOIN (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) x ON x.k = y.id";
+
+test "last rows: either form goes on where the other one ran out of memory" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sql = try files.sql(flowing);
+    const want = try run(a, sql, .{ .usual = true });
+    try t.expectEqual(1, (try run(a, sql, .{})).twice);
+    for ([_]usize{ 0, 1 }) |after| for ([_]usize{ 1, 3 }) |workers| {
+        errdefer std.debug.print("after {d} writes, {d} workers\n", .{ after, workers });
+        // Several workers can have all the memory that they need before the first rows are written.
+        const sure = after == 0 or workers == 1;
+        var how: How = .{ .workers = workers, .memory = 24 << 20, .after = after, .robbed = 1 };
+        // From the quicker form to itself with fixed sizes, and then to the usual one.
+        for ([_]usize{ 2, 3 }, 1..) |attempt, robbed| {
+            how.robbed = robbed;
+            const got = try run(a, sql, how);
+            if (sure) try t.expectEqual(attempt, got.attempt);
+            try t.expectEqualStrings(want.said, got.said);
+        }
+        how.robbed = 3;
+        if (run(a, sql, how)) |got| {
+            try t.expect(!sure);
+            try t.expectEqualStrings(want.said, got.said);
+        } else |err| try t.expectEqual(error.ExceededMemoryBudget, err);
+        how.usual = true;
+        how.robbed = 1;
+        const got = try run(a, sql, how);
+        if (sure) try t.expectEqual(1, got.attempt);
+        try t.expectEqualStrings(want.said, got.said);
+    };
+}
+
+test "last rows: a row that has been found is found again, whatever its footer says" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "SELECT s.n, p.name FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY s.n LIMIT 1",
+        "SELECT s.n, p.name FROM {sold} s LEFT JOIN {people} p ON s.id = p.k ORDER BY s.n LIMIT 40",
+        "SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10",
+        "SELECT p.k, p.name, w.name AS place, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name ORDER BY total DESC LIMIT 10",
+        flowing,
+    }) |form| {
+        errdefer std.debug.print("in {s}\n", .{form});
+        const sql = try files.sql(form);
+        const want = try run(a, sql, .{ .usual = true, .misled = .by_people });
+        try t.expectEqualStrings((try run(a, sql, .{ .usual = true })).said, want.said);
+        for ([_]usize{ 1, 3 }) |workers| {
+            const got = try run(a, sql, .{ .workers = workers, .misled = .by_people });
+            try t.expect(got.quick);
+            try t.expectEqualStrings(want.said, got.said);
+        }
+        // Which form gives the answer goes by the memory. Nothing else may.
+        const other = try run(a, sql, .{ .misled = .by_people, .memory = 24 << 20, .robbed = 2, .after = 0 });
+        try t.expectEqual(3, other.attempt);
+        try t.expectEqualStrings(want.said, other.said);
+    }
+}
+
+/// Both the rows and the value come from `x`, and only the rows are asked for a small `n`.
+const shared = "WITH x AS (SELECT id, n FROM {sold}) SELECT s.n, p.name, (SELECT count(*) FROM x) AS z FROM x s LEFT JOIN {people} p ON s.id = p.k WHERE s.n < 100 ORDER BY s.n LIMIT 10";
+
+test "last rows: a footer has no say in one form that it doesn't have in the other" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sql = try files.sql(shared);
+    const want = try run(a, sql, .{ .usual = true });
+    try t.expectEqual(10, std.mem.count(u8, want.said, "\n"));
+    for ([_]bool{ true, false }) |usual| for ([_]usize{ 1, 3 }) |workers| {
+        const got = try run(a, sql, .{ .usual = usual, .workers = workers, .misled = .by_sold });
+        try t.expectEqualStrings(want.said, got.said);
+    };
+    // Where both ask the footers for the same, a false one takes the same rows from both.
+    const cut = try files.sql("SELECT s.n, p.name FROM {sold} s JOIN {people} p ON s.id = p.k WHERE s.n < 100 ORDER BY s.n LIMIT 10");
+    for ([_]usize{ 1, 2 }) |robbed| {
+        const got = try run(a, cut, .{ .misled = .by_sold, .memory = 24 << 20, .robbed = robbed, .after = 0 });
+        try t.expectEqual(robbed + 1, got.attempt);
+        try t.expectEqualStrings((try run(a, cut, .{ .usual = true, .misled = .by_sold })).said, got.said);
+    }
+}
+
+test "last rows: a table that is made of itself many times over is looked at once" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var with: std.Io.Writer.Allocating = .init(a);
+    try with.writer.writeAll("WITH x0 AS (SELECT k, name FROM {people} WHERE k < 0)");
+    for (1..26) |i| try with.writer.print(", x{d} AS (SELECT * FROM x{d} UNION ALL SELECT * FROM x{d})", .{ i, i - 1, i - 1 });
+    // The sort's own table is not one that can be read again, and planning it takes no time.
+    try with.writer.writeAll(" SELECT x.name FROM {sold} s LEFT JOIN x25 x ON s.id = x.k ORDER BY s.n LIMIT 1");
+    var q: query.Query = undefined;
+    try q.init(t.allocator, try files.sql(with.written()), .{}, null, null);
+    defer q.deinit();
+    try t.expectEqual(null, q.bound.quicker);
 }

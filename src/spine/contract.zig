@@ -601,6 +601,9 @@ pub const Join = struct {
     /// The query is put together as if no two rows of the right side had the same keys. If two have, that is no proof of
     /// anything, and `Bound.root` has to be made instead.
     once: bool = false,
+    /// The right side's keys are some that an earlier read has found in this very column of the left side, as with
+    /// `Cut.column.seen`.
+    again: bool = false,
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
     /// compare each of them if one is NULL.
@@ -1028,7 +1031,8 @@ pub const Cut = union(enum) {
     /// Plan only. The keys that an earlier phase will have sealed, a join
     /// table's or the candidate groups'. The driver makes it a column cut
     /// before it opens the reader.
-    keys_of: struct { producer: StepId, column: ColumnId },
+    /// `seen`: as in a column cut. Keys of candidate groups always are.
+    keys_of: struct { producer: StepId, column: ColumnId, seen: bool = false },
     /// Plan only. A comparison with a sealed scalar product resolved before opening the reader.
     scalar_cmp: struct { producer: StepId, column: ColumnId, op: KeySet.Cmp },
 };

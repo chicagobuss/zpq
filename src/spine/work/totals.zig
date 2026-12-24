@@ -116,7 +116,7 @@ pub const Int = struct {
             sum +%= one;
             top += (one ^ more) >> 32;
         }
-        const high = @as(i64, @intCast(top)) - @as(i64, @intCast(values.len << 31));
+        const high = @as(i64, @intCast(top)) - (@as(i64, @intCast(values.len)) << 31);
         return (@as(i128, high) << 32) + (sum -% (@as(u64, @bitCast(high)) << 32));
     }
     pub fn merge(t: *Int, _: Allocator, more: *const Int) !void {

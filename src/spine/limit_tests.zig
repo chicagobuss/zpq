@@ -324,7 +324,8 @@ test "spine limits: a refusal says what the query was doing, and after how many 
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const all = try prepare(a, &tmp);
-    for ([_]struct { usize, []const u8 }{ .{ 5, "grouping" }, .{ 8, "sorting" } }) |case| for ([_]usize{ 1, 8 }) |workers| {
+    // With a group for each row, so that they are most of what is held, and not the reader.
+    for ([_]struct { usize, []const u8 }{ .{ 13, "grouping" }, .{ 8, "sorting" } }) |case| for ([_]usize{ 1, 8 }) |workers| {
         const which, const doing = case;
         errdefer std.debug.print("{d} workers, {s}\n", .{ workers, queries[which] });
         var settings: Settings = .{ .workers = workers, .memory = 1 << 30, .all_workers = true };

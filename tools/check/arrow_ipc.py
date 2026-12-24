@@ -41,14 +41,20 @@ def smoke(cli, work):
     cmd = [cli, "query", source, "--format", "arrow", "-j", "1"]
     assert pa.ipc.open_stream(subprocess.check_output(cmd)).read_all().equals(table)
 
-    # Damage only the second row group's UTF-8 data, keeping the length and footer intact.
+    # Damage only the last row's UTF-8 data, keeping the length and footer intact. By then a batch is out, and what
+    # follows it has to look broken off.
+    n = 150_000
+    table = pa.table({"n": range(n), "label": ["good"] * (n - 1) + ["bad-marker"]})
+    pq.write_table(table, source, row_group_size=70_000, compression="NONE", use_dictionary=False,
+                   write_statistics=False)
     data = source.read_bytes()
     assert data.count(b"bad-marker") == 1
     source.write_bytes(data.replace(b"bad-marker", b"\xffad-marker"))
     result = subprocess.run(cmd, capture_output=True)
     assert result.returncode and b"label" in result.stderr, result.stderr
     with pa.ipc.open_stream(result.stdout) as stream:
-        assert stream.read_next_batch().equals(table.slice(0, 2).to_batches()[0])
+        first = stream.read_next_batch()
+        assert first.num_rows and pa.table(first).equals(table.slice(0, first.num_rows))
         try:
             stream.read_all()
         except (OSError, pa.ArrowInvalid):

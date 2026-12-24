@@ -1808,6 +1808,7 @@ const Replay = struct {
     seen: usize = 0,
     concurrency: usize = 1,
     peak: u32 = 0,
+    detail: []const u8 = "",
     failure: ?anyerror = null,
 
     fn deinit(r: *Replay) void {
@@ -1832,7 +1833,11 @@ const Replay = struct {
         thread.join();
         if (r.failure) |err| return err;
         try std.testing.expectEqual(script.len, r.seen);
-        return result;
+        return result catch |err| {
+            var buffer: [512]u8 = undefined;
+            r.detail = try scratch.dupe(u8, pool.errorMessage(io, err, &buffer));
+            return err;
+        };
     }
 
     fn serve(r: *Replay, pool: *zpq.io.invoke.Pool) void {
@@ -2088,4 +2093,39 @@ test "fanout queues 200 shares behind at most 64 open calls" {
     try std.testing.expect(proxy.peak > 1 and proxy.peak <= 64);
     try std.testing.expectEqual(200, (try get(result, "worker_stats")).array.items.len);
     try std.testing.expectEqual(1600, try numeric(try get(try get(result, "agg"), "n")));
+}
+
+test "fanout names a replica changed since preparation even when both shares see its new version" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const s = arena.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, full, s, .limited(1 << 20));
+    var first: fake.FakeS3 = undefined;
+    try first.startTagged(bytes, "v1");
+    defer first.deinit();
+    var second: fake.FakeS3 = undefined;
+    try second.startTagged(bytes, "v2");
+    defer second.deinit();
+    var before: Fixture = undefined;
+    try before.startS3(s, &first);
+    defer before.stop();
+    var after: Fixture = undefined;
+    try after.startS3(s, &second);
+    defer after.stop();
+    const dim = "s3://test/dimension.parquet";
+    const sql = "SELECT count(*) AS n FROM 'ci/fixtures/parquet/census_topk.parquet' f JOIN '" ++ dim ++ "' d ON f.n = d.n";
+    const req = try zpq.engine.fanout.parse(s, try std.json.Stringify.valueAlloc(s, .{ .sql = sql }, .{}));
+    var proxy: Replay = .{ .backend = before.client() };
+    defer proxy.deinit();
+    const v1 = before.endpoints[0];
+    const v2 = after.endpoints[0];
+    const second_share = after.endpoints[1];
+    const script: []const Replay.Action = &.{ .pass, .pass, .pass };
+    proxy.backend.endpoints = &.{ v2, v2, second_share };
+    _ = try proxy.run(s, req, 2, script);
+    for ([_]zpq.io.invoke.Endpoint{ v2, v1 }) |worker| {
+        proxy.backend.endpoints = &.{ v1, worker, second_share };
+        try std.testing.expectError(error.SourceChanged, proxy.run(s, req, 2, script));
+        try std.testing.expectEqualStrings("SourceChanged: '" ++ dim ++ "'", proxy.detail);
+    }
 }

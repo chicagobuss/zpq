@@ -665,6 +665,11 @@ pub const Merger = struct {
         if (opened.in.left.len != 0) return error.DamagedGroups;
     }
 
+    fn sourceChanged(m: *Merger, name: []const u8) error{SourceChanged} {
+        m.changed.set(remote_url.stripQuery(name));
+        return error.SourceChanged;
+    }
+
     fn sameTables(m: *Merger, tables: []const Opened.Table, width: u32) !void {
         const a = m.arena.allocator();
         if (m.tables.len == 0) {
@@ -685,7 +690,7 @@ pub const Merger = struct {
                     if (at >= others.len or !std.mem.eql(u8, others[at].name, table.name)) return error.OtherQuery;
                     var h: Hash = .init(.{});
                     for (table.files) |file| for (file) |value| mix(&h, value);
-                    if (!std.mem.eql(u8, others[at].snapshot, &std.fmt.bytesToHex(h.finalResult(), .lower))) return error.SourceChanged;
+                    if (!std.mem.eql(u8, others[at].snapshot, &std.fmt.bytesToHex(h.finalResult(), .lower))) return m.sourceChanged(table.name);
                     at += 1;
                 }
                 if (at != others.len) return error.OtherQuery;
@@ -697,18 +702,15 @@ pub const Merger = struct {
             if (first.is_split != table.is_split or !std.mem.eql(u8, first.name, table.name)) return error.OtherQuery;
             if (!table.is_split) {
                 // Each worker has read all of it.
-                if (first.files.len != table.files.len or !std.mem.eql(u8, first.columns, table.columns)) return error.SourceChanged;
+                if (first.files.len != table.files.len or !std.mem.eql(u8, first.columns, table.columns)) return m.sourceChanged(table.name);
                 for (first.files, table.files) |mine, theirs| for (mine, theirs) |x, y| {
-                    if (!std.mem.eql(u8, x, y)) return error.SourceChanged;
+                    if (!std.mem.eql(u8, x, y)) return m.sourceChanged(theirs[0]);
                 };
             }
             for (table.files) |file| {
                 const path, const version = file;
                 if (m.versions.get(path)) |known| {
-                    if (!std.mem.eql(u8, known, version)) {
-                        m.changed.set(remote_url.stripQuery(path));
-                        return error.SourceChanged;
-                    }
+                    if (!std.mem.eql(u8, known, version)) return m.sourceChanged(path);
                     if (width > 1 and !read.exactVersion(path, version)) {
                         m.changed.set(remote_url.stripQuery(path));
                         return error.InexactSourceVersion;

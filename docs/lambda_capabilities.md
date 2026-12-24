@@ -181,7 +181,7 @@ that runs is spread over.
 
 So `zpq-lambda` is linked with each function in its own section and `src/lambda/layout.ld` puts the code a cold start
 runs first, in the order it first runs: start-up to the first `/next`, then a cold and a warm TPC-H Q1 over a local
-file, then over S3. That code is ~0.4 MB (local) and ~0.7 MB (S3) of a 9–12 MB .text, and laid out this way a cold
+file, then over S3, then a statement with `ORDER BY`. That code is ~0.4 MB (local) and ~0.7 MB (S3) of a 9–12 MB .text, and laid out this way a cold
 start touches about a third of the blocks it did. `tools/lambda/layout.sh` regenerates the list (qemu-user runs both
 architectures' bootstraps against a stand-in for the runtime API); names the list no longer matches only cost locality,
 so regenerate it when start-up or the first request's code moves.

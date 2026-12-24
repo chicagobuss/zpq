@@ -232,9 +232,14 @@ const Local = struct {
         return r.goOn(id, fb) catch |err| r.note(id, err);
     }
     /// Worker `id` failed in the piece that it is in.
-    fn note(r: *Local, id: usize, err: anyerror) anyerror {
+    fn note(r: *Local, id: usize, why: anyerror) anyerror {
         const w = &r.workers[id];
         const p = w.piece;
+        // Pages that were cut off or written over look damaged. Then what is the matter is that somebody changed them.
+        const err = switch (why) {
+            error.OutOfMemory, error.Canceled => why,
+            else => if (p.file.backing.intact(p.file.path)) why else |changed| changed,
+        };
         const file = r.origin(p.file).file;
         r.lent.fail(id, if (p.csv) |part| .{
             .file = file,

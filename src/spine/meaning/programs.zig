@@ -1597,7 +1597,19 @@ fn evaluateWith(
     };
     // Most of the ways to work it out go by what is in the tile, and the steps rely on it.
     std.debug.assert(column.data == .omitted or column.lane() == p.of(id).field.lane());
+    if (std.debug.runtime_safety and !p.of(id).field.nullable) std.debug.assert(!hasNull(column, tile));
     return column;
+}
+
+/// Whether a row that counts is NULL. A field that says it never is becomes a REQUIRED column of a file, and what keeps
+/// its rows has no room for a NULL.
+fn hasNull(column: c.Column, tile: c.Tile) bool {
+    if (column.data == .omitted or column.valid.len == 0) return false;
+    for (0..tile.len) |lane| {
+        if (c.isSet(column.valid, lane)) continue;
+        if (tile.keep.len == 0 or c.isSet(tile.keep, lane)) return true;
+    }
+    return false;
 }
 
 fn evaluateImpl(

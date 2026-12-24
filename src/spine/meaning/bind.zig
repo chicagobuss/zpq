@@ -68,7 +68,6 @@ pub const Error = error{
     SetOperationByName,
     SetOperationColumns,
     SetOperationNesting,
-    SetOperationNullability,
     SetOperationOrder,
     SetOperationTypes,
     SqlParseError,
@@ -847,12 +846,6 @@ const Binder = struct {
                 if (!rf.meaning.eql(adopted)) coerce_r = true;
             } else {
                 const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse return b.unlikeSides(at, lf.meaning, rf.meaning);
-                if (!setOpTakesNullLiteral(common) and lf.nullable != rf.nullable) {
-                    const sides: [2][]const u8 = if (lf.nullable) .{ "nullable", "NOT NULL" } else .{ "NOT NULL", "nullable" };
-                    Diag.refuse(b.programs.diag, "column {d} of the set operation is {s} on one side and {s} on the other; " ++
-                        "zpq cannot rewrite a {s} column to match", .{ at, sides[0], sides[1], common.name() });
-                    return error.SetOperationNullability;
-                }
                 field.meaning = common;
                 field.nullable = lf.nullable or rf.nullable;
                 out_name.bare_null = false;
@@ -4356,7 +4349,6 @@ fn setOpNormalizeInt(m: c.Meaning) c.Meaning {
 }
 
 /// Types a bare SQL `NULL` literal adopts across `UNION ALL`, matching `engine/setops.zig`.
-/// Types where this returns false are shipping `.plain` kinds that also require matching nullability (`SetOperationNullability`).
 fn setOpTakesNullLiteral(m: c.Meaning) bool {
     return switch (m) {
         .int => |i| i.signed,

@@ -3157,7 +3157,6 @@ pub fn isBinArithRule(bound: BoundRule) bool {
     };
 }
 
-/// True iff `bound` is any `CAST` / `TRY_CAST` rule (used by `BoundExpr.involvesFloat`).
 /// Whether `bound` can produce a NULL result when all of its inputs are non-null
 /// (kernels with optional payloads, respecting `ctx.lenient` on casts and `make_date`).
 pub fn mayProduceNull(bound: BoundRule) bool {
@@ -3174,6 +3173,7 @@ pub fn mayProduceNull(bound: BoundRule) bool {
     return true;
 }
 
+/// True iff `bound` is any `CAST` / `TRY_CAST` rule (used by `BoundExpr.involvesFloat`).
 pub fn isCastRule(bound: BoundRule) bool {
     @setEvalBranchQuota(20_000);
     inline for (rules, 0..) |Rule, idx| {

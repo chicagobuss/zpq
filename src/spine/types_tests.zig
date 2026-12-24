@@ -5997,8 +5997,8 @@ test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs
         _ = try q.run(a, sink.sink());
     }
 
-    // 9. Required vs optional plain kinds refuse SetOperationNullability, and signed INT8..64 widen to BIGINT (INT64)
-    //    both in written Parquet schema and in outer arithmetic.
+    // 9. A column that has NULL on one side only is nullable, of whatever type, and signed INT8..64 widen to BIGINT
+    //    (INT64) both in written Parquet schema and in outer arithmetic.
     {
         const req_fields = [_]C.Field{
             .{ .name = "i8", .meaning = C.Meaning.int8, .nullable = false },
@@ -6039,24 +6039,37 @@ test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs
         defer a.free(req_path);
         const opt_path = try tmp.dir.realPathFileAlloc(futex_io, "setops_opt.parquet", a);
         defer a.free(opt_path);
+        const null_tile: C.Tile = .{ .len = 1, .columns = &.{
+            .{ .valid = &.{0}, .data = .{ .int = &.{0} } },
+            .{ .valid = &.{0}, .data = .{ .int = &.{0} } },
+            .{ .valid = &.{0}, .data = .{ .int = &.{0} } },
+            .{ .valid = &.{0}, .data = .{ .double = &.{0} } },
+            .{ .valid = &.{0}, .data = .{ .int = &.{0} } },
+            .{ .valid = &.{0}, .data = .{ .bytes = &.{""} } },
+        } };
+        try writeParquetFile(a, tmp.dir, "setops_null.parquet", &opt_fields, null_tile);
+        const null_path = try tmp.dir.realPathFileAlloc(futex_io, "setops_null.parquet", a);
+        defer a.free(null_path);
 
-        // Plain kinds (FLOAT, UINT32, JSON) refuse SetOperationNullability when nullability differs.
         inline for ([_][]const u8{
             "SELECT fl FROM '{s}' UNION ALL SELECT fl FROM '{s}'",
             "SELECT u32 FROM '{s}' UNION ALL SELECT u32 FROM '{s}'",
             "SELECT js FROM '{s}' UNION ALL SELECT js FROM '{s}'",
         }) |tmpl| {
-            const sql_ro = try std.fmt.allocPrint(a, tmpl, .{ req_path, opt_path });
-            defer a.free(sql_ro);
-            try t.expectError(error.SetOperationNullability, runJsonl(a, sql_ro, 1));
-            const sql_or = try std.fmt.allocPrint(a, tmpl, .{ opt_path, req_path });
-            defer a.free(sql_or);
-            try t.expectError(error.SetOperationNullability, runJsonl(a, sql_or, 1));
-            const sql_rr = try std.fmt.allocPrint(a, tmpl, .{ req_path, req_path });
-            defer a.free(sql_rr);
-            const ok = try runJsonl(a, sql_rr, 1);
-            defer a.free(ok);
-            try t.expect(ok.len > 0);
+            for ([_][2][]const u8{ .{ req_path, req_path }, .{ req_path, null_path }, .{ null_path, req_path } }) |sides| {
+                const sql = try std.fmt.allocPrint(a, tmpl, .{ sides[0], sides[1] });
+                defer a.free(sql);
+                const rows = try runJsonl(a, sql, 1);
+                defer a.free(rows);
+                const has_null = sides[0].ptr == null_path.ptr or sides[1].ptr == null_path.ptr;
+                try t.expectEqual(@intFromBool(has_null), std.mem.count(u8, rows, "null"));
+                try t.expectEqual(2, std.mem.count(u8, rows, "\n"));
+                const out = try runParquet(a, sql, false, 1);
+                defer a.free(out.bytes);
+                var meta = try metadata.open(a, out.bytes);
+                defer meta.deinit(a);
+                try t.expectEqual(@as(schema.FieldRepetitionType, if (has_null) .OPTIONAL else .REQUIRED), meta.schema.items[1].repetition_type.?);
+            }
         }
 
         // Signed INT8..64 widen to INT64 (BIGINT) in -o schema and outer arithmetic (no i32 overflow).

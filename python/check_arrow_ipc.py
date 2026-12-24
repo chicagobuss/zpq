@@ -63,18 +63,12 @@ def main():
             wire = output.read_bytes()
             actual = pa.ipc.open_stream(wire).read_all()
             actual.validate(full=True)
-            # This compares rows, order and types, not bytes: workers encode their own rows and memory bounds a batch,
-            # so `-j` and `--max-memory` move the cuts between batches. docs/output-format.md says so. No other format's
-            # bytes may depend on `-j`.
             everywhere = projection == "*"
             runs = [["-j", str(j)] for j in (range(1, 17) if everywhere else [1])]
             if everywhere:
                 runs += [["-j", j, "--max-memory", limit] for j in ("1", "4") for limit in ("40MB", "100MB")]
             for run in runs:
-                again = pa.ipc.open_stream(subprocess.check_output([*cmd, *run])).read_all()
-                again.validate(full=True)
-                assert again.schema.equals(actual.schema, check_metadata=True), (projection, run, again.schema)
-                assert again.equals(actual), (projection, run)
+                assert wire == subprocess.check_output([*cmd, *run]), (projection, run)
             assert actual.equals(expected), (projection, actual.schema, expected.schema)
             # DuckDB imports IPC through an Arrow reader. Consumers can widen offsets,
             # time units and nullability, so compare values in the C stream's types.

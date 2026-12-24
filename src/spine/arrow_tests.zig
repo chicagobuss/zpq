@@ -289,7 +289,7 @@ test "arrow: a tile that is refused leaves the rows before it as they were" {
         try t.expectEqual(.end, some.fill(good, 0, arrow.batch_bytes).why);
         memory.fail_index = memory.alloc_index + target;
         memory.resize_fail_index = memory.resize_index;
-        const came = if (join) if (some.join(other.lend())) |_| true else |err| blk: {
+        const came = if (join) if (some.join(other.lend(), some.piece(other.lend(), 0))) |_| true else |err| blk: {
             try t.expectEqual(error.OutOfMemory, err);
             break :blk false;
         } else some.fill(absent, 0, arrow.batch_bytes).why == .end;
@@ -315,13 +315,31 @@ fn inPieces(a: Allocator, sink: c.Sink, tile: c.Tile, each: []const usize) !void
         var piece = tile;
         piece.keep = keep;
         rows.clear();
-        if (rows.fill(piece, 0, arrow.batch_bytes).why != .end) return error.OutOfMemory;
+        if (rows.fill(piece, 0, 64 * arrow.batch_bytes).why != .end) return error.OutOfMemory;
         try sink.write(sink.ctx, .{ .frame = rows.frame() });
         from = to;
     }
 }
 
-test "arrow: small batches that the workers made are joined, and large ones go on as they are" {
+/// Every byte of the batches, and where one ends.
+const Written = struct {
+    bytes: std.ArrayList(u8) = .empty,
+    batches: usize = 0,
+
+    fn out(s: *Written) arrow.Out {
+        return .{ .ctx = s, .schema = schema, .batch = batch };
+    }
+    fn schema(_: *anyopaque, _: c.Schema) anyerror!void {}
+    fn batch(ctx: *anyopaque, got: Batch) anyerror!void {
+        const s: *Written = @ptrCast(@alignCast(ctx));
+        try s.bytes.print(t.allocator, "{d} rows in {d} bytes", .{ got.rows, got.body.len });
+        for (got.columns) |part| try s.bytes.print(t.allocator, ", {d} {any}", .{ part.nulls, part.buffers });
+        try s.bytes.appendSlice(t.allocator, got.body);
+        s.batches += 1;
+    }
+};
+
+test "arrow: the batches of an answer are the same, byte for byte, however its rows came" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var prng: std.Random.DefaultPrng = .init(23);
@@ -330,25 +348,70 @@ test "arrow: small batches that the workers made are joined, and large ones go o
     // The first rows all have a value, and later ones don't.
     const mixed = try anything(arena.allocator(), prng.random(), 20_000, true);
     for (mixed.columns) |column| @memset(@constCast(column.valid[0..100]), ~@as(u64, 0));
-    for ([_]c.Tile{ all, some, mixed }) |plain| for ([_]struct { each: []const usize, memory: usize = std.math.maxInt(usize), batches: ?usize }{
-        .{ .each = &.{ 1024, 1, 63, 64, 65, 700 }, .batches = 1 },
-        .{ .each = &.{9000}, .batches = 3 },
-        // Those in between keep their place.
-        .{ .each = &.{ 100, 9000, 77, 1000 }, .batches = 5 },
-        // With less memory a batch ends sooner, and fewer bytes are few.
-        .{ .each = &.{512}, .memory = 32 << 20, .batches = null },
-        .{ .each = &.{1024}, .memory = 32 << 20, .batches = 20 },
+    for ([_]c.Tile{ all, some, mixed }) |plain| {
+        var want: Written = .{};
+        defer want.bytes.deinit(t.allocator);
+        for (0..8) |way| for ([_]usize{ c.Lease.least_bytes, std.math.maxInt(usize) }) |memory| {
+            errdefer std.debug.print("way {d}, memory {d}\n", .{ way, memory });
+            var got: Written = .{};
+            defer got.bytes.deinit(t.allocator);
+            var sink: arrow.Sink = .init(.all(&everything), got.out(), null);
+            const s = sink.sink();
+            try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = memory });
+            switch (way) {
+                0 => try s.write(s.ctx, .{ .tile = plain }),
+                1 => try inPieces(t.allocator, s, plain, &.{ 1024, 1, 63, 64, 65, 700 }),
+                2 => try inPieces(t.allocator, s, plain, &.{9000}),
+                3 => try inPieces(t.allocator, s, plain, &.{ 100, 9000, 77, 1000 }),
+                4 => try inPieces(t.allocator, s, plain, &.{20_000}),
+                else => {
+                    // As one of the workers makes them, with a little memory and with a lot.
+                    const lease: c.Lease = .{ .allocator = t.allocator, .bytes = @as(usize, 1) << @intCast(4 * way) };
+                    const step = try s.encode.?(s.ctx, lease, 2);
+                    defer step.deinit(step.ctx);
+                    const worker = step.worker(step.ctx, 1);
+                    var reply = try worker.tile(worker.ctx, plain);
+                    while (reply.flow == .more) : (reply = try worker.more(worker.ctx)) try s.write(s.ctx, reply.output.?);
+                    reply = try worker.endSegment(worker.ctx, 0, null);
+                    if (reply.output) |offer| try s.write(s.ctx, offer);
+                },
+            }
+            try s.commit(s.ctx);
+            if (want.batches == 0) std.mem.swap(Written, &want, &got) else {
+                try t.expectEqual(want.batches, got.batches);
+                try t.expect(std.mem.eql(u8, want.bytes.items, got.bytes.items));
+            }
+        };
+        try t.expect(want.batches > 2);
+    }
+}
+
+test "arrow: a text that would end too far into the texts of a batch begins the next one" {
+    const schema = [_]c.Field{.{ .name = "s", .meaning = .text }};
+    var rows: arrow.Rows = .init(t.allocator, .all(&schema));
+    defer rows.deinit();
+    try t.expectEqual(.end, rows.fill(.{ .columns = &.{.{ .data = .{ .bytes = &.{"four"} } }}, .len = 1 }, 0, arrow.batch_bytes).why);
+    // Which of them fit is clear from where they end, before anybody looks at them.
+    const longest = std.math.maxInt(i32);
+    for ([_]struct { ends: []const i32, rows: usize }{
+        .{ .ends = &.{ 0, longest - 4 }, .rows = 1 },
+        .{ .ends = &.{ 0, longest - 3 }, .rows = 0 },
+        .{ .ends = &.{ 0, 5, 7, longest - 4 }, .rows = 3 },
+        .{ .ends = &.{ 0, 5, 7, longest - 3 }, .rows = 2 },
+        // From the second row on.
+        .{ .ends = &.{ -5, 0, 7, longest - 4, longest - 4 }, .rows = 2 },
+        .{ .ends = &.{ -5, 0, 7, longest - 3, longest - 3 }, .rows = 1 },
     }) |case| {
-        errdefer std.debug.print("{any}\n", .{case.each});
-        var compared: Compared = .{ .schema = &everything, .want = plain };
-        var sink: arrow.Sink = .init(.all(&everything), compared.out(), null);
-        const s = sink.sink();
-        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = case.memory });
-        try inPieces(t.allocator, s, plain, case.each);
-        try s.commit(s.ctx);
-        try t.expectEqual(plain.len, compared.rows);
-        if (case.batches) |n| try t.expectEqual(n, compared.batches) else try t.expect(compared.batches > 1 and compared.batches < 20);
-    };
+        var ends: [5]i32 align(Batch.alignment) = undefined;
+        @memcpy(ends[0..case.ends.len], case.ends);
+        const buffers: [3]Batch.Span = .{ .{}, .{ .len = 4 * case.ends.len }, .{} };
+        const batch: Batch = .{
+            .rows = case.ends.len - 1,
+            .columns = &.{.{ .nulls = 0, .buffers = buffers, .count = 3 }},
+            .body = std.mem.asBytes(&ends),
+        };
+        try t.expectEqual(case.rows, rows.piece(batch, @intFromBool(case.ends[0] < 0)).rows);
+    }
 }
 
 test "arrow: a batch has 65,536 rows, and says which are NULL once one is" {
@@ -388,22 +451,6 @@ test "arrow: an answer without rows has its columns, and one that failed before 
     try t.expect(compared.begun and compared.batches == 0);
 }
 
-test "arrow: with little memory a sink keeps few rows" {
-    const schema = [_]c.Field{.{ .name = "x", .meaning = .int64 }};
-    const values = try t.allocator.alloc(i64, 20 << 10);
-    defer t.allocator.free(values);
-    for (values, 0..) |*x, i| x.* = @intCast(i);
-    const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .int = values } }}, .len = values.len };
-    var compared: Compared = .{ .schema = &schema, .want = plain };
-    var sink: arrow.Sink = .init(.all(&schema), compared.out(), null);
-    const s = sink.sink();
-    try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = c.Lease.least_bytes, .least = true });
-    try s.write(s.ctx, .{ .tile = plain });
-    try t.expectEqual(2, compared.batches); // 8,192 rows are 64 KiB
-    try s.commit(s.ctx);
-    try t.expectEqual(values.len, compared.rows);
-}
-
 /// Counts what comes, and holds nothing of it.
 const Counted = struct {
     rows: u64 = 0,
@@ -432,7 +479,7 @@ test "arrow: a long text that a dictionary repeats is counted before it is copie
     const tile: c.Tile = .{ .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .bytes = &.{long} }, .codes = &codes } } }}, .len = codes.len };
     const limit = 40 << 20;
     // What a batch is meant to have and one text more, once as columns, once as a body, and the old one of either while it grows.
-    const bound = 4 * (limit / frames.small_part + long.len);
+    const bound = 4 * (arrow.batch_bytes + long.len) + 4 * (limit / frames.small_part + long.len);
     for ([_]bool{ false, true }) |fixed| for ([_]usize{ 0, 1, 4 }) |workers| {
         var budget: ledger.SharedBudget = .{ .limit = limit };
         var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
@@ -465,15 +512,17 @@ test "arrow: a long text that a dictionary repeats is counted before it is copie
 test "arrow: a sink whose memory ran out says how many rows are out, and drops the others" {
     const schema = [_]c.Field{.{ .name = "s", .meaning = .text }};
     var texts: [600]c.Text = undefined;
-    var bytes: [600 * 700]u8 = undefined;
+    const len = 7000;
+    const bytes = try t.allocator.alloc(u8, texts.len * len);
+    defer t.allocator.free(bytes);
     for (&texts, 0..) |*text, i| {
-        text.* = bytes[i * 700 ..][0..700];
-        @memset(bytes[i * 700 ..][0..700], @intCast('a' + i % 26));
+        text.* = bytes[i * len ..][0..len];
+        @memset(bytes[i * len ..][0..len], @intCast('a' + i % 26));
     }
     // One that needs more memory than all the batches before it.
-    texts[500] = bytes[0 .. 300 * 700];
+    texts[500] = bytes[0 .. 300 * len];
     const plain: c.Tile = .{ .columns = &.{.{ .data = .{ .bytes = &texts } }}, .len = texts.len };
-    var budget: ledger.SharedBudget = .{ .limit = 1 << 20 };
+    var budget: ledger.SharedBudget = .{ .limit = 16 << 20 };
     var in_batches: usize = 0; // how often a batch was out before memory ended
     for (0..200) |target| {
         var compared: Compared = .{ .schema = &schema, .want = plain };
@@ -494,7 +543,7 @@ test "arrow: a sink whose memory ran out says how many rows are out, and drops t
         try t.expectEqual(out, compared.rows);
         in_batches += @intFromBool(!came and out > 0);
         // The next attempt begins after them.
-        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = 1 << 20 });
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = 16 << 20 });
         var keep: [arrow.wordsFor(texts.len)]u64 = @splat(0);
         for (@intCast(out)..texts.len) |lane| keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
         try s.write(s.ctx, .{ .tile = .{ .columns = plain.columns, .len = plain.len, .keep = &keep } });
@@ -514,7 +563,7 @@ test "arrow: nothing follows a batch that may be out in part" {
         }
     };
     const schema = [_]c.Field{.{ .name = "n", .meaning = .int64 }};
-    const values: [20 << 10]i64 = @splat(7);
+    const values: [arrow.batch_rows + 1]i64 = @splat(7);
     var nobody: u8 = 0;
     var sink: arrow.Sink = .init(.all(&schema), .{ .ctx = &nobody, .schema = Breaks.schema, .batch = Breaks.batch }, null);
     const s = sink.sink();

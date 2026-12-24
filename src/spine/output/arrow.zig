@@ -10,12 +10,11 @@ const dec_sum = @import("../../core/dec_sum.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
 
-/// A batch ends with this many rows, or once it has this many bytes.
+/// A batch ends with this many rows, or with the row that brings it to this many bytes. So where it ends follows from
+/// the rows alone, and an answer has the same bytes for every number of workers and every limit, however the rows came.
+/// The bytes are those of the values, their texts and a bit each, without what aligns them.
 pub const batch_rows = 64 << 10;
-pub const batch_bytes = 4 << 20;
-/// Batches with up to an eighth of either are joined. Rows that the query held come in pieces of 1,024, and whoever
-/// reads the answer has work with each batch.
-const small = 8;
+pub const batch_bytes = 1 << 20;
 
 pub const Batch = struct {
     rows: usize,
@@ -178,6 +177,8 @@ pub const Rows = struct {
     allocator: Allocator,
     of: Of,
     rows: usize = 0,
+    /// The bits that say when a batch ends (`batch_bytes`).
+    weight: u64 = 0,
     /// The bytes of a batch with these rows.
     size: usize = 0,
     columns: []Column = &.{},
@@ -190,7 +191,7 @@ pub const Rows = struct {
     pub const Of = Columns;
     const run = 1024;
     const Words = [run / 64]u64;
-    /// A run may always bring this many bytes, however few make a batch.
+    /// A worker's part of a batch has this many bytes, however little memory there is.
     const least = C.Lease.least_bytes;
 
     const Column = struct {
@@ -237,6 +238,7 @@ pub const Rows = struct {
 
     pub fn clear(r: *Rows) void {
         r.rows = 0;
+        r.weight = 0;
         r.size = 0;
         r.body.clearRetainingCapacity();
         for (r.columns) |*own| {
@@ -250,11 +252,15 @@ pub const Rows = struct {
     pub fn fill(r: *Rows, tile: C.Tile, from: usize, enough: usize) frames.Filled {
         var lane = from;
         while (lane < tile.len) {
-            if (r.rows == batch_rows or (r.rows > 0 and r.size >= enough)) return .{ .lane = lane, .why = .enough };
+            if (r.isFull(enough)) return .{ .lane = lane, .why = .enough };
             lane = r.take(tile, lane, enough, null) catch |err|
                 return .{ .lane = lane, .why = if (err == error.BatchFull) .enough else .refused };
         }
         return .{ .lane = lane, .why = .end };
+    }
+
+    fn isFull(r: *const Rows, enough: usize) bool {
+        return r.rows == batch_rows or r.weight >= 8 * @as(u64, @max(enough, least));
     }
 
     /// Takes a run of rows from the lane `from` on, and says where it ended. If it fails, it has taken none.
@@ -269,76 +275,126 @@ pub const Rows = struct {
             buffer[n] = @intCast(end);
             n += @intFromBool(C.isSet(tile.keep, end));
         }
-        const lanes = try r.fitting(tile, buffer[0..n], enough, diag);
+        const lanes, const weight = try r.fitting(tile, buffer[0..n], enough, diag);
         if (lanes.len < n) end = buffer[lanes.len];
         errdefer r.cut();
         for (r.columns, fields, 0..) |*own, field, i|
             r.takeColumn(own, r.of.in(tile, i), field.meaning, .of(field.meaning), lanes) catch |err|
                 return if (err == error.OutOfMemory) err else blame(diag, field, err);
         try r.count(lanes.len);
+        r.weight += weight;
         return end;
     }
 
-    /// Those of `lanes`, from the first on, with which there are `enough` bytes or all are in. That is known before
-    /// anything is copied: a dictionary takes little to say a long text a thousand times.
-    fn fitting(r: *Rows, tile: C.Tile, lanes: []const u32, enough: usize, diag: ?*Diag) ![]const u32 {
+    /// Those of `lanes`, from the first on, with which there are `enough` bytes or all are in, and what they weigh. That
+    /// is known before anything is copied: a dictionary takes little to say a long text a thousand times.
+    fn fitting(r: *Rows, tile: C.Tile, lanes: []const u32, enough: usize, diag: ?*Diag) !struct { []const u32, u64 } {
         const fields = r.of.fields;
+        const each = bitsOfRow(fields);
+        var bytes: [run]u64 = undefined;
+        @memset(bytes[0..lanes.len], 0);
+        for (fields, 0..) |field, i| if (Cell.of(field.meaning) == .text)
+            addLengths(bytes[0..lanes.len], r.of.in(tile, i), lanes) catch |err| return blame(diag, field, err);
+        const full = 8 * @as(u64, @max(enough, least)) - r.weight;
+        var weight: u64 = 0;
+        var n = for (bytes[0..lanes.len], 1..) |texts, k| {
+            weight += each + 8 * texts;
+            if (weight >= full) break k;
+        } else lanes.len;
+        if (r.size + weight / 8 > most_text) for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
+            n = @min(n, try textsThatFit(r.of.in(tile, i), lanes[0..n], most_text - own.texts.items.len));
+            if (n == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
+        };
+        weight = each * n;
+        for (bytes[0..n]) |texts| weight += 8 * texts;
+        return .{ lanes[0..n], weight };
+    }
+
+    /// Where a text ends is an i32, so a batch can have no more of them in a column.
+    const most_text = std.math.maxInt(i32);
+
+    /// What a row weighs without the bytes of its texts.
+    fn bitsOfRow(fields: C.Schema) u64 {
         var bits: u64 = 0;
         for (fields) |field| bits += 1 + switch (Cell.of(field.meaning)) {
             .bit => 1,
             else => |cell| 8 * cell.width(),
         };
-        var bytes: [run]u64 = undefined;
-        @memset(bytes[0..lanes.len], bits / 8);
-        for (fields, 0..) |field, i| if (Cell.of(field.meaning) == .text)
-            addLengths(bytes[0..lanes.len], r.of.in(tile, i), lanes) catch |err| return blame(diag, field, err);
-        const room = @max(enough -| r.size, least);
-        var sum: u64 = 0;
-        var n = for (bytes[0..lanes.len], 1..) |more, k| {
-            sum += more;
-            if (sum >= room) break k;
-        } else lanes.len;
-        // Where a text ends is an i32, so a batch can have no more of them.
-        const most = std.math.maxInt(i32);
-        if (r.size + sum > most) for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
-            n = @min(n, try textsThatFit(r.of.in(tile, i), lanes[0..n], most - own.texts.items.len));
-            if (n == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
-        };
-        return lanes[0..n];
+        return bits;
     }
 
-    /// Takes all rows of a small batch with the same columns, or none if it fails.
-    pub fn join(r: *Rows, batch: Batch) !void {
+    /// Rows of a batch with the same columns.
+    const Piece = struct { from: usize, rows: usize, weight: u64 };
+
+    /// Those from `from` on that still belong into this batch.
+    pub fn piece(r: *const Rows, batch: Batch, from: usize) Piece {
+        const each = bitsOfRow(r.of.fields);
+        // The first row with which it is full, found by halves, as more rows never weigh less.
+        var rows: usize = 0;
+        var most = @min(batch.rows - from, batch_rows - r.rows);
+        while (rows < most) {
+            const middle = rows + (most - rows) / 2;
+            if (r.weight + r.weigh(batch, .{ from, middle }, each) < 8 * batch_bytes) rows = middle + 1 else most = middle;
+        }
+        // Only its text can be so long that it doesn't fit: those before it are fewer than `batch_bytes`.
+        if (r.columns.len > 0) for (r.columns, r.of.fields, batch.columns) |own, field, part| if (Cell.of(field.meaning) == .text) {
+            const ends = endsOf(batch, part)[from..];
+            if (own.texts.items.len + @as(usize, @intCast(ends[rows] - ends[0])) > most_text) {
+                rows -= 1;
+                break;
+            }
+        };
+        return .{ .from = from, .rows = rows, .weight = r.weigh(batch, .{ from, rows }, each) };
+    }
+
+    fn weigh(r: *const Rows, batch: Batch, some: struct { usize, usize }, each: u64) u64 {
+        const from, const rows = some;
+        var weight = each * rows;
+        for (r.of.fields, batch.columns) |field, part| if (Cell.of(field.meaning) == .text) {
+            const ends = endsOf(batch, part)[from..];
+            weight += 8 * @as(u64, @intCast(ends[rows] - ends[0]));
+        };
+        return weight;
+    }
+
+    /// Takes them, or none if it fails.
+    pub fn join(r: *Rows, batch: Batch, some: Piece) !void {
         const a = r.allocator;
-        const all_there: [wordsFor(batch_rows / small)]u64 = comptime @splat(~@as(u64, 0));
-        const rows = r.rows + batch.rows;
         try r.begin();
         errdefer r.cut();
         for (r.columns, r.of.fields, batch.columns) |*own, field, part| {
             const there, const values, const texts = part.buffers;
-            if (there.len > 0 or own.there.words.items.len > 0) {
+            const nulls = there.len > 0 and !allSet(wordsOf(batch, there), some.from, some.rows);
+            if (nulls or own.there.words.items.len > 0) {
                 if (own.there.words.items.len == 0) try own.there.ones(a, r.rows);
-                try own.there.append(a, r.rows, if (there.len > 0) wordsOf(batch, there) else &all_there, batch.rows);
-                own.there.cut(rows);
+                try own.there.append(a, r.rows, if (nulls) wordsOf(batch, there) else null, some.from, some.rows);
             }
-            switch (Cell.of(field.meaning)) {
-                .bit => try own.bits.append(a, r.rows, wordsOf(batch, values), batch.rows),
+            const cell: Cell = .of(field.meaning);
+            switch (cell) {
+                .bit => try own.bits.append(a, r.rows, wordsOf(batch, values), some.from, some.rows),
                 .text => {
-                    const before: i32 = @intCast(own.texts.items.len);
-                    const ends: []align(4) const u8 = @alignCast(values.of(batch.body));
-                    for (try own.values.more(i32, a, batch.rows), std.mem.bytesAsSlice(i32, ends)[1..]) |*to, end| to.* = before + end;
-                    try own.texts.appendSlice(a, texts.of(batch.body));
+                    const ends = endsOf(batch, part)[some.from..][0 .. some.rows + 1];
+                    const before = @as(i32, @intCast(own.texts.items.len)) - ends[0];
+                    for (try own.values.more(i32, a, some.rows), ends[1..]) |*to, end| to.* = before + end;
+                    try own.texts.appendSlice(a, texts.of(batch.body)[@intCast(ends[0])..@intCast(ends[some.rows])]);
                 },
-                else => try own.values.list.appendSlice(a, values.of(batch.body)),
+                else => try own.values.list.appendSlice(a, values.of(batch.body)[some.from * cell.width() ..][0 .. some.rows * cell.width()]),
             }
         }
-        try r.count(batch.rows);
+        try r.count(some.rows);
+        r.weight += some.weight;
     }
 
     /// Bits of a batch. It is filled up with zeros after them.
     fn wordsOf(batch: Batch, span: Batch.Span) []const u64 {
         const bytes = batch.body[span.at..][0..std.mem.alignForward(usize, span.len, 8)];
         return @alignCast(std.mem.bytesAsSlice(u64, bytes));
+    }
+
+    /// Where the texts of a column begin, and after the last one where it ends.
+    fn endsOf(batch: Batch, part: Batch.Part) []const i32 {
+        const bytes: []align(4) const u8 = @alignCast(part.buffers[1].of(batch.body));
+        return std.mem.bytesAsSlice(i32, bytes);
     }
 
     fn begin(r: *Rows) !void {
@@ -379,7 +435,7 @@ pub const Rows = struct {
                 values += @popCount(words[k]);
             }
             if (values < lanes.len and own.there.words.items.len == 0) try own.there.ones(a, r.rows);
-            if (values < lanes.len or own.there.words.items.len > 0) try own.there.append(a, r.rows, &words, lanes.len);
+            if (values < lanes.len or own.there.words.items.len > 0) try own.there.append(a, r.rows, &words, 0, lanes.len);
         }
         switch (cell) {
             .bit => {
@@ -390,7 +446,7 @@ pub const Rows = struct {
                         words[k] |= @as(u64, @intFromBool(set)) << @intCast(i);
                     }
                 }
-                try own.bits.append(a, r.rows, &words, lanes.len);
+                try own.bits.append(a, r.rows, &words, 0, lanes.len);
             },
             .text => {
                 const ends = try own.values.more(i32, a, lanes.len);
@@ -533,16 +589,18 @@ const Bits = struct {
         b.cut(rows);
     }
 
-    /// `n` more bits after the first `rows`.
-    fn append(b: *Bits, a: Allocator, rows: usize, more: []const u64, n: usize) !void {
+    /// `n` more bits after the first `rows`: those of `more` from `from` on, or ones.
+    fn append(b: *Bits, a: Allocator, rows: usize, more: ?[]const u64, from: usize, n: usize) !void {
         const before = b.words.items.len;
         try b.words.appendNTimes(a, 0, wordsFor(rows + n) - before);
         const words = b.words.items;
         const shift: u6 = @intCast(rows % 64);
-        for (more[0..wordsFor(n)], rows / 64..) |word, k| {
+        for (0..wordsFor(n), rows / 64..) |i, k| {
+            const word = if (more) |bits| wordAt(bits, from + i * 64) else ~@as(u64, 0);
             words[k] |= word << shift;
             if (shift > 0 and k + 1 < words.len) words[k + 1] |= word >> @intCast(64 - @as(u7, shift));
         }
+        b.cut(rows + n);
     }
 
     fn cut(b: *Bits, rows: usize) void {
@@ -558,6 +616,24 @@ const Bits = struct {
         return rows - set;
     }
 };
+
+/// The 64 bits from `at` on, with zeros after the last one.
+fn wordAt(words: []const u64, at: usize) u64 {
+    const shift: u6 = @intCast(at % 64);
+    const low = words[at / 64] >> shift;
+    if (shift == 0 or at / 64 + 1 == words.len) return low;
+    return low | words[at / 64 + 1] << @intCast(64 - @as(u7, shift));
+}
+
+fn allSet(words: []const u64, from: usize, n: usize) bool {
+    var at: usize = 0;
+    while (at < n) : (at += 64) {
+        const rest = n - at;
+        const want = if (rest < 64) (@as(u64, 1) << @intCast(rest)) - 1 else ~@as(u64, 0);
+        if (wordAt(words, from + at) & want != want) return false;
+    }
+    return true;
+}
 
 pub fn wordsFor(bits: usize) usize {
     return std.math.divCeil(usize, bits, 64) catch unreachable;
@@ -660,7 +736,6 @@ pub const Sink = struct {
     out: Out,
     diag: ?*Diag,
     rows: Rows,
-    enough: usize = batch_bytes,
     begun: bool = false,
     /// How many rows are out. Null if a batch may be out in part.
     given: ?u64 = 0,
@@ -676,7 +751,6 @@ pub const Sink = struct {
     fn begin(ctx: *anyopaque, lease: C.Lease) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         s.rows = .init(lease.allocator, s.columns);
-        s.enough = @min(batch_bytes, @max(C.Lease.least_bytes, lease.bytes / frames.small_part));
     }
 
     fn write(ctx: *anyopaque, offer: C.Offer) anyerror!void {
@@ -686,22 +760,28 @@ pub const Sink = struct {
                 if (tile.columns.len != s.columns.width) return error.SchemaMismatch;
                 var lane: usize = 0;
                 while (true) {
-                    const filled = s.rows.fill(tile, lane, s.enough);
+                    const filled = s.rows.fill(tile, lane, batch_bytes);
                     lane = filled.lane;
                     switch (filled.why) {
                         .end => return,
                         .enough => try s.handOn(),
-                        .refused => lane = try s.rows.take(tile, lane, s.enough, s.diag), // which says why
+                        .refused => lane = try s.rows.take(tile, lane, batch_bytes, s.diag), // which says why
                     }
                 }
             },
             .frame => |frame| {
                 if (!std.mem.eql(u8, frame.format, Rows.name)) return error.UnexpectedFrame;
                 const batch: *const Batch = @ptrCast(@alignCast(frame.metadata.?));
-                const is_small = batch.rows <= batch_rows / small and batch.body.len <= s.enough / small;
-                if (!is_small or s.rows.rows + batch.rows > batch_rows or s.rows.size >= s.enough) try s.handOn();
-                if (is_small) return s.rows.join(batch.*);
-                try s.give(batch.*);
+                var from: usize = 0;
+                while (from < batch.rows) {
+                    if (s.rows.isFull(batch_bytes)) try s.handOn();
+                    const some = s.rows.piece(batch.*, from);
+                    from += some.rows;
+                    // One that begins and ends where a batch does is one.
+                    const whole = some.rows == batch.rows and s.rows.rows == 0 and
+                        (some.rows == batch_rows or some.weight >= 8 * batch_bytes);
+                    if (whole) try s.give(batch.*) else if (some.rows == 0) try s.handOn() else try s.rows.join(batch.*, some);
+                }
             },
         }
     }

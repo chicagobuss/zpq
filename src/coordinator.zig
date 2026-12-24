@@ -475,6 +475,7 @@ fn round(
             .aggregate = msg.flags.?.aggregate,
             .filter = msg.flags.?.filter,
             .group_by = msg.flags.?.group_by,
+            .names_by_text = true,
         } },
         .program = opts.program,
         .limit = msg.limit,

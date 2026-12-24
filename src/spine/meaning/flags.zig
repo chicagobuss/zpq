@@ -28,6 +28,9 @@ pub const FlagQuery = struct {
     aggregate: ?[]const u8 = null,
     column_order: ?[]const u8 = null,
     limit: ?usize = null,
+    /// Whatever has no alias is called by its text: `sum(x)`, and `id % 2` as a key. A fan-out has always answered so.
+    /// `zpq query` says `sum`, and asks for an alias if a key is no column.
+    names_by_text: bool = false,
 };
 
 pub const Built = struct {
@@ -67,7 +70,7 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
 
     var column_set: ?[]const []const u8 = null;
     if (q.group_by != null or q.aggregate != null) {
-        const items = try buildAggregate(arena, mem, sel, q.group_by, q.aggregate, q.column_order, diag);
+        const items = try buildAggregate(arena, mem, sel, q.group_by, q.names_by_text, q.aggregate, q.column_order, diag);
         sel.u.select.result_columns = try makeList(arena, items);
     } else if (q.select) |spec| {
         const pref = try expr_parser.parseSelectSyntaxPrefix(arena, spec);
@@ -102,6 +105,7 @@ fn buildAggregate(
     mem: Memory,
     sel: *Node,
     group_by_opt: ?[]const u8,
+    names_by_text: bool,
     aggregate_opt: ?[]const u8,
     column_order_opt: ?[]const u8,
     diag: ?*Diag,
@@ -133,15 +137,19 @@ fn buildAggregate(
     const key_sources = try arena.alloc([]const u8, key_items.len);
     const group_nodes = try arena.alloc(*Node, key_items.len);
     for (key_items, key_labels, key_sources, group_nodes) |item, *lbl, *src, *gn| {
-        if (item.expr != .column and item.alias == null) return error.GroupKeyAliasRequired;
-        const source_name = if (item.expr == .column) try tree.unquoteIdent(arena, item.expr.column) else "";
-        src.* = if (item.expr == .column) source_name else item.alias.?;
-        lbl.* = item.alias orelse source_name;
+        if (item.expr == .column) {
+            src.* = try tree.unquoteIdent(arena, item.expr.column);
+        } else {
+            src.* = item.alias orelse if (names_by_text) item.display else return error.GroupKeyAliasRequired;
+        }
+        lbl.* = item.alias orelse src.*;
         gn.* = try fromExpr(arena, mem, item.expr);
     }
     if (group_nodes.len > 0) sel.u.select.group_by = try makeList(arena, group_nodes);
 
-    try resolveUnaliasedAggNames(arena, calls, key_labels, key_sources);
+    if (names_by_text) {
+        for (calls) |*call| call.alias = call.default_name orelse call.alias;
+    } else try resolveUnaliasedAggNames(arena, calls, key_labels, key_sources);
     for (calls, 0..) |call, i| {
         for (calls[0..i]) |prev| {
             if (std.ascii.eqlIgnoreCase(call.alias, prev.alias)) {
@@ -209,9 +217,9 @@ fn buildAggregate(
     }
 
     const out = try arena.alloc(*Node, key_items.len + calls.len);
-    for (key_items, out[0..key_items.len]) |item, *dst| {
+    for (key_items, key_labels, out[0..key_items.len]) |item, label, *dst| {
         const key_node = try fromExpr(arena, mem, item.expr);
-        dst.* = try makeResultCol(arena, mem, key_node, item.alias);
+        dst.* = try makeResultCol(arena, mem, key_node, if (item.expr == .column) item.alias else label);
     }
     for (calls, out[key_items.len..]) |call, *dst| {
         const agg_node = try fromAgg(arena, mem, call);

@@ -735,6 +735,7 @@ fn runPart(setting: @import("answer.zig").Setting, memory: std.mem.Allocator, op
             .aggregate = part.flags.?.aggregate,
             .filter = part.flags.?.filter,
             .group_by = part.flags.?.group_by,
+            .names_by_text = true,
         } },
         .split = part.name,
         .program = part.program,

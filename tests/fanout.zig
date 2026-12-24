@@ -595,6 +595,17 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
         std.debug.print("quoted got={s} ref={s}\n", .{ try std.json.Stringify.valueAlloc(scratch, try get(out, "agg"), .{}), try std.json.Stringify.valueAlloc(scratch, quoted_ref, .{}) });
         return error.QuotedMismatch;
     }
+    // What has no alias is called by its text. `ORDER BY` finds it by that name.
+    const named: Case = .{ .inputs = &.{full}, .aggregate = "count(*) AS \"count(*)\", sum(n) AS \"sum(n)\"", .group_by = "n % 3 AS \"n % 3\", upper(s) AS \"upper(s)\"" };
+    var unnamed = named;
+    unnamed.aggregate = "count(*), sum(n)";
+    unnamed.group_by = "n % 3, upper(s)";
+    for ([_]?[]const u8{ null, "\"n % 3\", \"upper(s)\"" }) |order| {
+        const by_text = try get(try coordinate(scratch, &client, try request(scratch, unnamed), .{ .workers = 3, .order_by = order }), "agg");
+        const by_alias = try get(try coordinate(scratch, &client, try request(scratch, named), .{ .workers = 3, .order_by = order }), "agg");
+        if (by_text.array.items.len < 3 or !same(by_text, by_alias)) return error.KeyNameMismatch;
+    }
+    if (!same(try get(try coordinate(scratch, &client, try request(scratch, unnamed), .{ .workers = 3 }), "agg"), try oracle(scratch, named))) return error.KeyNameMismatch;
     for ([_][]const u8{ "count(DISTINCT s) AS d", "median(x) AS m", "quantile(x, 0.9) AS q", "sum(x) OVER (PARTITION BY b) AS w", "sum(x) / count(*) AS r", "x AS y" }) |agg| {
         const refused = coordinate(scratch, &client, try request(scratch, .{ .inputs = &.{"missing.parquet"}, .aggregate = agg }), .{ .workers = 4, .concurrency = 4 });
         if (refused) |_| return error.ExpectedRefusal else |_| {}

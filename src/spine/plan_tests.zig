@@ -3817,6 +3817,9 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     try t.expectError(error.AmbiguousOutputColumn, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id", .aggregate = "count(*) AS id", .column_order = "id" }, &diag));
     diag = .{};
     try t.expectError(error.GroupKeyAliasRequired, runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id + 1", .aggregate = "count(*)" }, &diag));
+    const by_text = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = " id  + 1 , id, abs(id) AS k", .aggregate = "count(*), sum( v )", .names_by_text = true }, &diag);
+    for ([_][]const u8{ "id  + 1", "id", "k", "count(*)", "sum( v )" }, by_text.bound.relations[by_text.bound.root.index()].schema) |want, column|
+        try t.expectEqualStrings(want, column.name);
 
     // 6. Variance and stddev bind via flags as nullable float64.
     for ([_][]const u8{

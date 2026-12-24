@@ -783,6 +783,10 @@ pub const Options = struct {
     /// Whether to read dictionaries too. A reader that looks at them anyway, when it comes to their row group, doesn't
     /// want them read before.
     dictionaries: bool = true,
+    /// The most that a dictionary may take, as it is stored and opened. A larger one is left alone.
+    largest_dictionary: u64 = std.math.maxInt(u64),
+    /// Ask for each dictionary by itself, and never read on from one to the next. Then what they take is known before.
+    dictionaries_apart: bool = false,
 };
 
 pub const Stats = struct {
@@ -1118,19 +1122,23 @@ pub fn dictionaryCoversChunk(cm: *const schema.ColumnMetaData) bool {
     return v1_dictionary;
 }
 
-/// Where a target's dictionary page lies, when it covers the chunk: from `dictionary_page_offset` to the first data
-/// page, or, from writers that leave the former out and start the chunk at the dictionary, an empty span at the
-/// chunk's start whose length the page header gives.
-fn dictSpan(t: *const Target, metas: []const schema.FileMetaData) ?Span {
-    const cm = &(t.chunk(metas).meta_data orelse return null);
+/// How long the dictionary page of a chunk is, when it covers the chunk: from `dictionary_page_offset` to the first
+/// data page, or 0 from writers that leave the former out and start the chunk at the dictionary.
+pub fn dictionaryLen(cm: *const schema.ColumnMetaData) ?u64 {
     if (!dictionaryCoversChunk(cm)) return null;
     if (cm.data_page_offset < 4) return null;
-    const data: u64 = @intCast(cm.data_page_offset);
-    if (cm.dictionary_page_offset) |d| {
-        if (d < 4 or d >= cm.data_page_offset) return null;
-        return .{ .file = t.file, .start = @intCast(d), .end = data };
-    }
-    return .{ .file = t.file, .start = data, .end = data };
+    const d = cm.dictionary_page_offset orelse return 0;
+    if (d < 4 or d >= cm.data_page_offset) return null;
+    return @intCast(cm.data_page_offset - d);
+}
+
+/// Where a target's dictionary page lies, when it covers the chunk. An empty span if the page header has to give the
+/// length.
+fn dictSpan(t: *const Target, metas: []const schema.FileMetaData) ?Span {
+    const cm = &(t.chunk(metas).meta_data orelse return null);
+    const len = dictionaryLen(cm) orelse return null;
+    const end: u64 = @intCast(cm.data_page_offset);
+    return .{ .file = t.file, .start = end - len, .end = end };
 }
 
 /// Bytes read to learn a dictionary page's length from its header.
@@ -1354,7 +1362,7 @@ const Probing = struct {
                 // A dictionary is read only for a chunk with no filter, in a row group still kept: where a filter
                 // said "maybe" the literal is almost always there; its false positives are too rare to pay a read.
                 .dictionary => filterSpan(t, self.metas) == null and !self.rowGroupSkips(t) and
-                    dictSpan(t, self.metas) != null,
+                    if (dictSpan(t, self.metas)) |s| s.len() <= self.opts.largest_dictionary else false,
             };
             if (ok) try queue.append(self.scratch, t);
         }
@@ -1797,7 +1805,7 @@ const Probing = struct {
             // length here: `bodySpan` would hide the empty span the header probe is looking for.
             s.* = if (self.src.cost.remote()) self.bodySpan(t) else filterSpan(t, self.metas);
         }
-        const omitted = try self.fillOmittedLengths(spans, header_probe_bytes, bloomFilterTotal);
+        const omitted = try self.fillOmittedLengths(spans, header_probe_bytes, bloomFilterTotal, .cost);
         for (omitted.reqs, omitted.index) |r, i| {
             const sp = spans[i] orelse continue;
             if (sp.len() <= r.out.len) {
@@ -1931,6 +1939,7 @@ const Probing = struct {
         spans: []?Span,
         probe_len: u64,
         parse: *const fn ([]const u8) ?u64,
+        kind: ReadKind,
     ) !struct { reqs: []Req, index: []usize } {
         const a = self.scratch;
         var heads: std.ArrayList(Req) = .empty;
@@ -1938,10 +1947,15 @@ const Probing = struct {
         for (spans, 0..) |s, i| {
             const sp = s orelse continue;
             if (sp.end != sp.start) continue;
-            try heads.append(a, .{ .span = .{ .file = sp.file, .start = sp.start, .end = sp.start + probe_len } });
+            const end = @min(sp.start + probe_len, self.src.pagesEndOf(sp.file));
+            if (end <= sp.start) {
+                spans[i] = null;
+                continue;
+            }
+            try heads.append(a, .{ .span = .{ .file = sp.file, .start = sp.start, .end = end } });
             try head_of.append(a, i);
         }
-        try readAll(a, self.src, heads.items, self.stats, .cost, null);
+        try readAll(a, self.src, heads.items, self.stats, kind, null);
         for (heads.items, head_of.items) |r, i| {
             const total = parse(r.out) orelse {
                 spans[i] = null;
@@ -1957,19 +1971,21 @@ const Probing = struct {
         const a = self.scratch;
         const spans = try a.alloc(?Span, wave.len);
         for (wave, spans) |t, *s| s.* = dictSpan(t, self.metas).?;
-        _ = try self.fillOmittedLengths(spans, page_header_probe, dictionaryPageLen);
+        const kind: ReadKind = if (self.opts.dictionaries_apart) .exact else .cost;
+        _ = try self.fillOmittedLengths(spans, page_header_probe, dictionaryPageLen, kind);
         var reqs: std.ArrayList(Req) = .empty;
         const req_of = try a.alloc(?usize, wave.len);
         for (spans, req_of) |s, *ri| {
             ri.* = null;
             const sp = s orelse continue;
+            if (sp.len() > self.opts.largest_dictionary or sp.end > self.src.pagesEndOf(sp.file)) continue;
             ri.* = reqs.items.len;
             try reqs.append(a, .{ .span = sp });
         }
         const pages = try a.alloc(Span, reqs.items.len);
         for (reqs.items, pages) |r, *p| p.* = r.span;
         self.src.prefetch(pages);
-        try readAll(a, self.src, reqs.items, self.stats, .cost, null);
+        try readAll(a, self.src, reqs.items, self.stats, kind, null);
 
         // Every form of every key still open per dictionary, sorted so each entry costs one binary search. Only what
         // earlier waves proved is sorted; this one appends after the scan.
@@ -1981,6 +1997,7 @@ const Probing = struct {
             ji.* = null;
             const page = reqs.items[ri orelse continue].out;
             const d = dictionaryPayload(page) orelse continue;
+            if (d.size > self.opts.largest_dictionary) continue;
             const slot = chunkSlot(t.rowGroup(self.metas), t.col, &self.metas[t.file]) orelse continue;
             const proven = t.absent.items;
             var want: std.ArrayList([]const u8) = .empty;
@@ -3596,6 +3613,30 @@ test "dictionaries prune what statistics and Bloom filters cannot, and compose w
         }
         try testing.expectEqual(c.dict, st.row_groups_dict);
     };
+}
+
+test "a dictionary larger than it may be is left alone, stored or opened" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const fx = try openFixture(a, "ci/fixtures/parquet/bloom_keys.parquet");
+    const metas = [_]schema.FileMetaData{fx.meta};
+    const mapped: MappedSource = .{ .files = &.{fx.bytes} };
+    const f = try parser.parse(a, "cat = 'q-3'", &metas[0], null);
+    var stored: u64 = 0;
+    for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*ch| {
+        const cm = &ch.meta_data.?;
+        if (std.mem.eql(u8, cm.path_in_schema.items[0], "cat")) stored = @max(stored, dictionaryLen(cm).?);
+    };
+    // With its header each is longer as it is stored than what it opens to.
+    for ([_]u64{ stored, 8 }, [_]usize{ 8, 0 }) |largest, pruned| {
+        for (metas[0].row_groups.items) |rg| for (rg.columns.items) |*ch| {
+            ch.absent = &.{};
+        };
+        const st = try load(a, testing.allocator, f, &metas, mapped.source(), .{ .largest_dictionary = largest });
+        try testing.expectEqual(pruned, st.row_groups_dict);
+        try testing.expectEqual(pruned, st.dictionaries);
+    }
 }
 
 test "zpq's own dictionary chunks say they cover their values" {

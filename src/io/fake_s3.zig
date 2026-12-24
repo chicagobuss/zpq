@@ -55,6 +55,8 @@ pub const FakeS3 = struct {
     /// When set, object GETs past this many are refused (403), as a revoked credential or a deleted object would be.
     gets_allowed: ?u32 = null,
     gets: u32 = 0,
+    /// Where each object GET began and ended, as far as the list has room.
+    ranges: std.ArrayList([2]usize) = .empty,
     ignore_if_match: bool = false,
     /// Answer an If-None-Match for a version that is no longer there with the whole object (200), whatever the Range.
     changed_comes_whole: bool = false,
@@ -669,6 +671,7 @@ pub const FakeS3 = struct {
             if (lo > hi) return self.reply(fd, lose, 416, "", "", null);
             if (status == 200) extra = etag_header;
             self.get_bytes += hi - lo;
+            self.ranges.appendBounded(.{ lo, hi }) catch {};
             self.lowest_get_offset = @min(self.lowest_get_offset orelse lo, lo);
             resp_body = data[lo..hi];
         } else if (std.mem.eql(u8, method, "HEAD")) {

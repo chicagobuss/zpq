@@ -37,6 +37,9 @@ pub const Transport = struct {
     /// most files up to a few GB, and a small object as a whole. A longer footer costs a second request, and that takes
     /// longer than all of this.
     tail: usize = 1 << 20,
+    /// What a connection brings in the time that a request takes, as today's engine takes it until it has timed one:
+    /// 25 ms, and 80 MB/s.
+    request: usize = 2 << 20,
     /// How much of the files' ends a query keeps at most while nobody needs the memory. With none, nothing is asked for
     /// ahead of time either.
     room: usize = Endings.usual,

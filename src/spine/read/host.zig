@@ -16,6 +16,7 @@ pub const Address = if (has_host) @import("object.zig").Address else struct {
 pub const Transport = if (has_host) @import("object.zig").Transport else struct {
     input_format: @import("snapshot.zig").InputFormat = .auto,
     room: usize = 0,
+    request: usize = 0,
     profiler: ?*@import("../../profile.zig").Profiler = null,
 
     pub fn of(_: ?*anyopaque) !*@This() {

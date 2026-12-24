@@ -61,8 +61,8 @@ const Piece = struct {
     raw: bool,
     /// What the footer says of its rows: whether the cuts leave none, or all of them pass the WHERE.
     footer_says: segments.Verdict,
-    /// It leaves some, and a Bloom filter none. Then `footer_says` is `none` too.
-    by_bloom: bool,
+    /// What leaves none of them if the footer leaves some. Then `footer_says` is `none` too.
+    by: segments.By,
     /// About how much its tile takes while it is lent.
     decoded: usize,
     /// What it takes of the window if it comes page by page. Null if it comes whole.
@@ -350,7 +350,7 @@ const Remote = struct {
             .size = p.size,
             .raw = p.raw,
             .footer_says = p.footer_says,
-            .by_bloom = p.by_bloom,
+            .by = p.by,
             .decoded = p.decoded,
             .share = p.share,
             .least = p.least,
@@ -557,7 +557,7 @@ const Remote = struct {
         }
         w.n = n;
         w.from = 0;
-        segments.count(r.pieces[n].footer_says, r.pieces[n].by_bloom, r.from_steps, id);
+        segments.count(r.pieces[n].footer_says, r.pieces[n].by, r.from_steps, id);
         if (n >= r.ahead) {
             r.ahead = std.math.maxInt(usize);
             r.changed();
@@ -712,8 +712,15 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     planning.end(.plan_ranges, profile.args(.{ chunks.items.len, all.len, requests, wanted, r.pieces.len, gone }));
 }
 
-/// The filters' bytes take no more than the window that the row groups get later.
-fn askBloom(r: *Remote, brief: A, room: usize, t: *store.Transport, files: []const File) !bloom.RuledOut {
+/// What is read of filters and dictionaries takes no more than the window that the row groups get later.
+fn askBloom(
+    r: *Remote,
+    brief: A,
+    room: usize,
+    t: *store.Transport,
+    files: []const File,
+    workers: usize,
+) !bloom.RuledOut {
     if (r.cuts.len == 0) return .{};
     const feet = try brief.alloc(?*const footers.Footer, files.len);
     defer brief.free(feet);
@@ -733,6 +740,8 @@ fn askBloom(r: *Remote, brief: A, room: usize, t: *store.Transport, files: []con
         // With fixed sizes the memory it takes may not depend on how requests overlap.
         .at_once = if (r.plan.window.jobs == 0) 1 else t.atOnce(),
         .window = r.plan.window.bytes,
+        .request = t.request,
+        .workers = workers,
     };
     errdefer if (from.failed) |file| r.from_steps.fail(0, .{ .file = file });
     return bloom.ask(r.arena.allocator(), brief, feet, r.plan, r.cuts, room, &from);
@@ -792,7 +801,7 @@ pub fn open(
             f.footer_at = end.footerAt();
         }
     }
-    const ruled_out = try askBloom(r, lease.allocator, lease.bytes, t, files);
+    const ruled_out = try askBloom(r, lease.allocator, lease.bytes, t, files, workers);
     for (files, 0..) |*f, i| {
         errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         for (0..f.footer.kept.groups.len) |at| {
@@ -802,9 +811,13 @@ pub fn open(
                 lent.fail(0, parquet.placeOf(err, i, at));
                 return err;
             };
-            const by_bloom = by_footer != null and ruled_out.has(i, at);
-            if (by_bloom) counts.add(.ruled_out_by_bloom);
-            const left = if (by_bloom) null else by_footer;
+            const ruled_by = if (by_footer == null) .nothing else ruled_out.by(i, at);
+            switch (ruled_by) {
+                .nothing => {},
+                .filter => counts.add(.ruled_out_by_bloom),
+                .dictionary => counts.add(.ruled_out_by_dictionary),
+            }
+            const left = if (ruled_by != .nothing) null else by_footer;
             const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
             const spans = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
             try pieces.append(a, .{
@@ -817,7 +830,7 @@ pub fn open(
                 .size = sizeOf(spans),
                 .raw = raw,
                 .footer_says = if (left) |g| (if (g.passed != null) .every else .some) else .none,
-                .by_bloom = by_bloom,
+                .by = ruled_by,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .least = if (left) |g| (if (plan.window.part > 0) try feed.leastRoom(g, plan) else 0) else 0,

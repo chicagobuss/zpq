@@ -89,12 +89,16 @@ pub const Segment = struct {
     }
 };
 
+/// What rules a row group out before it is read, where its footer doesn't.
+pub const By = enum { nothing, filter, dictionary };
+
 /// Worker `id` gets a row group of which its footer says this: `none` if the cuts leave none of its rows, and `every`
-/// if all of them pass the WHERE. `by_bloom`: it was a Bloom filter that left none.
-pub fn count(footer_says: Verdict, by_bloom: bool, lent: C.Lent, id: usize) void {
+/// if all of them pass the WHERE. `by`: what left none, if it wasn't the footer.
+pub fn count(footer_says: Verdict, by: By, lent: C.Lent, id: usize) void {
     if (id >= lent.seen.len) return;
     lent.seen[id].groups_pruned += @intFromBool(footer_says == .none);
-    lent.seen[id].bloom_pruned += @intFromBool(by_bloom);
+    lent.seen[id].bloom_pruned += @intFromBool(by == .filter);
+    lent.seen[id].dict_pruned += @intFromBool(by == .dictionary);
     lent.seen[id].groups_full += @intFromBool(footer_says == .every);
 }
 

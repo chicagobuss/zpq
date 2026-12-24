@@ -1,5 +1,6 @@
-//! Row groups that Bloom filters rule out before anything of them is read. Which filters are worth reading, and how, is
-//! for membership.zig, as for every other reader of zpq. This says what is wanted, and reads through a store.
+//! Row groups that Bloom filters rule out before anything of them is read, or from a store the dictionaries of chunks
+//! without one. Which are worth reading, and how, is for membership.zig, as for every other reader of zpq. This says
+//! what is wanted, and reads through a store.
 const std = @import("std");
 const C = @import("../contract.zig");
 const ast = @import("../../core/filter/ast.zig");
@@ -11,16 +12,92 @@ const coalescer = @import("../../io/coalescer.zig");
 const runTree = @import("../../core/spawn.zig").runTree;
 const host = @import("host.zig");
 const Footer = @import("footer.zig").Footer;
+const By = @import("cuts.zig").By;
 const A = std.mem.Allocator;
 
-/// For each file whether each of its row groups is ruled out.
+/// For each file what rules out each of its row groups.
 pub const RuledOut = struct {
-    files: []const []const bool = &.{},
+    files: []const []const By = &.{},
     /// Any filter may have been read.
     asked: bool = false,
 
-    pub fn has(r: RuledOut, file: usize, at: usize) bool {
-        return r.files.len > 0 and r.files[file].len > 0 and r.files[file][at];
+    pub fn by(r: RuledOut, file: usize, at: usize) By {
+        return if (r.files.len > 0 and r.files[file].len > 0) r.files[file][at] else .nothing;
+    }
+};
+
+/// Whoever reads a chunk sees its dictionary first and can stop there, unless a store has sent the rest by then. To ask
+/// a store for dictionaries before anything else spares that, and is a round trip for nothing if they have the value.
+const Pages = struct {
+    objects: []const host.Object,
+    /// Fewer bytes than these come about as fast as the answer whether they are wanted.
+    enough: usize,
+    /// The most that the pages of a batch take, and one of them, as it is stored and opened.
+    room: usize,
+    largest: usize,
+    threads: usize,
+
+    /// What the pages of a row group take at most, 0 if none is worth asking for, and how many round trips that is.
+    const Takes = struct { bytes: usize = 0, trips: usize = 1 };
+
+    fn takes(p: Pages, rg: *const schema.RowGroup) Takes {
+        var all: Takes = .{};
+        for (rg.columns.items) |*chunk| {
+            const cm = if (chunk.meta_data) |*cm| cm else continue;
+            if (cm.bloom_filter_offset != null) continue;
+            const len = membership.dictionaryLen(cm) orelse continue;
+            if (len > p.largest) continue;
+            // Its header has to say first how long it is.
+            if (len == 0) all.trips = 2;
+            all.bytes += if (len == 0) p.largest else @intCast(len);
+        }
+        return all;
+    }
+
+    /// Whether reading all row groups that dictionaries may rule out takes long beside asking for the first of them.
+    fn payOff(
+        p: Pages,
+        brief: A,
+        footers: []const ?*const Footer,
+        plan: C.ReadPlan,
+        cuts: []const C.Cut,
+        columns: []const u32,
+    ) !bool {
+        var arena: std.heap.ArenaAllocator = .init(brief);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var bytes: usize = 0;
+        var trips: usize = 1;
+        for (footers, p.objects) |footer, object| if (footer) |f| for (0..f.kept.groups.len) |at| {
+            _ = arena.reset(.retain_capacity);
+            bytes +|= spared(p, a, f, at, object.len, plan, cuts, columns, &trips) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // What is the matter with an entry is said by whoever opens the row group.
+                else => continue,
+            };
+            if (bytes >= trips *| p.enough) return true;
+        };
+        return false;
+    }
+
+    fn spared(
+        p: Pages,
+        a: A,
+        f: *const Footer,
+        at: usize,
+        len: usize,
+        plan: C.ReadPlan,
+        cuts: []const C.Cut,
+        columns: []const u32,
+        trips: *usize,
+    ) !usize {
+        const rg = try f.kept.few(a, f.meta, at, columns);
+        const own = p.takes(&rg);
+        if (own.bytes == 0 or (try f.judged(a, at, at, null, cuts)).judge(cuts) != .some) return 0;
+        trips.* = @max(trips.*, own.trips);
+        var n: usize = 0;
+        for ((try f.group(a, at, at, len, plan)).spans) |span| n +|= span.len;
+        return n;
     }
 };
 
@@ -52,6 +129,7 @@ pub fn ask(
         if (f) |one| break one;
     } else return .{};
 
+    var pages: ?Pages = from.pages(plan);
     var asked: std.ArrayList(@FieldType(C.Cut, "column")) = .empty;
     var columns: std.ArrayList(u32) = .empty;
     // Counted before anything is made of them: a list may have more values than there is room for.
@@ -60,7 +138,7 @@ pub fn ask(
         // Keys of a join can be very many, and no file was written for them to be looked up in it.
         if (cut != .column or i < plan.cuts.len and plan.cuts[i] == .keys_of) continue;
         const id: u32 = @intCast(cut.column.id.index());
-        const any = for (footers) |f| {
+        const any = pages != null or for (footers) |f| {
             if (f) |one| if (one.kept.hasBloom(id)) break true;
         } else false;
         if (!any or storedAs(first.meta, cut.column) == null) continue;
@@ -74,6 +152,9 @@ pub fn ask(
     }
     if (asked.items.len == 0) return .{};
     std.mem.sort(u32, columns.items, {}, std.sort.asc(u32));
+    if (pages) |p| if (!try p.payOff(brief, footers, plan, cuts, columns.items)) {
+        pages = null;
+    };
     const most = @min(batch, room / 16 / (columns.items.len * per_column + values * per_value));
     if (most == 0) return .{};
     // They are asked of row groups that have these columns alone, one after another.
@@ -88,7 +169,7 @@ pub fn ask(
         else => .{ .and_filter = .{ .children = wanted.items } },
     };
 
-    const files = try a.alloc([]bool, footers.len);
+    const files = try a.alloc([]By, footers.len);
     @memset(files, &.{});
     var any = false;
     var some: std.heap.ArenaAllocator = .init(brief);
@@ -105,16 +186,20 @@ pub fn ask(
         // Each row group's place in its file.
         var places: std.ArrayList([]const usize) = .empty;
         var n: usize = 0;
+        // What the dictionaries of these take.
+        var held: usize = 0;
         while (file < footers.len and n < most) {
             var meta = first.meta.*;
             meta.row_groups = .empty;
             var place: std.ArrayList(usize) = .empty;
-            const groups = if (footers[file]) |f| if (hasAny(f, columns.items)) f.kept.groups.len else 0 else 0;
+            const groups = if (footers[file]) |f| blk: {
+                break :blk if (pages != null or hasAny(f, columns.items)) f.kept.groups.len else 0;
+            } else 0;
             if (groups > 0) {
                 const f = footers[file].?;
                 meta = f.meta.*;
                 meta.row_groups = .empty;
-                while (at < groups and n < most) : (at += 1) {
+                while (at < groups and n < most and (pages == null or held < pages.?.room)) : (at += 1) {
                     n += 1;
                     // What is the matter with an entry is said by whoever opens the row group.
                     const rg = f.kept.few(s, f.meta, at, columns.items) catch |err| switch (err) {
@@ -124,7 +209,8 @@ pub fn ask(
                     const has = for (rg.columns.items) |chunk| {
                         if (chunk.meta_data) |cm| if (cm.bloom_filter_offset != null) break true;
                     } else false;
-                    if (!has) continue;
+                    const takes = if (pages) |p| p.takes(&rg).bytes else 0;
+                    if (!has and takes == 0) continue;
                     // Only those that their statistics leave.
                     _ = judged.reset(.retain_capacity);
                     const segment = f.judged(judged.allocator(), at, at, null, cuts) catch |err| switch (err) {
@@ -132,6 +218,7 @@ pub fn ask(
                         else => continue,
                     };
                     if (segment.judge(cuts) != .some) continue;
+                    held += takes;
                     try meta.row_groups.append(s, rg);
                     try place.append(s, at);
                 }
@@ -143,18 +230,26 @@ pub fn ask(
             at = 0;
             n += 1;
         }
-        const stats = try membership.load(s, brief, filter, metas.items, from.source(start), .{ .dictionaries = false });
+        const stats = try membership.load(s, brief, filter, metas.items, from.source(start), .{
+            .dictionaries = pages != null,
+            .dictionaries_apart = true,
+            .largest_dictionary = if (pages) |p| p.largest else 0,
+            .threads = if (pages) |p| p.threads else 1,
+        });
         for (metas.items, places.items, start..) |*meta, place, i| for (meta.row_groups.items, place) |*rg, where| {
             if (prune.pruneRowGroup(rg, filter, meta) != .skip) continue;
             if (files[i].len == 0) {
-                files[i] = try a.alloc(bool, footers[i].?.kept.groups.len);
-                @memset(files[i], false);
+                files[i] = try a.alloc(By, footers[i].?.kept.groups.len);
+                @memset(files[i], .nothing);
             }
-            files[i][where] = true;
+            files[i][where] = for (rg.columns.items) |*chunk| {
+                if (chunk.absent.len > 0 and chunk.meta_data.?.bloom_filter_offset != null) break .filter;
+            } else .dictionary;
             any = true;
         };
         // They spared too little to go on reading them.
         if (stats.bloom_stopped) break;
+        if (stats.dict_stopped) pages = null;
     }
     return .{ .files = if (any) files else &.{}, .asked = true };
 }
@@ -237,6 +332,11 @@ pub const Local = struct {
         l.rest = .{ .files = l.files[start..] };
         return l.rest.source();
     }
+
+    /// Whoever comes to a row group looks at its dictionaries first.
+    pub fn pages(_: *const Local, _: C.ReadPlan) ?Pages {
+        return null;
+    }
 };
 
 /// Files in a store, read by several requests at once.
@@ -249,6 +349,9 @@ pub const Remote = struct {
     /// How many requests at once, and how many bytes of filters at a time.
     at_once: usize,
     window: usize,
+    /// See `Transport.request`.
+    request: usize,
+    workers: usize,
     start: usize = 0,
     /// The file of a request that failed.
     failed: ?usize = null,
@@ -260,9 +363,8 @@ pub const Remote = struct {
         return .{
             .ctx = r,
             .vtable = &.{ .read = read, .read_into = readInto, .size = size },
-            // What today's engine goes by until it has timed a request: 25 ms for one, and 80 MB/s for what it brings.
             .cost = .{
-                .request_bytes = 2 << 20,
+                .request_bytes = r.request,
                 .concurrency = r.at_once,
                 .max_request = split,
                 .gap_cap = coalescer.s3_gap_default,
@@ -270,6 +372,25 @@ pub const Remote = struct {
                 .split = split,
                 .window = r.window,
             },
+        };
+    }
+
+    /// Null for a read that may end early: it may be over by the time that the dictionaries are here. With fixed sizes
+    /// the memory that a query takes may not depend on what they say.
+    pub fn pages(r: *const Remote, plan: C.ReadPlan) ?Pages {
+        if (plan.wanted != null or plan.first_rows != null or plan.best_first != null) return null;
+        if (plan.window.jobs == 0) return null;
+        const enough = 4 *| r.request *| @min(plan.window.jobs, r.at_once);
+        var all: usize = 0;
+        for (r.ends) |end| all +|= end;
+        if (all < enough) return null;
+        return .{
+            .objects = r.objects,
+            .enough = enough,
+            // Half of the window for the pages, at least 16 of them, and a quarter for those that are being opened.
+            .room = r.window / 2,
+            .largest = r.window / 32,
+            .threads = std.math.clamp(r.workers, 1, 8),
         };
     }
 

@@ -1960,7 +1960,10 @@ const Binder = struct {
             const asked: *Node = inner.u.exists.select;
             if (asked.kind != lp.LP_STMT_SELECT) return b.unsupported("A set operation in EXISTS");
             // DISTINCT doesn't change whether there is a row.
-            const sub = try b.parts(asked.u.select, &.{ "result_columns", "from", "where", "distinct" });
+            const sub = try b.parts(asked.u.select, &.{ "result_columns", "from", "where", "distinct", "group_by", "having" });
+            if (sub.group_by.count > 0 or sub.having != null) {
+                return b.existsGrouped(table, sub, negated);
+            }
             var on: Nodes = .empty;
             const right = try b.fromAsked(sub, &on);
             for (list(sub.result_columns)) |column| {
@@ -2003,6 +2006,158 @@ const Binder = struct {
         }
         try b.resolve(node, table.columns, &.{});
         return b.filter(table.relation, node);
+    }
+
+    /// `EXISTS (SELECT ... FROM ... WHERE ... GROUP BY ... HAVING ...)`: group the inner relation first and semi/anti-join
+    /// on the correlated conditions. When correlated (`on.len > 0`), `GROUP BY` must be non-empty (so an outer row with no
+    /// inner rows produces zero groups, avoiding the count bug) and every inner column referenced by `on` must be a bare
+    /// `GROUP BY` key (so every row of a group agrees on `on`).
+    fn existsGrouped(b: *Binder, table: Table, sub: anytype, negated: bool) anyerror!c.RelationId {
+        if (sub.where != null and try hasWindow(sub.where))
+            return b.refusedWindow("a window function in WHERE is not supported", .{});
+        if (sub.where != null and try b.anyAggregate(&.{sub.where})) {
+            Diag.refuse(b.programs.diag, "aggregates are not allowed in WHERE", .{});
+            return error.AggregateInWhere;
+        }
+        if (sub.having != null and try hasWindow(sub.having))
+            return b.refusedWindow("a window function in HAVING is not supported", .{});
+        const several = try sets_.read(b.arena, list(sub.group_by), b.programs.diag);
+        if (several != null) return b.unsupported("GROUPING SETS in EXISTS");
+        const keys = list(sub.group_by);
+        for (keys) |key| if (try hasWindow(key))
+            return b.refusedWindow("a window function in GROUP BY is not supported", .{});
+
+        var raw_where: Nodes = .empty;
+        var raw_right = try b.fromAsked(sub, &raw_where);
+        const pair = try std.mem.concat(b.arena, Name, &.{ table.columns, raw_right.columns });
+        const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
+        for (list(sub.result_columns)) |column| {
+            const expr: *Node = if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
+            switch (expr.kind) {
+                lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT => {},
+                lp.LP_EXPR_COLUMN_REF => {
+                    if (try all.find(expr) == null) return all.unknown(expr);
+                },
+                else => return b.unsupported("An expression in the SELECT list of EXISTS"),
+            }
+        }
+
+        // Split remaining WHERE conjuncts into inner-only filters (applied BEFORE GROUP BY) and correlated
+        // conditions referencing the outer `table` (applied as semi/anti-join `on` AFTER GROUP BY + HAVING).
+        var inner_where: Nodes = .empty;
+        var on: Nodes = .empty;
+        for (raw_where.items) |cond| {
+            const CheckOuter = struct {
+                all: Lookup,
+                width: usize,
+                reads_outer: bool = false,
+
+                pub fn enter(c_: *@This(), n: *Node) !Walk {
+                    if (n.kind != lp.LP_EXPR_COLUMN_REF) return .children;
+                    const found = try c_.all.find(n) orelse return c_.all.unknown(n);
+                    if (found < c_.width) c_.reads_outer = true;
+                    return .skip;
+                }
+            };
+            var check_outer: CheckOuter = .{ .all = all, .width = table.columns.len };
+            try walk(cond, &check_outer);
+            if (check_outer.reads_outer) {
+                try on.append(b.arena, cond);
+            } else {
+                try inner_where.append(b.arena, cond);
+            }
+        }
+        if (on.items.len > 0 and keys.len == 0) {
+            return b.unsupported("HAVING");
+        }
+
+        const saved_agg = b.agg_slots;
+        b.agg_slots = .{};
+        defer b.agg_slots = saved_agg;
+        const saved_outer = b.outer_scope;
+        b.outer_scope = null;
+        defer b.outer_scope = saved_outer;
+
+        if (inner_where.items.len > 0) {
+            raw_right.relation = try b.whereList(raw_right, inner_where.items);
+        }
+
+        for (keys) |key| try b.resolve(key, raw_right.columns, &.{});
+        if (sub.having != null) try b.resolve(sub.having, raw_right.columns, &.{});
+
+        // Deduplicate keys in the exact order `b.group` assigns output slots, remembering bare column keys.
+        var key_texts: std.ArrayList([]const u8) = .empty;
+        var key_raw_slots: std.ArrayList(?usize) = .empty;
+        for (keys) |key| {
+            const text = try b.textOf(key);
+            const seen = for (key_texts.items) |known| {
+                if (std.mem.eql(u8, known, text)) break true;
+            } else false;
+            if (seen) continue;
+            try key_texts.append(b.arena, text);
+            try key_raw_slots.append(b.arena, if (key.kind == lp.LP_EXPR_COLUMN_REF) slotOf(key) else null);
+        }
+
+        // Verify every inner column referenced in correlated `on` conditions is a bare GROUP BY key.
+        if (on.items.len > 0) {
+            const CheckOn = struct {
+                b: *Binder,
+                all: Lookup,
+                width: usize,
+                key_raw_slots: []const ?usize,
+
+                pub fn enter(c_: *@This(), n: *Node) !Walk {
+                    if (n.kind != lp.LP_EXPR_COLUMN_REF) return .children;
+                    const found = try c_.all.find(n) orelse return c_.all.unknown(n);
+                    if (found >= c_.width) {
+                        const raw_slot = found - c_.width;
+                        const is_key = for (c_.key_raw_slots) |ks| {
+                            if (ks == raw_slot) break true;
+                        } else false;
+                        if (!is_key) return c_.b.unsupported("A correlated EXISTS with GROUP BY on another column");
+                    }
+                    return .skip;
+                }
+            };
+            var check_on: CheckOn = .{
+                .b = b,
+                .all = all,
+                .width = table.columns.len,
+                .key_raw_slots = key_raw_slots.items,
+            };
+            for (on.items) |cond| try walk(cond, &check_on);
+        }
+
+        const after: []const *Node = if (sub.having) |h| &.{h} else &.{};
+        var relation = raw_right.relation;
+        const grouped_opt = try b.group(relation, keys, null, after, &.{});
+        if (grouped_opt) |grouped| {
+            relation = grouped.relation;
+            b.agg_slots = grouped.agg_slots;
+        }
+        if (sub.having) |having_node| {
+            var h_conds: Nodes = .empty;
+            try b.conjuncts(having_node, &h_conds);
+            for (h_conds.items) |one| relation = try b.filter(relation, one);
+        }
+
+        const out_fields = b.schemaOf(relation);
+        const grouped_columns = try b.arena.alloc(Name, out_fields.len);
+        if (grouped_opt != null) {
+            for (grouped_columns, 0..) |*col, idx| {
+                if (idx < key_raw_slots.items.len) {
+                    if (key_raw_slots.items[idx]) |raw_slot| {
+                        col.* = raw_right.columns[raw_slot];
+                        continue;
+                    }
+                }
+                col.* = .{ .column = "" };
+            }
+        } else {
+            @memcpy(grouped_columns, raw_right.columns);
+        }
+
+        return (try b.join(if (negated) .anti else .semi, table, .{ .relation = relation, .columns = grouped_columns }, on.items, null, &.{})).relation;
     }
 
     /// The tables of a subquery that keeps or drops rows of the query around it. What connects them joins them. The

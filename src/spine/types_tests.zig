@@ -7997,3 +7997,124 @@ test "spine types: Step F native BoundFilter, eval_and_null, mixed temporal/INT9
         try t.expectError(rc.err, bind.bind(aa, &p, .{ .describe = Opened.describe }, rc.sql, .{}));
     }
 }
+
+test "spine types: EXISTS and NOT EXISTS with GROUP BY and HAVING" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Outer table: duplicate keys, NULL key, key with no inner match, key failing HAVING, key passing HAVING.
+    const o_fields = [_]C.Field{
+        .{ .name = "dup_id", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "k", .meaning = C.Meaning.int64, .nullable = true },
+    };
+    const o_dup = [_]i64{ 1, 2, 3, 4, 5, 6 };
+    const o_k = [_]i64{ 10, 10, 20, 30, 0, 40 };
+    const o_valid = [_]u64{0b101111}; // row 4 has NULL k
+    try writeParquetFile(a, tmp.dir, "o.parquet", &o_fields, .{
+        .len = 6,
+        .columns = &.{
+            .{ .data = .{ .int = &o_dup } },
+            .{ .valid = &o_valid, .data = .{ .int = &o_k } },
+        },
+    });
+
+    // Inner table:
+    //   k=10 -> m=1: v=20+20=40 (>35), m=2: v=5 (<=35)
+    //   k=20 -> m=1: v=10+15=25 (<=35)
+    //   k=30 -> m=1: v=40 (>35)
+    //   k=NULL -> m=1: v=100 (>35, must never match o.k = NULL)
+    const s_fields = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "m", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "v", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const s_k = [_]i64{ 10, 10, 10, 20, 20, 30, 0 };
+    const s_m = [_]i64{ 1, 1, 2, 1, 1, 1, 1 };
+    const s_v = [_]i64{ 20, 20, 5, 10, 15, 40, 100 };
+    const s_valid = [_]u64{0b0111111}; // row 6 has NULL k
+    try writeParquetFile(a, tmp.dir, "s.parquet", &s_fields, .{
+        .len = 7,
+        .columns = &.{
+            .{ .valid = &s_valid, .data = .{ .int = &s_k } },
+            .{ .data = .{ .int = &s_m } },
+            .{ .data = .{ .int = &s_v } },
+        },
+    });
+
+    const po = try tmp.dir.realPathFileAlloc(futex_io, "o.parquet", a);
+    defer a.free(po);
+    const ps = try tmp.dir.realPathFileAlloc(futex_io, "s.parquet", a);
+    defer a.free(ps);
+
+    const cases = [_]struct { sql: []const u8, want: []const u8 }{
+        // Exact `sql_unnest:1c:exists-grouped-having` shape: k=10 (sum=45>35) and k=30 (sum=40>35).
+        .{
+            .sql = "SELECT o.dup_id, o.k FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k GROUP BY s.k HAVING sum(s.v) > 35) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":1,\"k\":10}\n{\"dup_id\":2,\"k\":10}\n{\"dup_id\":4,\"k\":30}\n",
+        },
+        // NOT EXISTS with GROUP BY and HAVING: k=20, k=NULL, k=40.
+        .{
+            .sql = "SELECT o.dup_id, o.k FROM '{o}' o WHERE NOT EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k GROUP BY s.k HAVING sum(s.v) > 35) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":3,\"k\":20}\n{\"dup_id\":5,\"k\":null}\n{\"dup_id\":6,\"k\":40}\n",
+        },
+        // Multi-key GROUP BY (s.k, s.m): k=10 has (10,1) with sum=40>35 and (10,2) with sum=5; k=30 has (30,1) with sum=40>35.
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k GROUP BY s.k, s.m HAVING sum(s.v) > 35) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":1}\n{\"dup_id\":2}\n{\"dup_id\":4}\n",
+        },
+        // Extra inner WHERE predicate beside correlation.
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k AND s.m = 2 GROUP BY s.k HAVING sum(s.v) > 0) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":1}\n{\"dup_id\":2}\n",
+        },
+        // Uncorrelated EXISTS with GROUP BY + HAVING (true and false).
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s GROUP BY s.k HAVING sum(s.v) > 40) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":1}\n{\"dup_id\":2}\n{\"dup_id\":3}\n{\"dup_id\":4}\n{\"dup_id\":5}\n{\"dup_id\":6}\n",
+        },
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s GROUP BY s.k HAVING sum(s.v) > 500) ORDER BY o.dup_id",
+            .want = "",
+        },
+        // Uncorrelated EXISTS with HAVING without GROUP BY.
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s HAVING sum(s.v) > 100) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":1}\n{\"dup_id\":2}\n{\"dup_id\":3}\n{\"dup_id\":4}\n{\"dup_id\":5}\n{\"dup_id\":6}\n",
+        },
+    };
+    for (cases) |tc| {
+        const s1 = try std.mem.replaceOwned(u8, a, tc.sql, "{o}", po);
+        defer a.free(s1);
+        const sql = try std.mem.replaceOwned(u8, a, s1, "{s}", ps);
+        defer a.free(sql);
+        for ([_]usize{ 1, 4 }) |workers| {
+            const got = try runJsonl(a, sql, workers);
+            defer a.free(got);
+            try t.expectEqualStrings(tc.want, got);
+        }
+    }
+
+    // Refusals: count-bug shape (correlated HAVING without GROUP BY), correlation on non-key column, outer column in HAVING.
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k HAVING count(*) = 0)",
+            .err = error.UnsupportedQuery,
+        },
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.v = o.k GROUP BY s.k HAVING sum(s.v) > 35)",
+            .err = error.UnsupportedQuery,
+        },
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k GROUP BY s.k HAVING sum(s.v) > o.dup_id)",
+            .err = error.UnknownColumn,
+        },
+    }) |rc| {
+        const s1 = try std.mem.replaceOwned(u8, a, rc.sql, "{o}", po);
+        defer a.free(s1);
+        const sql = try std.mem.replaceOwned(u8, a, s1, "{s}", ps);
+        defer a.free(sql);
+        try t.expectError(rc.err, runJsonl(a, sql, 1));
+    }
+}

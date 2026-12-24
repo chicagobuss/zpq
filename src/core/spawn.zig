@@ -59,9 +59,12 @@ pub fn spawn(
             }
         }
     }
-    var actual = config;
-    if (builtin.os.tag == .wasi) actual.allocator = @import("wasm_stack.zig").allocator(config.stack_size);
-    return std.Thread.spawn(actual, function, args);
+    return std.Thread.spawn(placed(config), function, args);
+}
+
+/// `config` with a place for the stack where the system has none.
+fn placed(config: std.Thread.SpawnConfig) std.Thread.SpawnConfig {
+    return if (builtin.os.tag == .wasi) @import("wasm_stack.zig").config(config) else config;
 }
 
 /// Run `func(&ctxs[i])` for every context on a thread of its own. The threads come from a process-wide pool that
@@ -249,10 +252,7 @@ pub const Pool = struct {
             cancelSubtree(fresh, i);
             return false;
         }
-        const t = std.Thread.spawn(.{
-            .stack_size = stack_size,
-            .allocator = if (builtin.os.tag == .wasi) @import("wasm_stack.zig").allocator(stack_size) else null,
-        }, boot, .{ fresh, i }) catch {
+        const t = std.Thread.spawn(placed(.{ .stack_size = stack_size }), boot, .{ fresh, i }) catch {
             cancelSubtree(fresh, i);
             return false;
         };

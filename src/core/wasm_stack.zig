@@ -5,7 +5,17 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const backing = std.heap.c_allocator;
-pub fn allocator(stack_size: usize) Allocator {
+
+/// The heap makes every large block a power of two, and a page may have no more than 1 GiB. So all that a thread has
+/// fits into the 8 MiB that the reactor's own stack has too, on which the serial one does the same work.
+const most = (8 << 20) - (512 << 10);
+
+/// How to start a thread that asks for `config`. The stack that std would reserve is one nobody uses.
+pub fn config(asked: std.Thread.SpawnConfig) std.Thread.SpawnConfig {
+    return .{ .stack_size = 0, .allocator = allocator(@min(asked.stack_size, most)) };
+}
+
+fn allocator(stack_size: usize) Allocator {
     const pad = std.mem.alignForward(usize, @max(stack_size, std.wasm.page_size), std.wasm.page_size);
     return .{ .ptr = @ptrFromInt(pad), .vtable = &vtable };
 }

@@ -6,7 +6,7 @@ const zpq = @import("zpq");
 const spine = zpq.spine;
 const engine = zpq.engine;
 const Diag = zpq.core.diag.Diag;
-const JsonQuoting = @import("quoting.zig").JsonQuoting;
+const Response = @import("quoting.zig").Response;
 const handler = @import("handler.zig");
 const nowNs = zpq.clock.monoNs;
 
@@ -86,7 +86,10 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
     var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), &response.rows.writer, setting.diag);
     sink.restart = response.restart();
     _ = q.run(setting.gpa, sink.sink()) catch |err| return noRoom(err);
-    return response.finish(q) catch |err| return noRoom(err);
+    const w = response.end() catch |err| return noRoom(err);
+    writeDecimalNames(w, q) catch |err| return noRoom(err);
+    w.writeByte('}') catch |err| return noRoom(err);
+    return response.out.toOwnedSlice();
 }
 
 /// The answer to an aggregate, built in `memory`, and what it took:
@@ -284,43 +287,4 @@ fn name(w: *std.Io.Writer, between: *[]const u8, text: []const u8) !void {
     try engine.writeJsonQuoted(w, text);
 }
 
-/// All that can go wrong when a response is written is that there is no more memory for it.
-fn noRoom(err: anyerror) anyerror {
-    return if (err == error.WriteFailed) error.OutOfMemory else err;
-}
-
-/// A response with the rows inside, quoted as they are written, so that they're never there twice.
-const Response = struct {
-    out: std.Io.Writer.Allocating,
-    buffer: [4096]u8,
-    rows: JsonQuoting,
-
-    const before = "{\"ok\":true,\"ndjson\":\"";
-
-    fn begin(r: *Response, memory: std.mem.Allocator) !void {
-        r.out = .init(memory);
-        errdefer r.out.deinit();
-        try r.out.writer.writeAll(before);
-        r.rows = .init(&r.out.writer, &r.buffer);
-    }
-
-    /// An attempt that is given up leaves nothing: the next one begins with the first row.
-    fn restart(r: *Response) spine.Restart {
-        return .{ .ctx = r, .run = again };
-    }
-
-    fn again(ctx: *anyopaque) anyerror!void {
-        const r: *Response = @ptrCast(@alignCast(ctx));
-        r.out.shrinkRetainingCapacity(before.len);
-        r.rows = .init(&r.out.writer, &r.buffer);
-    }
-
-    fn finish(r: *Response, q: *const spine.Query) ![]u8 {
-        try r.rows.finish();
-        const w = &r.out.writer;
-        try w.writeByte('"');
-        try writeDecimalNames(w, q);
-        try w.writeByte('}');
-        return r.out.toOwnedSlice();
-    }
-};
+const noRoom = Response.noRoom;

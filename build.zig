@@ -1765,38 +1765,42 @@ fn validPrerelease(pre: []const u8) bool {
     return true;
 }
 
-/// The browser reactor's engine module (`src/wasm.zig` and `src/wasm_spine.zig` over the core), serial or on shared memory.
-const WasmEngine = struct { root: *std.Build.Module, spine_root: *std.Build.Module, core: Core, deps: CoreDeps };
+/// A browser reactor's module (`src/wasm.zig` over the core), serial or on shared memory. `spine`: with the new engine
+/// whichever one `src/frontend/route.zig` has for everybody, and with the call that tests compare it by.
+const WasmEngine = struct { root: *std.Build.Module, core: Core, deps: CoreDeps };
 
-fn wasmEngine(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, threaded: bool) WasmEngine {
+fn wasmEngine(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    threaded: bool,
+    spine: bool,
+) WasmEngine {
     var deps = CoreDeps.init(b, target, optimize, false, false, false);
     deps.profile = false;
     const core = addCoreModule(b, deps, target, optimize, .{ .sql = true });
     core.zpq.single_threaded = !threaded;
+    const reactor = b.addOptions();
+    reactor.addOption(bool, "spine", spine);
     const root = b.createModule(.{
         .root_source_file = b.path("src/wasm.zig"),
         .target = target,
         .optimize = optimize,
         .single_threaded = !threaded,
         .link_libc = true,
-        .imports = &.{.{ .name = "zpq", .module = core.zpq }},
+        .imports = &.{
+            .{ .name = "zpq", .module = core.zpq },
+            .{ .name = "reactor", .module = reactor.createModule() },
+        },
     });
-    const spine_root = b.createModule(.{
-        .root_source_file = b.path("src/wasm_spine.zig"),
-        .target = target,
-        .optimize = optimize,
-        .single_threaded = !threaded,
-        .link_libc = true,
-        .imports = &.{.{ .name = "zpq", .module = core.zpq }},
-    });
-    return .{ .root = root, .spine_root = spine_root, .core = core, .deps = deps };
+    return .{ .root = root, .core = core, .deps = deps };
 }
 
-/// `zig build wasm-compile`: type-check, without linking or installing, both browser reactors (serial, and shared-memory
-/// with atomics) for wasm32-wasi, plus the new spine engine (`src/wasm_spine.zig`: `bind`, `choose`, `drive`, all steps,
-/// and sinks). Their integers are 32 bits wide, so a `usize` that holds a 64-bit count is a compile error here, on the
-/// host that wrote it, rather than in the site's playground build. The commit tier runs it as the `wasm-compile` stage.
-/// Each engine is an object nothing consumes, so Zig analyzes the code and skips code generation.
+/// `zig build wasm-compile`: type-check, without linking or installing, the browser reactors (serial, and shared-memory
+/// with atomics) for wasm32-wasi, each with the engine that everybody has and with the new one (`bind`, `choose`,
+/// `drive`, all steps, and sinks). Their integers are 32 bits wide, so a `usize` that holds a 64-bit count is a compile
+/// error here, on the host that wrote it, rather than in the site's playground build. The commit tier runs it as the
+/// `wasm-compile` stage. Each engine is an object nothing consumes, so Zig analyzes the code and skips code generation.
 fn addWasmCompile(b: *std.Build) void {
     const step = b.step("wasm-compile", "Type-check the serial and threaded WASI browser reactors and spine engine (no code generated)");
     const serial = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi });
@@ -1806,9 +1810,10 @@ fn addWasmCompile(b: *std.Build) void {
         .cpu_features_add = std.Target.wasm.featureSet(&.{ .atomics, .bulk_memory }),
     });
     for ([_]struct { std.Build.ResolvedTarget, bool }{ .{ serial, false }, .{ atomics, true } }) |v| {
-        const engine = wasmEngine(b, v[0], .ReleaseSafe, v[1]);
-        step.dependOn(&b.addObject(.{ .name = "zpq-wasm-check", .root_module = engine.root }).step);
-        step.dependOn(&b.addObject(.{ .name = "zpq-spine-wasm-check", .root_module = engine.spine_root }).step);
+        for ([_]bool{ false, true }) |spine| step.dependOn(&b.addObject(.{
+            .name = if (spine) "zpq-spine-wasm-check" else "zpq-wasm-check",
+            .root_module = wasmEngine(b, v[0], .ReleaseSafe, v[1], spine).root,
+        }).step);
     }
 }
 
@@ -1874,24 +1879,19 @@ fn addWasm(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.O
     const threaded = b.option(bool, "wasm-threads", "Build the shared-memory WASI browser reactor") orelse false;
     if (threaded and !target.result.cpu.has(.wasm, .atomics))
         @panic("-Dwasm-threads needs -Dcpu=baseline+atomics+bulk_memory");
-    {
-        const built = wasmEngine(b, target, optimize, threaded);
-        const exports: []const []const u8 = if (threaded)
-            &.{ "zpq_alloc", "zpq_free", "zpq_run", "zpq_response_ptr", "zpq_response_len", "zpq_pool_threads", "wasi_thread_start" }
-        else
-            &.{ "zpq_alloc", "zpq_free", "zpq_run", "zpq_response_ptr", "zpq_response_len" };
-        const exe = linkWasmReactor(b, "zpq-wasm", built.root, built.core, built.deps, target, optimize, threaded, exports);
-        const step = b.step("zpq-wasm", "Build the WASI browser reactor");
-        step.dependOn(&b.addInstallArtifact(exe, .{}).step);
-    }
-    {
-        const built = wasmEngine(b, target, optimize, threaded);
-        const exports: []const []const u8 = if (threaded)
-            &.{ "zpq_alloc", "zpq_free", "zpq_spine_run", "zpq_response_ptr", "zpq_response_len", "zpq_pool_threads", "wasi_thread_start" }
-        else
-            &.{ "zpq_alloc", "zpq_free", "zpq_spine_run", "zpq_response_ptr", "zpq_response_len" };
-        const exe = linkWasmReactor(b, "zpq-wasm-spine", built.spine_root, built.core, built.deps, target, optimize, threaded, exports);
-        const step = b.step("zpq-wasm-spine", "Build the WASI browser reactor for the new spine engine");
+    for ([_]bool{ false, true }) |spine| {
+        const built = wasmEngine(b, target, optimize, threaded, spine);
+        const name = if (spine) "zpq-wasm-spine" else "zpq-wasm";
+        var exports: std.ArrayList([]const u8) = .empty;
+        const always = [_][]const u8{ "zpq_alloc", "zpq_free", "zpq_run", "zpq_response_ptr", "zpq_response_len" };
+        exports.appendSlice(b.allocator, &always) catch @panic("OOM");
+        const pool = [_][]const u8{ "zpq_pool_threads", "wasi_thread_start" };
+        if (threaded) exports.appendSlice(b.allocator, &pool) catch @panic("OOM");
+        if (spine) exports.append(b.allocator, "zpq_spine_run") catch @panic("OOM");
+        const names = exports.items;
+        const exe = linkWasmReactor(b, name, built.root, built.core, built.deps, target, optimize, threaded, names);
+        const what = "Build the WASI browser reactor";
+        const step = b.step(name, if (spine) what ++ " with the new engine, to compare" else what);
         step.dependOn(&b.addInstallArtifact(exe, .{}).step);
     }
 }

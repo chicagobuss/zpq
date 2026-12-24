@@ -1,13 +1,25 @@
-//! Single-file, aggregate-SQL browser ABI. All input bytes belong to the caller.
+//! The browser's ABI: a SELECT over one Parquet file, `input`, that is in memory. All input bytes belong to the caller.
 const std = @import("std");
+const builtin = @import("builtin");
 const zpq = @import("zpq");
+const reactor = @import("reactor");
+const spine = @import("wasm_spine.zig");
+const ledger = zpq.core.memory;
+
 const gpa = std.heap.c_allocator;
 pub const os = struct {
     pub const heap = struct {
         pub const page_allocator = gpa;
     };
 };
+
+/// One engine is in the program: the one that every other query has too, or the new one where somebody asked for it.
+const engine: zpq.route.Engine = if (reactor.spine) .spine else zpq.route.default;
+
 var response: []u8 = &.{};
+/// What a response may take up while it is written. It isn't part of what the query holds.
+var room: ledger.SharedBudget = .{ .limit = 0 };
+var responses: ledger.Charged = .{ .child = gpa, .budget = &room };
 
 export fn zpq_alloc(len: usize) usize {
     const bytes = gpa.alloc(u8, len) catch return 0;
@@ -17,7 +29,7 @@ export fn zpq_free(ptr: usize, len: usize) void {
     gpa.free(@as([*]u8, @ptrFromInt(ptr))[0..len]);
 }
 export fn zpq_pool_threads() usize {
-    return if (@import("builtin").single_threaded) 0 else zpq.core.spawn.Pool.threadCount();
+    return if (builtin.single_threaded) 0 else zpq.core.spawn.Pool.threadCount();
 }
 export fn zpq_response_ptr() usize {
     return @intFromPtr(response.ptr);
@@ -27,27 +39,52 @@ export fn zpq_response_len() usize {
 }
 
 export fn zpq_run(file: [*]const u8, file_len: usize, request: [*]const u8, request_len: usize) c_int {
-    gpa.free(response);
+    return respond(run, .{ file[0..file_len], request[0..request_len] });
+}
+
+/// A SELECT over several files, with the format of the answer in the request. Only for comparing the engines.
+fn zpq_spine_run(request: [*]const u8, request_len: usize) callconv(.c) c_int {
+    return respond(spine.run, .{ responses.allocator(), &room, request[0..request_len] });
+}
+comptime {
+    if (reactor.spine) @export(&zpq_spine_run, .{ .name = "zpq_spine_run" });
+}
+
+fn respond(comptime answer: anytype, asked: anytype) c_int {
+    const memory = responses.allocator();
+    memory.free(response);
     response = &.{};
-    response = run(file[0..file_len], request[0..request_len]) catch |err| {
-        response = std.fmt.allocPrint(gpa, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch return -1;
+    responses.refused = .init(false);
+    response = @call(.auto, answer, asked) catch |err| {
+        const why = if (responses.refused.load(.monotonic)) error.ResultTooLarge else err;
+        // There is always room for this.
+        room.limit = std.math.maxInt(usize);
+        response = std.fmt.allocPrint(memory, "{{\"error\":\"{s}\"}}", .{@errorName(why)}) catch return -1;
         return 1;
     };
     return 0;
 }
 
-pub fn run(file: []const u8, request: []const u8) ![]u8 {
+fn run(file: []const u8, request: []const u8) ![]u8 {
     const Request = struct { sql: []const u8, max_memory: usize = 256 << 20, threads: usize = 1 };
     const req = try std.json.parseFromSlice(Request, gpa, request, .{});
     defer req.deinit();
-    if (req.value.max_memory == 0 or req.value.max_memory > 512 << 20) return error.BadMaxMemory;
-    if (req.value.threads == 0 or req.value.threads > 8) return error.BadThreadCount;
-    if (!@import("builtin").cpu.has(.wasm, .atomics) and req.value.threads != 1) return error.ThreadsUnavailable;
+    const asked = req.value;
+    try spine.checked(asked.max_memory, asked.threads);
+    room.limit = asked.max_memory;
+    const memory = responses.allocator();
+    return switch (engine) {
+        .spine => spine.answer(memory, file, asked.sql, asked.threads, asked.max_memory),
+        .today => today(memory, file, asked.sql, asked.threads, asked.max_memory),
+    };
+}
+
+fn today(memory: std.mem.Allocator, file: []const u8, sql: []const u8, threads: usize, max_memory: usize) ![]u8 {
     // The parse draws on the request's own budget, as every entry's does.
     const query = try zpq.core.expr.sql_parser.parseSqlPlanWith(
         gpa,
-        req.value.sql,
-        .{ .max_memory = req.value.max_memory },
+        sql,
+        .{ .max_memory = max_memory },
     );
     defer query.deinit(gpa);
     if (!std.mem.eql(u8, query.table_name, "input")) return error.ExpectedInputTable;
@@ -62,11 +99,11 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
         error.InvalidDecimalType => error.InvalidDecimalType,
         else => error.NotParquet,
     };
-    var ledger: zpq.core.memory.SharedBudget = .{ .limit = req.value.max_memory };
+    var held: ledger.SharedBudget = .{ .limit = max_memory };
     const parsed = zpq.core.meaning.ParsedQuery.fromSyntax(syn, zpq.core.rules.Rules.wasm, query.result_order, null);
     const str = zpq.core.resolver.SingleTableResolver.init(&meta);
-    const bound = try zpq.core.meaning.bindAggregate(a, &parsed, str.resolver(), .{ .ledger = &ledger });
-    defer ledger.release(bound.program_charged);
+    const bound = try zpq.core.meaning.bindAggregate(a, &parsed, str.resolver(), .{ .ledger = &held });
+    defer held.release(bound.program_charged);
     const layout = bound.layout.?;
     var result = try zpq.core.scan.runMultiAggregate(gpa, a, .{
         .inputs = &.{.{ .name = "input", .bytes = file }},
@@ -76,9 +113,9 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
         .result_order = layout.cut_order,
         .post_order = if (layout.semantic_order.post) layout.semantic_order else null,
         .result_width = if (layout.post_plan) |*pp| pp.width else 0,
-        .max_memory = req.value.max_memory,
-        .ledger = &ledger,
-        .parallelism = req.value.threads,
+        .max_memory = max_memory,
+        .ledger = &held,
+        .parallelism = threads,
     });
     defer result.deinit(gpa);
     if (layout.semantic_order.post and result.output.group_rows == null) try scalarAsRows(gpa, &result);
@@ -88,8 +125,8 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
         .select = layout.select_cols,
         .calls = result.state.agg_calls,
         .sources = result.state.agg_sources,
-        .workers = req.value.threads,
-        .budget = &ledger,
+        .workers = threads,
+        .budget = &held,
         .post_plan = if (layout.post_plan) |*pp| pp else null,
         .post_plan_err = layout.post_plan_err,
     };
@@ -101,7 +138,7 @@ pub fn run(file: []const u8, request: []const u8) ![]u8 {
     var ndjson: std.Io.Writer.Allocating = .init(gpa);
     defer ndjson.deinit();
     try zpq.engine.writeAggregateText(&ndjson.writer, result.output, kinds, types, result.output.rowCount(), .jsonl);
-    var out: std.Io.Writer.Allocating = .init(gpa);
+    var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
     try out.writer.writeAll("{\"ok\":true,\"ndjson\":");
     try zpq.engine.writeJsonQuoted(&out.writer, ndjson.written());

@@ -1,7 +1,8 @@
 //! Text on its way into a JSON string.
 
 const std = @import("std");
-const engine = @import("zpq").engine;
+const zpq = @import("zpq");
+const engine = zpq.engine;
 
 /// A writer that writes what it is given into `inner` as the body of a JSON string (`engine.writeJsonString`). A
 /// UTF-8 sequence split between two writes is held until it is whole, so it is not read as two invalid ones.
@@ -67,5 +68,45 @@ pub const JsonQuoting = struct {
             return if (sequenceLen(b) > k) s.len - k else s.len;
         }
         return s.len;
+    }
+};
+
+/// A response with the rows inside, quoted as they are written, so that they're never there twice:
+/// `{"ok":true,"ndjson":"{\"n\":1}\n"`, and whatever comes after them.
+pub const Response = struct {
+    out: std.Io.Writer.Allocating,
+    buffer: [4096]u8,
+    rows: JsonQuoting,
+
+    const before = "{\"ok\":true,\"ndjson\":\"";
+
+    pub fn begin(r: *Response, memory: std.mem.Allocator) !void {
+        r.out = .init(memory);
+        errdefer r.out.deinit();
+        r.out.writer.writeAll(before) catch |err| return noRoom(err);
+        r.rows = .init(&r.out.writer, &r.buffer);
+    }
+
+    /// An attempt that is given up leaves nothing: the next one begins with the first row.
+    pub fn restart(r: *Response) zpq.spine.Restart {
+        return .{ .ctx = r, .run = again };
+    }
+
+    fn again(ctx: *anyopaque) anyerror!void {
+        const r: *Response = @ptrCast(@alignCast(ctx));
+        r.out.shrinkRetainingCapacity(before.len);
+        r.rows = .init(&r.out.writer, &r.buffer);
+    }
+
+    /// After the last row. The object is still open.
+    pub fn end(r: *Response) !*std.Io.Writer {
+        try r.rows.finish();
+        try r.out.writer.writeByte('"');
+        return &r.out.writer;
+    }
+
+    /// All that can go wrong when a response is written is that there is no more memory for it.
+    pub fn noRoom(err: anyerror) anyerror {
+        return if (err == error.WriteFailed) error.OutOfMemory else err;
     }
 };

@@ -1,22 +1,11 @@
-//! WASI reactor and type-check entry for the new spine engine (serial and threaded).
-//!
-//! `src/wasm.zig` still drives the old engine and never imports `src/spine/`, so `zig build wasm-compile`
-//! compiles this module alongside `src/wasm.zig` to type-check `bind`, `choose`, `drive`, `read`, every step
-//! in `work.zig`, `explain`, and all four output sinks against a 32-bit `usize`. `zig build zpq-wasm-spine`
-//! links the same module as a WASI reactor for in-memory SQL execution (serial or shared-memory threaded).
+//! The browser's queries on the new engine. `src/wasm.zig` has the ABI.
 const std = @import("std");
 const builtin = @import("builtin");
 const zpq = @import("zpq");
 const spine = zpq.spine;
+const Response = @import("service/quoting.zig").Response;
 
 const gpa = std.heap.c_allocator;
-pub const os = struct {
-    pub const heap = struct {
-        pub const page_allocator = gpa;
-    };
-};
-
-var response: []u8 = &.{};
 
 // WASI libc++ omits `__cxa_thread_atexit`, which `vendor/snappy` references for its `thread_local`
 // `ThreadWorkingMemory` destructor when the Parquet sink links `snappy::Compress`.
@@ -24,25 +13,34 @@ export fn __cxa_thread_atexit(_: ?*anyopaque, _: ?*anyopaque, _: ?*anyopaque) c_
     return 0;
 }
 
-export fn zpq_alloc(len: usize) usize {
-    const bytes = gpa.alloc(u8, len) catch return 0;
-    return @intFromPtr(bytes.ptr);
+/// What a browser may give a query.
+pub fn checked(max_memory: usize, threads: usize) !void {
+    if (max_memory == 0 or max_memory > 512 << 20) return error.BadMaxMemory;
+    if (threads == 0 or threads > 8) return error.BadThreadCount;
+    if (!builtin.cpu.has(.wasm, .atomics) and threads != 1) return error.ThreadsUnavailable;
 }
 
-export fn zpq_free(ptr: usize, len: usize) void {
-    gpa.free(@as([*]u8, @ptrFromInt(ptr))[0..len]);
-}
-
-export fn zpq_pool_threads() usize {
-    return if (builtin.single_threaded) 0 else zpq.core.spawn.Pool.threadCount();
-}
-
-export fn zpq_response_ptr() usize {
-    return @intFromPtr(response.ptr);
-}
-
-export fn zpq_response_len() usize {
-    return response.len;
+/// The answer to a SELECT over `file`, which it calls `input`: `{"ok":true,"ndjson":"{\"n\":1}\n"}`, built in `memory`.
+pub fn answer(memory: std.mem.Allocator, file: []const u8, sql: []const u8, threads: usize, max_memory: usize) ![]u8 {
+    var q: spine.Query = undefined;
+    q.initMemory(gpa, sql, &.{.{ .name = "input", .bytes = file }}, .{
+        .workers = threads,
+        .memory = max_memory,
+    }, null) catch |err| return switch (err) {
+        error.FileNotFound => error.ExpectedInputTable,
+        error.TooSmall, error.BadMagic, error.FooterTooLarge => error.NotParquet,
+        else => err,
+    };
+    defer q.deinit();
+    var response: Response = undefined;
+    try response.begin(memory);
+    defer response.out.deinit();
+    var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), &response.rows.writer, null);
+    sink.restart = response.restart();
+    _ = q.run(gpa, sink.sink()) catch |err| return Response.noRoom(err);
+    const w = response.end() catch |err| return Response.noRoom(err);
+    w.writeByte('}') catch |err| return Response.noRoom(err);
+    return response.out.toOwnedSlice();
 }
 
 const BufTarget = struct {
@@ -53,17 +51,8 @@ const BufTarget = struct {
     }
 };
 
-export fn zpq_spine_run(request_ptr: [*]const u8, request_len: usize) c_int {
-    gpa.free(response);
-    response = &.{};
-    response = runRequest(request_ptr[0..request_len]) catch |err| {
-        response = std.fmt.allocPrint(gpa, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch return -1;
-        return 1;
-    };
-    return 0;
-}
-
-fn runRequest(request: []const u8) ![]u8 {
+/// A request for `zpq_spine_run`, which tests use to run what `zpq query` runs too.
+pub fn run(memory: std.mem.Allocator, room: *zpq.core.memory.SharedBudget, request: []const u8) ![]u8 {
     const FileSpec = struct {
         name: []const u8,
         ptr: usize,
@@ -81,9 +70,8 @@ fn runRequest(request: []const u8) ![]u8 {
     defer parsed.deinit();
     const req = parsed.value;
 
-    if (req.max_memory == 0 or req.max_memory > 512 << 20) return error.BadMaxMemory;
-    if (req.workers == 0 or req.workers > 8) return error.BadThreadCount;
-    if (!builtin.cpu.has(.wasm, .atomics) and req.workers != 1) return error.ThreadsUnavailable;
+    try checked(req.max_memory, req.workers);
+    room.limit = req.max_memory;
 
     const files = try gpa.alloc(spine.MemoryFile, req.files.len);
     defer gpa.free(files);
@@ -108,24 +96,24 @@ fn runRequest(request: []const u8) ![]u8 {
         const exp: spine.Explain = .{ .out = &aw.writer, .programs = &q.programs };
         try exp.meaning(q.bound);
         try exp.planned(q.plan);
-        return jsonOkText(aw.written());
+        return jsonOkText(memory, aw.written());
     }
 
     const out_schema = q.schema();
     if (std.mem.eql(u8, req.format, "jsonl")) {
         var s = spine.jsonl.Sink.init(out_schema, &aw.writer, &diag);
         _ = try q.run(gpa, s.sink());
-        return jsonOkText(aw.written());
+        return jsonOkText(memory, aw.written());
     }
     if (std.mem.eql(u8, req.format, "json")) {
         var s = spine.json.Sink.init(out_schema, &aw.writer, &diag);
         _ = try q.run(gpa, s.sink());
-        return jsonOkText(aw.written());
+        return jsonOkText(memory, aw.written());
     }
     if (std.mem.eql(u8, req.format, "csv")) {
         var s = spine.csv.Sink.init(out_schema, &aw.writer, &diag);
         _ = try q.run(gpa, s.sink());
-        return jsonOkText(aw.written());
+        return jsonOkText(memory, aw.written());
     }
     if (std.mem.eql(u8, req.format, "parquet")) {
         var pq_buf: std.ArrayList(u8) = .empty;
@@ -135,13 +123,13 @@ fn runRequest(request: []const u8) ![]u8 {
         defer s.deinit();
         s.options.cuts = s.options.cuts.under(req.max_memory);
         _ = try q.run(gpa, s.sink());
-        return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"bytes\":{d}}}", .{pq_buf.items.len});
+        return std.fmt.allocPrint(memory, "{{\"ok\":true,\"bytes\":{d}}}", .{pq_buf.items.len});
     }
     return error.BadFormat;
 }
 
-fn jsonOkText(text: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(gpa);
+fn jsonOkText(memory: std.mem.Allocator, text: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
     try out.writer.writeAll("{\"ok\":true,\"text\":");
     try std.json.Stringify.encodeJsonString(text, .{}, &out.writer);

@@ -231,7 +231,7 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
     // The phases on the wall run one after another and add up to total_ms at most. Those of the workers are summed over
     // all of them.
     try w.print(
-        ",\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n",
+        ",\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}",
         .{
             @divTrunc(total_ns, std.time.ns_per_ms),
             @divTrunc(total_ns, std.time.ns_per_us),
@@ -247,6 +247,8 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
             s.sink_ns / std.time.ns_per_ms,
         },
     );
+    if (zpq.route.nameForTests(.spine)) |name| try w.print(",\"engine\":\"{s}\"", .{name});
+    try w.writeAll("}\n");
     try w.flush();
 }
 

@@ -119,6 +119,12 @@ pub fn forTests(env: std.process.Environ) error{UnknownEngine}!?Engine {
     return std.meta.stringToEnum(Engine, word) orelse error.UnknownEngine;
 }
 
+/// What a profile and a JSON summary call the engine that they are about, in programs where `ZPQ_ENGINE` chooses. Whoever
+/// compares the two engines needs it: their answers are the same, so only this shows that both of them ran.
+pub fn nameForTests(engine: Engine) ?[]const u8 {
+    return if (build_options.engine_switch) @tagName(engine) else null;
+}
+
 const t = std.testing;
 
 const spine: Choice = .{ .engine = .spine };

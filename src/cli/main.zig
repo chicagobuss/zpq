@@ -1336,6 +1336,7 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         // Before the query, so an unwritable path costs nothing and a query that succeeds exits 0.
         try profile_out.open(io);
         var meta = zpq.profile.Meta.discover(env);
+        meta.engine = zpq.route.nameForTests(.today);
         meta.query = try commandLine(arena, init.minimal.args);
         const opts = zpq.profile.Options.forBudget(max_mem_limit);
         profiler = try zpq.profile.Profiler.create(gpa, opts, meta);
@@ -1696,12 +1697,14 @@ fn writeSummaryTo(w: anytype, output: ?[]const u8, rows: usize, s: SummaryStats,
     // Wall-clock phases run one after another (S3 reads also continue under the scan) and sum to at most total_ms.
     // Worker phases are summed over every worker, so with N workers they can reach N times the scan's wall time.
     const ms = std.time.ns_per_ms;
-    try w.print(",\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n", .{
+    try w.print(",\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}", .{
         @divTrunc(elapsed, std.time.ns_per_ms),   @divTrunc(elapsed, std.time.ns_per_us),   s.output_ns / std.time.ns_per_us,
         s.timings.read_ns / ms,                   s.timings.parse_ns / ms,                  s.timings.decode_wall_ns / ms,
         s.timings.footer_ns / ms,                 c.decode_ns / ms,                         c.eval_ns / ms,
         if (s.aggregate) c.encode_ns / ms else 0, if (s.aggregate) 0 else c.encode_ns / ms, c.sink_ns / ms,
     });
+    if (zpq.route.nameForTests(.today)) |name| try w.print(",\"engine\":\"{s}\"", .{name});
+    try w.writeAll("}\n");
 }
 
 fn queryExitCode(err: anyerror, execution_started: bool) u8 {
@@ -2446,6 +2449,11 @@ test "CLI summary JSON and SQL diagnostics strip inline SAS query" {
     const json = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, json, "\"output\":\"" ++ clean_url ++ "\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, marker) == null);
+    // The line stays one object, with the engine's name in it wherever `ZPQ_ENGINE` can choose.
+    const line = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer line.deinit();
+    const engine_name = line.value.object.get("engine");
+    if (build_options.engine_switch) try std.testing.expectEqualStrings("today", engine_name.?.string) else try std.testing.expect(engine_name == null);
     try std.testing.expectEqual(@as(u8, 2), queryExitCode(error.DamagedAzureSas, false));
 
     // All five damaged az:// SAS forms are stripped in --summary=json and quoted SQL diagnostics

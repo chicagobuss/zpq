@@ -345,6 +345,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         defer if (profiler) |p| p.destroy();
         if (req.profile and zpq.profile.enabled) {
             var meta = zpq.profile.Meta.discover(env);
+            meta.engine = zpq.route.nameForTests(runs_on);
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
@@ -2760,6 +2761,8 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             try std.testing.expect(trace.len > 0);
             try std.testing.expect(std.mem.indexOf(u8, trace, good_clean) != null);
             try std.testing.expect(std.mem.indexOf(u8, trace, marker) == null);
+            // Whoever compares the two engines sees in the profile which one this was.
+            try std.testing.expect(std.mem.indexOf(u8, trace, "\"engine\":\"today\"") != null);
         }
     }
 

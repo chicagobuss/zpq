@@ -7475,3 +7475,239 @@ test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-ord
         try t.expectEqualStrings(want_etag_2m, obj.etag);
     }
 }
+
+test "spine cli: zero-copy coalescing produces identical bytes across -j1/-j8, 40MB, --columns, and S3 input" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    // Build a 16-RG x 2,000-row SNAPPY Parquet input (32,000 rows, 3 columns: INT64, dict-coded BYTE_ARRAY, DOUBLE)
+    // so coalescing merges small groups across -j1, -j8, 40 MB, --columns projections, and S3 input.
+    const schema = [_]spine.contract.Field{
+        .{ .name = "id", .meaning = spine.contract.Meaning.int64, .nullable = false },
+        .{ .name = "cat", .meaning = .text, .nullable = false },
+        .{ .name = "val", .meaning = .{ .float = .f64 }, .nullable = false },
+    };
+    const rgs: usize = 16;
+    const rg_rows: usize = 2_000;
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "coal16.parquet" });
+    defer a.free(in_path);
+    {
+        const ps = try spine.parquet.ParquetSink.init(a, &schema, null);
+        defer ps.deinit();
+        ps.options.cuts = .{ .rows = rg_rows, .bytes = 64 << 20 };
+        const sink = ps.sink();
+
+        const ids = try a.alloc(i64, rg_rows);
+        defer a.free(ids);
+        const cats = try a.alloc(spine.contract.Text, rg_rows);
+        defer a.free(cats);
+        const vals = try a.alloc(f64, rg_rows);
+        defer a.free(vals);
+        const cat_buf = try a.alloc(u8, rg_rows * 10);
+        defer a.free(cat_buf);
+
+        for (0..rgs) |rg| {
+            for (0..rg_rows) |i| {
+                const row = rg * rg_rows + i;
+                ids[i] = @intCast(row);
+                const slot = cat_buf[i * 10 ..][0..10];
+                _ = std.fmt.bufPrint(slot, "cat_{d:0>6}", .{(row % 250) + (rg % 5) * 50}) catch unreachable;
+                cats[i] = slot;
+                vals[i] = @as(f64, @floatFromInt(row % 97)) * 0.25;
+            }
+            try sink.write(sink.ctx, .{ .tile = .{
+                .len = rg_rows,
+                .columns = &.{
+                    .{ .data = .{ .int = ids } },
+                    .{ .data = .{ .bytes = cats } },
+                    .{ .data = .{ .double = vals } },
+                },
+            } });
+        }
+        try sink.commit(sink.ctx);
+        var f = try tmp.dir.createFile(io, "coal16.parquet", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, ps.committed);
+    }
+    const in_bytes = try tmp.dir.readFileAlloc(io, "coal16.parquet", a, .limited(32 << 20));
+    defer a.free(in_bytes);
+
+    const runCopy = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            base_dir: []const u8,
+            name: []const u8,
+            opts: Options,
+            tr: *spine.Transport,
+        ) ![]u8 {
+            const out_path = try std.fs.path.join(alloc, &.{ base_dir, name });
+            defer alloc.free(out_path);
+            var o = opts;
+            o.output = out_path;
+            o.format = .parquet;
+            o.fsync = false;
+            var dg: zpq.core.diag.Diag = .{};
+            try run(alloc, io_, o, tr, &dg);
+            return dir.readFileAlloc(io_, name, alloc, .limited(32 << 20));
+        }
+    }.go;
+
+    var local_tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer local_tr.deinit();
+
+    const sql_all = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{in_path});
+    defer a.free(sql_all);
+
+    // 1. Unlimited whole copy: -j1 and -j8 coalesce 16 RGs -> 1 RG with identical bytes.
+    const whole_j1 = try runCopy(a, io, tmp.dir, dir_path, "whole_j1.parquet", .{
+        .sql = sql_all,
+        .output = null,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(whole_j1);
+    const whole_j8 = try runCopy(a, io, tmp.dir, dir_path, "whole_j8.parquet", .{
+        .sql = sql_all,
+        .output = null,
+        .workers = 8,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(whole_j8);
+    try t.expectEqualSlices(u8, whole_j1, whole_j8);
+    {
+        var meta = try zpq.core.parquet.metadata.open(a, whole_j1);
+        defer meta.deinit(a);
+        try t.expectEqual(@as(usize, 1), meta.row_groups.items.len);
+        try t.expectEqual(@as(i64, @intCast(rgs * rg_rows)), meta.num_rows);
+    }
+
+    // 2. Bounded at --max-memory 40MB: -j1 and -j8 produce identical bytes.
+    const mem40_j1 = try runCopy(a, io, tmp.dir, dir_path, "mem40_j1.parquet", .{
+        .sql = sql_all,
+        .output = null,
+        .workers = 1,
+        .memory = 40 * 1024 * 1024,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(mem40_j1);
+    const mem40_j8 = try runCopy(a, io, tmp.dir, dir_path, "mem40_j8.parquet", .{
+        .sql = sql_all,
+        .output = null,
+        .workers = 8,
+        .memory = 40 * 1024 * 1024,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(mem40_j8);
+    try t.expectEqualSlices(u8, mem40_j1, mem40_j8);
+
+    // 3. Projected `--columns` (both single-column zero-copy and two-column packed paths): -j1 == -j8.
+    const inputs_local = [_][]const u8{in_path};
+    const cols1 = [_][]const u8{"cat"};
+    const cols2 = [_][]const u8{ "id", "val" };
+    const col1_j1 = try runCopy(a, io, tmp.dir, dir_path, "col1_j1.parquet", .{
+        .flags = .{ .inputs = &inputs_local, .names = &cols1 },
+        .output = null,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(col1_j1);
+    const col1_j8 = try runCopy(a, io, tmp.dir, dir_path, "col1_j8.parquet", .{
+        .flags = .{ .inputs = &inputs_local, .names = &cols1 },
+        .output = null,
+        .workers = 8,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(col1_j8);
+    try t.expectEqualSlices(u8, col1_j1, col1_j8);
+
+    const col2_j1 = try runCopy(a, io, tmp.dir, dir_path, "col2_j1.parquet", .{
+        .flags = .{ .inputs = &inputs_local, .names = &cols2 },
+        .output = null,
+        .workers = 1,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(col2_j1);
+    const col2_j8 = try runCopy(a, io, tmp.dir, dir_path, "col2_j8.parquet", .{
+        .flags = .{ .inputs = &inputs_local, .names = &cols2 },
+        .output = null,
+        .workers = 8,
+        .memory = null,
+        .explain = false,
+        .summary = false,
+    }, &local_tr);
+    defer a.free(col2_j8);
+    try t.expectEqualSlices(u8, col2_j1, col2_j8);
+
+    // 4. S3 input via FakeS3: whole copy and `--columns` at -j1 and -j8 produce the exact same bytes as local input.
+    {
+        var fake: zpq.io.fake_s3.FakeS3 = undefined;
+        try fake.start(a);
+        defer fake.deinit();
+        try fake.serveBytes("in16.parquet", in_bytes);
+
+        const ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
+        defer a.free(ep);
+        const env_lines = [_:null]?[*:0]const u8{
+            ep,
+            "AWS_REGION=us-east-1",
+            "AWS_ACCESS_KEY_ID=fake-access",
+            "AWS_SECRET_ACCESS_KEY=sk",
+        };
+        const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+        var s3_tr: spine.Transport = .{ .gpa = a, .io = io, .env = env };
+        defer s3_tr.deinit();
+
+        const s3_whole_j1 = try runCopy(a, io, tmp.dir, dir_path, "s3_whole_j1.parquet", .{
+            .sql = "SELECT * FROM 's3://bkt/in16.parquet'",
+            .output = null,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &s3_tr);
+        defer a.free(s3_whole_j1);
+        const s3_whole_j8 = try runCopy(a, io, tmp.dir, dir_path, "s3_whole_j8.parquet", .{
+            .sql = "SELECT * FROM 's3://bkt/in16.parquet'",
+            .output = null,
+            .workers = 8,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &s3_tr);
+        defer a.free(s3_whole_j8);
+        try t.expectEqualSlices(u8, whole_j1, s3_whole_j1);
+        try t.expectEqualSlices(u8, whole_j1, s3_whole_j8);
+
+        const inputs_s3 = [_][]const u8{"s3://bkt/in16.parquet"};
+        const s3_col1 = try runCopy(a, io, tmp.dir, dir_path, "s3_col1.parquet", .{
+            .flags = .{ .inputs = &inputs_s3, .names = &cols1 },
+            .output = null,
+            .workers = 8,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &s3_tr);
+        defer a.free(s3_col1);
+        try t.expectEqualSlices(u8, col1_j1, s3_col1);
+    }
+}

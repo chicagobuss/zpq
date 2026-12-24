@@ -530,6 +530,7 @@ pub const ParquetSink = struct {
             const fds = self.ensureFdCache();
             self.copied_group = copied.Group.init(
                 self.alloc(),
+                if (self.lease) |l| l.bytes else std.math.maxInt(usize),
                 self.out_schema,
                 out_elems,
                 self.leaves,

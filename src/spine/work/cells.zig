@@ -21,6 +21,13 @@ const mark = @import("../shapes.zig").mark;
 const most_bits: u64 = 64 << 23;
 /// Groups that can't win cost memory. With no more than one of so many it's worth it to read everything twice.
 const part = 8;
+/// More groups than this needn't be left if some keys have far more rows than most: that many fit into a worker's cache,
+/// or for each group that is wanted there are so many.
+const enough_left = 1 << 16;
+const enough_each = 16;
+/// Far more: so many times one row more than a cell has on average. That many don't come together from keys that share
+/// one by chance.
+const far = 8;
 
 /// How many cells there are and how far each can count.
 pub const Size = struct {
@@ -133,7 +140,7 @@ const Counting = struct {
         for (s.words) |word| for (0..each) |i| {
             by_count[@intCast(word >> @intCast(i << width) & full)] += 1;
         };
-        const least = leastFor(by_count[0..@intCast(full + 1)]) orelse return .{ .not_proven = .proof };
+        const least = leastFor(by_count[0..@intCast(full + 1)], s.plan.wanted) orelse return .{ .not_proven = .proof };
         // A bit is never behind what it says of its cell, so the bits take the place of the cells.
         const bits = size.len() / 64;
         for (0..bits) |n| {
@@ -158,19 +165,33 @@ const Counting = struct {
     }
 };
 
-/// The smallest number that few enough of the cells with rows have as many, by how many cells there are with each
-/// number of rows. With as many cells as `Size` gives them few keys share one, so about as few of the groups are left. The
-/// smaller the number, the sooner enough groups have so many rows. The last of these cells are full and may have had
-/// more, so nothing above that can be asked for. Null if there is no such number, and it's never less than two: a cell
-/// with a row has one.
-fn leastFor(by_count: []const u64) ?u64 {
+/// How many rows a cell must have to be left, by how many cells there are with each number of rows. Null if there is no
+/// such number. The last of these cells are full and may have had more, so nothing above that can be asked for. And it's
+/// never less than two: a cell with a row has one.
+///
+/// It is the smallest number that few enough of the cells with rows have as many. With as many cells as `Size` gives
+/// them few keys share one, so about as few of the groups are left. The smaller the number, the sooner enough groups
+/// have so many rows. But over many millions of keys one of eight is still a lot. So if some cells have far more rows
+/// than others, only those are left, and still many more than are wanted.
+fn leastFor(by_count: []const u64, wanted: usize) ?u64 {
     var used: u64 = 0;
-    for (by_count[1..]) |cells| used += cells;
+    var all_rows: u64 = 0;
+    for (by_count[1..], 1..) |cells, n| {
+        used += cells;
+        all_rows += cells * n;
+    }
+    const enough = @max(enough_left, @as(u64, wanted) *| enough_each);
+    const all_cells = used + by_count[0];
     var left: u64 = 0;
     var least = by_count.len;
     while (least > 2) : (least -= 1) {
-        left += by_count[least - 1];
-        if (left > used / part) break;
+        const more = left + by_count[least - 1];
+        if (more > used / part) break;
+        left = more;
+        if (left >= enough and (least - 1) * all_cells >= far * (all_rows + all_cells)) {
+            least -= 1;
+            break;
+        }
     }
     return if (least == by_count.len) null else least;
 }
@@ -364,13 +385,38 @@ pub const Sieve = struct {
 test "the smallest number that leaves few enough cells" {
     const t = std.testing;
     // 800 cells have rows, so a hundred may be left. How many are empty doesn't matter.
-    try t.expectEqual(2, leastFor(&.{ 9, 700, 60, 40 }));
-    try t.expectEqual(3, leastFor(&.{ 9000, 699, 61, 40 }));
-    try t.expectEqual(3, leastFor(&.{ 0, 0, 700, 100 }));
-    try t.expectEqual(null, leastFor(&.{ 9, 0, 699, 101 }));
-    try t.expectEqual(null, leastFor(&.{ 0, 0, 0, 800 }));
-    try t.expectEqual(5, leastFor(&.{ 0, 200, 200, 200, 101, 99 }));
-    try t.expectEqual(2, leastFor(&.{ 64, 0, 0, 0 })); // without a row nobody has to be left
+    try t.expectEqual(2, leastFor(&.{ 9, 700, 60, 40 }, 1));
+    try t.expectEqual(3, leastFor(&.{ 9000, 699, 61, 40 }, 1));
+    try t.expectEqual(3, leastFor(&.{ 0, 0, 700, 100 }, 1));
+    try t.expectEqual(null, leastFor(&.{ 9, 0, 699, 101 }, 1));
+    try t.expectEqual(null, leastFor(&.{ 0, 0, 0, 800 }, 1));
+    try t.expectEqual(5, leastFor(&.{ 0, 200, 200, 200, 101, 99 }, 1));
+    try t.expectEqual(2, leastFor(&.{ 64, 0, 0, 0 }, 1)); // without a row nobody has to be left
+}
+
+test "of very many cells only those with far more rows than the others are left" {
+    const t = std.testing;
+    var cells: [256]u64 = @splat(0);
+    cells[0] = 1 << 23;
+    cells[1] = 1 << 23;
+    // A cell has a row on average, or somewhat less than two with those here. So far more is 16.
+    cells[12] = 100_000;
+    cells[17] = 30_000;
+    cells[90] = 40_000;
+    cells[255] = 10_000;
+    try t.expectEqual(17, leastFor(&cells, 10));
+    try t.expectEqual(17, leastFor(&cells, 80_000 / enough_each));
+    // More are wanted, or as many have to come from cells that keys may share.
+    try t.expectEqual(2, leastFor(&cells, 80_000 / enough_each + 1));
+    cells[17] = 0;
+    cells[15] = 30_000;
+    try t.expectEqual(2, leastFor(&cells, 10));
+    // Even so not more than one of eight.
+    cells[17] = 30_000;
+    cells[1] = 80_000 * 8 - 210_000;
+    try t.expectEqual(17, leastFor(&cells, 10));
+    cells[1] -= 1;
+    try t.expectEqual(18, leastFor(&cells, 10));
 }
 
 test "keys that share a cell don't share their places in the groups' tables" {

@@ -596,6 +596,9 @@ test "last rows: a footer has no say in one form that it doesn't have in the oth
             "ON s.n = h.k + 1" ++ fails,
         "SELECT s.n FROM {sold} s JOIN ({people} q JOIN {places} p ON q.k = p.k) ON s.n = q.k + 1 " ++
             "WHERE p.k + 1 > 1" ++ fails,
+        // Here it is two tables away: the held one is made of rows that are joined to `p`.
+        "SELECT s.n FROM {sold} s JOIN (({people} q JOIN {places} p ON q.k + 0 = p.k) LEFT JOIN {places} z ON z.k = q.k) " ++
+            "ON s.n = q.k + 1 WHERE p.k + 1 > 1" ++ fails,
         "SELECT s.n, z.name FROM {sold} s JOIN {places} p ON s.n = p.k + 1 JOIN {people} z ON z.k = s.n " ++
             "WHERE p.k + 1 > 1 ORDER BY s.n LIMIT 4",
     }) |text| {

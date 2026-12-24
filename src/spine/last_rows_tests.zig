@@ -339,7 +339,15 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {same} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1, .falls = true, .limits = true },
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {other} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY p.k LIMIT 10", .twice = 1, .falls = true },
     .{ .sql = "SELECT s.n, p.k, p.name FROM {sold} s JOIN {other} p ON s.id = p.k ORDER BY p.k, s.n LIMIT 40", .twice = 1, .falls = true },
-
+    // The rows that are read come from a set operation, or one takes in the last rows.
+    .{ .sql = "SELECT p.k, p.name, count(*) AS n FROM (SELECT id, v FROM {sold} WHERE v > 1 UNION SELECT id, n FROM {sold} WHERE n < 500) s JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY n DESC LIMIT 10", .twice = 1, .limits = true },
+    .{ .sql = "SELECT s.id, p.name FROM (SELECT id FROM {sold} WHERE v > 1 INTERSECT SELECT id FROM {sold} WHERE v < 1) s JOIN {people} p ON s.id = p.k ORDER BY s.id DESC LIMIT 10", .twice = 1 },
+    .{ .sql = "WITH x AS (SELECT id, n FROM {sold}) SELECT s.id, p.name FROM (SELECT id FROM x EXCEPT SELECT id FROM x WHERE n < 9000) s JOIN {people} p ON s.id = p.k ORDER BY s.id LIMIT 10", .twice = 1 },
+    .{ .sql = "SELECT * FROM (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) x UNION SELECT k, name, owes FROM {people} WHERE k < 5", .twice = 1 },
+    // The late column is one of a set operation, below the order or in the table that is held.
+    .{ .sql = "SELECT p.k, p.name FROM {sold} s JOIN {people} p ON s.id = p.k UNION SELECT k, name FROM {places} ORDER BY k LIMIT 10" },
+    .{ .sql = "SELECT s.n, p.name FROM {sold} s JOIN (SELECT k, name FROM {people} UNION SELECT k, name FROM {places}) p ON s.id = p.k ORDER BY s.n LIMIT 10" },
+    .{ .sql = "SELECT s.n, p.name FROM {sold} s JOIN (SELECT k, name FROM {people} EXCEPT SELECT k, name FROM {places}) p ON s.id = p.k ORDER BY s.n LIMIT 10" },
     // A subquery that stands for a value reads what the rows come from, or their table does.
     .{ .sql = shared },
     .{ .sql = "WITH x AS (SELECT id, n FROM {sold}) SELECT s.n, p.name FROM x s JOIN {people} p ON s.id = p.k WHERE s.n > (SELECT max(n) - 50 FROM (SELECT n FROM x WHERE n < 100) AS y) ORDER BY s.n LIMIT 10" },

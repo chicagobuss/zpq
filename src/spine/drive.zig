@@ -454,11 +454,7 @@ const RunningAttempt = struct {
         var lent_ = try a.lent(spec, plan, workers, before);
         lent_.failed = places;
         if (a.query.timed and a.countsRead(id, plan.source)) lent_.seen = seen;
-        var csv_rows: u64 = 0;
-        if (a.query.timed and a.countsRead(id, plan.source) and source.facts == null) lent_.csv_rows = &csv_rows;
-        const reader = try a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
-        a.query.summary.rows_in += csv_rows;
-        return reader;
+        return a.host.open(a.host.transport, a.lease(id), source, plan, a.workers, cuts, a.evaluator, lent_);
     }
 
     /// Count this read unless a later arm of the attempt reads the same source again.

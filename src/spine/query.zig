@@ -443,18 +443,21 @@ pub const Query = struct {
             if (err == error.SubqueryRows) Diag.refuse(q.programs.diag, "a subquery used as a value gives more than one row", .{});
             return err;
         };
-        fillBytes(q, &state);
+        fillInputs(q, &state);
         return state;
     }
 
-    /// File sizes known from describe, before the run. A source describe did not open stays 0.
-    fn fillBytes(q: *const Query, state: *c.Run) void {
-        var n: u64 = 0;
+    /// What the files hold, as their description says: whether a reader is opened depends on the LIMIT and on the plan.
+    /// The driver has counted the rows of sources with facts. A source with a CSV file among its files has none.
+    fn fillInputs(q: *const Query, state: *c.Run) void {
         for (q.bound.sources) |source| {
             const snap = snapshot.all(source) orelse continue;
-            for (snap.files) |file| n += file.len;
+            for (snap.files) |file| state.summary.bytes_in += file.len;
+            if (source.facts != null) continue;
+            const has = snap.counts();
+            state.summary.rows_in += has.rows;
+            state.summary.row_groups_in += has.groups;
         }
-        state.summary.bytes_in = n;
     }
 
     /// Whether a step holds whole row groups of a remote file, to copy them as they are.
@@ -645,11 +648,83 @@ test "summary: one worker counts serial recompression as encoding" {
     var q: Query = undefined;
     try q.init(a, sql, .{ .workers = 1, .all_workers = true, .copies = true }, null, null);
     defer q.deinit();
-    const file = try parquet.ParquetSink.init(a, q.schema(), q.parquetLayout());
+    const Slow = struct {
+        io: std.Io,
+        a: std.mem.Allocator,
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.Io.sleep(self.io, .fromMilliseconds(10), .awake);
+            try self.bytes.appendSlice(self.a, bytes);
+        }
+    };
+    var target: Slow = .{ .io = t.io, .a = a };
+    defer target.bytes.deinit(a);
+    var file = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &target, .write = Slow.write });
     defer file.deinit();
     file.options.codec = .GZIP;
     file.timed = true;
+    var began_ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &began_ts);
+    const began = @as(i64, @intCast(began_ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(began_ts.nsec));
     _ = try q.runInto(a, file.sink(), true);
+    var ended_ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
+    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ended_ts);
+    const ended = @as(i64, @intCast(ended_ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ended_ts.nsec));
+    const elapsed: u64 = @intCast(ended - began);
     try t.expect(file.chunks_recompressed > 0);
     try t.expect(file.encode_ns > 0);
+    try t.expect(file.encode_ns + file.sink_ns <= elapsed);
+}
+
+test "summary: a glob of Parquet and CSV counts every file" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [10]i64 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const fields = [_]c.Field{.{ .name = "id", .meaning = .int64 }};
+    const ps = try parquet.ParquetSink.init(a, &fields, null);
+    defer ps.deinit();
+    const out = ps.sink();
+    try out.write(out.ctx, .{ .tile = .{ .len = ids.len, .columns = &.{.{ .data = .{ .int = &ids } }} } });
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ids.parquet", .data = ps.committed });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "z.csv", .data = "id\n10\n11\n12\n" });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+    const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}/*'", .{dir});
+    defer a.free(sql);
+    for ([_]usize{ 1, 8 }) |workers| {
+        const got = try counted(a, sql, workers);
+        try t.expectEqual(@as(u64, 13), got.rows_in);
+        try t.expectEqual(@as(u64, 13), got.rows_scanned);
+        try t.expectEqual(@as(u64, 13), got.rows_matched);
+        try t.expectEqual(@as(u64, 1), got.row_groups_in);
+        try t.expect(got.rows_matched <= got.rows_scanned and got.rows_scanned <= got.rows_in);
+    }
+}
+
+test "summary: UNION ALL of two CSV files counts both, even under LIMIT" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.csv", .data = "id\n1\n2\n3\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.csv", .data = "id\n4\n5\n6\n7\n" });
+    const left = try tmp.dir.realPathFileAlloc(t.io, "a.csv", a);
+    defer a.free(left);
+    const right = try tmp.dir.realPathFileAlloc(t.io, "b.csv", a);
+    defer a.free(right);
+    const all = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' UNION ALL SELECT id FROM '{s}'", .{ left, right });
+    defer a.free(all);
+    const one = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' UNION ALL SELECT id FROM '{s}' LIMIT 1", .{ left, right });
+    defer a.free(one);
+    const none = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' UNION ALL SELECT id FROM '{s}' LIMIT 0", .{ left, right });
+    defer a.free(none);
+    for ([_][]const u8{ all, one, none }) |sql| {
+        const got = try counted(a, sql, 1);
+        try t.expectEqual(@as(u64, 2), got.files_in);
+        try t.expectEqual(@as(u64, 7), got.rows_in);
+    }
 }

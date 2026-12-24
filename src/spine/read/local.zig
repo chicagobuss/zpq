@@ -405,13 +405,6 @@ pub fn open(
         f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts);
         total += f.footer.kept.groups.len;
     }
-    if (lent.csv_rows) |into| {
-        var n: u64 = 0;
-        for (files) |*f| if (f.csv) |*reading| for (reading.cfg.parts.?) |part| {
-            n += part.rows;
-        };
-        into.* = n;
-    }
     const ruled_out = try askBloom(a, lease, files, plan, cuts, lent);
     r.pieces = try a.alloc(Piece, total);
     const by = if (source.schema.len > 0) plan.best_first else null;

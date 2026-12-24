@@ -1200,8 +1200,6 @@ pub const Lent = struct {
     /// For each worker, room to count the rows it went on by and the rows the WHERE kept. Empty means nothing is
     /// counted. Each worker owns its slot until the arm ends.
     seen: []Seen = &.{},
-    /// CSV rows of this source, including batches a LIMIT never visits. Written at open when counting. Null if not.
-    csv_rows: ?*u64 = null,
 
     pub fn fail(lent: Lent, worker: usize, at: Place) void {
         if (worker < lent.failed.len) lent.failed[worker] = at;

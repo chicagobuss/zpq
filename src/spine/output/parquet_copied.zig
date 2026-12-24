@@ -162,6 +162,8 @@ pub const Chunk = struct {
     chunks_recompressed: *usize,
     /// Serial recompression adds here when a summary asked for clocks. Null if not.
     encode_ns: ?*u64 = null,
+    /// Sink time already counted by `emitBytes`. Serial recompression writes through the sink, so that time is taken out of `encode_ns`.
+    sink_ns: ?*u64 = null,
 
     const Mode = union(enum) {
         whole_run: struct {
@@ -350,6 +352,7 @@ pub const Chunk = struct {
                 defer re_arena.deinit();
                 const limit = column_mod.inflateLimit(sm);
                 const began = if (c.encode_ns != null and rc.ready.len == 0) monoNs() else 0;
+                const sunk = if (c.sink_ns) |s| s.* else 0;
                 const re = if (rc.ready.len > 0) try Recoded.write(rc.ready, re_arena.allocator(), out) else recompress.recompressChunkTo(
                     re_arena.allocator(),
                     rc.scratch,
@@ -362,7 +365,9 @@ pub const Chunk = struct {
                     c.policy,
                 ) catch |err| return recompress.reportError(err, sm, rc.to);
                 if (c.encode_ns) |into| if (rc.ready.len == 0) {
-                    into.* += @intCast(monoNs() - began);
+                    const took: u64 = @intCast(monoNs() - began);
+                    const wrote = if (c.sink_ns) |s| s.* -| sunk else 0;
+                    into.* += took -| wrote;
                 };
                 const written: usize = @intCast(@as(i64, @intCast(out.pos())) - new_start);
                 const src_base: i64 = @intCast(rc.src.origin);
@@ -732,6 +737,7 @@ pub const Group = struct {
     stats: *ByteCopyStats,
     chunks_recompressed: *usize,
     encode_ns: ?*u64 = null,
+    sink_ns: ?*u64 = null,
 
     arena: std.heap.ArenaAllocator,
     emit_arena: std.heap.ArenaAllocator,
@@ -1006,6 +1012,7 @@ pub const Group = struct {
                 .stats = g.stats,
                 .chunks_recompressed = g.chunks_recompressed,
                 .encode_ns = g.encode_ns,
+                .sink_ns = g.sink_ns,
             };
         }
 
@@ -1047,6 +1054,7 @@ pub const Group = struct {
                         .stats = g.stats,
                         .chunks_recompressed = g.chunks_recompressed,
                         .encode_ns = g.encode_ns,
+                        .sink_ns = g.sink_ns,
                     };
                 }
                 var merged_rows: usize = 0;

@@ -30,7 +30,26 @@ pub const CsvConfig = struct {
 };
 
 /// One per path, in order.
-pub const Snapshot = struct { files: []const File };
+pub const Snapshot = struct {
+    files: []const File,
+
+    /// The rows and row groups of all files. A CSV file has rows alone.
+    pub fn counts(snap: *const Snapshot) struct { rows: u64, groups: u64 } {
+        var rows: u64 = 0;
+        var groups: u64 = 0;
+        for (snap.files) |one| {
+            if (one.csv) |cfg| for (cfg.parts orelse &.{}) |part| {
+                rows +|= part.rows;
+            };
+            if (one.footer) |footer| for (footer.kept.groups) |group| {
+                rows +|= group.count() catch 0;
+                groups += 1;
+            };
+        }
+        return .{ .rows = rows, .groups = groups };
+    }
+};
+
 /// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What
 /// a query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV
 /// files only. `whole` is a file that the caller holds in memory.

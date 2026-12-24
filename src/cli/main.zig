@@ -2665,6 +2665,9 @@ test "every error that the planner or a parser raises exits with 2, or is known 
                "ColumnNotRead",    "MissingScalarProducer",
         "ScalarNotReady",       "UnsupportedPlan",            "TooMany",             "LimitConflict",    "NullConstant",
         "UnexpectedToken",      "Unnameable",
+        // Only fan-out ends with these, and its command exits with 1 for every error.
+                        "CannotSplit",         "NotPrepared",      "UnknownOrderColumn",
+        "UnexpectedProduct",    "UnexpectedFileRead",         "BadMetadata",
     };
     const io = std.testing.io;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

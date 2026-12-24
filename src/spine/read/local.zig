@@ -138,6 +138,8 @@ const Piece = struct {
         to: ?usize,
         /// What whoever is in one of them has found of the whole row group.
         found: *std.atomic.Value(Found),
+        /// How many of them somebody has still to come to the end of.
+        open: *std.atomic.Value(usize),
     };
 
     /// No row of a row group is wanted, says its dictionary: `ruled_out` before any was looked at, which doesn't count
@@ -356,6 +358,7 @@ const Local = struct {
             w.idle = true;
             // The last offer may have lent the file's own bytes, and nobody checks them after this.
             if (lent) try file.backing.intact(file.path);
+            if (!stops) r.giveBack(w);
             return null;
         }
         try file.backing.intact(file.path);
@@ -371,6 +374,14 @@ const Local = struct {
         r.count(w, step.next);
         if (!again) step.count(r.lent, id);
         return step.next;
+    }
+    /// The worker is through with its piece. If that was the last one of the row group, nobody needs its chunks any more.
+    fn giveBack(r: *Local, w: *Worker) void {
+        const p = w.piece;
+        // What is copied as it is may still have to be written.
+        if (p.csv != null or p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
+        if (p.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
+        Coming.over(p.file.backing.mapped, w.group.spans);
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.to - w.from;
@@ -439,6 +450,8 @@ const Local = struct {
             };
             const found: ?*std.atomic.Value(Piece.Found) = if (starts.len == 0) null else try a.create(std.atomic.Value(Piece.Found));
             if (found) |own| own.* = .init(.nothing_yet);
+            const left: ?*std.atomic.Value(usize) = if (starts.len == 0) null else try a.create(std.atomic.Value(usize));
+            if (left) |own| own.* = .init(starts.len + 1);
             for (0..starts.len + 1) |i| {
                 var one = p.*;
                 one.n = pieces.items.len;
@@ -446,6 +459,7 @@ const Local = struct {
                     .from = if (i == 0) 0 else starts[i - 1],
                     .to = if (i == starts.len) null else starts[i],
                     .found = own,
+                    .open = left.?,
                 };
                 try pieces.append(a, one);
                 try before.append(a, nth);

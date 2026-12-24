@@ -145,6 +145,38 @@ pub fn here(file: fs.Mapped, start: usize, stop: usize) bool {
     return kernel.cached(file.fd orelse -1, at, @intFromPtr(file.bytes.ptr) + at, end - at, page);
 }
 
+/// Nobody reads these parts of the file any more: take them out of the mapping. Whoever unmaps all of it does that alone
+/// and page by page, while everybody waits. This each worker does for itself. The system keeps the pages, so to read
+/// one again is no error, and costs little.
+pub fn over(file: fs.Mapped, spans: []const parquet.Span) void {
+    if (!works) return;
+    var from: usize = 0;
+    var to: usize = 0;
+    for (spans) |span| {
+        // Chunks that are next to each other go together.
+        if (span.start < from or span.start > to + near) {
+            drop(file, from, to);
+            from = span.start;
+            to = span.start;
+        }
+        to = @max(to, span.start + span.len);
+    }
+    drop(file, from, to);
+}
+
+/// For less than this it isn't worth asking the kernel. In the tests everything is given back that can be.
+const least_dropped = if (builtin.is_test) 1 else 1 << 20;
+const near = 64 << 10;
+
+fn drop(file: fs.Mapped, start: usize, stop: usize) void {
+    const page = std.heap.pageSize();
+    const at = std.mem.alignForward(usize, start, page);
+    const end = std.mem.alignBackward(usize, @min(stop, file.bytes.len), page);
+    if (end <= at or end - at < least_dropped) return;
+    counts.add(.dropped);
+    _ = std.os.linux.madvise(@constCast(file.bytes.ptr + at), end - at, std.os.linux.MADV.DONTNEED);
+}
+
 /// Up to where in the file it was told of. With `early` only as far as there is room.
 fn chunk(c: *Coming, file: fs.Mapped, start: usize, stop: usize, early: ?*Count) usize {
     const page = std.heap.pageSize();

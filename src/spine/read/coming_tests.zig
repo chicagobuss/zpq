@@ -158,3 +158,37 @@ test "spine read: what the kernel was told of is given back, whoever comes first
     later.done();
     try t.expectEqual(5, c.look().?.stop);
 }
+
+test "spine read: parts of a file that nobody reads any more leave the mapping, and can still be read" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const page = std.heap.pageSize();
+    const bytes = try a.alloc(u8, 100 * page + 7);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i / page + i);
+    try tmp.dir.writeFile(io, .{ .sub_path = "x", .data = bytes });
+    const file = try fs.mapFile(try tmp.dir.realPathFileAlloc(io, "x", a));
+    defer file.unmap();
+    try t.expectEqualSlices(u8, bytes, file.bytes);
+    _ = counts.take(.dropped);
+    // Two that are next to each other, one far away that ends with the file, and one within a page.
+    Coming.over(file, &.{
+        .{ .start = 4, .len = page + 9 },
+        .{ .start = page + 13, .len = 3 * page },
+        .{ .start = 60 * page + 1, .len = 5 },
+        .{ .start = 90 * page, .len = 10 * page + 7 },
+    });
+    try t.expectEqual(2, counts.take(.dropped));
+    try t.expectEqualSlices(u8, bytes, file.bytes);
+
+    // The reader does it with the row groups it is through with.
+    const from = "ci/fixtures/parquet/filtered_records_indexed.parquet";
+    const all = "SELECT sum(f) AS s, max(b) AS b FROM '" ++ from ++ "'";
+    const want = try answer(a, all, 1);
+    try t.expect(counts.take(.dropped) > 0);
+    try t.expectEqualStrings(want, try answer(a, all, 3));
+}

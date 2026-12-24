@@ -29,6 +29,8 @@ pub const What = enum {
     divided,
     /// Tiles with fewer rows than were looked at, since none of the others is wanted.
     stretches,
+    /// Parts of a mapped file that were taken out of the mapping, as nobody reads them any more.
+    dropped,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

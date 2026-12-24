@@ -165,6 +165,14 @@ fn duckdb(scratch: std.mem.Allocator, script: []const u8) ![]const u8 {
 fn request(scratch: std.mem.Allocator, c: Case) !V {
     return zpq.engine.fanout.parse(scratch, try std.json.Stringify.valueAlloc(scratch, c, .{ .emit_null_optional_fields = false }));
 }
+/// The answer of one worker to all of it, on the engine that the workers of a fan-out use: `row_groups` asks for that one.
+fn alone(scratch: std.mem.Allocator, t: zpq.engine.fanout.Transport, c: Case) !V {
+    var req = try request(scratch, c);
+    var every: std.json.Array = .init(scratch);
+    try every.appendNTimes(.null, c.inputs.len);
+    try req.object.put(scratch, "row_groups", .{ .array = every });
+    return zpq.engine.fanout.parse(scratch, try t.invoke(t.ctx, scratch, 0, try std.json.Stringify.valueAlloc(scratch, req, .{})));
+}
 fn oracle(scratch: std.mem.Allocator, c: Case) !V {
     return oracleWithOrder(scratch, c, "");
 }
@@ -715,8 +723,7 @@ test "fanout parity: a column stored as any two types answers, or refuses, as on
                 (c.filter != null and !std.mem.eql(u8, c.filter.?, shape.filter.?));
             if (l == 1 and (!reads_literal or std.mem.eql(u8, x.literal, y.literal))) continue;
             const req = try request(scratch, c);
-            const body = try std.json.Stringify.valueAlloc(scratch, req, .{});
-            const whole = try zpq.engine.fanout.parse(scratch, try t.invoke(t.ctx, scratch, 0, body));
+            const whole = try alone(scratch, t, c);
             const want = whole.object.get("agg");
             answered += @intFromBool(want != null);
             // Named files go to the workers unprepared; a pattern is prepared first.
@@ -1304,12 +1311,7 @@ test "fanout parity: non-finite DOUBLE and FLOAT sums, averages, min, max, and o
     };
     for (run_cases) |rc| {
         const req = try request(scratch, rc.c);
-        const whole = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(
-            client.transport().ctx,
-            scratch,
-            0,
-            try std.json.Stringify.valueAlloc(scratch, req, .{}),
-        ));
+        const whole = try alone(scratch, client.transport(), rc.c);
         const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = rc.workers, .concurrency = 4 });
         const got_agg = try get(out, "agg");
         const whole_agg = try get(whole, "agg");

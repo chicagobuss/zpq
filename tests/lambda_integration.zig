@@ -908,6 +908,23 @@ test "lambda names the input file a query could not read, and why" {
     });
 }
 
+test "lambda answers SQL, and names what it can't answer" {
+    const escapes = "'ci/fixtures/parquet/json_escape.parquet'";
+    const many = "'" ++ S3_FIXTURE ++ "'";
+    try expectResponses("lambda sql", &.{
+        .{
+            .body = "{\"sql\":\"WITH t AS (SELECT s, count(*) AS n FROM " ++ escapes ++ " GROUP BY s) SELECT n, s FROM t ORDER BY s DESC LIMIT 2\"}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":1,\\\"s\\\":\\\"c\\\"}\\n{\\\"n\\\":1,\\\"s\\\":\\\"b\\\"}\\n\"}",
+        },
+        .{ .body = "{\"sql\":\"SELECT no_such FROM " ++ escapes ++ "\"}", .want = "\"error\":\"engine\",\"reason\":\"UnknownColumn\"" },
+        .{ .body = "{\"sql\":\"SELECT s FROM " ++ escapes ++ "\",\"aggregate\":\"count(*)\"}", .want = "ConflictingSqlFields" },
+        .{ .body = "{\"sql\":\"SELECT count(*) FROM " ++ many ++ "\",\"row_groups\":[[0,1]]}", .want = "\"error\":" },
+        // 1600 times 1600 rows are far more than 6 MB of text.
+        .{ .body = "{\"sql\":\"SELECT a.n, b.n AS m FROM " ++ many ++ " a CROSS JOIN " ++ many ++ " b\"}", .want = "\"error\":\"result_too_large\"" },
+        .{ .body = "{\"sql\":\"SELECT count(*) AS n FROM " ++ many ++ "\"}", .want = "\"ndjson\":\"{\\\"n\\\":1600}\\n\"" },
+    });
+}
+
 test "lambda row_groups ranges split one file into answers that add up" {
     // full_match.parquet: 8 row groups of 200 rows; n is NULL in 2 of every 5 rows (DuckDB: rows 0..599 hold 320
     // non-null n summing to 288000, min 3, max 1797).
@@ -1262,7 +1279,6 @@ fn sysAccept(listen_fd: posix.fd_t) !posix.fd_t {
 fn sysClose(fd: posix.fd_t) void {
     _ = sys.close(fd);
 }
-
 
 test "lambda profiles an S3 query: requests, coalescing and footer fetches land in the summary" {
     const a = std.testing.allocator;

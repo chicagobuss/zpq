@@ -1,11 +1,14 @@
 # Lambda request format
 
 `zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
-the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests. `zpq-lambda` still runs the engine of
-zpq 0.6, and libzpq and the CLI the new one. Where that makes a difference, it says so below.
+the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests, and `sql` works the same in both.
+
+A request with `row_groups`, `plan`, or an `operation` other than `capabilities` is part of a fan-out, and still runs on
+the engine of zpq 0.6. Where that makes a difference, it says so below.
 
 | Field | Type | Meaning |
 |-------|------|---------|
+| `sql` | string | One SQL statement, as `--query`. It names its inputs itself, and excludes the fields that say what to read, compute or write ([libzpq.md](libzpq.md) lists them). |
 | `inputs` | array of strings | Input URLs, read as one table. |
 | `s3_url` | string | One input; used only when `inputs` is absent. |
 | `filter` | string | As `--filter`. |
@@ -83,8 +86,13 @@ parsing. The answer is the aggregate response plus:
 
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
-Every field below is always there, but libzpq doesn't measure all of them. Those it doesn't are 0 (`false` for the two
-`_stopped`): `cols_stat_pruned`, and in `membership` everything but `bloom_pruned` and `dict_pruned`.
+Every field below is always there, but only a request that is part of a fan-out measures all of them. In the others
+these are 0 (`false` for the two `_stopped`): `cols_stat_pruned`, and in `membership` everything but `bloom_pruned` and
+`dict_pruned`.
+
+**SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
+`decimal`, their names. The Lambda answers `result_too_large` in place of an answer over 6 MB, which AWS wouldn't take.
+Write one like that to a file instead, with `select` and `output_url`.
 
 **Aggregate** (`aggregate` or `group_by` set):
 

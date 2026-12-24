@@ -3,7 +3,7 @@
 `libzpq` runs zpq queries in-process. It takes the zpq Lambda's JSON request and returns the Lambda's JSON response.
 A long-lived process, such as a service, a notebook or a benchmark harness, keeps one context open, so S3 connections
 and parquet footers stay warm between queries and no process starts per query. Its answers are the CLI's, byte for byte
-(see Tests). `zpq-lambda` still runs the engine of zpq 0.6, so the last digit of a DOUBLE sum or average can differ there.
+(see Tests).
 
 ## Quick start
 
@@ -84,9 +84,8 @@ queries finish. No per-query cancellation API exists.
 
 SQL failures use the existing `ZPQ_OK` plus error envelope contract. Parser/binder/engine errors carry
 `"error":"engine"`, `"reason"`, and `"message"` with the CLI's diagnostic text; the existing column/input details
-remain available. SQL and structured fields together yield `ConflictingSqlFields`. The Lambda build excludes SQL
-and answers `SqlNotCompiledIn` for a SQL request. The shared library always includes SQL, even with `-Dsql=false`
-(which controls the CLI).
+remain available. SQL and structured fields together yield `ConflictingSqlFields`. The shared library and the Lambda
+always include SQL, even with `-Dsql=false` (which controls the CLI).
 
 Each context retains its executor, allocator and S3/metadata pools. Each SQL request owns its parsing arena and result
 buffers, which are released on success or failure; no SQL state survives into another request. Calls may overlap.

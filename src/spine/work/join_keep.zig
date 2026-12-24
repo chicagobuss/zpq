@@ -178,14 +178,42 @@ const Keep = struct {
         asking: Asking,
         /// The keys and the `keep` of the last tile.
         scratch: Scratch,
+        /// The tile at hand, and how many of its rows are through.
+        input: C.Tile = .{ .columns = &.{}, .len = 0 },
+        done: usize = 0,
 
         pub fn lookup(w: *Worker) C.Lookup {
             return w.asking.lookup();
         }
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
+            w.input = input;
+            w.done = 0;
+            return w.more();
+        }
+
+        /// The rest of the tile, or as much of that as doesn't fail: the rows before one that does can be enough.
+        pub fn more(w: *Worker) !Reply {
+            var n = w.input.len - w.done;
+            while (true) {
+                w.scratch.clear();
+                const some = try R.part(w.scratch.allocator(), w.input, w.done, n);
+                const out = w.staying(some) catch |err| {
+                    if (err == error.OutOfMemory or n <= 1) return err;
+                    n /= 2;
+                    continue;
+                };
+                w.done += n;
+                return .{
+                    .output = if (out) |rest| .{ .tile = rest } else null,
+                    .flow = if (w.done < w.input.len) .more else .next,
+                };
+            }
+        }
+
+        /// Null if no row stays.
+        fn staying(w: *Worker, input: C.Tile) !?C.Tile {
             const s = w.shared;
-            w.scratch.clear();
             const a = w.scratch.allocator();
             var out = input;
             out.passed_filter = null;
@@ -199,12 +227,12 @@ const Keep = struct {
                 }
                 const stay: Bits = try .of(a, input);
                 try w.asking.ask(keys, input.len, input.segment, stay.words);
-                out.keep = stay.keep(input.len) orelse return .{};
+                out.keep = stay.keep(input.len) orelse return null;
             }
             const columns = try a.alloc(C.Column, s.out.len);
             for (columns, s.out) |*column, from| column.* = input.columns[from.this];
             out.columns = columns;
-            return .{ .output = .{ .tile = out } };
+            return out;
         }
     };
 

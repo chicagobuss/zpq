@@ -7,6 +7,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const passing = @import("../passing.zig").passing;
+const rows = @import("rows.zig");
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Remembering = @import("results_by_entry.zig").Remembering;
@@ -73,7 +74,7 @@ const Select = struct {
             var n = w.input.len - w.done;
             while (true) {
                 w.scratch.clear();
-                const some = try w.part(n);
+                const some = try rows.part(w.scratch.allocator(), w.input, w.done, n);
                 const out = w.apply(some) catch |err| {
                     if (err == error.OutOfMemory or n <= 1) return err;
                     n /= 2;
@@ -86,19 +87,6 @@ const Select = struct {
                     .flow = if (w.done < w.input.len) .more else .next,
                 };
             }
-        }
-
-        /// The next `n` rows, as a tile that leaves out all others.
-        fn part(w: *Worker, n: usize) !c.Tile {
-            var some = w.input;
-            if (n == some.len) return some;
-            const keep = try w.scratch.allocator().alloc(u64, (some.len + 63) / 64);
-            @memset(keep, 0);
-            for (w.done..w.done + n) |lane| if (c.isSet(some.keep, lane)) {
-                keep[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
-            };
-            some.keep = keep;
-            return some;
         }
 
         /// Null if no row is left.

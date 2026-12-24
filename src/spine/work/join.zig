@@ -540,14 +540,16 @@ const ProbeStore = struct {
         _ = R.nextBlock(t, &from, lanes);
         const columns = try a.alloc(C.Column, t.columns.len);
         for (t.columns, columns) |column, *to| to.* = try R.pick(a, column, lanes);
-        return shortened(t, columns, n);
+        return shortened(t, columns, lanes);
     }
 
-    /// A tile of only some of its rows, which have these columns. They keep their order among all of the segment's.
-    fn shortened(t: C.Tile, columns: []const C.Column, n: usize) C.Tile {
+    /// A tile of only these rows, side by side in these columns. They keep their order among all of the segment's, also
+    /// if another part of the same tile gets shortened too.
+    fn shortened(t: C.Tile, columns: []const C.Column, lanes: []const u32) C.Tile {
         var out = t;
         out.columns = columns;
-        out.len = n;
+        out.len = lanes.len;
+        if (lanes.len > 0) out.first += lanes[0];
         out.keep = &.{};
         out.asked = &.{};
         return out;
@@ -567,7 +569,17 @@ const ProbeStore = struct {
         probe_key_cols: []C.Column = &.{},
         finder: Finder,
         entries: Entries,
+        /// The tile at hand, and how many of its rows are through or `borrowed`.
+        input: C.Tile = .{ .columns = &.{}, .len = 0 },
+        done: usize = 0,
+        /// Says which rows of it the part at hand has, if that isn't all of it.
+        part_memory: Scratch,
+        /// The part that rows are looked up for.
         borrowed: ?C.Tile = null,
+        /// The pairs of `out_probe` and `out_build` that haven't gone out, and the part that they are of.
+        pairs_of: C.Tile = .{ .columns = &.{}, .len = 0 },
+        pairs_from: usize = 0,
+        pairs_len: usize = 0,
         current_segment: ?u64 = null,
         out_ordinal: u64 = 0,
         /// The kept rows of the tile that are at hand, and those that found something.
@@ -603,6 +615,7 @@ const ProbeStore = struct {
                 .out_build = out_build,
                 .cand_probe = cand_probe,
                 .cand_build = cand_build,
+                .part_memory = .of(alloc, store.lease_bytes, workers),
                 .key_memory = .of(alloc, store.lease_bytes, workers),
                 .eval_memory = .of(alloc, store.lease_bytes, workers),
                 .out_memory = .of(alloc, store.lease_bytes, workers),
@@ -619,13 +632,14 @@ const ProbeStore = struct {
             if (w.cand_build.len > 0) alloc.free(w.cand_build);
             w.finder.deinit();
             w.entries.deinit();
+            w.part_memory.deinit();
             w.key_memory.deinit();
             w.eval_memory.deinit();
             w.out_memory.deinit();
         }
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
-            if (w.borrowed != null) return error.TileStillInProgress;
+            if (w.flow() == .more) return error.TileStillInProgress;
             const store = w.store;
             for (store.out, store.out_schema) |from, field| if (from == .this) {
                 const columns = input.columns;
@@ -636,11 +650,48 @@ const ProbeStore = struct {
                 w.out_ordinal = 0;
             }
 
-            if (store.once) w.out_memory.clear();
             if (store.fault) |err| return if (hasKept(input)) err else .{};
+            w.input = input;
+            w.done = 0;
+            return w.more();
+        }
+
+        /// The rest of the tile, or as much of that as there is room for and doesn't fail. A row fails the query only if
+        /// it is wanted, and the rows before it can be enough. So they go out first.
+        pub fn more(w: *Worker) !Reply {
+            if (w.pairs_from < w.pairs_len) return w.somePairs();
+            if (w.borrowed == null) {
+                var n = w.input.len - w.done;
+                if (n == 0) return .{};
+                while (true) {
+                    w.part_memory.clear();
+                    const some = try R.part(w.part_memory.allocator(), w.input, w.done, n);
+                    const reply = w.begin(some) catch |err| {
+                        if (err == error.OutOfMemory or n <= 1) return err;
+                        n /= 2;
+                        continue;
+                    };
+                    w.done += n;
+                    if (reply) |all| return .{ .output = all.output, .flow = w.flow() };
+                    break;
+                }
+            }
+            return w.step();
+        }
+
+        /// Whether something of the tile is left.
+        fn flow(w: *const Worker) Reply.Flow {
+            return if (w.pairs_from < w.pairs_len or w.borrowed != null or w.done < w.input.len) .more else .next;
+        }
+
+        /// Work out the keys of these rows. All that comes of them, if each goes out once at most, or else null, and then
+        /// `step` has the pairs.
+        fn begin(w: *Worker, input: C.Tile) !?Reply {
+            const store = w.store;
+            if (store.once) w.out_memory.clear();
             const t = if (store.once and store.nulls) try closeUp(w.out_memory.allocator(), input) else input;
             // With nothing to compare them with, nobody asks for the keys, and none of them can fail.
-            if (store.index.row_count == 0) return w.withPartners(w.out_memory.allocator(), t, &.{}, &.{});
+            if (store.index.row_count == 0) return try w.withPartners(w.out_memory.allocator(), t, &.{}, &.{});
             w.key_memory.clear();
             const key_scratch: C.Lease = .{
                 .allocator = w.key_memory.allocator(),
@@ -653,19 +704,14 @@ const ProbeStore = struct {
 
             w.probe_key_cols = pkeys;
             try w.finder.start(pkeys, t.len, t.segment);
-            if (store.once) return w.passOn(t);
+            if (store.once) return try w.passOn(t);
             w.borrowed = t;
             w.next_lane = 0;
             w.lanes = &.{};
             w.lane_at = 0;
             w.hits.len = 0;
             w.at = 0;
-            return w.step();
-        }
-
-        pub fn more(w: *Worker) !Reply {
-            if (w.borrowed == null) return .{};
-            return w.step();
+            return null;
         }
 
         pub fn endSegment(w: *Worker, _: u64, _: ?C.Rest) !Reply {
@@ -760,40 +806,60 @@ const ProbeStore = struct {
             return false;
         }
 
-        fn emit(w: *Worker, t: C.Tile, out_len: usize, has_more: bool) !Reply {
-            const store = w.store;
-            if (out_len == 0) {
-                std.debug.assert(!has_more);
-                return .{};
+        fn emit(w: *Worker, t: C.Tile, out_len: usize) !Reply {
+            w.pairs_of = t;
+            w.pairs_from = 0;
+            w.pairs_len = out_len;
+            if (out_len == 0) return .{ .flow = w.flow() };
+            return w.somePairs();
+        }
+
+        /// All pairs that are left, or the first of them if one fails.
+        fn somePairs(w: *Worker) !Reply {
+            var n = w.pairs_len - w.pairs_from;
+            while (true) {
+                const out = w.pairsOut(w.pairs_of, w.pairs_from, n) catch |err| {
+                    if (err == error.OutOfMemory or n <= 1) return err;
+                    n /= 2;
+                    continue;
+                };
+                w.pairs_from += n;
+                w.out_ordinal = try std.math.add(u64, w.out_ordinal, n);
+                return .{ .output = if (out) |some| .{ .tile = some } else null, .flow = w.flow() };
             }
+        }
+
+        /// So many pairs as a tile. Null if none of them goes on.
+        fn pairsOut(w: *Worker, t: C.Tile, from_pair: usize, out_len: usize) !?C.Tile {
+            const store = w.store;
+            const out_probe = w.out_probe[from_pair..][0..out_len];
             w.out_memory.clear();
             const a = w.out_memory.allocator();
             const width = t.columns.len;
             const row = try w.pairOf(a, t);
-            for (store.pairs.this) |slot| row[slot] = try gather(a, t.columns[slot], w.out_probe[0..out_len]);
+            for (store.pairs.this) |slot| row[slot] = try gather(a, t.columns[slot], out_probe);
             if (store.pairs.held.len > 0) {
+                const out_build = w.out_build[from_pair..][0..out_len];
                 const held = store.index.payload_tile.columns;
                 const rows = try a.alloc(usize, out_len);
-                const all = for (w.out_build[0..out_len], rows) |from, *to| {
+                const all = for (out_build, rows) |from, *to| {
                     to.* = from orelse break false;
                 } else true;
                 for (store.pairs.held) |slot| row[width + slot] = if (all)
                     try gather(a, held[slot], rows)
                 else
-                    try gather(a, held[slot], w.out_build[0..out_len]);
+                    try gather(a, held[slot], out_build);
             }
             var out: C.Tile = .{ .columns = row, .len = out_len, .segment = t.segment, .first = w.out_ordinal };
-            w.out_ordinal = try std.math.add(u64, w.out_ordinal, out_len);
             mark(.join_pairs, out_len);
-            const reply: Reply = .{ .flow = if (has_more) .more else .next };
             if (!store.nulls) if (store.also) |condition| {
                 const fits: Bits = try .init(a, out_len);
                 fits.others(out);
                 try w.onlyTrue(condition, out, fits);
-                out.keep = fits.keep(out_len) orelse return reply;
+                out.keep = fits.keep(out_len) orelse return null;
             };
             out.columns = try w.goesOn(a, row, width);
-            return .{ .output = .{ .tile = out }, .flow = reply.flow };
+            return out;
         }
 
         fn finishTile(w: *Worker, t: C.Tile, out_len: usize) !Reply {
@@ -801,7 +867,7 @@ const ProbeStore = struct {
             w.probe_key_cols = &.{};
             w.key_memory.clear();
             w.eval_memory.clear();
-            return w.emit(t, out_len, false);
+            return w.emit(t, out_len);
         }
 
         /// For a join in which no row goes out twice.
@@ -860,7 +926,7 @@ const ProbeStore = struct {
             _ = R.nextBlock(there, &from, lanes);
             for (pairs.this) |slot| row[slot] = try R.pick(a, row[slot], lanes);
             for (pairs.held) |slot| row[width + slot] = try R.pick(a, row[width + slot], lanes);
-            const only = shortened(t, row, n);
+            const only = shortened(t, row, lanes);
             return w.paired(a, t, row, only, try .of(a, only), lanes);
         }
 
@@ -908,7 +974,7 @@ const ProbeStore = struct {
             if (few) {
                 mark(.join_picks_few, lanes.len);
                 for (pairs.this) |slot| row[slot] = try R.pick(a, t.columns[slot], lanes);
-                out = shortened(t, row, lanes.len);
+                out = shortened(t, row, lanes);
             } else @memcpy(row[0..width], t.columns);
             const fits: Bits = try .init(a, out.len);
             if (few) fits.others(out) else fits.setAll(lanes);
@@ -1009,8 +1075,12 @@ const ProbeStore = struct {
                     w.match_idx = 0;
                     w.matched_any = false;
                 }
-                const all = if (store.nulls) try w.pairOrPad(t, &out_len) else w.pairAll(&out_len);
-                if (!all) return w.emit(t, out_len, true);
+                // If a row fails, those before it go out first. It is asked again when somebody wants more.
+                const all = if (store.nulls) w.pairOrPad(t, &out_len) catch |err| all: {
+                    if (err == error.OutOfMemory or out_len == 0) return err;
+                    break :all false;
+                } else w.pairAll(&out_len);
+                if (!all) return w.emit(t, out_len);
             }
         }
 

@@ -731,6 +731,20 @@ pub fn hashText(text: C.Text) u64 {
     return hashScalar(.bytes, text);
 }
 
+/// A tile with only the kept ones of the `n` rows from `from` on, for a step that hands out the rows before one that
+/// fails. All of it needs no memory.
+pub fn part(alloc: Allocator, input: C.Tile, from: usize, n: usize) !C.Tile {
+    if (n == input.len) return input;
+    const keep = try alloc.alloc(u64, wordCount(input.len));
+    @memset(keep, 0);
+    for (from..from + n) |lane| if (valid(input.keep, lane)) {
+        keep[lane >> 6] |= @as(u64, 1) << @truncate(lane);
+    };
+    var some = input;
+    some.keep = keep;
+    return some;
+}
+
 /// The next kept rows of a tile from `from` on, at most a block of them.
 pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
     var n: usize = 0;

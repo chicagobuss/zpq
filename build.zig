@@ -520,7 +520,7 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //   cli:        6.98 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.4 GiB stripped
 //               11.45 GiB unstripped, ReleaseFast on x86_64, with both query engines -> 13.8 GiB
 //   check:      4.90 GiB cold -> 5.9 GiB stripped
-//   lambda:     4.57 GiB cold -> 5.5 GiB stripped
+//   lambda:     7.07 GiB cold, ReleaseFast on aarch64, with both query engines -> 8.5 GiB stripped
 //   libzpq:     6.87 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.3 GiB stripped
 //   core_tests: 7.83 GiB in-tier (4-core VM, 24 GB) -> 9.4 GiB stripped
 //   Debug bin:  6.28 GiB cold (`test-bin` largest LLVM Debug step) -> 7.6 GiB

@@ -158,11 +158,24 @@ pub const Facts = struct {
     pub const About = struct {
         ctx: *anyopaque,
         column: *const fn (*anyopaque, ColumnId) error{OutOfMemory}!ColumnFacts,
+        left: ?*const fn (*anyopaque, []const Cut) error{OutOfMemory}!Left = null,
     };
 
     pub fn column(f: Facts, id: ColumnId) error{OutOfMemory}!ColumnFacts {
         const about = f.about orelse return .{};
         return about.column(about.ctx, id);
+    }
+
+    /// Between how many rows there are for certain.
+    pub const Left = struct { least: u64, most: u64 };
+
+    /// How many rows pass all of these column cuts, or null if not even the number of all rows is known.
+    pub fn left(f: Facts, cuts: []const Cut) error{OutOfMemory}!?Left {
+        const rows = f.rows orelse return null;
+        if (cuts.len == 0) return .{ .least = rows, .most = rows };
+        const unknown: Left = .{ .least = 0, .most = rows };
+        const about = f.about orelse return unknown;
+        return if (about.left) |ask| try ask(about.ctx, cuts) else unknown;
     }
 };
 pub const ColumnFacts = struct {
@@ -827,6 +840,10 @@ pub const Join = struct {
     /// The right side is a SEMI JOIN by the same key that leaves just the rows an earlier read of its source has found.
     /// Each of them has to be there, and once. Otherwise that is no longer the same source.
     complete: bool = false,
+    /// The first join of some, if nobody can see the order of their rows. That would need the largest table read. But
+    /// at most `largest` rows of it pass its conditions, and of the one that is read instead at least `read` do. For
+    /// --explain.
+    instead: ?struct { read: u64, largest: u64 } = null,
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
     /// compare each of them if one is NULL.

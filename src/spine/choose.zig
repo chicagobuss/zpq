@@ -35,6 +35,9 @@ pub const Settings = struct {
     /// The bytes that cells take which count rows before they are grouped: at first, and then in an attempt of its own for
     /// whoever has no room for these. Only a test has others, as it takes millions of rows to fill them.
     cells: [2]usize = .{ most_cells, fewer_cells },
+    /// Read the table that the documented order of a join's rows needs read, even if nobody can see that order. For
+    /// tests that compare the two.
+    largest_read: bool = false,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
     admit: ?Programs.Admit = .{},
     far: Far = .{},

@@ -3,6 +3,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const counts = @import("counts.zig");
+const cuts_of = @import("cuts.zig");
 const snapshot = @import("snapshot.zig");
 const schema = @import("../../core/schema.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
@@ -32,7 +33,7 @@ pub const About = struct {
             .known = try a.alloc(?C.ColumnFacts, source.schema.len),
         };
         @memset(s.known, null);
-        return .{ .ctx = s, .column = column };
+        return .{ .ctx = s, .column = column, .left = left };
     }
 
     fn column(ctx: *anyopaque, id: C.ColumnId) error{OutOfMemory}!C.ColumnFacts {
@@ -65,6 +66,45 @@ pub const About = struct {
         };
         var out = sum.finish(s.source.schema[id].lane(), s.rows);
         if (s.source.trusted) out.told = .{ .nulls = told.nulls, .least = told.least, .greatest = told.greatest };
+        return out;
+    }
+
+    fn left(ctx: *anyopaque, cuts: []const C.Cut) error{OutOfMemory}!C.Facts.Left {
+        const s: *const About = @ptrCast(@alignCast(ctx));
+        return s.countLeft(cuts) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => .{ .least = 0, .most = s.rows },
+        };
+    }
+
+    /// At most the rows of the row groups that no footer rules out, and at least those of the ones that it says pass.
+    fn countLeft(s: *const About, cuts: []const C.Cut) !C.Facts.Left {
+        const unknown: C.Facts.Left = .{ .least = 0, .most = s.rows };
+        const ids = try s.brief.alloc(u32, cuts.len);
+        defer s.brief.free(ids);
+        for (ids, cuts) |*id, cut| id.* = @intCast(cut.column.id.index());
+        std.mem.sort(u32, ids, {}, std.sort.asc(u32));
+        var n: usize = 0;
+        for (ids) |id| if (n == 0 or id != ids[n - 1]) {
+            ids[n] = id;
+            n += 1;
+        };
+        const columns = ids[0..n];
+        for (s.source.unsupported) |one| for (columns) |id| if (one.column.index() == id) return unknown;
+        for (s.files) |f| if (!f.footer.?.has(columns)) return unknown;
+        var arena: std.heap.ArenaAllocator = .init(s.brief);
+        defer arena.deinit();
+        var out: C.Facts.Left = .{ .least = 0, .most = 0 };
+        for (s.files) |f| for (0..f.footer.?.kept.groups.len) |at| {
+            _ = arena.reset(.free_all);
+            const meta = f.footer.?.meta;
+            const rg = try f.footer.?.kept.group(arena.allocator(), meta, at, columns);
+            const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
+            const segment: cuts_of.Segment = .{ .n = at, .rows = rows, .footer = .{ .meta = meta, .rg = &rg } };
+            const verdict = segment.judge(cuts);
+            if (verdict != .none) out.most +|= rows;
+            if (verdict == .every) out.least +|= rows;
+        };
         return out;
     }
 };

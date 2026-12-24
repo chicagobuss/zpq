@@ -36,7 +36,7 @@ comptime {
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 7);
-    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 8);
+    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 9);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);

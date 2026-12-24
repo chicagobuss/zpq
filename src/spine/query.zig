@@ -238,10 +238,10 @@ pub const Query = struct {
             };
         }
         // Whoever wants all rows read compares that with the ordinary way to answer.
-        q.bound = if (chosen.one_form or chosen.scan_all)
-            try joins.orderedAlone(arena, &q.programs, q.bound)
-        else
-            try joins.ordered(arena, &q.programs, q.bound);
+        q.bound = try joins.orderedWith(arena, &q.programs, q.bound, .{
+            .one_form = chosen.one_form or chosen.scan_all,
+            .largest_read = chosen.largest_read or chosen.scan_all,
+        });
         if (q.transport) |t| chosen.far = .{
             .requests = t.atOnce(),
             .exactly = t.saysAtOnce(),

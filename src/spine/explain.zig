@@ -73,6 +73,8 @@ pub const Explain = struct {
                 .join => |plan| {
                     try e.join(plan.kind, plan.left_keys, plan.right_keys, plan.residual);
                     if (plan.once) try e.out.writeAll("; each key has to be there once");
+                    if (plan.instead) |left| try e.out.print("; holds at most {d} rows of the largest table and " ++
+                        "reads at least {d}, since nobody can see their order", .{ left.largest, left.read });
                 },
                 .window => |asked| try e.window(asked, relation.schema),
                 .sort => |plan| try e.sort(plan),

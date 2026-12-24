@@ -5,6 +5,10 @@
 //!
 //! This goes by the query and by what its files say about themselves. It isn't told the memory limit or the number of
 //! workers, since the order of the rows may depend on neither.
+//!
+//! Where nobody can see that order (`unseen.zig`), the largest table is held if the footers are certain that few of
+//! its rows pass its conditions. A row that is held takes memory and costs more than one that is read. And once the few
+//! keys are known, what is read can leave out whatever has none of them.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -12,14 +16,23 @@ const order = @import("../../core/expr/join_order.zig");
 const bind = @import("bind.zig");
 const last_rows = @import("last_rows.zig");
 const semi_joins = @import("semi_joins.zig");
+const unseen = @import("unseen.zig");
 const Programs = @import("programs.zig").Programs;
 const Place = @import("programs.zig").Place;
 
 /// The same query with its joins in that order, and each says which columns of its rows go on. Beside it stands a quicker
 /// form, if there is one. If nothing has to be proved for that one, it stands alone.
 pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
-    const own = try arranged(arena, programs, bound);
+    return orderedWith(arena, programs, bound, .{});
+}
+
+/// What can be switched off: see `choose.Settings`.
+pub const Without = struct { one_form: bool = false, largest_read: bool = false };
+
+pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
+    const own = try arranged(arena, programs, bound, without.largest_read);
     const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
+    if (without.one_form) return usual;
     const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
     const quicker = try bind.narrowed(arena, programs, other.bound);
     if (!other.rests_on_proof and usual.scalars.len == 0) return quicker;
@@ -32,17 +45,12 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
     return both;
 }
 
-/// The same without a quicker form.
-pub fn orderedAlone(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
-    return bind.narrowed(arena, programs, try arranged(arena, programs, bound) orelse return bound);
-}
-
 /// The joins in their order, or null if there are none.
-fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !?c.Bound {
+fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, largest_read: bool) !?c.Bound {
     for (bound.relations) |relation| {
         if (relation.does == .join) break;
     } else return null;
-    var out = try inOrder(arena, programs, bound);
+    var out = try inOrder(arena, programs, bound, largest_read);
     out = try semi_joins.askedFirst(arena, programs, out);
     out = try semi_joins.fewerGroups(arena, programs, out);
     const relations = try arena.dupe(c.Bound.Relation, out.relations);
@@ -72,7 +80,7 @@ fn beside(arena: std.mem.Allocator, usual: c.Bound, quicker: c.Bound) !c.Bound {
 }
 
 /// Everything above a join finds its columns where they were.
-fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, largest_read: bool) !c.Bound {
     const old = bound.relations;
     for (old) |relation| {
         if (joins(relation)) break;
@@ -84,6 +92,8 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bou
         .readers = try arena.alloc(usize, old.len),
         .sizes = try arena.alloc(Size, old.len),
         .now = try arena.alloc(c.RelationId, old.len),
+        .unseen = try unseen.of(arena, programs, &bound),
+        .failing = try unseen.failing(arena, programs, &bound),
     };
     @memset(o.readers, 0);
     for (old) |relation| for (relation.inputs) |input| {
@@ -102,7 +112,7 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bou
     while (at > 0) {
         at -= 1;
         if (places[at] != .itself or !joins(old[at])) continue;
-        var chain: Chain = .{ .fields = old[at].schema };
+        var chain: Chain = .{ .fields = old[at].schema, .free = !largest_read and o.unseen[at] and !o.failing[at] };
         try o.gather(&chain, .of(at));
         const moves = try o.place(&chain);
         for (chain.links) |link| places[link.index()] = if (moves) .replaced else .inside;
@@ -147,6 +157,9 @@ const Chain = struct {
     wait: bool = false,
     /// The relations this replaces, without the last join.
     links: []const c.RelationId = &.{},
+    /// Nobody can see the order of the last join's rows, and no row can make it fail.
+    free: bool,
+    instead: @FieldType(c.Join, "instead") = null,
     /// The members in the order to join them in.
     order: []usize = &.{},
     /// By column of a row before `workOutKeys`: where it is after that.
@@ -218,6 +231,11 @@ const Size = struct {
     }
 };
 
+/// How many times as many rows the documented order has to hold before the largest table is held in their place. There
+/// is little to gain where it's less. And a table's rows may well be some times as wide as another one's, so a query
+/// could then need more memory than it does in that order.
+const least_times = 16;
+
 const Orderer = struct {
     arena: std.mem.Allocator,
     programs: *Programs,
@@ -227,6 +245,8 @@ const Orderer = struct {
     sizes: []Size,
     /// By relation: the one that has its rows now.
     now: []c.RelationId,
+    unseen: []const bool,
+    failing: []const bool,
     relations: std.ArrayList(c.Bound.Relation) = .empty,
     cache: Programs.RemapCache = .{},
 
@@ -324,6 +344,7 @@ const Orderer = struct {
 
         chain.order = try o.arena.alloc(usize, members.len);
         chain.order[0] = o.largest(members, eligible);
+        if (chain.free) try o.holdLargest(chain, eligible);
         var there = bit(chain.order[0]);
         for (chain.order[1..]) |*next| {
             next.* = o.after(there, members, deps, ends.items);
@@ -332,7 +353,7 @@ const Orderer = struct {
         // Two tables test their pairs after the last join and work out their keys on every row, whichever is read.
         const late = chain.wait and chain.links.len > 0;
         const keys = members.len > 2 and try o.workOutKeys(chain);
-        return late or keys or for (chain.order, 0..) |member, i| {
+        return late or keys or chain.instead != null or for (chain.order, 0..) |member, i| {
             if (member != i) break true;
         } else false;
     }
@@ -355,6 +376,84 @@ const Orderer = struct {
         // A grouping has as many rows as what it reads only if no two of them have the same key. That is no reason to
         // hold a file of that size.
         return if (perhaps > most) 0 else best orelse 0;
+    }
+
+    /// Holds the largest table and reads another member first, if the footers are certain that this holds far fewer
+    /// rows. An estimate wouldn't do: where most rows have the one value that is asked for, it could hold all of that
+    /// table.
+    fn holdLargest(o: *Orderer, chain: *Chain, eligible: []const bool) !void {
+        const members = chain.members.items;
+        const usual = chain.order[0];
+        for (members, eligible) |member, may| if (may and !o.sizes[member.relation.index()].settled()) return;
+        const held = (try o.rowsLeft(members[usual].relation)).most;
+        var most: u64 = 0;
+        var instead = usual;
+        for (members, eligible, 0..) |member, may, i| if (may and i != usual) {
+            const rows = (try o.rowsLeft(member.relation)).least;
+            if (rows <= most) continue;
+            most = rows;
+            instead = i;
+        };
+        if (instead == usual or most / least_times < held) return;
+        chain.order[0] = instead;
+        chain.instead = .{ .read = most, .largest = held };
+    }
+
+    /// How many rows a relation has after the conditions on it, by the footers.
+    fn rowsLeft(o: *const Orderer, relation: c.RelationId) !c.Facts.Left {
+        const size = o.sizes[relation.index()];
+        const unknown: c.Facts.Left = .{ .least = if (size.exact) size.rows else 0, .most = size.rows };
+        var cuts: std.ArrayList(c.Cut) = .empty;
+        // Whether the cuts say all that the conditions do.
+        var all = true;
+        var id = relation;
+        while (o.relationAt(id).does == .rows) {
+            const input = o.relationAt(id).inputs[0];
+            if (o.relationAt(id).does.rows.filter) |filter| {
+                const demands = try o.programs.demands(o.arena, filter);
+                // An OR of several columns isn't asked about, nor what a subquery has to say first.
+                comptime std.debug.assert(@typeInfo(Programs.Demands).@"struct".field_names.len == 4);
+                if (!demands.exact or demands.disj.items.len + demands.scalars.items.len > 0) all = false;
+                for (demands.list.items) |d| {
+                    if (o.origin(input, d.slot)) |from| try cuts.append(o.arena, .{
+                        .column = .{ .id = from.column, .set = d.set, .keep_null = d.keep_null },
+                    }) else all = false;
+                }
+            }
+            id = input;
+        }
+        const source = switch (o.relationAt(id).does) {
+            .source => |source| source.id,
+            else => return unknown,
+        };
+        const facts = o.bound.sources[source.index()].facts orelse return unknown;
+        const left = try facts.left(cuts.items) orelse return unknown;
+        return .{ .least = if (all) left.least else 0, .most = left.most };
+    }
+
+    /// The column of a file that a slot of a relation passes on as it is.
+    fn origin(
+        o: *const Orderer,
+        relation: c.RelationId,
+        column: usize,
+    ) ?struct { source: c.SourceId, column: c.ColumnId } {
+        var id = relation;
+        var slot = column;
+        while (true) {
+            switch (o.relationAt(id).does) {
+                .source => |source| {
+                    const own = source.columns[slot].physical() orelse return null;
+                    return if (own.wants == .value) .{ .source = source.id, .column = own.id } else null;
+                },
+                .rows => |rows| if (rows.project) |project| switch (o.programs.of(project[slot]).does) {
+                    .column => |from| slot = from,
+                    else => return null,
+                },
+                .sort => {},
+                else => return null,
+            }
+            id = o.relationAt(id).inputs[0];
+        }
     }
 
     /// What an equality connects, and at each end the most values the key can have there, NULL aside.
@@ -384,27 +483,13 @@ const Orderer = struct {
     /// The most values a key can have, by the footers. It is made of one member's columns, the first of which is `at`.
     fn different(o: *const Orderer, member: Member, at: usize, key: c.ProgramId) !u64 {
         const unknown = std.math.maxInt(u64);
-        var slot = switch (o.programs.of(key).does) {
+        const slot = switch (o.programs.of(key).does) {
             .column => |slot| slot - at,
             else => return unknown,
         };
-        var id = member.relation;
-        while (true) {
-            const relation = o.relationAt(id);
-            switch (relation.does) {
-                .source => |source| {
-                    const facts = o.bound.sources[source.id.index()].facts orelse return unknown;
-                    return (try facts.column((source.columns[slot].physical() orelse return unknown).id)).distinct_upper orelse unknown;
-                },
-                .rows => |rows| if (rows.project) |project| switch (o.programs.of(project[slot]).does) {
-                    .column => |from| slot = from,
-                    else => return unknown,
-                },
-                .sort => {},
-                else => return unknown,
-            }
-            id = relation.inputs[0];
-        }
+        const from = o.origin(member.relation, slot) orelse return unknown;
+        const facts = o.bound.sources[from.source.index()].facts orelse return unknown;
+        return (try facts.column(from.column)).distinct_upper orelse unknown;
     }
 
     /// Whether a key can be worked out must not go by which rows are left when its turn comes, since that goes by the
@@ -543,6 +628,7 @@ const Orderer = struct {
             var join = member.join;
             join.left_keys = left_keys.items;
             join.right_keys = right_keys.items;
+            if (step == 1) join.instead = chain.instead;
             if (join.residual) |*residual| residual.* = try o.programs.remap(&o.cache, residual.*, where);
             now = try o.add(try o.arena.dupe(c.RelationId, &.{ now, relation }), schema, .{ .join = join });
             for (chain.conditions.items) |condition| {

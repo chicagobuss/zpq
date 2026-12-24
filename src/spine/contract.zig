@@ -840,7 +840,7 @@ pub const Join = struct {
     left_keys: []const ProgramId,
     right_keys: []const ProgramId,
     residual: ?ProgramId = null,
-    /// The same join for rows that a key fails on, if one can and it isn't the only one. The binder says how, and
+    /// The same join for rows that something fails on, if that takes another one. The binder says how, and
     /// `joins.ordered` makes `Bound.on_pairs` of it. After that no join has it any more.
     on_pairs: ?OnPairs = null,
     /// The columns of a row that goes on, counted over the left side's and then the right side's. SEMI, ANTI and NOT IN
@@ -866,7 +866,10 @@ pub const Join = struct {
         keys: []const usize,
         /// What each pair of rows with the same keys is tested with: the residual and the other equalities. What can't
         /// fail comes first, so that the rest is asked about as few pairs as can be.
-        residual: ProgramId,
+        residual: ?ProgramId,
+        /// What the rows of the left side and those of the right side have to pass before. These are conditions from
+        /// above the join that can fail, and there they are asked again. A row that one drops is compared with none.
+        before: [2][]const ProgramId = .{ &.{}, &.{} },
     };
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to

@@ -268,6 +268,7 @@ test "plan: a join holds of its other side what is read later, and a key as the 
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{});
         for (plan.attempts) |attempt| {
+            if (attempt.on_pairs) break; // there an equality that is no key reads its columns
             const probe = for (attempt.steps) |step| {
                 if (step.op == .probe) break step.op.probe;
             } else return error.NoProbe;

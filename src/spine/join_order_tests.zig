@@ -319,7 +319,7 @@ test "join order: the sizes of tables have no say in whether a query fails" {
         const with: Table = .{ .name = "b", .k = &.{ 2, 1 }, .v = &.{ 0, 0 } };
         try expectFailure(&.{ a, with, large }, sql, error.IntegerOverflowMul);
     }
-    // A computed key is worked out for every row of its table, whoever comes first.
+    // Nor in whether a computed key fails, if the row that it fails on finds nobody in another table.
     const keys: Table = .{ .name = "a", .k = &.{ most, 1 }, .v = &.{ 1, 2 } };
     const b: Table = .{ .name = "b", .k = &.{ 2, 2 }, .v = &.{ 7, 8 } };
     const computed = "SELECT b.v FROM $a JOIN $c ON a.v = c.v JOIN $b ON a.k + 1 = b.k";
@@ -327,9 +327,11 @@ test "join order: the sizes of tables have no say in whether a query fails" {
         .{ .name = "c", .k = &.{1}, .v = &.{2} },
         .{ .name = "c", .k = &.{ 1, 2, 3 }, .v = &.{ 2, 5, 5 } },
     }) |c_| {
-        try expectFailure(&.{ keys, b, c_ }, computed, error.IntegerOverflowAdd);
+        try expect(&.{ keys, b, c_ }, computed, "{\"v\":7}\n{\"v\":8}\n");
         const fine: Table = .{ .name = "a", .k = &.{ 9, 1 }, .v = &.{ 1, 2 } };
         try expect(&.{ fine, b, c_ }, computed, "{\"v\":7}\n{\"v\":8}\n");
+        const both: Table = .{ .name = "a", .k = &.{ most, 1 }, .v = &.{ 2, 2 } };
+        try expectFailure(&.{ both, b, c_ }, computed, error.IntegerOverflowAdd);
     }
     // Where an outer join leaves out a row, a key computed from its columns need not be NULL.
     try expect(

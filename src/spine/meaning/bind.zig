@@ -2325,15 +2325,46 @@ const Binder = struct {
     /// (past joins, projections, GROUP BY/DISTINCT keys, window PARTITION BY keys, UNION ALL branches,
     /// unbounded ORDER BY, and intermediate filters; stopping at LEFT JOIN null-padded sides, LIMIT/OFFSET,
     /// floating-point group/partition keys, zero-key aggregates, and shared CTEs). Conditions that can fail
-    /// stay above, and conditions that land on the same relation merge in written order.
+    /// stay above (see `alsoBelow`), and conditions that land on the same relation merge in written order.
     fn filter(b: *Binder, relation: c.RelationId, node: *Node) !c.RelationId {
         const cond = try b.condition(relation, node);
         if (!b.programs.canFail(cond)) {
             if (try b.pushBelow(relation, node, false, false, 0)) |pushed| {
                 return pushed;
             }
-        }
+        } else _ = try b.alsoBelow(relation, node, 0);
         return b.attachFilter(relation, node, cond, false);
+    }
+
+    /// Above a join a condition that can fail is asked only about rows that have a partner. But if a key fails on a row
+    /// that the condition would have dropped, that row shouldn't have been compared with any. So the form of the joins
+    /// for keys that fail asks it before as well (`Join.OnPairs.before`). False if there is no join in `relation`.
+    fn alsoBelow(b: *Binder, relation: c.RelationId, node: *Node, depth: u32) !bool {
+        if (depth >= max_push_depth or relation.index() < b.filter_floor or b.shared.contains(relation)) return false;
+        const r = b.relations.items[relation.index()];
+        switch (r.does) {
+            .rows => |rows| return rows.project == null and try b.alsoBelow(r.inputs[0], node, depth + 1),
+            .join => |here| {
+                const width = b.schemaOf(r.inputs[0]).len;
+                const side: usize = switch (try b.sideOf(node, width)) {
+                    .left => 0,
+                    .right => if (here.kind == .inner) 1 else return true,
+                    .both => return true,
+                };
+                const own = if (side == 0) node else try b.shifted(node, width);
+                if (try b.alsoBelow(r.inputs[side], own, depth + 1)) return true;
+                var other = here.on_pairs orelse blk: {
+                    const keys = try b.arena.alloc(usize, here.left_keys.len);
+                    for (keys, 0..) |*key, i| key.* = i;
+                    break :blk c.Join.OnPairs{ .keys = keys, .residual = here.residual };
+                };
+                const asked = try b.condition(r.inputs[side], own);
+                other.before[side] = try std.mem.concat(b.arena, c.ProgramId, &.{ other.before[side], &.{asked} });
+                b.relations.items[relation.index()].does.join.on_pairs = other;
+                return true;
+            },
+            else => return false,
+        }
     }
 
     /// `outside`: the condition is of a query around the one that `relation` belongs to. If that one's WHERE can fail, the

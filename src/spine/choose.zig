@@ -130,8 +130,8 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     // If a key of a join can fail on a row, there is also the form in which only pairs of rows are tested with it. It
     // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
     // the others lead to it then. Whether memory has run out before that is a matter of who was first, so the last of
-    // them lead to it for that too. One that looks for the first keys couldn't, for what the footers say, and isn't
-    // tried.
+    // them lead to it for that too. A quick way that goes by what the footers say of the keys couldn't once rows are
+    // out, so none is tried beside this.
     const usual: Way = .{ .root = bound.root };
     var quick: std.ArrayList(Way) = .empty;
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
@@ -139,11 +139,12 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     if (!p.scan_all) {
         const cells = try p.topCells();
         const twice = if (cells) |top| p.readsQuickly(top.group) and try p.canWriteAll(top.group) else false;
-        if (try p.topCounts()) |top| {
+        const asks_footers = bound.on_pairs == null;
+        if (if (asks_footers) try p.topCounts() else null) |top| {
             if (!twice and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
             try spare.append(arena, .{ .root = bound.root, .top = top });
             counts = true;
-        } else if (if (bound.on_pairs == null) try p.firstKeys() else null) |top| {
+        } else if (if (asks_footers) try p.firstKeys() else null) |top| {
             try quick.append(arena, .{ .root = bound.root, .top = top });
             try spare.append(arena, quick.items[0]);
         }

@@ -37,7 +37,7 @@ comptime {
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 7);
     std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 10);
-    std.debug.assert(@typeInfo(c.Join.OnPairs).@"struct".field_names.len == 2);
+    std.debug.assert(@typeInfo(c.Join.OnPairs).@"struct".field_names.len == 3);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
@@ -222,13 +222,19 @@ pub const Programs = struct {
                 const residual = try forEachOptId(mode, j.residual, .{ .input = .both }, cb);
                 const tested: ?c.ProgramId = if (j.on_pairs) |other| other.residual else null;
                 const on_pairs = try forEachOptId(mode, tested, .{ .input = .both }, cb);
+                const before = if (j.on_pairs) |other| other.before else .{ &.{}, &.{} };
+                const left_before = try forEachIds(mode, arena, before[0], .first, cb);
+                const right_before = try forEachIds(mode, arena, before[1], .second, cb);
                 if (mode != .map) return;
                 // All else about it stays, whatever that is.
                 var join = j;
                 join.left_keys = left_keys;
                 join.right_keys = right_keys;
                 join.residual = residual;
-                if (on_pairs) |program| join.on_pairs.?.residual = program;
+                if (join.on_pairs) |*other| {
+                    other.residual = on_pairs;
+                    other.before = .{ left_before, right_before };
+                }
                 return .{ .join = join };
             },
             .window => |w| {

@@ -15,7 +15,8 @@
 //! An equality between two tables is a key, and a key is worked out for each row of a table. If that fails, as
 //! `CAST('x' AS INT)` does, the row may be one that no other row is ever compared with, and then it's no error. So for
 //! a query with such a key there is a second form, which tests the equality on pairs of rows, after everything that
-//! can't fail. The tables are in the same order in both.
+//! can't fail. A condition on one table that stands above the join, since it can fail too, is asked before it there.
+//! The tables are in the same order in both.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -47,20 +48,25 @@ pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound
     return out;
 }
 
-/// Whether some key can fail on a row that another plan wouldn't ask for it. With one join and one key none would, and
-/// `Matches.fault` is all that this takes.
+/// Whether something of a join can fail on a row that another plan wouldn't ask for it. For a single key, and with no
+/// other join and no condition to ask before, none would, and `Matches.fault` is all that this takes.
 fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
     var n: usize = 0;
-    var can_fail = false;
+    var key_fails = false;
+    var residual_fails = false;
+    var asks_before = false;
     for (bound.relations) |relation| if (relation.does == .join) {
         const join = relation.does.join;
         n += 1;
-        if (join.on_pairs != null) return true;
         for (join.left_keys, join.right_keys) |left, right| {
-            can_fail = can_fail or programs.canFail(left) or programs.canFail(right);
+            key_fails = key_fails or programs.canFail(left) or programs.canFail(right);
         }
+        if (join.residual) |residual| residual_fails = residual_fails or programs.canFail(residual);
+        const other = join.on_pairs orelse continue;
+        if (other.keys.len < join.left_keys.len) return true;
+        asks_before = asks_before or other.before[0].len + other.before[1].len > 0;
     };
-    return can_fail and n > 1;
+    return key_fails and n > 1 or asks_before and (key_fails or residual_fails);
 }
 
 /// Without the form for keys that fail.
@@ -172,7 +178,7 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
         .chain => |*chain| now.* = try o.make(chain, relation.schema),
         .itself, .inside => {
             const inputs = try arena.dupe(c.RelationId, relation.inputs);
-            for (inputs) |*input| input.* = o.now[input.index()];
+            for (inputs, 0..) |*input, side| input.* = try o.asked(o.now[input.index()], o.asksBefore(relation, side));
             now.* = try o.add(inputs, relation.schema, switch (relation.does) {
                 .join => |join| .{ .join = try o.inForm(join) },
                 else => relation.does,
@@ -220,6 +226,8 @@ const Member = struct {
     /// Its first column.
     at: usize = 0,
     width: usize,
+    /// What its rows have to pass before.
+    before: []const c.ProgramId = &.{},
     /// How it is joined to those before it. The left keys and the residual count columns from the chain's first one,
     /// the right keys from its own.
     join: c.Join = no_join,
@@ -338,6 +346,22 @@ const Orderer = struct {
         return out;
     }
 
+    /// The conditions on this side of a join that its form asks before.
+    fn asksBefore(o: *const Orderer, relation: c.Bound.Relation, side: usize) []const c.ProgramId {
+        if (!o.on_pairs or relation.does != .join) return &.{};
+        return (relation.does.join.on_pairs orelse return &.{}).before[side];
+    }
+
+    /// The rows of `relation`, one of the new ones, that pass all of these conditions.
+    fn asked(o: *Orderer, relation: c.RelationId, conditions: []const c.ProgramId) !c.RelationId {
+        var now = relation;
+        for (conditions) |condition| {
+            const schema = o.relations.items[now.index()].schema;
+            now = try o.add(try o.arena.dupe(c.RelationId, &.{now}), schema, .{ .rows = .{ .filter = condition } });
+        }
+        return now;
+    }
+
     /// All that is joined in `last`, from left to right. A relation that others read too is worked out for itself.
     fn gather(o: *Orderer, chain: *Chain, last: c.RelationId) !void {
         var steps: std.ArrayList(c.RelationId) = .empty;
@@ -349,7 +373,9 @@ const Orderer = struct {
         }
         chain.links = steps.items[1..];
         const first = o.relationAt(id).schema;
-        try chain.members.append(o.arena, .{ .relation = id, .width = first.len, .schema = first });
+        // The step before the first member is a join, as a condition stands above one.
+        const before = o.asksBefore(o.relationAt(steps.getLast()), 0);
+        try chain.members.append(o.arena, .{ .relation = id, .width = first.len, .schema = first, .before = before });
         var left = steps.items.len;
         while (left > 0) {
             left -= 1;
@@ -367,6 +393,7 @@ const Orderer = struct {
                 .relation = relation.inputs[1],
                 .at = o.relationAt(relation.inputs[0]).schema.len,
                 .width = schema.len,
+                .before = o.asksBefore(relation, 1),
                 .join = try o.inForm(join),
                 .written = join,
                 .schema = schema,
@@ -699,7 +726,7 @@ const Orderer = struct {
             try fields.appendSlice(o.arena, chain.fields[member.at..][0..member.width]);
             const before = there;
             there |= bit(next);
-            var relation = o.now[member.relation.index()];
+            var relation = try o.asked(o.now[member.relation.index()], member.before);
             if (member.project) |project| {
                 const inputs = try o.arena.dupe(c.RelationId, &.{relation});
                 relation = try o.add(inputs, member.schema, .{ .rows = .{ .project = project } });

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const choose = @import("choose.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const scratch = @import("../test_scratch.zig");
@@ -195,6 +196,24 @@ test "on pairs: a row that nobody is compared with is no error, whatever the wor
         .{ .any, "SELECT a.id FROM $a JOIN $b ON " ++ same ++ " WHERE b.n < 0" },
         .{ .any, "SELECT a.id FROM $b JOIN $a ON " ++ same ++ " WHERE b.n < 0" },
         .{ .any, "SELECT a.id FROM $b LEFT JOIN $a ON " ++ same ++ " WHERE b.n < 0" },
+        // The bad rows are dropped, but by a condition that can fail itself.
+        .{ .needs_pairs, "SELECT count(*) AS c, sum(b.n) AS n FROM $a JOIN $b ON " ++ same ++ " WHERE a.n + 1 < 5000" },
+        .{ .needs_pairs, "SELECT count(*) AS c, sum(b.n) AS n FROM $b JOIN $a ON " ++ same ++ " WHERE a.n + 1 < 5000" },
+        .{ .needs_pairs, "SELECT count(*) AS c, sum(b.n) AS n FROM $a LEFT JOIN $b ON " ++ same ++
+            " WHERE a.n + 1 < 5000" },
+        .{ .needs_pairs, "SELECT a.id, d.n FROM $a JOIN $d ON a.id = d.id JOIN $z ON a.id = z.id AND " ++
+            "int(a.s AS INT) = z.x WHERE a.n + 1 < 5000 AND d.g < 40" },
+        .{ .needs_pairs, "SELECT a.id, z.x FROM $a JOIN $z ON a.id = z.id AND int(a.s AS INT) < z.x " ++
+            "WHERE a.n + 1 < 5000" },
+        .{ .any, "SELECT a.id FROM $a WHERE a.n + 1 < 5000 AND EXISTS (SELECT 1 FROM $z WHERE int(a.s AS INT) = z.x)" },
+        // This one also lets rows through that nobody was found for, so it can't be asked of `b` before.
+        .{ .needs_pairs, "SELECT a.id, b.n FROM $a LEFT JOIN $b ON a.id = b.id AND " ++ same ++
+            " WHERE coalesce(b.n, 0) + 1 < 700" },
+        // No row of the other side is left, and the footers can't say so.
+        .{ .any, "SELECT a.id FROM $a JOIN $b ON " ++ same ++ " WHERE b.n * 2 < b.n" },
+        .{ .any, "SELECT a.id FROM $b JOIN $a ON " ++ same ++ " WHERE b.n * 2 < b.n" },
+        .{ .any, "SELECT a.id FROM $b LEFT JOIN $a ON " ++ same ++ " WHERE b.n * 2 < b.n" },
+        .{ .any, "SELECT b.id FROM $b WHERE b.n * 2 < b.n AND EXISTS (SELECT 1 FROM $a WHERE " ++ same ++ ")" },
         .{ .any, "SELECT a.id FROM $a WHERE int(a.s AS INT) IN (SELECT x FROM $e)" },
         .{ .any, "SELECT a.id FROM $a WHERE int(a.s AS INT) NOT IN (SELECT x FROM $e)" },
         .{ .any, "SELECT a.id FROM $a WHERE NOT EXISTS (SELECT 1 FROM $e WHERE int(a.s AS INT) = e.x)" },
@@ -257,6 +276,9 @@ test "on pairs: a row that is compared with another one is an error" {
         "SELECT a.id FROM $a WHERE CAST(a.s AS INT) IN (SELECT x FROM $b)",
         "SELECT b.id FROM $b WHERE b.x IN (SELECT CAST(s AS INT) FROM $a)",
         "SELECT b.id FROM $b WHERE b.x NOT IN (SELECT CAST(s AS INT) FROM $a)",
+        // No row before the one that fails has a key that is wanted here.
+        "SELECT a.id FROM $b JOIN $a ON CAST(a.s AS INT) = b.n WHERE b.n > 100",
+        "SELECT b.id FROM $b WHERE b.n > 100 AND b.n IN (SELECT CAST(s AS INT) FROM $a)",
         // What stands above the join is asked about every row that the join leaves.
         "SELECT 1 // (b.x - 3) AS q FROM $a JOIN $b ON a.id = b.id AND CAST(a.s AS INT) = b.x",
     }) |text| {
@@ -269,6 +291,39 @@ test "on pairs: a row that is compared with another one is an error" {
                 t.allocator.free(got.rows);
                 return error.NoError;
             } else |err| try t.expect(err == error.ConversionInvalid or err == error.DivisionByZero);
+        };
+    }
+}
+
+test "on pairs: whatever goes before leads there, also when rows are out" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    for ([_][]const u8{
+        "SELECT a.id" ++ joined,
+        // By itself the subquery would be answered from its first keys, or from its largest groups.
+        "SELECT a.id FROM (SELECT id, s FROM $a GROUP BY id, s ORDER BY id LIMIT 5) a " ++
+            "JOIN $b ON a.id = b.id AND " ++ same,
+        "SELECT a.id FROM (SELECT id, s, count(*) AS n FROM $a GROUP BY id, s ORDER BY n DESC LIMIT 5) a " ++
+            "JOIN $b ON a.id = b.id AND " ++ same,
+    }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        for ([_]?usize{ null, 16 << 20 }) |memory| for ([_]usize{ 1, 8 }) |workers| {
+            var q: query.Query = undefined;
+            const how: choose.Settings = .{ .workers = workers, .all_workers = true, .memory = memory };
+            try q.init(t.allocator, try tables.sql(text, .CAST), how, null, null);
+            defer q.deinit();
+            const attempts = q.plan.attempts;
+            for (attempts) |one| {
+                if (one.on_pairs) break;
+                var leads: std.EnumSet(c.Reason) = .empty;
+                for (one.edges) |edge| if (edge.same_rows) {
+                    leads.insert(edge.reason);
+                    if (edge.reason == .fault) try t.expect(attempts[edge.target].on_pairs);
+                };
+                try t.expect(leads.contains(.fault));
+                // With one worker and no limit no attempt has fixed sizes.
+                try t.expect(leads.contains(.capacity) or (workers == 1 and memory == null));
+            } else return error.NoSuchForm;
         };
     }
 }

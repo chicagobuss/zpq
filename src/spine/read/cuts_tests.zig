@@ -112,9 +112,15 @@ test "spine read: a float cut skips past the bounds only without NaN, and never 
     const below: C.Range = .{ .double = .{ .upper = 0 } };
     try f.expect(.some, .{ .range = above }, false);
     try f.expect(.none, .{ .range = below }, false);
+    // Writers leave NaN out of the bounds, and most don't say that there is one.
+    const around: C.Range = .{ .double = .{ .lower = 0, .upper = 5 } };
+    try f.expect(.some, .{ .range = around }, false);
+    f = .{ .a = f.a, .ty = .FLOAT, .min = le(@as(f32, 1)), .max = le(@as(f32, 2)) };
+    try f.expect(.some, .{ .range = around }, false);
+    f = .{ .a = f.a, .ty = .DOUBLE, .min = le(@as(f64, 1)), .max = le(@as(f64, 2)) };
     f.nans = 0;
     try f.expect(.none, .{ .range = above }, false);
-    try f.expect(.some, .{ .range = .{ .double = .{ .lower = 0, .upper = 5 } } }, false);
+    try f.expect(.some, .{ .range = around }, false);
 
     // 0.1 rounds up to a FLOAT, 0.3 too: the FLOAT itself is above the DOUBLE.
     const tenth: f32 = 0.1;

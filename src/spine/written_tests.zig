@@ -636,14 +636,23 @@ test "written files: what can't be encoded is said in its turn" {
     try t.expectError(error.DecimalValueExceedsPrecision, to.write(to.ctx, .{ .tile = tile }));
     try t.expectEqual(1, sink.tile_rgs_encoded);
     to.abort(to.ctx);
-    try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
-    const own = (try to.keep.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 2)).?;
-    defer own.step.deinit(own.step.ctx);
-    const w = own.step.worker(own.step.ctx, 0);
-    try Hands.follow(w, to, try w.tile(w.ctx, tile));
-    try Hands.follow(w, to, try w.endSegment(w.ctx, 0, null));
-    try t.expectError(error.DecimalValueExceedsPrecision, Hands.follow(w, to, try w.more(w.ctx)));
-    try t.expectEqual(1, sink.tile_rgs_encoded);
+    // With few workers the only one here encodes while it still has rows, and with many only once it has no more.
+    for ([_]usize{ 2, 16 }) |workers| {
+        try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+        const own = (try to.keep.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers)).?;
+        defer own.step.deinit(own.step.ctx);
+        const w = own.step.worker(own.step.ctx, 0);
+        const All = struct {
+            fn bring(from: c.StepWorker, all: c.Tile, into: c.Sink) !void {
+                try Hands.follow(from, into, try from.tile(from.ctx, all));
+                try Hands.follow(from, into, try from.endSegment(from.ctx, 0, null));
+                try Hands.follow(from, into, try from.more(from.ctx));
+            }
+        };
+        try t.expectError(error.DecimalValueExceedsPrecision, All.bring(w, tile, to));
+        try t.expectEqual(1, sink.tile_rgs_encoded);
+        to.abort(to.ctx);
+    }
 }
 
 test "written files: a worker brings its rows before it helps, and nobody leaves while there is something to do" {

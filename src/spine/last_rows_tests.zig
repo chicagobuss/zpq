@@ -427,8 +427,9 @@ test "last rows: whatever the memory, the answer is the same, and there is one w
         const a = arena.allocator();
         const sql = try files.sql(case.sql);
         const want = try run(a, sql, .{ .usual = true });
-        // The second form has to be written down too, beside the usual one.
-        const more = (try run(a, sql, .{})).held - want.held;
+        // The second form has to be written down too, beside the usual one. No more is known of how much that takes: what
+        // is held comes in blocks that grow in steps, and with some lengths of a file's path both take less than one.
+        const more = (try run(a, sql, .{})).held;
         for ([_]struct { usize, c.Sink.Mode }{ .{ 1, .resumable }, .{ 3, .resumable }, .{ 1, .irreversible } }) |with| {
             const workers, const mode = with;
             var answered = false;

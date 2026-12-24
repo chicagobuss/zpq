@@ -395,6 +395,7 @@ pub const Query = struct {
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
                 .whole = if (at.step) |id| q.takesWhole(last.steps[id.index()].op) else false,
             } }) else if (state.failed) |failed| q.locate(allocator, err, failed.source, failed.at);
+            if (err == error.SubqueryRows) Diag.refuse(q.programs.diag, "a subquery used as a value gives more than one row", .{});
             return err;
         };
         return state.attempt;

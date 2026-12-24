@@ -337,6 +337,17 @@ test "spine errors: two sides of a UNION ALL that don't fit are told apart" {
     }
 }
 
+test "spine errors: a subquery used as a value says that it has too many rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]usize{ 1, 8 }) |workers| {
+        var diag: Diag = .{};
+        const sql = "SELECT count(*) AS n FROM '" ++ fixture ++ "' WHERE ts > (SELECT ts FROM '" ++ fixture ++ "')";
+        try t.expectError(error.SubqueryRows, answer(arena.allocator(), sql, .{ .workers = workers, .all_workers = true }, &diag));
+        try t.expectEqualStrings("a subquery used as a value gives more than one row", diag.detail.refused.get());
+    }
+}
+
 test "spine errors: a column's name may be in capitals in one file and not in another" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

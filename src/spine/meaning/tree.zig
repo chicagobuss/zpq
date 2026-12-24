@@ -399,8 +399,11 @@ pub fn mentioned(arena: std.mem.Allocator, root: *Node, starred: ?[]const []cons
                 },
                 lp.LP_EXPR_COLUMN_REF => {
                     const ref = node.u.column_ref;
-                    for ([_][*c]const u8{ ref.schema, ref.table, ref.column }) |part|
-                        if (part) |name| try n.found.append(n.arena, try unquoted(n.arena, std.mem.span(name)));
+                    for ([_][*c]const u8{ ref.schema, ref.table, ref.column }) |part| if (part) |name| {
+                        // The parser has taken the quotes off, so any that are left belong to the name. One that a flag
+                        // gave may still have its own.
+                        try n.found.appendSlice(n.arena, &.{ std.mem.span(name), try unquoted(n.arena, std.mem.span(name)) });
+                    };
                 },
                 else => {},
             }

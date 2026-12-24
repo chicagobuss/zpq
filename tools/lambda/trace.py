@@ -7,9 +7,10 @@ Without an event, the bootstrap is stopped at its first `/next` (the code Init r
 `count` times (default 2: the cold first request, then a warm one) and is stopped at the next `/next`. `qemu -d in_asm` logs each block of code the
 first time it runs: tools/lambda/layout.py reads that.
 """
-import os, signal, socket, subprocess, sys, threading, time
+import os, shutil, signal, socket, subprocess, sys, threading, time
 
 qemu, binary, log = sys.argv[1:4]
+qemu = shutil.which(qemu) or qemu  # the bootstrap gets a PATH of its own
 event = open(sys.argv[4], "rb").read() if len(sys.argv) > 4 else None
 count = int(sys.argv[5]) if len(sys.argv) > 5 else 2
 state = {"polls": 0, "answered": threading.Event()}

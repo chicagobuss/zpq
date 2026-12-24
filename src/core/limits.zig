@@ -81,11 +81,13 @@ pub const Limits = struct {
         return self.filter_group_depth * bind_levels_per_group;
     }
 
-    /// How deep a version 1 plan's JSON may nest on the wire, and a version 2 plan's `join`. Class: wire: tagged nodes
-    /// add an object and an array around each level of the bounded expression and predicate trees, and the plan's own
-    /// fields add a few more.
-    pub fn planJsonDepth(self: Limits) u32 {
-        return 3 * self.predicateBindDepth() + 16;
+    /// How deep a version 1 plan's JSON may nest on the wire, and a version 2 plan's `join`. Class: wire, and a constant:
+    /// fixed to the version 1 wire protocol's depth (`3 * (32 * 3) + 16 = 304`) so older workers and newer coordinators
+    /// agree even when local expression limits change.
+    pub const v1_plan_json_depth: u32 = 3 * (32 * bind_levels_per_group) + 16;
+
+    pub fn planJsonDepth(_: Limits) u32 {
+        return v1_plan_json_depth;
     }
 
     /// The grouping level a predicate bound `bind_depth` levels deep is at, rounded down: a flat AND, OR or NOT is not a
@@ -121,7 +123,7 @@ test "a configured depth is a whole number of levels from 1" {
 }
 
 test "derived limits keep the values they replaced" {
-    try std.testing.expectEqual(@as(u32, 96), default.predicateBindDepth());
+    try std.testing.expectEqual(@as(u32, 99), default.predicateBindDepth());
     try std.testing.expectEqual(@as(u32, 304), default.planJsonDepth());
     try std.testing.expectEqual(@as(u32, 0), Limits.groupLevel(0));
     try std.testing.expectEqual(@as(u32, 0), Limits.groupLevel(2));

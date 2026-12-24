@@ -43,8 +43,9 @@ three Mini cases whose answers differed within floating-point tolerance.
 - Join more than 64 tables, join repeated keys on both sides, and use cycles, expression keys and
   non-equality conditions. CTEs, windows and grouping sets run in memory. A scalar subquery can
   supply a value in a join condition. See [SQL support and limits](docs/capabilities.md).
-- Stream Arrow IPC to stdout or a local file with `--format arrow`. Read whole Parquet structs or
-  name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can
+- Stream Arrow IPC to stdout or a local file with `--format arrow`. A batch ends with 65,536 rows or
+  1 MiB of values, so the stream has the same bytes for every `-j` and `--max-memory`. Read whole
+  Parquet structs or name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can
   work even when a column's values have incompatible types.
 - Use `sum`, `avg` and `avg_state` on BOOLEAN. Several quantiles of the same column share work.
   An OR filter can skip a group or page when every branch rules it out.
@@ -88,6 +89,8 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Parquet.** Listing every column in file order can copy pages with their existing encodings and
   filters, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
+- **Old zstd data.** Pages with zstd frames from before zstd 1.0 (2016) are refused. Their decoders have known
+  out-of-bounds reads, so zpq no longer contains them.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream

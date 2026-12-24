@@ -280,6 +280,12 @@ const Coded = struct {
         coded.places.deinit(a);
         a.free(coded.found);
     }
+
+    /// About what finding so many different texts takes, with a dictionary of this size: an entry has its text's place,
+    /// and the table over them is up to half empty.
+    fn tables(entries: usize, dictionary: usize) u64 {
+        return 64 * @as(u64, entries) + @sizeOf(Found) * @as(u64, dictionary);
+    }
 };
 
 /// Some rows, at most as many as one row group has.
@@ -288,6 +294,9 @@ pub const Rows = struct {
     leaves: []const Leaf,
     cuts: Cuts,
     columns: []Column,
+    /// So many bytes may the tables of one column in codes take. For all columns with text together that is a quarter of
+    /// what a row group has. Where the texts are many and short, they would take more than the rows do.
+    tables: u64,
     /// The bytes of all text in there. Long ones are taken by themselves: with each block an arena takes half of all it
     /// has once more.
     text: std.heap.ArenaAllocator,
@@ -307,13 +316,22 @@ pub const Rows = struct {
     pub fn init(a: Allocator, file: File) !Rows {
         const columns = try a.alloc(Column, file.leaves.len);
         errdefer a.free(columns);
+        var texts: u64 = 0;
         for (columns, file.leaves, 0..) |*column, leaf, n| {
             const elem = &file.elements[leaf.element];
             const form: Form = if (leaf.avg_decimal_scale != null) .decimal_wide_24 else try .of(file.out_schema[leaf.slot], elem);
             column.* = .init(form, leaf.maxLevel(), elem);
             column.by_row = file.falsePositives(n) != null;
+            texts += @intFromBool(form == .text);
         }
-        return .{ .allocator = a, .leaves = file.leaves, .cuts = file.options.cuts, .columns = columns, .text = .init(a) };
+        return .{
+            .allocator = a,
+            .leaves = file.leaves,
+            .cuts = file.options.cuts,
+            .columns = columns,
+            .tables = file.options.cuts.bytes / (4 * @max(1, texts)),
+            .text = .init(a),
+        };
     }
 
     pub fn deinit(r: *Rows) void {
@@ -486,12 +504,13 @@ pub const Rows = struct {
     }
 
     /// Take in text by its codes in a dictionary, or say that it has to come by row. That is so once some of the column
-    /// has, and where a row group can't have so many different texts that the file gets a dictionary too.
+    /// has, and where a row group can't have so many different texts that the file gets a dictionary too, or where finding
+    /// them again would take too much memory. What the file has in it doesn't depend on that.
     fn takeCodes(r: *Rows, column: *Column, dictionary: []const []const u8, codes: []const u32) !bool {
         if (r.len == 0 and column.coded == null and !column.by_row) column.coded = .{};
         const coded = if (column.coded) |*coded| coded else return false;
         const a = r.allocator;
-        if (dictionary.len > r.cuts.rows) {
+        if (dictionary.len > r.cuts.rows or Coded.tables(coded.entries.items.len, dictionary.len) > r.tables) {
             try r.byRow(column);
             return false;
         }
@@ -516,7 +535,9 @@ pub const Rows = struct {
             }
             coded.codes.appendAssumeCapacity(found.place);
         }
-        if (coded.entries.items.len > encoder.stringDictMaxEntries(r.cuts.rows)) try r.byRow(column);
+        const entries = coded.entries.items.len;
+        if (entries > encoder.stringDictMaxEntries(r.cuts.rows) or Coded.tables(entries, coded.found.len) > r.tables)
+            try r.byRow(column);
         return true;
     }
 
@@ -759,6 +780,53 @@ fn within(comptime Fits: type, comptime To: type, comptime err: anyerror) type {
             return @bitCast(@as(Fits, @intCast(value)));
         }
     };
+}
+
+test "parquet rows: text in codes takes no more memory than by row where few rows share a text" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const elem: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .converted_type = .UTF8, .scale = null, .precision = null, .field_id = null };
+    // A row group of 256 KiB has 1,170 rows of these sixteen columns.
+    const wide = 16;
+    const n = 4096;
+    const file: File = .{
+        .out_schema = &@as([wide]C.Field, @splat(.{ .name = "s", .meaning = .text, .nullable = false })),
+        .elements = &@as([wide]schema.SchemaElement, @splat(elem)),
+        .leaves = leaves: {
+            const leaves = try a.alloc(Leaf, wide);
+            for (leaves, 0..) |*leaf, i| leaf.* = .{ .slot = i, .element = i, .path = &.{"s"}, .nullable = false };
+            break :leaves leaves;
+        },
+        .options = .{ .cuts = .{ .bytes = 256 << 10 } },
+    };
+    const codes = try a.alloc(u32, n);
+    for (codes, 0..) |*code, lane| code.* = @intCast(lane);
+    // A dictionary that is larger than its rows, one that grows with them, and a small one, which stays.
+    for ([_]usize{ 100_000, n, 7 }) |different| {
+        const texts = try a.alloc([]const u8, different);
+        for (texts, 0..) |*text, i| text.* = try std.fmt.allocPrint(a, "v-{x:0>8}", .{i});
+        const by_row = try a.alloc([]const u8, n);
+        for (by_row, codes, 0..) |*text, *code, lane| {
+            code.* = @intCast(lane % different);
+            text.* = texts[code.*];
+        }
+        var taken: [2]usize = undefined;
+        for (&taken, 0..) |*bytes, way| {
+            var counted: std.testing.FailingAllocator = .init(t.allocator, .{});
+            var rows: Rows = try .init(counted.allocator(), file);
+            defer rows.deinit();
+            const column: C.Column = .{ .data = if (way == 0) .{ .bytes = by_row } else .{ .dictionary = .{ .values = .{ .bytes = texts }, .codes = codes } } };
+            var from: usize = 0;
+            try t.expectEqual(.full, try rows.fill(.{ .len = n, .columns = &@as([wide]C.Column, @splat(column)) }, &from));
+            try t.expectEqual((256 << 10) / (14 * wide) + 1, rows.len);
+            try t.expectEqual(way > 0 and different == 7, rows.columns[0].coded != null);
+            bytes.* = counted.allocated_bytes;
+        }
+        errdefer std.debug.print("{d} different texts: {d} bytes by row, {d} in codes\n", .{ different, taken[0], taken[1] });
+        try t.expect(taken[1] <= taken[0] + taken[0] / 4);
+    }
 }
 
 test "parquet rows: text in codes makes the same chunk as text by row, from one place and from several" {

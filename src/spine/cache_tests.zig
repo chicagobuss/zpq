@@ -85,7 +85,8 @@ test "spine: a query that just fits into its memory does so whatever the caches 
     var wide: std.Io.Writer.Allocating = .init(a);
     defer wide.deinit();
     try wide.writer.writeAll("SELECT k");
-    for (1..31) |n| try wide.writer.print(", sum(k + {d}) AS s{d}", .{ n, n });
+    // Each needs a total of its own, unlike sums of k + n.
+    for (2..32) |n| try wide.writer.print(", sum(k * {d}) AS s{d}", .{ n, n });
     try wide.writer.writeAll(" FROM " ++ F ++ "topn_descending.parquet' WHERE k < ");
     const Many = struct {
         sql: []const u8,

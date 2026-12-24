@@ -158,6 +158,12 @@ file has the same length and was written within the same second. So a query over
 first rows are out, never reads them twice to answer `ORDER BY ... LIMIT` faster, and later queries read their footers
 anew. This is apart from the aligned joins above, which need a strong ETag for each source.
 
+For SQL and aggregate fan-out with multiple workers, each remote path read more than once needs a strong ETag.
+This includes a file split across workers and a small table read by every worker. If the store supplies only a weak
+ETag or none, use `--workers 1` or give each worker separate files. A different version of the same path within a
+round fails with `SourceChanged`. If column types require a second round, it starts a fresh snapshot and discards
+all first-round results.
+
 S3 access: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` (on Lambda, the execution
 role's). `S3_`-prefixed variables of the same names, plus `S3_ENDPOINT_URL`, take precedence and target S3-compatible
 stores such as R2 or RustFS. `S3_NO_SIGN_REQUEST=1` sends requests unsigned, for buckets that allow public reads; like

@@ -1109,7 +1109,11 @@ test "named fanout compares successful worker snapshots, including long and empt
     var first = tagged_fixture.client();
     var second = untagged_fixture.client();
     const tagged_result = try coordinate(scratch, &first, event, .{ .workers = 2 });
-    const untagged_result = try coordinate(scratch, &second, event, .{ .workers = 2 });
+    try std.testing.expectError(error.InexactSourceVersion, coordinate(scratch, &second, event, .{ .workers = 2 }));
+    var buffer: [512]u8 = undefined;
+    const reason = second.pool.errorMessage(io, error.InexactSourceVersion, &buffer);
+    for ([_][]const u8{ path, "exact version", "--workers 1" }) |part| try std.testing.expect(std.mem.indexOf(u8, reason, part) != null);
+    const untagged_result = try coordinate(scratch, &second, event, .{ .workers = 1 });
     try std.testing.expect(same(try get(tagged_result, "agg"), try get(untagged_result, "agg")));
 
     const pool = try get(try get(tagged_result, "worker_totals"), "pool");
@@ -1789,6 +1793,7 @@ const Replay = struct {
         shorter,
         different_sql,
         damage,
+        pin: []const u8,
         edit: struct { field: []const u8, value: []const u8 },
     };
 
@@ -1857,6 +1862,12 @@ const Replay = struct {
             }
             body = try std.json.Stringify.valueAlloc(scratch, msg, .{});
         }
+        if (action == .pin) {
+            const msg = try zpq.engine.fanout.parse(scratch, body);
+            const pins = (try get(msg, "versions")).array.items;
+            try std.testing.expect(pins.len > 0);
+            for (pins) |pin| try std.testing.expectEqualStrings(action.pin, pin.string);
+        }
         const tr = r.backend.transport();
         const answer = try tr.invoke(tr.ctx, scratch, r.seen - 1, body);
         switch (action) {
@@ -1882,7 +1893,19 @@ const Replay = struct {
     }
 };
 
-test "fanout rejects a different preparation, stale shares and damaged replies in either order" {
+test "fanout replay: a different preparation or share with the same first input" {
+    try replayCase(.preparation);
+}
+
+test "fanout replay: an earlier result for the same path after replacement" {
+    try replayCase(.stale);
+}
+
+test "fanout replay: a damaged reply before or after a type disagreement" {
+    try replayCase(.damage);
+}
+
+fn replayCase(case: enum { preparation, stale, damage }) !void {
     var fixture: Fixture = undefined;
     try fixture.start();
     defer fixture.stop();
@@ -1903,7 +1926,27 @@ test "fanout rejects a different preparation, stale shares and damaged replies i
         \\COPY (SELECT 2::INTEGER k FROM range(3000)) TO '{s}' (FORMAT PARQUET);
     , .{ one, two }));
     const agg = "count(*) AS n, sum(k) AS s";
-    const named = try request(s, .{ .inputs = &.{ one, two }, .aggregate = agg });
+    if (case == .damage) {
+        _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 3::BIGINT k) TO '{s}' (FORMAT PARQUET)", .{three}));
+        const more = try request(s, .{ .inputs = &.{ one, three, two }, .aggregate = agg });
+        try std.testing.expectError(error.DamagedGroups, proxy.run(s, more, 3, &.{ .pass, .pass, .damage }));
+        try std.testing.expectError(error.DamagedGroups, proxy.run(s, more, 3, &.{ .damage, .pass, .pass }));
+        return;
+    }
+    if (case == .stale) {
+        const named = try request(s, .{ .inputs = &.{ one, two }, .aggregate = agg });
+        const before = try proxy.run(s, named, 2, &.{ .save, .pass });
+        try std.testing.expectEqual(8000, try numeric(try get(try get(before, "agg"), "s")));
+        _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 2::INTEGER k FROM range(3000)) TO '{s}' (FORMAT PARQUET)", .{one}));
+        try std.testing.expectError(error.OtherShare, proxy.run(s, named, 2, &.{ .replay, .pass }));
+        const after = try proxy.run(s, named, 2, &.{ .pass, .pass });
+        try std.testing.expectEqual(12000, try numeric(try get(try get(after, "agg"), "s")));
+
+        _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 3::BIGINT k) TO '{s}' (FORMAT PARQUET)", .{three}));
+        const mixed = try request(s, .{ .inputs = &.{ one, three }, .aggregate = agg });
+        try std.testing.expectError(error.OtherShare, proxy.run(s, mixed, 2, &.{ .save, .pass, .pass, .replay, .pass }));
+        return;
+    }
     const globbed = try request(s, .{ .inputs = &.{ glob, two }, .aggregate = agg });
     const all_files = try request(s, .{ .inputs = &.{every}, .aggregate = agg });
     const sql = try zpq.engine.fanout.parse(s, try std.json.Stringify.valueAlloc(s, .{
@@ -1913,9 +1956,9 @@ test "fanout rejects a different preparation, stale shares and damaged replies i
     try std.testing.expectError(error.InvalidPreparation, proxy.run(s, sql, 1, &.{.different_sql}));
     try std.testing.expectError(error.OtherShare, proxy.run(s, globbed, 1, &.{ .pass, .shorter }));
     for ([_][2][]const u8{
-        .{ "inputs", "[\"another\"]" },     .{ "split", "\"another\"" },                                 .{ "program", "\"other\"" },
-        .{ "row_group_counts", "[77,88]" }, .{ "read_bytes", "[4,5]" },                                  .{ "versions", "[null,null]" },
-        .{ "schema", "\"AA==\"" },          .{ "others", "[{\"name\":\"extra\",\"schema\":\"AA==\"}]" }, .{ "seal", "\"\"" },
+        .{ "inputs", "[\"another\"]" },     .{ "split", "\"another\"" },                                                    .{ "program", "\"other\"" },
+        .{ "row_group_counts", "[77,88]" }, .{ "read_bytes", "[4,5]" },                                                     .{ "versions", "[null,null]" },
+        .{ "schema", "\"AA==\"" },          .{ "others", "[{\"name\":\"extra\",\"schema\":\"AA==\",\"snapshot\":\"v\"}]" }, .{ "seal", "\"\"" },
         .{ "round", "\"\"" },
     }) |edit| {
         errdefer std.debug.print("modified {s}\n", .{edit[0]});
@@ -1924,17 +1967,76 @@ test "fanout rejects a different preparation, stale shares and damaged replies i
     _ = try proxy.run(s, all_files, 1, &.{ .save, .pass });
     _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 3::BIGINT k) TO '{s}' (FORMAT PARQUET)", .{three}));
     try std.testing.expectError(error.InvalidPreparation, proxy.run(s, all_files, 1, &.{.replay}));
+}
 
-    const before = try proxy.run(s, named, 2, &.{ .save, .pass });
-    try std.testing.expectEqual(8000, try numeric(try get(try get(before, "agg"), "s")));
-    _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT 2::INTEGER k FROM range(3000)) TO '{s}' (FORMAT PARQUET)", .{one}));
-    try std.testing.expectError(error.OtherShare, proxy.run(s, named, 2, &.{ .replay, .pass }));
-    const after = try proxy.run(s, named, 2, &.{ .pass, .pass });
-    try std.testing.expectEqual(12000, try numeric(try get(try get(after, "agg"), "s")));
-
-    const mixed = try request(s, .{ .inputs = &.{ one, three }, .aggregate = agg });
-    try std.testing.expectError(error.OtherShare, proxy.run(s, mixed, 2, &.{ .save, .pass, .pass, .replay, .pass }));
-    const more = try request(s, .{ .inputs = &.{ one, three, three }, .aggregate = agg });
-    try std.testing.expectError(error.DamagedGroups, proxy.run(s, more, 3, &.{ .pass, .pass, .damage }));
-    try std.testing.expectError(error.DamagedGroups, proxy.run(s, more, 3, &.{ .damage, .pass, .pass }));
+test "fanout replay: two shares need an exact version for a common remote path" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const s = arena.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    var files: [4][]const u8 = undefined;
+    for (&files, 0..) |*bytes, i| {
+        const path = try std.fs.path.join(s, &.{ tmp.path, "values.parquet" });
+        _ = try duckdb(s, try std.fmt.allocPrint(
+            s,
+            "COPY (SELECT {d}::{s} AS k FROM range(4096)) TO '{s}' (FORMAT PARQUET, ROW_GROUP_SIZE 2048)",
+            .{ @as(u8, switch (i) {
+                0 => 1,
+                1 => 2,
+                else => 6,
+            }), if (i == 3) "BIGINT" else "INTEGER", path },
+        ));
+        bytes.* = try std.Io.Dir.cwd().readFileAlloc(io, path, s, .limited(1 << 20));
+    }
+    try std.testing.expectEqual(files[0].len, files[1].len);
+    const fact = "s3://test/fact.parquet";
+    const dim = "s3://test/dimension.parquet";
+    const agg = "count(*) AS n, sum(k) AS s";
+    const single = try request(s, .{ .inputs = &.{fact}, .aggregate = agg });
+    const pair = try request(s, .{ .inputs = &.{ fact, dim }, .aggregate = agg });
+    for ([_]@FieldType(fake.FakeS3, "tag_kind"){ .absent, .weak, .strong }) |kind| {
+        var first: fake.FakeS3 = undefined;
+        try first.startVersioned(files[0], if (kind == .strong) files[3] else files[1], "v1", kind);
+        defer first.deinit();
+        var second: fake.FakeS3 = undefined;
+        try second.startVersioned(files[1], files[1], if (kind == .strong) "v2" else "v1", kind);
+        defer second.deinit();
+        var left: Fixture = undefined;
+        try left.startS3(s, &first);
+        defer left.stop();
+        var right: Fixture = undefined;
+        try right.startS3(s, &second);
+        defer right.stop();
+        var client = left.client();
+        const both = [_]zpq.io.invoke.Endpoint{ left.endpoints[0], right.endpoints[0] };
+        client.endpoints = &both;
+        const opts2: zpq.fanout.coordinator.Options = .{ .workers = 2, .concurrency = 1 };
+        try std.testing.expectError(if (kind == .strong) error.SourceChanged else error.InexactSourceVersion, coordinate(s, &client, single, opts2));
+        if (kind != .strong) {
+            const apart = try coordinate(s, &client, pair, opts2);
+            try std.testing.expectEqual(12288, try numeric(try get(try get(apart, "agg"), "s")));
+            const alone = try coordinate(s, &client, single, .{ .workers = 1 });
+            try std.testing.expectEqual(4096, try numeric(try get(try get(alone, "agg"), "s")));
+            continue;
+        }
+        // The first round has INTEGER beside BIGINT. Both files change before the preparation.
+        var replacement: fake.FakeS3 = undefined;
+        try replacement.startVersioned(files[2], files[3], "v2", .strong);
+        defer replacement.deinit();
+        var fresh: Fixture = undefined;
+        try fresh.startS3(s, &replacement);
+        defer fresh.stop();
+        const v1 = left.endpoints[0];
+        const v2 = fresh.endpoints[0];
+        var proxy: Replay = .{ .backend = left.client() };
+        defer proxy.deinit();
+        proxy.backend.endpoints = &.{ v1, v1, v2, v2, v2 };
+        const pin: Replay.Action = .{ .pin = "InYyIg==" }; // base64 of "v2" including the quotes
+        const result = try proxy.run(s, pair, 2, &.{ .pass, .pass, .pass, pin, pin });
+        try std.testing.expectEqual(49152, try numeric(try get(try get(result, "agg"), "s")));
+        try std.testing.expectEqual(2, try numeric(try get(result, "rounds")));
+        proxy.backend.endpoints = &.{ v1, v1, v2, v1, v2 };
+        try std.testing.expectError(error.SourceChanged, proxy.run(s, pair, 2, &.{ .pass, .pass, .pass, pin, pin }));
+    }
 }

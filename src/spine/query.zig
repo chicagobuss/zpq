@@ -835,7 +835,7 @@ pub const Query = struct {
         read_bytes: []const u64,
         versions: []const ?[]const u8,
         others: []const Other,
-        pub const Other = struct { name: []const u8, schema: []const u8 };
+        pub const Other = struct { name: []const u8, schema: []const u8, snapshot: []const u8 };
     };
 
     /// For glob preparation. Learn only the split table, retaining the columns that binding found in use.
@@ -880,7 +880,11 @@ pub const Query = struct {
             if (table.is_split) continue;
             const raw = try read.withoutRows(arena, other) orelse return error.CannotSplit;
             const enc = std.base64.standard.Encoder;
-            try others.append(arena, .{ .name = table.name, .schema = enc.encode(try arena.alloc(u8, enc.calcSize(raw.len)), raw) });
+            try others.append(arena, .{
+                .name = table.name,
+                .schema = enc.encode(try arena.alloc(u8, enc.calcSize(raw.len)), raw),
+                .snapshot = try arena.dupe(u8, &partial.snapshotOf(other)),
+            });
         }
         return .{ .inputs = source.paths, .row_group_counts = counts, .read_bytes = weights, .versions = versions, .others = others.items };
     }

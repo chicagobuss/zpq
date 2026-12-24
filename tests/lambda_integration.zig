@@ -222,6 +222,7 @@ pub const FakeS3 = struct {
     dimension_generation: std.atomic.Value(u32) = .init(0),
     idle_close_ms: i32,
     etag: []const u8 = ETAG,
+    tag_kind: enum { strong, weak, absent } = .strong,
     accept_thread: std.Thread = undefined,
     conn_fds: [MAX_CONNS]posix.fd_t = @splat(-1),
     conn_threads: [MAX_CONNS]?std.Thread = @splat(null),
@@ -237,12 +238,15 @@ pub const FakeS3 = struct {
         return self.startTriple(object, secondary, null, idle_close_ms);
     }
     pub fn startTriple(self: *FakeS3, object: []const u8, secondary: ?[]const u8, tertiary: ?[]const u8, idle_close_ms: i32) !void {
-        return self.startObjects(object, secondary, tertiary, idle_close_ms, ETAG);
+        return self.startObjects(object, secondary, tertiary, idle_close_ms, ETAG, .strong);
     }
     pub fn startTagged(self: *FakeS3, object: []const u8, etag: []const u8) !void {
-        return self.startObjects(object, null, null, 0, etag);
+        return self.startObjects(object, null, null, 0, etag, .strong);
     }
-    fn startObjects(self: *FakeS3, object: []const u8, secondary: ?[]const u8, tertiary: ?[]const u8, idle_close_ms: i32, etag: []const u8) !void {
+    pub fn startVersioned(self: *FakeS3, object: []const u8, secondary: ?[]const u8, etag: []const u8, kind: @FieldType(FakeS3, "tag_kind")) !void {
+        return self.startObjects(object, secondary, null, 0, etag, kind);
+    }
+    fn startObjects(self: *FakeS3, object: []const u8, secondary: ?[]const u8, tertiary: ?[]const u8, idle_close_ms: i32, etag: []const u8, kind: @FieldType(FakeS3, "tag_kind")) !void {
         const listener = try listenLocal(64);
         errdefer sysClose(listener.fd);
         self.* = .{
@@ -253,6 +257,7 @@ pub const FakeS3 = struct {
             .tertiary = tertiary,
             .idle_close_ms = idle_close_ms,
             .etag = etag,
+            .tag_kind = kind,
         };
         self.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{self});
     }
@@ -361,6 +366,12 @@ pub const FakeS3 = struct {
         if (if_none_match) |v| if (std.mem.eql(u8, std.mem.trim(u8, v, "\""), etag)) {
             return writeAllFd(fd, try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 304 Not Modified\r\nETag: \"{s}\"\r\n\r\n", .{etag}));
         };
+        var tag_header: [320]u8 = undefined;
+        const header = switch (self.tag_kind) {
+            .absent => "",
+            .weak => try std.fmt.bufPrint(&tag_header, "ETag: W/\"{s}\"\r\n", .{etag}),
+            .strong => try std.fmt.bufPrint(&tag_header, "ETag: \"{s}\"\r\n", .{etag}),
+        };
         var first: usize = 0;
         var end: usize = obj.len; // exclusive
         if (range) |r| {
@@ -373,11 +384,11 @@ pub const FakeS3 = struct {
                 if (dash + 1 < spec.len) end = @min(obj.len, try std.fmt.parseInt(usize, spec[dash + 1 ..], 10) + 1);
             }
             const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 206 Partial Content\r\nContent-Length: {d}\r\n" ++
-                "Content-Range: bytes {d}-{d}/{d}\r\nETag: \"{s}\"\r\n\r\n", .{ end - first, first, end - 1, total_size, etag });
+                "Content-Range: bytes {d}-{d}/{d}\r\n{s}\r\n", .{ end - first, first, end - 1, total_size, header });
             try writeAllFd(fd, hdr);
         } else {
             const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n" ++
-                "ETag: \"{s}\"\r\n\r\n", .{ obj.len, etag });
+                "{s}\r\n", .{ obj.len, header });
             try writeAllFd(fd, hdr);
         }
         try writeAllFd(fd, obj[first..end]);

@@ -137,6 +137,9 @@ pub const Pool = struct {
     pub fn errorMessage(self: *Pool, io: std.Io, err: anyerror, buffer: []u8) []const u8 {
         self.failure_mutex.lockUncancelable(io);
         defer self.failure_mutex.unlock(io);
+        if (err == error.InexactSourceVersion)
+            return std.fmt.bufPrint(buffer, "InexactSourceVersion: the store gives no strong ETag for '{s}'. " ++
+                "Several workers need an exact version. Use --workers 1.", .{self.changed_input.get()}) catch @errorName(err);
         if ((err == error.InputChanged or err == error.SourceChanged) and self.changed_input.len > 0)
             return std.fmt.bufPrint(buffer, "{s}: '{s}'", .{ @errorName(err), @import("../core/remote_url.zig").stripQuery(self.changed_input.get()) }) catch @errorName(err);
         if (err == error.ExceededMemoryBudget) if (self.coordinator_limit) |bytes| {

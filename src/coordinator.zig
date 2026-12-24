@@ -301,16 +301,21 @@ const Scatter = struct {
         }
         // A failed insertion can leave partially combined totals. Drain the other replies, but
         // never touch that table again and never publish it.
-        if (s.merge_failure) |previous| {
-            if (previous == error.SplitTypesDiffer) try s.merger.check(&share, answer);
-            return;
-        }
-        s.merger.add(&share, answer) catch |err| {
+        if (s.merge_failure) |previous| if (previous != error.SplitTypesDiffer) return;
+        const checking = s.merge_failure != null;
+        const added = if (checking) s.merger.check(&share, answer) else s.merger.add(&share, answer);
+        added catch |err| {
             s.merge_failure = err;
-            if (err == error.SourceChanged and s.msg.split.?.files.len == 1)
-                s.client.pool.changed_input.set(s.msg.split.?.files[0]);
-            return;
+            if (err == error.SplitTypesDiffer) return;
+            if (err == error.SourceChanged or err == error.InexactSourceVersion) {
+                if (s.merger.changed.len != 0)
+                    s.client.pool.changed_input = s.merger.changed
+                else if (s.msg.split.?.files.len == 1)
+                    s.client.pool.changed_input.set(s.msg.split.?.files[0]);
+            }
+            return err;
         };
+        if (checking) return;
         try s.totals.add(counters);
         s.stats[index] = .{
             .engine = if (route.nameForTests(.spine) != null) counters.engine else null,
@@ -471,6 +476,7 @@ fn round(
     };
     var versions: ?[]const ?[]const u8 = null;
     var prepared: ?[]const spine.MemoryFile = null;
+    var replicas: ?[]const spine.Query.SplitFiles.Other = null;
     const parts = if (prepare) parts: {
         var prep = msg;
         prep.operation = .prepare_partial;
@@ -511,6 +517,7 @@ fn round(
             .bytes = try decode(tmp, other.schema),
         };
         prepared = catalog;
+        replicas = files.others;
         msg.versions = files.versions;
         const pins = try tmp.alloc(?[]const u8, n);
         const weights = try tmp.dupe(u64, files.read_bytes);
@@ -561,7 +568,10 @@ fn round(
         s.merger.deinit();
         g.deinit();
     };
-    if (prepared) |catalog| try s.bind(.{ .files = catalog, .at = 0 });
+    if (prepared) |catalog| {
+        try s.bind(.{ .files = catalog, .at = 0 });
+        s.merger.prepared = replicas;
+    }
     s.started = clock.monoNs();
     try s.collect(opts.concurrency);
     const merged = clock.monoNs();

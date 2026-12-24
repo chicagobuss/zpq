@@ -60,6 +60,14 @@ pub fn describeMany(
     };
 }
 
+/// A repeated object needs one strong validator. Local files use their file system stamp.
+pub fn exactVersion(path: []const u8, version: []const u8) bool {
+    if (version.len == 0) return false;
+    if (comptime !has_host) return true;
+    const store = @import("read/object.zig");
+    return !store.isRemote(path) or store.isExact(version);
+}
+
 pub const Use = @import("read/describe.zig").Use;
 pub const Piece = @import("read/describe.zig").Piece;
 pub const describeMemory = @import("read/describe.zig").describeMemory;

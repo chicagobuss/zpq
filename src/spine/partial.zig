@@ -290,6 +290,16 @@ pub fn sealOf(question: Question, paths: []const []const u8, options: ReadOption
     return h.finalResult();
 }
 
+/// Keep even a large replica's prepared file list in a fixed amount of space.
+pub fn snapshotOf(source: c.Source) [64]u8 {
+    var h: Hash = .init(.{});
+    for (source.paths, 0..) |path, i| {
+        mix(&h, path);
+        mix(&h, if (source.versions.len > 0) source.versions[i] else @as([]const u8, ""));
+    }
+    return std.fmt.bytesToHex(h.finalResult(), .lower);
+}
+
 const Hash = std.crypto.hash.sha2.Sha256;
 
 /// Each value with its length or its case before it, so that two that differ never come to the same bytes.
@@ -588,7 +598,10 @@ pub const Merger = struct {
     merged: sent.Merged,
     /// By share: whether it is in.
     came: []bool = &.{},
-    /// What the first answer said of the tables, and by path which version of the split table's files somebody has read.
+    /// File lists of replicas at preparation, borrowed for the round.
+    prepared: ?[]const Query.SplitFiles.Other = null,
+    changed: @import("../core/diag.zig").Text = .{},
+    /// Every occurrence of a path, including one used by both the split table and a replica.
     tables: []const Opened.Table = &.{},
     versions: std.StringHashMapUnmanaged([]const u8) = .empty,
 
@@ -621,7 +634,7 @@ pub const Merger = struct {
         }
         if (m.came.len != share.of or share.index >= share.of or m.came[share.index]) return error.OtherShare;
         m.came[share.index] = true;
-        try m.sameTables(opened.tables);
+        try m.sameTables(opened.tables, share.of);
         return opened;
     }
 
@@ -649,7 +662,7 @@ pub const Merger = struct {
         }
     }
 
-    fn sameTables(m: *Merger, tables: []const Opened.Table) !void {
+    fn sameTables(m: *Merger, tables: []const Opened.Table, width: u32) !void {
         const a = m.arena.allocator();
         if (m.tables.len == 0) {
             const own = try a.dupe(Opened.Table, tables);
@@ -662,6 +675,18 @@ pub const Merger = struct {
                 };
                 table.files = files;
             }
+            if (m.prepared) |others| {
+                var at: usize = 0;
+                for (own) |table| {
+                    if (table.is_split) continue;
+                    if (at >= others.len or !std.mem.eql(u8, others[at].name, table.name)) return error.OtherQuery;
+                    var h: Hash = .init(.{});
+                    for (table.files) |file| for (file) |value| mix(&h, value);
+                    if (!std.mem.eql(u8, others[at].snapshot, &std.fmt.bytesToHex(h.finalResult(), .lower))) return error.SourceChanged;
+                    at += 1;
+                }
+                if (at != others.len) return error.OtherQuery;
+            }
             m.tables = own;
         }
         if (m.tables.len != tables.len) return error.OtherQuery;
@@ -673,15 +698,20 @@ pub const Merger = struct {
                 for (first.files, table.files) |mine, theirs| for (mine, theirs) |x, y| {
                     if (!std.mem.eql(u8, x, y)) return error.SourceChanged;
                 };
-                continue;
             }
             for (table.files) |file| {
-                const known = try m.versions.getOrPut(a, file[0]);
-                if (known.found_existing) {
-                    if (!std.mem.eql(u8, known.value_ptr.*, file[1])) return error.SourceChanged;
+                const path, const version = file;
+                if (m.versions.get(path)) |known| {
+                    if (!std.mem.eql(u8, known, version)) {
+                        m.changed.set(remote_url.stripQuery(path));
+                        return error.SourceChanged;
+                    }
+                    if (width > 1 and !read.exactVersion(path, version)) {
+                        m.changed.set(remote_url.stripQuery(path));
+                        return error.InexactSourceVersion;
+                    }
                 } else {
-                    known.key_ptr.* = try a.dupe(u8, file[0]);
-                    known.value_ptr.* = try a.dupe(u8, file[1]);
+                    try m.versions.put(a, try a.dupe(u8, path), try a.dupe(u8, version));
                 }
             }
         }

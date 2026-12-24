@@ -1,7 +1,6 @@
 //! Arrow: rows as batches of columns, for libzpq's streams and for `--format arrow`.
 //!
-//! A batch is one piece of memory in which the buffers of its columns lie one after the other, each as Arrow defines
-//! it. So a file takes it as it is, and a stream copies a column at a time.
+//! A batch has the buffers of its columns as Arrow defines them, so a file or a stream takes them as they are.
 const std = @import("std");
 const C = @import("../contract.zig");
 const frames = @import("frames.zig");
@@ -19,24 +18,16 @@ pub const batch_bytes = 1 << 20;
 pub const Batch = struct {
     rows: usize,
     columns: []const Part,
-    body: []align(alignment) const u8,
 
+    /// What Arrow recommends that a buffer begins at a multiple of, wherever it is copied to.
     pub const alignment = 64;
     pub const Part = struct {
         nulls: usize,
-        /// Where its buffers lie in the body: which rows have a value (empty if all do), the values, and for texts the
-        /// bytes, with where each one ends as the values.
-        buffers: [3]Span,
+        /// Which rows have a value (empty if all do), the values, and for texts the bytes, with where each one ends as the
+        /// values.
+        buffers: [3][]const u8,
         /// Two, or three for texts.
         count: usize,
-    };
-    pub const Span = struct {
-        at: usize = 0,
-        len: usize = 0,
-
-        pub fn of(span: Span, body: []align(alignment) const u8) []const u8 {
-            return body[span.at..][0..span.len];
-        }
     };
 };
 
@@ -179,12 +170,8 @@ pub const Rows = struct {
     rows: usize = 0,
     /// The bits that say when a batch ends (`batch_bytes`).
     weight: u64 = 0,
-    /// The bytes of a batch with these rows.
-    size: usize = 0,
     columns: []Column = &.{},
     parts: []Batch.Part = &.{},
-    /// Always has room for the batch, so that lending it can't fail.
-    body: Aligned(Batch.alignment) = .empty,
     batch: Batch = undefined,
 
     pub const name = "arrow";
@@ -197,21 +184,23 @@ pub const Rows = struct {
     const Column = struct {
         /// Which rows have a value. No bits at all as long as every one does.
         there: Bits = .{},
-        values: Aligned(16) = .empty,
+        /// For a text where it ends, after a 0 for where the first begins.
+        values: std.array_list.Aligned(u8, .of(i128)) = .empty,
         /// The values, if those are bits.
         bits: Bits = .{},
         texts: std.ArrayList(u8) = .empty,
 
-        fn lengths(own: Column, cell: Cell, rows: usize) [3]usize {
-            return .{
-                if (own.there.words.items.len > 0) bytesFor(rows) else 0,
-                switch (cell) {
-                    .bit => bytesFor(rows),
-                    .text => (rows + 1) * cell.width(),
-                    else => rows * cell.width(),
-                },
-                own.texts.items.len,
-            };
+        fn more(own: *Column, comptime T: type, a: Allocator, n: usize) ![]T {
+            const at = own.values.items.len;
+            try own.values.resize(a, at + n * @sizeOf(T));
+            return @alignCast(std.mem.bytesAsSlice(T, own.values.items[at..]));
+        }
+
+        fn moreEnds(own: *Column, a: Allocator, n: usize) ![]i32 {
+            if (own.values.items.len > 0) return own.more(i32, a, n);
+            const all = try own.more(i32, a, 1 + n);
+            all[0] = 0;
+            return all[1..];
         }
     };
 
@@ -233,14 +222,11 @@ pub const Rows = struct {
         }
         a.free(r.columns);
         a.free(r.parts);
-        r.body.deinit(a);
     }
 
     pub fn clear(r: *Rows) void {
         r.rows = 0;
         r.weight = 0;
-        r.size = 0;
-        r.body.clearRetainingCapacity();
         for (r.columns) |*own| {
             own.there.words.clearRetainingCapacity();
             own.values.clearRetainingCapacity();
@@ -281,7 +267,7 @@ pub const Rows = struct {
         for (r.columns, fields, 0..) |*own, field, i|
             r.takeColumn(own, r.of.in(tile, i), field.meaning, .of(field.meaning), lanes) catch |err|
                 return if (err == error.OutOfMemory) err else blame(diag, field, err);
-        try r.count(lanes.len);
+        r.rows += lanes.len;
         r.weight += weight;
         return end;
     }
@@ -301,7 +287,7 @@ pub const Rows = struct {
             weight += each + 8 * texts;
             if (weight >= full) break k;
         } else lanes.len;
-        if (r.size + weight / 8 > most_text) for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
+        if ((r.weight + weight) / 8 > most_text) for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
             n = @min(n, try textsThatFit(r.of.in(tile, i), lanes[0..n], most_text - own.texts.items.len));
             if (n == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
         };
@@ -338,7 +324,7 @@ pub const Rows = struct {
         }
         // Only its text can be so long that it doesn't fit: those before it are fewer than `batch_bytes`.
         if (r.columns.len > 0) for (r.columns, r.of.fields, batch.columns) |own, field, part| if (Cell.of(field.meaning) == .text) {
-            const ends = endsOf(batch, part)[from..];
+            const ends = endsOf(part)[from..];
             if (own.texts.items.len + @as(usize, @intCast(ends[rows] - ends[0])) > most_text) {
                 rows -= 1;
                 break;
@@ -347,11 +333,12 @@ pub const Rows = struct {
         return .{ .from = from, .rows = rows, .weight = r.weigh(batch, .{ from, rows }, each) };
     }
 
+    /// `each`: what a row weighs without the bytes of its texts.
     fn weigh(r: *const Rows, batch: Batch, some: struct { usize, usize }, each: u64) u64 {
         const from, const rows = some;
         var weight = each * rows;
         for (r.of.fields, batch.columns) |field, part| if (Cell.of(field.meaning) == .text) {
-            const ends = endsOf(batch, part)[from..];
+            const ends = endsOf(part)[from..];
             weight += 8 * @as(u64, @intCast(ends[rows] - ends[0]));
         };
         return weight;
@@ -364,37 +351,35 @@ pub const Rows = struct {
         errdefer r.cut();
         for (r.columns, r.of.fields, batch.columns) |*own, field, part| {
             const there, const values, const texts = part.buffers;
-            const nulls = there.len > 0 and !allSet(wordsOf(batch, there), some.from, some.rows);
+            const nulls = there.len > 0 and !allSet(wordsOf(there), some.from, some.rows);
             if (nulls or own.there.words.items.len > 0) {
                 if (own.there.words.items.len == 0) try own.there.ones(a, r.rows);
-                try own.there.append(a, r.rows, if (nulls) wordsOf(batch, there) else null, some.from, some.rows);
+                try own.there.append(a, r.rows, if (nulls) wordsOf(there) else null, some.from, some.rows);
             }
             const cell: Cell = .of(field.meaning);
             switch (cell) {
-                .bit => try own.bits.append(a, r.rows, wordsOf(batch, values), some.from, some.rows),
+                .bit => try own.bits.append(a, r.rows, wordsOf(values), some.from, some.rows),
                 .text => {
-                    const ends = endsOf(batch, part)[some.from..][0 .. some.rows + 1];
+                    const ends = endsOf(part)[some.from..][0 .. some.rows + 1];
                     const before = @as(i32, @intCast(own.texts.items.len)) - ends[0];
-                    for (try own.values.more(i32, a, some.rows), ends[1..]) |*to, end| to.* = before + end;
-                    try own.texts.appendSlice(a, texts.of(batch.body)[@intCast(ends[0])..@intCast(ends[some.rows])]);
+                    for (try own.moreEnds(a, some.rows), ends[1..]) |*to, end| to.* = before + end;
+                    try own.texts.appendSlice(a, texts[@intCast(ends[0])..@intCast(ends[some.rows])]);
                 },
-                else => try own.values.list.appendSlice(a, values.of(batch.body)[some.from * cell.width() ..][0 .. some.rows * cell.width()]),
+                else => try own.values.appendSlice(a, values[some.from * cell.width() ..][0 .. some.rows * cell.width()]),
             }
         }
-        try r.count(some.rows);
+        r.rows += some.rows;
         r.weight += some.weight;
     }
 
-    /// Bits of a batch. It is filled up with zeros after them.
-    fn wordsOf(batch: Batch, span: Batch.Span) []const u64 {
-        const bytes = batch.body[span.at..][0..std.mem.alignForward(usize, span.len, 8)];
-        return @alignCast(std.mem.bytesAsSlice(u64, bytes));
+    /// The words that bits of a batch lie in, with zeros after them.
+    fn wordsOf(bits: []const u8) []const u64 {
+        return @alignCast(std.mem.bytesAsSlice(u64, bits.ptr[0..std.mem.alignForward(usize, bits.len, 8)]));
     }
 
     /// Where the texts of a column begin, and after the last one where it ends.
-    fn endsOf(batch: Batch, part: Batch.Part) []const i32 {
-        const bytes: []align(4) const u8 = @alignCast(part.buffers[1].of(batch.body));
-        return std.mem.bytesAsSlice(i32, bytes);
+    fn endsOf(part: Batch.Part) []const i32 {
+        return @alignCast(std.mem.bytesAsSlice(i32, part.buffers[1]));
     }
 
     fn begin(r: *Rows) !void {
@@ -405,17 +390,6 @@ pub const Rows = struct {
         r.columns = try r.allocator.alloc(Column, n);
         @memset(r.columns, .{});
         r.parts = parts;
-    }
-
-    /// Every column has so many more rows now.
-    fn count(r: *Rows, more: usize) !void {
-        var size: usize = 0;
-        for (r.columns, r.of.fields) |own, field| for (own.lengths(.of(field.meaning), r.rows + more)) |len| {
-            size += std.mem.alignForward(usize, len, Batch.alignment);
-        };
-        try r.body.list.ensureTotalCapacityPrecise(r.allocator, size);
-        r.rows += more;
-        r.size = size;
     }
 
     fn blame(diag: ?*Diag, field: C.Field, err: anytype) @TypeOf(err) {
@@ -449,7 +423,7 @@ pub const Rows = struct {
                 try own.bits.append(a, r.rows, &words, 0, lanes.len);
             },
             .text => {
-                const ends = try own.values.more(i32, a, lanes.len);
+                const ends = try own.moreEnds(a, lanes.len);
                 // If they are more than all that is there, they get no more than they need.
                 var bytes: usize = 0;
                 for (lanes) |lane| bytes += if (C.isSet(column.valid, lane)) (try valueAt(.bytes, column, lane)).len else 0;
@@ -465,7 +439,7 @@ pub const Rows = struct {
             },
             inline else => |known| {
                 const To = known.Type();
-                const out = try own.values.more(To, a, lanes.len);
+                const out = try own.more(To, a, lanes.len);
                 if (meaning == .null_only) return @memset(out, 0);
                 if (known == .i128 and holdsBytes(column)) return sums(out, column, lanes);
                 const all_fit = switch (column.data) {
@@ -486,8 +460,8 @@ pub const Rows = struct {
         }
     }
 
-    /// Without what some columns have beyond the rows that all of them have. Then every column is as it was, which `size`
-    /// relies on: one in which only rows that are gone had no value says nothing any more about who has one.
+    /// Without what some columns have beyond the rows that all of them have. Then every column is as it was: one in which
+    /// only rows that are gone had no value says nothing any more about who has one.
     fn cut(r: *Rows) void {
         for (r.columns, r.of.fields) |*own, field| {
             const cell: Cell = .of(field.meaning);
@@ -495,89 +469,49 @@ pub const Rows = struct {
             if (own.there.zeros(r.rows) == 0) own.there.words.clearRetainingCapacity();
             own.bits.cut(r.rows);
             if (cell == .bit) continue;
-            own.values.list.shrinkRetainingCapacity(@min(own.values.list.items.len, r.rows * cell.width()));
+            const values = if (cell == .text and r.rows > 0) r.rows + 1 else r.rows;
+            own.values.shrinkRetainingCapacity(@min(own.values.items.len, values * cell.width()));
             if (cell != .text) continue;
-            const ends = std.mem.bytesAsSlice(i32, own.values.list.items);
+            const ends = std.mem.bytesAsSlice(i32, own.values.items);
             own.texts.shrinkRetainingCapacity(if (ends.len > 0) @intCast(ends[ends.len - 1]) else 0);
         }
     }
 
     pub fn frame(r: *Rows) C.Frame {
         r.batch = r.lend();
-        return .{ .rows = r.rows, .format = name, .metadata = &r.batch, .bytes = r.batch.body, .retain = retain };
+        return .{ .rows = r.rows, .format = name, .metadata = &r.batch, .retain = retain };
     }
 
+    /// There have to be some.
     pub fn lend(r: *Rows) Batch {
-        r.body.list.items.len = r.size;
-        const body = r.body.list.items;
-        var end: usize = 0;
-        for (r.columns, r.of.fields, r.parts) |*own, field, *part| {
+        for (r.columns, r.of.fields, r.parts) |own, field, *part| {
             const cell: Cell = .of(field.meaning);
-            const zero: i32 = 0;
-            const from: [3][2][]const u8 = .{
-                .{ "", std.mem.sliceAsBytes(own.there.words.items) },
-                switch (cell) {
-                    .bit => .{ "", std.mem.sliceAsBytes(own.bits.words.items) },
-                    .text => .{ std.mem.asBytes(&zero), own.values.list.items },
-                    else => .{ "", own.values.list.items },
-                },
-                .{ "", own.texts.items },
-            };
-            part.* = .{ .nulls = own.there.zeros(r.rows), .buffers = undefined, .count = if (cell == .text) 3 else 2 };
-            for (own.lengths(cell, r.rows), from, &part.buffers) |len, bytes, *span| {
-                span.* = .{ .at = end, .len = len };
-                const to = body[end..][0..len];
-                @memcpy(to[0..bytes[0].len], bytes[0]);
-                @memcpy(to[bytes[0].len..], bytes[1][0 .. len - bytes[0].len]);
-                end = std.mem.alignForward(usize, end + len, Batch.alignment);
-                @memset(body[span.at + len .. end], 0);
-            }
+            const there = std.mem.sliceAsBytes(own.there.words.items);
+            part.* = .{ .nulls = own.there.zeros(r.rows), .count = if (cell == .text) 3 else 2, .buffers = .{
+                if (there.len > 0) there[0..bytesFor(r.rows)] else "",
+                if (cell == .bit) std.mem.sliceAsBytes(own.bits.words.items)[0..bytesFor(r.rows)] else own.values.items,
+                own.texts.items,
+            } };
         }
-        std.debug.assert(end == r.size);
-        return .{ .rows = r.rows, .columns = r.parts, .body = body };
+        return .{ .rows = r.rows, .columns = r.parts };
     }
 };
 
 fn retain(frame: C.Frame, a: Allocator) !C.Frame {
     const batch: *const Batch = @ptrCast(@alignCast(frame.metadata.?));
-    const own = try a.create(Batch);
-    own.* = .{
-        .rows = batch.rows,
-        .columns = try a.dupe(Batch.Part, batch.columns),
-        .body = blk: {
-            const body = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), batch.body.len);
-            @memcpy(body, batch.body);
-            break :blk body;
-        },
+    const columns = try a.dupe(Batch.Part, batch.columns);
+    for (columns) |*part| for (&part.buffers) |*buffer| {
+        // Bits are read in words, and what is after the last one is 0 there.
+        const own = try a.alignedAlloc(u8, .of(i128), std.mem.alignForward(usize, buffer.len, 8));
+        @memcpy(own[0..buffer.len], buffer.*);
+        @memset(own[buffer.len..], 0);
+        buffer.* = own[0..buffer.len];
     };
+    const own = try a.create(Batch);
+    own.* = .{ .rows = batch.rows, .columns = columns };
     var kept = frame;
     kept.metadata = own;
-    kept.bytes = own.body;
     return kept;
-}
-
-/// Bytes that values of up to `alignment` bytes can lie in.
-fn Aligned(comptime alignment: usize) type {
-    return struct {
-        list: std.array_list.Aligned(u8, .fromByteUnits(alignment)),
-
-        const Self = @This();
-        const empty: Self = .{ .list = .empty };
-
-        fn more(s: *Self, comptime T: type, a: Allocator, n: usize) ![]T {
-            const at = s.list.items.len;
-            try s.list.resize(a, at + n * @sizeOf(T));
-            return @alignCast(std.mem.bytesAsSlice(T, s.list.items[at..]));
-        }
-
-        fn clearRetainingCapacity(s: *Self) void {
-            s.list.clearRetainingCapacity();
-        }
-
-        fn deinit(s: *Self, a: Allocator) void {
-            s.list.deinit(a);
-        }
-    };
 }
 
 /// One bit for each row, the first in the lowest. What comes after the last row is 0.

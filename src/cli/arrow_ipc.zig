@@ -265,7 +265,6 @@ pub const Stream = struct {
             try s.writer.writeAll(zeros[0 .. std.mem.alignForward(usize, buf.len, 8) - buf.len]);
         }
     }
-    /// A batch of the new engine lies in its body as the stream wants it.
     fn lent(ptr: *anyopaque, got: zpq.spine.arrow.Batch) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
         const began = if (s.timed) zpq.clock.monoNs() else 0;
@@ -276,16 +275,39 @@ pub const Stream = struct {
         const a = arena.allocator();
         const nulls = try a.alloc(usize, got.columns.len);
         var spans: std.ArrayList(Span) = .empty;
+        var end: usize = 0;
         for (got.columns, nulls) |part, *null_count| {
             null_count.* = part.nulls;
-            for (part.buffers[0..part.count]) |span| try spans.append(a, .{ .at = span.at, .len = span.len });
+            for (part.buffers[0..part.count]) |bytes| {
+                try spans.append(a, .{ .at = end, .len = bytes.len });
+                end += padded(bytes);
+            }
         }
-        try s.recordHeader(a, got.rows, nulls, spans.items, got.body.len);
-        try s.writer.writeAll(got.body);
+        // Short buffers go out together, or a wide answer would need a call to the system for each of them.
+        const some = try a.alloc(u8, @min(end, 64 << 10));
+        try s.recordHeader(a, got.rows, nulls, spans.items, end);
+        var filled: usize = 0;
+        for (got.columns) |part| for (part.buffers[0..part.count]) |bytes| {
+            if (filled + padded(bytes) > some.len) {
+                try s.writer.writeAll(some[0..filled]);
+                filled = 0;
+            }
+            const long = padded(bytes) > some.len;
+            if (long) try s.writer.writeAll(bytes) else @memcpy(some[filled..][0..bytes.len], bytes);
+            if (!long) filled += bytes.len;
+            const zeros = padded(bytes) - bytes.len;
+            @memset(some[filled..][0..zeros], 0);
+            filled += zeros;
+        };
+        try s.writer.writeAll(some[0..filled]);
         s.rows += got.rows;
     }
     /// Where a buffer lies in the body of a record batch.
     const Span = struct { at: usize, len: usize };
+
+    fn padded(bytes: []const u8) usize {
+        return std.mem.alignForward(usize, bytes.len, zpq.spine.arrow.Batch.alignment);
+    }
 
     /// What comes before a body of so many bytes.
     fn recordHeader(s: *Stream, a: Allocator, rows: usize, nulls: []const usize, spans: []const Span, body: usize) !void {

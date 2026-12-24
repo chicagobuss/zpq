@@ -28,7 +28,7 @@ const List = struct {
     fn schema(_: *anyopaque, _: c.Schema) anyerror!void {}
     fn batch(ctx: *anyopaque, got: arrow.Batch) anyerror!void {
         const l: *List = @ptrCast(@alignCast(ctx));
-        const values: []align(8) const u8 = @alignCast(got.columns[0].buffers[1].of(got.body));
+        const values: []align(8) const u8 = @alignCast(got.columns[0].buffers[1]);
         try l.rows.appendSlice(std.testing.allocator, std.mem.bytesAsSlice(i64, values));
     }
 };
@@ -98,38 +98,31 @@ const Compared = struct {
         const s: *Compared = @ptrCast(@alignCast(ctx));
         try t.expect(s.begun);
         try t.expect(got.rows > 0 and got.rows <= arrow.batch_rows and s.rows + got.rows <= s.want.len);
-        var end: usize = 0;
         for (s.schema, s.want.columns, got.columns) |field, want, part| {
             errdefer std.debug.print("column {s}\n", .{field.name});
-            for (part.buffers) |span| {
-                try t.expectEqual(end, span.at);
-                end = std.mem.alignForward(usize, end + span.len, Batch.alignment);
-                for (got.body[span.at + span.len .. end]) |padding| try t.expectEqual(0, padding);
-            }
-            const there = part.buffers[0].of(got.body);
+            const there = part.buffers[0];
             var nulls: usize = 0;
             for (0..got.rows) |row| {
                 errdefer std.debug.print("row {d}\n", .{row});
                 const has = there.len == 0 or there[row / 8] >> @intCast(row % 8) & 1 != 0;
                 nulls += @intFromBool(!has);
                 try t.expectEqual(field.meaning != .null_only and c.isSet(want.valid, s.rows + row), has);
-                try same(field.meaning, want, s.rows + row, has, part, got.body, row);
+                try same(field.meaning, want, s.rows + row, has, part, row);
             }
             try t.expectEqual(nulls, part.nulls);
             try t.expectEqual(nulls > 0, there.len > 0);
         }
-        try t.expectEqual(end, got.body.len);
         s.rows += got.rows;
         s.batches += 1;
     }
 
-    fn same(meaning: c.Meaning, want: c.Column, from: usize, has: bool, part: Batch.Part, body: []align(Batch.alignment) const u8, row: usize) !void {
-        const values = part.buffers[1].of(body);
+    fn same(meaning: c.Meaning, want: c.Column, from: usize, has: bool, part: Batch.Part, row: usize) !void {
+        const values = part.buffers[1];
         switch (Cell.of(meaning)) {
             .bit => try t.expectEqual(has and want.data.boolean[from], values[row / 8] >> @intCast(row % 8) & 1 != 0),
             .text => {
                 const ends = std.mem.bytesAsSlice(i32, @as([]align(4) const u8, @alignCast(values)));
-                const text = part.buffers[2].of(body)[@intCast(ends[row])..@intCast(ends[row + 1])];
+                const text = part.buffers[2][@intCast(ends[row])..@intCast(ends[row + 1])];
                 try t.expectEqualStrings(if (has) want.data.bytes[from] else "", text);
             },
             inline else => |cell| {
@@ -267,10 +260,10 @@ test "arrow: a tile that is refused leaves the rows before it as they were" {
     var rows: arrow.Rows = .init(t.allocator, .all(&schema));
     defer rows.deinit();
     try t.expectEqual(.end, rows.fill(good, 0, arrow.batch_bytes).why);
-    const size = rows.size;
+    const weight = rows.weight;
     try t.expectEqual(.refused, rows.fill(bad, 0, arrow.batch_bytes).why);
     try t.expectEqual(2, rows.rows);
-    try t.expectEqual(size, rows.size);
+    try t.expectEqual(weight, rows.weight);
     var compared: Compared = .{ .schema = &schema, .want = good, .begun = true };
     try Compared.batch(&compared, rows.lend());
     // They can take more, which says for the first time who has no value.
@@ -316,7 +309,18 @@ fn inPieces(a: Allocator, sink: c.Sink, tile: c.Tile, each: []const usize) !void
         piece.keep = keep;
         rows.clear();
         if (rows.fill(piece, 0, 64 * arrow.batch_bytes).why != .end) return error.OutOfMemory;
-        try sink.write(sink.ctx, .{ .frame = rows.frame() });
+        // One in two had to wait, and the worker went on.
+        var own: std.heap.ArenaAllocator = .init(a);
+        defer own.deinit();
+        const waits = i % 2 == 1;
+        const frame = if (waits) try rows.frame().retain(rows.frame(), own.allocator()) else rows.frame();
+        if (waits) for (rows.columns) |*column| {
+            @memset(column.values.items, 0xaa);
+            @memset(column.texts.items, 0xaa);
+            @memset(column.there.words.items, 0);
+            @memset(column.bits.words.items, 0);
+        };
+        try sink.write(sink.ctx, .{ .frame = frame });
         from = to;
     }
 }
@@ -332,9 +336,11 @@ const Written = struct {
     fn schema(_: *anyopaque, _: c.Schema) anyerror!void {}
     fn batch(ctx: *anyopaque, got: Batch) anyerror!void {
         const s: *Written = @ptrCast(@alignCast(ctx));
-        try s.bytes.print(t.allocator, "{d} rows in {d} bytes", .{ got.rows, got.body.len });
-        for (got.columns) |part| try s.bytes.print(t.allocator, ", {d} {any}", .{ part.nulls, part.buffers });
-        try s.bytes.appendSlice(t.allocator, got.body);
+        try s.bytes.print(t.allocator, "{d} rows", .{got.rows});
+        for (got.columns) |part| for (part.buffers) |bytes| {
+            try s.bytes.print(t.allocator, ", {d} NULL, {d} bytes: ", .{ part.nulls, bytes.len });
+            try s.bytes.appendSlice(t.allocator, bytes);
+        };
         s.batches += 1;
     }
 };
@@ -402,14 +408,8 @@ test "arrow: a text that would end too far into the texts of a batch begins the 
         .{ .ends = &.{ -5, 0, 7, longest - 4, longest - 4 }, .rows = 2 },
         .{ .ends = &.{ -5, 0, 7, longest - 3, longest - 3 }, .rows = 1 },
     }) |case| {
-        var ends: [5]i32 align(Batch.alignment) = undefined;
-        @memcpy(ends[0..case.ends.len], case.ends);
-        const buffers: [3]Batch.Span = .{ .{}, .{ .len = 4 * case.ends.len }, .{} };
-        const batch: Batch = .{
-            .rows = case.ends.len - 1,
-            .columns = &.{.{ .nulls = 0, .buffers = buffers, .count = 3 }},
-            .body = std.mem.asBytes(&ends),
-        };
+        const buffers: [3][]const u8 = .{ "", std.mem.sliceAsBytes(case.ends), "" };
+        const batch: Batch = .{ .rows = case.ends.len - 1, .columns = &.{.{ .nulls = 0, .buffers = buffers, .count = 3 }} };
         try t.expectEqual(case.rows, rows.piece(batch, @intFromBool(case.ends[0] < 0)).rows);
     }
 }
@@ -464,7 +464,9 @@ const Counted = struct {
     fn batch(ctx: *anyopaque, got: Batch) anyerror!void {
         const s: *Counted = @ptrCast(@alignCast(ctx));
         s.rows += got.rows;
-        s.bytes += got.body.len;
+        for (got.columns) |part| for (part.buffers) |bytes| {
+            s.bytes += bytes.len;
+        };
         s.batches += 1;
     }
 };
@@ -478,8 +480,9 @@ test "arrow: a long text that a dictionary repeats is counted before it is copie
     const codes: [1024]u32 = @splat(0);
     const tile: c.Tile = .{ .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .bytes = &.{long} }, .codes = &codes } } }}, .len = codes.len };
     const limit = 40 << 20;
-    // What a batch is meant to have and one text more, once as columns, once as a body, and the old one of either while it grows.
-    const bound = 4 * (arrow.batch_bytes + long.len) + 4 * (limit / frames.small_part + long.len);
+    // What a batch is meant to have and one text more, half as much again for what comes next, and the old one while it
+    // grows. And the same for what the workers have together.
+    const bound = 5 * (arrow.batch_bytes + limit / frames.small_part + 2 * long.len) / 2;
     for ([_]bool{ false, true }) |fixed| for ([_]usize{ 0, 1, 4 }) |workers| {
         var budget: ledger.SharedBudget = .{ .limit = limit };
         var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };

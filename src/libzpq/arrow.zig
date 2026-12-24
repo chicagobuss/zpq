@@ -309,15 +309,15 @@ pub fn copyOf(batch: Batch, charge: *Charge) !Array {
     for (batch.columns) |part| {
         const child, const a = try addColumn(&out);
         const buffers = try a.alloc(?*const anyopaque, part.count);
-        for (buffers, part.buffers[0..part.count], 0..) |*to, span, i| {
+        for (buffers, part.buffers[0..part.count], 0..) |*to, from, i| {
             // Without its first buffer a column has a value in every row. The others are there even if they are empty.
-            if (i == 0 and span.len == 0) {
+            if (i == 0 and from.len == 0) {
                 to.* = null;
                 continue;
             }
-            try charge.add(span.len);
-            const bytes = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), span.len);
-            @memcpy(bytes, span.of(batch.body));
+            try charge.add(from.len);
+            const bytes = try a.alignedAlloc(u8, .fromByteUnits(Batch.alignment), from.len);
+            @memcpy(bytes, from);
             to.* = bytes.ptr;
         }
         child.null_count = @intCast(part.nulls);

@@ -481,7 +481,9 @@ test "join: all orders of three WHERE conditions give the same answer, including
     );
 }
 
+/// `shapes.rowsBy` speaks of this run alone afterwards.
 fn runJoinJsonl(sql: []const u8) ![]u8 {
+    shapes.forget();
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, .{ .workers = 1, .all_workers = true }, null, null);
     defer q.deinit();
@@ -547,4 +549,43 @@ test "join order: a text key that is codes then plain texts, on both sides" {
         \\{"v":20015}
         \\
     , got_plains);
+}
+
+test "join: all that is asked of a joined column has the same answer by codes and row by row" {
+    // A key made of two columns has no codes, so with such a one each row is looked up. Two of the 22 suppliers of the
+    // lines aren't there.
+    const slowly = " + l.l_orderkey * 0";
+    const lines = "'src/engine/rebuild/testdata/seven/lineitem.parquet' l";
+    const suppliers = "'src/engine/rebuild/testdata/seven/supplier.parquet'";
+    const nations = "'src/engine/rebuild/testdata/seven/nation.parquet'";
+    const by_all = " JOIN " ++ suppliers ++ " s ON l.l_suppkey{s} = s.s_suppkey";
+    const by_some = " JOIN (SELECT * FROM " ++ suppliers ++ " WHERE s_suppkey BETWEEN 4 AND 9) s ON l.l_suppkey{s} = s.s_suppkey";
+    const by_missing = " LEFT JOIN (SELECT s_suppkey, CASE WHEN s_suppkey % 3 = 0 THEN NULL ELSE s_name END AS s_name, s_nationkey FROM " ++
+        suppliers ++ " WHERE s_suppkey > 4) s ON l.l_suppkey{s} = s.s_suppkey";
+    inline for (.{ by_all, by_some, by_missing }) |joined| inline for (.{
+        "SELECT min(s.s_name) AS a, max(s.s_name) AS b, min(s.s_nationkey) AS c, max(s.s_nationkey) AS d, count(s.s_name) AS n FROM " ++
+            lines ++ joined,
+        "SELECT min(s.s_suppkey) AS a, max(s.s_name) AS b FROM " ++ lines ++ joined ++ " WHERE l.l_orderkey > 700",
+        "SELECT count(DISTINCT s.s_name) AS n, count(DISTINCT s.s_nationkey) AS m, sum(s.s_nationkey) AS x FROM " ++ lines ++ joined,
+        "SELECT s.s_name, count(*) AS n, sum(l.l_orderkey) AS x, min(l.l_shipdate) AS y FROM " ++ lines ++ joined ++ " GROUP BY s.s_name",
+        "SELECT s.s_nationkey, l.l_returnflag, count(*) AS n FROM " ++ lines ++ joined ++ " GROUP BY s.s_nationkey, l.l_returnflag",
+        "SELECT DISTINCT s.s_nationkey FROM " ++ lines ++ joined ++ " WHERE l.l_orderkey % 11 = 5",
+        "SELECT n.n_name, min(s.s_name) AS a, count(*) AS n FROM " ++ lines ++ joined ++ " JOIN " ++ nations ++
+            " n ON s.s_nationkey{s} = n.n_nationkey GROUP BY n.n_name",
+        "SELECT min(n.n_name) AS a, max(n.n_name) AS b FROM " ++ lines ++ joined ++ " LEFT JOIN " ++ nations ++
+            " n ON s.s_nationkey{s} = n.n_nationkey",
+        "SELECT s.s_name, l.l_orderkey FROM " ++ lines ++ joined ++ " WHERE l.l_orderkey % 97 = 3",
+    }) |form| {
+        const twice = comptime std.mem.count(u8, form, "{s}") == 2;
+        const quick = comptime std.fmt.comptimePrint(form, if (twice) .{ "", "" } else .{""});
+        const slow = comptime std.fmt.comptimePrint(form, if (twice) .{ slowly, slowly } else .{slowly});
+        errdefer std.debug.print("in {s}\n", .{quick});
+        const want = try runJoinJsonl(slow);
+        defer t.allocator.free(want);
+        try t.expectEqual(0, shapes.rowsBy(.join_by_entry));
+        const got = try runJoinJsonl(quick);
+        defer t.allocator.free(got);
+        try t.expect(shapes.rowsBy(.join_by_entry) > 0);
+        try t.expectEqualStrings(want, got);
+    };
 }

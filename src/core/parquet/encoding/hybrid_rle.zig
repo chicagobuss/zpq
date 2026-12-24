@@ -173,6 +173,36 @@ pub const HybridRleDecoder = struct {
         return written;
     }
 
+    /// Go on past `n` values without unpacking them: returns how many there were, fewer only where the stream ends. The
+    /// next `decode` gives what it would have given after decoding them.
+    pub fn skip(self: *HybridRleDecoder, n: usize) Error!usize {
+        if (self.bit_width == 0) return n;
+        var few: [8]u32 = undefined;
+        var done: usize = if (self.bp_carry_count == 0) 0 else try self.decode(few[0..@min(n, self.bp_carry_count)]);
+        while (done < n) {
+            if (self.remaining_in_run == 0) {
+                if (self.pos >= self.bytes.len) break;
+                try self.readNextRun();
+                if (self.remaining_in_run == 0) break;
+            }
+            const left = @min(n - done, self.remaining_in_run);
+            // A group of eight takes whole bytes. Part of one is unpacked, for the rest of it to come next.
+            const take = if (self.in_rle) left else left / 8 * 8;
+            if (take == 0) {
+                done += try self.decode(few[0..left]);
+                continue;
+            }
+            if (!self.in_rle) {
+                const size = std.math.mul(usize, take / 8, self.bit_width) catch return error.UnexpectedEndOfStream;
+                if (size > self.bytes.len - self.pos) return error.UnexpectedEndOfStream;
+                self.pos += size;
+            }
+            self.remaining_in_run -= take;
+            done += take;
+        }
+        return done;
+    }
+
     /// If the stream is positioned on an RLE run (no bit-packed values pending), consume up to `max` of its values
     /// and return the run's value and how many were taken. Null when the next values are bit-packed or the stream
     /// is exhausted; `decode` handles both. Lets a caller that maps each value (dictionary lookup) do it once per run.
@@ -1616,5 +1646,53 @@ test "defToBitmap matches decodeLevels on random and corrupted streams, errors i
                 try testing.expectEqualSlices(u32, levels[off..][0..len], back);
             }
         } else |err| try testing.expectError(err, got);
+    }
+}
+
+test "hybrid_rle: what comes after values that were skipped is what comes after them decoded" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var prng: std.Random.DefaultPrng = .init(t.random_seed);
+    const r = prng.random();
+    for (0..400) |round| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const width: u8 = @intCast(round % 33);
+        const most: u32 = if (width == 0) 0 else @as(u32, std.math.maxInt(u32)) >> @intCast(32 - width);
+        const values = try a.alloc(u32, r.intRangeAtMost(usize, 1, 3000));
+        var at: usize = 0;
+        while (at < values.len) {
+            // Runs and none, in turn.
+            const n = @min(values.len - at, r.intRangeAtMost(usize, 1, 200));
+            const same = r.intRangeAtMost(u32, 0, most);
+            const run = r.boolean();
+            for (values[at..][0..n]) |*v| v.* = if (run) same else r.intRangeAtMost(u32, 0, most);
+            at += n;
+        }
+        const bytes = try encode(a, values, width);
+        var d: HybridRleDecoder = .init(bytes, width);
+        const got = try a.alloc(u32, values.len);
+        at = 0;
+        while (at < values.len) {
+            const n = @min(values.len - at, r.uintAtMost(usize, if (r.boolean()) 10 else 700));
+            if (r.boolean()) {
+                try t.expectEqual(n, try d.skip(n));
+            } else {
+                try t.expectEqual(n, try d.decode(got[0..n]));
+                try t.expectEqualSlices(u32, values[at..][0..n], got[0..n]);
+            }
+            at += n;
+        }
+        if (width == 0) continue;
+        // Past the end there is nothing but what fills up the last group.
+        try t.expect(try d.skip(100) < 8);
+        // One that is cut off is no other than for `decode`.
+        d = .init(bytes[0 .. bytes.len - 1], width);
+        var same: HybridRleDecoder = .init(bytes[0 .. bytes.len - 1], width);
+        const want = same.decode(got);
+        const skipped = d.skip(got.len);
+        try t.expectEqual(if (want) |_| null else |err| @as(?anyerror, err), if (skipped) |_| null else |err| @as(?anyerror, err));
+        if (want) |n| try t.expectEqual(n, try skipped) else |_| {}
     }
 }

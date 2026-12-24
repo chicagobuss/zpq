@@ -96,6 +96,13 @@ pub fn Decoder(comptime T: type) type {
             return n;
         }
 
+        /// Go on past `n` values, or as many as are left. Returns how many that were.
+        pub fn skip(self: *Self, n: usize) usize {
+            const some = @min(n, (self.bytes.len - self.pos) / elem_size);
+            self.pos += some * elem_size;
+            return some;
+        }
+
         pub fn remaining(self: *const Self) i64 {
             return @intCast((self.bytes.len - self.pos) / elem_size);
         }

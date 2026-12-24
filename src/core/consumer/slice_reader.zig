@@ -914,6 +914,11 @@ pub const SliceReader = struct {
                         left -= k;
                         continue;
                     }
+                    const rest = @min(left, r.pageValuesLeft());
+                    if (try r.passLeaves(rest)) {
+                        left -= rest;
+                        continue;
+                    }
                     if (discard.len < k) {
                         discard = try a.alloc(T, k);
                         if (self.levels.max_def > 0) discard_def = try a.alloc(u32, k);

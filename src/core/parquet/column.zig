@@ -1169,6 +1169,32 @@ pub fn ColumnChunkReader(comptime T: type) type {
             return written;
         }
 
+        /// Go on past the next `n` leaves of the active page, for whom nobody will ask. False, and nothing has changed, if
+        /// the page has them in a form where that takes decoding them. What is the matter with one of them, a code that
+        /// the dictionary doesn't have for example, isn't noticed.
+        pub fn passLeaves(self: *Self, n: usize) Error!bool {
+            std.debug.assert(n <= self.pageValuesLeft() and self.levels.max_rep == 0);
+            if (T == bool) return false;
+            const fixed = comptime (T == i32 or T == i64 or T == f32 or T == f64);
+            switch (self.active) {
+                .rle_dict => {},
+                .plain => if (!fixed) return false,
+                else => return false,
+            }
+            try self.holdScratch();
+            if (self.pending_expansion > 0) try self.chargeExpansion();
+            const all = self.current_def_all_present or !self.hasDefLevels();
+            const present = if (all) n else try self.countDefPresent(n);
+            const passed = switch (self.active) {
+                .rle_dict => |*d| d.indices.skip(present) catch |err| return pageError(err),
+                .plain => |*d| if (comptime fixed) d.skip(present) else unreachable,
+                else => unreachable,
+            };
+            if (passed != present) return error.UnexpectedPage;
+            self.current_def_pos += n;
+            return true;
+        }
+
         /// Indices come from the file: one past the dictionary would be an out-of-bounds read downstream.
         fn checkCodes(self: *Self, out: []const u32) Error!void {
             const dict = self.dictionary.?;

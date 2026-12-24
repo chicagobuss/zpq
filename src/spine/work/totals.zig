@@ -106,6 +106,10 @@ pub const Int = struct {
         const any = (t.twice | more.twice) & 1;
         t.twice = (t.twice & ~@as(i128, 1)) + (more.twice & ~@as(i128, 1)) | any;
     }
+    /// What it would be if each of the `count` values had been larger by `by`.
+    pub fn plus(t: Int, count: u64, by: i64) Int {
+        return .{ .twice = t.twice + 2 * @as(i128, by) * count };
+    }
     pub fn value(t: Int) !?rows.Value {
         return if (t.twice & 1 == 0) null else .{ .wide = t.twice >> 1 };
     }

@@ -313,7 +313,8 @@ only on the rows every earlier one left NULL, so a fault where no row needs the 
 Integer arithmetic is typed and checked as DuckDB does: `+`, `-`, `*`, `%` and `//` of two integers are of the type
 DuckDB resolves for the pair (`SMALLINT + TINYINT` is a SMALLINT; a literal takes the other operand's type when it
 fits, so `tinyint_col + 0` is a TINYINT), and a result outside that type is an overflow error, in rows that are read
-and not NULL. `%` takes the sign of the dividend; `//` truncates toward zero; `/` of two integers is a DOUBLE division
+and not NULL. The one exception is `sum(x + c)`, `sum(c + x)` and `sum(x - c)` of a column of up to 32 bits and an
+integer literal of at most 2^62: it is the exact sum, even where `x + c` alone would not fit. `%` takes the sign of the dividend; `//` truncates toward zero; `/` of two integers is a DOUBLE division
 (`7 / 2` is 3.5; use `//` for integer division). A zero divisor of `%` or `//` of integers or
 exact DECIMALs is an error, and so is the minimum of a signed type over -1; a DOUBLE `%` is C's `fmod` (`x % 0` and `inf % x` are `-nan` on every host, as DuckDB prints them on x86_64 Linux), and
 `//` of anything but two integers is `/` with a zero-divisor error. `%` of DECIMALs follows its result type: exact DECIMAL (larger

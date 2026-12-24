@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
+const eval_table = @import("eval_table.zig");
 const eval_tile = @import("eval_tile.zig");
 const eval_arith = @import("eval_arith.zig");
 const bound_expr = @import("bound_expr.zig");
@@ -21,6 +22,8 @@ const resolver_mod = @import("../../core/resolver.zig");
 const types = @import("../../core/types.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
+const shifted = @import("shifted.zig");
+const Shift = shifted.Shift;
 
 /// Where a column goes when columns that nobody uses are dropped, and whether only its presence is left.
 pub const Place = struct { slot: usize, presence: bool = false };
@@ -86,6 +89,8 @@ const Wants = c.ReadSlot.Wants;
 pub const Programs = struct {
     pub const Admit = @import("admit.zig").Admit;
     pub const Rules = expressions.Rules;
+    /// Which calls can be read from the total of a column.
+    pub const sources = shifted.sources;
 
     pub const ProgramInput = enum { first, second, both };
     pub const ProgramUse = struct {
@@ -460,6 +465,39 @@ pub const Programs = struct {
             .read_meanings = try p.arena.dupe(c.Meaning, &.{fields[slot].meaning}),
             .wants = &.{.value},
         });
+    }
+
+    /// Null unless it is a column of whole numbers, as it is or with a constant added or taken away.
+    pub fn shift(p: *const Programs, id: c.ProgramId) ?Shift {
+        const program = p.of(id);
+        const sum = switch (program.does) {
+            .column => |slot| {
+                const own = wholeNumber(program.field.meaning) orelse return null;
+                return .{ .slot = slot, .from = own, .to = own };
+            },
+            .value => |expr| expr,
+            else => return null,
+        };
+        if (sum != .call) return null;
+        const minus = switch (eval_table.binOpOf(sum.call.bound) orelse return null) {
+            .add => false,
+            .sub => true,
+            else => return null,
+        };
+        const left, const right = .{ sum.call.args[0].*, sum.call.args[1].* };
+        const column_, const number = if (left == .col) .{ left, right } else .{ right, left };
+        if (column_ != .col or number != .literal or (minus and left != .col)) return null;
+        const n = number.literal.int_lit orelse return null;
+        return .{
+            .slot = program.reads[column_.col.local],
+            .by = std.math.cast(i64, if (minus) std.math.negate(n) catch return null else n) orelse return null,
+            .from = wholeNumber(column_.col.meaning) orelse return null,
+            .to = wholeNumber(sum.meaning()) orelse return null,
+        };
+    }
+
+    fn wholeNumber(meaning: c.Meaning) ?ast.IntType {
+        return if (meaning == .int and meaning.lane() == .int) ast.IntType.ofMeaning(meaning) else null;
     }
 
     /// The number `x` in every row, or NULL.

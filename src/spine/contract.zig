@@ -515,8 +515,11 @@ pub const Total = struct {
 pub const Answer = struct {
     /// Index into `GroupPlan.totals`.
     of: u32,
-    /// Optional index of the non-null `count` total when `as` needs a divisor alongside `of`.
+    /// Optional index of the non-null `count` total when `as` needs a divisor alongside `of`, or for `plus`.
     count: ?u32 = null,
+    /// So much is added for each value that `count` counts, which are those in `of`: SUM(x + 5) is read from the total
+    /// of x. Only for a total of integers, and only as `itself`, `mean` or `double_sum`.
+    plus: i64 = 0,
     as: union(enum) {
         itself,
         /// Floating-point mean (`sum / count`) for integers (i64/u64) and floats/doubles.

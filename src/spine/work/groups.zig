@@ -1259,10 +1259,11 @@ pub const Part = struct {
         const keep = part.layout.totals[answer.of].keep;
         return switch (answer.as) {
             .itself => switch (keep) {
+                .int => part.wholeSum(answer, group).value(),
                 inline else => |k| part.total(k, answer.of, group).value(),
             },
             .mean => switch (keep) {
-                .int => totals_of.meanInt(part.total(.int, answer.of, group).*, part.total(.count, answer.count.?, group).n),
+                .int => totals_of.meanInt(part.wholeSum(answer, group), part.total(.count, answer.count.?, group).n),
                 .wide => totals_of.meanWide(part.total(.wide, answer.of, group).*),
                 .double => totals_of.meanDouble(part.total(.double, answer.of, group).*, part.total(.count, answer.count.?, group).n),
                 else => unreachable,
@@ -1284,7 +1285,7 @@ pub const Part = struct {
                 return .{ .bytes = s };
             },
             .double_sum => switch (keep) {
-                .int => totals_of.doubleSumInt(part.total(.int, answer.of, group).*, part.total(.count, answer.count.?, group).n),
+                .int => totals_of.doubleSumInt(part.wholeSum(answer, group), part.total(.count, answer.count.?, group).n),
                 .wide => totals_of.doubleSumWide(part.total(.wide, answer.of, group).*),
                 .double => totals_of.doubleSumDouble(part.total(.double, answer.of, group).*, part.total(.count, answer.count.?, group).n),
                 else => unreachable,
@@ -1308,6 +1309,12 @@ pub const Part = struct {
             .stddev_samp => part.total(.variance, answer.of, group).answer(.stddev_samp),
             .stddev_pop => part.total(.variance, answer.of, group).answer(.stddev_pop),
         };
+    }
+
+    /// A total of integers, with what the answer adds to each. The total itself stays, for others and for coarser groups.
+    fn wholeSum(part: *const Part, answer: c.Answer, group: usize) totals_of.Int {
+        const sum = part.total(.int, answer.of, group).*;
+        return if (answer.plus == 0) sum else sum.plus(part.total(.count, answer.count.?, group).n, answer.plus);
     }
 
     pub inline fn total(

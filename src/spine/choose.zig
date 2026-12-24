@@ -38,7 +38,7 @@ const least_ahead_bytes = 1 << 20;
 /// Up to how many wanted rows a sort may ask for the best row groups first.
 const most_held = 4096;
 
-pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, settings: Settings) !c.Plan {
+pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Programs, settings: Settings) !c.Plan {
     var p: Planner = .{
         .arena = arena,
         .bound = bound,
@@ -125,7 +125,7 @@ const Draft = struct { read: c.StepId, steps: std.ArrayList(c.StepId) = .empty }
 const Planner = struct {
     arena: std.mem.Allocator,
     bound: *const c.Bound,
-    programs: *const Programs,
+    programs: *Programs,
     copies: bool,
     some_columns: bool,
     scan_all: bool,
@@ -346,7 +346,7 @@ const Planner = struct {
                     const target = p.stepAt(one.read);
                     if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
                 };
-                var plan = try p.grouped(f.grouping, if (coded) .coded else .general);
+                var plan = try p.grouped(f.grouping, p.relationAt(p.relationAt(f.id).inputs[0]).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
                 if (coded) plan.size = p.sizeOf(from);
                 if (!coded and f.over == f.id) plan.enough = try p.enoughFor(f.id, from);
@@ -837,10 +837,22 @@ const Planner = struct {
 
     /// How wide a total is kept goes by what is added, not by the type of the answer: SUM of an integer is an INT128.
     /// Totals with the same `(keep, arg, filter, distinct)` are shared across calls (e.g. SUM(x), COUNT(x), and AVG(x)).
-    fn grouped(p: *const Planner, grouping: c.Grouping, loop: c.GroupPlan.Loop) !c.GroupPlan {
+    /// Without the `fields` of the input, no call is read from the total of another argument.
+    fn grouped(p: *const Planner, grouping: c.Grouping, fields: ?c.Schema, loop: c.GroupPlan.Loop) !c.GroupPlan {
         var totals: std.ArrayList(c.Total) = .empty;
         const answers = try p.arena.alloc(c.Answer, grouping.calls.len);
-        for (answers, grouping.calls) |*answer, call| switch (call.kind) {
+        const sources = if (fields) |of| try p.programs.sources(p.arena, of, grouping.calls) else null;
+        for (answers, grouping.calls, 0..) |*answer, call, i| if (if (sources) |of| of[i] else null) |source| {
+            const of = try addTotal(&totals, p.arena, .{ .keep = .int, .arg = source.arg, .filter = call.filter });
+            const cnt = try addTotal(&totals, p.arena, .{ .keep = .count, .arg = source.arg, .filter = call.filter });
+            answer.* = switch (call.kind) {
+                .sum => .{ .of = of, .count = cnt, .plus = source.plus },
+                .avg => .{ .of = of, .count = cnt, .plus = source.plus, .as = .mean },
+                .avg_state_sum => .{ .of = of, .count = cnt, .plus = source.plus, .as = .double_sum },
+                .avg_state_count => .{ .of = cnt },
+                else => unreachable,
+            };
+        } else switch (call.kind) {
             .count => {
                 const distinct_lane: ?c.Lane = if (call.distinct) blk: {
                     const arg_id = call.arg orelse return error.UnsupportedAggregate;
@@ -1112,7 +1124,7 @@ const Planner = struct {
     fn windowed(p: *const Planner, asked: c.Windowing) !c.WindowPlan {
         const totals = try p.arena.alloc(?c.WindowTotal, asked.calls.len);
         for (totals, asked.calls) |*total, call| total.* = if (call.what == .total) kept: {
-            const alone = try p.grouped(.{ .keys = &.{}, .calls = &.{call.what.total} }, .general);
+            const alone = try p.grouped(.{ .keys = &.{}, .calls = &.{call.what.total} }, null, .general);
             break :kept .{ .keep = alone.totals[alone.answers[0].of].keep, .as = alone.answers[0].as };
         } else null;
         return .{ .asked = asked, .totals = totals };
@@ -1427,7 +1439,7 @@ const Planner = struct {
         };
         const first = switch (top.loop) {
             .first => |first| first,
-            else => return p.phase(from, top.group, &.{}, .{ .group = try p.grouped(grouping, top.loop) }),
+            else => return p.phase(from, top.group, &.{}, .{ .group = try p.grouped(grouping, p.relationAt(input).schema, top.loop) }),
         };
         switch (first.order) {
             .by_value => |by| p.bestFirst(from, input, .{

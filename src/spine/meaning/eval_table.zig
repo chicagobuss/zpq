@@ -2973,18 +2973,21 @@ pub fn bindTextFn(a0: Operand, tf: TextFn) ?BoundRule {
     return bindRuleArity(.text_fn, 1, .{ a0, undefined, undefined }, .{ .text_fn = tf });
 }
 
-/// True iff `bound` is a binary numeric operator other than `/` (`.add`, `.sub`, `.mul`, `.intdiv`, `.mod`).
-pub fn isBinArithRule(bound: BoundRule) bool {
+/// The binary operator that `bound` is, or null if it is anything else.
+pub fn binOpOf(bound: BoundRule) ?ast.Op {
     @setEvalBranchQuota(20_000);
     inline for (rules, 0..) |Rule, idx| {
-        if (bound.rule_idx == idx) {
-            return Rule.op == .bin and switch (Rule.op.bin) {
-                .add, .sub, .mul, .intdiv, .mod => true,
-                else => false,
-            };
-        }
+        if (bound.rule_idx == idx) return if (Rule.op == .bin) Rule.op.bin else null;
     }
-    return false;
+    return null;
+}
+
+/// True iff `bound` is a binary numeric operator other than `/` (`.add`, `.sub`, `.mul`, `.intdiv`, `.mod`).
+pub fn isBinArithRule(bound: BoundRule) bool {
+    return switch (binOpOf(bound) orelse return false) {
+        .add, .sub, .mul, .intdiv, .mod => true,
+        else => false,
+    };
 }
 
 /// True iff `bound` is any `CAST` / `TRY_CAST` rule (used by `BoundExpr.involvesFloat`).

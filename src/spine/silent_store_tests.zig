@@ -40,8 +40,8 @@ const Case = struct {
             "AWS_ACCESS_KEY_ID=fake-access",
             "AWS_SECRET_ACCESS_KEY=sk",
             "AWS_REGION=us-east-1",
-            "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50",
-            "ZPQ_S3_IDLE_TIMEOUT_MS=50",
+            // Only the silence in question ends soon. The other wait keeps its 10 s, which a server on a busy machine meets.
+            if (case.at == .before_headers) "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50" else "ZPQ_S3_IDLE_TIMEOUT_MS=50",
             try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
         };
         const environ: std.process.Environ = .{ .block = .{ .slice = &env } };

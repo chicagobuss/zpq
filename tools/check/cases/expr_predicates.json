@@ -1421,7 +1421,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a WHERE comparison of FLOAT arithmetic is not supported"
    }
   },
@@ -1442,7 +1442,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a WHERE comparison of FLOAT arithmetic is not supported"
    }
   },
@@ -1463,7 +1463,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a WHERE comparison of FLOAT arithmetic is not supported"
    }
   },
@@ -1484,7 +1484,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a WHERE comparison of FLOAT arithmetic is not supported"
    }
   },
@@ -1505,7 +1505,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a WHERE comparison of FLOAT arithmetic is not supported"
    }
   },
@@ -1526,7 +1526,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a WHERE comparison of FLOAT arithmetic is not supported"
    }
   },

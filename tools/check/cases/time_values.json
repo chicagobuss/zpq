@@ -32,6 +32,6 @@
     {"id": "time_values:refuse:ns", "fixture": "tv", "cli": ["query", "--query", "SELECT coalesce(t, n) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "TIME_NS", "exit": 2}},
     {"id": "time_values:refuse:tz-mix", "fixture": "tv", "cli": ["query", "--query", "SELECT coalesce(tz1, t) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "TIME WITH TIME ZONE", "exit": 2}},
     {"id": "time_values:refuse:number", "fixture": "tv", "cli": ["query", "--query", "SELECT coalesce(t, id) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "coalesce(TIME", "exit": 2}},
-    {"id": "time_values:refuse:lag-default", "fixture": "tv", "cli": ["query", "--query", "SELECT lag(t, 1, 0) OVER (ORDER BY id) AS v FROM '{path}'"], "refuse": {"error": "exit 1", "diag": "the default of lag / lead does not fit", "exit": 1}}
+    {"id": "time_values:refuse:lag-default", "fixture": "tv", "cli": ["query", "--query", "SELECT lag(t, 1, 0) OVER (ORDER BY id) AS v FROM '{path}'"], "refuse": {"error": "exit 2", "diag": "the default of lag / lead does not fit", "exit": 2}}
   ]
 }

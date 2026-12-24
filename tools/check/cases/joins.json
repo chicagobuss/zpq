@@ -3554,7 +3554,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "the join compares t with a key of another SQL type"
    }
   },
@@ -7278,7 +7278,7 @@
     "SELECT k, count(*) AS n FROM '{fixture:using_dim}' d RIGHT JOIN '{fixture:using_fact}' f USING (k) GROUP BY k ORDER BY k"
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a join is a tree of N:1 tables"
    }
   },
@@ -7291,7 +7291,7 @@
     "SELECT count(*) AS n FROM '{fixture:using_dim}' d NATURAL RIGHT JOIN '{fixture:using_fact}' f"
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a join is a tree of N:1 tables"
    }
   },
@@ -7352,7 +7352,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "a join is a tree of N:1 tables"
    }
   },
@@ -12159,7 +12159,7 @@
     }
    ],
    "refuse": {
-    "error": "exit 1",
+    "error": "exit 2",
     "diag": "the join compares sk with a key of another SQL type"
    }
   },
@@ -13489,7 +13489,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "type mismatch in expression `BIGINT = VARCHAR`"
+    "diag": "with a key of another SQL type, `BIGINT = VARCHAR`"
    }
   },
   {

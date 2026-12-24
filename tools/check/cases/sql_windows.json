@@ -983,7 +983,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1
+    "exit": 2
    }
   },
   {
@@ -2767,7 +2767,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lag(i8, 1, 200) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2784,7 +2784,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lead(i16, 1, 40000) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2801,7 +2801,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lag(u8, 1, -1) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2863,7 +2863,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lag(u32, 1, -1) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }
@@ -2880,7 +2880,7 @@
    "refuse": {
     "error": "WindowDefaultType",
     "diag": "default of lag / lead",
-    "exit": 1,
+    "exit": 2,
     "binder_sql": "SELECT id, lead(u64, 1, -1) OVER (ORDER BY id) AS w FROM '{fixture:wnarrow}'",
     "duck_error": "Conversion Error:"
    }

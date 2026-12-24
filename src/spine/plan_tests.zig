@@ -1506,8 +1506,8 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\    =>    [8] in input order
         \\
     );
-    const early = try refusal("SELECT a FROM t LIMIT 1 UNION ALL SELECT a FROM t", error.UnsupportedQuery);
-    try t.expectEqualStrings("ORDER BY or LIMIT before UNION ALL", early.detail.unsupported.get());
+    const early = try refusal("SELECT a FROM t LIMIT 1 UNION ALL SELECT a FROM t", error.SetOperationOrder);
+    try t.expect(std.mem.indexOf(u8, early.detail.refused.get(), "parentheses") != null);
 }
 
 test "plan: a form of SQL that says something in another way means the same" {
@@ -1585,9 +1585,9 @@ test "plan: a form of SQL that can't be run says which one it is" {
         .{ "SELECT a FROM t LIMIT 1 + 1", error.LimitNotSupported, "LIMIT and OFFSET" },
         .{ "SELECT a FROM (SELECT a FROM t LIMIT 1 OFFSET a) AS s", error.LimitNotSupported, "LIMIT and OFFSET" },
         .{ "SELECT x.v FROM t, LATERAL (SELECT t.a AS v FROM dim) x", error.LateralNotSupported, "LATERAL" },
-        .{ "SELECT a FROM t INTERSECT ALL SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
-        .{ "SELECT a FROM t UNION BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
-        .{ "SELECT a FROM t UNION ALL BY NAME SELECT a FROM t", error.UnsupportedQuery, "A set operation other than UNION ALL" },
+        .{ "SELECT a FROM t INTERSECT ALL SELECT a FROM t", error.SetOperationAll, "INTERSECT ALL" },
+        .{ "SELECT a FROM t UNION BY NAME SELECT a FROM t", error.SetOperationByName, "UNION BY NAME" },
+        .{ "SELECT a FROM t UNION ALL BY NAME SELECT a FROM t", error.SetOperationByName, "UNION BY NAME" },
         .{ "SELECT ROLLUP(a) AS r FROM t", error.UnsupportedQuery, "ROLLUP" },
         .{ "SELECT a FROM t GROUP BY a HAVING CUBE(a) > 0", error.UnsupportedQuery, "CUBE" },
         .{ "SELECT count(*) AS n FROM t GROUP BY ROLLUP (a, CUBE (b))", error.GroupingSetsNesting, "but not here" },

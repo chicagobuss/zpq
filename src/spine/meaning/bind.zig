@@ -694,52 +694,80 @@ const Binder = struct {
     }
 
     fn setOp(b: *Binder, node: *Node) anyerror!Table {
-        const Frame = struct { node: *Node, expanded: bool };
+        const Frame = union(enum) {
+            visit: *Node,
+            combine: c_uint,
+        };
         var frames: std.ArrayList(Frame) = .empty;
         var vals: std.ArrayList(Table) = .empty;
-        try frames.append(b.arena, .{ .node = node, .expanded = false });
+        try frames.append(b.arena, .{ .visit = node });
         const saved_root = b.is_root;
         b.is_root = false;
         defer b.is_root = saved_root;
 
-        while (frames.pop()) |f| {
-            if (f.node.kind == lp.LP_COMPOUND_SELECT) {
-                const both = f.node.u.compound;
-                switch (both.op) {
-                    lp.LP_COMPOUND_UNION, lp.LP_COMPOUND_UNION_ALL, lp.LP_COMPOUND_INTERSECT, lp.LP_COMPOUND_EXCEPT => {},
-                    lp.LP_COMPOUND_INTERSECT_ALL, lp.LP_COMPOUND_EXCEPT_ALL => {
-                        Diag.refuse(b.programs.diag, "INTERSECT ALL and EXCEPT ALL are not supported yet", .{});
-                        return error.SetOperationAll;
-                    },
-                    lp.LP_COMPOUND_UNION_BY_NAME, lp.LP_COMPOUND_UNION_ALL_BY_NAME => {
-                        Diag.refuse(b.programs.diag, "UNION BY NAME is not supported yet", .{});
-                        return error.SetOperationByName;
-                    },
-                    else => return b.unsupported("This set operation"),
-                }
-                if (!f.expanded) {
-                    try frames.append(b.arena, .{ .node = f.node, .expanded = true });
-                    try frames.append(b.arena, .{ .node = both.right, .expanded = false });
-                    try frames.append(b.arena, .{ .node = both.left, .expanded = false });
+        while (frames.pop()) |f| switch (f) {
+            .combine => |op| {
+                const right = vals.pop().?;
+                const left = vals.pop().?;
+                try vals.append(b.arena, try b.combineSetOp(left, right, op));
+            },
+            .visit => |cur| {
+                if (cur.kind == lp.LP_COMPOUND_SELECT) {
+                    const both = cur.u.compound;
+                    switch (both.op) {
+                        lp.LP_COMPOUND_UNION, lp.LP_COMPOUND_UNION_ALL, lp.LP_COMPOUND_INTERSECT, lp.LP_COMPOUND_EXCEPT => {},
+                        lp.LP_COMPOUND_INTERSECT_ALL, lp.LP_COMPOUND_EXCEPT_ALL => {
+                            Diag.refuse(b.programs.diag, "INTERSECT ALL and EXCEPT ALL are not supported yet", .{});
+                            return error.SetOperationAll;
+                        },
+                        lp.LP_COMPOUND_UNION_BY_NAME, lp.LP_COMPOUND_UNION_ALL_BY_NAME => {
+                            Diag.refuse(b.programs.diag, "UNION BY NAME is not supported yet", .{});
+                            return error.SetOperationByName;
+                        },
+                        else => return b.unsupported("This set operation"),
+                    }
+                    if (both.op == lp.LP_COMPOUND_UNION_ALL) {
+                        // Flatten consecutive UNION ALL nodes left-to-right so `A UNION ALL (B UNION ALL C)`
+                        // binds identically to `A UNION ALL B UNION ALL C`.
+                        var sub_stack: std.ArrayList(*Node) = .empty;
+                        var leaves: std.ArrayList(*Node) = .empty;
+                        try sub_stack.append(b.arena, both.right);
+                        try sub_stack.append(b.arena, both.left);
+                        while (sub_stack.pop()) |sub| {
+                            if (sub.kind == lp.LP_COMPOUND_SELECT and sub.u.compound.op == lp.LP_COMPOUND_UNION_ALL) {
+                                try sub_stack.append(b.arena, sub.u.compound.right);
+                                try sub_stack.append(b.arena, sub.u.compound.left);
+                            } else {
+                                try leaves.append(b.arena, sub);
+                            }
+                        }
+                        var k = leaves.items.len;
+                        while (k > 1) {
+                            k -= 1;
+                            try frames.append(b.arena, .{ .combine = lp.LP_COMPOUND_UNION_ALL });
+                            try frames.append(b.arena, .{ .visit = leaves.items[k] });
+                        }
+                        try frames.append(b.arena, .{ .visit = leaves.items[0] });
+                    } else {
+                        try frames.append(b.arena, .{ .combine = both.op });
+                        try frames.append(b.arena, .{ .visit = both.right });
+                        try frames.append(b.arena, .{ .visit = both.left });
+                    }
                 } else {
-                    const right = vals.pop().?;
-                    const left = vals.pop().?;
-                    try vals.append(b.arena, try b.combineSetOp(left, right, both.op));
-                }
-            } else {
-                if (f.node.kind == lp.LP_STMT_SELECT) {
-                    if (isNestedCompoundArmWithTail(f.node)) {
-                        Diag.refuse(b.programs.diag, "a parenthesized set operation cannot carry ORDER BY, LIMIT or OFFSET", .{});
-                        return error.SetOperationNesting;
+                    if (cur.kind == lp.LP_STMT_SELECT) {
+                        if (isNestedCompoundArmWithTail(cur)) {
+                            Diag.refuse(b.programs.diag, "a parenthesized set operation cannot carry ORDER BY, LIMIT or OFFSET", .{});
+                            return error.SetOperationNesting;
+                        }
+                        if (cur.u.select.order_by.count != 0 or cur.u.select.limit != null) {
+                            Diag.refuse(b.programs.diag, "ORDER BY, LIMIT or OFFSET before a set operator needs parentheses", .{});
+                            return error.SetOperationOrder;
+                        }
                     }
-                    if (f.node.u.select.order_by.count != 0 or f.node.u.select.limit != null) {
-                        Diag.refuse(b.programs.diag, "ORDER BY, LIMIT or OFFSET before a set operator needs parentheses", .{});
-                        return error.SetOperationOrder;
-                    }
+                    try vals.append(b.arena, try b.query(cur));
                 }
-                try vals.append(b.arena, try b.query(f.node));
-            }
-        }
+            },
+        };
         return vals.items[0];
     }
 

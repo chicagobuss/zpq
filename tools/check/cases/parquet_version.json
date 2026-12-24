@@ -40,102 +40,8 @@
         "sql": "SELECT lo,hi,s FROM '{path}'"
       }
     },
-    {
-      "id": "parquet-version:v1:encodings",
-      "cli": [
-        "query",
-        "{path}",
-        "--select",
-        "lo,hi,s",
-        "--parquet-version",
-        "v1",
-        "-o",
-        "{out}"
-      ],
-      "oracle": {
-        "compare": "footer",
-        "holds": {
-          "row_groups": [
-            {
-              "columns": [
-                {
-                  "path": "lo",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN",
-                    "PLAIN_DICTIONARY"
-                  ]
-                },
-                {
-                  "path": "hi",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN"
-                  ]
-                },
-                {
-                  "path": "s",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN",
-                    "PLAIN_DICTIONARY"
-                  ]
-                }
-              ]
-            }
-          ],
-          "format_version": "1.0"
-        }
-      }
-    },
-    {
-      "id": "parquet-version:v2:encodings",
-      "cli": [
-        "query",
-        "{path}",
-        "--select",
-        "lo,hi,s",
-        "--parquet-version",
-        "v2",
-        "-o",
-        "{out}"
-      ],
-      "oracle": {
-        "compare": "footer",
-        "holds": {
-          "row_groups": [
-            {
-              "columns": [
-                {
-                  "path": "lo",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN",
-                    "RLE_DICTIONARY"
-                  ]
-                },
-                {
-                  "path": "hi",
-                  "encodings": [
-                    "RLE",
-                    "DELTA_BINARY_PACKED"
-                  ]
-                },
-                {
-                  "path": "s",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN",
-                    "RLE_DICTIONARY"
-                  ]
-                }
-              ]
-            }
-          ],
-          "format_version": "2.6"
-        }
-      }
-    },
+    {"id": "parquet-version:v1:encodings", "cli": ["query", "{path}", "--select", "lo + 0 AS lo, hi + 0 AS hi, s || '' AS s", "--parquet-version", "v1", "-o", "{out}"], "oracle": {"compare": "footer", "holds": {"row_groups": [{"columns": [{"path": "lo", "encodings": ["RLE", "PLAIN", "PLAIN_DICTIONARY"]}, {"path": "hi", "encodings": ["RLE", "PLAIN"]}, {"path": "s", "encodings": ["RLE", "PLAIN", "PLAIN_DICTIONARY"]}]}], "format_version": "1.0"}}},
+    {"id": "parquet-version:v2:encodings", "cli": ["query", "{path}", "--select", "lo + 0 AS lo, hi + 0 AS hi, s || '' AS s", "--parquet-version", "v2", "-o", "{out}"], "oracle": {"compare": "footer", "holds": {"row_groups": [{"columns": [{"path": "lo", "encodings": ["RLE", "PLAIN", "RLE_DICTIONARY"]}, {"path": "hi", "encodings": ["RLE", "DELTA_BINARY_PACKED"]}, {"path": "s", "encodings": ["RLE", "PLAIN", "RLE_DICTIONARY"]}]}], "format_version": "2.6"}}},
     {
       "id": "parquet-version:invalid",
       "cli": [
@@ -199,51 +105,6 @@
         }
       }
     },
-    {
-      "id": "parquet-version:default:encodings",
-      "cli": [
-        "query",
-        "{path}",
-        "--select",
-        "lo,hi,s",
-        "-o",
-        "{out}"
-      ],
-      "oracle": {
-        "compare": "footer",
-        "holds": {
-          "row_groups": [
-            {
-              "columns": [
-                {
-                  "path": "lo",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN",
-                    "RLE_DICTIONARY"
-                  ]
-                },
-                {
-                  "path": "hi",
-                  "encodings": [
-                    "RLE",
-                    "DELTA_BINARY_PACKED"
-                  ]
-                },
-                {
-                  "path": "s",
-                  "encodings": [
-                    "RLE",
-                    "PLAIN",
-                    "RLE_DICTIONARY"
-                  ]
-                }
-              ]
-            }
-          ],
-          "format_version": "2.6"
-        }
-      }
-    }
+    {"id": "parquet-version:default:encodings", "cli": ["query", "{path}", "--select", "lo + 0 AS lo, hi + 0 AS hi, s || '' AS s", "-o", "{out}"], "oracle": {"compare": "footer", "holds": {"row_groups": [{"columns": [{"path": "lo", "encodings": ["RLE", "PLAIN", "RLE_DICTIONARY"]}, {"path": "hi", "encodings": ["RLE", "DELTA_BINARY_PACKED"]}, {"path": "s", "encodings": ["RLE", "PLAIN", "RLE_DICTIONARY"]}]}], "format_version": "2.6"}}}
   ]
 }

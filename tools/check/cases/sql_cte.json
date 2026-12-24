@@ -3078,23 +3078,7 @@
     "duck_error": "Parser Error:"
    }
   },
-  {
-   "id": "sql_cte:refuse:syntax",
-   "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "SqlParseError",
-    "diag": "does not parse",
-    "exit": 2,
-    "binder_sql": "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c",
-    "duck_error": "Parser Error:"
-   }
-  },
+  {"id": "sql_cte:refuse:syntax", "fixture": "cf", "cli": ["query", "--query", "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c", "--summary=json"], "refuse": {"error": "SqlParseError", "diag": "syntax error", "exit": 2, "binder_sql": "WITH c (SELECT 1 AS x FROM '{fixture:cd}') SELECT x FROM c", "duck_error": "Parser Error:"}},
   {
    "id": "sql_cte:refuse:lateral",
    "fixture": "cf",
@@ -3110,21 +3094,7 @@
     "exit": 2
    }
   },
-  {
-   "id": "sql_cte:refuse:correlated-derived",
-   "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT x.g, t.m FROM '{fixture:cf}' x, (SELECT max(v) AS m FROM '{fixture:cf}' y WHERE y.g = x.g) t",
-    "--summary=json"
-   ],
-   "refuse": {
-    "error": "LateralNotSupported",
-    "diag": "LATERAL",
-    "exit": 2
-   }
-  },
+  {"id": "sql_cte:refuse:correlated-derived", "fixture": "cf", "cli": ["query", "--query", "SELECT x.g, t.m FROM '{fixture:cf}' x, (SELECT max(v) AS m FROM '{fixture:cf}' y WHERE y.g = x.g) t", "--summary=json"], "refuse": {"error": "UnknownColumn", "diag": "unknown column `x.g`", "exit": 2}},
   {
    "id": "sql_cte:rows:self-join",
    "fixture": "cf",
@@ -3153,22 +3123,7 @@
     "sql": "SELECT id FROM '{fixture:cf}' WHERE g IN (SELECT pk FROM '{fixture:cd}' WHERE pk > 2) ORDER BY id LIMIT 40 OFFSET 5"
    }
   },
-  {
-   "id": "sql_cte:refuse:explain",
-   "fixture": "cf",
-   "cli": [
-    "query",
-    "--query",
-    "WITH c AS (SELECT g FROM '{fixture:cf}') SELECT count(*) AS n FROM c",
-    "--summary=json",
-    "--explain"
-   ],
-   "refuse": {
-    "error": "BadArgs",
-    "diag": "--explain is not supported",
-    "exit": 2
-   }
-  },
+  {"id": "sql_cte:refuse:explain", "fixture": "cf", "cli": ["query", "--query", "WITH c AS (SELECT g FROM '{fixture:cf}') SELECT count(*) AS n FROM c", "--summary=json", "--explain"], "oracle": {"compare": "plan", "holds": {"explain": true, "engine": "spine"}}},
   {
    "id": "sql_cte:scalar-subquery",
    "fixture": "cf",

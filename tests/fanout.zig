@@ -1630,12 +1630,13 @@ test "fanout SQL refuses an incompatible or failed last share before writing any
             req.replyAndClose(a, 200, "", body) catch {};
         }
     };
-    const other_version = "UnsupportedPartialVersion: a worker runs another version of zpq. " ++
+    const other_version = ": a worker runs another version or build of zpq. " ++
         "Update the Lambda function to the same version as the program.";
     for ([_][2][]const u8{
-        .{ "{\"partial_version\":2,\"groups\":\"AAAA\"}", other_version },
+        .{ "{\"partial_version\":2,\"groups\":\"AAAA\"}", "UnsupportedPartialVersion" ++ other_version },
         // What a 0.6 worker answers.
-        .{ "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"operation\"}", other_version },
+        .{ "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"operation\"}", "UnsupportedPartialVersion" ++ other_version },
+        .{ "{\"error\":\"engine\",\"reason\":\"OtherProgram\"}", "OtherProgram" ++ other_version },
         .{ "{\"error\":\"engine\",\"reason\":\"ExceededMemoryBudget\"}", "ExceededMemoryBudget" },
     }) |failure| {
         var arena = std.heap.ArenaAllocator.init(a);

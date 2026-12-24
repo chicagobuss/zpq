@@ -87,6 +87,18 @@ test "correlated subquery: the value of an IN is worked out only for rows that i
     }
 }
 
+test "correlated subquery: what an IN still works out after the row it needs doesn't go by the workers" {
+    // The rows of a key are looked at 1,024 at a time, in the order they are read. The first one has the value already.
+    // Of the others in its batch any may fail, and what comes after them isn't looked at.
+    const one: files.Table = .{ .name = "o", .k = &.{1}, .v = &.{5} };
+    const sql = "SELECT o.v FROM $o WHERE o.k IN (SELECT 10 // s.v FROM $s WHERE s.k = o.k)";
+    const k: [1025]i64 = @splat(1);
+    const within = [_]i64{10} ++ @as([1022]i64, @splat(1)) ++ [_]i64{0};
+    try files.expectFailure(&.{ one, .{ .name = "s", .k = k[0..1024], .v = &within } }, sql, error.DivisionByZero);
+    const after = [_]i64{10} ++ @as([1023]i64, @splat(1)) ++ [_]i64{0};
+    try files.expect(&.{ one, .{ .name = "s", .k = &k, .v = &after } }, sql, "{\"v\":5}\n");
+}
+
 test "subquery in IN: its value needs no name" {
     try expectLeft("o.k IN (SELECT s.k - 1 FROM $s)", &.{5});
     try expectLeft("o.k IN (SELECT CASE WHEN s.v > 15 THEN 3 ELSE 1 END FROM $s)", &.{ 5, 9 });

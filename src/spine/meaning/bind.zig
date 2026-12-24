@@ -18,6 +18,8 @@ const tree = @import("tree.zig");
 const shape = @import("shape.zig");
 const sets_ = @import("sets.zig");
 const called_ = @import("called.zig");
+const withs = @import("withs.zig");
+const why = @import("why.zig");
 const stars = @import("stars.zig");
 const diag_mod = @import("../../core/diag.zig");
 const windows_ = @import("windows.zig");
@@ -42,6 +44,7 @@ pub const Catalog = struct {
 };
 
 pub const Error = error{
+    AggregateInWhere,
     AmbiguousColumn,
     AmbiguousOutputColumn,
     ColumnMustBeGrouped,
@@ -933,36 +936,39 @@ const Binder = struct {
         }
         if (s.where != null and try hasWindow(s.where))
             return b.refusedWindow("a window function in WHERE is not supported", .{});
+        if (s.where != null and try b.anyAggregate(&.{s.where})) {
+            Diag.refuse(b.programs.diag, "aggregates are not allowed in WHERE", .{});
+            return error.AggregateInWhere;
+        }
         if (s.having != null and try hasWindow(s.having))
             return b.refusedWindow("a window function in HAVING is not supported", .{});
         for (list(s.group_by)) |key| if (try hasWindow(key))
             return b.refusedWindow("a window function in GROUP BY is not supported", .{});
         const outer = b.with;
         defer b.with = outer;
-        if (s.with != null) {
-            const ctes = list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes);
-            for (ctes, 0..) |one, ci| {
-                // MATERIALIZED asks for a way to run it and doesn't change the answer.
-                const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
-                const name = try b.unquoted(cte.name);
-                var earlier = b.with;
-                while (earlier != outer) : (earlier = earlier.?.before) {
-                    if (std.ascii.eqlIgnoreCase(earlier.?.name, name)) return error.CteDuplicate;
-                }
-                const named = try b.arena.create(With);
-                const saved_unnamed = b.unnamed_select;
-                b.unnamed_select = false;
-                defer b.unnamed_select = saved_unnamed;
-                const saved_root = b.is_root;
-                b.is_root = false;
-                defer b.is_root = saved_root;
-                // The name comes before its body, so that a CTE that reads itself is found out instead of a file opened.
-                named.* = .{ .name = name, .before = b.with };
-                b.with = named;
-                const table = try b.aliasColumns(try b.query(cte.select), cte.columns);
-                named.table = table;
-                if (try b.countCteRefs(name, ctes[ci + 1 ..], node) >= 2) try b.shared.put(b.arena, table.relation, {});
-            }
+        const ctes = if (s.with != null) list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes) else &.{};
+        for (ctes, if (s.with != null) try withs.read(b.arena, node) else &.{}, 0..) |one, is_read, at| {
+            // MATERIALIZED asks for a way to run it and doesn't change the answer.
+            const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
+            const name = try b.unquoted(cte.name);
+            for (ctes[0..at]) |earlier| if (std.ascii.eqlIgnoreCase(try b.unquoted(earlier.u.cte.name), name)) {
+                Diag.refuse(b.programs.diag, "two CTEs of one WITH have the same name", .{});
+                return error.CteDuplicate;
+            };
+            if (!is_read) continue;
+            const named = try b.arena.create(With);
+            const saved_unnamed = b.unnamed_select;
+            b.unnamed_select = false;
+            defer b.unnamed_select = saved_unnamed;
+            const saved_root = b.is_root;
+            b.is_root = false;
+            defer b.is_root = saved_root;
+            // The name comes before its body, so that a CTE that reads itself is found out instead of a file opened.
+            named.* = .{ .name = name, .before = b.with };
+            b.with = named;
+            const table = try b.aliasColumns(try b.query(cte.select), cte.columns);
+            named.table = table;
+            if (try b.countCteRefs(name, ctes[at + 1 ..], node) >= 2) try b.shared.put(b.arena, table.relation, {});
         }
 
         var where_conj: Nodes = .empty;
@@ -1104,6 +1110,8 @@ const Binder = struct {
         const in_schema = b.schemaOf(input);
         for (items) |item| {
             const program = try b.value(input, item.node);
+            // Only now: an alias doesn't help an expression that is wrong.
+            if (item.unnamed) return error.SelectAliasRequired;
             var field = b.programs.of(program).field;
             field.name = item.name;
             var name: Name = item.from orelse .{ .column = "" };
@@ -1178,6 +1186,10 @@ const Binder = struct {
     fn fromWithWhere(b: *Binder, node: *Node, where_conj: []const *Node, used_where: []bool) anyerror!Table {
         switch (node.kind) {
             lp.LP_FROM_TABLE => {
+                if (node.u.from_table.func_args.count > 0) {
+                    Diag.refuse(b.programs.diag, "a file is read by its name in quotes, FROM 'file.parquet', and not by {s}(...)", .{node.u.from_table.name});
+                    return error.UnsupportedQuery;
+                }
                 const table = try b.parts(node.u.from_table, &.{ "name", "alias", "single_quoted" });
                 const name = std.mem.span(table.name);
                 const called = if (table.alias) |alias| std.mem.span(alias) else std.fs.path.stem(name);
@@ -1651,7 +1663,7 @@ const Binder = struct {
         }
         const rest: ?c.ProgramId = if (residual) |node|
             b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields()) catch |err|
-                return b.misplaced(err, node)
+                return b.misplaced(err, node, fields)
         else
             null;
         if (kind == .left) {
@@ -2990,6 +3002,8 @@ const Binder = struct {
         chosen: bool = false,
         /// The query gives it its name, with AS.
         given: bool = false,
+        /// It has no name, and needs one.
+        unnamed: bool = false,
         /// If it is a column just as it is: what that hands on beside its name.
         from: ?Name = null,
         /// Bare `avg_state(x)` in the outermost SELECT list (never expressions or subqueries).
@@ -3136,7 +3150,10 @@ const Binder = struct {
                 }
             } else {
                 item.name = (if (select_.joined) sql_names.ofJoin(b.arena, node) else sql_names.of(b.arena, node)) catch |err| switch (err) {
-                    error.Unnameable => if (b.unnamed_select or names.texts != null) try b.textOf(node) else return error.SelectAliasRequired,
+                    error.Unnameable => unnamed: {
+                        item.unnamed = !b.unnamed_select and names.texts == null;
+                        break :unnamed try b.textOf(node);
+                    },
                     else => return err,
                 };
             }
@@ -3162,7 +3179,7 @@ const Binder = struct {
             if (r) item.name = dflt.?;
         }
         for (items.items, 0..) |item, i| for (items.items[0..i]) |other| {
-            if ((item.chosen and other.chosen) or !std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
+            if ((item.chosen and other.chosen) or item.unnamed or other.unnamed or !std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
             Diag.setColumn(b.programs.diag, item.name);
             return error.DuplicateOutputColumn;
         };
@@ -3658,17 +3675,19 @@ const Binder = struct {
 
     fn value(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
         return b.programs.valueWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields()) catch |err|
-            b.misplaced(err, node);
+            b.misplaced(err, node, b.schemaOf(relation));
     }
 
     fn condition(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
         return b.programs.conditionWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields()) catch |err|
-            b.misplaced(err, node);
+            b.misplaced(err, node, b.schemaOf(relation));
     }
 
     /// Where a window may be, it is a column by the time a program is made.
-    fn misplaced(b: *Binder, err: anyerror, node: *Node) anyerror {
-        return if (try hasWindow(node)) b.refusedWindow("a window function in this place is not supported", .{}) else err;
+    fn misplaced(b: *Binder, err: anyerror, node: *Node, fields: c.Schema) anyerror {
+        if (try hasWindow(node)) return b.refusedWindow("a window function in this place is not supported", .{});
+        if (b.programs.diag) |diag| try why.say(diag, b.arena, b.programs.parse, node, fields, try b.scalarFields(), err);
+        return err;
     }
 
     /// The slots `node` reads, in ascending order.
@@ -3999,11 +4018,29 @@ fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict:
     return error.SchemaMismatch;
 }
 
+/// The type as a query writes it, with what tells it from others of that name.
+fn appendType(what: *diag_mod.Text, meaning: c.Meaning) void {
+    what.append(meaning.name());
+    var buf: [16]u8 = undefined;
+    switch (meaning) {
+        .decimal => |d| what.append(std.fmt.bufPrint(&buf, "({d},{d})", .{ d.precision, d.scale }) catch unreachable),
+        .time, .timestamp => |clock| {
+            what.append(switch (clock.unit) {
+                .millis => if (meaning == .timestamp) "_MS" else "",
+                .micros => "",
+                .nanos => "_NS",
+            });
+            if (clock.utc) what.append(" WITH TIME ZONE");
+        },
+        else => {},
+    }
+}
+
 fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
     const d = diag orelse return;
     var what = diag_mod.Text.of(func_name);
     what.append("(");
-    what.append(arg.name());
+    appendType(&what, arg);
     what.append(")");
     d.detail = .{ .type_mismatch = .{ .what = what, .hint = hint } };
 }
@@ -4028,9 +4065,9 @@ fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, v
     const d = diag orelse return;
     var what = diag_mod.Text.of(func_name);
     what.append("(");
-    what.append(arg.name());
+    appendType(&what, arg);
     what.append(", ");
-    what.append(val.name());
+    appendType(&what, val);
     what.append(")");
     d.detail = .{ .type_mismatch = .{
         .what = what,

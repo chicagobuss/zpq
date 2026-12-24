@@ -274,9 +274,10 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                 const args = try ctx.arena.dupe(*const BoundExpr, &.{ptr});
                 return .{ .call = .{ .bound = bound, .args = args, .depth = h } };
             }
+            const bound = ctx.legacy(syn, depth); // It says why not.
             return switch (child.meaning()) {
                 .date, .timestamp, .time, .int96, .boolean, .text, .binary, .uuid, .json => error.TypeMismatch,
-                else => ctx.legacy(syn, depth),
+                else => bound,
             };
         },
         .binary => |b| {

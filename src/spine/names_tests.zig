@@ -182,6 +182,8 @@ test "names: a column without an alias is called as DuckDB prints it, and among 
         .{ "g * 2", "GROUP BY g", "g * 2" },
         .{ "f.g * 2, max(f.id), count(*)", "GROUP BY f.g", "g * 2 | max(id) | count(*)" },
         .{ "g % 2, sum(id)", "GROUP BY ALL", "g % 2 | sum(id)" },
+        .{ "abs(g), count(*)", "GROUP BY abs(g)", "abs(g) | count(*)" },
+        .{ "coalesce(f.g, 0) AS k, coalesce(f.g, 0), count(*)", "GROUP BY coalesce(f.g, 0)", "k | coalesce(g, 0) | count(*)" },
         .{ "count(*)", "GROUP BY ALL", "count" },
     });
 }
@@ -276,4 +278,38 @@ test "names: a column in other letters comes before a field of a group, and a gr
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqualStrings(case[1], try answered(arena.allocator(), .{ .sql = case[0] }));
     }
+}
+
+test "names: a table of a WITH that nobody reads isn't looked at" {
+    try expectAll(&.{
+        .{ "WITH u AS (SELECT * FROM 'missing.csv') SELECT count(*) AS n FROM 'two.csv'", "{\"n\":3}" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT count(*) AS n FROM 'two.csv'", "{\"n\":3}" },
+        .{ "WITH u AS (SELECT nope(a) AS x FROM 'two.csv') SELECT count(*) AS n FROM 'two.csv'", "{\"n\":3}" },
+        // Only another one that nobody reads names it.
+        .{ "WITH u AS (SELECT * FROM 'missing.csv'), v AS (SELECT * FROM u) SELECT count(*) AS n FROM 'two.csv'", "{\"n\":3}" },
+        .{ "WITH u AS (SELECT * FROM 'missing.csv'), v AS (SELECT a FROM 'two.csv') SELECT sum(a) AS n FROM V", "{\"n\":6}" },
+        // The inner one of that name is meant.
+        .{ "WITH u AS (SELECT * FROM 'missing.csv') SELECT n FROM (WITH U AS (SELECT count(*) AS n FROM 'two.csv') SELECT * FROM u) AS s", "{\"n\":3}" },
+        .{ "SELECT n FROM (WITH u AS (SELECT * FROM 'missing.csv') SELECT count(*) AS n FROM 'two.csv') AS s", "{\"n\":3}" },
+        .{ "WITH u AS (SELECT * FROM 'missing.csv') SELECT 1 AS n UNION ALL SELECT 2 AS n", "{\"n\":1}\n{\"n\":2}" },
+        .{ "WITH u AS (SELECT a FROM 'two.csv') SELECT 1 AS n UNION ALL SELECT max(a) AS n FROM u", "{\"n\":1}\n{\"n\":3}" },
+        // It is read wherever its name stands.
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT count(*) AS n FROM u", "UnknownColumn" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv'), v AS (SELECT * FROM u) SELECT count(*) AS n FROM v", "UnknownColumn" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT count(*) AS n FROM 'two.csv' WHERE a IN (SELECT * FROM u)", "UnknownColumn" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT (SELECT max(nope) FROM u) AS n FROM 'two.csv'", "UnknownColumn" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT n FROM (WITH v AS (SELECT * FROM u) SELECT count(*) AS n FROM v) AS s", "UnknownColumn" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT 1 AS n UNION ALL SELECT nope AS n FROM u", "UnknownColumn" },
+        // Two of one name are one too many, read or not.
+        .{ "WITH u AS (SELECT 1 AS x), U AS (SELECT 2 AS x) SELECT count(*) AS n FROM 'two.csv'", "CteDuplicate" },
+    });
+}
+
+test "names: the name of a computed group can be read outside" {
+    try expectAll(&.{
+        .{
+            "SELECT \"abs(g)\" AS k, n FROM (SELECT abs(g), count(*) AS n FROM 'amount.csv' GROUP BY abs(g)) AS s ORDER BY k",
+            "{\"k\":1,\"n\":2}\n{\"k\":2,\"n\":2}",
+        },
+    });
 }

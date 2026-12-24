@@ -1627,6 +1627,28 @@ test "plan: a form of SQL that can't be run says which one it is" {
     }
 }
 
+test "plan: what is said about an expression is what is wrong with it" {
+    for ([_]struct { []const u8, anyerror, []const u8 }{
+        .{ "SELECT yeer(a) FROM t", error.UnknownFunction, "zpq has no function yeer" },
+        .{ "SELECT a FROM t WHERE abs(yeer(a)) > 1", error.UnknownFunction, "zpq has no function yeer" },
+        .{ "SELECT sum(yeer(a)) AS s FROM t", error.UnknownFunction, "zpq has no function yeer" },
+        .{ "SELECT a::TINYINT2 AS x FROM t", error.UnknownFunction, "zpq has no CAST to TINYINT2" },
+        .{ "SELECT a = b FROM t", error.UnexpectedChar, "`a = b` is a condition" },
+        .{ "SELECT a IS NULL AS x FROM t", error.UnexpectedChar, "`a IS NULL` is a condition" },
+        .{ "SELECT CASE WHEN a = 1 THEN a > 2 ELSE FALSE END AS x FROM t", error.UnexpectedChar, "`a > 2` is a condition" },
+        .{ "SELECT a FROM t WHERE sum(a) > 1", error.AggregateInWhere, "aggregates are not allowed in WHERE" },
+        .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "two CTEs of one WITH have the same name" },
+        .{ "SELECT * FROM read_parquet('t.parquet')", error.UnsupportedQuery, "and not by read_parquet(...)" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const diag = try refusal(case[0], case[1]);
+        try t.expect(diag.detail == .refused);
+        try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), case[2]) != null);
+    }
+    // An alias is asked for only where one helps.
+    _ = try refusal("SELECT CASE WHEN a > 1 THEN 1 ELSE 0 END, b FROM t", error.SelectAliasRequired);
+}
+
 test "plan: a part of a query that nobody reads is refused by its name" {
     for ([_][2][]const u8{
         .{ "SELECT a FROM main.t", "SCHEMA" },

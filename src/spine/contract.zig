@@ -514,8 +514,8 @@ pub const Arm = struct {
     read: StepId,
     steps: []const StepId,
     /// Joins on the way that drop a row without a partner, and before which nothing can fail but another join. If one
-    /// of them holds no key at all, the arm reads nothing, so that no row fails in the others for nothing. Only where
-    /// `Attempt.on_pairs` is set.
+    /// of them holds no key at all, no step gets a row, so that none fails in the others for nothing. The arm is read
+    /// all the same: what can't be read is an error in the usual form too. Only where `Attempt.on_pairs` is set.
     drops: []const StepId = &.{},
 };
 

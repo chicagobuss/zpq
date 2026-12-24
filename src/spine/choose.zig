@@ -132,8 +132,8 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
     // the others lead to it then. Whether memory has run out before that is a matter of who was first, so the last of
     // them lead to it for that too. A quick way that goes by what the footers say of the keys couldn't once rows are
-    // out, so none is tried beside this. And both forms have to leave out the same because of a footer. Mostly they do.
-    // Where they wouldn't, they are planned without all that one of them could leave out and the other couldn't.
+    // out, so none is tried beside this. And the reads of both forms have to leave out the same. Mostly they do. Where
+    // they wouldn't, both are planned without all that one of them could leave out and the other couldn't.
     const usual: Way = .{ .root = bound.root };
     var quick: std.ArrayList(Way) = .empty;
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
@@ -174,11 +174,13 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     try quick.append(arena, usual);
     try spare.append(arena, usual);
     var planned = try p.planned(settings, quick.items, spare.items);
-    if (!try planned.sameTrust(arena)) {
+    var same_trust = try planned.sameTrust(&p);
+    if (!same_trust) {
         p.strict = true;
         const usual_at = @intFromBool(quick.items[0].root != bound.root);
         planned = try p.planned(settings, quick.items[usual_at..], spare.items[usual_at..]);
-        if (std.debug.runtime_safety) std.debug.assert(try planned.sameTrust(arena));
+        same_trust = try planned.sameTrust(&p);
+        if (std.debug.runtime_safety) std.debug.assert(same_trust);
     }
     const ways = planned.ways.items;
     const usually = planned.usually;
@@ -200,7 +202,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         if (counts and next < same) try edges.append(arena, .{ .reason = .capacity, .target = next });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         if (usually < ways.len and i < usually) {
-            const goes_on = !way.asksFooters();
+            const goes_on = !way.asksFooters() and same_trust;
             const to_others = for (edges.items) |edge| {
                 if (edge.reason == .capacity) break true;
             } else false;
@@ -222,14 +224,14 @@ const Planned = struct {
     attempts: std.ArrayList(c.Attempt) = .empty,
     usually: usize = 0,
 
-    /// Whether both forms leave out the same because of a footer. One attempt of each with free sizes stands for all of
-    /// it: neither workers nor sizes have a say in that.
-    fn sameTrust(all: *const Planned, arena: std.mem.Allocator) !bool {
+    /// Whether the reads of both forms leave out the same. One attempt of each with free sizes stands for all of it:
+    /// neither workers nor sizes have a say in that.
+    fn sameTrust(all: *const Planned, p: *const Planner) !bool {
         if (all.usually == all.attempts.items.len) return true;
         const on_pairs = all.attempts.items[all.usually];
         return for (all.ways.items[0..all.usually], all.attempts.items[0..all.usually]) |way, one| {
             // Those that look for some groups first read more, and what they hand out goes by the same.
-            if (way.top == null and !one.budget.fixed and !try trust.same(arena, one, on_pairs)) break false;
+            if (way.top == null and !one.budget.fixed and !try trust.same(p.arena, p.programs, one, on_pairs)) break false;
         } else true;
     }
 };
@@ -554,7 +556,10 @@ const Planner = struct {
                 if (!p.scan_all) if (f.rows.filter) |filter| {
                     const demands = try p.programs.demands(p.arena, filter);
                     const told = try p.narrow(from, relation.inputs[0], demands, !p.programs.canFail(filter));
-                    try p.settle(from, relation.inputs[0], f.rows, demands.exact and told);
+                    // A row that the usual form reads, the one that asks this before has to read too: some value of
+                    // it may be one that nobody can read.
+                    if (!p.programs.of(filter).passes_failed)
+                        try p.settle(from, relation.inputs[0], f.rows, demands.exact and told);
                 };
                 if (f.rows.project) |project| for (project) |program| p.askForCodes(from, relation.inputs[0], program);
                 for (from) |*one| try one.steps.append(p.arena, try p.step(f.id, &.{}, .{ .rows = f.rows }));

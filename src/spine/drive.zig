@@ -342,7 +342,6 @@ const RunningAttempt = struct {
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
     fn arm(a: *RunningAttempt, spec: c.Arm, into: c.StepId, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
-        if (a.dropsAll(spec)) return;
         const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
         @memcpy(steps[spec.steps.len..], ends);
@@ -371,6 +370,7 @@ const RunningAttempt = struct {
             },
             .phase = phase,
             .workers = workers,
+            .drops_all = a.dropsAll(spec),
             .places = places,
             .busy = .init(workers.len),
             .timed = a.query.timed,
@@ -849,6 +849,8 @@ const RunningArm = struct {
     read: ?shapes.Read,
     phase: *RunningPhase,
     workers: []Worker,
+    /// Its steps get none of its rows. See `c.Arm.drops`.
+    drops_all: bool,
     /// See `c.Lent.failed`.
     places: []const ?c.Place,
     /// Guards `next`, the first segment nobody has taken, and `Worker.taken`.
@@ -1083,7 +1085,9 @@ const Worker = struct {
             };
             w.addDecode(began);
             switch (came) {
-                .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
+                .offer => |offer| if (!arm.drops_all) {
+                    try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
+                },
                 .passed => {},
             }
             if (!probed_first) {

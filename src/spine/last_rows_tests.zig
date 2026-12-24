@@ -135,7 +135,7 @@ const How = struct {
     scan_all: bool = false,
     mode: c.Sink.Mode = .resumable,
     /// The footer says of every key of the people, or of every `n` in `sold`, that it is another than it is.
-    misled: enum { by_none, by_people, by_sold } = .by_none,
+    misled: enum { by_none, by_people, by_sold, by_sold_ones } = .by_none,
     /// So many attempts lose all memory that is left after the first write, or before it.
     robbed: usize = 0,
     after: usize = 1,
@@ -163,10 +163,10 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
     defer q.deinit();
     const has_both = q.bound.quicker != null;
     try t.expect(!(how.usual and has_both));
-    const claims: [5][2]i64 = @splat(.{ 1_000_000, 2_000_000 });
+    const claims: [5][2]i64 = @splat(if (how.misled == .by_sold_ones) .{ 1, 1 } else .{ 1_000_000, 2_000_000 });
     const what: struct { []const u8, usize } = switch (how.misled) {
         .by_none, .by_people => .{ "people.parquet", 0 },
-        .by_sold => .{ "sold.parquet", 1 },
+        .by_sold, .by_sold_ones => .{ "sold.parquet", 1 },
     };
     const file, const column = what;
     if (how.misled != .by_none) for (q.plan.bound.sources) |source| {
@@ -582,6 +582,28 @@ test "last rows: a footer has no say in one form that it doesn't have in the oth
         for ([_]?usize{ null, 64 << 20 }) |memory| {
             const got = try run(a, both, .{ .misled = .by_sold, .memory = memory });
             const from_one = try run(a, both, .{ .misled = .by_sold, .memory = memory, .mode = .irreversible });
+            try t.expectEqualStrings(from_one.said, got.said);
+        }
+    }
+    // That form also asks a condition before the join, so it holds fewer keys. If the footers were asked for those, it
+    // would find less: with this claim, each row group seems to have just the key that the condition drops.
+    const fails = " UNION ALL SELECT q.k + 100 FROM {people} q JOIN {places} z ON q.k = z.k AND 0 // (q.k - 6) = z.k - z.k";
+    for ([_][]const u8{
+        "SELECT count(*) AS c FROM {sold} s JOIN {places} p ON s.n = p.k + 1 WHERE p.k + 1 > 1",
+        "SELECT s.n FROM {sold} s JOIN {places} p ON s.n = p.k + 1 WHERE p.k + 1 > 1" ++ fails,
+        // The condition is about a table that the held one is made of.
+        "SELECT s.n FROM {sold} s JOIN (SELECT q.k FROM {people} q JOIN {places} p ON q.k = p.k WHERE p.k + 1 > 1) h " ++
+            "ON s.n = h.k + 1" ++ fails,
+        "SELECT s.n FROM {sold} s JOIN ({people} q JOIN {places} p ON q.k = p.k) ON s.n = q.k + 1 " ++
+            "WHERE p.k + 1 > 1" ++ fails,
+        "SELECT s.n, z.name FROM {sold} s JOIN {places} p ON s.n = p.k + 1 JOIN {people} z ON z.k = s.n " ++
+            "WHERE p.k + 1 > 1 ORDER BY s.n LIMIT 4",
+    }) |text| {
+        errdefer std.debug.print("in {s}\n", .{text});
+        const all = try files.sql(text);
+        for ([_]?usize{ null, 64 << 20 }) |memory| {
+            const got = try run(a, all, .{ .misled = .by_sold_ones, .memory = memory });
+            const from_one = try run(a, all, .{ .misled = .by_sold_ones, .memory = memory, .mode = .irreversible });
             try t.expectEqualStrings(from_one.said, got.said);
         }
     }

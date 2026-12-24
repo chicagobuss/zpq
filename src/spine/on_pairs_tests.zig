@@ -405,6 +405,51 @@ test "on pairs: what fails outside of a join is no reason to go there, and fails
     }
 }
 
+test "on pairs: a value that can't be read is an error for every output" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    const a = tables.arena.allocator();
+    // In the first file `v` is a whole number that no DOUBLE is, and the second one says that it is a DOUBLE.
+    try tables.tmp.dir.createDir(t.io, "drift", .default_dir);
+    const id: c.Field = .{ .name = "id", .meaning = .{ .int = .{} } };
+    const values = [_]c.Column{
+        .{ .data = .{ .int = &.{(1 << 53) + 1} } },
+        .{ .data = .{ .double = &.{1.0} } },
+    };
+    for (values, [_]c.Meaning{ .{ .int = .{} }, .{ .float = .f64 } }, 1..) |value, meaning, i| {
+        const out = try parquet.ParquetSink.init(a, &.{ id, .{ .name = "v", .meaning = meaning } }, null);
+        defer out.deinit();
+        const sink = out.sink();
+        const ids: c.Column = .{ .data = .{ .int = &.{@intCast(i)} } };
+        try sink.write(sink.ctx, .{ .tile = .{ .len = 1, .columns = &.{ ids, value } } });
+        try sink.commit(sink.ctx);
+        const name = try std.fmt.allocPrint(a, "drift/{d}.parquet", .{i});
+        try tables.tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = out.committed });
+    }
+    const drift = try std.fmt.allocPrint(a, " FROM '{s}/drift/*.parquet' q ", .{tables.tmp.path});
+    for ([_][]const u8{
+        // Nothing is held, so no row could be compared with any.
+        "JOIN $e ON q.id = e.id AND q.id + 1 = e.n",
+        // The condition would drop the row, but the form on pairs has to read what the usual one does.
+        "JOIN $b ON q.id = b.id AND q.id + 1 = b.n + 1 WHERE q.id + 1 > 2",
+        "JOIN $b ON q.id = b.id AND q.id + 1 = b.n + 1 WHERE q.id + 1 > 2 AND q.id IN (SELECT id FROM $d WHERE id > 1)",
+    }) |rest| {
+        errdefer std.debug.print("{s}\n", .{rest});
+        const text = try std.mem.concat(a, u8, &.{ "SELECT q.v", drift, rest });
+        const sql = try tables.sql(text, .CAST);
+        for ([_]usize{ 1, 3 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
+            const how: How = .{ .workers = workers, .memory = memory, .mode = mode };
+            errdefer std.debug.print("{}\n", .{how});
+            const got = run(sql, how) catch |err| {
+                try t.expectEqual(error.IntegerNotDouble, err);
+                continue;
+            };
+            t.allocator.free(got.rows);
+            return error.ReadAll;
+        };
+    }
+}
+
 test "on pairs: an output that fails like a row is not begun again" {
     var tables: Tables = try .init();
     defer tables.deinit();

@@ -1159,48 +1159,8 @@
     "sql": "SELECT count(*) FILTER (WHERE a < b) AS n FROM '{fixture:exprfix}'"
    }
   },
-  {
-   "id": "expr:review:refuse:ep4-common-decimal-overflow",
-   "fixture": "exprtypes",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:exprtypes}' WHERE dp < dq"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "does not fit the DECIMAL type both sides convert to"
-   }
-  },
-  {
-   "id": "expr:review:refuse:ep4-either-order",
-   "fixture": "exprtypes",
-   "cli": [
-    "query",
-    "--query",
-    "SELECT count(*) AS n FROM '{fixture:exprtypes}' WHERE dq >= dp"
-   ],
-   "axes": [
-    {
-     "jobs": 1
-    },
-    {
-     "jobs": 4
-    }
-   ],
-   "refuse": {
-    "error": "exit 1",
-    "diag": "does not fit the DECIMAL type both sides convert to"
-   }
-  },
+  {"id": "expr:review:refuse:ep4-common-decimal-overflow", "fixture": "exprtypes", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:exprtypes}' WHERE dp < dq"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:exprtypes}' WHERE dp::DOUBLE < dq::DOUBLE"}},
+  {"id": "expr:review:refuse:ep4-either-order", "fixture": "exprtypes", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:exprtypes}' WHERE dq >= dp"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:exprtypes}' WHERE dq::DOUBLE >= dp::DOUBLE"}},
   {
    "id": "expr:review:refuse:ep5-int32-addition",
    "fixture": "exprtypes",

@@ -4357,7 +4357,7 @@ test "spine cli: sum, avg, and avg_state over BOOLEAN match today in SQL and fla
             defer q.deinit();
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
-            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), &aw.writer, null);
             _ = try q.run(alloc, sink.sink());
             return aw.toOwnedSlice();
         }

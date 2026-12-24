@@ -108,6 +108,50 @@ contents:
     file_info:
       mode: 0644
     packager: rpm
+  - src: share/doc/zpq/capabilities.md
+    dst: /usr/share/doc/zpq/capabilities.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/capabilities.md
+    dst: /usr/share/doc/zpq/capabilities.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/cli-output-contract.md
+    dst: /usr/share/doc/zpq/cli-output-contract.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/cli-output-contract.md
+    dst: /usr/share/doc/zpq/cli-output-contract.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/statistics-trust.md
+    dst: /usr/share/doc/zpq/statistics-trust.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/statistics-trust.md
+    dst: /usr/share/doc/zpq/statistics-trust.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: share/doc/zpq/local_io.md
+    dst: /usr/share/doc/zpq/local_io.md
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: share/doc/zpq/local_io.md
+    dst: /usr/share/doc/zpq/local_io.md
+    type: doc
+    file_info:
+      mode: 0644
+    packager: rpm
   - src: share/doc/zpq/output-format.md
     dst: /usr/share/doc/zpq/output-format.md
     file_info:

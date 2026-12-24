@@ -3240,6 +3240,15 @@ pub fn binOpOf(bound: BoundRule) ?ast.Op {
     return null;
 }
 
+/// Whether `bound` makes a DATE of whole numbers: of one that counts days, or of a year, a month and a day.
+pub fn isMakeDate(bound: BoundRule) bool {
+    @setEvalBranchQuota(20_000);
+    inline for (rules, 0..) |Rule, idx| {
+        if (bound.rule_idx == idx) return Rule.op == .func and Rule.op.func == .make_date;
+    }
+    return false;
+}
+
 /// True iff `bound` is a binary numeric operator other than `/` (`.add`, `.sub`, `.mul`, `.intdiv`, `.mod`).
 pub fn isBinArithRule(bound: BoundRule) bool {
     return switch (binOpOf(bound) orelse return false) {

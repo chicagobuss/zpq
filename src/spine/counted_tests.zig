@@ -198,6 +198,12 @@ test "counts by dictionary: NULLs, zeros, NaN, sums that nearly overflow, and wh
         }
     }
     for (counted) |n| try t.expect(n > 0);
+    // A date is its days, but only a column's own.
+    const some = try made(a, &tmp, "days", &.{&.{ .{ .i = 15_888 }, .{ .i = 15_917 }, .{ .i = -400_000 } }}, 1000);
+    const days = try std.fmt.allocPrint(a, "SELECT min(make_date(i)) AS a, max(make_date(i)) AS b FROM {s}", .{some});
+    try t.expectEqual(3000, try same(a, days));
+    try t.expectEqualStrings("{\"a\":-400000,\"b\":15917}", (try ask(a, days, .{})).text);
+    try t.expectEqual(0, try same(a, try std.fmt.allocPrint(a, "SELECT min(make_date(i + 1)) AS a FROM {s}", .{some})));
 }
 
 test "counts by dictionary: a query takes them where it can, and nowhere else" {

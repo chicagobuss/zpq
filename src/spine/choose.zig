@@ -1369,8 +1369,16 @@ const Planner = struct {
                     .double => if (is_max) .max_double else .min_double,
                     .bytes => if (is_max) .max_bytes else .min_bytes,
                 };
+                // The least of the dates that a column's days are is the least of the days. A column by itself can be
+                // read from its dictionary, and needs no work for each row.
+                const arg = if (if (fields != null) programs.daysOf(call.arg.?) else null) |slot| days: {
+                    // Whoever else asks for that column shares its totals.
+                    for (grouping.calls) |other| if (other.arg) |one| if (programs.isColumn(one, slot)) break :days one;
+                    for (totals.items) |total| if (total.arg) |one| if (programs.isColumn(one, slot)) break :days one;
+                    break :days try programs.column(fields.?, slot);
+                } else call.arg.?;
                 // DISTINCT does not change MIN/MAX, so omit it and share totals with non-distinct calls.
-                const of = try addTotal(&totals, arena, .{ .keep = keep, .arg = call.arg, .filter = call.filter });
+                const of = try addTotal(&totals, arena, .{ .keep = keep, .arg = arg, .filter = call.filter });
                 answer.* = .{ .of = of, .as = .itself };
             },
             .avg => {

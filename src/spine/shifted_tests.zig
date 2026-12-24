@@ -76,6 +76,18 @@ const File = struct {
         };
     }
 
+    /// What it says with one worker.
+    fn says(file: *File, sql: []const u8) ![]const u8 {
+        const a = file.arena.allocator();
+        var q: query.Query = undefined;
+        try q.init(t.allocator, try std.mem.replaceOwned(u8, a, sql, "$", file.path), .{}, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        return out.written();
+    }
+
     /// How many totals a query's groups keep.
     fn expectTotals(file: *File, sql: []const u8, want: usize) !void {
         errdefer std.debug.print("{s}\n", .{sql});
@@ -210,4 +222,38 @@ test "shifted: of the calls that can fail, the first one at the first row does" 
     try file.expect("SELECT sum(l + 1) FILTER (WHERE l = 1) AS a, sum(l + 2) FILTER (WHERE l = 1) AS b, sum(l) AS c FROM $", "{\"a\":2,\"b\":3,\"c\":9223372036854775806}\n");
     // Each of them still has its own total.
     try file.expectTotals("SELECT sum(l + 1), sum(l + 2), sum(l) FROM $", 3);
+}
+
+test "shifted: the least and the largest date of a column of days are read from the column" {
+    var file: File = try .init(&.{
+        .{ .g = 1, .i = most32, .s = 32767 },
+        .{ .g = 1, .i = null, .s = -32768 },
+        .{ .g = 2, .i = -most32 - 1, .s = null, .y = 15888 },
+        .{ .g = 2, .i = 0, .s = 0, .y = 15917 },
+        .{ .g = 3, .i = null, .s = null, .y = null },
+    });
+    defer file.deinit();
+    for ([_][2][]const u8{
+        .{ "min(make_date(y)) AS a, max(make_date(y)) AS b", "min(y) AS a, max(y) AS b" },
+        .{ "min(make_date(i)) AS a, max(make_date(i)) AS b", "min(i) AS a, max(i) AS b" },
+        .{ "max(DISTINCT make_date(s)) AS a, min(make_date(s)) FILTER (WHERE g > 1) AS b", "max(s) AS a, min(s) FILTER (WHERE g > 1) AS b" },
+    }) |calls| for ([_][]const u8{ "", " WHERE g < 3", " WHERE g = 3", " GROUP BY g ORDER BY g" }) |rest| {
+        const a = file.arena.allocator();
+        const key = if (std.mem.startsWith(u8, rest, " GROUP")) "g, " else "";
+        const sql = try std.fmt.allocPrint(a, "SELECT {s}{s} FROM ${s}", .{ key, calls[0], rest });
+        errdefer std.debug.print("{s}\n", .{sql});
+        // A date is written as its days.
+        try file.expect(sql, try file.says(try std.fmt.allocPrint(a, "SELECT {s}{s} FROM ${s}", .{ key, calls[1], rest })));
+    };
+    // The answer is a date all the same.
+    try file.expect("SELECT CAST(min(make_date(y)) AS VARCHAR) AS a, date_part('year', max(make_date(y))) AS b FROM $",
+        \\{"a":"1970-01-02","b":2013}
+        \\
+    );
+    try file.expectTotals("SELECT min(make_date(i)) AS a, min(i) AS b, max(make_date(i)) AS c, min(make_date(i)) AS d FROM $", 2);
+    try file.expectTotals("SELECT min(make_date(i + 1)) AS a, min(i) AS b FROM $", 2);
+    // What a subquery says is no column, whether the rest reads one or not.
+    try file.expect("SELECT min(make_date((SELECT max(y) FROM $))) AS a FROM $", "{\"a\":15917}\n");
+    try file.expect("SELECT max(make_date((SELECT max(y) FROM $))) FILTER (WHERE g = 1) AS a, min(g) AS b FROM $", "{\"a\":15917,\"b\":1}\n");
+    try file.expect("SELECT min(make_date(i + 1)) AS a FROM $", error.IntegerOverflowAdd);
 }

@@ -551,6 +551,26 @@ pub const Programs = struct {
         };
     }
 
+    pub fn isColumn(p: *const Programs, id: c.ProgramId, slot: usize) bool {
+        const does = p.of(id).does;
+        return does == .column and does.column == slot;
+    }
+
+    /// The slot of a column of days, if `id` is `make_date` of that and of nothing else. Then each value is the column's
+    /// own. It has to be a type whose values are all a DATE, so that no row can fail.
+    pub fn daysOf(p: *const Programs, id: c.ProgramId) ?usize {
+        const program = p.of(id);
+        const expr = if (program.does == .value) program.does.value else return null;
+        if (expr != .call or expr.call.args.len != 1 or !eval_table.isMakeDate(expr.call.bound)) return null;
+        const days = expr.call.args[0].*;
+        // A subquery's one value stands behind the columns, and is none.
+        if (days != .col or days.col.local >= program.reads.len) return null;
+        return switch (wholeNumber(days.col.meaning) orelse return null) {
+            .i8, .i16, .i32, .u8, .u16 => program.reads[days.col.local],
+            .u32, .i64, .u64, .i128 => null,
+        };
+    }
+
     fn wholeNumber(meaning: c.Meaning) ?ast.IntType {
         return if (meaning == .int and meaning.lane() == .int) ast.IntType.ofMeaning(meaning) else null;
     }

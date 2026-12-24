@@ -331,9 +331,14 @@ fn appendBound(allocator: std.mem.Allocator, out: *std.ArrayList(u8), node: *con
         c.LP_BOUND_UNBOUNDED_PRECEDING => try out.appendSlice(allocator, "UNBOUNDED PRECEDING"),
         c.LP_BOUND_UNBOUNDED_FOLLOWING => try out.appendSlice(allocator, "UNBOUNDED FOLLOWING"),
         c.LP_BOUND_PRECEDING, c.LP_BOUND_FOLLOWING => {
-            const text = try of(allocator, bound.expr orelse return error.Unnameable);
+            const by: *const c.LpNode = bound.expr orelse return error.Unnameable;
+            // DuckDB prints an INTERVAL as the casts it makes of it. Here it stays as it is written.
+            const is_interval = by.kind == c.LP_EXPR_INTERVAL;
+            const text = try of(allocator, if (is_interval) by.u.interval.amount orelse return error.Unnameable else by);
             defer allocator.free(text);
+            if (is_interval) try out.appendSlice(allocator, "INTERVAL ");
             try out.appendSlice(allocator, text);
+            if (is_interval) if (by.u.interval.unit) |unit| try out.print(allocator, " {s}", .{std.mem.span(unit)});
             try out.appendSlice(allocator, if (bound.type == c.LP_BOUND_PRECEDING) " PRECEDING" else " FOLLOWING");
         },
         else => return error.Unnameable,

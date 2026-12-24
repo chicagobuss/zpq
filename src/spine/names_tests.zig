@@ -13,6 +13,7 @@ const files = [_]query.MemoryFile{
     .{ .name = "quotes.csv", .bytes = "\"a\"\"b\",[n]\n1,2\n" },
     .{ .name = "it's.csv", .bytes = "a,b\n5,6\n" },
     .{ .name = "dup.csv", .bytes = "id,dup,q\n1,40,3\n2,10,1\n3,20,4\n4,30,2\n" },
+    .{ .name = "days.csv", .bytes = "id,d\n1,2024-01-02\n2,2024-01-05\n" },
     .{ .name = "amount.csv", .bytes = "id,Amount,g\n1,5,1\n2,20,1\n3,8,2\n4,7,2\n" },
 };
 
@@ -214,6 +215,19 @@ test "names: a window over groups is called as it is written, without a frame th
     try expectNames("'amount.csv' AS f JOIN 'dup.csv' AS d ON f.id = d.id", &.{
         .{ "f.g, rank() OVER (ORDER BY sum(f.Amount))", "GROUP BY f.g", "g | rank() OVER (ORDER BY sum(Amount))" },
         .{ "f.g % 2, rank() OVER (ORDER BY f.g)", "GROUP BY f.g", "f.g % 2 | rank() OVER (ORDER BY f.g)" },
+    });
+}
+
+test "names: an INTERVAL in a frame stays as it is written" {
+    try expectNames("'days.csv' AS f", &.{
+        .{
+            "count(*) OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND interval '2 days' FOLLOWING)", "",
+            "count() OVER (ORDER BY d RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND INTERVAL '2 days' FOLLOWING)",
+        },
+        .{
+            "sum(count(*)) OVER (ORDER BY f.d RANGE BETWEEN INTERVAL '2' DAY PRECEDING AND CURRENT ROW)", "GROUP BY d",
+            "sum(count(*)) OVER (ORDER BY d RANGE BETWEEN INTERVAL '2' DAY PRECEDING AND CURRENT ROW)",
+        },
     });
 }
 

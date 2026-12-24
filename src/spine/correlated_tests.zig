@@ -87,16 +87,30 @@ test "correlated subquery: the value of an IN is worked out only for rows that i
     }
 }
 
-test "correlated subquery: what an IN still works out after the row it needs doesn't go by the workers" {
-    // The rows of a key are looked at 1,024 at a time, in the order they are read. The first one has the value already.
-    // Of the others in its batch any may fail, and what comes after them isn't looked at.
+test "correlated subquery: an IN works out nothing that counts after the row that it needs" {
+    // The rows of a key are looked at in the order they are read, 1,024 at a time. One that fails counts only if no row
+    // before it has the value, wherever the batches end.
     const one: files.Table = .{ .name = "o", .k = &.{1}, .v = &.{5} };
     const sql = "SELECT o.v FROM $o WHERE o.k IN (SELECT 10 // s.v FROM $s WHERE s.k = o.k)";
-    const k: [1025]i64 = @splat(1);
-    const within = [_]i64{10} ++ @as([1022]i64, @splat(1)) ++ [_]i64{0};
-    try files.expectFailure(&.{ one, .{ .name = "s", .k = k[0..1024], .v = &within } }, sql, error.DivisionByZero);
-    const after = [_]i64{10} ++ @as([1023]i64, @splat(1)) ++ [_]i64{0};
-    try files.expect(&.{ one, .{ .name = "s", .k = &k, .v = &after } }, sql, "{\"v\":5}\n");
+    const k: [1026]i64 = @splat(1);
+    for ([_]struct { has_it: usize, fails: usize }{
+        .{ .has_it = 0, .fails = 1 },
+        .{ .has_it = 0, .fails = 1023 },
+        .{ .has_it = 0, .fails = 1024 },
+        .{ .has_it = 1023, .fails = 1024 },
+        .{ .has_it = 1024, .fails = 1025 },
+        .{ .has_it = 1, .fails = 0 },
+        .{ .has_it = 1023, .fails = 1022 },
+        .{ .has_it = 1024, .fails = 1023 },
+    }) |case| {
+        errdefer std.debug.print("{}\n", .{case});
+        var v: [1026]i64 = @splat(1);
+        v[case.has_it] = 10;
+        v[case.fails] = 0;
+        const tables = [_]files.Table{ one, .{ .name = "s", .k = &k, .v = &v } };
+        if (case.has_it < case.fails) try files.expect(&tables, sql, "{\"v\":5}\n") else //
+        try files.expectFailure(&tables, sql, error.DivisionByZero);
+    }
 }
 
 test "subquery in IN: its value needs no name" {

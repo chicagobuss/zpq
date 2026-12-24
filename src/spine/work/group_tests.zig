@@ -1009,6 +1009,46 @@ test "a group of two parts begins where its first row is, whichever part had it"
     }
 }
 
+test "an answer is the same in a column of many groups as by itself, whatever it adds to each value" {
+    const groups = @import("groups.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const given = [_][]const i64{ &.{ 10, -3, 4 }, &.{}, &.{ std.math.maxInt(i64), 1 }, &.{-5} };
+    const adds = [_]i64{ 0, 1, -3, std.math.maxInt(i64) };
+    const kinds = [_]@FieldType(c.Answer, "as"){ .itself, .mean, .double_sum };
+    var answers: [adds.len * kinds.len]c.Answer = undefined;
+    var result: [1 + answers.len]c.Field = undefined;
+    result[0] = by_name[0];
+    for (&answers, result[1..], 0..) |*answer, *field, i| {
+        answer.* = .{ .of = 0, .count = 1, .plus = adds[i / kinds.len], .as = kinds[i % kinds.len] };
+        field.* = .{ .name = "", .nullable = true, .meaning = if (answer.as == .itself) .int128 else .{ .float = .f64 } };
+    }
+    for ([_]bool{ false, true }) |apart| {
+        const layout: groups.Layout = try .init(a, by_name[0..1], &.{ .{ .keep = .int, .arg = .of(0) }, .{ .keep = .count, .arg = .of(0) } }, &answers, apart);
+        var part: groups.Part = .init(a, &layout);
+        for (given, 0..) |values, n| {
+            const group_ = try part.findOne(&.{.{ .data = .{ .bytes = names[n .. n + 1] } }}, 0, 7 + n, .{ .segment = 0, .row = n });
+            try part.total(.int, 0, group_).addAll(a, values);
+            part.total(.count, 1, group_).n = values.len;
+        }
+        try part.finish(false);
+        const tile = try part.tile(a, &result, 0, given.len);
+        for (answers, tile.columns[1..], 1..) |answer, got, n| for (given, 0..) |values, i| {
+            errdefer std.debug.print("{t} plus {d} of {any}\n", .{ answer.as, answer.plus, values });
+            var sum: i128 = 0;
+            for (values) |x| sum += @as(i128, x) + answer.plus;
+            const want: ?rows.Value = if (values.len == 0) null else switch (answer.as) {
+                .itself => .{ .wide = sum },
+                .mean => .{ .double = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(values.len)) },
+                else => .{ .double = @floatFromInt(sum) },
+            };
+            try expectValue(want, got, i);
+            try t.expectEqual(want, part.value(n, i));
+        };
+    }
+}
+
 test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and AVG with shared totals" {
     const totals = @import("totals.zig");
     const a = t.allocator;

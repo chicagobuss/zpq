@@ -791,6 +791,52 @@
    }
   },
   {
+   "id": "sql_windows:in-subquery-of-where",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, g FROM '{fixture:wn}' WHERE id IN (SELECT row_number() OVER (ORDER BY v DESC, id) FROM '{fixture:wn}' WHERE v > 0) ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, g FROM '{fixture:wn}' WHERE id IN (SELECT row_number() OVER (ORDER BY v DESC, id) FROM '{fixture:wn}' WHERE v > 0) ORDER BY id"
+   }
+  },
+  {
+   "id": "sql_windows:in-subquery-of-where-anti",
+   "fixture": "wn",
+   "cli": [
+    "query",
+    "--query",
+    "SELECT id, g FROM '{fixture:wn}' WHERE id > 1 AND id NOT IN (SELECT rank() OVER (PARTITION BY g ORDER BY id) FROM '{fixture:wn}') ORDER BY id",
+    "-o",
+    "{out}"
+   ],
+   "axes": [
+    {
+     "jobs": 1
+    },
+    {
+     "jobs": 3
+    }
+   ],
+   "oracle": {
+    "compare": "written_sql",
+    "sql": "SELECT id, g FROM '{fixture:wn}' WHERE id > 1 AND id NOT IN (SELECT rank() OVER (PARTITION BY g ORDER BY id) FROM '{fixture:wn}') ORDER BY id"
+   }
+  },
+  {
    "id": "sql_windows:refuse:in-where",
    "fixture": "wn",
    "cli": [

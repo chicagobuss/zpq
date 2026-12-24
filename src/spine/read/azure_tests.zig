@@ -1576,4 +1576,3 @@ test "spine azure: a footer is known only as long as its blob has the same lengt
         try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, null, az_url));
     }
 }
-

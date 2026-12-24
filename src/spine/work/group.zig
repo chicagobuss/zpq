@@ -609,9 +609,11 @@ const Group = struct {
                 else
                     s.sizes.own;
                 if (s.plan.few) |enough| {
-                    if (w.own.size() <= @min(most, s.sizes.own)) continue;
+                    // What counts here is all that was made for nothing, so the texts of the keys too.
+                    const size = w.own.size() + w.own.texts.bytes;
+                    if (size <= @min(most, s.sizes.own)) continue;
                     // It's only worth it to begin again if what has been read is a small part of what there is.
-                    const early = s.seen.load(.monotonic) < enough and w.own.size() <= s.lease.bytes / 8 / s.workers.len;
+                    const early = s.seen.load(.monotonic) < enough and size <= s.lease.bytes / 8 / s.workers.len;
                     if (early) continue;
                     return .{ .flow = .{ .not_proven = .proof } };
                 }

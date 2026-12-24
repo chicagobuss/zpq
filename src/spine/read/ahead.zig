@@ -60,7 +60,7 @@ pub const Ahead = struct {
         for (wanted) |one| n += @intFromBool(!one.here);
         const budget = kept.charged.budget;
         // Together they may take a quarter of what is free. A request needs this much beside the bytes that it gets.
-        const each = 2 * h.transport.tail + (16 << 10);
+        const each = 2 * h.transport.first() + (16 << 10);
         const most = @min(n, h.transport.atOnce(), budget.available() / 4 / each);
         if (n < 2 or most == 0) return;
         h.files = try h.brief.alloc(File, wanted.len);

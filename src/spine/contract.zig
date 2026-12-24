@@ -995,6 +995,10 @@ pub const Window = struct {
     /// The driver starts this many concurrent pump calls independent of
     /// compute parallelism. Local and CSV readers need zero.
     jobs: usize = 0,
+    /// The most bytes in one request. A longer range takes several, which may
+    /// be under way together. Zero leaves every range whole. It has no say in
+    /// what is copied as it is stored.
+    part: usize = 0,
 };
 
 pub const Text = []const u8;
@@ -1303,8 +1307,9 @@ pub const Reader = struct {
     ctx: *anyopaque,
     vtable: *const VTable,
     /// So many visits, the first ones, look sufficient for BestFirst.wanted or
-    /// ReadPlan.wanted by their footers. It is positive, counts in this arm's visiting order, and
-    /// is a hint, not a promise about the answer: a footer can be incorrect.
+    /// ReadPlan.wanted by their footers. It is positive, counts in this arm's
+    /// visiting order, and is a hint, not a promise about the answer: a footer
+    /// can be incorrect.
     /// Until all of them are through, the driver starts none after them, and
     /// the reader fetches none of their data ahead of time. Then the others
     /// follow as usual if the keeper still needs them. Null is no hint.

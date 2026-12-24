@@ -2,32 +2,73 @@
 //! and each is let go once the next one is asked for. Its dictionary stays.
 //!
 //! The page headers say where pages end and how many rows they hold; no page index is needed.
+//!
+//! What follows is on its way while a page is decoded, as far as the column's share has room for it. That only saves
+//! time: a page that wasn't sent for, or that is larger than the share, is fetched when it is due.
 const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
-const Object = @import("host.zig").Object;
 const thrift = @import("../../core/thrift.zig");
 const schema = @import("../../core/schema.zig");
+const ledger = @import("../../core/ledger.zig");
 const PageReader = @import("../../core/parquet/page.zig").PageReader;
 const A = std.mem.Allocator;
 
-/// What the pages are read from. Outside of tests it is an object.
+/// Bytes of a file on their way to one place, in as many requests as whoever fetches them likes.
+pub const Load = struct {
+    start: usize,
+    into: []u8,
+    /// See `Fetcher.piece`.
+    piece: usize,
+    /// Bytes asked for so far, and requests that haven't ended.
+    asked: usize = 0,
+    active: usize = 0,
+    /// Of several requests that fail, the one with the lowest offset is reported, whichever ends first.
+    err: ?anyerror = null,
+    err_at: usize = std.math.maxInt(usize),
+    /// While somebody else may ask for more of it.
+    listed: bool = false,
+    node: std.DoublyLinkedList.Node = .{},
+
+    /// Whether nothing more will happen to it.
+    pub fn done(l: *const Load) bool {
+        return l.active == 0 and (l.err != null or l.asked == l.into.len);
+    }
+};
+
+/// Whoever fetches for all feeds of a source.
+pub const Fetcher = struct {
+    ctx: *anyopaque,
+    /// Which of its row groups they are for, and how long the file is.
+    piece: usize,
+    len: usize,
+    /// Fetch it sooner or later. It has to stay where it is until `wait` or `drop` returns.
+    ask: Ask,
+    /// Until all of it is here, or can't be had. One that nobody has been asked for is fetched now.
+    wait: *const fn (*anyopaque, *Load) anyerror!void,
+    /// Nobody wants it any more.
+    drop: *const fn (*anyopaque, *Load) void,
+
+    pub const Ask = *const fn (*anyopaque, *Load) void;
+};
+
+/// What the pages are read from. Outside of tests somebody fetches them.
 pub const File = union(enum) {
-    object: Object,
+    far: Fetcher,
     mapped: []const u8,
 
     fn len(f: File) usize {
         return switch (f) {
-            .object => |o| o.len,
+            .far => |far| far.len,
             .mapped => |bytes| bytes.len,
         };
     }
-    fn read(f: File, a: A, start: usize, into: []u8) !void {
+    fn read(f: File, start: usize, into: []u8) !void {
         switch (f) {
-            .object => |o| {
-                var request: std.heap.ArenaAllocator = .init(a);
-                defer request.deinit();
-                _ = try o.fetch(request.allocator(), start, into);
+            .far => |far| {
+                var load: Load = .{ .start = start, .into = into, .piece = far.piece };
+                far.ask(far.ctx, &load);
+                try far.wait(far.ctx, &load);
             },
             .mapped => |bytes| @memcpy(into, bytes[start..][0..into.len]),
         }
@@ -39,29 +80,73 @@ pub const Feeds = struct {
     a: A,
     columns: []?Feed,
 
-    /// About `room` bytes are held at once over all columns, but always a page of each.
-    pub fn init(a: A, file: File, g: parquet.RowGroup, plan: C.ReadPlan, room: usize) !*Feeds {
+    /// About `room` bytes are held at once over all columns, but always a page of each. `soon`: only the first rows may
+    /// be wanted, so what is sent for first are the first two pages of each.
+    pub fn init(a: A, file: File, g: parquet.RowGroup, plan: C.ReadPlan, room: usize, soon: bool) !*Feeds {
         const f = try a.create(Feeds);
         errdefer a.destroy(f);
         const columns = try a.alloc(?Feed, plan.columns.len);
         errdefer a.free(columns);
-        const total: u128 = @max(1, g.size());
+        const ahead = file == .far and plan.window.part > 0;
+        const each: usize = if (soon) 2 else 1;
+        // With room for it each column has the page that is decoded for itself.
+        const least = if (ahead) try pagesOf(g, plan, each) else 0;
+        const enough = ahead and least <= room;
+        const total: u128 = @max(1, if (enough) g.size() -| least else g.size());
         for (columns, 0..) |*col, i| {
             const span = try g.chunk(plan, i, file.len()) orelse {
                 col.* = null;
                 continue;
             };
-            // Each gets the part that its chunk is of all chunks, so they run out about together.
-            col.* = .{ .a = a, .file = file, .span = span, .share = @intCast(@as(u128, room) * span.len / total) };
+            const own = if (enough) someOf(g, plan, i, span.len, each) else 0;
+            // Of the rest each gets the part that its chunk is of all chunks, so none keeps the others waiting.
+            const rest: usize = @intCast(@as(u128, if (enough) room - least else room) * (span.len - own) / total);
+            const share = own + rest;
+            col.* = .{ .a = a, .file = file, .span = span, .share = share };
+            const one = &col.*.?;
+            const page = g.pageSize(plan.columns[i].column.id.index());
+            // The first page then comes with one request too, if the footer is right.
+            one.page = @min(span.len, page orelse one.page);
+            if (ahead) one.step = @max(1, @min(share, @max(page orelse span.len, leastPage(plan), share / 4)));
+            // More has to have room beside the page that is held.
+            if (enough and share < span.len) {
+                const beside = share - @min(share, someOf(g, plan, i, span.len, 1));
+                one.step = @min(one.step, @max(beside, leastPage(plan) / 8, 1));
+            }
         }
         f.* = .{ .a = a, .columns = columns };
         return f;
     }
 
+    /// Nothing of it may be on its way any more.
     pub fn deinit(f: *Feeds) void {
         for (f.columns) |*col| if (col.*) |*one| one.deinit();
         f.a.free(f.columns);
         f.a.destroy(f);
+    }
+
+    /// The page that there was no memory for as it is stored, if that is why a reader failed.
+    pub fn refused(f: *const Feeds, plan: C.ReadPlan) ?parquet.Stored {
+        for (f.columns, plan.columns) |col, slot| if (col) |one| if (one.refused > 0) return .{
+            .column = slot.column.id.index(),
+            .page = one.refused,
+            .dictionary = if (Page.read(one.here())) |p| p.dictionary else |_| false,
+        };
+        return null;
+    }
+
+    /// Of the pages whose headers are here, but for dictionaries, the one that takes the most unpacked.
+    pub fn largest(f: *const Feeds, plan: C.ReadPlan) ?parquet.Stored {
+        var most: parquet.Stored = .{ .column = 0, .page = 0, .dictionary = false };
+        for (f.columns, plan.columns) |col, slot| if (col) |one| {
+            const p = Page.read(one.here()) catch continue;
+            if (!p.dictionary and p.opened > most.page) most = .{
+                .column = slot.column.id.index(),
+                .page = p.opened,
+                .dictionary = false,
+            };
+        };
+        return if (most.page > 0) most else null;
     }
 
     /// What kept a page from being fetched, if that is why a reader failed.
@@ -70,6 +155,35 @@ pub const Feeds = struct {
         return null;
     }
 };
+
+/// What to ask for at least at a time, if a column has so much: writers like to end a page there.
+fn leastPage(plan: C.ReadPlan) usize {
+    return @min(1 << 20, plan.window.part);
+}
+
+/// The room that so many pages of a column's chunk of `len` bytes take. All of it if the footer doesn't say how many it
+/// has: some writers make only one.
+fn someOf(g: parquet.RowGroup, plan: C.ReadPlan, i: usize, len: usize, pages: usize) usize {
+    const page = g.pageSize(plan.columns[i].column.id.index()) orelse return len;
+    return @min(len, pages *| @max(page, leastPage(plan)));
+}
+
+/// The same for all columns of a row group.
+fn pagesOf(g: parquet.RowGroup, plan: C.ReadPlan, pages: usize) !usize {
+    var n: usize = 0;
+    for (0..plan.columns.len) |i| if (try g.chunk(plan, i, std.math.maxInt(usize))) |span| {
+        n +|= someOf(g, plan, i, span.len, pages);
+    };
+    return n;
+}
+
+/// The least room for a row group that comes page by page, so that a page can be on its way while another is decoded.
+pub fn leastRoom(g: parquet.RowGroup, plan: C.ReadPlan) !usize {
+    return pagesOf(g, plan, 2);
+}
+
+/// Enough for almost every page header.
+const beginning = 1024;
 
 /// More bytes than any page header takes, also one that repeats two long texts as its least and greatest value.
 const longest = 16 << 20;
@@ -83,22 +197,38 @@ pub const Feed = struct {
     span: parquet.Span,
     /// What it reads ahead at most.
     share: usize,
+    /// How much of that it sends for at a time. With none, each page is asked for when it is due.
+    step: usize = 0,
     /// The dictionary page if there is one: header and payload.
     dictionary: []u8 = &.{},
-    /// The chunk's bytes from `first.at` on: whole pages, and the beginning of one more.
+    /// The chunk's bytes from `first.at` on: whole pages, and the beginning of one more. Before them are `past` bytes
+    /// that nobody wants any more.
     held: std.ArrayList(u8) = .empty,
+    past: usize = 0,
+    /// What comes after those, in order, and how many bytes it is.
+    coming: std.ArrayList(*Load) = .empty,
+    ahead: usize = 0,
     first: Place = .{},
     /// The page that has the first row of the last tile. A tile that failed begins there again.
     mark: Place = .{},
     /// The place in the chunk that a reader which began at `mark` takes for the end of the dictionary.
     from: usize = 0,
-    /// The size of the last page. The next is likely to need as much.
-    page: usize = 1024,
+    /// The size of the last page, or at first what they have on average. The next is likely to need as much.
+    page: usize = beginning,
     err: ?anyerror = null,
+    /// The size of a page that there was no memory for.
+    refused: usize = 0,
 
     fn deinit(f: *Feed) void {
+        for (f.coming.items) |load| f.free(load);
+        f.coming.deinit(f.a);
         f.a.free(f.dictionary);
         f.held.deinit(f.a);
+    }
+
+    fn free(f: *Feed, load: *Load) void {
+        f.a.free(load.into);
+        f.a.destroy(load);
     }
 
     /// Get ready for a new reader, which finds the dictionary and then the page that has row `row`. Returns the row
@@ -107,7 +237,14 @@ pub const Feed = struct {
         f.err = null;
         if (row < f.mark.row) f.mark = .{ .at = f.dictionary.len };
         if (f.mark.at < f.first.at) {
+            for (f.coming.items) |load| {
+                f.file.far.drop(f.file.far.ctx, load);
+                f.free(load);
+            }
+            f.coming.clearRetainingCapacity();
+            f.ahead = 0;
             f.held.clearRetainingCapacity();
+            f.past = 0;
             f.first = f.mark;
         }
         _ = try f.begin(row);
@@ -127,7 +264,11 @@ pub const Feed = struct {
             return error.PageNotFetched;
         };
         // It may just have turned out to be the dictionary.
-        return if (pos < f.dictionary.len) f.dictionary[pos..] else f.held.items;
+        return if (pos < f.dictionary.len) f.dictionary[pos..] else f.here();
+    }
+
+    fn here(f: *const Feed) []u8 {
+        return f.held.items[f.past..];
     }
 
     /// Let go of all pages before the one that begins at `at`, and hold that one whole. Null if it is damaged, or cut
@@ -135,50 +276,122 @@ pub const Feed = struct {
     fn reach(f: *Feed, at: usize) !?Page {
         if (at < f.first.at) return error.BadCursor;
         while (f.first.at < at) {
-            const p = Page.read(f.held.items) catch break; // never: it was given out whole
-            f.drop(p.size);
+            const p = Page.read(f.here()) catch break; // never: it was given out whole
+            f.past += p.size;
             f.first = .{ .at = f.first.at + p.size, .row = f.first.row + p.rows };
         }
+        f.refused = 0;
         while (true) {
-            const read = f.first.at + f.held.items.len;
-            const left = f.span.len - read;
-            const more = if (Page.read(f.held.items)) |p| more: {
-                if (p.size <= f.held.items.len) {
-                    if (p.dictionary and f.first.at == 0) try f.keep(p.size);
+            const n = f.here().len;
+            var size = f.page; // as far as anybody knows, before its header is here
+            var known = false;
+            const more = if (Page.read(f.here())) |p| more: {
+                if (p.size <= n) {
+                    if (p.dictionary and f.first.at == 0) f.keep(p.size) catch |err| {
+                        f.refused = p.size;
+                        return err;
+                    };
                     f.page = p.size;
+                    if (f.file == .far) f.sendFor(f.file.far.ask);
                     return p;
                 }
-                break :more p.size - f.held.items.len;
+                size = p.size;
+                known = true;
+                break :more size - n;
             } else |_| more: {
                 // Not all of a header, it seems: twice as much then. But a damaged one never ends.
-                if (f.held.items.len >= longest) return null;
-                break :more @max(1, f.held.items.len);
+                if (n >= longest) return null;
+                break :more @max(1, n);
             };
-            if (left == 0) return null;
-            const n = @min(left, @max(more, f.page, f.share -| f.held.items.len));
-            try f.held.ensureTotalCapacityPrecise(f.a, f.held.items.len + n);
-            try f.file.read(f.a, f.span.start + read, f.held.unusedCapacitySlice()[0..n]);
-            f.held.items.len += n;
+            const went = f.goOn(more) catch |err| {
+                if (err == error.OutOfMemory and known) f.refused = size;
+                return err;
+            };
+            if (!went) return null;
         }
     }
 
-    /// The dictionary is what `held` begins with. It stays where it is, and what follows it moves.
+    /// Hold more of the chunk: what was sent for next, or else at least `n` bytes, if there are so many. False if there
+    /// is nothing left.
+    fn goOn(f: *Feed, n: usize) !bool {
+        if (f.coming.items.len > 0) {
+            const load = f.coming.items[0];
+            try f.file.far.wait(f.file.far.ctx, load);
+            const all = load.into.len;
+            f.close();
+            if (f.held.items.len == 0) {
+                f.held.deinit(f.a);
+                f.held = .fromOwnedSlice(load.into);
+                load.into = &.{};
+            } else {
+                // A page that is larger than all that was sent for grows only once.
+                const most = f.held.items.len + @max(n, all);
+                try f.held.ensureTotalCapacityPrecise(f.a, @min(f.span.len - f.first.at, most));
+                f.held.appendSliceAssumeCapacity(load.into);
+            }
+            f.ahead -= all;
+            f.free(f.coming.orderedRemove(0));
+            return true;
+        }
+        const read = f.first.at + f.here().len;
+        const left = f.span.len - read;
+        if (left == 0) return false;
+        f.close();
+        var m = @min(left, @max(n, f.page, f.share -| f.held.items.len));
+        f.held.ensureTotalCapacityPrecise(f.a, f.held.items.len + m) catch {
+            // More than what is due is only to save requests, and it may have been a guess. A page's beginning says how
+            // large it is.
+            m = @min(left, @max(n, @min(f.page, beginning)));
+            try f.held.ensureTotalCapacityPrecise(f.a, f.held.items.len + m);
+        };
+        try f.file.read(f.span.start + read, f.held.unusedCapacitySlice()[0..m]);
+        f.held.items.len += m;
+        return true;
+    }
+
+    /// Move what is held to where the bytes were that nobody wants any more.
+    fn close(f: *Feed) void {
+        if (f.past == 0) return;
+        const rest = f.here();
+        std.mem.copyForwards(u8, f.held.items, rest);
+        f.held.items.len = rest.len;
+        f.past = 0;
+    }
+
+    /// Send for what comes next, as far as there is room for it. Without the memory it is asked for when it is due.
+    pub fn sendFor(f: *Feed, ask: Fetcher.Ask) void {
+        if (f.step == 0) return;
+        while (true) {
+            const at = f.first.at + f.here().len + f.ahead;
+            const n = @min(f.step, f.span.len - at);
+            if (n == 0 or f.held.capacity + f.ahead + n > f.share) return;
+            f.coming.ensureUnusedCapacity(f.a, 1) catch return;
+            const load = f.a.create(Load) catch return;
+            const into = f.a.alloc(u8, n) catch return f.a.destroy(load);
+            load.* = .{ .start = f.span.start + at, .into = into, .piece = f.file.far.piece };
+            f.coming.appendAssumeCapacity(load);
+            f.ahead += n;
+            ask(f.file.far.ctx, load);
+        }
+    }
+
+    /// The dictionary is what `held` begins with. It gets memory of its own, or what follows it does if that is less.
     fn keep(f: *Feed, size: usize) !void {
-        var rest: std.ArrayList(u8) = .empty;
-        try rest.appendSlice(f.a, f.held.items[size..]);
-        errdefer rest.deinit(f.a);
-        f.held.shrinkRetainingCapacity(size);
-        f.dictionary = try f.held.toOwnedSlice(f.a);
-        f.held = rest;
+        const rest = f.held.items[size..];
+        if (rest.len < size) {
+            var own: std.ArrayList(u8) = .empty;
+            try own.appendSlice(f.a, rest);
+            errdefer own.deinit(f.a);
+            f.held.shrinkRetainingCapacity(size);
+            f.dictionary = try f.held.toOwnedSlice(f.a);
+            f.held = own;
+        } else {
+            f.dictionary = try f.a.dupe(u8, f.held.items[0..size]);
+            f.past = size;
+        }
         f.first = .{ .at = size };
         f.from = size;
         f.mark = f.first;
-    }
-
-    fn drop(f: *Feed, size: usize) void {
-        const items = f.held.items;
-        std.mem.copyForwards(u8, items, items[size..]);
-        f.held.items.len -= size;
     }
 
     /// A tile begins with row `row`, and none before it is wanted any more. The page that has it is held then. Returns
@@ -290,5 +503,59 @@ test "spine read: a page is found wherever a read ended in its header" {
         defer cut.deinit();
         try t.expectEqual(5, try cut.begin(0));
         try t.expectEqual(null, try cut.begin(9));
+    };
+}
+
+test "spine read: a small dictionary before a large page takes no more than its own size" {
+    const t = std.testing;
+    var chunk: std.ArrayList(u8) = .empty;
+    defer chunk.deinit(t.allocator);
+    for ([_]schema.PageType{ .DICTIONARY_PAGE, .DATA_PAGE }, [_]i32{ 100, 1_000_000 }) |kind, size| {
+        var w: thrift.Writer = .init(t.allocator);
+        defer w.deinit();
+        const h: schema.PageHeader = .{
+            .type = kind,
+            .uncompressed_page_size = size,
+            .compressed_page_size = size,
+            .crc = null,
+            .dictionary_page_header = if (kind == .DATA_PAGE) null else .{
+                .num_values = 5,
+                .encoding = .PLAIN,
+                .is_sorted = null,
+            },
+            .data_page_header_v2 = null,
+            .data_page_header = if (kind != .DATA_PAGE) null else .{
+                .num_values = 5,
+                .encoding = .RLE_DICTIONARY,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+        };
+        try h.write(&w);
+        try chunk.appendSlice(t.allocator, w.buffer.items);
+        try chunk.appendNTimes(t.allocator, 7, @intCast(size));
+    }
+    const all = chunk.items;
+    // All at once, and in the smallest steps: then the dictionary comes alone.
+    for ([_]usize{ all.len, 0 }) |share| for ([_]usize{ all.len + 400, all.len / 2 }) |room| {
+        var budget: ledger.SharedBudget = .{ .limit = room };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        var f: Feed = .{
+            .a = charged.allocator(),
+            .file = .{ .mapped = all },
+            .span = .{ .start = 0, .len = all.len },
+            .share = share,
+            .page = 120,
+        };
+        defer f.deinit();
+        if (room > all.len) {
+            try t.expectEqual(null, try f.begin(0)); // its values are codes
+            try t.expect(f.dictionary.len > 100 and f.here().len > 1_000_000);
+            try t.expectEqualSlices(u8, all[0..f.dictionary.len], f.dictionary);
+            try t.expectEqualSlices(u8, all[f.dictionary.len..], f.here());
+        } else {
+            try t.expectError(error.OutOfMemory, f.begin(0));
+            try t.expect(f.refused > 1_000_000);
+        }
     };
 }

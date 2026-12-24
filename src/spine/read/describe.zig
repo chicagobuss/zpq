@@ -134,6 +134,7 @@ pub fn describeMany(
     } else false;
     if (any_remote and input_format == .csv) return error.CsvRemoteInput;
     const cloud = if (any_remote) try store.Transport.of(transport) else null;
+    if (cloud) |t| try t.check(diag);
     var all_paths: std.ArrayList([]const u8) = .empty;
     var all_addrs: std.ArrayList(store.Address) = .empty;
     for (inputs) |inp| {

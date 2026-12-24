@@ -214,9 +214,14 @@ pub const FakeS3 = struct {
 
     /// Serve `data` (borrowed; it must outlive the server) as object `key` to GETs.
     pub fn serveBytes(self: *FakeS3, key: []const u8, data: []const u8) !void {
+        var tag: [40]u8 = undefined;
+        return self.serveVersion(key, data, std.fmt.bufPrint(&tag, "etag-{d}", .{data.len}) catch unreachable);
+    }
+
+    pub fn serveVersion(self: *FakeS3, key: []const u8, data: []const u8, etag: []const u8) !void {
         self.lock();
         defer self.unlock();
-        try self.putObject(key, try std.fmt.allocPrint(self.allocator, "etag-{d}", .{data.len}), data.len);
+        try self.putObject(key, try self.allocator.dupe(u8, etag), data.len);
         for (self.objects.items) |*o| if (std.mem.eql(u8, o.key, key)) {
             o.data = data;
         };

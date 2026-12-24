@@ -14,6 +14,9 @@
 //! `admit` pays for its bytes out of the window and `drop` returns them. A dropped piece is `gone`, or `waiting` if it
 //! is to be asked for again. While requests are still writing into it, it is `leaving` until the last one has ended.
 //! One that can't be had is `failed`, which concerns only the worker that wants it.
+//!
+//! A piece comes whole, in several requests if it is large, or page by page (feed.zig). Then it takes only a share of
+//! the window, is `here` from the start, and more of it is on its way while a worker decodes.
 const std = @import("std");
 const C = @import("../contract.zig");
 const io = @import("../../core/blocking.zig").io;
@@ -24,7 +27,9 @@ const learn = @import("learn.zig");
 const best = @import("best.zig");
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
-const Feeds = @import("feed.zig").Feeds;
+const feed = @import("feed.zig");
+const Feeds = feed.Feeds;
+const Load = feed.Load;
 const tiles = @import("tiles.zig");
 const coalescer = @import("../../io/coalescer.zig");
 const footers = @import("footer.zig");
@@ -59,14 +64,22 @@ const Piece = struct {
     by_bloom: bool,
     /// About how much its tile takes while it is lent.
     decoded: usize,
+    /// What it takes of the window if it comes page by page. Null if it comes whole.
+    share: ?usize = null,
+    /// See `feed.leastRoom`.
+    least: usize,
+    /// Whether a LIMIT may need no more than its first rows.
+    soon: bool = false,
     state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
     /// Its spans, one after another.
     bytes: []u8 = &.{},
-    /// Instead of `bytes`, for a row group too large to hold.
+    /// Instead of `bytes`, if it comes page by page.
     feeds: ?*Feeds = null,
     /// What it holds of the window.
     paid: usize = 0,
-    /// `decoded` while it is lent.
+    /// Whether a worker has come to it.
+    begun: bool = false,
+    /// `decoded` from its first tile to its last. Between two of them its worker keeps the pages it has unpacked.
     tile: usize = 0,
     /// Bytes asked for so far, and requests that haven't ended.
     asked: usize = 0,
@@ -75,7 +88,13 @@ const Piece = struct {
     err: ?anyerror = null,
     err_at: usize = std.math.maxInt(usize),
 };
-const Request = struct { piece: *Piece, from: usize, len: usize };
+/// For a piece's `bytes` or for one of its feeds.
+const Request = struct { piece: *Piece, load: ?*Load = null, from: usize, len: usize };
+/// As many row groups that come page by page share the window.
+const most_shares = 8;
+/// A request for less than this takes longer to answer than to transfer.
+const least_part = 1 << 20;
+
 const Worker = struct {
     scratch: Scratch,
     tiles: tiles.Tiles,
@@ -107,10 +126,15 @@ const Remote = struct {
     visits: ?best.Visits = null,
     /// What the steps after this one lend it.
     from_steps: C.Lent,
-    /// See `C.Lease`. How much is fetched ahead, and in which pieces, follows from the plan's window alone.
+    /// See `C.Lease`. In which pieces row groups come follows from the plan's window alone.
     free: usize,
+    /// The most that a tile of any piece takes, about.
+    largest: usize = 0,
     lock: std.Io.Mutex = .init,
+    /// What a worker may wait for, and what a pump may. There can be many pumps, so only one is woken: if it finds a
+    /// request to send, it wakes the next.
     change: std.Io.Condition = .init,
+    work: std.Io.Condition = .init,
     closed: bool = false,
     /// The first piece that may still have something to ask for.
     front: usize = 0,
@@ -123,7 +147,15 @@ const Remote = struct {
     requests: usize = 0,
     held: usize = 0,
     paid: usize = 0,
-    /// About how much memory all tiles take that are lent.
+    /// Of those, the ones that no worker has come to yet, and how much whole pieces hold that one has.
+    unbegun: usize = 0,
+    begun: usize = 0,
+    /// The most bytes in one request. Nothing is divided if it is 0.
+    part: usize = 0,
+    /// What the feeds have sent for and nobody has asked the store for yet, and how many pieces have feeds.
+    loads: std.DoublyLinkedList = .{},
+    fed: usize = 0,
+    /// About how much memory the tiles of all pieces take that a worker is in.
     tiles: usize = 0,
 
     fn get(ctx: *anyopaque) *Remote {
@@ -153,63 +185,100 @@ const Remote = struct {
         defer r.lock.unlock(io);
         r.closed = true;
         r.change.broadcast(io);
+        r.work.broadcast(io);
+    }
+    fn changed(r: *Remote) void {
+        r.change.broadcast(io);
+        r.work.signal(io);
     }
     // The transitions of a piece. All run under the lock.
 
-    /// Pay for a piece and make room for its bytes. False if the window has none now. A piece without bytes, or one too
-    /// large to hold, is `here` at once, and one that memory has no room for is `failed`.
+    /// Pay for a piece and make room for its bytes. False if the window has none now. A piece without bytes, or one
+    /// that comes page by page, is `here` at once, and one that memory has no room for is `failed`.
     fn admit(r: *Remote, p: *Piece, wanted: bool) bool {
-        const n = sizeOf(p.spans);
         const window = r.plan.window;
-        if (r.tooLarge(p)) {
-            // It takes the whole window, and only when a worker wants it. Until then nothing passes it.
-            if (!wanted or r.held > 0) return false;
-            const feeds = r.feedsOf(p) catch |err| {
-                r.fail(p, err);
-                return true;
-            };
-            r.pay(p, window.bytes);
-            p.feeds = feeds;
+        const n = p.share orelse sizeOf(p.spans);
+        if (n == 0) {
             p.state = .here;
-        } else if (n == 0) {
-            p.state = .here;
-        } else {
-            // One that must stay in one piece may be larger than the window. It comes alone, once a worker wants it.
-            const alone = n > window.bytes;
-            if (alone and (!wanted or r.held > 0)) return false;
-            if (!alone and (r.held >= window.segments or n > window.bytes -| r.paid)) return false;
-            p.bytes = r.memory().alloc(u8, n) catch |err| {
-                r.fail(p, err);
-                return true;
-            };
-            r.pay(p, n);
-            p.state = .coming;
+            r.changed();
+            return true;
         }
-        r.change.broadcast(io);
+        // One that must stay in one piece may be larger than the window, and one that comes page by page can need all
+        // of it. It comes alone, once a worker wants it. Until then nothing passes it.
+        const alone = n > window.bytes or p.share != null and n == window.bytes;
+        if (alone and (!wanted or r.held > 0)) return false;
+        if (!alone and (r.held >= window.segments or n > window.bytes -| r.paid)) return false;
+        // A tile has to fit beside all that is held. Otherwise what comes ahead of time takes the room of the one that
+        // is due, and all of it was fetched for nothing.
+        if (r.held > 0 and r.paid +| n +| r.largest > r.cap()) return false;
+        // The window has room for what the workers are in. Ahead of them no more is asked for than can be under way.
+        const under_way = if (window.part == 0) window.bytes else window.jobs *| window.part;
+        if (!wanted and r.unbegun > 0 and r.paid - r.begun +| n > under_way) return false;
+        r.take(p, n) catch |err| {
+            r.fail(p, err);
+            return true;
+        };
+        r.changed();
         return true;
     }
-    fn feedsOf(r: *Remote, p: *const Piece) !*Feeds {
-        var brief: Arena = .init(r.memory());
-        defer brief.deinit();
-        const g = try r.parse(brief.allocator(), p);
-        return .init(r.memory(), .{ .object = p.file.object }, g, r.plan, r.plan.window.bytes);
+    fn take(r: *Remote, p: *Piece, n: usize) !void {
+        if (p.share == null) {
+            p.bytes = try r.memory().alloc(u8, n);
+            p.state = .coming;
+        } else {
+            var brief: Arena = .init(r.memory());
+            defer brief.deinit();
+            const g = try r.parse(brief.allocator(), p);
+            const feeds: *Feeds = try .init(r.memory(), .{ .far = .{
+                .ctx = r,
+                .piece = p - r.pieces.ptr,
+                .len = p.file.object.len,
+                .ask = ask,
+                .wait = wait,
+                .drop = forget,
+            } }, g, r.plan, n, p.soon);
+            p.feeds = feeds;
+            p.state = .here;
+            r.fed += 1;
+            for (feeds.columns) |*col| if (col.*) |*one| one.sendFor(list);
+        }
+        p.paid = n;
+        r.paid += n;
+        r.held += 1;
+        r.unbegun += 1;
+    }
+    /// A worker has come to a piece that is paid for.
+    fn begin(r: *Remote, p: *Piece) void {
+        if (p.begun or p.paid == 0) return;
+        p.begun = true;
+        r.unbegun -= 1;
+        if (p.share == null) r.begun += p.paid;
+        r.work.signal(io); // more can go ahead now
     }
     fn parse(r: *const Remote, a: A, p: *const Piece) !RowGroup {
         return p.file.footer.group(a, p.at, p.n, p.file.object.len, r.plan);
     }
     /// What the window holds and the tiles that are lent may take together. The rest is for the steps that use them.
-    /// It decides when a tile is lent, never how large it is.
+    /// It decides when a row group is fetched and when a tile is lent, never how large it is.
     fn cap(r: *const Remote) usize {
         return r.free - r.free / 4;
     }
-    /// Whether to fetch only the pages that are due.
-    fn tooLarge(r: *const Remote, p: *const Piece) bool {
-        return !r.copies and !p.raw and p.size > r.plan.window.bytes;
-    }
-    fn pay(r: *Remote, p: *Piece, n: usize) void {
-        p.paid = n;
-        r.paid += n;
-        r.held += 1;
+    /// How much of the window a piece takes if it comes page by page. Null if it is better whole: if it is small beside
+    /// the window, or its pages are so large that they would take about as much. How many workers there are has no say.
+    fn shareOf(r: *const Remote, p: *const Piece) ?usize {
+        const window = r.plan.window;
+        if (r.copies or p.raw) return null;
+        const fits = p.size <= window.bytes;
+        if (window.part == 0) return if (fits) null else window.bytes;
+        if (fits and p.least > p.size / 2) return null;
+        // With pages that are larger than the window it comes alone, and it gets more if that fits beside its tile.
+        if (p.least > window.bytes) return if (p.least +| p.decoded <= r.cap()) p.least else window.bytes;
+        if (p.soon) return p.least;
+        // As many share the window as have room for their tiles beside it, and one that is on its way.
+        const tiles_beside = (r.cap() -| window.bytes) / @max(1, p.decoded);
+        const shares = std.math.clamp(@min(window.bytes / @max(1, p.least), tiles_beside +| 1), 1, most_shares);
+        const share = window.bytes / shares;
+        return if (p.size <= share) null else share;
     }
     fn fail(r: *Remote, p: *Piece, err: anyerror) void {
         r.drop(p);
@@ -225,6 +294,17 @@ const Remote = struct {
         const p = q.piece;
         r.requests -= 1;
         p.active -= 1;
+        if (q.load) |load| {
+            load.active -= 1;
+            result catch |err| if (q.from < load.err_at) {
+                load.err = err;
+                load.err_at = q.from;
+                r.unlist(load);
+            };
+            if (p.active == 0 and p.state == .leaving) r.drop(p);
+            r.changed();
+            return;
+        }
         result catch |err| if (q.from < p.err_at) {
             r.failedAt(p - r.pieces.ptr, err);
             p.err = err;
@@ -237,18 +317,27 @@ const Remote = struct {
                 r.fail(p, err);
             } else if (p.asked == p.bytes.len) p.state = .here;
         }
-        r.change.broadcast(io);
+        r.changed();
     }
     /// Let go of all a piece holds. Nobody wants it any more.
     fn drop(r: *Remote, p: *Piece) void {
-        r.change.broadcast(io);
+        r.changed();
+        if (p.feeds) |f| for (f.columns) |*col| if (col.*) |*one| {
+            for (one.coming.items) |load| r.unlist(load);
+        };
         if (p.active > 0) {
             p.state = .leaving;
             return;
         }
-        if (p.feeds) |f| f.deinit();
+        if (p.feeds) |f| {
+            f.deinit();
+            r.fed -= 1;
+        }
         r.memory().free(p.bytes);
-        if (p.paid > 0) r.held -= 1;
+        if (p.paid > 0) {
+            r.held -= 1;
+            if (!p.begun) r.unbegun -= 1 else if (p.share == null) r.begun -= p.paid;
+        }
         r.paid -= p.paid;
         p.* = .{
             .file = p.file,
@@ -262,6 +351,9 @@ const Remote = struct {
             .footer_says = p.footer_says,
             .by_bloom = p.by_bloom,
             .decoded = p.decoded,
+            .share = p.share,
+            .least = p.least,
+            .soon = p.soon,
             .state = .gone,
         };
     }
@@ -271,28 +363,90 @@ const Remote = struct {
         w.lent = false;
         w.from += w.len;
         const p = &r.pieces[w.n.?];
-        r.giveBack(p);
         if (w.from < p.rows) p.state = .here else r.leave(w, p);
     }
 
     /// The worker wants no more of a piece.
     fn leave(r: *Remote, w: *Worker, p: *Piece) void {
         w.tiles.close();
+        r.giveBack(p);
         r.drop(p);
     }
     fn giveBack(r: *Remote, p: *Piece) void {
         r.tiles -= p.tile;
         p.tile = 0;
-        r.change.broadcast(io); // somebody may have waited for the room
+        r.changed(); // somebody may have waited for the room
+    }
+
+    // What the feeds call.
+
+    fn ask(ctx: *anyopaque, load: *Load) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        list(ctx, load);
+    }
+    /// The same under the lock.
+    fn list(ctx: *anyopaque, load: *Load) void {
+        const r = get(ctx);
+        load.listed = true;
+        r.loads.append(&load.node);
+        r.work.signal(io);
+    }
+    fn unlist(r: *Remote, load: *Load) void {
+        if (load.listed) r.loads.remove(&load.node);
+        load.listed = false;
+    }
+    /// Also once the reader is closed: a worker ends its tile.
+    fn wait(ctx: *anyopaque, load: *Load) !void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        while (!load.done()) {
+            if (load.listed and r.requests < r.parallel()) {
+                r.send(r.nextPart(load));
+            } else r.change.waitUncancelable(io, &r.lock);
+        }
+        if (load.err) |err| return err;
+    }
+    fn forget(ctx: *anyopaque, load: *Load) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        r.unlist(load);
+        while (load.active > 0) r.change.waitUncancelable(io, &r.lock);
+    }
+
+    fn parallel(r: *const Remote) usize {
+        return @max(1, r.plan.window.jobs);
+    }
+    /// The next request for a feed.
+    fn nextPart(r: *Remote, load: *Load) Request {
+        const left = load.into.len - load.asked;
+        const q: Request = .{
+            .piece = &r.pieces[load.piece],
+            .load = load,
+            .from = load.asked,
+            .len = if (r.part == 0) left else @min(left, r.part),
+        };
+        load.asked += q.len;
+        load.active += 1;
+        q.piece.active += 1;
+        r.requests += 1;
+        if (load.asked == load.into.len) r.unlist(load);
+        return q;
     }
 
     // What the transitions are used for.
 
     /// The next request to send, or null if there is none now. A worker that waits for piece `mine` asks for no other.
     fn claim(r: *Remote, mine: ?usize) ?Request {
-        const window = r.plan.window;
-        const parallel = @max(1, window.jobs);
-        if (r.requests >= parallel) return null;
+        if (r.requests >= r.parallel()) return null;
+        var node = if (mine == null) r.loads.first else null;
+        while (node) |one| : (node = one.next) {
+            const load: *Load = @fieldParentPtr("node", one);
+            if (load.piece <= r.failed.n) return r.nextPart(load);
+        }
         while (r.front < r.pieces.len) : (r.front += 1) {
             const p = &r.pieces[r.front];
             if (p.state != .waiting and p.state != .coming) continue;
@@ -305,15 +459,11 @@ const Remote = struct {
                 if (!r.admit(p, mine != null)) return null;
                 if (p.state != .coming) continue;
             }
-            // A large row group, or the only one held at a time, uses more than one request at once.
-            const n = p.bytes.len;
-            const divided = parallel > 1 and (window.segments == 1 or n > window.bytes / 2);
-            const most = if (divided) (n - 1) / parallel + 1 else n;
+            const most = if (r.part == 0) p.bytes.len else r.part;
             const q: Request = .{ .piece = p, .from = p.asked, .len = @min(most, place(p.spans, p.asked).len) };
             p.asked += q.len;
             p.active += 1;
             r.requests += 1;
-            r.change.broadcast(io);
             return q;
         }
         return null;
@@ -328,21 +478,27 @@ const Remote = struct {
     fn fetch(r: *Remote, q: Request) !void {
         var scratch = Arena.init(r.memory());
         defer scratch.deinit();
+        const object = &q.piece.file.object;
+        if (q.load) |load| {
+            _ = try object.fetch(scratch.allocator(), load.start + q.from, load.into[q.from..][0..q.len]);
+            return;
+        }
         const at = place(q.piece.spans, q.from);
-        _ = try q.piece.file.object.fetch(scratch.allocator(), at.start, q.piece.bytes[q.from..][0..q.len]);
+        _ = try object.fetch(scratch.allocator(), at.start, q.piece.bytes[q.from..][0..q.len]);
     }
     /// Decode the next tile of a piece that is `here`, without the lock. Null if there wasn't room, but now is more.
     ///
-    /// Tiles that each fit alone can be too many together. Then a worker waits until one comes back. The first always
-    /// goes out, and who waits here has none that others could be waiting for.
+    /// Tiles that each fit alone can be too many together. Then a worker waits until another is through with its row
+    /// group. The first always goes out, and who waits here has none that others could be waiting for.
     fn lend(r: *Remote, w: *Worker, p: *Piece) !?tiles.Step {
-        const tile = p.decoded;
-        if (r.tiles > 0 and r.paid +| r.tiles +| tile > r.cap()) {
-            r.change.waitUncancelable(io, &r.lock);
-            return null;
+        if (p.tile == 0) {
+            if (r.tiles > 0 and r.paid +| r.tiles +| p.decoded > r.cap()) {
+                r.change.waitUncancelable(io, &r.lock);
+                return null;
+            }
+            p.tile = p.decoded;
+            r.tiles += p.tile;
         }
-        p.tile = tile;
-        r.tiles += tile;
         p.state = .lent;
         r.lock.unlock(io);
         const step = r.decode(p, w);
@@ -368,7 +524,7 @@ const Remote = struct {
             if (try g.whole(w.scratch.allocator(), r.plan, .{ .spans = p.spans, .bytes = p.bytes }, r.cuts, .{
                 .file = p.path,
                 .len = p.file.object.len,
-                .ask = .{ .ctx = &p.file.object, .get = ask },
+                .ask = .{ .ctx = &p.file.object, .get = more },
             })) |frame|
                 return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from, .matched = p.rows - w.from };
         if (r.copies) return error.UnsupportedColumn;
@@ -378,7 +534,7 @@ const Remote = struct {
             .{ .parts = .{ .spans = p.spans, .bytes = p.bytes } };
         return w.tiles.offer(&w.scratch, g, from, r.plan, w.from, r.cuts);
     }
-    fn ask(ctx: *const anyopaque, a: A, start: usize, len: usize) ![]const u8 {
+    fn more(ctx: *const anyopaque, a: A, start: usize, len: usize) ![]const u8 {
         const object: *const store.Object = @ptrCast(@alignCast(ctx));
         return object.fetch(a, start, try a.alloc(u8, len));
     }
@@ -403,7 +559,7 @@ const Remote = struct {
         segments.count(r.pieces[n].footer_says, r.pieces[n].by_bloom, r.from_steps, id);
         if (n >= r.ahead) {
             r.ahead = std.math.maxInt(usize);
-            r.change.broadcast(io);
+            r.changed();
         }
         return true;
     }
@@ -416,14 +572,18 @@ const Remote = struct {
         };
         return r.goOn(id, n, fb) catch |err| {
             const p = &r.pieces[n];
-            r.from_steps.fail(id, if (w.group) |g|
-                parquet.placeIn(g, r.plan, w.tiles.most, err, p.path, p.at)
-            else
-                parquet.placeOf(err, p.path, p.at));
             r.lock.lockUncancelable(io);
             defer r.lock.unlock(io);
+            const beside: parquet.Beside = .{ .stored = .{
+                .refused = if (p.feeds) |f| f.refused(r.plan) else null,
+                .largest = if (p.feeds) |f| f.largest(r.plan) else null,
+            } };
+            r.from_steps.fail(id, if (w.group) |g|
+                parquet.placeIn(g, r.plan, w.tiles.most, err, p.path, p.at, beside)
+            else
+                parquet.placeOf(err, p.path, p.at));
             r.failedAt(n, err);
-            r.change.broadcast(io); // for whoever waits for a later one
+            r.changed(); // for whoever waits for a later one
             return err;
         };
     }
@@ -434,7 +594,7 @@ const Remote = struct {
         defer r.lock.unlock(io);
         const p = &r.pieces[n];
         r.takeBack(w);
-        if (fb.stop or w.from == p.rows) r.leave(w, p);
+        if (fb.stop or w.from == p.rows) r.leave(w, p) else r.begin(p);
         while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
             .here => if (try r.lend(w, p)) |step| {
@@ -445,9 +605,11 @@ const Remote = struct {
             .waiting, .coming => {
                 if (n > r.failed.n) return r.failed.why;
                 if (r.claim(n)) |q| {
+                    r.begin(p);
                     r.send(q);
                     continue;
                 }
+                r.begin(p);
                 if (p.state != .waiting and p.state != .coming) continue;
                 r.change.waitUncancelable(io, &r.lock);
             },
@@ -465,10 +627,12 @@ const Remote = struct {
         defer r.lock.unlock(io);
         while (!r.closed) {
             if (r.claim(null)) |q| {
+                r.work.signal(io);
                 r.send(q);
-            } else if (r.front == r.pieces.len or r.front > r.failed.n) {
+            } else if (r.fed == 0 and (r.front == r.pieces.len or r.front > r.failed.n)) {
+                r.work.signal(io); // the next has nothing to do either
                 return;
-            } else r.change.waitUncancelable(io, &r.lock);
+            } else r.work.waitUncancelable(io, &r.lock);
         }
     }
     const vtable: C.Reader.VTable = .{
@@ -512,7 +676,7 @@ fn join(r: *Remote) !void {
     var chunks: std.ArrayList(coalescer.Piece) = .empty;
     var wanted: u64 = 0;
     for (r.pieces, 0..) |p, i| {
-        if (p.state != .waiting or r.tooLarge(&p)) continue; // each column asks for its own pages
+        if (p.state != .waiting or p.share != null) continue; // each column asks for its own pages
         wanted +|= p.size;
         for (p.spans) |span| try chunks.append(a, .{
             .object = p.path,
@@ -647,6 +811,7 @@ pub fn open(
                 .by_bloom = by_bloom,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
+                .least = if (left) |g| (if (plan.window.part > 0) try feed.leastRoom(g, plan) else 0) else 0,
                 .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,
             });
             if (plan.best_first) |by|
@@ -662,6 +827,17 @@ pub fn open(
         for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
         r.visits = visits;
     };
+    const promising = if (r.visits) |visits| visits.promising else sufficient;
+    var soon: usize = 0;
+    for (r.pieces) |p| r.largest = @max(r.largest, p.decoded);
+    for (r.pieces, 0..) |*p, n| {
+        p.soon = n < sufficient orelse 0;
+        if (p.state == .waiting) p.share = r.shareOf(p);
+        if (n < promising orelse r.pieces.len) soon +|= p.size;
+    }
+    // A little that is wanted comes in smaller parts, so that all connections have a share in it.
+    const window = r.plan.window;
+    r.part = std.math.clamp(soon / @max(1, window.jobs), @min(least_part, window.part), window.part);
     try join(r);
     r.workers = try a.alloc(Worker, workers);
     for (r.workers) |*w| w.* = .{
@@ -670,7 +846,6 @@ pub fn open(
         .group_arena = .init(lease.allocator),
     };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
-    const promising = if (r.visits) |visits| visits.promising else sufficient;
     r.ahead = promising orelse r.ahead;
     const vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first;
     return .{ .ctx = r, .vtable = vtable, .promising = promising };

@@ -207,7 +207,7 @@ const Local = struct {
         } else if (w.idle)
             P.placeOf(err, file, p.at)
         else
-            P.placeIn(w.group, r.plan, w.tiles.most, err, file, p.at));
+            P.placeIn(w.group, r.plan, w.tiles.most, err, file, p.at, .nothing));
         return err;
     }
     fn enter(r: *Local, id: usize, n: usize) !bool {

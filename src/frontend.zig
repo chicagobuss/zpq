@@ -727,6 +727,7 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         // RollbackFailed: UPDATE printed where the files are.
         // QueryTooDeep: the parse printed what nests too deeply and the limit.
         error.BadArgs, error.NoMatches, error.SqlNotCompiledIn, error.RollbackFailed, error.QueryTooDeep => {},
+        error.BadSetting => {}, // `Diag.detail` says which
         error.NoInputs => diagnosticPrint("zpq query: no input files specified\n", .{}),
         error.NoFiles => if (diag.input) |pattern|
             diagnosticPrint("zpq query: no files matched: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)})
@@ -1123,6 +1124,10 @@ fn printDetail(diag: *const Diag) void {
         .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
         .unsupported => |what| diagnosticPrint("{s} can't be run here yet\n", .{what.get()}),
         .refused => |why| diagnosticPrint("sql: {s}\n", .{why.get()}),
+        .setting => |s| diagnosticPrint(
+            "zpq query: {s} has to be a whole number from {d} to {d}\n",
+            .{ s.name, s.least, s.most },
+        ),
         // Printed with the error itself.
         .nested_selected, .type_mismatch, .invalid_time, .memory => {},
         .bare_non_boolean => |b| diagnosticPrint(

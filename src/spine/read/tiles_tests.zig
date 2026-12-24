@@ -120,7 +120,7 @@ pub const Text = struct {
     }
     /// With the pages coming one by one, and `room` bytes of them held at a time.
     fn fed(a: A, f: File, g: parquet.RowGroup, plan: C.ReadPlan, most: usize, from: usize, room: usize) !Text {
-        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = f.bytes }, g, plan, room);
+        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = f.bytes }, g, plan, room, false);
         defer feeds.deinit();
         return rowsOf(a, .{ .feeds = feeds }, g, plan, most, from);
     }
@@ -369,7 +369,7 @@ test "spine read: which rows have a group comes out of one reading of a column b
         const plan: C.ReadPlan = .{ .source = .of(0), .columns = case[0] };
         const g = try f.group(a, plan, n);
         try t.expectEqual(case[1], g.spans.len);
-        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = f.bytes }, g, plan, 1);
+        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = f.bytes }, g, plan, 1, false);
         defer feeds.deinit();
         var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1, none);
         defer tiles.deinit();
@@ -724,7 +724,7 @@ test "spine read: after memory ran out at any point, the same row can be asked f
         var after: usize = 0;
         while (true) : (after += 1) {
             var short: Short = .{ .once = once };
-            const feeds: *Feeds = try .init(short.allocator(), .{ .mapped = f.bytes }, g, plan, 1);
+            const feeds: *Feeds = try .init(short.allocator(), .{ .mapped = f.bytes }, g, plan, 1, false);
             defer feeds.deinit();
             const file: From = if (fed) .{ .feeds = feeds } else f.parts();
             var x: Tiles = .init(.{ .allocator = short.allocator(), .bytes = 64 << 20, .rows = 1024 }, 1, none);

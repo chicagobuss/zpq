@@ -1837,10 +1837,47 @@ test "plan: a fixed attempt asks a store for one row group at a time, and as muc
             if (attempt.budget.fixed) {
                 try t.expectEqual(c.Window{ .jobs = 0, .segments = 1, .bytes = 1 << 20 }, window);
             } else {
-                try t.expectEqual(8, window.jobs);
+                try t.expect(window.jobs >= 8 and window.jobs <= 64);
                 try t.expect(window.segments > workers and window.bytes >= 1 << 20);
             }
         }
+    };
+}
+
+test "plan: a store is asked for as much at once as the memory allows, and the workers have no say in it" {
+    const mib = 1 << 20;
+    const Case = struct { memory: ?usize, far: choose.Settings.Far, bytes: usize, part: usize, jobs: usize = 64 };
+    for ([_]Case{
+        .{ .memory = 1, .far = .{}, .bytes = mib, .part = mib, .jobs = 8 },
+        .{ .memory = 40 * mib, .far = .{}, .bytes = 20 * mib, .part = mib, .jobs = 20 },
+        .{ .memory = 200 * mib, .far = .{}, .bytes = 64 * mib, .part = mib },
+        .{ .memory = 1024 * mib, .far = .{}, .bytes = 256 * mib, .part = 4 * mib },
+        .{ .memory = 8192 * mib, .far = .{}, .bytes = 2048 * mib, .part = 8 * mib },
+        // Without a limit the machine's memory is one.
+        .{ .memory = null, .far = .{ .memory = 1024 * mib }, .bytes = 256 * mib, .part = 4 * mib },
+        .{ .memory = 1024 * mib, .far = .{ .memory = 200 * mib }, .bytes = 64 * mib, .part = mib },
+        // Whoever says how much gets that much.
+        .{ .memory = 1024 * mib, .far = .{ .window = 5000 }, .bytes = 5000, .part = mib, .jobs = 8 },
+        .{ .memory = 1024 * mib, .far = .{ .requests = 5 }, .bytes = 256 * mib, .part = 8 * mib, .jobs = 5 },
+        .{ .memory = 1, .far = .{ .requests = 5 }, .bytes = mib, .part = mib, .jobs = 5 },
+        .{ .memory = 1, .far = .{ .requests = 50, .exactly = true }, .bytes = mib, .part = mib, .jobs = 50 },
+    }) |case| for ([_]usize{ 1, 8 }) |workers| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const catalog: bind.Catalog = .{ .describe = describe };
+        const written = try bind.bind(arena.allocator(), &programs, catalog, "SELECT a FROM far", .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const settings: choose.Settings = .{ .workers = workers, .memory = case.memory, .far = case.far };
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
+        try t.expectEqual(c.Window{
+            .bytes = case.bytes,
+            .segments = workers + case.jobs,
+            .jobs = case.jobs,
+            .part = case.part,
+        }, plan.attempts[0].steps[0].op.read.window);
     };
 }
 

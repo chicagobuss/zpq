@@ -94,7 +94,7 @@ const Case = struct {
     fn check(x: *Case, f: ByRow, most: usize, fed: bool) !void {
         errdefer std.debug.print("tiles of {d}, fed: {}, fails: {?d}, lost: {any}\n", .{ most, fed, f.fails, x.lost.items });
         const rows, const end = try x.want(f);
-        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = x.file.bytes }, x.group, x.plan, 1);
+        const feeds: *Feeds = try .init(t.allocator, .{ .mapped = x.file.bytes }, x.group, x.plan, 1, false);
         defer feeds.deinit();
         const from: From = if (fed) .{ .feeds = feeds } else x.file.parts();
         const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most };
@@ -640,7 +640,7 @@ test "spine read: rows whose keys a join has no partner for are left out, and wh
             errdefer std.debug.print("round {d}, {s}, slot {d}, keys {any}, tiles of {d}, fed: {}\n", .{
                 round, file.name, slot, picks, rows_of_tile, fed,
             });
-            const feeds: *Feeds = try .init(t.allocator, .{ .mapped = file.bytes }, x.group, x.plan, 1);
+            const feeds: *Feeds = try .init(t.allocator, .{ .mapped = file.bytes }, x.group, x.plan, 1, false);
             defer feeds.deinit();
             const from: From = if (fed) .{ .feeds = feeds } else file.parts();
             // The filter of these tests wants to see its own column and no other.

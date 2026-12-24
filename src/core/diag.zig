@@ -119,6 +119,8 @@ pub const Text = struct {
 /// Context the error tag and names alone do not carry. Strings here are static or owned by `Text`.
 pub const Detail = union(enum) {
     none,
+    /// The environment variable `name` (static) has to be a whole number between these.
+    setting: struct { name: []const u8, least: usize, most: usize },
     /// `Diag.column` names several columns. `hint` (static) says how to name the one meant.
     ambiguous_column: struct { parser: enum { filter, expression }, hint: []const u8 },
     /// Input `file` (`Diag.input`) has `other` where input 0, `first_input`, has `Diag.column`.

@@ -630,11 +630,11 @@ test "spine read: what is known of an S3 file is never mixed with another versio
 }
 
 /// Every value of a source as text, one line per row, read by one worker. Also how many tiles it took.
-const Dump = struct {
+pub const Dump = struct {
     text: std.ArrayList(u8) = .empty,
     tiles: usize = 0,
 
-    fn add(d: *Dump, a: std.mem.Allocator, x: C.Tile, from: usize) !void {
+    pub fn add(d: *Dump, a: std.mem.Allocator, x: C.Tile, from: usize) !void {
         d.tiles += 1;
         try t.expectEqual(from, x.first);
         for (0..x.len) |i| {
@@ -658,13 +658,13 @@ const Dump = struct {
             try d.text.append(a, '\n');
         }
     }
-    fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan) !Dump {
+    pub fn all(a: std.mem.Allocator, ctx: ?*anyopaque, src: C.Source, p: C.ReadPlan) !Dump {
         const room = if (p.window.bytes > 0) p.window.bytes else 64 << 20;
         var d: Dump = .{};
         try d.one(a, ctx, .{ .allocator = t.allocator, .bytes = room }, src, p);
         return d;
     }
-    fn one(
+    pub fn one(
         d: *Dump,
         a: std.mem.Allocator,
         ctx: ?*anyopaque,

@@ -29,11 +29,27 @@ pub const Settings = struct {
     one_form: bool = false,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
     admit: ?Programs.Admit = .{},
+    far: Far = .{},
+
+    /// What there is to say about reading files that are far away.
+    pub const Far = struct {
+        /// How many requests to send at once: at most, or just as many as somebody has asked for.
+        requests: usize = 64,
+        exactly: bool = false,
+        /// What row groups may take up while they are fetched and decoded, if somebody has asked for that many bytes.
+        window: ?usize = null,
+        /// The memory of the machine, which counts if the query has no limit.
+        memory: usize = std.math.maxInt(usize),
+    };
 };
 
-/// How often one source is read at once when it is far away, and what its row groups may take up while they wait.
-const requests = 8;
-const ahead_bytes = 64 << 20;
+/// The bytes in one request. With more than this, the time until its first byte comes hardly counts any more, and with
+/// less than the other it is most of the time. In between, less memory means smaller parts.
+const most_part = 8 << 20;
+const least_part = 1 << 20;
+const least_requests = 8;
+/// Under a small limit the row groups on their way may take half of it, up to so much, and under a large one a quarter.
+const small_window = 64 << 20;
 /// The same for an attempt whose sizes are fixed. Much less would mean very many requests. Nothing is read ahead there:
 /// how much of that is in at a time would depend on how fast it comes.
 const least_ahead_bytes = 1 << 20;
@@ -58,6 +74,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         .all_workers = settings.all_workers,
         .peak = settings.memory orelse std.math.maxInt(usize),
         .root = bound.root,
+        .far = settings.far,
         .readers = try arena.alloc(usize, bound.relations.len),
         .again = try arena.alloc(bool, bound.relations.len),
     };
@@ -159,6 +176,7 @@ const Planner = struct {
     all_workers: bool,
     peak: usize,
     fixed: bool = false,
+    far: Settings.Far = .{},
     top: ?Top = null,
     /// What the attempt at hand answers.
     root: c.RelationId,
@@ -579,12 +597,25 @@ const Planner = struct {
             .window = if (!p.sourceAt(source.id).remote) .{} else if (p.fixed) .{
                 .segments = 1,
                 .bytes = least_ahead_bytes,
-            } else .{
-                .jobs = requests,
-                .segments = p.workers + requests,
-                .bytes = std.math.clamp(p.peak / 2, least_ahead_bytes, ahead_bytes),
-            },
+            } else p.fromAfar(),
         } });
+    }
+
+    /// How a source is read that is far away, if its sizes aren't fixed. All connections are busy as long as the memory
+    /// for that is there. The less there is, the smaller the parts.
+    fn fromAfar(p: *const Planner) c.Window {
+        const memory = @min(p.peak, p.far.memory);
+        const usual = @max(memory / 4, @min(memory / 2, small_window));
+        const bytes = p.far.window orelse @max(usual, least_ahead_bytes);
+        // Each takes some memory of its own too.
+        const useful = @max(least_requests, bytes / least_part);
+        const jobs = if (p.far.exactly) p.far.requests else @min(p.far.requests, useful);
+        return .{
+            .bytes = bytes,
+            .segments = p.workers +| jobs,
+            .jobs = jobs,
+            .part = std.math.clamp(bytes / jobs, least_part, most_part),
+        };
     }
 
     /// Run `from` into the step `op`, which holds all it is given or, in the last phase, hands it out.

@@ -1686,7 +1686,7 @@ fn queryExitCode(err: anyerror, execution_started: bool) u8 {
         "NoFiles",                   "GroupingSetsKey",             "GroupingSetsDistinct",  "GroupingSetsNesting",          "GroupingSetsGrouping",        "GroupingSetsTooMany",
         "CteRecursive",              "CteDuplicate",                "CteCircular",           "LateralNotSupported",          "JoinRowsNotSupported",        "JoinRowsShape",
         "StarWithItemsNotSupported", "GroupingSetsQualify",         "QueryTooDeep",          "PostAggregateTooDeep",         "UnsupportedQuery",            "UnsupportedFormat",
-        "UnsupportedColumn",         "UnsupportedStep",
+        "UnsupportedColumn",         "UnsupportedStep",             "BadSetting",
     };
     for (usage) |name| if (std.mem.eql(u8, name, @errorName(err))) return 2;
     return 1;

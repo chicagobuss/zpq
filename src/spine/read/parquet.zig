@@ -155,6 +155,33 @@ pub const RowGroup = struct {
         return n;
     }
 
+    /// How large the data pages of column `id` are on average, as they are stored. Null if the footer doesn't say how
+    /// many there are.
+    pub fn pageSize(g: RowGroup, id: usize) ?usize {
+        return g.storedOf(id) / (g.pageCount(id) orelse return null);
+    }
+
+    /// The size of a column's dictionary page as it is stored, if the footer says that there is one before the others.
+    fn dictionaryOf(g: RowGroup, id: usize) ?usize {
+        const cm = g.rg.columns.items[id].meta_data orelse return null;
+        const from = cm.dictionary_page_offset orelse return null;
+        const len = std.math.cast(usize, cm.data_page_offset -| from) orelse return null;
+        return if (len > 0 and len <= g.storedOf(id)) len else null;
+    }
+
+    fn pageCount(g: RowGroup, id: usize) ?usize {
+        const cm = if (g.rg.columns.items[id].meta_data) |*cm| cm else return null;
+        const stats = cm.encoding_stats orelse return null;
+        var n: usize = 0;
+        for (stats.items) |one| switch (one.page_type) {
+            @backingInt(schema.PageType.DATA_PAGE), @backingInt(schema.PageType.DATA_PAGE_V2) => {
+                n +|= std.math.cast(usize, one.count) orelse return null;
+            },
+            else => {},
+        };
+        return if (n == 0) null else n;
+    }
+
     /// About how much memory the wanted columns take once decoded: their pages, decompressed, and a value for each row.
     pub fn decoded(g: RowGroup, plan: C.ReadPlan) usize {
         var n: usize = 0;
@@ -211,24 +238,38 @@ pub const RowGroup = struct {
         return n;
     }
 
+    fn storedOf(g: RowGroup, id: usize) usize {
+        if (id >= g.rg.columns.items.len) return 0;
+        const cm = g.rg.columns.items[id].meta_data orelse return 0;
+        return std.math.lossyCast(usize, cm.total_compressed_size);
+    }
+
     fn unpackedOf(g: RowGroup, id: usize) usize {
         if (id >= g.rg.columns.items.len) return 0;
         const cm = g.rg.columns.items[id].meta_data orelse return 0;
         return std.math.lossyCast(usize, cm.total_uncompressed_size);
     }
 
-    /// About how much a worker holds of it at a time: a tile of at most `rows` rows, and a page of each column.
+    /// About how much a worker holds of it at a time: a tile of at most `rows` rows, a page of each column, and its
+    /// dictionary as it is stored, unpacked and as values. If the footer doesn't say how many pages a column has, it
+    /// may be a single one: some writers make no more.
     pub fn held(g: RowGroup, plan: C.ReadPlan, rows: usize) usize {
         const all = g.decoded(plan);
         if (g.segment.rows <= rows) return all;
         var pages: usize = 0;
+        var dictionaries: usize = 0;
         for (plan.columns, 0..) |slot, i| {
             const id = (slot.physical() orelse continue).id.index();
             if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
             const cm = g.rg.columns.items[id].meta_data orelse continue;
-            pages +|= @min(1 << 20, std.math.lossyCast(usize, cm.total_uncompressed_size));
+            if (g.dictionaryOf(id)) |stored| {
+                const opened = @as(u128, stored) * g.unpackedOf(id) / @max(1, g.storedOf(id));
+                dictionaries +|= stored +| 2 *| std.math.lossyCast(usize, opened);
+            }
+            const page = if (cm.codec == .UNCOMPRESSED) 0 else g.unpackedOf(id) / (g.pageCount(id) orelse 1);
+            pages +|= @min(g.unpackedOf(id), @max(1 << 20, page));
         }
-        return @min(all, pages +| @as(usize, @intCast(@as(u128, all) * rows / g.segment.rows)));
+        return dictionaries +| @min(all, pages +| @as(usize, @intCast(@as(u128, all) * rows / g.segment.rows)));
     }
 
     /// The columns that a raw copy hands out, in the order of the plan's slots: those whose values somebody looks at.
@@ -385,19 +426,51 @@ pub fn placeOf(err: anyerror, file: usize, at: usize) C.Place {
     };
 }
 
+/// What of a row group takes memory beside the pages that are unpacked: nothing, or the pages as they are stored too. A
+/// page may not have had room even like that. `largest`: of all pages at hand, unpacked.
+pub const Beside = union(enum) { nothing, stored: struct { refused: ?Stored, largest: ?Stored } };
+pub const Stored = struct { column: usize, page: usize, dictionary: bool };
+
 /// The same for a reader that has the row group at hand. It also knows of a page that there was no memory for. `rows`:
 /// the most in a tile.
-pub fn placeIn(g: RowGroup, plan: C.ReadPlan, rows: usize, err: anyerror, file: usize, at: usize) C.Place {
+pub fn placeIn(
+    g: RowGroup,
+    plan: C.ReadPlan,
+    rows: usize,
+    err: anyerror,
+    file: usize,
+    at: usize,
+    beside: Beside,
+) C.Place {
     var place = placeOf(err, file, at);
     if (err != error.OutOfMemory) return place;
-    const page = consumer.refusedPage() orelse return place;
-    if (page == 0) return place;
-    const site = consumer.decodeFailure() orelse return place;
-    // Whoever wrote the file has cut all columns alike, as far as anybody can tell without reading them.
-    const all, const own = .{ g.unpacked(plan), @max(page, g.unpackedOf(site.column)) };
-    place.column = .of(site.column);
-    place.page = site.page;
-    const each = std.math.lossyCast(usize, @as(u128, all) * page / own);
+    const all = g.unpacked(plan) +| if (beside == .stored) g.size() else 0;
+    var page: usize = 0;
+    var own: usize = 0;
+    if (beside == .stored) if (beside.stored.refused) |one| {
+        place.column = .of(one.column);
+        page = one.page;
+        own = if (one.dictionary) page *| (g.pageCount(one.column) orelse 1) else g.storedOf(one.column);
+    };
+    if (page == 0) {
+        page = consumer.refusedPage() orelse return place;
+        const site = consumer.decodeFailure() orelse return place;
+        if (page == 0) return place;
+        place.column = .of(site.column);
+        place.page = site.page;
+        const dictionary = site.page == 0 and g.dictionaryOf(site.column) != null;
+        own = if (dictionary) page *| (g.pageCount(site.column) orelse 1) else g.unpackedOf(site.column);
+    }
+    // One that did have room may be what took it.
+    if (beside == .stored) if (beside.stored.largest) |one| if (one.page > page) {
+        place.column = .of(one.column);
+        place.page = null;
+        page = one.page;
+        own = g.unpackedOf(one.column);
+    };
+    // Whoever wrote the file has cut all columns alike, as far as anybody can tell without reading them. A dictionary
+    // says nothing about that.
+    const each = std.math.lossyCast(usize, @as(u128, all) * page / @max(page, own));
     // The texts of a tile that takes several pages are copied.
     const tile: usize = @intCast(@as(u128, g.decoded(plan)) * @min(rows, g.segment.rows) / @max(1, g.segment.rows));
     place.room = .{ .page = page, .all = @max(page, each) +| tile };

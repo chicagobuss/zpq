@@ -182,6 +182,12 @@ pub const Query = struct {
             try joins.orderedAlone(arena, &q.programs, q.bound)
         else
             try joins.ordered(arena, &q.programs, q.bound);
+        if (q.transport) |t| chosen.far = .{
+            .requests = t.atOnce(),
+            .exactly = t.saysAtOnce(),
+            .window = t.window(),
+            .memory = t.memory(),
+        };
         q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.plan);

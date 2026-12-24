@@ -12,6 +12,7 @@ const azure = @import("azure.zig");
 const disk = @import("disk.zig");
 const io_s3 = @import("../../io/s3.zig");
 const http = @import("../../io/http.zig");
+const system = @import("../../core/system.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 const Endings = @import("endings.zig").Endings;
@@ -93,9 +94,51 @@ pub const Transport = struct {
         if (said.err == err) diag_mod.setS3Failure(diag, said.failure);
     }
 
+    /// What the environment can ask for, each a whole number.
+    const Setting = struct { name: []const u8, least: usize, most: usize };
+    const at_once: Setting = .{ .name = "ZPQ_S3_IN_FLIGHT", .least = 1, .most = io_s3.S3_IN_FLIGHT_MAX };
+    const window_kib: Setting = .{ .name = "ZPQ_S3_WINDOW_KIB", .least = 1, .most = std.math.maxInt(usize) >> 10 };
+    const probe: Setting = .{ .name = "ZPQ_S3_FOOTER_PROBE", .least = 8, .most = 16 << 20 };
+
+    /// Refuse what can't be done as the environment asks for it. To be called before anything is asked for.
+    pub fn check(t: *const Transport, diag: ?*Diag) !void {
+        for ([_]Setting{ at_once, window_kib, probe }) |one| _ = t.setting(one) catch |err| {
+            Diag.set(diag, "", .{ .setting = .{ .name = one.name, .least = one.least, .most = one.most } });
+            return err;
+        };
+    }
+    fn setting(t: *const Transport, one: Setting) !?usize {
+        const text = system.winEnvValue(t.env, one.name) orelse return null;
+        const n = std.fmt.parseInt(usize, text, 10) catch return error.BadSetting;
+        return if (n < one.least or n > one.most) error.BadSetting else n;
+    }
+    fn asked(t: *const Transport, one: Setting) ?usize {
+        return t.setting(one) catch null; // `check` has seen it
+    }
+
     /// How many requests to send at once.
     pub fn atOnce(t: *const Transport) usize {
-        return io_s3.inFlight(t.env);
+        return t.asked(at_once) orelse io_s3.inFlight(t.env);
+    }
+
+    /// Whether the environment says so, and not the kind of machine.
+    pub fn saysAtOnce(t: *const Transport) bool {
+        return t.asked(at_once) != null;
+    }
+
+    /// How much of an object's end to ask for at first.
+    pub fn first(t: *const Transport) usize {
+        return @max(8, t.asked(probe) orelse t.tail);
+    }
+
+    /// How many bytes to hold of files that are fetched and decoded, if the environment says so.
+    pub fn window(t: *const Transport) ?usize {
+        return (t.asked(window_kib) orelse return null) << 10;
+    }
+
+    /// The memory there is, for a query without a limit.
+    pub fn memory(t: *const Transport) usize {
+        return system.discoverAvailableMemory(t.env);
     }
 
     /// Connections are kept by host, so one pool serves every store and account.
@@ -270,7 +313,7 @@ pub const End = struct {
         const cache = if (store == .disk) null else t.known;
         const memory: ?Memory = if (cache) |known| try .of(known, t.io, names.allocator(), store) else null;
         const before = if (expected != null) null else if (memory) |m| try m.recall(a) else null;
-        const last = @max(8, t.tail);
+        const last = t.first();
         const part = if (before) |end| changed: {
             errdefer end.deinit();
             const now = switch (store) {

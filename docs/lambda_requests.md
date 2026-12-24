@@ -84,8 +84,7 @@ parsing. The answer is the aggregate response plus:
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
 Every field below is always there, but libzpq doesn't measure all of them. Those it doesn't are 0 (`false` for the two
-`_stopped`): all of `wall_ms`, for which `total_ms` stands in, `cols_stat_pruned`, and in `membership` everything but
-`bloom_pruned` and `dict_pruned`.
+`_stopped`): `cols_stat_pruned`, and in `membership` everything but `bloom_pruned` and `dict_pruned`.
 
 **Aggregate** (`aggregate` or `group_by` set):
 

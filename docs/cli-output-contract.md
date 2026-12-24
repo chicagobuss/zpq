@@ -64,12 +64,12 @@ input/group order, exact numeric digits and nulls are the same in every format: 
 Successful queries are silent on stderr unless diagnostics were requested. `--summary=json` emits one typed
 `{"type":"summary","ok":true,"rows":N,"output":...}` line after the answer is flushed and a named file is published.
 It counts rows four ways: `rows` in the answer, `rows_in` in the inputs, `rows_scanned` in the row groups read, and
-`rows_matched` kept by the filter. Its times are wall clock (`total_ms`, `output_us`) or, in `worker_ms`,
+`rows_matched` kept by the filter. Its times are wall clock (`total_ms`, `output_us`, `wall_ms`) or, in `worker_ms`,
 summed over the workers, so a `worker_ms.decode` above `total_ms` means several workers decoded at once.
 [docs/output-format.md](output-format.md) defines every field. `total_us` includes formatting, flushing and
 publication and excludes writing the summary. In this mode failures emit a typed `error` line and JSON profile
 summaries a typed `profile` line; text profile summaries are rejected. libzpq's responses carry
-the same row counters.
+the same row counters and time objects.
 
 Exit status is 0 for success, 1 for read/decode/write failure, 2 for invalid or unsupported options/queries, and 141
 when a consumer closes stdout. The 2 is for a query refused before it starts to run, whichever of its parts is

@@ -200,7 +200,8 @@ $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --sum
 {"type":"summary","ok":true,"rows":1,"output":null,"rows_in":3,"rows_scanned":3,"rows_matched":2,"bytes_in":1664,
 "bytes_out":8,"files_in":1,"row_groups_in":2,"row_groups_pruned":0,"row_groups_full_match":1,"cols_stat_pruned":0,
 "codec":null,"membership":{"bloom_pruned":0,"dict_pruned":0},"max_memory":30064771072,"total_ms":0,"total_us":461,
-"output_us":14,"worker_ms":{"decode":0,"filter":0,"fold":0,"encode":0,"sink":0}}
+"output_us":14,"wall_ms":{"open":0,"parse":0,"scan":0,"footer":0},"worker_ms":{"decode":0,"filter":0,"fold":0,
+"encode":0,"sink":0}}
 ```
 
 (one line; wrapped here.)
@@ -231,20 +232,31 @@ that read it.
 A query whose memory runs out starts over with one worker and the smallest pieces rather than refusing a limit that one
 worker's run fits. `--explain` lists both attempts, and the most workers that each phase may have.
 
-### UPDATE
+### Byte copy
 
-An UPDATE's summary has `"statement":"update"` and its own fields: `output` (the file written, null when no value
-changed and nothing was), `rows_in`, `row_groups_pruned` (by the WHERE's statistics), `rows_matched`,
-`values_changed` (matched rows whose value differed, over every SET column), `pages_rewritten`, `bytes_out`, then
-`byte_copy` if a file was written, and `total_ms` / `total_us`. `byte_copy` says how the input's bytes got into the file:
+A write that copied input bytes as they are (a plain copy, or row groups that a filter keeps whole) adds `byte_copy`;
+other answers have no such field.
 
 | Field | Counts |
 |---|---|
 | `bytes` | input bytes copied verbatim |
 | `kernel_bytes` | of those, the bytes `copy_file_range` took, which it does only where the filesystem shares blocks: shared with the input, but for a run's unaligned head and tail, copied in the kernel |
 | `written_bytes` | `bytes - kernel_bytes`: read and written, as on a filesystem that does not share blocks, a pipe or S3 |
-| `pad_bytes` | zero bytes in the headers of the rewritten pages |
+| `pad_bytes` | zero bytes placed before copied runs to keep them at their input offset modulo 4 KiB |
 | `path` | `range_copy` (every byte by the kernel), `write` (none) or `mixed` |
+
+### CSV input
+
+A query over one CSV file adds `csv`, with the types that the columns it uses turned out to have:
+`"csv":{"types":{"id":"BIGINT","price":"DECIMAL(9,2)"}}`. [csv.md](csv.md) says how they are found.
+
+### UPDATE
+
+An UPDATE's summary has `"statement":"update"` and its own fields: `output` (the file written, null when no value
+changed and nothing was), `rows_in`, `row_groups_pruned` (by the WHERE's statistics), `rows_matched`,
+`values_changed` (matched rows whose value differed, over every SET column), `pages_rewritten`, `bytes_out`, then
+`byte_copy` as above if a file was written, its `pad_bytes` the zero bytes in the headers of the rewritten pages, and
+`total_ms` / `total_us`.
 
 ### Time
 
@@ -254,6 +266,13 @@ Every field is whole milliseconds (`_ms`, rounded down) or microseconds (`_us`).
 - `output_us`: wall-clock time from the first output encoding or write through flushing and publication of the
   answer. Includes waits between output writes while scanning continues; never exceeds `total_us`. Worker encode
   and sink times remain in `worker_ms` and may exceed wall-clock time when summed across workers.
+- `wall_ms`: wall-clock phases.
+  - `open` opens the inputs, and reads and parses their footers.
+  - `parse` parses the query and plans it.
+  - `scan` runs it: reading, filtering, grouping, sorting and writing the rows.
+  - `footer` writes the Bloom filters and the footer at the end of a Parquet file.
+
+  The phases run one after another. Their sum is at most `total_ms`; the rest is mostly publishing a named file.
 - `worker_ms`: each worker's time in each step of the scan, **summed over all workers**.
   - `decode` decompresses and decodes pages.
   - `filter` evaluates the filter.
@@ -262,7 +281,7 @@ Every field is whole milliseconds (`_ms`, rounded down) or microseconds (`_us`).
   - `sink` writes the encoded bytes.
 
   One worker's steps do not overlap one another, but the workers run at once. With N workers, a step's sum can reach
-  N times `total_ms`. A `worker_ms.decode` above `total_ms` is many workers decoding at once, not a slow decode.
+  N times `wall_ms.scan`. A `worker_ms.decode` above `wall_ms.scan` is many workers decoding at once, not a slow decode.
 
-libzpq's responses use the same row counters and the same `worker_ms` object. Their other fields are in
+libzpq's responses use the same row counters and the same `wall_ms` and `worker_ms` objects. Their other fields are in
 [lambda_requests.md](lambda_requests.md).

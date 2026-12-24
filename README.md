@@ -139,15 +139,10 @@ to write PLAIN / PLAIN_DICTIONARY encodings with a version 1 footer.
 
 ## What zpq isn't
 
-zpq isn't a general SQL database or a dataframe library: there are no transactions, DDL or mutable tables. Its joins
-cover N:1 star and snowflake equi-joins over local or S3 Parquet (`INNER`, `LEFT [OUTER]`, `SEMI`, `ANTI`,
-single-column two-table `INNER`/`LEFT` `USING`, self-joins, and standalone two-base-table `RIGHT [OUTER] JOIN ... ON`,
-normalized to an N:1 `LEFT` join with the right table preserved as the probe and the left table as the null-supplying
-unique build side), up to 64 tables. Each lookup (build) table must be a single Parquet file with unique join keys and
-fit in `--max-memory`. Inner joins of local files whose keys repeat on both sides, or that close a cycle, run as a hash
-join. Multi-table or compound `RIGHT JOIN`, `RIGHT USING`, `NATURAL RIGHT JOIN`, `FULL [OUTER] JOIN` and joins without a
-key equality are refused by name. For everything else, pair zpq with DuckDB, Polars or Spark, and let zpq do the Parquet
-part.
+zpq isn't a general SQL database or a dataframe library: there are no transactions, DDL or mutable tables. It joins any number of
+tables (`INNER`, `LEFT`, `RIGHT`, `CROSS`, and subqueries with `IN` and `EXISTS`), but holds all of them but the largest in memory, so
+these have to fit into `--max-memory`. `FULL JOIN` and `NATURAL JOIN` are refused by name. For everything else, pair zpq with DuckDB,
+Polars or Spark, and let zpq do the Parquet part.
 
 ## How fast
 
@@ -160,32 +155,31 @@ where zpq is still behind.
 
 ## Limits
 
-- `--max-memory` is a working budget, not a hard cap. It counts aggregation, DISTINCT and string memory, but not the
-  binary, thread stacks or mapped input pages. Plain row output also keeps at least one decoded page per selected column
-  in memory regardless of the budget (and decodes any single large page whole), so a wide projection or a file with
-  large pages can exceed a small budget by tens of megabytes or more even with `LIMIT`. The answer stays exact, or the
-  query refuses cleanly. For a hard ceiling, run zpq under a cgroup `memory.max` or `ulimit -v`.
+- `--max-memory` counts everything a query holds: tables, groups, rows to sort, decoded pages, footers, fetched bytes
+  and encoded output. The binary, thread stacks, mapped input pages and what the allocator keeps back come on top: up to
+  8 MiB in our sorts with 1 to 16 workers. A query whose memory runs out starts over with one worker and the smallest
+  pieces, and is refused only if that doesn't fit either. For a hard ceiling, run zpq under a cgroup `memory.max` or
+  `ulimit -v`.
 - SQL covers filters, CTEs, derived tables, `GROUP BY` / `ROLLUP` / `CUBE` / `GROUPING SETS`, set operations (`UNION`,
   `UNION ALL`, `INTERSECT`, `EXCEPT`; `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused), `SELECT`
   window functions and frames (including `FLOAT`/`DOUBLE` `SUM`/`AVG` and `QUALIFY`; `GROUPS`, `EXCLUDE`, `IGNORE NULLS`,
-  named `WINDOW` and `DISTINCT`/`FILTER` on windows are refused), and N:1 joins including bounded two-base-table
-  `RIGHT [OUTER] JOIN ... ON` (with `DuplicateBuildKey`, `LeftJoinOn`, `LeftJoinWhere`, `UnsupportedJoin` and 64-table
-  `JoinTooManyTables` bounds). Unsupported SQL refuses by name with exit 2 before execution starts, or exit 1 for join
-  shape/build refusals and queries refused after execution starts (`zpq --help`,
+  named `WINDOW` and `DISTINCT`/`FILTER` on windows are refused), and joins ([what they take](docs/capabilities.md)),
+  without `FULL JOIN`, `NATURAL JOIN` and `LATERAL`. Unsupported SQL is refused by name before any row is read, with
+  exit 2 (including join kinds, join key types, and set-operation shape/types); errors raised while running (such as
+  out-of-memory or a `sum` past 64 bits under `-o`) exit 1 (`zpq --help`,
   [docs/cli-output-contract.md](docs/cli-output-contract.md)).
 - The SQL parser defaults to expression depth 1,000 (`QueryTooDeep`, exit 2). `--max-expression-depth N` (libzpq
   `max_expression_depth`, or `ZPQ_MAX_EXPRESSION_DEPTH` for service/Lambda) lengthens only a constant chain on the
   value side of a `WHERE` or join `ON` comparison (`WHERE id < 1 + 1 + ...`: 992 operators answer at the default and
-  993 refuse; `ON`: 991 answer and 992 refuse), which zpq folds to a literal; CTE, derived-table, set-operation and
-  parser nesting stay capped at 1,000 (`QueryTooDeep`). Every other computed expression—in `SELECT`, `GROUP BY`,
-  `ORDER BY`, `QUALIFY` or non-constant expressions—stays capped at 33 levels (`ExpressionTooDeep`, exit 2, not raised
-  by `--max-expression-depth`), while 994 operators (993 in a `QUALIFY` or `HAVING` comparison) are refused as
-  `QueryTooDeep` at the parser ceiling. `--filter` and `HAVING` grouping cap at 33 levels (`FilterTooDeep`, exit 2),
-  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 99 bound nodes,
-  `FilterTooDeep`), post-aggregate arithmetic caps at 33 levels (`PostAggregateTooDeep`, exit 2), and unaliased column
-  names, grouping sets and join table counts cap at 64.
+  993 refuse; `ON`: 991 answer and 992 refuse), which zpq folds to a literal; parser nesting stays capped at 1,000
+  (`QueryTooDeep`, about 164 nested derived tables). Every other computed expression—in `SELECT`, `GROUP BY`,
+  `ORDER BY`, `QUALIFY`, `HAVING`, post-aggregate arithmetic, or non-constant expressions—stays capped at 33 levels
+  (`ExpressionTooDeep`, exit 2, not raised by `--max-expression-depth`), while 994 operators (993 in a `QUALIFY` or
+  `HAVING` comparison) are refused as `QueryTooDeep` at the parser ceiling. `--filter` and `HAVING` grouping cap at
+  33 levels (`FilterTooDeep`, exit 2), SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per
+  group level, up to 99 bound nodes, `FilterTooDeep`), and unaliased column names and grouping sets cap at 64.
 - JSON prints DATE and TIMESTAMP as their stored integers; CSV prints ISO text.
-- On Windows, only the x86_64 CLI is built. libzpq is not built for Windows (see [docs/libzpq.md](docs/libzpq.md)).
+- libzpq is not built for Windows (see [docs/libzpq.md](docs/libzpq.md)).
 
 The full SQL surface and refusal list are in [docs/capabilities.md](docs/capabilities.md) (see
 [CHANGELOG.md](CHANGELOG.md) for release notes and history).
@@ -209,6 +203,7 @@ The full SQL surface and refusal list are in [docs/capabilities.md](docs/capabil
 - [libzpq](docs/libzpq.md), with its Arrow C stream results, and [using zpq as a Zig module](docs/zig-module.md).
 - [The Spark DataSource V2](integrations/spark/README.md).
 - [Profiling a query](docs/profiling-quickstart.md).
+- [Writing Parquet to S3 and Azure](docs/remote-output.md).
 - [Source layout](docs/source-layout.md).
 
 ## Build and contribute

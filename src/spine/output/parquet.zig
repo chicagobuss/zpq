@@ -1842,6 +1842,40 @@ test "parquet output: a long text is held three times at most, as it came, as it
     }
 }
 
+test "parquet output: a row group is made in the memory of the one before" {
+    const t = std.testing;
+    const n = 1 << 14;
+    const ids = try t.allocator.alloc(i64, n);
+    defer t.allocator.free(ids);
+    const texts = try t.allocator.alloc([]const u8, n);
+    defer t.allocator.free(texts);
+    for (ids, texts, 0..) |*id, *text, i| {
+        id.* = @intCast(i * 7919 % 1_000_003);
+        text.* = "a text of some length, the same in each row"[0 .. 20 + i % 20];
+    }
+    const out_schema = [_]C.Field{ .{ .name = "id", .meaning = .int64 }, .{ .name = "s", .meaning = .text } };
+    // With little memory nothing is kept, and each row group takes as much as the first.
+    for ([_]usize{ 1 << 30, 1 << 20 }) |bytes| {
+        const ps = try ParquetSink.init(t.allocator, &out_schema, null);
+        defer ps.deinit();
+        ps.options.cuts.rows = n;
+        const s = ps.sink();
+        var counted: std.testing.FailingAllocator = .init(t.allocator, .{});
+        try s.begin.?(s.ctx, .{ .allocator = counted.allocator(), .bytes = bytes });
+        var taken: [4]usize = undefined;
+        for (&taken) |*own| {
+            const before = counted.allocated_bytes;
+            try s.write(s.ctx, .{ .tile = .{ .len = n, .columns = &.{ .{ .data = .{ .int = ids } }, .{ .data = .{ .bytes = texts } } } } });
+            own.* = counted.allocated_bytes - before;
+        }
+        errdefer std.debug.print("{any} bytes with {d}\n", .{ taken, bytes });
+        if (bytes == 1 << 30) try t.expect(taken[3] < taken[0] / 20) else try t.expect(taken[3] > taken[0] / 2);
+        try s.commit(s.ctx);
+        try t.expectEqual(4, ps.tile_rgs_encoded);
+        try t.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    }
+}
+
 test "parquet output: raw copy rejects truncated pages and strips untrusted page-header statistics" {
     const t = std.testing;
     const a = t.allocator;

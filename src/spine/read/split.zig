@@ -32,7 +32,12 @@ pub fn most(rows: usize) usize {
     return @max(1, std.math.divCeil(usize, rows, grid) catch unreachable);
 }
 
-/// The fewest decoded bytes in a part, if the read has `all`.
+/// Whether so many rows can be divided at all.
+pub fn isLarge(rows: usize) bool {
+    return rows >= 2 * grid;
+}
+
+/// The fewest decoded bytes in a part, if the large row groups of the read have `all`.
 pub fn least(all: u64) u64 {
     return @max(C.worth_a_worker, all / wanted);
 }
@@ -50,7 +55,7 @@ pub fn starts(
 ) error{OutOfMemory}![]const usize {
     const rows = g.segment.rows;
     const decoded = g.decoded(plan);
-    if (rows < 2 * grid or decoded < 2 * each) return &.{};
+    if (!isLarge(rows) or decoded < 2 * each) return &.{};
     // What has to be unpacked again to begin with a row, for each multiple of `grid`.
     const again = try brief.alloc(u64, most(rows));
     defer brief.free(again);

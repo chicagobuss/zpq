@@ -402,17 +402,19 @@ const Local = struct {
                 if (p.nothing) continue;
                 left += 1;
                 if (left == split.enough) return;
+                if (!isLarge(p)) continue;
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory;
                 bytes +|= g.decoded(r.plan);
             }
+            if (bytes == 0) return;
             break :blk bytes;
         });
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;
         for (r.pieces, 0..) |*p, nth| {
-            const starts: []const usize = if (p.nothing) &.{} else starts: {
+            const starts: []const usize = if (p.nothing or !isLarge(p)) &.{} else starts: {
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p) catch |err|
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
@@ -438,6 +440,10 @@ const Local = struct {
         counts.add(.divided);
         r.pieces = pieces.items;
         r.groups_before = before.items;
+    }
+    /// Whether the row group has rows enough for two pieces. This takes none of its columns' entries.
+    fn isLarge(p: *const Piece) bool {
+        return split.isLarge(p.file.footer.kept.groups[p.at].count() catch return false);
     }
     /// What the footer says of a piece's row group, all of it in `a`.
     fn groupOf(r: *const Local, a: std.mem.Allocator, p: *const Piece) !P.RowGroup {

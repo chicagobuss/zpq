@@ -200,7 +200,15 @@ pub const Tiles = struct {
                 // A smaller tile doesn't help with a store that fails.
                 if (file == .feeds) if (file.feeds.failure()) |why| return why;
                 // A lack of memory ends the attempt, and whoever cancels means all of it.
-                if (err == error.OutOfMemory or err == error.Canceled or n == 1) return err;
+                if (err == error.OutOfMemory or err == error.Canceled) return err;
+                // What is wrong with rows that can't be wanted is no error. Whoever has read another part of the row
+                // group may know that already, and then this one would never have been read. So it can't matter who
+                // comes first.
+                if (g.isPart() and try t.takesNone(scratch, g, file, plan, from)) {
+                    t.drop();
+                    return .{ .next = .passed, .rows = g.to - from, .none = true };
+                }
+                if (n == 1) return err;
                 t.rows = std.math.ceilPowerOfTwoAssert(usize, n) / 2;
                 continue;
             };
@@ -213,6 +221,35 @@ pub const Tiles = struct {
                 .none = t.none,
             };
         }
+    }
+
+    /// Whether the filter takes nothing that the dictionary of its only column has, and that is all there is.
+    fn takesNone(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !bool {
+        if (g.passed != null) return false;
+        const i = onlySlot(plan) orelse return false;
+        const slot = plan.columns[i];
+        if (!covers(&(g.rg.columns.items[slot.column.id.index()].meta_data orelse return false))) return false;
+        defer scratch.clear();
+        errdefer t.drop();
+        return t.noEntryPasses(scratch.allocator(), g, file, plan, from, i) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => err,
+            else => false,
+        };
+    }
+
+    fn noEntryPasses(t: *Tiles, a: A, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize, i: usize) !bool {
+        defer t.drop();
+        try t.begin(g, file, plan, from);
+        const col = &t.columns[i];
+        if (col.wants != .value or col.null_type) return false;
+        const r = if (col.reader) |*r| r else return false;
+        r.enter();
+        if (!try r.takeDictionary()) return false;
+        const entries = switch (r.raw.*) {
+            inline else => |*own| try col.cast.of(a, own.dictionary.?, &.{}),
+        };
+        const room: C.Lease = .{ .allocator = a, .bytes = t.bytes };
+        return t.answers.noneOf(t.evaluator, plan.filter.?.program, room, entries, plan.columns.len, i);
     }
 
     /// Where the tile that has row `from` ends.
@@ -354,6 +391,20 @@ pub const Tiles = struct {
         from: usize,
         cuts: []const C.Cut,
     ) !bool {
+        try t.begin(g, file, plan, from);
+        if (from == g.from) for (t.columns, plan.columns) |*col, slot| {
+            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
+        };
+        if (file == .parts and g.passed == null) {
+            defer scratch.clear();
+            t.out = try page_index.ruledOut(t.group.allocator(), scratch.allocator(), g, file.parts, cuts);
+        }
+        try t.openThose(false, g, file, plan, from);
+        return true;
+    }
+
+    /// Open the readers of the columns that decide which rows are wanted.
+    fn begin(t: *Tiles, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !void {
         t.drop();
         const a = t.group.allocator();
         t.pages.rewind();
@@ -379,15 +430,6 @@ pub const Tiles = struct {
             col.turn = t.turnOf(plan, own.id, g.passed != null);
         }
         try t.openThose(true, g, file, plan, from);
-        if (from == g.from) for (columns, plan.columns) |*col, slot| {
-            if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
-        };
-        if (file == .parts and g.passed == null) {
-            defer scratch.clear();
-            t.out = try page_index.ruledOut(a, scratch.allocator(), g, file.parts, cuts);
-        }
-        try t.openThose(false, g, file, plan, from);
-        return true;
     }
 
     /// 0 for a column that the filter or a cut needs, then one more for each test, and the last for all others.

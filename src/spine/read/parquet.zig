@@ -152,6 +152,11 @@ pub const RowGroup = struct {
         return .{ .start = all.start, .len = all.len };
     }
 
+    /// Whether other segments have the rest of its rows.
+    pub fn isPart(g: RowGroup) bool {
+        return g.from > 0 or g.to < g.segment.rows;
+    }
+
     pub fn size(g: RowGroup) usize {
         var n: usize = 0;
         for (g.spans) |span| n +|= span.len;

@@ -18,10 +18,10 @@ const A = std.mem.Allocator;
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
-/// What the columns are: `id` counts, in one page. `k` has NULLs and few numbers, in one page. `s` is another text in
+/// What the columns are: `id` counts, in some pages. `k` has NULLs and few numbers, in one page. `s` is another text in
 /// every row, in many pages. `d` has NULLs and few texts, in some pages.
 const names = [_][]const u8{ "id", "k", "s", "d" };
-const page_rows = [_]usize{ 1 << 20, 1 << 20, 3001, 40_000 };
+const page_rows = [_]usize{ 30_000, 1 << 20, 3001, 40_000 };
 
 const File = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -191,16 +191,16 @@ test "spine read: parts of row groups keep count of the row groups, and of their
     defer folder.deinit();
     const a = folder.arena.allocator();
     // The cut leaves out the first two row groups, and one after the first file's end.
-    try (try File.init(a, 0, &.{ 3000, 2000, 70_000 })).write(a, folder.tmp.dir, "a.parquet");
+    try (try File.init(a, 0, &.{ 3000, 2000, 150_000 })).write(a, folder.tmp.dir, "a.parquet");
     try (try File.init(a, 1000, &.{ 100, 50 })).write(a, folder.tmp.dir, "b.parquet");
-    try (try File.init(a, 90_000, &.{ 90_000, 200 })).write(a, folder.tmp.dir, "c.parquet");
+    try (try File.init(a, 200_000, &.{ 200_000, 200 })).write(a, folder.tmp.dir, "c.parquet");
     const paths = [_][]const u8{
         try std.fs.path.join(a, &.{ folder.path, "a.parquet" }),
         try std.fs.path.join(a, &.{ folder.path, "b.parquet" }),
         try std.fs.path.join(a, &.{ folder.path, "c.parquet" }),
     };
-    const sizes = [_]usize{ 0, 0, 70_000, 0, 0, 90_000, 200 };
-    const firsts = [_]i64{ 0, 0, 5000, 0, 0, 90_000, 180_000 };
+    const sizes = [_]usize{ 0, 0, 150_000, 0, 0, 200_000, 200 };
+    const firsts = [_]i64{ 0, 0, 5000, 0, 0, 200_000, 400_000 };
     const cut: C.Cut = .{ .column = .{
         .id = .of(0),
         .set = .{ .range = .{ .int = .{ .lower = 5000 } } },
@@ -304,6 +304,7 @@ test "spine read: damage in a divided row group is found at the same row, in the
         .{ .column = 1, .page = 1, .from = 0, .len = 40 },
         .{ .column = 3, .page = 0 },
         .{ .column = 3, .page = 2 },
+        .{ .column = 3, .page = 3 },
         .{ .column = 0, .page = 0 },
     }, 0..) |harm, nth| {
         var file = good;
@@ -321,6 +322,9 @@ test "spine read: damage in a divided row group is found at the same row, in the
             // No row before the last third is wanted, but its columns pass over the damage.
             "SELECT id, k, s, d FROM $ WHERE id > 95000 AND id % 100 = 3",
             "SELECT max(s) AS s, sum(k) AS k, max(d) AS d, sum(id) AS i FROM $",
+            // The dictionary has nothing for it, so all but the first rows are left unread.
+            "SELECT s, id FROM $ WHERE upper(d) = 'no such word'",
+            "SELECT count(*) AS n, max(s) AS s FROM $ WHERE k * 2 = 73",
         }) |words| {
             const sql = try folder.with(words, name);
             const want = try answer(a, sql, .{ .workers = 1 }, true);
@@ -328,7 +332,11 @@ test "spine read: damage in a divided row group is found at the same row, in the
                 errdefer std.debug.print("{any}: {s}, {d} workers\n", .{ harm, words, workers });
                 const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, false);
                 try t.expectEqual(want.failed, got.failed);
-                try t.expectEqualStrings(want.text, got.text);
+                // How much is written before an error goes by the workers, whether anything is divided or not.
+                if (want.failed == null or workers == 1)
+                    try t.expectEqualStrings(want.text, got.text)
+                else
+                    try t.expectStringStartsWith(want.text, got.text);
                 try t.expectEqual(want.diag.detail == .decode, got.diag.detail == .decode);
                 if (want.diag.detail != .decode) continue;
                 const x, const y = .{ want.diag.detail.decode, got.diag.detail.decode };
@@ -346,7 +354,7 @@ test "spine read: with many row groups left none is divided" {
     defer folder.deinit();
     const a = folder.arena.allocator();
     var sizes: [split.enough + 1]usize = @splat(20);
-    sizes[3] = 60_000;
+    sizes[3] = 150_000;
     try (try File.init(a, 0, &sizes)).write(a, folder.tmp.dir, "x.parquet");
     const all = try folder.with("SELECT max(s) AS s, sum(id) AS i FROM $", "x.parquet");
     try t.expectEqual(0, (try answer(a, all, .{}, false)).divided);

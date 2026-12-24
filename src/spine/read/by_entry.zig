@@ -123,6 +123,30 @@ pub const Answers = struct {
         return s.known.ofNull().* == .no;
     }
 
+    /// The same of a dictionary that no tile was made with. `at` is its slot among `slots`. This asks for all of it.
+    pub fn noneOf(
+        s: *Answers,
+        evaluator: C.Evaluator,
+        filter: C.ProgramId,
+        room: C.Lease,
+        entries: C.Plain,
+        slots: usize,
+        at: usize,
+    ) !bool {
+        errdefer s.known.whose = null;
+        const columns = try room.allocator.alloc(C.Column, slots);
+        @memset(columns, .{ .data = .omitted });
+        columns[at] = .{ .data = .{ .dictionary = .{ .values = entries, .codes = &.{} } } };
+        const tile: C.Tile = .{ .columns = columns, .len = 0 };
+        if (try s.known.start(s.a, 0, columns[at].data.dictionary, s.most, .unasked) != .new) return false;
+        s.left = s.known.of.len - 1;
+        s.few_are = .neither;
+        try s.learnAll(.{ .evaluator = evaluator, .filter = filter, .room = room, .tile = tile, .at = at });
+        if (s.left > 0) return false;
+        s.settle();
+        return s.none(evaluator, filter, room, tile, at);
+    }
+
     const Ask = struct { evaluator: C.Evaluator, filter: C.ProgramId, room: C.Lease, tile: C.Tile, at: usize };
 
     /// Ask for every entry, as many at a time as a tile can have rows, until that fails.

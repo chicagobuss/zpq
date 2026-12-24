@@ -1583,7 +1583,7 @@ fn runCli(
     };
     const wrote = if (std.Io.Dir.cwd().access(run.io, target, .{})) |_| true else |_| false;
     return .{ .refused = .{
-        .kind = kind,
+        .kind = if (moreThanOneError(diag)) "more on stderr than one JSON error" else kind,
         .line = line,
         .diag = diag,
         .stdout = try arena.dupe(u8, out.stdout),
@@ -1607,6 +1607,27 @@ fn requireRowRoute(point: Point) !void {
 test "forced row routes require their own path assertion" {
     try std.testing.expectError(error.RowRouteNeedsPathAssertion, requireRowRoute(.{ .row_route = .old }));
     try requireRowRoute(.{ .row_route = .old, .took = &.{"row_heap"} });
+}
+
+/// Whether stderr has a JSON error for a program to read, and a second one or a line for people beside it.
+fn moreThanOneError(diag: []const u8) bool {
+    var for_programs: usize = 0;
+    var for_people = false;
+    var lines = std.mem.tokenizeScalar(u8, diag, '\n');
+    while (lines.next()) |line| {
+        for_programs += @intFromBool(std.mem.startsWith(u8, line, "{\"type\":\"error\""));
+        for_people = for_people or std.mem.startsWith(u8, line, "zpq ");
+    }
+    return for_programs > 1 or (for_programs == 1 and for_people);
+}
+
+test moreThanOneError {
+    const one = "{\"type\":\"error\",\"ok\":false,\"code\":\"DivisionByZero\",\"message\":\"division by zero\"}";
+    try std.testing.expect(!moreThanOneError(one));
+    try std.testing.expect(!moreThanOneError("a mark of a test\n" ++ one));
+    try std.testing.expect(moreThanOneError(one ++ "\n" ++ one));
+    try std.testing.expect(moreThanOneError("zpq query: division by zero\n" ++ one));
+    try std.testing.expect(!moreThanOneError("zpq query: division by zero"));
 }
 
 /// The `code` of a `--summary=json` error record on stderr, when there is one.

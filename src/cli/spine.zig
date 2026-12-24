@@ -3,6 +3,8 @@
 const std = @import("std");
 const zpq = @import("zpq");
 const spine = zpq.spine;
+/// Whoever calls `run` reports the error that it returns. What is said here goes into the same report.
+const diagnosticPrint = zpq.frontend.diagnosticPrint;
 
 pub const Format = enum { jsonl, json, csv, parquet, arrow };
 
@@ -56,12 +58,12 @@ pub fn run(
         .jsonl, .json, .csv => null,
     };
     if (binary) |name| if (to_stdout and !options.explain and try std.Io.File.stdout().isTty(io)) {
-        zpq.core.remote_url.stderrPrint("zpq query: refusing to write {s} to a terminal\n", .{name});
+        diagnosticPrint("zpq query: refusing to write {s} to a terminal\n", .{name});
         return error.BadArgs;
     };
 
     if (options.bloom_filters.len > 0 and (options.format != .parquet or options.limit != null)) {
-        zpq.core.remote_url.stderrPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
+        diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
         return error.BadArgs;
     }
 
@@ -86,7 +88,7 @@ pub fn run(
         .admit = options.admit,
     }, transport, diag, options.profiler) catch |err| {
         if (err == error.LimitConflict) {
-            zpq.core.remote_url.stderrPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
+            diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
             return error.BadArgs;
         }
         return err;
@@ -95,17 +97,17 @@ pub fn run(
 
     if (options.profile_path) |trace_path| {
         if (!to_stdout) if (zpq.output_publication.sameLocalTarget(trace_path, options.output.?)) {
-            zpq.core.remote_url.stderrPrint("zpq query: --profile and --output must be different files\n", .{});
+            diagnosticPrint("zpq query: --profile and --output must be different files\n", .{});
             return error.BadArgs;
         };
         if (options.explain_out == null and (to_stdout or options.explain)) if (zpq.output_publication.sameRegularFdTarget(std.Io.File.stdout().handle, trace_path)) {
-            zpq.core.remote_url.stderrPrint("zpq query: --profile and stdout must be different files\n", .{});
+            diagnosticPrint("zpq query: --profile and stdout must be different files\n", .{});
             return error.BadArgs;
         };
         var resolved = try spine.output_file.inputPaths(gpa, q.bound.sources);
         defer resolved.deinit(gpa);
         for (resolved.items) |inp| if (zpq.output_publication.sameLocalTarget(trace_path, inp)) {
-            zpq.core.remote_url.stderrPrint("zpq query: --profile and input must be different files\n", .{});
+            diagnosticPrint("zpq query: --profile and input must be different files\n", .{});
             return error.BadArgs;
         };
     }
@@ -115,7 +117,7 @@ pub fn run(
     var bloom_fpp: []const ?f64 = &.{};
     if (options.bloom_filters.len > 0) {
         if (q.hasLimitOrOffset()) {
-            zpq.core.remote_url.stderrPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
+            diagnosticPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
             return error.BadArgs;
         }
         if (q.isAggregate()) return error.BloomFilterNeedsRows;
@@ -158,13 +160,7 @@ pub fn run(
         .dictionary_bloom = options.bloom_filters_enabled,
         .bloom_fpp = bloom_fpp,
     };
-    const ran = (if (to_stdout)
-        toStdout(gpa, io, &q, options, how, diag)
-    else
-        toFile(gpa, io, &q, options, how, diag)) catch |err| {
-        if (options.summary) try writeError(err, diag);
-        return err;
-    };
+    const ran = try if (to_stdout) toStdout(gpa, io, &q, options, how, diag) else toFile(gpa, io, &q, options, how, diag);
     const done_ns = if (options.summary) monoNs() else 0;
     if (options.before_summary) |hook| try hook.call(hook.ctx);
     if (options.summary) try writeSummary(if (to_stdout) null else options.output, ran, memory, done_ns - started);
@@ -183,19 +179,6 @@ const Ran = struct {
 
 fn monoNs() i128 {
     return zpq.clock.monoNs();
-}
-
-fn writeError(err: anyerror, diag: *zpq.core.diag.Diag) !void {
-    var buffer: [4096]u8 = undefined;
-    var out = FdWriter.init(std.Io.File.stderr().handle, &buffer, false);
-    const w = &out.interface;
-    try w.writeAll("{\"type\":\"error\",\"ok\":false,\"code\":\"");
-    try zpq.engine.json_string.writeJsonString(w, @errorName(err));
-    try w.writeAll("\",\"message\":\"");
-    const said = if (diag.input) |path| path else @errorName(err);
-    try zpq.engine.json_string.writeRedactedJsonString(w, said);
-    try w.writeAll("\"}\n");
-    try w.flush();
 }
 
 fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !void {

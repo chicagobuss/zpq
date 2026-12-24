@@ -444,7 +444,8 @@ fn toPipe(
 }
 
 /// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
-/// it, so nothing stays behind however zpq ends. Windows can't do that and removes it at the end.
+/// it, so nothing stays behind however zpq ends. Windows can't do that and removes it at the end. It is never in a file
+/// system that lives in memory, since all it holds there would come on top of the limit.
 const Aside = struct {
     out: zpq.local_fs.fd_t,
     in: zpq.local_fs.fd_t,
@@ -465,21 +466,25 @@ const Aside = struct {
 
     fn open(gpa: std.mem.Allocator, io: std.Io) ?Aside {
         var arena: std.heap.ArenaAllocator = .init(gpa);
-        return make(&arena, io) catch {
-            arena.deinit();
-            return null;
-        };
+        // `/tmp` often lives in memory, and `/var/tmp` is for what shouldn't. Who names another place gets no third one.
+        const named = if (std.c.getenv("TMPDIR")) |dir| dir[0] != 0 else false;
+        for ([_]?[]const u8{ null, "/var/tmp" }) |parent| {
+            return make(&arena, io, parent) catch |err| if (err == error.InMemory and !named) continue else break;
+        }
+        arena.deinit();
+        return null;
     }
 
-    fn make(arena: *std.heap.ArenaAllocator, io: std.Io) !Aside {
+    fn make(arena: *std.heap.ArenaAllocator, io: std.Io, parent: ?[]const u8) !Aside {
         const a = arena.allocator();
-        const dir = try setops.scratchDirPath(a, &.{}, null, ".zpq-pipe-");
+        const dir = try setops.scratchDirPath(a, &.{}, parent, ".zpq-pipe-");
         const file = try std.fs.path.join(a, &.{ dir, "out.parquet" });
         try setops.createScratch(io, dir);
         errdefer std.Io.Dir.cwd().deleteDir(io, dir) catch {};
         const out = try zpq.local_fs.createNewFile(file);
         errdefer zpq.local_fs.removeFile(file);
         errdefer zpq.local_fs.close(out);
+        if (zpq.local_fs.isInMemory(out)) return error.InMemory;
         const in = try zpq.local_fs.openRead(file);
         const name: Name = .{ .dir = dir, .file = file, .arena = arena.* };
         if (@import("builtin").os.tag == .windows) return .{ .out = out, .in = in, .named = name };
@@ -587,6 +592,24 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
         try std.testing.expectEqualSlices(u8, files[0], files[1]);
         try std.testing.expectEqualSlices(u8, files[0], files[2]);
     }
+}
+
+test "spine cli: nothing is put aside in a file system that lives in memory" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const probe = try std.fmt.allocPrint(arena.allocator(), "/dev/shm/.zpq-test-{d}", .{std.os.linux.getpid()});
+    {
+        const fd = zpq.local_fs.createNewFile(probe) catch return error.SkipZigTest;
+        defer zpq.local_fs.removeFile(probe);
+        defer zpq.local_fs.close(fd);
+        if (!zpq.local_fs.isInMemory(fd)) return error.SkipZigTest;
+    }
+    try std.testing.expectError(error.InMemory, Aside.make(&arena, io, "/dev/shm"));
+    var place = Aside.open(std.testing.allocator, io) orelse return error.SkipZigTest;
+    defer place.close(io);
+    try std.testing.expect(!zpq.local_fs.isInMemory(place.out));
 }
 
 test "spine cli: a source without paths is an input by its name" {

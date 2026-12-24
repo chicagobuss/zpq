@@ -24,7 +24,8 @@ and logical annotations without a libzpq Arrow representation. The schema is che
 If a query fails after starting an Arrow stream on stdout, its incomplete final message signals truncation to the reader.
 
 Parquet for a pipe is usually written to an unnamed file under `TMPDIR` or `/tmp` first, and goes into the pipe once it
-is complete; without room there, one worker writes straight into the pipe.
+is complete. If `TMPDIR` isn't set and `/tmp` lives in memory, as on many Linux systems, that is `/var/tmp`. Without
+room on a disk, one worker writes straight into the pipe.
 
 The JSON output has no whitespace between tokens. Each row object has one key per output column, in column order:
 - for `--columns`, the order of the file's schema;

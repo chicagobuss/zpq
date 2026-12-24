@@ -540,6 +540,16 @@ pub fn createNewFile(path: []const u8) !fd_t {
     return posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o644);
 }
 
+/// Whether what is written to this file takes memory and no disk, as in a tmpfs. Only Linux says so.
+pub fn isInMemory(fd: fd_t) bool {
+    if (builtin.os.tag != .linux) return false;
+    // A `struct statfs`, with room to spare. It begins with the file system's magic number, one word long.
+    var about: [32]usize = @splat(0);
+    if (std.os.linux.errno(std.os.linux.syscall2(.fstatfs, @intCast(fd), @intFromPtr(&about))) != .SUCCESS) return false;
+    const tmpfs, const ramfs = .{ 0x01021994, 0x858458f6 };
+    return about[0] == tmpfs or about[0] == ramfs;
+}
+
 /// Rename `from` to `to`, replacing what `to` names.
 pub fn rename(from: []const u8, to: []const u8) error{ NameTooLong, RenameFailed }!void {
     if (builtin.os.tag == .windows) {

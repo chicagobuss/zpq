@@ -9,6 +9,7 @@ const unseen = @import("meaning/unseen.zig");
 const parquet = @import("output/parquet.zig");
 const query = @import("query.zig");
 const scratch = @import("../test_scratch.zig");
+const claim = @import("read/best_tests.zig").claim;
 const Programs = @import("meaning/programs.zig").Programs;
 const t = std.testing;
 
@@ -174,7 +175,14 @@ const Tables = struct {
     }
 };
 
-const How = struct { workers: usize = 1, memory: ?usize = null, largest_read: bool = false };
+const How = struct {
+    workers: usize = 1,
+    memory: ?usize = null,
+    largest_read: bool = false,
+    scan_all: bool = false,
+    /// What the footer of the second table says of the first column in each of its row groups, instead of the truth.
+    claims: []const [2]i64 = &.{},
+};
 
 /// The answer, and what the first join says about the table it reads.
 fn run(sql: []const u8, how: How) !struct { []u8, @FieldType(c.Join, "instead") } {
@@ -184,8 +192,10 @@ fn run(sql: []const u8, how: How) !struct { []u8, @FieldType(c.Join, "instead") 
         .all_workers = true,
         .memory = how.memory,
         .largest_read = how.largest_read,
+        .scan_all = how.scan_all,
     }, null, null);
     defer q.deinit();
+    if (how.claims.len > 0) try claim(null, q.arena.allocator(), q.bound.sources[1], 0, how.claims);
     var out: std.Io.Writer.Allocating = .init(t.allocator);
     errdefer out.deinit();
     var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
@@ -237,6 +247,32 @@ test "unseen: every query says the same whichever side it reads, at any number o
             try t.expectEqualStrings(want, got);
         };
     }
+}
+
+test "unseen: whose false footer is believed goes by the side that is read, and --scan-all believes none" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    const from = try tables.sql("SELECT count(*) AS n FROM $a JOIN $b ON a.k = b.k WHERE a.v < 100");
+    const nowhere: [25][2]i64 = @splat(.{ 1000000, 2000000 });
+    for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 8 << 20 }) |memory| {
+        for ([_]struct { How, []const u8 }{
+            .{ .{}, "{\"n\":162}\n" },
+            // No held key can be where `b` says that all of its keys are, so none of it is read.
+            .{ .{ .claims = &nowhere }, "{\"n\":0}\n" },
+            // Nobody asks a table that is held where its keys are.
+            .{ .{ .claims = &nowhere, .largest_read = true }, "{\"n\":162}\n" },
+            .{ .{ .claims = &nowhere, .scan_all = true }, "{\"n\":162}\n" },
+        }) |case| {
+            var how, const want = case;
+            how.workers = workers;
+            how.memory = memory;
+            errdefer std.debug.print("{}\n", .{how});
+            const got, const instead = try run(from, how);
+            defer t.allocator.free(got);
+            try t.expectEqual(!how.largest_read and !how.scan_all, instead != null);
+            try t.expectEqualStrings(want, got);
+        }
+    };
 }
 
 test "unseen: the largest table is held if the footers are certain that few of its rows are" {

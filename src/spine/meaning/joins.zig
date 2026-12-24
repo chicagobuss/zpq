@@ -8,7 +8,9 @@
 //!
 //! Where nobody can see that order (`unseen.zig`), the largest table is held if the footers are certain that few of
 //! its rows pass its conditions. A row that is held takes memory and costs more than one that is read. And once the few
-//! keys are known, what is read can leave out whatever has none of them.
+//! keys are known, what is read can leave out whatever has none of them. It asks its own footers for that. So where a
+//! footer says something untrue of the values, the side that is read also decides whether that is believed
+//! (docs/output-format.md, "Validation and skipped data"). `--scan-all` reads the largest table and believes none.
 
 const std = @import("std");
 const c = @import("../contract.zig");

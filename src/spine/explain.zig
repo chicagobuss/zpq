@@ -86,6 +86,9 @@ pub const Explain = struct {
             try e.out.print("scalar {d}: {d} ({s})\n", .{ i, sc.relation.index(), sc.field.name });
         }
         if (b.quicker) |root| try e.out.print("quicker: {d}, if there are no two rows with one key where that says so\n", .{root.index()});
+        if (b.on_pairs) |form| {
+            try e.out.print("on pairs: {d}, if something can't be worked out for some row\n", .{form.root.index()});
+        }
     }
 
     pub fn planned(e: Explain, p: c.Plan) !void {
@@ -101,6 +104,7 @@ pub const Explain = struct {
                 try e.out.print(", {s} attempt {d} if {s}", .{ if (second) "or" else "then", edge.target, switch (edge.reason) {
                     .capacity => if (second) "rows are out by then" else "memory runs out",
                     .proof => "the quick way turns out not to be allowed",
+                    .fault => "something can't be worked out for some row",
                 } });
             }
             try e.out.writeAll("\n");
@@ -131,10 +135,9 @@ pub const Explain = struct {
     /// Null also for one that goes about it in another way, which takes less memory.
     fn repeats(p: c.Plan, n: usize) ?usize {
         if (!p.attempts[n].budget.fixed or p.attempts[n].reads_again) return null;
-        const others = for (p.attempts, 0..) |one, i| {
-            if (one.budget.fixed) break i;
-        } else unreachable;
-        for (p.attempts[0..others], 0..) |one, i| if (alike(one, p.attempts[n])) return i;
+        for (p.attempts[0..n], 0..) |one, i| {
+            if (!one.budget.fixed and one.on_pairs == p.attempts[n].on_pairs and alike(one, p.attempts[n])) return i;
+        }
         return null;
     }
 

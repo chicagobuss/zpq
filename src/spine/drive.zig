@@ -78,7 +78,7 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
             const reason: c.Reason = switch (err) {
                 error.OutOfMemory, error.ExceededMemoryBudget => .capacity,
                 error.NotProven => .proof,
-                else => return err,
+                else => if (r.plan.bound.evaluator.row_error(err)) .fault else return err,
             };
             r.attempt = next(r, spec, sink, reason, r.written > 0) orelse return err;
             // What the heap still keeps of this attempt is in nobody's budget, and the next one would come on top.
@@ -87,17 +87,20 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     }
 }
 
-/// With a memory limit, and where no attempt could go on after rows that are out, only one will do that has no other to
-/// go to when memory runs out. It alone can be relied on to come through if any does. One that reads again isn't chosen
-/// for that, since it takes longer and may even need more.
+/// Where no attempt could go on after rows that are out, only one will do that a row can't fail for nothing. With a
+/// memory limit it also has to be one that has no other to go to when memory runs out. It alone can be relied on to
+/// come through if any does. One that reads again isn't chosen for that, since it takes longer and may even need more.
 fn whereToBegin(plan: *const c.Plan, sink: c.Sink) usize {
-    const last = for (plan.attempts, 0..) |one, i| {
-        const leads = for (one.edges) |edge| {
-            if (edge.reason == .capacity and !plan.attempts[edge.target].reads_again) break true;
+    if (canGoOn(plan, sink)) return 0;
+    return for (plan.attempts, 0..) |one, i| {
+        const limited = one.budget.peak != std.math.maxInt(usize);
+        const leads = for (one.edges) |edge| switch (edge.reason) {
+            .fault => break true,
+            .capacity => if (limited and !plan.attempts[edge.target].reads_again) break true,
+            .proof => {},
         } else false;
         if (!leads) break i;
     } else unreachable; // every edge leads to a later attempt
-    return if (canGoOn(plan, sink) or plan.attempts[last].budget.peak == std.math.maxInt(usize)) 0 else last;
 }
 
 /// Whether one attempt can take over from another even if rows are out already.
@@ -139,6 +142,7 @@ fn setback(reason: c.Reason) anyerror {
     return switch (reason) {
         .capacity => error.ExceededMemoryBudget,
         .proof => error.NotProven,
+        .fault => unreachable, // whoever fails on a row says how
     };
 }
 
@@ -335,6 +339,7 @@ const RunningAttempt = struct {
     /// Run one arm: its workers, and the reader's pumps beside them. `ends`: the steps after its own.
     fn arm(a: *RunningAttempt, spec: c.Arm, into: c.StepId, ends: []const c.RunningStep, phase: *RunningPhase) !void {
         if (phase.before > phase.enough.load(.monotonic)) return; // an earlier arm had all the rows a LIMIT asks for
+        if (a.spec.on_pairs and a.dropsAll(spec)) return;
         const steps = try a.arena.alloc(c.RunningStep, spec.steps.len + ends.len);
         for (spec.steps, steps[0..spec.steps.len]) |id, *step| step.* = try a.start(id);
         @memcpy(steps[spec.steps.len..], ends);
@@ -405,6 +410,24 @@ const RunningAttempt = struct {
         };
         if (shared.helpless) |err| return err;
         phase.before +|= shared.count.load(.monotonic);
+    }
+
+    /// Whether a join on the way finds a partner for no row, whatever that is, and drops it.
+    fn dropsAll(a: *const RunningAttempt, spec: c.Arm) bool {
+        return for (spec.steps) |id| {
+            const probe = switch (a.spec.steps[id.index()].op) {
+                .probe => |probe| probe,
+                else => continue,
+            };
+            const held, const drops = switch (probe.does) {
+                .pair => |pair| .{ pair.table.step, pair.unmatched == .drop },
+                inline .keep, .keep_if => |keep| .{ keep.table.step, keep.when == .there },
+            };
+            if (drops) switch (a.products[held.index()].?) {
+                inline .keys, .matches => |table| if (table.key_set == .none) break true,
+                else => {},
+            };
+        } else false;
     }
 
     /// Remember where in its source a read failed, if it was the read.
@@ -637,7 +660,9 @@ const RunningAttempt = struct {
             }
         }
         counts[a.spec.steps[a.spec.phases[a.spec.phases.len - 1].into.index()].relation.index()] = true;
-        for (bound.scalars) |scalar| counts[scalar.relation.index()] = true;
+        for (a.spec.steps) |step| if (step.op == .scalar) {
+            counts[step.relation.index()] = true;
+        };
         more = true;
         while (more) {
             more = false;

@@ -1,0 +1,274 @@
+//! Joins with a key that can't be worked out for some row: `CAST(a.s AS INT) = b.x` where `s` is no number. That is an
+//! error only if a row of the other table is compared with that one.
+
+const std = @import("std");
+const c = @import("contract.zig");
+const parquet = @import("output/parquet.zig");
+const query = @import("query.zig");
+const scratch = @import("../test_scratch.zig");
+const t = std.testing;
+
+const fields: c.Schema = &.{
+    .{ .name = "id", .meaning = .{ .int = .{} } },
+    .{ .name = "g", .meaning = .{ .int = .{} } },
+    .{ .name = "n", .meaning = .{ .int = .{} } },
+    .{ .name = "x", .meaning = .{ .int = .{} }, .nullable = true },
+    .{ .name = "s", .meaning = .text, .nullable = true },
+};
+
+/// `a` has 3000 rows, each with an `id` of its own. `s` is `x` as text, or NULL, but in every 40th row from 1010 on it
+/// is no number, and there `n` is far larger than anywhere else. `b` has the other ids of `a`, three times each, and
+/// `d` some of those twice. `e` is empty, and `z` is like `b` but has all ids.
+const Tables = struct {
+    tmp: scratch.TmpDir,
+    arena: std.heap.ArenaAllocator,
+
+    const names = "abdez";
+
+    fn init() !Tables {
+        var tables: Tables = .{ .tmp = scratch.tmpDir(.{}), .arena = .init(t.allocator) };
+        errdefer tables.deinit();
+        for (names) |name| try tables.write(name);
+        return tables;
+    }
+
+    fn deinit(tables: *Tables) void {
+        tables.arena.deinit();
+        tables.tmp.cleanup();
+    }
+
+    fn isBad(id: usize) bool {
+        return id >= 1010 and id % 40 == 10;
+    }
+
+    fn write(tables: *Tables, name: u8) !void {
+        const a = tables.arena.allocator();
+        var rows: std.MultiArrayList(struct { id: i64, g: i64, n: i64, x: i64, s: c.Text, there: bool }) = .empty;
+        const times: usize = switch (name) {
+            'a' => 1,
+            'd' => 2,
+            'e' => 0,
+            else => 3,
+        };
+        for (0..times) |time| for (0..3000) |i| {
+            // The other tables don't lie in the order of their ids.
+            const id = if (name == 'a') i else i * 1007 % 3000;
+            if (name != 'a' and name != 'z' and isBad(id)) continue;
+            if (name == 'd' and id % 3 == 0) continue;
+            const x: i64 = @intCast(id % 7 + if (name == 'a') 0 else time);
+            const bad = name == 'a' and isBad(id);
+            try rows.append(a, .{
+                .id = @intCast(id),
+                .g = @intCast(id % 50),
+                .n = if (bad) 1 << 40 else @intCast(id),
+                .x = x,
+                .s = if (bad) "none" else try std.fmt.allocPrint(a, "{d}", .{x}),
+                .there = id % 11 != 0,
+            });
+        };
+        const valid = try a.alloc(u64, (rows.len + 63) / 64);
+        @memset(valid, 0);
+        for (rows.items(.there), 0..) |there, i| valid[i / 64] |= @as(u64, @intFromBool(there)) << @truncate(i);
+        const out = try parquet.ParquetSink.init(a, fields, null);
+        defer out.deinit();
+        out.options.cuts.rows = 100;
+        const sink = out.sink();
+        if (rows.len > 0) try sink.write(sink.ctx, .{ .tile = .{ .len = rows.len, .columns = &.{
+            .{ .data = .{ .int = rows.items(.id) } },
+            .{ .data = .{ .int = rows.items(.g) } },
+            .{ .data = .{ .int = rows.items(.n) } },
+            .{ .valid = valid, .data = .{ .int = rows.items(.x) } },
+            .{ .valid = valid, .data = .{ .bytes = rows.items(.s) } },
+        } } });
+        try sink.commit(sink.ctx);
+        try tables.tmp.dir.writeFile(t.io, .{ .sub_path = &.{name}, .data = out.committed });
+    }
+
+    /// `$a` stands for the file, which has that name in the query too, and `int(` for this kind of cast.
+    fn sql(tables: *Tables, text: []const u8, cast: enum { CAST, TRY_CAST }) ![]const u8 {
+        const a = tables.arena.allocator();
+        var out = text;
+        for (names) |name| {
+            const path = try std.fmt.allocPrint(a, "'{s}/{c}' {c}", .{ tables.tmp.path, name, name });
+            out = try std.mem.replaceOwned(u8, a, out, &.{ '$', name }, path);
+        }
+        out = try std.mem.replaceOwned(u8, a, out, "int(", try std.fmt.allocPrint(a, "{t}(", .{cast}));
+        return out;
+    }
+};
+
+const How = struct {
+    workers: usize = 1,
+    memory: ?usize = null,
+    mode: c.Sink.Mode = .resumable,
+};
+
+const Ran = struct {
+    rows: []const u8,
+    /// Whether only pairs of rows were asked for what can fail.
+    on_pairs: bool,
+};
+
+fn run(sql: []const u8, how: How) !Ran {
+    var q: query.Query = undefined;
+    try q.init(t.allocator, sql, .{ .workers = how.workers, .all_workers = true, .memory = how.memory }, null, null);
+    defer q.deinit();
+    var out: std.Io.Writer.Allocating = .init(t.allocator);
+    errdefer out.deinit();
+    var text = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    var sink = text.sink();
+    var staged: Staged = .{ .out = &out, .inner = sink };
+    if (how.mode == .staged) sink = staged.sink() else sink.mode = how.mode;
+    const by = q.plan.attempts[try q.run(t.allocator, sink)];
+    return .{ .rows = try out.toOwnedSlice(), .on_pairs = by.on_pairs };
+}
+
+/// Throws away what an attempt that failed has written.
+const Staged = struct {
+    out: *std.Io.Writer.Allocating,
+    inner: c.Sink,
+
+    fn sink(s: *Staged) c.Sink {
+        return .{ .ctx = s, .mode = .staged, .write = write, .commit = commit, .abort = abort };
+    }
+    fn write(ctx: *anyopaque, offer: c.Offer) !void {
+        const s: *Staged = @ptrCast(@alignCast(ctx));
+        return s.inner.write(s.inner.ctx, offer);
+    }
+    fn commit(ctx: *anyopaque) !void {
+        const s: *Staged = @ptrCast(@alignCast(ctx));
+        return s.inner.commit(s.inner.ctx);
+    }
+    fn abort(ctx: *anyopaque) void {
+        const s: *Staged = @ptrCast(@alignCast(ctx));
+        s.inner.abort(s.inner.ctx);
+        s.out.clearRetainingCapacity();
+    }
+};
+
+const sinks = [_]c.Sink.Mode{ .resumable, .staged, .irreversible };
+
+/// The join that most of these are about, and the condition by itself.
+const joined = " FROM $a JOIN $b ON a.id = b.id AND int(a.s AS INT) = b.x ";
+const same = "int(a.s AS INT) = b.x";
+
+test "on pairs: a row that nobody is compared with is no error, whatever the workers, the limit and the output" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    // By what the first plan already does right.
+    const Case = struct { enum { needs_pairs, any }, []const u8 };
+    for ([_]Case{
+        .{ .needs_pairs, "SELECT a.id, b.x, b.n" ++ joined },
+        .{ .needs_pairs, "SELECT a.id, b.x, b.n FROM $a JOIN $b ON b.x = int(a.s AS INT) AND a.id = b.id" },
+        .{ .needs_pairs, "SELECT a.id, b.x, b.n FROM $b JOIN $a ON " ++ same ++ " AND a.id = b.id" },
+        .{ .needs_pairs, "SELECT a.id, b.x, b.n FROM $a, $b WHERE a.id = b.id AND " ++ same },
+        .{ .needs_pairs, "SELECT a.id, b.x FROM $a LEFT JOIN $b ON a.id = b.id AND " ++ same },
+        .{ .needs_pairs, "SELECT a.id, b.id AS i, b.x FROM $b LEFT JOIN $a ON a.id = b.id AND " ++ same },
+        // Rows find several others in two tables, and their order goes by which one is asked first.
+        .{ .needs_pairs, "SELECT a.id, b.x, d.x AS y FROM $a JOIN $b ON a.id = b.id JOIN $d " ++
+            "ON d.id = b.id AND int(a.s AS INT) <= d.x AND int(a.s AS INT) + 1 = d.x" },
+        .{ .needs_pairs, "SELECT a.id, b.x, d.x AS y FROM $a JOIN $d ON a.id = d.id JOIN $b " ++
+            "ON d.id = b.id AND " ++ same },
+        .{ .needs_pairs, "SELECT d.id, b.x, a.n FROM $d JOIN $a ON int(a.s AS INT) = d.x AND a.id = d.id " ++
+            "JOIN $b ON a.id = b.id" },
+        .{ .needs_pairs, "SELECT a.id, d.x, b.x AS y FROM $a JOIN $d ON a.id = d.id LEFT JOIN $b " ++
+            "ON b.id = a.id AND " ++ same },
+        .{ .needs_pairs, "SELECT a.id FROM $a WHERE EXISTS (SELECT 1 FROM $b WHERE a.id = b.id AND " ++ same ++ ")" },
+        .{ .needs_pairs, "SELECT a.id FROM $a WHERE NOT EXISTS (SELECT 1 FROM $b " ++
+            "WHERE a.id = b.id AND int(a.s AS INT) + 1 = b.x)" },
+        // What can't fail is asked first, wherever it stands.
+        .{ .needs_pairs, "SELECT a.id, b.id AS i FROM $a JOIN $b " ++
+            "ON a.g = b.g AND int(a.s AS INT) + 1 = b.x AND a.n < b.n" },
+        // Of two keys that can fail the first stays one.
+        .{ .needs_pairs, "SELECT a.id, b.id AS i FROM $a JOIN $b ON a.id + 2500 = b.id AND " ++ same },
+        // Above the join, beside it and in a subquery.
+        .{ .needs_pairs, "SELECT a.g, count(*) AS n, sum(b.x) AS x" ++ joined ++
+            "GROUP BY a.g ORDER BY n DESC, a.g LIMIT 7" },
+        .{ .needs_pairs, "SELECT a.id, b.s" ++ joined ++ "ORDER BY a.n DESC, b.n LIMIT 9" },
+        .{ .needs_pairs, "SELECT d.id FROM $d WHERE d.n < (SELECT count(*) / 5" ++ joined ++ ")" },
+        .{ .needs_pairs, "SELECT id FROM $d UNION ALL SELECT a.id" ++ joined },
+        // Without a row on the other side there is nothing to compare at all, whichever side that is.
+        .{ .any, "SELECT a.id FROM $a JOIN $e ON int(a.s AS INT) = e.x" },
+        .{ .any, "SELECT a.id FROM $e JOIN $a ON int(a.s AS INT) = e.x" },
+        .{ .any, "SELECT a.id, e.x FROM $a LEFT JOIN $e ON int(a.s AS INT) = e.x" },
+        .{ .any, "SELECT a.id, e.x FROM $e LEFT JOIN $a ON int(a.s AS INT) = e.x" },
+        .{ .any, "SELECT a.id FROM $a JOIN $b ON " ++ same ++ " WHERE b.n < 0" },
+        .{ .any, "SELECT a.id FROM $b JOIN $a ON " ++ same ++ " WHERE b.n < 0" },
+        .{ .any, "SELECT a.id FROM $b LEFT JOIN $a ON " ++ same ++ " WHERE b.n < 0" },
+        .{ .any, "SELECT a.id FROM $a WHERE int(a.s AS INT) IN (SELECT x FROM $e)" },
+        .{ .any, "SELECT a.id FROM $a WHERE int(a.s AS INT) NOT IN (SELECT x FROM $e)" },
+        .{ .any, "SELECT a.id FROM $a WHERE NOT EXISTS (SELECT 1 FROM $e WHERE int(a.s AS INT) = e.x)" },
+        // So it is if any table of several has none, wherever that one stands.
+        .{ .any, "SELECT a.id FROM $a JOIN $e ON a.id = e.id JOIN $b ON " ++ same },
+        .{ .any, "SELECT a.id FROM $a JOIN $b ON " ++ same ++ " JOIN $e ON b.id = e.id" },
+        .{ .any, "SELECT a.id FROM $a JOIN $b ON " ++ same ++ " JOIN $d ON b.id = d.id WHERE d.n < 0" },
+        .{ .any, "SELECT a.id FROM $d JOIN $b ON d.id = b.id JOIN $a ON int(a.s AS INT) = d.x WHERE b.n < 0" },
+        .{ .any, "SELECT a.id FROM $a JOIN $b ON " ++ same ++
+            " WHERE EXISTS (SELECT 1 FROM $e WHERE e.id = a.id)" },
+        .{ .any, "SELECT a.id, b.x FROM $a LEFT JOIN $e ON a.id = e.id AND int(a.s AS INT) = e.x " ++
+            "JOIN $b ON a.id = b.id AND b.g < 3" },
+    }) |case| {
+        const needs, const text = case;
+        errdefer std.debug.print("{s}\n", .{text});
+        // A value that can't be worked out is NULL there, and equals none.
+        const want = try run(try tables.sql(text, .TRY_CAST), .{});
+        defer t.allocator.free(want.rows);
+        try t.expect(!want.on_pairs);
+        const from = try tables.sql(text, .CAST);
+        for ([_]usize{ 1, 3, 8 }, [_][]const ?usize{
+            &.{null},
+            &.{ 200 << 10, 500 << 10, 1 << 20, 3 << 20, 16 << 20, null },
+            &.{ 8 << 20, null },
+        }) |workers, limits| for (sinks) |mode| {
+            // Whatever can be answered at one limit can be at each higher one.
+            var enough = false;
+            for (limits) |memory| {
+                const how: How = .{ .workers = workers, .memory = memory, .mode = mode };
+                errdefer std.debug.print("{}\n", .{how});
+                const got = run(from, how) catch |err| {
+                    try t.expectEqual(error.ExceededMemoryBudget, err);
+                    try t.expect(!enough);
+                    continue;
+                };
+                defer t.allocator.free(got.rows);
+                enough = true;
+                try t.expectEqualStrings(want.rows, got.rows);
+                if (needs == .needs_pairs) try t.expect(got.on_pairs);
+            }
+            try t.expect(enough);
+        };
+    }
+}
+
+test "on pairs: a row that is compared with another one is an error" {
+    var tables: Tables = try .init();
+    defer tables.deinit();
+    for ([_][]const u8{
+        "SELECT a.id FROM $a JOIN $z ON a.id = z.id AND CAST(a.s AS INT) = z.x",
+        "SELECT a.id FROM $z JOIN $a ON CAST(a.s AS INT) = z.x AND a.id = z.id",
+        "SELECT a.id FROM $a LEFT JOIN $z ON a.id = z.id AND CAST(a.s AS INT) = z.x",
+        "SELECT a.id FROM $z LEFT JOIN $a ON a.id = z.id AND CAST(a.s AS INT) = z.x",
+        "SELECT a.id FROM $a JOIN $z ON a.id = z.id JOIN $d ON d.g = a.g AND CAST(a.s AS INT) = d.x",
+        "SELECT a.id FROM $a WHERE EXISTS (SELECT 1 FROM $z WHERE a.id = z.id AND CAST(a.s AS INT) = z.x)",
+        "SELECT a.id FROM $a JOIN $b ON CAST(a.s AS INT) = b.x",
+        "SELECT a.id FROM $b JOIN $a ON CAST(a.s AS INT) = b.x",
+        "SELECT a.id FROM $a LEFT JOIN $b ON CAST(a.s AS INT) = b.x",
+        "SELECT b.id FROM $b LEFT JOIN $a ON CAST(a.s AS INT) = b.x",
+        "SELECT a.id FROM $a WHERE CAST(a.s AS INT) IN (SELECT x FROM $b)",
+        "SELECT b.id FROM $b WHERE b.x IN (SELECT CAST(s AS INT) FROM $a)",
+        "SELECT b.id FROM $b WHERE b.x NOT IN (SELECT CAST(s AS INT) FROM $a)",
+        // What stands above the join is asked about every row that the join leaves.
+        "SELECT 1 // (b.x - 3) AS q FROM $a JOIN $b ON a.id = b.id AND CAST(a.s AS INT) = b.x",
+    }) |text| {
+        const from = try tables.sql(text, .CAST);
+        errdefer std.debug.print("{s}\n", .{text});
+        for ([_]usize{ 1, 3, 8 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
+            const how: How = .{ .workers = workers, .memory = memory, .mode = mode };
+            errdefer std.debug.print("{}\n", .{how});
+            if (run(from, how)) |got| {
+                t.allocator.free(got.rows);
+                return error.NoError;
+            } else |err| try t.expect(err == error.ConversionInvalid or err == error.DivisionByZero);
+        };
+    }
+}

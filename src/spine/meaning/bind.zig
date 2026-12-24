@@ -408,7 +408,14 @@ fn prune(
             .group, .join, .sort, .union_all => {},
         }
         var join_map: []const ?Place = &.{};
-        if (rel.does == .join and (rel.does.join.residual != null or rel.does.join.out != null)) {
+        const on_both = if (rel.does != .join) false else for ([_]bool{
+            rel.does.join.residual != null,
+            rel.does.join.on_pairs != null,
+            rel.does.join.out != null,
+        }) |one| {
+            if (one) break true;
+        } else false;
+        if (on_both) {
             const left_map = maps[rel.inputs[0].index()];
             const right_map = maps[rel.inputs[1].index()];
             const left_new_w = relations[rel.inputs[0].index()].schema.len;
@@ -1726,34 +1733,41 @@ const Binder = struct {
         var left_keys: std.ArrayList(c.ProgramId) = .empty;
         var right_keys: std.ArrayList(c.ProgramId) = .empty;
         var residual: ?*Node = null;
+        // Each condition on both sides, and which of the keys it is.
+        var both: std.ArrayList(struct { *Node, ?usize }) = .empty;
         for (on) |node| {
             // A subquery's own columns hide the ones of the query around it.
             if (kind == .inner or kind == .left) try b.resolve(node, pair, &.{}) else try b.resolveInner(node, pair, width);
             switch (try b.sideOf(node, width)) {
                 .left => if (kind == .left or kind == .anti) {
                     residual = try tree.both(b.programs.parse, residual, node);
+                    try both.append(b.arena, .{ node, null });
                 } else {
                     l = try b.filter(l, node);
                 },
                 .right => r = try b.filter(r, try b.shifted(node, width)),
                 .both => if (try b.equality(node, width)) |sides| {
                     const pair_keys = try b.alignKeys(try b.value(l, sides[0]), try b.value(r, try b.shifted(sides[1], width)));
+                    try both.append(b.arena, .{ node, left_keys.items.len });
                     try left_keys.append(b.arena, pair_keys[0]);
                     try right_keys.append(b.arena, pair_keys[1]);
                 } else {
                     residual = try tree.both(b.programs.parse, residual, node);
+                    try both.append(b.arena, .{ node, null });
                 },
             }
         }
         if (last) |node| {
             try b.resolveInner(node, pair, width);
             residual = try tree.both(b.programs.parse, residual, node);
+            try both.append(b.arena, .{ node, null });
         }
         const rest: ?c.ProgramId = if (residual) |node|
             b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields()) catch |err|
                 return b.misplaced(err, node, fields)
         else
             null;
+        const on_pairs = try b.onPairs(fields, left_keys.items, right_keys.items, both.items);
         if (kind == .left) {
             for (fields[width..]) |*field| field.nullable = true;
             for (pair[width..]) |*name| name.optional = true;
@@ -1765,8 +1779,40 @@ const Binder = struct {
                 .left_keys = left_keys.items,
                 .right_keys = right_keys.items,
                 .residual = rest,
+                .on_pairs = on_pairs,
             } }),
             .columns = if (keeps_right) pair else left.columns,
+        };
+    }
+
+    /// See `Join.on_pairs`. `conditions` are all those of the join on both sides, each with the key that it is, and
+    /// `fields` those of a pair of rows.
+    fn onPairs(
+        b: *Binder,
+        fields: c.Schema,
+        left_keys: []const c.ProgramId,
+        right_keys: []const c.ProgramId,
+        conditions: []const struct { *Node, ?usize },
+    ) !?c.Join.OnPairs {
+        var keys: std.ArrayList(usize) = .empty;
+        for (left_keys, right_keys, 0..) |left, right, i| {
+            if (!b.programs.canFail(left) and !b.programs.canFail(right)) try keys.append(b.arena, i);
+        }
+        if (left_keys.len < 2 or keys.items.len == left_keys.len) return null;
+        if (keys.items.len == 0) try keys.append(b.arena, 0);
+        var sure: ?*Node = null;
+        var others: ?*Node = null;
+        for (conditions) |one| {
+            const node, const key = one;
+            if (key) |i| if (std.mem.indexOfScalar(usize, keys.items, i) != null) continue;
+            const program = try b.programs.conditionWithScalars(fields, node, try b.slots(node), try b.scalarFields());
+            const part = if (b.programs.canFail(program)) &others else &sure;
+            part.* = try tree.both(b.programs.parse, part.*, node);
+        }
+        const all = if (others) |node| try tree.both(b.programs.parse, sure, node) else sure.?;
+        return .{
+            .keys = keys.items,
+            .residual = try b.programs.conditionWithScalars(fields, all, try b.slots(all), try b.scalarFields()),
         };
     }
 

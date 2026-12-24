@@ -215,6 +215,11 @@ pub const Bound = struct {
     /// The same rows in the same order made with less work, if each join it has that says `once` is one. The relations of
     /// both forms are in the one list, and neither reads one of the other's.
     quicker: ?RelationId = null,
+    /// The same rows in the same order for a query in which a key of a join can fail on a row (`Join.on_pairs`). In the
+    /// usual form such a row makes the query fail, and here only if a join comes to compare it with another one. For
+    /// the rest it is no better: a key that is no key any more leaves more pairs to test. Its relations are in the list
+    /// too.
+    on_pairs: ?struct { root: RelationId, scalars: []const Scalar } = null,
     /// How the answer is written to a format that has groups. Null if every
     /// slot of the root is a column by itself. Otherwise this alone says what
     /// is written, and a slot that only says where a group is isn't a column.
@@ -289,6 +294,9 @@ pub const Attempt = struct {
     /// Some tables that the attempts before it keep, it reads again from their files. That may take less memory than
     /// theirs, or more: it opens such a file while it already holds what the reading before that went into.
     reads_again: bool = false,
+    /// It answers `Bound.on_pairs`. If some join of an arm holds no key that a row could find, and drops the rows that
+    /// find none, the arm reads nothing, so that none of its rows can fail for nothing.
+    on_pairs: bool = false,
 
     /// The driver releases a product after a phase if no remaining phase reads it.
     /// The planner checks the same decision against the actual references in each operation.
@@ -307,7 +315,12 @@ pub const Attempt = struct {
         return std.mem.indexOfScalar(StepId, a.steps[step.index()].inputs, id) != null;
     }
 };
-pub const Reason = enum { proof, capacity };
+pub const Reason = enum {
+    proof,
+    capacity,
+    /// A program has failed on a row, see `Evaluator.row_error`.
+    fault,
+};
 /// target indexes Plan.attempts. Of the edges for a reason the first that can
 /// be used counts. same_rows promises that whatever this attempt has handed
 /// out when it fails, the target hands out the same rows first and in the same
@@ -827,6 +840,9 @@ pub const Join = struct {
     left_keys: []const ProgramId,
     right_keys: []const ProgramId,
     residual: ?ProgramId = null,
+    /// The same join for rows that a key fails on, if one can and it isn't the only one. The binder says how, and
+    /// `joins.ordered` makes `Bound.on_pairs` of it. After that no join has it any more.
+    on_pairs: ?OnPairs = null,
     /// The columns of a row that goes on, counted over the left side's and then the right side's. SEMI, ANTI and NOT IN
     /// have only the left side's. Null for all of them, in their order: so the binder leaves it, since joins can change
     /// places until `joins.ordered` is through.
@@ -844,6 +860,14 @@ pub const Join = struct {
     /// at most `largest` rows of it pass its conditions, and of the one that is read instead at least `read` do. For
     /// --explain.
     instead: ?struct { read: u64, largest: u64 } = null,
+
+    pub const OnPairs = struct {
+        /// Which of the keys stay that, at least one: those that can't fail, or else the first.
+        keys: []const usize,
+        /// What each pair of rows with the same keys is tested with: the residual and the other equalities. What can't
+        /// fail comes first, so that the rest is asked about as few pairs as can be.
+        residual: ProgramId,
+    };
 
     /// Whether it never looks at a held row: all it asks is whether a key is there. A NOT IN with several keys has to
     /// compare each of them if one is NULL.
@@ -1544,6 +1568,8 @@ pub const Keys = struct {
     /// What a read can leave out where a row without a partner is of no use: none if there is no key, all if nothing is
     /// known. It says too little for NOT IN, which has to know of NULLs and whether there were rows.
     key_set: KeySet = .all,
+    /// See `Matches.fault`.
+    fault: ?anyerror = null,
 };
 /// Which rows of a join's other side have which key, and the rows.
 pub const Matches = struct {
@@ -1552,6 +1578,9 @@ pub const Matches = struct {
     key_set: KeySet = .all,
     /// Whether no row can find more than one, since each complete key is there once, from all workers together.
     once: bool = false,
+    /// How the first row failed that has no key for that reason. Nothing else here is of any use then. It is an error
+    /// for the first row that asks, and none if nobody does: without a pair of rows there is nothing to compare.
+    fault: ?anyerror = null,
 };
 /// Which keys may have at least so many rows, by the hash of the key. There are a power of two of cells, and
 /// `cells.cellOf` says which one a hash has. Exactly one step reads it, over the rows that were counted.
@@ -1584,10 +1613,9 @@ pub const Product = union(enum) {
 /// even for a scalar aggregate on empty input. The last phase must stream.
 pub const Outcome = union(enum) { sealed: Product, streamed, not_proven: Reason };
 
-/// For tile, frame, more and endSegment, consume output synchronously before
-/// acting on flow. On more the input remains borrowed across resume calls.
-/// A data error is terminal. A step itself answers with stage.Reply, which
-/// has only what the step may say.
+/// For tile, frame, more and endSegment, consume output synchronously before acting on flow. On more the input remains
+/// borrowed across resume calls. A data error is terminal, but for one that `Reason.fault` leads on from. A step itself
+/// answers with stage.Reply, which has only what the step may say.
 pub const Reply = struct {
     /// Only the phase keeper can certify a complete ordered prefix. Name its
     /// last phase-wide segment, even if another worker made the prefix ready.
@@ -1617,6 +1645,9 @@ pub const Evaluator = struct {
     /// A slot of the tile if the result for a row, and whether it fails, depend on nothing but that slot's value, NULL
     /// among them, as long as this evaluator is bound. Null for a program that only passes a column on, and if in doubt.
     only_slot: ?*const fn (*const anyopaque, ProgramId) ?usize = null,
+    /// Whether an error says that a program can't be worked out for some row, as a division by zero does. Then another
+    /// plan may never ask for that row's value. No error of a file, of memory or of the engine is one.
+    row_error: *const fn (anyerror) bool = noRowError,
     /// Bind an attempt-local evaluator once per attempt before the first phase.
     /// Borrows the live `scalars` slice (starts empty on every attempt/retry):
     /// `null` means unsealed (or released), `.null_` means SQL NULL. Only the
@@ -1624,6 +1655,10 @@ pub const Evaluator = struct {
     /// producer through its last consumer (including text borrowed by a reader
     /// or cut), and clears its slot on release.
     bind: *const fn (Evaluator, std.mem.Allocator, []const ?ScalarValue) anyerror!Evaluator = identityBind,
+
+    fn noRowError(_: anyerror) bool {
+        return false;
+    }
 
     fn identityBind(e: Evaluator, _: std.mem.Allocator, scalars: []const ?ScalarValue) anyerror!Evaluator {
         if (scalars.len > 0) return error.ScalarNotReady;

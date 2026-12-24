@@ -8240,3 +8240,28 @@ test "spine types: deepest allowed expressions (33 levels) run on a 1 MiB stack 
     th.join();
     if (r.err) |e| return e;
 }
+
+test "types: every error of an evaluation is one of a row, or one of the engine or the machine" {
+    const others = [_][]const u8{
+        "BadColumn",
+        "TypeMismatch",
+        "NullableNotSupported",
+        "NestedNotSupported",
+        "UnsupportedCoalesce",
+        "DecimalUnavailable",
+        "NestedFilterNotSupported",
+        "LengthsOnlyColumn",
+        "OutOfMemory",
+    };
+    const programs: Programs = .{ .arena = std.testing.allocator, .parse = undefined, .diag = null };
+    var n: usize = 0;
+    inline for (comptime std.meta.fieldNames(@import("../core/expr/eval.zig").Error)) |name| {
+        const other = for (others) |one| {
+            if (std.mem.eql(u8, one, name)) break true;
+        } else false;
+        errdefer std.debug.print("{s}\n", .{name});
+        try std.testing.expect(programs.evaluator().row_error(@field(anyerror, name)) != other);
+        n += @intFromBool(other);
+    }
+    try std.testing.expectEqual(others.len, n);
+}

@@ -109,6 +109,8 @@ const BuildStore = struct {
     tile_arena: std.heap.ArenaAllocator,
     /// The columns of `holds`, and after them the keys of `computed`.
     held: HeldRows,
+    /// See `Matches.fault`.
+    fault: ?anyerror = null,
     payload_tile: C.Tile = .{ .columns = &.{}, .len = 0 },
     key_columns: []const C.Column = &.{},
 
@@ -119,6 +121,8 @@ const BuildStore = struct {
         /// Of the rows it brought into one tile, if their only key is a whole number.
         bounds: K.Bounds = .{},
         eval_memory: Scratch,
+        /// The first segment in which it couldn't work out a key.
+        failed: ?struct { segment: u64, err: anyerror } = null,
 
         pub fn tile(w: *Worker, t: C.Tile) !Reply {
             const store = w.store;
@@ -126,7 +130,7 @@ const BuildStore = struct {
             for (t.columns, store.schema) |col, field| {
                 if (R.columnType(col) != field.lane()) return error.SchemaMismatch;
             }
-            if (!hasKept(t)) return .{};
+            if (!hasKept(t) or w.failed != null) return .{};
 
             w.eval_memory.clear();
             const scratch: C.Lease = .{
@@ -135,7 +139,14 @@ const BuildStore = struct {
             };
             const columns = try scratch.allocator.alloc(C.Column, store.holds.len + store.computed.len);
             for (store.holds, columns[0..store.holds.len]) |slot, *column| column.* = t.columns[slot];
-            for (store.computed, columns[store.holds.len..]) |key, *column| column.* = try store.evaluator.eval(key, t, scratch);
+            for (store.computed, columns[store.holds.len..]) |key, *column| {
+                column.* = store.evaluator.eval(key, t, scratch) catch |err| {
+                    if (!store.evaluator.row_error(err)) return err;
+                    // Whether that matters is for the other side to say. What comes before may still fail earlier.
+                    w.failed = .{ .segment = t.segment, .err = err };
+                    return .{ .enough = t.segment };
+                };
+            }
             try store.held.parts[w.n].append(t, columns);
             return .{};
         }
@@ -183,7 +194,14 @@ const BuildStore = struct {
     }
 
     fn unite(s: *BuildStore) !void {
-        for (s.workers) |*w| w.eval_memory.release();
+        var first: u64 = std.math.maxInt(u64);
+        for (s.workers) |*w| {
+            w.eval_memory.release();
+            const failed = w.failed orelse continue;
+            if (s.fault != null and failed.segment >= first) continue;
+            first = failed.segment;
+            s.fault = failed.err;
+        }
         try s.held.unite();
         const a = s.tile_arena.allocator();
         if (s.held.len == 0) {
@@ -264,12 +282,22 @@ const BuildStore = struct {
             .keys => |*index| {
                 if (first) try index.finish(&.{});
                 var sealed = index.sealed();
+                if (s.fault) |err| {
+                    if (s.listed) return err;
+                    sealed.key_set = .all;
+                    sealed.fault = err;
+                }
                 if (s.listed) sealed.key_set = .{ .keys = .{ .int = try s.numbers() } };
                 return .{ .sealed = .{ .keys = sealed } };
             },
             .matches => |index| {
                 if (first) try index.finish();
-                const sealed = index.sealed();
+                var sealed = index.sealed();
+                if (s.fault) |err| {
+                    sealed.key_set = .all;
+                    sealed.fault = err;
+                    return .{ .sealed = .{ .matches = sealed } };
+                }
                 if (first) if (s.expects) |expected| {
                     // One more that is there twice, or one without a key, is one too many.
                     if (s.held.len != expected.len or !std.mem.eql(i64, try s.numbers(), expected)) return error.SourceChanged;
@@ -472,6 +500,8 @@ const ProbeStore = struct {
     keeps: ?C.ProbePlan.When,
     nulls: bool,
     index: *const JoinIndex,
+    /// See `Matches.fault`.
+    fault: ?anyerror,
     out: []const C.ProbePlan.From,
     out_schema: C.Schema,
     /// What a pair of rows is made for: to test it with `also`, and to do that or put it out.
@@ -606,7 +636,10 @@ const ProbeStore = struct {
             }
 
             if (store.once) w.out_memory.clear();
+            if (store.fault) |err| return if (hasKept(input)) err else .{};
             const t = if (store.once and store.nulls) try closeUp(w.out_memory.allocator(), input) else input;
+            // With nothing to compare them with, nobody asks for the keys, and none of them can fail.
+            if (store.index.row_count == 0) return w.withPartners(w.out_memory.allocator(), t, &.{}, &.{});
             w.key_memory.clear();
             const key_scratch: C.Lease = .{
                 .allocator = w.key_memory.allocator(),
@@ -1089,7 +1122,8 @@ pub fn startProbeWith(
         .keep => return error.UnexpectedStepOp, // see join_keep.zig
         inline .keep_if, .pair => |does| does.table,
     };
-    const index: *const JoinIndex = .of(try table.from(step, products));
+    const matches = try table.from(step, products);
+    const index: *const JoinIndex = .of(matches);
     if (plan.out.len != step.schema.len) return error.SchemaMismatch;
     for (plan.out, step.schema) |from, field| if (from == .held) {
         if (plan.does != .pair or from.held >= index.schema.len) return error.SchemaMismatch;
@@ -1108,6 +1142,7 @@ pub fn startProbeWith(
         .keeps = if (plan.does == .keep_if) plan.does.keep_if.when else null,
         .nulls = plan.does == .pair and plan.does.pair.unmatched == .nulls,
         .index = index,
+        .fault = matches.fault,
         .out = plan.out,
         .out_schema = step.schema,
         .tests = undefined,

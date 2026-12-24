@@ -93,6 +93,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         .all_workers = settings.all_workers,
         .peak = settings.memory orelse std.math.maxInt(usize),
         .root = bound.root,
+        .scalars = bound.scalars,
         .far = settings.far,
         .readers = try arena.alloc(usize, bound.relations.len),
         .again = try arena.alloc(bool, bound.relations.len),
@@ -125,6 +126,12 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     // than to make all groups, unless they are so few that each worker can keep its own. Nobody knows that before, so
     // the first way is the usual one for as long as they are. No row goes out before it is through. If the footers say
     // that what it writes down is more than the memory, it isn't tried at all.
+    //
+    // If a key of a join can fail on a row, there is also the form in which only pairs of rows are tested with it. It
+    // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
+    // the others lead to it then. Whether memory has run out before that is a matter of who was first, so the last of
+    // them lead to it for that too. One that looks for the first keys couldn't, for what the footers say, and isn't
+    // tried.
     const usual: Way = .{ .root = bound.root };
     var quick: std.ArrayList(Way) = .empty;
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
@@ -136,7 +143,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
             if (!twice and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
             try spare.append(arena, .{ .root = bound.root, .top = top });
             counts = true;
-        } else if (try p.firstKeys()) |top| {
+        } else if (if (bound.on_pairs == null) try p.firstKeys() else null) |top| {
             try quick.append(arena, .{ .root = bound.root, .top = top });
             try spare.append(arena, quick.items[0]);
         }
@@ -165,28 +172,20 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     try spare.append(arena, usual);
     var ways: std.ArrayList(Way) = .empty;
     var attempts: std.ArrayList(c.Attempt) = .empty;
-    const once = p.workers == 1 and settings.memory == null;
-    for ([_]enum { free, fixed, again }{ .free, .fixed, .again }) |sizes| {
-        if (sizes != .free) {
-            if (once) break;
-            p.workers = 1;
-            p.fixed = true;
-        }
-        if (sizes == .again and !p.readAgain()) break;
-        for (if (sizes == .free) quick.items else spare.items) |way| {
-            if (sizes == .again and way.root != bound.root) continue;
-            p.top = way.top;
-            p.root = way.root;
-            p.count();
-            try ways.append(arena, way);
-            try attempts.append(arena, try p.attempt());
-        }
+    try p.appendWays(settings, quick.items, spare.items, &ways, &attempts);
+    const usually = ways.items.len;
+    if (bound.on_pairs) |form| {
+        const way: []const Way = &.{.{ .root = form.root }};
+        p.scalars = form.scalars;
+        try p.appendWays(settings, way, way, &ways, &attempts);
+        for (attempts.items[usually..]) |*one| one.on_pairs = true;
     }
-    const len = ways.items.len;
     for (attempts.items, ways.items, 0..) |*one, way, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
         const next = i + 1;
-        if (way.top != null or way.root != usual.root) try edges.append(arena, .{
+        const len = if (i < usually) usually else ways.items.len;
+        const last = ways.items[len - 1];
+        if (way.top != null or way.root != last.root) try edges.append(arena, .{
             .reason = .proof,
             .target = next,
             .same_rows = way.top != null and !way.asksFooters(),
@@ -194,10 +193,21 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where
         // a best-first read stops is no exception: the steps settle its visits in order.
         const same = for (next..len) |other| {
-            if (attempts.items[other].budget.fixed and way.leadsTo(ways.items[other], usual)) break other;
+            if (attempts.items[other].budget.fixed and way.leadsTo(ways.items[other], last)) break other;
         } else len;
         if (counts and next < same) try edges.append(arena, .{ .reason = .capacity, .target = next });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
+        if (usually < ways.items.len and i < usually) {
+            const goes_on = !way.asksFooters();
+            const to_others = for (edges.items) |edge| {
+                if (edge.reason == .capacity) break true;
+            } else false;
+            if (!to_others) for (usually..ways.items.len) |other| if (attempts.items[other].budget.fixed) {
+                try edges.append(arena, .{ .reason = .capacity, .target = other, .same_rows = goes_on });
+                break;
+            };
+            try edges.append(arena, .{ .reason = .fault, .target = usually, .same_rows = goes_on });
+        }
         one.edges = edges.items;
     }
     if (std.debug.runtime_safety) @import("plan_check.zig").check(attempts.items, programs);
@@ -269,6 +279,8 @@ const Planner = struct {
     top: ?Top = null,
     /// What the attempt at hand answers.
     root: c.RelationId,
+    /// The subqueries that stand for a value in it.
+    scalars: []const c.Bound.Scalar,
     /// By relation: how many others read it on the way to `root` or to a subquery's value, and the step that holds it in full, once there is one.
     readers: []usize,
     sealed: []?c.StepId = &.{},
@@ -280,11 +292,43 @@ const Planner = struct {
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
 
+    /// An attempt for each of the ways, the last of which is the usual one: as quick as it can be, and with fixed sizes
+    /// if there can be too little memory. Then the usual one once more that reads again, if there is anything to.
+    fn appendWays(
+        p: *Planner,
+        settings: Settings,
+        quick: []const Way,
+        spare: []const Way,
+        ways: *std.ArrayList(Way),
+        attempts: *std.ArrayList(c.Attempt),
+    ) !void {
+        p.workers = @max(1, settings.workers);
+        p.fixed = false;
+        @memset(p.again, false);
+        const once = p.workers == 1 and settings.memory == null;
+        for ([_]enum { free, fixed, again }{ .free, .fixed, .again }) |sizes| {
+            if (sizes != .free) {
+                if (once) break;
+                p.workers = 1;
+                p.fixed = true;
+            }
+            if (sizes == .again and !p.readAgain()) break;
+            for (if (sizes == .free) quick else spare) |way| {
+                if (sizes == .again and way.root != spare[spare.len - 1].root) continue;
+                p.top = way.top;
+                p.root = way.root;
+                p.count();
+                try ways.append(p.arena, way);
+                try attempts.append(p.arena, try p.attempt());
+            }
+        }
+    }
+
     /// The readers of each relation that `root` and the subqueries are made of.
     fn count(p: *Planner) void {
         @memset(p.readers, 0);
         p.readers[p.root.index()] += 1;
-        for (p.bound.scalars) |s| p.readers[s.relation.index()] += 1;
+        for (p.scalars) |s| p.readers[s.relation.index()] += 1;
         var at = p.readers.len;
         while (at > 0) {
             at -= 1;
@@ -301,9 +345,9 @@ const Planner = struct {
         @memset(p.sealed, null);
         p.held = try p.arena.alloc(?c.StepId, p.bound.relations.len);
         @memset(p.held, null);
-        p.scalar_steps = try p.arena.alloc(?c.StepId, p.bound.scalars.len);
+        p.scalar_steps = try p.arena.alloc(?c.StepId, p.scalars.len);
         @memset(p.scalar_steps, null);
-        for (p.bound.scalars, 0..) |sc, i| {
+        for (p.scalars, 0..) |sc, i| {
             const from = try p.arms(sc.relation);
             p.scalar_steps[i] = try p.phase(from, sc.relation, &.{}, .{ .scalar = .of(i) });
         }

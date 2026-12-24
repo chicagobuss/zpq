@@ -570,9 +570,11 @@ pub const Query = struct {
     }
 
     /// Whether it runs better where a Parquet file can be begun again. Where it can't, a query with a memory limit has
-    /// only its last attempt, with one worker. To copy row groups as they are takes no more than that.
+    /// only its last attempt, with one worker. To copy row groups as they are takes no more than that. And one with a
+    /// key that can fail has only the plan that is right for that.
     pub fn gainsFromAttempts(q: *const Query) bool {
         const attempts = q.plan.attempts;
+        for (attempts[0].edges) |edge| if (edge.reason == .fault) return true;
         if (attempts.len == 1 or attempts[attempts.len - 1].budget.peak == std.math.maxInt(usize)) return false;
         return for (attempts[0].steps) |step| switch (step.op) {
             .read => |plan| if (plan.mode != .raw) break true,

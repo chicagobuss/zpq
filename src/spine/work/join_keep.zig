@@ -79,6 +79,8 @@ pub const Bits = struct {
 /// One worker's.
 pub const Asking = struct {
     index: *const KeyIndex,
+    /// See `Matches.fault`.
+    fault: ?anyerror,
     when: C.ProbePlan.When,
     finder: Finder,
     room: [R.block]u32 = undefined,
@@ -87,7 +89,7 @@ pub const Asking = struct {
     /// `workers` share `memory`.
     pub fn init(a: Allocator, keys: C.Keys, when: C.ProbePlan.When, workers: usize, memory: usize) Asking {
         const index: *const KeyIndex = .of(keys);
-        return .{ .index = index, .when = when, .finder = .init(a, index, &.{}, workers, memory) };
+        return .{ .index = index, .fault = keys.fault, .when = when, .finder = .init(a, index, &.{}, workers, memory) };
     }
 
     pub fn deinit(a: *Asking) void {
@@ -108,9 +110,14 @@ pub const Asking = struct {
     /// See `Lookup`.
     pub fn ask(a: *Asking, keys: []const C.Column, len: usize, segment: u64, keep: []u64) !void {
         std.debug.assert(keep.len == (len + 63) / 64);
+        if (a.fault) |err| return if (std.mem.allEqual(u64, keep, 0)) {} else err;
+        if (a.index.rows == 0) {
+            // Nothing is in an empty list, not even a NULL.
+            if (a.when == .there) @memset(keep, 0);
+            return;
+        }
         if (a.when == .not_in) {
-            // Nothing is in an empty list, not even a NULL. And nobody can say what isn't in one that has a NULL.
-            if (a.index.rows == 0) return;
+            // Nobody can say what isn't in a list that has a NULL.
             if (a.index.hasNull()) return @memset(keep, 0);
             if (keys[0].valid.len > 0) for (keep, keys[0].valid[0..keep.len]) |*word, valid| {
                 word.* &= valid;
@@ -184,8 +191,12 @@ const Keep = struct {
             out.passed_filter = null;
             const asked = if (s.step) |own| std.mem.indexOfScalar(C.StepId, input.asked, own) != null else false;
             if (!asked) {
-                const keys = try a.alloc(C.Column, s.keys.len);
-                for (keys, s.keys) |*key, program| key.* = try s.evaluator.eval(program, input, .{ .allocator = a, .bytes = s.bytes });
+                // With nothing to compare them with, nobody asks for the keys, and none of them can fail.
+                const no_need = w.asking.fault != null or w.asking.index.rows == 0;
+                const keys = try a.alloc(C.Column, if (no_need) 0 else s.keys.len);
+                for (keys, s.keys[0..keys.len]) |*key, program| {
+                    key.* = try s.evaluator.eval(program, input, .{ .allocator = a, .bytes = s.bytes });
+                }
                 const stay: Bits = try .of(a, input);
                 try w.asking.ask(keys, input.len, input.segment, stay.words);
                 out.keep = stay.keep(input.len) orelse return .{};

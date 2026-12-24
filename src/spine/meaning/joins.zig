@@ -11,6 +11,11 @@
 //! keys are known, what is read can leave out whatever has none of them. It asks its own footers for that. So where a
 //! footer says something untrue of the values, the side that is read also decides whether that is believed
 //! (docs/output-format.md, "Validation and skipped data"). `--scan-all` reads the largest table and believes none.
+//!
+//! An equality between two tables is a key, and a key is worked out for each row of a table. If that fails, as
+//! `CAST('x' AS INT)` does, the row may be one that no other row is ever compared with, and then it's no error. So for
+//! a query with such a key there is a second form, which tests the equality on pairs of rows, after everything that
+//! can't fail. The tables are in the same order in both.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -32,27 +37,61 @@ pub fn ordered(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c
 pub const Without = struct { one_form: bool = false, largest_read: bool = false };
 
 pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
-    const own = try arranged(arena, programs, bound, without.largest_read);
+    var out = try quickest(arena, programs, bound, without);
+    if (!needsPairs(programs, bound)) return out;
+    const form: Form = .{ .largest_read = without.largest_read, .on_pairs = true };
+    const other = (try arranged(arena, programs, bound, form)).?;
+    const added = try beside(arena, out, try bind.narrowed(arena, programs, other));
+    out.relations = added.relations;
+    out.on_pairs = .{ .root = added.root, .scalars = added.scalars };
+    return out;
+}
+
+/// Whether some key can fail on a row that another plan wouldn't ask for it. With one join and one key none would, and
+/// `Matches.fault` is all that this takes.
+fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
+    var n: usize = 0;
+    var can_fail = false;
+    for (bound.relations) |relation| if (relation.does == .join) {
+        const join = relation.does.join;
+        n += 1;
+        if (join.on_pairs != null) return true;
+        for (join.left_keys, join.right_keys) |left, right| {
+            can_fail = can_fail or programs.canFail(left) or programs.canFail(right);
+        }
+    };
+    return can_fail and n > 1;
+}
+
+/// Without the form for keys that fail.
+fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without) !c.Bound {
+    const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read });
     const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
     if (without.one_form) return usual;
     const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
     const quicker = try bind.narrowed(arena, programs, other.bound);
     if (!other.rests_on_proof and usual.scalars.len == 0) return quicker;
-    var both = try beside(arena, usual, quicker);
-    if (!other.rests_on_proof) {
-        // There is no need of the usual form then, but for its subqueries.
-        both.root = both.quicker.?;
-        both.quicker = null;
-    }
+    const added = try beside(arena, usual, quicker);
+    var both = usual;
+    both.relations = added.relations;
+    // Without a proof there is no need of the usual form, but for its subqueries.
+    if (other.rests_on_proof) both.quicker = added.root else both.root = added.root;
     return both;
 }
 
+const Form = struct {
+    /// See `Without`.
+    largest_read: bool,
+    /// Each join as its `on_pairs` has it.
+    on_pairs: bool = false,
+};
+
 /// The joins in their order, or null if there are none.
-fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, largest_read: bool) !?c.Bound {
+fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: Form) !?c.Bound {
     for (bound.relations) |relation| {
         if (relation.does == .join) break;
     } else return null;
-    var out = try inOrder(arena, programs, bound, largest_read);
+    var out = try inOrder(arena, programs, bound, form);
     out = try semi_joins.askedFirst(arena, programs, out);
     out = try semi_joins.fewerGroups(arena, programs, out);
     const relations = try arena.dupe(c.Bound.Relation, out.relations);
@@ -66,28 +105,34 @@ fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, large
     return out;
 }
 
-/// The query `usual` with another form of it.
-fn beside(arena: std.mem.Allocator, usual: c.Bound, quicker: c.Bound) !c.Bound {
+/// `other`, a form of the same query, with its relations behind those of `usual`.
+fn beside(arena: std.mem.Allocator, usual: c.Bound, other: c.Bound) !c.Bound {
     const before = usual.relations.len;
-    var out = usual;
-    const relations = try std.mem.concat(arena, c.Bound.Relation, &.{ usual.relations, quicker.relations });
+    var out = other;
+    const relations = try std.mem.concat(arena, c.Bound.Relation, &.{ usual.relations, other.relations });
     for (relations[before..]) |*relation| {
         const inputs = try arena.alloc(c.RelationId, relation.inputs.len);
         for (inputs, relation.inputs) |*input, own| input.* = .of(before + own.index());
         relation.inputs = inputs;
     }
+    const scalars = try arena.dupe(c.Bound.Scalar, other.scalars);
+    for (scalars) |*s| s.relation = .of(before + s.relation.index());
     out.relations = relations;
-    out.quicker = .of(before + quicker.root.index());
+    out.scalars = scalars;
+    out.root = .of(before + other.root.index());
     return out;
 }
 
 /// Everything above a join finds its columns where they were.
-fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, largest_read: bool) !c.Bound {
+fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: Form) !c.Bound {
     const old = bound.relations;
+    var changes = false;
+    for (old) |relation| changes = changes or relation.does == .join and relation.does.join.on_pairs != null;
     for (old) |relation| {
-        if (joins(relation)) break;
+        if (changes or joins(relation)) break;
     } else return bound;
     var o: Orderer = .{
+        .on_pairs = form.on_pairs,
         .arena = arena,
         .programs = programs,
         .bound = &bound,
@@ -109,12 +154,12 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, larges
     // The last join of a chain comes after the others, and it is the one that takes them in.
     const places = try arena.alloc(union(enum) { itself, inside, replaced, chain: Chain }, old.len);
     @memset(places, .itself);
-    var changes = false;
     var at = old.len;
     while (at > 0) {
         at -= 1;
         if (places[at] != .itself or !joins(old[at])) continue;
-        var chain: Chain = .{ .fields = old[at].schema, .free = !largest_read and o.unseen[at] and !o.failing[at] };
+        const free = !form.largest_read and o.unseen[at] and !o.failing[at];
+        var chain: Chain = .{ .fields = old[at].schema, .free = free };
         try o.gather(&chain, .of(at));
         const moves = try o.place(&chain);
         for (chain.links) |link| places[link.index()] = if (moves) .replaced else .inside;
@@ -128,7 +173,10 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, larges
         .itself, .inside => {
             const inputs = try arena.dupe(c.RelationId, relation.inputs);
             for (inputs) |*input| input.* = o.now[input.index()];
-            now.* = try o.add(inputs, relation.schema, relation.does);
+            now.* = try o.add(inputs, relation.schema, switch (relation.does) {
+                .join => |join| .{ .join = try o.inForm(join) },
+                else => relation.does,
+            });
         },
     };
     var out = bound;
@@ -152,11 +200,10 @@ const Chain = struct {
     /// Of a row of the last join.
     fields: c.Schema,
     members: std.ArrayList(Member) = .empty,
-    /// Conditions on the rows of several members, as they were written. None belongs to an outer join.
+    /// Conditions on the rows of several members, as they were written. None belongs to an outer join. One that can
+    /// fail on a row waits for the last join: whether a row that no other table matches gets as far as that would go by
+    /// the sizes of the tables, and so would whether the query fails.
     conditions: std.ArrayList(c.ProgramId) = .empty,
-    /// One of them can fail on a row. Then all wait for the last join: whether a row that no other table matches gets
-    /// as far as a condition would go by the sizes of the tables, and so would whether the query fails.
-    wait: bool = false,
     /// The relations this replaces, without the last join.
     links: []const c.RelationId = &.{},
     /// Nobody can see the order of the last join's rows, and no row can make it fail.
@@ -175,10 +222,20 @@ const Member = struct {
     width: usize,
     /// How it is joined to those before it. The left keys and the residual count columns from the chain's first one,
     /// the right keys from its own.
-    join: c.Join = .{ .kind = .inner, .left_keys = &.{}, .right_keys = &.{} },
+    join: c.Join = no_join,
+    /// The same before it got the form it has here. All forms take their order from this.
+    written: c.Join = no_join,
     /// Its columns and then keys worked out from them, if there are such.
     project: ?[]const c.ProgramId = null,
     schema: c.Schema,
+
+    const no_join: c.Join = .{ .kind = .inner, .left_keys = &.{}, .right_keys = &.{} };
+
+    /// Whether a key is one in all forms.
+    fn staysKey(member: Member, key: usize) bool {
+        const other = member.written.on_pairs orelse return true;
+        return std.mem.indexOfScalar(usize, other.keys, key) != null;
+    }
 };
 
 /// What is known about the rows of a relation before anything is read.
@@ -239,6 +296,8 @@ const Size = struct {
 const least_times = 16;
 
 const Orderer = struct {
+    /// See `Form`.
+    on_pairs: bool,
     arena: std.mem.Allocator,
     programs: *Programs,
     bound: *const c.Bound,
@@ -261,6 +320,22 @@ const Orderer = struct {
 
     fn relationAt(o: *const Orderer, id: c.RelationId) c.Bound.Relation {
         return o.bound.relations[id.index()];
+    }
+
+    fn inForm(o: *const Orderer, join: c.Join) !c.Join {
+        var out = join;
+        out.on_pairs = null;
+        const other = if (o.on_pairs) join.on_pairs orelse return out else return out;
+        const left_keys = try o.arena.alloc(c.ProgramId, other.keys.len);
+        const right_keys = try o.arena.alloc(c.ProgramId, other.keys.len);
+        for (other.keys, left_keys, right_keys) |key, *left, *right| {
+            left.* = join.left_keys[key];
+            right.* = join.right_keys[key];
+        }
+        out.left_keys = left_keys;
+        out.right_keys = right_keys;
+        out.residual = other.residual;
+        return out;
     }
 
     /// All that is joined in `last`, from left to right. A relation that others read too is worked out for itself.
@@ -292,11 +367,12 @@ const Orderer = struct {
                 .relation = relation.inputs[1],
                 .at = o.relationAt(relation.inputs[0]).schema.len,
                 .width = schema.len,
-                .join = join,
+                .join = try o.inForm(join),
+                .written = join,
                 .schema = schema,
             };
             // Of an inner join's rows it's all the same when they are tested, as long as all is there to test.
-            if (join.kind == .inner) if (join.residual) |residual| {
+            if (join.kind == .inner) if (member.join.residual) |residual| {
                 try chain.conditions.append(o.arena, residual);
                 member.join.residual = null;
             };
@@ -318,8 +394,8 @@ const Orderer = struct {
         const members = chain.members.items;
         // The rules count members in the bits of one number.
         if (members.len > 64) return false;
-        for (chain.conditions.items) |condition| chain.wait = chain.wait or o.programs.canFail(condition);
         var links: std.ArrayList(order.Link) = .empty;
+        var connects: std.ArrayList(order.Link) = .empty;
         var ends: std.ArrayList(Ends) = .empty;
         const deps = try o.arena.alloc(u64, members.len);
         const outer = try o.arena.alloc(bool, members.len);
@@ -328,13 +404,17 @@ const Orderer = struct {
         for (members, outer, reads, 0..) |member, *is_outer, *read, i| {
             is_outer.* = member.join.kind == .left;
             read.* = if (member.join.residual) |residual| o.membersOf(members, residual) else 0;
-            for (member.join.left_keys, member.join.right_keys) |key, right| {
+            for (member.written.left_keys, member.written.right_keys, 0..) |key, right, n| {
                 const from = o.membersOf(members, key);
                 // Which rows a key can fail on goes by the order, unless its table works it out (`workOutKeys`). Two
                 // tables can't, and one that an outer join leaves out can't either: `coalesce(k, 1)` is no NULL there.
                 if (@popCount(from) != 1 or (outer[@ctz(from)] and o.programs.canFail(key))) return false;
                 const other = @ctz(from);
-                try links.append(o.arena, .{ .left_member = other, .right_member = i, .is_left = is_outer.* });
+                const link: order.Link = .{ .left_member = other, .right_member = i, .is_left = is_outer.* };
+                try links.append(o.arena, link);
+                // Without this one a form of the query could join tables that nothing connects any more.
+                if (!member.staysKey(n)) continue;
+                try connects.append(o.arena, link);
                 const values = .{ try o.different(members[other], members[other].at, key), try o.different(member, 0, right) };
                 try ends.append(o.arena, .{ .members = .{ other, i }, .different = values });
             }
@@ -342,7 +422,7 @@ const Orderer = struct {
         order.outerDeps(deps, outer, links.items, reads);
         const plain = try o.arena.alloc(bool, members.len);
         for (plain, deps, outer) |*one, waits, is_outer| one.* = !is_outer and waits == 0;
-        const eligible = try order.probeEligible(o.arena, plain, links.items);
+        const eligible = try order.probeEligible(o.arena, plain, connects.items);
 
         chain.order = try o.arena.alloc(usize, members.len);
         chain.order[0] = o.largest(members, eligible);
@@ -353,8 +433,10 @@ const Orderer = struct {
             there |= bit(next.*);
         }
         // Two tables test their pairs after the last join and work out their keys on every row, whichever is read.
-        const late = chain.wait and chain.links.len > 0;
-        const keys = members.len > 2 and try o.workOutKeys(chain);
+        const late = chain.links.len > 0 and for (chain.conditions.items) |condition| {
+            if (o.programs.canFail(condition)) break true;
+        } else false;
+        const keys = members.len > 2 and !o.on_pairs and try o.workOutKeys(chain);
         return late or keys or chain.instead != null or for (chain.order, 0..) |member, i| {
             if (member != i) break true;
         } else false;
@@ -494,8 +576,8 @@ const Orderer = struct {
         return (try facts.column(from.column)).distinct_upper orelse unknown;
     }
 
-    /// Whether a key can be worked out must not go by which rows are left when its turn comes, since that goes by the
-    /// sizes of the tables. So every key that can fail becomes a column of the member it is made from. False if there
+    /// Which rows are left when a key's turn comes goes by the sizes of the tables, and in the usual form whether a
+    /// query fails doesn't. So every key that can fail becomes a column of the member it is made from. False if there
     /// is none.
     fn workOutKeys(o: *Orderer, chain: *Chain) !bool {
         const members = chain.members.items;
@@ -633,15 +715,16 @@ const Orderer = struct {
             if (step == 1) join.instead = chain.instead;
             if (join.residual) |*residual| residual.* = try o.programs.remap(&o.cache, residual.*, where);
             now = try o.add(try o.arena.dupe(c.RelationId, &.{ now, relation }), schema, .{ .join = join });
-            for (chain.conditions.items) |condition| {
+            for ([_]bool{ false, true }) |waits| for (chain.conditions.items) |condition| {
+                if (o.programs.canFail(condition) != waits) continue;
                 const reads = o.membersOf(members, condition);
-                // Each once, as soon as all it reads is there.
-                if (chain.wait) {
+                // Each once, as soon as all it reads is there, or after everything else.
+                if (waits) {
                     if (step + 1 < members.len) continue;
                 } else if (reads & there != reads or (step > 1 and reads & before == reads)) continue;
                 const filter = try o.programs.remap(&o.cache, condition, where);
                 now = try o.add(try o.arena.dupe(c.RelationId, &.{now}), schema, .{ .rows = .{ .filter = filter } });
-            }
+            };
         }
         const back = try o.arena.alloc(c.ProgramId, out.len);
         for (back, 0..) |*program, i| {

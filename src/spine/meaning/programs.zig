@@ -36,7 +36,8 @@ comptime {
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Grouping).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Call).@"struct".field_names.len == 7);
-    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 9);
+    std.debug.assert(@typeInfo(c.Join).@"struct".field_names.len == 10);
+    std.debug.assert(@typeInfo(c.Join.OnPairs).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.Windowing).@"struct".field_names.len == 4);
     std.debug.assert(@typeInfo(c.WindowPlan).@"struct".field_names.len == 2);
     std.debug.assert(@typeInfo(c.SortPlan).@"struct".field_names.len == 4);
@@ -125,7 +126,14 @@ pub const Programs = struct {
     list: std.ArrayList(Program) = .empty,
 
     pub fn evaluator(p: *const Programs) c.Evaluator {
-        return .{ .ctx = p, .evaluate = evaluate, .first_failure = failureOf, .only_slot = onlySlotOf, .bind = bindScalars };
+        return .{
+            .ctx = p,
+            .evaluate = evaluate,
+            .first_failure = failureOf,
+            .only_slot = onlySlotOf,
+            .row_error = rowError,
+            .bind = bindScalars,
+        };
     }
 
     pub const Failure = eval_tile.Failure;
@@ -212,12 +220,15 @@ pub const Programs = struct {
                 const left_keys = try forEachIds(mode, arena, j.left_keys, .first, cb);
                 const right_keys = try forEachIds(mode, arena, j.right_keys, .second, cb);
                 const residual = try forEachOptId(mode, j.residual, .{ .input = .both }, cb);
+                const tested: ?c.ProgramId = if (j.on_pairs) |other| other.residual else null;
+                const on_pairs = try forEachOptId(mode, tested, .{ .input = .both }, cb);
                 if (mode != .map) return;
                 // All else about it stays, whatever that is.
                 var join = j;
                 join.left_keys = left_keys;
                 join.right_keys = right_keys;
                 join.residual = residual;
+                if (on_pairs) |program| join.on_pairs.?.residual = program;
                 return .{ .join = join };
             },
             .window => |w| {
@@ -1519,7 +1530,13 @@ fn bindScalars(e: c.Evaluator, arena: std.mem.Allocator, scalars: []const ?c.Sca
     const p: *const Programs = @ptrCast(@alignCast(e.ctx));
     const view_ptr = try arena.create(BoundView);
     view_ptr.* = .{ .programs = p, .scalars = scalars };
-    return .{ .ctx = view_ptr, .evaluate = evaluateBound, .first_failure = failureOfBound, .only_slot = onlySlotOfBound };
+    return .{
+        .ctx = view_ptr,
+        .evaluate = evaluateBound,
+        .first_failure = failureOfBound,
+        .only_slot = onlySlotOfBound,
+        .row_error = rowError,
+    };
 }
 
 const WorkInputs = struct {
@@ -1574,6 +1591,47 @@ fn failureOf(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Le
 fn failureOfBound(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!?c.Failure {
     const v: *const BoundView = @ptrCast(@alignCast(ctx));
     return v.programs.firstFailureWith(v.scalars, id, tile, scratch);
+}
+
+/// See `c.Evaluator.row_error`.
+fn rowError(err: anyerror) bool {
+    return switch (err) {
+        error.DivisionByZero,
+        error.DecimalOverflow,
+        error.Unsigned64OutOfRange,
+        error.IntegerOverflowAdd,
+        error.IntegerOverflowSub,
+        error.IntegerOverflowMul,
+        error.IntegerOverflowDiv,
+        error.IntegerOverflowAbs,
+        error.IntegerOverflowRound,
+        error.InsufficientPadding,
+        error.ConversionInvalid,
+        error.ConversionOutOfRange,
+        error.ComparisonValueOutOfRange,
+        error.DecodeInvalidUtf8,
+        error.InvalidBinaryValue,
+        error.DateOutOfRange,
+        error.TimestampOutOfRange,
+        error.InfiniteDate,
+        error.Int96CastDateOutOfRange,
+        error.Int96CastTimestampOutOfRange,
+        error.Int96CastVarcharOutOfRange,
+        error.Int96DateTruncOutOfRange,
+        error.Int96DatePartOutOfRange,
+        error.Int96StrftimeOutOfRange,
+        error.Int96DateDiffOutOfRange,
+        error.Int96DateNameOutOfRange,
+        error.Int96EpochOutOfRange,
+        error.Int96EpochNsOutOfRange,
+        error.Int96OutOfRange,
+        // A pattern can be a column too.
+        error.InvalidRegex,
+        error.UnsupportedRegex,
+        error.RegexTooBig,
+        => true,
+        else => false,
+    };
 }
 
 fn onlySlotOf(ctx: *const anyopaque, id: c.ProgramId) ?usize {

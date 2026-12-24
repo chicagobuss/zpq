@@ -838,13 +838,14 @@ test "windowed S3 join with joined columns does not read past rg.columns" {
     _ = try serve(&fake, a, "w/dim.parquet", "full_match.parquet");
 
     // Force s3_windowed (!input.rescannable) so streamProbeBytes inspects the extended join read mask.
-    const lines = try a.allocSentinel(?[*:0]const u8, 5, null);
-    lines[0] = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
-    lines[1] = "AWS_REGION=us-east-1";
-    lines[2] = "AWS_ACCESS_KEY_ID=ak";
-    lines[3] = "AWS_SECRET_ACCESS_KEY=sk" ;
-    lines[4] = "ZPQ_S3_WINDOW_KIB=1";
-    const env: std.process.Environ = .{ .block = .{ .slice = lines } };
+    const lines = [_:null]?[*:0]const u8{
+        try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0),
+        "AWS_REGION=us-east-1",
+        "AWS_ACCESS_KEY_ID=ak",
+        "AWS_SECRET_ACCESS_KEY=sk",
+        "ZPQ_S3_WINDOW_KIB=1",
+    };
+    const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
 
     const queries = [_][]const u8{
         "SELECT d.b, count(*) FROM 's3://bkt/w/fact.parquet' f " ++

@@ -596,6 +596,78 @@ test "pairs of codes find their groups in every tile, with a grid, with one that
     };
 }
 
+/// Rows of eight segments by `keys` keys in codes, which are NULL in segment `where` alone. Each segment brings groups
+/// that none before it had, so there are far more of them than bits for the first NULL.
+fn nullsIn(where: usize, keys: usize, workers: usize) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const segments = 8;
+    const side = 40;
+    var key = by_name[0];
+    key.nullable = true;
+    const fields = [_]c.Field{ key, key, by_name[1] };
+    const all = [_]c.ProgramId{ .of(0), .of(1) };
+    const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = fields[2 - keys ..], .op = .{ .group = .{
+        .keys = all[0..keys],
+        .totals = &.{.{ .keep = .count }},
+        .loop = .coded,
+        .size = .{ .rows = segments * side * side, .segments = segments },
+    } } };
+    const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, workers, evaluator);
+    defer store.deinit(store.ctx);
+    // By both keys, where the last number is NULL.
+    var want: [side + 1][side + 1]i64 = @splat(@splat(0));
+    const values = try a.alloc(c.Text, side);
+    for (values, 0..) |*value, i| value.* = try std.fmt.allocPrint(a, "{d}", .{i});
+    for (0..segments) |segment| {
+        const len = (segment + 1) * 5 * side;
+        const codes = [2][]u32{ try a.alloc(u32, len), try a.alloc(u32, len) };
+        const valid = [2][]u64{ try a.alloc(u64, wordCount(len)), try a.alloc(u64, wordCount(len)) };
+        for (valid) |bits| @memset(bits, 0);
+        for (0..len) |i| {
+            var at = [2]usize{ i / side, i % side };
+            for (&at, codes, valid, 0..) |*number, own, bits, n| {
+                own[i] = @intCast(number.*);
+                if (segment == where and i % 7 == n) number.* = side else setBit(bits, i);
+            }
+            want[if (keys == 2) at[0] else 0][at[1]] += 1;
+        }
+        var columns: [2]c.Column = undefined;
+        for (&columns, codes, valid) |*own, numbers, bits| own.* = .{
+            .valid = if (segment == where) bits else &.{},
+            .data = .{ .dictionary = .{ .values = .{ .bytes = values }, .codes = numbers } },
+        };
+        const worker = store.worker(store.ctx, segment % workers);
+        _ = try worker.tile(worker.ctx, .{ .columns = columns[2 - keys ..], .len = len, .segment = segment, .first = 0 });
+        _ = try worker.endSegment(worker.ctx, segment, null);
+    }
+    try drain(store, workers);
+    const table = (try store.seal(store.ctx)).sealed.groups;
+    const indices = try a.alloc(usize, table.len);
+    for (indices, 0..) |*index, i| index.* = i;
+    const got = try table.gather(table.ctx, indices, .{ .allocator = a, .bytes = 0 });
+    for (0..table.len) |i| {
+        var at: [2]usize = .{ 0, 0 };
+        for (at[2 - keys ..], got.columns[0..keys]) |*number, own| number.* = if (c.isSet(own.valid, i))
+            try std.fmt.parseInt(usize, own.data.bytes[i], 10)
+        else
+            side;
+        const count = &want[at[0]][at[1]];
+        try t.expect(count.* > 0);
+        try expectValue(.{ .int = count.* }, got.columns[keys], i);
+        count.* = 0;
+    }
+    for (want) |some| for (some) |count| try t.expectEqual(0, count);
+}
+
+test "keys in codes that are NULL in the first, a middle or the last segment are NULL in their own groups alone" {
+    for ([_]usize{ 0, 3, 7 }) |where| for ([_]usize{ 1, 2 }) |keys| for ([_]usize{ 1, 2, 3, 8 }) |workers| {
+        errdefer std.debug.print("NULLs in segment {d}, {d} keys, {d} workers\n", .{ where, keys, workers });
+        try nullsIn(where, keys, workers);
+    };
+}
+
 test "a grid grows with the rows that come, past what one tile is worth, and what it counted goes along" {
     const side = 300;
     const n = side * side;

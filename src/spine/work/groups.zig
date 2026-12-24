@@ -827,8 +827,8 @@ pub const Part = struct {
         if (part.slots.len > 0) {
             var room: [rows.block]u32 = undefined;
             try part.findRows(new, room[0..lanes.len]);
-        } else for (0..lanes.len) |i| {
-            if (new.absent) try part.addRow(true, new, i, new.row(i)) else try part.addRow(false, new, i, new.row(i));
+        } else switch (part.mindsNulls(new)) {
+            inline else => |nulls| for (0..lanes.len) |i| try part.addRow(nulls, new, i, new.row(i)),
         }
         for (lanes, first..) |lane, group| part.hasRowAt(group, try input.position(lane));
     }
@@ -1101,13 +1101,18 @@ pub const Part = struct {
 
     /// The groups of some rows, or of groups somewhere else. There is room for all.
     fn findRows(part: *Part, some: anytype, groups: []u32) !void {
-        if (some.absent or part.nulls.items.len > 0)
-            try part.findEach(true, some, groups)
-        else
-            try part.findEach(false, some, groups);
+        switch (part.mindsNulls(some)) {
+            inline else => |nulls| try part.findEach(nulls, some, groups),
+        }
     }
 
-    /// `nulls`: whether any key there or here can be NULL.
+    /// Whether any key there or here can be NULL. Once one here is, there are bits for all groups, so the next ones get
+    /// theirs too, although none of their own keys is NULL.
+    fn mindsNulls(part: *const Part, some: anytype) bool {
+        return some.absent or part.nulls.items.len > 0;
+    }
+
+    /// `nulls`: `mindsNulls`.
     fn findEach(part: *Part, comptime nulls: bool, some: anytype, groups: []u32) !void {
         const slots = part.index();
         const before = @as(u32, @intCast(part.base)) -% 1;
@@ -1161,6 +1166,7 @@ pub const Part = struct {
     }
 
     fn addRow(part: *Part, comptime nulls: bool, some: anytype, i: usize, row: [*]const u64) !void {
+        if (std.debug.runtime_safety) std.debug.assert(nulls == part.mindsNulls(some));
         const layout = part.layout;
         const group = part.n;
         var text: usize = 0;

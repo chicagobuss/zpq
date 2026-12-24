@@ -887,8 +887,10 @@ pub const SliceReader = struct {
         return rows;
     }
 
-    /// Pass over the next `n` rows: whole pages as `passPage` does, and within the last one the rows decode onto `a` and
-    /// are dropped. Lets a few rows of a row group be read without decoding the pages between them.
+    /// Pass over the next `n` rows: whole pages as `passPage` does, and within the last one by counting, where its
+    /// encoding allows that (`passLeaves`). Otherwise those rows decode onto `a` and are dropped. Lets a few rows of a row
+    /// group be read without decoding what is between them. A dictionary code that was counted hasn't been checked; one
+    /// that is read afterwards is, also out of a group that the count ended in.
     pub fn skip(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !void {
         const n = @min(n_want, self.left);
         var left = n;

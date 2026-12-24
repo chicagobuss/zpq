@@ -2398,6 +2398,62 @@ test "a decode error names its own page after pages passed by header, a covered 
     try testing.expectEqual(@as(?u32, 3), page_mod.last_page);
 }
 
+test "a code past the dictionary's end is reported for a leaf that is read, not for one passed over in its page" {
+    var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_inst.deinit();
+    const arena = arena_inst.allocator();
+    const dict = std.mem.toBytes([3]i32{ 10, 20, 30 });
+    const flat: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
+    const Reader = ColumnChunkReader(i32);
+    var out: [16]i32 = undefined;
+    var codes: [16]u32 = undefined;
+
+    // Sixteen indices at bit width 2 in two bit-packed groups, all of them 1 but one, which is 3.
+    for (0..16) |bad| {
+        const bits = 0x55555555 | @as(u32, 3) << @intCast(2 * bad);
+        const body = [_]u8{ 2, 2 << 1 | 1 } ++ std.mem.toBytes(std.mem.nativeToLittle(u32, bits));
+        var chunk: std.ArrayList(u8) = .empty;
+        try appendPageForTest(arena, &chunk, true, 3, &dict);
+        try appendPageForTest(arena, &chunk, false, 16, &body);
+        // In two steps, so that the second begins within a group that the first has unpacked.
+        for (0..17) |first| for (first..17) |from| for ([_]bool{ false, true }) |coded| {
+            var r: Reader = .init(chunk.items, .UNCOMPRESSED, flat, arena);
+            try testing.expect(try r.nextPage());
+            try testing.expect(try r.passLeaves(first));
+            try testing.expect(try r.passLeaves(from - first));
+            const n = 16 - from;
+            if (n == 0) continue;
+            const got: anyerror!void = if (coded) blk: {
+                break :blk if (r.readPageCodes(codes[0..n], null)) |yes| try testing.expect(yes) else |err| err;
+            } else if (r.decode(out[0..n])) |some| try testing.expectEqual(n, some) else |err| err;
+            if (bad >= from) {
+                if (got) |_| return error.TestUnexpectedResult else |_| {}
+            } else {
+                try got;
+                if (coded) for (codes[0..n]) |c| try testing.expectEqual(@as(u32, 1), c);
+                if (!coded) for (out[0..n]) |v| try testing.expectEqual(@as(i32, 20), v);
+            }
+        };
+    }
+
+    // The second group lacks a byte: whoever goes into it is told, passing over it or reading it.
+    const short = [_]u8{ 2, 2 << 1 | 1, 0x55, 0x55, 0x55 };
+    var chunk: std.ArrayList(u8) = .empty;
+    try appendPageForTest(arena, &chunk, true, 3, &dict);
+    try appendPageForTest(arena, &chunk, false, 16, &short);
+    for (0..17) |from| {
+        var r: Reader = .init(chunk.items, .UNCOMPRESSED, flat, arena);
+        try testing.expect(try r.nextPage());
+        const passed = r.passLeaves(from);
+        if (from == 16) {
+            if (passed) |_| return error.TestUnexpectedResult else |_| {}
+            continue;
+        }
+        _ = passed catch continue;
+        if (r.decode(out[0 .. 16 - from])) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
 test "PLAIN FIXED_LEN_BYTE_ARRAY decodes the same from V1 and V2 data pages" {
     // FLBA has no per-value length prefix. A V2 page routed through the length-prefixed BYTE_ARRAY decoder reads
     // the first value's bytes as a length: a short decode at best, silently wrong slices at worst. Covers the

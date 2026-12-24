@@ -190,6 +190,7 @@ pub const Target = struct {
         self.stats = .{};
         self.mp_opts = .{
             .target_part_size = part_size,
+            .worker_gpa = gpa,
             .profiler = opts.profiler,
             .diag = opts.diag,
             .pre_publish = opts.pre_publish,

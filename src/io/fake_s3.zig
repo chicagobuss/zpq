@@ -127,6 +127,16 @@ pub const FakeS3 = struct {
     /// While it isn't zero, requests for the ends of objects are answered from the last of so many objects to the
     /// first. Each waits until those behind it have their answer.
     backwards: std.atomic.Value(u32) = .init(0),
+    /// Per-part upload delays (ms) for odd/even part numbers, slept outside the mutex so parts overlap and can
+    /// complete out of order.
+    part_delay_odd_ms: u32 = 0,
+    part_delay_even_ms: u32 = 0,
+    max_part_completed: u32 = 0,
+    part_out_of_order: u32 = 0,
+    /// When > 0, every Nth UploadPart request fails with alternating 500 InternalError and 503 SlowDown.
+    fail_every_nth_part: u32 = 0,
+    part_puts_seen: u32 = 0,
+    part_5xx_sent: u32 = 0,
 
     pub const StallAt = enum {
         /// No byte of the response.
@@ -435,6 +445,15 @@ pub const FakeS3 = struct {
                 try std.fmt.allocPrint(a, "<InitiateMultipartUploadResult><UploadId>{s}</UploadId>" ++
                     "</InitiateMultipartUploadResult>", .{id});
         } else if (std.mem.eql(u8, method, "PUT") and param(query, "uploadId") != null) {
+            self.part_puts_seen += 1;
+            if (self.fail_every_nth_part > 0 and self.part_puts_seen % self.fail_every_nth_part == 0) {
+                self.part_5xx_sent += 1;
+                const err_status: u16 = if (self.part_5xx_sent % 2 == 1) 500 else 503;
+                const err_code: []const u8 = if (err_status == 500) "InternalError" else "SlowDown";
+                var err_buf: [128]u8 = undefined;
+                const err_body = try std.fmt.bufPrint(&err_buf, "<Error><Code>{s}</Code></Error>", .{err_code});
+                return self.reply(fd, lose, err_status, "", err_body, null);
+            }
             const u = self.findUpload(param(query, "uploadId").?) orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchUpload</Code></Error>", null);
             var md5: [Md5.digest_length]u8 = undefined;
             Md5.hash(body, &md5, .{});
@@ -452,6 +471,22 @@ pub const FakeS3 = struct {
             };
             try u.parts.append(self.allocator, .{ .number = number, .md5 = md5, .crc32 = crc64 });
             extra = try std.fmt.allocPrint(a, "ETag: \"{x}\"\r\n", .{md5});
+            const delay_ms = if (number % 2 == 1) self.part_delay_odd_ms else self.part_delay_even_ms;
+            if (delay_ms > 0) {
+                self.unlock();
+                locked = false;
+                var slept: u32 = 0;
+                while (slept < delay_ms and !self.stopping.load(.acquire)) : (slept += 20) {
+                    sleepMs(@min(20, delay_ms - slept));
+                }
+                self.lock();
+                locked = true;
+                if (number < self.max_part_completed) {
+                    self.part_out_of_order += 1;
+                } else {
+                    self.max_part_completed = number;
+                }
+            }
         } else if (std.mem.eql(u8, method, "POST") and param(query, "uploadId") != null) {
             const id = param(query, "uploadId").?;
             const u = self.findUpload(id) orelse return self.reply(fd, lose, 404, "", "<Error><Code>NoSuchUpload</Code></Error>", null);

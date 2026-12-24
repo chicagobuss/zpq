@@ -80,6 +80,10 @@ pub const Error = error{
 pub const Options = struct {
     target_part_size: usize = TARGET_PART_SIZE,
     max_bytes_in_flight: usize = DEFAULT_MAX_BYTES_IN_FLIGHT,
+    /// Optional allocator for per-request HTTP/SigV4 scratch arenas in `partWorker`. Defaults to `gpa` when null.
+    /// Keeping worker scratch off the query memory budget ensures an in-flight part upload can always sign, send,
+    /// and retry to completion so it can free its counted part buffer back to the budget.
+    worker_gpa: ?std.mem.Allocator = null,
     /// Records the upload's requests when set.
     profiler: ?*profile.Profiler = null,
     /// Receives the cause of a failed CreateMultipartUpload or CompleteMultipartUpload; see `core/diag.zig`.
@@ -250,6 +254,9 @@ pub const MultipartSink = struct {
     fn flushBufferAsPart(self: *MultipartSink, n: usize) !void {
         std.debug.assert(self.buffer.items.len == n);
         try self.ensureUploadId();
+        // Reserve in-flight budget before stealing/dispatching so backpressure waits while existing parts drain.
+        try self.reserveBytes(n);
+        errdefer self.releaseBytes(n);
 
         var stolen = self.buffer;
         self.buffer = .empty;
@@ -257,17 +264,19 @@ pub const MultipartSink = struct {
             self.buffer = stolen;
             return err;
         };
-        try self.dispatchPart(owned, n);
+        try self.dispatchReservedPart(owned, n);
     }
 
     /// Send a slice of caller-owned bytes as one multipart part.
-    /// Allocates a worker-owned copy (one `dupe`) since the worker
-    /// outlives this call.
+    /// Reserves in-flight budget BEFORE copying the slice so a waiting producer does not hold an extra full-part
+    /// buffer while sleeping in `reserveBytes`.
     fn flushSliceAsPart(self: *MultipartSink, slice: []const u8) !void {
         try self.ensureUploadId();
+        try self.reserveBytes(slice.len);
+        errdefer self.releaseBytes(slice.len);
 
         const owned = try self.gpa.dupe(u8, slice);
-        try self.dispatchPart(owned, slice.len);
+        try self.dispatchReservedPart(owned, slice.len);
     }
 
     fn ensureUploadId(self: *MultipartSink) !void {
@@ -308,9 +317,8 @@ pub const MultipartSink = struct {
         if (d.detail == .none) d.detail = .{ .s3_request = failure };
     }
 
-    /// Common machinery: register the etag slot, reserve the byte
-    /// budget, spawn the worker.
-    fn dispatchPart(self: *MultipartSink, owned: []u8, n: usize) !void {
+    /// Common machinery: register the etag slot and spawn the worker for an already-reserved byte budget.
+    fn dispatchReservedPart(self: *MultipartSink, owned: []u8, n: usize) !void {
         errdefer self.gpa.free(owned);
         try self.failIfWorkerError();
         const max_parts = if (self.creds.isAzure()) AZURE_MAX_BLOCKS else MAX_PARTS;
@@ -323,14 +331,6 @@ pub const MultipartSink = struct {
         slot.* = .{};
         try self.etags.append(self.gpa, slot);
         errdefer _ = self.etags.pop();
-
-        // Backpressure: reserve `n` bytes of in-flight budget. The
-        // `n > 0 && bytes_in_flight > 0` guard is the pragmatic-
-        // degradation case from Vortex — a single large part is
-        // allowed to exceed the cap if it's the only one in flight,
-        // otherwise a single oversized part would deadlock.
-        try self.reserveBytes(n);
-        errdefer self.releaseBytes(n);
 
         const ctx = try self.gpa.create(PartTaskCtx);
         errdefer self.gpa.destroy(ctx);
@@ -532,11 +532,16 @@ pub fn sinkWriteFn(ctx: *anyopaque, bytes: []const u8) anyerror!void {
 /// the UploadPart, parses the ETag from the response. Releases its
 /// in-flight byte reservation on exit (success or failure).
 fn partWorker(io: Io, ctx: *PartTaskCtx) Io.Cancelable!void {
-    defer ctx.sink.gpa.destroy(ctx);
-    defer ctx.sink.gpa.free(ctx.body);
-    defer ctx.sink.releaseBytes(ctx.body_len);
+    const sink = ctx.sink;
+    const body_len = ctx.body_len;
+    // LIFO defer order: free the counted part buffer and task context BEFORE signaling `releaseBytes`,
+    // so a woken producer immediately sees the returned bytes in the query's memory budget.
+    defer sink.releaseBytes(body_len);
+    defer sink.gpa.destroy(ctx);
+    defer sink.gpa.free(ctx.body);
 
-    var arena_state = std.heap.ArenaAllocator.init(ctx.sink.gpa);
+    const scratch_gpa = sink.options.worker_gpa orelse sink.gpa;
+    var arena_state = std.heap.ArenaAllocator.init(scratch_gpa);
     defer arena_state.deinit();
     // UploadPart replaces the whole part, so it is idempotent: a dead pooled connection retries at once; connect
     // failures, throttling (429/5xx) and the rest back off.
@@ -1721,4 +1726,54 @@ test "regression: a write of several full-size parts completes under the default
     try writeToPort(fake.port, "large.parquet", payload, .{}, .{ .target_part_size = 8 << 20 });
     const obj = fake.object("large.parquet") orelse return error.TestUnexpectedResult;
     try testing.expect(std.mem.endsWith(u8, obj.etag, "-3"));
+}
+
+test "partWorker completes and frees its part buffer when query budget has zero bytes left" {
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(testing.allocator);
+    defer fake.deinit();
+
+    // Limit the part-buffer allocator so only one 4 KiB part + minimal metadata fits;
+    // once that part is dispatched, zero budget remains for HTTP/SigV4 scratch.
+    // With `worker_gpa` set, `partWorker` still finishes, frees the 4 KiB buffer, and
+    // unblocks the second part.
+    const memory = @import("../core/memory.zig");
+    var budget: memory.SharedBudget = .{ .limit = 6 * 1024 };
+    var charged: memory.Charged = .{ .child = testing.allocator, .budget = &budget };
+    const part_alloc = charged.allocator();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var endpoint_buf: [64]u8 = undefined;
+    const creds: s3.Credentials = .{
+        .access_key = "ak",
+        .secret_key = "sk",
+        .region = "us-east-1",
+        .endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{fake.port}),
+    };
+    const url: s3.Url = .{ .bucket = "bkt", .key = "tight.parquet" };
+    var pool: s3.Pool(2) = undefined;
+    try pool.init(testing.allocator);
+    defer pool.deinit();
+    const criteria = try s3.poolCriteria(arena, creds, url.bucket);
+
+    var sink = MultipartSink.init(testing.io, part_alloc, arena, creds, url, &pool, criteria, .{
+        .target_part_size = 4096,
+        .max_bytes_in_flight = 4096,
+        .worker_gpa = testing.allocator,
+    });
+    defer {
+        if (!sink.isClosed()) sink.abort();
+        sink.deinit();
+    }
+
+    var data: [8192]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 17 +% 3);
+    try sink.push(&data);
+    try sink.close();
+
+    try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("tight.parquet"));
+    const obj = fake.object("tight.parquet") orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.endsWith(u8, obj.etag, "-2"));
 }

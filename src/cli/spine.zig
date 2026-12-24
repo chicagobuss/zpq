@@ -7273,3 +7273,205 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
         }
     }
 }
+
+test "spine cli: remote S3 write at 40 MB with 8 workers handles slow out-of-order and 500/503 parts" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const Md5 = std.crypto.hash.Md5;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    // Build an ~11 MB multi-row-group Parquet input (8 RGs x 13,000 rows of 100-byte incompressible text)
+    // so 8 workers encode concurrently under `--max-memory 40MB` and produce multiple multipart chunks.
+    const schema = [_]spine.contract.Field{
+        .{ .name = "id", .meaning = spine.contract.Meaning.int64, .nullable = false },
+        .{ .name = "payload", .meaning = .text, .nullable = false },
+    };
+    const rgs: usize = 8;
+    const rg_rows: usize = 13_000;
+    const text_len: usize = 96;
+    const in_path = try std.fs.path.join(a, &.{ dir_path, "big_in.parquet" });
+    defer a.free(in_path);
+    {
+        const ps = try spine.parquet.ParquetSink.init(a, &schema, null);
+        defer ps.deinit();
+        ps.options.cuts = .{ .rows = rg_rows, .bytes = 64 << 20 };
+        const sink = ps.sink();
+
+        const ids = try a.alloc(i64, rg_rows);
+        defer a.free(ids);
+        const texts = try a.alloc(spine.contract.Text, rg_rows);
+        defer a.free(texts);
+        const buf = try a.alloc(u8, rg_rows * text_len);
+        defer a.free(buf);
+        const alphabet = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
+        var rng: u64 = 0x9e3779b97f4a7c15;
+        for (0..rgs) |rg| {
+            for (0..rg_rows) |i| {
+                ids[i] = @intCast(rg * rg_rows + i);
+                const slot = buf[i * text_len ..][0..text_len];
+                for (slot) |*ch| {
+                    rng ^= rng >> 12;
+                    rng ^= rng << 25;
+                    rng ^= rng >> 27;
+                    ch.* = alphabet[@intCast((rng *% 0x2545f4914f6cdd1d) >> 58)];
+                }
+                texts[i] = slot;
+            }
+            try sink.write(sink.ctx, .{ .tile = .{
+                .len = rg_rows,
+                .columns = &.{
+                    .{ .data = .{ .int = ids } },
+                    .{ .data = .{ .bytes = texts } },
+                },
+            } });
+        }
+        try sink.commit(sink.ctx);
+        var file = try tmp.dir.createFile(io, "big_in.parquet", .{ .truncate = true });
+        defer file.close(io);
+        try file.writeStreamingAll(io, ps.committed);
+    }
+
+    // Re-encode through the full 8-worker keeper (SELECT id + 1 prevents raw copy) so encoder and
+    // part buffers share the 40 MB budget. Capture the exact local reference bytes first.
+    const sql = try std.fmt.allocPrint(a, "SELECT id + 1 AS id, payload FROM '{s}'", .{in_path});
+    defer a.free(sql);
+    const ref_path = try std.fs.path.join(a, &.{ dir_path, "big_ref.parquet" });
+    defer a.free(ref_path);
+    {
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = ref_path,
+            .format = .parquet,
+            .fsync = false,
+            .workers = 1,
+            .memory = 40 * 1024 * 1024,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg);
+    }
+    const ref_bytes = try tmp.dir.readFileAlloc(io, "big_ref.parquet", a, .limited(32 << 20));
+    defer a.free(ref_bytes);
+    try t.expect(ref_bytes.len > 9 * 1024 * 1024);
+
+    const multipartEtag = struct {
+        fn compute(alloc: std.mem.Allocator, data: []const u8, part_size: usize) ![]u8 {
+            var h = Md5.init(.{});
+            var off: usize = 0;
+            var nparts: usize = 0;
+            while (off < data.len) : (off += part_size) {
+                var pmd5: [Md5.digest_length]u8 = undefined;
+                Md5.hash(data[off..@min(data.len, off + part_size)], &pmd5, .{});
+                h.update(&pmd5);
+                nparts += 1;
+            }
+            var d: [Md5.digest_length]u8 = undefined;
+            h.final(&d);
+            return std.fmt.allocPrint(alloc, "{x}-{d}", .{ d, nparts });
+        }
+    }.compute;
+
+    const want_etag_2m = try multipartEtag(a, ref_bytes, 2 * 1024 * 1024);
+    defer a.free(want_etag_2m);
+    const want_etag_8m = try multipartEtag(a, ref_bytes, 8 * 1024 * 1024);
+    defer a.free(want_etag_8m);
+
+    var fake: zpq.io.fake_s3.FakeS3 = undefined;
+    try fake.start(a);
+    defer fake.deinit();
+
+    const ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{fake.port}, 0);
+    defer a.free(ep);
+    const env_lines = [_:null]?[*:0]const u8{
+        ep,
+        "AWS_REGION=us-east-1",
+        "AWS_ACCESS_KEY_ID=fake-access",
+        "AWS_SECRET_ACCESS_KEY=sk",
+    };
+    const env: std.process.Environ = .{ .block = .{ .slice = &env_lines } };
+
+    // 1. 40 MB budget, 8 workers, 2 MiB parts (2 in flight): odd parts take 2 s, even parts 50 ms ->
+    //    parts complete out of order under backpressure without deadlocking or starving partWorker.
+    {
+        fake.part_delay_odd_ms = 2000;
+        fake.part_delay_even_ms = 50;
+        fake.max_part_completed = 0;
+        fake.part_out_of_order = 0;
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = env };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = "s3://bkt/slow_ooo_2m.parquet",
+            .format = .parquet,
+            .remote_part_size = 2 * 1024 * 1024,
+            .fsync = false,
+            .workers = 8,
+            .memory = 40 * 1024 * 1024,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg);
+        try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+        try t.expect(fake.part_out_of_order > 0);
+        const obj = fake.object("slow_ooo_2m.parquet") orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings(want_etag_2m, obj.etag);
+    }
+
+    // 2. 40 MB budget, 8 workers, default 8 MiB parts (1 in flight): slow 2 s first part while
+    //    8 workers share the 40 MB budget -> finishes cleanly with exact multipart ETag.
+    {
+        fake.part_delay_odd_ms = 2000;
+        fake.part_delay_even_ms = 50;
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = env };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = "s3://bkt/slow_8m.parquet",
+            .format = .parquet,
+            .fsync = false,
+            .workers = 8,
+            .memory = 40 * 1024 * 1024,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg);
+        try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+        const obj = fake.object("slow_8m.parquet") orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings(want_etag_8m, obj.etag);
+    }
+
+    // 3. 40 MB budget, 8 workers, 500/503 on every 3rd part PUT -> retries cleanly under budget
+    //    with zero open uploads and exact multipart ETag.
+    {
+        fake.part_delay_odd_ms = 0;
+        fake.part_delay_even_ms = 0;
+        fake.fail_every_nth_part = 3;
+        fake.part_puts_seen = 0;
+        fake.part_5xx_sent = 0;
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = env };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = "s3://bkt/retry_5xx.parquet",
+            .format = .parquet,
+            .remote_part_size = 2 * 1024 * 1024,
+            .fsync = false,
+            .workers = 8,
+            .memory = 40 * 1024 * 1024,
+            .explain = false,
+            .summary = false,
+        }, &tr, &dg);
+        try t.expect(fake.part_5xx_sent >= 2);
+        try t.expectEqual(@as(usize, 0), fake.uploads.items.len);
+        const obj = fake.object("retry_5xx.parquet") orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings(want_etag_2m, obj.etag);
+    }
+}

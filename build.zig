@@ -508,23 +508,26 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 // Measured cold peaks on Linux (Zig 0.17.1) multiplied by 1.20x headroom (`ceil_0.1 GiB`);
 // x86_64 measured (unstripped / stripped):
 //   cli:        6.96 unstripped / 3.49 stripped GiB -> 8.4 / 4.2 GiB
+//               4.72 GiB stripped, ReleaseSafe, with both query engines -> 5.7 GiB
 //   check:      6.08 unstripped / 3.63 stripped GiB -> 7.3 / 4.4 GiB
 //   lambda:     6.18 unstripped / 3.42 stripped GiB -> 7.5 / 4.2 GiB
-//   libzpq:     7.02 unstripped / 3.46 stripped GiB -> 8.5 / 4.2 GiB
+//               4.42 GiB stripped, ReleaseSafe, with both query engines -> 5.3 GiB
+//               8.02 GiB unstripped, ReleaseSafe, with both query engines -> 8.9 GiB (1.11x, so that it still runs under 9 GiB)
+//   libzpq:     7.02 unstripped / 3.80 stripped GiB (ReleaseFast, with both query engines) -> 8.5 / 4.6 GiB
 //   core_tests: 8.37 unstripped / 6.36 stripped GiB -> 10.1 / 7.7 GiB
 //   fanout:     0.79 unstripped / 0.42 stripped GiB -> 1.0 / 0.6 GiB
 // aarch64 stripped and Debug peaks measured on aarch64-linux (23 GB VM, cold `-j1`; unstripped keeps provisional multipliers):
-//   cli:        5.20 GiB in-tier (5.07 cold; ReleaseFast 4.65) -> 6.3 GiB stripped
+//   cli:        6.98 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.4 GiB stripped
 //               11.45 GiB unstripped, ReleaseFast on x86_64, with both query engines -> 13.8 GiB
 //   check:      4.90 GiB cold -> 5.9 GiB stripped
 //   lambda:     4.57 GiB cold -> 5.5 GiB stripped
-//   libzpq:     5.07 GiB cold -> 6.1 GiB stripped
+//   libzpq:     6.87 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.3 GiB stripped
 //   core_tests: 7.83 GiB in-tier (4-core VM, 24 GB) -> 9.4 GiB stripped
 //   Debug bin:  6.28 GiB cold (`test-bin` largest LLVM Debug step) -> 7.6 GiB
-const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.4, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 6.3 }, .debug_aarch64 = 7.6 };
+const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.4, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 }, .debug_aarch64 = 7.6 };
 const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
-const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 7.5, .aarch64 = 8.8 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 5.5 }, .debug_aarch64 = 7.6 };
-const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.2, .aarch64 = 6.1 }, .debug_aarch64 = 7.6 };
+const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 10.4 }, .stripped = .{ .x86_64 = 5.3, .aarch64 = 8.5 }, .debug_aarch64 = 7.6 };
+const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.6, .aarch64 = 8.3 }, .debug_aarch64 = 7.6 };
 const mem_libzpq_static = mem_libzpq_shared;
 const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 10.1, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 7.7, .aarch64 = 9.4 }, .debug_aarch64 = 7.6 };
 const mem_fuzz_tests = mem_core_tests;

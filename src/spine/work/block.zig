@@ -65,6 +65,26 @@ pub const Codes = struct {
     pub fn block(codes: Codes, lanes: rows.Lanes) Rows(u32) {
         return .of(codes.dictionary.codes, codes.valid, lanes);
     }
+
+    /// How many values the dictionary has.
+    pub fn len(codes: Codes) usize {
+        return switch (codes.dictionary.values) {
+            inline else => |values| values.len,
+        };
+    }
+
+    /// Each row's code, and the place after the last one for NULL.
+    pub fn places(codes: Codes, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
+        switch (codes.block(lanes)) {
+            .all => |all| return all.each,
+            .some => |some| {
+                const none: u32 = @intCast(codes.len());
+                const all = buffer[0..lanes.each.len];
+                for (all, 0..) |*place, i| place.* = some.at(i) orelse none;
+                return all;
+            },
+        }
+    }
 };
 
 fn Rows(comptime T: type) type {

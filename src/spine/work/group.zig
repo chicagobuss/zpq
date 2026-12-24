@@ -189,6 +189,7 @@ fn startFrom(
     if (plan.only) |only| {
         // Another loop would look up a key's group before it asks for its cell.
         std.debug.assert(plan.loop == .general);
+        std.debug.assert((plan.enough == null) == (s.by == null)); // the look before went by these keys too
         std.debug.assert(std.meta.eql(plan.totals[only.total], .{ .keep = .count })); // all rows, each once
         std.debug.assert(only.ties == .open or plan.order != .any);
         s.cells = try only.cells.from(step, products);
@@ -204,10 +205,9 @@ fn startFrom(
         .own = .init(a, &s.layout),
         .programs = .{ .evaluator = evaluator },
         .stage = if (finer == null) .sort else .regroup,
-        .singles = if (s.singles) plan.only.?.wanted else 0,
     };
-    if (s.cells != null) for (s.workers) |*w| {
-        w.hasher = try .init(a, plan.keys.len);
+    if (s.cells) |cells| for (s.workers) |*w| {
+        w.sieve = try .init(a, cells, if (s.by) |by| by.len else plan.keys.len, if (s.singles) plan.only.?.wanted else 0);
     };
     // Groups that others are made of say to those where they begin.
     std.debug.assert(!plan.for_regroup or plan.order == .appearance);
@@ -421,10 +421,8 @@ const Group = struct {
         codes: ?Codes = null,
         /// The last row that has come, if their order matters.
         last: ?c.Position = null,
-        /// How many more rows stay because they are the only ones of their keys, and the first of those.
-        singles: usize = 0,
-        /// With `Group.cells`, the hashes of keys that are texts.
-        hasher: cells_of.Hasher = .{ .a = undefined, .seen = &.{} },
+        /// With `GroupPlan.only`: which rows it is about.
+        sieve: ?cells_of.Sieve = null,
 
         pub fn tile(w: *Worker, whole: c.Tile) !Reply {
             if (whole.len == 0) return .{};
@@ -439,15 +437,19 @@ const Group = struct {
             const a = w.scratch.allocator();
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
-            for (keys, s.plan.keys) |*key, program| {
-                key.* = w.programs.eval(program, whole, lease) catch |err| {
-                    return resolveTileError(s, whole, lease, err);
-                };
-            }
             // Nothing else is worked out for rows that are left out, and nothing in them can fail.
             var input = whole;
-            if (s.cells) |cells| input.keep = try cells_of.heavy(cells, a, &w.hasher, keys, whole, &w.singles) orelse
-                return .{};
+            if (w.sieve) |*sieve| {
+                const its = keys[0..sieve.hasher.seen.len];
+                for (its, 0..) |*key, i| {
+                    const program = s.plan.keys[if (s.by) |by| by[i] else i];
+                    key.* = w.programs.eval(program, whole, lease) catch |err| return resolveTileError(s, whole, lease, err);
+                }
+                input.keep = try sieve.keep(a, its, whole) orelse return .{};
+            }
+            for (keys, s.plan.keys) |*key, program| {
+                key.* = w.programs.eval(program, input, lease) catch |err| return resolveTileError(s, input, lease, err);
+            }
 
             const by = if (s.by) |enough| blk: {
                 mark(.group_by_enough, input.len);
@@ -1159,7 +1161,8 @@ const Group = struct {
             w.names.clearAndFree(w.shared.lease.allocator);
             w.scratch.release();
             w.programs.deinit(w.shared.lease.allocator);
-            if (w.hasher.seen.len > 0) w.hasher.deinit();
+            if (w.sieve) |*sieve| sieve.deinit();
+            w.sieve = null;
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
             w.shared.lease.allocator.free(w.settled);

@@ -116,7 +116,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     var counts = false;
     if (!p.scan_all) {
         const cells = try p.topCells();
-        const twice = if (cells) |top| p.readsQuickly(top.group) and p.canWriteAll(top.group) else false;
+        const twice = if (cells) |top| p.readsQuickly(top.group) and try p.canWriteAll(top.group) else false;
         if (try p.topCounts()) |top| {
             if (!twice and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
             try spare.append(arena, .{ .root = bound.root, .top = top });
@@ -511,7 +511,7 @@ const Planner = struct {
                     const extreme = f.grouping.keys.len == 0 and (call.kind == .min or call.kind == .max);
                     if ((call.distinct or extreme) and call.arg != null and p.canCode(f.over, from, &.{call.arg.?})) break true;
                 } else false;
-                if (coded or values) p.readCodes(from);
+                if (coded or values or cells != null and p.countsByCode(f.over, from, by)) p.readCodes(from);
                 const under = p.relationAt(f.over).inputs[0];
                 var plan = try p.grouped(f.grouping, p.relationAt(under).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
@@ -1486,6 +1486,12 @@ const Planner = struct {
         return p.origin(id, slot);
     }
 
+    /// Whether rows are counted by the codes of their key, before their groups are made. Then most of what is asked of a row
+    /// is asked once for each entry of a dictionary. With several keys that would take a hash of all of them for each row.
+    fn countsByCode(p: *const Planner, id: c.RelationId, from: []const Draft, keys: []const c.ProgramId) bool {
+        return keys.len == 1 and p.canCode(id, from, keys);
+    }
+
     /// Have these read hand on codes wherever a file has some. Rows that are kept for several others are no read: they
     /// come as they were kept.
     fn readCodes(p: *Planner, from: []const Draft) void {
@@ -1495,17 +1501,9 @@ const Planner = struct {
         }
     }
 
-    /// Whether these come in codes: columns, or programs over one, from `.read` arms whose sources have footers, unlike CSV.
+    /// Whether these come in codes: as far as the files go, and from `.read` arms alone.
     fn canCode(p: *const Planner, id: c.RelationId, from: []const Draft, columns: []const c.ProgramId) bool {
-        if (from.len == 0) return false;
-        const relation = p.relationAt(id);
-        for (columns) |key_id| {
-            const key = p.programs.of(key_id);
-            if (key.does == .column and p.comesInCodes(relation.inputs[0], key.does.column)) continue;
-            const slot = if (key.does == .column) key.does.column else p.programs.onlySlot(key_id) orelse return false;
-            const place = p.codesFrom(relation.inputs[0], slot) orelse return false;
-            if ((p.sourceOf(place.relation).facts orelse return false).segments == null) return false;
-        }
+        if (from.len == 0 or !p.filesCanCode(id, columns)) return false;
         for (from) |one| {
             if (p.readOf(one) == null) return false;
             // A join where no row goes out twice passes the codes of its left side on.
@@ -1513,6 +1511,19 @@ const Planner = struct {
                 .rows, .probe => {},
                 else => return false,
             };
+        }
+        return true;
+    }
+
+    /// Whether files can have codes for these: columns, or programs over one, of sources with footers, unlike CSV.
+    fn filesCanCode(p: *const Planner, id: c.RelationId, columns: []const c.ProgramId) bool {
+        const relation = p.relationAt(id);
+        for (columns) |key_id| {
+            const key = p.programs.of(key_id);
+            if (key.does == .column and p.comesInCodes(relation.inputs[0], key.does.column)) continue;
+            const slot = if (key.does == .column) key.does.column else p.programs.onlySlot(key_id) orelse return false;
+            const place = p.codesFrom(relation.inputs[0], slot) orelse return false;
+            if ((p.sourceOf(place.relation).facts orelse return false).segments == null) return false;
         }
         return true;
     }
@@ -1664,10 +1675,11 @@ const Planner = struct {
         return if (p.relationAt(relation.inputs[0]).does == .source) relation.inputs[0] else null;
     }
 
-    /// Whether there is room for what is written down of each row that comes to the groups, as far as anybody knows. If
-    /// something can take rows out before, nobody does. And with so few rows that it takes no time to find out, the
-    /// memory doesn't change the plan.
-    fn canWriteAll(p: *const Planner, group: c.RelationId) bool {
+    /// Whether there can be room for what is written down of the rows that come to the groups. Only where that is
+    /// certain to be too much is there none. If something can take rows out before, nobody knows how many come. A key in
+    /// codes is written down once for all the rows that have it while a dictionary lasts, and no footer says how many
+    /// those are. And with so few rows that it takes no time to find out, the memory doesn't change the plan.
+    fn canWriteAll(p: *const Planner, group: c.RelationId) !bool {
         var id = p.relationAt(group).inputs[0];
         const rows = while (true) {
             const relation = p.relationAt(id);
@@ -1678,7 +1690,14 @@ const Planner = struct {
             }
             id = relation.inputs[0];
         };
-        return rows <= rows_at_once or rows <= @as(u64, p.peak) / @sizeOf(u64);
+        if (rows <= rows_at_once or rows <= @as(u64, p.peak) / @sizeOf(u64)) return true;
+        const keys = p.relationAt(group).does.group.keys;
+        var only: usize = 0;
+        if (try enough.of(p.arena, p.bound, p.programs, group)) |some| {
+            if (some.keys.len > 1) return false;
+            only = some.keys[0];
+        } else if (keys.len > 1) return false;
+        return p.filesCanCode(group, keys[only..][0..1]);
     }
 
     /// Whether source `id` can be read once more after this look, if only because that didn't find enough. If what it
@@ -1934,13 +1953,20 @@ const Planner = struct {
                 return p.phase(from, top.group, &.{}, .{ .group = plan });
             },
             .cells => |asked| {
+                const by = try p.enoughFor(top.group, from);
+                const its = if (by) |some| blk: {
+                    const all = try p.arena.alloc(c.ProgramId, some.keys.len);
+                    for (all, some.keys) |*key, i| key.* = keys[i];
+                    break :blk all;
+                } else keys;
+                if (p.countsByCode(top.group, from, its)) p.readCodes(from);
                 // The next read leaves out no row, so what can fail in it has to fail here too, if it comes first.
                 for (from) |one| {
                     const read_ = &p.stepAt(one.read).op.read;
-                    read_.unread = try p.unread(input, keys, p.sourceAt(read_.source).may_not_fit);
+                    read_.unread = try p.unread(input, its, p.sourceAt(read_.source).may_not_fit);
                 }
                 return p.phase(from, top.group, &.{}, .{ .cells = .{
-                    .keys = keys,
+                    .keys = its,
                     .rows = if (p.sizeOf(from)) |size| size.rows else null,
                     .how = asked.how,
                     .wanted = asked.wanted,

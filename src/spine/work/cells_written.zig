@@ -5,6 +5,9 @@
 //! hash has, and what the smallest number is that enough of them reach. Whoever groups the rows after this leaves out
 //! those that have fewer (`contract.Cells`).
 //!
+//! If there is only one key and it comes as codes, the rows are counted by their codes first, and what is written down
+//! is the hash of each value and its number, once for all rows with the same dictionary.
+//!
 //! `cells.zig` does this for one worker in a fixed amount of memory, which is enough only if some keys have many rows.
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -12,20 +15,47 @@ const cells = @import("cells.zig");
 const hw = @import("../../core/hw.zig");
 const lists_of = @import("lists.zig");
 const rows = @import("rows.zig");
+const Codes = @import("block.zig").Codes;
+const countRows = @import("group_coded.zig").countRows;
 const stage = @import("../stage.zig");
 const Lists = lists_of.Lists;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const mark = @import("../shapes.zig").mark;
 
-/// A row in a list is its hash.
+/// An entry in a list is a hash, but for its last bits.
 const form: lists_of.Form = .hashes;
-/// What an entry of the table says besides the hash, in its lowest bits: how many rows had that, as far as it counts.
-const full = std.math.maxInt(u8);
+/// What an entry says besides the hash, in its lowest bits: how many rows had that, as far as it counts.
+const full = std.math.maxInt(u16);
 /// With more than one group of so many it takes no longer to make all of them.
 const part = 8;
 /// A worker's own cache counts as at least so large, and as no larger in an attempt with fixed sizes. That takes the most
 /// shares and the smallest chunks, so no other attempt with one worker needs less.
 const least_cache = 256 << 10;
+
+fn entryOf(hash: u64, n: u64) u64 {
+    return hash & ~@as(u64, full) | @min(n, full);
+}
+
+/// Up to that every number of rows is a step of its own. From there on there are half as many up to each number twice as
+/// large, so those of a step are nearly the same.
+const exact = 16;
+const steps = stepOf(full) + 1;
+
+pub fn stepOf(n: u64) usize {
+    if (n < exact) return @intCast(n);
+    const half = exact / 2;
+    const twice = std.math.log2_int(u64, n / exact); // how often it is twice as large as `exact`
+    const high: usize = @intCast(n >> twice + 1); // from `half` to just below `exact`
+    return exact + @as(usize, twice) * half + (high - half);
+}
+
+/// The smallest number that has this step.
+pub fn firstOf(step: usize) u64 {
+    if (step < exact) return step;
+    const half = exact / 2;
+    const of = step - exact;
+    return @as(u64, half + of % half) << @intCast(1 + of / half);
+}
 
 pub const Sizes = struct {
     lists: Lists.Plan,
@@ -59,7 +89,13 @@ pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Eval
     errdefer a.free(s.workers);
     for (s.workers, 0..) |*w, n| {
         errdefer for (s.workers[0..n]) |*other| other.free();
-        w.* = .{ .shared = s, .scratch = .of(a, lease.bytes, workers), .lists = undefined, .hasher = undefined };
+        w.* = .{
+            .shared = s,
+            .scratch = .of(a, lease.bytes, workers),
+            .lists = undefined,
+            .hasher = undefined,
+            .hashes = .{ .a = a },
+        };
         w.lists = try .init(a, &form, sizes.lists, 0);
         errdefer w.lists.deinit();
         w.hasher = try .init(a, s.plan.keys.len);
@@ -76,9 +112,9 @@ const Writing = struct {
     workers: []Worker,
     /// The shares that somebody counts or has counted.
     begun: std.atomic.Value(usize) = .init(0),
-    /// Over all shares that are counted: how many hashes had so many rows. They can't be more than there are addresses,
-    /// because the lists hold them all until the end, in eight bytes each.
-    by_count: [full + 1]std.atomic.Value(usize) = @splat(.init(0)),
+    /// Over all shares that are counted: how many hashes had about so many rows (`stepOf`). They can't be more than there
+    /// are addresses, because the lists hold them all until the end, in eight bytes each.
+    by_count: [steps]std.atomic.Value(usize) = @splat(.init(0)),
     heavy: []u64 = &.{},
 
     pub const Worker = struct {
@@ -86,6 +122,13 @@ const Writing = struct {
         scratch: Scratch,
         lists: Lists,
         hasher: cells.Hasher,
+        /// Of the values in the dictionary that the only key has now.
+        hashes: cells.ByCode(u64),
+        /// By the same code: how many rows have come since these were last written down, and how many those are in all.
+        counts: std.ArrayList(u32) = .empty,
+        counted: usize = 0,
+        /// Whether all of that is in the lists.
+        written: bool = false,
         /// Entries of the tables whose hash may have enough rows.
         found: std.ArrayList(u64) = .empty,
         /// None of those had fewer when they were last gone through.
@@ -98,24 +141,76 @@ const Writing = struct {
             const keys = try a.alloc(c.Column, s.plan.keys.len);
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             for (keys, s.plan.keys) |*key, program| key.* = try s.evaluator.eval(program, input, lease);
+            if (cells.codesOf(keys)) |codes| {
+                try w.countCodes(keys[0], codes, input);
+                return .{};
+            }
             var from: usize = 0;
             var lane_room: [rows.block]u32 = undefined;
             while (rows.nextBlock(input, &from, &lane_room)) |lanes| {
                 var room: [rows.block]u64 = undefined;
                 const hashes = room[0..lanes.each.len];
                 try w.hasher.of(keys, input, lanes, hashes);
+                for (hashes) |*hash| hash.* = entryOf(hash.*, 1);
                 try w.lists.addHashes(hashes);
                 mark(.cells_written, hashes.len);
             }
             return .{};
         }
 
+        fn countCodes(w: *Worker, key: c.Column, codes: Codes, input: c.Tile) !void {
+            const most = std.math.maxInt(u32);
+            const same = w.hashes.has(codes, input.segment);
+            if (!same or input.len > most - w.counted) try w.writeCounts();
+            if (!same) {
+                w.counts.clearRetainingCapacity();
+                try w.counts.appendNTimes(w.shared.lease.allocator, 0, codes.len() + 1);
+                try w.hashes.begin(codes, input.segment);
+            }
+            w.counted += input.len;
+            var from: usize = 0;
+            var lane_room: [rows.block]u32 = undefined;
+            while (rows.nextBlock(input, &from, &lane_room)) |lanes| {
+                var buffer: [rows.block]u32 = undefined;
+                const places = codes.places(lanes, &buffer);
+                if (countRows(w.counts.items, places)) w.hashes.learn(key, places, lanes, Itself{});
+                mark(.cells_by_code, places.len);
+            }
+        }
+
+        const Itself = struct {
+            pub fn of(_: Itself, hash: u64) u64 {
+                return hash;
+            }
+        };
+
+        /// The dictionary may end, so what was counted by its codes goes to the lists.
+        fn writeCounts(w: *Worker) !void {
+            if (w.counted == 0) return;
+            w.counted = 0;
+            var room: [rows.block]u64 = undefined;
+            var n: usize = 0;
+            for (w.counts.items, w.hashes.known.of) |*count_, hash| {
+                if (count_.* == 0) continue;
+                room[n] = entryOf(hash, count_.*);
+                count_.* = 0;
+                n += 1;
+                if (n < room.len) continue;
+                try w.lists.addHashes(&room);
+                n = 0;
+            }
+            if (n > 0) try w.lists.addHashes(room[0..n]);
+        }
+
         pub fn drain(w: *Worker) !c.Drained {
             const s = w.shared;
             const a = s.lease.allocator;
-            w.scratch.release();
-            w.hasher.deinit();
-            w.hasher = .{ .a = a, .seen = &.{} };
+            if (!w.written) {
+                try w.writeCounts();
+                w.freeKeys();
+                w.written = true;
+                return .again; // a share can't be counted before all of its entries are there
+            }
             const shares = w.lists.ends.len;
             var table: []u64 = &.{};
             defer a.free(table);
@@ -146,24 +241,23 @@ const Writing = struct {
             const shift: u6 = @intCast(64 - @as(u7, std.math.log2_int(usize, table.len)));
             for (s.workers) |*from| {
                 var walk = from.lists.of(share);
-                while (walk.next()) |some| for (some.first[0..some.len]) |hash| {
-                    var at: usize = @intCast(hash << known >> shift);
-                    // The last bits, where the number goes, tell no two hashes apart. If two had all others in common,
+                while (walk.next()) |some| for (some.first[0..some.len]) |more| {
+                    var at: usize = @intCast(more << known >> shift);
+                    // The last bits, where the number is, tell no two hashes apart. If two had all others in common,
                     // both would count as one with more rows than either has, and the groups would show it.
-                    const own = hash & ~@as(u64, full);
                     while (true) : (at = (at + 1) & (table.len - 1)) {
                         const entry = table[at];
-                        if (entry & full == 0) {
-                            table[at] = own | 1;
-                        } else if (entry & ~@as(u64, full) == own) {
-                            table[at] = entry + @intFromBool(entry & full != full);
+                        if (entry == 0) {
+                            table[at] = more;
+                        } else if ((entry ^ more) & ~@as(u64, full) == 0) {
+                            table[at] = entryOf(entry, (entry & full) + (more & full));
                         } else continue;
                         break;
                     }
                 };
             }
-            var by_count: [full + 1]usize = @splat(0);
-            for (table) |entry| by_count[@intCast(entry & full)] += 1;
+            var by_count: [steps]usize = @splat(0);
+            for (table) |entry| by_count[stepOf(entry & full)] += 1;
             for (by_count[1..], s.by_count[1..]) |more, *all| {
                 if (more > 0) _ = all.fetchAdd(more, .monotonic);
             }
@@ -180,23 +274,34 @@ const Writing = struct {
             w.found.items.len = kept;
         }
 
+        /// What only rows need that are still to come.
+        fn freeKeys(w: *Worker) void {
+            const a = w.shared.lease.allocator;
+            w.scratch.release();
+            w.hasher.deinit();
+            w.hasher = .{ .a = a, .seen = &.{} };
+            w.hashes.deinit();
+            w.counts.deinit(a);
+            w.counts = .empty;
+        }
+
         fn free(w: *Worker) void {
             w.found.deinit(w.shared.lease.allocator);
-            w.hasher.deinit();
+            w.freeKeys();
             w.lists.deinit();
             w.scratch.deinit();
         }
     };
 
-    /// The largest number of rows that as many hashes as wanted have had so far, and never less than two.
+    /// About the largest number of rows that as many hashes as wanted have had so far, and never less than two.
     fn leastFor(s: *const Writing) u64 {
         var n: usize = 0;
-        var least: u64 = full;
-        while (least > 2) : (least -= 1) {
-            n += s.by_count[@intCast(least)].load(.monotonic);
+        var step: usize = steps - 1;
+        while (step > 2) : (step -= 1) {
+            n += s.by_count[step].load(.monotonic);
             if (n >= s.plan.wanted) break;
         }
-        return least;
+        return firstOf(step);
     }
 
     pub fn seal(s: *Writing) !c.Outcome {
@@ -204,9 +309,9 @@ const Writing = struct {
         const least = s.leastFor();
         var all: usize = 0;
         var left: usize = 0;
-        for (s.by_count[1..], 1..) |*n, rows_each| {
+        for (s.by_count[1..], 1..) |*n, step| {
             all += n.load(.monotonic);
-            if (rows_each >= least) left += n.load(.monotonic);
+            if (step >= stepOf(least)) left += n.load(.monotonic);
         }
         if (left > all / part or s.plan.must_repeat and left < s.plan.wanted) return .{ .not_proven = .proof };
         // So many bits that hardly any other key shares one with those that are left.
@@ -243,4 +348,17 @@ test "a share's table fits into the cache, and the ends of all lists do" {
         }
     };
     try t.expectEqual(1024, Sizes.of(100_000_000, 8, 1 << 20).lists.shares);
+}
+
+test "each number of rows has a step, and no step before it has a larger one" {
+    const t = std.testing;
+    var last: usize = 0;
+    for (1..full + 1) |n| {
+        const step = stepOf(n);
+        try t.expect(step == last or step == last + 1);
+        try t.expectEqual(if (step == last) firstOf(last) else n, firstOf(step));
+        try t.expect(n - firstOf(step) <= n / 8);
+        last = step;
+    }
+    try t.expectEqual(steps, last + 1);
 }

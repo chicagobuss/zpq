@@ -25,9 +25,13 @@ const schema: c.Schema = &.{
     .{ .name = "min(v)", .meaning = .{ .int = .{} }, .nullable = true },
 };
 const keys: []const c.ProgramId = &.{ .of(0), .of(1) };
-fn counting(look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.Step {
+
+/// Which keys tell the groups apart: both, or the first one alone, as if the other were made of it.
+const By = enum { both, first };
+
+fn counting(by: By, look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.Step {
     return .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .cells = .{
-        .keys = keys,
+        .keys = if (by == .both) keys else keys[0..1],
         .how = if (look == .fixed) .in_cells else .written,
         .wanted = wanted,
         .must_repeat = ties == .open,
@@ -54,9 +58,10 @@ const Look = union(enum) {
     }
 };
 
-fn grouping(look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.Step {
+fn grouping(by: By, look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.Step {
     return .{ .relation = .of(0), .inputs = &.{.of(0)}, .schema = schema, .op = .{ .group = .{
         .keys = keys,
+        .enough = if (by == .both) null else .{ .keys = &.{0}, .once = &.{} },
         .totals = &.{ .{ .keep = .count }, .{ .keep = .min_int, .arg = .of(2) } },
         .order = if (look == .written) .told else if (ties == .by_position) .kept else .appearance,
         .only = .{ .cells = .{ .step = .of(0) }, .total = 0, .wanted = wanted, .ties = ties },
@@ -65,8 +70,10 @@ fn grouping(look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.Step {
 
 const per_segment = 250;
 
-/// The rows of a tile. Those of every other segment have codes for their keys, and of the others if it's `turned`.
-fn tileOf(a: std.mem.Allocator, input: []const Row, segment: usize, first: usize, turned: bool) !c.Tile {
+/// The rows of a tile. Those of every other segment have codes for their keys, and of the others if it's `turned`. Not
+/// the last ones of a segment: a writer can give up on a dictionary.
+fn tileOf(a: std.mem.Allocator, all: []const Row, segment: usize, first: usize, end: usize, turned: bool) !c.Tile {
+    const input = all[first..end];
     const words = (input.len + 63) / 64;
     const valid = try a.alloc(u64, words);
     const keep = try a.alloc(u64, words);
@@ -75,12 +82,10 @@ fn tileOf(a: std.mem.Allocator, input: []const Row, segment: usize, first: usize
     const k = try a.alloc(i64, input.len);
     const z = try a.alloc(f64, input.len);
     const v = try a.alloc(i64, input.len);
-    const codes = try a.alloc(u32, input.len);
-    for (input, k, z, v, codes, 0..) |row, *one, *two, *three, *code, i| {
+    for (input, k, z, v, 0..) |row, *one, *two, *three, i| {
         one.* = row.k orelse -7; // what stands there for NULL is nobody's business
         two.* = row.z;
         three.* = row.v;
-        code.* = @intCast(input.len - 1 - i);
         if (row.k != null) valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         if (row.kept) keep[i / 64] |= @as(u64, 1) << @intCast(i % 64);
     }
@@ -88,12 +93,25 @@ fn tileOf(a: std.mem.Allocator, input: []const Row, segment: usize, first: usize
     columns[0] = .{ .valid = valid, .data = .{ .int = k } };
     columns[1] = .{ .data = .{ .double = z } };
     columns[2] = .{ .data = .{ .int = v } };
-    if ((segment % 2 == 0) != turned) {
-        // A dictionary with the rows' values from the last to the first.
-        std.mem.reverse(i64, k);
-        std.mem.reverse(f64, z);
-        columns[0].data = .{ .dictionary = .{ .values = .{ .int = k }, .codes = codes } };
-        columns[1].data = .{ .dictionary = .{ .values = .{ .double = z }, .codes = codes } };
+    if ((segment % 2 == 0) != turned and first < per_segment / 4 * 3) {
+        // A dictionary with the values of all rows of the segment, from the last to the first. Of those that are there
+        // several times a row has any one. It has the same name in every segment.
+        const some_k = try a.alloc(i64, all.len);
+        const some_z = try a.alloc(f64, all.len);
+        for (0..all.len) |i| {
+            some_k[i] = all[all.len - 1 - i].k orelse -7;
+            some_z[i] = all[all.len - 1 - i].z;
+        }
+        const codes = try a.alloc(u32, input.len);
+        for (codes, input, first..) |*code, row, at| {
+            code.* = @intCast(all.len - 1 - at);
+            const before = at -| 9;
+            for (all[before..at], before..) |other, i| if (std.meta.eql(other.k, row.k) and other.z == row.z) {
+                code.* = @intCast(all.len - 1 - i);
+            };
+        }
+        columns[0].data = .{ .dictionary = .{ .values = .{ .int = some_k }, .codes = codes, .id = 5 } };
+        columns[1].data = .{ .dictionary = .{ .values = .{ .double = some_z }, .codes = codes, .id = 6 } };
     }
     return .{ .columns = columns, .len = input.len, .segment = segment, .first = first, .keep = keep };
 }
@@ -107,8 +125,8 @@ fn feed(store: c.RunningStep, workers: usize, input: []const Row, per: usize, tu
         while (first < some.len) : (first += per) {
             var lent: std.heap.ArenaAllocator = .init(t.allocator);
             defer lent.deinit();
-            const its = some[first..@min(some.len, first + per)];
-            _ = try worker.tile(worker.ctx, try tileOf(lent.allocator(), its, segment, first, turned));
+            const end = @min(some.len, first + per);
+            _ = try worker.tile(worker.ctx, try tileOf(lent.allocator(), some, segment, first, end, turned));
         }
         _ = try worker.endSegment(worker.ctx, segment, null);
     }
@@ -162,8 +180,20 @@ fn larger(_: void, a: Of, b: Of) bool {
 
 const Ended = enum { answered, too_many_left, too_few_have };
 
-/// Count, group what is left, and compare the largest with those of all groups.
 fn run(
+    input: []const Row,
+    all: []const Of,
+    wanted: usize,
+    ties: c.GroupPlan.Only.Ties,
+    look: Look,
+    per: usize,
+) !Ended {
+    return runBy(.both, input, all, wanted, ties, look, per);
+}
+
+/// Count, group what is left, and compare the largest with those of all groups.
+fn runBy(
+    by: By,
     input: []const Row,
     all: []const Of,
     wanted: usize,
@@ -176,7 +206,7 @@ fn run(
     const a = arena.allocator();
     const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 0, .least = true };
     const workers = look.workers();
-    const first = try look.start(counting(look, wanted, ties), lease);
+    const first = try look.start(counting(by, look, wanted, ties), lease);
     defer first.deinit(first.ctx);
     const counted = switch (try feed(first, workers, input, per, false)) {
         .sealed => |product| product,
@@ -184,7 +214,7 @@ fn run(
         .streamed => unreachable,
     };
     try t.expect(counted.cells.least >= 2);
-    const second = try group.start(grouping(look, wanted, ties), &.{counted}, lease, workers, evaluator);
+    const second = try group.start(grouping(by, look, wanted, ties), &.{counted}, lease, workers, evaluator);
     defer second.deinit(second.ctx);
     const product = switch (try feed(second, workers, input, per, true)) {
         .sealed => |product| product,
@@ -232,7 +262,7 @@ fn run(
 /// Whether the exact look has to find that few enough groups can be among the largest.
 fn proves(all: []Of, wanted: usize, alone: bool) bool {
     std.mem.sort(Of, all, {}, larger);
-    const least = if (all.len < wanted) 2 else std.math.clamp(all[wanted - 1].count, 2, 255);
+    const least = if (all.len < wanted) 2 else @max(2, written.firstOf(written.stepOf(all[wanted - 1].count)));
     var left: usize = 0;
     for (all) |one| left += @intFromBool(one.count >= least);
     return left <= all.len / 8 and (alone or left >= wanted);
@@ -292,6 +322,56 @@ test "the largest groups are the same whether or not rows were counted by cells 
     for (std.enums.values(Ended)) |one| try t.expect(ended.get(one) > 20);
     try t.expect(more > 0);
     try t.expect(shapes.rowsBy(.group_leaves_out) > 10_000);
+}
+
+test "rows are counted by the codes of the only key as they are by its values" {
+    var prng = std.Random.DefaultPrng.init(29);
+    const random = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ended: std.EnumArray(Ended, usize) = .initFill(0);
+    for (0..40) |round| {
+        const often = random.uintLessThan(usize, 10);
+        const input = try a.alloc(Row, 1 + random.uintLessThan(usize, 3000));
+        for (input) |*row| {
+            const hot = random.uintLessThan(usize, 10) < often;
+            // Some keys have more rows than others by far, and there is one among them for which nothing stands.
+            const k = if (hot)
+                random.intRangeLessThan(i64, 0, 1 + random.intRangeLessThan(i64, 0, 9))
+            else
+                random.intRangeLessThan(i64, 9, 1 << 40);
+            row.* = .{
+                .k = if (hot and k == 3) null else k,
+                .z = if (@mod(k, 2) == 0) 1.5 else std.math.inf(f64),
+                .v = random.intRangeAtMost(i64, -1000, 1000),
+                .kept = random.uintLessThan(u8, 8) > 0,
+            };
+        }
+        const all = try allOf(a, input);
+        for ([_]Look{ .{ .fixed = .of(input.len) }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
+            for ([_]usize{ 1, 7, 11 }) |wanted| for ([_]bool{ false, true }) |alone| for ([_]usize{ 40, 250 }) |per| {
+                errdefer std.debug.print("round {d}: {d} rows, {any}, {d} wanted, alone {}\n", .{
+                    round, input.len, look, wanted, alone,
+                });
+                shapes.forget();
+                const how = try runBy(.first, input, all, wanted, if (alone) .by_position else .open, look, per);
+                if (look == .fixed) continue;
+                try t.expectEqual(proves(try a.dupe(Of, all), wanted, alone), how == .answered);
+                ended.getPtr(how).* += 1;
+                // By values are only the last rows of a segment that has a dictionary, and all rows of every other one.
+                const by_code = shapes.rowsBy(.cells_by_code);
+                try t.expect(by_code > 0 and shapes.rowsBy(.cells_written) + by_code == rowsKept(input));
+            };
+        }
+    }
+    try t.expect(ended.get(.answered) > 20 and ended.get(.too_many_left) > 20);
+}
+
+fn rowsKept(input: []const Row) usize {
+    var n: usize = 0;
+    for (input) |row| n += @intFromBool(row.kept);
+    return n;
 }
 
 /// Key `k` stands `n` times.
@@ -384,13 +464,13 @@ test "a full cell stays, and says nothing of how many rows are left" {
     try t.expectEqual(.too_many_left, try run(input.items, three, 1, .open, .{ .fixed = .{ .log2 = 6, .log2_width = 1 } }, 250));
 }
 
-fn countAndGroup(a: std.mem.Allocator, input: []const Row, look: Look) !void {
+fn countAndGroup(a: std.mem.Allocator, by: By, input: []const Row, look: Look) !void {
     const lease: c.Lease = .{ .allocator = a, .bytes = 0, .least = true };
     const workers = look.workers();
-    const first = try look.start(counting(look, 1, .open), lease);
+    const first = try look.start(counting(by, look, 1, .open), lease);
     defer first.deinit(first.ctx);
     const counted = (try feed(first, workers, input, 100, false)).sealed;
-    const second = try group.start(grouping(look, 1, .open), &.{counted}, lease, workers, evaluator);
+    const second = try group.start(grouping(by, look, 1, .open), &.{counted}, lease, workers, evaluator);
     defer second.deinit(second.ctx);
     try t.expectEqual(.sealed, std.meta.activeTag(try feed(second, workers, input, 100, true)));
 }
@@ -401,6 +481,6 @@ test "running out of memory while rows are counted by cells, or after, loses not
     var input: std.ArrayList(Row) = .empty;
     try repeated(arena.allocator(), &input, 1, 20);
     for (0..300) |i| try repeated(arena.allocator(), &input, @intCast(100 + i), 1);
-    for ([_]Look{ .{ .fixed = .{ .log2 = 12, .log2_width = 1 } }, .{ .written = 2 } }) |look|
-        try t.checkAllAllocationFailures(t.allocator, countAndGroup, .{ input.items, look });
+    for ([_]Look{ .{ .fixed = .{ .log2 = 12, .log2_width = 1 } }, .{ .written = 2 } }) |look| for ([_]By{ .both, .first }) |by|
+        try t.checkAllAllocationFailures(t.allocator, countAndGroup, .{ by, input.items, look });
 }

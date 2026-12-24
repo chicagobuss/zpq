@@ -399,6 +399,7 @@ pub const Path = enum {
     group_of_values,
     group_leaves_out,
     cells_written,
+    cells_by_code,
     distinct_shared,
     distinct_marked,
     limit_passes_on,

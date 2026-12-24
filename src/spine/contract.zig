@@ -753,7 +753,7 @@ pub const GroupPlan = struct {
     /// rows says which can't be among them. It has to be the same rows, so the sources must be pinned, and nothing may
     /// be able to fail for a group that isn't made.
     pub const Only = struct {
-        /// By the hash of all of `GroupPlan.keys`.
+        /// By the hash of `GroupPlan.enough.keys`, or of all keys if there is no such thing.
         cells: Sealed(Cells),
         /// Which of `GroupPlan.totals` counts all rows of a group.
         total: u32,
@@ -878,8 +878,9 @@ pub const CellsPlan = struct {
     pub const How = enum {
         /// One worker counts in cells that several keys may share. For attempts with fixed sizes.
         in_cells,
-        /// All workers write down the hash of each row's key, and then count how often each comes, up to 255 times. Two
-        /// keys whose hashes share the first 56 bits are counted as one, so a key never gets fewer rows than it has.
+        /// All workers write down the hash of each row's key, or of each code with its number of rows, and then count how
+        /// often each comes, up to 65,535 times. Two keys whose hashes share the first 48 bits are counted as one, so a
+        /// key never gets fewer rows than it has.
         written,
     };
 };

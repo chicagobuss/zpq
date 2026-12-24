@@ -2916,25 +2916,43 @@ test "plan: rows are counted before they are grouped only where nobody can tell"
 
 test "plan: rows are written down only if there can be room for all of them" {
     const huge = comptime huge: {
-        var source = keyed("huge", 1, &.{.{ "k", .int64, null }});
+        var source = keyed("huge", 1, &.{ .{ "k", .int64, null }, .{ "v", .int64, null } });
         source.facts.?.rows = 1 << 62;
         break :huge source;
     };
+    // Rows are counted, but there are no row groups, so none of them has a dictionary.
+    const plain = comptime plain: {
+        var source = keyed("plain", 1_500_000, &.{.{ "k", .int64, null }});
+        source.facts.?.segments = null;
+        break :plain source;
+    };
     const Of = struct {
         fn describe_(ctx: ?*anyopaque, a: std.mem.Allocator, name: []const u8) !c.Source {
-            return if (std.mem.eql(u8, name, "huge")) huge else describe(ctx, a, name);
+            for ([_]c.Source{ huge, plain }) |source| if (std.mem.eql(u8, name, source.name)) return source;
+            return describe(ctx, a, name);
         }
     };
     const all = 1_500_000 * @sizeOf(u64);
+    const two = "SELECT o_custkey, o_orderdate, count(*) AS n FROM orders GROUP BY o_custkey, o_orderdate ORDER BY n DESC LIMIT 10";
     for ([_]struct { []const u8, ?usize, bool }{
-        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", null, true },
-        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", all, true },
-        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", all - 1, false },
-        .{ "SELECT k, count(*) AS n FROM (SELECT o_custkey AS k FROM orders) GROUP BY k ORDER BY n DESC LIMIT 10", all - 1, false },
+        // With two keys each row is written down by itself.
+        .{ two, null, true },
+        .{ two, all, true },
+        .{ two, all - 1, false },
+        .{ "SELECT k, d, count(*) AS n FROM (SELECT o_custkey AS k, o_orderdate AS d FROM orders) GROUP BY k, d " ++
+            "ORDER BY n DESC LIMIT 10", all - 1, false },
+        .{ "SELECT k, count(*) AS n FROM plain GROUP BY k ORDER BY n DESC LIMIT 10", all, true },
+        .{ "SELECT k, count(*) AS n FROM plain GROUP BY k ORDER BY n DESC LIMIT 10", all - 1, false },
+        // One key can come in codes, and then once for many rows. So can one that the other keys follow from.
+        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", 1 << 20, true },
+        .{ "SELECT k, count(*) AS n FROM (SELECT o_custkey AS k FROM orders) GROUP BY k ORDER BY n DESC LIMIT 10", 1 << 20, true },
+        .{ "SELECT k, l, count(*) AS n FROM (SELECT o_custkey AS k, o_custkey AS l FROM orders) GROUP BY k, l " ++
+            "ORDER BY n DESC LIMIT 10", 1 << 20, true },
         // Nobody knows how many are left of these.
-        .{ "SELECT o_custkey, count(*) AS n FROM orders WHERE o_orderkey > 9 GROUP BY o_custkey ORDER BY n DESC LIMIT 10", 1 << 20, true },
+        .{ "SELECT o_custkey, o_orderdate, count(*) AS n FROM orders WHERE o_orderkey > 9 GROUP BY o_custkey, o_orderdate " ++
+            "ORDER BY n DESC LIMIT 10", 1 << 20, true },
         // More bytes than there are addresses.
-        .{ "SELECT k, count(*) AS n FROM huge GROUP BY k ORDER BY n DESC LIMIT 10", 1 << 30, false },
+        .{ "SELECT k, v, count(*) AS n FROM huge GROUP BY k, v ORDER BY n DESC LIMIT 10", 1 << 30, false },
     }) |case| {
         const sql, const memory, const writes = case;
         errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });

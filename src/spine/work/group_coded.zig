@@ -149,9 +149,7 @@ pub const Codes = struct {
             const dictionary = known.codes.dictionary;
             known.again = if (known.dictionary) |last| last.segment == input.segment and last.id == dictionary.id else false;
             if (known.again) continue;
-            const n = 1 + switch (dictionary.values) {
-                inline else => |values| values.len,
-            };
+            const n = 1 + known.codes.len();
             const worth = if (dictionary.id == null) @max(input.len, rows.block) else codes.most;
             const counts = codes.only_counts and by.len == 1;
             if (n > @min(if (codes.together or counts) codes.most / 3 else codes.most, worth)) return false;
@@ -217,7 +215,7 @@ pub const Codes = struct {
         while (rows.nextBlock(input, &from, &lanes_buffer)) |lanes| {
             const only = &codes.known[0];
             const left = if (by.len == 1)
-                count(only.by_code, only.counts, placesOf(only, lanes, &buffer), lanes, others)
+                count(only.by_code, only.counts, only.codes.places(lanes, &buffer), lanes, others)
             else if (try codes.placesInGrid(own, by, input, lanes, &buffer)) |places|
                 count(codes.grid, codes.grid_counts, places, lanes, others)
             else left: {
@@ -235,15 +233,9 @@ pub const Codes = struct {
 
     /// Count each place whose group is known. The lanes of the rest go to `others`. Returns how many those are.
     fn count(known: []const u32, counts: anytype, places: []const u32, lanes: rows.Lanes, others: []u64) usize {
-        var first = false;
-        for (places) |place| {
-            const n = counts[place];
-            first = first or n == 0;
-            counts[place] = n + 1;
-        }
-        // A group that isn't known has no count to begin with, so it is among these.
+        // A group that isn't known has no count to begin with, so it is among those that had none.
         var left: usize = 0;
-        if (first) for (places, lanes.each) |place, lane| if (known[place] == 0) {
+        if (countRows(counts, places)) for (places, lanes.each) |place, lane| if (known[place] == 0) {
             counts[place] -= 1;
             others[lane >> 6] |= @as(u64, 1) << @truncate(lane);
             left += 1;
@@ -271,7 +263,7 @@ pub const Codes = struct {
         var from: usize = 0;
         while (from < lanes.each.len) : (from += rows.block) {
             const some = lanes.each[from..@min(lanes.each.len, from + rows.block)];
-            const places = placesOf(known, .of(some), &buffer);
+            const places = known.codes.places(.of(some), &buffer);
             for (places, out[from..][0..some.len]) |place, *hash| hash.* = known.hashes[place];
         }
     }
@@ -290,8 +282,7 @@ pub const Codes = struct {
         var buffer: [rows.block]u32 = undefined;
         if (by.len == 1) {
             const known = &codes.known[0];
-            const places = placesOf(known, lanes, &buffer);
-            codes.asked +|= try lookUp(known.by_code, places, part, keys, by, input, lanes, groups);
+            codes.asked +|= try lookUp(known.by_code, known.codes.places(lanes, &buffer), part, keys, by, input, lanes, groups);
             return true;
         }
         const places = try codes.placesInGrid(part, by, input, lanes, &buffer) orelse return false;
@@ -350,7 +341,7 @@ pub const Codes = struct {
         var numbers: [most_keys][rows.block]u32 = undefined;
         var fits = true;
         for (codes.numbers, codes.known[0..by.len], numbers[0..by.len], 0..) |*number, *known, *into, i| {
-            const of_code = placesOf(known, lanes, buffer);
+            const of_code = known.codes.places(lanes, buffer);
             const theirs = into[0..lanes.each.len];
             const its = by[i..][0..1];
             _ = try lookUp(known.by_code, of_code, &number.values, its, its, input, lanes, theirs);
@@ -438,20 +429,18 @@ pub const Codes = struct {
         own.dropSlots();
         return true;
     }
-
-    /// Each row's code, and the place after the last one for NULL.
-    fn placesOf(known: *const Known, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
-        switch (known.codes.block(lanes)) {
-            .all => |all| return all.each,
-            .some => |some| {
-                const none: u32 = @intCast(known.by_code.len - 1);
-                const places = buffer[0..lanes.each.len];
-                for (places, 0..) |*place, i| place.* = some.at(i) orelse none;
-                return places;
-            },
-        }
-    }
 };
+
+/// Count one row more at each of these places. Whether one of them had none so far.
+pub fn countRows(counts: anytype, places: []const u32) bool {
+    var first = false;
+    for (places) |place| {
+        const n = counts[place];
+        first = first or n == 0;
+        counts[place] = n + 1;
+    }
+    return first;
+}
 
 /// The number that `known` has for each row's place. Where it has none yet, the first row there is looked up in `part`.
 /// Returns how many those are.

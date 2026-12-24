@@ -143,7 +143,8 @@ pub fn reached(path: shapes.Path) Reached {
             .workers = 8,
             .memory = 24 << 20,
         } },
-        // Each worker's own groups fill its part of the memory after some thousands.
+        // Each worker's own groups fill its part of the memory after some thousands. The fewer workers have begun when
+        // most rows are through, the fewer wait, so this has some tries.
         .group_begins_lists, .group_waits => .{ .by = .{
             .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
                 "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
@@ -153,6 +154,7 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 3000,
             .workers = 8,
+            .tries = 10,
             .memory = 32 << 20,
         } },
         // There is more memory for groups than for rows that wait.
@@ -206,6 +208,19 @@ pub fn reached(path: shapes.Path) Reached {
             .answer =
             \\{"t":1000000000,"n":5}
             \\{"t":1000000003,"n":5}
+            ,
+            .rows = 7500,
+            .workers = 8,
+            .memory = 3 << 19,
+        } },
+        // The same for a key that comes as codes. Three of its values are there twice.
+        .cells_by_code => .{ .by = .{
+            .sql = "SELECT s, count(*) AS n FROM " ++ F ++ "census_dictionary_review.parquet' GROUP BY s ORDER BY n DESC LIMIT 4",
+            .answer =
+            \\{"s":"key-000054928607921","n":2}
+            \\{"s":"key-000614365596921","n":2}
+            \\{"s":"key-000010336399511","n":2}
+            \\{"s":"key-000368403641522","n":1}
             ,
             .rows = 7500,
             .workers = 8,
@@ -611,4 +626,45 @@ test "every fast loop is one that some query gets to, and the answer is right" {
         }
     }
     try t.expect(!failed);
+}
+
+test "the only key is counted by its codes, whatever it is, and both reads ask for them" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const twice = "census_dictionary_review.parquet"; // three of its keys have two rows
+    for ([_]struct { key: []const u8, file: []const u8, rows: u64, answer: []const u8 }{
+        .{ .key = "s", .file = twice, .rows = 8000, .answer =
+        \\{"s":"key-000054928607921","n":2}
+        \\{"s":"key-000614365596921","n":2}
+        },
+        .{ .key = "u", .file = twice, .rows = 8000, .answer =
+        \\{"u":54928607921,"n":2}
+        \\{"u":614365596921,"n":2}
+        },
+        .{ .key = "id", .file = "sql_hll_ms.parquet", .rows = 8193, .answer =
+        \\{"id":0,"n":1}
+        \\{"id":1,"n":1}
+        },
+    }) |case| {
+        errdefer std.debug.print("by {s}\n", .{case.key});
+        const form = "SELECT {0s}, count(*) AS n FROM " ++ F ++ "{1s}' GROUP BY {0s} ORDER BY n DESC LIMIT 2";
+        const sql = try std.fmt.allocPrint(a, form, .{ case.key, case.file });
+        const settings: Settings = .{ .workers = 8, .memory = 3 << 19, .all_workers = true };
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, settings, null, null);
+        defer q.deinit();
+        var counted: usize = 0;
+        for (q.plan.attempts) |attempt| {
+            for (attempt.steps) |step| {
+                if (step.op == .cells) break;
+            } else continue;
+            counted += 1;
+            for (attempt.steps) |step| if (step.op == .read) try t.expectEqual(.codes, step.op.read.mode);
+        }
+        try t.expectEqual(3, counted); // written by all workers, in cells, and written by one
+        shapes.forget();
+        try t.expectEqualStrings(case.answer, try lines(a, sql, settings));
+        try t.expectEqual(case.rows, shapes.rowsBy(.cells_by_code));
+    }
 }

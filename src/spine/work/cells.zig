@@ -11,8 +11,10 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const rows = @import("rows.zig");
+const Codes = @import("block.zig").Codes;
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
+const PerEntry = @import("../per_entry.zig").PerEntry;
 const mark = @import("../shapes.zig").mark;
 
 /// The most memory that the cells take, in bits. That is as much as some two million groups do.
@@ -236,41 +238,128 @@ pub const Hasher = struct {
     }
 };
 
-/// Those rows of a tile whose key can have as many as `cells.least`, and the first `more` of the others: a bit for each
-/// lane, or null if there is none. Of `more` it takes what it has given.
-pub fn heavy(
-    cells: c.Cells,
-    a: std.mem.Allocator,
-    hasher: *Hasher,
-    keys: []const c.Column,
-    input: c.Tile,
-    more: *usize,
-) !?[]const u64 {
-    const keep = try a.alloc(u64, (input.len + 63) / 64);
-    @memset(keep, 0);
-    var others = more.*;
-    defer more.* = others;
-    var left: usize = 0;
-    var all: usize = 0;
-    var from: usize = 0;
-    var lane_room: [rows.block]u32 = undefined;
-    while (rows.nextBlock(input, &from, &lane_room)) |lanes| {
-        var room: [rows.block]u64 = undefined;
-        const its = room[0..lanes.each.len];
-        try hasher.of(keys, input, lanes, its);
-        for (its, lanes.each) |hash, lane| {
-            const cell = cellOf(hash, cells.heavy.len * 64);
-            const can = cells.heavy[@intCast(cell >> 6)] >> @truncate(cell) & 1;
-            const stays = can | @intFromBool(others > 0);
-            others -= @intCast(stays - can);
-            keep[lane >> 6] |= stays << @truncate(lane);
-            left += @intCast(stays);
+/// What a worker has found out about each entry of the dictionary that the only key has now. Zero as long as no row has
+/// asked for it.
+pub fn ByCode(comptime T: type) type {
+    return struct {
+        const Self = @This();
+        a: std.mem.Allocator,
+        known: PerEntry(T) = .{},
+
+        pub fn deinit(b: *Self) void {
+            b.known.deinit(b.a);
         }
-        all += its.len;
-    }
-    mark(.group_leaves_out, all - left);
-    return if (left == 0) null else keep;
+
+        /// Whether the last tile had this dictionary too.
+        pub fn has(b: *const Self, codes: Codes, segment: u64) bool {
+            const last = b.known.whose orelse return false;
+            return last.segment == segment and last.id == codes.dictionary.id.?;
+        }
+
+        /// Get ready for a tile with this dictionary, which may be that of the last one.
+        pub fn begin(b: *Self, codes: Codes, segment: u64) !void {
+            const how = try b.known.start(b.a, segment, codes.dictionary, std.math.maxInt(usize), 0);
+            std.debug.assert(how != .too_many);
+        }
+
+        /// Find out what isn't known yet of the values that some rows have. `as.of` makes it from a key's hash.
+        pub fn learn(b: *Self, key: c.Column, places: []const u32, lanes: rows.Lanes, as: anytype) void {
+            var new_places: [rows.block]u32 = undefined;
+            var new_lanes: [rows.block]u32 = undefined;
+            var n: usize = 0;
+            for (places, lanes.each) |place, lane| if (b.known.of[place] == 0) {
+                new_places[n] = place;
+                new_lanes[n] = lane;
+                n += 1;
+            };
+            if (n == 0) return;
+            var hashes: [rows.block]u64 = undefined;
+            rows.hashNext(true, key, .of(new_lanes[0..n]), hashes[0..n]);
+            for (new_places[0..n], hashes[0..n]) |place, hash| b.known.of[place] = as.of(hash);
+        }
+    };
 }
+
+/// The codes of the only key. Null if there are more keys or it doesn't come as codes, or if they have no name: what is
+/// known of a dictionary that only one tile has is of no use to the next.
+pub fn codesOf(keys: []const c.Column) ?Codes {
+    if (keys.len != 1) return null;
+    const codes = Codes.of(keys[0]) orelse return null;
+    return if (codes.dictionary.id == null) null else codes;
+}
+
+/// Which rows one worker goes on with, once it is known which keys can have as many rows as `cells.least`.
+pub const Sieve = struct {
+    cells: c.Cells,
+    /// So many of the other rows stay too, the first ones.
+    more: usize,
+    hasher: Hasher,
+    /// One if the value can't have as many rows, and two if it can.
+    can: ByCode(u8),
+
+    pub fn init(a: std.mem.Allocator, cells: c.Cells, keys: usize, more: usize) !Sieve {
+        return .{ .cells = cells, .more = more, .hasher = try .init(a, keys), .can = .{ .a = a } };
+    }
+
+    pub fn deinit(s: *Sieve) void {
+        s.hasher.deinit();
+        s.can.deinit();
+    }
+
+    /// One bit: whether a key with this hash can have enough rows.
+    inline fn canHave(s: *const Sieve, hash: u64) u64 {
+        const cell = cellOf(hash, s.cells.heavy.len * 64);
+        return s.cells.heavy[@intCast(cell >> 6)] >> @truncate(cell) & 1;
+    }
+
+    pub fn of(s: *const Sieve, hash: u64) u8 {
+        return @intCast(1 + s.canHave(hash));
+    }
+
+    /// A bit for each lane of a tile, or null if no row stays.
+    pub fn keep(s: *Sieve, a: std.mem.Allocator, keys: []const c.Column, input: c.Tile) !?[]const u64 {
+        const bits = try a.alloc(u64, (input.len + 63) / 64);
+        @memset(bits, 0);
+        const by_code = codesOf(keys);
+        if (by_code) |codes| try s.can.begin(codes, input.segment);
+        var left: usize = 0;
+        var all: usize = 0;
+        var from: usize = 0;
+        var lane_room: [rows.block]u32 = undefined;
+        while (rows.nextBlock(input, &from, &lane_room)) |lanes| {
+            var can_room: [rows.block]u8 = undefined;
+            const can = can_room[0..lanes.each.len];
+            if (by_code) |codes| {
+                var buffer: [rows.block]u32 = undefined;
+                const places = codes.places(lanes, &buffer);
+                var known: u8 = 1;
+                for (can, places) |*to, place| {
+                    to.* = s.can.known.of[place];
+                    known = @min(known, to.*);
+                }
+                if (known == 0) {
+                    s.can.learn(keys[0], places, lanes, s);
+                    for (can, places) |*to, place| to.* = s.can.known.of[place];
+                }
+            } else {
+                var room: [rows.block]u64 = undefined;
+                const hashes = room[0..lanes.each.len];
+                try s.hasher.of(keys, input, lanes, hashes);
+                for (can, hashes) |*to, hash| to.* = s.of(hash);
+            }
+            for (can, lanes.each) |known, lane| {
+                const has = known - 1;
+                const stays = has | @intFromBool(s.more > 0);
+                s.more -= stays - has;
+                bits[lane >> 6] |= @as(u64, stays) << @truncate(lane);
+                left += stays;
+            }
+            all += can.len;
+        }
+        mark(.group_leaves_out, all - left);
+        return if (left == 0) null else bits;
+    }
+};
 
 test "the smallest number that leaves few enough cells" {
     const t = std.testing;

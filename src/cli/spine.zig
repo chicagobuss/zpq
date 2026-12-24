@@ -238,7 +238,7 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
         try w.print("\"{s}\"", .{@tagName(ran.codec orelse .SNAPPY)});
     try writeCsvTypes(w, q);
     try w.print(
-        ",\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0",
+        ",\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d}}},\"max_memory\":{d}",
         .{ s.bloom_pruned, s.dict_pruned, memory },
     );
     if (ran.copied.copied > 0) try writeByteCopy(w, ran.copied.copied, ran.copied.kernel, ran.copied.pad);

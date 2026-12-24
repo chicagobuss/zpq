@@ -2,8 +2,8 @@
 
 `libzpq` runs zpq queries in-process. It takes the zpq Lambda's JSON request and returns the Lambda's JSON response.
 A long-lived process, such as a service, a notebook or a benchmark harness, keeps one context open, so S3 connections
-and parquet footers stay warm between queries and no process starts per query. Its answers are the CLI's and the
-Lambda's, byte for byte (see Tests).
+and parquet footers stay warm between queries and no process starts per query. Its answers are the CLI's, byte for byte
+(see Tests). `zpq-lambda` still runs the engine of zpq 0.6, so the last digit of a DOUBLE sum or average can differ there.
 
 ## Quick start
 

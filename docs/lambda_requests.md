@@ -1,7 +1,8 @@
 # Lambda request format
 
 `zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
-the CLI flags of the same name.
+the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests. `zpq-lambda` still runs the engine of
+zpq 0.6, and libzpq and the CLI the new one. Where that makes a difference, it says so below.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -82,7 +83,7 @@ parsing. The answer is the aggregate response plus:
 
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
-Every field below is always there, but not all of them are measured. Those that aren't are 0 (`false` for the two
+Every field below is always there, but libzpq doesn't measure all of them. Those it doesn't are 0 (`false` for the two
 `_stopped`): all of `wall_ms`, for which `total_ms` stands in, `cols_stat_pruned`, and in `membership` everything but
 `bloom_pruned` and `dict_pruned`.
 

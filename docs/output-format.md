@@ -45,29 +45,19 @@ A query that fails part-way can leave a partial answer on stdout, and exits non-
 ## Validation and skipped data
 
 zpq validates every byte that can affect the answer; corruption confined to data proven irrelevant
-(unprojected columns, columns a COUNT pass does not read, items an exact admit/sketch bound excludes)
-may go undetected. This is a query contract, not a whole-file integrity check, and is subject to the
-existing statistics trust boundary below.
+(columns the query doesn't name, row groups that statistics rule out, rows behind a LIMIT) may go
+undetected. This is a query contract, not a whole-file integrity check, and is subject to the statistics trust boundary
+below.
 
-Filtered scans decode a payload column (one the filter and the group keys do not read) after the filter, and
-pass by its header any data page of an optional flat payload column with no surviving row:
-a payload page whose rows the filter rejects is not decoded, so its corruption is not reported.
-Which pages those are depends only on the input and the query (the decoded, validated filter columns and the
-payload page headers, which are read and checked like any other), never on worker count, memory budget,
-decode path or hardware sizing. Every payload page that is decoded follows the canonical error order below.
-
-Sketch/census counts, fingerprints, first-appearance prefixes and admit certificates use keys and predicates
-that have actually been decoded and passed normal decoder validation. Skipped aggregate arguments do not
-supply these proofs. Collisions only widen admission; an uncertified bound falls back to the exact scan.
-Footer sizes and NDV estimates may choose a plan or size storage; they do not certify a sketch/census exclusion.
-Sketch, census and first-key multipass plans reject every gated input, including both streams and gated
-local readers with a mapping. They cannot rerun a source whose bytes have been returned to its producer.
+Columns that a filter doesn't look at are read after it, and only as far as rows are left. A page whose rows the filter
+rejects need not be decoded, so its corruption is not reported. The pages that are decoded follow the canonical error
+order below.
 
 Separately, zpq prunes on footer/page statistics that pass corroboration: compatible type/order, counts,
 bounds and consistency checks, plus the [known writer-version policy](writer-statistics.md). Corroboration does not compare those claims with all decoded values.
 Internally consistent but false statistics can therefore produce a different answer from a full scan.
 `--trust-stats` accepts additional plausible claims and statistics-as-answer; `--scan-all` ignores statistics.
-It still projects columns and may use exact decoded sketch/census proofs, so it is not whole-file validation.
+It still reads only the columns that the query names, so it is not whole-file validation.
 
 The fixture `ci/fixtures/parquet/false_bounds.parquet` pins this boundary. Its decoded rows have
 `x = [100000,100001,100002]` and `v = [10,20,30]`, while the footer claims `x` is between 200000 and 200002.
@@ -209,9 +199,8 @@ instead, where `code` is the error's name and `message` the sentence the CLI wou
 $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --summary=json
 {"type":"summary","ok":true,"rows":1,"output":null,"rows_in":3,"rows_scanned":3,"rows_matched":2,"bytes_in":1664,
 "bytes_out":8,"files_in":1,"row_groups_in":2,"row_groups_pruned":0,"row_groups_full_match":1,"cols_stat_pruned":0,
-"codec":null,"membership":{...},"paths":[],"max_memory":30064771072,"funded_workers":0,"total_ms":0,"total_us":461,
-"output_us":14,"wall_ms":{"open":0,"parse":0,"scan":0,"footer":0},"worker_ms":{"decode":0,"filter":0,"fold":0,"encode":0,
-"sink":0}}
+"codec":null,"membership":{"bloom_pruned":0,"dict_pruned":0},"max_memory":30064771072,"total_ms":0,"total_us":461,
+"output_us":14,"worker_ms":{"decode":0,"filter":0,"fold":0,"encode":0,"sink":0}}
 ```
 
 (one line; wrapped here.)
@@ -228,76 +217,33 @@ $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --sum
 `rows_matched <= rows_scanned <= rows_in` always holds. A row output under a LIMIT stops reading once the limit is met,
 so its `rows_scanned` and `rows_matched` count only what was read. The counts are the same at every `-j`, except for
 a LIMIT top-N, whose workers may each read a row group before a cut passes over the rest.
-`row_groups_pruned` counts row groups that statistics, a dictionary, or a join's keys ruled out; a group the query never reached, because a LIMIT or a top-N cut stopped the read, is not counted as pruned.
-
-### Paths
-
-`paths` names the fast paths the query's scan took, as a list in a fixed order: `hash_group_by` (keys hashed per row),
-`coded_group_by` (grouped by dictionary codes), `entry_keys` (a key expression evaluated once per dictionary entry), `entry_args`
-(an aggregate argument over one column evaluated once per dictionary entry), `split_sum`
-(`sum(a ± b)` of two integer columns folded as two sums),
-`dense_fold`, `owner_groups` (keys completed in owner partitions), `ordered_parts` (an ordered GROUP BY merged in hash
-parts), `census_distinct` (hash-class census pruning for `COUNT(DISTINCT)`), `census_distinct_handoff` (census trial
-handed off to the pair owner), `piped_groups` (a subquery's groups folded straight into the aggregate that reads
-them), `gated_codes` (a filtered payload column read as codes), `dict_filter` (a predicate evaluated once per
-dictionary entry), and `float_plan_program`, `exact_plan_program` and `exact_tiles_program` (a computed DOUBLE,
-checked INT32/INT64, or DECIMAL argument planned from the query's program rather than flattened from its tree; the exact tiles name a tile that
-folded). A scan path appears when any row group took it. Ordered row output also records the route that
-produced its answer: `row_gather` for parallel ranking and gather, `row_heap` for the serial bounded heap,
-`row_full` for an unbounded serial ordering, or `row_heap_fallback` when gather declines its memory reservation.
-The normalized worker-run path records `row_run` when it orders at least two rows, `row_run_trivial` when fewer
-survive, `row_run_fallback` when its reservation or sort declines and the serial path answers, and
-`row_run_unsupported` when a forced query's shape uses the existing path.
-When `row_run` answers, `row_run_heap`, `row_run_select` or `row_run_full` identifies its workers' storage mode.
-`ZPQ_ROWS_RUN=1` forces the worker-run path and `ZPQ_ROWS_RUN=0` keeps every query on the route the default picks.
-With neither set, the executor runs it automatically on at least two funded workers for `ORDER BY ... LIMIT` with keep
-(OFFSET + LIMIT) at least 65,537 (with no upper ceiling; sorted or pruned inputs require at least twice the keep,
-while unsorted inputs admit continuously) and for unlimited plain-row `ORDER BY` at 10,000 or more rows across at least
-two row groups (`row_run_full`). It never replaces `row_gather`, which a keep through 65,536 takes. `row_run_recovered` marks a sort the serial
-heap was refused memory for, which the worker-run path answered under the identical `--max-memory`: it says that this
-answer was recovered, and promises nothing about which other budgets answer.
-When adaptive or forced direct grouping runs, `direct_hash_fold` (and `direct_hash_fold_f64` for deterministic
-compensated DOUBLE `SUM`/`AVG`) appears after earlier paths in declaration order. Every grouped, scalar and window `DOUBLE`/`FLOAT` `SUM` and `AVG` route uses Neumaier
-compensated binary64 summation. Grouped DOUBLE SUM and AVG are the same at every `-j`. Their last digits can differ with
-the memory setting or the execution route, which add in different orders; where large values nearly cancel, more than
-the last digits can differ. A `SUM` of only `-0.0` values returns `-0.0` consistently across zpq routes. The list is
-empty when no registered path serves a query. Names are registered in `src/core/path_registry.zig`; `--explain` lists
-paths a plan commits to before it reads a row group.
+`row_groups_pruned` counts row groups that statistics, a Bloom filter, a dictionary, or a join's keys ruled out; a group the query never
+reached, because a LIMIT or a top-N cut stopped the read, is not counted as pruned. `membership` says how
+many of them a Bloom filter or a dictionary ruled out. `cols_stat_pruned` is always 0, and only there for programs that read it.
 
 ### Budget
 
 | Field | Counts |
 |---|---|
 | `max_memory` | the effective memory budget the query ran with, in bytes: `--max-memory`, or the memory the host had available, less what a profile and an Arrow stream reserve from it. `--explain` prints the same number as its own `max_memory` |
-| `funded_workers` | the workers a record owner (`owner_groups`) ran on: at most `-j`, and fewer where the budget funds fewer. 0 when no record owner ran |
 
-`--explain`'s `record_path` carries the same `funded_workers` for the plan it shows (0 for owners that do not report
-it; `shared_string_table` reports the setup-funded worker count and sets `reservation_is_estimate: true` because its setup
-quote estimates startup credit before adaptive table growth). When adaptive `direct_hash_fold` evaluates a query in
-`--explain`, `direct_hash_fold` reports `admitted`, `reason`, `peak_bytes_estimate` (its estimated live peak), and
-`workers`. A query whose budget funds fewer workers than `-j` runs on those, more slowly, rather than refusing a budget that
-one worker's run fits.
-
-### Byte copy
-
-A write that copied input bytes as they are (a plain copy, or row groups a filter's statistics prove fully matching)
-adds `byte_copy`; other answers have no such field.
-
-| Field | Counts |
-|---|---|
-| `bytes` | input bytes copied verbatim |
-| `kernel_bytes` | of those, the bytes `copy_file_range` took, which it does only where the filesystem shares blocks: shared with the input, but for a run's unaligned head and tail, copied in the kernel |
-| `written_bytes` | `bytes - kernel_bytes`: read and written, as on a filesystem that does not share blocks, a pipe or S3 |
-| `pad_bytes` | zero bytes placed before copied runs to keep them at their input offset modulo 4 KiB |
-| `path` | `range_copy` (every byte by the kernel), `write` (none) or `mixed` |
+A query whose memory runs out starts over with one worker and the smallest pieces rather than refusing a limit that one
+worker's run fits. `--explain` lists both attempts, and the most workers that each phase may have.
 
 ### UPDATE
 
 An UPDATE's summary has `"statement":"update"` and its own fields: `output` (the file written, null when no value
 changed and nothing was), `rows_in`, `row_groups_pruned` (by the WHERE's statistics), `rows_matched`,
 `values_changed` (matched rows whose value differed, over every SET column), `pages_rewritten`, `bytes_out`, then
-`byte_copy` as above, its `pad_bytes` the zero bytes of the rewritten pages' header pads, and `total_ms` /
-`total_us`.
+`byte_copy`, and `total_ms` / `total_us`. `byte_copy` says how the input's bytes got into the file:
+
+| Field | Counts |
+|---|---|
+| `bytes` | input bytes copied verbatim |
+| `kernel_bytes` | of those, the bytes `copy_file_range` took, which it does only where the filesystem shares blocks: shared with the input, but for a run's unaligned head and tail, copied in the kernel |
+| `written_bytes` | `bytes - kernel_bytes`: read and written, as on a filesystem that does not share blocks, a pipe or S3 |
+| `pad_bytes` | zero bytes in the headers of the rewritten pages |
+| `path` | `range_copy` (every byte by the kernel), `write` (none) or `mixed` |
 
 ### Time
 
@@ -307,14 +253,6 @@ Every field is whole milliseconds (`_ms`, rounded down) or microseconds (`_us`).
 - `output_us`: wall-clock time from the first output encoding or write through flushing and publication of the
   answer. Includes waits between output writes while scanning continues; never exceeds `total_us`. Worker encode
   and sink times remain in `worker_ms` and may exceed wall-clock time when summed across workers.
-- `wall_ms`: wall-clock phases.
-  - `open` opens the inputs and reads their footers.
-  - `parse` parses the footers and the query.
-  - `scan` covers reading the row groups (decode, filter, aggregate or encode), from the first to the last.
-  - `footer` writes the output file's Bloom filters and footer (for an aggregate, its whole answer file).
-
-  The phases run one after another, except that S3 data reads continue during `scan`. Their sum is at most
-  `total_ms`; the rest is planning, the merge of the workers' results, and printing.
 - `worker_ms`: each worker's time in each step of the scan, **summed over all workers**.
   - `decode` decompresses and decodes pages.
   - `filter` evaluates the filter.
@@ -323,8 +261,7 @@ Every field is whole milliseconds (`_ms`, rounded down) or microseconds (`_us`).
   - `sink` writes the encoded bytes.
 
   One worker's steps do not overlap one another, but the workers run at once. With N workers, a step's sum can reach
-  N times `wall_ms.scan`, and the steps' total divided by `wall_ms.scan` is roughly the parallelism the scan achieved.
-  A large `worker_ms.decode` beside a small `wall_ms.scan` is many workers decoding at once, not a slow decode.
+  N times `total_ms`. A `worker_ms.decode` above `total_ms` is many workers decoding at once, not a slow decode.
 
-The Lambda's and libzpq's responses use the same row counters and the same `wall_ms` / `worker_ms` objects; a write's
-`wall_ms` adds `mp_await` and `mp_complete` for its multipart S3 upload.
+libzpq's responses use the same row counters and the same `worker_ms` object. Their other fields are in
+[lambda_requests.md](lambda_requests.md).

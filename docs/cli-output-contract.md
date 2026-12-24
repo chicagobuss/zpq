@@ -42,8 +42,10 @@ zpq query input.parquet --summary=json > rows.ndjson 2> diagnostics.ndjson
 
 A named `-o FILE` defaults to Parquet regardless of its extension and leaves stdout empty. Explicit `--format`
 overrides that default. `-o -` selects stdout and defaults to NDJSON; explicit Parquet also streams to stdout without
-`-o`. Binary stdout refuses a terminal. Limited Parquet row output rejects nested leaves and INT96; unlimited
-passthrough preserves both. A limited Parquet write of FLOAT16 widens to DOUBLE, as filtered writes do.
+`-o`. Binary stdout refuses a terminal. Where whole row groups are copied into a Parquet output
+(`SELECT *` or `--columns` without a filter or a limit), every type stays as it is. Elsewhere INT96 is written as a
+TIMESTAMP in nanoseconds and FLOAT16 as DOUBLE, a struct stays whole, and lists and maps are refused. Arrow IPC takes
+the fields of a struct, but not the struct.
 Parquet and Arrow IPC aggregate output reject integer sums outside int64 (`AggIntTooWide`); text output retains exact i128 sums.
 An S3 `-o` takes Parquet copies and filtered writes only: text formats, Arrow IPC, aggregate writes and limited Parquet writes
 to S3 are unsupported. `--explain` still prints one aggregate plan JSON object without executing or writing an answer,
@@ -59,12 +61,12 @@ input/group order, exact numeric digits and nulls are the same in every format: 
 Successful queries are silent on stderr unless diagnostics were requested. `--summary=json` emits one typed
 `{"type":"summary","ok":true,"rows":N,"output":...}` line after the answer is flushed and a named file is published.
 It counts rows four ways: `rows` in the answer, `rows_in` in the inputs, `rows_scanned` in the row groups read, and
-`rows_matched` kept by the filter. Its times are wall clock (`total_ms`, `output_us`, `wall_ms`) or, in `worker_ms`,
+`rows_matched` kept by the filter. Its times are wall clock (`total_ms`, `output_us`) or, in `worker_ms`,
 summed over the workers, so a `worker_ms.decode` above `total_ms` means several workers decoded at once.
 [docs/output-format.md](output-format.md) defines every field. `total_us` includes formatting, flushing and
 publication and excludes writing the summary. In this mode failures emit a typed `error` line and JSON profile
-summaries a typed `profile` line; text profile summaries are rejected. The libzpq, service and Lambda responses carry
-the same row counters and time objects.
+summaries a typed `profile` line; text profile summaries are rejected. libzpq's responses carry
+the same row counters.
 
 Exit status is 0 for success, 1 for read/decode/write failure, 2 for invalid or unsupported options/queries, and 141
 when a consumer closes stdout. The 2 is for a query refused before it starts to run, whichever of its parts is

@@ -152,11 +152,6 @@ pub const RowGroup = struct {
         return .{ .start = all.start, .len = all.len };
     }
 
-    /// Whether other segments have the rest of its rows.
-    pub fn isPart(g: RowGroup) bool {
-        return g.from > 0 or g.to < g.segment.rows;
-    }
-
     pub fn size(g: RowGroup) usize {
         var n: usize = 0;
         for (g.spans) |span| n +|= span.len;
@@ -484,6 +479,10 @@ pub fn placeIn(
     place.room = .{ .page = page, .all = @max(page, each) +| tile };
     return place;
 }
+
+/// What `placeOf` goes by, for whoever reads something else before the error is said.
+pub const failedAt = consumer.decodeFailure;
+pub const setFailedAt = consumer.setDecodeFailure;
 
 /// This thread begins on another row group.
 pub fn forgetPlace() void {

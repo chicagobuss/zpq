@@ -134,25 +134,34 @@ const File = struct {
     }
 };
 
+/// The least work in a part, so that the small files here are divided.
+const small = 512 << 10;
+
 const Answer = struct {
     text: []const u8,
     failed: ?anyerror = null,
     diag: Diag = .{},
     divided: usize,
+    /// Some columns are read by the positions of the rows that were found.
+    late: bool = false,
     /// How many row groups there are, of these by footer or dictionary left out, by dictionary alone, and all of whose
     /// rows pass. Then how many rows were looked at, and how many passed.
     said: [6]u64 = @splat(0),
 };
 
-fn answer(a: A, sql: []const u8, settings: Settings, whole: bool) !Answer {
+/// `least`: see `split.tested`.
+fn answer(a: A, sql: []const u8, settings: Settings, least: ?u64) !Answer {
     const usual = split.tested;
-    split.tested = if (whole) null else 512 << 10;
+    split.tested = least;
     defer split.tested = usual;
     _ = counts.take(.divided);
     var got: Answer = .{ .text = "", .divided = 0 };
     var q: query.Query = undefined;
     try q.initSource(t.allocator, .{ .sql = sql }, null, settings, null, &got.diag);
     defer q.deinit();
+    for (q.plan.attempts[0].steps) |step| if (step.op == .read) for (step.op.read.cuts) |cut| {
+        if (cut == .keys_of and cut.keys_of.at == .position) got.late = true;
+    };
     var out: std.Io.Writer.Allocating = .init(a);
     var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
     if (q.runInto(t.allocator, sink.sink(), true)) |run| {
@@ -207,11 +216,13 @@ test "spine read: parts of row groups keep count of the row groups, and of their
         .set = .{ .range = .{ .int = .{ .lower = 5000 } } },
         .keep_null = false,
     } };
-    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(2) }, .cuts = &.{cut} };
+    const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(2), .position }, .cuts = &.{cut} };
+    // How many rows come before each row group, wanted or not.
+    const before = [_]i64{ 0, 3000, 5000, 155_000, 155_100, 155_150, 355_150 };
     const src: C.Source = .{ .name = paths[0], .schema = &.{}, .paths = &paths };
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
     const usual = split.tested;
-    split.tested = 512 << 10;
+    split.tested = small;
     defer split.tested = usual;
     // Two workers take turns, so each comes to parts that the other one began, and one worker goes through all.
     for ([_]usize{ 1, 2 }) |workers| {
@@ -232,6 +243,8 @@ test "spine read: parts of row groups keep count of the row groups, and of their
                     const want = firsts[group] + @as(i64, @intCast(seen[group] + i));
                     try t.expectEqual(want, id);
                 }
+                for (tile.columns[2].data.int[0..tile.len], seen[group]..) |at, i|
+                    try t.expectEqual(before[group] + @as(i64, @intCast(i)), at);
                 var room: [64]u8 = undefined;
                 const last = tile.len - 1;
                 const want = try std.fmt.bufPrint(&room, "text {d:0>36}", .{@as(u64, @intCast(ids[last]))});
@@ -244,6 +257,59 @@ test "spine read: parts of row groups keep count of the row groups, and of their
         try t.expectEqual(n, r.groups_before.len);
         try t.expect(n > sizes.len + 2);
         try t.expect(std.sort.isSorted(u64, r.groups_before, {}, std.sort.asc(u64)));
+    }
+    // Whoever asks for a few rows by their positions gets those, and nothing is divided for them.
+    const some = [_]i64{ 5000, 154_999, 155_149, 155_150, 260_001, 355_349 };
+    const ids = [_]i64{ 5000, 154_999, 1149, 200_000, 304_851, 400_199 };
+    const found: C.Cut = .{ .positions = &some };
+    const again: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .position }, .cuts = &.{found} };
+    const r = try read.open(null, lease, src, again, 1, &.{found}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    var got: usize = 0;
+    var n: usize = 0;
+    while (try r.segment(0, n)) : (n += 1) while (try r.nextTile(0, .{})) |came| {
+        if (came != .offer) continue;
+        const tile = came.offer.tile;
+        for (0..tile.len) |i| if (tile.keep.len == 0 or tile.keep[i / 64] >> @intCast(i % 64) & 1 != 0) {
+            try t.expectEqual(some[got], tile.columns[1].data.int[i]);
+            try t.expectEqual(ids[got], tile.columns[0].data.int[i]);
+            got += 1;
+        };
+    };
+    try t.expectEqual(some.len, got);
+    try t.expectEqual(sizes.len, n);
+}
+
+test "spine read: a late column of a divided row group is read from the row that was found" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    // The WHERE leaves out the first row group of either file.
+    try (try File.init(a, 0, &.{ 3000, 150_000 })).write(a, folder.tmp.dir, "a.parquet");
+    try (try File.init(a, 1000, &.{ 100, 150_000 })).write(a, folder.tmp.dir, "b.parquet");
+    for ([_][]const u8{
+        // Rows of both files, then of the second one alone.
+        "SELECT * FROM $ WHERE id >= 3000 ORDER BY id % 1009, id LIMIT 30",
+        "SELECT s, d FROM $ WHERE id > 1200 ORDER BY 0 - id LIMIT 12",
+        "SELECT s FROM $ WHERE id >= 152000 AND k + 1 > 20 ORDER BY k * 2 DESC, id DESC LIMIT 40",
+        "SELECT id, s, d FROM $ WHERE id > 151000 ORDER BY k + 1 NULLS FIRST LIMIT 25",
+    }) |words| {
+        const sql = try folder.with(words, "*.parquet");
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
+        try t.expectEqual(null, want.failed);
+        try t.expectEqual(0, want.divided);
+        for ([_]usize{ 1, 3, 8 }) |workers| {
+            errdefer std.debug.print("{s}, {d} workers\n", .{ words, workers });
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small / 4);
+            try t.expectEqual(null, got.failed);
+            // The first read alone.
+            try t.expect(got.late);
+            try t.expectEqual(1, got.divided);
+            try t.expectEqualStrings(want.text, got.text);
+            try t.expectEqual(want.said, got.said);
+        }
     }
 }
 
@@ -273,12 +339,12 @@ test "spine read: a divided row group gives the same answers" {
         "SELECT id, lag(id) OVER (ORDER BY id) AS l FROM $ WHERE id % 20000 < 2",
     }) |words| {
         const sql = try folder.with(words, "x.parquet");
-        const want = try answer(a, sql, .{ .workers = 1 }, true);
+        const want = try answer(a, sql, .{ .workers = 1 }, null);
         try t.expectEqual(null, want.failed);
         try t.expectEqual(0, want.divided);
         for ([_]usize{ 1, 3, 8 }) |workers| {
             errdefer std.debug.print("{s}, {d} workers\n", .{ words, workers });
-            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, false);
+            const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small);
             try t.expectEqual(null, got.failed);
             try t.expectEqualStrings(want.text, got.text);
             // What is read beyond a LIMIT goes by the workers.
@@ -288,7 +354,7 @@ test "spine read: a divided row group gives the same answers" {
         // Rows with few bytes in all aren't worth it, and nor are the best few that a sort looks for.
     }
     const some = try folder.with("SELECT max(s) AS s, max(d) AS d, sum(id) AS i FROM $", "x.parquet");
-    try t.expect((try answer(a, some, .{ .workers = 1 }, false)).divided > 0);
+    try t.expect((try answer(a, some, .{ .workers = 1 }, small)).divided > 0);
 }
 
 test "spine read: damage in a divided row group is found at the same row, in the same place" {
@@ -331,10 +397,10 @@ test "spine read: damage in a divided row group is found at the same row, in the
             "SELECT count(*) AS n, max(s) AS s FROM $ WHERE k * 2 = 73",
         }) |words| {
             const sql = try folder.with(words, name);
-            const want = try answer(a, sql, .{ .workers = 1 }, true);
+            const want = try answer(a, sql, .{ .workers = 1 }, null);
             for ([_]usize{ 1, 3, 8 }) |workers| {
                 errdefer std.debug.print("{any}: {s}, {d} workers\n", .{ harm, words, workers });
-                const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, false);
+                const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small);
                 try t.expectEqual(want.failed, got.failed);
                 // How much is written before an error goes by the workers, whether anything is divided or not.
                 if (want.failed == null or workers == 1)
@@ -361,8 +427,8 @@ test "spine read: with many row groups left none is divided" {
     sizes[3] = 150_000;
     try (try File.init(a, 0, &sizes)).write(a, folder.tmp.dir, "x.parquet");
     const all = try folder.with("SELECT max(s) AS s, sum(id) AS i FROM $", "x.parquet");
-    try t.expectEqual(0, (try answer(a, all, .{}, false)).divided);
+    try t.expectEqual(0, (try answer(a, all, .{}, small)).divided);
     // Two of them are left out by the footer.
     const fewer = try folder.with("SELECT max(s) AS s, sum(id) AS i FROM $ WHERE id >= 40", "x.parquet");
-    try t.expectEqual(1, (try answer(a, fewer, .{}, false)).divided);
+    try t.expectEqual(1, (try answer(a, fewer, .{}, small)).divided);
 }

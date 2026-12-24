@@ -203,8 +203,8 @@ pub const Tiles = struct {
                 if (err == error.OutOfMemory or err == error.Canceled) return err;
                 // What is wrong with rows that can't be wanted is no error. Whoever has read another part of the row
                 // group may know that already, and then this one would never have been read. So it can't matter who
-                // comes first.
-                if (g.isPart() and try t.takesNone(scratch, g, file, plan, from)) {
+                // comes first, or whether there are parts.
+                if (try t.takesNone(scratch, g, file, plan, from)) {
                     t.drop();
                     return .{ .next = .passed, .rows = g.to - from, .none = true };
                 }
@@ -231,10 +231,14 @@ pub const Tiles = struct {
         if (!covers(&(g.rg.columns.items[slot.column.id.index()].meta_data orelse return false))) return false;
         defer scratch.clear();
         errdefer t.drop();
-        return t.noEntryPasses(scratch.allocator(), g, file, plan, from, i) catch |err| switch (err) {
-            error.OutOfMemory, error.Canceled => err,
+        // If the error counts, it is about the place where it was, and not about the dictionary.
+        const site = parquet.failedAt();
+        const none = t.noEntryPasses(scratch.allocator(), g, file, plan, from, i) catch |err| switch (err) {
+            error.OutOfMemory, error.Canceled => return err,
             else => false,
         };
+        if (!none) parquet.setFailedAt(site);
+        return none;
     }
 
     fn noEntryPasses(t: *Tiles, a: A, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize, i: usize) !bool {

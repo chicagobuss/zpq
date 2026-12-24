@@ -68,6 +68,20 @@
         "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec0:depth:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -277,6 +291,20 @@
         "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v FROM '{path}' ORDER BY v",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v FROM '{path}' ORDER BY v"
+      }
+    },
+    {
+      "id": "ec0:depth-projection:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v FROM '{path}' ORDER BY v",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -304,6 +332,20 @@
         "query",
         "--query",
         "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v, count(*) AS n FROM '{path}' GROUP BY 1 ORDER BY 1",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v, count(*) AS n FROM '{path}' GROUP BY 1 ORDER BY 1"
+      }
+    },
+    {
+      "id": "ec0:depth-key:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a AS v, count(*) AS n FROM '{path}' GROUP BY 1 ORDER BY 1",
         "--summary=json"
       ],
       "refuse": {
@@ -335,6 +377,20 @@
         "SELECT count(*) AS n FROM '{path}' WHERE a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' WHERE a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0"
+      }
+    },
+    {
+      "id": "ec0:depth-filter:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -362,6 +418,20 @@
         "query",
         "--query",
         "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'"
+      }
+    },
+    {
+      "id": "ec0:depth-postagg:35",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) + sum(a) AS v FROM '{path}'",
         "--summary=json"
       ],
       "refuse": {

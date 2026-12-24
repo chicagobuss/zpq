@@ -58,6 +58,20 @@
         "SELECT count(*) AS n FROM '{path}' WHERE a > 0 AND a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' WHERE a > 0 AND a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0"
+      }
+    },
+    {
+      "id": "ec1:where-and:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a > 0 AND a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -85,6 +99,20 @@
         "query",
         "--query",
         "SELECT count(*) AS n FROM '{path}' WHERE a > 0 OR a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' WHERE a > 0 OR a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0"
+      }
+    },
+    {
+      "id": "ec1:where-or:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a > 0 OR a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0",
         "--summary=json"
       ],
       "refuse": {
@@ -116,6 +144,20 @@
         "SELECT count(*) AS n FROM '{path}' WHERE a > 100 OR (b > 0 AND a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0)",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' WHERE a > 100 OR (b > 0 AND a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0)"
+      }
+    },
+    {
+      "id": "ec1:where-or-and:34",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a > 100 OR (b > 0 AND a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a + a > 0)",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -143,6 +185,20 @@
         "query",
         "--query",
         "SELECT count(*) AS n FROM '{path}' WHERE a > 0 AND starts_with(s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s, 's')",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT count(*) AS n FROM '{path}' WHERE a > 0 AND starts_with(s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s, 's')"
+      }
+    },
+    {
+      "id": "ec1:where-strfn:33",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT count(*) AS n FROM '{path}' WHERE a > 0 AND starts_with(s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s || s, 's')",
         "--summary=json"
       ],
       "refuse": {
@@ -174,6 +230,20 @@
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:case-and:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END)))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -201,6 +271,20 @@
         "query",
         "--query",
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:case-or:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END)))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
       "refuse": {
@@ -232,6 +316,20 @@
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (nullif(a, 1)))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (nullif(a, 1)))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:nullif-num:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (nullif(a, 1))))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -259,6 +357,20 @@
         "query",
         "--query",
         "SELECT id, s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (nullif(s, 'zzz')))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (nullif(s, 'zzz')))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:nullif-str:32",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (s || (nullif(s, 'zzz'))))))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
       "refuse": {
@@ -290,6 +402,20 @@
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CASE WHEN a > 1 AND a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CASE WHEN a > 1 AND a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:cross-case-and:30",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CASE WHEN a > 1 AND a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END)))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -317,6 +443,20 @@
         "query",
         "--query",
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CASE WHEN a > 1 OR a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CASE WHEN a > 1 OR a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:cross-case-or:30",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CASE WHEN a > 1 OR a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END)))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
       "refuse": {
@@ -348,6 +488,20 @@
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CAST(nullif(a, 1) AS VARCHAR), '2') THEN 1 ELSE 0 END)))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CAST(nullif(a, 1) AS VARCHAR), '2') THEN 1 ELSE 0 END)))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:cross-nullif-num:29",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(CAST(nullif(a, 1) AS VARCHAR), '2') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -375,6 +529,20 @@
         "query",
         "--query",
         "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(nullif(s, 'zzz'), 's') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(nullif(s, 'zzz'), 's') THEN 1 ELSE 0 END))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:cross-nullif-str:30",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN starts_with(nullif(s, 'zzz'), 's') THEN 1 ELSE 0 END)))))))))))))))))))))))))))))) AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
       "refuse": {
@@ -406,6 +574,20 @@
         "SELECT id, CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(s, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END AS v FROM '{path}' ORDER BY id",
         "--summary=json"
       ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT id, CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(s, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END AS v FROM '{path}' ORDER BY id"
+      }
+    },
+    {
+      "id": "ec1:case-strfn-alternation:12",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT id, CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(CASE WHEN starts_with(s, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END, 's') THEN 's' ELSE 'b' END AS v FROM '{path}' ORDER BY id",
+        "--summary=json"
+      ],
       "refuse": {
         "error": "ExpressionTooDeep",
         "diag": "expression nests too deeply",
@@ -427,12 +609,26 @@
       }
     },
     {
-      "id": "ec1:case-cond:over",
+      "id": "ec1:case-cond:22",
       "fixture": "ec",
       "cli": [
         "query",
         "--query",
         "SELECT a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1)))))))))))))))))))))))))))))))))))))))))))) THEN 1 ELSE 0 END)))))))))) AS v FROM '{path}' ORDER BY v",
+        "--summary=json"
+      ],
+      "oracle": {
+        "compare": "ordered",
+        "sql": "SELECT a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1)))))))))))))))))))))))))))))))))))))))))))) THEN 1 ELSE 0 END)))))))))) AS v FROM '{path}' ORDER BY v"
+      }
+    },
+    {
+      "id": "ec1:case-cond:over",
+      "fixture": "ec",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT a + (a + (a + (a + (a + (a + (a + (a + (a + (a + (CASE WHEN a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1 AND (a > 2 OR (a > 1)))))))))))))))))))))))))))))))))))))))))))))) THEN 1 ELSE 0 END)))))))))) AS v FROM '{path}' ORDER BY v",
         "--summary=json"
       ],
       "refuse": {

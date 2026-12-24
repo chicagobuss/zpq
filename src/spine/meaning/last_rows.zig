@@ -141,6 +141,9 @@ const Later = struct {
             const free = try l.arena.alloc(bool, own.keys.len);
             @memset(free, true);
             for (found.?.keys) |key| free[key] = false;
+            for (free, 0..) |*is_free, key| if (is_free.*) {
+                is_free.* = !try l.columnCanFail(base, key);
+            };
             break :free free;
         } else null;
 
@@ -157,7 +160,7 @@ const Later = struct {
             const there = l.passed(input, slot);
             origin.* = if (there) |own| l.originOf(base, own) else null;
             can.* = !ordered[slot] and origin.* != null and origin.*.?.held and !read[there.?] and
-                if (free) |keys| there.? < keys.len and keys[there.?] else true;
+                if (free) |keys| there.? < keys.len and keys[there.?] else !try l.columnCanFail(base, there.?);
         }
 
         // A text is what it is worth waiting for. The key of its own table is what that is asked for.
@@ -245,6 +248,54 @@ const Later = struct {
             read[slot] = true;
         };
         return l.readOf(relation.inputs[0], read);
+    }
+
+    /// Whether something can fail where column `slot` of `id` is worked out. In the usual form that is done for every row,
+    /// and a query that fails there has to fail in this one too. So then nobody may do without the column, or have it
+    /// only for the last rows.
+    fn columnCanFail(l: *const Later, id: c.RelationId, slot: usize) !bool {
+        const wanted = try l.arena.alloc(bool, l.relationAt(id).schema.len);
+        @memset(wanted, false);
+        wanted[slot] = true;
+        return l.canFail(id, wanted);
+    }
+
+    fn canFail(l: *const Later, id: c.RelationId, wanted: []const bool) error{OutOfMemory}!bool {
+        if (std.mem.indexOfScalar(bool, wanted, true) == null) return false;
+        const relation = l.relationAt(id);
+        switch (relation.does) {
+            .source => return false,
+            .rows => |rows| return if (rows.project) |project|
+                l.oneCanFail(relation.inputs[0], project, wanted)
+            else
+                l.canFail(relation.inputs[0], wanted),
+            .group => |group| {
+                const keys = group.keys.len;
+                if (std.mem.indexOfScalar(bool, wanted[keys..], true) != null) return true;
+                return l.oneCanFail(relation.inputs[0], group.keys, wanted[0..keys]);
+            },
+            .join => {
+                const width = l.relationAt(relation.inputs[0]).schema.len;
+                if (try l.canFail(relation.inputs[0], wanted[0..width])) return true;
+                return wanted.len > width and try l.canFail(relation.inputs[1], wanted[width..]);
+            },
+            .sort => return l.canFail(relation.inputs[0], wanted),
+            .union_all => return for (relation.inputs) |input| {
+                if (try l.canFail(input, wanted)) break true;
+            } else false,
+            .regroup, .window => return true, // Not looked into.
+        }
+    }
+
+    /// The same for those of these programs that are wanted, and what they read of `input`.
+    fn oneCanFail(l: *const Later, input: c.RelationId, programs: []const c.ProgramId, wanted: []const bool) !bool {
+        const read = try l.arena.alloc(bool, l.relationAt(input).schema.len);
+        @memset(read, false);
+        for (programs, wanted) |program, is_wanted| if (is_wanted) {
+            if (l.programs.canFail(program)) return true;
+            for (l.programs.of(program).reads) |slot| read[slot] = true;
+        };
+        return l.canFail(input, read);
     }
 
     /// Down from a grouping or a join along the rows that are read, not those that are held.

@@ -204,6 +204,8 @@ const cases = [_]Case{
     .{ .sql = "WITH best AS (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) SELECT name, total FROM best UNION ALL SELECT name, k FROM best", .twice = 1 },
     // What is worked out of the late column, for the last rows alone.
     .{ .sql = "SELECT upper(x.name) AS name, x.total FROM (SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY total DESC LIMIT 10) x WHERE x.name IS NOT NULL", .twice = 1 },
+    // A key that others tell apart, but that can fail. So it is worked out for all rows, and the name isn't.
+    .{ .sql = "SELECT p.k, p.name, count(*) AS n FROM {sold} s JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, 1 // (p.k + 1) ORDER BY n DESC LIMIT 10", .twice = 1 },
     // A subquery that stands for a value belongs to both forms.
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k WHERE s.v < (SELECT max(v) FROM {sold}) GROUP BY p.k, p.name ORDER BY total DESC LIMIT 10", .twice = 1 },
     // Two columns are the key, and one of them is a text. That one has to be there early.
@@ -213,6 +215,8 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total FROM {sold} s JOIN {other} p ON s.id = p.k GROUP BY p.k, p.name ORDER BY p.k LIMIT 10", .twice = 1, .falls = true },
     .{ .sql = "SELECT s.n, p.k, p.name FROM {sold} s JOIN {other} p ON s.id = p.k ORDER BY p.k, s.n LIMIT 40", .twice = 1, .falls = true },
 
+    // The late column can fail where its table is held, and there it is worked out for all rows.
+    .{ .sql = "SELECT p.k, p.z, count(*) AS n FROM {sold} s JOIN (SELECT k, CAST(1000 // (k + 1) AS VARCHAR) AS z FROM {people}) p ON s.id = p.k GROUP BY p.k, p.z ORDER BY n DESC LIMIT 10" },
     // The name is needed before: for the order, for the groups, or by a condition on them.
     .{ .sql = "SELECT p.k, p.name, sum(s.v) AS total" ++ by_person ++ "ORDER BY p.name DESC, total LIMIT 10" },
     .{ .sql = "SELECT p.name, sum(s.v) AS total FROM {sold} s JOIN {people} p ON s.id = p.k GROUP BY p.name ORDER BY total DESC LIMIT 10" },
@@ -245,6 +249,31 @@ test "last rows: the answer is that of the usual form" {
             try t.expectEqualStrings(want.said, got.said);
             try t.expectEqual(case.twice != null and !case.falls, got.quick);
         }
+    }
+}
+
+test "last rows: what fails in the usual form fails in this one" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    // Person 5 is one that nobody has sold to. The held table works it out for them all the same.
+    const people_with = "(SELECT k, name, 1 // (k - 5) AS z, CAST(1 // (k - 5) AS VARCHAR) AS text FROM {people})";
+    for ([_][]const u8{
+        "SELECT p.k, p.name, count(*) AS n FROM {sold} s JOIN {people} p ON s.id = p.k GROUP BY p.k, p.name, 1 // (p.k - p.k) ORDER BY n DESC LIMIT 10",
+        "SELECT p.k, p.name, count(*) AS n FROM {sold} s JOIN " ++ people_with ++ " p ON s.id = p.k GROUP BY p.k, p.name, p.z ORDER BY n DESC LIMIT 10",
+        "SELECT p.k, p.text, count(*) AS n FROM {sold} s JOIN " ++ people_with ++ " p ON s.id = p.k GROUP BY p.k, p.text ORDER BY n DESC LIMIT 10",
+        "SELECT p.k, p.name, p.z, count(*) AS n FROM {sold} s JOIN " ++ people_with ++ " p ON s.id = p.k GROUP BY p.k, p.name, p.z ORDER BY n DESC LIMIT 10",
+        "SELECT s.n, p.k, p.name, p.text FROM {sold} s JOIN " ++ people_with ++ " p ON s.id = p.k ORDER BY s.n LIMIT 10",
+        "SELECT s.n, p.k, p.name, p.z FROM {sold} s LEFT JOIN " ++ people_with ++ " p ON s.id = p.k ORDER BY s.n LIMIT 10",
+    }) |form| {
+        errdefer std.debug.print("in {s}\n", .{form});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const sql = try files.sql(form);
+        for ([_]bool{ true, false }) |usual| for ([_]usize{ 1, 3 }) |workers| {
+            errdefer std.debug.print("{d} workers, the usual form: {}\n", .{ workers, usual });
+            try t.expectError(error.DivisionByZero, run(arena.allocator(), sql, workers, null, usual));
+        };
     }
 }
 

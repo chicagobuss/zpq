@@ -396,7 +396,7 @@ const Local = struct {
         defer group_arena.deinit();
         const each = split.least(blk: {
             var left: usize = 0;
-            var bytes: u64 = 0;
+            var all: u64 = 0;
             for (r.pieces) |*p| {
                 if (p.csv != null) return;
                 if (p.nothing) continue;
@@ -406,10 +406,10 @@ const Local = struct {
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory;
-                bytes +|= g.decoded(r.plan);
+                all +|= split.work(g, r.plan);
             }
-            if (bytes == 0) return;
-            break :blk bytes;
+            if (all == 0) return;
+            break :blk all;
         });
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;

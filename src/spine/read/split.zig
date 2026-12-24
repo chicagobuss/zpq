@@ -11,21 +11,38 @@ const Page = @import("feed.zig").Page;
 const A = std.mem.Allocator;
 
 const testing = @import("builtin").is_test;
-/// For tests that compare with a read that divides nothing.
-pub threadlocal var never: if (testing) bool else void = if (testing) false else {};
+/// For tests: the least work in a part, so that small files are divided too. Null divides nothing.
+pub threadlocal var tested: if (testing) ?u64 else void = if (testing) fewest else {};
 
 pub inline fn allowed() bool {
-    return !testing or !never;
+    return !testing or tested != null;
 }
 
 /// With so many row groups there is something to do for everybody, and all that is done twice would be wasted.
 pub const enough = 32;
+/// The least work in a part. On 8 idle cores less than this was the fastest, though all together do more than one would.
+const fewest = C.worth_a_worker;
 /// About so many parts are made of all that a read has.
 const wanted = 64;
 /// Every part begins where a tile does in the row group.
 const grid = C.Lease.most_rows;
 /// What is done twice may be one part in so many of what is done.
 const share = 4;
+/// To read and use a value is about as much work as to unpack so many bytes.
+const each_value = 4;
+
+/// About how much there is to do for the columns that are read of `g`, in bytes to unpack. It doesn't go by what they
+/// take once decoded: texts that come as codes are never written out, however long they are.
+pub fn work(g: parquet.RowGroup, plan: C.ReadPlan) u64 {
+    var n: u64 = 0;
+    for (plan.columns, 0..) |slot, i| {
+        const id = (slot.physical() orelse continue).id.index();
+        if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
+        const cm = g.rg.columns.items[id].meta_data orelse continue;
+        n +|= std.math.lossyCast(u64, cm.total_uncompressed_size) +| g.segment.rows *| each_value;
+    }
+    return n;
+}
 
 /// The most parts that `rows` rows can be divided into.
 pub fn most(rows: usize) usize {
@@ -37,14 +54,14 @@ pub fn isLarge(rows: usize) bool {
     return rows >= 2 * grid;
 }
 
-/// The fewest decoded bytes in a part, if the large row groups of the read have `all`.
+/// The least work in a part, if the row groups of the read have `all`.
 pub fn least(all: u64) u64 {
-    return @max(C.worth_a_worker, all / wanted);
+    return @max(if (testing) tested.? else fewest, all / wanted);
 }
 
 /// The rows that the parts of `g` begin with, without row 0. None if it is better read whole, or if a page header can't
 /// be read: what is the matter with it is said by whoever gets there. Only headers are looked at. `bytes` is the file,
-/// and `each` the fewest decoded bytes in a part.
+/// and `each` the least work in a part.
 pub fn starts(
     a: A,
     brief: A,
@@ -54,8 +71,8 @@ pub fn starts(
     each: u64,
 ) error{OutOfMemory}![]const usize {
     const rows = g.segment.rows;
-    const decoded = g.decoded(plan);
-    if (!isLarge(rows) or decoded < 2 * each) return &.{};
+    const all = work(g, plan);
+    if (!isLarge(rows) or all < 2 * each) return &.{};
     // What has to be unpacked again to begin with a row, for each multiple of `grid`.
     const again = try brief.alloc(u64, most(rows));
     defer brief.free(again);
@@ -65,7 +82,7 @@ pub fn starts(
         walk(bytes[span.start..][0..span.len], rows, again) catch return &.{};
     }
     var out: std.ArrayList(usize) = .empty;
-    const size: Size = .{ .rows = rows, .decoded = decoded };
+    const size: Size = .{ .rows = rows, .work = all };
     var from: usize = 0;
     while (true) {
         const n = size.rowsOf(each, if (from == 0) 0 else again[from / grid]);
@@ -87,12 +104,12 @@ pub fn starts(
 
 const Size = struct {
     rows: usize,
-    decoded: u64,
+    work: u64,
 
     /// How many rows a part has at least, if it begins with unpacking `again` bytes: a multiple of `grid`.
     fn rowsOf(s: Size, each: u64, again: u64) usize {
         const bytes: u128 = @max(each, share *| again);
-        const n = std.math.lossyCast(usize, bytes * s.rows / s.decoded);
+        const n = std.math.lossyCast(usize, bytes * s.rows / s.work);
         return std.mem.alignForward(usize, @min(@max(n, 1), s.rows), grid);
     }
 };
@@ -120,11 +137,11 @@ fn walk(chunk: []const u8, rows: usize, again: []u64) !void {
 
 const t = std.testing;
 
-fn sizesOf(rows: usize, decoded: u64) Size {
-    return .{ .rows = rows, .decoded = decoded };
+fn sizesOf(rows: usize, all: u64) Size {
+    return .{ .rows = rows, .work = all };
 }
 
-test "spine read: a part has at least its bytes, and more if much is unpacked again" {
+test "spine read: a part has at least its work, and more if much is unpacked again" {
     const size = sizesOf(1 << 20, 64 << 20); // 64 bytes a row
     try t.expectEqual(32 << 10, size.rowsOf(2 << 20, 0));
     try t.expectEqual(32 << 10, size.rowsOf(2 << 20, 512 << 10));

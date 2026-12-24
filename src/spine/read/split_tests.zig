@@ -145,8 +145,9 @@ const Answer = struct {
 };
 
 fn answer(a: A, sql: []const u8, settings: Settings, whole: bool) !Answer {
-    split.never = whole;
-    defer split.never = false;
+    const usual = split.tested;
+    split.tested = if (whole) null else 512 << 10;
+    defer split.tested = usual;
     _ = counts.take(.divided);
     var got: Answer = .{ .text = "", .divided = 0 };
     var q: query.Query = undefined;
@@ -209,6 +210,9 @@ test "spine read: parts of row groups keep count of the row groups, and of their
     const plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{ .of(0), .of(2) }, .cuts = &.{cut} };
     const src: C.Source = .{ .name = paths[0], .schema = &.{}, .paths = &paths };
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 1 << 30 };
+    const usual = split.tested;
+    split.tested = 512 << 10;
+    defer split.tested = usual;
     // Two workers take turns, so each comes to parts that the other one began, and one worker goes through all.
     for ([_]usize{ 1, 2 }) |workers| {
         const r = try read.open(null, lease, src, plan, workers, &.{cut}, none, .{});

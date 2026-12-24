@@ -1478,7 +1478,9 @@ test "fanout parity: non-finite DOUBLE and FLOAT sums, averages, min, max, and o
 }
 
 /// The worker processes are reused, as in a warm Lambda. Each share is a separate Invoke.
-fn compareSql(scratch: std.mem.Allocator, fixture: *Fixture, sql: []const u8, widths: []const usize) !void {
+/// `most`: a query with a join is prepared, which reads the footers, and then no share is smaller than a row group. Any
+/// other is split before anybody has read a footer, and has as many shares as it asks for.
+fn compareSql(scratch: std.mem.Allocator, fixture: *Fixture, sql: []const u8, widths: []const usize, most: ?usize) !void {
     const single = try std.process.run(scratch, io, .{
         .argv = &.{ opts.cli_bin, "query", "--spine", "--format", "json", "--query", sql },
     });
@@ -1501,7 +1503,7 @@ fn compareSql(scratch: std.mem.Allocator, fixture: *Fixture, sql: []const u8, wi
             return error.CliFailed;
         }
         const answer = try zpq.engine.fanout.parse(scratch, many.stdout);
-        try std.testing.expectEqual(@as(f64, @floatFromInt(width)), try numeric(try get(answer, "workers")));
+        try std.testing.expectEqual(@as(f64, @floatFromInt(@min(width, most orelse width))), try numeric(try get(answer, "workers")));
         const raw = std.mem.trimEnd(u8, many.stdout, "\n");
         const rows = std.mem.trimEnd(u8, single.stdout, "\n");
         const suffix = try std.mem.concat(scratch, u8, &.{ "\"agg\":", rows, "}" });
@@ -1529,10 +1531,11 @@ test "fanout SQL uses one grouping and runs the rest after all shares arrive" {
         "SELECT count(DISTINCT k) AS n" ++ from,
         "SELECT k, count(*) AS n, sum(i) AS s" ++ from ++ " GROUP BY ROLLUP(k) ORDER BY k",
         "SELECT count(*) AS n, min(i) AS lo, sum(i) AS s" ++ from ++ " WHERE i IS NULL AND i IS NOT NULL",
-    }) |sql| {
+    }, 0..) |sql, i| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8, 128 });
+        // The first two are joins, and the file has 24 row groups.
+        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8, 128 }, if (i < 2) 24 else null);
     }
 }
 
@@ -1555,7 +1558,7 @@ test "fanout SQL on local TPC-H lineitem and region" {
         const scratch = arena.allocator();
         const fact = try std.mem.replaceOwned(u8, scratch, text, "@lineitem", lineitem);
         const sql = try std.mem.replaceOwned(u8, scratch, fact, "@region", region);
-        try compareSql(scratch, &fixture, sql, &.{ 1, 8, 128 });
+        try compareSql(scratch, &fixture, sql, &.{ 1, 8, 128 }, null);
     }
 }
 
@@ -1573,7 +1576,7 @@ test "fanout SQL joins replicate the small table for inner, left, semi and anti"
     }) |sql| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8 });
+        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8 }, 24);
     }
 }
 
@@ -1683,7 +1686,7 @@ test "fanout join preparation protects tied arg_min and preserves duplicate matc
         \\SELECT arg_min(d.v,b.score) AS a, count(*) AS n
         \\FROM '{s}' f JOIN '{s}' b ON f.n % 3=b.id JOIN '{s}' d ON d.id=b.id
     , .{ full, right, duplicate });
-    try compareSql(scratch, &fixture, multi, &.{ 1, 8 });
+    try compareSql(scratch, &fixture, multi, &.{ 1, 8 }, 8);
 }
 
 // The local TPC-H file has 128 row groups and DECIMAL(15,2) measures. DuckDB returns AVG
@@ -1789,7 +1792,7 @@ test "fanout TPC-H aggregate flags and SQL top groups match DuckDB at benchmark 
                 } else try std.testing.expect(same(got, expected));
             }
         }
-        if (sql) |text| try compareSql(scratch, &fixture, text, trial.widths);
+        if (sql) |text| try compareSql(scratch, &fixture, text, trial.widths, null);
     }
 }
 

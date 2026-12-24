@@ -8049,6 +8049,12 @@ test "spine types: EXISTS and NOT EXISTS with GROUP BY and HAVING" {
     defer a.free(po);
     const ps = try tmp.dir.realPathFileAlloc(futex_io, "s.parquet", a);
     defer a.free(ps);
+    try writeParquetFile(a, tmp.dir, "u.parquet", &.{
+        .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "u", .meaning = C.Meaning.uint64, .nullable = false },
+    }, .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &.{ 1, 2 } } }, .{ .data = .{ .wide = &.{ 11, 21 } } } } });
+    const pu = try tmp.dir.realPathFileAlloc(futex_io, "u.parquet", a);
+    defer a.free(pu);
 
     const cases = [_]struct { sql: []const u8, want: []const u8 }{
         // Exact `sql_unnest:1c:exists-grouped-having` shape: k=10 (sum=45>35) and k=30 (sum=40>35).
@@ -8079,6 +8085,15 @@ test "spine types: EXISTS and NOT EXISTS with GROUP BY and HAVING" {
         .{
             .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s GROUP BY s.k HAVING sum(s.v) > 500) ORDER BY o.dup_id",
             .want = "",
+        },
+        // A key by its position in the SELECT list. All rows as one group would have a sum of 210.
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT s.k FROM '{s}' s GROUP BY 1 HAVING sum(s.v) > 100)",
+            .want = "",
+        },
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1, s.k FROM '{s}' s WHERE s.k = o.k GROUP BY 2 HAVING sum(s.v) > 35) ORDER BY o.dup_id",
+            .want = "{\"dup_id\":1}\n{\"dup_id\":2}\n{\"dup_id\":4}\n",
         },
         // Uncorrelated EXISTS with HAVING without GROUP BY.
         .{
@@ -8112,10 +8127,29 @@ test "spine types: EXISTS and NOT EXISTS with GROUP BY and HAVING" {
             .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = o.k GROUP BY s.k HAVING sum(s.v) > o.dup_id)",
             .err = error.UnknownColumn,
         },
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT * FROM '{s}' s GROUP BY 1 HAVING sum(s.v) > 100)",
+            .err = error.UnsupportedQuery,
+        },
+        .{
+            .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT s.k FROM '{s}' s GROUP BY 2 HAVING sum(s.v) > 100)",
+            .err = error.UnknownColumn,
+        },
+        // Without a group, HAVING would be one more condition on the rows, and no row has to be there for the one group.
+        .{ .sql = "SELECT o.dup_id FROM '{o}' o WHERE EXISTS (SELECT 1 FROM '{s}' s HAVING 1 = 1)", .err = error.HavingNotSupported },
+        .{ .sql = "SELECT s.k FROM '{s}' s HAVING s.v > 10", .err = error.HavingNotSupported },
+        .{ .sql = "SELECT 1 AS one FROM '{s}' s HAVING 1 = 1", .err = error.HavingNotSupported },
+        // The outer `u` is where the inner sum is among the groups, and no aggregate for that.
+        .{
+            .sql = "SELECT w.id FROM '{u}' w WHERE EXISTS (SELECT 1 FROM '{s}' s WHERE s.k = w.u - 1 GROUP BY s.k HAVING sum(s.v) > 35)",
+            .err = error.Unsigned64Operand,
+        },
     }) |rc| {
         const s1 = try std.mem.replaceOwned(u8, a, rc.sql, "{o}", po);
         defer a.free(s1);
-        const sql = try std.mem.replaceOwned(u8, a, s1, "{s}", ps);
+        const s2 = try std.mem.replaceOwned(u8, a, s1, "{u}", pu);
+        defer a.free(s2);
+        const sql = try std.mem.replaceOwned(u8, a, s2, "{s}", ps);
         defer a.free(sql);
         try t.expectError(rc.err, runJsonl(a, sql, 1));
     }

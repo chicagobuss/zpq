@@ -638,6 +638,13 @@ const Binder = struct {
         return error.UnsupportedQuery;
     }
 
+    /// HAVING keeps or drops groups. As a condition on rows, it would give another answer than one on the single group
+    /// that SQL makes of them.
+    fn nothingToHave(b: *Binder) error{HavingNotSupported} {
+        Diag.refuse(b.programs.diag, "HAVING needs an aggregate or GROUP BY", .{});
+        return error.HavingNotSupported;
+    }
+
     /// How much there is of what a query is bound to.
     const Extent = struct { relations: usize, sources: usize, scalars: usize, programs: usize, next_origin: usize };
 
@@ -1130,7 +1137,7 @@ const Binder = struct {
             if (several != null) try b.shared.put(b.arena, grouped.relation, {});
             relation = grouped.relation;
             b.agg_slots = grouped.agg_slots;
-        }
+        } else if (s.having != null) return b.nothingToHave();
         _ = if (s.having != null) after.pop();
         if (s.having) |having_node| {
             var h_conds: Nodes = .empty;
@@ -2031,16 +2038,23 @@ const Binder = struct {
         var raw_right = try b.fromAsked(sub, &raw_where);
         const pair = try std.mem.concat(b.arena, Name, &.{ table.columns, raw_right.columns });
         const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
+        var items: std.ArrayList(Item) = .empty;
+        var star = false;
         for (list(sub.result_columns)) |column| {
             const expr: *Node = if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
             switch (expr.kind) {
-                lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT => {},
+                lp.LP_EXPR_STAR => star = true,
+                lp.LP_EXPR_LITERAL_INT => {},
                 lp.LP_EXPR_COLUMN_REF => {
                     if (try all.find(expr) == null) return all.unknown(expr);
                 },
                 else => return b.unsupported("An expression in the SELECT list of EXISTS"),
             }
+            try items.append(b.arena, .{ .node = expr, .name = "" });
         }
+        // `GROUP BY 2` is the second column of the SELECT list, not the number.
+        for (keys) |key| if (try b.pickItem(key, items.items) and star)
+            return b.unsupported("GROUP BY a position beside * in EXISTS");
 
         // Split remaining WHERE conjuncts into inner-only filters (applied BEFORE GROUP BY) and correlated
         // conditions referencing the outer `table` (applied as semi/anti-join `on` AFTER GROUP BY + HAVING).
@@ -2130,31 +2144,28 @@ const Binder = struct {
 
         const after: []const *Node = if (sub.having) |h| &.{h} else &.{};
         var relation = raw_right.relation;
-        const grouped_opt = try b.group(relation, keys, null, after, &.{});
-        if (grouped_opt) |grouped| {
+        if (try b.group(relation, keys, null, after, &.{})) |grouped| {
             relation = grouped.relation;
             b.agg_slots = grouped.agg_slots;
-        }
+        } else return b.nothingToHave();
         if (sub.having) |having_node| {
             var h_conds: Nodes = .empty;
             try b.conjuncts(having_node, &h_conds);
             for (h_conds.items) |one| relation = try b.filter(relation, one);
         }
+        // The conditions of the join count the outer columns first, so these slots mean others there.
+        b.agg_slots = .{};
 
         const out_fields = b.schemaOf(relation);
         const grouped_columns = try b.arena.alloc(Name, out_fields.len);
-        if (grouped_opt != null) {
-            for (grouped_columns, 0..) |*col, idx| {
-                if (idx < key_raw_slots.items.len) {
-                    if (key_raw_slots.items[idx]) |raw_slot| {
-                        col.* = raw_right.columns[raw_slot];
-                        continue;
-                    }
+        for (grouped_columns, 0..) |*col, idx| {
+            if (idx < key_raw_slots.items.len) {
+                if (key_raw_slots.items[idx]) |raw_slot| {
+                    col.* = raw_right.columns[raw_slot];
+                    continue;
                 }
-                col.* = .{ .column = "" };
             }
-        } else {
-            @memcpy(grouped_columns, raw_right.columns);
+            col.* = .{ .column = "" };
         }
 
         return (try b.join(if (negated) .anti else .semi, table, .{ .relation = relation, .columns = grouped_columns }, on.items, null, &.{})).relation;

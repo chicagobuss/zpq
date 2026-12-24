@@ -336,6 +336,8 @@ jobs:
           lock=$HOME/.cache/zpq-build.lock
           mkdir -p "$HOME/.cache"
           if [ "$(uname -s)" = Darwin ]; then
+            # Concurrent clients and the in-process test store share the same descriptor table.
+            if [ "$(ulimit -Sn)" != unlimited ] && [ "$(ulimit -Sn)" -lt 4096 ]; then ulimit -Sn 4096; fi
             nice -n 10 lockf -k "$lock" zig build check -Dtier=full -Dshard=units-core -Dunits-optimize=ReleaseSafe -j4
           elif systemd-run --user --scope -q true 2>/dev/null; then
             systemd-run --user --scope -q -p MemoryMax=16G flock "$lock" \

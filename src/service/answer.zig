@@ -294,7 +294,8 @@ const PreparedWriteResponse = struct {
         self.file.addTo(&preview);
         preview.open_ns = self.q.open_ns;
         preview.parse_ns = self.q.parse_ns;
-        self.before = try writtenResponse(self.setting, self.setting.gpa, self.path, preview, self.file.bytes_written, self.remote.currentStats(), self.started);
+        self.before = writtenResponse(self.setting, self.setting.gpa, self.path, preview, self.file.bytes_written, self.remote.currentStats(), self.started) catch |err|
+            return noRoom(err);
         if (self.before.len > self.max_result_bytes) return error.ResultTooLarge;
         self.buf = try self.memory.alloc(u8, @min(self.before.len + publish_slack, self.max_result_bytes));
     }

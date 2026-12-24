@@ -471,3 +471,98 @@ test "field IDs: a file has those of one table, each once, or none" {
         try t.expectEqual(@as(i64, 1) + @intFromBool(std.mem.indexOf(u8, case.sql, "UNION") != null), meta.num_rows);
     };
 }
+
+test "parquet nullability: non-null scalars stay REQUIRED and outer joins or mixed UNION ALL turn OPTIONAL" {
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const t_fields = [_]c.Field{
+        .{ .name = "id", .meaning = c.Meaning.int64, .nullable = false },
+        .{ .name = "ni", .meaning = c.Meaning.int64, .nullable = true },
+        .{ .name = "ns", .meaning = .text, .nullable = true },
+    };
+    const ids = [_]i64{ 1, 2 };
+    const nis = [_]i64{ 10, 0 };
+    const nss = [_]c.Text{ "x", "" };
+    const one_null = [_]u64{0b01};
+    {
+        const made = try parquet.ParquetSink.init(a, &t_fields, null);
+        defer made.deinit();
+        const sink = made.sink();
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = 2,
+            .columns = &.{
+                .{ .data = .{ .int = &ids } },
+                .{ .valid = &one_null, .data = .{ .int = &nis } },
+                .{ .valid = &one_null, .data = .{ .bytes = &nss } },
+            },
+        } });
+        try sink.commit(sink.ctx);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "t.parquet", .data = made.committed });
+    }
+    const dim_fields = [_]c.Field{
+        .{ .name = "id", .meaning = c.Meaning.int64, .nullable = false },
+        .{ .name = "v", .meaning = c.Meaning.int64, .nullable = true },
+    };
+    const dim_id = [_]i64{1};
+    const dim_v = [_]i64{100};
+    {
+        const made = try parquet.ParquetSink.init(a, &dim_fields, null);
+        defer made.deinit();
+        const sink = made.sink();
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = 1,
+            .columns = &.{
+                .{ .data = .{ .int = &dim_id } },
+                .{ .data = .{ .int = &dim_v } },
+            },
+        } });
+        try sink.commit(sink.ctx);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "dim.parquet", .data = made.committed });
+    }
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(dir);
+
+    const cases = [_]struct { sql: []const u8, optional: []const bool }{
+        .{ .sql = "SELECT coalesce(ni, 0) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT coalesce(ni, ni) AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT ifnull(ni, 0) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT ifnull(ni, ni) AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT least(ni, 25) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT least(ni, ni) AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT greatest(ni, 25) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT greatest(ni, ni) AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT CASE WHEN ni > 5 THEN 'hi' ELSE 'lo' END AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT CASE WHEN ni > 5 THEN 'hi' END AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT CASE WHEN ni > 5 THEN 'hi' ELSE ns END AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT CASE WHEN ni > 5 THEN ns ELSE 'lo' END AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT CASE ni WHEN 10 THEN 'ten' ELSE 'other' END AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT concat(ns, '-', ns) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT concat_ws('-', ns, ns) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT a.id, b.c FROM '$/t.parquet' a LEFT JOIN (SELECT id, coalesce(v, 0) AS c FROM '$/dim.parquet') b ON a.id = b.id ORDER BY a.id", .optional = &.{ false, true } },
+        .{ .sql = "SELECT a.c, b.id FROM (SELECT id, coalesce(v, 0) AS c FROM '$/dim.parquet') a RIGHT JOIN '$/t.parquet' b ON a.id = b.id ORDER BY b.id", .optional = &.{ true, false } },
+        .{ .sql = "SELECT coalesce(ni, 0) AS c FROM '$/t.parquet' UNION ALL SELECT ni AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT ni AS c FROM '$/t.parquet' UNION ALL SELECT coalesce(ni, 0) AS c FROM '$/t.parquet'", .optional = &.{true} },
+        .{ .sql = "SELECT coalesce(ni, 0) AS c FROM '$/t.parquet' UNION ALL SELECT ifnull(ni, 1) AS c FROM '$/t.parquet'", .optional = &.{false} },
+        .{ .sql = "SELECT coalesce(ni, 0) AS c, count(*) AS n FROM '$/t.parquet' GROUP BY ROLLUP(coalesce(ni, 0))", .optional = &.{ true, false } },
+    };
+    for (cases) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case.sql, "$", dir);
+        defer a.free(sql);
+        errdefer std.debug.print("{s}\n", .{case.sql});
+        var q: query.Query = undefined;
+        try q.init(a, sql, .{ .workers = 2, .all_workers = true }, null, null);
+        defer q.deinit();
+        const made = try parquet.ParquetSink.init(a, q.schema(), q.parquetLayout());
+        defer made.deinit();
+        _ = try q.runInto(a, made.sink(), true);
+        var meta = try metadata.open(a, made.committed);
+        defer meta.deinit(a);
+        const elements = meta.schema.items[1..];
+        try t.expectEqual(case.optional.len, elements.len);
+        for (case.optional, elements) |want_opt, element| {
+            const want: @TypeOf(element.repetition_type) = if (want_opt) .OPTIONAL else .REQUIRED;
+            try t.expectEqual(want, element.repetition_type);
+        }
+    }
+}

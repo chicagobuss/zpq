@@ -1,6 +1,8 @@
 # Windows installation
 
-Download `zpq-x86_64-windows-gnu.zip` and its `.sha256` file from the release.
+0.7.0 has no Windows build yet; [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) remains available for Windows.
+
+Download `zpq-x86_64-windows-gnu.zip` and its `.sha256` file from the 0.6.4 release.
 In PowerShell, compare `Get-FileHash .\zpq-x86_64-windows-gnu.zip -Algorithm SHA256`
 with the digest in the checksum file. Extract the archive, then run `bin\zpq.exe --version`.
 Add the extracted `bin` directory to your user PATH if you want to run `zpq` from other directories.

@@ -34,7 +34,8 @@ export PATH="$PWD/zpq/bin:$PATH"
 | Linux arm64 | `zpq-aarch64-linux-musl.tar.gz` |
 | macOS, Apple silicon | `zpq-aarch64-macos.tar.gz` |
 | macOS, Intel | `zpq-x86_64-macos.tar.gz` |
-| Windows x86_64 | `zpq-x86_64-windows-gnu.zip` |
+
+0.7.0 has no Windows build yet; [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) remains available for Windows.
 
 **Debian, Ubuntu, Fedora and RHEL:** The release also includes `zpq_0.6.3_amd64.deb`, `zpq_0.6.3_arm64.deb`,
 `zpq-0.6.3-1.x86_64.rpm` and `zpq-0.6.3-1.aarch64.rpm`.

@@ -1713,7 +1713,7 @@ const Planner = struct {
                         // Rows that a filter leaves are written with FLOAT16 as DOUBLE, and copied row groups can't be.
                         .float => |float| if (filter != null and float == .f16) return false,
                         // From values it is only written as INT64 nanoseconds. So it's all or nothing.
-                        .int96 => if (filter != null or !alwaysCopied(s)) return false,
+                        .int96 => if (filter != null or !s.copies_all) return false,
                         else => {},
                     }
                 }
@@ -1754,16 +1754,6 @@ const Planner = struct {
         return for (demands.list.items, plan.cuts) |asked, cut| {
             if (cut != .column or cut.column.id != slots[asked.slot].column) break false;
             if (cut.column.keep_null != asked.keep_null or std.meta.activeTag(cut.column.set) != asked.set) break false;
-        } else true;
-    }
-
-    /// Whether a reader is sure to copy each row group that is wanted as a whole. Several files may disagree on a type,
-    /// and there are ways to store a decimal or nothing but NULLs that it doesn't copy.
-    fn alwaysCopied(source: c.Source) bool {
-        if (source.paths.len > 1) return false;
-        for (source.unsupported) |one| if (one.reason != .copy_only) return false;
-        return for (source.schema) |field| {
-            if (field.meaning == .decimal or field.meaning == .null_only) break false;
         } else true;
     }
 };

@@ -296,6 +296,7 @@ fn finishDescribe(
         try unsupported.append(arena, .{ .column = .of(id), .reason = .{ .mismatch = its } });
     };
     source.schema = all.fields;
+    source.copies_all = copied;
     source.unsupported = unsupported.items;
     source.nested = all.nested;
     var may_not_fit: std.ArrayList(C.ColumnId) = .empty;

@@ -81,6 +81,9 @@ pub const Source = struct {
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
     replayable: bool = false,
+    /// Each row group can leave its file as it is, whatever its columns hold: all footers were read, their schemas are
+    /// the same, and a raw copy takes every way in which they store a value.
+    copies_all: bool = false,
     /// The planner can overlap remote requests without interpreting paths.
     remote: bool = false,
 

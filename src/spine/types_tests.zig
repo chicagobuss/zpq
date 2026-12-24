@@ -1209,6 +1209,27 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
             defer meta.deinit(a);
             try t.expectEqual(schema.Type.INT96, meta.schema.items[1].type.?);
         }
+        // So it is beside decimals, and in several files alike. This one has a time that INT64 nanoseconds can't hold.
+        const year1 = try std.Io.Dir.cwd().readFileAlloc(futex_io, "ci/fixtures/parquet/int96_year1.parquet", a, .limited(1 << 20));
+        defer a.free(year1);
+        for ([_][]const u8{ "year1-a.parquet", "year1-b.parquet" }) |name|
+            try tmp.dir.writeFile(futex_io, .{ .sub_path = name, .data = year1 });
+        const folder = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+        defer a.free(folder);
+        for ([_]usize{ 1, 2 }, [_][]const u8{ "year1-a", "year1-*" }) |files, name| {
+            const all = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/{s}.parquet'", .{ folder, name });
+            defer a.free(all);
+            const copied = try runParquet(a, all, true, 2);
+            defer a.free(copied.bytes);
+            try t.expectEqual(files, copied.raw_rgs);
+            try t.expectEqual(@as(usize, 0), copied.tile_rgs);
+            var meta = try metadata.open(a, copied.bytes);
+            defer meta.deinit(a);
+            try t.expectEqual(schema.Type.INT96, meta.schema.items[4].type.?);
+            const in_order = try std.mem.concat(a, u8, &.{ all, " ORDER BY d1" });
+            defer a.free(in_order);
+            try t.expectError(error.Int96OutOfRange, runParquet(a, in_order, true, 2));
+        }
         const enc_pq = try runParquet(a, "SELECT h, g FROM 'ci/fixtures/parquet/mixed_int96.parquet' ORDER BY g", false, 2);
         defer a.free(enc_pq.bytes);
         try t.expectEqual(@as(usize, 1), enc_pq.tile_rgs);
@@ -3213,6 +3234,31 @@ test "spine types: Parquet layout fixes names, annotations, and storage before f
         const got = try runJsonl(a, rt_sql, 1);
         defer a.free(got);
         try t.expectEqualStrings("{\"i\":1,\"d\":12.34}\n{\"i\":2,\"d\":-0.01}\n", got);
+
+        // An INT96 beside it is encoded too, since the row group can't be copied.
+        const beside = [_]schema.SchemaElement{ ba_elems[0], .{ .type = .INT96, .type_length = null, .repetition_type = .REQUIRED, .name = "t", .num_children = null, .scale = null, .precision = null, .field_id = null }, ba_elems[2] };
+        const Beside = struct {
+            fn go(aa: std.mem.Allocator, rg_i: usize, rows_n: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+                if (ci == 1) return BaBuilder.go(aa, rg_i, rows_n, ci, elem);
+                const buf = try aa.alloc(u8, rows_n * 12);
+                for (0..rows_n) |r| {
+                    std.mem.writeInt(i64, buf[r * 12 ..][0..8], @intCast(r), .little);
+                    std.mem.writeInt(i32, buf[r * 12 + 8 ..][0..4], 2440588, .little);
+                }
+                return encodePlainPage(aa, elem, rows_n, buf);
+            }
+        };
+        try writeCustomParquet(a, tmp.dir, "ba_dec_int96.parquet", &beside, 1, 2, Beside.go);
+        const beside_path = try tmp.dir.realPathFileAlloc(futex_io, "ba_dec_int96.parquet", a);
+        defer a.free(beside_path);
+        const beside_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{beside_path});
+        defer a.free(beside_sql);
+        const made = try runParquet(a, beside_sql, true, 2);
+        defer a.free(made.bytes);
+        try t.expectEqual(@as(usize, 0), made.raw_rgs);
+        var made_meta = try metadata.open(a, made.bytes);
+        defer made_meta.deinit(a);
+        try t.expectEqual(schema.Type.INT64, made_meta.schema.items[1].type.?);
     }
 }
 

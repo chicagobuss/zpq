@@ -70,7 +70,13 @@ pub const Connections = struct {
     /// Wait until the client has closed `fd` or `stopping` is set. Nothing is read, so a client that is still sending
     /// stays blocked.
     pub fn hold(fd: posix.fd_t, stopping: *const std.atomic.Value(bool)) void {
-        const closed = if (@hasDecl(posix.POLL, "RDHUP")) posix.POLL.RDHUP else 0; // elsewhere HUP, which always counts
+        // Without RDHUP Linux says nothing of a client that has read everything and closes. `std` doesn't have it there.
+        const closed = if (@hasDecl(posix.POLL, "RDHUP"))
+            posix.POLL.RDHUP
+        else if (@import("builtin").os.tag == .linux)
+            std.os.linux.EPOLL.RDHUP
+        else
+            0; // HUP, which always counts
         while (!stopping.load(.acquire)) {
             var pfd = [_]posix.pollfd{.{ .fd = fd, .events = closed, .revents = 0 }};
             const n = posix.system.poll(&pfd, pfd.len, 5);
@@ -109,4 +115,33 @@ test "a stand-in store serves more connections than it has room for at once" {
     }
     all.deinit();
     try std.testing.expectEqual(2 * Connections.most, echo.served.load(.monotonic));
+}
+
+test "a stand-in store that says nothing notices that its client is done" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const Silent = struct {
+        stopping: std.atomic.Value(bool) = .init(false),
+        over: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This(), fd: posix.fd_t) void {
+            Connections.hold(fd, &self.stopping);
+            self.over.store(true, .release);
+        }
+    };
+    var pair: [2]posix.fd_t = undefined;
+    if (posix.errno(posix.system.socketpair(posix.AF.UNIX, posix.SOCK.STREAM, 0, &pair)) != .SUCCESS) return error.SkipZigTest;
+    defer for (pair) |fd| {
+        _ = posix.system.close(fd);
+    };
+    var silent: Silent = .{};
+    const thread = try std.Thread.spawn(.{}, Silent.run, .{ &silent, pair[0] });
+    // As on a TCP connection whose client has closed it with nothing left to read: the other direction stays open.
+    _ = posix.system.shutdown(pair[1], posix.SHUT.WR);
+    var waited: u32 = 0;
+    while (!silent.over.load(.acquire) and waited < 2000) : (waited += 1)
+        std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake) catch {};
+    const noticed = silent.over.load(.acquire);
+    silent.stopping.store(true, .release);
+    thread.join();
+    try std.testing.expect(noticed);
 }

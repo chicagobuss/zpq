@@ -185,6 +185,9 @@ Every S3 connection has deadlines, in milliseconds, each overridable from the en
 
 The idle timeout restarts at every byte, so a transfer that keeps moving is cut off only by the whole-request
 bound: the longer of 30 s and its bytes at the minimum rate, which a server trickling a byte at a time cannot outlast.
+PUT uploads (`UploadPart` / `Put Block` and single `PutObject` / `Put Blob`) also check a 10-second sliding send-rate
+window against `ZPQ_S3_MIN_RATE_KIBS` and retry on a fresh connection (avoiding the stalled peer address when multiple
+addresses are available) if outgoing throughput drops below that floor.
 On a link slower than 64 KiB/s, lower the rate. CompleteMultipartUpload has its own bound instead: S3 can take
 minutes over a large object, sending whitespace meanwhile, which keeps the idle timeout from firing. A request that
 times out is sent again on a new connection when that is safe (GETs, HEADs, object and part PUTs). The retries are
@@ -197,6 +200,9 @@ status and S3 error code it was answered with: on stderr from the CLI, and in th
 An upload that fails part-way is aborted, but an abort can fail too, and a Create whose answer was lost may have
 started an upload zpq never hears of. Give the output bucket a lifecycle rule with `AbortIncompleteMultipartUpload`
 (a day or so after initiation) so such uploads, and the storage their parts hold, are cleaned up whatever happened.
+On Azure Blob Storage, a write that fails after it started leaves uncommitted blocks behind (Blob Storage has no call
+to abort them); they never become visible as a blob and Azure discards them after 7 days. See
+[remote-output.md](remote-output.md) for permissions, limits, and recovery rules.
 
 # Lambda capabilities
 

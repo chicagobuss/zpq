@@ -12,7 +12,7 @@ const A = std.mem.Allocator;
 
 pub const Scratch = struct {
     a: A,
-    /// The most that is kept from one tile to the next.
+    /// The most that is kept from one tile to the next, in small pieces and large blocks together.
     most: usize,
     small: std.heap.ArenaAllocator,
     large: std.ArrayList(Block) = .empty,
@@ -24,6 +24,8 @@ pub const Scratch = struct {
     const Block = struct { bytes: []u8, alignment: Alignment, lent: bool };
     /// A column of 512 integers. What is smaller is too small for the arena's extra to matter.
     const least = 4 << 10;
+    /// What an arena takes beside what it says it keeps: the heads of up to two pieces.
+    const heads = 128;
 
     pub fn init(a: A, most: usize) Scratch {
         return .{ .a = a, .most = most, .small = .init(a) };
@@ -41,10 +43,12 @@ pub const Scratch = struct {
     }
     /// The tile is done with.
     pub fn clear(s: *Scratch) void {
-        if (s.held > s.most) return s.release();
+        const kept = s.held + s.large.capacity * @sizeOf(Block);
+        if (kept > s.most) return s.release();
         for (s.large.items) |*b| b.lent = false;
         s.idle = s.large.items.len;
-        _ = s.small.reset(.{ .retain_with_limit = s.most });
+        // The small pieces have what room the large blocks leave.
+        _ = s.small.reset(.{ .retain_with_limit = s.most - kept -| heads });
     }
     /// Give everything back.
     pub fn release(s: *Scratch) void {
@@ -159,6 +163,27 @@ test "scratch memory takes no more for a large block than its size, and gives al
         }
         s.release();
         try t.expectEqual(0, budget.used.load(.monotonic));
+    }
+}
+
+test "scratch memory keeps no more than it may, in small pieces and large blocks together" {
+    const t = std.testing;
+    const ledger = @import("ledger.zig");
+    for ([_]usize{ 0, 100, 5 << 10, 64 << 10, 65 << 10, 66 << 10, 80 << 10, 200 << 10 }) |most| {
+        errdefer std.debug.print("at most {d}\n", .{most});
+        var budget: ledger.SharedBudget = .{ .limit = 1 << 20 };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        var s: Scratch = .init(charged.allocator(), most);
+        defer s.deinit();
+        const a = s.allocator();
+        for (0..4) |round| {
+            const block = try a.alloc(u8, 64 << 10);
+            for (0..12) |_| _ = try a.alloc(u8, 3000);
+            // A block that was given back leaves its place in the list.
+            if (round % 2 == 1) a.free(block);
+            s.clear();
+            try t.expect(budget.used.load(.monotonic) <= most);
+        }
     }
 }
 

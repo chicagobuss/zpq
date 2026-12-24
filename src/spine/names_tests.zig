@@ -15,6 +15,8 @@ const files = [_]query.MemoryFile{
     .{ .name = "dup.csv", .bytes = "id,dup,q\n1,40,3\n2,10,1\n3,20,4\n4,30,2\n" },
     .{ .name = "days.csv", .bytes = "id,d\n1,2024-01-02\n2,2024-01-05\n" },
     .{ .name = "amount.csv", .bytes = "id,Amount,g\n1,5,1\n2,20,1\n3,8,2\n4,7,2\n" },
+    .{ .name = "one.csv", .bytes = "x\n1\n" },
+    .{ .name = "multi.csv", .bytes = "x\n1\n1\n" },
 };
 
 fn answered(a: std.mem.Allocator, source: query.Query.Source) ![]const u8 {
@@ -97,6 +99,38 @@ test "names: everywhere else a column in other letters comes before an alias" {
             "{\"n\":4}",
         },
         .{ "SELECT g, sum(amount) AS amount FROM 'amount.csv' GROUP BY g HAVING sum(amount) > 20", "{\"g\":1,\"amount\":25}" },
+    });
+}
+
+test "names: in HAVING and QUALIFY, an ungrouped column that is an alias means the alias" {
+    try expectAll(&.{
+        // HAVING: ungrouped column matching a SELECT alias falls back to that alias.
+        .{ "SELECT sum(x) x FROM 'one.csv' HAVING x > 0", "{\"x\":1}" },
+        .{ "SELECT sum(x) \"x\" FROM 'one.csv' HAVING \"x\" > 0", "{\"x\":1}" },
+        .{ "SELECT x % 2 AS k, sum(x) x FROM 'one.csv' GROUP BY k HAVING x > 0", "{\"k\":1,\"x\":1}" },
+        .{ "SELECT sum(x) + 5 x FROM 'one.csv' HAVING sum(x) > 0 AND x > 5", "{\"x\":6}" },
+        .{ "SELECT g, sum(amount) AS amount FROM 'amount.csv' GROUP BY g HAVING amount > 20", "{\"g\":1,\"amount\":25}" },
+        .{ "SELECT x + 1 AS x, sum(x) s FROM 'one.csv' GROUP BY x + 1 HAVING x = 2", "{\"x\":2,\"s\":1}" },
+        .{ "SELECT count(*) AS x FROM 'one.csv' HAVING x = 1", "{\"x\":1}" },
+        .{ "SELECT sum(x) x FROM 'one.csv' HAVING x > 1", "" },
+        .{ "SELECT x % 2 AS k, sum(x) x FROM 'multi.csv' GROUP BY k HAVING max(x) = 1 AND x = 2", "{\"k\":1,\"x\":2}" },
+        // HAVING: grouped columns, key expressions, aggregate inputs/filters, and qualified names stay columns.
+        .{ "SELECT x + 1 AS x, sum(x) s FROM 'one.csv' GROUP BY x HAVING x = 1", "{\"x\":2,\"s\":1}" },
+        .{ "SELECT x % 2 AS k, sum(x) x FROM 'one.csv' GROUP BY k HAVING max(x) > 0", "{\"k\":1,\"x\":1}" },
+        .{ "SELECT x % 2 AS k, sum(x) x FROM 'multi.csv' GROUP BY k HAVING x % 2 = 1", "{\"k\":1,\"x\":2}" },
+        .{ "SELECT x % 2 AS k, sum(x) x FROM 'multi.csv' GROUP BY k HAVING count(*) FILTER (WHERE x = 1) = 2", "{\"k\":1,\"x\":2}" },
+        .{ "SELECT sum(x) x FROM 'one.csv' t HAVING t.x > 0", "ColumnMustBeGrouped" },
+        .{ "SELECT x % 2 AS k, sum(x) AS y FROM 'one.csv' GROUP BY k HAVING x > 0", "ColumnMustBeGrouped" },
+        .{ "SELECT x % 2 AS k, row_number() OVER (ORDER BY x % 2) AS x FROM 'one.csv' GROUP BY k HAVING x = 1", "WindowNotSupported" },
+        // QUALIFY: ungrouped query keeps column-first; grouped query falls back on ungrouped column aliases only.
+        .{ "SELECT sum(x) OVER () + 5 AS x FROM 'one.csv' QUALIFY x > 5", "" },
+        .{ "SELECT sum(x) AS x, row_number() OVER () AS rn FROM 'one.csv' QUALIFY x > 0", "{\"x\":1,\"rn\":1}" },
+        .{ "SELECT x % 2 AS k, sum(x) AS x, row_number() OVER (ORDER BY x % 2) AS rn FROM 'multi.csv' GROUP BY k QUALIFY x = 2", "{\"k\":1,\"x\":2,\"rn\":1}" },
+        .{ "SELECT x % 2 AS k, sum(x) AS x FROM 'multi.csv' GROUP BY k QUALIFY row_number() OVER (ORDER BY x) = 1", "{\"k\":1,\"x\":2}" },
+        .{ "SELECT x % 2 AS k, row_number() OVER (ORDER BY x % 2) AS x FROM 'one.csv' GROUP BY k QUALIFY x = 1", "{\"k\":1,\"x\":1}" },
+        .{ "SELECT x + 1 AS x, sum(x) s, row_number() OVER () AS rn FROM 'one.csv' GROUP BY x QUALIFY x = 1", "{\"x\":2,\"s\":1,\"rn\":1}" },
+        .{ "SELECT x % 2 AS k, sum(x) AS x, row_number() OVER () AS rn FROM 'multi.csv' GROUP BY k QUALIFY max(x) = 1", "{\"k\":1,\"x\":2,\"rn\":1}" },
+        .{ "SELECT sum(x) AS x, row_number() OVER () AS rn FROM 'one.csv' t QUALIFY t.x > 0", "ColumnMustBeGrouped" },
     });
 }
 

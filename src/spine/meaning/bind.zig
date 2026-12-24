@@ -1110,10 +1110,11 @@ const Binder = struct {
             _ = try b.pickItem(key, items);
             try b.resolve(key, input.columns, items);
         }
-        if (s.having != null) try b.resolve(s.having, input.columns, items);
+        var fallbacks: AliasFallbacks = .empty;
+        if (s.having != null) try b.resolveWithFallback(s.having, input.columns, items, &fallbacks);
         if (s.qualify != null) {
             if (try hasSubquery(s.qualify)) return b.refusedWindow("a subquery in QUALIFY is not supported", .{});
-            try b.resolve(s.qualify, input.columns, items);
+            try b.resolveWithFallback(s.qualify, input.columns, items, &fallbacks);
         }
         for (order) |term| {
             const expr: *Node = (try b.parts(term.u.order_term, &.{ "expr", "direction", "nulls" })).expr;
@@ -1131,7 +1132,7 @@ const Binder = struct {
 
         const keys: []const *Node = if (s.group_by_all != 0) all_keys.items else explicit_keys;
         var relation = input.relation;
-        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items, items)) |grouped| {
+        if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items, items, &fallbacks)) |grouped| {
             // ROLLUP / CUBE / GROUPING SETS synthesize NULL keys in subtotal/grand-total rows, so neither
             // HAVING nor outer WHERE filters may push below a grouping-sets union.
             if (several != null) try b.shared.put(b.arena, grouped.relation, {});
@@ -1911,7 +1912,7 @@ const Binder = struct {
             try tree.setSlot(b.arena, key.*, slot);
         }
         const keyed = try b.add(&.{inner.relation}, fields, .{ .rows = .{ .project = project } });
-        const grouped = (try b.group(keyed, keys, null, &.{given}, &.{})).?.relation;
+        const grouped = (try b.group(keyed, keys, null, &.{given}, &.{}, null)).?.relation;
 
         const groups = b.schemaOf(grouped);
         const beside = try b.arena.dupe(c.Field, groups);
@@ -2144,7 +2145,7 @@ const Binder = struct {
 
         const after: []const *Node = if (sub.having) |h| &.{h} else &.{};
         var relation = raw_right.relation;
-        if (try b.group(relation, keys, null, after, &.{})) |grouped| {
+        if (try b.group(relation, keys, null, after, &.{}, null)) |grouped| {
             relation = grouped.relation;
             b.agg_slots = grouped.agg_slots;
         } else return b.nothingToHave();
@@ -2437,7 +2438,15 @@ const Binder = struct {
     /// The grouped relation, or null when the query has neither keys nor aggregates. In `after`, every key and every
     /// aggregate call becomes the slot that holds it. A column that is left over has no one value in a group.
     /// `several`: the sets of `keys` that rows are grouped by, one after the other, if it isn't once by all of them.
-    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, several: ?[]const sets_.Set, after: []const *Node, items: []Item) !?Grouped {
+    fn group(
+        b: *Binder,
+        input: c.RelationId,
+        keys: []const *Node,
+        several: ?[]const sets_.Set,
+        after: []const *Node,
+        items: []Item,
+        fallbacks: ?*const AliasFallbacks,
+    ) !?Grouped {
         const fields = b.schemaOf(input);
         var out: std.ArrayList(c.Field) = .empty;
         var key_ids: std.ArrayList(c.ProgramId) = .empty;
@@ -2477,6 +2486,8 @@ const Binder = struct {
             call_texts: *std.ArrayList([]const u8),
             /// What is walked through, as it was written.
             within: []const u8 = "",
+            items: []const Item,
+            fallbacks: ?*const AliasFallbacks,
             /// The one argument of all calls so far, as long as each of them has it and makes the same of a value that
             /// comes more than once.
             once: union(enum) { nothing_yet, arg: []const u8, no } = .nothing_yet,
@@ -2512,7 +2523,14 @@ const Binder = struct {
                 for (r.texts, 0..) |key, slot| if (std.mem.eql(u8, key, text)) return r.b.becomes(node, grouped_slot + slot);
                 const call = try r.b.aggregate(node) orelse {
                     if (slotOf(node)) |slot| if (slot >= grouped_slot) return .skip;
-                    return if (node.kind == lp.LP_EXPR_COLUMN_REF) r.ungrouped(node) else .children;
+                    if (node.kind == lp.LP_EXPR_COLUMN_REF) {
+                        if (r.fallbacks) |fb_map| if (fb_map.get(node)) |fb| {
+                            for (Spelling.in_order) |spelling| if (try r.b.pickNamed(node, fb.name, r.items, .given, spelling, fb.wants))
+                                return .skip;
+                        };
+                        return r.ungrouped(node);
+                    }
+                    return .children;
                 };
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.before + i);
@@ -2564,6 +2582,8 @@ const Binder = struct {
             .out = &out,
             .calls = &calls,
             .call_texts = &call_texts,
+            .items = items,
+            .fallbacks = fallbacks,
         };
         for (after, as_written) |node, text| {
             replace.within = text;
@@ -3507,10 +3527,23 @@ const Binder = struct {
         return free;
     }
 
+    /// Unqualified column references in HAVING or QUALIFY that resolved to an input column, saved so `group` can fall
+    /// back to a SELECT alias when that column isn't grouped.
+    const AliasFallback = struct {
+        name: []const u8,
+        wants: c.ReadSlot.Wants,
+    };
+    const AliasFallbacks = std.AutoHashMapUnmanaged(*Node, AliasFallback);
+
     /// Replace every name under `node` by the slot it means. `items`: aliases that stand for their expression where no
     /// column has that name.
     fn resolve(b: *Binder, node: *Node, names: []const Name, items: []const Item) !void {
         var lookup: Lookup = .{ .b = b, .names = names, .items = items };
+        try walk(node, &lookup);
+    }
+
+    fn resolveWithFallback(b: *Binder, node: *Node, names: []const Name, items: []const Item, fallbacks: *AliasFallbacks) !void {
+        var lookup: Lookup = .{ .b = b, .names = names, .items = items, .fallbacks = fallbacks };
         try walk(node, &lookup);
     }
 
@@ -3534,6 +3567,7 @@ const Binder = struct {
         /// The name, if there is one, that means an item before it means a column: what ORDER BY has by itself. There an
         /// alias comes first in any letters. A column that is only shown doesn't come before one with the exact spelling.
         item_first: ?*Node = null,
+        fallbacks: ?*AliasFallbacks = null,
         spelling: Spelling = .exact,
 
         fn spelled(l: Lookup, spelling: Spelling) Lookup {
@@ -3590,6 +3624,9 @@ const Binder = struct {
                     if (hit != null) return l.b.correlated();
                 }
                 return l.unknown(node);
+            };
+            if (l.fallbacks) |fb| if (node.u.column_ref.schema == null and node.u.column_ref.table == null) {
+                try fb.put(l.b.arena, node, .{ .name = std.mem.span(node.u.column_ref.column), .wants = wants });
             };
             // One field of a group is not all that its file has of the group, and nothing but that can be copied.
             const name = l.names[slot];
@@ -3824,18 +3861,31 @@ const Binder = struct {
         return error.UnknownColumn;
     }
 
+    const PickItems = enum { all, given };
+
     /// An item by its name: any, or only one whose name the query gives. Two columns that are called the same in their
     /// tables stay two, whatever they are called here.
     fn pickName(
         b: *Binder,
         node: *Node,
         items: []const Item,
-        which: enum { all, given },
+        which: PickItems,
         spelling: Spelling,
         wants: c.ReadSlot.Wants,
     ) !bool {
         if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
-        const name = std.mem.span(node.u.column_ref.column);
+        return b.pickNamed(node, std.mem.span(node.u.column_ref.column), items, which, spelling, wants);
+    }
+
+    fn pickNamed(
+        b: *Binder,
+        node: *Node,
+        name: []const u8,
+        items: []const Item,
+        which: PickItems,
+        spelling: Spelling,
+        wants: c.ReadSlot.Wants,
+    ) !bool {
         const found = for (items) |item| {
             if (which == .given and !item.given) continue;
             if (!item.isThere() and spelling.same(item.name, name)) break item;

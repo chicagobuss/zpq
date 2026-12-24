@@ -260,43 +260,8 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     return response;
 }
 
-/// Counts bytes written without allocating.
-const CountingWriter = struct {
-    count: usize = 0,
-    buf: [256]u8 = undefined,
-    interface: std.Io.Writer = undefined,
-
-    fn init(self: *CountingWriter) *std.Io.Writer {
-        self.count = 0;
-        self.interface = .{
-            .vtable = &.{ .drain = drain },
-            .buffer = &self.buf,
-        };
-        return &self.interface;
-    }
-
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const self: *CountingWriter = @fieldParentPtr("interface", w);
-        self.count += w.end;
-        w.end = 0;
-        var consumed: usize = 0;
-        for (data[0 .. data.len - 1]) |slice| {
-            self.count += slice.len;
-            consumed += slice.len;
-        }
-        const last = data[data.len - 1];
-        self.count += last.len * splat;
-        consumed += last.len * splat;
-        return consumed;
-    }
-
-    fn total(self: *const CountingWriter) usize {
-        return self.count + self.interface.end;
-    }
-};
-
-/// Reserves and size-checks the remote write response BEFORE the final publish RPC so neither
-/// out-of-memory nor `max_result_bytes` can ever reject a write after the remote object is replaced.
+/// The response of a write to S3 or Azure. Its text and its memory are there before the last request makes the object
+/// visible, so that neither can fail a write whose object is out already.
 const PreparedWriteResponse = struct {
     setting: Setting,
     memory: std.mem.Allocator,
@@ -307,46 +272,48 @@ const PreparedWriteResponse = struct {
     path: []const u8,
     started: i64,
     max_result_bytes: usize,
-    buf: ?[]u8 = null,
+    /// As it stood before the last request.
+    before: []u8 = &.{},
+    buf: []u8 = &.{},
 
-    // Covers digit growth in `total_ms`, `mp_complete`, `scan_ns`, `footer_ns`, and single-PUT pool counters
-    // between `pre_publish` and `finish`.
-    const publish_slack: usize = 64;
+    /// For the digits that times and the pool's numbers gain with the last request.
+    const publish_slack: usize = 256;
 
     fn deinit(self: *PreparedWriteResponse) void {
-        if (self.buf) |b| self.memory.free(b);
-        self.buf = null;
+        self.setting.gpa.free(self.before);
+        self.memory.free(self.buf);
+        self.before = &.{};
+        self.buf = &.{};
     }
 
     fn check(ctx: *anyopaque) anyerror!void {
         const self: *PreparedWriteResponse = @ptrCast(@alignCast(ctx));
-        if (self.buf) |old| {
-            self.memory.free(old);
-            self.buf = null;
-        }
+        self.deinit();
         var preview = self.state.summary;
         self.q.fillInputSummary(&preview);
         self.file.addTo(&preview);
         preview.open_ns = self.q.open_ns;
         preview.parse_ns = self.q.parse_ns;
-        var counter: CountingWriter = .{};
-        const cw = counter.init();
-        writeWrittenBody(cw, self.setting, self.path, preview, self.file.bytes_written, self.remote.currentStats(), self.started) catch unreachable;
-        const need = counter.total() + publish_slack;
-        if (need > self.max_result_bytes) return error.ResultTooLarge;
-        self.buf = try self.memory.alloc(u8, need);
+        self.before = try writtenResponse(self.setting, self.setting.gpa, self.path, preview, self.file.bytes_written, self.remote.currentStats(), self.started);
+        if (self.before.len > self.max_result_bytes) return error.ResultTooLarge;
+        self.buf = try self.memory.alloc(u8, @min(self.before.len + publish_slack, self.max_result_bytes));
     }
 
-    /// Infallibly formats the final response into the pre-reserved buffer after publish succeeded.
+    /// With the numbers as they are now. Other queries count in the same pool meanwhile, so there is no bound on how
+    /// long that gets: what doesn't fit is told as it stood before the last request.
     fn finish(self: *PreparedWriteResponse) []u8 {
-        const buf = self.buf.?;
-        self.buf = null;
-        var fixed = std.Io.Writer.fixed(buf);
-        writeWrittenBody(&fixed, self.setting, self.path, self.state.summary, self.file.bytes_written, self.remote.stats, self.started) catch unreachable;
-        const actual = fixed.end;
-        if (self.memory.resize(buf, actual)) return buf[0..actual];
-        // Trailing ASCII spaces keep valid RFC 8259 JSON with exact allocation length when the allocator cannot shrink.
-        @memset(buf[actual..], ' ');
+        const buf = self.buf;
+        self.buf = &.{};
+        var fixed: std.Io.Writer = .fixed(buf);
+        const len = if (writeWrittenBody(&fixed, self.setting, self.path, self.state.summary, self.file.bytes_written, self.remote.stats, self.started))
+            fixed.end
+        else |_| len: {
+            @memcpy(buf[0..self.before.len], self.before);
+            break :len self.before.len;
+        };
+        if (self.memory.resize(buf, len)) return buf[0..len];
+        // Spaces behind it are still JSON, and the caller frees what was allocated.
+        @memset(buf[len..], ' ');
         return buf;
     }
 };

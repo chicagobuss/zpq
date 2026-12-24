@@ -634,6 +634,23 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
         const kept = r.server.object("other.parquet") orelse return error.TestUnexpectedResult;
         try t.expectEqual(bytes.len, kept.len);
 
+        // Near the limit the numbers that change with the last request decide nothing: the write is refused and the
+        // object stays, or it is there and the response is JSON that keeps within the limit.
+        for (0..12) |n| {
+            const key = try std.fmt.allocPrint(a, "near{d}.parquet", .{n});
+            const limit = resp_spine.len - 40 + 8 * n;
+            const near = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, try std.fmt.allocPrint(
+                a,
+                "{{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/{s}\",\"max_result_bytes\":{d}}}",
+                .{ key, limit },
+            ), &r.pool, null);
+            errdefer std.debug.print("{d}: {s}\n", .{ limit, near });
+            const told = (try std.json.parseFromSliceLeaky(std.json.Value, a, near, .{})).object;
+            const there = told.get("ok") != null;
+            try t.expectEqual(there, r.server.object(key) != null);
+            if (there) try t.expect(near.len <= limit) else try t.expectEqualStrings("result_too_large", told.get("error").?.string);
+        }
+
         // Input == output is refused before opening the upload.
         const same = try service.handle(
             t.io,

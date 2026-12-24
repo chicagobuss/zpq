@@ -442,6 +442,7 @@ pub const Path = enum {
     join_by_number,
     join_by_code,
     join_by_hash,
+    join_by_entry,
     join_passes_on,
     join_picks_few,
     join_hands_on_codes,

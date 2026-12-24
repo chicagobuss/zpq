@@ -453,10 +453,10 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\    [1] where rate > 1.0 select k, name
         \\    =>    [2] table of k with name
         \\  phase 1
-        \\    from [3] t (a, d), d < 3, a only as found in [2]; the filter asks no more than this
+        \\    from [3] t (a, d) as codes, d < 3, a only as found in [2]; the filter asks no more than this
         \\    [4] where d < 3.0 select a
         \\    [5] inner join with [2] on a
-        \\    =>    [6] group by name: sum(a), general loop
+        \\    =>    [6] group by name: sum(a), coded loop
         \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [6] what it holds
         \\    [7] select name, sum(a)

@@ -17,6 +17,8 @@ const KeyIndex = @import("key_index.zig").KeyIndex;
 const Finder = @import("join_find.zig").Finder;
 const Hits = @import("join_find.zig").Hits;
 const Bits = @import("join_keep.zig").Bits;
+const block = @import("block.zig");
+const Entries = @import("join_entries.zig").Entries;
 const mark = @import("../shapes.zig").mark;
 const K = @import("keys.zig");
 const Found = K.Rows.Found;
@@ -484,6 +486,11 @@ const ProbeStore = struct {
     once: bool,
     workers: []Worker,
 
+    /// The columns that a pair of rows is made for.
+    fn wanted(store: *const ProbeStore) Sides {
+        return if (store.keeps == null) store.pairs else store.tests;
+    }
+
     /// How many rows the tile has.
     fn kept(t: C.Tile) usize {
         if (t.keep.len == 0) return t.len;
@@ -528,6 +535,7 @@ const ProbeStore = struct {
         out_memory: Scratch,
         probe_key_cols: []C.Column = &.{},
         finder: Finder,
+        entries: Entries,
         borrowed: ?C.Tile = null,
         current_segment: ?u64 = null,
         out_ordinal: u64 = 0,
@@ -568,6 +576,7 @@ const ProbeStore = struct {
                 .eval_memory = .of(alloc, store.lease_bytes, workers),
                 .out_memory = .of(alloc, store.lease_bytes, workers),
                 .finder = .init(alloc, &store.index.keys, &store.index.rows, workers, store.lease_bytes),
+                .entries = .init(alloc, workers, store.lease_bytes),
             };
         }
 
@@ -578,6 +587,7 @@ const ProbeStore = struct {
             if (w.cand_probe.len > 0) alloc.free(w.cand_probe);
             if (w.cand_build.len > 0) alloc.free(w.cand_build);
             w.finder.deinit();
+            w.entries.deinit();
             w.key_memory.deinit();
             w.eval_memory.deinit();
             w.out_memory.deinit();
@@ -770,8 +780,14 @@ const ProbeStore = struct {
             const a = w.out_memory.allocator();
             if (store.keeps == .not_in or !store.index.alone()) return w.askEach(a, t);
 
-            const fetches = store.pairs.held.len > 0;
             const most = kept(t);
+            const keys = w.probe_key_cols;
+            const held = store.index.payload_tile.columns;
+            const slots = store.wanted().held;
+            if (keys.len == 1) if (try w.entries.of(keys[0], most, t.segment, &w.finder, &w.hits, held, slots)) |codes|
+                return w.byEntry(a, t, codes);
+
+            const fetches = store.pairs.held.len > 0;
             const lanes = try a.alloc(u32, most);
             const rows = try a.alloc(u32, if (fetches) most else 0);
             var n: usize = 0;
@@ -787,6 +803,31 @@ const ProbeStore = struct {
                 n += found;
             }
             return w.withPartners(a, t, lanes[0..n], if (fetches) rows[0..n] else &.{});
+        }
+
+        /// The same if it is known what each entry of the key's dictionary has found.
+        fn byEntry(w: *Worker, a: Allocator, t: C.Tile, codes: block.Codes) !Reply {
+            mark(.join_by_entry, t.len);
+            const store = w.store;
+            const width = t.columns.len;
+            const pairs = store.wanted();
+            const found = try w.entries.rowsThatFound(a, codes, t);
+            const row = try w.pairOf(a, t);
+            @memcpy(row[0..width], t.columns);
+            for (pairs.held) |slot| row[width + slot] = try w.entries.beside(a, slot, codes, found, store.nulls);
+
+            var there = t;
+            there.keep = found.words;
+            const n = kept(there);
+            if (n == 0 or pairs.held.len == 0 or store.nulls or n >= t.len / sparse) return w.paired(a, t, row, t, found, null);
+            mark(.join_picks_few, n);
+            const lanes = try a.alloc(u32, n);
+            var from: usize = 0;
+            _ = R.nextBlock(there, &from, lanes);
+            for (pairs.this) |slot| row[slot] = try R.pick(a, row[slot], lanes);
+            for (pairs.held) |slot| row[width + slot] = try R.pick(a, row[width + slot], lanes);
+            const only = shortened(t, row, n);
+            return w.paired(a, t, row, only, try .of(a, only), lanes);
         }
 
         /// Each row by itself, since it can find many or its key may be NULL.
@@ -825,7 +866,7 @@ const ProbeStore = struct {
             const store = w.store;
             const width = t.columns.len;
             const held = store.index.payload_tile.columns;
-            const pairs = if (store.keeps == null) store.pairs else store.tests;
+            const pairs = store.wanted();
             const few = pairs.held.len > 0 and !store.nulls and lanes.len < t.len / sparse;
 
             const row = try w.pairOf(a, t);
@@ -835,7 +876,6 @@ const ProbeStore = struct {
                 for (pairs.this) |slot| row[slot] = try R.pick(a, t.columns[slot], lanes);
                 out = shortened(t, row, lanes.len);
             } else @memcpy(row[0..width], t.columns);
-            out.passed_filter = null;
             const fits: Bits = try .init(a, out.len);
             if (few) fits.others(out) else fits.setAll(lanes);
             const by_row = store.coded and for (pairs.held) |slot| {
@@ -861,19 +901,29 @@ const ProbeStore = struct {
                     .dictionary = .{ .values = plainOf(column), .codes = codes, .id = 0 },
                 } };
             }
+            return w.paired(a, t, row, out, fits, if (few) lanes else null);
+        }
 
+        /// The rows of `t` that found one, as `fits` says, each with what it found in `row`. They go on if the rest of
+        /// the condition is true too. `lanes` is a tile with the lanes that `row` is for: those of `t`, or only the ones in
+        /// `picked`.
+        fn paired(w: *Worker, a: Allocator, t: C.Tile, row: []const C.Column, lanes: C.Tile, fits: Bits, picked: ?[]const u32) !Reply {
+            const store = w.store;
+            const width = t.columns.len;
+            var out = lanes;
+            out.passed_filter = null;
             if (store.also) |condition| {
                 out.columns = row;
                 out.keep = fits.words;
                 try w.onlyTrue(condition, out, fits);
-                if (store.nulls) for (pairs.held) |slot| {
+                if (store.nulls) for (store.wanted().held) |slot| {
                     for (@constCast(row[width + slot].valid[0..fits.words.len]), fits.words) |*valid, word| valid.* &= word;
                 };
             }
             if (store.keeps != null) {
-                if (!few) return w.keep(a, t, fits);
+                const few = picked orelse return w.keep(a, t, fits);
                 const stay: Bits = try .init(a, t.len);
-                for (lanes, 0..) |lane, i| if (R.valid(fits.words, i)) stay.set(lane);
+                for (few, 0..) |lane, i| if (R.valid(fits.words, i)) stay.set(lane);
                 return w.keep(a, t, stay);
             }
             out.keep = if (store.nulls) t.keep else fits.keep(out.len) orelse return .{};
@@ -2201,4 +2251,83 @@ test "join: a dictionary key is looked up once per entry and reused while its id
         try t.expectEqual(v, out.value(1, row).?.int);
         try t.expectEqual(b, out.value(3, row).?.int);
     }
+}
+
+test "join: held columns go on in the key's codes once those are worth it, and never by a name that another dictionary has" {
+    const t = std.testing;
+    const eval = TestEval.evaluator();
+    const schema: C.Schema = &.{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = true },
+    };
+    var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
+    const bs = try startBuild(.{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = schema,
+        .op = .{ .build = .{ .keys = &.{.of(0)}, .holds = &.{ 0, 1 }, .key_slots = &.{0} } },
+    }, &.{}, bl.lease(), 1, eval);
+    defer bs.deinit(bs.ctx);
+    // 20 has no value.
+    _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, .{ .len = 4, .columns = &.{
+        .{ .data = .{ .int = &.{ 10, 20, 30, 40 } } },
+        .{ .valid = &.{0b1101}, .data = .{ .int = &.{ 1, 99, 3, 4 } } },
+    } });
+    const table: C.Product = .{ .matches = (try bs.seal(bs.ctx)).sealed.matches };
+
+    // The first segment's dictionary has the name 0, as the held rows themselves have. 50 isn't there.
+    const some: C.Dictionary = .{ .values = .{ .int = &.{ 40, 50, 20, 10, 30 } }, .codes = &.{ 3, 0, 1, 2 }, .id = 0 };
+    const all: C.Dictionary = .{ .values = .{ .int = &.{ 30, 10 } }, .codes = &.{ 0, 1, 1, 0 }, .id = 0 };
+    const first: C.Tile = .{ .len = 4, .keep = &.{0b0111}, .columns = &.{
+        .{ .data = .{ .dictionary = some } },
+        .{ .data = .{ .int = &.{ 5, 6, 7, 8 } } },
+    } };
+    var second = first;
+    second.keep = &.{};
+    second.first = 4;
+    const other: C.Tile = .{ .len = 4, .segment = 2, .columns = &.{
+        .{ .valid = &.{0b1011}, .data = .{ .dictionary = all } },
+        .{ .data = .{ .int = &.{ 5, 6, 7, 8 } } },
+    } };
+    for ([_]C.Join.Kind{ .inner, .left }) |kind| {
+        errdefer std.debug.print("{t}\n", .{kind});
+        const ps = try startProbe(.{
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
+            .schema = schema ++ schema,
+            .op = switch (kind) {
+                .left => probeOf(2, 2, .left, &.{.of(0)}, null),
+                else => probeOf(2, 2, .inner, &.{.of(0)}, null),
+            },
+        }, &.{table}, bl.lease(), 1, eval);
+        defer ps.deinit(ps.ctx);
+        const worker = ps.worker(ps.ctx, 0);
+        const none: ?i64 = null;
+        var names: [3]?u64 = undefined;
+        for (
+            [_]C.Tile{ first, second, other },
+            [_][]const ?i64{ &.{ 1, 4, none, none }, &.{ 1, 4, none, none }, &.{ 3, 1, none, 3 } },
+            [_]u64{ 0b0011, 0b1011, 0b1011 },
+            &names,
+            0..,
+        ) |tile, want, found, *name, n| {
+            errdefer std.debug.print("tile {d}\n", .{n});
+            const got = (try worker.tile(worker.ctx, tile)).output.?.tile;
+            const held = got.columns[3];
+            for (want, 0..) |value, lane| {
+                const goes_on = R.valid(tile.keep, lane) and (kind == .left or found >> @intCast(lane) & 1 != 0);
+                try t.expectEqual(goes_on, R.valid(got.keep, lane));
+                if (goes_on) try t.expectEqual(value, if (R.value(held, lane)) |one| one.int else null);
+            }
+            name.* = held.data.dictionary.id;
+            // Three rows aren't worth five entries. From then on nothing is copied for a row.
+            try t.expectEqual(n > 0, held.data.dictionary.codes.ptr == tile.columns[0].data.dictionary.codes.ptr);
+        }
+        try t.expect(names[0].? != names[1].?);
+        try t.expect(names[1].? != tileName(second));
+    }
+}
+
+fn tileName(tile: C.Tile) u64 {
+    return tile.columns[0].data.dictionary.id.?;
 }

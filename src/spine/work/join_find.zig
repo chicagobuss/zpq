@@ -123,6 +123,14 @@ pub const Finder = struct {
         }
     }
 
+    /// The same for rows of another column than this tile's key, which is in its place and has values.
+    pub fn findValues(f: *Finder, keys: []const c.Column, lanes: rows.Lanes, hits: *Hits) void {
+        const tile_keys, const codes = .{ f.keys, f.codes };
+        defer f.keys, f.codes = .{ tile_keys, codes };
+        f.keys, f.codes = .{ keys, null };
+        f.find(.numbers, lanes, hits);
+    }
+
     /// Without a branch on what is found, since nobody can foresee that. So the processor is far ahead of itself all the
     /// time, and memory needn't be asked for beforehand.
     fn byBit(f: *const Finder, set: *const K.Set, lanes: rows.Lanes, hits: *Hits) void {

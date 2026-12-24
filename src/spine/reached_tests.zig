@@ -460,13 +460,23 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 671,
         } },
+        // A row can find more than one, or it would go by the entry.
         .join_by_code => .{ .by = .{
-            .sql = "SELECT count(*) AS n FROM " ++ F ++ "mixed_text_join.parquet' AS m JOIN " ++ F ++
-                "mixed_text_dim.parquet' AS d ON m.k = d.k",
+            .sql = "SELECT count(*) AS n FROM " ++ F ++ "mixed_text_join.parquet' AS m JOIN (SELECT k FROM " ++ F ++
+                "mixed_text_dim.parquet' UNION ALL SELECT k FROM " ++ F ++ "mixed_text_dim.parquet') AS d ON m.k = d.k",
             .answer =
-            \\{"n":20016}
+            \\{"n":40032}
             ,
             .rows = 10_000,
+        } },
+        .join_by_entry => .{ .by = .{
+            .sql = "SELECT s.s_name AS name, count(*) AS n, sum(l.l_orderkey) AS k FROM " ++ T ++ "lineitem.parquet' l JOIN " ++ T ++
+                "supplier.parquet' s ON l.l_suppkey = s.s_suppkey GROUP BY s.s_name ORDER BY n DESC, name LIMIT 2",
+            .answer =
+            \\{"name":"Supplier#10","n":273,"k":216518}
+            \\{"name":"Supplier#12","n":273,"k":217406}
+            ,
+            .rows = 6000,
         } },
         .join_by_hash => .{ .by = .{
             .sql = "SELECT count(*) AS n FROM " ++ F ++ "group_order.parquet' a JOIN " ++ F ++

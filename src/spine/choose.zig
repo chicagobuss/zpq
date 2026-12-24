@@ -376,7 +376,8 @@ const Planner = struct {
             .finish_group => |f| {
                 const from = vals.pop().?;
                 if (f.top) |one| try p.onlyTop(one, from);
-                const coded = f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.over, from, f.grouping.keys);
+                const fewer = if (f.over == f.id) try p.enoughFor(f.id, from) else null;
+                const coded = fewer == null and f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.over, from, f.grouping.keys);
                 // Few different values are quick to tell apart by their codes too. And once a MIN or MAX of all rows is as
                 // good as all that a dictionary has, none of its rows matters.
                 const values = for (f.grouping.calls) |call| {
@@ -390,7 +391,7 @@ const Planner = struct {
                 var plan = try p.grouped(f.grouping, p.relationAt(p.relationAt(f.over).inputs[0]).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
                 if (coded) plan.size = p.sizeOf(from);
-                if (!coded and f.over == f.id) plan.enough = try p.enoughFor(f.id, from);
+                plan.enough = fewer;
                 const tables = if (plan.enough) |found| found.once else &.{};
                 const inputs = try p.arena.alloc(c.StepId, tables.len);
                 for (inputs, tables) |*input, table| input.* = table.step;
@@ -1264,10 +1265,7 @@ const Planner = struct {
         const relation = p.relationAt(id);
         for (columns) |key_id| {
             const key = p.programs.of(key_id);
-            if (key.does != .column) return false;
-            const place = p.origin(relation.inputs[0], key.does.column) orelse return false;
-            const source = p.sourceAt(p.relationAt(place.relation).does.source.id);
-            if ((source.facts orelse return false).segments == null) return false;
+            if (key.does != .column or !p.comesInCodes(relation.inputs[0], key.does.column)) return false;
         }
         for (from) |one| {
             if (p.readOf(one) == null) return false;
@@ -1278,6 +1276,26 @@ const Planner = struct {
             };
         }
         return true;
+    }
+
+    /// Whether column `slot` of relation `id` may come in codes: a source's column as its file has it, or a column that a
+    /// join holds, which has its row's number for a code, or that of the key that it was found by.
+    fn comesInCodes(p: *const Planner, id: c.RelationId, slot: usize) bool {
+        const relation = p.relationAt(id);
+        switch (relation.does) {
+            .source => |source| return (p.sourceAt(source.id).facts orelse return false).segments != null,
+            .rows => |rows| {
+                const project = rows.project orelse return p.comesInCodes(relation.inputs[0], slot);
+                const program = p.programs.of(project[slot]);
+                return program.does == .column and p.comesInCodes(relation.inputs[0], program.does.column);
+            },
+            .join => |join| {
+                const left = relation.inputs[0];
+                const at = join.out.?[slot];
+                return at >= p.relationAt(left).schema.len or p.comesInCodes(left, at);
+            },
+            else => return false,
+        }
     }
 
     /// `SELECT key, count(*) ... GROUP BY key ORDER BY count(*) DESC LIMIT n` over one text column of a source.

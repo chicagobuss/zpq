@@ -367,6 +367,7 @@ const paths = [_]shapes.Path{
     .join_by_number,
     .join_by_code,
     .join_by_hash,
+    .join_by_entry,
     .join_passes_on,
     .join_picks_few,
     .join_hands_on_codes,
@@ -472,7 +473,7 @@ test "spine join: whatever way tiles say the side that is collected, its rows ar
 
 fn expectAll(path: shapes.Path, seen: Seen) !void {
     for (shapes.Said.all, seen) |said, by_keep| {
-        if (path == .join_by_code and said.data != .codes) continue;
+        if ((path == .join_by_code or path == .join_by_entry) and said.data != .codes) continue;
         for (by_keep, std.enums.values(shapes.Keep)) |yes, keep| if (!yes) {
             std.debug.print("{t} never ran for {any} with keep {t}\n", .{ path, said, keep });
             return error.TestUnexpectedResult;

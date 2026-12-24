@@ -212,8 +212,11 @@ const RunningAttempt = struct {
     through: ?c.Stopped.Through = null,
     /// All rows are with the sink. If that fails to finish, no other attempt follows.
     finishing: bool = false,
+    /// By source, for the summary: it is joined with one that has a WHERE.
+    beside_where: []const bool = &.{},
 
     fn answer(a: *RunningAttempt) !void {
+        if (a.query.timed) a.beside_where = try a.besideWhere();
         const sink = a.sink;
         if (sink.begin) |begin| try begin(sink.ctx, a.lease(null));
         try a.run();
@@ -584,12 +587,12 @@ const RunningAttempt = struct {
             }
         }
         a.query.summary.rows_scanned += scanned;
-        // A WHERE on the source rows is counted where it ran. A table read only for its keys adds nothing then.
-        // No source WHERE: every row the reader went on by is kept. HAVING is not a WHERE. A WHERE after a join
-        // filters the answer, which stays in `written`.
+        // A WHERE on the source rows is counted where it ran. A table that is joined with such a source and has none
+        // itself adds nothing. Otherwise every row the reader went on by is kept. HAVING is not a WHERE. A WHERE after
+        // a join filters the answer, which stays in `written`.
         if (a.armFilters(spec, plan)) {
             a.query.summary.rows_matched += matched;
-        } else if (!a.queryHasSourceWhere()) {
+        } else if (!a.beside_where[plan.source.index()]) {
             a.query.summary.rows_matched += scanned;
         }
     }
@@ -604,16 +607,46 @@ const RunningAttempt = struct {
         return false;
     }
 
-    /// Whether any source has a WHERE on its own rows. A WHERE after a join does not count here.
-    fn queryHasSourceWhere(a: *const RunningAttempt) bool {
-        for (a.spec.phases) |phase| for (phase.arms) |one| {
-            const plan = switch (a.spec.steps[one.read.index()].op) {
-                .read => |plan| plan,
-                else => continue,
-            };
-            if (a.armFilters(one, plan)) return true;
+    /// Which sources are joined with one that has a WHERE on its own rows. The arms of a UNION ALL are not joined with
+    /// each other, and neither is a query with the subquery that works out a value for it.
+    fn besideWhere(a: *const RunningAttempt) ![]const bool {
+        const bound = a.query.plan.bound;
+        const flags = try a.arena.alloc(bool, 4 * bound.sources.len + bound.relations.len);
+        @memset(flags, false);
+        const n = bound.sources.len;
+        const out, const filtered, const left, const right = .{ flags[0..n], flags[n..][0..n], flags[2 * n ..][0..n], flags[3 * n ..][0..n] };
+        const been = flags[4 * n ..];
+        for (a.spec.phases) |phase| for (phase.arms) |one| switch (a.spec.steps[one.read.index()].op) {
+            .read => |plan| if (a.armFilters(one, plan)) {
+                filtered[plan.source.index()] = true;
+            },
+            else => {},
         };
-        return false;
+        if (std.mem.indexOfScalar(bool, filtered, true) == null) return out;
+        for (bound.relations) |relation| {
+            if (relation.does != .join) continue;
+            for ([_][]bool{ left, right }, relation.inputs) |side, input| {
+                @memset(side, false);
+                @memset(been, false);
+                sourcesOf(bound, input, side, been);
+            }
+            for ([_][2][]bool{ .{ left, right }, .{ right, left } }) |sides| {
+                for (sides[0], filtered) |there, one| {
+                    if (there and one) break;
+                } else continue;
+                for (sides[1], out) |there, *beside| beside.* = beside.* or there;
+            }
+        }
+        return out;
+    }
+
+    /// Mark the sources that `from` reads. `been`: the relations that were passed, as two can read the same one.
+    fn sourcesOf(bound: *const c.Bound, from: c.RelationId, sources: []bool, been: []bool) void {
+        if (been[from.index()]) return;
+        been[from.index()] = true;
+        const relation = bound.relations[from.index()];
+        if (relation.does == .source) sources[relation.does.source.id.index()] = true;
+        for (relation.inputs) |input| sourcesOf(bound, input, sources, been);
     }
 
     /// Whether the query has a WHERE. A keys-only read of the other table then adds nothing to `rows_matched`.

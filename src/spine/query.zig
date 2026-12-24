@@ -724,6 +724,49 @@ test "summary: two WHEREs on one arm count the outer one once" {
     };
 }
 
+test "summary: a WHERE in one arm of a UNION ALL leaves the other arms' rows counted" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var ids: [10]i64 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const ps = try parquet.ParquetSink.init(a, &.{.{ .name = "id", .meaning = .int64 }}, null);
+    defer ps.deinit();
+    const out = ps.sink();
+    try out.write(out.ctx, .{ .tile = .{ .len = ids.len, .columns = &.{.{ .data = .{ .int = &ids } }} } });
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ids.parquet", .data = ps.committed });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "ids.parquet", a);
+    defer a.free(path);
+    const quoted = try std.fmt.allocPrint(a, "'{s}'", .{path});
+    defer a.free(quoted);
+
+    for ([_]struct { sql: []const u8, files: u64, matched: u64 }{
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ WHERE id < 3 UNION ALL SELECT id FROM $) u", .files = 2, .matched = 13 },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ UNION ALL SELECT id FROM $ WHERE id < 3) u", .files = 2, .matched = 13 },
+        .{ .sql = "SELECT id FROM $ UNION ALL SELECT id FROM $ WHERE id < 3 UNION ALL SELECT id FROM $", .files = 3, .matched = 23 },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ UNION ALL SELECT id FROM $) u", .files = 2, .matched = 20 },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ WHERE id < 3 UNION ALL SELECT id FROM $ WHERE id < 5) u", .files = 2, .matched = 8 },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ WHERE id < 0 UNION ALL SELECT id FROM $) u", .files = 2, .matched = 10 },
+        // `b` is joined with a table that has a WHERE, and the other arm isn't.
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT a.id FROM $ a JOIN $ b ON a.id = b.id WHERE a.id < 3 UNION ALL SELECT id FROM $) u", .files = 3, .matched = 13 },
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ WHERE id < 3 UNION ALL SELECT a.id FROM $ a JOIN $ b ON a.id = b.id) u", .files = 3, .matched = 23 },
+        // Here `c` is joined with both arms, and they aren't with each other.
+        .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ WHERE id < 3 UNION ALL SELECT id FROM $) u JOIN $ c ON c.id = u.id", .files = 3, .matched = 13 },
+        .{ .sql = "SELECT id FROM $ ORDER BY id + (SELECT max(id) FROM $ WHERE id < 3)", .files = 2, .matched = 13 },
+    }) |one| {
+        const sql = try std.mem.replaceOwned(u8, a, one.sql, "$", quoted);
+        defer a.free(sql);
+        for ([_]usize{ 1, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+            const got = try countedScan(a, sql, workers, scan_all);
+            errdefer std.debug.print("{s}: {d} workers, scan_all {}\n", .{ one.sql, workers, scan_all });
+            try t.expectEqual(10 * one.files, got.rows_in);
+            try t.expectEqual(one.matched, got.rows_matched);
+            try t.expect(got.rows_matched <= got.rows_scanned and got.rows_scanned <= got.rows_in);
+        };
+    }
+}
+
 test "summary: a CSV WHERE is counted by the rows step" {
     const t = std.testing;
     const a = t.allocator;

@@ -824,6 +824,16 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
     }
 }
 
+/// Both kinds of request answer inline. A trace is the only file either can write.
+fn partRequest(comptime op: []const u8, comptime path: []const u8) []const u8 {
+    return "{\"operation\":\"" ++ op ++ "\",\"partial_version\":1,\"program\":\"" ++ zpq.program ++
+        "\",\"round\":\"00000000000000000000000000000000\",\"sql\":\"SELECT count(*) AS n FROM t\"," ++
+        "\"split\":{\"name\":\"t\",\"files\":[\"" ++ path ++ "\"]}";
+}
+
+const worker_part = partRequest("partial", "s3://bkt/in.parquet");
+const prepare_part = partRequest("prepare_partial", "s3://bkt/in.parquet");
+
 test "the trace of a request never replaces what the query reads or writes" {
     if (!zpq.profile.enabled) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -846,6 +856,9 @@ test "the trace of a request never replaces what the query reads or writes" {
     const joined = "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"s3://bkt/one.parquet\"],\"row_groups\":[[0,1,1]]," ++
         "\"aggregate\":\"count(*) AS n\",\"join\":{\"kind\":\"inner\",\"fk\":\"k\",\"build\":{\"path\":\"s3://bkt/in.parquet\",\"key\":\"id\"}}},";
     for ([_][2][]const u8{
+        .{ worker_part ++ "," ++ over, conflict },
+        .{ prepare_part ++ "," ++ over, conflict },
+        .{ (comptime partRequest("prepare_partial", "s3://bkt/i*.parquet")) ++ "," ++ over, conflict },
         // Named outright, by either way of asking.
         .{ "{" ++ one ++ count ++ over, conflict },
         .{ "{" ++ one ++ "\"output_url\":\"s3://bkt/in.parquet\"," ++ over, conflict },
@@ -865,6 +878,8 @@ test "the trace of a request never replaces what the query reads or writes" {
         .{ "{" ++ some ++ "\"row_groups\":[[0,1]]," ++ count ++ over, unknown },
         .{ joined ++ over, conflict },
         // And with a place of its own a trace gets there, also from a query that fails while it runs.
+        .{ worker_part ++ "," ++ beside, uploaded },
+        .{ prepare_part ++ "," ++ beside, uploaded },
         .{ "{" ++ one ++ count ++ beside, uploaded },
         .{ "{" ++ some ++ count ++ beside, uploaded },
         .{ "{\"sql\":\"SELECT 1 // (id - id) AS x FROM 's3://bkt/in.parquet'\"," ++ beside, uploaded },
@@ -876,7 +891,9 @@ test "the trace of a request never replaces what the query reads or writes" {
         const got = try service.handle(t.io, a, released, case[0], &r.pool, null);
         errdefer std.debug.print("{s}\n", .{got});
         try t.expect(std.mem.indexOf(u8, got, case[1]) != null);
-        try t.expectEqualStrings(before, r.server.object("in.parquet").?.etag);
+        const input = r.server.object("in.parquet").?;
+        try t.expectEqualStrings(before, input.etag);
+        try t.expectEqualSlices(u8, bytes, input.data orelse return error.TestUnexpectedResult);
         try t.expect(r.server.object("out.parquet") == null);
         const trace = r.server.object("trace.json");
         if (case[1].ptr != uploaded.ptr) {
@@ -945,6 +962,8 @@ test "a request writes the file that it names, or is refused and leaves that alo
         .{ "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ "," ++ count ++ "}", .{ .trace = true } },
         .{ "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ ",\"row_groups\":[[0,1]]," ++ count ++ "," ++ join ++ "}", .{ .trace = true } },
         .{ aligned, .{ .trace = true } },
+        .{ worker_part, .{ .trace = true } },
+        .{ prepare_part, .{ .trace = true } },
     }) |kind| {
         errdefer std.debug.print("{s}\n", .{kind[0]});
         const plain = try service.handle(t.io, a, released, try std.mem.concat(a, u8, &.{ kind[0], "}" }), &r.pool, oldest);

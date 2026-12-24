@@ -77,9 +77,9 @@ pub const Part = struct {
     fn allows(comptime name: []const u8) bool {
         @setEvalBranchQuota(20_000);
         for ([_][]const u8{
-            "operation",   "partial_version", "program",          "sql",        "flags", "limit",
-            "split",       "versions",        "parallelism",      "max_memory", "cache", "scan_all",
-            "trust_stats", "budget_wait_ms",  "max_result_bytes", "round",
+            "operation",   "partial_version", "program",          "sql",        "flags",       "limit",
+            "split",       "versions",        "parallelism",      "max_memory", "cache",       "scan_all",
+            "trust_stats", "budget_wait_ms",  "max_result_bytes", "round",      "profile_url",
         }) |one| if (std.mem.eql(u8, one, name)) return true;
         return false;
     }

@@ -432,26 +432,35 @@ pub fn worked(arena: std.mem.Allocator, programs: *Programs, cut: *const Cut, bo
 
 /// Run the query of a worker and write down its groups. `most`: bytes that the answer may take.
 pub fn answer(q: *const Query, allocator: std.mem.Allocator, share: *const Share, program: []const u8, most: usize, timed: bool) !struct { []u8, c.Run } {
-    var taker: Taker = .{ .q = q, .out = .{ .a = allocator }, .share = share, .program = program, .most = most };
-    errdefer taker.out.bytes.deinit(allocator);
-    const run = try q.runInto(allocator, .{
-        .ctx = &taker,
-        .mode = .staged,
-        .begin = Taker.begin,
-        .groups = Taker.groups,
-        .write = Taker.write,
-        .commit = Taker.commit,
-        .abort = Taker.abort,
-    }, timed);
+    var taker = Taker.init(q, allocator, share, program, most);
+    defer taker.deinit();
+    const run = try q.runInto(allocator, taker.sink(), timed);
     return .{ try taker.out.bytes.toOwnedSlice(allocator), run };
 }
 
-const Taker = struct {
+/// A staged sink for one share. The encoded answer is available until deinit.
+pub const Taker = struct {
     q: *const Query,
     out: wire.Out,
     share: *const Share,
     program: []const u8,
     most: usize,
+
+    pub fn init(q: *const Query, allocator: std.mem.Allocator, share: *const Share, program: []const u8, most: usize) Taker {
+        return .{ .q = q, .out = .{ .a = allocator }, .share = share, .program = program, .most = most };
+    }
+
+    pub fn deinit(t: *Taker) void {
+        t.out.bytes.deinit(t.out.a);
+    }
+
+    pub fn encoded(t: *const Taker) []const u8 {
+        return t.out.bytes.items;
+    }
+
+    pub fn sink(t: *Taker) c.Sink {
+        return .{ .ctx = t, .mode = .staged, .begin = begin, .groups = groups, .write = write, .commit = commit, .abort = abort };
+    }
 
     fn begin(ctx: *anyopaque, _: c.Lease) !void {
         const t: *Taker = @ptrCast(@alignCast(ctx));

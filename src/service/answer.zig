@@ -153,8 +153,10 @@ pub fn partial(setting: Setting, memory: std.mem.Allocator, question: spine.part
     var running: Running = undefined;
     try running.init(setting, .{ .part = .{ .question = question, .files = share.files } }, null);
     defer running.deinit();
-    const bytes, const state = try spine.partial.answer(&running.q, setting.gpa, &share, question.program, (most -| numbers_at_most) / 4 * 3, true);
-    defer setting.gpa.free(bytes);
+    var taker = spine.partial.Taker.init(&running.q, setting.gpa, &share, question.program, (most -| numbers_at_most) / 4 * 3);
+    defer taker.deinit();
+    const state = try running.run(setting, taker.sink(), true);
+    const bytes = taker.encoded();
     var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
     const w = &out.writer;

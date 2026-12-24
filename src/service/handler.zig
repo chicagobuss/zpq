@@ -649,6 +649,7 @@ fn runSpine(
             const answer = runPart(setting, capped.allocator(), req.operation, part, result_cap) catch |err| {
                 if (capped.hit) return resultTooLarge(allocator, result_cap);
                 if (err == error.OutOfMemory) return err;
+                if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
                 return withTypes(setting, part, err, try explained(allocator, err, &diag));
             };
             return result_cap.admit(allocator, answer);
@@ -707,6 +708,7 @@ fn refusedTrace(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
 fn filesNamed(arena: std.mem.Allocator, req: *const request.Request, plan: ?*const engine.fanout_plan.Query) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     try files.appendSlice(arena, req.inputs);
+    if (req.part) |part| for (part.files) |file| try files.append(arena, file.path);
     if (req.output_url) |output| try files.append(arena, output);
     const joined = if (plan) |p| p.join else if (req.join) |value| try engine.fanout_plan.decodeJoin(arena, value) else null;
     if (joined) |join| try addTables(arena, &files, join);
@@ -871,7 +873,7 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
     if (req.profile_url != null) {
         if (!zpq.profile.enabled) return .{ .reason = "ProfileNotCompiledIn", .field = "profile_url" };
         if (columns) return .{ .reason = "ArrowProfileUrlConflict", .field = "profile_url" };
-        const profiled = req.operation.isPartial() or
+        const profiled = req.operation.isPart() or req.operation.isPartial() or
             req.operation == .query and (folds or req.sql != null or req.output_url != null);
         if (!profiled) return .{ .reason = "NothingToProfile", .field = "profile_url" };
     }

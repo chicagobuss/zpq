@@ -606,6 +606,33 @@ const Binder = struct {
         return error.UnsupportedQuery;
     }
 
+    /// How much there is of what a query is bound to.
+    const Extent = struct { relations: usize, sources: usize, scalars: usize, programs: usize, next_origin: usize };
+
+    fn extent(b: *const Binder) Extent {
+        return .{
+            .relations = b.relations.items.len,
+            .sources = b.sources.items.len,
+            .scalars = b.scalars.items.len,
+            .programs = b.programs.list.items.len,
+            .next_origin = b.next_origin,
+        };
+    }
+
+    /// Forget all that has come since. A subquery may have to be bound in another way, and what comes next gets the same
+    /// numbers again.
+    fn shrink(b: *Binder, to: Extent) void {
+        for (to.relations..b.relations.items.len) |i| {
+            _ = b.filters.remove(.of(i));
+            _ = b.shared.remove(.of(i));
+        }
+        b.relations.items.len = to.relations;
+        b.sources.items.len = to.sources;
+        b.scalars.items.len = to.scalars;
+        b.programs.list.items.len = to.programs;
+        b.next_origin = to.next_origin;
+    }
+
     // ---- queries ----
 
     fn query(b: *Binder, node: *Node) anyerror!Table {
@@ -1681,6 +1708,7 @@ const Binder = struct {
                     // It isn't refused yet, so nothing may say so.
                     Diag.set(b.programs.diag, "", .none);
                     now = try b.withValue(now, node);
+                    b.reads_outer = false;
                 }
                 try b.resolve(one, now.columns, &.{});
                 now.relation = try b.filter(now.relation, one);
@@ -1839,12 +1867,8 @@ const Binder = struct {
             if (asked.kind != lp.LP_STMT_SELECT) return b.unsupported("A set operation in EXISTS");
             // DISTINCT doesn't change whether there is a row.
             const sub = try b.parts(asked.u.select, &.{ "result_columns", "from", "where", "distinct" });
-            var asks: Nodes = .empty;
-            if (sub.where != null) try b.conjuncts(sub.where, &asks);
-            // What connects the subquery's own tables joins them.
-            const used = try b.arena.alloc(bool, asks.items.len);
-            @memset(used, false);
-            const right = try b.fromWithWhere(sub.from orelse return b.unsupported("SELECT without FROM"), asks.items, used);
+            var on: Nodes = .empty;
+            const right = try b.fromAsked(sub, &on);
             for (list(sub.result_columns)) |column| {
                 const expr: *Node = if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
                 switch (expr.kind) {
@@ -1858,20 +1882,25 @@ const Binder = struct {
                     else => return b.unsupported("An expression in the SELECT list of EXISTS"),
                 }
             }
-            var on: Nodes = .empty;
-            for (asks.items, used) |one, is_used| if (!is_used) try on.append(b.arena, one);
             return (try b.join(if (negated) .anti else .semi, table, right, on.items, &.{})).relation;
         }
         if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) {
+            const none_of = negated != (inner.u.in.is_not != 0);
             const saved_root = b.is_root;
             b.is_root = false;
             defer b.is_root = saved_root;
-            const right = try b.query(inner.u.in.select);
+            b.reads_outer = false;
+            const right = b.within(table.columns, inner.u.in.select) catch |err| {
+                if (!b.reads_outer) return err;
+                // It isn't refused yet, so nothing may say so.
+                Diag.set(b.programs.diag, "", .none);
+                return b.amongAsked(table, inner, none_of);
+            };
             if (right.columns.len != 1) return b.unsupported("IN over several columns");
             try b.use(right.columns[0], .value);
             try b.resolve(inner.u.in.expr, table.columns, &.{});
             const pair_keys = try b.alignKeys(try b.value(table.relation, inner.u.in.expr), try b.programs.column(b.schemaOf(right.relation), 0));
-            const kind: c.Join.Kind = if (negated != (inner.u.in.is_not != 0)) .not_in else .semi;
+            const kind: c.Join.Kind = if (none_of) .not_in else .semi;
             return b.add(&.{ table.relation, right.relation }, b.schemaOf(table.relation), .{ .join = .{
                 .kind = kind,
                 .left_keys = try b.arena.dupe(c.ProgramId, &.{pair_keys[0]}),
@@ -1880,6 +1909,64 @@ const Binder = struct {
         }
         try b.resolve(node, table.columns, &.{});
         return b.filter(table.relation, node);
+    }
+
+    /// The tables of a subquery that keeps or drops rows of the query around it. What connects them joins them. The
+    /// conditions that are left connect them with those rows, and go into `on`.
+    fn fromAsked(b: *Binder, sub: anytype, on: *Nodes) !Table {
+        var asks: Nodes = .empty;
+        if (sub.where != null) try b.conjuncts(sub.where, &asks);
+        const used = try b.arena.alloc(bool, asks.items.len);
+        @memset(used, false);
+        const right = try b.fromWithWhere(sub.from orelse return b.unsupported("SELECT without FROM"), asks.items, used);
+        for (asks.items, used) |one, is_used| if (!is_used) try on.append(b.arena, one);
+        return right;
+    }
+
+    /// The rows of a subquery that stands beside rows with these columns. Nobody sees its own columns, so they may go
+    /// without names. If it reads one of the others, that is an error with `reads_outer`, and nothing has changed, `node`
+    /// neither.
+    fn within(b: *Binder, columns: []const Name, node: *Node) !Table {
+        const before = b.extent();
+        errdefer b.shrink(before);
+        const scope: OuterScope = .{ .names = columns, .parent = b.outer_scope };
+        b.outer_scope = &scope;
+        defer b.outer_scope = scope.parent;
+        const saved_unnamed = b.unnamed_select;
+        b.unnamed_select = true;
+        defer b.unnamed_select = saved_unnamed;
+        return b.query(try tree.clone(b.programs.parse, node));
+    }
+
+    /// `x IN (SELECT y ...)` where the subquery reads the row that `x` is of. In a WHERE that is EXISTS with `x = y` as
+    /// one more condition. If no `y` equals `x`, IN is false or NULL, and the row is dropped either way. With NOT IN it
+    /// would matter which.
+    fn amongAsked(b: *Binder, table: Table, node: *Node, none_of: bool) !c.RelationId {
+        const asked: *Node = node.u.in.select;
+        const y = (if (none_of) null else try b.onlyValue(asked)) orelse {
+            const what = if (none_of) "A correlated NOT IN subquery" else "A correlated IN subquery like this";
+            Diag.set(b.programs.diag, "", .{ .unsupported = .of(what) });
+            return error.SubqueryNotSupported;
+        };
+        const x: *Node = node.u.in.expr;
+        try b.resolve(x, table.columns, &.{});
+        const equal: *Node = lp.lp_node_alloc(b.programs.parse, lp.LP_EXPR_BINARY_OP) orelse return error.OutOfMemory;
+        equal.u = .{ .binary = .{ .op = lp.LP_OP_EQ, .left = x, .right = y, .escape = null } };
+        var on: Nodes = .empty;
+        const right = try b.fromAsked(asked.u.select, &on);
+        try on.append(b.arena, equal);
+        return (try b.join(.semi, table, right, on.items, &.{})).relation;
+    }
+
+    /// What a subquery has of each row of its tables that its WHERE leaves. Null if it is more than that, or not one value.
+    fn onlyValue(b: *Binder, asked: *Node) !?*Node {
+        if (asked.kind != lp.LP_STMT_SELECT or asked.u.select.from == null) return null;
+        if (tree.unread(asked.u.select, &.{ "result_columns", "from", "where", "distinct" }) != null) return null;
+        const shown = list(asked.u.select.result_columns);
+        if (shown.len != 1) return null;
+        const one = expression(shown[0]);
+        if (one.kind == lp.LP_EXPR_STAR or stars.isColumns(one)) return null;
+        return if (try b.anyAggregate(&.{one}) or try hasWindow(one) or try hasSubquery(one)) null else one;
     }
 
     /// `relation` where `node` holds. Infallible conditions push as far down as their columns allow
@@ -3436,23 +3523,13 @@ const Binder = struct {
 
     fn bindScalarSubquery(b: *Binder, node: *Node, outer_names: []const Name) !Walk {
         const sub_parts = try b.parts(node.u.subquery, &.{"select"});
-        const saved_relations_len = b.relations.items.len;
-        const saved_sources_len = b.sources.items.len;
-        const saved_scalars_len = b.scalars.items.len;
-        const saved_programs_len = b.programs.list.items.len;
-        const saved_next_origin = b.next_origin;
-        errdefer {
-            b.relations.items.len = saved_relations_len;
-            b.sources.items.len = saved_sources_len;
-            b.scalars.items.len = saved_scalars_len;
-            b.programs.list.items.len = saved_programs_len;
-            b.next_origin = saved_next_origin;
-        }
+        const before = b.extent();
+        errdefer b.shrink(before);
         const saved_filters = b.filters;
         b.filters = .{};
         defer b.filters = saved_filters;
         const saved_filter_floor = b.filter_floor;
-        b.filter_floor = saved_relations_len;
+        b.filter_floor = before.relations;
         defer b.filter_floor = saved_filter_floor;
         const saved_outer = b.outer_scope;
         const scope: OuterScope = .{ .names = outer_names, .parent = saved_outer };
@@ -3467,7 +3544,7 @@ const Binder = struct {
 
         const inner_copy = try tree.clone(b.programs.parse, sub_parts.select);
         const sub = try b.query(inner_copy);
-        try b.bindFilters(sub.relation, b.scalars.items[saved_scalars_len..]); // as long as its own `filters` are there
+        try b.bindFilters(sub.relation, b.scalars.items[before.scalars..]); // as long as its own `filters` are there
         for (sub.columns) |name| if (name.whole) return b.isGroup(sub.columns, name);
         if (sub.columns.len != 1) {
             Diag.refuse(b.programs.diag, "a subquery that stands for a value must have one column, and this one has {d}", .{sub.columns.len});

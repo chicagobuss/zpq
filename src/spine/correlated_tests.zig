@@ -53,6 +53,30 @@ test "correlated subquery: several, in another subquery, and beside other condit
     );
 }
 
+test "correlated subquery: IN keeps a row if its own rows have the value" {
+    try expectLeft("o.k IN (SELECT s.k FROM $s WHERE s.v = o.v)", &.{10});
+    try expectLeft("o.k IN (SELECT s.k FROM $s WHERE s.v > o.v)", &.{ 5, 10, 30 });
+    try expectLeft("o.v IN (SELECT s.v FROM $s WHERE s.k = o.k)", &.{10});
+    try expectLeft("o.k + 1 IN (SELECT s.k FROM $s WHERE s.v >= o.v)", &.{5});
+    try expectLeft("o.k IN (SELECT s.k - 1 FROM $s WHERE o.v < s.v)", &.{5});
+    try expectLeft("NOT (o.k NOT IN (SELECT DISTINCT s.k FROM $s WHERE s.v = o.v))", &.{10});
+    // On the left a name is one of the query around it, and in the subquery first one of its own.
+    try expectLeft("k IN (SELECT k FROM $s WHERE s.v = o.v)", &.{10});
+    try expectLeft("o.v IN (SELECT o.v FROM $s WHERE s.k = o.k)", &.{ 5, 10, 30 });
+    // Several tables, and conditions before and after it, which have to find their places again.
+    try expectLeft("o.k IN (SELECT s.k FROM $s, (SELECT k AS j FROM $o) AS x WHERE s.k = x.j AND s.v = o.v)", &.{10});
+    try expectLeft("o.v > 5 AND o.k IN (SELECT s.k FROM $s WHERE s.v > 10 AND s.v > o.v) AND o.v < 30", &.{10});
+    try expectLeft("o.k IN (SELECT s.k FROM $s WHERE s.v > o.v) AND o.v < (SELECT avg(s.v) FROM $s WHERE s.k = o.k)", &.{ 5, 10 });
+    try expectLeft("o.k IN (SELECT s.k FROM $s WHERE s.v > o.v) AND o.k IN (SELECT s.k FROM $s WHERE s.v = 20)", &.{5});
+}
+
+test "subquery in IN: its value needs no name" {
+    try expectLeft("o.k IN (SELECT s.k - 1 FROM $s)", &.{5});
+    try expectLeft("o.k IN (SELECT CASE WHEN s.v > 15 THEN 3 ELSE 1 END FROM $s)", &.{ 5, 9 });
+    try expectLeft("o.v NOT IN (SELECT s.v + 0 FROM $s)", &.{ 5, 30, 7, 9 });
+    try expectLeft("o.k IN (SELECT (SELECT max(s.k) FROM $s) - 1 FROM $s)", &.{5});
+}
+
 test "correlated subquery: what fails is what the rows ask for" {
     // Key 1 has only one value, so the expression can't be worked out for it. Whether that matters goes by the rows.
     const spread = "SELECT o.v FROM $o WHERE (SELECT 60 // (max(s.v) - min(s.v)) FROM $s WHERE s.k = o.k) = 2";
@@ -135,10 +159,21 @@ test "correlated subquery: refused by name where it isn't possible yet" {
         "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k HAVING count(*) > 0)",
         "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k ORDER BY 1)",
         "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.v) FROM $s WHERE s.k = o.k LIMIT 1)",
+        "SELECT o.v FROM $o WHERE o.k NOT IN (SELECT s.k FROM $s WHERE s.v = o.v)",
+        "SELECT o.v FROM $o WHERE NOT (o.k IN (SELECT s.k FROM $s WHERE s.v = o.v))",
+        "SELECT o.v FROM $o WHERE o.v IN (SELECT max(s.v) FROM $s WHERE s.k = o.k)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT s.k FROM $s WHERE s.v = o.v GROUP BY s.k)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT s.k FROM $s WHERE s.v > o.v LIMIT 1)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT * FROM $s WHERE s.v = o.v)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT s.k FROM $s UNION ALL SELECT s.k FROM $s WHERE s.v = o.v)",
     }) |sql| {
         errdefer std.debug.print("{s}\n", .{sql});
         try t.expectError(error.SubqueryNotSupported, files.expect(&.{ o, s }, sql, ""));
     }
     // A name that nobody has is still unknown.
-    try t.expectError(error.UnknownColumn, files.expect(&.{ o, s }, "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.w) FROM $s WHERE s.k = o.k)", ""));
+    for ([_][]const u8{
+        "SELECT o.v FROM $o WHERE o.v < (SELECT max(s.w) FROM $s WHERE s.k = o.k)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT s.k FROM $s WHERE s.w = o.v)",
+        "SELECT o.v FROM $o WHERE o.k IN (SELECT s.k FROM $s WHERE o.v = s.w)",
+    }) |sql| try t.expectError(error.UnknownColumn, files.expect(&.{ o, s }, sql, ""));
 }

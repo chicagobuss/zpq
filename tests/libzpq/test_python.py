@@ -499,8 +499,8 @@ def test_binary_text(z):
 
 
 def test_arrow_types(z):
-    """A computed string answer is Arrow utf8 however it leaves (row, GROUP BY key, min/max), and a make_date one
-    date32, its JSON still the stored days DATE columns print."""
+    """A computed string answer is Arrow utf8 however it leaves (row, GROUP BY key, min/max), one of bytes binary, and a
+    make_date one date32, its JSON still the stored days DATE columns print."""
     import pyarrow as pa
     import pyarrow.parquet as pq
     with tempfile.TemporaryDirectory(dir=os.environ.get("ZPQ_TEST_PARQUET_DIR")) as d:
@@ -514,13 +514,14 @@ def test_arrow_types(z):
                 return r.read_all().schema.field(0).type
 
         domain = "regexp_replace(s, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1')"
-        for e in (domain, "s || 'x'", "CASE WHEN i > 0 THEN s ELSE 'z' END", "coalesce(b, '')",
-                  "CAST(s AS VARCHAR)", "CAST(b AS TEXT)", "CAST(s AS STRING)"):
+        texts = (domain, "s || 'x'", "CASE WHEN i > 0 THEN s ELSE 'z' END", "coalesce(s, '')", "CAST(s AS VARCHAR)",
+                 "CAST(b AS TEXT)", "CAST(s AS STRING)")
+        for e, want in [(e, pa.string()) for e in texts] + [("coalesce(b, '')", pa.binary())]:
             for sql in (f"SELECT {e} AS v FROM '{src}'", f"SELECT {e} AS v, count(*) AS n FROM '{src}' GROUP BY v",
                         f"SELECT min({e}) AS v, max({e}) AS w FROM '{src}'",
                         f"SELECT max({e}) AS v, i FROM '{src}' GROUP BY i"):
                 got = arrow_type(sql)
-                check(got == pa.string(), f"computed string as Arrow {got}: {sql}")
+                check(got == want, f"computed value as Arrow {got}: {sql}")
         check(arrow_type(f"SELECT b AS v, count(*) AS n FROM '{src}' GROUP BY v") == pa.binary(),
               "a bytes key passes through as binary")
         for sql in (f"SELECT make_date(i) AS v FROM '{src}'",

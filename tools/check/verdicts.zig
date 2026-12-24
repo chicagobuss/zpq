@@ -27,7 +27,12 @@ pub const Verdict = union(enum) {
 };
 
 /// A call a case makes on a contracted column: its contract row, and whether the row is an aggregate's.
-pub const Call = struct { id: []const u8, aggregate: bool };
+pub const Call = struct {
+    id: []const u8,
+    aggregate: bool,
+    /// Whether it is in HAVING, which compares it with something. A refusal there may be about the comparison.
+    compared: bool = false,
+};
 
 /// The rows of every contract file loaded, by row id (`contract:<type>:<name>`), and the error kinds they refuse with.
 pub const Table = struct {
@@ -172,6 +177,7 @@ fn candidates(func: []const u8, args: []const u8, out: *[2]Candidate) []const Ca
 pub fn calls(a: std.mem.Allocator, sql: []const u8, types: std.StringHashMap([]const u8)) ![]const Call {
     var out: std.ArrayList(Call) = .empty;
     if (types.count() == 0) return out.items;
+    const having = indexOfIgnoreCase(sql, " having ") orelse sql.len;
     var i: usize = 0;
     while (std.mem.indexOfScalarPos(u8, sql, i, '(')) |open| : (i = open + 1) {
         var start = open;
@@ -191,7 +197,7 @@ pub fn calls(a: std.mem.Allocator, sql: []const u8, types: std.StringHashMap([]c
             const id = try std.fmt.allocPrint(a, "contract:{s}:{s}{s}", .{ tagged[0..nul], c.name, tagged[nul + 1 ..] });
             for (out.items) |seen| {
                 if (std.mem.eql(u8, seen.id, id)) break;
-            } else try out.append(a, .{ .id = id, .aggregate = c.aggregate });
+            } else try out.append(a, .{ .id = id, .aggregate = c.aggregate, .compared = open > having });
         }
     }
     return out.items;
@@ -210,13 +216,13 @@ pub fn clash(a: std.mem.Allocator, t: *const Table, found: []const Call, cited: 
         .answers => for (found) |c| try check.append(a, c.id),
         // A refusal with an error no row refuses with (a budget) is not a verdict.
         .refuses => |kind| if (t.kinds.contains(kind)) {
-            var lone: ?[]const u8 = null;
+            var lone: ?Call = null;
             var n: usize = 0;
             for (found) |c| if (c.aggregate and t.rows.contains(c.id)) {
                 n += 1;
-                lone = c.id;
+                lone = c;
             };
-            if (n == 1) try check.append(a, lone.?);
+            if (n == 1 and !lone.?.compared) try check.append(a, lone.?.id);
         },
     }
     for (check.items) |row| {
@@ -263,6 +269,12 @@ test "a case's bare calls over contracted columns name their rows, and a contrad
         "asserts refuses UnsupportedAggType for contract:int96:var_samp, which the contract says refuses TypeMismatch",
         (try clash(a, &t, var_samp, null, .{ .refuses = "UnsupportedAggType" })).?,
     );
+    // A comparison in HAVING is refused for its own types, so that says nothing about the aggregate that it compares.
+    const compared = try calls(a, "SELECT s FROM x GROUP BY s HAVING min(t) < max(s)", types);
+    try std.testing.expectEqual(1, compared.len);
+    try std.testing.expect(try clash(a, &t, compared, null, .{ .refuses = "TypeMismatch" }) == null);
+    const shown = try calls(a, "SELECT s, min(t) FROM x GROUP BY s HAVING max(s) > 1", types);
+    try std.testing.expect(try clash(a, &t, shown, null, .{ .refuses = "TypeMismatch" }) != null);
     // A budget refusal is no verdict; a scalar's refusal can turn on its other arguments; an answer covers every call.
     const min = &[_]Call{.{ .id = "contract:int96:min", .aggregate = true }};
     try std.testing.expect(try clash(a, &t, min, null, .{ .refuses = "ExceededMemoryBudget" }) == null);

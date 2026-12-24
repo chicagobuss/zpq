@@ -262,7 +262,8 @@ test "on pairs: a row that nobody is compared with is no error, whatever the wor
         // Row 1010 has a partner, but the limit is met by rows of the same tile that come before.
         .{ .any, "SELECT a.id, d.id AS i FROM $a LEFT JOIN $d ON int(a.s AS INT) = d.x AND d.id < 100 " ++
             "WHERE a.id >= 1003 LIMIT 3" },
-        .{ .any, "SELECT a.id, z.n FROM $a JOIN $z ON a.id = z.id AND z.id < 1050 AND " ++ first_limit },
+        .{ .any, "SELECT a.id, z.n FROM $a JOIN (SELECT * FROM $z WHERE id < 1050 ORDER BY id DESC LIMIT 200) z " ++
+            "ON a.id = z.id AND " ++ first_limit },
         .{ .any, "SELECT a.id, z.n FROM $a LEFT JOIN $z ON a.id = z.id AND z.id < 1050 AND " ++ first_limit },
         .{ .any, "SELECT a.id, z.n, d.n AS m FROM $a JOIN $z ON a.id = z.id AND int(a.s AS INT) = z.x " ++
             "JOIN $d ON int(a.s AS INT) = d.x WHERE a.id >= 1003 AND z.id < 1050 AND d.id < 100 LIMIT 3" },

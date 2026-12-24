@@ -20,7 +20,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len != 2) return error.OneQueryExpected;
     var buffer: [4096]u8 = undefined;
-    var out = std.Io.File.stdout().writer(init.io, &buffer);
+    // `writer` would begin at the start of a file, over what is in it already.
+    var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     var diag: zpq.core.diag.Diag = .{};
     answer(init.gpa, args[1], &out.interface, &diag) catch |err| {
         std.log.err("{s} {s}", .{ zpq.frontend.failureMessage(err), diag.column.get() });

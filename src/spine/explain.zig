@@ -90,6 +90,7 @@ pub const Explain = struct {
             const like = repeats(p, n);
             try e.out.print("attempt {d}: ", .{n});
             if (like) |other| try e.out.print("as attempt {d} with the smallest sizes, ", .{other});
+            if (attempt.reads_again) try e.out.writeAll("with the smallest sizes, reads again what it can, ");
             try e.out.print("{d} worker{s}, ", .{ attempt.workers, if (attempt.workers == 1) "" else "s" });
             if (attempt.budget.peak == std.math.maxInt(usize)) try e.out.writeAll("no memory limit") else try e.out.print("{Bi} in all", .{attempt.budget.peak});
             for (attempt.edges, 0..) |edge, i| {
@@ -123,10 +124,10 @@ pub const Explain = struct {
         if (e.held) |held| try e.out.print("{Bi} of memory hold the meaning, these plans and the footers of the files\n", .{held});
     }
 
-    /// The attempt that this one repeats with fixed sizes. All that do so stand at the end, in the order of the others.
+    /// The attempt that this one repeats with fixed sizes. All that do so stand after the others, in the same order.
     /// Null also for one that goes about it in another way, which takes less memory.
     fn repeats(p: c.Plan, n: usize) ?usize {
-        if (!p.attempts[n].budget.fixed) return null;
+        if (!p.attempts[n].budget.fixed or p.attempts[n].reads_again) return null;
         const others = for (p.attempts, 0..) |one, i| {
             if (one.budget.fixed) break i;
         } else unreachable;

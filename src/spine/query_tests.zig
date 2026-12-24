@@ -14,6 +14,8 @@ const Out = struct {
     rows: std.ArrayList(i64) = .empty,
     meanwhile: ?*const fn (*World) anyerror!void,
     world: *World,
+    /// Whether memory ends then.
+    ends: bool = true,
     failed: bool = false,
     full: std.atomic.Value(bool) = .init(false),
 
@@ -27,7 +29,7 @@ const Out = struct {
         }
         if (out.failed or out.full.load(.monotonic)) return;
         if (out.meanwhile) |happens| try happens(out.world);
-        out.full.store(true, .monotonic);
+        if (out.ends) out.full.store(true, .monotonic) else out.meanwhile = null;
     }
     fn commit(_: *anyopaque) !void {}
     fn abort(ctx: *anyopaque) void {
@@ -255,6 +257,50 @@ test "spine query: another attempt goes on after the rows that are out, but not 
     };
     for ([_]?*const fn (*World) anyerror!void{ null, World.replaced, World.deleted }) |meanwhile| {
         try runs(&world, null, meanwhile, want, if (meanwhile == null) null else error.SourceChanged);
+    }
+}
+
+test "spine query: a file that is read twice has to be the same one both times" {
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const want = try a.alloc(i64, 2 * 20_000);
+    var old: std.Io.Writer.Allocating = .init(a);
+    try old.writer.writeAll("k\n");
+    for (0..want.len / 2) |k| {
+        want[k] = @intCast(k);
+        want[want.len / 2 + k] = @intCast(k + 1);
+        try old.writer.print("{d}\n", .{k});
+    }
+    var world: World = .{
+        .path = try std.fs.path.join(a, &.{ tmp.path, "x.csv" }),
+        .next = try std.fs.path.join(a, &.{ tmp.path, "new" }),
+        .old = old.written(),
+        .new = "k\n7\n",
+    };
+    const twice = "WITH x AS (SELECT k FROM '{s}') SELECT k FROM x UNION ALL SELECT k + 1 AS k FROM x";
+    const sql = try std.fmt.allocPrint(a, twice, .{world.path});
+    for ([_]?*const fn (*World) anyerror!void{ null, World.replaced, World.deleted }) |meanwhile| {
+        try world.reset();
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 3, .memory = 64 << 20 }, null, null);
+        defer q.deinit();
+        // Only the attempt that keeps nothing it can read again.
+        q.plan.attempts = q.plan.attempts[q.plan.attempts.len - 1 ..];
+        var out: Out = .{ .world = &world, .meanwhile = meanwhile, .ends = false };
+        defer out.rows.deinit(t.allocator);
+        const ran = q.run(t.allocator, out.sink());
+        if (meanwhile == null) {
+            _ = try ran;
+            try t.expectEqualSlices(i64, want, out.rows.items);
+        } else {
+            try t.expectError(error.SourceChanged, ran);
+            // The first reading had begun, so it comes to its end.
+            try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
+            try t.expect(out.rows.items.len <= want.len / 2);
+        }
     }
 }
 

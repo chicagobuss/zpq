@@ -67,7 +67,7 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
                 error.NotProven => .proof,
                 else => return err,
             };
-            r.attempt = next(r, spec, reason, r.written > 0) orelse return err;
+            r.attempt = next(r, spec, sink, reason, r.written > 0) orelse return err;
             // What the heap still keeps of this attempt is in nobody's budget, and the next one would come on top.
             if (r.plan.attempts[r.attempt].budget.peak != std.math.maxInt(usize)) memory.trimHeap();
         }
@@ -75,20 +75,25 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
 }
 
 /// With a memory limit, and where no attempt could go on after rows that are out, only one will do that has no other to
-/// go to when memory runs out. It alone can be relied on to come through if any does.
+/// go to when memory runs out. It alone can be relied on to come through if any does. One that reads again isn't chosen
+/// for that, since it takes longer and may even need more.
 fn whereToBegin(plan: *const c.Plan, sink: c.Sink) usize {
     const last = for (plan.attempts, 0..) |one, i| {
         const leads = for (one.edges) |edge| {
-            if (edge.reason == .capacity) break true;
+            if (edge.reason == .capacity and !plan.attempts[edge.target].reads_again) break true;
         } else false;
         if (!leads) break i;
     } else unreachable; // every edge leads to a later attempt
-    const again = switch (sink.mode) {
+    return if (canGoOn(plan, sink) or plan.attempts[last].budget.peak == std.math.maxInt(usize)) 0 else last;
+}
+
+/// Whether one attempt can take over from another even if rows are out already.
+fn canGoOn(plan: *const c.Plan, sink: c.Sink) bool {
+    return switch (sink.mode) {
         .staged => true,
         .resumable => pinned(plan.bound.sources),
         .irreversible => false,
     };
-    return if (again or plan.attempts[last].budget.peak == std.math.maxInt(usize)) 0 else last;
 }
 
 fn fillInputs(r: *c.Run) void {
@@ -107,8 +112,11 @@ fn pinned(sources: []const c.Source) bool {
 }
 
 /// The attempt that takes over if this one fails, which is harder to find once rows are out that nobody can take back.
-fn next(r: *const c.Run, spec: *const c.Attempt, reason: c.Reason, rows_out: bool) ?usize {
+fn next(r: *const c.Run, spec: *const c.Attempt, sink: c.Sink, reason: c.Reason, rows_out: bool) ?usize {
     for (spec.edges) |edge| if (edge.reason == reason) {
+        // If this could only follow as long as no rows are out, a query might be answered at a limit and not at a
+        // higher one, where memory lasts until the first rows.
+        if (r.plan.attempts[edge.target].reads_again and !canGoOn(r.plan, sink)) continue;
         if (!rows_out or edge.same_rows and pinned(r.plan.bound.sources)) return edge.target;
     };
     return null;
@@ -388,7 +396,7 @@ const RunningAttempt = struct {
     /// which needs no more than in the last attempt.
     fn followed(a: *const RunningAttempt) bool {
         return a.sink.mode == .staged or a.spec.budget.peak == std.math.maxInt(usize) or
-            next(a.query, a.spec, .capacity, true) != null;
+            next(a.query, a.spec, a.sink, .capacity, true) != null;
     }
 
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `again` asks for

@@ -1203,8 +1203,9 @@ test "a phase has as many workers as its files or what it reads of an earlier ph
     };
 }
 
-/// Reads what a query over the table `a` answers from `disk`, planned as every query is.
-fn answer(disk: *Disk, out: *Out, version: *const [1][]const u8, sql: []const u8, workers: usize) !void {
+/// Reads what a query over the table `a` answers from `disk`, planned as every query is. With `n`, it is planned for a
+/// memory limit, and only attempt `n` runs. Returns how many attempts there are.
+fn answer(disk: *Disk, out: *Out, version: *const [1][]const u8, sql: []const u8, workers: usize, n: ?usize) !usize {
     const lp = @import("liteparser_c");
     const bind = @import("meaning/bind.zig");
     const choose = @import("choose.zig");
@@ -1223,7 +1224,20 @@ fn answer(disk: *Disk, out: *Out, version: *const [1][]const u8, sql: []const u8
     var programs: Programs = .{ .arena = a, .parse = parse };
     const catalog: bind.Catalog = .{ .ctx = @constCast(version), .describe = Opened.describe };
     const written = try bind.bind(a, &programs, catalog, sql, .{});
-    const plan = try choose.choose(a, &written, &programs, .{ .workers = workers, .all_workers = true });
+    var plan = try choose.choose(a, &written, &programs, .{
+        .workers = workers,
+        .all_workers = true,
+        .memory = if (n == null) null else 64 << 20,
+    });
+    const attempts = plan.attempts.len;
+    var only: [1]c.Attempt = undefined;
+    if (n) |i| {
+        only[0] = plan.attempts[i];
+        only[0].edges = &.{};
+        plan.attempts = &only;
+        try std.testing.expectEqual(i > 0, only[0].budget.fixed);
+        try std.testing.expectEqual(i > 1, only[0].reads_again);
+    }
     var r: c.Run = .{ .plan = &plan };
     const host: drive.Host = .{
         .allocator = std.testing.allocator,
@@ -1232,6 +1246,7 @@ fn answer(disk: *Disk, out: *Out, version: *const [1][]const u8, sql: []const u8
         .start = @import("work.zig").start,
     };
     try drive.run(host, &r, out.sink());
+    return attempts;
 }
 
 test "all sets of a GROUP BY see the same rows, although their source has changed since they were read" {
@@ -1251,7 +1266,7 @@ test "all sets of a GROUP BY see the same rows, although their source has change
         var disk: Disk = .{ .files = &.{numbers}, .changed = &.{later} };
         var out: Out = .{};
         defer out.rows.deinit(std.testing.allocator);
-        try answer(&disk, &out, &case.version, sql, workers);
+        _ = try answer(&disk, &out, &case.version, sql, workers, null);
         try std.testing.expectEqualSlices(i64, case.want, out.rows.items);
         try std.testing.expectEqual(case.opened, disk.opened.load(.monotonic));
     };
@@ -1270,8 +1285,123 @@ test "every empty set of a GROUP BY is one row, with or without a function over 
         var disk: Disk = .{ .files = &.{numbers} };
         var out: Out = .{};
         defer out.rows.deinit(std.testing.allocator);
-        try answer(&disk, &out, &.{"1"}, case[0], workers);
+        _ = try answer(&disk, &out, &.{"1"}, case[0], workers, null);
         try std.testing.expectEqualSlices(i64, case[1], out.rows.items);
+    };
+}
+
+test "each attempt by itself has the same answer, whether it keeps a table of WITH or reads it again" {
+    const of_x = struct {
+        fn times(comptime n: usize) []const u8 {
+            return comptime all: {
+                var sql: []const u8 = "SELECT n FROM x";
+                for (1..n) |_| sql = sql ++ " UNION ALL SELECT n FROM x";
+                break :all "WITH x AS (SELECT n FROM a) SELECT count(*) AS n FROM (" ++ sql ++ ") AS y";
+            };
+        }
+    };
+    // How often the last attempt reads the file, if that one reads again.
+    const Case = struct { sql: []const u8, want: anyerror![]const i64, reads: ?u32 };
+    for ([_]Case{
+        .{
+            .sql = "WITH x AS (SELECT n FROM a WHERE n > 9) SELECT n FROM x UNION ALL SELECT n + 1 AS n FROM x",
+            .want = &.{ 10, 11, 12, 11, 12, 13 },
+            .reads = 2,
+        },
+        .{
+            .sql = "WITH x AS (SELECT n FROM a), y AS (SELECT n FROM x WHERE n > 9) " ++
+                "SELECT n FROM y WHERE n > 11 UNION ALL SELECT n FROM y WHERE n < 12 " ++
+                "UNION ALL SELECT max(n) AS n FROM x",
+            .want = &.{ 12, 10, 11, 12 },
+            .reads = 3,
+        },
+        // A sum can be too large for its type, so the second is worked out once. The first is still read again.
+        .{
+            .sql = "WITH x AS (SELECT n FROM a), y AS (SELECT n + 1 AS n FROM x WHERE n > 9) " ++
+                "SELECT n FROM y WHERE n > 11 UNION ALL SELECT n FROM y WHERE n < 12 " ++
+                "UNION ALL SELECT max(n) AS n FROM x",
+            .want = &.{ 12, 13, 11, 12 },
+            .reads = 2,
+        },
+        // What is more than a choice of a file's rows is worked out once.
+        .{
+            .sql = "WITH x AS (SELECT n FROM a WHERE n > 9), " ++
+                "y AS (SELECT n FROM x UNION ALL SELECT n + 5 AS n FROM x) " ++
+                "SELECT max(n) AS n FROM y UNION ALL SELECT min(n) AS n FROM y",
+            .want = &.{ 17, 10 },
+            .reads = 2,
+        },
+        .{ .sql = of_x.times(17), .want = &.{17 * 12}, .reads = 17 },
+        .{ .sql = of_x.times(18), .want = &.{18 * 12}, .reads = null },
+        // Whoever keeps all rows meets the second, which can't be worked out. So nobody may stop at the first.
+        .{
+            .sql = "WITH x AS (SELECT 12 // (n - 2) AS n FROM a) SELECT n FROM x UNION ALL SELECT n FROM x LIMIT 1",
+            .want = error.DivisionByZero,
+            .reads = null,
+        },
+        .{
+            .sql = "WITH x AS (SELECT n FROM a WHERE 12 // (n - 2) < 0), y AS (SELECT n FROM x) " ++
+                "SELECT n FROM y UNION ALL SELECT n FROM y LIMIT 1",
+            .want = error.DivisionByZero,
+            .reads = null,
+        },
+        .{
+            .sql = "WITH x AS (SELECT n FROM a) SELECT n FROM x UNION ALL SELECT n FROM x LIMIT 1",
+            .want = &.{1},
+            .reads = 1, // the second comes after the end
+        },
+    }) |case| for (each_worker_count) |workers| for ([_][1][]const u8{ .{"1"}, .{""} }) |version| {
+        const again = if (version[0].len > 0) case.reads else null;
+        const attempts: usize = if (again == null) 2 else 3;
+        for (0..attempts) |n| {
+            errdefer std.debug.print("{s}, version '{s}', {d} workers, {d}\n", .{ case.sql, version[0], workers, n });
+            var disk: Disk = .{ .files = &.{numbers} };
+            var out: Out = .{};
+            defer out.rows.deinit(std.testing.allocator);
+            const ran = answer(&disk, &out, &version, case.sql, workers, n);
+            if (case.want) |rows| {
+                try std.testing.expectEqual(attempts, try ran);
+                try std.testing.expectEqualSlices(i64, rows, out.rows.items);
+                const reads = if (n == 2) again.? else 1;
+                try std.testing.expectEqual(reads, disk.opened.load(.monotonic));
+            } else |err| try std.testing.expectError(err, ran);
+        }
+    };
+}
+
+test "an attempt that reads again follows another only where rows that are out are no obstacle" {
+    const edges = [_][]const c.Edge{
+        &.{.{ .reason = .capacity, .target = 1, .same_rows = true }},
+        &.{.{ .reason = .capacity, .target = 2, .same_rows = true }},
+        &.{},
+    };
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const Case = struct { out: Out, sources: []const c.Source = &sources, all_three: bool };
+    for ([_]Case{
+        .{ .out = .{ .staged = true }, .sources = &unpinned, .all_three = true },
+        .{ .out = .{ .staged = false }, .all_three = true },
+        // Else it would depend on whether memory runs out before the first rows, which comes earlier at a lower limit.
+        .{ .out = .{ .staged = false }, .sources = &unpinned, .all_three = false },
+        .{ .out = .{ .irreversible = true }, .all_three = false },
+    }) |case| for (each_worker_count) |workers| for ([_]usize{ 0, 4 }) |rows| {
+        var attempts: [3]c.Attempt = undefined;
+        for (&attempts, edges, 0..) |*one, leads, i| {
+            one.* = attemptOf(in_order, if (i == 0) workers else 1, leads);
+            one.budget.peak = 1 << 20;
+        }
+        attempts[2].reads_again = true;
+        var bench: Bench = .{
+            .disk = .{ .files = &.{numbers} },
+            .sources = case.sources,
+            .runs_out_after = &.{ rows, rows },
+            .out = case.out,
+        };
+        try often(&bench, &attempts, if (case.all_three) all else error.OutOfMemory);
+        try std.testing.expectEqual(@as(usize, if (case.all_three) 3 else 1), bench.last_steps);
+        // The one that keeps what it can is the one to begin with there.
+        bench = .{ .disk = .{ .files = &.{numbers} }, .sources = case.sources, .out = case.out };
+        try often(&bench, &attempts, all);
+        try std.testing.expectEqual(@as(usize, if (case.all_three) workers else 1), bench.workers_of[1]);
     };
 }
 

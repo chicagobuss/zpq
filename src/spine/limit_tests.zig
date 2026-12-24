@@ -79,11 +79,38 @@ const queries = [_][]const u8{
     "SELECT a.id, b.x FROM '{s}' a JOIN '{s}' b ON a.id = b.id",
     "SELECT a.id, b.few FROM '{s}' a LEFT JOIN '{s}' b ON a.id = b.id * 2 AND b.x > a.x",
     "SELECT b.few, count(*) AS n FROM '{s}' a JOIN '{s}' b ON a.name = b.name WHERE a.id < 30 GROUP BY b.few",
+    twice,
+    beside,
 };
+/// It takes less to read this table again than to keep it,
+const twice = "WITH w AS (SELECT id, name FROM '{s}' WHERE x > 20) " ++
+    "SELECT id FROM w UNION ALL SELECT id FROM w WHERE name > 'b'";
+/// and more to read this one again: the page with the long text would be there once more beside all of the groups.
+const beside = "WITH w AS (SELECT id FROM '{long}' WHERE name <> '') " ++
+    "SELECT id, count(*) AS n FROM (SELECT id FROM w UNION ALL SELECT id FROM w) AS u GROUP BY id";
 /// One name is certain to win, so this needs far fewer groups than there are names.
 const hot = "SELECT name, count(*) AS n FROM '{s}' GROUP BY name ORDER BY n DESC LIMIT 1";
 /// Each row is a group.
 const own = "SELECT id, name, min(few) AS m, sum(x) AS s FROM '{s}' GROUP BY id, name ORDER BY s, id LIMIT 5";
+
+/// A file whose first text is much longer than all others.
+fn writeLong(a: std.mem.Allocator, dir: std.Io.Dir) !void {
+    var ids: [rows_per_group]i64 = undefined;
+    var names: [rows_per_group]c.Text = @splat("short");
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    const long = try a.alloc(u8, 1 << 20);
+    @memset(long, 'x');
+    names[0] = long;
+    const out = try parquet.ParquetSink.init(a, fields[0..2], null);
+    defer out.deinit();
+    const sink = out.sink();
+    try sink.write(sink.ctx, .{ .tile = .{ .len = ids.len, .columns = &.{
+        .{ .data = .{ .int = &ids } },
+        .{ .data = .{ .bytes = &names } },
+    } } });
+    try sink.commit(sink.ctx);
+    try dir.writeFile(t.io, .{ .sub_path = "long.parquet", .data = out.committed });
+}
 
 /// How a plan ends.
 const Ran = struct { peak: usize, text: anyerror![]const u8, stopped: ?c.Stopped };
@@ -172,12 +199,17 @@ const Crowd = struct {
     }
 };
 
-/// The queries, of a file that is there.
+/// The queries, of files that are there.
 fn prepare(a: std.mem.Allocator, tmp: anytype) ![queries.len][]const u8 {
     try writeFile(a, tmp.dir);
+    try writeLong(a, tmp.dir);
     const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+    const long = try std.fs.path.join(a, &.{ tmp.path, "long.parquet" });
     var out: [queries.len][]const u8 = undefined;
-    for (&out, queries) |*sql, form| sql.* = try std.mem.replaceOwned(u8, a, form, "{s}", path);
+    for (&out, queries) |*sql, form| {
+        const some = try std.mem.replaceOwned(u8, a, form, "{s}", path);
+        sql.* = try std.mem.replaceOwned(u8, a, some, "{long}", long);
+    }
     return out;
 }
 
@@ -276,7 +308,7 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
     for (queries, try prepare(arena.allocator(), &tmp)) |form, sql| {
         errdefer std.debug.print("in {s}\n", .{form});
         // By attempt: what it needs, with whatever settings the plan was made.
-        var needs: [2]?usize = @splat(null);
+        var needs: [4]?usize = @splat(null);
         var held: ?usize = null;
         for ([_]Settings{
             .{ .workers = 1, .memory = 2 << 20 },
@@ -288,8 +320,10 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
             defer q.deinit();
             if (held) |before| try t.expectEqual(before, q.held.used.load(.monotonic));
             held = q.held.used.load(.monotonic);
-            const half = q.plan.attempts.len / 2;
-            for (half..q.plan.attempts.len, needs[0..half]) |n, *need| {
+            const first = for (q.plan.attempts, 0..) |attempt, n| {
+                if (attempt.budget.fixed) break n;
+            } else unreachable;
+            for (first..q.plan.attempts.len, needs[0 .. q.plan.attempts.len - first]) |n, *need| {
                 var scratch: std.heap.ArenaAllocator = .init(t.allocator);
                 defer scratch.deinit();
                 const a = scratch.allocator();
@@ -314,6 +348,9 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
         }
         // Without the quick way's own fixed attempt a limit that is enough for that alone would be so only by luck.
         if (form.ptr == hot.ptr) try t.expect(needs[0] != null and needs[1] != null);
+        // Of a table that is kept, or else read again, each way takes less for one of these two.
+        if (form.ptr == twice.ptr) try t.expect(needs[0].? > needs[1].?);
+        if (form.ptr == beside.ptr) try t.expect(needs[0].? < needs[1].?);
     }
 }
 
@@ -424,7 +461,9 @@ test "spine limits: a query succeeds from one limit on, the same for any number 
             defer q.deinit();
             for (q.plan.attempts, 0..) |attempt, n| if (attempt.budget.fixed) {
                 const all = alone(arena.allocator(), &q, n, none);
-                want = all.text catch continue; // not proven
+                const text = all.text catch continue; // not proven
+                if (need != none) try t.expectEqualStrings(want, text);
+                want = text;
                 need = @min(need, q.keeps() + all.peak);
             };
         }

@@ -1519,6 +1519,83 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
     );
     const early = try refusal("SELECT a FROM t LIMIT 1 UNION ALL SELECT a FROM t", error.SetOperationOrder);
     try t.expect(std.mem.indexOf(u8, early.detail.refused.get(), "parentheses") != null);
+    // Where that takes too much memory, the last attempt holds nothing that it can read again.
+    const twice = "WITH x AS (SELECT a FROM t) SELECT a FROM x UNION ALL SELECT a FROM x";
+    try expect(twice, .{ .workers = 3, .memory = 1 << 20 },
+        \\0: t (a)
+        \\1: 0 -> select a
+        \\2: 1 -> select a
+        \\3: 1 -> select a
+        \\4: 2, 3 -> union all
+        \\5: 4 -> select a
+        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
+        \\  phase 0
+        \\    from [0] t (a)
+        \\    [1] select a
+        \\    =>    [2] in input order
+        \\  phase 1, 1 worker or more, as what it reads is worth
+        \\    from [2] what it holds
+        \\    [3] select a
+        \\    [5] select a
+        \\    from [2] what it holds
+        \\    [4] select a
+        \\    [6] select a
+        \\    =>    [7] in input order
+        \\attempt 1: as attempt 0 with the smallest sizes, 1 worker, 1MiB in all, then attempt 2 if memory runs out
+        \\attempt 2: with the smallest sizes, reads again what it can, 1 worker, 1MiB in all
+        \\  phase 0
+        \\    from [0] t (a)
+        \\    [1] select a
+        \\    [2] select a
+        \\    [6] select a
+        \\    from [3] t (a)
+        \\    [4] select a
+        \\    [5] select a
+        \\    [7] select a
+        \\    =>    [8] in input order
+        \\
+    );
+}
+
+test "plan: whoever reads a table of WITH again tells the read no more than where the table is kept" {
+    // Else only one of the two would believe a wrong footer, and memory would decide between their answers.
+    for ([_][]const u8{
+        "WITH x AS (SELECT a, b, d FROM t WHERE d > 0) " ++
+            "SELECT a FROM x WHERE a > 5 UNION ALL SELECT a FROM x WHERE b = 'x'",
+        "WITH x AS (SELECT a FROM t) SELECT x.a FROM x JOIN dim ON x.a = dim.k UNION ALL SELECT a FROM x",
+        "WITH x AS (SELECT a FROM t) SELECT a FROM x WHERE a IN (SELECT k FROM dim) UNION ALL SELECT a FROM x",
+        "WITH x AS (SELECT a, b FROM t) SELECT b, count(*) AS n FROM x GROUP BY b " ++
+            "UNION ALL SELECT b, count(*) AS n FROM x WHERE a > 3 GROUP BY b",
+        "WITH x AS (SELECT a FROM t) SELECT a FROM x WHERE a > (SELECT min(a) AS m FROM x) ORDER BY a LIMIT 3",
+        "WITH x AS (SELECT * FROM t) SELECT * FROM x WHERE (SELECT min(a) AS m FROM x) > 3",
+        "WITH x AS (SELECT a, b FROM t WHERE a > 1), y AS (SELECT a FROM x WHERE b = 'x') " ++
+            "SELECT a FROM y WHERE a > 5 UNION ALL SELECT a FROM y UNION ALL SELECT a FROM x WHERE a < 5",
+    }) |sql| {
+        errdefer std.debug.print("in {s}\n", .{sql});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const settings: choose.Settings = .{ .workers = 3, .memory = 1 << 20, .copies = true };
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
+        try t.expectEqual(3, plan.attempts.len);
+        var reads: [3]usize = @splat(0);
+        var kept: c.Step = undefined;
+        for (plan.attempts, &reads, 0..) |attempt, *n, i| {
+            try t.expectEqual(i == 2, attempt.reads_again);
+            for (attempt.steps) |step| if (step.op == .read) {
+                const source = bound.sources[step.op.read.source.index()];
+                if (!std.mem.eql(u8, source.name, "t")) continue;
+                n.* += 1;
+                if (i == 1) kept = step else if (i == 2) try t.expectEqualDeep(kept, step);
+            };
+        }
+        try t.expectEqual(1, reads[1]);
+        try t.expect(reads[2] > 1);
+    }
 }
 
 test "plan: a form of SQL that says something in another way means the same" {

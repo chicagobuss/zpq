@@ -238,6 +238,9 @@ pub const Attempt = struct {
     workers: usize,
     budget: Budget,
     edges: []const Edge = &.{},
+    /// Some tables that the attempts before it keep, it reads again from their files. That may take less memory than
+    /// theirs, or more: it opens such a file while it already holds what the reading before that went into.
+    reads_again: bool = false,
 };
 pub const Reason = enum { proof, capacity };
 /// target indexes Plan.attempts. Of the edges for a reason the first that can

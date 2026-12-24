@@ -659,6 +659,98 @@ test "spine types: a value that the common type has no place for is an error in 
     }
 }
 
+test "spine types: whether a table of WITH is kept doesn't decide if a value without a place in its type is met" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const double = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.float64 }};
+    const int = [_]C.Field{.{ .name = "v", .meaning = C.Meaning.int64 }};
+    const odd = [_]i64{(1 << 53) + 1};
+    for ([_][]const u8{ "last", "first" }, [_][2][]const u8{ .{ "0", "1" }, .{ "1", "0" } }) |dir, names| {
+        try tmp.dir.createDir(futex_io, dir, .default_dir);
+        var d = try tmp.dir.openDir(futex_io, dir, .{});
+        defer d.close(futex_io);
+        const name = try std.fmt.allocPrint(a, "{s}.parquet", .{names[0]});
+        const other = try std.fmt.allocPrint(a, "{s}.parquet", .{names[1]});
+        try writeParquetFile(a, d, name, &double, .{ .len = 1, .columns = &.{.{ .data = .{ .double = &.{1.5} } }} });
+        try writeParquetFile(a, d, other, &int, .{ .len = 1, .columns = &.{.{ .data = .{ .int = &odd } }} });
+    }
+    // A sample doesn't get as far as the word.
+    const many: [20_000][3]u8 = @splat("42\n".*);
+    const word = try std.mem.concat(a, u8, &.{ "v\n", std.mem.asBytes(&many), "x\n" });
+    const at = "2023-01-01 00:00:00.123456";
+    const times: [2000][at.len + 1]u8 = @splat((at ++ "\n").*);
+    const time = try std.mem.concat(a, u8, &.{ "v\n", std.mem.asBytes(&times), at ++ "789\n" });
+    for ([_][2][]const u8{
+        .{ "word.csv", word },
+        .{ "time.csv", time },
+        .{ "numbers.csv", "v\n1\n2\n" },
+    }) |file| try tmp.dir.writeFile(futex_io, .{ .sub_path = file[0], .data = file[1] });
+
+    const Options = @FieldType(read.Transport, "csv");
+    const Case = struct {
+        files: []const u8,
+        csv: Options = .{},
+        select: []const u8 = "v",
+        /// The first row, or why there is none.
+        want: anyerror![]const u8,
+    };
+    const as_int: Options = .{ .types = &.{.{ .column = "v", .type = .{ .kind = .int64 } }} };
+    const as_text: Options = .{ .types = &.{.{ .column = "v", .type = .{ .kind = .string } }} };
+    const sampled: Options = .{ .strict = true, .sample_bytes = 100 };
+    for ([_]Case{
+        // Whoever keeps the table meets the value wherever it is, and whoever reads it again could be through before.
+        .{ .files = "last/*.parquet", .want = error.IntegerNotDouble },
+        .{ .files = "first/*.parquet", .want = error.IntegerNotDouble },
+        .{ .files = "word.csv", .csv = as_int, .want = error.CsvPinnedType },
+        .{ .files = "word.csv", .csv = sampled, .want = error.CsvTypeChanged },
+        .{ .files = "time.csv", .csv = sampled, .want = error.CsvTypeChanged },
+        // Whether there is a value doesn't depend on its type, and any value is a text.
+        .{ .files = "last/*.parquet", .select = "1 AS v", .want = "{\"v\":1}\n" },
+        .{ .files = "first/*.parquet", .select = "1 AS v", .want = "{\"v\":1}\n" },
+        .{ .files = "word.csv", .csv = as_text, .want = "{\"v\":\"42\"}\n" },
+        .{ .files = "word.csv", .want = "{\"v\":\"42\"}\n" },
+        .{ .files = "numbers.csv", .csv = sampled, .want = "{\"v\":1}\n" },
+    }) |case| for ([_]usize{ 1, 3 }) |workers| {
+        const root = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+        const sql = try std.fmt.allocPrint(a, "WITH x AS (SELECT {s} FROM '{s}/{s}' WHERE v IS NOT NULL) " ++
+            "SELECT v FROM x UNION ALL SELECT v FROM x LIMIT 1", .{ case.select, root, case.files });
+        const again = if (case.want) |_| true else |_| false;
+        var attempts: usize = 1;
+        var n: usize = 0;
+        while (n < attempts) : (n += 1) {
+            errdefer std.debug.print("in {s}, {d} workers, attempt {d}\n", .{ sql, workers, n });
+            var transport: read.Transport = .{ .gpa = t.allocator, .io = futex_io, .env = .empty, .csv = case.csv };
+            defer transport.deinit();
+            var q: Query = undefined;
+            try q.init(t.allocator, sql, .{
+                .workers = workers,
+                .memory = 64 << 20,
+                .all_workers = true,
+            }, &transport, null);
+            defer q.deinit();
+            attempts = q.plan.attempts.len;
+            try t.expectEqual(@as(usize, if (again) 3 else 2), attempts);
+            try t.expectEqual(again, q.plan.attempts[attempts - 1].reads_again);
+            // This one alone.
+            const one = try a.dupe(C.Attempt, q.plan.attempts[n..][0..1]);
+            one[0].edges = &.{};
+            q.plan.attempts = one;
+            var out: std.Io.Writer.Allocating = .init(a);
+            var sink = jsonl.Sink.init(q.schema(), &out.writer, null);
+            const ran = q.run(t.allocator, sink.sink());
+            if (case.want) |text| {
+                _ = try ran;
+                try t.expectEqualStrings(text, out.written());
+            } else |err| try t.expectError(err, ran);
+        }
+    };
+}
+
 test "spine types: FLOAT keeps f32 semantics in WHERE f = i, JSONL output, and CAST(f AS VARCHAR)" {
     const t = std.testing;
     const a = t.allocator;

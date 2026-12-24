@@ -180,7 +180,8 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
         .twice = if (has_both) readsOf(q.plan.attempts[0]) - readsOf(q.plan.attempts[1]) else null,
         .attempt = attempt,
         .held = q.held.used.load(.monotonic),
-        .quick = has_both and attempt % 2 == 0,
+        // One that reads a table of WITH again comes after both forms and is the usual one.
+        .quick = has_both and attempt % 2 == 0 and !q.plan.attempts[attempt].reads_again,
         .trusted = try trusted(a, q.plan.attempts[0]),
     };
 }
@@ -485,6 +486,30 @@ test "last rows: either form goes on where the other one ran out of memory" {
         if (sure) try t.expectEqual(1, got.attempt);
         try t.expectEqualStrings(want.said, got.said);
     };
+}
+
+test "last rows: where neither form has the memory to keep a table of WITH, the usual one reads it again" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sql = try files.sql("WITH x AS (SELECT id, n FROM {sold} WHERE n < 1000) " ++
+        "SELECT s.n, p.name, (SELECT count(*) FROM x) AS z, (SELECT max(id) FROM x) AS m " ++
+        "FROM {sold} s JOIN {people} p ON s.id = p.k ORDER BY s.n LIMIT 40");
+    const want = try run(a, sql, .{ .usual = true });
+    try t.expectEqual(40, std.mem.count(u8, want.said, "\n"));
+    try t.expectEqual(1, (try run(a, sql, .{})).twice);
+    for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 2, 3, 4 }, 0..) |attempt, robbed| {
+        errdefer std.debug.print("{d} workers, {d} without memory\n", .{ workers, robbed });
+        const got = try run(a, sql, .{ .workers = workers, .memory = 24 << 20, .robbed = robbed, .after = 0 });
+        try t.expectEqual(attempt, got.attempt);
+        try t.expectEqual(attempt < 3, got.quick);
+        try t.expectEqualStrings(want.said, got.said);
+    };
+    const none = run(a, sql, .{ .memory = 24 << 20, .robbed = 5, .after = 0 });
+    try t.expectError(error.ExceededMemoryBudget, none);
 }
 
 test "last rows: a row that has been found is found again, whatever its footer says" {

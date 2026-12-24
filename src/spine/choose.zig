@@ -35,6 +35,9 @@ const ahead_bytes = 64 << 20;
 /// The same for an attempt whose sizes are fixed. Much less would mean very many requests. Nothing is read ahead there:
 /// how much of that is in at a time would depend on how fast it comes.
 const least_ahead_bytes = 1 << 20;
+/// What several others read is kept, which is quicker. How many more times than once the last attempts may read files
+/// instead.
+const most_again = 16;
 /// Up to how many wanted rows a sort may ask for the best row groups first.
 const most_held = 4096;
 
@@ -51,11 +54,14 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         .peak = settings.memory orelse std.math.maxInt(usize),
         .root = bound.root,
         .readers = try arena.alloc(usize, bound.relations.len),
+        .again = try arena.alloc(bool, bound.relations.len),
     };
+    @memset(p.again, false);
     p.count();
     // The quick way if there is one, then the usual one. Then the same again with fixed sizes, where whether there is
-    // enough memory depends on nothing but the query and its files. All of these can be reached from any of those before
-    // them, so a query that can be answered at some limit can be at every higher one.
+    // enough memory depends on nothing but the query and its files. Then those once more, but what they keep and can
+    // read again isn't kept. All of these can be reached from any of those before them, so a query that can be answered
+    // at some limit can be at every higher one.
     //
     // If the quick way looks for the first keys, too little memory leads from it to the same with fixed sizes and no
     // further. It stops reading where the footers say that nothing better can follow, and with a wrong footer the usual
@@ -66,7 +72,8 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     // go on where the other one ended. It needs less memory than the usual one, so that isn't tried between it and the
     // same with fixed sizes, but after both, where it is what can be relied on. And whoever is in the usual one because
     // the proof has failed doesn't try it once more. Once rows are out the proof has held, and the same files can't fail
-    // it later. So no rows go on after a failed one.
+    // it later. So no rows go on after a failed one. Reading again is for the usual one alone then: nothing would lead
+    // to the quick one but the usual one that has just had too little.
     var both = [_]Way{ .{ .root = bound.root }, .{ .root = bound.root } };
     if (!p.scan_all) {
         both[0].top = try p.topCounts() orelse try p.firstKeys();
@@ -77,11 +84,16 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     const has_quick = both[0].top != null or both[0].root != bound.root;
     const ways = if (has_quick) both[0..] else both[1..];
     var attempts: std.ArrayList(c.Attempt) = .empty;
-    for ([_]bool{ false, true }) |fixed| {
-        if (fixed and p.workers == 1 and settings.memory == null) break;
-        if (fixed) p.workers = 1;
-        p.fixed = fixed;
+    const once = p.workers == 1 and settings.memory == null;
+    for ([_]enum { free, fixed, again }{ .free, .fixed, .again }) |sizes| {
+        if (sizes != .free) {
+            if (once) break;
+            p.workers = 1;
+            p.fixed = true;
+        }
+        if (sizes == .again and !p.readAgain()) break;
         for (ways) |way| {
+            if (sizes == .again and way.root != bound.root) continue;
             p.top = way.top;
             p.root = way.root;
             p.count();
@@ -91,14 +103,17 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
     const len = attempts.items.len;
     for (attempts.items, 0..) |*one, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
-        const quick = i % ways.len + 1 < ways.len;
-        if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
         if (ways[0].root != bound.root) {
-            const next = if (i + ways.len < len) i + ways.len else if (quick) i + 1 else len;
+            // The quick one, the usual one, both with fixed sizes, and perhaps the usual one that reads again.
+            const quick = i % 2 == 0 and i < 4;
+            if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
+            const next = if (i < 2) i + 2 else i + 1;
             if (next < len) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
             one.edges = edges.items;
             continue;
         }
+        const quick = i % ways.len + 1 < ways.len;
+        if (quick) try edges.append(arena, .{ .reason = .proof, .target = i + 1 });
         const same = i + ways.len;
         const stays = if (ways[0].top) |top| top.loop == .first else false;
         if (i + 1 < @min(len, same) and !stays) try edges.append(arena, .{ .reason = .capacity, .target = i + 1 });
@@ -120,7 +135,13 @@ const Top = struct { group: c.RelationId, key: ?usize = 0, loop: c.GroupPlan.Loo
 /// A column as it stands in a source, which `relation` reads.
 const Origin = struct { relation: c.RelationId, column: c.ColumnId };
 
-const Draft = struct { read: c.StepId, steps: std.ArrayList(c.StepId) = .empty };
+const Draft = struct {
+    read: c.StepId,
+    steps: std.ArrayList(c.StepId) = .empty,
+    /// It reads again what the attempts before this one keep. There a condition further up doesn't reach the read, and
+    /// here it may not either: if a footer isn't true, the answers would differ, and memory would decide between them.
+    again: bool = false,
+};
 
 const Planner = struct {
     arena: std.mem.Allocator,
@@ -139,6 +160,8 @@ const Planner = struct {
     /// By relation: how many others read it on the way to `root` or to a subquery's value, and the step that holds it in full, once there is one.
     readers: []usize,
     sealed: []?c.StepId = &.{},
+    /// By relation: whether each that reads it reads the files again, and nothing is held.
+    again: []bool,
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
@@ -179,8 +202,9 @@ const Planner = struct {
         // LIMIT 0 needs no input to know its answer.
         const arms_ = if (last.limit.limit == 0) &.{} else try p.arms(from);
         if (p.copies and arms_.len == 1) {
-            const target = p.stepAt(arms_[0].read);
-            if (target.op == .read and try p.whole(p.root, target.op.read)) target.op.read.mode = .raw;
+            if (p.readOf(arms_[0])) |target| {
+                if (try p.whole(p.root, target.op.read)) target.op.read.mode = .raw;
+            }
         }
         if (last.limit.limit) |most| p.mayStop(arms_, most +| last.limit.offset);
         _ = try p.phase(arms_, p.root, &.{}, last);
@@ -189,6 +213,7 @@ const Planner = struct {
             .phases = p.phases.items,
             .workers = p.workers,
             .budget = .{ .peak = p.peak, .fixed = p.fixed },
+            .reads_again = std.mem.indexOfScalar(bool, p.again, true) != null,
         };
     }
 
@@ -196,6 +221,10 @@ const Planner = struct {
 
     fn sealIfShared(p: *Planner, id: c.RelationId, from: []Draft) ![]Draft {
         if (p.readers[id.index()] < 2) return from;
+        if (p.again[id.index()]) {
+            for (from) |*one| one.again = true;
+            return from;
+        }
         const done = try p.phase(from, id, &.{}, .{ .sort = .{} });
         p.sealed[id.index()] = done;
         return p.arm(done);
@@ -323,7 +352,8 @@ const Planner = struct {
                         const key = p.programs.of(f.join.left_keys[0]);
                         if (key.does == .column) try p.narrowToKeys(one[0..1], relation.inputs[0], key.does.column, held, f.join.again);
                     }
-                    if (early and f.probe.does == .keep) try p.askEarly(one.read, relation.inputs[0], f.join.left_keys, asks);
+                    if (early and f.probe.does == .keep)
+                        try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks);
                     try one.steps.append(p.arena, asks);
                 }
                 try vals.append(p.arena, try p.sealIfShared(f.id, from));
@@ -387,6 +417,39 @@ const Planner = struct {
             },
         };
         return vals.pop().?;
+    }
+
+    /// From now on read again what several others read, as far as that can be and `most_again` goes. Whether there is
+    /// any such relation.
+    fn readAgain(p: *Planner) bool {
+        var left: usize = most_again;
+        for (p.again, p.readers, 0..) |*again, readers, i| {
+            if (readers < 2 or readers - 1 > left or p.relationAt(.of(i)).does != .rows) continue;
+            again.* = p.staysTheSame(.of(i));
+            if (again.*) left -= readers - 1;
+        }
+        return left < most_again;
+    }
+
+    /// Whether relation `id` is only picked from a source, one row at a time, and the source can't change in between.
+    /// Then it has the same rows in the same order each time, and nothing has to be held to read it again. Nothing in
+    /// it may fail for a row either, not even the read: whoever keeps it meets that row, and a LIMIT may end before.
+    fn staysTheSame(p: *const Planner, id: c.RelationId) bool {
+        var at = id;
+        while (true) switch (p.relationAt(at).does) {
+            .source => |read_| {
+                const source = p.sourceAt(read_.id);
+                for (read_.columns) |slot| if (slot.wants == .value) {
+                    if (std.mem.indexOfScalar(c.ColumnId, source.may_not_fit, slot.column) != null) return false;
+                };
+                return source.canReplayPinned();
+            },
+            .rows => |rows| {
+                if (p.canFail(.{ .rows = rows })) return false;
+                at = p.relationAt(at).inputs[0];
+            },
+            else => return false,
+        };
     }
 
     /// All rows, or a good many, are put in order where they lie, so their keys have to be columns.
@@ -688,6 +751,12 @@ const Planner = struct {
         return &p.steps.items[id.index()];
     }
 
+    /// The read that an arm begins with, for whoever wants to tell it what is needed further up. Null if it isn't told.
+    fn readOf(p: *const Planner, one: Draft) ?*c.Step {
+        const target = p.stepAt(one.read);
+        return if (target.op == .read and !one.again) target else null;
+    }
+
     // ---- reading less ----
 
     /// Column `slot` of relation `id`, if it is a source's column passed on, and rows come from that one place.
@@ -721,8 +790,8 @@ const Planner = struct {
     /// Rows of relation `id` that can't meet these demands are of no use to anyone. Tell the reads they come from.
     fn narrow(p: *Planner, from: []const Draft, id: c.RelationId, demands: Programs.Demands) !void {
         for (from) |one| {
-            const target = p.stepAt(one.read);
-            if (target.op != .read or p.canHaveFailed(one)) continue;
+            const target = p.readOf(one) orelse continue;
+            if (p.canHaveFailed(one)) continue;
             const plan = &target.op.read;
             // All in one list, since a condition can have thousands of parts.
             var cuts: std.ArrayList(c.Cut) = try .initCapacity(p.arena, plan.cuts.len + demands.list.items.len + demands.scalars.items.len);
@@ -750,18 +819,17 @@ const Planner = struct {
     fn narrowToKeys(p: *Planner, from: []const Draft, id: c.RelationId, slot: usize, held: c.StepId, seen: bool) !void {
         const place = p.origin(id, slot) orelse return;
         for (from) |one| {
-            const target = p.stepAt(one.read);
-            if (target.op != .read or target.relation != place.relation) continue;
+            const target = p.readOf(one) orelse continue;
+            if (target.relation != place.relation) continue;
             const cut: c.Cut = .{ .keys_of = .{ .producer = held, .column = place.column, .seen = seen } };
             target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{held} });
             target.op.read.cuts = try std.mem.concat(p.arena, c.Cut, &.{ target.op.read.cuts, &.{cut} });
         }
     }
 
-    /// Tell the read `from` that it can ask for `keys`, columns of relation `id`, in place of the step `probe`.
-    fn askEarly(p: *Planner, from: c.StepId, id: c.RelationId, keys: []const c.ProgramId, probe: c.StepId) !void {
-        const target = p.stepAt(from);
-        if (target.op != .read) return;
+    /// Tell the read of `from` that it can ask for `keys`, columns of relation `id`, in place of the step `probe`.
+    fn askEarly(p: *Planner, from: Draft, id: c.RelationId, keys: []const c.ProgramId, probe: c.StepId) !void {
+        const target = p.readOf(from) orelse return;
         const plan = &target.op.read;
         const columns = try p.arena.alloc(c.ColumnId, keys.len);
         for (columns, keys) |*column, key| {
@@ -1176,7 +1244,7 @@ const Planner = struct {
             if ((source.facts orelse return false).segments == null) return false;
         }
         for (from) |one| {
-            if (p.stepAt(one.read).op != .read) return false;
+            if (p.readOf(one) == null) return false;
             // A join where no row goes out twice passes the codes of its left side on.
             for (one.steps.items) |sid| switch (p.stepAt(sid).op) {
                 .rows, .probe => {},
@@ -1370,8 +1438,8 @@ const Planner = struct {
         const key = p.programs.of(sort.keys[0].expr);
         if (key.does != .column) return;
         const place = p.origin(id, key.does.column) orelse return;
-        const target = p.stepAt(from[0].read);
-        if (target.op != .read or target.relation != place.relation) return;
+        const target = p.readOf(from[0]) orelse return;
+        if (target.relation != place.relation) return;
         if (p.canHaveFailed(from[0])) return;
         const plan = &target.op.read;
         const all = p.keepsAll(from[0]);

@@ -249,6 +249,57 @@ test "arrow: every type comes out as it went in, whatever way a tile says it" {
     }
 }
 
+/// Hands `tile` on as the workers do, in batches of `each` rows made of a part of it.
+fn inPieces(a: Allocator, sink: c.Sink, tile: c.Tile, each: []const usize) !void {
+    var rows: arrow.Rows = .init(a, .all(&everything));
+    defer rows.deinit();
+    const keep = try a.alloc(u64, arrow.wordsFor(tile.len));
+    defer a.free(keep);
+    var from: usize = 0;
+    var i: usize = 0;
+    while (from < tile.len) : (i += 1) {
+        const to = @min(tile.len, from + each[i % each.len]);
+        @memset(keep, 0);
+        for (from..to) |row| keep[row / 64] |= @as(u64, 1) << @intCast(row % 64);
+        var piece = tile;
+        piece.keep = keep;
+        rows.clear();
+        if (rows.fill(piece, 0, arrow.batch_bytes).why != .end) return error.OutOfMemory;
+        try sink.write(sink.ctx, .{ .frame = rows.frame() });
+        from = to;
+    }
+}
+
+test "arrow: small batches that the workers made are joined, and large ones go on as they are" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var prng: std.Random.DefaultPrng = .init(23);
+    const all = try anything(arena.allocator(), prng.random(), 20_000, false);
+    const some = try anything(arena.allocator(), prng.random(), 20_000, true);
+    // The first rows all have a value, and later ones don't.
+    const mixed = try anything(arena.allocator(), prng.random(), 20_000, true);
+    for (mixed.columns) |column| @memset(@constCast(column.valid[0..100]), ~@as(u64, 0));
+    for ([_]c.Tile{ all, some, mixed }) |plain| for ([_]struct { each: []const usize, memory: ?usize = null, batches: ?usize }{
+        .{ .each = &.{ 1024, 1, 63, 64, 65, 700 }, .batches = 1 },
+        .{ .each = &.{9000}, .batches = 3 },
+        // Those in between keep their place.
+        .{ .each = &.{ 100, 9000, 77, 1000 }, .batches = 5 },
+        // With less memory a batch ends sooner, and fewer bytes are few.
+        .{ .each = &.{512}, .memory = 32 << 20, .batches = null },
+        .{ .each = &.{1024}, .memory = 32 << 20, .batches = 20 },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case.each});
+        var compared: Compared = .{ .schema = &everything, .want = plain };
+        var sink: arrow.Sink = .init(t.allocator, .all(&everything), case.memory, compared.out(), null);
+        defer sink.deinit();
+        const s = sink.sink();
+        try inPieces(t.allocator, s, plain, case.each);
+        try s.commit(s.ctx);
+        try t.expectEqual(plain.len, compared.rows);
+        if (case.batches) |n| try t.expectEqual(n, compared.batches) else try t.expect(compared.batches > 1 and compared.batches < 20);
+    };
+}
+
 test "arrow: a batch has 65,536 rows, and says which are NULL once one is" {
     const schema = [_]c.Field{.{ .name = "n", .meaning = .int64, .nullable = true }};
     const n = 2 * arrow.batch_rows + 100;
@@ -390,15 +441,15 @@ test "arrow: there may be no memory at any point" {
     defer arena.deinit();
     var prng: std.Random.DefaultPrng = .init(7);
     const plain = try anything(arena.allocator(), prng.random(), 1500, true);
-    try t.checkAllAllocationFailures(t.allocator, struct {
-        fn run(a: Allocator, tile: c.Tile) !void {
+    for ([_]bool{ false, true }) |by_workers| try t.checkAllAllocationFailures(t.allocator, struct {
+        fn run(a: Allocator, tile: c.Tile, in_pieces: bool) !void {
             var compared: Compared = .{ .schema = &everything, .want = tile };
             var sink: arrow.Sink = .init(a, .all(&everything), null, compared.out(), null);
             defer sink.deinit();
             const s = sink.sink();
-            try s.write(s.ctx, .{ .tile = tile });
+            if (in_pieces) try inPieces(a, s, tile, &.{ 400, 33 }) else try s.write(s.ctx, .{ .tile = tile });
             try s.commit(s.ctx);
             try t.expectEqual(tile.len, compared.rows);
         }
-    }.run, .{plain});
+    }.run, .{ plain, by_workers });
 }

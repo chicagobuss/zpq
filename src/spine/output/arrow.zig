@@ -12,6 +12,9 @@ const Allocator = std.mem.Allocator;
 /// A batch ends with this many rows, or once it has this many bytes.
 pub const batch_rows = 64 << 10;
 pub const batch_bytes = 4 << 20;
+/// Batches with up to an eighth of either are joined. Rows that the query held come in pieces of 1,024, and whoever
+/// reads the answer has work with each batch.
+const small = 8;
 
 pub const Batch = struct {
     rows: usize,
@@ -251,15 +254,8 @@ pub const Rows = struct {
 
     /// Takes a run of rows from the lane `from` on, and says where it ended. If it fails, it has taken none.
     fn take(r: *Rows, tile: C.Tile, from: usize, diag: ?*Diag) !usize {
-        const a = r.allocator;
         const fields = r.of.fields;
-        if (r.columns.len < fields.len) {
-            const parts = try a.alloc(Batch.Part, fields.len);
-            errdefer a.free(parts);
-            r.columns = try a.alloc(Column, fields.len);
-            @memset(r.columns, .{});
-            r.parts = parts;
-        }
+        try r.begin();
         var buffer: [run]u32 = undefined;
         const most = @min(run, batch_rows - r.rows);
         var n: usize = 0;
@@ -279,17 +275,66 @@ pub const Rows = struct {
         };
         const lanes = buffer[0..n];
         errdefer r.cut();
-        var size: usize = 0;
-        for (r.columns, fields, 0..) |*own, field, i| {
-            const cell: Cell = .of(field.meaning);
-            r.takeColumn(own, r.of.in(tile, i), field.meaning, cell, lanes) catch |err|
+        for (r.columns, fields, 0..) |*own, field, i|
+            r.takeColumn(own, r.of.in(tile, i), field.meaning, .of(field.meaning), lanes) catch |err|
                 return if (err == error.OutOfMemory) err else blame(diag, field, err);
-            for (own.lengths(cell, r.rows + n)) |len| size += std.mem.alignForward(usize, len, Batch.alignment);
-        }
-        try r.body.ensureTotalCapacity(a, size);
-        r.rows += n;
-        r.size = size;
+        try r.count(n);
         return end;
+    }
+
+    /// Takes all rows of a small batch with the same columns, or none if it fails.
+    fn join(r: *Rows, batch: Batch) !void {
+        const a = r.allocator;
+        const all_there: [wordsFor(batch_rows / small)]u64 = comptime @splat(~@as(u64, 0));
+        const rows = r.rows + batch.rows;
+        try r.begin();
+        errdefer r.cut();
+        for (r.columns, r.of.fields, batch.columns) |*own, field, part| {
+            const there, const values, const texts = part.buffers;
+            if (there.len > 0 or own.there.words.items.len > 0) {
+                if (own.there.words.items.len == 0) try own.there.ones(a, r.rows);
+                try own.there.append(a, r.rows, if (there.len > 0) wordsOf(batch, there) else &all_there, batch.rows);
+                own.there.cut(rows);
+            }
+            switch (Cell.of(field.meaning)) {
+                .bit => try own.bits.append(a, r.rows, wordsOf(batch, values), batch.rows),
+                .text => {
+                    const before: i32 = @intCast(own.texts.items.len);
+                    const ends: []align(4) const u8 = @alignCast(values.of(batch.body));
+                    for (try own.values.more(i32, a, batch.rows), std.mem.bytesAsSlice(i32, ends)[1..]) |*to, end| to.* = before + end;
+                    try own.texts.appendSlice(a, texts.of(batch.body));
+                },
+                else => try own.values.list.appendSlice(a, values.of(batch.body)),
+            }
+        }
+        try r.count(batch.rows);
+    }
+
+    /// Bits of a batch. It is filled up with zeros after them.
+    fn wordsOf(batch: Batch, span: Batch.Span) []const u64 {
+        const bytes = batch.body[span.at..][0..std.mem.alignForward(usize, span.len, 8)];
+        return @alignCast(std.mem.bytesAsSlice(u64, bytes));
+    }
+
+    fn begin(r: *Rows) !void {
+        const n = r.of.fields.len;
+        if (r.columns.len == n) return;
+        const parts = try r.allocator.alloc(Batch.Part, n);
+        errdefer r.allocator.free(parts);
+        r.columns = try r.allocator.alloc(Column, n);
+        @memset(r.columns, .{});
+        r.parts = parts;
+    }
+
+    /// Every column has so many more rows now.
+    fn count(r: *Rows, more: usize) !void {
+        var size: usize = 0;
+        for (r.columns, r.of.fields) |own, field| for (own.lengths(.of(field.meaning), r.rows + more)) |len| {
+            size += std.mem.alignForward(usize, len, Batch.alignment);
+        };
+        try r.body.ensureTotalCapacity(r.allocator, size);
+        r.rows += more;
+        r.size = size;
     }
 
     fn blame(diag: ?*Diag, field: C.Field, err: anytype) @TypeOf(err) {
@@ -616,8 +661,10 @@ pub const Sink = struct {
             },
             .frame => |frame| {
                 if (!std.mem.eql(u8, frame.format, Rows.name)) return error.UnexpectedFrame;
-                try s.handOn();
                 const batch: *const Batch = @ptrCast(@alignCast(frame.metadata.?));
+                const is_small = batch.rows <= batch_rows / small and batch.body.len <= s.enough / small;
+                if (!is_small or s.rows.rows + batch.rows > batch_rows or s.rows.size >= s.enough) try s.handOn();
+                if (is_small) return s.rows.join(batch.*);
                 try s.begin();
                 try s.out.batch(s.out.ctx, batch.*);
             },

@@ -19,9 +19,12 @@ const decimal = @import("../../core/parquet/decimal.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
+const encoder = @import("../../core/writer/encoder.zig");
+const filter_eval = @import("../../core/filter/eval.zig");
 const recompress = @import("../../core/writer/recompress.zig");
 const compression = @import("../../core/parquet/compression.zig");
 const column_mod = @import("../../core/parquet/column.zig");
+const bloom_mod = @import("../../core/parquet/bloom.zig");
 const writer_statistics = @import("../../core/parquet/writer_statistics.zig");
 const Allocator = std.mem.Allocator;
 
@@ -133,6 +136,14 @@ pub const Chunk = struct {
     /// Settled by `prepare` before the first byte of the row group is written.
     prepared: ?schema.ColumnChunk = null,
     policy: writer_statistics.Policy = .trust,
+    /// Explicit `--bloom-filter` FPP for this output leaf (null when not explicitly requested).
+    bloom_fpp: ?f64 = null,
+    /// Uncounted allocator for retained Bloom filter bytes (held outside `--max-memory`).
+    bloom_alloc: Allocator,
+    /// Scratch allocator for decoding a copied chunk when building an explicit Bloom filter.
+    scratch_alloc: Allocator,
+    /// True if `bloom_out` was built newly (not carried verbatim from the source).
+    bloom_built: bool = false,
     stats: *ByteCopyStats,
     chunks_recompressed: *usize,
 
@@ -231,7 +242,16 @@ pub const Chunk = struct {
             dst.column_index_out = &.{};
         }
         dst.offset_index_out = &.{};
-        dst.bloom_out = if (src.bloom) |b| try kept.dupe(u8, b) else &.{};
+        if (validCarriedBloom(src.bloom)) |b| {
+            dst.bloom_out = try c.bloom_alloc.dupe(u8, b);
+            c.bloom_built = false;
+        } else if (c.bloom_fpp) |fpp| {
+            dst.bloom_out = (try buildCopiedChunkBloom(c.bloom_alloc, c.scratch_alloc, src, meta, fpp)) orelse &.{};
+            c.bloom_built = dst.bloom_out.len > 0;
+        } else {
+            dst.bloom_out = &.{};
+            c.bloom_built = false;
+        }
         dst.absent = &.{};
         dst.column_index_offset = null;
         dst.column_index_length = null;
@@ -353,16 +373,28 @@ pub const Chunk = struct {
             .coalesced => |co| {
                 const run = co.run;
                 if (run.merged == null) {
-                    const raw_merged = try run.plan.write(kept, out);
+                    var write_arena = std.heap.ArenaAllocator.init(c.scratch_alloc);
+                    defer write_arena.deinit();
+                    const raw_merged = try run.plan.write(write_arena.allocator(), out);
                     const cloned = try frame.cloneRowGroup(kept, &raw_merged);
                     for (cloned.columns.items, raw_merged.columns.items) |*dst_col, src_col| {
-                        dst_col.column_index_out = src_col.column_index_out;
-                        dst_col.offset_index_out = src_col.offset_index_out;
-                        dst_col.bloom_out = src_col.bloom_out;
+                        dst_col.column_index_out = if (src_col.column_index_out.len > 0)
+                            try kept.dupe(u8, src_col.column_index_out)
+                        else
+                            &.{};
+                        dst_col.offset_index_out = if (src_col.offset_index_out.len > 0)
+                            try kept.dupe(u8, src_col.offset_index_out)
+                        else
+                            &.{};
+                        dst_col.bloom_out = if (src_col.bloom_out.len > 0)
+                            try c.bloom_alloc.dupe(u8, src_col.bloom_out)
+                        else
+                            &.{};
                     }
                     run.merged = cloned;
                 }
                 var dst = run.merged.?.columns.items[co.col_index];
+                c.bloom_built = dst.bloom_out.len > 0 and c.bloom_fpp != null;
                 if (dst.meta_data) |*dm| {
                     const path = try kept.alloc([]const u8, c.leaf.path.len);
                     for (path, c.leaf.path) |*to_name, name| to_name.* = try kept.dupe(u8, name);
@@ -656,6 +688,8 @@ pub const Group = struct {
     zstd: compression.ZstdPlan,
     cuts: typed.Cuts,
     coalesce: bool,
+    bloom_fpp: []const ?f64,
+    bloom_alloc: Allocator,
     fds: *FdCache,
     stats: *ByteCopyStats,
     chunks_recompressed: *usize,
@@ -689,6 +723,8 @@ pub const Group = struct {
         zstd: compression.ZstdPlan,
         cuts: typed.Cuts,
         coalesce: bool,
+        bloom_fpp: []const ?f64,
+        bloom_alloc: Allocator,
         fds: *FdCache,
         stats: *ByteCopyStats,
         chunks_recompressed: *usize,
@@ -702,6 +738,8 @@ pub const Group = struct {
             .zstd = zstd,
             .cuts = cuts,
             .coalesce = coalesce,
+            .bloom_fpp = bloom_fpp,
+            .bloom_alloc = bloom_alloc,
             .fds = fds,
             .stats = stats,
             .chunks_recompressed = chunks_recompressed,
@@ -922,6 +960,9 @@ pub const Group = struct {
             out_chunks[i] = .{
                 .leaf = g.leaves[i],
                 .mode = mode,
+                .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
+                .bloom_alloc = g.bloom_alloc,
+                .scratch_alloc = g.allocator,
                 .stats = g.stats,
                 .chunks_recompressed = g.chunks_recompressed,
             };
@@ -943,7 +984,7 @@ pub const Group = struct {
         for (0..n_cols) |i| kept_indices[i] = i;
 
         for (rem, sources) |entry, *dst_src| {
-            dst_src.* = try buildCoalesceSource(ea, entry.frame, entry.raw, n_cols);
+            dst_src.* = try buildCoalesceSource(ea, g.allocator, entry.frame, entry.raw, n_cols, g.bloom_fpp);
         }
 
         var used = rem.len;
@@ -951,7 +992,7 @@ pub const Group = struct {
             // Free every failed trial's working memory before attempting a shorter prefix.
             _ = g.plan_arena.reset(.free_all);
             // Propagate OutOfMemory directly so available memory never changes row-group boundaries.
-            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], kept_indices, .{})) |plan| {
+            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], kept_indices, .{ .filter_fpp = g.bloom_fpp })) |plan| {
                 const run = try ea.create(CoalesceRun);
                 run.* = .{ .plan = plan };
                 const out_chunks = try ea.alloc(Chunk, n_cols);
@@ -959,6 +1000,9 @@ pub const Group = struct {
                     out_chunks[i] = .{
                         .leaf = g.leaves[i],
                         .mode = .{ .coalesced = .{ .run = run, .col_index = i } },
+                        .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
+                        .bloom_alloc = g.bloom_alloc,
+                        .scratch_alloc = g.allocator,
                         .stats = g.stats,
                         .chunks_recompressed = g.chunks_recompressed,
                     };
@@ -989,7 +1033,16 @@ pub const Group = struct {
 
 /// Build a self-contained `coalesce.Source` with 0-based chunk offsets in output column order `0..n_cols`
 /// (packing non-contiguous projected chunks if needed) and carried indexes/Bloom filters attached.
-fn buildCoalesceSource(a: Allocator, f: C.Frame, raw: *const frame.RawRowGroup, n_cols: usize) !fastpath.coalesce.Source {
+/// When `bloom_fpp` requests an explicit filter for a column whose source chunk has none, builds it up front
+/// so `coalesce.Plan` can union or rebuild cleanly.
+fn buildCoalesceSource(
+    a: Allocator,
+    scratch: Allocator,
+    f: C.Frame,
+    raw: *const frame.RawRowGroup,
+    n_cols: usize,
+    bloom_fpp: []const ?f64,
+) !fastpath.coalesce.Source {
     var total_len: usize = 0;
     const srcs = try a.alloc(SourceChunk, n_cols);
     for (0..n_cols) |i| {
@@ -1005,11 +1058,17 @@ fn buildCoalesceSource(a: Allocator, f: C.Frame, raw: *const frame.RawRowGroup, 
     };
     try rg.columns.ensureTotalCapacity(a, n_cols);
     var pos: usize = 0;
-    for (srcs) |sc| {
+    for (srcs, 0..) |sc, i| {
         @memcpy(buf[pos..][0..sc.bytes.len], sc.bytes);
         const delta = @as(i64, @intCast(pos)) - @as(i64, @intCast(sc.origin));
         var col = fastpath.shiftChunk(sc.col, delta);
-        col.bloom_out = sc.bloom orelse &.{};
+        if (validCarriedBloom(sc.bloom)) |b| {
+            col.bloom_out = b;
+        } else if (i < bloom_fpp.len and bloom_fpp[i] != null) {
+            col.bloom_out = (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[i].?)) orelse &.{};
+        } else {
+            col.bloom_out = &.{};
+        }
         if (sc.column_index) |ci| col.column_index_out = ci;
         if (sc.offset_index) |oi| {
             col.offset_index_out = (try fastpath.reserializeOffsetIndexShifted(a, oi, delta)) orelse &.{};
@@ -1022,6 +1081,69 @@ fn buildCoalesceSource(a: Allocator, f: C.Frame, raw: *const frame.RawRowGroup, 
         .bytes = buf,
         .meta = raw.meta,
         .rg = rg,
+    };
+}
+
+/// Decode a copied column chunk only when an explicit `--bloom-filter` asks for a filter and the source
+/// chunk carries none. Working decode memory uses `scratch`; only the folded filter is returned on `out_alloc`.
+fn buildCopiedChunkBloom(
+    out_alloc: Allocator,
+    scratch: Allocator,
+    src: SourceChunk,
+    meta: *const schema.FileMetaData,
+    fpp: f64,
+) !?[]u8 {
+    const cm = src.col.meta_data orelse return error.InvalidColumnOffsets;
+    const levels = meta.storedLevels(cm.path_in_schema.items);
+    const n: usize = std.math.cast(usize, cm.num_values) orelse return error.TooLarge;
+    var sa_state = std.heap.ArenaAllocator.init(scratch);
+    defer sa_state.deinit();
+    const sa = sa_state.allocator();
+
+    const col: filter_eval.Batch.Column = switch (cm.type) {
+        .INT32 => .{ .i32 = try decodeChunkForBloom(i32, sa, src.bytes, cm.codec, levels, n, 0) },
+        .INT64 => .{ .i64 = try decodeChunkForBloom(i64, sa, src.bytes, cm.codec, levels, n, 0) },
+        .FLOAT => .{ .f32 = try decodeChunkForBloom(f32, sa, src.bytes, cm.codec, levels, n, 0) },
+        .DOUBLE => .{ .f64 = try decodeChunkForBloom(f64, sa, src.bytes, cm.codec, levels, n, 0) },
+        .BYTE_ARRAY => .{ .string = try decodeChunkForBloom([]const u8, sa, src.bytes, cm.codec, levels, n, 0) },
+        .FIXED_LEN_BYTE_ARRAY => blk: {
+            const stored = meta.storedSchema(cm.path_in_schema.items) orelse return error.InvalidColumnOffsets;
+            const width = std.math.cast(usize, stored.element.type_length orelse return error.InvalidColumnOffsets) orelse
+                return error.InvalidColumnOffsets;
+            break :blk .{ .string = try decodeChunkForBloom([]const u8, sa, src.bytes, cm.codec, levels, n, width) };
+        },
+        else => return null,
+    };
+    const built = try encoder.bloomFilter(sa, col, cm.type, fpp) orelse return null;
+    return try out_alloc.dupe(u8, built);
+}
+
+fn validCarriedBloom(bytes: ?[]const u8) ?[]const u8 {
+    const b = bytes orelse return null;
+    const h = bloom_mod.parseHeader(b) orelse return null;
+    if (h.len + h.num_bytes != b.len) return null;
+    return b;
+}
+
+fn decodeChunkForBloom(
+    comptime T: type,
+    sa: Allocator,
+    bytes: []const u8,
+    codec: schema.CompressionCodec,
+    levels: schema.Levels,
+    n: usize,
+    flba_width: usize,
+) !filter_eval.ColumnT(T) {
+    var reader = column_mod.ColumnChunkReader(T).init(bytes, codec, levels, sa);
+    if (T == []const u8 and flba_width > 0) reader.type_length = flba_width;
+    const leaves = try reader.readAll(n);
+    return .{
+        .values = leaves.values,
+        .def_levels = leaves.def_levels,
+        .max_def = @intCast(levels.max_def),
+        .rep_levels = leaves.rep_levels,
+        .max_rep = @intCast(levels.max_rep),
+        .has_nulls = leaves.has_nulls,
     };
 }
 

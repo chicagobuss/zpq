@@ -343,6 +343,34 @@ pub const Query = struct {
         return columns;
     }
 
+    /// Whether the query has a SQL or flag LIMIT or OFFSET.
+    pub fn hasLimitOrOffset(q: *const Query) bool {
+        const root = q.bound.relations[q.bound.root.index()];
+        if (root.does == .sort and (root.does.sort.limit != null or root.does.sort.offset > 0)) return true;
+        if (q.plan.attempts.len == 0) return false;
+        for (q.plan.attempts[0].steps) |step| switch (step.op) {
+            .limit => |lim| if (lim.limit != null or lim.offset > 0) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    /// Whether the top-level query is an aggregate (`GROUP BY` or scalar aggregate).
+    pub fn isAggregate(q: *const Query) bool {
+        var id = q.bound.root;
+        while (true) {
+            const rel = q.bound.relations[id.index()];
+            switch (rel.does) {
+                .group => return true,
+                .sort, .rows => {
+                    if (rel.inputs.len == 0) return false;
+                    id = rel.inputs[0];
+                },
+                else => return false,
+            }
+        }
+    }
+
     /// Whether the query is an unfiltered plain copy that may coalesce consecutive small source row groups.
     /// Filtered queries retain source grouping for row groups whose statistics prove all rows match.
     fn isPlainCopy(q: *const Query) bool {

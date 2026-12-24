@@ -85,6 +85,10 @@ pub const Options = struct {
     /// A copied chunk that gets another codec is recompressed in runs of pages, each of so many unpacked bytes or more.
     /// Less isn't worth handing to somebody else. It makes no difference to the file.
     recoded_at_once: usize = 1 << 20,
+    /// Automatically write split-block Bloom filters on newly encoded, fully dictionary-encoded chunks.
+    dictionary_bloom: bool = true,
+    /// Explicit `--bloom-filter COL[:FPP]` probabilities by output leaf index (null where none requested).
+    bloom_fpp: []const ?f64 = &.{},
 };
 
 /// What is settled of a file before its first row, for everybody who makes a part of it.
@@ -104,7 +108,8 @@ pub const File = struct {
             .in_optional_group = leaf.around.len > 0,
             .codec = file.options.codec orelse .SNAPPY,
             .zstd = file.options.zstd,
-            .dictionary_bloom = false,
+            .bloom_fpp = if (n < file.options.bloom_fpp.len) file.options.bloom_fpp[n] else null,
+            .dictionary_bloom = file.options.dictionary_bloom,
         });
         const pages = try scratch.alloc(encoder.BuiltPage, plan.pageCount());
         for (pages, 0..) |*page, at| page.* = try plan.page(scratch, at);

@@ -14,6 +14,8 @@ pub const Options = struct {
     output: ?[]const u8,
     format: Format = .jsonl,
     codec: ?zpq.core.schema.CompressionCodec = null,
+    bloom_filters_enabled: bool = true,
+    bloom_filters: []const zpq.engine.BloomSpec = &.{},
     fsync: bool = zpq.output_publication.default_fsync,
     scan_all: bool = false,
     workers: usize,
@@ -39,6 +41,11 @@ pub fn run(
     const to_stdout = options.output == null or std.mem.eql(u8, options.output.?, "-");
     if (to_stdout and options.format == .parquet and !options.explain and try std.Io.File.stdout().isTty(io)) {
         zpq.core.remote_url.stderrPrint("zpq query: refusing to write Parquet to a terminal\n", .{});
+        return error.BadArgs;
+    }
+
+    if (options.bloom_filters.len > 0 and (options.format != .parquet or options.limit != null)) {
+        zpq.core.remote_url.stderrPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
         return error.BadArgs;
     }
 
@@ -68,6 +75,20 @@ pub fn run(
     };
     defer q.deinit();
 
+    var bloom_arena = std.heap.ArenaAllocator.init(gpa);
+    defer bloom_arena.deinit();
+    var bloom_fpp: []const ?f64 = &.{};
+    if (options.bloom_filters.len > 0) {
+        if (q.hasLimitOrOffset()) {
+            zpq.core.remote_url.stderrPrint("zpq query: --bloom-filter requires unlimited Parquet output\n", .{});
+            return error.BadArgs;
+        }
+        if (q.isAggregate()) return error.BloomFilterNeedsRows;
+        const specs = try bloom_arena.allocator().alloc(spine.parquet.BloomSpec, options.bloom_filters.len);
+        for (options.bloom_filters, specs) |in_s, *out_s| out_s.* = .{ .column = in_s.column, .fpp = in_s.fpp };
+        bloom_fpp = try spine.parquet.resolveBlooms(bloom_arena.allocator(), q.schema(), q.parquetLayout(), specs, diag);
+    }
+
     if (options.explain) {
         if (options.explain_out) |writer| {
             const explain: spine.Explain = .{
@@ -89,7 +110,12 @@ pub fn run(
         return out.interface.flush();
     }
     // Only a limit that somebody asks for may change what is written.
-    const how: spine.parquet.Options = .{ .codec = options.codec, .cuts = .under(.{}, options.memory) };
+    const how: spine.parquet.Options = .{
+        .codec = options.codec,
+        .cuts = .under(.{}, options.memory),
+        .dictionary_bloom = options.bloom_filters_enabled,
+        .bloom_fpp = bloom_fpp,
+    };
     const attempt = if (to_stdout)
         try toStdout(gpa, io, &q, options.format, how, diag)
     else
@@ -312,7 +338,9 @@ fn parquetTo(
     share: bool,
 ) !usize {
     var dst: FdTarget = .{ .fd = fd, .seekable = seekable, .share = share };
-    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
+    var target = dst.target();
+    target.bloom_alloc = gpa;
+    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target);
     file.options = how;
     defer file.deinit();
     return q.run(gpa, file.sink());
@@ -3716,5 +3744,382 @@ test "spine cli: --explain with -j 16 and -o emits one JSON object and leaves ou
         try std.testing.expectEqual(true, obj.get("explain").?.bool);
         try std.testing.expectEqualStrings("spine", obj.get("engine").?.string);
         try std.testing.expectEqual(@as(i64, 16), obj.get("workers").?.integer);
+    }
+}
+
+test "spine cli: Bloom filters (auto dictionary, --no-bloom-filters, --bloom-filter, filtered boundary, and refusals)" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+
+    // 1. Auto dictionary Bloom filters ON by default on newly encoded output,
+    //    disabled by --no-bloom-filters, and identical bytes at -j1 and -j4.
+    {
+        const sql_enc = "SELECT cat, id + 1 AS v FROM 'ci/fixtures/parquet/bloom_keys.parquet'";
+        const auto1 = try std.fs.path.join(a, &.{ dir_path, "auto_j1.parquet" });
+        defer a.free(auto1);
+        const auto4 = try std.fs.path.join(a, &.{ dir_path, "auto_j4.parquet" });
+        defer a.free(auto4);
+        const off1 = try std.fs.path.join(a, &.{ dir_path, "off_j1.parquet" });
+        defer a.free(off1);
+
+        var diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql_enc,
+            .output = auto1,
+            .format = .parquet,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        try run(a, io, .{
+            .sql = sql_enc,
+            .output = auto4,
+            .format = .parquet,
+            .fsync = false,
+            .workers = 4,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        try run(a, io, .{
+            .sql = sql_enc,
+            .output = off1,
+            .format = .parquet,
+            .bloom_filters_enabled = false,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+
+        const b_auto1 = try tmp.dir.readFileAlloc(io, "auto_j1.parquet", a, .limited(16 << 20));
+        defer a.free(b_auto1);
+        const b_auto4 = try tmp.dir.readFileAlloc(io, "auto_j4.parquet", a, .limited(16 << 20));
+        defer a.free(b_auto4);
+        const b_off1 = try tmp.dir.readFileAlloc(io, "off_j1.parquet", a, .limited(16 << 20));
+        defer a.free(b_off1);
+
+        try t.expectEqualSlices(u8, b_auto1, b_auto4);
+
+        var ma = try zpq.core.parquet.metadata.open(a, b_auto1);
+        defer ma.deinit(a);
+        try t.expect(ma.row_groups.items.len > 0);
+        // `cat` (24 distinct strings across 4000 rows) is dictionary-encoded -> gets an automatic Bloom filter.
+        // `v` (all unique) is not dictionary-encoded -> no automatic Bloom filter.
+        for (ma.row_groups.items) |rg| {
+            try t.expect(rg.columns.items[0].meta_data.?.bloom_filter_offset != null);
+            try t.expect(rg.columns.items[1].meta_data.?.bloom_filter_offset == null);
+        }
+
+        var mo = try zpq.core.parquet.metadata.open(a, b_off1);
+        defer mo.deinit(a);
+        for (mo.row_groups.items) |rg| for (rg.columns.items) |col| {
+            try t.expect(col.meta_data.?.bloom_filter_offset == null);
+        };
+    }
+
+    // 2. Plain copy of a file WITHOUT source Bloom filters creates NO automatic filters,
+    //    while explicit --bloom-filter builds one for the named column (case-insensitive too) and matches across -j1/-j4.
+    {
+        const src_path = "ci/fixtures/parquet/group_order.parquet";
+        const plain_out = try std.fs.path.join(a, &.{ dir_path, "plain_copy.parquet" });
+        defer a.free(plain_out);
+        const exp1 = try std.fs.path.join(a, &.{ dir_path, "exp_copy_j1.parquet" });
+        defer a.free(exp1);
+        const exp4 = try std.fs.path.join(a, &.{ dir_path, "exp_copy_j4.parquet" });
+        defer a.free(exp4);
+        const reenc = try std.fs.path.join(a, &.{ dir_path, "exp_reenc.parquet" });
+        defer a.free(reenc);
+
+        const sql_all = "SELECT * FROM '" ++ src_path ++ "'";
+        var diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql_all,
+            .output = plain_out,
+            .format = .parquet,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        const specs = [_]zpq.engine.BloomSpec{.{ .column = "K", .fpp = 0.05 }};
+        try run(a, io, .{
+            .sql = sql_all,
+            .output = exp1,
+            .format = .parquet,
+            .bloom_filters_enabled = false,
+            .bloom_filters = &specs,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        try run(a, io, .{
+            .sql = sql_all,
+            .output = exp4,
+            .format = .parquet,
+            .bloom_filters_enabled = false,
+            .bloom_filters = &specs,
+            .fsync = false,
+            .workers = 4,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        // Also test explicit --bloom-filter with --codec zstd (recompress path).
+        try run(a, io, .{
+            .sql = sql_all,
+            .output = reenc,
+            .format = .parquet,
+            .codec = .ZSTD,
+            .bloom_filters_enabled = false,
+            .bloom_filters = &specs,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+
+        const b_plain = try tmp.dir.readFileAlloc(io, "plain_copy.parquet", a, .limited(16 << 20));
+        defer a.free(b_plain);
+        const b_exp1 = try tmp.dir.readFileAlloc(io, "exp_copy_j1.parquet", a, .limited(16 << 20));
+        defer a.free(b_exp1);
+        const b_exp4 = try tmp.dir.readFileAlloc(io, "exp_copy_j4.parquet", a, .limited(16 << 20));
+        defer a.free(b_exp4);
+        const b_reenc = try tmp.dir.readFileAlloc(io, "exp_reenc.parquet", a, .limited(16 << 20));
+        defer a.free(b_reenc);
+
+        try t.expectEqualSlices(u8, b_exp1, b_exp4);
+
+        var mp = try zpq.core.parquet.metadata.open(a, b_plain);
+        defer mp.deinit(a);
+        for (mp.row_groups.items) |rg| for (rg.columns.items) |col| {
+            try t.expect(col.meta_data.?.bloom_filter_offset == null);
+        };
+
+        for ([_][]const u8{ b_exp1, b_reenc }) |buf| {
+            var me = try zpq.core.parquet.metadata.open(a, buf);
+            defer me.deinit(a);
+            for (me.row_groups.items) |rg| {
+                var saw_k = false;
+                for (rg.columns.items) |col| {
+                    const name = col.meta_data.?.path_in_schema.items[0];
+                    if (std.mem.eql(u8, name, "k")) {
+                        saw_k = true;
+                        try t.expect(col.meta_data.?.bloom_filter_offset != null);
+                        try t.expect(col.meta_data.?.bloom_filter_length != null);
+                    } else {
+                        try t.expect(col.meta_data.?.bloom_filter_offset == null);
+                    }
+                }
+                try t.expect(saw_k);
+            }
+        }
+    }
+
+    // 3. Filtered copy boundary: when rows are left out of RG 0 (`cat > 'a-0'` drops 'a-0' from RG 0 while RG 1..7
+    //    have min 'a-1' > 'a-0' and match wholly), source RG 0's Bloom filter on `id` is NEVER carried over:
+    //    - with --no-bloom-filters: RG 0 has no Bloom filters at all; RG 1..7 keep their carried source filters.
+    //    - with auto Bloom filters: RG 0 has no Bloom filter on unique `id` (never carried), and a fresh filter on `cat`.
+    {
+        const flt_off = try std.fs.path.join(a, &.{ dir_path, "flt_off.parquet" });
+        defer a.free(flt_off);
+        const flt_auto = try std.fs.path.join(a, &.{ dir_path, "flt_auto.parquet" });
+        defer a.free(flt_auto);
+        const sql_flt = "SELECT * FROM 'ci/fixtures/parquet/bloom_keys.parquet' WHERE cat > 'a-0'";
+        var diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql_flt,
+            .output = flt_off,
+            .format = .parquet,
+            .bloom_filters_enabled = false,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+        try run(a, io, .{
+            .sql = sql_flt,
+            .output = flt_auto,
+            .format = .parquet,
+            .bloom_filters_enabled = true,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag);
+
+        const b_off = try tmp.dir.readFileAlloc(io, "flt_off.parquet", a, .limited(16 << 20));
+        defer a.free(b_off);
+        var mo = try zpq.core.parquet.metadata.open(a, b_off);
+        defer mo.deinit(a);
+        try t.expectEqual(@as(usize, 8), mo.row_groups.items.len);
+        // RG 0 dropped 'a-0' (500 -> 333): must NOT carry source's Bloom filter when --no-bloom-filters is set.
+        try t.expectEqual(@as(i64, 333), mo.row_groups.items[0].num_rows);
+        for (mo.row_groups.items[0].columns.items) |col| {
+            try t.expect(col.meta_data.?.bloom_filter_offset == null);
+        }
+        // RG 1..7 matched wholly: carried source Bloom filters on `id` intact.
+        for (mo.row_groups.items[1..]) |rg| {
+            try t.expectEqual(@as(i64, 500), rg.num_rows);
+            try t.expect(rg.columns.items[0].meta_data.?.bloom_filter_offset != null);
+        }
+
+        const b_auto = try tmp.dir.readFileAlloc(io, "flt_auto.parquet", a, .limited(16 << 20));
+        defer a.free(b_auto);
+        var ma = try zpq.core.parquet.metadata.open(a, b_auto);
+        defer ma.deinit(a);
+        try t.expectEqual(@as(usize, 8), ma.row_groups.items.len);
+        try t.expectEqual(@as(i64, 333), ma.row_groups.items[0].num_rows);
+        // Unique `id` and `s` in partially-matched RG 0 must NOT carry source RG 0's filters.
+        try t.expect(ma.row_groups.items[0].columns.items[0].meta_data.?.bloom_filter_offset == null);
+        try t.expect(ma.row_groups.items[0].columns.items[1].meta_data.?.bloom_filter_offset == null);
+        // Low-cardinality `cat` (col 2: 'm-0', 'z-0') gets a fresh automatic dictionary filter.
+        try t.expect(ma.row_groups.items[0].columns.items[2].meta_data.?.bloom_filter_offset != null);
+    }
+
+    // 4. Refusals: non-Parquet, LIMIT, aggregate, unknown column, and unsupported types (INT96, LIST, FLBA DECIMAL).
+    {
+        const out_p = try std.fs.path.join(a, &.{ dir_path, "refuse.parquet" });
+        defer a.free(out_p);
+        const spec_id = [_]zpq.engine.BloomSpec{.{ .column = "id" }};
+        const spec_missing = [_]zpq.engine.BloomSpec{.{ .column = "no_such_col" }};
+        const spec_ts = [_]zpq.engine.BloomSpec{.{ .column = "ts" }};
+        const spec_d38 = [_]zpq.engine.BloomSpec{.{ .column = "d38" }};
+        const spec_bool = [_]zpq.engine.BloomSpec{.{ .column = "b" }};
+        const spec_list = [_]zpq.engine.BloomSpec{.{ .column = "l.list.element" }};
+        var diag: zpq.core.diag.Diag = .{};
+
+        // Non-Parquet format -> BadArgs
+        try t.expectError(error.BadArgs, run(a, io, .{
+            .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet'",
+            .output = out_p,
+            .format = .jsonl,
+            .bloom_filters = &spec_id,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // --limit -> BadArgs
+        try t.expectError(error.BadArgs, run(a, io, .{
+            .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet'",
+            .limit = 5,
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_id,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // SQL LIMIT -> BadArgs
+        try t.expectError(error.BadArgs, run(a, io, .{
+            .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet' LIMIT 5",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_id,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // Aggregate -> BloomFilterNeedsRows
+        try t.expectError(error.BloomFilterNeedsRows, run(a, io, .{
+            .sql = "SELECT count(*) AS id FROM 'ci/fixtures/parquet/bloom_keys.parquet'",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_id,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // Unknown column -> UnknownColumn
+        try t.expectError(error.UnknownColumn, run(a, io, .{
+            .sql = "SELECT id FROM 'ci/fixtures/parquet/bloom_keys.parquet'",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_missing,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // BOOLEAN -> BloomFilterUnsupportedColumn
+        try t.expectError(error.BloomFilterUnsupportedColumn, run(a, io, .{
+            .sql = "SELECT true AS b FROM 'ci/fixtures/parquet/bloom_keys.parquet'",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_bool,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // FLBA DECIMAL and INT96 -> BloomFilterUnsupportedColumn
+        try t.expectError(error.BloomFilterUnsupportedColumn, run(a, io, .{
+            .sql = "SELECT * FROM 'ci/fixtures/parquet/decimal_exact.parquet'",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_d38,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+        try t.expectError(error.BloomFilterUnsupportedColumn, run(a, io, .{
+            .sql = "SELECT * FROM 'ci/fixtures/parquet/int96_year1.parquet'",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_ts,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
+
+        // LIST (repeated) -> BloomFilterUnsupportedColumn
+        try t.expectError(error.BloomFilterUnsupportedColumn, run(a, io, .{
+            .sql = "SELECT * FROM 'ci/fixtures/parquet/list_int64.parquet'",
+            .output = out_p,
+            .format = .parquet,
+            .bloom_filters = &spec_list,
+            .fsync = false,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &diag));
     }
 }

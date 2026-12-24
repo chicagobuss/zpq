@@ -20,6 +20,8 @@ const keeper = @import("parquet_keeper.zig");
 const copied = @import("parquet_copied.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
+const decimal = @import("../../core/parquet/decimal.zig");
+const Diag = @import("../../core/diag.zig").Diag;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
 const fastpath = @import("../../core/writer/fastpath.zig");
@@ -63,7 +65,73 @@ pub const Target = struct {
     /// Optional descriptor duplication/close hooks for pinning borrowed fds of retained frames.
     dup_fd: ?*const fn (*anyopaque, std.posix.fd_t) ?std.posix.fd_t = null,
     close_fd: ?*const fn (*anyopaque, std.posix.fd_t) void = null,
+    /// Optional uncounted allocator for retained Bloom filter bytes (held outside `--max-memory` until close).
+    bloom_alloc: ?Allocator = null,
 };
+
+/// Written Bloom filter counts and byte totals for `--summary=json` reporting.
+pub const BloomStats = struct {
+    written: usize = 0,
+    bytes: usize = 0,
+    carried: usize = 0,
+    built: usize = 0,
+};
+
+/// One `--bloom-filter col[:fpp]` specification.
+pub const BloomSpec = struct {
+    column: []const u8,
+    fpp: f64 = 0.01,
+};
+
+/// Resolve `--bloom-filter` column names against the settled Parquet `layout`, refusing unknown columns
+/// (`error.UnknownColumn`) and unsupported column types (`BOOLEAN`, `INT96`, repeated/nested, FLBA `DECIMAL`)
+/// with `error.BloomFilterUnsupportedColumn`.
+pub fn resolveBlooms(
+    arena: Allocator,
+    out_schema: C.Schema,
+    layout: Layout,
+    specs: []const BloomSpec,
+    diag: ?*Diag,
+) ![]const ?f64 {
+    if (specs.len == 0) return &.{};
+    const out = try arena.alloc(?f64, layout.leaves.len);
+    @memset(out, null);
+
+    const names = try arena.alloc([]const u8, layout.leaves.len);
+    for (layout.leaves, names) |leaf, *dst| {
+        dst.* = if (leaf.path.len == 1)
+            leaf.path[0]
+        else
+            try std.mem.join(arena, ".", leaf.path);
+    }
+
+    for (specs) |spec| {
+        const idx = findOutputColumn(names, spec.column) orelse {
+            Diag.setColumn(diag, spec.column);
+            return error.UnknownColumn;
+        };
+        const leaf = layout.leaves[idx];
+        const elem = layout.elements[leaf.element];
+        const flba_decimal = elem.type == .FIXED_LEN_BYTE_ARRAY and decimal.kindFromSchema(&elem) != null;
+        const is_int96 = elem.type == .INT96 or (leaf.slot < out_schema.len and out_schema[leaf.slot].meaning == .int96);
+        if (elem.type == .BOOLEAN or is_int96 or leaf.repeated or flba_decimal) {
+            Diag.setColumn(diag, spec.column);
+            return error.BloomFilterUnsupportedColumn;
+        }
+        out[idx] = spec.fpp;
+    }
+    return out;
+}
+
+fn findOutputColumn(names: []const []const u8, name: []const u8) ?usize {
+    for (names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return i;
+    var found: ?usize = null;
+    for (names, 0..) |n, i| if (std.ascii.eqlIgnoreCase(n, name)) {
+        if (found != null) return null;
+        found = i;
+    };
+    return found;
+}
 
 /// One column of a row group on its way into the file.
 pub const Chunk = union(enum) {
@@ -90,6 +158,9 @@ pub const ParquetSink = struct {
 
     /// Attempt-scoped allocations (all backed by `self.alloc()`, freed on BOTH `commit` and `abort`).
     footer_arena: ?std.heap.ArenaAllocator = null,
+    /// Retained Bloom filter bytes (backed by `ext_target.bloom_alloc` / `fallback_alloc` outside `--max-memory`,
+    /// freed on BOTH `commit` and `abort`).
+    bloom_arena: ?std.heap.ArenaAllocator = null,
     out_elems: ?[]schema.SchemaElement = null,
     /// Settled along with them.
     leaves: []const Layout.Leaf = &.{},
@@ -126,6 +197,8 @@ pub const ParquetSink = struct {
     tile_rgs_encoded: usize = 0,
     /// Byte-copy accounting (copied/kernel/pad bytes) for future summary reporting.
     byte_copy: ByteCopyStats = .{},
+    /// Written Bloom filter accounting for summary reporting.
+    bloom_stats: BloomStats = .{},
 
     /// Streaming sink writing directly to `target` (stack-allocatable; zero heap allocation for the struct).
     pub fn initTarget(out_schema: C.Schema, layout: ?Layout, target: Target) ParquetSink {
@@ -180,6 +253,17 @@ pub const ParquetSink = struct {
         return self.footer_arena.?.allocator();
     }
 
+    fn bloomAllocator(self: *ParquetSink) Allocator {
+        if (self.bloom_arena == null) {
+            const backing: Allocator = if (self.ext_target) |t|
+                t.bloom_alloc orelse self.alloc()
+            else
+                self.fallback_alloc orelse self.alloc();
+            self.bloom_arena = std.heap.ArenaAllocator.init(backing);
+        }
+        return self.bloom_arena.?.allocator();
+    }
+
     fn emitBytes(self: *ParquetSink, bytes: []const u8) !void {
         if (bytes.len == 0) return;
         self.dirty = true;
@@ -224,6 +308,8 @@ pub const ParquetSink = struct {
         }
         if (self.footer_arena) |*fa| fa.deinit();
         self.footer_arena = null;
+        if (self.bloom_arena) |*ba| ba.deinit();
+        self.bloom_arena = null;
         self.out_elems = null;
         self.writer = .nobody;
         self.lease = null;
@@ -272,6 +358,7 @@ pub const ParquetSink = struct {
         self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
         self.byte_copy = .{};
+        self.bloom_stats = .{};
         self.committed = &.{};
         self.type_ordered = true;
         self.writer = .nobody;
@@ -368,6 +455,8 @@ pub const ParquetSink = struct {
                 self.options.zstd,
                 self.options.cuts,
                 if (self.layout) |l| l.coalesce else true,
+                self.options.bloom_fpp,
+                self.bloomAllocator(),
                 fds,
                 &self.byte_copy,
                 &self.chunks_recompressed,
@@ -465,9 +554,16 @@ pub const ParquetSink = struct {
         // 2. Ensure header and write every chunk in file order.
         try self.ensureHeader();
         var out: SinkOut = .{ .sink = self };
+        const ba = self.bloomAllocator();
         for (chunks, self.leaves) |ch, leaf| switch (ch) {
             .copied => |c| {
-                cols.appendAssumeCapacity(try c.write(fa, &out));
+                const own = try c.write(fa, &out);
+                if (own.bloom_out.len > 0) {
+                    self.bloom_stats.written += 1;
+                    self.bloom_stats.bytes += own.bloom_out.len;
+                    if (c.bloom_built) self.bloom_stats.built += 1 else self.bloom_stats.carried += 1;
+                }
+                cols.appendAssumeCapacity(own);
             },
             .built => |enc| {
                 const dest_pos: i64 = @intCast(self.bytes_written);
@@ -487,7 +583,12 @@ pub const ParquetSink = struct {
                 });
                 var own = cloned.columns.items[0];
                 try page_index.attach(fa, &own, enc.pages, &out_elems[leaf.element]);
-                if (enc.bloom.len > 0) own.bloom_out = try fa.dupe(u8, enc.bloom);
+                if (enc.bloom.len > 0) {
+                    own.bloom_out = try ba.dupe(u8, enc.bloom);
+                    self.bloom_stats.written += 1;
+                    self.bloom_stats.bytes += own.bloom_out.len;
+                    self.bloom_stats.built += 1;
+                }
                 cols.appendAssumeCapacity(own);
             },
         };
@@ -516,6 +617,7 @@ pub const ParquetSink = struct {
         self.chunks_recompressed = 0;
         self.tile_rgs_encoded = 0;
         self.byte_copy = .{};
+        self.bloom_stats = .{};
         self.committed = &.{};
         if (had_output) self.needs_reset = true;
     }
@@ -2282,5 +2384,160 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
             .{ .data = .{ .int = &cnts } },
         } } }));
         try t.expectEqual(@as(usize, 0), ps.bytes_written);
+    }
+}
+
+test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refusals" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ledger = @import("../../core/ledger.zig");
+
+    // 1. resolveBlooms: exact + case-insensitive match, unknown column, and unsupported types.
+    {
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const aa = arena_state.allocator();
+        const elems = [_]schema.SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 5, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BOOLEAN, .type_length = null, .repetition_type = .REQUIRED, .name = "flag", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT96, .type_length = null, .repetition_type = .OPTIONAL, .name = "ts", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 16, .repetition_type = .OPTIONAL, .name = "d38", .num_children = null, .logical_type = .{ .DECIMAL = .{ .scale = 10, .precision = 38 } }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REPEATED, .name = "items", .num_children = null, .scale = null, .precision = null, .field_id = null },
+        };
+        const leaves = [_]Layout.Leaf{
+            .{ .slot = 0, .element = 1, .path = &.{"id"}, .nullable = false },
+            .{ .slot = 1, .element = 2, .path = &.{"flag"}, .nullable = false },
+            .{ .slot = 2, .element = 3, .path = &.{"ts"}, .nullable = true },
+            .{ .slot = 3, .element = 4, .path = &.{"d38"}, .nullable = true },
+            .{ .slot = 4, .element = 5, .path = &.{"items"}, .nullable = true, .repeated = true },
+        };
+        const lay: Layout = .{ .elements = &elems, .leaves = &leaves };
+        const fake_schema = [_]C.Field{
+            .{ .name = "id", .meaning = .{ .int = .{} }, .nullable = false },
+            .{ .name = "flag", .meaning = .boolean, .nullable = false },
+            .{ .name = "ts", .meaning = .int96, .nullable = true },
+            .{ .name = "d38", .meaning = .{ .decimal = .{ .precision = 38, .scale = 10 } }, .nullable = true },
+            .{ .name = "items", .meaning = .{ .int = .{} }, .nullable = true },
+        };
+
+        var diag: Diag = .{};
+        const ok = try resolveBlooms(aa, &fake_schema, lay, &.{.{ .column = "ID", .fpp = 0.05 }}, &diag);
+        try t.expectEqual(@as(?f64, 0.05), ok[0]);
+        for (ok[1..]) |v| try t.expectEqual(@as(?f64, null), v);
+
+        try t.expectError(error.UnknownColumn, resolveBlooms(aa, &fake_schema, lay, &.{.{ .column = "missing" }}, &diag));
+        for ([_][]const u8{ "flag", "ts", "d38", "items" }) |bad| {
+            try t.expectError(error.BloomFilterUnsupportedColumn, resolveBlooms(aa, &fake_schema, lay, &.{.{ .column = bad }}, &diag));
+        }
+    }
+
+    // 2. Retained Bloom filter bytes live on Target.bloom_alloc outside SharedBudget and reset across abort -> begin.
+    {
+        const out_schema = [_]C.Field{
+            .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = false },
+            .{ .name = "tag", .meaning = .text, .nullable = false },
+        };
+        var ks: [256]i64 = undefined;
+        var tags: [256][]const u8 = undefined;
+        const tag_pool = [_][]const u8{ "alpha", "beta", "gamma", "delta" };
+        for (&ks, &tags, 0..) |*k, *tag, i| {
+            k.* = @intCast(i % 4);
+            tag.* = tag_pool[i % 4];
+        }
+        const tile: C.Tile = .{
+            .len = ks.len,
+            .columns = &.{
+                .{ .data = .{ .int = &ks } },
+                .{ .data = .{ .bytes = &tags } },
+            },
+        };
+
+        const SinkBuf = struct {
+            bytes: std.ArrayList(u8) = .empty,
+            fn write(ctx: *anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try self.bytes.appendSlice(t.allocator, bytes);
+            }
+            fn reset(ctx: *anyopaque) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.bytes.clearRetainingCapacity();
+            }
+        };
+
+        var out_buf: SinkBuf = .{};
+        defer out_buf.bytes.deinit(a);
+        var budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget };
+        var bloom_budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
+        var bloom_charged: ledger.Charged = .{ .child = a, .budget = &bloom_budget };
+
+        var ps = ParquetSink.initTarget(&out_schema, null, .{
+            .ctx = &out_buf,
+            .write = SinkBuf.write,
+            .reset = SinkBuf.reset,
+            .bloom_alloc = bloom_charged.allocator(),
+        });
+        defer ps.deinit();
+        ps.options.cuts.rows = 128;
+        ps.options.dictionary_bloom = true;
+        const s = ps.sink();
+
+        // Attempt 0: write 2 RGs (256 rows) so bloom_arena holds filters, then abort.
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        try s.write(s.ctx, .{ .tile = tile });
+        try t.expect(ps.bloom_stats.written > 0);
+        try t.expectEqual(ps.bloom_stats.written, ps.bloom_stats.built);
+        try t.expectEqual(@as(usize, 0), ps.bloom_stats.carried);
+        try t.expect(bloom_budget.used.load(.monotonic) >= ps.bloom_stats.bytes);
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 0), bloom_budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 0), ps.bloom_stats.written);
+
+        // Attempt 1: commit with dictionary_bloom = true -> filters written and both budgets freed.
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        try s.write(s.ctx, .{ .tile = tile });
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 0), bloom_budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 4), ps.bloom_stats.written);
+        try t.expectEqual(@as(usize, 4), ps.bloom_stats.built);
+        try t.expectEqual(@as(usize, 0), ps.bloom_stats.carried);
+        try t.expect(ps.bloom_stats.bytes > 0);
+
+        // Copy those 2 RGs with carried Bloom filters: bloom_stats.carried tracks them on bloom_alloc.
+        const built_bytes = try a.dupe(u8, out_buf.bytes.items);
+        defer a.free(built_bytes);
+        var src_meta = try metadata.open(a, built_bytes);
+        defer src_meta.deinit(a);
+        for (src_meta.row_groups.items) |*rg| for (rg.columns.items) |*col| {
+            col.bloom_out = fastpath.carriedFilter(built_bytes, col);
+        };
+        out_buf.bytes.clearRetainingCapacity();
+
+        var ps_copy = ParquetSink.initTarget(&out_schema, null, .{
+            .ctx = &out_buf,
+            .write = SinkBuf.write,
+            .reset = SinkBuf.reset,
+            .bloom_alloc = bloom_charged.allocator(),
+        });
+        defer ps_copy.deinit();
+        ps_copy.options.cuts.rows = 128;
+        ps_copy.options.dictionary_bloom = false;
+        const sc = ps_copy.sink();
+        try sc.begin.?(sc.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        for (0..src_meta.row_groups.items.len) |rg_i| {
+            const f = try makeFrameForRg(built_bytes, &src_meta, rg_i);
+            var offer = f.offer;
+            offer.frame.metadata = &f.desc;
+            try sc.write(sc.ctx, offer);
+        }
+        try sc.commit(sc.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 0), bloom_budget.used.load(.monotonic));
+        try t.expectEqual(@as(usize, 4), ps_copy.bloom_stats.written);
+        try t.expectEqual(@as(usize, 4), ps_copy.bloom_stats.carried);
+        try t.expectEqual(@as(usize, 0), ps_copy.bloom_stats.built);
     }
 }

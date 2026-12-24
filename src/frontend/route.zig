@@ -36,8 +36,6 @@ pub const Gap = enum {
     compress_priority,
     row_group_size,
     row_group_bytes,
-    no_bloom_filters,
-    bloom_filter,
     trust_stats,
     row_groups,
     profile,
@@ -57,8 +55,6 @@ pub const Gap = enum {
             .compress_priority => "The option compress-priority",
             .row_group_size => "The option row-group-size",
             .row_group_bytes => "The option row-group-bytes",
-            .no_bloom_filters => "The option no-bloom-filters",
-            .bloom_filter => "The option bloom-filter",
             .trust_stats => "The option trust-stats",
             .row_groups => "The option row-groups",
             .profile => "The option profile",
@@ -215,7 +211,7 @@ test "a query with an exception in it goes to today's engine whole" {
     }) |sql| {
         try expect(.{ .choice = today("median") }, exceptions, .empty, sql);
         // An option that is no exception refuses it all the same.
-        try expect(.{ .refused = .bloom_filter }, exceptions, .initOne(.bloom_filter), sql);
+        try expect(.{ .refused = .profile }, exceptions, .initOne(.profile), sql);
     }
     try expect(.{ .choice = spine }, exceptions, .empty, nothing);
     try expect(.{ .choice = spine }, exceptions, .empty, "SELECT var_samp(x) AS v FROM 't'");

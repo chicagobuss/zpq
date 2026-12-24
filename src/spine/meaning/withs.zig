@@ -1,5 +1,5 @@
-//! Which tables of a WITH a query reads: those it names, and those that one of these names. Nobody looks at the others,
-//! so nothing in them can be wrong, and their files aren't opened.
+//! How often a query reads each table of a WITH: it reads those it names, and those that one of these names. Nobody
+//! looks at the others, so nothing in them can be wrong, and their files aren't opened.
 
 const std = @import("std");
 const lp = @import("liteparser_c");
@@ -8,8 +8,8 @@ const tree = @import("tree.zig");
 const Node = tree.Node;
 const Walk = tree.Walk;
 
-/// For each table of the WITH that stands before `select` whether it is read.
-pub fn read(arena: std.mem.Allocator, select: *Node) ![]const bool {
+/// For each table of the WITH that stands before `select` in how many places it is read.
+pub fn read(arena: std.mem.Allocator, select: *Node) ![]const u32 {
     const outside: Reader = .{ .arena = arena };
     return outside.query(select, withOf(select).?);
 }
@@ -22,7 +22,7 @@ fn withOf(select: *Node) ?*Node {
 }
 
 /// The tables that a name can mean. An inner one hides one of the same name in `around`.
-const Scope = struct { tables: []const *Node, is_read: []bool, around: ?*const Scope };
+const Scope = struct { tables: []const *Node, times: []u32, around: ?*const Scope };
 
 const Reader = struct {
     arena: std.mem.Allocator,
@@ -30,14 +30,14 @@ const Reader = struct {
     with: ?*Node = null,
     scope: ?*const Scope = null,
 
-    fn query(r: *const Reader, node: *Node, with: *Node) ![]const bool {
+    fn query(r: *const Reader, node: *Node, with: *Node) ![]const u32 {
         const tables = tree.list(with.u.with.ctes);
-        const is_read = try r.arena.alloc(bool, tables.len);
-        @memset(is_read, false);
-        const scope: Scope = .{ .tables = tables, .is_read = is_read, .around = r.scope };
+        const times = try r.arena.alloc(u32, tables.len);
+        @memset(times, 0);
+        const scope: Scope = .{ .tables = tables, .times = times, .around = r.scope };
         var inside: Reader = .{ .arena = r.arena, .with = with, .scope = &scope };
         try tree.walk(node, &inside);
-        return is_read;
+        return times;
     }
 
     pub fn enter(r: *Reader, node: *Node) anyerror!Walk {
@@ -62,9 +62,9 @@ const Reader = struct {
                 at -= 1;
                 const cte = one.tables[at].u.cte;
                 if (!std.ascii.eqlIgnoreCase(try tree.unquoted(r.arena, cte.name), name)) continue;
-                if (one.is_read[at]) return;
-                one.is_read[at] = true;
-                const before: Scope = .{ .tables = one.tables[0..at], .is_read = one.is_read[0..at], .around = one.around };
+                one.times[at] += 1;
+                if (one.times[at] > 1) return;
+                const before: Scope = .{ .tables = one.tables[0..at], .times = one.times[0..at], .around = one.around };
                 var inside: Reader = .{ .arena = r.arena, .scope = &before };
                 return tree.walk(cte.select, &inside);
             }

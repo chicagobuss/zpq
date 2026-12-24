@@ -975,7 +975,7 @@ const Binder = struct {
         const outer = b.with;
         defer b.with = outer;
         const ctes = if (s.with != null) list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes) else &.{};
-        for (ctes, if (s.with != null) try withs.read(b.arena, node) else &.{}, 0..) |one, is_read, at| {
+        for (ctes, if (s.with != null) try withs.read(b.arena, node) else &.{}, 0..) |one, times, at| {
             // MATERIALIZED asks for a way to run it and doesn't change the answer.
             const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
             const name = try b.unquoted(cte.name);
@@ -983,7 +983,7 @@ const Binder = struct {
                 Diag.refuse(b.programs.diag, "two CTEs of one WITH have the same name", .{});
                 return error.CteDuplicate;
             };
-            if (!is_read) continue;
+            if (times == 0) continue;
             const named = try b.arena.create(With);
             const saved_unnamed = b.unnamed_select;
             b.unnamed_select = false;
@@ -996,7 +996,7 @@ const Binder = struct {
             b.with = named;
             const table = try b.aliasColumns(try b.query(cte.select), cte.columns);
             named.table = table;
-            if (try b.countCteRefs(name, ctes[at + 1 ..], node) >= 2) try b.shared.put(b.arena, table.relation, {});
+            if (times > 1) try b.shared.put(b.arena, table.relation, {});
         }
 
         var where_conj: Nodes = .empty;
@@ -2113,35 +2113,6 @@ const Binder = struct {
         var remap: Remap = .{ .b = b, .progs = progs };
         try walk(copy, &remap);
         return copy;
-    }
-
-    fn countCteRefs(b: *Binder, name: []const u8, later_ctes: []const *Node, select_node: *Node) !usize {
-        var counter: struct {
-            b: *Binder,
-            name: []const u8,
-            count: usize = 0,
-
-            pub fn enter(self: *@This(), n: *Node) !tree.Walk {
-                if (n.kind == lp.LP_FROM_TABLE) {
-                    if (n.u.from_table.name != null and std.ascii.eqlIgnoreCase(try self.b.unquoted(n.u.from_table.name), self.name)) {
-                        self.count += 1;
-                    }
-                    return .skip;
-                }
-                return .children;
-            }
-        } = .{ .b = b, .name = name };
-        for (later_ctes) |lc| {
-            if (lc.u.cte.select != null) try tree.walk(lc.u.cte.select, &counter);
-        }
-        const s = select_node.u.select;
-        if (s.from != null) try tree.walk(s.from, &counter);
-        if (s.where != null) try tree.walk(s.where, &counter);
-        if (s.having != null) try tree.walk(s.having, &counter);
-        for (list(s.result_columns)) |item| try tree.walk(item, &counter);
-        for (list(s.group_by)) |item| try tree.walk(item, &counter);
-        for (list(s.order_by)) |item| try tree.walk(item, &counter);
-        return counter.count;
     }
 
     const max_push_depth: u32 = 64;

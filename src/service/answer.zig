@@ -134,6 +134,9 @@ pub const Written = struct {
     codec: ?zpq.core.schema.CompressionCodec,
     /// The memory limit that the request names. Only that may change what is written.
     limit: ?usize,
+    /// Whether columns with a dictionary get a Bloom filter by themselves, and those that get one because they are named.
+    dictionary_blooms: bool,
+    blooms: []const engine.BloomSpec,
     fsync: bool,
     /// The file of whoever gives it its name later, or null to do that here.
     staged: ?*zpq.output_publication.OutputPublication,
@@ -147,6 +150,9 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     try running.init(setting, .{ .flags = asked }, true);
     defer running.deinit();
     const q = &running.q;
+    var arena: std.heap.ArenaAllocator = .init(setting.gpa);
+    defer arena.deinit();
+    const blooms = try spine.parquet.resolveBlooms(arena.allocator(), q.schema(), q.parquetLayout(), to.blooms, setting.diag);
     var inputs = try spine.output_file.inputPaths(setting.gpa, q.bound.sources);
     defer inputs.deinit(setting.gpa);
 
@@ -162,8 +168,10 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         .seekable = true,
         .share = try spine.output_file.sharesBlocks(setting.env, inputs.items, fd),
     };
-    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target.target());
-    file.options = .{ .codec = to.codec, .cuts = .under(.{}, to.limit) };
+    var place = target.target();
+    place.bloom_alloc = setting.gpa;
+    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), place);
+    file.options = .{ .codec = to.codec, .cuts = .under(.{}, to.limit), .dictionary_bloom = to.dictionary_blooms, .bloom_fpp = blooms };
     file.timed = true;
     defer file.deinit();
     var state = try q.runInto(setting.gpa, file.sink(), true);

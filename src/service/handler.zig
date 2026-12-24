@@ -612,7 +612,10 @@ fn runSpine(
             .admit = spineAdmission(pool, env, options.max_memory),
             .diag = &diag,
         };
-        const answer = if (columns) |taker|
+        const grouped = req.aggregate != null or req.group_by != null;
+        const answer = if (grouped and options.bloom_filters.len > 0)
+            error.BloomFilterNeedsRows
+        else if (columns) |taker|
             answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flagsOf(req) }, taker.spine)
         else if (req.sql) |text|
             answers.sql(setting, capped.allocator(), text)
@@ -621,6 +624,8 @@ fn runSpine(
                 .path = path,
                 .codec = options.codec,
                 .limit = options.max_memory_explicit,
+                .dictionary_blooms = options.bloom_filters_enabled,
+                .blooms = options.bloom_filters,
                 .fsync = options.fsync,
                 .staged = staged,
             })
@@ -726,8 +731,6 @@ fn gapsOf(req: *const request.Request) zpq.route.Gaps {
         .compress_priority = if (req.compress_priority) |p| !std.mem.eql(u8, p, "size") else false,
         .row_group_size = if (req.row_group_size) |n| n != default.rows else false,
         .row_group_bytes = req.row_group_bytes != null,
-        .no_bloom_filters = !req.bloom_filters_enabled,
-        .bloom_filter = req.bloom_filters.len > 0,
         .trust_stats = req.trust_stats,
         .row_groups = req.row_groups != null,
         .profile = req.profile,

@@ -92,20 +92,14 @@ pub const BloomStats = struct {
     built: usize = 0,
 };
 
-/// One `--bloom-filter col[:fpp]` specification.
-pub const BloomSpec = struct {
-    column: []const u8,
-    fpp: f64 = 0.01,
-};
-
 /// Resolve `--bloom-filter` column names against the settled Parquet `layout`, refusing unknown columns
 /// (`error.UnknownColumn`) and unsupported column types (`BOOLEAN`, `INT96`, repeated/nested, FLBA `DECIMAL`)
-/// with `error.BloomFilterUnsupportedColumn`.
+/// with `error.BloomFilterUnsupportedColumn`. Each of `specs` has a `column` and its `fpp`.
 pub fn resolveBlooms(
     arena: Allocator,
     out_schema: C.Schema,
     layout: Layout,
-    specs: []const BloomSpec,
+    specs: anytype,
     diag: ?*Diag,
 ) ![]const ?f64 {
     if (specs.len == 0) return &.{};
@@ -2645,14 +2639,15 @@ test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refus
             .{ .name = "items", .meaning = .{ .int = .{} }, .nullable = true },
         };
 
+        const Spec = struct { column: []const u8, fpp: f64 = 0.01 };
         var diag: Diag = .{};
-        const ok = try resolveBlooms(aa, &fake_schema, lay, &.{.{ .column = "ID", .fpp = 0.05 }}, &diag);
+        const ok = try resolveBlooms(aa, &fake_schema, lay, &[_]Spec{.{ .column = "ID", .fpp = 0.05 }}, &diag);
         try t.expectEqual(@as(?f64, 0.05), ok[0]);
         for (ok[1..]) |v| try t.expectEqual(@as(?f64, null), v);
 
-        try t.expectError(error.UnknownColumn, resolveBlooms(aa, &fake_schema, lay, &.{.{ .column = "missing" }}, &diag));
+        try t.expectError(error.UnknownColumn, resolveBlooms(aa, &fake_schema, lay, &[_]Spec{.{ .column = "missing" }}, &diag));
         for ([_][]const u8{ "flag", "ts", "d38", "items" }) |bad| {
-            try t.expectError(error.BloomFilterUnsupportedColumn, resolveBlooms(aa, &fake_schema, lay, &.{.{ .column = bad }}, &diag));
+            try t.expectError(error.BloomFilterUnsupportedColumn, resolveBlooms(aa, &fake_schema, lay, &[_]Spec{.{ .column = bad }}, &diag));
         }
     }
 

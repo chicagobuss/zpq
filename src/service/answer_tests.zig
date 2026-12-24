@@ -176,6 +176,53 @@ test "both engines write the same rows, say the same of them, and leave an earli
     try t.expectEqual(2, files);
 }
 
+test "both engines give the same columns of a file a Bloom filter, and refuse the same ones" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const Case = struct {
+        file: []const u8 = "bloom_keys",
+        select: []const u8 = "cat, id + 1 AS next",
+        options: []const u8,
+        filters: ?[]const u8 = null,
+        wrong: []const u8 = "",
+    };
+    for ([_]Case{
+        .{ .options = "", .filters = "cat" },
+        .{ .options = "\"bloom_filters_enabled\":false,", .filters = "" },
+        .{ .options = "\"bloom_filters_enabled\":false,\"bloom_filters\":[\"next:0.001\"],", .filters = "next" },
+        .{ .options = "\"bloom_filters\":[\"NEXT\"],", .filters = "cat next" },
+        .{ .options = "\"bloom_filters\":[\"nobody\"],", .wrong = "UnknownColumn" },
+        .{ .file = "nullable_mix", .select = "d18", .options = "\"bloom_filters\":[\"d18\"],", .wrong = "BloomFilterUnsupportedColumn" },
+    }) |case| for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }) |engine| {
+        errdefer std.debug.print("{s} {s}\n", .{ engine, case.options });
+        const path = try std.fmt.allocPrint(a, "{s}/out.parquet", .{dir});
+        tmp.dir.deleteFile(t.io, "out.parquet") catch {};
+        const got = try said(a, &pool, engine, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/{s}.parquet\"]," ++
+            "\"select\":\"{s}\",{s}\"output_url\":\"{s}\"}}", .{ case.file, case.select, case.options, path }));
+        const want = case.filters orelse {
+            try t.expectEqualStrings(case.wrong, got.get("reason").?.string);
+            try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "out.parquet", .{}));
+            continue;
+        };
+        try t.expectEqualStrings("", if (got.get("reason")) |reason| reason.string else "");
+        const file = try zpq.core.parquet.metadata.open(a, try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited));
+        var names: std.ArrayList([]const u8) = .empty;
+        for (file.row_groups.items[0].columns.items) |column| if (column.meta_data.?.bloom_filter_offset != null)
+            try names.append(a, column.meta_data.?.path_in_schema.items[0]);
+        try t.expectEqualStrings(want, try std.mem.join(a, " ", names.items));
+    };
+    for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }) |engine| try t.expectStringStartsWith(
+        try ask(a, &pool, engine, "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\",\"bloom_filters\":[\"id\"]}"),
+        "{\"error\":\"engine\",\"reason\":\"BloomFilterNeedsRows\"",
+    );
+}
+
 /// The columns of an answer by name, and how many rows there are.
 const Taken = struct {
     arena: std.mem.Allocator,

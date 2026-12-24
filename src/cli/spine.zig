@@ -92,9 +92,7 @@ pub fn run(
             return error.BadArgs;
         }
         if (q.isAggregate()) return error.BloomFilterNeedsRows;
-        const specs = try bloom_arena.allocator().alloc(spine.parquet.BloomSpec, options.bloom_filters.len);
-        for (options.bloom_filters, specs) |in_s, *out_s| out_s.* = .{ .column = in_s.column, .fpp = in_s.fpp };
-        bloom_fpp = try spine.parquet.resolveBlooms(bloom_arena.allocator(), q.schema(), q.parquetLayout(), specs, diag);
+        bloom_fpp = try spine.parquet.resolveBlooms(bloom_arena.allocator(), q.schema(), q.parquetLayout(), options.bloom_filters, diag);
     }
 
     if (options.explain) {

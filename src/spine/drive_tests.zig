@@ -66,6 +66,7 @@ fn read(source: c.SourceId, jobs: usize) c.Step {
 const Shape = []const c.Phase;
 const in_order: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(4) }};
 pub const handed_out: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(12) }};
+const both_handed_out: Shape = &.{.{ .arms = &.{ .{ .read = .of(0), .steps = &.{.of(3)} }, .{ .read = .of(2), .steps = &.{} } }, .into = .of(12) }};
 const limited: Shape = &.{.{ .arms = &.{.{ .read = .of(0), .steps = &.{.of(3)} }}, .into = .of(5) }};
 const limited_with_pumps: Shape = &.{.{ .arms = &.{.{ .read = .of(1), .steps = &.{.of(3)} }}, .into = .of(5) }};
 const both_files: Shape = &.{.{ .arms = &.{ .{ .read = .of(0), .steps = &.{.of(3)} }, .{ .read = .of(2), .steps = &.{} } }, .into = .of(5) }};
@@ -116,6 +117,9 @@ const Disk = struct {
     passed: std.atomic.Value(u32) = .init(0),
     /// Workers that hold a tile.
     holding: std.atomic.Value(u32) = .init(0),
+    /// Somebody has met a damaged page, and what it had to wait for before.
+    damaged: std.atomic.Value(bool) = .init(false),
+    not_before: ?*const std.atomic.Value(bool) = null,
 
     fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut, _: c.Evaluator, _: c.Lent) anyerror!c.Reader {
         const disk: *Disk = @ptrCast(@alignCast(ctx.?));
@@ -217,7 +221,11 @@ const Input = struct {
         lane.holds = true;
         defer lane.piece += 1;
         switch (in.file[n][lane.piece]) {
-            .damage => return error.DamagedPage,
+            .damage => {
+                if (in.disk.not_before) |flag| while (!flag.load(.acquire)) std.Thread.yield() catch {};
+                in.disk.damaged.store(true, .release);
+                return error.DamagedPage;
+            },
             .passed => {
                 _ = in.disk.passed.fetchAdd(1, .monotonic);
                 return .passed;
@@ -606,6 +614,153 @@ const Sum = struct {
         s.gpa.destroy(s);
         _ = Bench.current.live.fetchSub(1, .monotonic);
     }
+};
+
+/// A sink with a keeper of its own, which adds up all rows. A tile is only lent to the worker that it was given to. So
+/// that one lets the others do the work, and stays until it's done.
+const Helped = struct {
+    const Reply = stage.Reply(@This());
+
+    /// How long a worker waits for help before it adds up a tile by itself. How often it had to.
+    patience: usize = 0,
+    alone: usize = 0,
+    /// What a worker without a segment fails with, after its first tile and not before anybody has met a damaged page.
+    failure: ?struct { err: anyerror, after: ?*Disk } = null,
+    fails_in: usize = none, // so many attempts
+    attempts: usize = 0,
+    failures: usize = 0,
+    helping: std.atomic.Value(bool) = .init(false),
+
+    workers: []Worker = &.{},
+    lock: std.Io.Mutex = .init,
+    lent: std.ArrayList(*Lent) = .empty,
+    called: std.Io.Condition = .init,
+    through: std.Io.Condition = .init,
+    sum: i64 = 0,
+    out: ?i64 = null,
+    handed_out: bool = false,
+
+    const Lent = struct { rows: []const i64, sum: ?i64 = null };
+
+    pub const Worker = struct {
+        s: *Helped,
+        /// It was given a tile, or the last one that it had is out again.
+        has: bool = false,
+
+        pub fn tile(w: *Worker, input: c.Tile) !Reply {
+            const s = w.s;
+            var lent: Lent = .{ .rows = input.columns[0].data.int };
+            w.has = true;
+            defer w.has = false;
+            s.lock.lockUncancelable(blocking.io);
+            defer s.lock.unlock(blocking.io);
+            try s.lent.append(std.testing.allocator, &lent);
+            s.called.signal(blocking.io);
+            var left = s.patience;
+            // Once one has failed nobody comes any more.
+            while (left > 0 and s.failures < s.attempts and std.mem.indexOfScalar(*Lent, s.lent.items, &lent) != null) : (left -= 1) {
+                s.lock.unlock(blocking.io);
+                defer s.lock.lockUncancelable(blocking.io);
+                std.Thread.yield() catch {};
+            }
+            if (std.mem.indexOfScalar(*Lent, s.lent.items, &lent)) |at| {
+                s.alone += 1;
+                _ = s.lent.orderedRemove(at);
+                for (lent.rows) |row| s.sum += row;
+                return .{};
+            }
+            while (lent.sum == null) s.through.waitUncancelable(blocking.io, &s.lock);
+            s.sum += lent.sum.?;
+            return .{};
+        }
+
+        pub fn more(w: *Worker) !Reply {
+            const s = w.s;
+            std.debug.assert(!w.has);
+            const lent = lent: {
+                s.lock.lockUncancelable(blocking.io);
+                defer s.lock.unlock(blocking.io);
+                break :lent s.lent.pop() orelse return .{};
+            };
+            var sum: i64 = 0;
+            for (lent.rows) |row| sum += row;
+            {
+                s.lock.lockUncancelable(blocking.io);
+                defer s.lock.unlock(blocking.io);
+                lent.sum = sum;
+                s.through.broadcast(blocking.io);
+            }
+            s.helping.store(true, .release);
+            const failure = s.failure orelse return .{ .flow = .more };
+            if (s.attempts > s.fails_in) return .{ .flow = .more };
+            if (failure.after) |disk| while (!disk.damaged.load(.acquire)) std.Thread.yield() catch {};
+            s.lock.lockUncancelable(blocking.io);
+            defer s.lock.unlock(blocking.io);
+            s.failures = s.attempts;
+            return failure.err;
+        }
+
+        pub fn drain(w: *Worker) !c.Drained {
+            std.debug.assert(w.s.lent.items.len == 0);
+            return .done;
+        }
+    };
+
+    fn sink(s: *Helped) c.Sink {
+        return .{ .ctx = s, .mode = .staged, .keep = keep, .write = write, .commit = nothing, .abort = nothing_ };
+    }
+    fn keep(ctx: *const anyopaque, _: c.Lease, workers: usize) anyerror!?c.OutputKeeper {
+        const s: *Helped = @ptrCast(@alignCast(@constCast(ctx)));
+        s.attempts += 1;
+        s.sum = 0;
+        s.out = null;
+        s.handed_out = false;
+        s.workers = try std.testing.allocator.alloc(Worker, workers);
+        @memset(s.workers, .{ .s = s });
+        return .{ .step = stage.running(Helped, s), .nextFrame = nextFrame, .wait = wait, .wake = wake };
+    }
+    fn wait(ctx: *anyopaque, over: *const std.atomic.Value(bool)) bool {
+        const s: *Helped = @ptrCast(@alignCast(ctx));
+        s.lock.lockUncancelable(blocking.io);
+        defer s.lock.unlock(blocking.io);
+        while (!over.load(.acquire)) {
+            if (s.lent.items.len > 0) return true;
+            s.called.waitUncancelable(blocking.io, &s.lock);
+        }
+        return false;
+    }
+    fn wake(ctx: *anyopaque) void {
+        const s: *Helped = @ptrCast(@alignCast(ctx));
+        s.lock.lockUncancelable(blocking.io);
+        defer s.lock.unlock(blocking.io);
+        s.called.broadcast(blocking.io);
+    }
+    fn nextFrame(ctx: *anyopaque) anyerror!?c.Frame {
+        const s: *Helped = @ptrCast(@alignCast(ctx));
+        if (s.handed_out) return null;
+        s.handed_out = true;
+        return .{ .rows = 1, .format = "a sum", .metadata = &s.sum, .retain = undefined };
+    }
+    fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
+        const s: *Helped = @ptrCast(@alignCast(ctx));
+        // One worker has no keeper of the sink's.
+        if (offer == .frame) s.out = s.sum else for (offer.tile.columns[0].data.int) |row| {
+            s.out = (s.out orelse 0) + row;
+        }
+    }
+    fn nothing(_: *anyopaque) anyerror!void {}
+    fn nothing_(_: *anyopaque) void {}
+    pub fn seal(_: *Helped) !c.Outcome {
+        return .streamed;
+    }
+    pub fn deinit(s: *Helped) void {
+        std.testing.allocator.free(s.workers);
+        s.workers = &.{};
+        s.lent.clearAndFree(std.testing.allocator);
+    }
+
+    /// Nobody does by itself what somebody without a segment could do.
+    const enough_patience = 10_000_000;
 };
 
 // ---- the tests ----
@@ -1217,4 +1372,73 @@ test "sink lifecycle: begin lease cleanup, staged commit OOM retry, irreversible
             try t.expectEqual(@as(usize, 1), s.aborts);
         }
     }
+}
+
+test "a worker without a segment helps the others until they are through" {
+    const one: File = &.{&.{ rowsOf(&.{ 1, 2 }), rowsOf(&.{3}), rowsOf(&.{ 4, 5, 6 }) }};
+    for ([_]usize{ 2, 3, 8 }) |workers| for (0..50) |_| {
+        // One segment, and one in each of two files that are read one after the other. All others only help.
+        for ([_]Shape{ &.{.{ .arms = handed_out[0].arms, .into = .of(12) }}, both_handed_out }, [_]i64{ 21, 42 }) |shape, want| {
+            var sink: Helped = .{ .patience = Helped.enough_patience };
+            var bench: Bench = .{ .disk = .{ .files = &.{ one, one } }, .sink = sink.sink() };
+            try bench.run(&.{attemptOf(shape, workers, &.{})});
+            try std.testing.expectEqual(want, sink.out);
+            try std.testing.expectEqual(0, sink.alone);
+        }
+        // More segments than workers, with one that has no rows, and no segment at all.
+        for ([_]File{ numbers, &.{} }, [_]i64{ 78, 0 }) |file, want| {
+            var sink: Helped = .{};
+            var bench: Bench = .{ .disk = .{ .files = &.{ file, file } }, .sink = sink.sink() };
+            try bench.run(&.{attemptOf(both_handed_out, workers, &.{})});
+            try std.testing.expectEqual(2 * want, sink.out);
+        }
+    };
+}
+
+test "nobody waits for a worker that never started, nor for one that has failed" {
+    defer spawn.resetFailure();
+    for (0..5) |started| for (0..50) |_| {
+        spawn.injectFailureAfter(started);
+        for ([_]File{ numbers, &.{} }, [_]i64{ 78, 0 }) |file, want| {
+            var sink: Helped = .{};
+            var bench: Bench = .{ .disk = .{ .files = &.{ file, file } }, .sink = sink.sink() };
+            try bench.run(&.{attemptOf(both_handed_out, 3, &.{})});
+            try std.testing.expectEqual(2 * want, sink.out);
+        }
+        var sink: Helped = .{};
+        var bench: Bench = .{ .disk = .{ .files = &.{&.{ &.{ rowsOf(&.{1}), .damage }, &.{rowsOf(&.{2})} }} }, .sink = sink.sink() };
+        try std.testing.expectError(error.DamagedPage, bench.run(&.{attemptOf(handed_out, 3, &.{})}));
+    };
+}
+
+test "a worker that fails without a segment doesn't hide what is wrong with one" {
+    const damaged: File = &.{ &.{rowsOf(&.{1})}, &.{.damage} };
+    const again = [_]c.Edge{.{ .reason = .capacity, .target = 1, .same_rows = true }};
+    for ([_]usize{ 3, 8 }) |workers| for (0..100) |_| {
+        // The page is met first, and a helper that is at work fails later.
+        {
+            var sink: Helped = .{ .patience = Helped.enough_patience };
+            var bench: Bench = .{ .disk = .{ .files = &.{damaged} }, .sink = sink.sink() };
+            sink.failure = .{ .err = error.OutOfMemory, .after = &bench.disk };
+            bench.disk.not_before = &sink.helping;
+            try std.testing.expectError(error.DamagedPage, bench.run(&.{attemptOf(handed_out, workers, &.{})}));
+            try std.testing.expectEqual(1, sink.failures);
+        }
+        // Whichever is met first: if it's the helper's memory, the next attempt meets the page.
+        {
+            var sink: Helped = .{ .patience = 1000, .failure = .{ .err = error.OutOfMemory, .after = null } };
+            var bench: Bench = .{ .disk = .{ .files = &.{damaged} }, .sink = sink.sink() };
+            const attempts = [_]c.Attempt{ attemptOf(handed_out, workers, &again), attemptOf(handed_out, 1, &.{}) };
+            try std.testing.expectError(error.DamagedPage, bench.run(&attempts));
+        }
+        // With sound pages that attempt has the answer.
+        {
+            var sink: Helped = .{ .patience = Helped.enough_patience, .failure = .{ .err = error.OutOfMemory, .after = null }, .fails_in = 1 };
+            var bench: Bench = .{ .disk = .{ .files = &.{&.{&.{ rowsOf(&.{ 1, 2 }), rowsOf(&.{3}) }}} }, .sink = sink.sink() };
+            const attempts = [_]c.Attempt{ attemptOf(handed_out, workers, &again), attemptOf(handed_out, workers, &.{}) };
+            try bench.run(&attempts);
+            try std.testing.expectEqual(6, sink.out);
+            try std.testing.expectEqual(2, sink.attempts);
+        }
+    };
 }

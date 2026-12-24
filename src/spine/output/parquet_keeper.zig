@@ -7,11 +7,16 @@
 //! So the file is the one that a single worker writes, which puts row after row into `ParquetSink`.
 //!
 //! Whoever hands over rows helps to encode before taking in more, so no worker can fill the memory with groups that
-//! wait. What waits for an earlier segment is held as it came, like in the keeper of any other answer.
+//! wait. What waits for an earlier segment is held as it came, like in the keeper of any other answer. Workers that have
+//! no rows left to hand over go on helping those that have.
+//!
+//! A row group that is copied with another codec is recompressed right away, whenever its turn is, run by run of its
+//! pages. They are only lent, so its worker stays until all runs are through, and nobody has to copy them first.
 const std = @import("std");
 const C = @import("../contract.zig");
 const stage = @import("../stage.zig");
 const typed = @import("parquet_rows.zig");
+const copied = @import("parquet_copied.zig");
 const encoder = @import("../../core/writer/encoder.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const Allocator = std.mem.Allocator;
@@ -44,7 +49,7 @@ pub fn start(file: typed.File, lease: C.Lease, workers: usize) !C.OutputKeeper {
     const all = try a.alloc(Store.Worker, workers);
     for (all) |*w| w.* = .{ .store = store, .scratch = .of(a, lease.bytes, workers) };
     store.* = .{ .a = a, .file = file, .workers = all };
-    return .{ .step = stage.running(Store, store), .nextFrame = Store.nextFrame };
+    return .{ .step = stage.running(Store, store), .nextFrame = Store.nextFrame, .wait = Store.wait, .wake = Store.wake };
 }
 
 /// Rows that one worker took in. Several groups can have a part of them.
@@ -94,6 +99,8 @@ const Group = struct {
     /// A row group that is copied as it is in its source, in `copy`.
     whole: ?C.Frame = null,
     copy: ?Scratch = null,
+    /// Or one that is copied with another codec.
+    recoded: ?*copied.Recoded = null,
 
     /// What fewer rows than this cost as a piece of their own is more than what they are.
     const few = 1024;
@@ -105,6 +112,7 @@ const Group = struct {
         a.free(g.memory);
         a.free(g.columns);
         if (g.copy) |*copy| copy.deinit();
+        if (g.recoded) |recoded| recoded.deinit();
         a.destroy(g);
     }
 
@@ -132,9 +140,19 @@ const Group = struct {
 
     fn frame(g: *Group) C.Frame {
         if (g.whole) |whole| return whole;
+        if (g.recoded) |recoded| return recoded.handedOut();
         g.out = .{ .rows = g.rows, .columns = g.columns, .failure = if (g.failure) |failure| failure.err else null };
         return .{ .rows = g.rows, .format = Encoded.format, .metadata = &g.out, .retain = Encoded.retain };
     }
+};
+
+/// A row group that is being recompressed, while its worker stays where it was lent to it.
+const Lent = struct {
+    row_group: *copied.Recoded,
+    /// So many runs somebody has begun, and so many aren't finished.
+    begun: usize = 0,
+    left: usize,
+    failure: ?anyerror = null,
 };
 
 const Store = struct {
@@ -160,8 +178,15 @@ const Store = struct {
     next: usize = 0,
     /// Somebody hands out the group at `front`, or a frame that came at the right time.
     handing: bool = false,
+    /// Those with runs that nobody has begun.
+    lent: std.ArrayList(*Lent) = .empty,
+    /// All runs of one are through.
+    through: std.Io.Condition = .init,
     /// Whether there is anything to encode or to hand out. It saves the workers a look behind the lock.
     calls: std.atomic.Value(bool) = .init(false),
+    /// So many workers wait for that, since they have nothing else to do.
+    idle: usize = 0,
+    called: std.Io.Condition = .init,
     /// Rows couldn't be put into groups, and then nobody goes on with those: they may be half made.
     failed: ?anyerror = null,
 
@@ -170,7 +195,9 @@ const Store = struct {
         ended: bool = false,
     };
     const Waiting = union(enum) { rows: *Piece, whole: *Group };
-    const Job = struct { group: *Group, column: usize };
+    const Job = union(enum) { column: Column, run: Run };
+    const Column = struct { group: *Group, column: usize };
+    const Run = struct { of: *Lent, n: usize };
 
     pub const Worker = struct {
         store: *Store,
@@ -194,6 +221,17 @@ const Store = struct {
         pub fn frame(w: *Worker, input: C.Frame) !Reply {
             const s = w.store;
             try w.handOver(input.segment);
+            if (try copied.Recoded.plan(s.a, input, s.file)) |row_group| {
+                const group = group: {
+                    errdefer row_group.deinit();
+                    try w.recompress(row_group);
+                    const group = try s.a.create(Group);
+                    group.* = .{ .recoded = row_group };
+                    break :group group;
+                };
+                try s.takeWhole(input.segment, group);
+                return w.help();
+            }
             {
                 s.lock.lockUncancelable(futex_io);
                 defer s.unlock();
@@ -203,17 +241,57 @@ const Store = struct {
                     return .{ .output = .{ .frame = input }, .flow = .more };
                 }
             }
-            const whole = try s.wholeOf(input);
+            try s.takeWhole(input.segment, try s.wholeOf(input));
+            return w.help();
+        }
+
+        /// The row group's pages are lent to this worker until it returns. So it doesn't before nobody has a run of them
+        /// any more, nor can begin one, whatever goes wrong.
+        fn recompress(w: *Worker, row_group: *copied.Recoded) !void {
+            const s = w.store;
+            var lent: Lent = .{ .row_group = row_group, .left = row_group.runs.len };
             {
                 s.lock.lockUncancelable(futex_io);
                 defer s.unlock();
-                s.take(input.segment, .{ .whole = whole }) catch |err| {
-                    whole.deinit(s.a);
-                    return err;
-                };
-                try s.putInGroups();
+                if (lent.left > 0) try s.lent.append(s.a, &lent);
             }
-            return w.help();
+            while (true) {
+                const run = run: {
+                    s.lock.lockUncancelable(futex_io);
+                    defer s.unlock();
+                    if (lent.begun < row_group.runs.len) break :run s.beginRun(&lent);
+                    while (lent.left > 0) s.through.waitUncancelable(futex_io, &s.lock);
+                    break;
+                };
+                w.recode(run);
+            }
+            const err = lent.failure orelse return row_group.own();
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            try row_group.giveUp();
+        }
+
+        /// What goes wrong is for the worker to say that has the row group.
+        fn recode(w: *Worker, run: Run) void {
+            const s = w.store;
+            const failure: ?anyerror = failure: {
+                defer w.scratch.clear();
+                run.of.row_group.recode(run.n, w.scratch.allocator()) catch |err| break :failure err;
+                break :failure null;
+            };
+            s.lock.lockUncancelable(futex_io);
+            defer s.unlock();
+            const lent = run.of;
+            lent.left -= 1;
+            if (failure) |err| {
+                if (lent.failure == null or err == error.OutOfMemory) lent.failure = err;
+                const all = lent.row_group.runs.len;
+                if (lent.begun < all) {
+                    lent.left -= all - lent.begun;
+                    lent.begun = all;
+                    s.allBegun(lent);
+                }
+            }
+            if (lent.left == 0) s.through.broadcast(futex_io);
         }
 
         pub fn endSegment(w: *Worker, segment: u64, _: ?C.Rest) !Reply {
@@ -242,7 +320,7 @@ const Store = struct {
                 s.over = true;
                 try s.putInGroups();
             }
-            while (true) try w.encode(s.beginOne() orelse return .done);
+            while (true) try w.work(s.beginOne() orelse return .done);
         }
 
         fn handOver(w: *Worker, segment: u64) !void {
@@ -262,9 +340,16 @@ const Store = struct {
             if (w.hands != .nothing) w.handedOut();
             while (s.calls.load(.monotonic)) {
                 if (s.takeReady(w)) |group| return .{ .output = .{ .frame = group.frame() }, .flow = .more };
-                try w.encode(s.beginOne() orelse break);
+                try w.work(s.beginOne() orelse break);
             }
             return .{};
+        }
+
+        fn work(w: *Worker, job: Job) !void {
+            switch (job) {
+                .column => |column| try w.encode(column),
+                .run => |run| w.recode(run),
+            }
         }
 
         fn handedOut(w: *Worker) void {
@@ -276,6 +361,8 @@ const Store = struct {
                 if (w.hands == .group) {
                     out = s.groups.items[s.front];
                     s.front += 1;
+                    // A copied group has no columns, so perhaps nobody has looked at it since.
+                    s.next = @max(s.next, s.front);
                 }
                 s.handing = false;
                 w.hands = .nothing;
@@ -283,7 +370,7 @@ const Store = struct {
             if (out) |group| group.deinit(s.a);
         }
 
-        fn encode(w: *Worker, job: Job) !void {
+        fn encode(w: *Worker, job: Column) !void {
             const s = w.store;
             const g = job.group;
             const failure: ?anyerror = failure: {
@@ -322,9 +409,36 @@ const Store = struct {
     };
 
     fn unlock(s: *Store) void {
-        const calls = s.isReady() or s.unbegun() != null;
+        const calls = s.hasWork();
         if (calls != s.calls.load(.monotonic)) s.calls.store(calls, .monotonic);
+        // One is enough: it comes by here itself when it has taken something, and wakes the next if there is more.
+        if (calls and s.idle > 0) s.called.signal(futex_io);
         s.lock.unlock(futex_io);
+    }
+
+    fn hasWork(s: *Store) bool {
+        return s.lent.items.len > 0 or s.isReady() or s.unbegun() != null;
+    }
+
+    fn wait(ctx: *anyopaque, over: *const std.atomic.Value(bool)) bool {
+        const s: *Store = @ptrCast(@alignCast(ctx));
+        s.lock.lockUncancelable(futex_io);
+        defer s.lock.unlock(futex_io);
+        s.idle += 1;
+        defer s.idle -= 1;
+        while (!over.load(.acquire)) {
+            if (s.hasWork()) return true;
+            s.called.waitUncancelable(futex_io, &s.lock);
+        }
+        return false;
+    }
+
+    /// `over` was set before, and a worker looks at it under the lock before it sleeps. So none can miss this.
+    fn wake(ctx: *anyopaque) void {
+        const s: *Store = @ptrCast(@alignCast(ctx));
+        s.lock.lockUncancelable(futex_io);
+        defer s.lock.unlock(futex_io);
+        s.called.broadcast(futex_io);
     }
 
     fn isReady(s: *const Store) bool {
@@ -342,6 +456,7 @@ const Store = struct {
 
     /// The first group with a column that nobody has begun.
     fn unbegun(s: *Store) ?*Group {
+        std.debug.assert(s.next >= s.front); // those before `front` are gone
         while (s.next < s.groups.items.len) : (s.next += 1) {
             const group = s.groups.items[s.next];
             if (group.begun < group.columns.len) return group;
@@ -352,9 +467,21 @@ const Store = struct {
     fn beginOne(s: *Store) ?Job {
         s.lock.lockUncancelable(futex_io);
         defer s.unlock();
+        // First what a worker waits for.
+        if (s.lent.items.len > 0) return .{ .run = s.beginRun(s.lent.items[0]) };
         const group = s.unbegun() orelse return null;
         group.begun += 1;
-        return .{ .group = group, .column = group.begun - 1 };
+        return .{ .column = .{ .group = group, .column = group.begun - 1 } };
+    }
+
+    fn beginRun(s: *Store, lent: *Lent) Run {
+        lent.begun += 1;
+        if (lent.begun == lent.row_group.runs.len) s.allBegun(lent);
+        return .{ .of = lent, .n = lent.begun - 1 };
+    }
+
+    fn allBegun(s: *Store, lent: *Lent) void {
+        _ = s.lent.orderedRemove(std.mem.indexOfScalar(*Lent, s.lent.items, lent).?);
     }
 
     fn wholeOf(s: *Store, input: C.Frame) !*Group {
@@ -363,6 +490,17 @@ const Store = struct {
         errdefer group.deinit(s.a);
         group.whole = try input.retain(input, group.copy.?.allocator());
         return group;
+    }
+
+    /// From here on the store has `group`, also if this fails.
+    fn takeWhole(s: *Store, segment: u64, group: *Group) !void {
+        s.lock.lockUncancelable(futex_io);
+        defer s.unlock();
+        s.take(segment, .{ .whole = group }) catch |err| {
+            group.deinit(s.a);
+            return err;
+        };
+        try s.putInGroups();
     }
 
     fn segmentAt(s: *Store, segment: u64) !*Segment {
@@ -466,6 +604,7 @@ const Store = struct {
         if (s.open) |group| group.deinit(a);
         for (s.groups.items[s.front..]) |group| group.deinit(a);
         s.groups.deinit(a);
+        s.lent.deinit(a);
         a.destroy(s);
     }
 };

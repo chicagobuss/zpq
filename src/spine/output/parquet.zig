@@ -231,7 +231,16 @@ pub const ParquetSink = struct {
 
     fn file(self: *ParquetSink) !typed.File {
         const elements = try self.resolvedSchema();
-        return .{ .out_schema = self.out_schema, .elements = elements, .leaves = self.leaves, .options = self.options };
+        return .{ .out_schema = self.out_schema, .elements = elements, .leaves = self.leaves, .options = self.settled() };
+    }
+
+    /// Row groups that a filter leaves whole are copied, and lie between encoded ones. All get the same codec.
+    fn settled(self: *const ParquetSink) Options {
+        var options = self.options;
+        if (self.layout) |layout| if (!layout.coalesce) {
+            options.codec = options.codec orelse .SNAPPY;
+        };
+        return options;
     }
 
     fn resolvedSchema(self: *ParquetSink) ![]schema.SchemaElement {
@@ -280,7 +289,7 @@ pub const ParquetSink = struct {
             .out_schema = self.out_schema,
             .elements = self.out_elems.?,
             .leaves = self.leaves,
-            .options = self.options,
+            .options = self.settled(),
         }, lease, workers);
     }
 
@@ -298,7 +307,8 @@ pub const ParquetSink = struct {
                     try self.flushCopied();
                     return self.placeBuilt(group.rows, group.columns);
                 }
-                try self.writeFrame(f);
+                if (copied.Recoded.of(f)) |recoded| return self.writeFrame(recoded.whole, recoded);
+                try self.writeFrame(f, null);
             },
             .tile => |t| {
                 if (t.columns.len != self.out_schema.len) return error.SchemaMismatch;
@@ -354,7 +364,7 @@ pub const ParquetSink = struct {
                 self.out_schema,
                 out_elems,
                 self.leaves,
-                self.options.codec,
+                self.settled().codec,
                 self.options.zstd,
                 self.options.cuts,
                 if (self.layout) |l| l.coalesce else true,
@@ -366,12 +376,12 @@ pub const ParquetSink = struct {
         return &self.copied_group.?;
     }
 
-    fn writeFrame(self: *ParquetSink, f: C.Frame) !void {
+    fn writeFrame(self: *ParquetSink, f: C.Frame, recoded: ?*const copied.Recoded) !void {
         try self.endRowGroup();
         const cg = try self.ensureCopiedGroup();
-        if (!try cg.add(f)) {
+        if (!try cg.add(f, recoded)) {
             try self.flushCopied();
-            const accepted = try cg.add(f);
+            const accepted = try cg.add(f, recoded);
             std.debug.assert(accepted);
         }
         if (cg.isFull()) try self.flushCopied();

@@ -214,7 +214,7 @@ const RunningAttempt = struct {
             defer if (encoder) |step| step.deinit(step.ctx);
             const both = [_]c.RunningStep{ encoder orelse keeper, keeper };
             const ends = if (encoder == null) both[1..] else both[0..];
-            var phase: RunningPhase = .{ .output = if (last) a else null };
+            var phase: RunningPhase = .{ .output = if (last) a else null, .own = own };
             for (spec.arms) |one| try a.arm(one, ends, &phase);
             // Memory can run out after the last row has come too, when a step puts all of them in order.
             const all = phase.enough.load(.monotonic) == std.math.maxInt(usize);
@@ -320,6 +320,7 @@ const RunningAttempt = struct {
                 return err;
             }
         };
+        if (shared.helpless) |err| return err;
         phase.before +|= shared.count.load(.monotonic);
     }
 
@@ -525,6 +526,8 @@ const RunningPhase = struct {
     /// Rows of the answer that could not be written. Whoever hands them out may be far ahead in a segment nobody needs,
     /// so this error doesn't go by segment: it always counts.
     unwritten: ?anyerror = null,
+    /// The sink's own keeper, which workers without a segment can help.
+    own: ?c.OutputKeeper,
     /// A sink gets one offer at a time. The keeper hands them out in order.
     writing: std.Io.Mutex = .init,
 
@@ -558,6 +561,13 @@ const RunningArm = struct {
     count: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
     /// Workers that are not through yet, counted before any has started.
     busy: std.atomic.Value(usize),
+    /// Nobody has a segment any more, and there is none left. So whoever helps can go.
+    over: std.atomic.Value(bool) = .init(false),
+    /// What stopped a worker that had no segment, behind `lock`. It's not in any row, so an error in a segment counts
+    /// before it.
+    helpless: ?anyerror = null,
+    /// The same, for all to see.
+    stopped: std.atomic.Value(bool) = .init(false),
 
     /// Take the next segment, or null if there is nothing left to do. What is finished early has to wait in memory for
     /// what comes before it, so nobody runs further ahead of the oldest open segment than two for each worker. And
@@ -582,16 +592,33 @@ const RunningArm = struct {
 
     /// Worker `w` is through with its segment, or gives up on it.
     fn leave(arm: *RunningArm, w: *Worker) void {
-        arm.lock.lockUncancelable(blocking.io);
-        defer arm.lock.unlock(blocking.io);
-        w.taken = null;
-        arm.moved.broadcast(blocking.io);
+        const over = over: {
+            arm.lock.lockUncancelable(blocking.io);
+            defer arm.lock.unlock(blocking.io);
+            w.taken = null;
+            arm.moved.broadcast(blocking.io);
+            for (arm.workers) |other| if (other.taken != null) break :over false;
+            // A segment that isn't needed now never will be. So whoever is last sees this, also if some never started.
+            break :over !arm.needs(arm.next);
+        };
+        if (over) if (arm.phase.own) |own| {
+            arm.over.store(true, .release);
+            own.wake(own.step.ctx);
+        };
     }
 
     fn needs(arm: *const RunningArm, segment: usize) bool {
         const n = arm.phase.before + segment;
-        return segment < arm.count.load(.monotonic) and
+        return segment < arm.count.load(.monotonic) and !arm.stopped.load(.monotonic) and
             n <= arm.phase.enough.load(.monotonic) and n <= arm.phase.failed.load(.monotonic);
+    }
+
+    fn stop(arm: *RunningArm, err: anyerror) void {
+        arm.lock.lockUncancelable(blocking.io);
+        defer arm.lock.unlock(blocking.io);
+        if (arm.helpless == null) arm.helpless = err;
+        arm.stopped.store(true, .monotonic);
+        arm.moved.broadcast(blocking.io);
     }
 };
 
@@ -622,6 +649,7 @@ const Worker = struct {
             };
         };
         arm.leave(w);
+        if (w.failure == null) if (arm.phase.own) |own| w.help(own) catch |err| arm.stop(err);
         // The last one out stops the pumps. If too few threads start for all workers, there are no pumps to stop.
         if (arm.busy.fetchSub(1, .acq_rel) == 1) arm.reader.close();
     }
@@ -647,6 +675,28 @@ const Worker = struct {
             const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
             for (w.states, 0..) |state, i| try w.follow(i, try state.endSegment(state.ctx, n, rest));
             arm.leave(w);
+        }
+    }
+
+    /// No segment is left for this worker, but others may have theirs still. It has nothing of the reader any more, nor is
+    /// it anywhere in the answer. So it only does what the keeper has for it.
+    fn help(w: *Worker, own: c.OutputKeeper) !void {
+        const arm = w.arm;
+        const keeper = w.states[w.states.len - 1];
+        while (own.wait(own.step.ctx, &arm.over)) {
+            var more = true;
+            while (more) {
+                // Nothing of this attempt will be used.
+                if (arm.stopped.load(.monotonic) or arm.phase.failed.load(.monotonic) != std.math.maxInt(usize)) return;
+                const reply = try keeper.more(keeper.ctx);
+                std.debug.assert(reply.enough == null); // see `handsOnAll`
+                if (reply.output) |offer| try arm.phase.publish(offer);
+                more = switch (reply.flow) {
+                    .next => false,
+                    .more => true,
+                    .not_proven => |reason| return setback(reason),
+                };
+            }
         }
     }
 

@@ -82,6 +82,9 @@ pub const Options = struct {
     zstd: compression.ZstdPlan = .{},
     /// Where rows that are encoded are cut. `Cuts.under` puts in what the caller allows to be held.
     cuts: Cuts = .{},
+    /// A copied chunk that gets another codec is recompressed in runs of pages, each of so many unpacked bytes or more.
+    /// Less isn't worth handing to somebody else. It makes no difference to the file.
+    recoded_at_once: usize = 1 << 20,
 };
 
 /// What is settled of a file before its first row, for everybody who makes a part of it.

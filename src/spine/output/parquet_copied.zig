@@ -4,7 +4,8 @@
 //! - Whole-group contiguous copies (one 4 KiB aligned `copyRun` + shared delta per RG)
 //! - Projected per-column copies (`--columns`, one 4 KiB aligned `copyRun` per kept chunk)
 //! - Untrusted-statistics header rewriting (`fastpath.copyPolicyChunk`)
-//! - Page-level codec recompression (`recompress.recompressChunkTo` + `OffsetIndex` remapping)
+//! - Page-level codec recompression (`recompress.recompressChunkTo` + `OffsetIndex` remapping), by whoever writes the
+//!   row group or ahead of its turn by several workers (`Recoded`)
 //! - Consecutive small-group coalescing (`fastpath.coalesce.Plan`)
 //! - Carried page indexes (`ColumnIndex` / `OffsetIndex`) and Bloom filters
 //! - Per-attempt dup'd file descriptor cache keyed by `(source_id, file_id, stamp)` for block sharing
@@ -157,6 +158,8 @@ pub const Chunk = struct {
             to: schema.CompressionCodec,
             zstd: compression.ZstdPlan,
             scratch: Allocator,
+            /// The chunk's pages if they are recompressed already. Then `src` has none.
+            ready: []const Recoded.Run,
         },
         coalesced: struct {
             run: *CoalesceRun,
@@ -304,7 +307,7 @@ pub const Chunk = struct {
                 var re_arena = std.heap.ArenaAllocator.init(rc.scratch);
                 defer re_arena.deinit();
                 const limit = column_mod.inflateLimit(sm);
-                const re = recompress.recompressChunkTo(
+                const re = if (rc.ready.len > 0) try Recoded.write(rc.ready, re_arena.allocator(), out) else recompress.recompressChunkTo(
                     re_arena.allocator(),
                     rc.scratch,
                     rc.src.bytes,
@@ -434,6 +437,215 @@ fn remapOffsetIndex(
     return w.bytes();
 }
 
+/// A copied row group whose chunks get another codec, on its way to the sink. Each page is compressed by itself, so
+/// several workers can do that side by side. `runs` says who does what, from the pages alone, and the sink puts the runs
+/// together as if it had recompressed one page after another.
+///
+/// What is wrong with a row group is for the sink to say, in the same order and words as with one worker. So nothing
+/// here reports it: then the sink gets the row group as it came.
+pub const Recoded = struct {
+    pub const format = "zpq-recoded-row-group";
+
+    a: Allocator,
+    /// The lists in here, and what `own` and `giveUp` keep.
+    arena: std.heap.ArenaAllocator,
+    /// Lent, until `own` or `giveUp`.
+    whole: C.Frame,
+    to: schema.CompressionCodec,
+    zstd: compression.ZstdPlan,
+    runs: []Run,
+    /// Those of each chunk. A chunk that is copied as it is has none.
+    chunks: [][]Run,
+
+    /// Some pages of a chunk, one after another.
+    pub const Run = struct {
+        /// Lent, until `own` or `giveUp`.
+        pages: []const u8,
+        /// Where in the chunk they begin.
+        at: usize,
+        codec: schema.CompressionCodec,
+        policy: writer_statistics.Policy,
+        /// How much the whole chunk may be unpacked.
+        limit: usize,
+        bytes: std.ArrayList(u8) = .empty,
+        moves: std.heap.ArenaAllocator,
+        done: recompress.RecompressedChunk = undefined,
+    };
+
+    /// Null if no chunk of `f` gets another codec, or if the sink will refuse it.
+    pub fn plan(a: Allocator, f: C.Frame, file: typed.File) !?*Recoded {
+        const to = file.options.codec orelse return null;
+        if (!std.mem.eql(u8, f.format, frame.format)) return null;
+        return planned(a, f, file, to) catch |err| if (err == error.OutOfMemory) return error.OutOfMemory else null;
+    }
+
+    fn planned(a: Allocator, f: C.Frame, file: typed.File, to: schema.CompressionCodec) !?*Recoded {
+        const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return null));
+        try checkFrameSchema(raw, file.out_schema, file.elements, file.leaves);
+        for (0..file.leaves.len) |i| {
+            const src = try resolveSourceChunk(f, raw, i);
+            if ((src.col.meta_data orelse return null).codec != to) break;
+        } else return null;
+
+        const r = try a.create(Recoded);
+        r.* = .{ .a = a, .arena = .init(a), .whole = f, .to = to, .zstd = file.options.zstd, .runs = &.{}, .chunks = &.{} };
+        errdefer r.deinit();
+        const ra = r.arena.allocator();
+        var runs: std.ArrayList(Run) = .empty;
+        const ends = try ra.alloc(usize, file.leaves.len);
+        for (ends, 0..) |*end, i| {
+            const src = try resolveSourceChunk(f, raw, i);
+            const meta = src.col.meta_data.?;
+            if (meta.codec == to) {
+                try validateChunkPages(src.bytes);
+            } else {
+                if (!recompress.canDecompress(meta.codec)) return error.UnsupportedCodec;
+                try cut(ra, &runs, src.bytes, file.options.recoded_at_once, .{
+                    .pages = undefined,
+                    .at = undefined,
+                    .codec = meta.codec,
+                    .policy = fastpath.writerPolicy(src.col, raw.meta),
+                    .limit = column_mod.inflateLimit(meta),
+                    .moves = .init(a),
+                });
+            }
+            end.* = runs.items.len;
+        }
+        r.chunks = try ra.alloc([]Run, ends.len);
+        r.runs = runs.items;
+        var from: usize = 0;
+        for (r.chunks, ends) |*chunk, end| {
+            chunk.* = r.runs[from..end];
+            from = end;
+        }
+        return r;
+    }
+
+    /// Runs of at least `least` unpacked bytes, each like `one`.
+    fn cut(a: Allocator, runs: *std.ArrayList(Run), chunk: []const u8, least: usize, one: Run) !void {
+        var from: usize = 0;
+        var pos: usize = 0;
+        var unpacked: usize = 0;
+        var all: usize = 0;
+        while (pos < chunk.len) {
+            var reader = thrift.Reader.init(chunk[pos..]);
+            const h = try schema.PageHeader.read(&reader);
+            if (h.compressed_page_size < 0 or h.uncompressed_page_size < 0) return error.BadPageHeader;
+            const body: usize = @intCast(h.compressed_page_size);
+            if (body > chunk.len - pos - reader.pos) return error.TruncatedPage;
+            pos += reader.pos + body;
+            unpacked +|= @intCast(h.uncompressed_page_size);
+            all +|= @intCast(h.uncompressed_page_size);
+            if (all > one.limit) return error.PageLargerThanChunk;
+            if (unpacked < least and pos < chunk.len) continue;
+            var run = one;
+            run.pages = chunk[from..pos];
+            run.at = from;
+            try runs.append(a, run);
+            from = pos;
+            unpacked = 0;
+        }
+    }
+
+    pub fn deinit(r: *Recoded) void {
+        r.dropRuns();
+        r.arena.deinit();
+        r.a.destroy(r);
+    }
+
+    fn dropRuns(r: *Recoded) void {
+        for (r.runs) |*run| {
+            run.bytes.deinit(r.a);
+            run.moves.deinit();
+        }
+        r.runs = &.{};
+        for (r.chunks) |*chunk| chunk.* = &.{};
+    }
+
+    /// Recompress run `n`. Nobody else does the same one.
+    pub fn recode(r: *const Recoded, n: usize, scratch: Allocator) !void {
+        const run = &r.runs[n];
+        var out: Gathered = .{ .a = r.a, .bytes = &run.bytes };
+        const moves = run.moves.allocator();
+        run.done = try recompress.recompressChunkTo(moves, scratch, run.pages, run.codec, r.to, r.zstd, &out, run.limit, run.policy);
+        run.bytes.shrinkAndFree(r.a, run.bytes.items.len);
+    }
+
+    const Gathered = struct {
+        a: Allocator,
+        bytes: *std.ArrayList(u8),
+
+        pub fn write(g: *Gathered, data: []const u8) !void {
+            try g.bytes.appendSlice(g.a, data);
+        }
+    };
+
+    /// Every run is recompressed. From here on nothing is lent any more, and the old pages are gone.
+    pub fn own(r: *Recoded) !void {
+        const a = r.arena.allocator();
+        const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(r.whole.metadata.?));
+        const chunks = try a.alloc(frame.RawRowGroup.Chunk, r.chunks.len);
+        for (chunks, r.chunks, 0..) |*chunk, runs, i| {
+            const src = try resolveSourceChunk(r.whole, raw, i);
+            chunk.* = .{
+                .leaf = src.leaf,
+                .origin = src.origin,
+                .bytes = if (runs.len > 0) "" else src.bytes,
+                .column_index = src.column_index,
+                .offset_index = src.offset_index,
+                .bloom = src.bloom,
+            };
+        }
+        var light = raw.*;
+        light.byte_origin = 0;
+        light.chunks = chunks;
+        const kept = try a.create(frame.RawRowGroup);
+        kept.* = try light.clone(a);
+        r.whole.metadata = kept;
+        r.whole.bytes = "";
+        for (r.runs) |*run| run.pages = "";
+    }
+
+    /// A page can't be recompressed, and the sink will find out why.
+    pub fn giveUp(r: *Recoded) !void {
+        r.whole = try r.whole.retain(r.whole, r.arena.allocator());
+        r.dropRuns();
+    }
+
+    pub fn of(f: C.Frame) ?*const Recoded {
+        if (!std.mem.eql(u8, f.format, format)) return null;
+        return @ptrCast(@alignCast(f.metadata.?));
+    }
+
+    pub fn handedOut(r: *const Recoded) C.Frame {
+        return .{ .segment = r.whole.segment, .rows = r.whole.rows, .format = format, .metadata = r, .retain = retain };
+    }
+
+    fn retain(_: C.Frame, _: Allocator) anyerror!C.Frame {
+        return error.UnexpectedFrame; // only the sink gets one, and it doesn't wait
+    }
+
+    /// The runs of one chunk, one after another: what `recompress.recompressChunkTo` writes, and what it returns.
+    fn write(runs: []const Run, a: Allocator, out: anytype) !recompress.RecompressedChunk {
+        var n: usize = 0;
+        for (runs) |run| n += run.done.pages.len;
+        const pages = try a.alloc(recompress.PageMove, n);
+        var all: recompress.RecompressedChunk = .{ .bytes = &.{}, .pages = pages, .header_delta = 0 };
+        n = 0;
+        var at: usize = 0;
+        for (runs) |run| {
+            for (run.done.pages) |page| {
+                pages[n] = .{ .src_off = run.at + page.src_off, .dst_off = at + page.dst_off, .dst_len = page.dst_len };
+                n += 1;
+            }
+            try out.write(run.bytes.items);
+            at += run.bytes.items.len;
+            all.header_delta += run.done.header_delta;
+        }
+        return all;
+    }
+};
+
 /// Source row groups collected toward one (or more, if coalescing splits a run) output row groups.
 pub const Group = struct {
     allocator: Allocator,
@@ -464,6 +676,8 @@ pub const Group = struct {
         uncompressed_bytes: u64,
         /// False when this frame is held synchronously within its loan (no `retain` performed).
         retained: bool,
+        /// See `add`.
+        recoded: ?*const Recoded = null,
     };
 
     pub fn init(
@@ -519,7 +733,8 @@ pub const Group = struct {
 
     /// Takes `f` in if it belongs to the same row group as the ones before, by encoded uncompressed sizes and
     /// `cuts` alone. Returns `false` without changing `g` when `g` must be drained first; an empty group takes any frame.
-    pub fn add(g: *Group, f: C.Frame) !bool {
+    /// `recoded`: the chunks of `f` that are recompressed already. There are some only if `f` stays a row group of its own.
+    pub fn add(g: *Group, f: C.Frame, recoded: ?*const Recoded) !bool {
         if (!std.mem.eql(u8, f.format, frame.format)) return error.UnsupportedFrameFormat;
         const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.MissingFrameMetadata));
         try checkFrameSchema(raw, g.out_schema, g.elements, g.leaves);
@@ -558,6 +773,7 @@ pub const Group = struct {
             }
         }
         const cannot_coalesce = !eligible_for_coalesce;
+        std.debug.assert(recoded == null or cannot_coalesce);
 
         if (g.entries.items.len > 0) {
             if (g.full or cannot_coalesce or !fits_current_run or
@@ -590,6 +806,7 @@ pub const Group = struct {
                 .rows = f_rows,
                 .uncompressed_bytes = f_bytes,
                 .retained = false,
+                .recoded = recoded,
             });
             g.total_rows = f_rows;
             g.total_bytes = f_bytes;
@@ -694,6 +911,7 @@ pub const Group = struct {
                     .to = g.codec.?,
                     .zstd = g.zstd,
                     .scratch = g.allocator,
+                    .ready = if (entry.recoded) |recoded| recoded.chunks[i] else &.{},
                 } }
             else if (whole_run) |wr|
                 .{ .whole_run = .{ .run = wr, .src = sc, .meta = raw.meta } }

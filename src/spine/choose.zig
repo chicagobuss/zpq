@@ -378,13 +378,16 @@ const Planner = struct {
         const keeper = try p.step(id, inputs, op);
         const list = try p.arena.alloc(c.Arm, from.len);
         for (list, from) |*one, draft| one.* = .{ .read = draft.read, .steps = draft.steps.items };
-        try p.phases.append(p.arena, .{ .arms = list, .into = keeper, .workers = p.worth(from) });
+        // Parquet is encoded by whoever has time, so there it doesn't matter how many can read. If rows are left out by
+        // their number, one worker writes them.
+        const writes = p.copies and op == .limit and op.limit.limit == null and op.limit.offset == 0;
+        try p.phases.append(p.arena, .{ .arms = list, .into = keeper, .workers = p.worth(from, writes) });
         return keeper;
     }
 
     /// How many workers a phase's reads of files are worth: as many as the arm with the most, since one arm follows
-    /// another. What the footers don't say limits nothing.
-    fn worth(p: *const Planner, from: []const Draft) usize {
+    /// another. What the footers don't say limits nothing. `helped`: a worker without a segment has something to do too.
+    fn worth(p: *const Planner, from: []const Draft, helped: bool) usize {
         if (p.all_workers) return std.math.maxInt(usize);
         var most: usize = 1;
         for (from) |one| {
@@ -403,7 +406,7 @@ const Planner = struct {
                 const lane: c.Lane = if (slot.wants == .value) source.schema[id].lane() else .boolean;
                 known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
             } else known;
-            most = @max(most, c.workersFor(facts.segments, bytes));
+            most = @max(most, c.workersFor(if (helped) null else facts.segments, bytes));
         }
         return most;
     }

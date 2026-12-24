@@ -5,10 +5,13 @@ const c = @import("contract.zig");
 const frame = @import("../core/parquet/frame.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const fastpath = @import("../core/writer/fastpath.zig");
+const copied = @import("output/parquet_copied.zig");
 const keeper = @import("output/parquet_keeper.zig");
 const parquet = @import("output/parquet.zig");
 const typed = @import("output/parquet_rows.zig");
+const Codec = @import("../core/schema.zig").CompressionCodec;
 const query = @import("query.zig");
+const Settings = @import("choose.zig").Settings;
 
 const io = std.Io.Threaded.global_single_threaded.io();
 
@@ -67,6 +70,14 @@ fn fileOf(a: std.mem.Allocator, sizes: []const usize) ![]const u8 {
 
 const Counted = struct {
     var kept: std.atomic.Value(usize) = .init(0);
+    /// Row groups that came to the sink with their pages recompressed.
+    var recoded: usize = 0;
+
+    fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
+        const sink: *parquet.ParquetSink = @ptrCast(@alignCast(ctx));
+        if (offer == .frame and copied.Recoded.of(offer.frame) != null) recoded += 1;
+        return sink.sink().write(ctx, offer);
+    }
 
     fn keep(ctx: *const anyopaque, lease: c.Lease, workers: usize) anyerror!?c.OutputKeeper {
         const sink: *parquet.ParquetSink = @ptrCast(@alignCast(@constCast(ctx)));
@@ -137,12 +148,22 @@ const Copied = struct {
     groups: usize,
 
     fn of(a: std.mem.Allocator, source: query.Query.Source, workers: usize, scan_all: bool) !Copied {
+        return with(a, source, .{ .workers = workers, .scan_all = scan_all }, .{});
+    }
+
+    fn with(a: std.mem.Allocator, source: query.Query.Source, settings: Settings, options: typed.Options) !Copied {
+        var own = settings;
+        own.all_workers = true;
+        own.copies = true;
         var q: query.Query = undefined;
-        try q.initSource(t.allocator, source, null, .{ .workers = workers, .all_workers = true, .copies = true, .scan_all = scan_all }, null, null);
+        try q.initSource(t.allocator, source, null, own, null, null);
         defer q.deinit();
         const sink = try parquet.ParquetSink.init(t.allocator, q.schema(), q.parquetLayout());
         defer sink.deinit();
-        _ = try q.run(t.allocator, sink.sink());
+        sink.options = options;
+        var to = sink.sink();
+        to.write = Counted.write;
+        _ = try q.run(t.allocator, to);
         return .{ .bytes = try a.dupe(u8, sink.committed), .groups = sink.raw_rgs_copied };
     }
 };
@@ -239,9 +260,117 @@ test "written files: a copy has the rows that the filter leaves and no others" {
     }
 }
 
+test "written files: a copy with another codec is the same from any number of workers" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // One large row group with several pages in each column, some of all sizes, and none.
+    const large = try fileOf(a, &.{50_000});
+    const some = try fileOf(a, &.{ 900, 25_000, 1, 700, 21_000 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = large });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.parquet", .data = some });
+    try tmp.dir.writeFile(io, .{ .sub_path = "none.parquet", .data = try fileOf(a, &.{}) });
+    const before = Counted.recoded;
+    for ([_]struct { []const u8, usize }{
+        .{ "SELECT * FROM {a}", 1 },
+        .{ "SELECT * FROM {b}", 5 },
+        .{ "SELECT * FROM {none}", 0 },
+        // Those that pass as a whole are copied, and lie between encoded ones.
+        .{ "SELECT * FROM {b} WHERE id > 5", 4 },
+        .{ "SELECT * FROM {b} WHERE id >= 900 AND id < 26000", 2 },
+    }) |case| {
+        const sql = try replaced(a, case[0], dir);
+        for ([_]Codec{ .ZSTD, .GZIP, .UNCOMPRESSED }) |codec| {
+            errdefer std.debug.print("{s} as {t}\n", .{ sql, codec });
+            const alone = try Copied.with(a, .{ .sql = sql }, .{ .workers = 1 }, .{ .codec = codec });
+            try t.expectEqual(case[1], alone.groups);
+            try oneCodec(a, alone.bytes, codec);
+            try tmp.dir.writeFile(io, .{ .sub_path = "out.parquet", .data = alone.bytes });
+            try t.expectEqualStrings(try rowsOf(a, sql), try rowsOf(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/out.parquet'", .{dir})));
+            for ([_]usize{ 1, 30_000, 1 << 20 }) |at_once| for ([_]usize{ 2, 3, 8 }) |workers| {
+                const options: typed.Options = .{ .codec = codec, .recoded_at_once = at_once };
+                const got = try Copied.with(a, .{ .sql = sql }, .{ .workers = workers }, options);
+                try t.expectEqualSlices(u8, alone.bytes, got.bytes);
+                try t.expectEqual(alone.groups, got.groups);
+                // With little memory some attempts end half way.
+                for ([_]usize{ 1 << 20, 2 << 20, 4 << 20, 8 << 20 }) |memory| {
+                    const less = Copied.with(a, .{ .sql = sql }, .{ .workers = workers, .memory = memory }, options) catch |err| {
+                        try t.expectEqual(error.ExceededMemoryBudget, err);
+                        continue;
+                    };
+                    try t.expectEqualSlices(u8, alone.bytes, less.bytes);
+                }
+            };
+        }
+    }
+    try t.expect(Counted.recoded - before >= 3 * 9 * 12);
+}
+
+test "written files: what a filter leaves has one codec, whatever its source has" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = try fileOf(a, &.{ 900, 5000, 700 }) });
+    const all = try replaced(a, "SELECT * FROM {a}", dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.parquet", .data = (try Copied.with(a, .{ .sql = all }, .{ .workers = 1 }, .{ .codec = .ZSTD })).bytes });
+    const whole = try replaced(a, "SELECT * FROM {b}", dir);
+    const filtered = try replaced(a, "SELECT * FROM {b} WHERE id > 5", dir);
+    for ([_]usize{ 1, 3 }) |workers| {
+        const settings: Settings = .{ .workers = workers };
+        // Rows that are encoded get SNAPPY unless somebody asks for another one.
+        try oneCodec(a, (try Copied.with(a, .{ .sql = filtered }, settings, .{})).bytes, .SNAPPY);
+        try oneCodec(a, (try Copied.with(a, .{ .sql = filtered }, settings, .{ .codec = .GZIP })).bytes, .GZIP);
+        try oneCodec(a, (try Copied.with(a, .{ .sql = filtered }, settings, .{ .codec = .ZSTD })).bytes, .ZSTD);
+        // A copy of all rows keeps what is there.
+        try oneCodec(a, (try Copied.with(a, .{ .sql = whole }, settings, .{})).bytes, .ZSTD);
+    }
+}
+
+fn oneCodec(a: std.mem.Allocator, bytes: []const u8, codec: Codec) !void {
+    const meta = try metadata.open(a, bytes);
+    for (meta.row_groups.items) |rg| for (rg.columns.items) |column| try t.expectEqual(codec, column.meta_data.?.codec);
+}
+
+test "written files: a damaged page is reported by several workers as by one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const sound = try fileOf(a, &.{ 900, 25_000, 700 });
+    const meta = try metadata.open(a, sound);
+    const sql = try replaced(a, "SELECT * FROM {a}", dir);
+    var failed: usize = 0;
+    // In the chunks of two row groups: at the first page's header, in the first page and near the end.
+    for ([_]usize{ 1, 2 }) |rg| for (meta.row_groups.items[rg].columns.items) |column| {
+        const m = column.meta_data.?;
+        const from: usize = @intCast(m.dictionary_page_offset orelse m.data_page_offset);
+        const len: usize = @intCast(m.total_compressed_size);
+        for ([_]usize{ 0, @min(len / 2, 60), len - len / 8 - 1 }) |at| {
+            const bytes = try a.dupe(u8, sound);
+            for (bytes[from + at ..][0..@min(8, len - at)]) |*byte| byte.* = 0xff;
+            try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = bytes });
+            const alone = Copied.with(a, .{ .sql = sql }, .{ .workers = 1 }, .{ .codec = .ZSTD });
+            if (alone) |_| {} else |_| failed += 1;
+            for ([_]usize{ 1, 1 << 20 }) |at_once| for ([_]usize{ 2, 8 }) |workers| {
+                const got = Copied.with(a, .{ .sql = sql }, .{ .workers = workers }, .{ .codec = .ZSTD, .recoded_at_once = at_once });
+                if (alone) |want| try t.expectEqualSlices(u8, want.bytes, (try got).bytes) else |err| try t.expectError(err, got);
+            };
+        }
+    };
+    try t.expect(failed >= 12);
+}
+
 fn replaced(a: std.mem.Allocator, form: []const u8, dir: []const u8) ![]const u8 {
     var out = form;
-    for ([_][]const u8{ "a", "b" }) |name| {
+    for ([_][]const u8{ "a", "b", "none" }) |name| {
         const path = try std.fmt.allocPrint(a, "'{s}/{s}.parquet'", .{ dir, name });
         out = try std.mem.replaceOwned(u8, a, out, try std.fmt.allocPrint(a, "{{{s}}}", .{name}), path);
     }
@@ -273,7 +402,6 @@ test "written files: once a write fails nothing more is written" {
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
     try tmp.dir.writeFile(io, .{ .sub_path = "a.parquet", .data = try fileOf(a, &.{ 900, 5000, 2500, 700 }) });
-    const sql = try replaced(a, "SELECT id + 1 AS id, s FROM {a}", dir);
     const Broken = struct {
         left: usize,
         after: usize = 0,
@@ -288,23 +416,27 @@ test "written files: once a write fails nothing more is written" {
         }
         fn reset(_: *anyopaque) anyerror!void {}
     };
-    var writes: usize = 0;
-    while (true) : (writes += 1) {
-        var broken: Broken = .{ .left = writes };
-        var q: query.Query = undefined;
-        try q.init(t.allocator, sql, .{ .workers = 3, .all_workers = true }, null, null);
-        defer q.deinit();
-        var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &broken, .write = Broken.write, .reset = Broken.reset });
-        defer sink.deinit();
-        sink.options.cuts.rows = 1000;
-        _ = q.run(t.allocator, sink.sink()) catch |err| {
-            try t.expectEqual(error.NoSpaceLeft, err);
-            try t.expectEqual(1, broken.after);
-            continue;
-        };
-        break;
+    // Rows that are encoded, and row groups that are lent to be recompressed.
+    for ([_][]const u8{ "SELECT id + 1 AS id, s FROM {a}", "SELECT * FROM {a}" }, [_]?Codec{ null, .ZSTD }, [_]usize{ 20, 4 }) |form, codec, least| {
+        const sql = try replaced(a, form, dir);
+        var writes: usize = 0;
+        while (true) : (writes += 1) {
+            var broken: Broken = .{ .left = writes };
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = 3, .all_workers = true, .copies = codec != null }, null, null);
+            defer q.deinit();
+            var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &broken, .write = Broken.write, .reset = Broken.reset });
+            defer sink.deinit();
+            sink.options = .{ .codec = codec, .cuts = .{ .rows = 1000 }, .recoded_at_once = 1 };
+            _ = q.run(t.allocator, sink.sink()) catch |err| {
+                try t.expectEqual(error.NoSpaceLeft, err);
+                try t.expectEqual(1, broken.after);
+                continue;
+            };
+            break;
+        }
+        try t.expect(writes > least);
     }
-    try t.expect(writes > 20);
 }
 
 /// What three workers hand over in an order of their own, all on this thread. Segment 3 is copied as a whole.
@@ -331,6 +463,8 @@ const Hands = struct {
     source: []const u8,
     meta: @TypeOf(metadata.open(undefined, undefined) catch unreachable),
     raw: frame.RawRowGroup = undefined,
+    /// Then the row group that is copied gets another codec.
+    codec: ?Codec = null,
 
     fn init(h: *Hands, a: std.mem.Allocator) !void {
         const source = try fileOf(a, &.{1200});
@@ -362,15 +496,15 @@ const Hands = struct {
         return out;
     }
 
-    fn sinkOf() !*parquet.ParquetSink {
+    fn sinkOf(h: *const Hands) !*parquet.ParquetSink {
         const sink = try parquet.ParquetSink.init(t.allocator, fields, null);
-        sink.options.cuts = .{ .rows = 2000 };
+        sink.options = .{ .codec = h.codec, .cuts = .{ .rows = 2000 }, .recoded_at_once = 1 };
         return sink;
     }
 
     /// One worker: all rows in order.
     fn inOrder(h: *Hands, a: std.mem.Allocator) ![]const u8 {
-        const sink = try sinkOf();
+        const sink = try h.sinkOf();
         defer sink.deinit();
         const to = sink.sink();
         for (0..6) |segment| for (turns, h.tiles) |turn, tile| switch (turn) {
@@ -383,7 +517,7 @@ const Hands = struct {
     }
 
     fn all(h: *Hands, memory: std.mem.Allocator, a: std.mem.Allocator) ![]const u8 {
-        const sink = try sinkOf();
+        const sink = try h.sinkOf();
         defer sink.deinit();
         const to = sink.sink();
         try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
@@ -428,19 +562,22 @@ test "written files: whoever is ahead waits, and no allocation that fails leaves
     const a = arena.allocator();
     var hands: Hands = undefined;
     try hands.init(a);
-    const want = try hands.inOrder(a);
-    try t.expectEqualSlices(u8, want, try hands.all(t.allocator, a));
-    var fails: usize = 0;
-    while (true) : (fails += 1) {
-        var failing: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = fails });
-        const got = hands.all(failing.allocator(), a) catch |err| {
-            try t.expectEqual(error.OutOfMemory, err);
-            continue;
-        };
-        try t.expectEqualSlices(u8, want, got);
-        if (!failing.has_induced_failure) break;
+    for ([_]?Codec{ null, .ZSTD, .GZIP }) |codec| {
+        hands.codec = codec;
+        const want = try hands.inOrder(a);
+        try t.expectEqualSlices(u8, want, try hands.all(t.allocator, a));
+        var fails: usize = 0;
+        while (true) : (fails += 1) {
+            var failing: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = fails });
+            const got = hands.all(failing.allocator(), a) catch |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            try t.expectEqualSlices(u8, want, got);
+            if (!failing.has_induced_failure) break;
+        }
+        try t.expect(fails > 100);
     }
-    try t.expect(fails > 100);
 }
 
 test "written files: what can't be encoded is said in its turn" {

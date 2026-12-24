@@ -162,6 +162,111 @@ pub const OutputPublication = struct {
     }
 };
 
+/// Whether two local paths refer to the same destination, even when the target does not exist yet
+/// (literal match, inode match for existing files/symlinks/hardlinks, or matching parent directory and basename).
+pub fn sameLocalTarget(a: []const u8, b: []const u8) bool {
+    const remote = @import("core/remote_url.zig");
+    if (a.len == 0 or b.len == 0) return false;
+    if (remote.isRemoteUrl(a) or remote.isRemoteUrl(b)) return false;
+    if (std.mem.eql(u8, a, b)) return true;
+    if (local_fs.sameFile(a, b) catch false) return true;
+    const is_windows = @import("builtin").os.tag == .windows;
+    if (a[a.len - 1] == '/' or (is_windows and a[a.len - 1] == '\\')) return false;
+    if (b[b.len - 1] == '/' or (is_windows and b[b.len - 1] == '\\')) return false;
+    const base_a = std.fs.path.basename(a);
+    const base_b = std.fs.path.basename(b);
+    if (base_a.len == 0 or base_b.len == 0) return false;
+    const same_base = if (is_windows) std.ascii.eqlIgnoreCase(base_a, base_b) else std.mem.eql(u8, base_a, base_b);
+    if (!same_base) return false;
+    const dir_a = std.fs.path.dirname(a) orelse ".";
+    const dir_b = std.fs.path.dirname(b) orelse ".";
+    return std.mem.eql(u8, dir_a, dir_b) or (local_fs.sameFile(dir_a, dir_b) catch false);
+}
+
+/// Whether `fd` is an open regular file referring to the same existing local file as `path`
+/// (e.g., `--profile ./out.parquet > out.parquet`, `-o -`, or `--explain > out.parquet`).
+pub fn sameRegularFdTarget(fd: local_fs.fd_t, path: []const u8) bool {
+    const remote = @import("core/remote_url.zig");
+    if (path.len == 0 or remote.isRemoteUrl(path)) return false;
+    if (@import("builtin").os.tag != .windows and !local_fs.isRegular(fd)) return false;
+    const fd_st = local_fs.fdStamp(fd) catch return false;
+    const path_st = local_fs.pathStamp(path) catch return false;
+    return fd_st.dev == path_st.dev and fd_st.ino == path_st.ino;
+}
+
+test "sameRegularFdTarget matches regular fd aliases and ignores distinct or absent paths" {
+    const t = std.testing;
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var buf1: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buf2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const out = try std.fmt.bufPrint(&buf1, "{s}/out.parquet", .{tmp.path});
+    const dot_alias = try std.fmt.bufPrint(&buf2, "{s}/./out.parquet", .{tmp.path});
+    const fd = try local_fs.createFile(out);
+    defer local_fs.close(fd);
+    try local_fs.writeAll(fd, "PAR1");
+
+    try t.expect(sameRegularFdTarget(fd, out));
+    try t.expect(sameRegularFdTarget(fd, dot_alias));
+    try t.expect(!sameRegularFdTarget(fd, "s3://bucket/out.parquet"));
+
+    const other = try std.fmt.bufPrint(&buf2, "{s}/other.parquet", .{tmp.path});
+    const other_fd = try local_fs.createFile(other);
+    try local_fs.writeAll(other_fd, "x");
+    local_fs.close(other_fd);
+    try t.expect(!sameRegularFdTarget(fd, other));
+
+    const absent = try std.fmt.bufPrint(&buf2, "{s}/trace.json", .{tmp.path});
+    try t.expect(!sameRegularFdTarget(fd, absent));
+
+    if (comptime @import("builtin").os.tag != .windows) {
+        const sym = try std.fmt.bufPrint(&buf2, "{s}/sym-out.parquet", .{tmp.path});
+        try std.Io.Dir.cwd().symLink(t.io, "out.parquet", sym, .{});
+        try t.expect(sameRegularFdTarget(fd, sym));
+        const stdout_fd = std.Io.File.stdout().handle;
+        if (!local_fs.isRegular(stdout_fd)) {
+            try t.expect(!sameRegularFdTarget(stdout_fd, out));
+        }
+    }
+}
+
+test "sameLocalTarget detects literal, ./, .., symlinked parent, and existing symlink/hardlink aliases" {
+    const t = std.testing;
+    var tmp = @import("test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var buf1: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var buf2: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const plain = try std.fmt.bufPrint(&buf1, "{s}/alias.parquet", .{tmp.path});
+    const dot_alias = try std.fmt.bufPrint(&buf2, "{s}/./alias.parquet", .{tmp.path});
+    try t.expect(sameLocalTarget(plain, plain));
+    try t.expect(sameLocalTarget(plain, dot_alias));
+    try t.expect(!sameLocalTarget(plain, "s3://bucket/alias.parquet"));
+    try t.expect(!sameLocalTarget(plain, tmp.path));
+
+    const other = try std.fmt.bufPrint(&buf2, "{s}/other.parquet", .{tmp.path});
+    try t.expect(!sameLocalTarget(plain, other));
+
+    var sub_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const sub = try std.fmt.bufPrint(&sub_buf, "{s}/sub", .{tmp.path});
+    try std.Io.Dir.cwd().createDir(t.io, sub, .default_dir);
+    const up_alias = try std.fmt.bufPrint(&buf2, "{s}/sub/../alias.parquet", .{tmp.path});
+    try t.expect(sameLocalTarget(plain, up_alias));
+
+    if (comptime @import("builtin").os.tag != .windows) {
+        const link_dir = try std.fmt.bufPrint(&sub_buf, "{s}/linkdir", .{tmp.path});
+        try std.Io.Dir.cwd().symLink(t.io, ".", link_dir, .{});
+        const via_dir = try std.fmt.bufPrint(&buf2, "{s}/alias.parquet", .{link_dir});
+        try t.expect(sameLocalTarget(plain, via_dir));
+
+        const fd = try local_fs.createFile(plain);
+        try local_fs.writeAll(fd, "x");
+        local_fs.close(fd);
+        const sym_file = try std.fmt.bufPrint(&buf2, "{s}/sym.parquet", .{tmp.path});
+        try std.Io.Dir.cwd().symLink(t.io, "alias.parquet", sym_file, .{});
+        try t.expect(sameLocalTarget(plain, sym_file));
+    }
+}
+
 test "publication abort preserves target; concurrent preparations retain separate exclusive descriptors" {
     const t = std.testing;
     var tmp = @import("test_scratch.zig").tmpDir(.{});

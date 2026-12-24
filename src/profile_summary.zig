@@ -318,6 +318,14 @@ pub fn compute(gpa: std.mem.Allocator, p: *const profile.Profiler) !Summary {
     for (by_count.items[0..s.prune.n_reasons], s.prune.reasons[0..s.prune.n_reasons]) |e, *r| {
         r.* = .{ .col = e.col, .count = e.count };
     }
+    // Use the answering attempt's Summary clocks for spine `engine.*` so nested spans (e.g. slow sink inside
+    // serial recompression) and discarded retries never drift from `--summary=json`, while keeping the real nested timeline.
+    if (p.meta.isSpine()) if (p.engine_clocks) |ec| {
+        s.reconcile.decode_ns = ec.decode_ns;
+        s.reconcile.eval_ns = ec.filter_ns;
+        s.reconcile.agg_ns = ec.fold_ns;
+        s.reconcile.encode_ns = ec.encode_ns + p.sink_encode_ns;
+    };
     return s;
 }
 
@@ -598,6 +606,7 @@ fn shortEncoding(v: u64) []const u8 {
 
 /// The summary for a terminal: 80 columns.
 pub fn writeText(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !void {
+    const is_spine = p.meta.isSpine();
     const cores = ratio(s.usage.user_ns + s.usage.sys_ns, s.total_ns);
     try w.print("zpq profile: {d:.2} ms wall, {d} threads, {d} events", .{ ms(s.total_ns), s.threads, s.events });
     if (s.dropped > 0) {
@@ -614,6 +623,8 @@ pub fn writeText(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
         try w.print("  memory ledger peak {d:.0} MB of {d:.0} MB (--max-memory)\n", .{
             mb(p.ledger_peak), mb(p.ledger_limit),
         });
+    } else if (is_spine and p.ledger_peak > 0) {
+        try w.print("  memory ledger peak {d:.0} MB\n", .{mb(p.ledger_peak)});
     }
     const m = p.meta;
     const lambda = if (m.on_lambda) ", on Lambda" else "";
@@ -686,22 +697,32 @@ pub fn writeText(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
             io.ranges, io.merged, ratio(io.ranges, io.merged), io.fetch_jobs,
         });
     }
-    if (io.mapped_files == 0 and io.requests() == 0) try w.writeAll("io     none recorded\n");
+    if (!is_spine and io.mapped_files == 0 and io.requests() == 0) try w.writeAll("io     none recorded\n");
 
     // Only scans record row-group decisions; a write has none to report rather than zero pruned.
-    const pr = s.prune;
-    if (pr.row_groups > 0) {
-        try w.print("prune  row groups: {d} total, {d} skipped, {d} full match, {d} filtered\n", .{
-            pr.row_groups, pr.skipped, pr.full_match, pr.filtered,
-        });
-        try w.print("       pages: {d} of {d} skipped by page index; {d} aggregates from stats\n", .{
-            pr.pages_skipped, pr.pages, pr.stats_answered,
-        });
-    }
-    if (pr.n_reasons > 0) {
-        try w.writeAll("       skipped by statistics of:");
-        for (pr.reasons[0..pr.n_reasons]) |r| try w.print(" {s} ({d})", .{ tail(p.columnName(r.col), 24), r.count });
-        try w.writeAll("\n");
+    if (is_spine) {
+        if (p.logical_prune) |lp| if (lp.row_groups > 0) {
+            try w.print("prune  row groups: {d} total, {d} skipped, {d} full match", .{
+                lp.row_groups, lp.skipped, lp.full_match,
+            });
+            if (lp.dict_pruned > 0) try w.print(" ({d} dict)", .{lp.dict_pruned});
+            try w.writeByte('\n');
+        };
+    } else {
+        const pr = s.prune;
+        if (pr.row_groups > 0) {
+            try w.print("prune  row groups: {d} total, {d} skipped, {d} full match, {d} filtered\n", .{
+                pr.row_groups, pr.skipped, pr.full_match, pr.filtered,
+            });
+            try w.print("       pages: {d} of {d} skipped by page index; {d} aggregates from stats\n", .{
+                pr.pages_skipped, pr.pages, pr.stats_answered,
+            });
+        }
+        if (pr.n_reasons > 0) {
+            try w.writeAll("       skipped by statistics of:");
+            for (pr.reasons[0..pr.n_reasons]) |r| try w.print(" {s} ({d})", .{ tail(p.columnName(r.col), 24), r.count });
+            try w.writeAll("\n");
+        }
     }
     if (s.workers > 0) {
         try w.print("scan   {d} workers: user {d:.1} ms, sys {d:.1} ms, {d} minor faults\n", .{
@@ -710,12 +731,21 @@ pub fn writeText(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
     }
     if (s.zstd.seen != 0) try writeZstd(w, s.zstd);
     const r = s.reconcile;
-    try w.print("engine read {d:.2} parse {d:.2} decode {d:.2} (wall {d:.2}) eval {d:.2} ms\n", .{
-        ms(r.read_ns), ms(r.parse_ns), ms(r.decode_ns), ms(r.decode_wall_ns), ms(r.eval_ns),
-    });
-    try w.print("       agg {d:.2} encode {d:.2} ms (the sources of the JSON phase fields)\n", .{
-        ms(r.agg_ns), ms(r.encode_ns),
-    });
+    if (is_spine) {
+        try w.print("engine parse {d:.2} decode {d:.2} (wall {d:.2}) eval {d:.2} ms\n", .{
+            ms(r.parse_ns), ms(r.decode_ns), ms(r.decode_wall_ns), ms(r.eval_ns),
+        });
+        try w.print("       agg {d:.2} encode {d:.2} ms\n", .{
+            ms(r.agg_ns), ms(r.encode_ns),
+        });
+    } else {
+        try w.print("engine read {d:.2} parse {d:.2} decode {d:.2} (wall {d:.2}) eval {d:.2} ms\n", .{
+            ms(r.read_ns), ms(r.parse_ns), ms(r.decode_ns), ms(r.decode_wall_ns), ms(r.eval_ns),
+        });
+        try w.print("       agg {d:.2} encode {d:.2} ms (the sources of the JSON phase fields)\n", .{
+            ms(r.agg_ns), ms(r.encode_ns),
+        });
+    }
 }
 
 /// A JSON object written member by member. Keys and values go through a handful of runtime calls rather than a
@@ -768,6 +798,7 @@ const JsonObject = struct {
 
 /// The summary as one JSON object, bounded in size: names are cut to 128 bytes and only `top_n` chunks are listed.
 pub fn writeJson(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !void {
+    const is_spine = p.meta.isSpine();
     var o: JsonObject = try .begin(w);
     try o.int("total_ns", s.total_ns);
     try o.int("idle_ns", s.idle_ns);
@@ -781,8 +812,8 @@ pub fn writeJson(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
         try cpu.int("peak_rss", s.peak_rss);
         try cpu.int("start_rss", p.start_rss);
         try cpu.str("peak_rss_scope", @tagName(p.peak_rss_scope));
-        try cpu.int("ledger_peak", p.ledger_peak);
-        try cpu.int("ledger_limit", p.ledger_limit);
+        if (!is_spine or p.ledger_peak > 0 or p.ledger_limit > 0) try cpu.int("ledger_peak", p.ledger_peak);
+        if (!is_spine or p.ledger_limit > 0) try cpu.int("ledger_limit", p.ledger_limit);
         try cpu.end();
     }
     try o.key("meta");
@@ -798,46 +829,55 @@ pub fn writeJson(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
         }
         try phases.end();
     }
-    try o.int("chunks", s.chunks);
-    try o.int("chunk_ns", s.chunk_ns);
-    try o.key("top_chunks");
-    try w.writeByte('[');
-    for (s.top[0..s.n_top], 0..) |c, i| {
-        if (i > 0) try w.writeByte(',');
-        var one: JsonObject = try .begin(w);
-        try one.int("file", c.file);
-        try one.int("rg", c.rg);
-        try one.str("column", tail(p.columnName(c.col), 128));
-        try one.str("codec", profile.enumName(schema.CompressionCodec, c.types & 0xff));
-        try one.str("encoding", profile.enumName(schema.Encoding, (c.types >> 8) & 0xff));
-        try one.int("bytes_in", c.bytes_in);
-        try one.int("bytes_out", c.bytes_out);
-        try one.int("ns", c.dur_ns);
-        try one.int("decompress_ns", c.decompress_ns);
-        try one.int("pages", c.pages);
-        try one.end();
-    }
-    try w.writeByte(']');
-    {
-        var io = try o.object("io");
-        try io.ints(s.io);
-        if (s.io.io_choice_seen != 0) {
-            if (std.enums.fromInt(local_reader.Reason, s.io.io_reason)) |reason| try io.str("why", reason.phrase());
+    if (!is_spine) {
+        try o.int("chunks", s.chunks);
+        try o.int("chunk_ns", s.chunk_ns);
+        try o.key("top_chunks");
+        try w.writeByte('[');
+        for (s.top[0..s.n_top], 0..) |c, i| {
+            if (i > 0) try w.writeByte(',');
+            var one: JsonObject = try .begin(w);
+            try one.int("file", c.file);
+            try one.int("rg", c.rg);
+            try one.str("column", tail(p.columnName(c.col), 128));
+            try one.str("codec", profile.enumName(schema.CompressionCodec, c.types & 0xff));
+            try one.str("encoding", profile.enumName(schema.Encoding, (c.types >> 8) & 0xff));
+            try one.int("bytes_in", c.bytes_in);
+            try one.int("bytes_out", c.bytes_out);
+            try one.int("ns", c.dur_ns);
+            try one.int("decompress_ns", c.decompress_ns);
+            try one.int("pages", c.pages);
+            try one.end();
         }
-        try io.int("peak_in_flight", s.peak_requests_in_flight);
-        try io.int("peak_bytes_in_flight", s.peak_bytes_in_flight);
-        try io.end();
-    }
-    {
-        const pr = s.prune;
+        try w.writeByte(']');
+        {
+            var io = try o.object("io");
+            try io.ints(s.io);
+            if (s.io.io_choice_seen != 0) {
+                if (std.enums.fromInt(local_reader.Reason, s.io.io_reason)) |reason| try io.str("why", reason.phrase());
+            }
+            try io.int("peak_in_flight", s.peak_requests_in_flight);
+            try io.int("peak_bytes_in_flight", s.peak_bytes_in_flight);
+            try io.end();
+        }
+        {
+            const pr = s.prune;
+            var prune = try o.object("prune");
+            try prune.ints(pr);
+            var by = try prune.object("skipped_by");
+            for (pr.reasons[0..pr.n_reasons]) |r| try by.int(tail(p.columnName(r.col), 128), r.count);
+            try by.end();
+            try prune.end();
+        }
+    } else if (p.logical_prune) |lp| if (lp.row_groups > 0) {
         var prune = try o.object("prune");
-        try prune.ints(pr);
-        var by = try prune.object("skipped_by");
-        for (pr.reasons[0..pr.n_reasons]) |r| try by.int(tail(p.columnName(r.col), 128), r.count);
-        try by.end();
+        try prune.int("row_groups", lp.row_groups);
+        try prune.int("skipped", lp.skipped);
+        try prune.int("full_match", lp.full_match);
+        try prune.int("dict_pruned", lp.dict_pruned);
         try prune.end();
-    }
-    {
+    };
+    if (!is_spine or s.workers > 0) {
         var workers = try o.object("workers");
         try workers.int("count", s.workers);
         try workers.int("user_ns", s.worker_user_ns);
@@ -858,10 +898,19 @@ pub fn writeJson(s: Summary, p: *const profile.Profiler, w: *std.Io.Writer) !voi
     }
     {
         var engine = try o.object("engine");
-        try engine.ints(s.reconcile);
+        if (is_spine) {
+            try engine.int("parse_ns", s.reconcile.parse_ns);
+            try engine.int("decode_ns", s.reconcile.decode_ns);
+            try engine.int("decode_wall_ns", s.reconcile.decode_wall_ns);
+            try engine.int("eval_ns", s.reconcile.eval_ns);
+            try engine.int("agg_ns", s.reconcile.agg_ns);
+            try engine.int("encode_ns", s.reconcile.encode_ns);
+        } else {
+            try engine.ints(s.reconcile);
+        }
         try engine.end();
     }
-    try o.int("peak_buffered_bytes", s.peak_buffered_bytes);
+    if (!is_spine) try o.int("peak_buffered_bytes", s.peak_buffered_bytes);
     try o.end();
 }
 
@@ -1063,5 +1112,72 @@ test "the local reader line names the backends actually used, mixed ones include
         var w: std.Io.Writer = .fixed(&buf);
         try writeLocalBackend(&w, c.io);
         try std.testing.expectEqualStrings(c.want, w.buffered());
+    }
+}
+
+test "spine profile summary omits unmeasured fields and keeps text within 80 columns" {
+    if (!profile.enabled) return error.SkipZigTest;
+    const p = try profile.Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "SELECT 1" });
+    defer p.destroy();
+    const t0 = p.epoch_ns;
+    const main = p.thread(.main).?;
+    main.record(.parse_query, t0, t0 + 5, profile.args(.{}));
+    main.record(.plan, t0 + 5, t0 + 10, profile.args(.{ 1, 2, 4 }));
+    main.record(.phase_wait, t0 + 10, t0 + 20, profile.args(.{2}));
+    main.record(.query, t0, t0 + 25, profile.args(.{}));
+    p.noteLedger(1024, 0);
+    p.finish();
+
+    const s = try compute(testing.allocator, p);
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try writeText(s, p, &aw.writer);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "io ") == null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "prune") == null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "engine read") == null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "engine parse") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "memory ledger peak 0 MB\n") != null);
+    var lines = std.mem.splitScalar(u8, aw.written(), '\n');
+    while (lines.next()) |line| try testing.expect(line.len <= 80);
+
+    aw.clearRetainingCapacity();
+    try writeJson(s, p, &aw.writer);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const meta = obj.get("meta").?.object;
+        try testing.expectEqualStrings("spine", meta.get("engine").?.string);
+        try testing.expect(meta.get("s3_preconnect_ns") == null);
+        try testing.expect(meta.get("s3_preconnect_opened") == null);
+        try testing.expect(obj.get("cpu").?.object.get("ledger_peak") != null);
+        try testing.expect(obj.get("cpu").?.object.get("ledger_limit") == null);
+        for ([_][]const u8{ "chunks", "chunk_ns", "top_chunks", "io", "prune", "workers", "peak_buffered_bytes" }) |k| {
+            try testing.expect(obj.get(k) == null);
+        }
+        try testing.expect(obj.get("engine").?.object.get("read_ns") == null);
+        try testing.expectEqual(@as(i64, 0), obj.get("engine").?.object.get("decode_wall_ns").?.integer);
+    }
+
+    p.notePrune(.{ .row_groups = 5, .skipped = 2, .full_match = 1, .dict_pruned = 1 });
+    aw.clearRetainingCapacity();
+    try writeText(s, p, &aw.writer);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "prune  row groups: 5 total, 2 skipped, 1 full match (1 dict)\n") != null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "filtered") == null);
+    try testing.expect(std.mem.indexOf(u8, aw.written(), "pages") == null);
+
+    aw.clearRetainingCapacity();
+    try writeJson(s, p, &aw.writer);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+        defer parsed.deinit();
+        const prune = parsed.value.object.get("prune").?.object;
+        try testing.expectEqual(@as(i64, 5), prune.get("row_groups").?.integer);
+        try testing.expectEqual(@as(i64, 2), prune.get("skipped").?.integer);
+        try testing.expectEqual(@as(i64, 1), prune.get("full_match").?.integer);
+        try testing.expectEqual(@as(i64, 1), prune.get("dict_pruned").?.integer);
+        for ([_][]const u8{ "filtered", "pages", "pages_skipped", "stats_answered", "skipped_by" }) |k| {
+            try testing.expect(prune.get(k) == null);
+        }
     }
 }

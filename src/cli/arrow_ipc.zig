@@ -150,6 +150,7 @@ pub const Stream = struct {
     open: bool = false,
     /// With the new engine, if `timed`: when the schema was written, 0 until then, and how long all writing took.
     timed: bool = false,
+    profiler: ?*zpq.profile.Profiler = null,
     first_ns: i64 = 0,
     sink_ns: u64 = 0,
 
@@ -166,12 +167,16 @@ pub const Stream = struct {
     fn fields(ptr: *anyopaque, columns: zpq.spine.contract.Schema) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
         const began = if (s.timed) zpq.clock.monoNs() else 0;
+        const before = s.writer.bytes_written;
         s.first_ns = @intCast(began);
-        defer s.wrote(began);
+        defer s.wrote(began, s.writer.bytes_written - before);
         return begin(s, columns);
     }
-    fn wrote(s: *Stream, began: i128) void {
-        if (s.timed) s.sink_ns += @intCast(zpq.clock.monoNs() - began);
+    fn wrote(s: *Stream, began: i128, bytes: u64) void {
+        if (!s.timed) return;
+        const ended = zpq.clock.monoNs();
+        s.sink_ns += @intCast(@max(0, @as(i128, ended) - began));
+        zpq.profile.record(zpq.profile.threadOf(s.profiler, .writer), .sink_write, @intCast(began), @intCast(ended), zpq.profile.args(.{bytes}));
     }
     fn begin(s: *Stream, cols: anytype) !void {
         var m: Metadata = .{ .a = s.arena };
@@ -264,7 +269,8 @@ pub const Stream = struct {
     fn lent(ptr: *anyopaque, got: zpq.spine.arrow.Batch) !void {
         const s: *Stream = @ptrCast(@alignCast(ptr));
         const began = if (s.timed) zpq.clock.monoNs() else 0;
-        defer s.wrote(began);
+        const before = s.writer.bytes_written;
+        defer s.wrote(began, s.writer.bytes_written - before);
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -310,6 +316,9 @@ pub const Stream = struct {
         s.writer.flush() catch {};
     }
     pub fn finish(s: *Stream) !void {
+        const began = if (s.timed) zpq.clock.monoNs() else 0;
+        const before = s.writer.bytes_written;
+        defer s.wrote(began, s.writer.bytes_written - before);
         try s.writer.writeAll("\xff\xff\xff\xff\x00\x00\x00\x00");
         try s.writer.flush();
         s.open = false;

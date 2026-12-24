@@ -89,13 +89,13 @@ const rules = [_]Rule{
     },
     .{
         &.{"spine/output/"},
-        &.{ contract, "spine/stage.zig", "spine/work/rows.zig", "spine/output/", "core/", "engine/json_string.zig" },
+        &.{ contract, "spine/stage.zig", "spine/work/rows.zig", "spine/output/", "core/", "engine/json_string.zig", "profile.zig", "clock.zig" },
     },
     .{
         &.{"spine/drive.zig"},
-        &.{ contract, shapes, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/memory.zig", "core/spawn.zig" },
+        &.{ contract, shapes, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/memory.zig", "core/spawn.zig", "profile.zig", "clock.zig" },
     },
-    .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig", "core/ledger.zig" } },
+    .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig", "core/ledger.zig", "profile.zig" } },
 };
 
 /// Legacy text-rewriting passes that `spine/` may never depend on directly or indirectly.

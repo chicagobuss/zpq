@@ -51,21 +51,8 @@ pub const Layout = struct {
 };
 pub const Cuts = typed.Cuts;
 const magic: [4]u8 = .{ 'P', 'A', 'R', '1' };
-
-fn monoNs() i64 {
-    if (@import("builtin").os.tag == .windows) {
-        const ntdll = std.os.windows.ntdll;
-        var counter: i64 = undefined;
-        var frequency: i64 = undefined;
-        if (!ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
-        if (!ntdll.RtlQueryPerformanceFrequency(&frequency).toBool()) return 0;
-        return @intCast(@divTrunc(@as(i128, counter) * std.time.ns_per_s, frequency));
-    }
-    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ts);
-    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
-}
-
+const clock = @import("../../clock.zig");
+const profile = @import("../../profile.zig");
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
 /// Where Parquet bytes are written. Providing `reset` makes the sink `.staged` (retryable after a
@@ -225,8 +212,9 @@ pub const ParquetSink = struct {
     chunks_recompressed: usize = 0,
     /// Count of tile row groups encoded.
     tile_rgs_encoded: usize = 0,
-    /// Clocks and the codec run only when a summary was asked for.
+    /// Clocks and the codec run only when a summary or profiler was asked for.
     timed: bool = false,
+    profiler: ?*profile.Profiler = null,
     /// First output byte of this attempt, or 0 if none has gone out.
     output_started_ns: i64 = 0,
     encode_ns: u64 = 0,
@@ -302,10 +290,19 @@ pub const ParquetSink = struct {
         return self.bloom_arena.?.allocator();
     }
 
+    inline fn clocksOn(self: *const ParquetSink) bool {
+        return self.timed or (profile.enabled and self.profiler != null);
+    }
+
     fn emitBytes(self: *ParquetSink, bytes: []const u8) !void {
+        return self.emitBytesKind(bytes, .sink_write);
+    }
+
+    fn emitBytesKind(self: *ParquetSink, bytes: []const u8, kind: profile.Kind) !void {
         if (bytes.len == 0) return;
         self.stampOutput();
-        const began = if (self.timed) monoNs() else 0;
+        const on = self.clocksOn();
+        const began = if (on) clock.monoNs() else 0;
         self.dirty = true;
         if (self.ext_target) |t| {
             try t.write(t.ctx, bytes);
@@ -313,11 +310,15 @@ pub const ParquetSink = struct {
             try self.mem_buf.appendSlice(self.fallback_alloc.?, bytes);
         }
         self.bytes_written += bytes.len;
-        if (self.timed) self.sink_ns += @intCast(monoNs() - began);
+        if (on) {
+            const ended = clock.monoNs();
+            self.sink_ns += @intCast(@max(0, ended - began));
+            profile.record(profile.threadOf(self.profiler, .writer), kind, began, ended, profile.args(.{bytes.len}));
+        }
     }
 
     fn stampOutput(self: *ParquetSink) void {
-        if (self.timed and self.output_started_ns == 0) self.output_started_ns = monoNs();
+        if (self.clocksOn() and self.output_started_ns == 0) self.output_started_ns = clock.monoNs();
     }
 
     fn noteCodec(self: *ParquetSink, codec: schema.CompressionCodec) void {
@@ -442,12 +443,13 @@ pub const ParquetSink = struct {
     fn keepFn(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!?C.OutputKeeper {
         const self: *ParquetSink = @ptrCast(@alignCast(@constCast(ctx)));
         if (workers == 1) return null;
+        const on = self.clocksOn();
         return try keeper.start(.{
             .out_schema = self.out_schema,
             .elements = self.out_elems.?,
             .leaves = self.leaves,
             .options = self.settled(),
-        }, lease, workers, self.timed, if (self.timed) &self.encode_ns else null);
+        }, lease, workers, on, if (on) &self.encode_ns else null, self.profiler);
     }
 
     fn writeFn(ctx: *anyopaque, offer: C.Offer) anyerror!void {
@@ -531,8 +533,10 @@ pub const ParquetSink = struct {
                 &self.byte_copy,
                 &self.chunks_recompressed,
             );
-            self.copied_group.?.encode_ns = if (self.timed) &self.encode_ns else null;
-            self.copied_group.?.sink_ns = if (self.timed) &self.sink_ns else null;
+            const on = self.clocksOn();
+            self.copied_group.?.encode_ns = if (on) &self.encode_ns else null;
+            self.copied_group.?.sink_ns = if (on) &self.sink_ns else null;
+            self.copied_group.?.profiler = self.profiler;
         }
         return &self.copied_group.?;
     }
@@ -583,7 +587,8 @@ pub const ParquetSink = struct {
     }
 
     fn encodeRows(self: *ParquetSink, collected: *typed.Rows) !void {
-        const began = if (self.timed) monoNs() else 0;
+        const on = self.clocksOn();
+        const began = if (on) clock.monoNs() else 0;
         const its = try self.file();
         const n = collected.len;
         const work = &self.room.?.work;
@@ -596,7 +601,11 @@ pub const ParquetSink = struct {
             to.* = try its.encode(work.allocator(), kept.allocator(), i, values);
             collected.done(i);
         }
-        if (self.timed) self.encode_ns += @intCast(monoNs() - began);
+        if (on) {
+            const ended = clock.monoNs();
+            self.encode_ns += @intCast(@max(0, ended - began));
+            profile.record(profile.threadOf(self.profiler, .encode), .encode, began, ended, profile.args(.{ its.leaves.len, n, 1 }));
+        }
         try self.placeBuilt(n, encoded);
     }
 
@@ -739,10 +748,11 @@ pub const ParquetSink = struct {
         try fmd.write(&tw);
         var len_le: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_le, std.math.cast(u32, tw.bytes().len) orelse return error.TooLarge, .little);
-        try self.emitBytes(tw.bytes());
-        try self.emitBytes(&len_le);
-        try self.emitBytes(&magic);
+        try self.emitBytesKind(tw.bytes(), .footer_write);
+        try self.emitBytesKind(&len_le, .footer_write);
+        try self.emitBytesKind(&magic, .footer_write);
         self.settleCodec();
+        if (profile.enabled) if (self.profiler) |p| p.noteSinkClocks(self.encode_ns, self.sink_ns);
 
         if (self.ext_target == null) {
             self.committed = self.mem_buf.items;
@@ -782,12 +792,17 @@ pub const SinkOut = struct {
         var taken: usize = 0;
         if (fd) |f| if (self.sink.ext_target) |t| if (t.copy_range) |copy_fn| {
             self.sink.stampOutput();
-            const began = if (self.sink.timed) monoNs() else 0;
+            const on = self.sink.clocksOn();
+            const began = if (on) clock.monoNs() else 0;
             self.sink.dirty = true;
             taken = try copy_fn(t.ctx, f, offset, data.len, self.stamp);
             std.debug.assert(taken <= data.len);
             self.sink.bytes_written += taken;
-            if (self.sink.timed) self.sink.sink_ns += @intCast(monoNs() - began);
+            if (on) {
+                const ended = clock.monoNs();
+                self.sink.sink_ns += @intCast(@max(0, ended - began));
+                profile.record(profile.threadOf(self.sink.profiler, .writer), .copy_rg, began, ended, profile.args(.{taken}));
+            }
         };
         if (taken < data.len) try self.sink.emitBytes(data[taken..]);
         return taken;

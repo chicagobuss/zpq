@@ -26,6 +26,8 @@ pub const Options = struct {
     all_workers: bool = false,
     /// Null for as much as the machine has available, and that is a limit like any other.
     memory: ?usize,
+    /// Bytes held aside for the profiler (subtracted from the query budget without forcing explicit row-group cuts).
+    memory_reserve: usize = 0,
     admit: ?spine.Admit = .{},
     /// Print what the query means and how it would run, and stop there.
     explain: bool,
@@ -33,6 +35,11 @@ pub const Options = struct {
     explain_out: ?*std.Io.Writer = null,
     /// `--summary=json`: one JSON line on standard error after the answer.
     summary: bool,
+    /// Path passed to `--profile`, checked against `-o` and resolved SQL/glob inputs before output begins.
+    profile_path: ?[]const u8 = null,
+    profiler: ?*zpq.profile.Profiler = null,
+    /// Called once after `total_ns` is captured and before `writeSummary` (or before returning from `--explain`).
+    before_summary: ?struct { ctx: *anyopaque, call: *const fn (*anyopaque) anyerror!void } = null,
 };
 
 pub fn run(
@@ -65,11 +72,11 @@ pub fn run(
     else
         return error.BadArgs;
 
-    const memory = options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env);
+    const memory = (options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env)) -| options.memory_reserve;
     const gpa = zpq.core.memory.limitedAllocator(process, memory);
     const started = if (options.summary) monoNs() else 0;
     var q: spine.Query = undefined;
-    q.initSource(gpa, source, options.limit, .{
+    q.initSourceProfiled(gpa, source, options.limit, .{
         .workers = options.workers,
         .all_workers = options.all_workers,
         .memory = memory,
@@ -77,7 +84,7 @@ pub fn run(
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
         .admit = options.admit,
-    }, transport, diag) catch |err| {
+    }, transport, diag, options.profiler) catch |err| {
         if (err == error.LimitConflict) {
             zpq.core.remote_url.stderrPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
             return error.BadArgs;
@@ -85,6 +92,23 @@ pub fn run(
         return err;
     };
     defer q.deinit();
+
+    if (options.profile_path) |trace_path| {
+        if (!to_stdout) if (zpq.output_publication.sameLocalTarget(trace_path, options.output.?)) {
+            zpq.core.remote_url.stderrPrint("zpq query: --profile and --output must be different files\n", .{});
+            return error.BadArgs;
+        };
+        if (options.explain_out == null and (to_stdout or options.explain)) if (zpq.output_publication.sameRegularFdTarget(std.Io.File.stdout().handle, trace_path)) {
+            zpq.core.remote_url.stderrPrint("zpq query: --profile and stdout must be different files\n", .{});
+            return error.BadArgs;
+        };
+        var resolved = try spine.output_file.inputPaths(gpa, q.bound.sources);
+        defer resolved.deinit(gpa);
+        for (resolved.items) |inp| if (zpq.output_publication.sameLocalTarget(trace_path, inp)) {
+            zpq.core.remote_url.stderrPrint("zpq query: --profile and input must be different files\n", .{});
+            return error.BadArgs;
+        };
+    }
 
     var bloom_arena = std.heap.ArenaAllocator.init(gpa);
     defer bloom_arena.deinit();
@@ -106,7 +130,9 @@ pub fn run(
                 .held = q.keeps(),
             };
             try explain.json(gpa, q.plan);
-            return writer.flush();
+            try writer.flush();
+            if (options.before_summary) |hook| try hook.call(hook.ctx);
+            return;
         }
         var buffer: [4096]u8 = undefined;
         var out = std.Io.File.stdout().writer(io, &buffer);
@@ -116,7 +142,9 @@ pub fn run(
             .held = q.keeps(),
         };
         try explain.json(gpa, q.plan);
-        return out.interface.flush();
+        try out.interface.flush();
+        if (options.before_summary) |hook| try hook.call(hook.ctx);
+        return;
     }
     // Only a limit that somebody asks for may change what is written.
     const how: spine.parquet.Options = .{
@@ -137,7 +165,9 @@ pub fn run(
         if (options.summary) try writeError(err, diag);
         return err;
     };
-    if (options.summary) try writeSummary(if (to_stdout) null else options.output, ran, memory, started);
+    const done_ns = if (options.summary) monoNs() else 0;
+    if (options.before_summary) |hook| try hook.call(hook.ctx);
+    if (options.summary) try writeSummary(if (to_stdout) null else options.output, ran, memory, done_ns - started);
 }
 
 const Ran = struct {
@@ -168,9 +198,8 @@ fn writeError(err: anyerror, diag: *zpq.core.diag.Diag) !void {
     try w.flush();
 }
 
-fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, started: i128) !void {
+fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !void {
     const s = ran.state.summary;
-    const total_ns = monoNs() - started;
     var buffer: [4096]u8 = undefined;
     var out = FdWriter.init(std.Io.File.stderr().handle, &buffer, false);
     const w = &out.interface;
@@ -227,11 +256,17 @@ const FdWriter = struct {
     first_ns: i64 = 0,
     sink_ns: u64 = 0,
     timed: bool = false,
+    profiler: ?*zpq.profile.Profiler = null,
 
     fn init(fd: zpq.local_fs.fd_t, buf: []u8, timed: bool) FdWriter {
+        return initProfiled(fd, buf, timed, null);
+    }
+
+    fn initProfiled(fd: zpq.local_fs.fd_t, buf: []u8, timed: bool, profiler: ?*zpq.profile.Profiler) FdWriter {
         return .{
             .fd = fd,
             .timed = timed,
+            .profiler = profiler,
             .interface = .{
                 .vtable = &.{ .drain = drain },
                 .buffer = buf,
@@ -241,10 +276,14 @@ const FdWriter = struct {
 
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *FdWriter = @fieldParentPtr("interface", w);
-        if (self.timed and self.first_ns == 0) self.first_ns = @intCast(monoNs());
-        const began = if (self.timed) monoNs() else 0;
-        defer if (self.timed) {
-            self.sink_ns += @intCast(monoNs() - began);
+        const on = self.timed or (zpq.profile.enabled and self.profiler != null);
+        const began: i64 = if (on) zpq.clock.monoNs() else 0;
+        if (on and self.first_ns == 0) self.first_ns = began;
+        const wrote_before = self.wrote;
+        defer if (on) {
+            const ended = zpq.clock.monoNs();
+            self.sink_ns += @intCast(@max(0, ended - began));
+            zpq.profile.record(zpq.profile.threadOf(self.profiler, .writer), .sink_write, began, ended, zpq.profile.args(.{self.wrote - wrote_before}));
         };
         if (w.end > 0) {
             zpq.local_fs.writeAll(self.fd, w.buffer[0..w.end]) catch |e| {
@@ -279,38 +318,45 @@ const FdWriter = struct {
     }
 };
 
-fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag, timed: bool) !spine.contract.Run {
+fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag, timed: bool, profiler: ?*zpq.profile.Profiler) !spine.contract.Run {
     return switch (format) {
         .jsonl => blk: {
             var out = spine.jsonl.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk try q.runInto(gpa, out.sink(), timed);
+            break :blk try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
         },
         .json => blk: {
             var out = spine.json.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk try q.runInto(gpa, out.sink(), timed);
+            break :blk try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
         },
         .csv => blk: {
             var out = spine.csv.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk try q.runInto(gpa, out.sink(), timed);
+            break :blk try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
         },
         .parquet, .arrow => unreachable, // these don't go through a text writer
     };
 }
 
 /// An Arrow stream. If the query fails when part of it is out already, whoever reads it is told that it is broken off.
-fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool) !Ran {
+fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool, profiler: ?*zpq.profile.Profiler) !Ran {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var stream: @import("arrow_ipc.zig").Stream = .{ .arena = arena.allocator(), .diag = diag, .writer = .{ .fd = fd }, .timed = timed };
+    var stream: @import("arrow_ipc.zig").Stream = .{
+        .arena = arena.allocator(),
+        .diag = diag,
+        .writer = .{ .fd = fd },
+        .timed = timed or (zpq.profile.enabled and profiler != null),
+        .profiler = profiler,
+    };
     errdefer stream.abort();
     var out: spine.arrow.Sink = .init(try .of(arena.allocator(), q.schema(), q.shape()), stream.batches(), diag);
-    var state = try q.runInto(gpa, out.sink(), timed);
+    var state = try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
     try stream.finish();
     state.summary.sink_ns += stream.sink_ns;
+    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(0, stream.sink_ns);
     return .{
         .state = state,
         .bytes_out = stream.writer.bytes_written,
-        .output_ns = if (timed) @intCast(monoNs() - stream.first_ns) else 0,
+        .output_ns = if (timed and stream.first_ns != 0) @intCast(monoNs() - stream.first_ns) else 0,
         .output_started = stream.first_ns,
     };
 }
@@ -328,15 +374,15 @@ fn toStdout(
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
     if (options.format != .parquet or empty or !q.gainsFromAttempts())
         return writeTo(gpa, q, options, how, .{ .fd = fd, .seekable = empty }, diag);
-    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), options.summary);
+    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), options.summary, options.profiler);
 }
 
 /// The answer in the format asked for. `how` is for Parquet alone.
 fn writeTo(gpa: std.mem.Allocator, q: *const spine.Query, options: Options, how: spine.parquet.Options, to: spine.output_file.Target, diag: *zpq.core.diag.Diag) !Ran {
     return switch (options.format) {
-        .jsonl, .json, .csv => textTo(gpa, q, options.format, to.fd, diag, options.summary),
-        .arrow => arrowTo(gpa, q, to.fd, diag, options.summary),
-        .parquet => parquetTo(gpa, q, how, to, options.summary),
+        .jsonl, .json, .csv => textTo(gpa, q, options.format, to.fd, diag, options.summary, options.profiler),
+        .arrow => arrowTo(gpa, q, to.fd, diag, options.summary, options.profiler),
+        .parquet => parquetTo(gpa, q, how, to, options.summary, options.profiler),
     };
 }
 
@@ -346,17 +392,20 @@ fn parquetTo(
     how: spine.parquet.Options,
     to: spine.output_file.Target,
     timed: bool,
+    profiler: ?*zpq.profile.Profiler,
 ) !Ran {
     var dst = to;
     var target = dst.target();
     target.bloom_alloc = gpa;
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target);
     file.options = how;
-    file.timed = timed;
+    file.timed = timed or (zpq.profile.enabled and profiler != null);
+    file.profiler = profiler;
     defer file.deinit();
-    var state = try q.runInto(gpa, file.sink(), timed);
+    var state = try q.runIntoProfiled(gpa, file.sink(), timed, profiler);
     state.summary.encode_ns += file.encode_ns;
     state.summary.sink_ns += file.sink_ns;
+    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
     const output_ns: u64 = if (!timed) 0 else blk: {
         const started = if (file.output_started_ns != 0) file.output_started_ns else @as(i64, @intCast(monoNs()));
         break :blk @intCast(monoNs() - started);
@@ -382,17 +431,18 @@ fn toPipe(
     fd: zpq.local_fs.fd_t,
     place: ?Aside,
     timed: bool,
+    profiler: ?*zpq.profile.Profiler,
 ) !Ran {
     if (place) |aside| {
         defer aside.close(io);
-        if (parquetTo(gpa, q, how, .{ .fd = aside.out, .seekable = true }, timed)) |ran| {
+        if (parquetTo(gpa, q, how, .{ .fd = aside.out, .seekable = true }, timed, profiler)) |ran| {
             try aside.copyTo(gpa, fd);
             var out = ran;
             if (timed and ran.output_started != 0) out.output_ns = @intCast(monoNs() - ran.output_started);
             return out;
         } else |err| if (err != error.NoSpaceLeft) return err;
     }
-    return parquetTo(gpa, q, how, .{ .fd = fd, .seekable = false }, timed);
+    return parquetTo(gpa, q, how, .{ .fd = fd, .seekable = false }, timed, profiler);
 }
 
 /// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
@@ -456,13 +506,14 @@ const Aside = struct {
     }
 };
 
-fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool) !Ran {
+fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool, profiler: ?*zpq.profile.Profiler) !Ran {
     var buffer: [4096]u8 = undefined;
-    var out = FdWriter.init(fd, &buffer, timed);
-    var state = runTextToWriter(gpa, q, format, &out.interface, diag, timed) catch |err|
+    var out = FdWriter.initProfiled(fd, &buffer, timed, profiler);
+    var state = runTextToWriter(gpa, q, format, &out.interface, diag, timed, profiler) catch |err|
         return if (err == error.WriteFailed) out.err orelse err else err;
     try out.interface.flush();
     state.summary.sink_ns += out.sink_ns;
+    if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(0, out.sink_ns);
     const output_ns: u64 = if (!timed) 0 else blk: {
         const started = if (out.first_ns != 0) out.first_ns else @as(i64, @intCast(monoNs()));
         break :blk @intCast(monoNs() - started);
@@ -530,7 +581,7 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
                         break :full .{ .in = aside.in, .out = try zpq.local_fs.createFile("/dev/full") };
                     },
                 };
-                const ran = try toPipe(std.testing.allocator, io, &q, .{}, fd, place, false);
+                const ran = try toPipe(std.testing.allocator, io, &q, .{}, fd, place, false, null);
                 try std.testing.expectEqual(if (way == 1) 0 else q.plan.attempts.len - 1, ran.state.attempt);
             }
             bytes.* = try zpq.local_fs.readFile(a, path);
@@ -3393,7 +3444,7 @@ test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide
             }
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
-            _ = try runTextToWriter(alloc, &q, opts.format, &aw.writer, &dg, false);
+            _ = try runTextToWriter(alloc, &q, opts.format, &aw.writer, &dg, false, null);
             return aw.toOwnedSlice();
         }
 
@@ -5481,6 +5532,462 @@ test "spine cli: --row-group-size, --row-group-bytes, --parquet-version, and --c
             for (trg.columns.items, srg.columns.items) |tc, sc| {
                 try t.expectEqual(zpq.core.schema.CompressionCodec.ZSTD, sc.meta_data.?.codec);
                 try t.expectEqual(tc.meta_data.?.total_compressed_size, sc.meta_data.?.total_compressed_size);
+            }
+        }
+    }
+}
+
+test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CSV, explain, and failure" {
+    if (!zpq.profile.enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const schema: spine.contract.Schema = &.{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "x", .meaning = spine.contract.Meaning.int64, .nullable = false },
+    };
+    const gs = [_]i64{ 0, 0, 1, 2, 3, 3 };
+    const xs = [_]i64{ 10, 20, 30, 40, 50, 60 };
+    const pq_in = try std.fmt.allocPrint(a, "{s}/prof.parquet", .{dir_path});
+    defer a.free(pq_in);
+    {
+        const ps = try spine.parquet.ParquetSink.init(a, schema, null);
+        defer ps.deinit();
+        ps.options.cuts.rows = 2;
+        const sink = ps.sink();
+        try sink.write(sink.ctx, .{ .tile = .{
+            .len = gs.len,
+            .columns = &.{
+                .{ .data = .{ .int = @constCast(&gs) } },
+                .{ .data = .{ .int = @constCast(&xs) } },
+            },
+        } });
+        try sink.commit(sink.ctx);
+        var f = try tmp.dir.createFile(io, "prof.parquet", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, ps.committed);
+    }
+
+    // 1. Profile-only SQL aggregate with WHERE row-group pruning (RG 0 skipped, RG 1 filtered, RG 2 full match).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(x) AS s FROM '{s}' WHERE g >= 2", .{pq_in});
+        defer a.free(sql);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 2, .query = sql });
+        defer p.destroy();
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        const q_span = zpq.profile.Span.begin(zpq.profile.threadOf(p, .main));
+        var q: spine.Query = undefined;
+        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 2, .memory = 1 << 24, .all_workers = true }, &tr, &dg, p);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        const ran = try runTextToWriter(a, &q, .jsonl, &aw.writer, &dg, false, p);
+        q_span.end(.query, zpq.profile.args(.{}));
+        p.finish();
+
+        try std.testing.expectEqualStrings("{\"n\":3,\"s\":150}\n", aw.written());
+        try std.testing.expect(ran.timed);
+
+        var trace_aw: std.Io.Writer.Allocating = .init(a);
+        defer trace_aw.deinit();
+        try p.writeTrace(a, &trace_aw.writer);
+        const trace = try std.json.parseFromSlice(std.json.Value, a, trace_aw.written(), .{});
+        defer trace.deinit();
+        try std.testing.expectEqualStrings("spine", trace.value.object.get("otherData").?.object.get("engine").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"parse_query\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"plan\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"scan\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"scan_worker\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"decode\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"aggregate\"") != null);
+
+        const sum = try zpq.profile_summary.compute(a, p);
+        var json_aw: std.Io.Writer.Allocating = .init(a);
+        defer json_aw.deinit();
+        try zpq.profile_summary.writeJson(sum, p, &json_aw.writer);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_aw.written(), .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqualStrings("spine", obj.get("meta").?.object.get("engine").?.string);
+        try std.testing.expect(obj.get("meta").?.object.get("s3_preconnect_ns") == null);
+        try std.testing.expect(obj.get("meta").?.object.get("s3_preconnect_opened") == null);
+        try std.testing.expect(obj.get("cpu").?.object.get("ledger_peak").?.integer > 0);
+        try std.testing.expect(obj.get("workers").?.object.get("count").?.integer > 0);
+        const prune = obj.get("prune").?.object;
+        try std.testing.expectEqual(@as(i64, 3), prune.get("row_groups").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), prune.get("skipped").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), prune.get("full_match").?.integer);
+        for ([_][]const u8{ "chunks", "chunk_ns", "top_chunks", "io", "peak_buffered_bytes" }) |k| {
+            try std.testing.expect(obj.get(k) == null);
+        }
+        try std.testing.expect(obj.get("engine").?.object.get("read_ns") == null);
+        for ([_][]const u8{ "filtered", "pages", "pages_skipped", "stats_answered", "skipped_by" }) |k| {
+            try std.testing.expect(prune.get(k) == null);
+        }
+
+        var text_aw: std.Io.Writer.Allocating = .init(a);
+        defer text_aw.deinit();
+        try zpq.profile_summary.writeText(sum, p, &text_aw.writer);
+        try std.testing.expect(std.mem.indexOf(u8, text_aw.written(), "io ") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text_aw.written(), "pages") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text_aw.written(), "filtered") == null);
+        try std.testing.expect(std.mem.indexOf(u8, text_aw.written(), "engine read") == null);
+        var lines = std.mem.splitScalar(u8, text_aw.written(), '\n');
+        while (lines.next()) |line| try std.testing.expect(line.len <= 80);
+    }
+
+    // 2. Parquet write (multi-worker keeper and single-worker encodeRows).
+    for ([_]usize{ 1, 2 }) |workers| {
+        const sql = try std.fmt.allocPrint(a, "SELECT g, x + 1 AS y FROM '{s}'", .{pq_in});
+        defer a.free(sql);
+        const pq_out = try std.fmt.allocPrint(a, "{s}/out_{d}.parquet", .{ dir_path, workers });
+        defer a.free(pq_out);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = workers, .query = sql });
+        defer p.destroy();
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        var q: spine.Query = undefined;
+        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = workers, .copies = true, .all_workers = true }, &tr, &dg, p);
+        defer q.deinit();
+        const fd = try zpq.local_fs.createNewFile(pq_out);
+        defer zpq.local_fs.close(fd);
+        const ran = try parquetTo(a, &q, .{}, .{ .fd = fd, .seekable = true }, false, p);
+        p.finish();
+
+        var trace_aw: std.Io.Writer.Allocating = .init(a);
+        defer trace_aw.deinit();
+        try p.writeTrace(a, &trace_aw.writer);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"encode\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"sink_write\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, trace_aw.written(), "\"name\":\"footer_write\"") != null);
+        const sum = try zpq.profile_summary.compute(a, p);
+        try std.testing.expectEqual(ran.state.summary.encode_ns, sum.reconcile.encode_ns);
+    }
+
+    // 3. CSV input omits `prune` in both text and JSON.
+    {
+        var f = try tmp.dir.createFile(io, "tiny.csv", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, "g,x\n0,1\n1,2\n");
+        const csv_in = try std.fmt.allocPrint(a, "{s}/tiny.csv", .{dir_path});
+        defer a.free(csv_in);
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{csv_in});
+        defer a.free(sql);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        defer p.destroy();
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        var q: spine.Query = undefined;
+        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1 }, &tr, &dg, p);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        _ = try runTextToWriter(a, &q, .jsonl, &aw.writer, &dg, false, p);
+        p.finish();
+        const sum = try zpq.profile_summary.compute(a, p);
+        var json_aw: std.Io.Writer.Allocating = .init(a);
+        defer json_aw.deinit();
+        try zpq.profile_summary.writeJson(sum, p, &json_aw.writer);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_aw.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("prune") == null);
+        var text_aw: std.Io.Writer.Allocating = .init(a);
+        defer text_aw.deinit();
+        try zpq.profile_summary.writeText(sum, p, &text_aw.writer);
+        try std.testing.expect(std.mem.indexOf(u8, text_aw.written(), "prune") == null);
+    }
+
+    // 4. `--explain` with profiling invokes `before_summary`, creates no output file, and omits workers/prune.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n FROM '{s}'", .{pq_in});
+        defer a.free(sql);
+        const untouched = try std.fmt.allocPrint(a, "{s}/must_not_exist.parquet", .{dir_path});
+        defer a.free(untouched);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 2, .query = sql });
+        defer p.destroy();
+        var called = false;
+        const Hook = struct {
+            flag: *bool,
+            fn call(raw: *anyopaque) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.flag.* = true;
+            }
+        };
+        var hook_ctx: Hook = .{ .flag = &called };
+        var explain_aw: std.Io.Writer.Allocating = .init(a);
+        defer explain_aw.deinit();
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = untouched,
+            .format = .parquet,
+            .workers = 2,
+            .memory = null,
+            .explain = true,
+            .explain_out = &explain_aw.writer,
+            .summary = false,
+            .profiler = p,
+            .before_summary = .{ .ctx = &hook_ctx, .call = Hook.call },
+        }, &tr, &dg);
+        p.finish();
+        try std.testing.expect(called);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "must_not_exist.parquet", .{}));
+        const sum = try zpq.profile_summary.compute(a, p);
+        var json_aw: std.Io.Writer.Allocating = .init(a);
+        defer json_aw.deinit();
+        try zpq.profile_summary.writeJson(sum, p, &json_aw.writer);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json_aw.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("workers") == null);
+        try std.testing.expect(parsed.value.object.get("prune") == null);
+    }
+
+    // 5. Failed query does not fire `before_summary`.
+    {
+        const bad_sql = try std.fmt.allocPrint(a, "SELECT missing_col FROM '{s}'", .{pq_in});
+        defer a.free(bad_sql);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = bad_sql });
+        defer p.destroy();
+        var called = false;
+        const Hook = struct {
+            flag: *bool,
+            fn call(raw: *anyopaque) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.flag.* = true;
+            }
+        };
+        var hook_ctx: Hook = .{ .flag = &called };
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        try std.testing.expectError(error.UnknownColumn, run(a, io, .{
+            .sql = bad_sql,
+            .output = null,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+            .profiler = p,
+            .before_summary = .{ .ctx = &hook_ctx, .call = Hook.call },
+        }, &tr, &dg));
+        try std.testing.expect(!called);
+    }
+
+    // 6. Two-copy UNION ALL GROUP BY matches Summary clocks (including group drain) and omits fabricated trace args.
+    {
+        const t1_bytes = try zpq.local_fs.readFile(a, "packaging/fixtures/tiny.parquet");
+        defer a.free(t1_bytes);
+        try tmp.dir.writeFile(io, .{ .sub_path = "t1.parquet", .data = t1_bytes });
+        try tmp.dir.writeFile(io, .{ .sub_path = "t2.parquet", .data = t1_bytes });
+        const t1 = try std.fmt.allocPrint(a, "{s}/t1.parquet", .{dir_path});
+        defer a.free(t1);
+        const t2 = try std.fmt.allocPrint(a, "{s}/t2.parquet", .{dir_path});
+        defer a.free(t2);
+        const sql = try std.fmt.allocPrint(a, "SELECT id, count(*) AS n FROM (SELECT id FROM '{s}' UNION ALL SELECT id FROM '{s}') WHERE id > 0 GROUP BY id ORDER BY id", .{ t1, t2 });
+        defer a.free(sql);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        defer p.destroy();
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        var q: spine.Query = undefined;
+        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1, .all_workers = true, .scan_all = true }, &tr, &dg, p);
+        defer q.deinit();
+        var aw: std.Io.Writer.Allocating = .init(a);
+        defer aw.deinit();
+        const ran = try runTextToWriter(a, &q, .jsonl, &aw.writer, &dg, false, p);
+        p.finish();
+
+        const sum = try zpq.profile_summary.compute(a, p);
+        try std.testing.expectEqual(ran.summary.decode_ns, sum.reconcile.decode_ns);
+        try std.testing.expectEqual(ran.summary.filter_ns, sum.reconcile.eval_ns);
+        try std.testing.expectEqual(ran.summary.fold_ns, sum.reconcile.agg_ns);
+        try std.testing.expectEqual(ran.summary.encode_ns, sum.reconcile.encode_ns);
+
+        var trace_aw: std.Io.Writer.Allocating = .init(a);
+        defer trace_aw.deinit();
+        try p.writeTrace(a, &trace_aw.writer);
+        const trace = try std.json.parseFromSlice(std.json.Value, a, trace_aw.written(), .{});
+        defer trace.deinit();
+        var saw_plan = false;
+        for (trace.value.object.get("traceEvents").?.array.items) |item| {
+            const obj = item.object;
+            if (!std.mem.eql(u8, obj.get("ph").?.string, "X")) continue;
+            const name = obj.get("name").?.string;
+            const ev_args = obj.get("args").?.object;
+            if (std.mem.eql(u8, name, "decode") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "aggregate")) {
+                for ([_][]const u8{ "file", "file_name", "rg", "columns", "rows", "selected", "calls" }) |k| {
+                    try std.testing.expect(ev_args.get(k) == null);
+                }
+            } else if (std.mem.eql(u8, name, "plan")) {
+                saw_plan = true;
+                try std.testing.expect(ev_args.get("work_items") == null);
+                try std.testing.expect(ev_args.get("attempts") != null);
+            }
+        }
+        try std.testing.expect(saw_plan);
+    }
+
+    // 7. Arrow IPC profiling records final flush bytes summing to `ran.bytes_out`.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT g, x FROM '{s}'", .{pq_in});
+        defer a.free(sql);
+        const out_arrow = try std.fmt.allocPrint(a, "{s}/out.arrow", .{dir_path});
+        defer a.free(out_arrow);
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        defer p.destroy();
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+        var q: spine.Query = undefined;
+        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1 }, &tr, &dg, p);
+        defer q.deinit();
+        const fd = try zpq.local_fs.createNewFile(out_arrow);
+        defer zpq.local_fs.close(fd);
+        const ran = try arrowTo(a, &q, fd, &dg, false, p);
+        p.finish();
+        try std.testing.expect(ran.bytes_out > 0);
+        try std.testing.expect(ran.state.summary.sink_ns > 0);
+
+        var trace_aw: std.Io.Writer.Allocating = .init(a);
+        defer trace_aw.deinit();
+        try p.writeTrace(a, &trace_aw.writer);
+        const trace = try std.json.parseFromSlice(std.json.Value, a, trace_aw.written(), .{});
+        defer trace.deinit();
+        var total_bytes: u64 = 0;
+        for (trace.value.object.get("traceEvents").?.array.items) |item| {
+            const obj = item.object;
+            if (!std.mem.eql(u8, obj.get("ph").?.string, "X")) continue;
+            if (std.mem.eql(u8, obj.get("name").?.string, "sink_write")) {
+                total_bytes += @intCast(obj.get("args").?.object.get("bytes").?.integer);
+            }
+        }
+        try std.testing.expectEqual(ran.bytes_out, total_bytes);
+    }
+
+    // 8. `--profile` refuses collisions with flag inputs, SQL globs, and absent or existing `-o` aliases.
+    {
+        try tmp.dir.createDir(io, "sql", .default_dir);
+        const orig = try zpq.local_fs.readFile(a, pq_in);
+        defer a.free(orig);
+        try tmp.dir.writeFile(io, .{ .sub_path = "sql/spine.parquet", .data = orig });
+        const sql_glob = try std.fmt.allocPrint(a, "SELECT g FROM '{s}/sql/spine*.parquet'", .{dir_path});
+        defer a.free(sql_glob);
+        const sql_alias = try std.fmt.allocPrint(a, "{s}/sql/./spine.parquet", .{dir_path});
+        defer a.free(sql_alias);
+        const pq_alias = try std.fmt.allocPrint(a, "{s}/./prof.parquet", .{dir_path});
+        defer a.free(pq_alias);
+        const out_absent = try std.fmt.allocPrint(a, "{s}/absent.parquet", .{dir_path});
+        defer a.free(out_absent);
+        const out_alias = try std.fmt.allocPrint(a, "{s}/./absent.parquet", .{dir_path});
+        defer a.free(out_alias);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var dg: zpq.core.diag.Diag = .{};
+
+        try std.testing.expectError(error.BadArgs, run(a, io, .{
+            .flags = .{ .inputs = &.{pq_in} },
+            .output = null,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+            .profile_path = pq_alias,
+        }, &tr, &dg));
+        try std.testing.expectError(error.BadArgs, run(a, io, .{
+            .sql = sql_glob,
+            .output = null,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+            .profile_path = sql_alias,
+        }, &tr, &dg));
+        try std.testing.expectError(error.BadArgs, run(a, io, .{
+            .flags = .{ .inputs = &.{pq_in} },
+            .output = out_absent,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+            .profile_path = out_alias,
+        }, &tr, &dg));
+        try std.testing.expectError(error.BadArgs, run(a, io, .{
+            .flags = .{ .inputs = &.{pq_in} },
+            .output = pq_in,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+            .profile_path = pq_alias,
+        }, &tr, &dg));
+        const after = try zpq.local_fs.readFile(a, pq_in);
+        defer a.free(after);
+        try std.testing.expectEqualSlices(u8, orig, after);
+        const sql_after = try zpq.local_fs.readFile(a, sql_alias);
+        defer a.free(sql_after);
+        try std.testing.expectEqualSlices(u8, orig, sql_after);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "absent.parquet", .{}));
+    }
+
+    // 9. One-worker slow-sink GZIP recompression matches file.encode_ns while keeping nested encode/write spans.
+    {
+        const sql = "SELECT * FROM 'packaging/fixtures/tiny.parquet'";
+        const p = try zpq.profile.Profiler.create(a, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .parallelism = 1, .query = sql });
+        defer p.destroy();
+        var q: spine.Query = undefined;
+        try q.initSourceProfiled(a, .{ .sql = sql }, null, .{ .workers = 1, .all_workers = true, .copies = true }, null, null, p);
+        defer q.deinit();
+        const Slow = struct {
+            io: std.Io,
+            a: std.mem.Allocator,
+            bytes: std.ArrayList(u8) = .empty,
+            fn write(ctx: *anyopaque, bytes: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                try std.Io.sleep(self.io, .fromMilliseconds(10), .awake);
+                try self.bytes.appendSlice(self.a, bytes);
+            }
+        };
+        var target: Slow = .{ .io = io, .a = a };
+        defer target.bytes.deinit(a);
+        var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &target, .write = Slow.write });
+        defer file.deinit();
+        file.options.codec = .GZIP;
+        file.timed = true;
+        file.profiler = p;
+        const began = monoNs();
+        _ = try q.runIntoProfiled(a, file.sink(), true, p);
+        const elapsed: u64 = @intCast(monoNs() - began);
+        p.finish();
+
+        try std.testing.expect(file.chunks_recompressed > 0);
+        try std.testing.expect(file.encode_ns > 0);
+        try std.testing.expect(file.encode_ns + file.sink_ns <= elapsed);
+        const sum = try zpq.profile_summary.compute(a, p);
+        try std.testing.expectEqual(file.encode_ns, sum.reconcile.encode_ns);
+        try std.testing.expect(sum.phases[@backingInt(zpq.profile.Phase.encode)].spans > 0);
+        try std.testing.expect(sum.phases[@backingInt(zpq.profile.Phase.write)].spans > 0);
+
+        var trace_aw: std.Io.Writer.Allocating = .init(a);
+        defer trace_aw.deinit();
+        try p.writeTrace(a, &trace_aw.writer);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, trace_aw.written(), .{});
+        defer parsed.deinit();
+        for (parsed.value.object.get("traceEvents").?.array.items) |item| {
+            const obj = item.object;
+            if (!std.mem.eql(u8, obj.get("ph").?.string, "X")) continue;
+            if (std.mem.eql(u8, obj.get("name").?.string, "encode")) {
+                try std.testing.expect(obj.get("args").?.object.get("rows") == null);
             }
         }
     }

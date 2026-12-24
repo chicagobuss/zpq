@@ -20,6 +20,7 @@ const read = @import("read.zig");
 const snapshot = @import("read/snapshot.zig");
 const work = @import("work.zig");
 const explain = @import("explain.zig");
+const profile = @import("../profile.zig");
 
 pub const contract = c;
 pub const Admit = admit.Admit;
@@ -104,6 +105,19 @@ pub const Query = struct {
         transport: ?*Transport,
         diag: ?*Diag,
     ) !void {
+        return q.initSourceProfiled(allocator, source, limit, settings, transport, diag, null);
+    }
+
+    pub fn initSourceProfiled(
+        q: *Query,
+        allocator: std.mem.Allocator,
+        source: Source,
+        limit: ?usize,
+        settings: choose.Settings,
+        transport: ?*Transport,
+        diag: ?*Diag,
+        profiler: ?*profile.Profiler,
+    ) !void {
         q.held = .{ .limit = settings.memory orelse std.math.maxInt(usize) };
         q.refused = .{};
         q.charged = .{ .child = allocator, .budget = &q.held, .refusal_note = &q.refused, .maps_large = true };
@@ -117,7 +131,11 @@ pub const Query = struct {
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
-        q.prepare(source, limit, settings) catch |err| {
+        q.prepare(source, limit, settings, profiler) catch |err| {
+            if (profile.enabled) if (profiler) |p| {
+                const lim: u64 = if (q.held.limit == std.math.maxInt(usize)) 0 else q.held.limit;
+                p.noteLedger(q.held.peak.load(.monotonic), lim);
+            };
             const refusal = q.charged.refusal(err);
             if (refusal == error.ExceededMemoryBudget) if (q.refused.last) |at| Diag.set(diag, "", .{ .memory = .{
                 .limit = q.held.limit,
@@ -127,10 +145,24 @@ pub const Query = struct {
             } });
             return refusal;
         };
+        if (profile.enabled) if (profiler) |p| {
+            const lim: u64 = if (q.held.limit == std.math.maxInt(usize)) 0 else q.held.limit;
+            p.noteLedger(q.held.peak.load(.monotonic), lim);
+            var files: std.ArrayList([]const u8) = .empty;
+            defer files.deinit(allocator);
+            for (q.bound.sources) |src| {
+                if (src.paths.len == 0)
+                    files.append(allocator, src.name) catch break
+                else
+                    files.appendSlice(allocator, src.paths) catch break;
+            }
+            p.setFiles(files.items);
+        };
     }
 
-    fn prepare(q: *Query, source: Source, limit: ?usize, settings: choose.Settings) !void {
+    fn prepare(q: *Query, source: Source, limit: ?usize, settings: choose.Settings, profiler: ?*profile.Profiler) !void {
         const arena = q.arena.allocator();
+        const prof = profile.threadOf(profiler, .main);
         // What is given back before planning goes on counts too while it is there.
         const brief = q.charged.allocator();
         var chosen = settings;
@@ -141,6 +173,7 @@ pub const Query = struct {
             .diag = q.programs.diag,
             .use = .{ .workers = @max(1, settings.workers), .all_workers = settings.all_workers },
         };
+        const parse_span = profile.Span.begin(prof);
         switch (source) {
             .sql => |sql| {
                 const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
@@ -169,6 +202,8 @@ pub const Query = struct {
                 q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
             },
         }
+        parse_span.end(.parse_query, profile.args(.{}));
+        const plan_span = profile.Span.begin(prof);
         const trusted = chosen.trust_stats and !chosen.scan_all;
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, q.programs.diag);
         if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
@@ -200,6 +235,15 @@ pub const Query = struct {
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, plain_copy, root_name);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
+        if (profile.enabled and prof != null) {
+            var total_rgs: u64 = 0;
+            var known_rgs = false;
+            for (q.bound.sources) |src| if (src.facts) |f| if (f.segments) |n| {
+                total_rgs += n;
+                known_rgs = true;
+            };
+            plan_span.end(.plan, profile.args(.{ q.plan.attempts.len, chosen.workers, total_rgs, @intFromBool(known_rgs) }));
+        }
     }
 
     /// The parser's memory comes and goes in blocks of its own. It can't handle a refusal, but it stops at the next
@@ -486,7 +530,17 @@ pub const Query = struct {
 
     /// The same, and the measured summary of the attempt that answered. `timed` is decided once for the query.
     pub fn runInto(q: *const Query, allocator: std.mem.Allocator, sink: c.Sink, timed: bool) !c.Run {
-        var state: c.Run = .{ .plan = &q.plan, .timed = timed };
+        return q.runIntoProfiled(allocator, sink, timed, null);
+    }
+
+    pub fn runIntoProfiled(
+        q: *const Query,
+        allocator: std.mem.Allocator,
+        sink: c.Sink,
+        timed: bool,
+        profiler: ?*profile.Profiler,
+    ) !c.Run {
+        var state: c.Run = .{ .plan = &q.plan, .timed = timed or (profile.enabled and profiler != null) };
         const host: drive.Host = .{
             .allocator = allocator,
             .held = q.keeps(),
@@ -494,6 +548,7 @@ pub const Query = struct {
             .open = read.open,
             .transport = q.transport,
             .start = work.start,
+            .profiler = profiler,
         };
         drive.run(host, &state, sink) catch |err| {
             const last = &q.plan.attempts[state.attempt];
@@ -510,6 +565,14 @@ pub const Query = struct {
             return err;
         };
         fillInputs(q, &state);
+        if (profile.enabled) if (profiler) |p| if (state.summary.row_groups_in > 0) {
+            p.notePrune(.{
+                .row_groups = state.summary.row_groups_in,
+                .skipped = state.summary.row_groups_pruned,
+                .full_match = state.summary.row_groups_full_match,
+                .dict_pruned = state.summary.dict_pruned,
+            });
+        };
         return state;
     }
 

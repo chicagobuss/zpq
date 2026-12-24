@@ -27,20 +27,8 @@ const column_mod = @import("../../core/parquet/column.zig");
 const bloom_mod = @import("../../core/parquet/bloom.zig");
 const writer_statistics = @import("../../core/parquet/writer_statistics.zig");
 const Allocator = std.mem.Allocator;
-
-fn monoNs() i64 {
-    if (@import("builtin").os.tag == .windows) {
-        const ntdll = std.os.windows.ntdll;
-        var counter: i64 = undefined;
-        var frequency: i64 = undefined;
-        if (!ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
-        if (!ntdll.RtlQueryPerformanceFrequency(&frequency).toBool()) return 0;
-        return @intCast(@divTrunc(@as(i128, counter) * std.time.ns_per_s, frequency));
-    }
-    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ts);
-    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
-}
+const clock = @import("../../clock.zig");
+const profile = @import("../../profile.zig");
 
 /// Byte-copy accounting for future `--summary=json` reporting (`byte_copy`).
 pub const ByteCopyStats = struct {
@@ -164,6 +152,7 @@ pub const Chunk = struct {
     encode_ns: ?*u64 = null,
     /// Sink time already counted by `emitBytes`. Serial recompression writes through the sink, so that time is taken out of `encode_ns`.
     sink_ns: ?*u64 = null,
+    profiler: ?*profile.Profiler = null,
 
     const Mode = union(enum) {
         whole_run: struct {
@@ -351,7 +340,8 @@ pub const Chunk = struct {
                 var re_arena = std.heap.ArenaAllocator.init(rc.scratch);
                 defer re_arena.deinit();
                 const limit = column_mod.inflateLimit(sm);
-                const began = if (c.encode_ns != null and rc.ready.len == 0) monoNs() else 0;
+                const clock_on = (c.encode_ns != null or (profile.enabled and c.profiler != null)) and rc.ready.len == 0;
+                const began = if (clock_on) clock.monoNs() else 0;
                 const sunk = if (c.sink_ns) |s| s.* else 0;
                 const re = if (rc.ready.len > 0) try Recoded.write(rc.ready, re_arena.allocator(), out) else recompress.recompressChunkTo(
                     re_arena.allocator(),
@@ -364,11 +354,15 @@ pub const Chunk = struct {
                     limit,
                     c.policy,
                 ) catch |err| return recompress.reportError(err, sm, rc.to);
-                if (c.encode_ns) |into| if (rc.ready.len == 0) {
-                    const took: u64 = @intCast(monoNs() - began);
-                    const wrote = if (c.sink_ns) |s| s.* -| sunk else 0;
-                    into.* += took -| wrote;
-                };
+                if (clock_on) {
+                    const ended = clock.monoNs();
+                    if (c.encode_ns) |into| {
+                        const took: u64 = @intCast(@max(0, ended - began));
+                        const wrote = if (c.sink_ns) |s| s.* -| sunk else 0;
+                        into.* += took -| wrote;
+                    }
+                    profile.record(profile.threadOf(c.profiler, .encode), .encode, began, ended, profile.args(.{ 1, 0, 0 }));
+                }
                 const written: usize = @intCast(@as(i64, @intCast(out.pos())) - new_start);
                 const src_base: i64 = @intCast(rc.src.origin);
                 var dst = c.prepared.?;
@@ -738,6 +732,7 @@ pub const Group = struct {
     chunks_recompressed: *usize,
     encode_ns: ?*u64 = null,
     sink_ns: ?*u64 = null,
+    profiler: ?*profile.Profiler = null,
 
     arena: std.heap.ArenaAllocator,
     emit_arena: std.heap.ArenaAllocator,
@@ -1013,6 +1008,7 @@ pub const Group = struct {
                 .chunks_recompressed = g.chunks_recompressed,
                 .encode_ns = g.encode_ns,
                 .sink_ns = g.sink_ns,
+                .profiler = g.profiler,
             };
         }
 
@@ -1055,6 +1051,7 @@ pub const Group = struct {
                         .chunks_recompressed = g.chunks_recompressed,
                         .encode_ns = g.encode_ns,
                         .sink_ns = g.sink_ns,
+                        .profiler = g.profiler,
                     };
                 }
                 var merged_rows: usize = 0;

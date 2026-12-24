@@ -16,6 +16,23 @@ with local and S3 inputs. The query's normal output is unchanged: stdout still c
 summary goes to stderr (with `--summary=json`, use `--profile-summary=json`, which writes a `profile` JSON line before
 the `summary` line).
 
+## Spine engine (0.7.0)
+
+When running on `src/spine/` (`meta.engine == "spine"`), `--profile` and `--profile-summary` record the spans and
+counts that the new engine measures directly, reusing the same monotonic clock sites as `--summary=json`:
+
+- **Recorded:** `query`, `parse_query`, `plan`, `scan`, `scan_worker` (per-thread CPU and page faults), `decode`,
+  `filter`, `aggregate`, `merge`, `finalize`, `phase_wait`, `encode`, `copy_rg`, `sink_write`, `footer_write`,
+  process CPU/RSS, `cpu.ledger_peak` (maximum across every attempt, including failed ones before a retry),
+  `cpu.ledger_limit` (when bounded), and answering-attempt logical row-group pruning totals (`prune.row_groups`,
+  `prune.skipped`, `prune.full_match`, `prune.dict_pruned`).
+- **Omitted (absent from text and JSON, never reported as `0`):** per-page `decompress`, per-`column_chunk` /
+  `chunks` / `chunk_ns` / `top_chunks`, S3/Azure HTTP and local-reader `io` breakdown (`open_inputs`, `open_file`,
+  `footer_batch`, `footer_fetch`, `footer_parse`, `plan_ranges`, `fetch`, `http_get`, `http_put`, `local_read`,
+  `local_backend`, `io_choice`, `requests_in_flight`, `bytes_in_flight`), `zstd_plan`, `prune.filtered` /
+  `prune.pages` / `prune.pages_skipped` / `prune.stats_answered` / `prune.skipped_by`, `engine.read_ns`,
+  `peak_buffered_bytes`, and unset `s3_preconnect_ns` / `s3_preconnect_opened`.
+
 ## The trace
 
 `--profile PATH` writes a [Chrome Trace Event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU)

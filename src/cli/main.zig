@@ -395,8 +395,6 @@ const QueryOptions = struct {
     fn gaps(self: *const QueryOptions) zpq.route.Gaps {
         return .init(.{
             .remote_output = if (self.output) |path| zpq.core.remote_url.isRemoteUrl(path) else false,
-            .profile = self.profile_out.trace_path != null,
-            .profile_summary = self.profile_out.summary != null,
             .stage_timestamps = self.stage_timestamps,
             .parquet_output = self.outputFormat() == .parquet,
         });
@@ -939,7 +937,7 @@ fn runQuery(
     const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
     const statement: zpq.route.Statement = if (build_options.enable_sql) options.statement(init.minimal.environ) else {};
     switch ((try zpq.route.choose(gpa, asked, options.gaps(), statement, diag)).engine) {
-        .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, statement, diag) else unreachable,
+        .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, statement, diag, arena) else unreachable,
         .today => return runParsed(init, &options, diag, arena),
     }
 }
@@ -950,8 +948,57 @@ fn runSpine(
     options: *const QueryOptions,
     statement: zpq.route.Statement,
     diag: *Diag,
+    arena: std.mem.Allocator,
 ) !void {
     const env = init.minimal.environ;
+    if (options.summary and options.profile_out.summary == .text) {
+        diagnosticPrint("zpq query: --summary=json requires --profile-summary=json\n", .{});
+        return error.BadArgs;
+    }
+    const eff_workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env);
+    var profile_out = options.profile_out;
+    defer profile_out.close();
+    const stdout_answer = options.explain or options.output == null or std.mem.eql(u8, options.output.?, "-");
+    try profile_out.checkCollisions(options.output, &.{}, if (stdout_answer) std.Io.File.stdout().handle else null);
+    var profiler: ?*zpq.profile.Profiler = null;
+    defer if (profiler) |p| p.destroy();
+    var memory_reserve: usize = 0;
+    if (profile_out.wanted()) {
+        if (comptime !zpq.profile.enabled) {
+            diagnosticPrint("zpq query: this build has no profiler (built with -Dprofile=false)\n", .{});
+            return error.BadArgs;
+        }
+        try profile_out.open(init.io);
+        var meta = zpq.profile.Meta.discover(env);
+        meta.engine = "spine";
+        meta.parallelism = eff_workers;
+        meta.query = try commandLine(arena, init.minimal.args);
+        const max_mem_limit = options.max_memory orelse zpq.core.system.discoverAvailableMemory(env);
+        const prof_opts = zpq.profile.Options.forBudget(max_mem_limit);
+        profiler = try zpq.profile.Profiler.create(gpa, prof_opts, meta);
+        memory_reserve = prof_opts.reservedBytes();
+    }
+    var query_span = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
+    const BeforeSummary = struct {
+        profile_out: *ProfileOut,
+        profiler: *zpq.profile.Profiler,
+        query_span: *zpq.profile.Span,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+
+        fn call(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.query_span.end(.query, zpq.profile.args(.{}));
+            try self.profile_out.emit(self.gpa, self.io, self.profiler);
+        }
+    };
+    var before_ctx: BeforeSummary = if (profiler) |p| .{
+        .profile_out = &profile_out,
+        .profiler = p,
+        .query_span = &query_span,
+        .gpa = gpa,
+        .io = init.io,
+    } else undefined;
     var csv_opts = options.csv;
     csv_opts.nulls = options.csv_nulls.items;
     csv_opts.types = options.csv_types.items;
@@ -988,12 +1035,16 @@ fn runSpine(
         .fsync = options.fsync,
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
-        .workers = if (options.parallelism > 0) options.parallelism else zpq.core.system.discoverAvailableParallelism(env),
+        .workers = eff_workers,
         .all_workers = options.all_workers,
         .memory = options.max_memory,
+        .memory_reserve = memory_reserve,
         .admit = statement.admit,
         .explain = options.explain,
         .summary = options.summary,
+        .profile_path = options.profile_out.trace_path,
+        .profiler = profiler,
+        .before_summary = if (profiler != null) .{ .ctx = &before_ctx, .call = BeforeSummary.call } else null,
     }, &transport, diag);
 }
 
@@ -1255,9 +1306,12 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
         });
         plan_source = engine.meaning_plan.source(parsed);
     }
+    const protected = if (options.protect.len == 0) inputs else try std.mem.concat(arena, []const u8, &.{ inputs, options.protect });
+    const stdout_answer = explain or to_stdout;
+    try profile_out.checkCollisions(if (to_stdout) null else output, protected, if (stdout_answer) std.Io.File.stdout().handle else null);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = fsync };
     defer publication.abort();
-    const engine_output = if (explain) output else if (to_stdout) null else publication.prepare(io, output, if (options.protect.len == 0) inputs else try std.mem.concat(arena, []const u8, &.{ inputs, options.protect })) catch |err| {
+    const engine_output = if (explain) output else if (to_stdout) null else publication.prepare(io, output, protected) catch |err| {
         switch (err) {
             error.InputOutputSame => diagnosticPrint("zpq query: input and output must be different files\n", .{}),
             error.OutputNotRegular => diagnosticPrint("zpq query: output must be a regular file\n", .{}),
@@ -1705,6 +1759,22 @@ const ProfileOut = struct {
 
     fn wanted(self: ProfileOut) bool {
         return self.trace_path != null or self.summary != null;
+    }
+
+    fn checkCollisions(self: ProfileOut, output: ?[]const u8, inputs: []const []const u8, stdout_fd: ?local_fs.fd_t) !void {
+        const trace = self.trace_path orelse return;
+        if (output) |out| if (!std.mem.eql(u8, out, "-") and zpq.output_publication.sameLocalTarget(trace, out)) {
+            diagnosticPrint("zpq query: --profile and --output must be different files\n", .{});
+            return error.BadArgs;
+        };
+        if (stdout_fd) |fd| if (zpq.output_publication.sameRegularFdTarget(fd, trace)) {
+            diagnosticPrint("zpq query: --profile and stdout must be different files\n", .{});
+            return error.BadArgs;
+        };
+        for (inputs) |inp| if (zpq.output_publication.sameLocalTarget(trace, inp)) {
+            diagnosticPrint("zpq query: --profile and input must be different files\n", .{});
+            return error.BadArgs;
+        };
     }
 
     fn open(self: *ProfileOut, io: std.Io) !void {
@@ -2331,6 +2401,7 @@ test "each option that is a gap is told as that one and no other" {
             .limit = 10,
             .input_format = .csv,
             .codec = .ZSTD,
+            .profile_out = .{ .trace_path = "trace.json", .summary = .json },
         };
         defer o.deinit(gpa);
         try o.csv_nulls.append(gpa, "NA");
@@ -2349,11 +2420,9 @@ test "each option that is a gap is told as that one and no other" {
         try o.inputs_raw.append(gpa, "in.parquet");
         try std.testing.expectEqual(Gaps.initOne(.parquet_output), o.gaps());
         switch (gap) {
-            .fanout_command, .fan_out, .aggregate_to_file, .row_groups => continue, // no option of a query
+            .fanout_command, .fan_out, .aggregate_to_file, .row_groups, .profile => continue, // no CLI query gap
             .parquet_output => continue, // as it stands
             .remote_output => o.output = "s3://b/k.parquet",
-            .profile => o.profile_out.trace_path = "trace.json",
-            .profile_summary => o.profile_out.summary = .json,
             .stage_timestamps => o.stage_timestamps = true,
         }
         try o.checkTogether();
@@ -3018,6 +3087,58 @@ test "CLI today's engine: same-blob snapshots and current version across JOIN an
                 try std.testing.expectEqualStrings(c.want, got);
             }
         }
+    }
+}
+
+test "ProfileOut checkCollisions rejects literal, ./, absent -o, and resolved glob inputs" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
+    defer t.allocator.free(dir);
+    const inp = try std.fs.path.join(t.allocator, &.{ dir, "spine.parquet" });
+    defer t.allocator.free(inp);
+    const inp_alias = try std.fmt.allocPrint(t.allocator, "{s}/./spine.parquet", .{dir});
+    defer t.allocator.free(inp_alias);
+    const out_absent = try std.fs.path.join(t.allocator, &.{ dir, "alias.parquet" });
+    defer t.allocator.free(out_absent);
+    const out_alias = try std.fmt.allocPrint(t.allocator, "{s}/./alias.parquet", .{dir});
+    defer t.allocator.free(out_alias);
+    const safe_trace = try std.fs.path.join(t.allocator, &.{ dir, "trace.json" });
+    defer t.allocator.free(safe_trace);
+
+    try t.expectError(error.BadArgs, (ProfileOut{ .trace_path = inp }).checkCollisions(null, &.{inp}, null));
+    try t.expectError(error.BadArgs, (ProfileOut{ .trace_path = inp_alias }).checkCollisions(null, &.{inp}, null));
+    try t.expectError(error.BadArgs, (ProfileOut{ .trace_path = out_alias }).checkCollisions(out_absent, &.{}, null));
+    try (ProfileOut{ .trace_path = safe_trace }).checkCollisions(out_absent, &.{inp}, null);
+    try (ProfileOut{ .trace_path = safe_trace }).checkCollisions("-", &.{inp}, null);
+
+    const out_redir = try std.fs.path.join(t.allocator, &.{ dir, "out.parquet" });
+    defer t.allocator.free(out_redir);
+    const out_redir_alias = try std.fmt.allocPrint(t.allocator, "{s}/./out.parquet", .{dir});
+    defer t.allocator.free(out_redir_alias);
+    const other_file = try std.fs.path.join(t.allocator, &.{ dir, "other.json" });
+    defer t.allocator.free(other_file);
+    const out_fd = try local_fs.createFile(out_redir);
+    defer local_fs.close(out_fd);
+    try local_fs.writeAll(out_fd, "PAR1");
+    const other_fd = try local_fs.createFile(other_file);
+    try local_fs.writeAll(other_fd, "{}");
+    local_fs.close(other_fd);
+
+    try t.expectError(error.BadArgs, (ProfileOut{ .trace_path = out_redir_alias }).checkCollisions(null, &.{}, out_fd));
+    try t.expectEqual(@as(u8, 2), queryExitCode(error.BadArgs, false));
+    try t.expectError(error.BadArgs, (ProfileOut{ .trace_path = out_redir_alias }).checkCollisions("-", &.{}, out_fd));
+    try t.expectError(error.BadArgs, (ProfileOut{ .trace_path = out_redir_alias }).checkCollisions(out_absent, &.{}, out_fd));
+    try (ProfileOut{ .trace_path = safe_trace }).checkCollisions(null, &.{}, out_fd);
+    try (ProfileOut{ .trace_path = other_file }).checkCollisions(null, &.{}, out_fd);
+
+    const kept = try local_fs.readFile(t.allocator, out_redir);
+    defer t.allocator.free(kept);
+    try t.expectEqualStrings("PAR1", kept);
+    var it = tmp.dir.iterate();
+    while (try it.next(t.io)) |entry| {
+        try t.expect(!std.mem.endsWith(u8, entry.name, ".zpq-tmp"));
     }
 }
 

@@ -2057,3 +2057,114 @@ test "first_tile waits for delayed pruned prefix, probes one tile, and releases 
         try std.testing.expectEqual(@as(u32, 0), bench.disk.too_soon.load(.monotonic));
     }
 }
+
+test "profile: retry records max failed ledger peak, logical prune once, and profile-only enables clocks" {
+    const profile = @import("../profile.zig");
+    const profile_summary = @import("../profile_summary.zig");
+    if (!profile.enabled) return error.SkipZigTest;
+    const t = std.testing;
+
+    const profiled_sources = [_]c.Source{
+        .{ .name = "a", .schema = schema, .versions = &.{"1"}, .replayable = true, .facts = .{ .rows = 12, .segments = 4 } },
+    };
+    const profiled_bound: c.Bound = .{ .sources = &profiled_sources, .relations = &.{}, .evaluator = evaluator, .root = .of(0) };
+
+    // 1. Larger failed attempt peak followed by smaller succeeding attempt.
+    {
+        const RetrySink = struct {
+            begins: usize = 0,
+            alloc: ?std.mem.Allocator = null,
+            held: []u8 = &.{},
+            second_peak: usize = 0,
+            failed_peak_seen: usize = 0,
+
+            fn begin(ctx: *anyopaque, lease: c.Lease) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                self.begins += 1;
+                self.alloc = lease.allocator;
+                const size: usize = if (self.begins == 1) 128 * 1024 else 1024;
+                self.held = try lease.allocator.alloc(u8, size);
+                @memset(self.held, 1);
+            }
+            fn write(_: *anyopaque, _: c.Offer) anyerror!void {}
+            fn commit(ctx: *anyopaque) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                defer if (self.alloc) |a| {
+                    if (self.held.len > 0) a.free(self.held);
+                    self.held = &.{};
+                };
+                if (self.begins == 1) {
+                    self.failed_peak_seen = self.held.len;
+                    return error.ExceededMemoryBudget;
+                }
+                self.second_peak = self.held.len;
+            }
+            fn abort(ctx: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (self.alloc) |a| {
+                    if (self.held.len > 0) a.free(self.held);
+                    self.held = &.{};
+                }
+            }
+            fn sink(self: *@This()) c.Sink {
+                return .{ .ctx = self, .mode = .staged, .begin = begin, .write = write, .commit = commit, .abort = abort };
+            }
+        };
+
+        const edges = [_]c.Edge{.{ .reason = .capacity, .target = 1, .same_rows = true }};
+        var a0 = attemptOf(in_order, 2, &edges);
+        a0.budget = .{ .peak = 1 << 20 };
+        var a1 = attemptOf(in_order, 1, &.{});
+        a1.budget = .{ .peak = 1 << 20 };
+        const attempts = [_]c.Attempt{ a0, a1 };
+        const plan: c.Plan = .{ .bound = &profiled_bound, .attempts = &attempts };
+
+        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "q" });
+        defer p.destroy();
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+        defer bench.out.rows.deinit(t.allocator);
+        Bench.current = &bench;
+        var s: RetrySink = .{};
+        var run_state: c.Run = .{ .plan = &plan, .timed = false };
+        try drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &bench.disk, .start = Bench.start, .profiler = p }, &run_state, s.sink());
+        p.finish();
+
+        try t.expectEqual(@as(usize, 2), s.begins);
+        try t.expectEqual(@as(usize, 1), run_state.attempt);
+        try t.expect(p.ledger_peak >= s.failed_peak_seen);
+        try t.expect(p.ledger_peak > run_state.peak);
+        try t.expectEqual(@as(u64, 1 << 20), p.ledger_limit);
+        try t.expectEqual(@as(u64, 4), p.logical_prune.?.row_groups);
+        const sum = try profile_summary.compute(t.allocator, p);
+        try t.expectEqual(run_state.summary.decode_ns, sum.reconcile.decode_ns);
+        try t.expectEqual(run_state.summary.filter_ns, sum.reconcile.eval_ns);
+        try t.expectEqual(run_state.summary.fold_ns, sum.reconcile.agg_ns);
+    }
+
+    // 2. Profile-only run turns on `Run.timed` and records properly nested spans.
+    {
+        const attempts = [_]c.Attempt{attemptOf(in_order, 2, &.{})};
+        const plan: c.Plan = .{ .bound = &profiled_bound, .attempts = &attempts };
+        const p = try profile.Profiler.create(t.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "q" });
+        defer p.destroy();
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} } };
+        defer bench.out.rows.deinit(t.allocator);
+        Bench.current = &bench;
+        var run_state: c.Run = .{ .plan = &plan, .timed = false };
+        const q_span = profile.Span.begin(profile.threadOf(p, .main));
+        try drive.run(.{ .allocator = t.allocator, .open = Disk.open, .transport = &bench.disk, .start = Bench.start, .profiler = p }, &run_state, bench.out.sink());
+        q_span.end(.query, profile.args(.{}));
+        p.finish();
+
+        try t.expect(run_state.timed);
+        try t.expectEqual(@as(u64, 4), p.logical_prune.?.row_groups);
+        const s = try profile_summary.compute(t.allocator, p);
+        try t.expect(s.events > 0);
+        try t.expect(s.workers > 0);
+        var share_sum: u64 = s.idle_ns;
+        for (s.phases) |ph| share_sum += ph.share_ns;
+        // Per-phase `share_ns` values are rounded independently, so their sum may differ from `total_ns` by a few ns.
+        const diff = @max(s.total_ns, share_sum) - @min(s.total_ns, share_sum);
+        try t.expect(diff <= profile.Phase.count);
+    }
+}

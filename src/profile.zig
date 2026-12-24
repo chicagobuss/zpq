@@ -77,6 +77,7 @@ pub const Kind = enum(u8) {
     http_get,
     http_put,
     scan,
+    phase_wait,
     scan_worker,
     worker_release,
     row_group,
@@ -153,7 +154,7 @@ pub const Kind = enum(u8) {
             .msd_fold,
             .msd_output,
             => .merge,
-            .footer_batch, .fetch, .scan, .reencode, .upload_wait, .encode_job => .wait,
+            .footer_batch, .fetch, .scan, .phase_wait, .reencode, .upload_wait, .encode_job => .wait,
             .local_read, .local_backend, .io_choice, .zstd_plan => .wait,
         };
     }
@@ -198,7 +199,7 @@ pub const Kind = enum(u8) {
             .fetch => &.{ "jobs", "bytes" },
             .http_get => &.{ "range_start", "range_end", "bytes", "flags", "timing", "body_ns" },
             .http_put => &.{ "part", "unused", "bytes", "flags", "timing", "body_ns" },
-            .scan => &.{"workers"},
+            .scan, .phase_wait => &.{"workers"},
             .worker_release => &.{"worker"},
             .scan_worker => &.{ "worker", "items", "user_ns", "sys_ns", "minor_faults", "major_faults" },
             .row_group => &.{ "file", "rg", "decision", "rows", "reason", "columns" },
@@ -457,7 +458,23 @@ const CountingWriter = struct {
 };
 
 /// Run metadata written into the trace and the summary.
+pub const EngineClocks = struct {
+    decode_ns: u64 = 0,
+    filter_ns: u64 = 0,
+    fold_ns: u64 = 0,
+    encode_ns: u64 = 0,
+    sink_ns: u64 = 0,
+};
+
+pub const LogicalPrune = struct {
+    row_groups: u64 = 0,
+    skipped: u64 = 0,
+    full_match: u64 = 0,
+    dict_pruned: u64 = 0,
+};
+
 pub const Meta = struct {
+    engine: ?[]const u8 = null,
     version: []const u8 = build_options.version,
     build_mode: []const u8 = @tagName(builtin.mode),
     target: []const u8 = @tagName(builtin.target.cpu.arch) ++ "-" ++ @tagName(builtin.target.os.tag) ++ "-" ++ @tagName(builtin.target.abi),
@@ -474,6 +491,10 @@ pub const Meta = struct {
     s3_preconnect_ns: ?u64 = null,
     /// How many of those connections were parked.
     s3_preconnect_opened: u64 = 0,
+
+    pub fn isSpine(self: Meta) bool {
+        return if (self.engine) |e| std.mem.eql(u8, e, "spine") else false;
+    }
 
     pub fn discover(env: ?std.process.Environ) Meta {
         const mb: ?usize = if (env) |e|
@@ -626,6 +647,13 @@ pub const Profiler = struct {
     /// The most a query's memory ledger held at once, and its limit (`--max-memory`): zero when no ledger ran.
     ledger_peak: u64 = 0,
     ledger_limit: u64 = 0,
+    /// Answering-attempt logical row-group pruning totals (set by `src/spine`).
+    logical_prune: ?LogicalPrune = null,
+    /// Answering-attempt summary clocks (set by `src/spine/drive.zig`).
+    engine_clocks: ?EngineClocks = null,
+    /// Sink encode/write clocks from the answering run (set by `ParquetSink.commitFn` / CLI output helpers).
+    sink_encode_ns: u64 = 0,
+    sink_write_ns: u64 = 0,
     sampler: ?std.Thread = null,
     /// Nonzero once `finish` runs; the sampler sleeps on it as a futex so finishing never waits out a period.
     stop: std.atomic.Value(u32) = .init(0),
@@ -716,6 +744,19 @@ pub const Profiler = struct {
     pub fn noteLedger(self: *Profiler, held: u64, limit: u64) void {
         self.ledger_peak = @max(self.ledger_peak, held);
         self.ledger_limit = @max(self.ledger_limit, limit);
+    }
+
+    pub fn notePrune(self: *Profiler, prune: LogicalPrune) void {
+        self.logical_prune = prune;
+    }
+
+    pub fn noteEngineClocks(self: *Profiler, clocks: EngineClocks) void {
+        self.engine_clocks = clocks;
+    }
+
+    pub fn noteSinkClocks(self: *Profiler, encode_ns: u64, sink_ns: u64) void {
+        self.sink_encode_ns = encode_ns;
+        self.sink_write_ns = sink_ns;
     }
 
     pub fn setFiles(self: *Profiler, names: []const []const u8) void {
@@ -900,6 +941,20 @@ pub const Profiler = struct {
     }
 
     fn writeArgs(self: *const Profiler, w: *std.Io.Writer, ev: Event) !void {
+        if (self.meta.isSpine()) switch (ev.kind) {
+            .decode, .filter, .aggregate => return,
+            .plan => {
+                try w.print("\"attempts\":{d},\"workers\":{d}", .{ ev.args[0], ev.args[1] });
+                if (ev.args[3] != 0) try w.print(",\"row_groups\":{d}", .{ev.args[2]});
+                return;
+            },
+            .encode => {
+                try w.print("\"columns\":{d}", .{ev.args[0]});
+                if (ev.args[2] != 0) try w.print(",\"rows\":{d}", .{ev.args[1]});
+                return;
+            },
+            else => {},
+        };
         const names = ev.kind.argNames();
         var first = true;
         for (names, 0..) |name, i| {
@@ -947,7 +1002,13 @@ pub const Profiler = struct {
     /// The run metadata as a JSON object, the query cut to at most `max_query` bytes on a character boundary.
     pub fn writeMetaJson(self: *const Profiler, w: *std.Io.Writer, max_query: usize) !void {
         const m = self.meta;
-        try w.writeAll("{\"zpq_version\":");
+        try w.writeByte('{');
+        if (m.engine) |eng| {
+            try w.writeAll("\"engine\":");
+            try writeJsonString(w, eng);
+            try w.writeByte(',');
+        }
+        try w.writeAll("\"zpq_version\":");
         try writeJsonString(w, m.version);
         try w.print(",\"build_mode\":\"{s}\",\"target\":\"{s}\",\"cpu_count\":{d},\"parallelism\":{d}," ++
             "\"memory_bytes\":{d},\"on_lambda\":{},\"lambda_memory_mb\":", .{
@@ -956,9 +1017,11 @@ pub const Profiler = struct {
         if (m.lambda_memory_mb) |mb| try w.print("{d}", .{mb}) else try w.writeAll("null");
         try w.print(",\"start_unix_s\":{d},\"query\":", .{self.epoch_real_s});
         try writeRedactedJsonString(w, m.query, max_query);
-        try w.writeAll(",\"s3_preconnect_ns\":");
-        if (m.s3_preconnect_ns) |ns| try w.print("{d}", .{ns}) else try w.writeAll("null");
-        try w.print(",\"s3_preconnect_opened\":{d}", .{m.s3_preconnect_opened});
+        if (!m.isSpine() or m.s3_preconnect_ns != null) {
+            try w.writeAll(",\"s3_preconnect_ns\":");
+            if (m.s3_preconnect_ns) |ns| try w.print("{d}", .{ns}) else try w.writeAll("null");
+            try w.print(",\"s3_preconnect_opened\":{d}", .{m.s3_preconnect_opened});
+        }
         try w.writeByte('}');
     }
 };
@@ -1288,4 +1351,60 @@ test "a capped trace stops near its cap, stays valid JSON and counts what it lef
             try testing.expect(st.bytes < cap + 1024);
         }
     }
+}
+
+test "spine writeArgs omits unmeasured args and names plan attempts" {
+    if (!enabled) return error.SkipZigTest;
+    const p = try Profiler.create(testing.allocator, .{ .sample_interval_ns = 0 }, .{ .engine = "spine", .query = "q" });
+    defer p.destroy();
+    const t = p.thread(.main).?;
+    const t0 = p.epoch_ns;
+    record(t, .plan, t0, t0 + 1, args(.{ 2, 4, 0, 0 }));
+    record(t, .plan, t0 + 1, t0 + 2, args(.{ 1, 2, 5, 1 }));
+    record(t, .decode, t0 + 2, t0 + 3, args(.{}));
+    record(t, .filter, t0 + 3, t0 + 4, args(.{}));
+    record(t, .aggregate, t0 + 4, t0 + 5, args(.{}));
+    record(t, .encode, t0 + 5, t0 + 6, args(.{ 1, 0, 0 }));
+    record(t, .encode, t0 + 6, t0 + 7, args(.{ 3, 12, 1 }));
+    p.finish();
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try p.writeTrace(testing.allocator, &aw.writer);
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, aw.written(), .{});
+    defer parsed.deinit();
+    const evs = parsed.value.object.get("traceEvents").?.array.items;
+    var seen_plan: usize = 0;
+    var seen_encode: usize = 0;
+    for (evs) |item| {
+        const obj = item.object;
+        if (!std.mem.eql(u8, obj.get("ph").?.string, "X")) continue;
+        const name = obj.get("name").?.string;
+        const ev_args = obj.get("args").?.object;
+        if (std.mem.eql(u8, name, "decode") or std.mem.eql(u8, name, "filter") or std.mem.eql(u8, name, "aggregate")) {
+            try testing.expectEqual(@as(usize, 0), ev_args.count());
+        } else if (std.mem.eql(u8, name, "plan")) {
+            try testing.expect(ev_args.get("work_items") == null);
+            try testing.expect(ev_args.get("attempts") != null);
+            if (seen_plan == 0) {
+                try testing.expectEqual(@as(i64, 2), ev_args.get("attempts").?.integer);
+                try testing.expect(ev_args.get("row_groups") == null);
+            } else {
+                try testing.expectEqual(@as(i64, 1), ev_args.get("attempts").?.integer);
+                try testing.expectEqual(@as(i64, 5), ev_args.get("row_groups").?.integer);
+            }
+            seen_plan += 1;
+        } else if (std.mem.eql(u8, name, "encode")) {
+            if (seen_encode == 0) {
+                try testing.expectEqual(@as(i64, 1), ev_args.get("columns").?.integer);
+                try testing.expect(ev_args.get("rows") == null);
+            } else {
+                try testing.expectEqual(@as(i64, 3), ev_args.get("columns").?.integer);
+                try testing.expectEqual(@as(i64, 12), ev_args.get("rows").?.integer);
+            }
+            seen_encode += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), seen_plan);
+    try testing.expectEqual(@as(usize, 2), seen_encode);
 }

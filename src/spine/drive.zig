@@ -19,20 +19,8 @@ const ledger = @import("../core/ledger.zig");
 const memory = @import("../core/memory.zig");
 const blocking = @import("../core/blocking.zig");
 const stored = @import("stored.zig");
-
-fn monoNs() i64 {
-    if (builtin.os.tag == .windows) {
-        const ntdll = std.os.windows.ntdll;
-        var counter: i64 = undefined;
-        var frequency: i64 = undefined;
-        if (!ntdll.RtlQueryPerformanceCounter(&counter).toBool()) return 0;
-        if (!ntdll.RtlQueryPerformanceFrequency(&frequency).toBool()) return 0;
-        return @intCast(@divTrunc(@as(i128, counter) * std.time.ns_per_s, frequency));
-    }
-    var ts: std.posix.timespec = .{ .sec = 0, .nsec = 0 };
-    _ = std.posix.system.clock_gettime(std.Io.Threaded.clockToPosix(.awake), &ts);
-    return @as(i64, @intCast(ts.sec)) * std.time.ns_per_s + @as(i64, @intCast(ts.nsec));
-}
+const clock = @import("../clock.zig");
+const profile = @import("../profile.zig");
 
 /// What the driver is given: where memory comes from, how to open a source, and how to start a step.
 pub const Host = struct {
@@ -44,6 +32,8 @@ pub const Host = struct {
     open: c.Open,
     transport: ?*anyopaque = null,
     start: c.Start,
+    /// Optional profiler borrowed for the duration of the run.
+    profiler: ?*profile.Profiler = null,
 };
 
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
@@ -54,10 +44,33 @@ pub const Host = struct {
 /// An attempt that runs out of memory isn't helped along: whether that is enough would depend on how its workers happen
 /// to run. What each plan ends with is, which needs the same every time.
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
+    if (profile.enabled and host.profiler != null) r.timed = true;
     r.attempt = whereToBegin(r.plan, sink);
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
-        if (attempt(host, r, spec, sink)) |_| {
+        const res = attempt(host, r, spec, sink);
+        if (profile.enabled) if (host.profiler) |p| {
+            const limit: u64 = if (spec.budget.peak == std.math.maxInt(usize)) 0 else spec.budget.peak;
+            p.noteLedger(r.peak, limit);
+        };
+        if (res) |_| {
+            if (profile.enabled) if (host.profiler) |p| {
+                p.noteEngineClocks(.{
+                    .decode_ns = r.summary.decode_ns,
+                    .filter_ns = r.summary.filter_ns,
+                    .fold_ns = r.summary.fold_ns,
+                    .encode_ns = r.summary.encode_ns,
+                    .sink_ns = r.summary.sink_ns,
+                });
+                if (r.summary.row_groups_in > 0) {
+                    p.notePrune(.{
+                        .row_groups = r.summary.row_groups_in,
+                        .skipped = r.summary.row_groups_pruned,
+                        .full_match = r.summary.row_groups_full_match,
+                        .dict_pruned = r.summary.dict_pruned,
+                    });
+                }
+            };
             return;
         } else |err| {
             if (sink.mode == .staged) r.written = 0;
@@ -267,7 +280,10 @@ const RunningAttempt = struct {
             if (spec.arms.len == 1 and all) a.through = a.groupsOf(spec.arms[0].read, .all);
             try a.drain(keeper, spec.into);
             if (own) |it| while (try it.nextFrame(it.step.ctx)) |frame| try phase.publish(.{ .frame = frame });
-            switch (try keeper.seal(keeper.ctx)) {
+            const seal_span = profile.Span.begin(profile.threadOf(a.host.profiler, .main));
+            const outcome = keeper.seal(keeper.ctx);
+            seal_span.end(.finalize, profile.args(.{}));
+            switch (try outcome) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
                 .sealed => |product| if (last) return error.AnswerNotHandedOut else {
                     a.products[spec.into.index()] = product;
@@ -347,6 +363,7 @@ const RunningAttempt = struct {
             .places = places,
             .busy = .init(workers.len),
             .timed = a.query.timed,
+            .profiler = a.host.profiler,
             .attempt = a.spec,
             .arm_steps = spec.steps,
             .into = into,
@@ -363,7 +380,9 @@ const RunningAttempt = struct {
             a.through = a.groupsOf(spec.read, .{ .before = .{ .segment = at, .of = reader } });
         };
         // Threads take the tasks in order, so if only some can start, they are workers. If none can, this one works.
+        const scan_span = profile.Span.begin(profile.threadOf(a.host.profiler, .main));
         if (tasks.len == 1 or !spawn.runTree(Task, tasks, .{}, Task.run)) workers[0].run();
+        scan_span.end(.scan, profile.args(.{workers.len}));
 
         if (a.query.timed) for (workers) |w| {
             a.query.summary.decode_ns += w.decode_ns;
@@ -429,12 +448,14 @@ const RunningAttempt = struct {
     /// Every segment is in: each worker finishes its share of what the keeper holds, all at once. `again` asks for
     /// another round, which starts when every worker has ended this one.
     fn drain(a: *RunningAttempt, keeper: c.RunningStep, into: c.StepId) !void {
-        const began = if (a.query.timed) monoNs() else 0;
+        const began = if (a.query.timed) clock.monoNs() else 0;
         const shares = try a.arena.alloc(Share, a.workers);
-        for (shares, 0..) |*share, n| share.* = .{ .worker = keeper.worker(keeper.ctx, n) };
+        for (shares, 0..) |*share, n| share.* = .{ .worker = keeper.worker(keeper.ctx, n), .profiler = a.host.profiler };
         var again = true;
         while (again) {
+            const wait_span = if (shares.len > 1) profile.Span.begin(profile.threadOf(a.host.profiler, .main)) else profile.Span{ .t = null, .start = 0 };
             spawn.eachTask(Share, shares, .{}, Share.run);
+            if (shares.len > 1) wait_span.end(.phase_wait, profile.args(.{shares.len}));
             again = false;
             for (shares) |share| switch (try share.drained) {
                 .done => {},
@@ -443,7 +464,7 @@ const RunningAttempt = struct {
             };
         }
         if (a.query.timed) switch (a.spec.steps[into.index()].op) {
-            .group, .regroup => a.query.summary.addNs(.fold, @intCast(monoNs() - began)),
+            .group, .regroup => a.query.summary.addNs(.fold, @intCast(@max(0, clock.monoNs() - began))),
             else => {},
         };
     }
@@ -790,6 +811,7 @@ const RunningArm = struct {
     /// The same, for all to see.
     stopped: std.atomic.Value(bool) = .init(false),
     timed: bool = false,
+    profiler: ?*profile.Profiler = null,
     attempt: *const c.Attempt,
     arm_steps: []const c.StepId,
     into: c.StepId,
@@ -913,20 +935,46 @@ const Worker = struct {
     decode_ns: u64 = 0,
     filter_ns: u64 = 0,
     fold_ns: u64 = 0,
+    /// Calling OS thread's profile buffer, acquired once at `run` entry.
+    prof: ?*profile.Thread = null,
+    segments: u64 = 0,
+
+    fn addDecode(w: *Worker, began: i64) void {
+        if (!w.arm.timed) return;
+        const ended = clock.monoNs();
+        w.decode_ns += @intCast(@max(0, ended - began));
+        profile.record(w.prof, .decode, began, ended, profile.args(.{}));
+    }
 
     fn addClock(w: *Worker, i: usize, began: i64) void {
         if (!w.arm.timed) return;
         const kind = w.arm.clockKind(i) orelse return;
-        const ns: u64 = @intCast(monoNs() - began);
+        const ended = clock.monoNs();
+        const ns: u64 = @intCast(@max(0, ended - began));
         switch (kind) {
-            .filter => w.filter_ns += ns,
-            .fold => w.fold_ns += ns,
+            .filter => {
+                w.filter_ns += ns;
+                profile.record(w.prof, .filter, began, ended, profile.args(.{}));
+            },
+            .fold => {
+                w.fold_ns += ns;
+                profile.record(w.prof, .aggregate, began, ended, profile.args(.{}));
+            },
             else => {},
         }
     }
 
     fn run(w: *Worker) void {
         const arm = w.arm;
+        w.prof = profile.threadOf(arm.profiler, .scan);
+        const w_began = if (profile.enabled and w.prof != null) clock.monoNs() else 0;
+        const usage0 = if (profile.enabled and w.prof != null) profile.usage(.thread) else profile.Usage{};
+        defer if (profile.enabled and w.prof != null) {
+            const du = profile.usage(.thread).sub(usage0);
+            profile.record(w.prof, .scan_worker, w_began, clock.monoNs(), profile.args(.{
+                w.n, w.segments, du.user_ns, du.sys_ns, du.minor_faults, du.major_faults,
+            }));
+        };
         var going = true;
         while (going) {
             going = w.work() catch |err| failed: {
@@ -956,23 +1004,24 @@ const Worker = struct {
         const arm = w.arm;
         const segment = arm.take(w) orelse return false;
         w.at = segment;
-        const opened = if (arm.timed) monoNs() else 0;
+        const opened = if (arm.timed) clock.monoNs() else 0;
         if (!try arm.reader.segment(w.n, segment)) {
-            if (arm.timed) w.decode_ns += @intCast(monoNs() - opened);
+            w.addDecode(opened);
             _ = arm.count.fetchMin(segment, .monotonic);
             return false;
         }
-        if (arm.timed) w.decode_ns += @intCast(monoNs() - opened);
+        w.addDecode(opened);
+        w.segments += 1;
         const n = arm.phase.before + segment;
         var stop = false;
         var probed_first = false;
         while (true) {
-            const began = if (arm.timed) monoNs() else 0;
+            const began = if (arm.timed) clock.monoNs() else 0;
             const came = try arm.reader.nextTile(w.n, .{ .stop = stop }) orelse {
-                if (arm.timed) w.decode_ns += @intCast(monoNs() - began);
+                w.addDecode(began);
                 break;
             };
-            if (arm.timed) w.decode_ns += @intCast(monoNs() - began);
+            w.addDecode(began);
             switch (came) {
                 .offer => |offer| try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer),
                 .passed => {},
@@ -986,7 +1035,7 @@ const Worker = struct {
         if (stop) return false;
         const rest: ?c.Rest = if (arm.reader.vtable.rest) |rest| rest(arm.reader.ctx, segment) else null;
         for (w.states, 0..) |state, i| {
-            const began = if (arm.timed) monoNs() else 0;
+            const began = if (arm.timed) clock.monoNs() else 0;
             const reply = try state.endSegment(state.ctx, n, rest);
             w.addClock(i, began);
             try w.follow(i, reply);
@@ -1028,7 +1077,7 @@ const Worker = struct {
         }
         if (i == w.states.len) return w.arm.phase.publish(offer);
         const state = w.states[i];
-        const began = if (w.arm.timed) monoNs() else 0;
+        const began = if (w.arm.timed) clock.monoNs() else 0;
         const reply = try switch (offer) {
             .tile => |tile| state.tile(state.ctx, tile),
             .frame => |frame| state.frame(state.ctx, frame),
@@ -1050,7 +1099,7 @@ const Worker = struct {
                 .more => if (w.hasEnough()) return,
                 .not_proven => |reason| return setback(reason),
             }
-            const began = if (w.arm.timed) monoNs() else 0;
+            const began = if (w.arm.timed) clock.monoNs() else 0;
             reply = try w.states[i].more(w.states[i].ctx);
             w.addClock(i, began);
         }
@@ -1076,10 +1125,13 @@ const Task = union(enum) {
 
 const Share = struct {
     worker: c.StepWorker,
+    profiler: ?*profile.Profiler = null,
     drained: anyerror!c.Drained = .done,
 
     fn run(share: *Share) void {
+        const span = profile.Span.begin(profile.threadOf(share.profiler, .scan));
         share.drained = share.worker.drain(share.worker.ctx);
+        span.end(.merge, profile.args(.{}));
     }
 };
 

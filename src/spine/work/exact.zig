@@ -69,7 +69,10 @@ pub const Sum = struct {
         const low, const too_much = both(s.low, lost);
         // Where something wasn't a finite number, it has left a NaN here.
         if (too_much != 0) return false;
-        s.high, s.low = if (low == 0) .{ high, 0 } else both(high, low);
+        const sum, const rest = if (low == 0) .{ high, 0 } else both(high, low);
+        // The two can still round to more than there is, and what comes next may take that back. A `Wide` has room for it.
+        if (!std.math.isFinite(sum)) return false;
+        s.high, s.low = .{ sum, rest };
         return true;
     }
 
@@ -242,6 +245,43 @@ test "a sum is exact and rounded once" {
     try t.expect(std.math.isNegativeZero(try sumOf(&.{ -0.0, -0.0 })));
     for ([_][]const f64{ &.{ -0.0, 0.0 }, &.{ 1, -1 }, &.{ -0.0, 1e300, 1, -1, -1e300 } }) |zero|
         try t.expect(std.math.isPositiveZero(try sumOf(zero)));
+}
+
+test "a sum may be too large for a moment" {
+    const t = std.testing;
+    const max = std.math.floatMax(f64);
+    const four = [_]f64{ max, 0x1p968, 0x1.8p969, -max };
+    try t.expectEqual(0x1p970, try sumOf(&four));
+    try t.expectEqual(-0x1p970, try sumOf(&.{ -max, -0x1p968, -0x1.8p969, max }));
+    // Values around the step between the largest two, in any order. A `Wide` alone never rounds before the end.
+    var random = std.Random.DefaultPrng.init(970);
+    const r = random.random();
+    for (0..20_000) |round| {
+        var wide: Wide = .{};
+        var one: Sum = .{};
+        defer one.deinit(t.allocator);
+        var many: Sum = .{};
+        defer many.deinit(t.allocator);
+        var values: [40]f64 = undefined;
+        const n = r.intRangeAtMost(usize, 1, values.len);
+        for (values[0..n]) |*x| {
+            const size = std.math.ldexp(1 + r.float(f64), r.intRangeAtMost(i32, 965, 973));
+            x.* = switch (r.uintLessThan(u8, 6)) {
+                0 => max,
+                1 => -max,
+                2 => size,
+                3 => -size,
+                4 => std.math.ldexp(@as(f64, 1), r.intRangeAtMost(i32, 966, 971)),
+                else => four[r.uintLessThan(usize, 3)],
+            };
+            wide.add(x.*);
+            try one.add(t.allocator, x.*);
+        }
+        try many.addAll(t.allocator, values[0..n]);
+        errdefer std.debug.print("round {d}: {any}\n", .{ round, values[0..n] });
+        try t.expectEqual(wide.value(), one.value().?);
+        try t.expectEqual(wide.value(), many.value().?);
+    }
 }
 
 test "a sum doesn't depend on the order, nor on which parts were added up apart" {

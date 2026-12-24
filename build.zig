@@ -509,6 +509,7 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 // x86_64 measured (unstripped / stripped):
 //   cli:        6.96 unstripped / 3.49 stripped GiB -> 8.4 / 4.2 GiB
 //               4.72 GiB stripped, ReleaseSafe, with both query engines -> 5.7 GiB
+//               8.42 GiB unstripped, ReleaseFast, with both query engines -> 8.9 GiB (1.06x, so that it still runs under 9 GiB)
 //   check:      6.08 unstripped / 3.63 stripped GiB -> 7.3 / 4.4 GiB
 //   lambda:     6.18 unstripped / 3.42 stripped GiB -> 7.5 / 4.2 GiB
 //               4.42 GiB stripped, ReleaseSafe, with both query engines -> 5.3 GiB
@@ -526,7 +527,7 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //   core_tests: 12.94 GiB cold, ReleaseFast, with both query engines -> 15.5 GiB stripped, and no less unstripped
 //               10.19 GiB cold, Debug, with both query engines -> 12.3 GiB
 //   Debug bin:  6.28 GiB cold (`test-bin` largest LLVM Debug step) -> 7.6 GiB
-const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.4, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 }, .debug_aarch64 = 7.6 };
+const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 }, .debug_aarch64 = 7.6 };
 const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
 const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 10.4 }, .stripped = .{ .x86_64 = 5.3, .aarch64 = 8.5 }, .debug_aarch64 = 7.6 };
 const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.6, .aarch64 = 8.3 }, .debug_aarch64 = 7.6 };

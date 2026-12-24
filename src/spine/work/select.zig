@@ -7,6 +7,8 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const passing = @import("../passing.zig").passing;
+const stage = @import("../stage.zig");
+const Scratch = @import("../../core/scratch.zig").Scratch;
 
 fn kept(keep: []const u64, n: usize) u64 {
     if (keep.len == 0) return n;
@@ -18,22 +20,15 @@ fn kept(keep: []const u64, n: usize) u64 {
     }
     return total;
 }
-const stage = @import("../stage.zig");
-const Scratch = @import("../../core/scratch.zig").Scratch;
 
 pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize, evaluator: c.Evaluator) !c.RunningStep {
     const a = lease.allocator;
+    const all = try a.alloc(Select.Worker, workers);
+    errdefer a.free(all);
+    const counted = try a.alloc(c.Seen, workers);
+    errdefer a.free(counted);
     const s = try a.create(Select);
-    errdefer a.destroy(s);
-    s.* = .{
-        .plan = step.op.rows,
-        .evaluator = evaluator,
-        .lease = lease,
-        .workers = try a.alloc(Select.Worker, workers),
-        .counted = try a.alloc(c.Seen, workers),
-    };
-    errdefer a.free(s.workers);
-    errdefer a.free(s.counted);
+    s.* = .{ .plan = step.op.rows, .evaluator = evaluator, .lease = lease, .workers = all, .counted = counted };
     @memset(s.counted, .{});
     for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n, .scratch = .of(a, lease.bytes, workers) };
     return stage.running(Select, s);
@@ -205,6 +200,17 @@ test "select: rows before one that fails go out, and the error comes only when m
     const w = running.worker(running.ctx, 0);
     try t.expectError(error.OutOfMemory, w.tile(w.ctx, .{ .columns = &.{}, .len = 10 }));
     try t.expectEqual(1, fails.calls);
+}
+
+test "select: a step that gets no memory to start gives back what it had" {
+    const Starts = struct {
+        fn once(a: std.mem.Allocator) !void {
+            const step: c.Step = .{ .relation = .of(0), .schema = &.{}, .inputs = &.{}, .op = .{ .rows = .{ .project = &.{} } } };
+            const running = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 3, .{ .ctx = undefined, .evaluate = undefined });
+            running.deinit(running.ctx);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Starts.once, .{});
 }
 
 test "select: the first row that fails says what the error is, whichever program was evaluated first" {

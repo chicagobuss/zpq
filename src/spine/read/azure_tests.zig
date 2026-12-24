@@ -612,8 +612,9 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, and que
                 if (C.isSet(offer.tile.keep, lane)) try out.rows.append(t.allocator, row);
             }
             if (out.failed or out.full.load(.monotonic)) return;
-            if (out.replace) try out.server.putBlob("ctr", "obj", out.next_bytes, null);
+            // First the memory: until it runs out, the other workers go on, and may be done before the object changes.
             out.full.store(true, .monotonic);
+            if (out.replace) try out.server.putBlob("ctr", "obj", out.next_bytes, null);
         }
         fn commit(_: *anyopaque) !void {}
         fn abort(ctx: *anyopaque) void {

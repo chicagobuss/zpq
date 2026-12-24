@@ -28,8 +28,10 @@ const Out = struct {
             if (c.isSet(offer.tile.keep, lane)) try out.rows.append(t.allocator, row);
         }
         if (out.failed or out.full.load(.monotonic)) return;
+        // First the memory: until it runs out, the other workers go on, and may be done before anything else happens.
+        if (out.ends) out.full.store(true, .monotonic);
         if (out.meanwhile) |happens| try happens(out.world);
-        if (out.ends) out.full.store(true, .monotonic) else out.meanwhile = null;
+        if (!out.ends) out.meanwhile = null;
     }
     fn commit(_: *anyopaque) !void {}
     fn abort(ctx: *anyopaque) void {

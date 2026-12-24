@@ -336,7 +336,9 @@ const Scatter = struct {
     }
 
     fn collect(s: *Scatter, concurrency: usize) !void {
-        const threads = try s.arena.alloc(std.Thread, @min(concurrency, s.parts.len));
+        // AWS stalled at about 90 open Invoke calls. The cause is still unknown.
+        // Queue the remaining shares without changing how we divide the input.
+        const threads = try s.arena.alloc(std.Thread, @min(concurrency, 64, s.parts.len));
         var started: usize = 0;
         {
             defer for (threads[0..started]) |thread| thread.join();

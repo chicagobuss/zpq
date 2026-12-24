@@ -1806,6 +1806,8 @@ const Replay = struct {
     server: fake.FakeServer = undefined,
     script: []const Action = &.{},
     seen: usize = 0,
+    concurrency: usize = 1,
+    peak: u32 = 0,
     failure: ?anyerror = null,
 
     fn deinit(r: *Replay) void {
@@ -1824,8 +1826,8 @@ const Replay = struct {
         try pool.init(a);
         defer pool.deinit();
         var client: zpq.io.invoke.Client = .{ .io = io, .env = .empty, .pool = &pool, .endpoints = &.{endpoint} };
-        const thread = try std.Thread.spawn(.{}, serve, .{r});
-        const result = coordinate(scratch, &client, req, .{ .concurrency = 1, .workers = workers });
+        const thread = try std.Thread.spawn(.{}, serve, .{ r, &pool });
+        const result = coordinate(scratch, &client, req, .{ .concurrency = r.concurrency, .workers = workers });
         r.server.stop();
         thread.join();
         if (r.failure) |err| return err;
@@ -1833,12 +1835,15 @@ const Replay = struct {
         return result;
     }
 
-    fn serve(r: *Replay) void {
+    fn serve(r: *Replay, pool: *zpq.io.invoke.Pool) void {
         while (true) {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             const scratch = arena.allocator();
             var req = r.server.acceptRequest(scratch) catch return;
+            // Count outstanding Invoke calls, including calls queued at the stand-in's socket.
+            if (r.concurrency > 1 and r.seen == 0) zpq.clock.sleepNs(100 * std.time.ns_per_ms);
+            r.peak = @max(r.peak, pool.slots.running.load(.acquire));
             const i = r.seen;
             r.seen += 1;
             const answer = r.reply(scratch, req.body, if (i < r.script.len) r.script[i] else .pass) catch |err| blk: {
@@ -2066,4 +2071,21 @@ test "fanout replay: highly compressible groups are limited by decoded memory" {
     try std.testing.expectError(error.ExceededMemoryBudget, coordinateAt(s, &client, req, .{ .workers = 2 }, 2 << 20));
     try req.object.put(s, "max_memory", .{ .integer = 2 << 20 });
     try std.testing.expectError(error.ExceededMemoryBudget, coordinate(s, &client, req, .{ .workers = 2 }));
+}
+
+test "fanout queues 200 shares behind at most 64 open calls" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var proxy: Replay = .{ .backend = fixture.client(), .concurrency = 256 };
+    defer proxy.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const req = try request(scratch, .{ .inputs = &.{full}, .aggregate = "count(*) AS n" });
+    const calls: [200]Replay.Action = @splat(.pass);
+    const result = try proxy.run(scratch, req, calls.len, &calls);
+    try std.testing.expect(proxy.peak > 1 and proxy.peak <= 64);
+    try std.testing.expectEqual(200, (try get(result, "worker_stats")).array.items.len);
+    try std.testing.expectEqual(1600, try numeric(try get(try get(result, "agg"), "n")));
 }

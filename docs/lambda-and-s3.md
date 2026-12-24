@@ -54,8 +54,10 @@ or up to 32 while each still reads 16 MiB, balanced by those bytes. For other na
 8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. A
 JSON join runs on 32.
 
-`--concurrency` (128) is how many workers run at once. It also bounds the choice, but not below 32: with
-`--concurrency 10` a large query still uses 32 workers, ten at a time. Where the account or the function has fewer free
+`--concurrency` (default 128) guides the choice of worker count and limits simultaneous calls. For SQL and aggregate
+fan-out without a JSON join, at most 64 calls run at once, even with a higher setting. Extra shares wait their turn. For example,
+`--workers 200` still gives 200 shares, and `--concurrency 10` on a large query still allows the coordinator
+to choose 32 workers, ten at a time. Where the account or the function has fewer free
 slots than that, Lambda refuses the calls past them (HTTP 429), and each is sent again when one of the query's own calls
 ends. With none of them running, a query refused three times in a row fails with Lambda's error.
 

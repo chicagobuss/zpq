@@ -177,11 +177,17 @@ pub const Some = struct {
         @memset(s.again, 0);
         for (0..plan.columns.len) |i| {
             const span = (g.chunk(plan, i, bytes.len) catch return null) orelse continue;
-            const there = !(testing and absent) and
-                (mapped == null or Coming.here(mapped.?, span.start, span.start + span.len));
+            const there = !(testing and absent) and (mapped == null or isHere(mapped.?, span));
             s.add(bytes[span.start..][0..span.len], g.segment.rows, places, before, there) catch return null;
         }
         return s;
+    }
+
+    /// Whether a chunk is in memory, by its two ends: to ask about all of it takes long if it is large.
+    fn isHere(mapped: Mapped, span: parquet.Span) bool {
+        const end = span.start + span.len;
+        const some = @min(span.len, 64 << 10);
+        return Coming.here(mapped, span.start, span.start + some) and Coming.here(mapped, end - some, end);
     }
 
     /// The same as `walk`, for the pages of the wanted rows.

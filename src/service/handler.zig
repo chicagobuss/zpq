@@ -633,11 +633,12 @@ fn runSpine(
                 .blooms = options.bloom_filters,
                 .fsync = options.fsync,
                 .staged = staged,
+                .max_result_bytes = result_cap.bytes,
             })
         else
             answers.aggregate(setting, capped.allocator(), flagsOf(req));
         return result_cap.admit(allocator, answer catch |err| {
-            if (capped.hit) return resultTooLarge(allocator, result_cap);
+            if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
             return explained(allocator, err, &diag);
         });

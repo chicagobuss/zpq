@@ -471,8 +471,9 @@ pub const FakeS3 = struct {
             h.final(&digest);
             const etag = try std.fmt.allocPrint(self.allocator, "{x}-{d}", .{ digest, u.parts.items.len });
             try self.putObject(key, etag, body.len);
-            self.removeUpload(id);
-            resp_body = try std.fmt.allocPrint(a, "<CompleteMultipartUploadResult><ETag>\"{s}\"</ETag></CompleteMultipartUploadResult>", .{etag});
+            _ = self.removeUpload(id);
+            const escaped_key = try xmlEscape(a, key);
+            resp_body = try std.fmt.allocPrint(a, "<CompleteMultipartUploadResult><Key>{s}</Key><ETag>\"{s}\"</ETag></CompleteMultipartUploadResult>", .{ escaped_key, etag });
             if (self.complete_keepalive_ms > 0) {
                 // As S3 does for a large object: 200 at once, then whitespace while it assembles, then the result.
                 const total = self.complete_keepalive_ms;
@@ -494,8 +495,12 @@ pub const FakeS3 = struct {
                 return true;
             }
         } else if (std.mem.eql(u8, method, "DELETE") and param(query, "uploadId") != null) {
-            self.removeUpload(param(query, "uploadId").?);
-            status = 204;
+            if (self.removeUpload(param(query, "uploadId").?)) {
+                status = 204;
+            } else {
+                status = 404;
+                resp_body = "<Error><Code>NoSuchUpload</Code></Error>";
+            }
         } else if (std.mem.eql(u8, method, "GET") and param(query, "uploads") != null) {
             const prefix = try percentDecode(a, param(query, "prefix") orelse "");
             var out: std.ArrayList(u8) = .empty;
@@ -665,12 +670,13 @@ pub const FakeS3 = struct {
         return null;
     }
 
-    fn removeUpload(self: *FakeS3, id: []const u8) void {
+    fn removeUpload(self: *FakeS3, id: []const u8) bool {
         for (self.uploads.items, 0..) |*u, i| if (std.mem.eql(u8, u.id, id)) {
             self.freeUpload(u);
             _ = self.uploads.orderedRemove(i);
-            return;
+            return true;
         };
+        return false;
     }
 
     /// Takes ownership of `etag`.

@@ -584,33 +584,67 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
 
-    // 1. S3 output_url: succeeds, matches bytes from today's engine, and leaves no object on failure.
+    // 1. S3 output_url: succeeds matching spine's local output, refuses InputOutputSame,
+    // preserves pre-existing object when max_result_bytes rejects before publish, and leaves no object on failure.
     {
         var r: Replaced = undefined;
         try r.start(a);
         defer r.deinit();
         const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
         try r.server.serveBytes("in.parquet", bytes);
+        try r.server.serveBytes("other.parquet", bytes);
         const env_spine = [_:null]?[*:0]const u8{"ZPQ_ENGINE=spine"} ++ r.env;
-        const env_today = [_:null]?[*:0]const u8{"ZPQ_ENGINE=today"} ++ r.env;
+
+        // Spine local reference for exact byte-length comparison.
+        const local_path = try std.fmt.allocPrint(a, "{s}/ref_spine.parquet", .{dir});
+        const req_local = try std.fmt.allocPrint(
+            a,
+            "{{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"{s}\",\"parallelism\":2}}",
+            .{local_path},
+        );
+        const resp_local = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, req_local, &r.pool, null);
+        try t.expectStringStartsWith(resp_local, "{\"ok\":true");
+        const local_bytes = try tmp.dir.readFileAlloc(t.io, "ref_spine.parquet", a, .unlimited);
 
         const req_spine = "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/out_spine.parquet\",\"parallelism\":2}";
-        const req_today = "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/out_today.parquet\",\"parallelism\":2}";
         const resp_spine = try service.handle(t.io, a, .{ .block = .{ .slice = &env_spine } }, req_spine, &r.pool, null);
-        const resp_today = try service.handle(t.io, a, .{ .block = .{ .slice = &env_today } }, req_today, &r.pool, null);
         try t.expectStringStartsWith(resp_spine, "{\"ok\":true,\"output\":\"s3://bkt/out_spine.parquet\"");
-        try t.expectStringStartsWith(resp_today, "{\"ok\":true,\"output\":\"s3://bkt/out_today.parquet\"");
         try t.expectEqual(@as(usize, 0), r.server.uploads.items.len);
-        // Verify the uploaded object exists and matches today's engine on size.
-        var spine_len: ?usize = null;
-        var today_len: ?usize = null;
-        for (r.server.objects.items) |obj| {
-            if (std.mem.eql(u8, obj.key, "out_spine.parquet")) spine_len = obj.len;
-            if (std.mem.eql(u8, obj.key, "out_today.parquet")) today_len = obj.len;
-        }
-        try t.expect(spine_len != null and today_len != null);
-        try t.expectEqual(today_len.?, spine_len.?);
+        const uploaded = r.server.object("out_spine.parquet") orelse return error.TestUnexpectedResult;
+        try t.expectEqual(local_bytes.len, uploaded.len);
+        var local_md5: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+        std.crypto.hash.Md5.hash(local_bytes, &local_md5, .{});
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{x}", .{local_md5}), uploaded.etag);
+
+        // max_result_bytes=1 must fail BEFORE replacing the pre-existing 4,999-byte `other.parquet`.
+        const too_large = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_spine } },
+            "{\"inputs\":[\"s3://bkt/in.parquet\"],\"filter\":\"id > 3\",\"output_url\":\"s3://bkt/other.parquet\",\"max_result_bytes\":1,\"parallelism\":2}",
+            &r.pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, too_large, "\"error\":\"result_too_large\"") != null);
+        try t.expectEqual(@as(usize, 0), r.server.uploads.items.len);
+        const kept = r.server.object("other.parquet") orelse return error.TestUnexpectedResult;
+        try t.expectEqual(bytes.len, kept.len);
+
+        // Input == output is refused before opening the upload.
+        const same = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_spine } },
+            "{\"inputs\":[\"s3://bkt/in.parquet\"],\"output_url\":\"s3://bkt/in.parquet\"}",
+            &r.pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, same, "\"reason\":\"InputOutputSame\"") != null);
+        try t.expectEqual(bytes.len, r.server.object("in.parquet").?.len);
 
         // Failure on PutObject returns an error response and leaves no object behind.
         r.server.lock();
@@ -628,16 +662,21 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
             null,
         );
         try t.expect(std.mem.indexOf(u8, failed, "\"error\":") != null);
-        for (r.server.objects.items) |obj| try t.expect(!std.mem.eql(u8, obj.key, "failed.parquet"));
+        try t.expect(r.server.object("failed.parquet") == null);
     }
 
-    // 2. Azure output_url with SAS: hides SAS in response, writes exact bytes, and leaves no blob on error.
+    // 2. Azure output_url with SAS: hides SAS in response, writes exact bytes, preserves pre-existing
+    // blob when max_result_bytes rejects before publish, refuses InputOutputSame, and leaves no blob on error.
     {
         var fake: zpq.io.fake_azure.FakeAzure = undefined;
         try fake.start(a);
         defer fake.deinit();
         const sas = "sv=2023-11-03&ss=b&srt=o&sp=rcw&se=2099-01-01T00:00:00Z&spr=https,http&sig=SVCSASMARKER";
         fake.expected_sas = sas;
+        const src_bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
+        try fake.putBlob("ctr", "in.parquet", src_bytes, null);
+        try fake.putBlob("ctr", "other.parquet", src_bytes, null);
+
         const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
         const env_az = [_:null]?[*:0]const u8{
             "ZPQ_ENGINE=spine",
@@ -650,15 +689,51 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
             t.io,
             a,
             .{ .block = .{ .slice = &env_az } },
-            "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"output_url\":\"https://testacct.blob.core.windows.net/ctr/out.parquet?" ++ sas ++ "\"}",
+            "{\"inputs\":[\"https://testacct.blob.core.windows.net/ctr/in.parquet?" ++ sas ++ "\"],\"filter\":\"id > 3\",\"output_url\":\"https://testacct.blob.core.windows.net/ctr/out.parquet?" ++ sas ++ "\",\"parallelism\":2}",
             &pool,
             null,
         );
         try t.expectStringStartsWith(resp, "{\"ok\":true,\"output\":\"https://testacct.blob.core.windows.net/ctr/out.parquet\"");
         try t.expect(std.mem.indexOf(u8, resp, "SVCSASMARKER") == null);
-        try t.expectEqual(@as(usize, 1), fake.blobs.items.len);
-        try t.expectEqualStrings("out.parquet", fake.blobs.items[0].name);
+        // Read back the uploaded blob to verify its decoded rows.
+        const readback = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"sql\":\"SELECT count(*) AS n FROM 'https://testacct.blob.core.windows.net/ctr/out.parquet?" ++ sas ++ "'\"}",
+            &pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, readback, "{\\\"n\\\":") != null);
 
+        // max_result_bytes=1 must reject BEFORE replacing pre-existing `other.parquet`.
+        const too_large = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"inputs\":[\"https://testacct.blob.core.windows.net/ctr/in.parquet?" ++ sas ++ "\"],\"filter\":\"id > 3\",\"output_url\":\"https://testacct.blob.core.windows.net/ctr/other.parquet?" ++ sas ++ "\",\"max_result_bytes\":1,\"parallelism\":2}",
+            &pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, too_large, "\"error\":\"result_too_large\"") != null);
+        var found_other: ?[]const u8 = null;
+        for (fake.blobs.items) |b| if (std.mem.eql(u8, b.name, "other.parquet")) {
+            found_other = b.data;
+        };
+        try t.expectEqualSlices(u8, src_bytes, found_other.?);
+
+        // Cross-scheme InputOutputSame (`az://ctr/in.parquet` vs `https://testacct.../ctr/in.parquet?...`).
+        const same = try service.handle(
+            t.io,
+            a,
+            .{ .block = .{ .slice = &env_az } },
+            "{\"inputs\":[\"https://testacct.blob.core.windows.net/ctr/in.parquet?" ++ sas ++ "\"],\"output_url\":\"az://ctr/in.parquet?" ++ sas ++ "\"}",
+            &pool,
+            null,
+        );
+        try t.expect(std.mem.indexOf(u8, same, "\"reason\":\"InputOutputSame\"") != null);
+
+        const blobs_before = fake.blobs.items.len;
         fake.fail_next_status = 403;
         fake.fail_next_code = "AuthorizationFailure";
         fake.fail_next_count = 10;
@@ -672,6 +747,6 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
         );
         try t.expect(std.mem.indexOf(u8, failed, "\"error\":") != null);
         try t.expect(std.mem.indexOf(u8, failed, "SVCSASMARKER") == null);
-        try t.expectEqual(@as(usize, 1), fake.blobs.items.len);
+        try t.expectEqual(blobs_before, fake.blobs.items.len);
     }
 }

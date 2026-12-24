@@ -313,6 +313,9 @@ pub const S3Failure = struct {
     region: Text = .{},
     /// Connections tried; only a connect failure is tried again.
     attempts: u8 = 1,
+    /// True when the final publish RPC (`CompleteMultipartUpload` / `Put Block List`) was sent
+    /// and its outcome could not be confirmed: the object or blob may already be complete.
+    unconfirmed_complete: bool = false,
 
     pub const Op = enum {
         GetObject,
@@ -370,6 +373,10 @@ pub const S3Failure = struct {
         if (self.attempts > 1) try w.print(" ({d} attempts)", .{self.attempts});
         if (self.err) |e| try w.print(": {s}", .{@errorName(e)});
         if (self.region.len > 0) try w.print("; the bucket is in region {s}", .{self.region.get()});
+        if (self.unconfirmed_complete) {
+            const thing = if (self.provider == .azure) "blob" else "object";
+            try w.print("; the service did not confirm the write; the {s} may already be complete, check it before running the query again", .{thing});
+        }
     }
 };
 

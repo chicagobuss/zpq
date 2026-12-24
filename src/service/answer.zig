@@ -150,6 +150,8 @@ pub const Written = struct {
     fsync: bool,
     /// The file of whoever gives it its name later, or null to do that here.
     staged: ?*zpq.output_publication.OutputPublication,
+    /// Response byte ceiling (`max_result_bytes`), validated before publishing local or remote output.
+    max_result_bytes: usize = std.math.maxInt(usize),
 };
 
 fn ensurePoolOutput(
@@ -185,26 +187,43 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         .bloom_fpp = blooms,
     };
 
+    var inputs = try spine.output_file.inputPaths(setting.gpa, q.bound.sources);
+    defer inputs.deinit(setting.gpa);
+
     if (zpq.core.remote_url.isRemoteUrl(to.path)) {
+        try spine.output_remote.checkNotInput(setting.gpa, setting.env, to.path, inputs.items);
+        var state: spine.contract.Run = undefined;
         var remote: spine.output_remote.Target = .{};
-        try remote.open(setting.gpa, setting.io, setting.env, to.path, .{
-            .memory = setting.memory,
-            .ensure_output = .{ .ctx = @ptrCast(setting.pool), .ensure = ensurePoolOutput },
-            .diag = setting.diag,
-        });
-        defer remote.deinit();
         var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), remote.target());
         file.options = how;
         file.timed = true;
         defer file.deinit();
-        var state = try q.runInto(setting.gpa, file.sink(), true);
-        file.addTo(&state.summary);
-        return writtenResponse(setting, memory, to.path, state.summary, file.bytes_written, remote.stats, started) catch |err|
-            return noRoom(err);
-    }
 
-    var inputs = try spine.output_file.inputPaths(setting.gpa, q.bound.sources);
-    defer inputs.deinit(setting.gpa);
+        var prepared: PreparedWriteResponse = .{
+            .setting = setting,
+            .memory = memory,
+            .q = q,
+            .state = &state,
+            .file = &file,
+            .remote = &remote,
+            .path = to.path,
+            .started = started,
+            .max_result_bytes = to.max_result_bytes,
+        };
+        defer prepared.deinit();
+
+        try remote.open(setting.gpa, setting.io, setting.env, to.path, .{
+            .memory = setting.memory,
+            .ensure_output = .{ .ctx = @ptrCast(setting.pool), .ensure = ensurePoolOutput },
+            .pre_publish = .{ .ctx = &prepared, .check = PreparedWriteResponse.check },
+            .diag = setting.diag,
+        });
+        defer remote.deinit();
+
+        try q.runIntoAt(setting.gpa, file.sink(), true, null, &state);
+        file.addTo(&state.summary);
+        return prepared.finish();
+    }
 
     var own: zpq.output_publication.OutputPublication = .{};
     const publication = to.staged orelse &own;
@@ -225,9 +244,14 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     var state = try q.runInto(setting.gpa, file.sink(), true);
     file.addTo(&state.summary);
 
-    // The response is there before the file gets its name: if there is no memory for it, an earlier file stays.
+    // The response is built and size-checked before the file gets its name: if memory or max_result_bytes
+    // fails, an earlier file stays untouched.
     const response = writtenResponse(setting, memory, to.path, state.summary, file.bytes_written, .{}, started) catch |err|
         return noRoom(err);
+    if (response.len > to.max_result_bytes) {
+        memory.free(response);
+        return error.ResultTooLarge;
+    }
     if (to.staged == null) publication.commit(setting.io) catch |err| {
         memory.free(response);
         return err;
@@ -235,6 +259,97 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     kept = true;
     return response;
 }
+
+/// Counts bytes written without allocating.
+const CountingWriter = struct {
+    count: usize = 0,
+    buf: [256]u8 = undefined,
+    interface: std.Io.Writer = undefined,
+
+    fn init(self: *CountingWriter) *std.Io.Writer {
+        self.count = 0;
+        self.interface = .{
+            .vtable = &.{ .drain = drain },
+            .buffer = &self.buf,
+        };
+        return &self.interface;
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *CountingWriter = @fieldParentPtr("interface", w);
+        self.count += w.end;
+        w.end = 0;
+        var consumed: usize = 0;
+        for (data[0 .. data.len - 1]) |slice| {
+            self.count += slice.len;
+            consumed += slice.len;
+        }
+        const last = data[data.len - 1];
+        self.count += last.len * splat;
+        consumed += last.len * splat;
+        return consumed;
+    }
+
+    fn total(self: *const CountingWriter) usize {
+        return self.count + self.interface.end;
+    }
+};
+
+/// Reserves and size-checks the remote write response BEFORE the final publish RPC so neither
+/// out-of-memory nor `max_result_bytes` can ever reject a write after the remote object is replaced.
+const PreparedWriteResponse = struct {
+    setting: Setting,
+    memory: std.mem.Allocator,
+    q: *const spine.Query,
+    state: *const spine.contract.Run,
+    file: *const spine.parquet.ParquetSink,
+    remote: *const spine.output_remote.Target,
+    path: []const u8,
+    started: i64,
+    max_result_bytes: usize,
+    buf: ?[]u8 = null,
+
+    // Covers digit growth in `total_ms`, `mp_complete`, `scan_ns`, `footer_ns`, and single-PUT pool counters
+    // between `pre_publish` and `finish`.
+    const publish_slack: usize = 64;
+
+    fn deinit(self: *PreparedWriteResponse) void {
+        if (self.buf) |b| self.memory.free(b);
+        self.buf = null;
+    }
+
+    fn check(ctx: *anyopaque) anyerror!void {
+        const self: *PreparedWriteResponse = @ptrCast(@alignCast(ctx));
+        if (self.buf) |old| {
+            self.memory.free(old);
+            self.buf = null;
+        }
+        var preview = self.state.summary;
+        self.q.fillInputSummary(&preview);
+        self.file.addTo(&preview);
+        preview.open_ns = self.q.open_ns;
+        preview.parse_ns = self.q.parse_ns;
+        var counter: CountingWriter = .{};
+        const cw = counter.init();
+        writeWrittenBody(cw, self.setting, self.path, preview, self.file.bytes_written, self.remote.currentStats(), self.started) catch unreachable;
+        const need = counter.total() + publish_slack;
+        if (need > self.max_result_bytes) return error.ResultTooLarge;
+        self.buf = try self.memory.alloc(u8, need);
+    }
+
+    /// Infallibly formats the final response into the pre-reserved buffer after publish succeeded.
+    fn finish(self: *PreparedWriteResponse) []u8 {
+        const buf = self.buf.?;
+        self.buf = null;
+        var fixed = std.Io.Writer.fixed(buf);
+        writeWrittenBody(&fixed, self.setting, self.path, self.state.summary, self.file.bytes_written, self.remote.stats, self.started) catch unreachable;
+        const actual = fixed.end;
+        if (self.memory.resize(buf, actual)) return buf[0..actual];
+        // Trailing ASCII spaces keep valid RFC 8259 JSON with exact allocation length when the allocator cannot shrink.
+        @memset(buf[actual..], ' ');
+        return buf;
+    }
+};
 
 fn writtenResponse(
     setting: Setting,
@@ -247,7 +362,19 @@ fn writtenResponse(
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
-    const w = &out.writer;
+    try writeWrittenBody(&out.writer, setting, path, s, bytes, mp_stats, started);
+    return out.toOwnedSlice();
+}
+
+fn writeWrittenBody(
+    w: *std.Io.Writer,
+    setting: Setting,
+    path: []const u8,
+    s: spine.contract.Summary,
+    bytes: u64,
+    mp_stats: spine.output_remote.Stats,
+    started: i64,
+) !void {
     try w.writeAll("{\"ok\":true,\"output\":");
     try engine.writeRedactedJsonQuoted(w, zpq.core.remote_url.stripQuery(path));
     try writeCounts(w, s);
@@ -263,7 +390,6 @@ fn writtenResponse(
         known.hits, known.misses, known.revalidations, known.invalidations, known.inserts, known.evictions,
     });
     try writeReading(w, s, setting.pool);
-    return out.toOwnedSlice();
 }
 
 /// What was read, as every response without SQL says it. A number that isn't measured is 0.

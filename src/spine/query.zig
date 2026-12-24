@@ -599,7 +599,22 @@ pub const Query = struct {
         timed: bool,
         profiler: ?*profile.Profiler,
     ) !c.Run {
-        var state: c.Run = .{ .plan = &q.plan, .timed = timed or (profile.enabled and profiler != null) };
+        var state: c.Run = undefined;
+        try q.runIntoAt(allocator, sink, timed, profiler, &state);
+        return state;
+    }
+
+    /// Like `runIntoProfiled`, writing into caller-pinned `state` so a `pre_publish` hook can read
+    /// query counts collected before `sink.commit` publishes external output.
+    pub fn runIntoAt(
+        q: *const Query,
+        allocator: std.mem.Allocator,
+        sink: c.Sink,
+        timed: bool,
+        profiler: ?*profile.Profiler,
+        state: *c.Run,
+    ) !void {
+        state.* = .{ .plan = &q.plan, .timed = timed or (profile.enabled and profiler != null) };
         if (q.transport) |t| t.profiler = profiler;
         const host: drive.Host = .{
             .allocator = allocator,
@@ -611,7 +626,7 @@ pub const Query = struct {
             .profiler = profiler,
         };
         const began = if (timed) clock.monoNs() else 0;
-        drive.run(host, &state, sink) catch |err| {
+        drive.run(host, state, sink) catch |err| {
             const last = &q.plan.attempts[state.attempt];
             if (state.stopped) |at| Diag.set(q.programs.diag, "", .{ .memory = .{
                 .limit = last.budget.peak,
@@ -625,7 +640,7 @@ pub const Query = struct {
             if (err == error.SubqueryRows) Diag.refuse(q.programs.diag, "a subquery used as a value gives more than one row", .{});
             return err;
         };
-        fillInputs(q, &state);
+        q.fillInputSummary(&state.summary);
         if (timed) {
             state.summary.open_ns = q.open_ns;
             state.summary.parse_ns = q.parse_ns;
@@ -639,19 +654,18 @@ pub const Query = struct {
                 .dict_pruned = state.summary.dict_pruned,
             });
         };
-        return state;
     }
 
     /// What the files hold, as their description says: whether a reader is opened depends on the LIMIT and on the plan.
     /// The driver has counted the rows of sources with facts. A source with a CSV file among its files has none.
-    fn fillInputs(q: *const Query, state: *c.Run) void {
+    pub fn fillInputSummary(q: *const Query, summary: *c.Summary) void {
         for (q.bound.sources) |source| {
             const snap = snapshot.all(source) orelse continue;
-            for (snap.files) |file| state.summary.bytes_in += file.len;
+            for (snap.files) |file| summary.bytes_in += file.len;
             if (source.facts != null) continue;
             const has = snap.counts();
-            state.summary.rows_in +|= has.rows;
-            state.summary.row_groups_in +|= has.groups;
+            summary.rows_in +|= has.rows;
+            summary.row_groups_in +|= has.groups;
         }
     }
 

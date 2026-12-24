@@ -597,6 +597,9 @@ fn toRemote(
     diag: *zpq.core.diag.Diag,
 ) !Ran {
     const env = if (q.transport) |tr| tr.env else std.process.Environ.empty;
+    var inputs = try spine.output_file.inputPaths(gpa, q.bound.sources);
+    defer inputs.deinit(gpa);
+    try spine.output_remote.checkNotInput(gpa, env, options.output.?, inputs.items);
     var dst: spine.output_remote.Target = .{};
     try dst.open(gpa, io, env, options.output.?, .{
         .memory = memory,
@@ -7235,6 +7238,38 @@ test "spine cli: -o to S3 and Azure writes atomically, matches local bytes acros
                 .explain = false,
                 .summary = false,
             }, &tr, &dg));
+
+            // 2e. InputOutputSame: direct, join, CTE, UNION arm, and cross-scheme Azure URLs are refused,
+            // while historical ?snapshot= inputs targeting the live blob are allowed.
+            try t.expectError(error.InputOutputSame, spine.output_remote.checkNotInput(a, az_key_env, "s3://bkt/a.parquet", &.{"s3://bkt/a.parquet"}));
+            try t.expectError(error.InputOutputSame, spine.output_remote.checkNotInput(a, az_key_env, "s3://bkt/dir/b.parquet", &.{ "s3://bkt/dir/a.parquet", "s3://bkt/dir/b.parquet" }));
+            try t.expectError(
+                error.InputOutputSame,
+                spine.output_remote.checkNotInput(a, az_key_env, "az://ctr/single.parquet", &.{"https://testacct.blob.core.windows.net/ctr/single.parquet?" ++ sas}),
+            );
+            try spine.output_remote.checkNotInput(
+                a,
+                az_key_env,
+                "az://ctr/single.parquet",
+                &.{"https://testacct.blob.core.windows.net/ctr/single.parquet?snapshot=2024-01-01T00:00:00.0000000Z"},
+            );
+            for ([_][]const u8{
+                "SELECT id FROM 'az://ctr/single.parquet'",
+                "SELECT a.id FROM 'az://ctr/multi_j1.parquet' a JOIN 'az://ctr/single.parquet' b ON a.id = b.id",
+                "WITH t AS (SELECT id FROM 'az://ctr/single.parquet') SELECT * FROM t",
+                "SELECT id FROM 'az://ctr/multi_j1.parquet' UNION ALL SELECT id FROM 'az://ctr/single.parquet'",
+            }) |same_sql| {
+                try t.expectError(error.InputOutputSame, run(a, io, .{
+                    .sql = same_sql,
+                    .output = "https://testacct.blob.core.windows.net/ctr/single.parquet?" ++ sas,
+                    .format = .parquet,
+                    .fsync = false,
+                    .workers = 1,
+                    .memory = null,
+                    .explain = false,
+                    .summary = false,
+                }, &tr, &dg));
+            }
         }
     }
 }

@@ -84,7 +84,16 @@ pub const Options = struct {
     profiler: ?*profile.Profiler = null,
     /// Receives the cause of a failed CreateMultipartUpload or CompleteMultipartUpload; see `core/diag.zig`.
     diag: ?*Diag = null,
+    /// Optional hook invoked right before the final publish RPC (`CompleteMultipartUpload`, `PutObject`,
+    /// `Put Block List`, or `Put Blob`), after all uncommitted parts have been uploaded and awaited.
+    /// Any error aborts the uncommitted upload so nothing is published.
+    pre_publish: ?PrePublish = null,
     control: Control = .{},
+};
+
+pub const PrePublish = struct {
+    ctx: *anyopaque,
+    check: *const fn (*anyopaque) anyerror!void,
 };
 
 /// How the control-plane requests (Create, Complete, Abort) get their connections. Tests replace `connect` to fail the
@@ -272,7 +281,6 @@ pub const MultipartSink = struct {
         // Lazy-create on first part. Some outputs are small enough to
         // stay below target_part_size and never flush — they go via
         // single PutObject in close().
-        const started_s = clock.realtimeS();
         const span = profile.Span.begin(profile.threadOf(self.options.profiler, .writer));
         defer span.end(.upload_create, profile.args(.{0}));
         var failure: S3Failure = .{ .op = .CreateMultipartUpload, .phase = .connect, .bucket = .of(self.url.bucket), .key = .of(self.url.key) };
@@ -282,10 +290,12 @@ pub const MultipartSink = struct {
             if (err == error.Canceled) return error.Canceled;
             if (failure.err == null and failure.phase != .response) failure.err = err;
             self.controlFailed(failure);
-            // Once sent, the upload may exist even though its id never reached us (no answer, or a 200 we could not
-            // read); nothing else could ever abort it.
+            // Never guess or abort unknown upload IDs: another writer may have initiated an upload for the same key
+            // in the same second. Warn and rely on the bucket's lifecycle rule when our upload ID was never received.
             const maybe_started = failure.phase == .request or (failure.phase == .response and failure.status == 200);
-            if (maybe_started) abortUploadsStartedSince(arena, self.creds, self.url, control, started_s);
+            if (maybe_started) {
+                std.log.warn("multipart sink: {f}; an upload for s3://{s}/{s} may have been left open without an upload ID until a lifecycle rule aborts it", .{ failure, self.url.bucket, self.url.key });
+            }
             return error.CreateMultipartFailed;
         };
     }
@@ -422,6 +432,13 @@ pub const MultipartSink = struct {
             return named;
         }
 
+        if (self.options.pre_publish) |hook| {
+            hook.check(hook.ctx) catch |err| {
+                self.abortOpenUpload();
+                return err;
+            };
+        }
+
         const t_complete_start = nowMonoNs();
         if (self.upload_id) |id| {
             const url = self.url;
@@ -430,16 +447,33 @@ pub const MultipartSink = struct {
             const etags = self.etags.items;
             completeMultipartUpload(self.arena, self.creds, url, control, self.io, id, etags, &failure) catch |err| {
                 if (failure.err == null and failure.phase != .response) failure.err = err;
-                // A Complete whose answer was lost may have committed the object: accept it only if the key now holds
-                // exactly this upload (S3 multipart ETag check).
-                const applied = !self.creds.isAzure() and failure.phase == .request and
-                    completedObjectMatches(self.arena, self.creds, self.url, self.etags.items);
-                if (!applied) {
+                if (self.creds.isAzure()) {
+                    if (failure.phase == .request) failure.unconfirmed_complete = true;
+                    self.controlFailed(failure);
+                    self.upload_id = null;
+                    return err;
+                }
+                if (failure.phase == .request) {
+                    const first_match = completedObjectMatches(self.arena, self.creds, self.url, etags);
+                    // Always abort our own upload ID (never deleting the key):
+                    // - If HEAD matched, an abort (204/200 or 404 NoSuchUpload) guarantees our upload is not left open,
+                    //   and a second HEAD confirms the key still carries our exact bytes.
+                    // - If HEAD did not match, a 204/200 abort proves our upload was not committed; any other abort
+                    //   outcome leaves completion uncertain.
+                    const abort_outcome = abortOwnUpload(self.arena, self.creds, url, control, id);
+                    self.upload_id = null;
+                    if (first_match and abort_outcome != .failed and completedObjectMatches(self.arena, self.creds, self.url, etags)) {
+                        std.log.warn("multipart sink: {f}; the object carries this upload's ETag and no open upload remains", .{failure});
+                    } else {
+                        if (abort_outcome != .aborted) failure.unconfirmed_complete = true;
+                        self.controlFailed(failure);
+                        return err;
+                    }
+                } else {
                     self.controlFailed(failure);
                     self.abortOpenUpload();
                     return err;
                 }
-                std.log.warn("multipart sink: {f}; the object carries this upload's ETag", .{failure});
             };
             self.upload_id = null;
         } else {
@@ -779,87 +813,70 @@ fn completeMultipartUpload(
         .body = body.items,
         .total_ms = conn.timeouts.complete_ms,
     }, failure);
-    // S3 can answer 200 and then report an error in the body.
-    if (resp.status != 200 or std.mem.indexOf(u8, resp.body, "<Error>") != null) {
+    // S3 can answer 200 and then stream an <Error ...> XML body (including with xmlns attributes) or truncate.
+    // Accept only a complete `<CompleteMultipartUploadResult>` naming our key and a non-empty ETag.
+    if (resp.status != 200 or !validCompleteResult(arena, resp.body, url.key)) {
         failure.* = refused(.CompleteMultipartUpload, url, resp, failure.*, creds);
         return error.CompleteMultipartFailed;
     }
 }
 
-/// Best effort, after a CreateMultipartUpload whose answer was lost: abort the in-progress uploads of exactly this key
-/// that were initiated no earlier than `since_s` (wall-clock seconds when the Create was sent), which are the ones it
-/// could have started. Older uploads, and uploads of keys this one is only a prefix of, are never touched. An upload
-/// another writer starts on the same key in the same window cannot be told apart from ours; a bucket lifecycle rule
-/// that aborts incomplete multipart uploads is the backstop for anything this misses.
-fn abortUploadsStartedSince(
+fn hasXmlTag(body: []const u8, comptime open_prefix: []const u8) bool {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, body, pos, open_prefix)) |idx| {
+        const after = idx + open_prefix.len;
+        if (after < body.len and (body[after] == '>' or std.ascii.isWhitespace(body[after]))) return true;
+        pos = after;
+    }
+    return false;
+}
+
+/// True iff `body` is a valid S3 `CompleteMultipartUploadResult` for `expected_key` with a non-empty ETag
+/// and no `<Error ...>` element.
+fn validCompleteResult(arena: std.mem.Allocator, body: []const u8, expected_key: []const u8) bool {
+    if (hasXmlTag(body, "<Error")) return false;
+    var start: ?usize = null;
+    var pos: usize = 0;
+    const open = "<CompleteMultipartUploadResult";
+    while (std.mem.indexOfPos(u8, body, pos, open)) |idx| {
+        const after = idx + open.len;
+        if (after < body.len and (body[after] == '>' or std.ascii.isWhitespace(body[after]))) {
+            const gt = std.mem.indexOfScalarPos(u8, body, after, '>') orelse return false;
+            start = gt + 1;
+            break;
+        }
+        pos = after;
+    }
+    const inner_start = start orelse return false;
+    const inner_end = std.mem.indexOfPos(u8, body, inner_start, "</CompleteMultipartUploadResult>") orelse return false;
+    const inner = body[inner_start..inner_end];
+    const raw_key = xmlText(inner, "Key") orelse return false;
+    const key = s3.xmlUnescape(arena, raw_key) catch return false;
+    if (!std.mem.eql(u8, key, expected_key)) return false;
+    const raw_etag = xmlText(inner, "ETag") orelse return false;
+    const trimmed = std.mem.trim(u8, raw_etag, " \t\r\n\"");
+    return trimmed.len > 0;
+}
+
+const AbortOutcome = enum { aborted, gone, failed };
+
+/// Abort our own `upload_id`: `.aborted` when S3 returned 204/200 (proving it was open and is now closed),
+/// `.gone` on 404 NoSuchUpload (already closed/completed/expired), or `.failed` on any other error (logged with ID).
+fn abortOwnUpload(
     arena: std.mem.Allocator,
     creds: s3.Credentials,
     url: s3.Url,
     control: Control,
-    since_s: i64,
-) void {
-    const uploads = listMultipartUploads(arena, creds, url) catch |err| {
-        std.log.warn("multipart sink: could not list uploads to clean up after a lost Create: {s}", .{@errorName(err)});
-        return;
+    upload_id: []const u8,
+) AbortOutcome {
+    var failure: S3Failure = .{ .op = .AbortMultipartUpload, .phase = .connect, .bucket = .of(url.bucket), .key = .of(url.key) };
+    abortMultipartUpload(arena, creds, url, control, upload_id, &failure) catch |err| {
+        if (err == error.NoSuchUpload or failure.status == 404) return .gone;
+        if (failure.err == null and failure.phase != .response) failure.err = err;
+        std.log.warn("multipart sink: {f} (upload_id={s}); the upload stays open until a lifecycle rule aborts it", .{ failure, upload_id });
+        return .failed;
     };
-    for (uploads) |u| {
-        if (!std.mem.eql(u8, u.key, url.key)) continue;
-        const initiated = s3.parseIso8601Seconds(u.initiated) orelse continue;
-        if (initiated < since_s) continue;
-        if (abortLogged(arena, creds, url, control, u.upload_id))
-            std.log.warn("multipart sink: aborted an upload orphaned by a lost CreateMultipartUpload", .{});
-    }
-}
-
-const ListedUpload = struct { key: []const u8, upload_id: []const u8, initiated: []const u8 };
-
-/// ListMultipartUploads with `prefix` = the key; the first page only (up to 1000 uploads under that prefix).
-fn listMultipartUploads(arena: std.mem.Allocator, base: s3.Credentials, url: s3.Url) ![]const ListedUpload {
-    const creds = try s3.sessionCredentials(arena, base, url.bucket, .read_write);
-    const host = try s3.hostFor(arena, creds, url.bucket);
-    const list_path: []const u8 = if (s3.virtualHosted(creds, url.bucket))
-        "/"
-    else
-        try std.fmt.allocPrint(arena, "/{s}", .{url.bucket});
-    const prefix = if (s3.directoryBucketZone(url.bucket) != null)
-        if (std.mem.lastIndexOfScalar(u8, url.key, '/')) |i| url.key[0 .. i + 1] else ""
-    else
-        url.key;
-    const query = try std.fmt.allocPrint(arena, "prefix={s}&uploads=", .{try uriEncodeQueryValue(arena, prefix)});
-    const path_with_query = try std.fmt.allocPrint(arena, "{s}?{s}", .{ list_path, query });
-
-    const connect_host = try s3.connectHostFor(arena, creds, url.bucket);
-    const addrs = try s3.resolveIpv4(arena, connect_host);
-    var conn = try s3.connect(arena, creds, addrs, host);
-    defer conn.deinit();
-
-    const signed = try creds.signer().sign(arena, "GET", host, list_path, query, &.{}, "", .{ .use_unsigned_payload = true });
-    var headers: std.ArrayList(http.Header) = .empty;
-    for (signed) |h| try headers.append(arena, .{ .name = h.name, .value = h.value });
-
-    const resp = try http.sendRequest(arena, &conn, .{
-        .method = .GET,
-        .host = host,
-        .path = path_with_query,
-        .headers = headers.items,
-    });
-    if (resp.status != 200) return s3.refusal(.ListMultipartUploads, url.bucket, url.key, resp, creds).err;
-    return parseListedUploads(arena, resp.body);
-}
-
-fn parseListedUploads(arena: std.mem.Allocator, xml: []const u8) ![]const ListedUpload {
-    var out: std.ArrayList(ListedUpload) = .empty;
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, xml, pos, "<Upload>")) |start| {
-        const end = std.mem.indexOfPos(u8, xml, start, "</Upload>") orelse break;
-        const block = xml[start..end];
-        pos = end;
-        const key = xmlText(block, "Key") orelse continue;
-        const id = xmlText(block, "UploadId") orelse continue;
-        const initiated = xmlText(block, "Initiated") orelse continue;
-        try out.append(arena, .{ .key = try s3.xmlUnescape(arena, key), .upload_id = try s3.xmlUnescape(arena, id), .initiated = initiated });
-    }
-    return out.items;
+    return .aborted;
 }
 
 fn xmlText(block: []const u8, comptime tag: []const u8) ?[]const u8 {
@@ -912,7 +929,7 @@ fn headObject(arena: std.mem.Allocator, creds: s3.Credentials, url: s3.Url) !htt
     return http.sendRequest(arena, &conn, .{ .method = .HEAD, .host = host, .path = path, .headers = headers.items });
 }
 
-/// Abort upload `upload_id`, best effort: a failure is logged with its cause. True when S3 confirmed it.
+/// Abort upload `upload_id`, best effort: a failure is logged with its cause and upload ID. True when S3 confirmed it.
 fn abortLogged(
     arena: std.mem.Allocator,
     creds: s3.Credentials,
@@ -922,8 +939,9 @@ fn abortLogged(
 ) bool {
     var failure: S3Failure = .{ .op = .AbortMultipartUpload, .phase = .connect, .bucket = .of(url.bucket), .key = .of(url.key) };
     abortMultipartUpload(arena, creds, url, control, upload_id, &failure) catch |err| {
+        if (err == error.NoSuchUpload or failure.status == 404) return true;
         if (failure.err == null and failure.phase != .response) failure.err = err;
-        std.log.warn("multipart sink: {f}; the upload stays open until a lifecycle rule aborts it", .{failure});
+        std.log.warn("multipart sink: {f} (upload_id={s}); the upload stays open until a lifecycle rule aborts it", .{ failure, upload_id });
         return false;
     };
     return true;
@@ -960,6 +978,7 @@ fn abortMultipartUpload(
     }, failure);
     if (resp.status != 204 and resp.status != 200) {
         failure.* = refused(.AbortMultipartUpload, url, resp, failure.*, creds);
+        if (resp.status == 404 or std.mem.eql(u8, failure.code.get(), "NoSuchUpload")) return error.NoSuchUpload;
         return error.AbortMultipartFailed;
     }
 }
@@ -1067,22 +1086,23 @@ test "S3 Express multipart sends CRC32 for every part" {
     try testing.expect(fake.object("dir/small.parquet") != null);
 }
 
-test "a CreateMultipartUpload whose response is lost leaves no upload of ours behind" {
+test "a CreateMultipartUpload whose response is lost never aborts another writer's upload" {
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(testing.allocator);
     defer fake.deinit();
-    // Not ours: another writer's upload of the same key from an hour ago, and a newer one of a key it is a prefix of.
-    try fake.addUpload("out.parquet", 3600);
+    // Another writer's upload for the same key started in the same second, plus a prefix key.
+    try fake.addUpload("out.parquet", 0);
     try fake.addUpload("out.parquet.bak", 0);
     fake.drop = "POST /bkt/out.parquet?uploads";
 
     try testing.expectError(error.CreateMultipartFailed, writeThroughSink(&fake, "out.parquet", &test_payload));
     try testing.expectEqual(@as(u32, 1), fake.dropped);
-    try testing.expectEqual(@as(usize, 1), fake.openUploadsFor("out.parquet"));
+    // Neither the other writer's same-second upload nor our unknown-ID upload was blindly aborted.
+    try testing.expectEqual(@as(usize, 2), fake.openUploadsFor("out.parquet"));
     try testing.expectEqual(@as(usize, 1), fake.openUploadsFor("out.parquet.bak"));
 }
 
-test "a CompleteMultipartUpload whose response is lost succeeds when the object carries the upload's ETag" {
+test "a CompleteMultipartUpload whose response is lost succeeds after aborting own ID and rechecking ETag" {
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(testing.allocator);
     defer fake.deinit();
@@ -1092,6 +1112,73 @@ test "a CompleteMultipartUpload whose response is lost succeeds when the object 
     try testing.expectEqual(@as(u32, 1), fake.dropped);
     try testing.expect(fake.object("out.parquet") != null);
     try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+}
+
+test "a lost CompleteMultipartUpload beside an identical older object aborts our upload, rechecks ETag, and leaves no open upload" {
+    var fake: fake_s3.FakeS3 = undefined;
+    try fake.start(testing.allocator);
+    defer fake.deinit();
+    // Pre-populate an identical older object with the exact same multipart ETag.
+    try writeThroughSink(&fake, "out.parquet", &test_payload);
+    try testing.expect(fake.object("out.parquet") != null);
+
+    // Drop our second Complete without applying it: first HEAD matches the older object,
+    // our own upload ID is aborted (leaving 0 open uploads), and second HEAD confirms the object still matches.
+    fake.drop = "POST /bkt/out.parquet?uploadId";
+    fake.apply_dropped = false;
+    try writeThroughSink(&fake, "out.parquet", &test_payload);
+    try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+    try testing.expect(fake.object("out.parquet") != null);
+
+    // If aborting our own upload ID fails (500), we cannot guarantee no open upload remains -> fail with uncertain notice.
+    fake.drop = "POST /bkt/out.parquet?uploadId";
+    fake.apply_dropped = false;
+    fake.fail = "DELETE /bkt/out.parquet?uploadId";
+    fake.fail_status = 500;
+    fake.fail_code = "InternalError";
+    fake.fails_left = 10;
+    var diag: Diag = .{};
+    try testing.expectError(
+        error.ClosedBeforeResponse,
+        writeToPort(fake.port, "out.parquet", &test_payload, .{}, .{ .target_part_size = 1024, .diag = &diag }),
+    );
+    var msg_buf: [512]u8 = undefined;
+    const msg = try std.fmt.bufPrint(&msg_buf, "{f}", .{diag.detail.s3_request});
+    try testing.expect(std.mem.indexOf(u8, msg, "the service did not confirm the write; the object may already be complete") != null);
+
+    // Azure unconfirmed Put Block List names "blob" and warns before re-running.
+    const az_fail: S3Failure = .{
+        .op = .CompleteMultipartUpload,
+        .phase = .request,
+        .provider = .azure,
+        .bucket = .of("ctr"),
+        .key = .of("out.parquet"),
+        .err = error.ClosedBeforeResponse,
+        .unconfirmed_complete = true,
+    };
+    const az_msg = try std.fmt.bufPrint(&msg_buf, "{f}", .{az_fail});
+    try testing.expect(std.mem.indexOf(u8, az_msg, "the service did not confirm the write; the blob may already be complete") != null);
+}
+
+test "a CompleteMultipartUpload answered 200 with Error xmlns, empty body, or wrong Key fails and aborts" {
+    const bad_bodies = [_][]const u8{
+        "<Error xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Code>InternalError</Code><Message>try again</Message></Error>",
+        "",
+        "<CompleteMultipartUploadResult><Key>other.parquet</Key><ETag>\"abc-2\"</ETag></CompleteMultipartUploadResult>",
+        "<CompleteMultipartUploadResult><Key>out.parquet</Key></CompleteMultipartUploadResult>",
+    };
+    for (bad_bodies) |bad_body| {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(testing.allocator);
+        defer fake.deinit();
+        fake.fail = "POST /bkt/out.parquet?uploadId";
+        fake.fail_status = 200;
+        fake.fail_body = bad_body;
+        fake.fails_left = 1;
+        try testing.expectError(error.CompleteMultipartFailed, writeThroughSink(&fake, "out.parquet", &test_payload));
+        try testing.expect(fake.object("out.parquet") == null);
+        try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+    }
 }
 
 test "a lost CompleteMultipartUpload that did not take effect still fails and aborts the upload" {
@@ -1104,20 +1191,6 @@ test "a lost CompleteMultipartUpload that did not take effect still fails and ab
     try testing.expectError(error.ClosedBeforeResponse, writeThroughSink(&fake, "out.parquet", &test_payload));
     try testing.expect(fake.object("out.parquet") == null);
     try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
-}
-
-test "parseListedUploads decodes keys and keeps every upload's id and start time" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const xml = "<ListMultipartUploadsResult><Bucket>b</Bucket>" ++
-        "<Upload><Key>a&amp;b.parquet</Key><UploadId>u1</UploadId><Initiated>2026-10-03T22:21:03.000Z</Initiated></Upload>" ++
-        "<Upload><Key>a&amp;b.parquet.bak</Key><UploadId>u2</UploadId><Initiated>2026-10-03T22:21:04.000Z</Initiated></Upload>" ++
-        "</ListMultipartUploadsResult>";
-    const ups = try parseListedUploads(arena.allocator(), xml);
-    try testing.expectEqual(@as(usize, 2), ups.len);
-    try testing.expectEqualStrings("a&b.parquet", ups[0].key);
-    try testing.expectEqualStrings("u2", ups[1].upload_id);
-    try testing.expectEqualStrings("2026-10-03T22:21:04.000Z", ups[1].initiated);
 }
 
 test "multipartEtag is the MD5 of the part MD5s and the part count, and refuses ETags that are not MD5s" {
@@ -1240,7 +1313,7 @@ test "an UploadPart whose answer never comes is sent again, and the upload holds
     try testing.expect(std.mem.endsWith(u8, obj.etag, "-2"));
 }
 
-test "a CreateMultipartUpload whose answer never comes is not sent again, and leaves no upload behind" {
+test "a CreateMultipartUpload whose answer never comes is not sent again, and does not guess an upload ID to abort" {
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(testing.allocator);
     defer fake.deinit();
@@ -1257,7 +1330,7 @@ test "a CreateMultipartUpload whose answer never comes is not sent again, and le
     );
     try testing.expectEqual(@as(u32, 1), fake.stalled);
     try testing.expectEqual(@as(u32, 1), fake.creates);
-    try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+    try testing.expectEqual(@as(usize, 1), fake.openUploadsFor("out.parquet"));
     try expectFailure(&diag, "CreateMultipartUpload s3://bkt/out.parquet: failed after the request was sent: FirstByteTimeout");
 }
 
@@ -1452,7 +1525,7 @@ test "a CreateMultipartUpload that connects on its third try and then fails repo
         const got = writeToPort(fake.port, "out.parquet", &test_payload, stall_timeouts, options);
         try testing.expectError(error.CreateMultipartFailed, got);
         try testing.expectEqual(@as(u32, 1), fake.creates);
-        try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+        try testing.expectEqual(@as(usize, 1), fake.openUploadsFor("out.parquet"));
         const want = "CreateMultipartUpload s3://bkt/out.parquet: failed after the request was sent (3 attempts): FirstByteTimeout";
         try expectFailure(&diag, want);
     }
@@ -1519,7 +1592,7 @@ test "a CreateMultipartUpload that fails locally after a retried connect reports
     try expectFailure(&diag, "CreateMultipartUpload s3://bkt/out.parquet: failed while connecting (3 attempts): OutOfMemory");
 }
 
-test "a CreateMultipartUpload answered 200 without an UploadId is sent once, and the upload it started is aborted" {
+test "a CreateMultipartUpload answered 200 without an UploadId is sent once, and does not guess an upload ID to abort" {
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(testing.allocator);
     defer fake.deinit();
@@ -1529,7 +1602,7 @@ test "a CreateMultipartUpload answered 200 without an UploadId is sent once, and
     const got = writeToPort(fake.port, "out.parquet", &test_payload, .{}, .{ .target_part_size = 1024, .diag = &diag });
     try testing.expectError(error.CreateMultipartFailed, got);
     try testing.expectEqual(@as(u32, 1), fake.creates);
-    try testing.expectEqual(@as(usize, 0), fake.openUploadsFor("out.parquet"));
+    try testing.expectEqual(@as(usize, 1), fake.openUploadsFor("out.parquet"));
     try expectFailure(&diag, "CreateMultipartUpload s3://bkt/out.parquet: 200 (no S3 error code): XmlTagMissing");
 }
 

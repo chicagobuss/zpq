@@ -69,6 +69,8 @@ pub const Program = struct {
         value: bound_expr.BoundExpr,
         /// True where the row passes. False and unknown are the same to a filter.
         condition: filter_ast.Filter,
+        /// Condition with post-aggregate `UINT64` or `round(int, neg)` expression leaves bound natively.
+        bound_condition: bound_expr.BoundPred,
     },
     /// Its result. The name is the expression as a person would write it.
     field: c.Field,
@@ -440,7 +442,7 @@ pub const Programs = struct {
                     .beyond = co.beyond,
                 } },
                 // Bound expressions and filters index `reads` locally (0..reads.len-1), so slot remapping leaves them intact.
-                .value, .condition => prog.does,
+                .value, .condition, .bound_condition => prog.does,
             },
             .field = field,
             .reads = reads,
@@ -683,22 +685,53 @@ pub const Programs = struct {
         reads: []const usize,
         scalar_fields: c.Schema,
     ) !c.ProgramId {
+        return p.conditionWithScalarsPostAgg(fields, node, reads, scalar_fields, &.{});
+    }
+
+    pub fn conditionWithScalarsPostAgg(
+        p: *Programs,
+        fields: c.Schema,
+        node: *const tree.Node,
+        reads: []const usize,
+        scalar_fields: c.Schema,
+        post_agg: []const bool,
+    ) !c.ProgramId {
         const rw = try p.rewriteScalars(fields, node, reads, scalar_fields);
         try checkFlagStringColumnClash(p.arena, fields, rw.node, p.diag);
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
-        const bound = filters.bindSyntaxWith(p.arena, try lower.predicate(rw.node, 0), sr.resolver(), p.rules, p.diag) catch |err|
-            return p.named(rw.fields, err);
-        const read_meanings = try p.meaningsFor(fields, reads);
-        return p.add(.{
-            .does = .{ .condition = bound },
-            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
-            .reads = reads,
-            .read_meanings = read_meanings,
-            .wants = try p.wantsOf(node, reads),
-            .scalars = rw.scalars,
-            .scalar_meanings = rw.scalar_meanings,
-        });
+        const pred_syn = try lower.predicate(rw.node, 0);
+        const has_post_agg = for (post_agg) |f| {
+            if (f) break true;
+        } else false;
+        const saved_diag: ?Diag = if (has_post_agg and p.diag != null) p.diag.?.* else null;
+        if (filters.bindSyntaxWith(p.arena, pred_syn, sr.resolver(), p.rules, p.diag)) |bound| {
+            const read_meanings = try p.meaningsFor(fields, reads);
+            return p.add(.{
+                .does = .{ .condition = bound },
+                .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
+                .reads = reads,
+                .read_meanings = read_meanings,
+                .wants = try p.wantsOf(node, reads),
+                .scalars = rw.scalars,
+                .scalar_meanings = rw.scalar_meanings,
+            });
+        } else |err| {
+            if (!has_post_agg or (err != error.Unsigned64Operand and err != error.TypeMismatch)) return p.named(rw.fields, err);
+            if (p.diag) |d| d.* = saved_diag.?;
+            const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
+            const bound_pred = bound_expr.bindPredWith(p.arena, pred_syn, &sr, read_meanings, p.rules, p.diag, post_agg) catch |err2|
+                return p.named(rw.fields, err2);
+            return p.add(.{
+                .does = .{ .bound_condition = bound_pred },
+                .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
+                .reads = reads,
+                .read_meanings = read_meanings[0..reads.len],
+                .wants = try p.wantsOf(node, reads),
+                .scalars = rw.scalars,
+                .scalar_meanings = rw.scalar_meanings,
+            });
+        }
     }
 
     /// What `node` wants of each slot it reads.
@@ -884,7 +917,7 @@ pub const Programs = struct {
         return switch (program.does) {
             .column, .scalar => false,
             .value => |bound| bound != .literal,
-            .coerce => true,
+            .coerce, .bound_condition => true,
             .condition => |filter| computes(filter, program.read_meanings),
         };
     }
@@ -922,6 +955,10 @@ pub const Programs = struct {
         var all: Demands = .{};
         const prog = p.of(id);
         if (prog.scalars.len > 0) all.exact = false;
+        if (prog.does != .condition) {
+            all.exact = false;
+            return all;
+        }
         try collect(a, prog.does.condition, prog.reads, prog.read_meanings, prog.scalars, prog.scalar_meanings, &all);
         return all;
     }
@@ -1338,6 +1375,22 @@ fn evaluateImpl(
             a,
             program.does.value,
             program.field.meaning,
+            work.reads,
+            work.meanings,
+            work.tile,
+            bridge_state.bridge(),
+        );
+    }
+
+    if (program.does == .bound_condition) {
+        const work = try withScalars(a, program, scalars, tile);
+        var bridge_state: LegacyBridge = .{
+            .reads = work.reads,
+            .read_meanings = work.meanings,
+        };
+        return eval_arith.evaluateBoundPred(
+            a,
+            program.does.bound_condition,
             work.reads,
             work.meanings,
             work.tile,

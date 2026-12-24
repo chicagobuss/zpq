@@ -4776,3 +4776,158 @@ test "spine cli: post-agg UINT64 arithmetic matches today, checks overflow, and 
         try std.testing.expectError(tc.err, Helpers.runSpineJsonl(a, io, sql, 1));
     }
 }
+
+test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING conditions, QUALIFY, and CASE" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tile: spine.contract.Tile,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            const sink = ps.sink();
+            try sink.write(sink.ctx, .{ .tile = tile });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const schema1: spine.contract.Schema = &.{
+        .{ .name = "u", .meaning = spine.contract.Meaning.uint64, .nullable = false },
+        .{ .name = "i", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+    };
+    const u_row = [_]i128{10};
+    const i_row = [_]i64{16};
+    const g_row = [_]i64{1};
+    try writeRg(a, io, tmp.dir, "t.parquet", schema1, .{
+        .len = 1,
+        .columns = &.{
+            .{ .data = .{ .wide = @constCast(&u_row) } },
+            .{ .data = .{ .int = @constCast(&i_row) } },
+            .{ .data = .{ .int = @constCast(&g_row) } },
+        },
+    });
+    const t = try std.fmt.allocPrint(a, "{s}/t.parquet", .{dir_path});
+    defer a.free(t);
+
+    const schema2: spine.contract.Schema = &.{
+        .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+        .{ .name = "u", .meaning = spine.contract.Meaning.uint64, .nullable = true },
+    };
+    const g_edge = [_]i64{ 0, 1 };
+    const u_edge = [_]i128{ 0, std.math.maxInt(u64) };
+    const v_edge = [_]u64{0b10};
+    try writeRg(a, io, tmp.dir, "edge.parquet", schema2, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = @constCast(&g_edge) } },
+            .{ .valid = &v_edge, .data = .{ .wide = @constCast(&u_edge) } },
+        },
+    });
+    const edge = try std.fmt.allocPrint(a, "{s}/edge.parquet", .{dir_path});
+    defer a.free(edge);
+
+    const Helpers = struct {
+        fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, sql: []const u8, workers: usize) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            try q.initSource(alloc, .{ .sql = sql }, null, .{ .workers = workers }, &tr, &dg);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = spine.jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return aw.toOwnedSlice();
+        }
+    };
+
+    const Case = struct { tmpl: []const u8, want: []const u8, path: []const u8 };
+    const ok_cases = [_]Case{
+        // All 6 HAVING orders for Astra #1 (`max(u) - 1`).
+        .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND g>0 AND max(i)>0", .want = "{\"r\":9}\n", .path = t },
+        .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND max(i)>0 AND g>0", .want = "{\"r\":9}\n", .path = t },
+        .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING g>0 AND count(*)>0 AND max(i)>0", .want = "{\"r\":9}\n", .path = t },
+        .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING g>0 AND max(i)>0 AND count(*)>0", .want = "{\"r\":9}\n", .path = t },
+        .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND count(*)>0 AND g>0", .want = "{\"r\":9}\n", .path = t },
+        .{ .tmpl = "SELECT max(u)-1 AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND g>0 AND count(*)>0", .want = "{\"r\":9}\n", .path = t },
+        // All 6 HAVING orders for Astra #2 (`round(max(i), -1)`).
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND g>0 AND max(i)>0", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND max(i)>0 AND g>0", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING g>0 AND count(*)>0 AND max(i)>0", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING g>0 AND max(i)>0 AND count(*)>0", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND count(*)>0 AND g>0", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING max(i)>0 AND g>0 AND count(*)>0", .want = "{\"r\":20}\n", .path = t },
+        // Astra #3 & #5: windows beside post-agg expression.
+        .{ .tmpl = "SELECT max(u)-1 AS r, row_number() OVER () AS n FROM '{s}'", .want = "{\"r\":9,\"n\":1}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r, row_number() OVER () AS n FROM '{s}'", .want = "{\"r\":20,\"n\":1}\n", .path = t },
+        // Astra #4 & #6: post-agg expressions in HAVING (alone and reordered with key/agg filters).
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING max(u)-1>0", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING max(u)-1>9", .want = "", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' GROUP BY g HAVING g>0 AND max(u)-1>0", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' GROUP BY g HAVING max(u)-1>0 AND g>0", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' GROUP BY g HAVING count(*)>0 AND max(u)-1>0 AND g>0", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' HAVING round(max(i),-1)=20", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' HAVING round(max(i),-1)=10", .want = "", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING g>0 AND round(max(i),-1)=20", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING round(max(i),-1)=20 AND g>0", .want = "{\"r\":20}\n", .path = t },
+        .{ .tmpl = "SELECT round(max(i),-1) AS r FROM '{s}' GROUP BY g HAVING count(*)>0 AND round(max(i),-1)=20 AND g>0", .want = "{\"r\":20}\n", .path = t },
+        // Negation, IN, IS NOT NULL, decimal promotion, and NULL handling.
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING NOT (max(u)-1<5)", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING (max(u)-1) IN (8, 9)", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING (max(u)-1) IS NOT NULL", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' HAVING max(u)-1.5>0", .want = "{\"m\":10}\n", .path = t },
+        .{ .tmpl = "SELECT max(u) AS m FROM '{s}' WHERE g=0 GROUP BY g HAVING NOT (max(u)-1<5)", .want = "", .path = edge },
+        // QUALIFY and CASE WHEN.
+        .{ .tmpl = "SELECT max(u) AS m, row_number() OVER () AS n FROM '{s}' QUALIFY max(u)-1>0", .want = "{\"m\":10,\"n\":1}\n", .path = t },
+        .{ .tmpl = "SELECT max(i) AS m, row_number() OVER () AS n FROM '{s}' QUALIFY round(max(i),-1)=20", .want = "{\"m\":16,\"n\":1}\n", .path = t },
+        .{ .tmpl = "SELECT CASE WHEN max(u)-1>0 THEN 1 ELSE 0 END AS c FROM '{s}'", .want = "{\"c\":1}\n", .path = t },
+        .{ .tmpl = "SELECT CASE WHEN round(max(i),-1)=20 THEN 1 ELSE 0 END AS c FROM '{s}'", .want = "{\"c\":1}\n", .path = t },
+    };
+    for (ok_cases) |tc| {
+        const sql = try std.mem.replaceOwned(u8, a, tc.tmpl, "{s}", tc.path);
+        defer a.free(sql);
+        const got = try Helpers.runSpineJsonl(a, io, sql, 1);
+        defer a.free(got);
+        try std.testing.expectEqualStrings(tc.want, got);
+    }
+
+    // Overflow in HAVING (`maxInt(u64) + 1`).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT max(u) AS m FROM '{s}' WHERE g=1 GROUP BY g HAVING max(u)+1>0", .{edge});
+        defer a.free(sql);
+        try std.testing.expectError(error.IntegerOverflowAdd, Helpers.runSpineJsonl(a, io, sql, 1));
+    }
+
+    // Negative tests: window outputs, group keys, and derived-table columns are never marked `from_agg`.
+    for ([_]struct { tmpl: []const u8, err: anyerror }{
+        .{ .tmpl = "SELECT max(u) OVER () - 1 AS r FROM '{s}'", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT round(max(i) OVER (), -1) AS r FROM '{s}'", .err = error.TypeMismatch },
+        .{ .tmpl = "SELECT max(u) AS m, max(max(u)) OVER () - 1 AS r FROM '{s}'", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT round(max(i), -1) AS a, round(sum(max(i)) OVER (), -1) AS b FROM '{s}'", .err = error.TypeMismatch },
+        .{ .tmpl = "SELECT u, count(*) AS c FROM '{s}' GROUP BY u HAVING u - 1 > 0", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT g, count(*) AS c FROM '{s}' GROUP BY g HAVING round(g, -1) > 0", .err = error.TypeMismatch },
+        .{ .tmpl = "SELECT * FROM (SELECT max(u) AS m FROM '{s}') sub WHERE m - 1 > 0", .err = error.Unsigned64Operand },
+        .{ .tmpl = "SELECT * FROM (SELECT max(i) AS m FROM '{s}') sub WHERE round(m, -1) > 0", .err = error.TypeMismatch },
+    }) |tc| {
+        const sql = try std.mem.replaceOwned(u8, a, tc.tmpl, "{s}", t);
+        defer a.free(sql);
+        try std.testing.expectError(tc.err, Helpers.runSpineJsonl(a, io, sql, 1));
+    }
+}

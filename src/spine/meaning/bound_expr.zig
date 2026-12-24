@@ -55,6 +55,7 @@ pub const BoundExpr = union(enum) {
 
     pub const When = struct {
         cond: filter_ast.Filter,
+        bound_cond: ?BoundPred = null,
         then: ?*const BoundExpr,
     };
 
@@ -254,6 +255,155 @@ const BindCtx = struct {
     }
 };
 
+pub const BoundPred = union(enum) {
+    filter: filter_ast.Filter,
+    always_false,
+    and_: []const BoundPred,
+    or_: []const BoundPred,
+    cmp: Cmp,
+    null_check: NullCheck,
+    in_list: InList,
+    like: Like,
+
+    pub const CmpKind = enum { always_unknown, int_wide, decimal, float32, float64, boolean, bytes };
+    pub const Cmp = struct { op: filter_ast.Operator, left: BoundExpr, right: BoundExpr, kind: CmpKind };
+    pub const NullCheck = struct { expr: BoundExpr, is_not: bool };
+    pub const InList = struct { expr: BoundExpr, values: []const BoundExpr, kinds: []const CmpKind, negate: bool };
+    pub const Like = struct { expr: BoundExpr, kind: filter_ast.LikeKind, operand: []const u8, negate: bool, fold: bool };
+};
+
+fn hasPostAgg(post_agg: []const bool) bool {
+    for (post_agg) |f| if (f) return true;
+    return false;
+}
+
+fn isPostAggFallbackErr(err: anyerror) bool {
+    return err == error.Unsigned64Operand or err == error.TypeMismatch;
+}
+
+fn classifyCmp(lm: c.Meaning, rm: c.Meaning) ?BoundPred.CmpKind {
+    if (lm == .null_only or rm == .null_only) return .always_unknown;
+    if (lm == .boolean and rm == .boolean) return .boolean;
+    if ((lm == .text and rm == .text) or (lm == .binary and rm == .binary)) return .bytes;
+    const l_num = lm == .int or lm == .float or lm == .decimal;
+    const r_num = rm == .int or rm == .float or rm == .decimal;
+    if (l_num and r_num) {
+        if (lm == .float or rm == .float) {
+            const l_f32 = lm == .float and lm.float == .f32;
+            const r_f32 = rm == .float and rm.float == .f32;
+            if (l_f32 and r_f32) return .float32;
+            return .float64;
+        }
+        if (lm == .decimal or rm == .decimal) return .decimal;
+        return .int_wide;
+    }
+    if (lm == .date and rm == .date) return .int_wide;
+    if (lm == .timestamp and rm == .timestamp and lm.timestamp.unit == rm.timestamp.unit and lm.timestamp.utc == rm.timestamp.utc) return .int_wide;
+    if (lm == .time and rm == .time and lm.time.unit == rm.time.unit) return .int_wide;
+    return null;
+}
+
+/// Bind `pred` using `core/filter` first, falling back per expression leaf to native `BoundExpr` when a post-aggregate
+/// `UINT64` or `round(int, neg)` operand triggers `Unsigned64Operand` or `TypeMismatch`.
+pub fn bindPredWith(
+    arena: std.mem.Allocator,
+    pred: syntax.Predicate,
+    sr: *const resolver_mod.SchemaResolver,
+    read_meanings: []const c.Meaning,
+    rules: expressions.Rules,
+    diag: ?*Diag,
+    post_agg: []const bool,
+) anyerror!BoundPred {
+    const ctx: BindCtx = .{
+        .arena = arena,
+        .sr = sr,
+        .read_meanings = read_meanings,
+        .rules = rules,
+        .diag = diag,
+        .post_agg = post_agg,
+    };
+    return bindPredNode(ctx, pred, false, 0);
+}
+
+fn bindPredNode(ctx: BindCtx, pred: syntax.Predicate, negated: bool, depth: u32) anyerror!BoundPred {
+    if (depth > ctx.rules.limits.recursion) return error.ExpressionTooDeep;
+    switch (pred) {
+        .not_ => |inner| return bindPredNode(ctx, inner.*, !negated, depth),
+        .and_ => |terms| {
+            const kids = try ctx.arena.alloc(BoundPred, terms.len);
+            for (terms, kids) |t, *dst| dst.* = try bindPredNode(ctx, t, negated, depth);
+            return if (negated) .{ .or_ = kids } else .{ .and_ = kids };
+        },
+        .or_ => |terms| {
+            const kids = try ctx.arena.alloc(BoundPred, terms.len);
+            for (terms, kids) |t, *dst| dst.* = try bindPredNode(ctx, t, negated, depth);
+            return if (negated) .{ .and_ = kids } else .{ .or_ = kids };
+        },
+        else => {},
+    }
+    const leaf_syn: syntax.Predicate = if (negated) .{ .not_ = &pred } else pred;
+    const saved_diag: ?Diag = if (ctx.diag) |d| d.* else null;
+    if (filters.bindSyntaxInWith(ctx.arena, leaf_syn, ctx.sr.resolver(), ctx.rules, ctx.diag, depth)) |f| {
+        return .{ .filter = f };
+    } else |err| {
+        const is_expr_leaf = switch (pred) {
+            .expr_compare, .expr_null_check, .expr_in, .expr_like => true,
+            else => false,
+        };
+        if (!is_expr_leaf or !isPostAggFallbackErr(err)) return err;
+        if (ctx.diag) |d| d.* = saved_diag.?;
+    }
+    return switch (pred) {
+        .expr_compare => |x| blk: {
+            const l = try bindNode(ctx, x.left.*, depth + 1);
+            const r = try bindNode(ctx, x.right.*, depth + 1);
+            const op = if (negated) x.op.negate() else x.op;
+            const kind = classifyCmp(l.meaning(), r.meaning()) orelse return error.TypeMismatch;
+            break :blk .{ .cmp = .{ .op = op, .left = l, .right = r, .kind = kind } };
+        },
+        .expr_null_check => |nc| .{
+            .null_check = .{
+                .expr = try bindNode(ctx, nc.expr.*, depth + 1),
+                .is_not = nc.is_not != negated,
+            },
+        },
+        .expr_in => |il| blk: {
+            const e = try bindNode(ctx, il.expr.*, depth + 1);
+            const vals = try ctx.arena.alloc(BoundExpr, il.values.len);
+            const kinds = try ctx.arena.alloc(BoundPred.CmpKind, il.values.len);
+            for (il.values, vals, kinds) |v, *dv, *dk| {
+                dv.* = try bindNode(ctx, v, depth + 1);
+                dk.* = classifyCmp(e.meaning(), dv.meaning()) orelse return error.TypeMismatch;
+            }
+            break :blk .{ .in_list = .{ .expr = e, .values = vals, .kinds = kinds, .negate = il.negate != negated } };
+        },
+        .expr_like => |lk| blk: {
+            const e = try bindNode(ctx, lk.expr.*, depth + 1);
+            if (e.meaning() != .text and e.meaning() != .null_only) return error.UnsupportedType;
+            const dummy_str: syntax.Expr = .{ .string = "''" };
+            const dummy_pred: syntax.Predicate = .{ .expr_like = .{
+                .expr = &dummy_str,
+                .pattern = lk.pattern,
+                .negate = lk.negate,
+                .fold = lk.fold,
+            } };
+            const parsed = try filters.bindSyntaxInWith(ctx.arena, dummy_pred, ctx.sr.resolver(), ctx.rules, ctx.diag, depth);
+            break :blk switch (parsed) {
+                .expr_like => |bl| .{ .like = .{
+                    .expr = e,
+                    .kind = bl.kind,
+                    .operand = bl.operand,
+                    .negate = lk.negate != negated,
+                    .fold = bl.fold,
+                } },
+                .or_filter => .always_false,
+                else => unreachable,
+            };
+        },
+        else => unreachable,
+    };
+}
+
 /// Bind `syn` directly into a typed `BoundExpr`, falling back to `.legacy` only for unmigrated operators/functions.
 pub fn bindSyntax(
     arena: std.mem.Allocator,
@@ -387,7 +537,14 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             var branch_list: std.ArrayList(BoundExpr) = .empty;
             var deepest: u32 = 0;
             for (cs.whens, whens) |w, *dst| {
-                const cond = try filters.bindSyntaxInWith(ctx.arena, w.cond, ctx.sr.resolver(), ctx.rules, ctx.diag, depth);
+                var bound_cond: ?BoundPred = null;
+                const saved_diag: ?Diag = if (ctx.diag) |d| d.* else null;
+                const cond: filter_ast.Filter = filters.bindSyntaxInWith(ctx.arena, w.cond, ctx.sr.resolver(), ctx.rules, ctx.diag, depth) catch |err| blk: {
+                    if (!hasPostAgg(ctx.post_agg) or !isPostAggFallbackErr(err)) return err;
+                    if (ctx.diag) |d| d.* = saved_diag.?;
+                    bound_cond = try bindPredNode(ctx, w.cond, false, depth);
+                    break :blk .{ .or_filter = .{ .children = &.{} } };
+                };
                 const then_ptr: ?*const BoundExpr = if (w.then) |th| blk: {
                     const bound_th = try bindNode(ctx, th.*, depth + 1);
                     if (bound_th.meaning() != .null_only) deepest = @max(deepest, bound_th.depth());
@@ -396,7 +553,7 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
                     p.* = bound_th;
                     break :blk p;
                 } else null;
-                dst.* = .{ .cond = cond, .then = then_ptr };
+                dst.* = .{ .cond = cond, .bound_cond = bound_cond, .then = then_ptr };
             }
             const else_ptr: ?*const BoundExpr = if (cs.else_) |el| blk: {
                 const bound_el = try bindNode(ctx, el.*, depth + 1);

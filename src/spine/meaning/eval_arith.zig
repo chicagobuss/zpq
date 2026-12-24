@@ -82,6 +82,230 @@ pub fn firstBoundFailure(
     return null;
 }
 
+pub fn evaluateBoundPred(
+    a: std.mem.Allocator,
+    pred: bound_expr.BoundPred,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    bridge: Bridge,
+) anyerror!c.Column {
+    const out = try a.alloc(bool, tile.len);
+    if (tile.len == 0) return .{ .data = .{ .boolean = out } };
+    const words = wordCount(tile.len);
+    const mask = try a.alloc(u64, words);
+    initMask(mask, tile.keep, tile.len);
+    try evalBoundPredMask(a, pred, reads, read_meanings, tile, mask, bridge);
+    for (out, 0..) |*dst, i| dst.* = c.isSet(mask, i);
+    return .{ .data = .{ .boolean = out } };
+}
+
+pub fn evalBoundPredMask(
+    a: std.mem.Allocator,
+    pred: bound_expr.BoundPred,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+    bridge: Bridge,
+) anyerror!void {
+    switch (pred) {
+        .always_false => @memset(mask, 0),
+        .filter => |f| {
+            if (!try eval_tile.evalFilterMask(a, f, reads, read_meanings, tile, mask)) {
+                try bridge.eval_filter(bridge.ctx, a, f, tile, mask);
+            }
+        },
+        .and_ => |kids| {
+            for (kids) |kid| {
+                if (!eval_table.hasAnyKept(mask, tile.len)) return;
+                try evalBoundPredMask(a, kid, reads, read_meanings, tile, mask, bridge);
+            }
+        },
+        .or_ => |kids| {
+            const words = wordCount(tile.len);
+            const hit = try a.alloc(u64, words);
+            @memset(hit, 0);
+            const rem = try a.alloc(u64, words);
+            for (kids) |kid| {
+                for (rem, mask, hit) |*r, m, h| r.* = m & ~h;
+                if (!eval_table.hasAnyKept(rem, tile.len)) break;
+                try evalBoundPredMask(a, kid, reads, read_meanings, tile, rem, bridge);
+                for (hit, rem) |*h, r| h.* |= r;
+            }
+            @memcpy(mask[0..words], hit);
+        },
+        .cmp => |x| {
+            if (!eval_table.hasAnyKept(mask, tile.len)) return;
+            if (x.kind == .always_unknown) {
+                @memset(mask, 0);
+                return;
+            }
+            const lv = try evalBoundVal(a, x.left, reads, read_meanings, tile, mask, bridge);
+            const rv = try evalBoundVal(a, x.right, reads, read_meanings, tile, mask, bridge);
+            if (lv == .null_const or rv == .null_const) {
+                @memset(mask, 0);
+                return;
+            }
+            const lm = x.left.meaning();
+            const rm = x.right.meaning();
+            for (0..wordCount(tile.len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    const ls = readValScalar(lv, row);
+                    const rs = readValScalar(rv, row);
+                    if (ls == .null_ or rs == .null_) continue;
+                    out |= @as(u64, @intFromBool(evalCmpScalar(x.op, x.kind, ls, rs, lm, rm))) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+        .null_check => |nc| {
+            if (!eval_table.hasAnyKept(mask, tile.len)) return;
+            const val = try evalBoundVal(a, nc.expr, reads, read_meanings, tile, mask, bridge);
+            switch (val) {
+                .null_const => {
+                    if (nc.is_not) @memset(mask, 0);
+                },
+                .bool_const, .int_const, .wide_const, .double_const, .bytes_const => {
+                    if (!nc.is_not) @memset(mask, 0);
+                },
+                .column => |col| {
+                    if (col.valid.len == 0) {
+                        if (!nc.is_not) @memset(mask, 0);
+                        return;
+                    }
+                    if (nc.is_not) {
+                        for (mask, col.valid[0..mask.len]) |*w, v| w.* &= v;
+                    } else {
+                        for (mask, col.valid[0..mask.len]) |*w, v| w.* &= ~v;
+                    }
+                },
+            }
+        },
+        .in_list => |il| {
+            if (!eval_table.hasAnyKept(mask, tile.len)) return;
+            const lv = try evalBoundVal(a, il.expr, reads, read_meanings, tile, mask, bridge);
+            const rvals = try a.alloc(Val, il.values.len);
+            for (il.values, rvals) |ve, *rv| rv.* = try evalBoundVal(a, ve, reads, read_meanings, tile, mask, bridge);
+            if (lv == .null_const) {
+                @memset(mask, 0);
+                return;
+            }
+            const lm = il.expr.meaning();
+            for (0..wordCount(tile.len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    const ls = readValScalar(lv, row);
+                    if (ls == .null_) continue;
+                    var matched = false;
+                    var saw_null = false;
+                    for (il.values, rvals, il.kinds) |ve, rv, kind| {
+                        const rs = readValScalar(rv, row);
+                        if (rs == .null_ or kind == .always_unknown) {
+                            saw_null = true;
+                            continue;
+                        }
+                        if (evalCmpScalar(.Eq, kind, ls, rs, lm, ve.meaning())) {
+                            matched = true;
+                            break;
+                        }
+                    }
+                    const keep_row = if (il.negate) !matched and !saw_null else matched;
+                    out |= @as(u64, @intFromBool(keep_row)) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+        .like => |lk| {
+            if (!eval_table.hasAnyKept(mask, tile.len)) return;
+            const val = try evalBoundVal(a, lk.expr, reads, read_meanings, tile, mask, bridge);
+            if (val == .null_const) {
+                @memset(mask, 0);
+                return;
+            }
+            for (0..wordCount(tile.len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const sv = readValScalar(val, base + bi);
+                    if (sv == .null_) continue;
+                    const hit = if (lk.fold) filter_ast.likeGlobFold(lk.operand, sv.bytes) else filter_ast.likeMatches(lk.kind, lk.operand, sv.bytes);
+                    out |= @as(u64, @intFromBool(hit != lk.negate)) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+    }
+}
+
+fn decScaleOf(m: c.Meaning) u8 {
+    return if (m == .decimal and m.decimal.scale > 0) @intCast(m.decimal.scale) else 0;
+}
+
+fn scalarAsI128(sv: ScalarRow) i128 {
+    return switch (sv) {
+        .int => |v| v,
+        .wide => |v| v,
+        else => unreachable,
+    };
+}
+
+fn pow10I256(n: u8) i256 {
+    var acc: i256 = 1;
+    for (0..n) |_| acc *= 10;
+    return acc;
+}
+
+fn evalCmpScalar(
+    op: filter_ast.Operator,
+    kind: bound_expr.BoundPred.CmpKind,
+    ls: ScalarRow,
+    rs: ScalarRow,
+    lm: c.Meaning,
+    rm: c.Meaning,
+) bool {
+    return switch (op) {
+        inline else => |cop| switch (kind) {
+            .always_unknown => false,
+            .int_wide => eval_tile.cmpOp(cop, i128, scalarAsI128(ls), scalarAsI128(rs)),
+            .decimal => blk: {
+                const l_scale = decScaleOf(lm);
+                const r_scale = decScaleOf(rm);
+                const max_scale = @max(l_scale, r_scale);
+                const l_scaled: i256 = @as(i256, scalarAsI128(ls)) * pow10I256(max_scale - l_scale);
+                const r_scaled: i256 = @as(i256, scalarAsI128(rs)) * pow10I256(max_scale - r_scale);
+                break :blk eval_tile.cmpOp(cop, i256, l_scaled, r_scaled);
+            },
+            .float32 => blk: {
+                const l32: f32 = @floatCast(scalarAsDouble(ls, lm == .decimal, decScaleOf(lm)));
+                const r32: f32 = @floatCast(scalarAsDouble(rs, rm == .decimal, decScaleOf(rm)));
+                break :blk cmp.evalOp(comptime cop.toCmp(), f32, l32, r32);
+            },
+            .float64 => blk: {
+                const l64 = scalarAsDouble(ls, lm == .decimal, decScaleOf(lm));
+                const r64 = scalarAsDouble(rs, rm == .decimal, decScaleOf(rm));
+                break :blk cmp.evalOp(comptime cop.toCmp(), f64, l64, r64);
+            },
+            .boolean => eval_tile.cmpOp(cop, bool, ls.boolean, rs.boolean),
+            .bytes => eval_tile.cmpOp(cop, []const u8, ls.bytes, rs.bytes),
+        },
+    };
+}
+
 fn evalBoundVal(
     a: std.mem.Allocator,
     expr: bound_expr.BoundExpr,
@@ -158,7 +382,9 @@ fn evalScalarBound(
             const cond_mask = try row_a.alloc(u64, words);
             for (cs.whens) |w| {
                 @memcpy(cond_mask, probe_keep[0..words]);
-                if (!try eval_tile.evalFilterMask(row_a, w.cond, reads, read_meanings, tile, cond_mask)) {
+                if (w.bound_cond) |bc| {
+                    try evalBoundPredMask(row_a, bc, reads, read_meanings, tile, cond_mask, bridge);
+                } else if (!try eval_tile.evalFilterMask(row_a, w.cond, reads, read_meanings, tile, cond_mask)) {
                     try bridge.eval_filter(bridge.ctx, row_a, w.cond, tile, cond_mask);
                 }
                 if (c.isSet(cond_mask, row)) {
@@ -349,7 +575,9 @@ fn evalCase(
         const is_else = (w_idx == cs.whens.len);
         const taken = try a.dupe(u64, remaining);
         if (!is_else) {
-            if (!try eval_tile.evalFilterMask(a, cs.whens[w_idx].cond, reads, read_meanings, tile, taken)) {
+            if (cs.whens[w_idx].bound_cond) |bc| {
+                try evalBoundPredMask(a, bc, reads, read_meanings, tile, taken, bridge);
+            } else if (!try eval_tile.evalFilterMask(a, cs.whens[w_idx].cond, reads, read_meanings, tile, taken)) {
                 try bridge.eval_filter(bridge.ctx, a, cs.whens[w_idx].cond, tile, taken);
             }
         }

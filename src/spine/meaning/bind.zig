@@ -557,7 +557,25 @@ const OuterScope = struct { names: []const Name, parent: ?*const OuterScope = nu
 
 /// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
 /// `can_fail` is cumulative across every merged term so an earlier fallible filter stays a barrier before `bindFilters`.
-const Filter = struct { all: *Node, bound: bool, can_fail: bool };
+const AggRange = struct {
+    start: usize = 0,
+    end: usize = 0,
+
+    fn contains(self: AggRange, slot: usize) bool {
+        return slot >= self.start and slot < self.end;
+    }
+
+    fn isEmpty(self: AggRange) bool {
+        return self.start >= self.end;
+    }
+};
+
+const Grouped = struct {
+    relation: c.RelationId,
+    agg_slots: AggRange,
+};
+
+const Filter = struct { all: *Node, bound: bool, can_fail: bool, agg_slots: AggRange = .{} };
 
 const Binder = struct {
     arena: std.mem.Allocator,
@@ -573,9 +591,11 @@ const Binder = struct {
     filter_floor: usize = 0,
     /// CTE output relations that multiple consumers may share; outer WHERE predicates must not push into or merge with them.
     shared: std.AutoHashMapUnmanaged(c.RelationId, void) = .empty,
-    /// First output slot index holding aggregate outputs (past keys and ROLLUP `GROUPING(...)` marks) for grouped relations
-    /// and any HAVING/QUALIFY filter directly above them. Never propagated across subqueries or derived tables.
-    agg_from: std.AutoHashMapUnmanaged(c.RelationId, usize) = .empty,
+    /// Bounded slot range holding original aggregate outputs (past keys and ROLLUP `GROUPING(...)` marks, before
+    /// `avg_state` hidden slots and window outputs) for the current SELECT. Scoped to `select()`, never hung on a
+    /// `RelationId`, so HAVING pushdown, windows, QUALIFY, and ORDER BY keep it while subqueries, derived tables,
+    /// and predicates pushed below `.group` start empty.
+    agg_slots: AggRange = .{},
     with: ?*const With = null,
     outer_scope: ?*const OuterScope = null,
     /// A name inside a subquery was found only in the query around it.
@@ -952,6 +972,9 @@ const Binder = struct {
     }
 
     fn select(b: *Binder, node: *Node) !Table {
+        const saved_agg = b.agg_slots;
+        b.agg_slots = .{};
+        defer b.agg_slots = saved_agg;
         if (node.u.select.window_defs.count > 0) return b.refusedWindow("a WINDOW clause is not supported", .{});
         const s = try b.parts(node.u.select, &.{
             "with",     "distinct", "result_columns", "from",   "where", "group_by", "group_by_all", "having", "qualify",
@@ -1107,8 +1130,9 @@ const Binder = struct {
         if (try b.group(relation, keys, if (several) |asked| asked.sets else null, after.items, items)) |grouped| {
             // ROLLUP / CUBE / GROUPING SETS synthesize NULL keys in subtotal/grand-total rows, so neither
             // HAVING nor outer WHERE filters may push below a grouping-sets union.
-            if (several != null) try b.shared.put(b.arena, grouped, {});
-            relation = grouped;
+            if (several != null) try b.shared.put(b.arena, grouped.relation, {});
+            relation = grouped.relation;
+            b.agg_slots = grouped.agg_slots;
         }
         _ = if (s.having != null) after.pop();
         if (s.having) |having_node| {
@@ -1121,13 +1145,12 @@ const Binder = struct {
         if (s.qualify != null) {
             if (relation == unwindowed)
                 return b.refusedWindow("a window function must appear in the select list or in QUALIFY", .{});
-            const next = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = try b.condition(relation, s.qualify) } });
-            if (b.agg_from.get(relation)) |start| try b.agg_from.put(b.arena, next, start);
-            relation = next;
+            relation = try b.add(&.{relation}, b.schemaOf(relation), .{ .rows = .{ .filter = try b.condition(relation, s.qualify) } });
         }
         if (s.distinct != 0) {
             for (items) |item| if (item.avg_state != null) return b.unsupported("DISTINCT with avg_state");
             relation = try b.distinct(relation, items, order);
+            b.agg_slots = .{};
         }
 
         return b.result(relation, items, order, s.limit);
@@ -1884,7 +1907,7 @@ const Binder = struct {
             try tree.setSlot(b.arena, key.*, slot);
         }
         const keyed = try b.add(&.{inner.relation}, fields, .{ .rows = .{ .project = project } });
-        const grouped = (try b.group(keyed, keys, null, &.{given}, &.{})).?;
+        const grouped = (try b.group(keyed, keys, null, &.{given}, &.{})).?.relation;
 
         const groups = b.schemaOf(grouped);
         const beside = try b.arena.dupe(c.Field, groups);
@@ -2062,7 +2085,6 @@ const Binder = struct {
         const cond = try b.condition(relation, node);
         if (!b.programs.canFail(cond)) {
             if (try b.pushBelow(relation, node, false, false, 0)) |pushed| {
-                if (b.agg_from.get(relation)) |start| try b.agg_from.put(b.arena, pushed, start);
                 return pushed;
             }
         }
@@ -2075,14 +2097,18 @@ const Binder = struct {
     fn attachFilter(b: *Binder, relation: c.RelationId, node: *Node, cond_opt: ?c.ProgramId, outside: bool) !c.RelationId {
         const r = b.relations.items[relation.index()];
         const there = if (relation.index() >= b.filter_floor and !b.shared.contains(relation)) b.filters.get(relation) else null;
-        const earlier = if (there) |some| (if (outside and some.can_fail) null else some) else null;
+        const earlier = if (there) |some| (if (outside and (some.can_fail or !some.agg_slots.isEmpty())) null else some) else null;
         const input = if (earlier == null) relation else r.inputs[0];
         const all = try tree.both(b.programs.parse, if (earlier) |some| some.all else null, node);
         const cond = cond_opt orelse try b.condition(input, node);
         const can_fail = (if (earlier) |some| some.can_fail else false) or b.programs.canFail(cond);
         const made = try b.add(&.{input}, r.schema, .{ .rows = .{ .filter = cond } });
-        if (b.agg_from.get(input)) |start| try b.agg_from.put(b.arena, made, start);
-        try b.filters.put(b.arena, made, .{ .all = all, .bound = earlier == null, .can_fail = can_fail });
+        try b.filters.put(b.arena, made, .{
+            .all = all,
+            .bound = earlier == null,
+            .can_fail = can_fail,
+            .agg_slots = if (outside) .{} else b.agg_slots,
+        });
         return made;
     }
 
@@ -2095,6 +2121,9 @@ const Binder = struct {
             const found = b.filters.getPtr(.of(i)) orelse continue;
             if (found.bound) continue;
             const relation = &b.relations.items[i];
+            const saved_agg = b.agg_slots;
+            b.agg_slots = found.agg_slots;
+            defer b.agg_slots = saved_agg;
             relation.does.rows.filter = try b.condition(relation.inputs[0], found.all);
             found.bound = true;
         }
@@ -2183,6 +2212,9 @@ const Binder = struct {
                 const read = try b.slots(node);
                 if (read.len == 0) return null;
                 const remapped = try b.remapThroughPrograms(node, read, g.keys, true) orelse return null;
+                const saved_agg = b.agg_slots;
+                b.agg_slots = .{};
+                defer b.agg_slots = saved_agg;
                 const below = try b.pushBelow(r.inputs[0], remapped, false, true, depth + 1) orelse try b.attachFilter(r.inputs[0], remapped, null, true);
                 return try b.add(&.{below}, r.schema, r.does);
             },
@@ -2242,7 +2274,7 @@ const Binder = struct {
     /// The grouped relation, or null when the query has neither keys nor aggregates. In `after`, every key and every
     /// aggregate call becomes the slot that holds it. A column that is left over has no one value in a group.
     /// `several`: the sets of `keys` that rows are grouped by, one after the other, if it isn't once by all of them.
-    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, several: ?[]const sets_.Set, after: []const *Node, items: []Item) !?c.RelationId {
+    fn group(b: *Binder, input: c.RelationId, keys: []const *Node, several: ?[]const sets_.Set, after: []const *Node, items: []Item) !?Grouped {
         const fields = b.schemaOf(input);
         var out: std.ArrayList(c.Field) = .empty;
         var key_ids: std.ArrayList(c.ProgramId) = .empty;
@@ -2377,6 +2409,7 @@ const Binder = struct {
         for (after) |node| try b.renumber(node, grouped_slot);
         // Derive bare `avg_state` hidden `(sum, count)` slots from the exact same `.avg` call (`arg`, `filter`, `distinct`).
         // Slots sit past `replace.before` (keys plus any ROLLUP `GROUPING(...)` marks).
+        const agg_end = out.items.len;
         for (items) |*item| if (item.avg_state_bare) {
             const mean_slot = slotOf(item.node).?;
             const mc = calls.items[mean_slot - replace.before];
@@ -2424,13 +2457,13 @@ const Binder = struct {
             };
         };
         const grouping: c.Grouping = .{ .keys = key_ids.items, .calls = calls.items };
+        const agg_slots: AggRange = .{ .start = replace.before, .end = agg_end };
         const wanted = several orelse {
             const grouped = if (replace.once == .arg)
                 (try b.overValues(input, out.items, grouping)) orelse try b.add(&.{input}, out.items, .{ .group = grouping })
             else
                 try b.add(&.{input}, out.items, .{ .group = grouping });
-            try b.agg_from.put(b.arena, grouped, replace.before);
-            return grouped;
+            return .{ .relation = grouped, .agg_slots = agg_slots };
         };
         const sets = try b.arena.alloc(sets_.Set, wanted.len);
         for (sets, wanted) |*set, written| {
@@ -2440,8 +2473,7 @@ const Binder = struct {
             };
         }
         const grouped = try b.groupSets(input, sets, grouping, marks, out.items);
-        try b.agg_from.put(b.arena, grouped, replace.before);
-        return grouped;
+        return .{ .relation = grouped, .agg_slots = agg_slots };
     }
 
     /// What GROUPING is asked for: each time the keys, by number.
@@ -3687,6 +3719,9 @@ const Binder = struct {
         const saved_filter_floor = b.filter_floor;
         b.filter_floor = before.relations;
         defer b.filter_floor = saved_filter_floor;
+        const saved_agg = b.agg_slots;
+        b.agg_slots = .{};
+        defer b.agg_slots = saved_agg;
         const saved_outer = b.outer_scope;
         const scope: OuterScope = .{ .names = outer_names, .parent = saved_outer };
         b.outer_scope = &scope;
@@ -3720,19 +3755,22 @@ const Binder = struct {
         return out;
     }
 
+    fn postAggFlags(b: *Binder, reads: []const usize) ![]const bool {
+        if (b.agg_slots.isEmpty()) return &.{};
+        const flags = try b.arena.alloc(bool, reads.len);
+        for (reads, flags) |slot, *flag| flag.* = b.agg_slots.contains(slot);
+        return flags;
+    }
+
     fn value(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
         const reads = try b.slots(node);
-        const post_agg: []const bool = if (b.agg_from.get(relation)) |start| blk: {
-            const flags = try b.arena.alloc(bool, reads.len);
-            for (reads, flags) |slot, *flag| flag.* = slot >= start;
-            break :blk flags;
-        } else &.{};
-        return b.programs.valueWithScalarsPostAgg(b.schemaOf(relation), node, reads, try b.scalarFields(), post_agg) catch |err|
+        return b.programs.valueWithScalarsPostAgg(b.schemaOf(relation), node, reads, try b.scalarFields(), try b.postAggFlags(reads)) catch |err|
             b.misplaced(err, node, b.schemaOf(relation));
     }
 
     fn condition(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
-        return b.programs.conditionWithScalars(b.schemaOf(relation), node, try b.slots(node), try b.scalarFields()) catch |err|
+        const reads = try b.slots(node);
+        return b.programs.conditionWithScalarsPostAgg(b.schemaOf(relation), node, reads, try b.scalarFields(), try b.postAggFlags(reads)) catch |err|
             b.misplaced(err, node, b.schemaOf(relation));
     }
 

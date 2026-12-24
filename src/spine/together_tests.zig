@@ -155,10 +155,12 @@ test "queries over a store say the same beside others, whether they share their 
     }
 
     var endpoint: [64]u8 = undefined;
-    var env = [4:null]?[*:0]const u8{
+    var env = [5:null]?[*:0]const u8{
         "AWS_ACCESS_KEY_ID=fake-access",
         "AWS_SECRET_ACCESS_KEY=sk",
         "AWS_REGION=us-east-1",
+        // Both ends of every connection are open files of this process, and all queries have theirs at once.
+        "ZPQ_S3_IN_FLIGHT=16",
         try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
     };
     for ([_]usize{ 1, at_once }) |pools| {

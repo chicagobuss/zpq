@@ -11,6 +11,9 @@ const FakeS3 = @import("../io/fake_s3.zig").FakeS3;
 
 const workers = 8;
 
+/// So many requests are under way together.
+const at_once = 8;
+
 const Case = struct {
     engine: enum { spine, today },
     /// Whether the end of the file still comes, and only its row groups don't.
@@ -37,6 +40,7 @@ const Case = struct {
         var endpoint: [64]u8 = undefined;
         var env = [_:null]?[*:0]const u8{
             "ZPQ_S3_FOOTER_PROBE=65536", // for today's engine, as much as the new one asks for
+            std.fmt.comptimePrint("ZPQ_S3_IN_FLIGHT={d}", .{at_once}),
             "AWS_ACCESS_KEY_ID=fake-access",
             "AWS_SECRET_ACCESS_KEY=sk",
             "AWS_REGION=us-east-1",
@@ -109,8 +113,8 @@ test "a query over a store that goes silent ends with today's error and no attem
         try t.expectEqual(old.failed, new.failed);
         try t.expectEqual(if (new.at == .before_headers) error.FirstByteTimeout else error.ReadTimeout, new.failed.?);
         try t.expect(new.requests > 0);
-        // The reader has at most this many requests under way.
-        const at_once: u32 = if (new.footer) 8 else 1;
-        try t.expect(new.requests <= at_once * retry.max_attempts);
+        // The end of the file is asked for alone.
+        const most: u32 = if (new.footer) at_once else 1;
+        try t.expect(new.requests <= most * retry.max_attempts);
     }
 }

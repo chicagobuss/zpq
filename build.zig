@@ -964,7 +964,12 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     }
     verdict.addArgs(&.{ "verdict", "--dir", dir, "--expect", names.items });
     if (stages.items.len != 0) verdict.step.dependOn(&stages.items[stages.items.len - 1].run.step);
-    b.step("check", "Run a gate: -Dtier=edit|commit|full [-Dshard=NAME]; receipts in zig-out/receipts").dependOn(&verdict.step);
+    const check_step = b.step("check", "Run a gate: -Dtier=edit|commit|full [-Dshard=NAME]; receipts in zig-out/receipts");
+    if (cfg.test_parts > 1) {
+        check_step.dependOn(&b.addFail("-Dtest-parts is only for `zig build test-core`, not `zig build check` (the check gate runs test-core through zpq-check in one process)").step);
+    } else {
+        check_step.dependOn(&verdict.step);
+    }
 
     const print_stages = b.addSystemCommand(&.{ "printf", "%s\n", names.items });
     print_stages.has_side_effects = true;

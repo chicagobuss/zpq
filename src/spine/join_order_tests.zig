@@ -499,21 +499,35 @@ test "join order: a text key that is codes then plain texts, on both sides" {
     defer t.allocator.free(left);
     const right = try std.fmt.allocPrint(t.allocator, "SELECT count(*) AS n FROM '{s}' AS d JOIN '{s}' AS m ON m.k = d.k", .{ dim, mixed });
     defer t.allocator.free(right);
+    const twice = try std.fmt.allocPrint(
+        t.allocator,
+        "SELECT count(*) AS n FROM '{s}' AS m JOIN (SELECT k FROM '{s}' UNION ALL SELECT k FROM '{s}') AS d ON m.k = d.k",
+        .{ mixed, dim, dim },
+    );
+    defer t.allocator.free(twice);
     const plains = try std.fmt.allocPrint(t.allocator, "SELECT m.v FROM '{s}' AS m JOIN '{s}' AS d ON m.k = d.k WHERE m.v >= 20000 ORDER BY m.v", .{ mixed, dim });
     defer t.allocator.free(plains);
     const got_left = try runJoinJsonl(left);
     defer t.allocator.free(got_left);
-    const by_code = shapes.rowsBy(.join_by_code);
+    const by_entry = shapes.rowsBy(.join_by_entry);
     const by_hash = shapes.rowsBy(.join_by_hash);
+    const got_twice = try runJoinJsonl(twice);
+    defer t.allocator.free(got_twice);
+    const twice_by_code = shapes.rowsBy(.join_by_code);
+    const twice_by_hash = shapes.rowsBy(.join_by_hash);
     const got_right = try runJoinJsonl(right);
     defer t.allocator.free(got_right);
     const got_plains = try runJoinJsonl(plains);
     defer t.allocator.free(got_plains);
     try t.expectEqualStrings("{\"n\":20016}\n", got_left);
     try t.expectEqualStrings("{\"n\":20016}\n", got_right);
-    // Dictionary tiles of the mixed file go by code; the plain tiles after them go by hash.
-    try t.expect(by_code > 0);
+    try t.expectEqualStrings("{\"n\":40032}\n", got_twice);
+    // Dictionary tiles of the mixed file go by the dictionary's entries, or by code if a key is there twice. The plain tiles
+    // after them go by hash.
+    try t.expect(by_entry > 0);
     try t.expect(by_hash > 0);
+    try t.expect(twice_by_code > 0);
+    try t.expect(twice_by_hash > 0);
     try t.expectEqualStrings(
         \\{"v":20000}
         \\{"v":20001}

@@ -1542,8 +1542,13 @@ test "fanout SQL uses one grouping and runs the rest after all shares arrive" {
     }
 }
 
+/// The two TPC-H tests read files too large for the repository: a lineitem of 128 row groups and a region.
+fn noLineitem() error{SkipZigTest} {
+    return zpq.test_skip.skipNeeding(.named_file, "ZPQ_FANOUT_LINEITEM and ZPQ_FANOUT_REGION");
+}
+
 test "fanout SQL on local TPC-H lineitem and region" {
-    const lineitem = std.testing.environ.getPosix("ZPQ_FANOUT_LINEITEM") orelse return;
+    const lineitem = std.testing.environ.getPosix("ZPQ_FANOUT_LINEITEM") orelse return noLineitem();
     const region = std.testing.environ.getPosix("ZPQ_FANOUT_REGION") orelse return error.MissingRegionFixture;
     var fixture: Fixture = undefined;
     try fixture.start();
@@ -1695,7 +1700,7 @@ test "fanout join preparation protects tied arg_min and preserves duplicate matc
 // The local TPC-H file has 128 row groups and DECIMAL(15,2) measures. DuckDB returns AVG
 // as DOUBLE, so ask it for the six places of the result type here.
 test "fanout TPC-H aggregate flags and SQL top groups match DuckDB at benchmark widths" {
-    const path = std.testing.environ.getPosix("ZPQ_FANOUT_LINEITEM") orelse return;
+    const path = std.testing.environ.getPosix("ZPQ_FANOUT_LINEITEM") orelse return noLineitem();
     var fixture: Fixture = undefined;
     try fixture.start();
     defer fixture.stop();

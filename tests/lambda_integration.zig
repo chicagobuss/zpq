@@ -578,13 +578,7 @@ test "lambda bounds raw events and decodes int8 on cold and warm invocations" {
 }
 
 test "lambda aggregate over no rows answers NULL for sum/avg/min/max, 0 for count" {
-    const fixture_path = "data/parquet-testing/data/alltypes_plain.parquet";
-    const probe = readFileSlice(std.testing.allocator, fixture_path) catch |err| {
-        if (err == error.FileNotFound) return error.SkipZigTest;
-        return err;
-    };
-    std.testing.allocator.free(probe);
-
+    const fixture_path = "ci/fixtures/parquet/mixed_codec.parquet";
     var server = try FakeServer.start();
     defer server.deinit();
     const endpoint = try std.fmt.allocPrint(std.testing.allocator, "127.0.0.1:{d}", .{server.port});
@@ -598,9 +592,9 @@ test "lambda aggregate over no rows answers NULL for sum/avg/min/max, 0 for coun
         200,
         "Lambda-Runtime-Aws-Request-Id: req-empty-agg\r\n" ++
             "Content-Type: application/json\r\n",
-        "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"filter\":\"id < 0\"," ++
-            "\"aggregate\":\"sum(id) AS s, avg(id) AS a, min(string_col) AS m, max(double_col) AS x, " ++
-            "count(*) AS c, count(id) AS ci, avg_state(id) AS st\"}",
+        "{\"inputs\":[\"" ++ fixture_path ++ "\"],\"filter\":\"a < 0\"," ++
+            "\"aggregate\":\"sum(a) AS s, avg(a) AS a, min(b) AS m, max(c) AS x, " ++
+            "count(*) AS c, count(a) AS ci, avg_state(a) AS st\"}",
     );
 
     var resp = try server.acceptRequest(std.testing.allocator);

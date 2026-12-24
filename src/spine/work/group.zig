@@ -57,9 +57,11 @@ const enough_rows = 16 << 10;
 const groups_at_once = 16 << 10;
 /// Where no row stands, and none comes later.
 const after_all = std.math.maxInt(u64);
-/// How much memory all workers' rows may take while they wait. It is also no more than a small part of the memory, so
-/// that there is room for the groups.
-const most_waiting = 1 << 30;
+/// How much memory all workers' rows may take while they wait: with eight workers, a few full chunks in each of their
+/// lists. With more, a share gets more rows at once, but all that memory has to come from the system first, and a worker
+/// that has so many to hand over keeps the others from the shares for longer. It is also no more than a small part of
+/// the memory, so that there is room for the groups.
+const most_waiting = 128 << 20;
 
 /// How much one worker keeps to itself.
 pub const Sizes = struct {

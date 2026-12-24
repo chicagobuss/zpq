@@ -135,6 +135,10 @@ pub const Facts = struct {
     segments: ?u64 = null,
     /// What each column of the source's schema takes without compression.
     unpacked: []const ?u64 = &.{},
+    /// What its dictionaries take as they are stored, if every row group has one. That may be compressed, and a row
+    /// group can have values that aren't in its dictionary. So this says what is likely to be less work, and never how
+    /// many values there are.
+    dictionaries: []const ?u64 = &.{},
     /// Null if nothing is known of the values of any column.
     about: ?About = null,
 

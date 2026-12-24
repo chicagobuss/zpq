@@ -158,6 +158,32 @@ test "spine read: files that spell their schema alike have it once" {
     try t.expectEqual(80, known.facts.?.rows.?);
     try t.expectEqual(8, known.facts.?.segments.?);
     try t.expectEqualSlices(?u64, &.{ null, 800 }, known.facts.?.unpacked);
+    try t.expectEqualSlices(?u64, &.{ null, null }, known.facts.?.dictionaries);
+}
+
+test "spine read: what the dictionaries take is known of the columns asked for, if every row group has one" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { []const u8, []const struct { []const u8, ?u64 } }{
+        .{ "census_dictionary_review", &.{ .{ "s", 101_543 }, .{ "t", 411 }, .{ "u", 61_838 } } },
+        .{ "census_topk", &.{ .{ "s", null }, .{ "t", null } } }, // without a dictionary
+    }) |case| {
+        const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{case[0]});
+        const src = try read.describe(null, a, t.allocator, null, path);
+        const ids = try a.alloc(C.ColumnId, case[1].len);
+        for (ids, case[1]) |*id, one| id.* = for (src.schema, 0..) |field, i| {
+            if (std.mem.eql(u8, field.name, one[0])) break .of(i);
+        } else return error.NoColumn;
+        const known = (try read.learn(null, a, t.allocator, src, ids, null)).facts.?.dictionaries;
+        var others: usize = 0;
+        for (known) |bytes| others += @intFromBool(bytes == null);
+        for (ids, case[1]) |id, one| {
+            try t.expectEqual(one[1], known[id.index()]);
+            others -= @intFromBool(one[1] == null);
+        }
+        try t.expectEqual(src.schema.len - ids.len, others);
+    }
 }
 
 test "spine read: what a column's values are like is worked out for whoever asks, and once" {

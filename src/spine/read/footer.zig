@@ -254,6 +254,8 @@ pub const Kept = struct {
     unpacked: []const ?u64,
     /// Whether any chunk of each of them says that it has a Bloom filter.
     bloom: []const bool,
+    /// The same for what their dictionaries take as they are stored. Null if a chunk has none.
+    dictionaries: []const ?u64,
     created_by: ?[]const u8,
     column_orders: ?[]const i16,
 
@@ -274,9 +276,11 @@ pub const Kept = struct {
             .columns = columns,
             .unpacked = try a.alloc(?u64, columns.len),
             .bloom = try a.alloc(bool, columns.len),
+            .dictionaries = try a.alloc(?u64, columns.len),
         };
         @memset(pass.unpacked, 0);
         @memset(pass.bloom, false);
+        @memset(pass.dictionaries, 0);
         var reader: thrift.Reader = .init(bytes);
         reader.readStructBegin();
         // Lists that come before the schema, which writers don't do, have to wait for it.
@@ -301,6 +305,7 @@ pub const Kept = struct {
             .columns = try a.dupe(u32, columns),
             .unpacked = pass.unpacked,
             .bloom = pass.bloom,
+            .dictionaries = pass.dictionaries,
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
         };
@@ -354,6 +359,11 @@ pub const Kept = struct {
     }
 };
 
+/// Null as soon as one of them isn't known.
+pub fn both(sum: ?u64, more: ?u64) ?u64 {
+    return (sum orelse return null) +| (more orelse return null);
+}
+
 const Pass = struct {
     a: A,
     arena: *std.heap.ArenaAllocator,
@@ -361,6 +371,7 @@ const Pass = struct {
     columns: []const u32,
     unpacked: []?u64,
     bloom: []bool,
+    dictionaries: []?u64,
     leaves: ?metadata.LeafPaths = null,
     groups: std.ArrayList(Group) = .empty,
     rows: i64 = 0,
@@ -388,7 +399,7 @@ const Pass = struct {
         const ends = try p.a.alloc(u32, p.columns.len);
         var end: usize = 0;
         var sound = true;
-        for (parts, ends, p.columns, p.unpacked, p.bloom) |*to, *at, id, *unpacked, *has_bloom| {
+        for (parts, ends, p.columns, p.unpacked, p.bloom, p.dictionaries) |*to, *at, id, *unpacked, *has_bloom, *dictionaries| {
             if (id >= entries.items.len) return error.BadColumn;
             to.* = entries.items[id];
             end += to.len;
@@ -396,10 +407,12 @@ const Pass = struct {
             const cm = if (rg.columns.items[id].meta_data) |*cm| cm else {
                 sound = false;
                 unpacked.* = null;
+                dictionaries.* = null;
                 continue;
             };
-            const more = std.math.cast(u64, cm.total_uncompressed_size);
-            unpacked.* = if (unpacked.* != null and more != null) unpacked.*.? +| more.? else null;
+            unpacked.* = both(unpacked.*, std.math.cast(u64, cm.total_uncompressed_size));
+            const dictionary: ?i64 = if (cm.dictionary_page_offset) |from| cm.data_page_offset -| from else null;
+            dictionaries.* = both(dictionaries.*, std.math.cast(u64, dictionary orelse -1));
             if (chunkRange(cm, p.len) == null) sound = false;
             if (cm.bloom_filter_offset != null) has_bloom.* = true;
         }

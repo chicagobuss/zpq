@@ -10,6 +10,7 @@ const snapshot = @import("snapshot.zig");
 const facts = @import("facts.zig");
 const Footer = @import("footer.zig").Footer;
 const invalid = @import("footer.zig").invalid;
+const both = @import("footer.zig").both;
 const Diag = @import("../../core/diag.zig").Diag;
 const A = std.mem.Allocator;
 
@@ -21,8 +22,13 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     const ids = try idsOf(a, columns, source.schema.len);
     const files = try a.dupe(snapshot.File, seen.files);
     const unpacked = try a.alloc(?u64, source.schema.len);
+    const dictionaries = try a.alloc(?u64, source.schema.len);
     @memset(unpacked, null);
-    for (ids) |id| unpacked[id] = 0;
+    @memset(dictionaries, null);
+    for (ids) |id| {
+        unpacked[id] = 0;
+        dictionaries[id] = 0;
+    }
     var rows: ?u64 = 0;
     var segments: u64 = 0;
     const kept = if (source.remote) files[0].kept else null;
@@ -48,8 +54,10 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             try footerOf(ctx, a, brief, source, i, described, ids, diag);
         if (f.kept) |own| own.endings.footerRead(own.ending);
         const entries = f.footer.?.kept;
-        for (ids, entries.unpacked) |id, more|
-            unpacked[id] = if (unpacked[id] != null and more != null) unpacked[id].? +| more.? else null;
+        for (ids, entries.unpacked, entries.dictionaries) |id, bytes, dictionary| {
+            unpacked[id] = both(unpacked[id], bytes);
+            dictionaries[id] = both(dictionaries[id], dictionary);
+        }
         for (entries.groups) |group| rows = std.math.add(u64, rows orelse break, try group.count()) catch null;
         segments += entries.groups.len;
     }
@@ -61,6 +69,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         .rows = all,
         .segments = segments,
         .unpacked = unpacked,
+        .dictionaries = dictionaries,
         .about = try facts.About.of(a, brief, source, files, all),
     } else null;
     return out;

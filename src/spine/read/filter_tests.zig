@@ -226,6 +226,110 @@ test "spine read: a filter in the reader lets the same rows out, whatever is dam
     try t.expect(asked > 0);
 }
 
+/// 4096 rows of a key and of a column with three values in a dictionary, in one page whose codes have two bits each and
+/// are all packed: code 3 is past the end of the dictionary.
+fn packedCodes(a: A, dir: []const u8) !File {
+    const ParquetSink = @import("../output/parquet.zig").ParquetSink;
+    var keys: [4096]i64 = undefined;
+    var ints: [4096]i64 = undefined;
+    for (&keys, &ints, 0..) |*k, *v, i| {
+        k.* = @intCast(i);
+        v.* = @intCast(1000 * (i % 3));
+    }
+    const sink: *ParquetSink = try .init(t.allocator, &.{
+        .{ .name = "k", .meaning = .int64 },
+        .{ .name = "v", .meaning = .int64 },
+    }, null);
+    defer sink.deinit();
+    sink.options.codec = .UNCOMPRESSED;
+    const s = sink.sink();
+    try s.write(s.ctx, .{ .tile = .{ .len = keys.len, .columns = &.{
+        .{ .data = .{ .int = &keys } }, .{ .data = .{ .int = &ints } },
+    } } });
+    try s.commit(s.ctx);
+    const path = try std.fmt.allocPrint(a, "{s}/codes.parquet", .{dir});
+    const bytes = try a.dupe(u8, sink.committed);
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = path, .data = bytes });
+    return .{
+        .name = path,
+        .bytes = bytes,
+        .all = .{.{ .start = 0, .len = bytes.len }},
+        .meta = try @import("footer_tools.zig").whole(a, path),
+        .columns = &.{ .of(0), .of(1) },
+    };
+}
+
+/// The byte and the shift of the two bits that are the code of a row, in a page without NULLs.
+fn codeAt(bytes: []u8, optional: bool, row: usize) !struct { *u8, u3 } {
+    var r: @import("../../core/thrift.zig").Reader = .init(bytes);
+    const h = try @import("../../core/schema.zig").PageHeader.read(&r);
+    var at = r.pos;
+    if (h.data_page_header_v2) |v2| {
+        at += @intCast(v2.definition_levels_byte_length + v2.repetition_levels_byte_length);
+    } else if (optional) at += 4 + std.mem.readInt(u32, bytes[at..][0..4], .little);
+    try t.expectEqual(2, bytes[at]);
+    at += 1;
+    var left = row;
+    while (true) {
+        var run: usize = 0;
+        var shift: u6 = 0;
+        while (true) {
+            const byte = bytes[at];
+            at += 1;
+            run |= @as(usize, byte & 0x7f) << shift;
+            if (byte < 0x80) break;
+            shift += 7;
+        }
+        try t.expectEqual(1, run & 1); // or it tests something else
+        const rows = run / 2 * 8;
+        if (left < rows) return .{ &bytes[at + left / 4], @intCast(left % 4 * 2) };
+        left -= rows;
+        at += rows / 4;
+    }
+}
+
+test "spine read: a code past the end of a dictionary fails for a wanted row and no other, in tiles of any size" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var x: Case = try .init(a, try packedCodes(a, tmp.path), 0, 0);
+    const keep = try a.alloc(bool, x.group.segment.rows);
+    try t.expectEqual(4096, keep.len);
+    const page = try x.page(1, 0);
+    try t.expectEqual(keep.len, (try Page.read(page)).rows);
+    const optional = x.file.meta.schema.items[2].repetition_type.? == .OPTIONAL;
+    // The whole row group is one tile, or 64 are. Halved, both come down to a row.
+    const sizes = [_]usize{ 16 << 10, 64 };
+    for ([_]usize{ 0, 63, 64, 1000, 1003, 4095 }) |bad| {
+        const byte, const shift = try codeAt(page, optional, bad);
+        const code = byte.*;
+        try t.expect(code >> shift & 3 != 3);
+        byte.* |= @as(u8, 3) << shift;
+        defer byte.* = code;
+        x.lost.clearRetainingCapacity();
+        try x.lost.append(a, .{ bad, bad + 1 });
+        for ([_][]const usize{
+            // The next one to it, in the same group of eight and so in the same stretch.
+            &.{bad ^ 1},
+            // Far from it, so that a large tile passes over it in its page.
+            &.{(bad + 2048) % 4096},
+            // From the first row to the last, so that nothing is cut off a large tile.
+            &.{ 1, 4094 },
+            &.{},
+        }) |kept| for ([_]bool{ false, true }) |wanted| {
+            errdefer std.debug.print("code {d}, kept {any}, wanted: {}\n", .{ bad, kept, wanted });
+            @memset(keep, false);
+            for (kept) |row| keep[row] = true;
+            keep[bad] = wanted;
+            const f: ByRow = .{ .keep = keep, .slot = 0 };
+            try t.expectEqualStrings(if (wanted) "page" else "end", @tagName((try x.want(f))[1]));
+            try x.all(f, &sizes);
+        };
+    }
+}
+
 test "spine read: a dictionary that no wanted row needs may be damaged" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

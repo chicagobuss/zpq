@@ -530,7 +530,19 @@ pub const S3Membership = struct {
         .retain = retain,
         .measured = measured,
         .suffix = suffix,
+        .size = size,
     };
+
+    fn size(ctx: *anyopaque, file: u32) u64 {
+        const self: *S3Membership = @ptrCast(@alignCast(ctx));
+        const sp = &self.specs[file];
+        if (sp.footer_offset > 0) return @min(sp.footer_offset, sp.total_size);
+        // The binder's footer comes without its place, but perhaps with the object's last bytes.
+        if (sp.tail_start + sp.tail.len != sp.total_size) return 0;
+        const end = membership.pagesEnd(sp.tail, sp.total_size);
+        // Without a trailer nothing says where the footer begins, and then no filter of this file is read.
+        return if (end < sp.total_size) end else 0;
+    }
 
     /// A request's fixed cost as the bytes a connection moves meanwhile, from what this query has timed. A round trip
     /// no slower than the calibration's means an in-region client, and the calibration stands: there the first reads
@@ -1303,6 +1315,25 @@ test "S3 range plan: GROUP BY with no aggregates plans like the scan" {
     try std.testing.expectEqual(@as(?[]const bool, null), plan.rowGroupColumns(0, 0));
     const kept = plan.rowGroupColumns(0, 7).?;
     try std.testing.expectEqualSlices(bool, &.{ false, true, false, false, false, false }, kept);
+}
+
+test "S3 Bloom reads end where the footer begins, and there are none if nothing says where" {
+    const trailer = "\x64\x00\x00\x00PAR1";
+    const base: FetchSpec = .{ .url = undefined, .total_size = 1000, .tail_start = 1000 };
+    var known = base;
+    known.footer_offset = 892;
+    var by_tail = base;
+    by_tail.tail = trailer;
+    by_tail.tail_start = 992;
+    var no_trailer = by_tail;
+    no_trailer.tail = trailer[0..4] ++ "PARE";
+    var elsewhere = by_tail;
+    elsewhere.tail_start = 900;
+    const specs = [_]FetchSpec{ known, by_tail, base, no_trailer, elsewhere };
+    var m: S3Membership = .{ .ctx = undefined, .creds = undefined, .pool = undefined, .specs = &specs };
+    for ([_]u64{ 892, 892, 0, 0, 0 }, 0..) |want, file| {
+        try std.testing.expectEqual(want, S3Membership.size(&m, @intCast(file)));
+    }
 }
 
 test "S3 Bloom reads keep the Lambda calibration in-region and measure a distant link" {

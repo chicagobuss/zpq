@@ -234,6 +234,9 @@ pub const Source = struct {
         /// Copy a cached span into `dest` (`dest.len` is the span). False when this source has no such blob.
         /// The copy is made under the cache lock: a borrowed blob can be evicted by the next insert.
         copy_cached: ?*const fn (ctx: *anyopaque, span: Span, dest: []u8) bool = null,
+        /// Where the pages and filters of `file` end (`pagesEnd`). A filter that says it reaches further is none, and
+        /// isn't read. Without this a source's reads have to come back short there.
+        size: ?*const fn (ctx: *anyopaque, file: u32) u64 = null,
         /// Whether `copy_cached` would succeed for `span`. A hit is still copied into the wave buffer and charged.
         has_cached: ?*const fn (ctx: *anyopaque, span: Span) bool = null,
     };
@@ -250,6 +253,11 @@ pub const Source = struct {
 
     fn read(self: Source, arena: std.mem.Allocator, spans: []const Span, out: [][]const u8) !void {
         return self.vtable.read(self.ctx, arena, spans, out);
+    }
+
+    fn pagesEndOf(self: Source, file: u32) u64 {
+        const f = self.vtable.size orelse return std.math.maxInt(u64);
+        return f(self.ctx, file);
     }
 
     fn suffix(self: Source, file: u32) ?Span {
@@ -278,6 +286,14 @@ pub const Source = struct {
         return f(self.ctx, span, dest);
     }
 };
+
+/// Where the footer of a file of `total` bytes begins, by its last bytes `tail`. That a Bloom filter ends inside the
+/// file isn't enough: bytes of the footer read as one would rule out values that are there. If the tail doesn't say,
+/// the file's end.
+pub fn pagesEnd(tail: []const u8, total: u64) u64 {
+    if (tail.len < 8 or !std.mem.endsWith(u8, tail, "PAR1")) return total;
+    return total -| (8 + @as(u64, std.mem.readInt(u32, tail[tail.len - 8 ..][0..4], .little)));
+}
 
 /// Files already in memory, whole (mapped local files): reads are slices, so they cost nothing to plan around.
 pub const MappedSource = struct {
@@ -310,8 +326,8 @@ pub const MappedSource = struct {
         const self: *const MappedSource = @ptrCast(@alignCast(ctx));
         for (spans, out) |s, *o| {
             const bytes = if (s.file < self.files.len) self.files[s.file] else &.{};
-            const start = @min(s.start, bytes.len);
-            o.* = bytes[@intCast(start)..@intCast(@min(s.end, bytes.len))];
+            const end = pagesEnd(bytes, bytes.len);
+            o.* = bytes[@intCast(@min(s.start, end))..@intCast(@min(s.end, end))];
         }
     }
 };
@@ -1433,7 +1449,7 @@ const Probing = struct {
         var pending: std.ArrayList(*Target) = .empty;
         for (all) |t| {
             const s = filterSpan(t, self.metas) orelse continue;
-            if (s.end == s.start) try pending.append(self.scratch, t);
+            if (s.end == s.start and s.start < self.src.pagesEndOf(s.file)) try pending.append(self.scratch, t);
         }
         var at: usize = 0;
         const cap = self.windowCap();
@@ -1465,7 +1481,8 @@ const Probing = struct {
         var reqs: std.ArrayList(Req) = .empty;
         for (targets) |t| {
             const s = filterSpan(t, self.metas).?;
-            try reqs.append(a, .{ .span = .{ .file = s.file, .start = s.start, .end = s.start + header_probe_bytes } });
+            const end = @min(s.start + header_probe_bytes, self.src.pagesEndOf(s.file));
+            try reqs.append(a, .{ .span = .{ .file = s.file, .start = s.start, .end = end } });
         }
         try readAll(a, self.src, reqs.items, self.stats, .exact, null);
         for (targets, reqs.items) |t, r| {
@@ -1667,11 +1684,13 @@ const Probing = struct {
 
     /// The filter span once its length is known: the footer length, or the length a header probe learned.
     fn bodySpan(self: *const Probing, t: *const Target) ?Span {
-        const s = filterSpan(t, self.metas) orelse return null;
-        if (s.end > s.start) return s;
-        const n = t.learned orelse return null;
-        if (n == 0 or n > @as(u64, @intCast(bloom.max_filter_bytes))) return null;
-        return .{ .file = s.file, .start = s.start, .end = s.start + n };
+        var s = filterSpan(t, self.metas) orelse return null;
+        if (s.end == s.start) {
+            const n = t.learned orelse return null;
+            if (n == 0 or n > @as(u64, @intCast(bloom.max_filter_bytes))) return null;
+            s.end = s.start + n;
+        }
+        return if (s.end <= self.src.pagesEndOf(s.file)) s else null;
     }
 
     fn heldTarget(self: *const Probing, t: *const Target) u64 {
@@ -3866,4 +3885,70 @@ test "scanDictionary: the lane-wise scan of a fixed-width dictionary finds exact
             if (count > 0) try testing.expect(!scanDictionary(values[0 .. count * w], count - 1, slot, &want, &got));
         }
     }
+}
+
+test "a filter that reaches into the footer or past it rules nothing out, in memory and remote" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Not one byte is read of it but its header, so the bytes behind it may be anything.
+    const Remote = struct {
+        bytes: []const u8,
+        beyond: bool = false,
+
+        fn source(r: *@This()) Source {
+            return .{ .ctx = r, .vtable = &.{ .read = read, .read_into = readInto, .size = size }, .cost = .{ .request_bytes = 1 << 20 } };
+        }
+        fn size(ctx: *anyopaque, _: u32) u64 {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            return pagesEnd(r.bytes, r.bytes.len);
+        }
+        fn read(ctx: *anyopaque, arena: std.mem.Allocator, spans: []const Span, out: [][]const u8) anyerror!void {
+            const into = try arena.alloc([]u8, spans.len);
+            for (spans, into, out) |s, *own, *o| {
+                own.* = try arena.alloc(u8, @intCast(s.len()));
+                o.* = own.*;
+            }
+            return readInto(ctx, arena, spans, into);
+        }
+        fn readInto(ctx: *anyopaque, _: std.mem.Allocator, spans: []const Span, into: [][]u8) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            for (spans, into) |s, dest| {
+                if (s.end > pagesEnd(r.bytes, r.bytes.len)) {
+                    r.beyond = true;
+                    continue;
+                }
+                @memcpy(dest, r.bytes[@intCast(s.start)..@intCast(s.end)]);
+            }
+        }
+    };
+    for ([_]u32{ 32, 64, 96, 1 << 20, 32 << 20 }) |claimed| for ([_]bool{ true, false }) |has_length| {
+        errdefer std.debug.print("{d} bytes, length {}\n", .{ claimed, has_length });
+        var file = try SynthFile.initSolid(a, 1, 32);
+        const cm = &file.meta.row_groups.items[0].columns.items[0].meta_data.?;
+        var bytes: std.ArrayList(u8) = .empty;
+        try bytes.appendNTimes(a, 'x', 100);
+        var buf: [bloom.max_header_bytes]u8 = undefined;
+        const header = bloom.writeHeader(claimed, &buf);
+        cm.bloom_filter_offset = @intCast(bytes.items.len);
+        cm.bloom_filter_length = if (has_length) @intCast(header.len + claimed) else null;
+        // 64 bytes of the filter are there, and no value is in them. A footer of zeros would go on with it.
+        try bytes.appendSlice(a, header);
+        try bytes.appendNTimes(a, 0, 64 + 200);
+        try bytes.appendSlice(a, &.{ 200, 0, 0, 0 });
+        try bytes.appendSlice(a, "PAR1");
+        const metas: []const schema.FileMetaData = &.{file.meta};
+        const filter: ast.Filter = .{ .string = .{ .col_idx = 0, .op = .Eq, .value = "keep", .stored = true } };
+        const rg = &file.meta.row_groups.items[0];
+        const real = claimed <= 64;
+        const mapped: MappedSource = .{ .files = &.{bytes.items} };
+        var remote: Remote = .{ .bytes = bytes.items };
+        for ([_]Source{ mapped.source(), remote.source() }) |src| {
+            rg.columns.items[0].absent = &.{};
+            const st = try load(a, testing.allocator, filter, metas, src, .{});
+            try testing.expectEqual(@intFromBool(real), st.filters);
+            try testing.expectEqual(real, prune.pruneRowGroup(rg, filter, &file.meta) == .skip);
+        }
+        try testing.expect(!remote.beyond);
+    };
 }

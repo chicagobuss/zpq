@@ -4780,8 +4780,8 @@ fn setOpCommonMeaning(a: c.Meaning, b: c.Meaning) ?c.Meaning {
     if (na == .int and nb == .int and na.int.signed and nb.int.signed) {
         return if (na.int.bits >= nb.int.bits) na else nb;
     }
-    if (na == .int and na.int.signed and na.int.bits <= 64 and nb == .float and nb.float == .f64) return c.Meaning.float64;
-    if (nb == .int and nb.int.signed and nb.int.bits <= 64 and na == .float and na.float == .f64) return c.Meaning.float64;
+    if (na == .int and na.int.signed and nb.eql(c.Meaning.float64)) return c.Meaning.float64;
+    if (nb == .int and nb.int.signed and na.eql(c.Meaning.float64)) return c.Meaning.float64;
     return null;
 }
 

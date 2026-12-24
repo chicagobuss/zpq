@@ -5837,6 +5837,21 @@ test "spine types: UNION ALL bare NULL adopts sibling type and strict type pairs
         try t.expectEqual(schema.Type.INT64, meta.schema.items[1].type.?);
     }
 
+    // A sum of integers has 128 bits, and meets a DOUBLE as every other integer does.
+    inline for (.{
+        .{ "SELECT avg(id) AS v FROM '{s}' UNION ALL SELECT sum(id) AS v FROM '{s}'", "{\"v\":1.5}\n{\"v\":3}\n" },
+        .{ "SELECT sum(id) AS v FROM '{s}' UNION ALL SELECT avg(id) AS v FROM '{s}'", "{\"v\":3}\n{\"v\":1.5}\n" },
+        .{ "SELECT sum(id) AS v FROM '{s}' UNION SELECT avg(id) * 2 AS v FROM '{s}'", "{\"v\":3}\n" },
+        .{ "SELECT avg(id) * 2 AS v FROM '{s}' INTERSECT SELECT sum(id) AS v FROM '{s}'", "{\"v\":3}\n" },
+        .{ "SELECT sum(id) AS v FROM '{s}' EXCEPT SELECT avg(id) AS v FROM '{s}'", "{\"v\":3}\n" },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, case[0], .{ path, path });
+        defer a.free(sql);
+        const out = try runJsonl(a, sql, 2);
+        defer a.free(out);
+        try t.expectEqualStrings(case[1], out);
+    }
+
     // 3. Column-count mismatch refuses with SetOperationColumns.
     {
         const sql = try std.fmt.allocPrint(a, "SELECT id, s FROM '{s}' UNION ALL SELECT id FROM '{s}'", .{ path, path });

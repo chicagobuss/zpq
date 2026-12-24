@@ -9,12 +9,13 @@
 //! (`ColumnChunk.nan_free`), and `prune.zig` then skips their row groups as it did before NaN counted. A chunk with a
 //! NaN, or one the probe cannot read, is left unmarked and evaluated as usual.
 //!
-//! Only the value stream is tested, never the definition levels: a V1 page's levels are skipped by their length
-//! prefix and a V2 page's lie outside its values, and a null takes no slot in the stream. PLAIN values are tested a
+//! Only the value stream is tested for NaN. The definition levels are counted, since a null takes no slot in the
+//! stream: a page that has other than as many values as they say proves nothing. PLAIN values are tested a
 //! vector at a time: a value is NaN exactly when its bits with the sign cleared exceed +inf's, whatever its payload
-//! (quiet or signalling) or sign. A dictionary is tested once, and dictionary-coded pages need nothing more: with no
-//! NaN entry they hold no NaN. A dictionary with a NaN entry leaves the chunk unproven without decoding indices
-//! (writers build a chunk's dictionary from the values it holds). Any other encoding leaves the chunk unproven.
+//! (quiet or signalling) or sign. A dictionary is tested once: with no NaN entry, dictionary-coded pages hold no NaN,
+//! so long as their indices are all there and within it. A dictionary with a NaN entry leaves the chunk unproven without
+//! decoding indices (writers build a chunk's dictionary from the values it holds). Any other encoding leaves the chunk
+//! unproven.
 //!
 //! Like membership pruning, the probe runs once per query before any row group is planned, and what it proves lives
 //! on the footers' chunks, so every caller of `pruneRowGroup` reaches the same answer.
@@ -26,6 +27,7 @@ const membership = @import("membership.zig");
 const schema = @import("../schema.zig");
 const page_mod = @import("../parquet/page.zig");
 const column = @import("../parquet/column.zig");
+const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
 const spawn_util = @import("../spawn.zig");
 const nowMonoNs = @import("../../clock.zig").monoNs;
 
@@ -159,6 +161,8 @@ const Target = struct {
     codec: schema.CompressionCodec,
     physical: schema.Type,
     max_def: u32,
+    /// How many rows its row group has. The column is flat, so its data pages have to say as many values and NULLs.
+    rows: u64,
     /// What the page reader may inflate the chunk to (`column.inflateLimit`).
     limit: usize,
     bytes: []const u8 = &.{},
@@ -195,6 +199,7 @@ fn target(fm: *const schema.FileMetaData, rg: *const schema.RowGroup, fi: u32, r
         .codec = cm.codec,
         .physical = cm.type,
         .max_def = @intCast(levels.max_def),
+        .rows = std.math.cast(u64, rg.num_rows) orelse return null,
         .limit = column.inflateLimit(cm),
     };
 }
@@ -239,55 +244,92 @@ const Worker = struct {
 };
 
 /// Whether the chunk `t.bytes` holds no NaN, read page by page until the first NaN. False also for anything the probe
-/// does not read: an encoding other than PLAIN and dictionary, levels it cannot step over, a short or ragged stream.
+/// does not read: an encoding other than PLAIN and dictionary, levels it cannot step over, a short or ragged stream. And
+/// if the pages are those of more or fewer rows than there are: the rest may be NaN, even if the chunk ends with a page.
 pub fn chunkNanFree(comptime T: type, arena: std.mem.Allocator, t: Target) !bool {
     if (t.bytes.len != spanLen(t.span)) return false;
     var pages = page_mod.PageReader.init(t.bytes, t.codec, arena);
     pages.byte_limit = t.limit;
-    // Whether the dictionary, once read, holds no NaN; null before one is read.
-    var dict_free: ?bool = null;
+    pages.borrow = true;
+    var rows: u64 = 0;
+    // How many entries the dictionary has, none a NaN; null before one is read.
+    var dictionary: ?usize = null;
     while (try pages.next()) |p| {
         switch (p.header.type) {
             .DICTIONARY_PAGE => {
                 const h = p.header.dictionary_page_header orelse return false;
                 if (h.encoding != .PLAIN and h.encoding != .PLAIN_DICTIONARY) return false;
-                if (anyNan(T, p.bytes) orelse return false) return false;
-                dict_free = true;
+                if (!plainNanFree(T, p.bytes, @intCast(h.num_values))) return false;
+                dictionary = @intCast(h.num_values);
             },
             .DATA_PAGE => {
                 const h = p.header.data_page_header orelse return false;
-                const values = v1Values(p.bytes, t.max_def, h.definition_level_encoding) orelse return false;
-                if (!try pageNanFree(T, h.encoding, values, dict_free)) return false;
+                rows +|= @intCast(h.num_values);
+                const levels, const values = v1Parts(p.bytes, t.max_def, h.definition_level_encoding) orelse return false;
+                if (!try pageNanFree(T, h.encoding, levels, t.max_def, @intCast(h.num_values), values, dictionary)) return false;
             },
             .DATA_PAGE_V2 => {
                 const h = p.header.data_page_header_v2 orelse return false;
-                const skip: usize = @intCast(h.repetition_levels_byte_length + h.definition_levels_byte_length);
-                if (skip > p.bytes.len) return false;
-                if (!try pageNanFree(T, h.encoding, p.bytes[skip..], dict_free)) return false;
+                rows +|= @intCast(h.num_values);
+                const from: usize = @intCast(h.repetition_levels_byte_length);
+                const to = from + @as(usize, @intCast(h.definition_levels_byte_length));
+                if (to > p.bytes.len) return false;
+                const levels = p.bytes[from..to];
+                if (!try pageNanFree(T, h.encoding, levels, t.max_def, @intCast(h.num_values), p.bytes[to..], dictionary)) return false;
             },
             .INDEX_PAGE => {},
         }
     }
-    return true;
+    return rows == t.rows;
 }
 
-fn pageNanFree(comptime T: type, encoding: schema.Encoding, values: []const u8, dict_free: ?bool) !bool {
+/// Whether the page's `rows` values and NULLs have no NaN, and its values are as many as its definition `levels` say.
+fn pageNanFree(
+    comptime T: type,
+    encoding: schema.Encoding,
+    levels: []const u8,
+    max_def: u32,
+    rows: usize,
+    values: []const u8,
+    dictionary: ?usize,
+) !bool {
+    var present = rows;
+    if (max_def > 0) {
+        var runs: hybrid_rle.HybridRleDecoder = .init(levels, std.math.log2_int(u32, max_def) + 1);
+        present = try runs.countPresentLevels(max_def, rows);
+    }
     return switch (encoding) {
-        .PLAIN => !(anyNan(T, values) orelse return false),
+        .PLAIN => plainNanFree(T, values, present),
         // Every value is a dictionary entry, and the dictionary holds no NaN.
-        .PLAIN_DICTIONARY, .RLE_DICTIONARY => dict_free orelse false,
+        .PLAIN_DICTIONARY, .RLE_DICTIONARY => try codesWithin(values, present, dictionary orelse return false),
         else => false,
     };
 }
 
-/// The value stream of a V1 data page of a flat column: past its definition levels, RLE-encoded behind a 4-byte
-/// length. Null for levels it cannot step over (the deprecated BIT_PACKED encoding carries no length).
-fn v1Values(page: []const u8, max_def: u32, def_encoding: schema.Encoding) ?[]const u8 {
-    if (max_def == 0) return page;
+/// Whether the codes in `bytes` are at least `n`, and the first `n` are entries of a dictionary of `entries`. More may
+/// follow, since packed ones are filled up to a multiple of eight.
+fn codesWithin(bytes: []const u8, n: usize, entries: usize) !bool {
+    if (n == 0) return true;
+    if (entries == 0 or bytes.len == 0 or bytes[0] > 32) return false;
+    var codes: hybrid_rle.HybridRleDecoder = .init(bytes[1..], bytes[0]);
+    // Levels are stored in the same way, and it is an error if one is above the most.
+    _ = try codes.countPresentLevels(@intCast(entries - 1), n);
+    return true;
+}
+
+/// Whether `bytes` are `n` values and none is a NaN.
+fn plainNanFree(comptime T: type, bytes: []const u8, n: usize) bool {
+    return bytes.len == n *| @sizeOf(T) and !(anyNan(T, bytes) orelse return false);
+}
+
+/// The definition levels of a V1 data page of a flat column, RLE-encoded behind a 4-byte length, and the values after
+/// them. Null for levels it cannot step over (the deprecated BIT_PACKED encoding carries no length).
+fn v1Parts(page: []const u8, max_def: u32, def_encoding: schema.Encoding) ?struct { []const u8, []const u8 } {
+    if (max_def == 0) return .{ &.{}, page };
     if (def_encoding != .RLE or page.len < 4) return null;
     const len = std.mem.readInt(u32, page[0..4], .little);
     if (len > page.len - 4) return null;
-    return page[4 + len ..];
+    return .{ page[4..][0..len], page[4 + len ..] };
 }
 
 /// Whether the PLAIN `T` values in `bytes` include a NaN, of any payload or sign: a value is NaN exactly when its bits
@@ -368,7 +410,6 @@ test "anyNan finds every NaN payload at every position, and nothing in infinitie
 
 const thrift = @import("../thrift.zig");
 const compression = @import("../parquet/compression.zig");
-const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
 
 /// Pages of one flat nullable column chunk, written the way writers lay them out.
 fn TestChunk(comptime T: type) type {
@@ -377,6 +418,7 @@ fn TestChunk(comptime T: type) type {
         a: std.mem.Allocator,
         codec: schema.CompressionCodec,
         bytes: std.ArrayList(u8) = .empty,
+        rows: usize = 0,
 
         fn header(self: *Self, h: schema.PageHeader) !void {
             var w = thrift.Writer.init(self.a);
@@ -400,6 +442,7 @@ fn TestChunk(comptime T: type) type {
 
         /// A V1 page of `rows` rows, `present` of them non-null (the first ones), with `values` as its stream.
         fn v1(self: *Self, encoding: schema.Encoding, def_encoding: schema.Encoding, rows: usize, present: usize, values: []const u8) !void {
+            self.rows += rows;
             const defs = try self.a.alloc(u32, rows);
             for (defs, 0..) |*d, i| d.* = @intFromBool(i < present);
             const levels = try hybrid_rle.encode(self.a, defs, 1);
@@ -424,6 +467,7 @@ fn TestChunk(comptime T: type) type {
 
         /// A V2 page: levels uncompressed ahead of the (compressed) value stream.
         fn v2(self: *Self, rows: usize, present: usize, values: []const T) !void {
+            self.rows += rows;
             const defs = try self.a.alloc(u32, rows);
             for (defs, 0..) |*d, i| d.* = @intFromBool(i < present);
             const levels = try hybrid_rle.encode(self.a, defs, 1);
@@ -450,7 +494,11 @@ fn TestChunk(comptime T: type) type {
         }
 
         fn nanFree(self: *const Self) !bool {
-            const t: Target = .{
+            return chunkNanFree(T, self.a, self.target()) catch false;
+        }
+
+        fn target(self: *const Self) Target {
+            return .{
                 .file = 0,
                 .rg = 0,
                 .col = 0,
@@ -458,10 +506,10 @@ fn TestChunk(comptime T: type) type {
                 .codec = self.codec,
                 .physical = if (T == f32) .FLOAT else .DOUBLE,
                 .max_def = 1,
+                .rows = self.rows,
                 .limit = 1 << 30,
                 .bytes = self.bytes.items,
             };
-            return chunkNanFree(T, self.a, t) catch false;
         }
     };
 }
@@ -500,7 +548,7 @@ test "chunkNanFree: a dictionary proves its coded pages, a PLAIN fallback page i
     const a = arena_state.allocator();
     inline for (.{ f32, f64 }) |T| for ([_]schema.CompressionCodec{ .UNCOMPRESSED, .SNAPPY }) |codec| {
         const nan = nanVariety(T)[2];
-        // Indices: bit width 2, one RLE run of four 1s. The probe never decodes them.
+        // Indices: bit width 2, one RLE run of four 1s.
         const indices = [_]u8{ 2, 4 << 1, 1 };
         const plain_ok = std.mem.sliceAsBytes(&[_]T{ 1, 2, 3 });
         const plain_nan = std.mem.sliceAsBytes(&[_]T{ 1, 2, nan });
@@ -538,7 +586,69 @@ test "chunkNanFree: a dictionary proves its coded pages, a PLAIN fallback page i
         try cut.v1(.PLAIN, .RLE, 3, 3, plain_ok);
         cut.bytes.items.len -= 1;
         try testing.expect(!try cut.nanFree());
+
+        // Nor is one that ends with a page, but before its rows do: with the dictionary, or with some data page.
+        var early: TestChunk(T) = .{ .a = a, .codec = codec };
+        try early.dictionary(&.{ 0.5, -1, 9 });
+        const ends = [_]usize{ early.bytes.items.len, ends: {
+            try early.v1(.RLE_DICTIONARY, .RLE, 6, 4, &indices);
+            break :ends early.bytes.items.len;
+        } };
+        try early.v2(3, 3, &.{ 1, 2, 3 });
+        try testing.expect(try early.nanFree());
+        for (ends) |end| {
+            early.bytes.items.len = end;
+            try testing.expect(!try early.nanFree());
+        }
+        // Values are missing, or there are some too many: from a page, and from the dictionary.
+        var short: TestChunk(T) = .{ .a = a, .codec = codec };
+        try short.v1(.PLAIN, .RLE, 6, 4, plain_ok);
+        try testing.expect(!try short.nanFree());
+        var long: TestChunk(T) = .{ .a = a, .codec = codec };
+        try long.v2(6, 2, &.{ 1, 2, 3 });
+        try testing.expect(!try long.nanFree());
+
+        // Indices past the dictionary, or too few, in a run and packed. Eight packed ones may be more than are wanted.
+        for ([_]struct { []const u8, bool }{
+            .{ &.{ 2, 1 << 1 | 1, 0b10_01_00_10, 0b11_11_11_11 }, true },
+            .{ &.{ 2, 1 << 1 | 1, 0b11_01_00_10, 0b11_11_11_11 }, false },
+            .{ &.{ 2, 1 << 1 | 1, 0b10_01_00_10 }, false },
+            .{ &.{ 2, 4 << 1, 3 }, false },
+            .{ &.{ 2, 3 << 1, 1 }, false },
+            .{ &.{ 2, 1 << 1, 1, 3 << 1, 2 }, true },
+            .{ &.{ 33, 4 << 1, 1 }, false },
+            .{ &.{2}, false },
+            .{ &.{}, false },
+        }) |case| {
+            var coded: TestChunk(T) = .{ .a = a, .codec = codec };
+            try coded.dictionary(&.{ 0.5, -1, 9 });
+            try coded.v1(.RLE_DICTIONARY, .RLE, 6, 4, case[0]);
+            try testing.expectEqual(case[1], try coded.nanFree());
+        }
+
+        // Pages of more rows than there are belong to something else.
+        early.rows = 5;
+        try testing.expect(!try early.nanFree());
     };
+}
+
+test "chunkNanFree: pages that aren't compressed take no memory, however many there are" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    inline for (.{ f32, f64 }) |T| {
+        const vals: [1024]T = @splat(1.5);
+        var c: TestChunk(T) = .{ .a = arena_state.allocator(), .codec = .UNCOMPRESSED };
+        try c.dictionary(&.{ 0.5, -1, 9 });
+        for (0..32) |_| {
+            try c.v1(.PLAIN, .RLE, 1024, 1024, std.mem.sliceAsBytes(&vals));
+            try c.v2(1024, 1024, &vals);
+        }
+        try testing.expect(try chunkNanFree(T, testing.failing_allocator, c.target()));
+        // One that has to be decompressed does, and that is no verdict.
+        var z: TestChunk(T) = .{ .a = arena_state.allocator(), .codec = .ZSTD };
+        try z.v2(1024, 1024, &vals);
+        try testing.expectError(error.OutOfMemory, chunkNanFree(T, testing.failing_allocator, z.target()));
+    }
 }
 
 test "load proves a chunk free of NaN and pruning then skips its row group; a NaN, or a probe not asked for, keeps it" {
@@ -560,6 +670,8 @@ test "load proves a chunk free of NaN and pruning then skips its row group; a Na
         const lo = std.mem.toBytes(@as(f64, 0.0));
         const hi = std.mem.toBytes(@as(f64, 0.99));
         var sc = try test_fixtures.StatsColumn.init(a, test_fixtures.statsLeaf(.DOUBLE), .{ .min_value = &lo, .max_value = &hi, .null_count = 20 });
+        sc.rg.num_rows = 120;
+        sc.rg.columns.items[0].meta_data.?.num_values = 120;
         const cm = &sc.rg.columns.items[0].meta_data.?;
         cm.codec = .SNAPPY;
         cm.data_page_offset = 4;
@@ -597,6 +709,8 @@ test "load fails cleanly, or proves exactly, under every allocation failure" {
     const lo = std.mem.toBytes(@as(f32, 0.0));
     const hi = std.mem.toBytes(@as(f32, 63.0));
     var sc = try test_fixtures.StatsColumn.init(a, test_fixtures.statsLeaf(.FLOAT), .{ .min_value = &lo, .max_value = &hi, .null_count = 0 });
+    sc.rg.num_rows = 64;
+    sc.rg.columns.items[0].meta_data.?.num_values = 64;
     const cm = &sc.rg.columns.items[0].meta_data.?;
     cm.codec = .ZSTD;
     cm.dictionary_page_offset = 4;

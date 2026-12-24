@@ -518,6 +518,9 @@ pub const PageReader = struct {
     drawn: usize = 0,
     /// A query-owned, prepaid payload region. Scratch reset and input release never invalidate these pages.
     retained: ?*retained_pages.Chunk = null,
+    /// Hand out a V2 page that needs no decompression as it lies in the chunk, as is always done for V1. For those who
+    /// only look at it: nothing is allocated then, however many pages there are.
+    borrow: bool = false,
 
     pub const uncounted = std.math.maxInt(u32);
 
@@ -638,6 +641,10 @@ pub const PageReader = struct {
             else
                 return error.UnexpectedEndOfChunk;
 
+            if (self.borrow and self.retained == null and !(v2.is_compressed and self.codec != .UNCOMPRESSED)) {
+                if (csize != usize_) return error.UnexpectedEndOfChunk;
+                return .{ .header = header, .bytes = payload };
+            }
             const out = try self.pageBuffer(usize_);
             @memcpy(out[0..rep_len], payload[0..rep_len]);
             @memcpy(out[rep_len..][0..def_len], payload[rep_len..][0..def_len]);

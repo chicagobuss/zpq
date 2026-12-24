@@ -1515,6 +1515,9 @@ test "fanout SQL uses one grouping and runs the rest after all shares arrive" {
     defer fixture.stop();
     const from = " FROM '" ++ grouped ++ "'";
     for ([_][]const u8{
+        "WITH g AS (SELECT i%3 AS k, count(*) AS n" ++ from ++ " GROUP BY i%3) " ++
+            "SELECT x.k AS kx, y.k AS ky FROM g x JOIN (SELECT k FROM g WHERE k<>2) y " ++
+            "ON x.k=y.k AND CAST(CASE WHEN x.k=2 THEN 'bad' ELSE '1' END AS INT)=y.k ORDER BY x.k,y.k",
         "SELECT count(*) AS n, sum(i) AS s, avg(x) AS m" ++ from ++ " WHERE i > 17",
         "SELECT k, sum(i)+1 AS s, count(*) AS n" ++ from ++ " GROUP BY k HAVING count(*)>1 ORDER BY s DESC, k LIMIT 5",
         "SELECT k, row_number() OVER (ORDER BY count(*) DESC,k) AS pos" ++ from ++ " GROUP BY k ORDER BY pos LIMIT 4",

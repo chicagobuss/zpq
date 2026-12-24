@@ -1324,6 +1324,7 @@ pub const Gather = struct {
         g.cut = try partial.bind(a, &g.programs, catalog, question);
         if (orders.len != 0) try g.orderBy(orders, limit);
         const bound = &g.cut.bound;
+        bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.group);
         g.plan = try choose.afterGroup(a, bound, &g.programs, g.cut.group, charged.budget.limit);
         g.schema = try Query.answerOf(a, bound, &g.plan);
     }
@@ -1379,11 +1380,22 @@ pub const Gather = struct {
     }
 };
 
-test "fanout reads the upper levels of ROLLUP and count distinct from merged groups" {
+test "fanout reads the upper levels of ROLLUP, distinct and joins from merged groups" {
     const t = std.testing;
     const path = "ci/fixtures/parquet/group_order.parquet";
     const from = " FROM '" ++ path ++ "'";
+    const grouped = "WITH g AS (SELECT i%3 AS k, count(*) AS n" ++ from ++ " GROUP BY i%3) ";
+    const select = "SELECT x.k AS kx, y.k AS ky FROM ";
+    // The worker must change the order of this join, without changing the columns of the merged group.
+    const below = "WITH g AS (SELECT f.i%5 AS k, sum(d.n) AS s, count(*) AS n FROM 'ci/fixtures/parquet/full_match.parquet' d JOIN '" ++ path ++ "' f ON d.n=f.i GROUP BY f.i%5) ";
+    const both = grouped ++ select ++ "g x JOIN (SELECT k FROM g WHERE k<>2) y ON ";
+    const order = " ORDER BY x.k, y.k";
     for ([_][]const u8{
+        below ++ "SELECT x.k, x.s, y.n FROM g x JOIN g y ON x.k=y.k ORDER BY x.k",
+        both ++ "x.k=y.k" ++ order,
+        both ++ "x.k>y.k" ++ order,
+        both ++ "x.k=y.k AND CAST(CASE WHEN x.k=2 THEN 'bad' ELSE '1' END AS INT)=y.k" ++ order,
+        grouped ++ select ++ "(SELECT k FROM g WHERE k<>2) x JOIN g y ON x.k=y.k AND CAST(CASE WHEN y.k=2 THEN 'bad' ELSE '1' END AS INT)=x.k" ++ order,
         "SELECT count(DISTINCT k) AS n" ++ from,
         "SELECT k, count(*) AS n, sum(i) AS s" ++ from ++ " GROUP BY ROLLUP(k) ORDER BY k",
         "SELECT k, sum(i)+1 AS s" ++ from ++ " GROUP BY k HAVING count(*)>1 ORDER BY s DESC, k LIMIT 5",
@@ -1397,12 +1409,18 @@ test "fanout reads the upper levels of ROLLUP and count distinct from merged gro
         var sink = json.Sink.initShape(q.schema(), q.shape(), &expected.writer, null);
         _ = try q.run(t.allocator, sink.sink());
 
-        const question: partial.Question = .{ .text = .{ .sql = sql }, .split = path, .program = "test" };
+        var question: partial.Question = .{ .text = .{ .sql = sql }, .split = path, .program = "test" };
         var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
         var charged: ledger.Charged = .{ .budget = &budget, .child = t.allocator };
         defer std.debug.assert(budget.used.load(.monotonic) == 0);
         var scratch: std.heap.ArenaAllocator = .init(charged.allocator());
         defer scratch.deinit();
+        if (q.bound.sources.len > 1) {
+            var prep: Query = undefined;
+            try prep.initCut(t.allocator, question, &.{path}, .{}, null, null);
+            defer prep.deinit();
+            question.settled = try partial.settled(&prep, scratch.allocator());
+        }
         var g: Gather = undefined;
         var m: partial.Merger = undefined;
         var ready = false;

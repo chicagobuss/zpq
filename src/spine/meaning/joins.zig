@@ -110,7 +110,17 @@ pub fn orderedFrom(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound
     return bind.narrowed(arena, programs, try arranged(arena, programs, bound, form) orelse return bound);
 }
 
+/// Only joins above the borrowed group are ours to arrange. Neither a SEMI JOIN nor column pruning
+/// may move into the worker's part. Keep its relation numbers, programs and schema exactly as bound.
+pub fn orderedAfter(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, group: c.RelationId) !c.Bound {
+    const start = group.index() + 1;
+    const pairs = needsPairs(programs, bound);
+    const form: Form = .{ .start = start, .largest_read = true, .has_other = pairs, .on_pairs = pairs };
+    return try arranged(arena, programs, bound, form) orelse bound;
+}
+
 const Form = struct {
+    start: usize = 0,
     first: ?c.SourceId = null,
     /// See `Without`.
     largest_read: bool,
@@ -124,16 +134,18 @@ const Form = struct {
 
 /// The joins in their order, or null if there are none.
 fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: Form) !?c.Bound {
-    for (bound.relations) |relation| {
+    for (bound.relations[form.start..]) |relation| {
         if (relation.does == .join) break;
     } else return null;
     var out = try inOrder(arena, programs, bound, form);
-    if (!form.has_other) {
+    if (form.start == 0 and !form.has_other) {
         out = try semi_joins.askedFirst(arena, programs, out);
         out = try semi_joins.fewerGroups(arena, programs, out);
     }
     const relations = try arena.dupe(c.Bound.Relation, out.relations);
-    for (relations) |*relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
+    for (relations[form.start..]) |*relation| if (relation.does == .join) {
+        if (form.start != 0) relation.does.join.out = try bind.passedOn(arena, programs, out.relations, relation.*);
+        if (relation.does.join.left_keys.len != 0) continue;
         // Without an equality every row of the other side is a match, and so it is with a key that all rows share.
         const join = &relation.does.join;
         join.left_keys = try arena.dupe(c.ProgramId, &.{try programs.constant(c.Meaning.int64, 1)});
@@ -165,8 +177,8 @@ fn beside(arena: std.mem.Allocator, usual: c.Bound, other: c.Bound) !c.Bound {
 fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: Form) !c.Bound {
     const old = bound.relations;
     var changes = false;
-    for (old) |relation| changes = changes or relation.does == .join and relation.does.join.on_pairs != null;
-    for (old) |relation| {
+    for (old[form.start..]) |relation| changes = changes or relation.does == .join and relation.does.join.on_pairs != null;
+    for (old[form.start..]) |relation| {
         if (changes or joins(relation)) break;
     } else return bound;
     var o: Orderer = .{
@@ -194,7 +206,7 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
     const places = try arena.alloc(union(enum) { itself, inside, replaced, chain: Chain }, old.len);
     @memset(places, .itself);
     var at = old.len;
-    while (at > 0) {
+    while (at > form.start) {
         at -= 1;
         if (places[at] != .itself or !joins(old[at])) continue;
         const free = !form.largest_read and o.unseen[at] and !o.failing[at];
@@ -206,7 +218,9 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
         changes = changes or moves;
     }
     if (!changes) return bound;
-    for (old, o.now, places) |relation, *now, place| switch (place) {
+    try o.relations.appendSlice(arena, old[0..form.start]);
+    for (o.now[0..form.start], 0..) |*now, i| now.* = .of(i);
+    for (old[form.start..], o.now[form.start..], places[form.start..]) |relation, *now, place| switch (place) {
         .replaced => {},
         .chain => |chain| {
             var all = chain;

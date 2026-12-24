@@ -149,7 +149,7 @@ pub fn narrowed(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !
 
 /// All columns of a join's rows, but a key of its right side as that of the left one where both are the same. That side
 /// needn't be held for it then.
-fn passedOn(arena: std.mem.Allocator, programs: *const Programs, all: []const c.Bound.Relation, relation: c.Bound.Relation) ![]const usize {
+pub fn passedOn(arena: std.mem.Allocator, programs: *const Programs, all: []const c.Bound.Relation, relation: c.Bound.Relation) ![]const usize {
     const out = try arena.alloc(usize, relation.schema.len);
     for (out, 0..) |*slot, i| slot.* = i;
     const join = relation.does.join;

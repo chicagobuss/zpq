@@ -12,7 +12,7 @@ set is listed here. Nothing on this page changes an answer or a byte of a writte
 | `ZPQ_HUGEPAGE` | decided by zpq | `on` or `off`: whether large tables ask Linux for huge pages |
 
 A value of the three `ZPQ_S3_` variables above that isn't a whole number in range ends the query with an error that names
-the variable and the range. Timeouts of S3 and Azure: [Lambda and S3](lambda-and-s3.md). Cache sizes:
+the variable and the range. Timeouts of S3 and Azure: see the Lambda and S3 guide (`lambda-and-s3.md` in the source repository). Cache sizes:
 [Hardware-dependent execution](hardware-execution.md). The depth of expressions in the service and the Lambda:
 `ZPQ_MAX_EXPRESSION_DEPTH`, see [SQL support](capabilities.md).
 

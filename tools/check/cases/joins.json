@@ -1865,7 +1865,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "640K"
     }
    ],
    "oracle": {
@@ -2578,7 +2578,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "640K"
     }
    ],
    "oracle": {

@@ -97,6 +97,7 @@ const Backing = union(enum) {
         };
     }
     fn intact(b: Backing, path: []const u8) !void {
+        counts.add(.asked_if_intact);
         switch (b) {
             .mapped => |m| m.intact(path) catch return error.SourceChanged,
             .bytes => {},
@@ -366,7 +367,8 @@ const Local = struct {
             if (!stops) r.giveBack(w);
             return null;
         }
-        try file.backing.intact(file.path);
+        // This is about what was lent before, and about what is read now. Where nothing is read, the last check will do.
+        if (r.reads(w)) try file.backing.intact(file.path);
         const step = try r.decode(w);
         // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
         if (step.next == .passed) try file.backing.intact(file.path);
@@ -379,6 +381,11 @@ const Local = struct {
         r.count(w, step.next);
         if (!again) step.count(r.lent, id);
         return step.next;
+    }
+    /// Whether a tile may take any byte from the file: not if no column is wanted or tested. Then the footer has said all
+    /// there is, and that was the footer of the file that was opened.
+    fn reads(r: *const Local, w: *const Worker) bool {
+        return w.piece.csv != null or r.plan.mode == .raw or w.group.spans.len > 0 or r.cuts.len > 0 or r.plan.cuts.len > 0;
     }
     /// The worker is through with its piece. If that was the last one of the row group, nobody needs its chunks any more.
     fn giveBack(r: *Local, w: *Worker) void {

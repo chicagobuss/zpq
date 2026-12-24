@@ -17,6 +17,8 @@ pub const What = enum {
     told_ahead,
     /// How often a local file was opened.
     files_opened,
+    /// How often a reader asked whether the local file that it reads is still the same.
+    asked_if_intact,
     /// Columns that the planner wanted to know more about than their size.
     columns_asked_about,
     /// Row groups whose rest was passed over, because the filter takes no value that its dictionary has.

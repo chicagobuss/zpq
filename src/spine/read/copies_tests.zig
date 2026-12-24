@@ -190,3 +190,47 @@ test "spine read: a file that is changed in place while its last row group is le
         try t.expectEqual(null, try r.nextTile(0, .{ .stop = true }));
     }
 }
+
+test "spine read: a file whose rows are only counted is asked about once for each row group, and a change is noticed" {
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const counts = @import("counts.zig");
+    const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/bloom_keys.parquet");
+    const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+    // 500 rows in tiles of 16.
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20, .rows = 16 };
+    for (0..4) |case| {
+        const reads, const changes = .{ case & 1 != 0, case & 2 != 0 };
+        errdefer std.debug.print("reads {}, changes {}\n", .{ reads, changes });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+        const src = try read.describe(null, a, t.allocator, null, path);
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = if (reads) &.{.of(0)} else &.{}, .mode = .decoded };
+        const r = try read.open(null, lease, src, plan, 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        _ = counts.take(.asked_if_intact);
+        try t.expect(try r.segment(0, 0));
+        var rows: usize = 0;
+        var tiles: usize = 0;
+        const end = while (true) {
+            const next = r.nextTile(0, .{}) catch |err| break err;
+            rows += (next orelse break {}).offer.tile.len;
+            tiles += 1;
+            if (changes and tiles == 3) {
+                try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+            }
+        };
+        if (changes) {
+            try t.expectError(error.SourceChanged, end);
+        } else {
+            try end;
+            try t.expectEqual(500, rows);
+            try t.expectEqual(if (reads) tiles + 1 else 1, counts.take(.asked_if_intact));
+        }
+        try t.expect(tiles > 2);
+    }
+}

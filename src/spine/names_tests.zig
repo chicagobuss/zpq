@@ -152,6 +152,69 @@ test "names: the quotes of a table's name are taken off once" {
     });
 }
 
+/// The names of the columns, or that of the error.
+fn called(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    var q: query.Query = undefined;
+    q.initSource(t.allocator, .{ .memory = .{ .sql = sql, .files = &files } }, null, .{}, null, null) catch |err| return @errorName(err);
+    defer q.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    for (q.schema(), 0..) |field, i| {
+        if (i > 0) try out.appendSlice(a, " | ");
+        try out.appendSlice(a, field.name);
+    }
+    return out.items;
+}
+
+fn expectNames(from: []const u8, cases: []const [3][]const u8) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for (cases) |case| {
+        const sql = try std.mem.concat(arena.allocator(), u8, &.{ "SELECT ", case[0], " FROM ", from, " ", case[1] });
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectEqualStrings(case[2], try called(arena.allocator(), sql));
+    }
+}
+
+test "names: a column without an alias is called as DuckDB prints it, and among groups by its text" {
+    try expectNames("'amount.csv' AS f", &.{
+        .{ "id - 1, -g", "", "(id - 1) | (-(g))" },
+        .{ "DISTINCT id - 1, -g", "", "id - 1 | -g" },
+        .{ "g * 2", "GROUP BY g", "g * 2" },
+        .{ "f.g * 2, max(f.id), count(*)", "GROUP BY f.g", "g * 2 | max(id) | count(*)" },
+        .{ "g % 2, sum(id)", "GROUP BY ALL", "g % 2 | sum(id)" },
+        .{ "count(*)", "GROUP BY ALL", "count" },
+    });
+}
+
+test "names: an aggregate goes by its function alone if nothing is grouped or computed from it but arithmetic" {
+    try expectNames("'amount.csv' AS f", &.{
+        .{ "sum(f.id), MAX(g)", "", "sum | MAX" },
+        .{ "sum(id), sum(g), min(g)", "", "sum(id) | sum(g) | min" },
+        .{ "sum(id), g AS sum", "GROUP BY g", "sum(id) | sum" },
+        .{ "count(*), count(*) + 1", "", "count | count(*) + 1" },
+        .{ "count(*), round(sum(id) / 2, 1)", "", "count | round(sum(id) / 2, 1)" },
+        .{ "count(*), 1", "", "count(*) | 1" },
+        .{ "count(*), coalesce(sum(f.id), 0)", "", "count(*) | coalesce(sum(id), 0)" },
+        .{ "sum(id)", "HAVING count(*) > 1 AND min(g) IS NOT NULL", "sum" },
+        .{ "sum(id)", "HAVING count(*) % 2 = 0", "sum(id)" },
+    });
+}
+
+test "names: in a join the tables' names stay where something is computed from the groups" {
+    try expectNames("'amount.csv' AS f JOIN 'dup.csv' AS d ON f.id = d.id", &.{
+        .{ "f.id * 2, d.q", "", "(f.id * 2) | q" },
+        .{ "f.id * 2, 1", "", "f.id * 2 | 1" },
+        .{ "DISTINCT f.id * 2, d.q", "", "id * 2 | q" },
+        .{ "sum(f.Amount), sum(d.dup)", "", "sum(Amount) | sum(dup)" },
+        .{ "sum(f.Amount), coalesce(min(d.q), 0)", "", "sum(f.Amount) | coalesce(min(d.q), 0)" },
+        .{ "f.g, sum(f.Amount) / count(*)", "GROUP BY f.g", "g | sum(Amount) / count(*)" },
+        .{ "f.g * 2, count(*)", "GROUP BY f.g", "f.g * 2 | count(*)" },
+        .{ "f.g, sum(f.Amount)", "GROUP BY f.g HAVING sum(d.q) % 2 = 0", "g | sum(f.Amount)" },
+        // Without them two would be called the same.
+        .{ "f.g, sum(f.id), sum(d.id)", "GROUP BY f.g", "g | sum(f.id) | sum(d.id)" },
+    });
+}
+
 test "names: flags follow the same rule" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -171,7 +234,15 @@ test "names: flags follow the same rule" {
         .{ .{ .inputs = &.{two}, .group_by = "ID", .aggregate = "sum(A) AS s", .filter = "a = 1" }, "{\"id\":7,\"s\":30}" },
         .{
             .{ .inputs = &.{two}, .group_by = "ID", .aggregate = "sum(A) AS s", .filter = "a = 1", .column_order = "S,\"id\"" },
-            "{\"s\":30,\"id\":7}",
+            "{\"S\":30,\"id\":7}",
+        },
+        .{
+            .{ .inputs = &.{two}, .group_by = "id", .aggregate = "sum(A)", .filter = "a = 1", .column_order = "sum(A),id" },
+            "{\"sum(A)\":30,\"id\":7}",
+        },
+        .{
+            .{ .inputs = &.{two}, .group_by = "id", .aggregate = "sum(A)", .filter = "a = 1", .column_order = "id,SUM" },
+            "{\"id\":7,\"SUM\":30}",
         },
         .{
             .{ .inputs = &.{two}, .group_by = "id", .aggregate = "sum(A) AS s", .filter = "a = 1", .column_order = "id AS \"k k\",s" },

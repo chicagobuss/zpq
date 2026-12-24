@@ -196,7 +196,7 @@ fn buildAggregate(
             } else if (matched_agg) |a_idx| {
                 const call = calls[a_idx];
                 const agg_node = try fromAgg(arena, mem, call);
-                const out_name = given orelse call.alias;
+                const out_name = given orelse expr_name;
                 dst.* = try makeResultCol(arena, mem, agg_node, out_name);
             } else {
                 Diag.setColumn(diag, expr_name);

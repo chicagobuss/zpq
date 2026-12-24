@@ -17,6 +17,7 @@ const admit = @import("admit.zig");
 const tree = @import("tree.zig");
 const shape = @import("shape.zig");
 const sets_ = @import("sets.zig");
+const called_ = @import("called.zig");
 const stars = @import("stars.zig");
 const diag_mod = @import("../../core/diag.zig");
 const windows_ = @import("windows.zig");
@@ -973,9 +974,18 @@ const Binder = struct {
             if (expression(col).kind == lp.LP_EXPR_STAR) return error.ColumnMustBeGrouped;
         };
         const joined = s.from != null and withoutParentheses(s.from).kind == lp.LP_JOIN_CLAUSE;
-        const items = try b.selectList(input, s.result_columns, column_set, s.group_by.count > 0 or s.group_by_all != 0, joined);
         const several = try sets_.read(b.arena, list(s.group_by), b.programs.diag);
         const explicit_keys = if (several) |asked| asked.keys else list(s.group_by);
+        const items = try b.selectList(input, s.result_columns, column_set, .{
+            .arena = b.arena,
+            .memory = b.programs.parse,
+            .columns = input.columns,
+            .keys = explicit_keys,
+            .all_keys = s.group_by_all != 0,
+            .having = s.having,
+            .distinct = s.distinct != 0,
+            .joined = joined,
+        });
         const order = list(s.order_by);
         for (items) |*item| {
             // By itself a column is passed on, and whoever gets it may not ask for its value.
@@ -3047,7 +3057,7 @@ const Binder = struct {
     /// The SELECT list with `*` written out. An item's name is settled here, before anything in it is replaced. Beside
     /// a `*` nobody can say what a column is to be called, so there it takes a free name. Any other name given twice is
     /// refused, in a subquery too.
-    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8, has_group_by: bool, joined: bool) ![]Item {
+    fn selectList(b: *Binder, input: Table, columns: lp.LpNodeList, column_set: ?[]const []const u8, select_: called_.Select) ![]Item {
         if (column_set) |wanted| return b.selectColumnSet(input, wanted);
         var items: std.ArrayList(Item) = .empty;
         var default_names: std.ArrayList(?[]const u8) = .empty;
@@ -3057,7 +3067,13 @@ const Binder = struct {
         const starred = for (wanted) |column| {
             if (expression(column).kind == lp.LP_EXPR_STAR) break true;
         } else false;
-        for (wanted) |column| {
+        const calls = try b.arena.alloc(called_.Select.Item, wanted.len);
+        for (wanted, calls) |column, *call| call.* = .{
+            .node = expression(column),
+            .alias = if (column.kind != lp.LP_RESULT_COLUMN) null else if (column.u.result_column.alias) |given| try b.unquoted(given) else null,
+        };
+        const names = try called_.names(select_, calls);
+        for (wanted, calls, 0..) |column, call, at| {
             const wrapped = column.kind == lp.LP_RESULT_COLUMN;
             if (wrapped) _ = try b.parts(column.u.result_column, &.{ "expr", "alias" });
             const node = expression(column);
@@ -3065,7 +3081,7 @@ const Binder = struct {
                 _ = try b.parts(node.u.star, &.{ "table", "exclude", "changes" });
                 const star: stars.Star = try .of(node, input.columns, b.programs.diag);
                 // The columns of one table keep their names, also two that only letter case tells apart.
-                const own: ?usize = if (joined) null else items.items.len;
+                const own: ?usize = if (select_.joined) null else items.items.len;
                 for (input.columns, 0..) |name, slot| {
                     if (!star.has(name)) continue;
                     var one = try groups.item(slot, null, false);
@@ -3076,9 +3092,8 @@ const Binder = struct {
                 }
                 continue;
             }
-            const alias = if (wrapped) column.u.result_column.alias else null;
             if (node.kind == lp.LP_EXPR_COLUMN_REF) if (try known.groupOf(node)) |first| {
-                const top = if (alias) |given| try b.unquoted(given) else first.path[0];
+                const top = call.alias orelse first.path[0];
                 for (input.columns, 0..) |name, slot| if (!name.there and name.isIn(first, 1)) {
                     try items.append(b.arena, try groups.item(slot, top, true));
                     try default_names.append(b.arena, null);
@@ -3092,8 +3107,8 @@ const Binder = struct {
             {
                 item.avg_state_bare = true;
             }
-            if (alias) |given| {
-                item.name = try b.unquoted(given);
+            if (call.alias) |given| {
+                item.name = given;
                 item.given = true;
             } else if (try hasSubquery(node)) {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
@@ -3107,23 +3122,15 @@ const Binder = struct {
                     item.name = try b.freeName(items.items, null, item.name);
                     item.chosen = true;
                 }
-            } else if (node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
-                aggregates.get(std.mem.span(node.u.function.name)) != null)
-            {
-                const fn_name = std.mem.span(node.u.function.name);
-                const text = try b.textOf(node);
-                if (has_group_by) {
-                    item.name = text;
-                } else {
-                    item.name = fn_name;
-                    dflt = text;
+            } else if (names.texts != null and !try hasWindow(node)) {
+                item.name = names.texts.?[at];
+                if (names.short and isAggregate(node)) {
+                    dflt = item.name;
+                    item.name = std.mem.span(node.u.function.name);
                 }
             } else {
-                item.name = (if (joined) sql_names.ofJoin(b.arena, node) else sql_names.of(b.arena, node)) catch |err| switch (err) {
-                    error.Unnameable => if (b.unnamed_select or has_group_by or try b.anyAggregate(&.{node}))
-                        try b.textOf(node)
-                    else
-                        return error.SelectAliasRequired,
+                item.name = (if (select_.joined) sql_names.ofJoin(b.arena, node) else sql_names.of(b.arena, node)) catch |err| switch (err) {
+                    error.Unnameable => if (b.unnamed_select or names.texts != null) try b.textOf(node) else return error.SelectAliasRequired,
                     else => return err,
                 };
             }
@@ -3930,6 +3937,12 @@ const aggregates = std.StaticStringMapWithEql(?AggEntry, std.static_string_map.e
     .{ "argmin", AggEntry{ .kind = .arg_min } },
     .{ "min_by", AggEntry{ .kind = .arg_min } },
 });
+
+/// Whether it is a call of an aggregate, and not over a window.
+pub fn isAggregate(node: *const Node) bool {
+    return node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
+        aggregates.get(std.mem.span(node.u.function.name)) != null;
+}
 
 /// Whether `name` is an aggregate that is known and refused.
 pub fn lacksFunction(name: []const u8) bool {

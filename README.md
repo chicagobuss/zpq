@@ -1,7 +1,7 @@
 # zpq
 
-zpq is a small Unix tool for Parquet. It queries, joins, filters, aggregates, windows and rewrites Parquet or CSV files
-on your disk or straight from S3. Output is NDJSON, JSON, CSV, Arrow IPC or Parquet, ready for the next tool in the
+zpq is a small Unix tool for Parquet. It queries, joins, filters, aggregates, windows and rewrites local CSV files and Parquet
+files on your disk or straight from S3 or Azure Blob Storage. Output is NDJSON, JSON, CSV, Arrow IPC or Parquet, ready for the next tool in the
 pipe.
 
 zpq does the least work a query needs for an exact answer. It checks footers and statistics first, then reads only the
@@ -37,11 +37,11 @@ export PATH="$PWD/zpq/bin:$PATH"
 
 0.7.0 has no Windows build yet; [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) remains available for Windows.
 
-**Debian, Ubuntu, Fedora and RHEL:** The release also includes `zpq_0.6.3_amd64.deb`, `zpq_0.6.3_arm64.deb`,
-`zpq-0.6.3-1.x86_64.rpm` and `zpq-0.6.3-1.aarch64.rpm`.
+**Debian, Ubuntu, Fedora and RHEL:** The release also includes `zpq_0.7.0_amd64.deb`, `zpq_0.7.0_arm64.deb`,
+`zpq-0.7.0-1.x86_64.rpm` and `zpq-0.7.0-1.aarch64.rpm`.
 
 ```bash
-sudo apt install ./zpq_0.6.3_amd64.deb      # or: sudo dnf install ./zpq-0.6.3-1.x86_64.rpm
+sudo apt install ./zpq_0.7.0_amd64.deb      # or: sudo dnf install ./zpq-0.7.0-1.x86_64.rpm
 ```
 
 The default Linux x86_64 build needs AVX2. On older CPUs, use the `-compat` build.
@@ -129,7 +129,7 @@ to write PLAIN / PLAIN_DICTIONARY encodings with a version 1 footer.
   [docs/getting-started.md](docs/getting-started.md) for a walkthrough and
   [docs/output-format.md](docs/output-format.md) for the output contract.
 - **`zpq-lambda`** is a static AWS Lambda bootstrap for `provided.al2023`. It starts cold in tens of milliseconds and
-  reads and writes S3 natively, with no AWS SDK. `zpq fanout` (and coordinator Lambda `"operation": "fanout"`) fans one
+  reads and writes S3 and Azure Blob Storage natively. `zpq fanout` (and coordinator Lambda `"operation": "fanout"`) fans one
   query out across many workers by row group ([docs/lambda-and-s3.md](docs/lambda-and-s3.md)).
 - **libzpq** is a C library ([docs/libzpq.md](docs/libzpq.md)) with a Python binding, `python/zpq.py`, that needs no
   compiled extension. SQL through libzpq is experimental. libzpq can also return answers as Arrow C Data streams
@@ -140,18 +140,14 @@ to write PLAIN / PLAIN_DICTIONARY encodings with a version 1 footer.
 ## What zpq isn't
 
 zpq isn't a general SQL database or a dataframe library: there are no transactions, DDL or mutable tables. It joins any number of
-tables (`INNER`, `LEFT`, `RIGHT`, `CROSS`, and subqueries with `IN` and `EXISTS`), but holds all of them but the largest in memory, so
-these have to fit into `--max-memory`. `FULL JOIN` and `NATURAL JOIN` are refused by name. For everything else, pair zpq with DuckDB,
+tables (`INNER`, `LEFT`, `RIGHT`, `CROSS`, and subqueries with `IN` and `EXISTS`), but the tables it holds while reading the others
+have to fit into `--max-memory`. `FULL JOIN` and `NATURAL JOIN` are refused by name. For everything else, pair zpq with DuckDB,
 Polars or Spark, and let zpq do the Parquet part.
 
 ## How fast
 
-Across 464 benchmark queries, zpq 0.6.4 is faster than DuckDB 2.0.1 on 452 and faster than Polars 2.2.0 on 458 of the
-461 where Polars' answer validated. The suite covers ClickBench, PDS-H and 390 synthetic aggregation cases. Each query
-ran hot in a fresh process on a Ryzen 9 9950X.
-
-See the [Benchmarks](https://zpq.chicagobuss.dev/numbers.html) page for every query, the cold runs, the method and
-where zpq is still behind.
+See the [release notes](CHANGELOG.md) for the comparison with 0.6.4, including the queries that take
+longer, and [Benchmarks](https://zpq.chicagobuss.dev/numbers.html) for the method and results.
 
 ## Limits
 

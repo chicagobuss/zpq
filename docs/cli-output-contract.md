@@ -84,3 +84,19 @@ including hard links, are rejected. This guarantees atomic visibility, not crash
 or multipart completion; network errors can leave completion ambiguous and do not promise POSIX rename semantics.
 Stdout and shell redirection cannot roll back: a failed NDJSON stream may end mid-record, JSON may lack its closing
 bracket, and Parquet may lack its footer. Check exit status, including `set -o pipefail` in shell pipelines.
+
+## Changes to diagnostics in 0.7.0
+
+For joins, `rows_in`, `rows_scanned`, `files_in` and `row_groups_in` count all inputs. `bytes_in` includes
+the sizes of input files when printing rows. A row group the query never reaches because of a limit
+doesn't count towards `row_groups_pruned`.
+
+In `--summary=json`, read `membership.bloom_pruned` and `membership.dict_pruned` for the two pruning counts
+and `csv.types` for inferred CSV types. Compared with 0.6.4, these fields have gone away:
+
+- From `membership`, `filters`, `dictionaries`, `requests`, `bytes`, `suffix_bytes`, `bloom_stopped`,
+  `dict_stopped`, `bloom_skipped_oversize`, `request_kb` and `us`.
+- From `csv`, `read`, `chunks`, `restarts`, `narrowed` and `widened`.
+
+Keep the `--profile` file separate from every input, the output and any file receiving the answer on stdout.
+The CLI refuses a collision with exit 2. A shell can truncate a file named after `>` before zpq starts.

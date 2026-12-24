@@ -2,61 +2,134 @@
 
 ## Unreleased
 
-zpq 0.7.0 switches query execution to the new query engine (`src/spine/`) by default across the CLI, `libzpq`, the WebAssembly build, and `zpq-lambda` (except requests with top-level `row_groups` or `plan` and the original aggregate worker operations, which remain on the 0.6 engine).
+zpq 0.7.0 has one planner and one query engine, with joins built in. A query that filters orders,
+joins them to customers and ranks regions can use the customer keys to skip pages of orders. If you
+ask for the top twenty customers, zpq can wait until it knows which twenty before reading their addresses.
 
-There is no Windows release build for 0.7.0; Windows users should stay on 0.6.4.
+The CLI, libzpq, WebAssembly and Lambda use the new engine. Lambda requests with a top-level
+`row_groups` or `plan` and the original aggregate worker operations still use the previous engine.
+There is no Windows build for 0.7.0. On Windows, stay on [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4).
 
-**Added and improved:**
+### How much faster?
 
-- **Direct Parquet output to S3 and Azure Blob Storage.** CLI `-o`, `zpq-lambda` (`output_url`), and `libzpq` (`output_url`) stream Parquet directly to `s3://` (Amazon S3 and S3-compatible stores) and Azure Blob Storage (`az://`, `azure://`, `abfs://`, `abfss://`, and `https://<account>.blob.core.*/...`, with inline SAS tokens redacted from diagnostics and JSON responses). Non-Parquet formats (JSONL, JSON, CSV, Arrow) fail before execution with exit 2 (`zpq query: text output does not support remote destinations`). Writing to an input URL is refused (`InputOutputSame`, exit 2), while `?snapshot=` / `?versionid=` inputs targeting the live key remain allowed. Upload staging and in-flight part buffers draw from `--max-memory`, and S3/Azure uploads use a 10-second sliding send-rate window (below 64 KiB/s) to retry stalled connections on a fresh connection. See [docs/remote-output.md](docs/remote-output.md).
-- **Full SQL over CSV.** CSV inputs support `ORDER BY`, `LIMIT`, joins, subqueries, CTEs, windows, set operations, and globs across multiple files, with types inferred from the full file (up to `--max-memory`) rather than a first chunk.
-- **Broader joins, subqueries, CTEs, and windows.** Joins support any number of tables (no 64-table limit), M:N joins, cycles, `RIGHT` joins, `CROSS` joins, `IN`/`EXISTS`, and uncorrelated scalar subqueries across `WHERE`, `HAVING`, `SELECT`, and join conditions (including `FLOAT`, `TIME`, `TIMESTAMP WITH TIME ZONE`, `TIMESTAMP_NS`, `UINT64`, `NaN`, infinities, and NUL-containing strings). Correlated scalar `WHERE` comparisons over `sum`, `avg`, `min`, and `max` with equality ties are rewritten into grouped joins. Grouping sets (`ROLLUP`, `CUBE`, `GROUPING SETS`), CTEs, windows, `QUALIFY`, and `t.*` run directly in memory without scratch disk files. Unaliased window items are named as DuckDB names them (`(v + 1)`, `sum(v) OVER (ORDER BY v)`). `FROM (SELECT *) q(a, b)` renames subquery columns.
-- **Exact floating-point sums, averages, variance, and standard deviation.** All `DOUBLE` and `FLOAT` `sum`, `avg`, `var_samp`/`variance`, `var_pop`, `stddev_samp`/`stddev`, and `stddev_pop` aggregates (scalar, grouped, and window `sum`/`avg`) compute the exact sum over the inputs and round once to the nearest-even `DOUBLE` (with exact single-rounded square root for `stddev_*`). Results are independent of row-group order, `-j`, and CSV versus Parquet input. Sample variance/stddev are `NULL` below two values, population forms are `0` for one, and multiple values containing `NaN` or an infinity give `NaN`. Values can differ from 0.6.4 and DuckDB where large values nearly cancel or lie close together.
-- **Additional aggregate improvements.** `sum`, `avg`, and `avg_state` accept `BOOLEAN`. `median` and `quantile_cont` use linear-time selection sharing work across multiple quantiles of one column, with deterministic `NaN` bits across x86-64 and aarch64. `round(max(small), -1)` preserves the integer column type in Parquet, and `+`, `-`, `*`, and `round` over `min`/`max` of `UINT64` check overflow in `UINT64`.
-- **Whole structs and disagreeing schemas.** Parquet queries read whole struct columns, select nested struct fields with `--columns` (such as `phoneNumbers.phone.number`), and allow `count(*)`, `count(x)`, and `x IS NULL` across files that disagree on a column's type. Concatenation widens integer widths (`INT32` beside `INT64` becomes `INT64`) when copying is otherwise compatible. Multi-file queries unify compatible numeric, `DECIMAL`, `NULL`, and text/blob types as described in [docs/capabilities.md](docs/capabilities.md), and `UNION ALL` accepts equivalent `ConvertedType` and `LogicalType` annotations.
-- **Arrow IPC output.** `zpq query --format arrow` streams query results as Arrow IPC to stdout or a local output file.
-- **`--explain` across all queries.** `--explain` now covers joins, set operations, CTEs, subqueries, and CSV queries.
-- **All-column `--select` byte-copies.** `--select` listing every column in the file's order now byte-copies the Parquet file like `SELECT *`, keeping the source codec and encodings and adding no Bloom filters, where 0.6.4 re-encoded it.
-- **`OR` pruning.** Disjunctive filters prune row groups and page indexes when every branch rules a group or page out.
-- **Join throughput.** Multi-table analytical joins and aggregations (such as TPC-H) are substantially faster than in 0.6.4.
-- **Fan-out protocol version 2.** Structured plans add `plan_version: 2` (flat node list; workers accept versions 1 and 2, `tools/serverless/PLAN-V1.md`). The partial protocol moves to version 2 and carries `avg_decimal` so coordinators finalize `DECIMAL` averages exactly; upgrade workers and coordinators together. A structured aggregate now charges its decoded plan against `max_memory`.
-- **S3 and TLS improvements.** Opening many S3 files reads footers in parallel up to 64 requests (or fewer under `--max-memory`), overlaps fetch batches, retries `SlowDown` footer bursts at lower concurrency, and uses `mimalloc` for TLS memory on static Linux builds. `zpq fanout` sizes workers by bytes read and waits for an in-flight call after HTTP 429 concurrency refusals.
-- **Output and profile collision safety.** `--profile` and `profile_url` refuse to overwrite an input or output file (including redirected stdout and `-o -`) with `ProfileUrlConflict` (exit 2). `output_url` with aggregate requests fails with `AggregateOutputUrlConflict`.
-- **Zig 0.17.1 required.** Building from source requires Zig 0.17.1 or a later 0.17 release.
+**preliminary, measured on a release candidate** (candidate 24 against the published 0.6.4 binary).
+Seconds, summed over the matched queries. Each time is the median of eight paired rounds after warm-up
+in fresh processes on Linux x86-64. A ratio of 2× means the candidate took half as long.
 
-**Changed:**
+| Suite | Matched | Workers | Candidate | 0.6.4 | 0.6.4 ÷ Candidate |
+|---|---:|---:|---:|---:|---:|
+| ClickBench | 43/43 | 8 | 10.473 | 14.357 | 1.37× |
+| ClickBench | 43/43 | 1 | 61.411 | 84.281 | 1.37× |
+| TPC-H, 10 GB | 12/22 | 8 | 1.747 | 3.777 | 2.16× |
+| TPC-H, 10 GB | 12/22 | 1 | 9.043 | 13.732 | 1.52× |
+| Mini | 12/15 | 8 | 0.131 | 0.157 | 1.20× |
+| Mini | 12/15 | 1 | 0.224 | 0.278 | 1.24× |
+| Writes | 5/5 | 8 | 0.159 | 2.385 | 15.00× |
+| Writes | 5/5 | 1 | 0.555 | 2.588 | 4.66× |
 
-- **Exit codes for pre-execution refusals.** `UnsupportedJoin`, `JoinKeyType`, `JoinKeyTypeMismatch`, `SetOperationColumns`, `SetOperationTypes`, `WindowDefaultType`, `WindowTimestampDefault`, and `BadS3Url` now exit with code `2` before execution starts (previously `1` for several of these).
-- **`BOOLEAN` arithmetic refused.** Expressions such as `true + 1` are refused with exit code `2` instead of treating booleans as integers.
-- **`avg_state` rules.** Outside the outermost `SELECT` (derived tables, CTEs, `UNION`/`UNION ALL` arms), `avg_state(x) AS s` expands immediately into `s__sum` and `s__count` (`UnknownColumn` if referenced as `s`). Inside `SELECT` expressions and scalar subqueries, `avg_state` is refused (use `avg`); `HAVING` and `ORDER BY` read its mean. In the outermost `SELECT`, JSON and NDJSON keep `{"sum": ..., "count": ...}`, while CSV, Parquet, and Arrow emit `<name>__sum` and `<name>__count` and refuse ASCII case-insensitive duplicates as `DuplicateOutputColumn` (exit 2). Merging per-file `avg_state` answers is exact for `DECIMAL` and for integers while each per-file sum fits exactly in `DOUBLE` (up to `2^53`); beyond `2^53`, merge `sum(x)` and `count(x)` instead.
-- **Join row order without `ORDER BY`.** Joins now consistently follow the largest table by footer row count (or, when order does not affect the answer and conditions prove a table shrinks to at most one sixteenth, the other table as reported by `--explain`). In 0.6.3, rows sometimes followed a smaller table with duplicate keys or post-`WHERE` counts. Add `ORDER BY` if row order matters.
-- **`--parquet-version v1` re-encodes copies.** Requesting `--parquet-version v1` re-encodes copied Parquet files instead of passing through v2 data pages unchanged.
-- **`--summary=json` differences from 0.6.4.** `wall_ms` (`open`, `parse`, `scan`, `footer`), `byte_copy`, and `csv.types` are present. Compared with 0.6.4, `membership` omits `filters`, `dictionaries`, `requests`, `bytes`, `suffix_bytes`, `bloom_stopped`, `dict_stopped`, `bloom_skipped_oversize`, `request_kb`, and `us`, and `csv` omits `read`, `chunks`, `restarts`, `narrowed`, and `widened`. For joins, `rows_in`, `rows_scanned`, `files_in`, and `row_groups_in` count all inputs (not only the largest); `bytes_in` counts input file sizes for printed rows as well (where 0.6.4 reported `0`); and joins with `ORDER BY ... LIMIT` do not add skipped row groups to `row_groups_pruned`.
-- **No-op flags and removed path environment variables.** `--unordered`, `--fast-levels`, and `--cache` remain accepted as no-ops (row and group order are deterministic). Environment variables that forced legacy engine paths (such as `ZPQ_DIRECT_HASH_FOLD`, `ZPQ_GROUP_PIPE`, `ZPQ_PARTAGG`, `ZPQ_ROWS_RUN`, `ZPQ_STAGE_REWRITE`, `ZPQ_LEVEL_RUNS`, `ZPQ_DECODE_BATCH_ROWS`, `ZPQ_GROUP_KEY_FD`, `ZPQ_NDV_UNION`, `ZPQ_JOIN_BLOOM`, `ZPQ_JOIN_KEYS`, `ZPQ_JOIN_TOPK`, `ZPQ_MSD_CACHE_ROWS`, `ZPQ_EXPR_PROGRAM_PLANS`, and `ZPQ_IO_PROFILE`) have no effect on `src/spine/`.
-- **Expression and nesting limits.** Binder expression depth is `33` (including `HAVING` and post-aggregate arithmetic; `PostAggregateTooDeep`, `PostAggNotSupported`, `PostAggTypeUnknown`, and `JoinTooManyTables` are gone). The SQL parser stack limit stays `1000` (`QueryTooDeep`, exit 2; `--max-expression-depth` raises only folded constant chains in `WHERE` and join `ON`). Nested derived tables reach roughly `164` levels before `QueryTooDeep`. `ConstantTooDeep` is gone.
-- **`avg()` of `DECIMAL` is consistent everywhere.** `avg(x)` over `DECIMAL(p, s)` produces `DECIMAL(q, s + q - p)` with `q = min(38, p + 4)` in bare columns, expressions, `HAVING`, `ORDER BY`, windows, `QUALIFY`, join keys, CTEs, `-o`, and fan-out. Cast to `DOUBLE` (`avg(CAST(x AS DOUBLE))`) to keep 0.6's floating-point mean.
-- **`TIMESTAMP_NS` microsecond rounding.** `dayname`, `monthname`, `last_day`, `date_trunc`, and casts to `DATE` or `TIMESTAMP` first round `TIMESTAMP_NS` to the nearest microsecond (matching DuckDB 2.0), while numeric extraction parts (`year`, `month`, `day`, `hour`, etc., and `EXTRACT`/`date_part`) do not. `strftime(TIMESTAMP_NS, ...)` is refused (`TypeMismatch`).
-- **Text vs. integer and date/time vs. number comparisons.** Comparing a `VARCHAR` column with an unquoted integer via `=`, `<>`, `IN`, or `NOT IN` compares numerically (quote the literal to compare as text). Comparing `DATE`, `TIMESTAMP`, or `TIME` against a number (or across mismatched units in `HAVING`) is refused with guidance (`epoch_us(...)`, typed literal, or `CAST`).
-- **`INTERVAL` and nested join columns.** `INTERVAL` comparisons, ordering, grouping, windows, and non-`count` aggregates are refused (`TypeMismatch`, `JoinKeyType`, or `UnsupportedQuery` for distinct set operations). `t.s.v` in joins, `IN`, and `EXISTS` is refused by name. `EXISTS` under `OR` and `EXISTS` with `LIMIT` are refused (`UnsupportedQuery`, exit 2).
-- **Profiling fields.** `--profile-summary=json` reports `profile_omitted` for legacy counter fields not recorded by the new engine; see [docs/profiling.md](docs/profiling.md).
+Mini mixes scans, aggregations and Parquet rewrites. Writes covers copying, combining, changing
+compression, filtering and sorting. The totals exclude ten TPC-H queries that 0.6.4 refused and
+three Mini cases whose answers differed within floating-point tolerance.
 
-**Fixed:**
+### What's new
 
-- Fixed Parquet output schemas carrying duplicate field IDs across joined or repeated columns (field IDs are now kept only when each names one column of one table) and legacy-list schema output that readers could misread as a field.
-- Fixed exact DOUBLE summation when intermediate partial sums temporarily exceed finite DOUBLE range.
-- Fixed `ORDER BY c0` after a set operation and window aliases named `c1`/`w0` colliding with internal column names.
-- Fixed `avg_state` silently returning the average in derived tables, CTEs, `UNION ALL` arms, and correlated scalar `WHERE` subqueries.
-- Fixed `FLOAT` vs. `DOUBLE`/integer/decimal comparisons, mixed `IN`/`BETWEEN` float literals, `HAVING` `DOUBLE` vs. `DECIMAL` past `2^53`, >38-digit decimal literals, small `DECIMAL(38, 19..22)` to `DOUBLE` conversion, `DECIMAL`/`DOUBLE` `CASE`/`coalesce` rounding, `DOUBLE`/`FLOAT` casts to `DECIMAL(38, 0)`, `TIME` inside expressions, `BLOB`/`UUID`/`FIXED_LEN_BYTE_ARRAY(n)` type preservation, `UBIGINT` grouped join keys, and `ORDER BY ... LIMIT` throwing `WHERE` errors consistently at every `-j`.
-- Fixed `IN (SELECT ...)` with duplicate keys beside a filter-only table and binary `neg` operators in structured plans (`BadOperator`).
-- Fixed `libzpq` running on caller threads with at least 4 MiB of free stack on macOS.
+- Read and write Parquet on Azure Blob Storage, including `az://container/path`, ABFS and Blob HTTPS
+  URLs. Write Parquet straight to Azure or S3 with `-o` or a write request's `output_url`. Other
+  output formats require a local destination. See [remote output](docs/remote-output.md) for
+  permissions, retries and cleanup after an interrupted upload.
+- Query [local CSV](docs/csv.md) with the same SELECTs as Parquet, including joins between the two,
+  globs, windows, `ORDER BY` and `LIMIT`. Type inference looks at the whole file by default.
+  `--explain` covers these queries, CTEs, subqueries and set operations too.
+- Join more than 64 tables, join repeated keys on both sides, and use cycles, expression keys and
+  non-equality conditions. CTEs, windows and grouping sets run in memory. A scalar subquery can
+  supply a value in a join condition. See [SQL support and limits](docs/capabilities.md).
+- Stream Arrow IPC to stdout or a local file with `--format arrow`. Read whole Parquet structs or
+  name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can
+  work even when a column's values have incompatible types.
+- Use `sum`, `avg` and `avg_state` on BOOLEAN. Several quantiles of the same column share work.
+  An OR filter can skip a group or page when every branch rules it out.
+- [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity
+  after throttling. **Upgrade coordinators and workers together.** Workers accept structured plans
+  v1 and v2. Partial results now use v2 to carry exact DECIMAL averages. If workers share a remote
+  path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
 
-**Known limits and slower paths:**
+### Changes for existing scripts
 
-- **ClickBench-style grouped scans are slower than in 0.6.4**, while multi-table analytical joins and aggregations are faster.
-- **Cloudflare R2 with a small `--max-memory`.** Writing a 60 MB Parquet file to R2 with `--max-memory 40MB` (2 concurrent connections) took a median of 29–49 s across 25 runs (up to 186 s, 0 failures) due to TCP stalls and retries, versus 3.9–4.3 s median without a memory limit. In a 10-round alternating control on the same bucket and 8 MiB part size, `boto3` took a median of 51 s with 2 connections and hit the 300 s limit in 8 of 10 runs with 1 connection. Raise `--max-memory` (or leave it unset) when memory permits.
-- **No Windows release build.** 0.6.4 remains the latest Windows release.
-- **Unfinished remote uploads.** `zpq` has no `SIGINT` cleanup handler: Ctrl-C or `kill -9` leaves open S3 multipart parts until a bucket `AbortIncompleteMultipartUpload` lifecycle rule expires them. On Azure, failed or killed writes leave uncommitted blocks (never visible as a blob) that Azure discards after 7 days.
-- **`--max-memory` is a working budget**, not a hard RSS cap; see [docs/capabilities.md](docs/capabilities.md) for what sits outside it.
+- **Order and names.** Without `ORDER BY`, [join order](docs/output-format.md#join-order) normally
+  follows the largest eligible input by row count, then its matches in input order. Specify the
+  order you need. Give computed and window columns explicit aliases if you depend on their spelling.
+- **Errors.** Unsupported queries refused before execution exit 2, including incompatible join keys,
+  `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` and incompatible set operations. File and
+  execution errors can exit 1. An error can arrive before the header. `WITH … UPDATE` is refused
+  instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit around
+  164 levels. Computed expressions are limited to 33 levels.
+- **Types.** Boolean arithmetic such as `flag + 1` is refused. Quote an integer literal to compare
+  it as text to a VARCHAR. Use typed literals for dates and times. An empty integer UNION branch may
+  need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
+  comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
+  casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction keeps nanoseconds.
+  Cast to TIMESTAMP before using `strftime`.
+- **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
+  38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,
+  averages, variances and standard deviations round only at the end. Results can differ substantially
+  for values that nearly cancel or have little spread around a large mean.
+- **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
+  CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
+  duplicate names. Use `avg` inside expressions and scalar subqueries. For integer totals beyond
+  2^53, merge separate `sum` and `count` results to keep the low bits.
+- **Memory.** Try `--max-memory 40MB`. This working budget includes remote upload buffers and
+  decoded structured plans. Large joins, groups or writes may need a higher limit. Leave room for
+  the binary, thread stacks, mapped pages and allocator overhead. A small limit can slow uploads.
+- **Parquet.** Listing every column in file order can copy pages with their existing encodings and
+  filters. Ask for `--parquet-version v1` to re-encode where possible. If a group's bounds imply
+  every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
+- **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
+  [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
+  SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream
+  refuses `profile_url`.
+- **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.
+  Check [environment settings](docs/execution_knobs.md) for obsolete overrides. Build from source
+  with Zig 0.17.1 or a later 0.17 release.
+
+### Where queries took longer
+
+**preliminary, measured on a release candidate**. These settings were over 10% and 5 ms slower
+than 0.6.4 in the confirmed slowdown list. Each cell gives candidate / 0.6.4 median milliseconds.
+ClickBench starts at query 0. A dash means the setting isn't on this list. The Mini case is
+excluded from the totals above.
+
+| Query | 1 worker | 8 workers |
+|---|---:|---:|
+| ClickBench 6 | 23.35 / 6.48 | — |
+| ClickBench 7 | 35.57 / 11.02 | — |
+| ClickBench 4 | 1708.09 / 920.39 | 336.96 / 174.05 |
+| ClickBench 2 | 163.34 / 85.65 | 31.36 / 18.98 |
+| Mini pdsh.q1 | 13.43 / 7.84 | — |
+| ClickBench 8 | 2006.90 / 1338.87 | 364.67 / 217.46 |
+| ClickBench 29 | 129.10 / 82.34 | 26.03 / 18.08 |
+| ClickBench 39 | — | 62.82 / 51.94 |
+| ClickBench 9 | — | 426.99 / 334.75 |
+| TPC-H, 10 GB Q06 | — | 61.52 / 53.90 |
+
+### Fixed
+
+- In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
+  trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
+  including redirected stdout when it carries the answer. The CLI exits 2. Requests report
+  `ProfileUrlConflict`.
+- A join with `-o` naming its right-hand input could replace that file with the result. zpq now
+  checks every input and refuses the collision before writing.
+- An S3-compatible store could return HTTP 200 with a namespaced XML error while completing a
+  multipart upload. 0.6.4 could report success without writing the object. zpq now checks the
+  completion body and never guesses another writer's upload ID.
+- Repeated or joined columns no longer produce duplicate Parquet field IDs. Copying part of a MAP
+  or VARIANT drops the annotation that made some outputs unreadable. Integer `round(max(x), -1)`
+  keeps the integer type. Unsigned arithmetic over extrema checks the unsigned range.
+- Fixed mixed numeric comparisons and conversions near precision limits, overflowing intermediate
+  sums, duplicate keys in IN subqueries and name collisions in windows and set operations.
+  A FLOAT or DOUBLE `>` or `>=` filter could miss a damaged file whose footer overstated its rows.
+- Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS
+  caller threads with 4 MiB of free stack.
 
 ## 0.6.4 — 2026-12-13
 

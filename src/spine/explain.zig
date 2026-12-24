@@ -124,12 +124,13 @@ pub const Explain = struct {
     }
 
     /// The attempt that this one repeats with fixed sizes. All that do so stand at the end, in the order of the others.
+    /// Null also for one that goes about it in another way, which takes less memory.
     fn repeats(p: c.Plan, n: usize) ?usize {
         if (!p.attempts[n].budget.fixed) return null;
         const others = for (p.attempts, 0..) |one, i| {
             if (one.budget.fixed) break i;
         } else unreachable;
-        return n - others;
+        return if (p.attempts[n].phases.len == p.attempts[n - others].phases.len) n - others else null;
     }
 
     fn step(e: Explain, p: c.Plan, attempt: c.Attempt, id: c.StepId, from: bool) !void {
@@ -182,6 +183,11 @@ pub const Explain = struct {
                         },
                         else => try e.out.print(", {s} loop", .{@tagName(g.loop)}),
                     }
+                    try e.out.writeAll(switch (g.order) {
+                        .appearance => "",
+                        .told => ", in any order and with their places",
+                        .any => ", in any order",
+                    });
                     if (g.enough) |enough| {
                         for (enough.keys, 0..) |key, i| try e.out.print("{s}{s}", .{ if (i > 0) ", " else "; ", e.text(g.keys[key]) });
                         try e.out.writeAll(if (enough.keys.len == 1) " is enough" else " are enough");

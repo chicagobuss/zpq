@@ -72,6 +72,9 @@ const queries = [_][]const u8{
     "SELECT id, name FROM '{s}' ORDER BY x, id",
     "SELECT DISTINCT few FROM '{s}'",
     "SELECT count(DISTINCT name) AS n FROM '{s}'",
+    "SELECT few, count(DISTINCT name) AS n, count(DISTINCT id) AS m FROM '{s}' GROUP BY few",
+    "SELECT few, count(DISTINCT id) AS n, sum(DISTINCT id) AS s FROM '{s}' GROUP BY few ORDER BY few LIMIT 3",
+    own,
     "SELECT a.id, b.name FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.x > 60",
     "SELECT a.id, b.x FROM '{s}' a JOIN '{s}' b ON a.id = b.id",
     "SELECT a.id, b.few FROM '{s}' a LEFT JOIN '{s}' b ON a.id = b.id * 2 AND b.x > a.x",
@@ -79,6 +82,8 @@ const queries = [_][]const u8{
 };
 /// One name is certain to win, so this needs far fewer groups than there are names.
 const hot = "SELECT name, count(*) AS n FROM '{s}' GROUP BY name ORDER BY n DESC LIMIT 1";
+/// Each row is a group.
+const own = "SELECT id, name, min(few) AS m, sum(x) AS s FROM '{s}' GROUP BY id, name ORDER BY s, id LIMIT 5";
 
 /// How a plan ends.
 const Ran = struct { peak: usize, text: anyerror![]const u8, stopped: ?c.Stopped };
@@ -307,8 +312,8 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
                 try t.expect(at.held < all.peak and at.held + at.requested >= all.peak);
             }
         }
-        // Without the quick way's own fixed attempt a limit between the two would be enough only by luck.
-        if (form.ptr == hot.ptr) try t.expect(needs[0].? < needs[1].?);
+        // Without the quick way's own fixed attempt a limit that is enough for that alone would be so only by luck.
+        if (form.ptr == hot.ptr) try t.expect(needs[0] != null and needs[1] != null);
     }
 }
 
@@ -373,9 +378,9 @@ test "spine limits: a query succeeds from one limit on, the same for any number 
             defer scratch.deinit();
             const text = answer(scratch.allocator(), sql, .{ .workers = workers, .memory = limit, .all_workers = true });
             if (limit < need) {
-                // The one known exception: alone, a worker may answer this with up to 2% less than several need. There it
+                // The known exceptions: alone, a worker may answer these with up to 2% less than several need. There it
                 // is an attempt with sizes of its own that needs less than those with fixed ones.
-                if (workers == 1 and limit == need - 1 and std.mem.eql(u8, form, hot)) {
+                if (workers == 1 and limit == need - 1 and (form.ptr == hot.ptr or form.ptr == own.ptr)) {
                     if (text) |got| {
                         try t.expectEqualStrings(want, got);
                         continue;

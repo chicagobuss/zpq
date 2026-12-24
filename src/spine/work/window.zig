@@ -836,8 +836,7 @@ pub const WindowStore = struct {
         fn partitionOf(a: Allocator, found: *groups.Part, sends: *const Sends, at: ?Mark) !?u32 {
             const mark = at orelse return null;
             const lent = try mark.of.gather(a, &.{mark.row});
-            const key: groups.Part.Lent = .{ .row = .{ .columns = lent.columns[0..sends.partition], .lane = 0 } };
-            return try found.find(key, mark.hash, .{ .segment = 0, .row = 0 });
+            return try found.findOne(lent.columns[0..sends.partition], 0, mark.hash, .{ .segment = 0, .row = 0 });
         }
 
         fn measure(w: *Worker, share: *Share) !void {

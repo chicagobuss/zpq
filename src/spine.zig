@@ -14,6 +14,7 @@ pub const work = struct {
     pub const exact = @import("spine/work/exact.zig");
     pub const group_tests = @import("spine/work/group_tests.zig");
     pub const group_shapes_tests = @import("spine/work/group_shapes_tests.zig");
+    pub const group_lists_tests = @import("spine/work/group_lists_tests.zig");
     pub const candidates = @import("spine/work/candidates.zig");
     pub const keys = @import("spine/work/keys.zig");
     pub const key_table = @import("spine/work/key_table.zig");

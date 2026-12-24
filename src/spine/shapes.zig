@@ -386,6 +386,12 @@ pub const Path = enum {
     group_count_bits,
     group_counted_in_grid,
     group_hands_over,
+    group_begins_lists,
+    group_waits,
+    group_found_own,
+    group_sets_aside,
+    group_gives_rows,
+    group_share_read,
     group_shared_by_key,
     group_shared_by_code,
     group_of_groups,
@@ -491,6 +497,7 @@ fn checkWith(tile: c.Tile, read: ?Read, gaps: bool) Illegal!void {
         const rest = tile.len % 64;
         if (rest > 0 and tile.keep[tile.len / 64] >> @intCast(rest) != 0) return error.BitsOfKeep;
     }
+    if (tile.positions.len > 0 and tile.positions.len < tile.len) return error.TooFewLanes;
     if (read) |from| if (from.plan.columns.len != tile.columns.len) return error.TooFewColumns;
     for (tile.columns, 0..) |column, id| {
         if (column.valid.len > 0 and column.valid.len * 64 < tile.len) return error.BitsOfValid;

@@ -3,6 +3,8 @@ const expr_eval = @import("../eval.zig");
 const agg_coded = @import("../agg_coded.zig");
 const SharedBudget = @import("../../memory.zig").SharedBudget;
 const DistinctSet = @import("distinct.zig").DistinctSet;
+const text_order = @import("../../bytes.zig");
+pub const prefix16 = text_order.prefix16;
 const filter_eval = @import("../../filter/eval.zig");
 const types = @import("types.zig");
 const OutputCol = types.OutputCol;
@@ -1030,7 +1032,7 @@ pub fn foldMinMaxBytesWithCharge(
             if (batch_winner) |win| {
                 if (if (is_min) vp > wp else vp < wp) continue;
                 if (vp == wp) {
-                    const ord = orderAfterPrefix16(v, win);
+                    const ord = text_order.orderAfterPrefix16(v, win);
                     if (!((is_min and ord == .lt) or (!is_min and ord == .gt))) continue;
                 }
             }
@@ -1045,43 +1047,6 @@ pub fn foldMinMaxBytesWithCharge(
         else => unreachable,
     };
     try @import("accumulator.zig").considerWinnerWithCharge(persist, is_min, slot, cand, charge);
-}
-
-/// Byte order of `a` and `b` when `prefix16(a) == prefix16(b)`. Continues in 16-byte big-endian words while
-/// both slices have a full word left, then settles what remains with `std.mem.order` so zero-padded ties
-/// (`"a"` vs `"a\x00"`) compare by length.
-inline fn orderAfterPrefix16(a: []const u8, b: []const u8) std.math.Order {
-    const common = @min(a.len, b.len);
-    if (common < 16) return std.math.order(a.len, b.len);
-    var off: usize = 16;
-    while (off + 16 <= common) : (off += 16) {
-        const av = be128(a[off..][0..16]);
-        const bv = be128(b[off..][0..16]);
-        if (av != bv) return if (av < bv) .lt else .gt;
-    }
-    return std.mem.order(u8, a[off..], b[off..]);
-}
-
-/// Two 8-byte loads: as one `readInt(u128)`, LLVM can read the 16 bytes one at a time.
-inline fn be128(p: *const [16]u8) u128 {
-    return (@as(u128, std.mem.readInt(u64, p[0..8], .big)) << 64) | std.mem.readInt(u64, p[8..16], .big);
-}
-
-/// The first 16 bytes of `s` as a big-endian integer, zero-padded: a strictly lesser prefix means a strictly lesser
-/// string in byte order, an equal one decides nothing.
-pub inline fn prefix16(s: []const u8) u128 {
-    if (s.len >= 16) return be128(s[0..16]);
-    if (s.len >= 8) {
-        // Bytes 8.. come from the last 8 bytes, shifted past the ones the first load already has; no copy, and no
-        // read beyond the slice.
-        const head = std.mem.readInt(u64, s[0..8], .big);
-        const tail = std.mem.readInt(u64, s[s.len - 8 ..][0..8], .big);
-        const rest: u64 = if (s.len == 8) 0 else tail << @intCast((16 - s.len) * 8);
-        return (@as(u128, head) << 64) | rest;
-    }
-    var buf: [8]u8 = @splat(0);
-    @memcpy(buf[0..s.len], s);
-    return @as(u128, std.mem.readInt(u64, &buf, .big)) << 64;
 }
 
 /// One aggregate's input over one row group's batch: the rows it folds and the values it folds them from. The scalar

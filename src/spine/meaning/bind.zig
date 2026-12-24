@@ -2245,6 +2245,9 @@ const Binder = struct {
             call_texts: *std.ArrayList([]const u8),
             /// What is walked through, as it was written.
             within: []const u8 = "",
+            /// The one argument of all calls so far, as long as each of them has it and makes the same of a value that
+            /// comes more than once.
+            once: union(enum) { nothing_yet, arg: []const u8, no } = .nothing_yet,
             arg_cache: std.StringHashMapUnmanaged(c.ProgramId) = .empty,
             filter_cache: std.StringHashMapUnmanaged(c.ProgramId) = .empty,
 
@@ -2292,10 +2295,31 @@ const Binder = struct {
                 }
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
                 const added = try r.b.callOfWith(r.input, call, called, r);
+                try r.onlyOnce(call);
                 try r.out.append(r.b.arena, added.field);
                 try r.calls.append(r.b.arena, added.call);
                 try r.call_texts.append(r.b.arena, text);
                 return r.b.becomes(node, grouped_slot + r.before + r.calls.items.len - 1);
+            }
+
+            fn onlyOnce(r: *@This(), call: Aggregate) !void {
+                const no_matter = switch (call.kind) {
+                    .count, .sum, .avg => call.distinct,
+                    .min, .max => true,
+                    else => false,
+                };
+                const arg = if (no_matter and call.filter == null) call.arg orelse null else null;
+                const text = try r.b.textOf(arg orelse {
+                    r.once = .no;
+                    return;
+                });
+                switch (r.once) {
+                    .nothing_yet => r.once = .{ .arg = text },
+                    .arg => |known| if (!std.mem.eql(u8, known, text)) {
+                        r.once = .no;
+                    },
+                    .no => {},
+                }
             }
         };
         if (keys.len == 0 and several == null and !try b.anyAggregate(after)) return null;
@@ -2362,8 +2386,11 @@ const Binder = struct {
                 .decimal_scale = dec_scale,
             };
         };
-        const wanted = several orelse
-            return try b.add(&.{input}, out.items, .{ .group = .{ .keys = key_ids.items, .calls = calls.items } });
+        const grouping: c.Grouping = .{ .keys = key_ids.items, .calls = calls.items };
+        const wanted = several orelse {
+            if (replace.once == .arg) if (try b.overValues(input, out.items, grouping)) |made| return made;
+            return try b.add(&.{input}, out.items, .{ .group = grouping });
+        };
         const sets = try b.arena.alloc(sets_.Set, wanted.len);
         for (sets, wanted) |*set, written| {
             set.* = 0;
@@ -2371,7 +2398,7 @@ const Binder = struct {
                 set.* |= sets_.bitOf(place);
             };
         }
-        return try b.groupSets(input, sets, .{ .keys = key_ids.items, .calls = calls.items }, marks, out.items);
+        return try b.groupSets(input, sets, grouping, marks, out.items);
     }
 
     /// What GROUPING is asked for: each time the keys, by number.
@@ -2523,6 +2550,36 @@ const Binder = struct {
     }
 
     const BoundCall = struct { call: c.Call, field: c.Field };
+
+    /// DISTINCT asks for each value of a group once, and the different values of all groups are groups themselves: those
+    /// by the keys and the value. So where all calls are over the same values, only these need to be told apart, and
+    /// the calls go over what is left of the rows. Null if no call has a DISTINCT.
+    fn overValues(b: *Binder, input: c.RelationId, out: c.Schema, grouping: c.Grouping) !?c.RelationId {
+        const n = grouping.keys.len;
+        const arg = grouping.calls[0].arg.?;
+        const value_ = b.programs.of(arg).field;
+        for (grouping.calls) |call| {
+            if (call.distinct) break;
+        } else return null;
+        // Such a value has no type yet that all calls agree on.
+        if (value_.meaning == .null_only) return null;
+        // As a key, both zeros are the same one, but the smallest and the largest value say which it was.
+        if (value_.lane() == .double) for (grouping.calls) |call| if (call.kind == .min or call.kind == .max) return null;
+        const fields = try b.arena.alloc(c.Field, n + 1);
+        @memcpy(fields[0..n], out[0..n]);
+        fields[n] = value_;
+        const all = try std.mem.concat(b.arena, c.ProgramId, &.{ grouping.keys, &.{arg} });
+        const values = try b.add(&.{input}, fields, .{ .group = .{ .keys = all, .calls = &.{} } });
+        const keys = try b.arena.alloc(c.ProgramId, n);
+        for (keys, 0..) |*key, slot| key.* = try b.programs.column(fields, slot);
+        const each = try b.programs.column(fields, n);
+        const calls = try b.arena.dupe(c.Call, grouping.calls);
+        for (calls) |*call| {
+            call.arg = each;
+            call.distinct = false;
+        }
+        return try b.add(&.{values}, out, .{ .group = .{ .keys = keys, .calls = calls } });
+    }
 
     /// An aggregate over rows of `input`, and what its answer is. The same for groups and for windows.
     fn callOf(b: *Binder, input: c.RelationId, of: Aggregate, called: []const u8) !BoundCall {

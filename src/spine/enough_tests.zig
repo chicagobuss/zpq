@@ -164,7 +164,8 @@ const Case = struct {
 const cases = [_]Case{
     .{ .sql = "SELECT p.k, p.name, p.place, count(*) AS n, sum(r.v) AS s FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.k, p.name, p.place", .enough = .{ 1, 1 } },
     .{ .sql = "SELECT p.name, count(*) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, r.id", .enough = .{ 1, 1 } },
-    .{ .sql = "SELECT p.name, count(DISTINCT r.other) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, p.k", .enough = .{ 1, 1 } },
+    // The values are a key too: first there is a group for each different one, and then those are counted.
+    .{ .sql = "SELECT p.name, count(DISTINCT r.other) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, p.k", .enough = .{ 2, 1 } },
     // The first join's table leads to the next one's.
     .{ .sql = "SELECT p.k, p.name, w.name AS place, sum(r.v) AS s FROM {rows} r JOIN {people} p ON r.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name", .enough = .{ 1, 2 } },
     .{ .sql = "SELECT p.k, w.name AS place, sum(r.v) AS s FROM {rows} r LEFT JOIN {people} p ON r.id = p.k LEFT JOIN {places} w ON p.place = w.k GROUP BY p.k, w.name", .enough = .{ 1, 2 } },

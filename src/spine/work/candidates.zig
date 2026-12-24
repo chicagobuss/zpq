@@ -142,8 +142,8 @@ const Candidates = struct {
             }
         }
 
-        fn keep(w: *Worker, key: []const c.Column, lane: usize, hash: u64, count: u64, at: c.Position) !void {
-            const group = try w.kept.find(.{ .row = .{ .columns = key, .lane = lane } }, hash, at);
+        fn keep(w: *Worker, key: []const c.Column, lane: u32, hash: u64, count: u64, at: c.Position) !void {
+            const group = try w.kept.findOne(key, lane, hash, at);
             w.kept.total(.count, 0, group).n += count;
         }
     };
@@ -154,7 +154,7 @@ const Candidates = struct {
         for (s.workers) |*w| {
             std.debug.assert(w.counted == null); // every segment has ended
             missed += w.missed;
-            for (0..w.kept.len()) |group| _ = try all.take(&w.kept, group);
+            try all.takeRange(&w.kept, 0, w.kept.len());
         }
         if (missed > 0) {
             const wanted = s.plan.loop.candidates;
@@ -164,7 +164,7 @@ const Candidates = struct {
             std.mem.sortUnstable(u64, sure, {}, std.sort.desc(u64));
             if (sure.len < wanted or sure[wanted - 1] <= missed) return .{ .not_proven = .proof };
         }
-        try all.finish();
+        try all.finish(true);
         try s.kept.count(s.lease.allocator);
         try s.kept.number(s.lease.allocator, 0, 1);
         return .{ .sealed = .{ .groups = s.kept.table() } };

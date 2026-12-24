@@ -521,6 +521,7 @@ fn FastKeyCmp(comptime T: type) type {
         rest_keys: []const C.SortKey,
         rest_cols: []const C.Column,
         start: usize,
+        told: []const C.Position,
 
         inline fn before(self: @This(), a: u16, b: u16) bool {
             const ord = cmp.orderScalar(T, self.k0[a], self.k0[b]);
@@ -535,7 +536,7 @@ fn FastKeyCmp(comptime T: type) type {
                 );
                 if (rest_ord != .eq) return rest_ord == .lt;
             }
-            return a < b;
+            return earlier(self.told, a, b);
         }
     };
 }
@@ -544,6 +545,7 @@ const GenericCandCmp = struct {
     plan_keys: []const C.SortKey,
     key_cols: []const C.Column,
     start: usize,
+    told: []const C.Position,
 
     fn before(self: @This(), a: u16, b: u16) bool {
         const ord = order(
@@ -554,13 +556,18 @@ const GenericCandCmp = struct {
             self.start + b,
         );
         if (ord != .eq) return ord == .lt;
-        return a < b;
+        return earlier(self.told, a, b);
     }
 };
 
+/// Which of two lanes in a chunk stands first. `told`: `Tile.positions` from the chunk on.
+inline fn earlier(told: []const C.Position, a: u16, b: u16) bool {
+    return if (told.len == 0) a < b else told[a].before(told[b]);
+}
+
 /// Partition `cands` in place so `cands[0..cap]` holds the exact best `cap` chunk-relative lanes by
-/// `(keys, lane_offset)` without copying any row data. Because all `cands` are distinct lane offsets in one
-/// tile, `c.before` is a strict total order.
+/// `(keys, position)` without copying any row data. Because all `cands` are distinct rows of one tile, `c.before` is a
+/// strict total order.
 fn selectTopK(slice: []u16, cap: usize, c: anytype) void {
     std.debug.assert(cap > 0 and cap < slice.len);
     var lo: usize = 0;
@@ -615,6 +622,7 @@ fn chooseBest(
     chunk_len: usize,
     cands: []u16,
     cap: usize,
+    told: []const C.Position,
 ) void {
     const col0 = key_cols[0];
     if (col0.valid.len == 0) {
@@ -626,6 +634,7 @@ fn chooseBest(
                     .rest_keys = plan_keys[1..],
                     .rest_cols = key_cols[1..],
                     .start = chunk_start,
+                    .told = told,
                 });
                 return;
             },
@@ -636,6 +645,7 @@ fn chooseBest(
                     .rest_keys = plan_keys[1..],
                     .rest_cols = key_cols[1..],
                     .start = chunk_start,
+                    .told = told,
                 });
                 return;
             },
@@ -646,6 +656,7 @@ fn chooseBest(
         .plan_keys = plan_keys,
         .key_cols = key_cols,
         .start = chunk_start,
+        .told = told,
     });
 }
 
@@ -702,8 +713,7 @@ pub const SortStore = struct {
             const cap = s.cap;
             if (keys.len == 0) {
                 for (0..input.len) |r| if (C.isSet(input.keep, r)) {
-                    const at: C.Position = .{ .segment = input.segment, .row = try std.math.add(u64, input.first, r) };
-                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, try input.position(r));
                 };
                 if (!held.best and held.rows.len >= cap) try held.keepBest(s);
                 return .{};
@@ -750,7 +760,8 @@ pub const SortStore = struct {
                     shapes.mark(.sort_topk_bulk, chunk_len);
                     const cutoff_pos = held.rows.positions.items[cap - 1];
                     const chunk_first_pos: C.Position = .{ .segment = input.segment, .row = input.first + chunk_start };
-                    const strict_pos = cutoff_pos.before(chunk_first_pos);
+                    // Rows that say themselves where they stand can come from before the first one of their chunk.
+                    const strict_pos = input.positions.len == 0 and cutoff_pos.before(chunk_first_pos);
                     filterChunk(
                         s.plan.keys,
                         keys,
@@ -807,11 +818,11 @@ pub const SortStore = struct {
                         n_cands += 1;
                     }
                 }
-                chooseBest(s.plan.keys, keys, chunk_start, chunk_len, cands[0..n_cands], cap);
+                const told = if (input.positions.len > 0) input.positions[chunk_start..] else input.positions;
+                chooseBest(s.plan.keys, keys, chunk_start, chunk_len, cands[0..n_cands], cap, told);
                 for (cands[0..cap]) |off| {
                     const r = chunk_start + off;
-                    const at: C.Position = .{ .segment = input.segment, .row = input.first + r };
-                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, try input.position(r));
                 }
             } else {
                 for (win, 0..) |w_bits, wi| {
@@ -819,8 +830,7 @@ pub const SortStore = struct {
                     const base = chunk_start + wi * 64;
                     while (bits != 0) : (bits &= bits - 1) {
                         const r = base + @as(usize, @intCast(@ctz(bits)));
-                        const at: C.Position = .{ .segment = input.segment, .row = input.first + r };
-                        try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, at);
+                        try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, try input.position(r));
                     }
                 }
             }

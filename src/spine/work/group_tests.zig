@@ -464,6 +464,72 @@ test "keys go by their codes only if all have some, and never where the places w
     try t.expect((try Codes.init(a, schema[0..1], 8, 4 << 20)).most * 8 * @sizeOf(u32) <= 4 << 17);
 }
 
+test "codes are worth many groups only while most rows are found by them, or will be" {
+    var places: [1200]u32 = undefined;
+    // Of one key: a quarter of the rows is looked up by the key itself, or the dictionary has as many texts as rows.
+    for ([_]struct { usize, usize, usize, bool }{
+        .{ 249, 1200, 0, true },
+        .{ 250, 1200, 0, false },
+        .{ 250, 1200, 4800, false },
+        .{ 250, 1200, 4804, true }, // the codes that are still to come make up for the first ones
+        .{ 1000, 1200, 4804, true },
+    }) |case| {
+        const asked, const values, const alike, const want = case;
+        var codes: Codes = .{ .a = t.allocator, .most = 0, .seen = 1000, .asked = asked };
+        codes.coming.alike = alike;
+        codes.known[0].by_code = places[0..values];
+        try t.expectEqual(want, codes.pays(true, 1));
+        // Rows without codes don't care how small the last dictionary was, or that there never was one.
+        try t.expectEqual(asked < 250, codes.pays(false, 1));
+        codes.known[0].by_code = &.{};
+        try t.expectEqual(asked < 250, codes.pays(false, 1));
+    }
+    // Of a grid: most of its places have a group already, or there are enough rows for all of them.
+    var numbers: [2]@typeInfo(@FieldType(Codes, "numbers")).pointer.child = undefined;
+    for ([_]struct { usize, usize, usize, bool }{
+        .{ 1200, 749, 0, true },
+        .{ 1200, 750, 0, false },
+        .{ 1200, 750, 1600, false },
+        .{ 1200, 750, 1604, true },
+    }) |case| {
+        const grid, const groups, const all, const want = case;
+        const codes: Codes = .{
+            .a = t.allocator,
+            .most = 0,
+            .numbers = &numbers,
+            .grid = places[0..grid],
+            .seen = 1000,
+            .coming = .{ .rows = all },
+        };
+        for ([_]bool{ true, false }) |now| try t.expectEqual(want, codes.pays(now, groups));
+    }
+    // Before there is one, the rows that are to come have to be enough for the places that it will need.
+    for ([_]struct { usize, usize, usize, bool }{
+        .{ 30, 1200, 1604, true },
+        .{ 30, 1200, 1600, false },
+        .{ 30, 1199, 1604, false }, // more than there is memory for
+        .{ 31, 1240, 1604, false },
+        .{ 31, 1240, 1656, true },
+        .{ 30, 1200, 0, false }, // nobody knows how many come
+    }) |case| {
+        const side, const most, const all, const want = case;
+        var codes: Codes = .{
+            .a = t.allocator,
+            .most = most,
+            .numbers = &numbers,
+            .seen = 1000,
+            .coming = .{ .rows = all },
+        };
+        codes.known[0].by_code = places[0..side];
+        codes.known[1].by_code = places[0..40];
+        try t.expectEqual(want, codes.pays(true, 1));
+        // The last codes say nothing of rows without any, nor of a grid that won't come.
+        try t.expect(!codes.pays(false, 1));
+        codes.no_grid = true;
+        try t.expect(!codes.pays(true, 1));
+    }
+}
+
 /// `n` rows with every pair of two keys, each of them with `side` values, in three segments whose codes differ. All of
 /// a segment's tiles have the same dictionary, and `id` is its name in every segment.
 fn pairs(side: u32, memory: usize, tile: usize, id: ?u64, workers: usize) !void {
@@ -475,6 +541,7 @@ fn pairs(side: u32, memory: usize, tile: usize, id: ?u64, workers: usize) !void 
         .keys = &.{ .of(0), .of(1) },
         .totals = &.{.{ .keep = .count }},
         .loop = .coded,
+        .size = .{ .rows = 3 * side * side, .segments = 3 },
     } } };
     const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = memory }, workers, evaluator);
     defer store.deinit(store.ctx);
@@ -535,13 +602,16 @@ test "a grid grows with the rows that come, past what one tile is worth, and wha
         errdefer std.debug.print("{d} workers, dictionaries called {?d}\n", .{ workers, id });
         shapes.forget();
         try pairs(side, std.math.maxInt(usize), 16 << 10, id, workers);
-        // One worker meets each pair three times, and in the first segment there may be no grid yet.
-        if (workers == 1) try t.expect(shapes.rowsBy(.group_counted_in_grid) > n);
-        try t.expectEqual(0, shapes.rowsBy(.group_hands_over));
-        if (workers == 1) continue;
-        // Room for the codes and a grid, but not for as many groups. So these go to all workers halfway through.
+        // One worker meets each pair three times, and in the first segment there may be no grid yet. All pairs are new
+        // there, but the plan has said that there are more rows to come than places. Three workers meet each pair once.
+        if (workers == 1) {
+            try t.expect(shapes.rowsBy(.group_counted_in_grid) > n);
+            try t.expectEqual(0, shapes.rowsBy(.group_begins_lists));
+            continue;
+        }
+        // Room for the codes and a grid, but not for as many groups. So halfway through rows begin to wait.
         try pairs(side, 8 * workers * (2 * n * @sizeOf(u32)), 16 << 10, id, workers);
-        try t.expect(shapes.rowsBy(.group_hands_over) > 0);
+        try t.expect(shapes.rowsBy(.group_begins_lists) > 0);
     };
 }
 
@@ -924,15 +994,15 @@ test "a group of two parts begins where its first row is, whichever part had it"
     const a = t.allocator;
     const layout: groups.Layout = try .init(a, by_name[0..1], &.{.{ .keep = .count }}, &.{}, false);
     defer layout.deinit(a);
-    const key: groups.Part.Lent = .{ .row = .{ .columns = &.{.{ .data = .{ .bytes = &.{"a"} } }}, .lane = 0 } };
+    const key: []const c.Column = &.{.{ .data = .{ .bytes = &.{"a"} } }};
     for ([_]u64{ 0, 1 }) |early| {
         var part: groups.Part = .init(a, &layout);
         defer part.deinit();
         var other: groups.Part = .init(a, &layout);
         defer other.deinit();
-        part.total(.count, 0, try part.find(key, 7, .{ .segment = 1 - early, .row = 5 })).n = 3;
-        other.total(.count, 0, try other.find(key, 7, .{ .segment = early, .row = 5 })).n = 4;
-        _ = try part.take(&other, 0);
+        part.total(.count, 0, try part.findOne(key, 0, 7, .{ .segment = 1 - early, .row = 5 })).n = 3;
+        other.total(.count, 0, try other.findOne(key, 0, 7, .{ .segment = early, .row = 5 })).n = 4;
+        try part.takeRange(&other, 0, 1);
         try t.expectEqual(1, part.len());
         try t.expectEqual(c.Position{ .segment = 0, .row = 5 }, part.positions.items[0]);
         try expectValue(.{ .int = 7 }, .{ .data = .{ .int = &.{part.value(1, 0).?.int} } }, 0);
@@ -963,6 +1033,23 @@ test "MIN, MAX on all five lanes (bool, int, wide, double NaN/-0.0, bytes) and A
         var only_nan: totals.ExtremeDouble(false) = .{};
         try only_nan.addAll(a, &.{ std.math.nan(f64), std.math.nan(f64) });
         try t.expect(std.math.isNan((try only_nan.value()).?.double));
+
+        // Every other value comes back as it was, and of any two the same one wins, whichever comes first.
+        const inf = std.math.inf(f64);
+        const large = std.math.floatMax(f64);
+        const tiny = std.math.floatTrueMin(f64);
+        const ordered = [_]f64{ -inf, -large, -1.5, -tiny, -0.0, 0.0, tiny, 1.5, large, inf };
+        for (ordered, 0..) |x, i| for (ordered, 0..) |y, j| {
+            var least: totals.ExtremeDouble(false) = .{};
+            var most: totals.ExtremeDouble(true) = .{};
+            try least.addAll(a, &.{ x, y });
+            try most.add(a, x);
+            try most.merge(a, &.{});
+            try most.addAll(a, &.{y});
+            const bits = [_]f64{ (try least.value()).?.double, (try most.value()).?.double };
+            try t.expectEqual(@as(u64, @bitCast(ordered[@min(i, j)])), @as(u64, @bitCast(bits[0])));
+            try t.expectEqual(@as(u64, @bitCast(ordered[@max(i, j)])), @as(u64, @bitCast(bits[1])));
+        };
     }
 
     // 2. Boolean MIN/MAX (`bool_and` / `bool_or`) across add, addAll, merge, empty.

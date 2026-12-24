@@ -247,6 +247,10 @@ pub const Lease = struct {
     /// The most rows in a tile. It is settled before anything is decoded, for
     /// the reader and all steps after it.
     rows: usize = most_rows,
+    /// The attempt is a fixed one. What grows had better do so in small steps
+    /// and keep little of it empty, even if that takes longer. Others needn't:
+    /// if they get no more memory, a fixed one comes after them.
+    least: bool = false,
 
     pub const most_rows = 16 << 10;
     /// What a fixed attempt lends. No other lends less, or it could succeed at
@@ -371,6 +375,12 @@ pub const SortPlan = struct {
     columns: []const usize = &.{},
     limit: ?usize = null,
     offset: usize = 0,
+
+    /// Whether rows are put in order where they lie, and not copied to where they belong as they come. Then equal rows
+    /// stand as the tiles have them: it doesn't look at Tile.positions.
+    pub fn inPlace(plan: SortPlan) bool {
+        return plan.limit == null or plan.columns.len > 0;
+    }
 };
 /// Apply once across all arms and segments. Leave both defaults when a
 /// preceding sort already applied the query's LIMIT and OFFSET.
@@ -573,12 +583,27 @@ pub const GroupPlan = struct {
     for_regroup: bool = false,
     /// Fewer keys that make the same groups. Only for the general loop.
     enough: ?Enough = null,
+    order: Order = .appearance,
+    /// What there is to read before any row is left out, if the files say so. For the coded loop, to tell early whether
+    /// codes are worth it.
+    size: ?struct { rows: u64, segments: u64 } = null,
 
     pub const Enough = struct {
         /// Indices of `GroupPlan.keys`, in order, at least one.
         keys: []const u32,
         /// It holds only if each of these tables has every key once. If one doesn't, all keys count.
         once: []const Sealed(Matches),
+    };
+    /// What the only reader of the groups makes of their order. Whoever doesn't need them numbered gets them share by
+    /// share, each put together when it is asked for.
+    pub const Order = enum {
+        /// They are numbered as their first rows came.
+        appearance,
+        /// They come in any order, and each says in `Tile.positions` where its first row stood. Only for a sort that
+        /// goes by that among equals, and for groups that are made of them.
+        told,
+        /// The reader makes the same of them in any order.
+        any,
     };
 };
 /// Makes groups by fewer keys of those that an earlier step has sealed. What they keep to answer their calls, it knows
@@ -880,6 +905,10 @@ pub const Tile = struct {
     /// Offset within this segment, including masked lanes. Fanout assigns
     /// consecutive output ordinals across tiles and padded rows.
     first: u64 = 0,
+    /// Where each lane's row stands, if `segment` and `first` don't say it: they are then only where it was read. Rows
+    /// that come like this have no order among each other. Only from `GroupPlan.Order.told`, and only to a step that
+    /// asks `position` and nothing else.
+    positions: []const Position = &.{},
     /// Empty means all lanes are kept. Otherwise one word for every 64 lanes or part of them, with no bit set after the
     /// last lane. Excluded lanes must contain initialized values of their Zig storage type. Flat
     /// text slices must remain readable for the tile's lifetime (use ""). Regardless of valid, an excluded lane may
@@ -896,6 +925,7 @@ pub const Tile = struct {
 
     pub fn position(t: Tile, lane: usize) !Position {
         std.debug.assert(lane < t.len);
+        if (t.positions.len > 0) return t.positions[lane];
         return .{ .segment = t.segment, .row = try std.math.add(u64, t.first, lane) };
     }
 };
@@ -1158,6 +1188,15 @@ pub const MergeableGroups = struct {
 };
 /// Private to the steps that make groups.
 pub const GroupState = opaque {};
+/// Groups that one reader takes, each of them once and in no order. Those of a segment are put together by the worker
+/// that asks for it, and are gone when it asks for the next one.
+pub const Shares = struct {
+    ctx: *anyopaque,
+    /// At most so many are there.
+    len: usize,
+    segments: usize,
+    open: *const fn (ctx: *anyopaque, workers: usize) anyerror!Reader,
+};
 /// Asks a join's other side for the keys of a tile's rows, and says exactly which rows the join lets through. Each worker
 /// has its own for each read or probe, since it remembers what it found for the codes of a dictionary.
 pub const Lookup = struct {
@@ -1194,6 +1233,7 @@ pub const Product = union(enum) {
     rows: StoredRows,
     groups: GroupTable,
     mergeable: MergeableGroups,
+    shares: Shares,
     keys: Keys,
     matches: Matches,
     scalar: ScalarValue,

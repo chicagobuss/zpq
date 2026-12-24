@@ -8,8 +8,12 @@
 //! takes one share after the other, from all workers. So no two threads touch the same group. The shares together are
 //! the result, in order of first appearance.
 //!
-//! With many groups that would be as many copies of each as there are workers, and none of them in a cache. Then the
-//! workers have the shares in common from the start: each sorts its rows by share and adds them where nobody else is.
+//! With many groups that would be as many copies of each as there are workers, and none of them in a cache. So once a
+//! worker has too many, its other rows wait in lists by share (`lists.zig`) until all of a share are there. If the
+//! groups are read by somebody who doesn't mind their order, not even the drain puts them together: whoever reads a
+//! share does. Rows can't wait for ever, though. When they take too much memory they go to the shares while the input
+//! comes in, each worker adding its own to one where nobody else is. DISTINCT calls have no lists: there it is like
+//! that from the start.
 //!
 //! Groups by fewer keys can be made of groups that are there: each of those goes the way of a row, but what it brings to
 //! its group are totals and not values.
@@ -17,6 +21,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const distinct = @import("distinct.zig");
+const totals_of = @import("totals.zig");
 const hll = @import("hll.zig");
 const rows = @import("rows.zig");
 const groups_of = @import("groups.zig");
@@ -26,6 +31,9 @@ const mark = @import("../shapes.zig").mark;
 const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
 const turns_of = @import("turns.zig");
+const Form = @import("lists.zig").Form;
+const Lists = @import("lists.zig").Lists;
+const shares_of = @import("shares.zig");
 const block = @import("block.zig");
 const Block = block.Block;
 const Scratch = @import("../../core/scratch.zig").Scratch;
@@ -42,10 +50,48 @@ comptime {
 }
 /// How many rows are sorted by share at once.
 const at_once = 64 << 10;
+/// After so many rows it is known whether the next ones have groups that are there.
+const enough_rows = 16 << 10;
 /// How many groups of an earlier step a worker takes at once.
 const groups_at_once = 16 << 10;
 /// Where no row stands, and none comes later.
 const after_all = std.math.maxInt(u64);
+/// How much memory all workers' rows may take while they wait. It is also no more than a small part of the memory, so
+/// that there is room for the groups.
+const most_waiting = 1 << 30;
+
+/// How much one worker keeps to itself.
+pub const Sizes = struct {
+    /// The most bytes that its own groups take.
+    own: usize,
+    /// How its other rows wait, and the most bytes that they take. No lists if there is too little room for some.
+    lists: ?Lists.Plan,
+    waiting: usize,
+    /// And how many they would take if each were a group. The attempt that everything else falls back on has no lists,
+    /// but all groups at once. It must have room for as many as this one, or it would be chance what gets an answer.
+    as_groups: usize = std.math.maxInt(usize),
+    /// What a worker's own cache holds, asked for once: a test that has another size can only say so to this thread.
+    cache: usize,
+    look: usize = enough_rows,
+
+    /// The most that its own groups take while the rows that have the same key are close to each other.
+    fn closeBy(sizes: Sizes) usize {
+        return @min(sizes.own, sizes.cache);
+    }
+
+    fn of(form: ?Form, memory: usize, workers: usize, shares: usize, cache: usize) Sizes {
+        const waiting = @min(most_waiting, memory / 16) / workers;
+        // The end of each list had better be in the worker's own cache, and what belongs to it.
+        const most = std.math.floorPowerOfTwo(usize, @max(256, cache / 1024));
+        return .{
+            .own = @min(most_apart, memory / 8) / workers,
+            .waiting = waiting,
+            .cache = cache,
+            .as_groups = memory / 4 / workers,
+            .lists = if (form) |*one| Lists.planned(one, waiting, @max(64, shares), @max(most, shares)) else null,
+        };
+    }
+};
 
 pub fn start(
     step: c.Step,
@@ -54,7 +100,19 @@ pub fn start(
     workers: usize,
     evaluator: c.Evaluator,
 ) !c.RunningStep {
-    return startWith(step, step.op.group, null, products, lease, workers, evaluator);
+    return startWith(step, products, lease, workers, evaluator, null);
+}
+
+/// `sizes`: instead of those that go by the memory, so that a test comes everywhere with few rows.
+pub fn startWith(
+    step: c.Step,
+    products: []const c.Product,
+    lease: c.Lease,
+    workers: usize,
+    evaluator: c.Evaluator,
+    sizes: ?Sizes,
+) !c.RunningStep {
+    return startFrom(step, step.op.group, null, products, lease, workers, evaluator, sizes);
 }
 
 /// The rows of this one are the groups that an earlier step has made.
@@ -86,10 +144,10 @@ pub fn startAgain(
         .answers = answers,
         .for_regroup = plan.for_regroup,
     };
-    return startWith(step, like, .{ .groups = groups, .keys = plan.keys }, products, lease, workers, evaluator);
+    return startFrom(step, like, .{ .groups = groups, .keys = plan.keys }, products, lease, workers, evaluator, null);
 }
 
-fn startWith(
+fn startFrom(
     step: c.Step,
     plan: c.GroupPlan,
     finer: ?Finer,
@@ -97,6 +155,7 @@ fn startWith(
     lease: c.Lease,
     workers: usize,
     evaluator: c.Evaluator,
+    sizes: ?Sizes,
 ) !c.RunningStep {
     const a = lease.allocator;
     const s = try a.create(Group);
@@ -131,9 +190,23 @@ fn startWith(
         .own = .init(a, &s.layout),
         .stage = if (finer == null) .sort else .regroup,
     };
+    // Groups that others are made of say to those where they begin.
+    std.debug.assert(!plan.for_regroup or plan.order == .appearance);
+    s.layout.positions = plan.order != .any;
+    s.layout.least = lease.least;
     // Some more than workers, so that nobody waits long for the last one.
     s.parts.list = try a.alloc(Part, if (workers == 1) 1 else try std.math.ceilPowerOfTwo(usize, 4 * workers));
-    for (s.parts.list) |*part| part.* = .init(a, &s.layout);
+    for (s.parts.list) |*part| {
+        part.* = .init(a, &s.layout);
+        part.skip = @intCast(std.math.log2_int(usize, s.parts.list.len));
+    }
+    // In a list there is room for a call's one argument, but not for totals or values that groups have already had.
+    const waits = finer == null and plan.keys.len > 0 and for (plan.totals) |total| {
+        if (total.distinct != null or !totals_of.isPlain(total.keep)) break false;
+    } else true;
+    if (waits) s.form = try .init(a, &s.layout, plan.totals);
+    const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
+    s.sizes = sizes orelse .of(s.form, lease.bytes, workers, s.parts.list.len, cache);
     if (workers > 1) {
         s.locks = try a.alloc(turns_of.Lock, s.parts.list.len);
         @memset(s.locks, .{});
@@ -141,29 +214,31 @@ fn startWith(
     if (s.layout.distinct.len > 0) {
         for (s.workers) |*w| {
             w.pairs = try a.alloc(distinct.Set, s.layout.distinct.len);
-            @memset(w.pairs, .{ .own = true });
+            @memset(w.pairs, .{ .own = true, .least = lease.least });
             // Values that finer groups have had come without codes.
             if (finer != null) continue;
             w.marks = try a.alloc(distinct.Marks, w.pairs.len);
             // With an eighth of the memory at most for those of all workers.
-            const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
-            const room = @min(cache / 2, lease.bytes / 8 / workers) / w.marks.len;
+            const room = @min(s.sizes.cache / 2, lease.bytes / 8 / workers) / w.marks.len;
             @memset(w.marks, .{ .most = room });
         }
         s.pairs = try a.alloc(distinct.Shared, s.layout.distinct.len);
-        @memset(s.pairs, .{});
+        @memset(s.pairs, .{ .least = lease.least });
         if (workers > 1) for (s.pairs) |*shared| try shared.init(a);
     }
     if (plan.loop == .coded) for (s.workers) |*w| {
         w.codes = try .init(a, step.schema[0..plan.keys.len], workers, lease.bytes);
+        if (plan.size) |size| w.codes.?.coming = .{
+            .rows = @intCast(size.rows / workers),
+            .alike = @intCast(size.rows / @max(1, size.segments)),
+        };
         w.codes.?.only_counts = for (plan.totals) |total| {
             if (total.keep != .count or total.arg != null or total.filter != null) break false;
         } else true;
     };
     // Without keys there is one group, even over no rows at all.
     if (width == 0) {
-        const nothing: Part.Lent = .{ .row = .{ .columns = &.{}, .lane = 0 } };
-        for (s.workers) |*w| _ = try w.own.find(nothing, 0, .{ .segment = 0, .row = 0 });
+        for (s.workers) |*w| _ = try w.own.findOne(&.{}, 0, 0, .{ .segment = 0, .row = 0 });
     }
     return stage.running(Group, s);
 }
@@ -229,6 +304,13 @@ const Group = struct {
     locks: []turns_of.Lock = &.{},
     /// By `Layout.distinct`: the values that DISTINCT calls have got from more than one worker, or too many for one.
     pairs: []distinct.Shared = &.{},
+    /// What a row has while it waits for its share. Null if none ever does.
+    form: ?Form = null,
+    sizes: Sizes = undefined,
+    /// Whether any worker has added to the shares before the drain.
+    begun_shares: std.atomic.Value(bool) = .init(false),
+    /// What a reader takes that doesn't mind the order.
+    pieces: []shares_of.Source.Piece = &.{},
     /// Of each stage of the drain: how many of its pieces some worker has begun with.
     begun: std.EnumArray(Stage, std.atomic.Value(usize)) = .initFill(.init(0)),
     finished: std.atomic.Value(usize) = .init(0),
@@ -264,6 +346,21 @@ const Group = struct {
         names: std.ArrayList(u32) = .empty,
         /// Whether its rows go straight to the shares, because there are too many groups to have them more than once.
         lends: bool = false,
+        /// Rows of groups that aren't its own, if there are too many of those for one table.
+        waiting: ?Lists = null,
+        /// Whether that is where they go now.
+        waits: bool = false,
+        /// Its earlier groups, if rows with the same keys stand close together: then these got no more, and the next
+        /// ones have the cache to themselves.
+        asides: std.ArrayList(groups_of.Aside) = .empty,
+        /// What those take, and would take as groups that rows look for.
+        aside: struct { bytes: usize = 0, as_groups: usize = 0 } = .{},
+        /// Whether that is so in the last rows, and how many the groups that are its own have got.
+        close: bool = false,
+        folded: usize = 0,
+        /// Of the rows since it has those, how many have come and how many had a group of its own. Null once it is no
+        /// use to look there first.
+        looked: ?struct { rows: usize = 0, found: usize = 0 } = .{},
         /// Of its own groups, from the first round of the drain on.
         shares: ?groups_of.Shares = null,
         stage: Stage = .sort,
@@ -391,20 +488,35 @@ const Group = struct {
 
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
         fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
-            const s = w.shared;
-            if (w.codes) |*codes| codes.seen +|= @intCast(countBits(input.keep, &.{}, input.len));
+            if (w.waits) return w.wait(keys, by, brought, input, 0);
+            const all = if (w.codes != null) countBits(input.keep, &.{}, input.len) else 0;
+            if (w.codes) |*codes| codes.seen +|= @intCast(all);
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
             if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
-            const counted = by_code and w.codes.?.only_counts;
-            const left = if (counted)
-                try w.codes.?.countKnown(w.scratch.allocator(), &w.own, keys, input) orelse return .{}
-            else
-                input;
+            if (!by_code or !w.codes.?.only_counts) return w.addOwn(by_code, keys, by, brought, input, 0);
+            const left = try w.codes.?.countKnown(w.scratch.allocator(), &w.own, keys, input) orelse {
+                w.folded += @intCast(all);
+                return .{};
+            };
+            w.folded += @intCast(all - countBits(left.keep, &.{}, left.len));
+            return w.addOwn(by_code, keys, by, brought, left, 0);
+        }
 
-            var from: usize = 0;
+        /// The rows from `first` on find their groups among this worker's own, as long as there is room for those.
+        fn addOwn(
+            w: *Worker,
+            by_code: bool,
+            keys: []const c.Column,
+            by: []const c.Column,
+            brought: Brought,
+            input: c.Tile,
+            first: usize,
+        ) !Reply {
+            const s = w.shared;
+            var from = first;
             var buffer: [rows.block]u32 = undefined;
-            while (rows.nextBlock(left, &from, &buffer)) |lanes| {
-                _ = try left.position(lanes.each[lanes.each.len - 1]); // the largest, so none of the others overflows either
+            while (rows.nextBlock(input, &from, &buffer)) |lanes| {
+                _ = try input.position(lanes.each[lanes.each.len - 1]); // the largest, so none of the others overflows either
                 if (keys.len == 0) {
                     try s.foldBlock(&w.own, null, lanes, brought);
                     try w.note(null, null, lanes, brought);
@@ -412,20 +524,77 @@ const Group = struct {
                 }
                 var room: [rows.block]u32 = undefined;
                 const groups = room[0..lanes.each.len];
-                try w.find(by_code, keys, by, left, lanes, groups);
+                try w.find(by_code, keys, by, input, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, brought);
                 try w.note(groups, null, lanes, brought);
-                // Pairs that a grid knows cost little here, and by their shares they would have to be looked up. But in
-                // the end each has to be found in its share for every worker, so not if nearly every row makes one.
-                const by_grid = if (w.codes) |*codes| codes.grid.len > 0 and w.own.len() / 3 < codes.seen / 4 else false;
-                const most = @min(if (by_grid) s.lease.bytes else most_apart, s.lease.bytes / 8) / s.workers.len;
-                if (s.locks.len > 0 and w.own.size() > most) {
+                w.folded += lanes.each.len;
+                const by_codes = if (w.codes) |*codes| codes.pays(by_code, w.own.len()) else false;
+                const most = if (by_codes)
+                    s.lease.bytes / 8 / s.workers.len
+                else if (w.close or s.sizes.lists != null and w.fills())
+                    s.sizes.closeBy()
+                else
+                    s.sizes.own;
+                if (w.own.size() <= most) continue;
+                if (s.sizes.lists) |plan| {
+                    if (w.close and w.repeats()) {
+                        try w.setAside();
+                        continue;
+                    }
+                    mark(.group_begins_lists, w.own.len());
+                    if (w.codes) |*codes| {
+                        codes.settle(&w.own);
+                        codes.deinit();
+                    }
+                    w.codes = null;
+                    try w.own.needSlots();
+                    if (w.waiting == null)
+                        w.waiting = try .init(s.lease.allocator, &s.form.?, plan, keys.len + s.form.?.values.len);
+                    w.waits = true;
+                    w.looked = .{};
+                    return w.wait(keys, by, brought, input, from);
+                }
+                if (s.locks.len > 0) {
                     try w.handOver();
-                    const still = if (w.codes) |*codes| try codes.start(&w.own, keys, left) else false;
-                    return w.lend(still, keys, by, brought, left, from);
+                    const still = if (w.codes) |*codes| try codes.start(&w.own, keys, input) else false;
+                    return w.lend(still, keys, by, brought, input, from);
                 }
             }
             return .{};
+        }
+
+        /// Whether its own groups will become more than it may have, if the keys keep coming at random. Of n rows with
+        /// one of d keys each, about n * n / 2d find a group that is there. Then to go on until it has that many would
+        /// be more work: they don't fit into its cache, and in the end each goes to its share all the same.
+        fn fills(w: *const Worker) bool {
+            const found = w.folded -| w.own.len();
+            return w.own.size() *| w.folded / 2 > w.shared.sizes.own *| found;
+        }
+
+        /// Whether two rows or more have made one of its own groups, on average.
+        fn repeats(w: *const Worker) bool {
+            return w.folded / 2 >= w.own.len();
+        }
+
+        /// None of the next rows is likely to look for the groups that this worker has.
+        fn setAside(w: *Worker) !void {
+            const s = w.shared;
+            mark(.group_sets_aside, w.own.len());
+            try w.asides.ensureUnusedCapacity(s.lease.allocator, 1);
+            const aside = try w.own.setAside(s.sizes.lists.?.shares, s.sizes.closeBy());
+            w.asides.appendAssumeCapacity(aside);
+            w.aside.bytes += aside.size();
+            w.aside.as_groups +|= aside.asGroups();
+            w.folded = 0;
+            if (w.tooMany()) try w.giveRows();
+        }
+
+        /// Whether what waits for its share, be it rows or groups, takes more than it may.
+        fn tooMany(w: *const Worker) bool {
+            const s = w.shared;
+            const own = &w.waiting.?;
+            return w.aside.bytes + own.size() > s.sizes.waiting or
+                w.aside.as_groups +| own.asGroups(&s.layout) > s.sizes.as_groups;
         }
 
         fn tileUngrouped(
@@ -507,7 +676,7 @@ const Group = struct {
                         const values = try a.alloc(rows.Of(lane), n);
                         for (values, some.groups[0..n], some.hashes[0..n], some.rests[0..n]) |*value, name, hash, rest| {
                             const of = &parts[Part.shareIn(name, parts.len)];
-                            const key = of.hashes.items[Part.groupIn(name, parts.len)];
+                            const key = of.hashOf(Part.groupIn(name, parts.len));
                             value.* = distinct.valueOf(lane, .{ .hash = hash, .rest = rest }, key);
                         }
                         const column: c.Column = .{ .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), values) };
@@ -519,9 +688,132 @@ const Group = struct {
             }
         }
 
+        /// The rows from `first` on wait for their share, but for those whose group is this worker's own.
+        fn wait(
+            w: *Worker,
+            keys: []const c.Column,
+            by: []const c.Column,
+            brought: Brought,
+            input: c.Tile,
+            first: usize,
+        ) anyerror!Reply { // since `addOwn` calls it too
+            const s = w.shared;
+            const values = brought.values; // finer groups never wait
+            const lists = &w.waiting.?;
+            var from = first;
+            var lane_room: [rows.block]u32 = undefined;
+            while (rows.nextBlock(input, &from, &lane_room)) |all| {
+                var hash_room: [rows.block]u64 = undefined;
+                s.hashBy(by, all, hash_room[0..all.each.len]);
+                const n = try w.addKnown(keys, brought, input, all, &lane_room, &hash_room);
+                if (n > 0) {
+                    mark(.group_waits, n);
+                    const texts = s.sizes.waiting / 8;
+                    var done: usize = 0;
+                    while (done < n) {
+                        const lanes: rows.Lanes = .of(lane_room[done..n]);
+                        const hashes = hash_room[done..n];
+                        done += try lists.add(texts, input, lanes, hashes, &s.layout, keys, values.args, values.keeps);
+                        if (w.tooMany()) try w.giveRows();
+                    }
+                }
+                if (w.looked != null or !w.repeats()) continue;
+                // Its groups had rows enough as long as they were new, and now hardly get any. So it is the rows close
+                // to each other that have the same keys, and it's the same with the next ones.
+                w.close = true;
+                w.waits = false;
+                try w.setAside();
+                return w.addOwn(false, keys, by, brought, input, from);
+            }
+            return .{};
+        }
+
+        /// Add those of `all` whose group is this worker's own. With keys of which some are in most rows, these are
+        /// never in a list, where they would all be one share's. Returns how many are left, and moves these to the
+        /// front.
+        fn addKnown(
+            w: *Worker,
+            keys: []const c.Column,
+            brought: Brought,
+            input: c.Tile,
+            all: rows.Lanes,
+            lanes: *[rows.block]u32,
+            hashes: *[rows.block]u64,
+        ) !usize {
+            const s = w.shared;
+            const len = all.each.len;
+            const looked = if (w.looked) |*looked| looked else return len;
+            var group_room: [rows.block]u32 = undefined;
+            var found_room: [rows.block]bool = undefined;
+            w.own.lookUp(keys, all, hashes[0..len], group_room[0..len], found_room[0..len]);
+            var known_room: [rows.block]u32 = undefined;
+            var known: usize = 0;
+            var left: usize = 0;
+            for (0..len) |i| {
+                const lane = lanes[i];
+                known_room[known] = lane;
+                group_room[known] = group_room[i];
+                lanes[left] = lane;
+                hashes[left] = hashes[i];
+                known += @intFromBool(found_room[i]);
+                left += @intFromBool(!found_room[i]);
+            }
+            looked.rows += len;
+            looked.found += known;
+            if (looked.rows >= s.sizes.look) {
+                w.looked = if (looked.found < looked.rows / 4) null else .{};
+            }
+            if (known == 0) return left;
+            mark(.group_found_own, known);
+            try w.own.beginBy(input, known_room[0..known], group_room[0..known], w.own.latest);
+            try s.foldBlock(&w.own, group_room[0..known], .of(known_room[0..known]), brought);
+            return left;
+        }
+
+        /// There is no more room for its rows to wait, so they go to the shares.
+        fn giveRows(w: *Worker) !void {
+            const s = w.shared;
+            mark(.group_gives_rows, w.waiting.?.rows);
+            s.begun_shares.store(true, .monotonic);
+            if (s.locks.len == 0) {
+                try w.giveTo(&s.parts.list[0], 0, 1);
+            } else {
+                const left = try w.scratch.allocator().alloc(u32, s.locks.len);
+                for (left, w.n * 4..) |*share, n| share.* = @intCast(n % left.len);
+                var turns: turns_of.Turns = .{ .locks = s.locks, .left = left };
+                while (turns.next()) |share| {
+                    defer s.locks[share].give();
+                    try w.giveTo(&s.parts.list[share], share, s.locks.len);
+                }
+            }
+            w.waiting.?.clear();
+            for (w.asides.items) |*aside| aside.deinit();
+            w.asides.clearRetainingCapacity();
+            w.aside = .{};
+        }
+
+        /// Add what waits for share `n` of `shares` here. There are as many lists, or more.
+        fn giveTo(w: *Worker, part: *Part, n: usize, shares: usize) !void {
+            const lists = if (w.waiting) |*some| some else return;
+            const form = &w.shared.form.?;
+            const each = lists.ends.len / shares;
+            if (each > 1) {
+                var most = lists.rows / shares;
+                for (w.asides.items) |*aside| most += aside.first[(n + 1) * each] - aside.first[n * each];
+                try part.expect(most);
+            }
+            for (w.asides.items) |*aside|
+                try part.takeRange(&aside.part, aside.first[n * each], aside.first[(n + 1) * each]);
+            for (n * each..(n + 1) * each) |list| {
+                var walk = lists.of(list);
+                while (walk.next()) |some| try part.takeRows(form, some);
+            }
+        }
+
         /// From here on this worker's rows go to the shares.
         fn handOver(w: *Worker) !void {
             const s = w.shared;
+            s.begun_shares.store(true, .monotonic);
             mark(.group_hands_over, w.own.len());
             if (w.codes) |*codes| codes.settle(&w.own);
             const a = s.lease.allocator;
@@ -531,7 +823,7 @@ const Group = struct {
             for (s.locks, 0..) |*lock, n| {
                 lock.take();
                 defer lock.give();
-                try w.takeTo(n, w, shares.of(n));
+                try w.takeTo(&s.parts.list[n], n, shares.of(n));
             }
             for (w.pairs, 0..) |_, which| try w.give(which);
             w.freeMarks();
@@ -629,14 +921,15 @@ const Group = struct {
                 }
             };
             mark(.group_by_key, lanes.each.len);
+            if (w.codes) |*codes| codes.asked += lanes.each.len;
             var room: [rows.block]u64 = undefined;
             const hashes = room[0..lanes.each.len];
             w.shared.hashBy(by, lanes, hashes);
             try w.own.findAll(keys, input, lanes, hashes, groups);
         }
 
-        /// Keep the values that DISTINCT calls get from a block of rows, each once for its group. `hashes` are those of the
-        /// rows' keys, for groups that aren't this worker's own.
+        /// Keep the values that DISTINCT calls get from a block of rows, each once for its group. `hashes` are those of
+        /// the rows' keys, for groups that aren't this worker's own.
         fn note(
             w: *Worker,
             groups: ?[]const u32,
@@ -681,7 +974,7 @@ const Group = struct {
                     mark(.distinct_marked, all - n);
                 }
                 if (hashes == null) for (group_room[0..n], key_room[0..n]) |group, *key| {
-                    key.* = w.own.hashes.items[group];
+                    key.* = w.own.hashOf(group);
                 };
                 if (n == 0) continue;
                 switch (spec.lane) {
@@ -726,8 +1019,8 @@ const Group = struct {
             const own = &w.pairs[which];
             mark(.distinct_shared, own.len);
             const a = s.lease.allocator;
-            // With one worker its groups are the only share, and called there as they are here. Once it `lends`, the groups
-            // of its rows are the shares'.
+            // With one worker its groups are the only share, and called there as they are here. Once it `lends`, the
+            // groups of its rows are the shares'.
             const known = s.parts.list.len == 1 or w.lends;
             if (!known) try w.nameGroups();
             const names = if (known) null else w.names.items;
@@ -741,22 +1034,30 @@ const Group = struct {
             const shares = w.shared.parts.list;
             try w.names.ensureTotalCapacity(w.shared.lease.allocator, w.own.len());
             for (w.names.items.len..w.own.len()) |group| {
-                const hash = w.own.hashes.items[group];
-                const share = Part.shareOf(hash, shares.len);
+                const share = Part.shareOf(w.own.hashOf(group), shares.len);
                 w.shared.locks[share].take();
                 defer w.shared.locks[share].give();
-                const key: Part.Lent = .{ .group = .{ .of = &w.own, .n = group } };
-                const number = try shares[share].find(key, hash, w.own.positions.items[group]);
+                const number = try shares[share].findThat(&w.own, @intCast(group));
                 w.names.appendAssumeCapacity(try Part.nameOf(share, shares.len, number));
             }
         }
 
-        /// Add some groups of a worker to a share. Only for who has its lock, or in the drain has taken it.
-        fn takeTo(w: *Worker, share: usize, from: *Worker, groups: []const u32) !void {
-            const shares = w.shared.parts.list;
-            const names: ?Part.Names = if (from.names.items.len == 0) null else //
-                .{ .by_group = from.names.items, .share = share, .shares = shares.len };
-            try shares[share].takeAll(&from.own, groups, names);
+        /// Add some of its own groups to a share. Only for who has its lock, or in the drain has taken it.
+        fn takeTo(w: *Worker, part: *Part, share: usize, groups: []const u32) !void {
+            const names: ?Part.Names = if (w.names.items.len == 0) null else //
+                .{ .by_group = w.names.items, .share = share, .shares = w.shared.parts.list.len };
+            try part.takeAll(&w.own, groups, names);
+        }
+
+        /// It has nothing any more that a share could need.
+        fn freeOwn(w: *Worker) void {
+            for (w.asides.items) |*aside| aside.deinit();
+            w.asides.clearAndFree(w.shared.lease.allocator);
+            if (w.waiting) |*lists| lists.deinit();
+            w.waiting = null;
+            if (w.shares) |*shares| shares.deinit(w.shared.lease.allocator);
+            w.shares = null;
+            w.own.deinit();
         }
 
         fn free(w: *Worker) void {
@@ -765,9 +1066,7 @@ const Group = struct {
             w.scratch.release();
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
-            if (w.shares) |*shares| shares.deinit(w.shared.lease.allocator);
-            w.shares = null;
-            w.own.deinit();
+            w.freeOwn();
         }
 
         fn freePairs(w: *Worker) void {
@@ -822,18 +1121,20 @@ const Group = struct {
                         codes.deinit();
                     }
                     w.codes = null;
-                    if (shares.len == 1) {
+                    if (shares.len == 1 and w.waiting == null) {
                         std.mem.swap(Part, &w.own, &shares[0]);
                         w.stage = if (no_values) .finish else .share;
                         return .again;
                     }
-                    w.shares = try w.own.share(a, shares.len);
+                    w.own.dropSlots();
+                    w.shares = try w.own.share(a, s.ranges());
+                    if (s.leavesShares()) return .done;
                     if (!no_values) try w.names.resize(a, w.own.len());
                     w.stage = .take;
                 },
                 .take => {
                     while (s.next(.take, shares.len)) |n| {
-                        for (s.workers) |*from| if (from.shares) |own| try w.takeTo(n, from, own.of(n));
+                        try s.takeShare(&shares[n], n, shares.len);
                         if (no_values) try s.finish(n);
                     }
                     w.stage = if (no_values) .number else .share;
@@ -863,6 +1164,8 @@ const Group = struct {
                     w.stage = .number;
                 },
                 .number => {
+                    w.freeOwn();
+                    if (s.plan.order != .appearance) return .done;
                     while (s.next(.number, shares.len)) |n| try s.parts.number(a, n, shares.len);
                     return .done;
                 },
@@ -883,8 +1186,58 @@ const Group = struct {
 
     fn finish(s: *Group, share: usize) !void {
         const shares = s.parts.list;
-        try shares[share].finish();
+        try shares[share].finish(s.plan.order == .appearance);
+        if (s.plan.order != .appearance) return;
         if (s.finished.fetchAdd(1, .acq_rel) + 1 == shares.len) try s.parts.count(s.lease.allocator);
+    }
+
+    /// Whether the drain leaves the shares to who reads them: only if the reader takes them in any order, and if
+    /// nothing can fail in one that would be read after others are through. The same for all workers, since none has
+    /// more to come.
+    fn leavesShares(s: *const Group) bool {
+        if (s.plan.order == .appearance or s.begun_shares.load(.monotonic)) return false;
+        if (s.layout.distinct.len > 0 or s.layout.hasLast()) return false;
+        return for (s.layout.answers) |answer| {
+            if (s.layout.canFail(answer)) break false;
+        } else true;
+    }
+
+    /// By how many ranges of their hashes the workers sort their own groups for the drain: as many as there are lists,
+    /// but only as many as shares if these have groups. The same for all workers, as above.
+    fn ranges(s: *const Group) usize {
+        if (!s.begun_shares.load(.monotonic)) for (s.workers) |*w| if (w.waiting) |*lists| return lists.ends.len;
+        return s.parts.list.len;
+    }
+
+    /// Add what the workers have for share `n` of `shares`, one range after the other if there are several in a share.
+    fn takeShare(s: *Group, part: *Part, n: usize, shares: usize) !void {
+        const all = s.workers[0].shares.?.first.len - 1;
+        const each = all / shares;
+        part.skip = @intCast(std.math.log2_int(usize, all));
+        for (n * each..(n + 1) * each) |range| {
+            if (each > 1) part.beginRange();
+            for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));
+            for (s.workers) |*from| try from.giveTo(part, range, all);
+        }
+    }
+
+    /// Into how many shares it leaves the groups: so many that the rows of one fit into a worker's own cache, and room
+    /// for its groups with them.
+    fn sharesLeft(s: *const Group) usize {
+        var waiting: usize = 0;
+        for (s.workers) |*w| if (w.waiting) |*lists| {
+            waiting += lists.size() + w.aside.bytes;
+        };
+        const least = s.parts.list.len;
+        const each = s.sizes.cache / 2;
+        const wanted = std.math.ceilPowerOfTwo(usize, waiting / each + 1) catch unreachable;
+        return if (waiting == 0) least else std.math.clamp(wanted, least, s.sizes.lists.?.shares);
+    }
+
+    fn fill(ctx: *anyopaque, part: *Part, share: usize) anyerror!void {
+        const s: *Group = @ptrCast(@alignCast(ctx));
+        try s.takeShare(part, share, s.sharesLeft());
+        mark(.group_share_read, part.len());
     }
 
     /// Add the values in a set to the totals of their groups. No other set has any of them.
@@ -1169,10 +1522,49 @@ const Group = struct {
     }
 
     pub fn seal(s: *Group) !c.Outcome {
-        for (s.workers) |*w| w.free();
-        if (!s.plan.for_regroup) return .{ .sealed = .{ .groups = s.parts.table() } };
-        s.parts.values = s.pairs;
-        return .{ .sealed = .{ .mergeable = s.parts.mergeable() } };
+        const left = s.leavesShares() and s.workers[0].shares != null;
+        if (!left) for (s.workers) |*w| w.free();
+        if (s.plan.for_regroup) {
+            s.parts.values = s.pairs;
+            return .{ .sealed = .{ .mergeable = s.parts.mergeable() } };
+        }
+        if (s.plan.order == .appearance) return .{ .sealed = .{ .groups = s.parts.table() } };
+        var len: usize = 0;
+        if (left) {
+            // At most so many: groups of several workers, and rows with the same key, are still to come together.
+            for (s.workers) |*w| {
+                len += w.own.len() + if (w.waiting) |lists| lists.rows else 0;
+                for (w.asides.items) |*aside| len += aside.part.len();
+            }
+        } else {
+            var n: usize = 0;
+            const each = c.Lease.most_rows;
+            for (s.parts.list) |*part| {
+                n += std.math.divCeil(usize, part.len(), each) catch unreachable;
+                len += part.len();
+            }
+            s.pieces = try s.lease.allocator.alloc(shares_of.Source.Piece, n);
+            n = 0;
+            for (s.parts.list) |*part| {
+                var from: usize = 0;
+                while (from < part.len()) : (from += each) {
+                    s.pieces[n] = .{ .part = part, .from = @intCast(from), .len = @intCast(@min(each, part.len() - from)) };
+                    n += 1;
+                }
+            }
+        }
+        return .{ .sealed = .{ .shares = .{ .ctx = s, .len = len, .segments = s.source().segments(), .open = open } } };
+    }
+
+    /// What a reader takes that doesn't mind the order.
+    fn source(s: *Group) shares_of.Source {
+        if (s.workers[0].shares == null) return .{ .finished = s.pieces };
+        return .{ .unmade = .{ .ctx = s, .shares = s.sharesLeft(), .layout = &s.layout, .fill = fill } };
+    }
+
+    fn open(ctx: *anyopaque, workers: usize) anyerror!c.Reader {
+        const s: *Group = @ptrCast(@alignCast(ctx));
+        return shares_of.open(s.source(), s.parts.schema, s.lease, workers);
     }
 
     pub fn deinit(s: *Group) void {
@@ -1187,6 +1579,8 @@ const Group = struct {
         a.free(s.locks);
         for (s.pairs) |*shared| shared.deinit(a);
         a.free(s.pairs);
+        a.free(s.pieces);
+        if (s.form) |form| form.deinit(a);
         s.parts.deinit(a);
         s.layout.deinit(a);
     }

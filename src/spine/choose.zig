@@ -209,7 +209,7 @@ const Planner = struct {
             finish_join_right: struct { id: c.RelationId, join: c.Join, out: []const c.ProbePlan.From, reads: []const c.ProbePlan.From },
             finish_join_left: struct { id: c.RelationId, join: c.Join, probe: c.ProbePlan },
             finish_union: struct { id: c.RelationId, count: usize },
-            finish_group: struct { id: c.RelationId, grouping: c.Grouping, top: ?Top },
+            finish_group: struct { id: c.RelationId, over: c.RelationId, grouping: c.Grouping, top: ?Top },
             finish_regroup: struct { id: c.RelationId, regrouping: c.Regrouping },
             finish_window: struct { id: c.RelationId, window: c.Windowing },
             finish_sort: struct { id: c.RelationId, sort: c.SortPlan },
@@ -261,15 +261,17 @@ const Planner = struct {
                             try frames.append(p.arena, .{ .visit = leaves.items[k] });
                         }
                     },
-                    .group => |grouping| {
-                        const top = if (p.top) |top| if (top.group == id) top else null else null;
+                    .group => |asked| {
+                        // What the rows come from: the groups themselves, or those that these are made of.
+                        const over: c.RelationId, const grouping = if (try p.atOnce(id)) |one| one else .{ id, asked };
+                        const top = if (p.top) |top| if (top.group == over) top else null else null;
                         if (top != null and top.?.key == null) {
                             const done = try p.firstLook(top.?);
                             p.sealed[id.index()] = done;
                             try vals.append(p.arena, try p.arm(done));
                         } else {
-                            try frames.append(p.arena, .{ .finish_group = .{ .id = id, .grouping = grouping, .top = top } });
-                            try frames.append(p.arena, .{ .visit = relation.inputs[0] });
+                            try frames.append(p.arena, .{ .finish_group = .{ .id = id, .over = over, .grouping = grouping, .top = top } });
+                            try frames.append(p.arena, .{ .visit = p.relationAt(over).inputs[0] });
                         }
                     },
                     .regroup => |regrouping| {
@@ -335,10 +337,10 @@ const Planner = struct {
             .finish_group => |f| {
                 const from = vals.pop().?;
                 if (f.top) |one| try p.onlyTop(one, from);
-                const coded = f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.id, from, f.grouping.keys);
+                const coded = f.grouping.keys.len > 0 and f.grouping.keys.len <= 2 and p.canCode(f.over, from, f.grouping.keys);
                 // Few different values are quick to tell apart by their codes too.
                 const values = for (f.grouping.calls) |call| {
-                    if (call.distinct and call.arg != null and p.canCode(f.id, from, &.{call.arg.?})) break true;
+                    if (call.distinct and call.arg != null and p.canCode(f.over, from, &.{call.arg.?})) break true;
                 } else false;
                 if (coded or values) for (from) |one| {
                     const target = p.stepAt(one.read);
@@ -346,7 +348,8 @@ const Planner = struct {
                 };
                 var plan = try p.grouped(f.grouping, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
-                if (!coded) plan.enough = try p.enoughFor(f.id, from);
+                if (coded) plan.size = p.sizeOf(from);
+                if (!coded and f.over == f.id) plan.enough = try p.enoughFor(f.id, from);
                 const tables = if (plan.enough) |found| found.once else &.{};
                 const inputs = try p.arena.alloc(c.StepId, tables.len);
                 for (inputs, tables) |*input, table| input.* = table.step;
@@ -496,6 +499,7 @@ const Planner = struct {
     /// Run `from` into the step `op`, which holds all it is given or, in the last phase, hands it out.
     fn phase(p: *Planner, from: []const Draft, id: c.RelationId, inputs: []const c.StepId, op: c.Step.Op) !c.StepId {
         const keeper = try p.step(id, inputs, op);
+        try p.anyOrder(from, op);
         const list = try p.arena.alloc(c.Arm, from.len);
         for (list, from) |*one, draft| one.* = .{ .read = draft.read, .steps = draft.steps.items };
         // Parquet is encoded by whoever has time, so there it doesn't matter how many can read. If rows are left out by
@@ -503,6 +507,106 @@ const Planner = struct {
         const writes = p.copies and op == .limit and op.limit.limit == null and op.limit.offset == 0;
         try p.phases.append(p.arena, .{ .arms = list, .into = keeper, .workers = p.worth(from, writes) });
         return keeper;
+    }
+
+    /// Tell the groups that `op` reads if it doesn't need them in order. Then they needn't be numbered, nor even all be
+    /// made before the first ones are read. But so it must not matter which of them comes first and fails.
+    fn anyOrder(p: *Planner, from: []const Draft, op: c.Step.Op) !void {
+        if (from.len != 1) return;
+        const read_ = p.stepAt(from[0].read);
+        if (read_.op != .group or p.readers[read_.relation.index()] != 1) return;
+        const plan = &read_.op.group;
+        if (plan.for_regroup or plan.keys.len == 0 or (plan.loop != .general and plan.loop != .coded)) return;
+        // Which column of the reader's input is which key of the groups, as far as that is one.
+        var slots: ?[]const c.ProgramId = null;
+        for (from[0].steps.items) |id| {
+            const one = p.stepAt(id).op;
+            if (one != .rows or p.canFail(one)) return;
+            const project = one.rows.project orelse continue;
+            // Through more than one list only the order is lost, not the rows. So nobody follows a key through two.
+            slots = if (slots == null) project else &.{};
+        }
+        plan.order = switch (op) {
+            .group => |group| order: {
+                if ((group.loop != .general and group.loop != .coded) or p.planCanFail(group)) return;
+                for (group.keys) |key| if (p.programs.canFail(key)) return;
+                for (group.totals) |total| if (minds(total.keep)) return;
+                // The groups made of these begin where the first of them did.
+                break :order if (group.keys.len > 0) .told else .any;
+            },
+            .sort => |sort| order: {
+                if (sort.keys.len == 0) return;
+                for (sort.keys) |key| if (p.programs.canFail(key.expr)) return;
+                const by = try p.arena.alloc(c.ProgramId, sort.keys.len);
+                for (by, sort.keys) |*one, key| one.* = key.expr;
+                if (p.tellApart(by, slots, plan.keys.len)) break :order .any;
+                // Groups that are equal in all that is sorted by stay in the order they appeared in.
+                if (sort.inPlace()) return;
+                break :order .told;
+            },
+            .keys => |set| order: {
+                for (set.keys) |key| if (p.programs.canFail(key)) return;
+                break :order .any;
+            },
+            .build => |build| order: {
+                for (build.keys) |key| if (p.programs.canFail(key)) return;
+                // Rows with the same keys are handed out in the order they came. But here no two have the same.
+                if (!p.tellApart(build.keys, slots, plan.keys.len)) return;
+                break :order .any;
+            },
+            else => return,
+        };
+        if (plan.order == .any) p.nobodyAsks(from[0].read);
+    }
+
+    /// Whether all of the `width` keys of some groups are among `by`, so that no two groups have the same values there.
+    /// `slots`: which columns of the groups those are that the reader has, if they aren't the same.
+    fn tellApart(p: *const Planner, by: []const c.ProgramId, slots: ?[]const c.ProgramId, width: usize) bool {
+        return for (0..width) |key| {
+            for (by) |one| {
+                const program = p.programs.of(one);
+                if (program.does != .column) continue;
+                const slot = program.does.column;
+                const list = slots orelse if (slot == key) break else continue;
+                if (slot >= list.len) continue;
+                const below = p.programs.of(list[slot]);
+                if (below.does == .column and below.does.column == key) break;
+            } else break false;
+        } else true;
+    }
+
+    /// Nobody asks where the groups of `id` begin, so neither do these ask those they are made of.
+    fn nobodyAsks(p: *Planner, id: c.StepId) void {
+        const made = for (p.phases.items) |one| {
+            if (one.into == id) break one;
+        } else return;
+        for (made.arms) |arm_| {
+            const below = p.stepAt(arm_.read);
+            if (below.op != .group or below.op.group.order != .told) continue;
+            below.op.group.order = .any;
+            p.nobodyAsks(arm_.read);
+        }
+    }
+
+    /// Whether a total depends on the order its values come in. Sums of doubles don't: they are exact until the end.
+    fn minds(keep: @FieldType(c.Total, "keep")) bool {
+        return switch (keep) {
+            .count, .int, .wide, .double => false,
+            .min_int, .max_int, .min_wide, .max_wide, .min_double, .max_double => false,
+            .min_bool, .max_bool, .min_bytes, .max_bytes => false,
+            .arg_min, .arg_max => true, // of rows with the same extreme, the first one's argument
+            .text_list => true, // one after the other
+            else => true, // nobody has shown yet that these don't
+        };
+    }
+
+    fn planCanFail(p: *const Planner, plan: c.GroupPlan) bool {
+        for (plan.totals) |total| {
+            if (total.filter) |filter| if (p.programs.canFail(filter)) return true;
+            if (total.arg) |arg| if (p.programs.canFail(arg)) return true;
+            if (total.arg2) |arg2| if (p.programs.canFail(arg2)) return true;
+        }
+        return false;
     }
 
     /// How many workers a phase's reads of files are worth: as many as the arm with the most, since one arm follows
@@ -529,6 +633,20 @@ const Planner = struct {
             most = @max(most, c.workersFor(if (helped) null else facts.segments, bytes));
         }
         return most;
+    }
+
+    /// How many rows and segments these read from files, or null if one doesn't say.
+    fn sizeOf(p: *const Planner, from: []const Draft) @FieldType(c.GroupPlan, "size") {
+        var rows: u64 = 0;
+        var segments: u64 = 0;
+        for (from) |one| {
+            const read_ = p.stepAt(one.read).op;
+            if (read_ != .read) return null;
+            const facts = p.sourceAt(read_.read.source).facts orelse return null;
+            rows +|= facts.rows orelse return null;
+            segments +|= facts.segments orelse return null;
+        }
+        return .{ .rows = rows, .segments = segments };
     }
 
     fn step(p: *Planner, id: c.RelationId, inputs: []const c.StepId, op: c.Step.Op) !c.StepId {
@@ -1094,13 +1212,14 @@ const Planner = struct {
             if (wanted == 0 or wanted > most_held) continue;
             const found = p.groupsBelow(relation) orelse continue;
             const group = p.relationAt(found.id).does.group;
+            const wanted_ones = p.relationAt(found.wanted).does.group;
             // The groups that nobody wants aren't made, so nothing may depend on whether one of them would fail.
-            if (p.programs.groupCanFail(group)) continue;
+            if (p.programs.groupCanFail(group) or p.programs.groupCanFail(wanted_ones)) continue;
             const from = p.relationAt(found.id).inputs[0];
             const id = p.sourceBelow(from) orelse continue;
             var top: Top = .{ .group = found.id, .loop = .{ .first = .{ .wanted = wanted, .order = .appearance } } };
             if (found.slot) |slot| {
-                if (slot >= group.keys.len) continue;
+                if (slot >= wanted_ones.keys.len) continue;
                 const by = sort.keys[0];
                 top.loop.first.order = .{ .by_value = .{ .direction = by.direction, .nulls = by.nulls } };
                 if ((try p.different(from, group.keys[slot]) orelse continue) <= wanted *| 4) continue;
@@ -1111,14 +1230,14 @@ const Planner = struct {
             // The first look ends before most rows, and what it finds decides which of them are left out later. If a
             // step below could fail on one of those, nobody would hear of it.
             if (from != id and p.canFail(.{ .rows = p.relationAt(from).does.rows })) continue;
-            if (group.calls.len == 0) {
+            if (group.calls.len == 0 and found.id == found.wanted) {
                 var most: u64 = 1;
                 for (group.keys) |key| most *|= try p.different(from, key) orelse std.math.maxInt(u64);
                 top.key = null;
                 if (most < wanted or !p.canReadAgain(id, top)) continue;
                 return top;
             }
-            for (group.keys, 0..) |key, slot| if (try p.different(from, key)) |most| if (most > wanted *| 4) {
+            for (group.keys[0..wanted_ones.keys.len], 0..) |key, slot| if (try p.different(from, key)) |most| if (most > wanted *| 4) {
                 top.key = slot;
                 if (p.canReadAgain(id, top)) return top;
             };
@@ -1158,8 +1277,12 @@ const Planner = struct {
     /// The groups that a sort's first key comes from, and which of their columns it is, or none for a LIMIT that goes
     /// by no key. Through the SELECT list, but not through a HAVING, which may drop some and let others in, and not if
     /// anyone else reads these groups. Null also if anything on the way could fail for a group: whoever asks wants to
-    /// leave most of them out.
-    fn groupsBelow(p: *const Planner, relation: c.Bound.Relation) ?struct { id: c.RelationId, slot: ?usize } {
+    /// leave most of them out. If those groups are made of the different values of each, `id` are the groups that have
+    /// one of these more as a key, and otherwise the same.
+    fn groupsBelow(
+        p: *const Planner,
+        relation: c.Bound.Relation,
+    ) ?struct { wanted: c.RelationId, id: c.RelationId, slot: ?usize } {
         const sort = relation.does.sort;
         for (sort.keys) |key| if (p.programs.canFail(key.expr)) return null;
         var slot: ?usize = if (sort.keys.len == 0) null else switch (p.programs.of(sort.keys[0].expr).does) {
@@ -1178,7 +1301,49 @@ const Planner = struct {
                 };
             }
         }
-        return if (p.relationAt(id).does == .group and p.readers[id.index()] == 1) .{ .id = id, .slot = slot } else null;
+        if (p.relationAt(id).does != .group or p.readers[id.index()] != 1) return null;
+        return .{ .wanted = id, .id = p.valuesBelow(id) orelse id, .slot = slot };
+    }
+
+    /// The groups by the keys of `id` and one more that `id` is made of, if it is: as calls with DISTINCT are answered.
+    fn valuesBelow(p: *const Planner, id: c.RelationId) ?c.RelationId {
+        const keys = p.relationAt(id).does.group.keys;
+        const below = p.relationAt(id).inputs[0];
+        if (p.relationAt(below).does != .group or p.readers[below.index()] != 1) return null;
+        const values = p.relationAt(below).does.group;
+        if (keys.len == 0 or values.calls.len > 0 or values.keys.len != keys.len + 1) return null;
+        return for (keys, 0..) |key, slot| {
+            const program = p.programs.of(key);
+            if (program.does != .column or program.does.column != slot) break null;
+        } else below;
+    }
+
+    /// Groups that are made of the different values of each, made in one go from what those are made of. It is slower,
+    /// but a value that a DISTINCT keeps takes less than half the room of a group. So the attempts that have to do with
+    /// the least memory work them out like this. The answer is the same, and in the same order: a group begins where
+    /// the first of its values does. Null if they aren't made of such, or if their calls wouldn't come to the same.
+    fn atOnce(p: *const Planner, id: c.RelationId) !?struct { c.RelationId, c.Grouping } {
+        if (!p.fixed) return null;
+        const below = p.valuesBelow(id) orelse return null;
+        const grouping = p.relationAt(id).does.group;
+        const all = p.relationAt(below).does.group.keys;
+        const n = grouping.keys.len;
+        const value = p.programs.of(all[n]).field;
+        if (grouping.calls.len == 0 or value.meaning == .null_only or value.meaning == .interval) return null;
+        const calls = try p.arena.dupe(c.Call, grouping.calls);
+        for (calls) |*call| {
+            const arg = p.programs.of(call.arg orelse return null);
+            if (arg.does != .column or arg.does.column != n or call.arg2 != null or call.filter != null) return null;
+            switch (call.kind) {
+                .count, .sum, .avg, .avg_state_sum, .avg_state_count => {},
+                // A group's value is always the same one of the two zeros.
+                .min, .max => if (value.lane() == .double) return null,
+                else => return null,
+            }
+            call.arg = all[n];
+            call.distinct = true;
+        }
+        return .{ below, .{ .keys = all[0..n], .calls = calls } };
     }
 
     /// The first rows by a source's column are wanted. Let the read begin where the footers promise the best values, so

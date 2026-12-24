@@ -522,7 +522,7 @@ test "plan: of the tables that inner joins connect the largest is read, and then
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] large (k) as codes
-        \\    =>    [1] group by k: count(*), coded loop
+        \\    =>    [1] group by k: count(*), coded loop, in any order
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select k, count(*)
@@ -789,7 +789,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 1
         \\    from [0] t (a, b) as codes, a > 1, b only as found in [4]; the filter asks no more than this
         \\    [1] where a > 1 select b
-        \\    =>    [5] group by b: count(*), general loop
+        \\    =>    [5] group by b: count(*), general loop, in any order
         \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [5] what it holds
         \\    [6] select b, count(*)
@@ -801,7 +801,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 0
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1 select b
-        \\    =>    [2] group by b: count(*), general loop
+        \\    =>    [2] group by b: count(*), general loop, in any order
         \\  phase 1, 1 worker or more, as what it reads is worth
         \\    from [2] what it holds
         \\    [3] select b, count(*)
@@ -855,7 +855,7 @@ test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] few (b) as codes
-        \\    =>    [1] group by b: count(*), coded loop
+        \\    =>    [1] group by b: count(*), coded loop, in any order and with their places
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select b, count(*)
@@ -876,7 +876,7 @@ test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] unpinned (b)
-        \\    =>    [1] group by b: count(*), general loop
+        \\    =>    [1] group by b: count(*), general loop, in any order and with their places
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] select b, count(*)
@@ -898,7 +898,7 @@ test "plan: few keys, an unpinned source or a HAVING rule the first look out" {
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
         \\    from [0] t (b)
-        \\    =>    [1] group by b: count(*), general loop
+        \\    =>    [1] group by b: count(*), general loop, in any order and with their places
         \\  phase 1
         \\    from [1] what it holds
         \\    [2] where "count(*)" < 7
@@ -2218,7 +2218,7 @@ test "plan: the first groups by a key are made only once it is known which keys 
         \\  phase 1
         \\    from [0] t (a, b, d), a > 1, a only as found in [4]; the filter asks no more than this
         \\    [1] where a > 1
-        \\    =>    [5] group by a, b: sum(d), general loop
+        \\    =>    [5] group by a, b: sum(d), general loop, in any order
         \\  phase 2, 1 worker or more, as what it reads is worth
         \\    from [5] what it holds
         \\    [6] select a, b, sum(d)
@@ -2230,7 +2230,7 @@ test "plan: the first groups by a key are made only once it is known which keys 
         \\  phase 0
         \\    from [0] t (a, b, d), a > 1; the filter asks no more than this
         \\    [1] where a > 1
-        \\    =>    [2] group by a, b: sum(d), general loop
+        \\    =>    [2] group by a, b: sum(d), general loop, in any order
         \\  phase 1, 1 worker or more, as what it reads is worth
         \\    from [2] what it holds
         \\    [3] select a, b, sum(d)
@@ -2243,6 +2243,56 @@ test "plan: the first groups by a key are made only once it is known which keys 
         \\
         ,
     );
+}
+
+test "plan: groups are only numbered for who goes by that, and nobody who could fail reads them share by share" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, c.GroupPlan.Order }{
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a", .appearance },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY s LIMIT 5", .told },
+        // Many rows are put in order where they lie, and equal ones stay as they came.
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY s", .appearance },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY s LIMIT 5000", .appearance },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY s, a LIMIT 5000", .any },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY s, a", .any },
+        .{ "SELECT a, b, sum(d) AS s FROM t GROUP BY a, b ORDER BY s, a LIMIT 5", .told },
+        .{ "SELECT a, b, sum(d) AS s FROM t GROUP BY a, b ORDER BY b, s, a", .any },
+        // The key isn't in the list, so only the sort sees it.
+        .{ "SELECT sum(d) AS s FROM t GROUP BY a ORDER BY s, a", .any },
+        // Arithmetic could fail, so all groups are there before the first is handed on.
+        .{ "SELECT d * 2 AS x, sum(a) AS s FROM t GROUP BY d ORDER BY s, x LIMIT 5", .appearance },
+        .{ "SELECT a + 1 AS x, sum(d) AS s FROM t GROUP BY a ORDER BY s, a", .appearance },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a HAVING sum(d) > 1 ORDER BY s LIMIT 5", .told },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a HAVING 1 // a > 0 ORDER BY s", .appearance },
+        .{ "SELECT a, 1 // a AS x FROM t GROUP BY a ORDER BY a", .appearance },
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY 1 // a", .appearance },
+        .{ "SELECT count(*) AS n FROM (SELECT DISTINCT a FROM t) AS x", .any },
+        .{ "SELECT max(s) AS m FROM (SELECT a, sum(d) AS s FROM t GROUP BY a) AS x", .any },
+        .{ "SELECT max(1 // a) AS m FROM (SELECT a, sum(d) AS s FROM t GROUP BY a) AS x", .appearance },
+        // The next groups begin where the first of these did that they are made of.
+        .{ "SELECT n, count(*) AS m FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x GROUP BY n", .told },
+        .{ "SELECT 1 // a AS n, count(*) AS m FROM (SELECT DISTINCT a FROM t) AS x GROUP BY 1 // a", .appearance },
+        // So that is only of use if somebody asks for it.
+        .{ "SELECT n, count(*) AS m FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x GROUP BY n ORDER BY m LIMIT 5", .told },
+        .{ "SELECT n, count(*) AS m FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x GROUP BY n ORDER BY n", .any },
+        .{ "SELECT max(m) AS m FROM (SELECT n, count(*) AS m FROM (SELECT DISTINCT a, b AS n FROM t) AS x GROUP BY n) AS y", .any },
+        .{ "SELECT count(DISTINCT a) AS n FROM t", .any },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .told },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b ORDER BY n DESC, b", .any },
+        .{ "SELECT x.a FROM (SELECT DISTINCT a FROM t) AS x JOIN dim ON x.a = dim.k", .appearance },
+        // A join has the other side's rows by their keys, and those with the same ones in the order they came.
+        .{ "SELECT dim.k, x.s FROM dim JOIN (SELECT a, sum(d) AS s FROM t GROUP BY a) AS x ON dim.k = x.a", .any },
+        .{ "SELECT dim.k, x.s FROM dim LEFT JOIN (SELECT a, b, sum(d) AS s FROM t GROUP BY a, b) AS x ON dim.k = x.a", .appearance },
+        .{ "SELECT k FROM dim WHERE k IN (SELECT a FROM t GROUP BY a HAVING sum(d) > 1)", .any },
+        .{ "SELECT k FROM dim WHERE k IN (SELECT a FROM t GROUP BY a, b)", .any },
+        .{ "SELECT k FROM dim WHERE k IN (SELECT 1 // a FROM t GROUP BY a)", .appearance },
+        .{ "WITH x AS (SELECT DISTINCT a FROM t) SELECT a FROM x UNION ALL SELECT max(a) AS a FROM x", .appearance },
+    }) |case| {
+        const sql, const want = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectEqual(want, (try firstGrouping(arena.allocator(), sql, .usual)).order);
+    }
 }
 
 test "plan: groups in no order are looked for in the first rows, and that is all if they are nothing but keys" {
@@ -2286,15 +2336,56 @@ fn expectBegins(said: []const u8, from: []const u8, want: []const u8) !void {
 fn quickLoop(sql: []const u8) !std.meta.Tag(c.GroupPlan.Loop) {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
+    return (try firstGrouping(arena.allocator(), sql, .quick)).loop;
+}
+
+/// The first grouping of the quick way, of the usual one, or of the one that everything else falls back on.
+fn firstGrouping(a: std.mem.Allocator, sql: []const u8, way: enum { quick, usual, last }) !c.GroupPlan {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
-    var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
-    const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, sql, .{});
-    const bound = try joins.ordered(arena.allocator(), &programs, written);
-    const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2 });
-    return for (plan.attempts[0].steps) |step| {
-        if (step.op == .group) break step.op.group.loop;
+    var programs: Programs = .{ .arena = a, .parse = parse };
+    const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+    const bound = try joins.ordered(a, &programs, written);
+    const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2 });
+    // As many attempts as come before the usual way do so once more with the smallest sizes, and then that itself.
+    const n = switch (way) {
+        .quick => 0,
+        .usual => plan.attempts.len / 2 - 1,
+        .last => plan.attempts.len - 1,
+    };
+    return for (plan.attempts[n].steps) |step| {
+        if (step.op == .group) break step.op.group;
     } else error.NoGroup;
+}
+
+test "plan: with little memory the different values of each group are kept in sets, where that is the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, usize, bool }{
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", 1, true },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b ORDER BY b LIMIT 5", 1, true },
+        .{ "SELECT b, avg(DISTINCT a) AS n, max(a) AS m FROM t GROUP BY b", 1, true },
+        .{ "SELECT b, a, sum(DISTINCT d) AS n FROM t GROUP BY b, a", 2, true },
+        // One group has the values of all rows, and they take no more room as groups.
+        .{ "SELECT count(DISTINCT a) AS n FROM t", 1, false },
+        // This counts a NULL too, and these go by something else than the value.
+        .{ "SELECT b, count(*) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY b", 2, false },
+        .{ "SELECT b, sum(a + 1) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY b", 2, false },
+        // The values have a list of their own.
+        .{ "SELECT b, sum(a) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY b", 2, false },
+        .{ "SELECT a, count(b) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY a", 2, false },
+    }) |case| {
+        const sql, const keys, const sets = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const usual = try firstGrouping(arena.allocator(), sql, .usual);
+        for (usual.totals) |total| try t.expectEqual(null, total.distinct);
+        const last = try firstGrouping(arena.allocator(), sql, .last);
+        try t.expectEqual(sets, last.keys.len < usual.keys.len);
+        for (last.totals) |total| {
+            try t.expectEqual(sets and total.keep != .max_int, total.distinct != null);
+        }
+        if (sets) try t.expectEqual(keys, last.keys.len);
+    }
 }
 
 test "plan: groups are left out only where nobody can tell" {

@@ -167,6 +167,8 @@ pub const Set = struct {
     alike: u6 = 0,
     /// Whether it is one worker's own, and takes only so much.
     own: bool = false,
+    /// Whether to take as little memory as can be, as in `Lease.least`.
+    least: bool = false,
     /// How often it is still to be filled with pairs as they come, side by side from the first place on. Then it isn't a
     /// set, but only what `Shared.take` is given.
     listed: u8 = 0,
@@ -186,7 +188,7 @@ pub const Set = struct {
         a.free(set.groups);
         a.free(set.rests);
         set.text.deinit(a);
-        set.* = .{ .alike = set.alike, .own = set.own };
+        set.* = .{ .alike = set.alike, .own = set.own, .least = set.least };
     }
 
     /// Forget the pairs, but not the room they had.
@@ -259,7 +261,7 @@ pub const Set = struct {
                 }
                 const free = set.freeFrom(at);
                 // The last few places stay empty.
-                if (set.len < (set.places - tail(set.places)) / 4 * 3 and free + wide < set.places) {
+                if (set.len < set.most() and free + wide < set.places) {
                     const word = try set.keep(lane, a, rest);
                     insert(u64, set.hashes, at, free, hash);
                     insert(u32, set.groups, at, free, group);
@@ -327,9 +329,17 @@ pub const Set = struct {
         return 32 + places / 64;
     }
 
-    /// How many places come next. Twice as many would stand empty for long.
-    fn more(places: usize) usize {
-        return if (places == 0) 128 else if (places < 1024) 2 * places else (places + places / 4) / wide * wide;
+    /// How many places come next. Twice as many would stand empty for long. If memory is short it goes in small steps.
+    fn more(set: *const Set, places: usize) usize {
+        if (places < 1024) return @max(128, 2 * places);
+        return (places + places / @as(usize, if (set.least) 16 else 4)) / wide * wide;
+    }
+
+    /// With how many pairs it grows. The fuller it is, the more of them have to move for the next one. If memory is
+    /// short it is about a hundred each time.
+    inline fn most(set: *const Set) usize {
+        const all = set.places - tail(set.places);
+        return if (set.least) all / 16 * 15 else all / 4 * 3;
     }
 
     inline fn has(set: *const Set, comptime lane: c.Lane, at: usize, rest: Rest(lane)) bool {
@@ -382,7 +392,7 @@ pub const Set = struct {
     /// ends, and nobody looks at the set again.
     fn grow(set: *Set, with_rests: bool, a: Allocator) !void {
         while (true) {
-            const places = more(set.places);
+            const places = set.more(set.places);
             set.hashes = try a.realloc(set.hashes, places);
             set.groups = try a.realloc(set.groups, places);
             if (with_rests) set.rests = try a.realloc(set.rests, places);
@@ -464,6 +474,8 @@ pub const Shared = struct {
     /// None until a worker brings pairs. If there are several workers they have to be there before.
     sets: []Set = &.{},
     locks: []turns_of.Lock = &.{},
+    /// Whether to take as little memory as can be, as in `Lease.least`.
+    least: bool = false,
 
     /// As many for any number of workers, so that the pairs take the same memory.
     const bits = 6;
@@ -474,7 +486,7 @@ pub const Shared = struct {
         errdefer a.free(locks);
         shared.sets = try a.alloc(Set, count);
         shared.locks = locks;
-        @memset(shared.sets, .{ .alike = bits });
+        @memset(shared.sets, .{ .alike = bits, .least = shared.least });
         @memset(shared.locks, .{});
     }
 

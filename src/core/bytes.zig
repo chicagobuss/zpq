@@ -109,6 +109,53 @@ pub inline fn keyOrder(a: []const u8, b: []const u8) std.math.Order {
     return std.math.order(a.len, b.len);
 }
 
+/// The first 16 bytes of `s` as a big-endian integer, zero-padded: a strictly lesser prefix means a strictly lesser
+/// string in byte order, an equal one decides nothing.
+pub inline fn prefix16(s: []const u8) u128 {
+    const n = s.len;
+    if (n >= 16) return be128(s[0..16]);
+    if (n >= 8) {
+        // Bytes 8.. come from the last 8 bytes, shifted past the ones the first load already has; no copy, and no
+        // read beyond the slice.
+        const head = std.mem.readInt(u64, s[0..8], .big);
+        const tail = std.mem.readInt(u64, s[n - 8 ..][0..8], .big);
+        const rest: u64 = if (n == 8) 0 else tail << @intCast((16 - n) * 8);
+        return (@as(u128, head) << 64) | rest;
+    }
+    if (n == 0) return 0;
+    // The same with two halves, or three single bytes. What is read twice says the same both times.
+    const unused: u6 = @intCast(8 * (8 - n));
+    const head: u64 = if (n >= 4) head: {
+        const first: u64 = std.mem.readInt(u32, s[0..4], .big);
+        const last: u64 = std.mem.readInt(u32, s[n - 4 ..][0..4], .big);
+        break :head first << 32 | last << unused;
+    } else head: {
+        const middle: u6 = @intCast(8 * (7 - n / 2));
+        break :head @as(u64, s[0]) << 56 | @as(u64, s[n / 2]) << middle | @as(u64, s[n - 1]) << unused;
+    };
+    return @as(u128, head) << 64;
+}
+
+/// Byte order of `a` and `b` when `prefix16(a) == prefix16(b)`. Continues in 16-byte big-endian words while
+/// both slices have a full word left, then settles what remains with `std.mem.order` so zero-padded ties
+/// (`"a"` vs `"a\x00"`) compare by length.
+pub inline fn orderAfterPrefix16(a: []const u8, b: []const u8) std.math.Order {
+    const common = @min(a.len, b.len);
+    if (common < 16) return std.math.order(a.len, b.len);
+    var off: usize = 16;
+    while (off + 16 <= common) : (off += 16) {
+        const av = be128(a[off..][0..16]);
+        const bv = be128(b[off..][0..16]);
+        if (av != bv) return if (av < bv) .lt else .gt;
+    }
+    return std.mem.order(u8, a[off..], b[off..]);
+}
+
+/// Two 8-byte loads: as one `readInt(u128)`, LLVM can read the 16 bytes one at a time.
+inline fn be128(p: *const [16]u8) u128 {
+    return (@as(u128, std.mem.readInt(u64, p[0..8], .big)) << 64) | std.mem.readInt(u64, p[8..16], .big);
+}
+
 pub const KeyContext = struct {
     pub inline fn hash(_: @This(), s: []const u8) u64 {
         return std.hash.Wyhash.hash(0, s);
@@ -206,4 +253,22 @@ test "KeyHashMap: allocation failure leaves no leaks" {
             try std.testing.expectEqual(@as(?u32, null), map.get("nonexistent_key"));
         }
     }.run, .{});
+}
+
+test prefix16 {
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    for (0..20_000) |_| {
+        var room: [2][40]u8 = @splat(@splat('a'));
+        var texts: [2][]const u8 = undefined;
+        for (&room, &texts) |*own, *text| {
+            const alike = random.uintLessThan(usize, own.len);
+            for (own[alike..]) |*byte| byte.* = ([_]u8{ 0, 'a', 255 })[random.uintLessThan(usize, 3)];
+            text.* = own[0..random.uintAtMost(usize, own.len)];
+        }
+        const first = prefix16(texts[0]);
+        const second = prefix16(texts[1]);
+        const order = if (first == second) orderAfterPrefix16(texts[0], texts[1]) else std.math.order(first, second);
+        try std.testing.expectEqual(std.mem.order(u8, texts[0], texts[1]), order);
+    }
 }

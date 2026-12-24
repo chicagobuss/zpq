@@ -29,19 +29,27 @@ const totals: []const c.Total = &.{
     .{ .keep = .double, .arg = .of(4) },
 };
 
-const Plan = struct { keys: []const c.ProgramId, only_counts: bool = false, loop: c.GroupPlan.Loop, shared: bool };
+const Plan = struct {
+    keys: []const c.ProgramId,
+    only_counts: bool = false,
+    loop: c.GroupPlan.Loop,
+    /// What a worker does with rows once it has many groups: they stay its own, go to the shares, or wait for these.
+    then: enum { own, shared, waiting } = .own,
+};
 const by_name: []const c.ProgramId = &.{.of(0)};
 const by_two: []const c.ProgramId = &.{ .of(1), .of(2) };
 const plans = [_]Plan{
-    .{ .keys = by_name, .loop = .general, .shared = false },
-    .{ .keys = by_name, .loop = .general, .shared = true },
-    .{ .keys = by_name, .loop = .coded, .shared = false },
-    .{ .keys = by_name, .loop = .coded, .shared = true },
-    .{ .keys = by_name, .loop = .coded, .shared = false, .only_counts = true },
-    .{ .keys = by_name, .loop = .coded, .shared = true, .only_counts = true },
-    .{ .keys = by_two, .loop = .general, .shared = false },
-    .{ .keys = by_two, .loop = .coded, .shared = false },
-    .{ .keys = by_two, .loop = .coded, .shared = false, .only_counts = true },
+    .{ .keys = by_name, .loop = .general },
+    .{ .keys = by_name, .loop = .general, .then = .shared },
+    .{ .keys = by_name, .loop = .coded },
+    .{ .keys = by_name, .loop = .coded, .then = .shared },
+    .{ .keys = by_name, .loop = .coded, .only_counts = true },
+    .{ .keys = by_name, .loop = .coded, .then = .shared, .only_counts = true },
+    .{ .keys = by_name, .loop = .general, .then = .waiting },
+    .{ .keys = by_name, .loop = .coded, .then = .waiting },
+    .{ .keys = by_two, .loop = .general },
+    .{ .keys = by_two, .loop = .coded },
+    .{ .keys = by_two, .loop = .coded, .only_counts = true },
 };
 /// So many that a worker with little memory soon has too many, and few enough that their codes still have room.
 const different = 300;
@@ -58,7 +66,8 @@ fn stepOf(comptime plan: Plan) c.Step {
 
 const Example = enum { all_there, some_null, all_null, empty };
 
-/// Rows of two names in turn, so that those of one share never follow one another; then of all names.
+/// Rows of two names in turn, so that those of one share never follow one another; then of all names. Some of these come
+/// first there, so in later tiles there are rows of groups that a worker has and of others.
 fn example(a: A, which: Example) !c.Tile {
     const len: usize = if (which == .empty) 0 else 2300;
     const names = try a.alloc(c.Text, len);
@@ -72,7 +81,7 @@ fn example(a: A, which: Example) !c.Tile {
     var random: std.Random.DefaultPrng = .init(4);
     const r = random.random();
     for (0..len) |i| {
-        const which_name = if (i < 900) i % different else r.uintLessThan(usize, different);
+        const which_name = if (i < 900) i % (different - 100) else r.uintLessThan(usize, different);
         const before = if (which_name % 2 == 0) "" else "a longer name ";
         names[i] = try std.fmt.allocPrint(a, "{s}{d}", .{ before, which_name });
         sizes[i] = special[r.uintLessThan(usize, special.len)];
@@ -187,14 +196,22 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             var begun: usize = 0;
             defer for (running[0..begun]) |one| one.step.deinit(one.step.ctx);
             inline for (plans, &running) |plan, *one| {
-                const workers = if (plan.shared) 3 else 1;
+                const workers = if (plan.then == .own) 1 else 3;
                 // Room for what a worker knows of each code, twice in the dictionary and with some to spare. The groups
                 // of a worker then take more than it may have for itself.
                 const codes = 2 * different + 3;
-                const bytes: usize = if (plan.shared) 8 * workers * 3 * codes * @sizeOf(u32) else 1 << 40;
+                const bytes: usize = if (plan.then == .shared) 8 * workers * 3 * codes * @sizeOf(u32) else 1 << 40;
                 const lease: c.Lease = .{ .allocator = t.allocator, .bytes = bytes };
                 one.* = .{
-                    .step = try group.start(comptime stepOf(plan), &.{}, lease, workers, evaluator),
+                    .step = try group.startWith(comptime stepOf(plan), &.{}, lease, workers, evaluator, switch (plan.then) {
+                        .own, .shared => null, // what such a lease gives
+                        .waiting => .{
+                            .own = 1,
+                            .lists = .{ .shares = 16, .chunk = 512 },
+                            .waiting = 1 << 30,
+                            .cache = 1 << 20,
+                        },
+                    }),
                     .workers = workers,
                     .want = want[plan.keys.len - 1],
                     .plan = plan,
@@ -226,7 +243,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
     }
     for (std.enums.values(shapes.Path)) |path| for (shapes.Said.all, 0..) |said, form| {
         const wanted = switch (path) {
-            .group_by_key, .group_hands_over, .group_shared_by_key => true,
+            .group_by_key, .group_hands_over, .group_shared_by_key, .group_waits, .group_found_own => true,
             // Both keys have to come in codes, and the other one stands beside this one.
             .group_by_grid, .group_counted_in_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,
@@ -235,6 +252,11 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_counted => said.data == .codes and said.data.codes.named,
             // Ungrouped counts are checked in their own test below.
             .group_count_bits,
+            // What becomes of rows that wait doesn't go by the tile they came in. `group_lists_tests.zig` has more.
+            .group_begins_lists,
+            .group_gives_rows,
+            .group_sets_aside,
+            .group_share_read,
             // Only a plan with a join leaves keys out. `enough_tests.zig` has some.
             .group_by_enough,
             // Tiles this short never have so many values. `group_tests.zig` has some that do.

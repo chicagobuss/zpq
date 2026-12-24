@@ -23,6 +23,11 @@ pub const Sum = struct {
         s.* = .{};
     }
 
+    /// How many bytes it has allocated.
+    pub fn apart(s: *const Sum) usize {
+        return if (s.asWide() != null) @sizeOf(Wide) else 0;
+    }
+
     pub fn add(s: *Sum, a: Allocator, x: f64) !void {
         if (s.fits(x)) return;
         if (s.empty() and std.math.isFinite(x)) {

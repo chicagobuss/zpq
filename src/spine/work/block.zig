@@ -87,6 +87,11 @@ fn All(comptime T: type) type {
         pub inline fn at(all: @This(), i: usize) ?T {
             return all.each[i];
         }
+
+        /// The values that are there, side by side: in `buffer`, unless they are already.
+        pub fn present(all: @This(), _: *[rows.block]T) []const T {
+            return all.each;
+        }
     };
 }
 
@@ -99,6 +104,20 @@ fn Some(comptime T: type) type {
         pub inline fn at(some: @This(), i: usize) ?T {
             const lane = some.lanes[i];
             return if (c.isSet(some.valid, lane)) some.of_lanes[lane] else null;
+        }
+
+        pub fn present(some: @This(), buffer: *[rows.block]T) []const T {
+            if (some.valid.len == 0) {
+                for (buffer[0..some.lanes.len], some.lanes) |*to, lane| to.* = some.of_lanes[lane];
+                return buffer[0..some.lanes.len];
+            }
+            // Which rows have a value is hard to foresee, so each writes one, and the next one goes over it if it was none.
+            var n: usize = 0;
+            for (some.lanes) |lane| {
+                buffer[n] = some.of_lanes[lane];
+                n += @intFromBool(c.isSet(some.valid, lane));
+            }
+            return buffer[0..n];
         }
 
         /// All of them side by side if no row lies in between. Where one is NULL there is some value or other, for a
@@ -120,6 +139,13 @@ fn Decoded(comptime T: type, comptime Of: type) type {
 
         pub inline fn at(d: @This(), i: usize) ?T {
             return d.values[d.codes.at(i) orelse return null];
+        }
+
+        pub fn present(d: @This(), buffer: *[rows.block]T) []const T {
+            var room: [rows.block]u32 = undefined;
+            const codes = d.codes.present(&room);
+            for (buffer[0..codes.len], codes) |*to, code| to.* = d.values[code];
+            return buffer[0..codes.len];
         }
     };
 }
@@ -160,8 +186,18 @@ test "block: each form has the same rows, and what lies in between is never look
         .{ with_null, &.{ 1, 3 }, &.{ null, 9 } },
     }) |case| {
         const column, const lanes, const wanted = case;
+        var there: [4]i64 = undefined;
+        var n: usize = 0;
+        for (wanted) |x| if (x) |value| {
+            there[n] = value;
+            n += 1;
+        };
         switch (Block(i64).of(column, .of(lanes))) {
-            inline else => |b| for (wanted, 0..) |x, i| try t.expectEqual(x, b.at(i)),
+            inline else => |b| {
+                for (wanted, 0..) |x, i| try t.expectEqual(x, b.at(i));
+                var room: [rows.block]i64 = undefined;
+                try t.expectEqualSlices(i64, there[0..n], b.present(&room));
+            },
         }
         switch (Block(void).of(column, .of(lanes))) {
             inline else => |b| for (wanted, 0..) |x, i| try t.expectEqual(x != null, b.at(i) != null),

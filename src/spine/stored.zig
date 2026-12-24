@@ -33,7 +33,7 @@ pub fn keysOf(product: c.Product, lease: c.Lease) !Keys {
                 },
             }
         },
-        .rows, .mergeable, .scalar => return error.UnsupportedPlan,
+        .rows, .mergeable, .shares, .scalar => return error.UnsupportedPlan,
     }
 }
 
@@ -63,7 +63,7 @@ pub fn workersFor(product: c.Product, schema: c.Schema) usize {
         .matches => |table| for (table.rows.tiles) |tile| {
             rows += tile.len;
         },
-        .groups => |groups| rows = groups.len,
+        inline .groups, .shares => |groups| rows = groups.len,
         .mergeable => |groups| rows = groups.view.len,
         .keys, .scalar => return 0,
     }
@@ -78,6 +78,7 @@ fn segmentsOf(product: c.Product) usize {
         .matches => |table| table.rows.tiles.len,
         .groups => |groups| segmentsIn(groups),
         .mergeable => |groups| segmentsIn(groups.view),
+        .shares => |shares| shares.segments,
         .keys, .scalar => 0,
     };
 }
@@ -89,6 +90,7 @@ fn segmentsIn(groups: c.GroupTable) usize {
 /// Groups come out by number, the one that appeared first in the input before the others. In that order they reach a
 /// sort too, which leaves equal rows as they came.
 pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
+    if (product == .shares) return product.shares.open(product.shares.ctx, workers);
     const s = try lease.allocator.create(Stored);
     errdefer lease.allocator.destroy(s);
     s.* = .{ .product = product, .lease = lease, .at = try lease.allocator.alloc(Place, workers) };
@@ -131,7 +133,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
         .matches => |table| table.rows.tiles[n],
         .groups => |groups| try gatherSegment(groups, n, at, s.lease),
         .mergeable => |groups| try gatherSegment(groups.view, n, at, s.lease),
-        .keys, .scalar => unreachable,
+        .shares, .keys, .scalar => unreachable,
     };
     tile.first = 0;
     return .{ .offer = .{ .tile = tile } };

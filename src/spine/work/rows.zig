@@ -445,8 +445,39 @@ inline fn mix64(x: u64) u64 {
     return z ^ (z >> 31);
 }
 
+/// The word that `mix64` made this of. Every hash has one.
+inline fn unmix64(hash_: u64) u64 {
+    var z = hash_;
+    z = (z ^ (z >> 31) ^ (z >> 62)) *% 0x3196_42b2_d24d_8ec3;
+    z = (z ^ (z >> 27) ^ (z >> 54)) *% 0x96de_1b17_3f11_9089;
+    return (z ^ (z >> 30) ^ (z >> 60)) -% 0x9e37_79b9_7f4a_7c15;
+}
+
+/// Whether the hash of a key of one such column says the key.
+pub fn saidByHash(lane: C.Lane) bool {
+    return switch (lane) {
+        .boolean, .int, .double => true,
+        .wide, .bytes => false,
+    };
+}
+
+/// The key with this hash. Of zeros and NaNs, which there are several of, it is always the same one.
+pub inline fn valueOfHash(comptime lane: C.Lane, hash_: u64) Of(lane) {
+    const word = unmix64(hash_);
+    return switch (lane) {
+        .boolean => word == 2,
+        .int, .double => @bitCast(word),
+        .wide, .bytes => comptime unreachable,
+    };
+}
+
 inline fn combineHash(acc: u64, h: u64) u64 {
     return mix64(acc ^ (h +% 0x9e37_79b9_7f4a_7c15 +% (acc << 6) +% (acc >> 2)));
+}
+
+/// The hash of some keys and one more, from theirs and that one's own.
+pub fn hashWith(others: u64, key: u64) u64 {
+    return combineHash(others, key);
 }
 
 inline fn writeHash(comptime first: bool, dst: *u64, h: u64) void {
@@ -949,10 +980,7 @@ pub const RowSet = struct {
         var r = lane.*;
         while (r < tile.len and added < most) : (r += 1) {
             if (!valid(tile.keep, r)) continue;
-            const pos: C.Position = .{
-                .segment = tile.segment,
-                .row = try std.math.add(u64, tile.first, r),
-            };
+            const pos = try tile.position(r);
             try self.appendFromUnchecked(src, r);
             try self.positions.append(self.allocator, pos);
             added += 1;

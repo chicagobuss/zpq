@@ -16,6 +16,8 @@ const Allocator = std.mem.Allocator;
 /// rows is small, and one of many is never more than a chunk larger than its rows. How many come at once makes no
 /// difference, here and for texts: the same rows take the same memory however long the tiles are.
 const first_rows = 64;
+/// The same for a block of texts of which nobody knows how many come, in bytes.
+const first_bytes = 1 << 10;
 /// Texts are put together in blocks of about this many bytes. Such a block is a mapping of its own, so what it takes is
 /// what was asked for. Many small blocks of as many sizes would leave holes between them in the heap of every worker.
 const block_bytes = 64 << 10;
@@ -85,6 +87,8 @@ pub const Rows = struct {
     /// know. If that fails, none of a chunk's rows are there or all of them.
     pub fn append(k: *Rows, input: C.Tile, columns: []const C.Column, lanes: rows.Lanes, names: ?[]u32) !void {
         if (names) |all| std.debug.assert(all.len == lanes.each.len);
+        // A run counts its rows' places from the first one on.
+        std.debug.assert(input.positions.len == 0);
         if (columns.len != k.columns.len) return error.SchemaMismatch;
         for (k.columns, columns) |column, from| if (rows.columnType(from) != column.lane) return error.SchemaMismatch;
         var left = lanes.each;
@@ -611,31 +615,49 @@ const Column = struct {
 };
 
 /// What a chunk's texts are made of, in blocks that don't move either. No text goes across two of them.
-const Texts = struct {
+pub const Texts = struct {
     blocks: std.ArrayList([]u8) = .empty,
     /// So many of them have texts. What is left of `open`, one of those, is for the next ones.
     used: usize = 0,
     open: usize = 0,
     left: []u8 = &.{},
+    /// How long all blocks are together.
+    bytes: usize = 0,
 
-    fn deinit(own: *Texts, a: Allocator) void {
+    pub fn deinit(own: *Texts, a: Allocator) void {
         for (own.blocks.items) |some| a.free(some);
         own.blocks.deinit(a);
         own.* = .{};
     }
 
+    /// Room for this many bytes in one piece, for who doesn't know how many come after them. A block is no larger than
+    /// an eighth of what is there already, or a 64th if `least` (see `Lease`), so little is lost if nothing comes.
+    pub fn makeRoom(own: *Texts, a: Allocator, bytes: usize, least: bool) !void {
+        if (bytes <= own.left.len) return;
+        std.debug.assert(own.used == own.blocks.items.len);
+        _ = try own.addBlock(a, @max(bytes, first_bytes, own.bytes / @as(usize, if (least) 64 else 8)));
+        own.open = own.used;
+        own.left = own.blocks.items[own.used];
+        own.used += 1;
+    }
+
     fn addBlock(own: *Texts, a: Allocator, bytes: usize) !usize {
         try own.blocks.ensureUnusedCapacity(a, 1);
         own.blocks.appendAssumeCapacity(try a.alloc(u8, bytes));
+        own.bytes += bytes;
         return bytes;
     }
 
     fn dropUnused(own: *Texts, a: Allocator) void {
-        while (own.blocks.items.len > own.used) a.free(own.blocks.pop().?);
+        while (own.blocks.items.len > own.used) {
+            const last = own.blocks.pop().?;
+            own.bytes -= last.len;
+            a.free(last);
+        }
     }
 
-    /// Goes through the blocks as `prepare` made them.
-    fn put(own: *Texts, text: C.Text) C.Text {
+    /// Goes through the blocks as `prepare` and `makeRoom` made them.
+    pub fn put(own: *Texts, text: C.Text) C.Text {
         if (text.len == 0) return "";
         if (text.len > own.left.len) {
             const block = own.blocks.items[own.used];
@@ -659,6 +681,7 @@ const Texts = struct {
         const block = &own.blocks.items[own.open];
         const len = @max(mapped_bytes, block.len - own.left.len);
         if (len >= block.len or !a.resize(block.*, len)) return;
+        own.bytes -= block.len - len;
         block.len = len;
         own.left = &.{};
     }
@@ -671,6 +694,7 @@ const Texts = struct {
         const old = @intFromPtr(block.ptr);
         const room = block.len;
         block.* = try a.realloc(block.*, len);
+        own.bytes -= room - len;
         own.left = &.{};
         // Those in it are the last ones, but for long ones and some without a byte.
         var more = len;

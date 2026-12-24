@@ -476,9 +476,10 @@ const RunningAttempt = struct {
     /// driver and the sink.
     fn lease(a: *const RunningAttempt, by: ?c.StepId) c.Lease {
         const charged = if (by) |id| &a.borrowed[id.index()] else a.own;
-        const least: c.Lease = .{ .allocator = charged.allocator(), .bytes = c.Lease.least_bytes, .rows = c.Lease.least_rows };
-        if (a.spec.budget.fixed) return least;
-        return .{ .allocator = least.allocator, .bytes = @max(least.bytes, charged.budget.available()) };
+        const all = charged.allocator();
+        if (a.spec.budget.fixed)
+            return .{ .allocator = all, .bytes = c.Lease.least_bytes, .rows = c.Lease.least_rows, .least = true };
+        return .{ .allocator = all, .bytes = @max(c.Lease.least_bytes, charged.budget.available()) };
     }
 
     /// Free every step that no phase from `at` on reads or takes as an input.

@@ -51,16 +51,22 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 12_000,
         } },
-        .group_by_grid, .eval_arith_gathered, .hash_through_codes => .{ .by = .{
+        .group_by_grid, .eval_arith_gathered => .{ .by = .{
             .sql = "SELECT k, i, sum(i * i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i ORDER BY k, i LIMIT 2",
             .answer =
             \\{"k":"alpha","i":498,"s":553792932}
             \\{"k":"beta","i":396,"s":167322672}
             ,
-            .rows = switch (path) {
-                .hash_through_codes => 6,
-                else => 12_000,
-            },
+            .rows = 12_000,
+        } },
+        // There are too many pairs for a grid, and more keys in the dictionary than rows in a block.
+        .hash_through_codes => .{ .by = .{
+            .sql = "SELECT v, k, min(k) AS low FROM " ++ F ++ "repeat_keys.parquet' GROUP BY v, k ORDER BY low DESC, v LIMIT 2",
+            .answer =
+            \\{"v":993,"k":7999,"low":7999}
+            \\{"v":986,"k":7998,"low":7998}
+            ,
+            .rows = 64_000,
         } },
         // The other keys follow from an order's own.
         .group_by_enough => .{ .by = .{
@@ -98,7 +104,77 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 8000,
         } },
+        // Rows wait until all of their group are there. Not with DISTINCT: then they go to the shares at once.
         .group_hands_over, .group_shared_by_code => .{ .by = .{
+            .sql = "SELECT k, count(DISTINCT v) AS n, count(*) AS m, min(v) AS low, max(v) AS high FROM " ++ F ++
+                "repeat_keys.parquet' GROUP BY k ORDER BY n, k LIMIT 2",
+            .answer =
+            \\{"k":0,"n":1,"m":8,"low":0,"high":0}
+            \\{"k":1,"n":1,"m":8,"low":7,"high":7}
+            ,
+            .rows = 8000,
+            .workers = 8,
+            .memory = 16 << 20,
+        } },
+        // A worker keeps groups of its own up to 384 KB: with five totals that is a third of its even share of the rows.
+        .group_shared_by_key => .{ .by = .{
+            .sql = "SELECT count(DISTINCT v) AS n, max(v) AS high, min(v) AS low, sum(v) AS s, avg(v) AS a, count(*) AS m " ++
+                "FROM " ++ F ++ "ordered_budget.parquet' GROUP BY k ORDER BY n, high, s LIMIT 2",
+            .answer =
+            \\{"n":3,"high":0.6000000000000001,"low":0,"s":0.7000000000000001,"a":0.23333333333333336,"m":3}
+            \\{"n":3,"high":0.7000000000000001,"low":0.1,"s":1,"a":0.3333333333333333,"m":3}
+            ,
+            .rows = 20_000,
+            .workers = 8,
+            .memory = 24 << 20,
+        } },
+        // Each worker's own groups fill its part of the memory after some thousands.
+        .group_begins_lists, .group_waits => .{ .by = .{
+            .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
+                "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
+            .answer =
+            \\{"low":0,"high":0.6000000000000001}
+            \\{"low":0,"high":0.6000000000000001}
+            ,
+            .rows = 3000,
+            .workers = 8,
+            .memory = 32 << 20,
+        } },
+        // There is more memory for groups than for rows that wait.
+        .group_gives_rows => .{ .by = .{
+            .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
+                "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
+            .answer =
+            \\{"low":0,"high":0.6000000000000001}
+            \\{"low":0,"high":0.6000000000000001}
+            ,
+            .rows = 10_000,
+            .workers = 8,
+            .memory = 32 << 20,
+        } },
+        // Half of the rows have the same key.
+        .group_found_own => .{ .by = .{
+            .sql = "SELECT count(*) AS n, min(k) AS low, max(k) AS high FROM " ++ F ++
+                "topn_descending.parquet' GROUP BY CASE WHEN k % 2 = 0 THEN -1 ELSE k END ORDER BY n DESC, low LIMIT 2",
+            .answer =
+            \\{"n":50000,"low":0,"high":99998}
+            \\{"n":1,"low":1,"high":1}
+            ,
+            .rows = 20_000,
+            .memory = 8 << 20,
+        } },
+        // Four rows of each group follow one another.
+        .group_sets_aside => .{ .by = .{
+            .sql = "SELECT k // 4 AS g, count(*) AS n, sum(k) AS s, min(k) AS low, max(k) AS high FROM " ++ F ++
+                "topn_descending.parquet' GROUP BY k // 4 ORDER BY s LIMIT 2",
+            .answer =
+            \\{"g":0,"n":4,"s":6,"low":0,"high":3}
+            \\{"g":1,"n":4,"s":22,"low":4,"high":7}
+            ,
+            .rows = 8000,
+            .memory = 8 << 20,
+        } },
+        .group_share_read => .{ .by = .{
             .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
             .answer =
             \\{"k":0,"s":0}
@@ -106,24 +182,12 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 8000,
             .workers = 8,
-            .memory = 16 << 20,
-        } },
-        // Each worker keeps groups of its own up to 512 KB, which are up to about 12,000 of the 160,000 rows.
-        .group_shared_by_key => .{ .by = .{
-            .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
-                "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
-            .answer =
-            \\{"low":0,"high":0.6000000000000001}
-            \\{"low":0,"high":0.6000000000000001}
-            ,
-            .rows = 60_000,
-            .workers = 8,
-            .memory = 32 << 20,
         } },
         .distinct_shared => .{ .by = .{
-            .sql = "SELECT count(DISTINCT k) AS n, sum(DISTINCT k) AS s FROM " ++ F ++ "topn_descending.parquet'",
+            .sql = "SELECT count(DISTINCT k) AS n, sum(DISTINCT k) AS s, count(*) AS m FROM " ++ F ++
+                "topn_descending.parquet'",
             .answer =
-            \\{"n":100000,"s":4999950000}
+            \\{"n":100000,"s":4999950000,"m":100000}
             ,
             .rows = 100_000,
             .workers = 8,

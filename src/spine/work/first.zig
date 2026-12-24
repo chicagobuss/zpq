@@ -220,7 +220,7 @@ const First = struct {
         const found = &s.found.list[0];
         for (0..kept.len()) |group| {
             if (s.by == null and s.enough()) break;
-            _ = try found.take(kept, group);
+            try found.takeRange(kept, group, group + 1);
         }
         if (s.by != null and s.enough()) try s.drop(found);
         kept.deinit();
@@ -247,7 +247,7 @@ const First = struct {
         }.before);
         var kept: Part = .init(s.a, &s.layout);
         errdefer kept.deinit();
-        for (numbers[0..@min(numbers.len, s.wanted)]) |number| _ = try kept.take(part, number);
+        try kept.takeAll(part, numbers[0..@min(numbers.len, s.wanted)], null);
         part.deinit();
         part.* = kept;
     }
@@ -258,7 +258,7 @@ const First = struct {
         // The read may have ended before the source did.
         if (s.by == null and !s.enough()) return .{ .not_proven = .proof };
         s.letGo();
-        try s.found.list[0].finish();
+        try s.found.list[0].finish(true);
         try s.found.count(s.a);
         try s.found.number(s.a, 0, 1);
         return .{ .sealed = .{ .groups = s.found.table() } };

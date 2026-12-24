@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const c = @import("../contract.zig");
+const bytes = @import("../../core/bytes.zig");
 const cmp = @import("../../core/cmp.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const exact = @import("exact.zig");
@@ -49,6 +50,15 @@ pub fn Of(comptime keep: Keep) type {
         .quantile_double => Quantile(.double),
         .text_list => TextList,
         .variance => Variance,
+    };
+}
+
+/// Whether all it takes is one value of a row, and all it has is in the record, but for the text of an extreme.
+pub fn isPlain(keep: Keep) bool {
+    return switch (keep) {
+        .count, .int, .wide, .double => true,
+        .min_bool, .max_bool, .min_int, .max_int, .min_wide, .max_wide, .min_double, .max_double, .min_bytes, .max_bytes => true,
+        else => false,
     };
 }
 
@@ -132,6 +142,10 @@ pub const Double = struct {
     pub fn deinit(t: *Double, a: Allocator) void {
         t.sum.deinit(a);
     }
+    /// How many bytes it has apart from its record. All that have some say so.
+    pub fn apart(t: *const Double) usize {
+        return t.sum.apart();
+    }
     pub fn add(t: *Double, a: Allocator, x: f64) !void {
         try t.sum.add(a, x);
     }
@@ -162,9 +176,10 @@ pub fn ExtremeBool(comptime is_max: bool) type {
             t.state = @max(t.state, encode(x));
         }
         pub fn addAll(t: *Self, _: Allocator, values: []const bool) !void {
-            var s = t.state;
-            for (values) |x| s = @max(s, encode(x));
-            t.state = s;
+            // Bytes, of which many are looked at in one instruction.
+            var wins: u8 = 0;
+            for (values) |x| wins |= @intFromBool(x == is_max);
+            if (values.len > 0) t.state = @max(t.state, @as(u64, 1) + wins);
         }
         pub fn merge(t: *Self, _: Allocator, more: *const Self) !void {
             t.state = @max(t.state, more.state);
@@ -242,49 +257,38 @@ pub fn ExtremeWide(comptime is_max: bool) type {
     };
 }
 
-/// Total order for float MIN: NaN loses to any finite/infinite value; -0.0 beats +0.0.
-inline fn minFloat(a: f64, b: f64) f64 {
-    if (std.math.isNan(a)) return b;
-    if (std.math.isNan(b)) return a;
-    if (a < b) return a;
-    if (b < a) return b;
-    return if (std.math.signbit(a)) a else b;
-}
-
-/// Total order for float MAX: NaN beats any finite/infinite value; +0.0 beats -0.0.
-inline fn maxFloat(a: f64, b: f64) f64 {
-    if (std.math.isNan(a)) return a;
-    if (std.math.isNan(b)) return b;
-    if (a > b) return a;
-    if (b > a) return b;
-    return if (std.math.signbit(a)) b else a;
-}
-
+/// `min` and `max` of doubles in one word, as with booleans: 0 = empty, and the largest of the others wins. For `max`
+/// that is a number in which doubles stand in their order, for `min` in the opposite one. So NaN wins in `max` and
+/// loses in `min`, whatever its bits are, and -0.0 is less than 0.0.
 pub fn ExtremeDouble(comptime is_max: bool) type {
     return struct {
-        val: f64 = 0,
-        has: u64 = 0,
+        state: u64 = 0,
 
         const Self = @This();
         pub const Arg = f64;
 
+        const sign = @as(u64, 1) << 63;
+
+        inline fn encode(x: f64) u64 {
+            const bits: u64 = @bitCast(if (std.math.isNan(x)) std.math.nan(f64) else x);
+            const ordered = if (bits & sign != 0) ~bits else bits | sign;
+            return if (is_max) ordered else ~ordered;
+        }
         pub fn add(t: *Self, _: Allocator, x: f64) !void {
-            t.val = if (t.has == 0) x else if (is_max) maxFloat(t.val, x) else minFloat(t.val, x);
-            t.has = 1;
+            t.state = @max(t.state, encode(x));
         }
         pub fn addAll(t: *Self, _: Allocator, values: []const f64) !void {
-            if (values.len == 0) return;
-            var best = if (t.has != 0) t.val else values[0];
-            const rest = if (t.has != 0) values else values[1..];
-            for (rest) |x| best = if (is_max) maxFloat(best, x) else minFloat(best, x);
-            t.val = best;
-            t.has = 1;
+            var best = t.state;
+            for (values) |x| best = @max(best, encode(x));
+            t.state = best;
         }
-        pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
-            if (more.has != 0) try t.add(a, more.val);
+        pub fn merge(t: *Self, _: Allocator, more: *const Self) !void {
+            t.state = @max(t.state, more.state);
         }
         pub fn value(t: Self) !?rows.Value {
-            return if (t.has == 0) null else .{ .double = t.val };
+            if (t.state == 0) return null;
+            const ordered = if (is_max) t.state else ~t.state;
+            return .{ .double = @bitCast(if (ordered & sign != 0) ordered ^ sign else ~ordered) };
         }
     };
 }
@@ -320,6 +324,10 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
             t.* = .{};
         }
 
+        pub fn apart(t: *const Self) usize {
+            return t.cap();
+        }
+
         fn set(t: *Self, a: Allocator, x: c.Text) !void {
             if (x.len == 0) {
                 t.len = 0;
@@ -348,9 +356,15 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
 
         pub fn addAll(t: *Self, a: Allocator, values: []const c.Text) !void {
             if (values.len == 0) return;
-            var best = values[0];
-            for (values[1..]) |x| {
-                if (beats(x, best)) best = x;
+            var best = if (t.has()) t.slice() else values[0];
+            var head = bytes.prefix16(best);
+            const wanted: std.math.Order = if (is_max) .gt else .lt;
+            for (values) |x| {
+                const its = bytes.prefix16(x);
+                if (if (is_max) its < head else its > head) continue;
+                if (its == head and bytes.orderAfterPrefix16(x, best) != wanted) continue;
+                best = x;
+                head = its;
             }
             try t.add(a, best);
         }
@@ -543,6 +557,12 @@ pub fn ArgExtreme(comptime is_max: bool) type {
                 if (t.argLane() == .bytes and t.arg.bytes.cap > 0) a.free(t.arg.bytes.ptr[0..t.arg.bytes.capacity()]);
             }
             t.* = .{};
+        }
+
+        pub fn apart(t: *const Self) usize {
+            if (!t.has()) return 0;
+            const val = if (t.valLane() == .bytes) t.val.bytes.capacity() else 0;
+            return val + if (t.argLane() == .bytes) t.arg.bytes.capacity() else 0;
         }
 
         pub fn value(t: Self) !?rows.Value {
@@ -786,6 +806,43 @@ fn sameValue(x: ?rows.Value, y: ?rows.Value) bool {
     if (one != .double) return one.equal(other);
     return std.math.isNan(one.double) and std.math.isNan(other.double) or
         @as(u64, @bitCast(one.double)) == @as(u64, @bitCast(other.double));
+}
+
+test "totals: many values at once are the same as one after the other" {
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    // Texts that often begin alike, some as short as nothing, with bytes that are zero or above all others.
+    var room: [40][40]u8 = undefined;
+    var texts: [room.len]c.Text = undefined;
+    var flags: [room.len]bool = undefined;
+    inline for (.{ false, true }) |is_max| for (0..400) |round| {
+        const least = random.uintLessThan(usize, 10);
+        const alike = random.uintLessThan(usize, 40);
+        for (&room, &texts, &flags) |*own, *text, *flag| {
+            for (own, 0..) |*byte, i| {
+                byte.* = if (i < alike) 'a' else ([_]u8{ 0, 'a', 'a', 'a', 'b', 255 })[random.uintLessThan(usize, 6)];
+            }
+            text.* = own[0..random.intRangeAtMost(usize, least, own.len)];
+            flag.* = random.uintLessThan(usize, 30) < round % 31;
+        }
+        try expectSame(ExtremeBytes(is_max), &texts);
+        try expectSame(ExtremeBool(is_max), &flags);
+    };
+}
+
+fn expectSame(comptime Total: type, values: []const Total.Arg) !void {
+    const a = std.testing.allocator;
+    var each: Total = .{};
+    defer if (@hasDecl(Total, "deinit")) each.deinit(a);
+    var all: Total = .{};
+    defer if (@hasDecl(Total, "deinit")) all.deinit(a);
+    // In several pieces, one of them empty, so what is there already counts too.
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 1 }, .{ 1, 9 }, .{ 9, values.len } }) |piece| {
+        const some = values[piece[0]..piece[1]];
+        for (some) |x| try each.add(a, x);
+        try all.addAll(a, some);
+        try std.testing.expectEqualDeep(try each.value(), try all.value());
+    }
 }
 
 test "totals: what was taken back was never there" {
@@ -1433,7 +1490,7 @@ pub const TextList = struct {
         return out;
     }
 
-    pub fn byteSize(t: TextList) usize {
+    pub fn extraBytes(t: *const TextList) usize {
         const buf = t.buf orelse return 0;
         return @sizeOf(Buf) + buf.entries.items.len * @sizeOf(Entry) + buf.bytes.items.len;
     }

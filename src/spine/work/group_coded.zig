@@ -3,8 +3,8 @@
 //! A code means something only in its own dictionary, so for each of those it is looked up once, at the first row that
 //! has it. Tiles with the same dictionary share what is known. With one key that gives the group. With more, it gives a
 //! number that this value of this key has in every dictionary, and the keys' numbers together are a place in a grid
-//! that knows the group. So a pair of keys is looked up once, not once in every row group, where it may stand in only a
-//! row or two.
+//! that knows the group. It has all groups there are, so a pair that it doesn't know is a new one, and no pair is ever
+//! looked up by its keys.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -36,13 +36,20 @@ pub const Codes = struct {
     only_counts: bool = false,
     /// With more than one key, the values of each.
     numbers: []Number = &.{},
-    /// By the keys' numbers: the group plus one, or zero if none is known yet.
+    /// By the keys' numbers: the group plus one, or zero if there is none.
     grid: []u32 = &.{},
+    /// So many of the worker's groups are in it. Rows that didn't come as codes may have made more.
+    placed: usize = 0,
     /// By the same, the rows counted since the groups last got them, and at most how many those are in all.
     grid_counts: []u32 = &.{},
     counted: usize = 0,
     /// How many rows have come, as whoever has the tiles counts them.
     seen: usize = 0,
+    /// With one key, how many of them were looked up by it all the same: the first ones with a code in each dictionary,
+    /// and those that had none.
+    asked: usize = 0,
+    /// About how many come in all, and how many with the same dictionary. Zero if nobody knows.
+    coming: struct { rows: usize = 0, alike: usize = 0 } = .{},
     /// Whether a grid would take more memory than there is for it. The numbers never get fewer, so that is final.
     no_grid: bool = false,
 
@@ -98,6 +105,23 @@ pub const Codes = struct {
         codes.a.free(codes.grid);
         codes.a.free(codes.grid_counts);
         codes.* = .{ .a = codes.a, .most = 0 };
+    }
+
+    /// Whether the rows cost so little by their codes that the worker had better keep even more groups than its cache
+    /// has room for. In the end each has to be found once more in its share, for every worker, so not if nearly every
+    /// row makes one, or if most codes aren't seen again before their dictionary ends. The first rows make more groups
+    /// than the later ones, but never more than there are places for. `now`: whether this tile came as codes. If not,
+    /// the dictionary of an earlier one says nothing of the rows to come.
+    pub fn pays(codes: *const Codes, now: bool, groups: usize) bool {
+        const all = codes.coming;
+        if (codes.numbers.len == 0)
+            return codes.asked < codes.seen / 4 or now and codes.known[0].by_code.len < all.alike / 4;
+        if (codes.grid.len > 0) return groups / 3 < codes.seen / 4 or codes.grid.len / 3 < all.rows / 4;
+        // There is a grid once enough rows have come, with places for all values that the keys have codes for.
+        if (!now or codes.no_grid) return false;
+        var places: usize = 1;
+        for (codes.known[0..codes.numbers.len]) |known| places *|= known.by_code.len;
+        return places <= codes.most and places / 3 < all.rows / 4;
     }
 
     /// Get ready for a tile. False if a key doesn't come as codes, or if it has so many that forgetting what each was
@@ -158,6 +182,8 @@ pub const Codes = struct {
 
     /// Count the rows whose group is known, and return the tile with only the others, if there are any.
     pub fn countKnown(codes: *Codes, a: Allocator, own: *Part, keys: []const c.Column, input: c.Tile) !?c.Tile {
+        // What is only counted can't have begun before the rows that its group is known by.
+        std.debug.assert(input.positions.len == 0);
         if (if (keys.len == 1) !codes.known[0].again else codes.grid.len == 0) return input;
         // One place can't have been counted more often than this.
         codes.counted +|= input.len;
@@ -246,12 +272,50 @@ pub const Codes = struct {
         var buffer: [rows.block]u32 = undefined;
         if (keys.len == 1) {
             const known = &codes.known[0];
-            try lookUp(known.by_code, placesOf(known, lanes, &buffer), part, keys, input, lanes, groups);
+            codes.asked += try lookUp(known.by_code, placesOf(known, lanes, &buffer), part, keys, input, lanes, groups);
             return true;
         }
         const places = try codes.placesInGrid(part, keys, input, lanes, &buffer) orelse return false;
-        try lookUp(codes.grid, places, part, keys, input, lanes, groups);
+        var missing: u32 = 0;
+        for (places, groups) |place, *group| {
+            const known = codes.grid[place];
+            missing |= @intFromBool(known == 0);
+            group.* = known -% 1;
+        }
+        if (missing == 0) return true;
+        var new_lanes: [rows.block]u32 = undefined;
+        var hashes: [rows.block]u64 = undefined;
+        var n: u32 = 0;
+        const first: u32 = @intCast(part.len());
+        for (places, groups, lanes.each) |place, *group, lane| {
+            const own = &codes.grid[place];
+            if (own.* == 0) {
+                new_lanes[n] = lane;
+                hashes[n] = codes.hashAt(place);
+                n += 1;
+                own.* = first + n;
+            }
+            group.* = own.* - 1;
+        }
+        try part.addNew(keys, input, new_lanes[0..n], hashes[0..n]);
+        codes.placed = part.len();
         return true;
+    }
+
+    /// The hash of the pair that has this place, as its keys together have it.
+    fn hashAt(codes: *const Codes, place: u32) u64 {
+        var numbers: [most_keys]u32 = undefined;
+        var left = place;
+        var i = codes.numbers.len;
+        while (i > 1) {
+            i -= 1;
+            const side: u32 = @intCast(codes.numbers[i].side);
+            numbers[i] = left % side;
+            left /= side;
+        }
+        var hash = codes.numbers[0].values.hashOf(left);
+        for (codes.numbers[1..], numbers[1..codes.numbers.len]) |*number, n| hash = rows.hashWith(hash, number.values.hashOf(n));
+        return hash;
     }
 
     /// Each row's place in a grid that has room for all of them. Null if there is none now.
@@ -267,10 +331,11 @@ pub const Codes = struct {
         var fits = true;
         for (codes.numbers, codes.known[0..keys.len], numbers[0..keys.len], 0..) |*number, *known, *into, i| {
             const of_code = placesOf(known, lanes, buffer);
-            try lookUp(known.by_code, of_code, &number.values, keys[i..][0..1], input, lanes, into[0..lanes.each.len]);
+            const theirs = into[0..lanes.each.len];
+            _ = try lookUp(known.by_code, of_code, &number.values, keys[i..][0..1], input, lanes, theirs);
             fits = fits and number.values.len() <= number.side;
         }
-        if (!fits and !try codes.widen(own)) return null;
+        if (!(fits and try codes.placeGroups(own)) and !try codes.widen(own)) return null;
         const places = buffer[0..lanes.each.len];
         @memcpy(places, numbers[0][0..lanes.each.len]);
         for (codes.numbers[1..], numbers[1..keys.len]) |number, *more| {
@@ -280,37 +345,74 @@ pub const Codes = struct {
         return places;
     }
 
+    /// Put the groups into the grid that it doesn't have. False if a key has more values than it has room for, and then
+    /// all of them have numbers.
+    fn placeGroups(codes: *Codes, own: *const Part) !bool {
+        if (codes.placed == own.len()) return true;
+        var arena: std.heap.ArenaAllocator = .init(codes.a);
+        defer arena.deinit();
+        var each: [rows.block]u32 = undefined;
+        for (&each, 0..) |*lane, i| lane.* = @intCast(i);
+        var fits = true;
+        while (codes.placed < own.len()) {
+            _ = arena.reset(.retain_capacity);
+            const len = @min(rows.block, own.len() - codes.placed);
+            const lanes: rows.Lanes = .of(each[0..len]);
+            var places: [rows.block]u32 = @splat(0);
+            for (codes.numbers, 0..) |*number, i| {
+                const key: []const c.Column = &.{try own.keyColumn(arena.allocator(), i, codes.placed, len)};
+                var hashes: [rows.block]u64 = undefined;
+                var numbers: [rows.block]u32 = undefined;
+                rows.hash(.{ .columns = key }, lanes.indices(), .equal, hashes[0..len], null);
+                try number.values.findAll(key, .{ .columns = key, .len = len }, lanes, hashes[0..len], numbers[0..len]);
+                fits = fits and number.values.len() <= number.side;
+                if (fits) for (places[0..len], numbers[0..len]) |*place, n| {
+                    place.* = place.* * @as(u32, @intCast(number.side)) + n;
+                };
+            }
+            if (fits) for (places[0..len], codes.placed..) |place, group| {
+                codes.grid[place] = @intCast(group + 1);
+            };
+            codes.placed += len;
+        }
+        return fits;
+    }
+
     /// Make a grid with more room for each key than its numbers need now: for all the values of the dictionary it has,
-    /// and some that others may bring, but for no more than twice as many as rows have had. The groups are found again
-    /// as rows ask for them. False if that is more than the rows so far are worth, and then there is no grid at all.
+    /// and some that others may bring, but for no more than twice as many as rows have had. False if that is more than
+    /// the rows so far are worth, and then there is no grid at all.
     fn widen(codes: *Codes, own: *Part) !bool {
         if (codes.grid.len > 0) codes.settle(own);
-        codes.a.free(codes.grid);
-        codes.a.free(codes.grid_counts);
-        codes.grid = &.{};
-        codes.grid_counts = &.{};
-        var n: usize = 1;
-        for (codes.numbers, codes.known[0..codes.numbers.len]) |*number, known| {
-            const now = number.values.len();
-            const all = known.by_code.len;
-            if (now > number.side) number.side = std.math.clamp(all + all / 4, now + 1, now * 2);
-            n = std.math.mul(usize, n, number.side) catch std.math.maxInt(usize);
+        while (true) {
+            codes.a.free(codes.grid);
+            codes.a.free(codes.grid_counts);
+            codes.grid = &.{};
+            codes.grid_counts = &.{};
+            var n: usize = 1;
+            for (codes.numbers, codes.known[0..codes.numbers.len]) |*number, known| {
+                const now = number.values.len();
+                const all = known.by_code.len;
+                if (now > number.side) number.side = std.math.clamp(all + all / 4, now + 1, now * 2);
+                n = std.math.mul(usize, n, number.side) catch std.math.maxInt(usize);
+            }
+            const most = if (codes.only_counts) codes.most / 2 else codes.most;
+            codes.no_grid = n > most;
+            if (codes.no_grid or n > @max(codes.seen, rows.block) *| places_a_row) {
+                // The next rows try again, with what is known by then.
+                for (codes.numbers) |*number| number.side = 0;
+                return false;
+            }
+            codes.grid = try codes.a.alloc(u32, n);
+            @memset(codes.grid, 0);
+            if (codes.only_counts) {
+                codes.grid_counts = try codes.a.alloc(u32, n);
+                @memset(codes.grid_counts, 0);
+            }
+            codes.placed = 0;
+            if (try codes.placeGroups(own)) break;
+            // Groups that didn't come as codes had other values. Now those are numbered too.
         }
-        const most = if (codes.only_counts) codes.most / 2 else codes.most;
-        codes.no_grid = n > most;
-        if (codes.no_grid or n > @max(codes.seen, rows.block) *| places_a_row) {
-            // The next rows try again, with what is known by then.
-            for (codes.numbers) |*number| number.side = 0;
-            return false;
-        }
-        const grid = try codes.a.alloc(u32, n);
-        errdefer codes.a.free(grid);
-        if (codes.only_counts) {
-            codes.grid_counts = try codes.a.alloc(u32, n);
-            @memset(codes.grid_counts, 0);
-        }
-        @memset(grid, 0);
-        codes.grid = grid;
+        own.dropSlots();
         return true;
     }
 
@@ -329,6 +431,7 @@ pub const Codes = struct {
 };
 
 /// The number that `known` has for each row's place. Where it has none yet, the first row there is looked up in `part`.
+/// Returns how many those are.
 fn lookUp(
     known: []u32,
     places: []const u32,
@@ -337,14 +440,14 @@ fn lookUp(
     input: c.Tile,
     lanes: rows.Lanes,
     out: []u32,
-) !void {
+) !usize {
     var missing: u32 = 0;
     for (places, out) |place, *number| {
         const known_as = known[place];
         missing |= @intFromBool(known_as == 0);
         number.* = known_as -% 1;
     }
-    if (missing == 0) return;
+    if (missing == 0) return 0;
 
     var new_places: [rows.block]u32 = undefined;
     var new_lanes: [rows.block]u32 = undefined;
@@ -362,4 +465,5 @@ fn lookUp(
     try part.findAll(keys, input, new, hashes[0..n], found[0..n]);
     for (new_places[0..n], found[0..n]) |place, number| known[place] = number + 1;
     for (places, out) |place, *number| number.* = known[place] - 1;
+    return n;
 }

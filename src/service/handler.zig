@@ -726,11 +726,11 @@ fn engineFor(
 
 /// What a request asks for beside its query that not every engine can do.
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
-    const fan_out = req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial();
+    // One thing with whatever comes along with it: a coordinator's worker gets its row groups and its options this way.
+    if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) return .initOne(.fan_out);
     return .init(.{
-        .fan_out = fan_out,
         // Its answer would have to go into the response and into the file.
-        .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null) and !fan_out,
+        .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null),
         .row_groups = req.row_groups != null,
         .profile = req.profile,
     });

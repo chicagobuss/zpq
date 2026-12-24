@@ -1455,12 +1455,9 @@ fn addBinaryModules(
     engine_switch: bool,
 ) BinaryModules {
     const is_lambda = binary == .lambda;
-    // SQL frontend (liteparser) is opt-in and CLI-only: Lambda is
-    // JSON-event-driven and cold-start cost scales with binary size, so the
-    // ~950 KB parser + its C dep are never in the Lambda build; the CLI gets
-    // it unless `-Dsql=false` asks for a minimal binary. Gated via
-    // build_options so the sql_parser module simply isn't compiled when off.
-    const enable_sql = !is_lambda and sql;
+    // The engine takes every query as a parsed statement, so the Lambda has the SQL parser too, whatever `-Dsql` says of
+    // the CLI. A larger program doesn't start later: only the parts that a start touches are read from the disk.
+    const enable_sql = is_lambda or sql;
     const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity, .engine_switch = engine_switch });
 
     const root_mod = b.createModule(.{

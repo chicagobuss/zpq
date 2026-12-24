@@ -58,9 +58,9 @@ const Exceptions = struct {
     forms: []const forms.Form = &.{},
 };
 
-/// These are all of them: nothing else gets to today's engine by another way. `fanout_command` says what the program
-/// does. It isn't an exception that somebody decided on, and any other name here has to be one.
-const kept: Exceptions = .{ .gaps = .initOne(.fanout_command) };
+/// These are all of them: nothing else gets to today's engine by another way. Both are fan-out: the command, and what its
+/// coordinator asks of its workers. Any other name here has to be an exception that somebody decided on.
+const kept: Exceptions = .{ .gaps = .initMany(&.{ .fanout_command, .fan_out }) };
 
 comptime {
     for (kept.forms) |form| if (!form.missing())
@@ -148,7 +148,7 @@ fn expect(want: union(enum) { choice: Choice, refused: Gap }, exceptions: Except
 test "the new engine runs what it can do, and the rest is refused by name" {
     if (!build_options.enable_sql) return error.SkipZigTest;
     // Another name takes a decision first.
-    try t.expect(kept.gaps.eql(.initOne(.fanout_command)));
+    try t.expect(kept.gaps.eql(.initMany(&.{ .fanout_command, .fan_out })));
     try t.expectEqual(0, kept.forms.len);
 
     try expect(.{ .choice = spine }, .{}, .empty, null);

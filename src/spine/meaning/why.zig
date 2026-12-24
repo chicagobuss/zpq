@@ -5,7 +5,7 @@ const c = @import("../contract.zig");
 const lp = @import("liteparser_c");
 const bind = @import("bind.zig");
 const tree = @import("tree.zig");
-const parser = @import("../../core/expr/parser.zig");
+const syntax = @import("../../core/expr/syntax.zig");
 const Lower = @import("../../core/expr/sql_lower.zig").Lower;
 const Diag = @import("../../core/diag.zig").Diag;
 
@@ -39,7 +39,7 @@ const Look = struct {
             .function => {
                 if (node.kind != lp.LP_EXPR_FUNCTION and node.kind != lp.LP_EXPR_CAST) return .children;
                 const read = lower.expression(node, 0) catch return .children;
-                if (read != .call or parser.resolveFunc(read.call.name) != null) return .children;
+                if (read != .call or syntax.resolveFunc(read.call.name) != null) return .children;
                 if (node.kind == lp.LP_EXPR_CAST) {
                     Diag.refuse(l.diag, "zpq has no CAST to {s}", .{std.mem.span(node.u.cast.type_name)});
                 } else if (bind.isAggregate(node)) {

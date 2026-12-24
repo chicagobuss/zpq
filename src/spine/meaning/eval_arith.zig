@@ -1,8 +1,8 @@
-//! Tile-native arithmetic expression evaluation, filter expression comparisons, and row-exact `firstExprFailure`.
+//! Tile-native `BoundExpr` evaluation, `BoundFilter` expression leaves, and row-exact `firstBoundFailure`.
 //!
-//! All binary operator binding and tile/scalar dispatch live in `eval_table.zig` (`{ op, bind, kernel }` table).
-//! This file walks `ast.Expr` trees, handles leaves + unary `.neg` + `.expr`/`.expr_null_check` filter nodes,
-//! and delegates every binary operator to `eval_table`.
+//! All unary/binary/function operator binding and tile/scalar dispatch live in `eval_table.zig` (`{ op, bind, kernel }`
+//! table). This file evaluates `BoundExpr` trees directly over `c.Tile`s and evaluates `BoundFilter` expression leaves
+//! (`.expr`, `.expr_null_check`, `.expr_like`, `.expr_in`) without touching `core/expr/eval.zig` or `core/filter/eval.zig`.
 const std = @import("std");
 const c = @import("../contract.zig");
 const cmp = @import("../../core/cmp.zig");
@@ -16,18 +16,10 @@ const Failure = eval_tile.Failure;
 const wordCount = eval_tile.wordCount;
 const fullMask = eval_tile.fullMask;
 const initMask = eval_tile.initMask;
-const Operand = eval_table.Operand;
 const ScalarRow = eval_table.ScalarRow;
 const Val = eval_table.Val;
 const SliceSrc = eval_table.SliceSrc;
 const ConstSrc = eval_table.ConstSrc;
-
-/// Single callback interface behind which `.legacy` subtrees and unmigrated `CASE` conditions call `core/expr`/`core/filter`.
-pub const Bridge = struct {
-    ctx: *const anyopaque,
-    eval_legacy: *const fn (*const anyopaque, std.mem.Allocator, ast.Expr, c.Meaning, c.Tile, []const u64) anyerror!c.Column,
-    eval_filter: *const fn (*const anyopaque, std.mem.Allocator, filter_ast.Filter, c.Tile, []u64) anyerror!void,
-};
 
 // ============================================================
 // BoundExpr evaluation (`evaluateBound`, `firstBoundFailure`)
@@ -40,10 +32,9 @@ pub fn evaluateBound(
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
-    bridge: Bridge,
 ) anyerror!c.Column {
     if (tile.len == 0) return emptyColumn(result_meaning.lane());
-    const val = try evalBoundVal(a, expr, reads, read_meanings, tile, tile.keep, bridge);
+    const val = try evalBoundVal(a, expr, reads, read_meanings, tile, tile.keep);
     return try materializeVal(a, val, result_meaning.lane(), tile.len);
 }
 
@@ -53,7 +44,6 @@ pub fn firstBoundFailure(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     scratch_alloc: std.mem.Allocator,
-    bridge: Bridge,
 ) anyerror!?Failure {
     if (tile.len == 0) return null;
     const words = wordCount(tile.len);
@@ -73,232 +63,13 @@ pub fn firstBoundFailure(
             probe_keep[w] = @as(u64, 1) << bi;
             defer probe_keep[w] = 0;
             _ = row_arena.reset(.retain_capacity);
-            _ = evalScalarBound(row_arena.allocator(), expr, reads, read_meanings, tile, row, probe_keep, bridge) catch |err| {
+            _ = evalScalarBound(row_arena.allocator(), expr, reads, read_meanings, tile, row, probe_keep) catch |err| {
                 if (err == error.OutOfMemory or err == error.Canceled) return err;
                 return .{ .row = row, .err = err };
             };
         }
     }
     return null;
-}
-
-pub fn evaluateBoundPred(
-    a: std.mem.Allocator,
-    pred: bound_expr.BoundPred,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    bridge: Bridge,
-) anyerror!c.Column {
-    const out = try a.alloc(bool, tile.len);
-    if (tile.len == 0) return .{ .data = .{ .boolean = out } };
-    const words = wordCount(tile.len);
-    const mask = try a.alloc(u64, words);
-    initMask(mask, tile.keep, tile.len);
-    try evalBoundPredMask(a, pred, reads, read_meanings, tile, mask, bridge);
-    for (out, 0..) |*dst, i| dst.* = c.isSet(mask, i);
-    return .{ .data = .{ .boolean = out } };
-}
-
-pub fn evalBoundPredMask(
-    a: std.mem.Allocator,
-    pred: bound_expr.BoundPred,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    mask: []u64,
-    bridge: Bridge,
-) anyerror!void {
-    switch (pred) {
-        .filter => |f| {
-            if (!try eval_tile.evalFilterMask(a, f, reads, read_meanings, tile, mask)) {
-                try bridge.eval_filter(bridge.ctx, a, f, tile, mask);
-            }
-        },
-        .and_ => |kids| {
-            for (kids) |kid| {
-                if (!eval_table.hasAnyKept(mask, tile.len)) return;
-                try evalBoundPredMask(a, kid, reads, read_meanings, tile, mask, bridge);
-            }
-        },
-        .or_ => |kids| {
-            const words = wordCount(tile.len);
-            const hit = try a.alloc(u64, words);
-            @memset(hit, 0);
-            const rem = try a.alloc(u64, words);
-            for (kids) |kid| {
-                for (rem, mask, hit) |*r, m, h| r.* = m & ~h;
-                if (!eval_table.hasAnyKept(rem, tile.len)) break;
-                try evalBoundPredMask(a, kid, reads, read_meanings, tile, rem, bridge);
-                for (hit, rem) |*h, r| h.* |= r;
-            }
-            @memcpy(mask[0..words], hit);
-        },
-        .cmp => |x| {
-            if (!eval_table.hasAnyKept(mask, tile.len)) return;
-            const lv = try evalBoundVal(a, x.left, reads, read_meanings, tile, mask, bridge);
-            const rv = try evalBoundVal(a, x.right, reads, read_meanings, tile, mask, bridge);
-            if (x.kind == .always_unknown or lv == .null_const or rv == .null_const) {
-                @memset(mask, 0);
-                return;
-            }
-            const lm = x.left.meaning();
-            const rm = x.right.meaning();
-            for (0..wordCount(tile.len)) |w| {
-                var bits = mask[w];
-                if (bits == 0) continue;
-                const base = w * 64;
-                var out: u64 = 0;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const bi: u6 = @intCast(@ctz(bits));
-                    const row = base + bi;
-                    const ls = readValScalar(lv, row);
-                    const rs = readValScalar(rv, row);
-                    if (ls == .null_ or rs == .null_) continue;
-                    out |= @as(u64, @intFromBool(evalCmpScalar(x.op, x.kind, ls, rs, lm, rm))) << bi;
-                }
-                mask[w] = out;
-            }
-        },
-        .null_check => |nc| {
-            if (!eval_table.hasAnyKept(mask, tile.len)) return;
-            const val = try evalBoundVal(a, nc.expr, reads, read_meanings, tile, mask, bridge);
-            switch (val) {
-                .null_const => {
-                    if (nc.is_not) @memset(mask, 0);
-                },
-                .bool_const, .int_const, .wide_const, .double_const, .bytes_const => {
-                    if (!nc.is_not) @memset(mask, 0);
-                },
-                .column => |col| {
-                    if (col.valid.len == 0) {
-                        if (!nc.is_not) @memset(mask, 0);
-                        return;
-                    }
-                    if (nc.is_not) {
-                        for (mask, col.valid[0..mask.len]) |*w, v| w.* &= v;
-                    } else {
-                        for (mask, col.valid[0..mask.len]) |*w, v| w.* &= ~v;
-                    }
-                },
-            }
-        },
-        .in_list => |il| {
-            if (!eval_table.hasAnyKept(mask, tile.len)) return;
-            const lv = try evalBoundVal(a, il.expr, reads, read_meanings, tile, mask, bridge);
-            const rvals = try a.alloc(Val, il.values.len);
-            for (il.values, rvals) |ve, *rv| rv.* = try evalBoundVal(a, ve, reads, read_meanings, tile, mask, bridge);
-            if (lv == .null_const) {
-                @memset(mask, 0);
-                return;
-            }
-            const lm = il.expr.meaning();
-            for (0..wordCount(tile.len)) |w| {
-                var bits = mask[w];
-                if (bits == 0) continue;
-                const base = w * 64;
-                var out: u64 = 0;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const bi: u6 = @intCast(@ctz(bits));
-                    const row = base + bi;
-                    const ls = readValScalar(lv, row);
-                    if (ls == .null_) continue;
-                    var matched = false;
-                    var saw_null = false;
-                    for (il.values, rvals, il.kinds) |ve, rv, kind| {
-                        const rs = readValScalar(rv, row);
-                        if (rs == .null_ or kind == .always_unknown) {
-                            saw_null = true;
-                            continue;
-                        }
-                        if (evalCmpScalar(.Eq, kind, ls, rs, lm, ve.meaning())) {
-                            matched = true;
-                            break;
-                        }
-                    }
-                    const keep_row = if (il.negate) !matched and !saw_null else matched;
-                    out |= @as(u64, @intFromBool(keep_row)) << bi;
-                }
-                mask[w] = out;
-            }
-        },
-        .like => |lk| {
-            if (!eval_table.hasAnyKept(mask, tile.len)) return;
-            const val = try evalBoundVal(a, lk.expr, reads, read_meanings, tile, mask, bridge);
-            if (lk.pattern_null or val == .null_const) {
-                @memset(mask, 0);
-                return;
-            }
-            for (0..wordCount(tile.len)) |w| {
-                var bits = mask[w];
-                if (bits == 0) continue;
-                const base = w * 64;
-                var out: u64 = 0;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const bi: u6 = @intCast(@ctz(bits));
-                    const sv = readValScalar(val, base + bi);
-                    if (sv == .null_) continue;
-                    const hit = if (lk.fold) filter_ast.likeGlobFold(lk.operand, sv.bytes) else filter_ast.likeMatches(lk.kind, lk.operand, sv.bytes);
-                    out |= @as(u64, @intFromBool(hit != lk.negate)) << bi;
-                }
-                mask[w] = out;
-            }
-        },
-    }
-}
-
-fn decScaleOf(m: c.Meaning) u8 {
-    return if (m == .decimal and m.decimal.scale > 0) @intCast(m.decimal.scale) else 0;
-}
-
-fn scalarAsI128(sv: ScalarRow) i128 {
-    return switch (sv) {
-        .int => |v| v,
-        .wide => |v| v,
-        else => unreachable,
-    };
-}
-
-fn pow10I256(n: u8) i256 {
-    var acc: i256 = 1;
-    for (0..n) |_| acc *= 10;
-    return acc;
-}
-
-fn evalCmpScalar(
-    op: filter_ast.Operator,
-    kind: bound_expr.BoundPred.CmpKind,
-    ls: ScalarRow,
-    rs: ScalarRow,
-    lm: c.Meaning,
-    rm: c.Meaning,
-) bool {
-    return switch (op) {
-        inline else => |cop| switch (kind) {
-            .always_unknown => false,
-            .int_wide => eval_tile.cmpOp(cop, i128, scalarAsI128(ls), scalarAsI128(rs)),
-            .decimal => blk: {
-                const l_scale = decScaleOf(lm);
-                const r_scale = decScaleOf(rm);
-                const max_scale = @max(l_scale, r_scale);
-                const l_scaled: i256 = @as(i256, scalarAsI128(ls)) * pow10I256(max_scale - l_scale);
-                const r_scaled: i256 = @as(i256, scalarAsI128(rs)) * pow10I256(max_scale - r_scale);
-                break :blk eval_tile.cmpOp(cop, i256, l_scaled, r_scaled);
-            },
-            .float32 => blk: {
-                const l32: f32 = @floatCast(scalarAsDouble(ls, lm == .decimal, decScaleOf(lm)));
-                const r32: f32 = @floatCast(scalarAsDouble(rs, rm == .decimal, decScaleOf(rm)));
-                break :blk cmp.evalOp(comptime cop.toCmp(), f32, l32, r32);
-            },
-            .float64 => blk: {
-                const l64 = scalarAsDouble(ls, lm == .decimal, decScaleOf(lm));
-                const r64 = scalarAsDouble(rs, rm == .decimal, decScaleOf(rm));
-                break :blk cmp.evalOp(comptime cop.toCmp(), f64, l64, r64);
-            },
-            .boolean => eval_tile.cmpOp(cop, bool, ls.boolean, rs.boolean),
-            .bytes => eval_tile.cmpOp(cop, []const u8, ls.bytes, rs.bytes),
-        },
-    };
 }
 
 fn evalBoundVal(
@@ -308,7 +79,6 @@ fn evalBoundVal(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     keep: []const u64,
-    bridge: Bridge,
 ) anyerror!Val {
     switch (expr) {
         .literal => |lit| return lit.val,
@@ -325,19 +95,22 @@ fn evalBoundVal(
             // Strict evaluation: evaluate every child on `keep` before propagating a constant NULL,
             // so a faulting sibling (e.g. `(i + NULL) + (1 // i)`) still raises.
             for (cl.args, 0..) |arg, i| {
-                args[i] = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep, bridge);
+                args[i] = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep);
                 if (args[i] == .null_const) any_null_const = true;
             }
             if (any_null_const) return .null_const;
             return eval_table.evalTileRule(cl.bound, a, args, tile.len, keep);
         },
-        .case_ => |cs| return .{ .column = try evalCase(a, cs, reads, read_meanings, tile, keep, bridge) },
-        .coalesce => |co| return .{ .column = try evalCoalesce(a, co, reads, read_meanings, tile, keep, bridge) },
-        .least_greatest => |lg| return .{ .column = try evalLeastGreatest(a, lg, reads, read_meanings, tile, keep, bridge) },
-        .concat_ws => |cw| return .{ .column = try evalConcatWs(a, cw, reads, read_meanings, tile, keep, bridge) },
-        .legacy => |leg| {
+        .case_ => |cs| return .{ .column = try evalCase(a, cs, reads, read_meanings, tile, keep) },
+        .coalesce => |co| return .{ .column = try evalCoalesce(a, co, reads, read_meanings, tile, keep) },
+        .least_greatest => |lg| return .{ .column = try evalLeastGreatest(a, lg, reads, read_meanings, tile, keep) },
+        .concat_ws => |cw| return .{ .column = try evalConcatWs(a, cw, reads, read_meanings, tile, keep) },
+        .eval_and_null => |en| {
             if (!eval_table.hasAnyKept(keep, tile.len)) return .null_const;
-            return .{ .column = try bridge.eval_legacy(bridge.ctx, a, leg.expr, leg.meaning, tile, keep) };
+            for (en.children) |child| {
+                _ = try evalBoundVal(a, child.*, reads, read_meanings, tile, keep);
+            }
+            return .null_const;
         },
     }
 }
@@ -350,7 +123,6 @@ fn evalScalarBound(
     tile: c.Tile,
     row: usize,
     probe_keep: []const u64,
-    bridge: Bridge,
 ) anyerror!ScalarRow {
     switch (expr) {
         .literal => |lit| return valAsScalar(lit.val),
@@ -366,7 +138,7 @@ fn evalScalarBound(
             // Strict evaluation: evaluate every child on this row before propagating NULL so
             // `firstBoundFailure` matches bulk faults on `x + (1 // i)` when `x` is NULL and `i = 0`.
             for (cl.args, 0..) |arg, i| {
-                args[i] = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                args[i] = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep);
                 if (args[i] == .null_) any_null = true;
             }
             if (any_null) return .null_;
@@ -377,25 +149,21 @@ fn evalScalarBound(
             const cond_mask = try row_a.alloc(u64, words);
             for (cs.whens) |w| {
                 @memcpy(cond_mask, probe_keep[0..words]);
-                if (w.bound_cond) |bc| {
-                    try evalBoundPredMask(row_a, bc, reads, read_meanings, tile, cond_mask, bridge);
-                } else if (!try eval_tile.evalFilterMask(row_a, w.cond, reads, read_meanings, tile, cond_mask)) {
-                    try bridge.eval_filter(bridge.ctx, row_a, w.cond, tile, cond_mask);
-                }
+                try eval_tile.evalFilterMask(row_a, w.cond, reads, read_meanings, tile, cond_mask);
                 if (c.isSet(cond_mask, row)) {
                     // CASE consumes this row immediately, even if THEN yields NULL.
                     const th = w.then orelse return .null_;
-                    const v = try evalScalarBound(row_a, th.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                    const v = try evalScalarBound(row_a, th.*, reads, read_meanings, tile, row, probe_keep);
                     return convertScalar(v, th.meaning(), cs.meaning);
                 }
             }
             const el = cs.else_ orelse return .null_;
-            const v = try evalScalarBound(row_a, el.*, reads, read_meanings, tile, row, probe_keep, bridge);
+            const v = try evalScalarBound(row_a, el.*, reads, read_meanings, tile, row, probe_keep);
             return convertScalar(v, el.meaning(), cs.meaning);
         },
         .coalesce => |co| {
             for (co.args) |arg| {
-                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep);
                 if (v != .null_) return convertScalar(v, arg.meaning(), co.meaning);
             }
             return .null_;
@@ -403,7 +171,7 @@ fn evalScalarBound(
         .least_greatest => |lg| {
             var best: ScalarRow = .null_;
             for (lg.args) |arg| {
-                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep);
                 if (v == .null_) continue;
                 const conv = try convertScalar(v, arg.meaning(), lg.meaning);
                 if (best == .null_) {
@@ -420,7 +188,7 @@ fn evalScalarBound(
             var bytes: std.ArrayList(u8) = .empty;
             var first = true;
             for (cw.args) |arg| {
-                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep, bridge);
+                const v = try evalScalarBound(row_a, arg.*, reads, read_meanings, tile, row, probe_keep);
                 if (v == .null_) continue;
                 if (!first) try bytes.appendSlice(row_a, cw.sep);
                 try bytes.appendSlice(row_a, v.bytes);
@@ -428,9 +196,11 @@ fn evalScalarBound(
             }
             return .{ .bytes = bytes.items };
         },
-        .legacy => |leg| {
-            const col = try bridge.eval_legacy(bridge.ctx, row_a, leg.expr, leg.meaning, tile, probe_keep);
-            return readColScalar(col, row);
+        .eval_and_null => |en| {
+            for (en.children) |child| {
+                _ = try evalScalarBound(row_a, child.*, reads, read_meanings, tile, row, probe_keep);
+            }
+            return .null_;
         },
     }
 }
@@ -558,7 +328,6 @@ fn evalCase(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     keep: []const u64,
-    bridge: Bridge,
 ) anyerror!c.Column {
     const words = wordCount(tile.len);
     const remaining = try a.alloc(u64, words);
@@ -570,17 +339,13 @@ fn evalCase(
         const is_else = (w_idx == cs.whens.len);
         const taken = try a.dupe(u64, remaining);
         if (!is_else) {
-            if (cs.whens[w_idx].bound_cond) |bc| {
-                try evalBoundPredMask(a, bc, reads, read_meanings, tile, taken, bridge);
-            } else if (!try eval_tile.evalFilterMask(a, cs.whens[w_idx].cond, reads, read_meanings, tile, taken)) {
-                try bridge.eval_filter(bridge.ctx, a, cs.whens[w_idx].cond, tile, taken);
-            }
+            try eval_tile.evalFilterMask(a, cs.whens[w_idx].cond, reads, read_meanings, tile, taken);
         }
         // Consume chosen rows BEFORE evaluating THEN (even if THEN yields NULL, rows never fall through).
         for (remaining, taken) |*r, t| r.* &= ~t;
         if (!eval_table.hasAnyKept(taken, tile.len)) continue;
         const branch = (if (is_else) cs.else_ else cs.whens[w_idx].then) orelse continue;
-        const bval = try evalBoundVal(a, branch.*, reads, read_meanings, tile, taken, bridge);
+        const bval = try evalBoundVal(a, branch.*, reads, read_meanings, tile, taken);
         try assembly.take(taken, bval, branch.meaning(), cs.meaning);
     }
     return assembly.finish();
@@ -593,7 +358,6 @@ fn evalCoalesce(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     keep: []const u64,
-    bridge: Bridge,
 ) anyerror!c.Column {
     const words = wordCount(tile.len);
     const remaining = try a.alloc(u64, words);
@@ -602,7 +366,7 @@ fn evalCoalesce(
 
     for (co.args) |arg| {
         if (!eval_table.hasAnyKept(remaining, tile.len)) break;
-        const aval = try evalBoundVal(a, arg.*, reads, read_meanings, tile, remaining, bridge);
+        const aval = try evalBoundVal(a, arg.*, reads, read_meanings, tile, remaining);
         try assembly.takeAndClear(remaining, aval, arg.meaning(), co.meaning);
     }
     return assembly.finish();
@@ -615,7 +379,6 @@ fn evalLeastGreatest(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     keep: []const u64,
-    bridge: Bridge,
 ) anyerror!c.Column {
     const words = wordCount(tile.len);
     const active = try a.alloc(u64, words);
@@ -626,7 +389,7 @@ fn evalLeastGreatest(
     const want: std.math.Order = if (lg.is_greatest) .gt else .lt;
     for (lg.args) |arg| {
         // Every argument evaluates on all active rows (a faulting later arg still raises).
-        const aval = try evalBoundVal(a, arg.*, reads, read_meanings, tile, active, bridge);
+        const aval = try evalBoundVal(a, arg.*, reads, read_meanings, tile, active);
         if (aval == .null_const) continue;
         for (active, 0..) |w_bits, w| {
             var bits = w_bits;
@@ -686,11 +449,18 @@ fn readValScalar(v: Val, row: usize) ScalarRow {
 
 fn convertScalar(src: ScalarRow, src_m: c.Meaning, dst_m: c.Meaning) anyerror!ScalarRow {
     if (src == .null_) return .null_;
-    if (dst_m == .boolean) return .{ .boolean = src.boolean };
-    if (dst_m.lane() == .bytes) return .{ .bytes = src.bytes };
+    if (dst_m == .boolean) return switch (src) {
+        .boolean => |b| .{ .boolean = b },
+        else => error.TypeMismatch,
+    };
+    if (dst_m.lane() == .bytes) return switch (src) {
+        .bytes => |b| .{ .bytes = b },
+        else => error.TypeMismatch,
+    };
     if (dst_m == .float) {
         const f: f64 = switch (src) {
             .double => |v| v,
+            .boolean => |b| if (b) 1.0 else 0.0,
             .int => |v| if (src_m == .decimal) ast.decimalToDouble(v, @intCast(src_m.decimal.scale)) else @floatFromInt(v),
             .wide => |v| if (src_m == .decimal) ast.decimalToDouble(v, @intCast(src_m.decimal.scale)) else @floatFromInt(v),
             else => return error.TypeMismatch,
@@ -704,6 +474,7 @@ fn convertScalar(src: ScalarRow, src_m: c.Meaning, dst_m: c.Meaning) anyerror!Sc
         const raw: i128 = switch (src) {
             .int => |v| v,
             .wide => |v| v,
+            .boolean => |b| @intFromBool(b),
             else => return error.TypeMismatch,
         };
         const factor = ast.pow10(@intCast(dd.scale - src_scale));
@@ -716,10 +487,15 @@ fn convertScalar(src: ScalarRow, src_m: c.Meaning, dst_m: c.Meaning) anyerror!Sc
         return switch (src) {
             .wide => |v| .{ .wide = v },
             .int => |v| .{ .wide = v },
+            .boolean => |b| .{ .wide = @intFromBool(b) },
             else => error.TypeMismatch,
         };
     }
-    return .{ .int = src.int };
+    return switch (src) {
+        .int => |v| .{ .int = v },
+        .boolean => |b| .{ .int = @intFromBool(b) },
+        else => error.TypeMismatch,
+    };
 }
 
 fn orderScalarRow(lane: c.Lane, a: ScalarRow, b: ScalarRow) std.math.Order {
@@ -739,7 +515,6 @@ fn evalConcatWs(
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     keep: []const u64,
-    bridge: Bridge,
 ) anyerror!c.Column {
     const out = try a.alloc(c.Text, tile.len);
     @memset(out, "");
@@ -748,7 +523,7 @@ fn evalConcatWs(
     }
     const vals = try a.alloc(Val, cw.args.len);
     for (cw.args, vals) |arg, *dst| {
-        dst.* = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep, bridge);
+        dst.* = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep);
     }
     var bytes: std.ArrayList(u8) = .empty;
     const ranges = try a.alloc([2]usize, tile.len);
@@ -787,170 +562,6 @@ fn evalConcatWs(
     return .{ .valid = &.{}, .data = .{ .bytes = out } };
 }
 
-// ============================================================
-// Legacy `ast.Expr` entry points (used by `eval_tile.zig` filter leaves)
-// ============================================================
-
-/// Resolve `e` to its tile-native `Operand` (meaning + optional integer literal value), or null if outside
-/// the tile-native subset.
-fn exprOperand(e: ast.Expr, read_meanings: []const c.Meaning) ?Operand {
-    if (e.isBoolean() or e.temporal() != null) return null;
-    return switch (e) {
-        .literal => |lit| switch (lit) {
-            .null_ => .{ .meaning = .null_only },
-            .i64 => |v| .{
-                .meaning = if (std.math.cast(i32, v) != null) c.Meaning.int32 else c.Meaning.int64,
-                .int_lit = v,
-            },
-            .i128 => |v| .{ .meaning = c.Meaning.int128, .int_lit = v },
-            .f64 => .{ .meaning = c.Meaning.float64 },
-            .dec => |d| .{ .meaning = .{ .decimal = .{ .precision = d.spec.precision, .scale = @intCast(d.spec.scale) } } },
-            .str, .bool_ => null,
-        },
-        .col_ref => |cr| blk: {
-            if (cr.col_idx >= read_meanings.len) break :blk null;
-            const m = read_meanings[cr.col_idx];
-            if (m == .null_only) break :blk .{ .meaning = .null_only };
-            if (cr.expr_type == .str or cr.physical_type == .BOOLEAN or cr.temporal != null) break :blk null;
-            break :blk switch (m.lane()) {
-                .int, .wide, .double => .{ .meaning = m },
-                else => null,
-            };
-        },
-        .binop => |b| blk: {
-            if (b.op == .neg) {
-                const r = exprOperand(b.right.*, read_meanings) orelse break :blk null;
-                if (r.meaning == .null_only) break :blk .{ .meaning = .null_only };
-                if (r.meaning != .float and r.meaning != .int) break :blk null;
-                if (r.meaning == .int and r.meaning.int.bits == 64 and !r.meaning.int.signed) break :blk null;
-                break :blk .{ .meaning = c.Meaning.float64 };
-            }
-            const l = exprOperand(b.left.*, read_meanings) orelse break :blk null;
-            const r = exprOperand(b.right.*, read_meanings) orelse break :blk null;
-            if (l.meaning == .null_only or r.meaning == .null_only) {
-                const res_m = e.meaning() catch break :blk null;
-                break :blk .{ .meaning = res_m };
-            }
-            const bound = eval_table.bindBinOp(b.op, l, r) orelse break :blk null;
-            if (b.dec != null) {
-                const ast_m = e.meaning() catch break :blk null;
-                if (!bound.meaning.eql(ast_m)) break :blk null;
-            }
-            break :blk .{ .meaning = bound.meaning };
-        },
-        .call, .case_ => null,
-    };
-}
-
-/// Whether `e` can be evaluated completely on `Tile`s by `eval_arith` + `eval_table`.
-pub fn canEvaluateExpr(e: ast.Expr, read_meanings: []const c.Meaning) bool {
-    return exprOperand(e, read_meanings) != null;
-}
-
-/// Evaluate `expr` directly over `tile` into a `c.Column`, or return null if `expr` is outside the tile-native subset.
-pub fn evaluateExpr(
-    a: std.mem.Allocator,
-    expr: ast.Expr,
-    result_meaning: c.Meaning,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-) anyerror!?c.Column {
-    if (!canEvaluateExpr(expr, read_meanings)) return null;
-    if (tile.len == 0) return emptyColumn(result_meaning.lane());
-    const val = try evalVal(a, expr, reads, read_meanings, tile, tile.keep);
-    return try materializeVal(a, val, result_meaning.lane(), tile.len);
-}
-
-/// Find the first kept physical lane in `0..tile.len` where `expr` raises a deterministic evaluation error,
-/// or null if every kept lane succeeds. Propagates `OutOfMemory` / `Canceled` directly.
-pub fn firstExprFailure(
-    expr: ast.Expr,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-) anyerror!?Failure {
-    if (!canEvaluateExpr(expr, read_meanings)) return null;
-    if (tile.len == 0) return null;
-    const words = wordCount(tile.len);
-    for (0..words) |w| {
-        const base = w * 64;
-        const rem = @min(64, tile.len - base);
-        var bits = fullMask(rem);
-        if (tile.keep.len > 0) bits &= tile.keep[w];
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const row = base + bi;
-            _ = evalScalarRow(expr, reads, read_meanings, tile, row) catch |err| {
-                if (err == error.OutOfMemory or err == error.Canceled) return err;
-                return .{ .row = row, .err = err };
-            };
-        }
-    }
-    return null;
-}
-
-fn evalScalarRow(
-    expr: ast.Expr,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    row: usize,
-) anyerror!ScalarRow {
-    switch (expr) {
-        .literal => |lit| return switch (lit) {
-            .null_ => .null_,
-            .i64 => |v| .{ .int = v },
-            .i128 => |v| .{ .wide = v },
-            .f64 => |v| .{ .double = v },
-            .dec => |d| if (d.spec.precision <= 18) .{ .int = @intCast(d.unscaled) } else .{ .wide = d.unscaled },
-            else => error.UnsupportedType,
-        },
-        .col_ref => |cr| {
-            const col = tile.columns[reads[cr.col_idx]];
-            if (col.data == .omitted) return error.ColumnNotRead;
-            if (read_meanings[cr.col_idx] == .null_only) return .null_;
-            if (col.valid.len > 0 and !c.isSet(col.valid, row)) return .null_;
-            return switch (col.data) {
-                .int => |vs| .{ .int = vs[row] },
-                .wide => |vs| .{ .wide = vs[row] },
-                .double => |vs| .{ .double = vs[row] },
-                .dictionary => |d| switch (d.values) {
-                    .int => |vs| .{ .int = vs[d.codes[row]] },
-                    .wide => |vs| .{ .wide = vs[d.codes[row]] },
-                    .double => |vs| .{ .double = vs[d.codes[row]] },
-                    else => error.UnsupportedType,
-                },
-                else => error.UnsupportedType,
-            };
-        },
-        .binop => |b| {
-            if (b.op == .neg) {
-                const rv = try evalScalarRow(b.right.*, reads, read_meanings, tile, row);
-                return switch (rv) {
-                    .null_ => .null_,
-                    .double => |v| .{ .double = -v },
-                    .int => |v| .{ .double = -@as(f64, @floatFromInt(v)) },
-                    .wide => |v| .{ .double = -@as(f64, @floatFromInt(v)) },
-                    .boolean, .bytes => error.UnsupportedType,
-                };
-            }
-            const lv = try evalScalarRow(b.left.*, reads, read_meanings, tile, row);
-            const rv = try evalScalarRow(b.right.*, reads, read_meanings, tile, row);
-            if (lv == .null_ or rv == .null_) return .null_;
-            const l_op = exprOperand(b.left.*, read_meanings) orelse return error.UnsupportedType;
-            const r_op = exprOperand(b.right.*, read_meanings) orelse return error.UnsupportedType;
-            const bound = eval_table.bindBinOp(b.op, l_op, r_op) orelse return error.UnsupportedType;
-            return eval_table.evalScalarRule(bound, .{ lv, rv, .null_ }, std.heap.page_allocator);
-        },
-        else => return error.UnsupportedType,
-    }
-}
-
-// ============================================================
-// Tile-level evaluation
-// ============================================================
-
 fn emptyColumn(lane: c.Lane) c.Column {
     return switch (lane) {
         .boolean => .{ .data = .{ .boolean = &.{} } },
@@ -959,61 +570,6 @@ fn emptyColumn(lane: c.Lane) c.Column {
         .double => .{ .data = .{ .double = &.{} } },
         .bytes => .{ .data = .{ .bytes = &.{} } },
     };
-}
-
-fn evalVal(
-    a: std.mem.Allocator,
-    expr: ast.Expr,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    keep: []const u64,
-) anyerror!Val {
-    switch (expr) {
-        .literal => |lit| return switch (lit) {
-            .null_ => .null_const,
-            .i64 => |v| .{ .int_const = v },
-            .i128 => |v| .{ .wide_const = v },
-            .f64 => |v| .{ .double_const = v },
-            .dec => |d| if (d.spec.precision <= 18) .{ .int_const = @intCast(d.unscaled) } else .{ .wide_const = d.unscaled },
-            else => error.UnsupportedType,
-        },
-        .col_ref => |cr| {
-            const col = tile.columns[reads[cr.col_idx]];
-            if (col.data == .omitted) return error.ColumnNotRead;
-            if (read_meanings[cr.col_idx] == .null_only) return .null_const;
-            return .{ .column = col };
-        },
-        .binop => |b| {
-            if (b.op == .neg) {
-                const rv = try evalVal(a, b.right.*, reads, read_meanings, tile, keep);
-                if (rv == .null_const) return .null_const;
-                const neg_rule = eval_table.bindUnary(.neg, .{ .meaning = c.Meaning.float64 }).?;
-                if (rv == .column and rv.column.data != .double and !(rv.column.data == .dictionary and rv.column.data.dictionary.values == .double)) {
-                    const active = try eval_table.buildActiveMask(a, tile.len, keep, rv.column.valid, &.{});
-                    const fvals = try colToDouble(a, rv.column, tile.len, active orelse &.{});
-                    const fcol: c.Column = .{ .valid = rv.column.valid, .data = .{ .double = fvals } };
-                    return eval_table.evalTileRule(neg_rule, a, .{ .{ .column = fcol }, .null_const, .null_const }, tile.len, keep);
-                }
-                return switch (rv) {
-                    .double_const => |v| .{ .double_const = -v },
-                    .int_const => |v| .{ .double_const = -@as(f64, @floatFromInt(v)) },
-                    .wide_const => |v| .{ .double_const = -@as(f64, @floatFromInt(v)) },
-                    .column => eval_table.evalTileRule(neg_rule, a, .{ rv, .null_const, .null_const }, tile.len, keep),
-                    .bool_const, .bytes_const => return error.UnsupportedType,
-                    .null_const => unreachable,
-                };
-            }
-            const lv = try evalVal(a, b.left.*, reads, read_meanings, tile, keep);
-            const rv = try evalVal(a, b.right.*, reads, read_meanings, tile, keep);
-            if (lv == .null_const or rv == .null_const) return .null_const;
-            const l_op = exprOperand(b.left.*, read_meanings) orelse return error.UnsupportedType;
-            const r_op = exprOperand(b.right.*, read_meanings) orelse return error.UnsupportedType;
-            const bound = eval_table.bindBinOp(b.op, l_op, r_op) orelse return error.UnsupportedType;
-            return eval_table.evalTileRule(bound, a, .{ lv, rv, .null_const }, tile.len, keep);
-        },
-        else => return error.UnsupportedType,
-    }
 }
 
 pub fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) !c.Column {
@@ -1099,47 +655,71 @@ pub fn materializeVal(a: std.mem.Allocator, val: Val, lane: c.Lane, len: usize) 
     }
 }
 
-fn plainToDouble(a: std.mem.Allocator, p: c.Plain) anyerror![]const f64 {
+fn plainToDouble(a: std.mem.Allocator, p: c.Plain, is_dec: bool, scale: u8) anyerror![]const f64 {
     switch (p) {
         .double => |vs| return vs,
+        .boolean => |vs| {
+            const out = try a.alloc(f64, vs.len);
+            for (vs, out) |v, *o| o.* = if (v) 1.0 else 0.0;
+            return out;
+        },
         .int => |vs| {
             const out = try a.alloc(f64, vs.len);
-            for (vs, out) |v, *o| o.* = @floatFromInt(v);
+            if (is_dec) {
+                for (vs, out) |v, *o| o.* = ast.decimalToDouble(v, scale);
+            } else {
+                for (vs, out) |v, *o| o.* = @floatFromInt(v);
+            }
             return out;
         },
         .wide => |vs| {
             const out = try a.alloc(f64, vs.len);
-            for (vs, out) |v, *o| o.* = @floatFromInt(v);
+            if (is_dec) {
+                for (vs, out) |v, *o| o.* = ast.decimalToDouble(v, scale);
+            } else {
+                for (vs, out) |v, *o| o.* = @floatFromInt(v);
+            }
             return out;
         },
         else => return error.UnsupportedType,
     }
 }
 
-fn colToDouble(a: std.mem.Allocator, col: c.Column, len: usize, active: []const u64) ![]const f64 {
+fn colToDouble(a: std.mem.Allocator, col: c.Column, meaning: c.Meaning, len: usize, active: []const u64) ![]const f64 {
+    const is_dec = meaning == .decimal;
+    const scale: u8 = if (is_dec) @intCast(meaning.decimal.scale) else 0;
     switch (col.data) {
         .double => |vs| return vs[0..len],
+        .boolean => |vs| {
+            const out = try a.alloc(f64, len);
+            if (active.len == 0) {
+                for (vs[0..len], out) |v, *o| o.* = if (v) 1.0 else 0.0;
+            } else {
+                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) (if (v) 1.0 else 0.0) else 0;
+            }
+            return out;
+        },
         .int => |vs| {
             const out = try a.alloc(f64, len);
             if (active.len == 0) {
-                for (vs[0..len], out) |v, *o| o.* = @floatFromInt(v);
+                for (vs[0..len], out) |v, *o| o.* = if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v);
             } else {
-                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) @floatFromInt(v) else 0;
+                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) (if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v)) else 0;
             }
             return out;
         },
         .wide => |vs| {
             const out = try a.alloc(f64, len);
             if (active.len == 0) {
-                for (vs[0..len], out) |v, *o| o.* = @floatFromInt(v);
+                for (vs[0..len], out) |v, *o| o.* = if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v);
             } else {
-                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) @floatFromInt(v) else 0;
+                for (vs[0..len], out, 0..) |v, *o, i| o.* = if (c.isSet(active, i)) (if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v)) else 0;
             }
             return out;
         },
         .dictionary => |d| {
             const out = try a.alloc(f64, len);
-            const dvals = try plainToDouble(a, d.values);
+            const dvals = try plainToDouble(a, d.values, is_dec, scale);
             if (active.len == 0) {
                 for (d.codes[0..len], out) |cd, *o| o.* = dvals[cd];
             } else {
@@ -1151,17 +731,20 @@ fn colToDouble(a: std.mem.Allocator, col: c.Column, len: usize, active: []const 
     }
 }
 
-fn valAsDoubleConst(v: Val) ?f64 {
+fn valAsDoubleConst(v: Val, m: c.Meaning) ?f64 {
+    const is_dec = m == .decimal;
+    const scale: u8 = if (is_dec) @intCast(m.decimal.scale) else 0;
     return switch (v) {
         .double_const => |x| x,
-        .int_const => |x| @floatFromInt(x),
-        .wide_const => |x| @floatFromInt(x),
+        .bool_const => |b| if (b) 1.0 else 0.0,
+        .int_const => |x| if (is_dec) ast.decimalToDouble(x, scale) else @floatFromInt(x),
+        .wide_const => |x| if (is_dec) ast.decimalToDouble(x, scale) else @floatFromInt(x),
         else => null,
     };
 }
 
 // ============================================================
-// Tile-native filter expression comparisons (`WHERE x + 1 > 20`, `WHERE a < b`) and `expr IS [NOT] NULL`
+// Tile-native `BoundFilter` expression leaves
 // ============================================================
 
 fn cmpVecLoop(comptime op: filter_ast.Operator, comptime T: type, lhs: anytype, rhs: anytype, len: usize, mask: []u64) void {
@@ -1187,68 +770,19 @@ fn cmpVecLoop(comptime op: filter_ast.Operator, comptime T: type, lhs: anytype, 
     }
 }
 
-fn canCompareSide(e: ast.Expr, read_meanings: []const c.Meaning) bool {
-    if (canEvaluateExpr(e, read_meanings)) return true;
-    if (e == .col_ref) {
-        const cr = e.col_ref;
-        if (cr.col_idx >= read_meanings.len) return false;
-        const m = read_meanings[cr.col_idx];
-        if (m == .null_only) return true;
-        if (cr.dec != null and !e.isInt96()) return false;
-        return switch (m.lane()) {
-            .int, .wide, .double, .bytes => true,
-            .boolean => false,
-        };
-    }
-    return e == .literal and e.literal == .str;
-}
-
-/// Whether `x` (`left op right`) can be evaluated directly on `Tile`s without touching `Batch.Column`.
-pub fn canCompareExpr(x: filter_ast.ExprCompare, read_meanings: []const c.Meaning) bool {
-    if (x.left.isDecimal() or x.right.isDecimal()) return false;
-    if (x.left.isBoolean() or x.right.isBoolean()) return false;
-    const lt = x.left.temporal();
-    const rt = x.right.temporal();
-    if (lt != rt) return false;
-    if (lt != null and (x.left.isInt96() != x.right.isInt96())) return false;
-    _ = ast.Type.promote(x.left.typeOf(), x.right.typeOf()) orelse return false;
-    return canCompareSide(x.left.*, read_meanings) and canCompareSide(x.right.*, read_meanings);
-}
-
-fn evalCompareSide(
-    a: std.mem.Allocator,
-    e: ast.Expr,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    mask: []const u64,
-) anyerror!Val {
-    if (e == .col_ref) {
-        const col = tile.columns[reads[e.col_ref.col_idx]];
-        if (col.data == .omitted) return error.ColumnNotRead;
-        if (read_meanings[e.col_ref.col_idx] == .null_only) return .null_const;
-        return .{ .column = col };
-    }
-    return evalVal(a, e, reads, read_meanings, tile, mask);
-}
-
 /// Evaluate `x` (`left op right`) directly on `tile`, clearing non-matching bits in `mask`.
 /// Only rows active in `mask` are evaluated, so dropped rows never fault.
 pub fn evalExprCompare(
     a: std.mem.Allocator,
-    x: filter_ast.ExprCompare,
+    x: bound_expr.BoundFilter.ExprCompare,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
 ) anyerror!void {
-    if (tile.len == 0) return;
-    if (x.left.typeOf() == .str or x.right.typeOf() == .str) {
-        try evalStrCompare(x, reads, read_meanings, tile, mask);
-        return;
-    }
-    const lv = try evalCompareSide(a, x.left.*, reads, read_meanings, tile, mask);
-    const rv = try evalCompareSide(a, x.right.*, reads, read_meanings, tile, mask);
+    if (!eval_table.hasAnyKept(mask, tile.len)) return;
+    const lv = try evalBoundVal(a, x.left.*, reads, read_meanings, tile, mask);
+    const rv = try evalBoundVal(a, x.right.*, reads, read_meanings, tile, mask);
     if (lv == .null_const or rv == .null_const) {
         @memset(mask, 0);
         return;
@@ -1262,21 +796,39 @@ pub fn evalExprCompare(
         m.* &= v;
     };
 
-    const l_lane = x.left.typeOf();
-    const r_lane = x.right.typeOf();
-    const promoted = ast.Type.promote(l_lane, r_lane) orelse return error.TypeMismatch;
-    if (promoted == .f64) {
-        const l_f32 = x.left.float32() != .none;
-        const r_f32 = x.right.float32() != .none;
-        const float32 = (l_lane != .f64 or l_f32) and (r_lane != .f64 or r_f32);
-        if (float32) {
-            try cmpFloat32Vals(x.op, lv, rv, tile.len, mask);
+    const lm = x.left.meaning();
+    const rm = x.right.meaning();
+    if (lm.lane() == .bytes or rm.lane() == .bytes) {
+        cmpBytesVals(x.op, lv, rv, tile.len, mask);
+        return;
+    }
+    if (lm == .boolean and rm == .boolean) {
+        cmpBoolVals(x.op, lv, rv, tile.len, mask);
+        return;
+    }
+    if (lm == .float or rm == .float) {
+        if (x.float32) {
+            try cmpFloat32Vals(x.op, lv, lm, rv, rm, tile.len, mask);
         } else {
-            try cmpDoubleVals(a, x.op, lv, rv, tile.len, mask);
+            try cmpDoubleVals(a, x.op, lv, lm, rv, rm, tile.len, mask);
         }
         return;
     }
-    if (promoted == .dec or valIsWide(lv) or valIsWide(rv)) {
+    if (lm == .decimal or rm == .decimal) {
+        const l_scale: u8 = if (lm == .decimal) @intCast(lm.decimal.scale) else 0;
+        const r_scale: u8 = if (rm == .decimal) @intCast(rm.decimal.scale) else 0;
+        if (l_scale == r_scale) {
+            if (valIsWide(lv) or valIsWide(rv)) {
+                cmpWideVals(x.op, lv, rv, tile.len, mask);
+            } else {
+                cmpIntVals(x.op, lv, rv, tile.len, mask);
+            }
+        } else {
+            cmpScaledDecVals(x.op, lv, l_scale, rv, r_scale, tile.len, mask);
+        }
+        return;
+    }
+    if (lm.lane() == .wide or rm.lane() == .wide or valIsWide(lv) or valIsWide(rv)) {
         cmpWideVals(x.op, lv, rv, tile.len, mask);
         return;
     }
@@ -1286,14 +838,14 @@ pub fn evalExprCompare(
 /// Evaluate `(expr) IS [NOT] NULL` directly on `tile` into `mask`.
 pub fn evalExprNullCheck(
     a: std.mem.Allocator,
-    m: filter_ast.ExprNullCheck,
+    m: bound_expr.BoundFilter.ExprNullCheck,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
 ) anyerror!void {
-    if (tile.len == 0) return;
-    const val = try evalVal(a, m.expr.*, reads, read_meanings, tile, mask);
+    if (!eval_table.hasAnyKept(mask, tile.len)) return;
+    const val = try evalBoundVal(a, m.expr.*, reads, read_meanings, tile, mask);
     switch (val) {
         .null_const => {
             if (m.is_not) @memset(mask, 0);
@@ -1318,18 +870,25 @@ pub fn evalExprNullCheck(
 /// Evaluate `(expr) LIKE/ILIKE pattern` directly on `tile` into `mask`.
 pub fn evalExprLike(
     a: std.mem.Allocator,
-    m: filter_ast.ExprLike,
+    m: bound_expr.BoundFilter.ExprLike,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
 ) anyerror!void {
     if (!eval_table.hasAnyKept(mask, tile.len)) return;
-    const val = try evalVal(a, m.expr.*, reads, read_meanings, tile, mask);
+    const val = try evalBoundVal(a, m.expr.*, reads, read_meanings, tile, mask);
     if (val == .null_const) {
         @memset(mask, 0);
         return;
     }
+    const spec: filter_ast.ExprLike = .{
+        .expr = undefined,
+        .kind = m.kind,
+        .operand = m.operand,
+        .negate = m.negate,
+        .fold = m.fold,
+    };
     for (0..wordCount(tile.len)) |w| {
         var bits = mask[w];
         if (bits == 0) continue;
@@ -1339,7 +898,11 @@ pub fn evalExprLike(
             const bi: u6 = @intCast(@ctz(bits));
             const sv = readValScalar(val, base + bi);
             if (sv == .null_) continue;
-            const hit = filter_ast.exprLikeMatches(m, sv.bytes);
+            const bytes = switch (sv) {
+                .bytes => |b| b,
+                else => return error.TypeMismatch,
+            };
+            const hit = filter_ast.exprLikeMatches(spec, bytes);
             out |= @as(u64, @intFromBool(hit != m.negate)) << bi;
         }
         mask[w] = out;
@@ -1349,14 +912,14 @@ pub fn evalExprLike(
 /// Evaluate `(expr) [NOT] IN (literals)` directly on `tile` into `mask`.
 pub fn evalExprIn(
     a: std.mem.Allocator,
-    e: *const filter_ast.ExprIn,
+    e: *const bound_expr.BoundFilter.ExprIn,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
 ) anyerror!void {
     if (!eval_table.hasAnyKept(mask, tile.len)) return;
-    const val = try evalVal(a, e.expr.*, reads, read_meanings, tile, mask);
+    const val = try evalBoundVal(a, e.expr.*, reads, read_meanings, tile, mask);
     if (e.null_member and e.negated) {
         @memset(mask, 0);
         return;
@@ -1365,7 +928,9 @@ pub fn evalExprIn(
         @memset(mask, 0);
         return;
     }
-    const expr_dec_scale: u8 = if (e.expr.isDecimal()) e.expr.decSpec().?.scale else 0;
+    const em = e.expr.meaning();
+    const is_dec = em == .decimal;
+    const expr_dec_scale: u8 = if (is_dec) @intCast(em.decimal.scale) else 0;
     for (0..wordCount(tile.len)) |w| {
         var bits = mask[w];
         if (bits == 0) continue;
@@ -1377,20 +942,29 @@ pub fn evalExprIn(
             if (sv == .null_) continue;
             const hit: bool = switch (e.probe) {
                 .empty => false,
-                .i64 => |*set| set.contains(sv.int),
-                .u64 => |*set| switch (sv) {
-                    .wide => |wv| if (std.math.cast(u64, wv)) |u| set.contains(u) else false,
-                    .int => |iv| set.contains(@bitCast(iv)),
+                .i64 => |*set| switch (sv) {
+                    .int => |iv| set.contains(iv),
+                    .boolean => |bv| set.contains(@intFromBool(bv)),
                     else => return error.TypeMismatch,
                 },
-                .f32 => |*set| set.contains(@floatCast(scalarAsDouble(sv, e.expr.isDecimal(), expr_dec_scale))),
-                .f64 => |*set| set.contains(scalarAsDouble(sv, e.expr.isDecimal(), expr_dec_scale)),
+                .u64 => |*set| switch (sv) {
+                    .wide => |wv| if (std.math.cast(u64, wv)) |u| set.contains(u) else false,
+                    .int => |iv| if (std.math.cast(u64, iv)) |u| set.contains(u) else false,
+                    .boolean => |bv| set.contains(@intFromBool(bv)),
+                    else => return error.TypeMismatch,
+                },
+                .f32 => |*set| set.contains(@floatCast(try scalarAsDouble(sv, is_dec, expr_dec_scale))),
+                .f64 => |*set| set.contains(try scalarAsDouble(sv, is_dec, expr_dec_scale)),
                 .dec => |*set| set.contains(switch (sv) {
                     .wide => |wv| wv,
                     .int => |iv| iv,
+                    .boolean => |bv| @intFromBool(bv),
                     else => return error.TypeMismatch,
                 }),
-                .string => |*set| set.contains(sv.bytes),
+                .string => |*set| switch (sv) {
+                    .bytes => |b| set.contains(b),
+                    else => return error.TypeMismatch,
+                },
             };
             out |= @as(u64, @intFromBool(hit != e.negated)) << bi;
         }
@@ -1398,16 +972,21 @@ pub fn evalExprIn(
     }
 }
 
-fn scalarAsDouble(sv: ScalarRow, is_dec: bool, scale: u8) f64 {
+fn scalarAsDouble(sv: ScalarRow, is_dec: bool, scale: u8) anyerror!f64 {
     return switch (sv) {
         .double => |v| v,
+        .boolean => |b| if (b) 1.0 else 0.0,
         .int => |v| if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v),
         .wide => |v| if (is_dec) ast.decimalToDouble(v, scale) else @floatFromInt(v),
-        else => unreachable,
+        else => error.TypeMismatch,
     };
 }
 
-fn cmpFloat32Vals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) anyerror!void {
+fn cmpFloat32Vals(op: filter_ast.Operator, lv: Val, lm: c.Meaning, rv: Val, rm: c.Meaning, len: usize, mask: []u64) anyerror!void {
+    const l_dec = lm == .decimal;
+    const l_sc: u8 = if (l_dec) @intCast(lm.decimal.scale) else 0;
+    const r_dec = rm == .decimal;
+    const r_sc: u8 = if (r_dec) @intCast(rm.decimal.scale) else 0;
     switch (op) {
         inline else => |cop| {
             for (0..wordCount(len)) |w| {
@@ -1418,8 +997,8 @@ fn cmpFloat32Vals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: [
                 while (bits != 0) : (bits &= bits - 1) {
                     const bi: u6 = @intCast(@ctz(bits));
                     const row = base + bi;
-                    const a32: f32 = @floatCast(scalarAsDouble(readValScalar(lv, row), false, 0));
-                    const b32: f32 = @floatCast(scalarAsDouble(readValScalar(rv, row), false, 0));
+                    const a32: f32 = @floatCast(try scalarAsDouble(readValScalar(lv, row), l_dec, l_sc));
+                    const b32: f32 = @floatCast(try scalarAsDouble(readValScalar(rv, row), r_dec, r_sc));
                     out |= @as(u64, @intFromBool(cmp.evalOp(comptime cop.toCmp(), f32, a32, b32))) << bi;
                 }
                 mask[w] = out;
@@ -1472,9 +1051,15 @@ fn cmpIntVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64
 fn readIntValAt(v: Val, row: usize) i64 {
     return switch (v) {
         .int_const => |x| x,
+        .bool_const => |b| @intFromBool(b),
         .column => |col| switch (col.data) {
             .int => |vs| vs[row],
-            .dictionary => |d| d.values.int[d.codes[row]],
+            .boolean => |vs| @intFromBool(vs[row]),
+            .dictionary => |d| switch (d.values) {
+                .int => |vs| vs[d.codes[row]],
+                .boolean => |vs| @intFromBool(vs[d.codes[row]]),
+                else => unreachable,
+            },
             else => unreachable,
         },
         else => unreachable,
@@ -1485,12 +1070,15 @@ fn readWideValAt(v: Val, row: usize) i128 {
     return switch (v) {
         .wide_const => |x| x,
         .int_const => |x| x,
+        .bool_const => |b| @intFromBool(b),
         .column => |col| switch (col.data) {
             .wide => |vs| vs[row],
             .int => |vs| vs[row],
+            .boolean => |vs| @intFromBool(vs[row]),
             .dictionary => |d| switch (d.values) {
                 .wide => |vs| vs[d.codes[row]],
                 .int => |vs| vs[d.codes[row]],
+                .boolean => |vs| @intFromBool(vs[d.codes[row]]),
                 else => unreachable,
             },
             else => unreachable,
@@ -1499,22 +1087,52 @@ fn readWideValAt(v: Val, row: usize) i128 {
     };
 }
 
-fn cmpDoubleVals(a: std.mem.Allocator, op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) anyerror!void {
-    const l_const = valAsDoubleConst(lv);
-    const r_const = valAsDoubleConst(rv);
+fn readBoolValAt(v: Val, row: usize) bool {
+    return switch (v) {
+        .bool_const => |x| x,
+        .int_const => |x| x != 0,
+        .column => |col| switch (col.data) {
+            .boolean => |vs| vs[row],
+            .int => |vs| vs[row] != 0,
+            .dictionary => |d| switch (d.values) {
+                .boolean => |vs| vs[d.codes[row]],
+                .int => |vs| vs[d.codes[row]] != 0,
+                else => unreachable,
+            },
+            else => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+fn readBytesValAt(v: Val, row: usize) c.Text {
+    return switch (v) {
+        .bytes_const => |x| x,
+        .column => |col| switch (col.data) {
+            .bytes => |vs| vs[row],
+            .dictionary => |d| d.values.bytes[d.codes[row]],
+            else => unreachable,
+        },
+        else => unreachable,
+    };
+}
+
+fn cmpDoubleVals(a: std.mem.Allocator, op: filter_ast.Operator, lv: Val, lm: c.Meaning, rv: Val, rm: c.Meaning, len: usize, mask: []u64) anyerror!void {
+    const l_const = valAsDoubleConst(lv, lm);
+    const r_const = valAsDoubleConst(rv, rm);
     switch (op) {
         inline else => |cop| {
             if (l_const != null and r_const != null) {
                 if (!eval_tile.cmpOp(cop, f64, l_const.?, r_const.?)) @memset(mask, 0);
             } else if (r_const) |rc| {
-                const ls = try colToDouble(a, lv.column, len, mask);
+                const ls = try colToDouble(a, lv.column, lm, len, mask);
                 cmpVecLoop(cop, f64, SliceSrc(f64){ .vals = ls }, ConstSrc(f64){ .val = rc }, len, mask);
             } else if (l_const) |lc| {
-                const rs = try colToDouble(a, rv.column, len, mask);
+                const rs = try colToDouble(a, rv.column, rm, len, mask);
                 cmpVecLoop(cop, f64, ConstSrc(f64){ .val = lc }, SliceSrc(f64){ .vals = rs }, len, mask);
             } else {
-                const ls = try colToDouble(a, lv.column, len, mask);
-                const rs = try colToDouble(a, rv.column, len, mask);
+                const ls = try colToDouble(a, lv.column, lm, len, mask);
+                const rs = try colToDouble(a, rv.column, rm, len, mask);
                 cmpVecLoop(cop, f64, SliceSrc(f64){ .vals = ls }, SliceSrc(f64){ .vals = rs }, len, mask);
             }
         },
@@ -1540,45 +1158,12 @@ fn cmpWideVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u6
     }
 }
 
-fn evalStrCompare(
-    x: filter_ast.ExprCompare,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-    mask: []u64,
-) anyerror!void {
-    const l_lit: ?c.Text = if (x.left.* == .literal and x.left.literal == .str) x.left.literal.str else null;
-    const r_lit: ?c.Text = if (x.right.* == .literal and x.right.literal == .str) x.right.literal.str else null;
-    const l_col: ?c.Column = if (x.left.* == .col_ref) blk: {
-        const ci = x.left.col_ref.col_idx;
-        if (read_meanings[ci] == .null_only) {
-            @memset(mask, 0);
-            return;
-        }
-        const col = tile.columns[reads[ci]];
-        if (col.data == .omitted) return error.ColumnNotRead;
-        if (col.valid.len > 0) for (mask, col.valid[0..mask.len]) |*m, v| {
-            m.* &= v;
-        };
-        break :blk col;
-    } else null;
-    const r_col: ?c.Column = if (x.right.* == .col_ref) blk: {
-        const ci = x.right.col_ref.col_idx;
-        if (read_meanings[ci] == .null_only) {
-            @memset(mask, 0);
-            return;
-        }
-        const col = tile.columns[reads[ci]];
-        if (col.data == .omitted) return error.ColumnNotRead;
-        if (col.valid.len > 0) for (mask, col.valid[0..mask.len]) |*m, v| {
-            m.* &= v;
-        };
-        break :blk col;
-    } else null;
-
-    switch (x.op) {
+fn cmpScaledDecVals(op: filter_ast.Operator, lv: Val, l_scale: u8, rv: Val, r_scale: u8, len: usize, mask: []u64) void {
+    const l_mul: i256 = if (r_scale > l_scale) ast.pow10(r_scale - l_scale) else 1;
+    const r_mul: i256 = if (l_scale > r_scale) ast.pow10(l_scale - r_scale) else 1;
+    switch (op) {
         inline else => |cop| {
-            for (0..wordCount(tile.len)) |w| {
+            for (0..wordCount(len)) |w| {
                 var bits = mask[w];
                 if (bits == 0) continue;
                 const base = w * 64;
@@ -1586,9 +1171,17 @@ fn evalStrCompare(
                 while (bits != 0) : (bits &= bits - 1) {
                     const bi: u6 = @intCast(@ctz(bits));
                     const row = base + bi;
-                    const l = l_lit orelse readBytesAt(l_col.?, row);
-                    const r = r_lit orelse readBytesAt(r_col.?, row);
-                    out |= @as(u64, @intFromBool(eval_tile.cmpOp(cop, c.Text, l, r))) << bi;
+                    const lx: i256 = @as(i256, readWideValAt(lv, row)) * l_mul;
+                    const rx: i256 = @as(i256, readWideValAt(rv, row)) * r_mul;
+                    const hit = switch (cop) {
+                        .Eq => lx == rx,
+                        .NotEq => lx != rx,
+                        .Lt => lx < rx,
+                        .LtEq => lx <= rx,
+                        .Gt => lx > rx,
+                        .GtEq => lx >= rx,
+                    };
+                    out |= @as(u64, @intFromBool(hit)) << bi;
                 }
                 mask[w] = out;
             }
@@ -1596,12 +1189,42 @@ fn evalStrCompare(
     }
 }
 
-fn readBytesAt(col: c.Column, row: usize) c.Text {
-    return switch (col.data) {
-        .bytes => |vs| vs[row],
-        .dictionary => |d| d.values.bytes[d.codes[row]],
-        else => unreachable,
-    };
+fn cmpBoolVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) void {
+    switch (op) {
+        inline else => |cop| {
+            for (0..wordCount(len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    out |= @as(u64, @intFromBool(eval_tile.cmpOp(cop, bool, readBoolValAt(lv, row), readBoolValAt(rv, row)))) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+    }
+}
+
+fn cmpBytesVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u64) void {
+    switch (op) {
+        inline else => |cop| {
+            for (0..wordCount(len)) |w| {
+                var bits = mask[w];
+                if (bits == 0) continue;
+                const base = w * 64;
+                var out: u64 = 0;
+                while (bits != 0) : (bits &= bits - 1) {
+                    const bi: u6 = @intCast(@ctz(bits));
+                    const row = base + bi;
+                    out |= @as(u64, @intFromBool(eval_tile.cmpOp(cop, c.Text, readBytesValAt(lv, row), readBytesValAt(rv, row)))) << bi;
+                }
+                mask[w] = out;
+            }
+        },
+    }
 }
 
 // ============================================================
@@ -1642,7 +1265,8 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
         const meanings = [_]c.Meaning{sp.meaning};
         var lhs_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64, .int_type = sp.int_type } };
         var rhs_lit: ast.Expr = .{ .literal = .{ .i64 = sp.rhs } };
-        const expr: ast.Expr = .{ .binop = .{ .op = sp.op, .left = &lhs_ref, .right = &rhs_lit, .result_type = .i64, .depth = 2, .int = sp.int_type } };
+        const ast_expr: ast.Expr = .{ .binop = .{ .op = sp.op, .left = &lhs_ref, .right = &rhs_lit, .result_type = .i64, .depth = 2, .int = sp.int_type } };
+        const expr = try bound_expr.fromAstExpr(a, ast_expr, &meanings);
 
         for ([_]usize{ 63, 64, 1023, 1024 }) |bad_lane| {
             const xs = try a.alloc(i64, n);
@@ -1658,14 +1282,14 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
             keep[0] &= ~@as(u64, 1 << 5);
 
             const clean_tile: c.Tile = .{ .len = n, .keep = keep, .columns = &.{.{ .valid = valid, .data = .{ .int = xs } }} };
-            const ok = (try evaluateExpr(a, expr, sp.meaning, &reads, &meanings, clean_tile)).?;
+            const ok = try evaluateBound(a, expr, sp.meaning, &reads, &meanings, clean_tile);
             try testing.expectEqual(if (sp.op == .add) sp.good + sp.rhs else sp.good - sp.rhs, ok.data.int[1]);
-            try testing.expectEqual(@as(?Failure, null), try firstExprFailure(expr, &reads, &meanings, clean_tile));
+            try testing.expectEqual(@as(?Failure, null), try firstBoundFailure(expr, &reads, &meanings, clean_tile, a));
 
             xs[bad_lane] = sp.poison;
             const bad_tile: c.Tile = .{ .len = n, .keep = keep, .columns = &.{.{ .valid = valid, .data = .{ .int = xs } }} };
-            try testing.expectError(sp.want_err, evaluateExpr(a, expr, sp.meaning, &reads, &meanings, bad_tile));
-            const fail = (try firstExprFailure(expr, &reads, &meanings, bad_tile)).?;
+            try testing.expectError(sp.want_err, evaluateBound(a, expr, sp.meaning, &reads, &meanings, bad_tile));
+            const fail = (try firstBoundFailure(expr, &reads, &meanings, bad_tile, a)).?;
             try testing.expectEqual(bad_lane, fail.row);
             try testing.expectEqual(sp.want_err, fail.err);
         }
@@ -1681,31 +1305,33 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     const codes_ok = [_]u32{ 0, 0, 0, 0 };
     var lhs_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .int_type = .i32 } };
     var lit1: ast.Expr = .{ .literal = .{ .i64 = 1 } };
-    const add1: ast.Expr = .{ .binop = .{ .op = .add, .left = &lhs_ref, .right = &lit1, .result_type = .i64, .depth = 2, .int = .i32 } };
+    const add1_ast: ast.Expr = .{ .binop = .{ .op = .add, .left = &lhs_ref, .right = &lit1, .result_type = .i64, .depth = 2, .int = .i32 } };
     const reads = [_]usize{0};
     const meanings = [_]c.Meaning{c.Meaning.int32};
+    const add1 = try bound_expr.fromAstExpr(a, add1_ast, &meanings);
 
     const ok_tile: c.Tile = .{ .len = 4, .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &dict_a }, .codes = &codes_ok } } }} };
-    const out = (try evaluateExpr(a, add1, c.Meaning.int32, &reads, &meanings, ok_tile)).?;
+    const out = try evaluateBound(a, add1, c.Meaning.int32, &reads, &meanings, ok_tile);
     try testing.expectEqual(@as(i64, 2), out.data.dictionary.values.int[0]);
-    try testing.expectEqual(@as(?Failure, null), try firstExprFailure(add1, &reads, &meanings, ok_tile));
+    try testing.expectEqual(@as(?Failure, null), try firstBoundFailure(add1, &reads, &meanings, ok_tile, a));
 
     // Row order vs dictionary order: dict = [0, -1], `INT32_MIN // x`.
     // Row 0 uses code 1 (IntegerOverflowDiv), row 1 uses code 0 (DivisionByZero): row 0 wins!
     const dict_div = [_]i64{ 0, -1 };
     const codes_order = [_]u32{ 1, 0, 1, 0 };
     var lit_min: ast.Expr = .{ .literal = .{ .i64 = std.math.minInt(i32) } };
-    const div_expr: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &lit_min, .right = &lhs_ref, .result_type = .i64, .depth = 2, .int = .i32 } };
+    const div_ast: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &lit_min, .right = &lhs_ref, .result_type = .i64, .depth = 2, .int = .i32 } };
+    const div_expr = try bound_expr.fromAstExpr(a, div_ast, &meanings);
     const order_tile: c.Tile = .{ .len = 4, .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &dict_div }, .codes = &codes_order } } }} };
 
-    try testing.expectError(error.IntegerOverflowDiv, evaluateExpr(a, div_expr, c.Meaning.int32, &reads, &meanings, order_tile));
-    const f0 = (try firstExprFailure(div_expr, &reads, &meanings, order_tile)).?;
+    try testing.expectError(error.IntegerOverflowDiv, evaluateBound(a, div_expr, c.Meaning.int32, &reads, &meanings, order_tile));
+    const f0 = (try firstBoundFailure(div_expr, &reads, &meanings, order_tile, a)).?;
     try testing.expectEqual(@as(usize, 0), f0.row);
     try testing.expectEqual(error.IntegerOverflowDiv, f0.err);
 
     const masked_tile: c.Tile = .{ .len = 4, .keep = &.{0b1110}, .columns = order_tile.columns };
-    try testing.expectError(error.DivisionByZero, evaluateExpr(a, div_expr, c.Meaning.int32, &reads, &meanings, masked_tile));
-    const f1 = (try firstExprFailure(div_expr, &reads, &meanings, masked_tile)).?;
+    try testing.expectError(error.DivisionByZero, evaluateBound(a, div_expr, c.Meaning.int32, &reads, &meanings, masked_tile));
+    const f1 = (try firstBoundFailure(div_expr, &reads, &meanings, masked_tile, a)).?;
     try testing.expectEqual(@as(usize, 1), f1.row);
     try testing.expectEqual(error.DivisionByZero, f1.err);
 }
@@ -1721,46 +1347,46 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     const i_tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .int = &i_vals } }} };
     var ref0: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64, .int_type = .i64 } };
     var neg1: ast.Expr = .{ .literal = .{ .i64 = -1 } };
-    const mod_e: ast.Expr = .{ .binop = .{ .op = .mod, .left = &ref0, .right = &neg1, .result_type = .i64, .depth = 2, .int = .i64 } };
-    const div_e: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &ref0, .right = &neg1, .result_type = .i64, .depth = 2, .int = .i64 } };
-    const mod_out = (try evaluateExpr(a, mod_e, c.Meaning.int64, &reads, &.{c.Meaning.int64}, i_tile)).?;
+    const mod_e = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .mod, .left = &ref0, .right = &neg1, .result_type = .i64, .depth = 2, .int = .i64 } }, &.{c.Meaning.int64});
+    const div_e = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .intdiv, .left = &ref0, .right = &neg1, .result_type = .i64, .depth = 2, .int = .i64 } }, &.{c.Meaning.int64});
+    const mod_out = try evaluateBound(a, mod_e, c.Meaning.int64, &reads, &.{c.Meaning.int64}, i_tile);
     try testing.expectEqual(@as(i64, 0), mod_out.data.int[0]);
     try testing.expectEqual(@as(i64, 0), mod_out.data.int[1]);
-    try testing.expectError(error.IntegerOverflowDiv, evaluateExpr(a, div_e, c.Meaning.int64, &reads, &.{c.Meaning.int64}, i_tile));
+    try testing.expectError(error.IntegerOverflowDiv, evaluateBound(a, div_e, c.Meaning.int64, &reads, &.{c.Meaning.int64}, i_tile));
 
     // i128: minInt(i128) % -1 == 0, minInt(i128) // -1 -> IntegerOverflowDiv.
     var w_vals = [_]i128{ std.math.minInt(i128), 9 };
     const w_tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .wide = &w_vals } }} };
     var wref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .dec, .int_type = .i128 } };
-    const wmod: ast.Expr = .{ .binop = .{ .op = .mod, .left = &wref, .right = &neg1, .result_type = .dec, .depth = 2, .int = .i128 } };
-    const wdiv: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &wref, .right = &neg1, .result_type = .dec, .depth = 2, .int = .i128 } };
-    const wmod_out = (try evaluateExpr(a, wmod, c.Meaning.int128, &reads, &.{c.Meaning.int128}, w_tile)).?;
+    const wmod = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .mod, .left = &wref, .right = &neg1, .result_type = .dec, .depth = 2, .int = .i128 } }, &.{c.Meaning.int128});
+    const wdiv = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .intdiv, .left = &wref, .right = &neg1, .result_type = .dec, .depth = 2, .int = .i128 } }, &.{c.Meaning.int128});
+    const wmod_out = try evaluateBound(a, wmod, c.Meaning.int128, &reads, &.{c.Meaning.int128}, w_tile);
     try testing.expectEqual(@as(i128, 0), wmod_out.data.wide[0]);
-    try testing.expectError(error.IntegerOverflowDiv, evaluateExpr(a, wdiv, c.Meaning.int128, &reads, &.{c.Meaning.int128}, w_tile));
+    try testing.expectError(error.IntegerOverflowDiv, evaluateBound(a, wdiv, c.Meaning.int128, &reads, &.{c.Meaning.int128}, w_tile));
 
     // f64: neg(-0.0) has positive zero bits; 1.0 / 0.0 == +inf; 1.0 // 0.0 -> DivisionByZero; 1.0 % 0.0 -> -nan.
     var d_vals = [_]f64{ -0.0, 1.0 };
     const d_tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .double = &d_vals } }} };
     var dref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
     var lit0: ast.Expr = .{ .literal = .{ .f64 = 0.0 } };
-    const neg_e: ast.Expr = .{ .binop = .{ .op = .neg, .left = &lit0, .right = &dref, .result_type = .f64, .depth = 2 } };
-    const neg_out = (try evaluateExpr(a, neg_e, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile)).?;
+    const neg_e = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .neg, .left = &lit0, .right = &dref, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const neg_out = try evaluateBound(a, neg_e, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile);
     try testing.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(neg_out.data.double[0])));
     try testing.expectEqual(@as(f64, -1.0), neg_out.data.double[1]);
 
-    const fdiv0: ast.Expr = .{ .binop = .{ .op = .div, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } };
-    const fdiv_out = (try evaluateExpr(a, fdiv0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile)).?;
+    const fdiv0 = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .div, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const fdiv_out = try evaluateBound(a, fdiv0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile);
     try testing.expect(std.math.isPositiveInf(fdiv_out.data.double[1]));
 
-    const fintdiv0: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } };
-    try testing.expectError(error.DivisionByZero, evaluateExpr(a, fintdiv0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile));
+    const fintdiv0 = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .intdiv, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    try testing.expectError(error.DivisionByZero, evaluateBound(a, fintdiv0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile));
 
-    const fmod0: ast.Expr = .{ .binop = .{ .op = .mod, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } };
-    const fmod_out = (try evaluateExpr(a, fmod0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile)).?;
+    const fmod0 = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .mod, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const fmod_out = try evaluateBound(a, fmod0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile);
     try testing.expect(std.math.isNan(fmod_out.data.double[1]));
     try testing.expect(std.math.signbit(fmod_out.data.double[1]));
 
-    // Tile-native column-vs-column comparison `d1 < d2` (TPC-H DATE shape) across 66 rows + NULLs.
+    // Tile-native column-vs-column comparison `d1 < d2` (TPC-H DATE shape) across 66 rows.
     var d1: [66]i64 = undefined;
     var d2: [66]i64 = undefined;
     for (0..66) |i| {
@@ -1769,30 +1395,16 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     }
     var ref_d1: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .temporal = .date } };
     var ref_d2: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64, .temporal = .date } };
-    const date_cmp: filter_ast.Filter = .{ .expr = .{ .op = .Lt, .left = &ref_d1, .right = &ref_d2 } };
+    const date_cmp = try bound_expr.bindFilter(a, .{ .expr = .{ .op = .Lt, .left = &ref_d1, .right = &ref_d2 } }, &.{ .date, .date });
     const dtile: c.Tile = .{ .len = 66, .columns = &.{ .{ .data = .{ .int = &d1 } }, .{ .data = .{ .int = &d2 } } } };
-    const date_out = (try eval_tile.evaluateFilter(a, date_cmp, &.{ 0, 1 }, &.{ .date, .date }, dtile)).?;
+    const date_out = try eval_tile.evaluateFilter(a, date_cmp, &.{ 0, 1 }, &.{ .date, .date }, dtile);
     for (0..66) |i| try testing.expectEqual(i % 3 == 0, date_out.data.boolean[i]);
 }
 
-test "eval_arith: BoundPred evaluates operands before returning UNKNOWN on NULL comparison or LIKE" {
+test "eval_arith: BoundFilter evaluates operands before returning UNKNOWN on NULL comparison" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-
-    const dummy_bridge: Bridge = .{
-        .ctx = undefined,
-        .eval_legacy = struct {
-            fn f(_: *const anyopaque, _: std.mem.Allocator, _: ast.Expr, _: c.Meaning, _: c.Tile, _: []const u64) anyerror!c.Column {
-                unreachable;
-            }
-        }.f,
-        .eval_filter = struct {
-            fn f(_: *const anyopaque, _: std.mem.Allocator, _: filter_ast.Filter, _: c.Tile, _: []u64) anyerror!void {
-                unreachable;
-            }
-        }.f,
-    };
 
     const reads = [_]usize{0};
     const meanings = [_]c.Meaning{c.Meaning.uint64};
@@ -1813,21 +1425,22 @@ test "eval_arith: BoundPred evaluates operands before returning UNKNOWN on NULL 
         .depth = 2,
     } };
 
-    // Both operand orders of `always_unknown` must evaluate the arithmetic side and raise overflow.
-    const lhs_null: bound_expr.BoundPred = .{ .cmp = .{ .op = .Eq, .left = add_expr, .right = null_expr, .kind = .always_unknown } };
-    const rhs_null: bound_expr.BoundPred = .{ .cmp = .{ .op = .Eq, .left = null_expr, .right = add_expr, .kind = .always_unknown } };
-    try testing.expectError(error.IntegerOverflowAdd, evaluateBoundPred(a, lhs_null, &reads, &meanings, tile, dummy_bridge));
-    try testing.expectError(error.IntegerOverflowAdd, evaluateBoundPred(a, rhs_null, &reads, &meanings, tile, dummy_bridge));
+    // Both operand orders (and negated op) must evaluate the arithmetic side and raise overflow.
+    for ([_]bound_expr.BoundFilter{
+        .{ .expr = .{ .op = .Eq, .left = &add_expr, .right = &null_expr, .float32 = false } },
+        .{ .expr = .{ .op = .Eq, .left = &null_expr, .right = &add_expr, .float32 = false } },
+        .{ .expr = .{ .op = .NotEq, .left = &add_expr, .right = &null_expr, .float32 = false } },
+    }) |flt| {
+        try testing.expectError(error.IntegerOverflowAdd, eval_tile.evaluateFilter(a, flt, &reads, &meanings, tile));
+    }
 
-    // Non-overflowing operand still yields all false.
-    const sub_null: bound_expr.BoundPred = .{ .cmp = .{ .op = .Eq, .left = sub_expr, .right = null_expr, .kind = .always_unknown } };
-    const out = try evaluateBoundPred(a, sub_null, &reads, &meanings, tile, dummy_bridge);
-    try testing.expect(!out.data.boolean[0] and !out.data.boolean[1]);
-
-    // LIKE with NULL pattern evaluates its operand before returning all false.
-    const like_null: bound_expr.BoundPred = .{ .like = .{ .expr = add_expr, .kind = .general, .operand = "", .negate = false, .fold = false, .pattern_null = true } };
-    try testing.expectError(error.IntegerOverflowAdd, evaluateBoundPred(a, like_null, &reads, &meanings, tile, dummy_bridge));
-    const like_ok: bound_expr.BoundPred = .{ .like = .{ .expr = sub_expr, .kind = .general, .operand = "", .negate = false, .fold = false, .pattern_null = true } };
-    const like_out = try evaluateBoundPred(a, like_ok, &reads, &meanings, tile, dummy_bridge);
-    try testing.expect(!like_out.data.boolean[0] and !like_out.data.boolean[1]);
+    // Non-overflowing operand still yields all false in both orders and negated form.
+    for ([_]bound_expr.BoundFilter{
+        .{ .expr = .{ .op = .Eq, .left = &sub_expr, .right = &null_expr, .float32 = false } },
+        .{ .expr = .{ .op = .Eq, .left = &null_expr, .right = &sub_expr, .float32 = false } },
+        .{ .expr = .{ .op = .NotEq, .left = &sub_expr, .right = &null_expr, .float32 = false } },
+    }) |flt| {
+        const out = try eval_tile.evaluateFilter(a, flt, &reads, &meanings, tile);
+        try testing.expect(!out.data.boolean[0] and !out.data.boolean[1]);
+    }
 }

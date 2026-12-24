@@ -15,7 +15,6 @@ const c = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
 const ast = @import("../../core/expr/ast.zig");
 const calendar = @import("../../core/expr/calendar.zig");
-const expr_eval = @import("../../core/expr/eval.zig");
 const text_cast = @import("../../core/expr/text_cast.zig");
 const text_format = @import("../../core/expr/text_format.zig");
 const text_ops = @import("../../core/expr/text_ops.zig");
@@ -43,6 +42,8 @@ pub const OpId = union(enum) {
     cast_int,
     /// Shared CAST / TRY_CAST between DATE, TIMESTAMP, and INT96 instants.
     cast_temporal,
+    /// Exact widening between TIME units (`ms -> us`, `ms/us -> ns`).
+    widen_time,
     /// Shared `epoch_ms`/`epoch_us`/`epoch_ns` on DATE, TIMESTAMP, and INT96 instants.
     to_epoch,
     /// Shared unary `bytes -> bytes` string transforms (substring, left/right, case, trim, replace, pad, split_part, repeat).
@@ -54,7 +55,7 @@ pub const OpId = union(enum) {
         return switch (a) {
             .unary => |v| v == b.unary,
             .bin => |v| v == b.bin,
-            .dec_float_bin, .cast_int, .cast_temporal, .to_epoch, .text_fn => true,
+            .dec_float_bin, .cast_int, .cast_temporal, .widen_time, .to_epoch, .text_fn => true,
             .func => |v| v == b.func,
         };
     }
@@ -86,6 +87,7 @@ pub const CallExtra = union(enum) {
     cast_double: struct { lenient: bool },
     cast_dec: struct { dec: ast.Dec, lenient: bool },
     cast_temporal: struct { to_date: bool, lenient: bool },
+    time_unit: c.Meaning.TimeUnit,
     cast_text: struct { lenient: bool, bare_col: bool },
     epoch_unit: calendar.EpochUnit,
     date_part: ast.DatePart,
@@ -930,6 +932,12 @@ fn doublePureKernel(comptime op: ast.Op, comptime L: type, comptime R: type) fn 
     }.f;
 }
 
+fn floatRem(comptime T: type, x: T, y: T) T {
+    const r = @rem(x, y);
+    if (std.math.isNan(r) and !std.math.isNan(x) and !std.math.isNan(y)) return -std.math.nan(T);
+    return r;
+}
+
 fn doubleFallibleKernel(comptime op: ast.Op, comptime L: type, comptime R: type) fn (void, L, R) anyerror!f64 {
     return struct {
         fn f(_: void, a: L, b: R) anyerror!f64 {
@@ -937,7 +945,7 @@ fn doubleFallibleKernel(comptime op: ast.Op, comptime L: type, comptime R: type)
             const y = toF64(R, b);
             return switch (op) {
                 .intdiv => if (y == 0) error.DivisionByZero else x / y,
-                .mod => expr_eval.floatRem(f64, x, y),
+                .mod => floatRem(f64, x, y),
                 else => comptime unreachable,
             };
         }
@@ -1406,7 +1414,7 @@ fn decFloatKernel(comptime L: type, comptime R: type) fn (DecFloatCtx, L, R) any
                 .mul => a * b,
                 .div => a / b,
                 .intdiv => if (b == 0) error.DivisionByZero else a / b,
-                .mod => expr_eval.floatRem(f64, a, b),
+                .mod => floatRem(f64, a, b),
                 .concat, .neg => unreachable,
             };
         }
@@ -2080,6 +2088,55 @@ fn bindCastBool(a: Operand) ?BindResult(void) {
 
 fn castBoolKernel(_: void, v: bool) bool {
     return v;
+}
+
+fn bindWidenTimestampNs(a: Operand) ?BindResult(i128) {
+    const factor: i128 = switch (a.meaning) {
+        .date => 86_400_000_000_000,
+        .timestamp => |cl| if (cl.utc) return null else switch (cl.unit) {
+            .millis => std.time.ns_per_ms,
+            .micros => std.time.ns_per_us,
+            .nanos => 1,
+        },
+        else => return null,
+    };
+    return .{ .meaning = .int96, .ctx = factor };
+}
+
+fn widenTimestampNsKernel(factor: i128, v: i64) i128 {
+    return @as(i128, v) * factor;
+}
+
+fn bindWidenTimeRule(a: Operand, extra: CallExtra) ?BindResult(i64) {
+    const target = switch (extra) {
+        .time_unit => |u| u,
+        else => return null,
+    };
+    const cl = switch (a.meaning) {
+        .time => |t| t,
+        else => return null,
+    };
+    const factor: i64 = switch (cl.unit) {
+        .millis => switch (target) {
+            .millis => 1,
+            .micros => 1_000,
+            .nanos => 1_000_000,
+        },
+        .micros => switch (target) {
+            .millis => return null,
+            .micros => 1,
+            .nanos => 1_000,
+        },
+        .nanos => switch (target) {
+            .nanos => 1,
+            else => return null,
+        },
+    };
+    return .{ .meaning = .{ .time = .{ .unit = target, .utc = cl.utc } }, .ctx = factor };
+}
+
+fn widenTimeKernel(factor: i64, v: i64) i64 {
+    return v * factor;
 }
 
 const CastTextI64Ctx = struct {
@@ -2757,6 +2814,8 @@ pub const rules = blk: {
 
             rule(.temporal, .cast_temporal, bindCastTemporalI64, castTemporalI64Kernel, .{ .scalar_only = .division }, null),
             rule(.temporal, .cast_temporal, bindCastTemporalInt96, castTemporalInt96Kernel, .{ .scalar_only = .wide_128 }, null),
+            rule(.temporal, .{ .func = .widen_timestamp_ns }, bindWidenTimestampNs, widenTimestampNsKernel, .{ .scalar_only = .wide_128 }, null),
+            rule(.temporal, .widen_time, bindWidenTimeRule, widenTimeKernel, .{ .scalar_only = .no_vec_mul64 }, null),
 
             rule(.boolean, .{ .func = .cast_bool }, bindCastBool, castBoolKernel, .{ .scalar_only = .division }, null),
 
@@ -3130,6 +3189,10 @@ pub fn bindCastInt(a0: Operand, target: ast.IntType, lenient: bool) ?BoundRule {
 
 pub fn bindCastTemporal(a0: Operand, to_date: bool, lenient: bool) ?BoundRule {
     return bindRuleArity(.cast_temporal, 1, .{ a0, undefined, undefined }, .{ .cast_temporal = .{ .to_date = to_date, .lenient = lenient } });
+}
+
+pub fn bindWidenTime(a0: Operand, target: c.Meaning.TimeUnit) ?BoundRule {
+    return bindRuleArity(.widen_time, 1, .{ a0, undefined, undefined }, .{ .time_unit = target });
 }
 
 pub fn bindToEpoch(a0: Operand, unit: calendar.EpochUnit) ?BoundRule {
@@ -4090,6 +4153,7 @@ fn sampleMeanings(comptime T: type) []const c.Meaning {
             .{ .decimal = .{ .precision = 18, .scale = 2 } },
             .date,
             .{ .timestamp = .{ .unit = .micros, .utc = false } },
+            .{ .time = .{ .unit = .millis, .utc = false } },
         },
         i128 => &.{
             c.Meaning.int128,
@@ -4131,6 +4195,10 @@ fn sampleExtras(comptime Rule: type) []const CallExtra {
         .cast_temporal => &.{
             .{ .cast_temporal = .{ .to_date = true, .lenient = false } },
             .{ .cast_temporal = .{ .to_date = false, .lenient = true } },
+        },
+        .widen_time => &.{
+            .{ .time_unit = .micros },
+            .{ .time_unit = .nanos },
         },
         .to_epoch => &.{
             .{ .epoch_unit = .ms },

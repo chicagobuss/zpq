@@ -9,6 +9,7 @@ const ast = @import("../../core/expr/ast.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const eval_tile = @import("eval_tile.zig");
 const eval_arith = @import("eval_arith.zig");
+const bound_expr = @import("bound_expr.zig");
 
 const A = std.mem.Allocator;
 const t = std.testing;
@@ -225,7 +226,8 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
 
                 // 1. Verify all 8 filters on this tile shape.
                 for (filters, 0..) |flt, fi| {
-                    const out_col = (try eval_tile.evaluateFilter(ea, flt, &reads, &meanings, tile)).?;
+                    const bflt = try bound_expr.bindFilter(ea, flt, &meanings);
+                    const out_col = try eval_tile.evaluateFilter(ea, bflt, &reads, &meanings, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
@@ -233,11 +235,12 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
                     }
                 }
 
-                // 2. Verify all 8 arithmetic expressions + firstExprFailure on this tile shape.
+                // 2. Verify all 8 arithmetic expressions + firstBoundFailure on this tile shape.
                 for (exprs, 0..) |ec, ei| {
-                    const out_col = (try eval_arith.evaluateExpr(ea, ec.expr, ec.meaning, &reads, &meanings, tile)).?;
+                    const bexpr = try bound_expr.fromAstExpr(ea, ec.expr, &meanings);
+                    const out_col = try eval_arith.evaluateBound(ea, bexpr, ec.meaning, &reads, &meanings, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
-                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstExprFailure(ec.expr, &reads, &meanings, tile));
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstBoundFailure(bexpr, &reads, &meanings, tile, ea));
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
                         const want = scalarArithVal(ei, plain, row);
@@ -364,7 +367,8 @@ test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL bindin
                 _ = eval_arena.reset(.retain_capacity);
                 const ea = eval_arena.allocator();
                 for (filters, 0..) |flt, fi| {
-                    const out_col = (try eval_tile.evaluateFilter(ea, flt, &reads, &meanings, tile)).?;
+                    const bflt = try bound_expr.bindFilter(ea, flt, &meanings);
+                    const out_col = try eval_tile.evaluateFilter(ea, bflt, &reads, &meanings, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
@@ -498,9 +502,10 @@ test "eval_shapes: DECIMAL + - * agree across all 78 SHAPES tiles and 4 null/emp
                 const ea = eval_arena.allocator();
 
                 for (cases, 0..) |dc, ci| {
-                    const out_col = (try eval_arith.evaluateExpr(ea, dc.expr, dc.meaning, &reads, dc.read_m, tile)).?;
+                    const bexpr = try bound_expr.fromAstExpr(ea, dc.expr, dc.read_m);
+                    const out_col = try eval_arith.evaluateBound(ea, bexpr, dc.meaning, &reads, dc.read_m, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
-                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstExprFailure(dc.expr, &reads, dc.read_m, tile));
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstBoundFailure(bexpr, &reads, dc.read_m, tile, ea));
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
                         const x = rows.value(plain.columns[0], row);
@@ -573,9 +578,6 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\FROM t
     , .{});
     const proj = bound.relations[1].does.rows.project.?;
-    for (proj) |pid| {
-        try t.expect(programs.of(pid).does.value.isNative(programs.of(pid).read_meanings));
-    }
     const ev = programs.evaluator();
 
     var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);

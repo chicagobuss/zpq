@@ -1,7 +1,7 @@
 //! The expressions of one query. The binder and the chooser look inside them; a step only evaluates them, by id.
 //!
-//! What an operator means, and what type it gives, is decided by the expression code zpq already has. This file turns
-//! a tile into the batch that code reads, and its result back into a column.
+//! Expressions and conditions bind into typed `BoundExpr` / `BoundFilter` trees and evaluate directly over `c.Tile`s
+//! without converting tiles to legacy batches.
 
 const std = @import("std");
 const c = @import("../contract.zig");
@@ -11,14 +11,11 @@ const eval_arith = @import("eval_arith.zig");
 const bound_expr = @import("bound_expr.zig");
 const lp = @import("liteparser_c");
 const ast = @import("../../core/expr/ast.zig");
-const eval = @import("../../core/expr/eval.zig");
-const expressions = @import("../../core/expr/parser.zig");
 const Lower = @import("../../core/expr/sql_lower.zig").Lower;
 const filters = @import("../../core/filter/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
-const filter_eval = @import("../../core/filter/eval.zig");
-const Selection = @import("../../core/filter/selection.zig").SelectionVector;
 const resolver_mod = @import("../../core/resolver.zig");
+const rules_mod = @import("../../core/rules.zig");
 const types = @import("../../core/types.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const tree = @import("tree.zig");
@@ -68,9 +65,7 @@ pub const Program = struct {
         coerce: struct { input: c.ProgramId, from: c.Meaning, to: c.Meaning, beyond: Programs.Beyond = .fails },
         value: bound_expr.BoundExpr,
         /// True where the row passes. False and unknown are the same to a filter.
-        condition: filter_ast.Filter,
-        /// Condition with post-aggregate `UINT64` or `round(int, neg)` expression leaves bound natively.
-        bound_condition: bound_expr.BoundPred,
+        condition: bound_expr.BoundFilter,
     },
     /// Its result. The name is the expression as a person would write it.
     field: c.Field,
@@ -90,7 +85,7 @@ const Wants = c.ReadSlot.Wants;
 
 pub const Programs = struct {
     pub const Admit = @import("admit.zig").Admit;
-    pub const Rules = expressions.Rules;
+    pub const Rules = rules_mod.Rules;
     /// Which calls can be read from the total of a column.
     pub const sources = shifted.sources;
 
@@ -148,17 +143,12 @@ pub const Programs = struct {
         if (program.does == .column or program.does == .scalar or tile.len == 0) return null;
         const work = try withScalars(scratch.allocator, program, scalars, tile);
         if (program.does == .value) {
-            var bridge_state: LegacyBridge = .{
-                .reads = work.reads,
-                .read_meanings = work.meanings,
-            };
             return eval_arith.firstBoundFailure(
                 program.does.value,
                 work.reads,
                 work.meanings,
                 work.tile,
                 scratch.allocator,
-                bridge_state.bridge(),
             );
         }
         const words = eval_tile.wordCount(tile.len);
@@ -442,7 +432,7 @@ pub const Programs = struct {
                     .beyond = co.beyond,
                 } },
                 // Bound expressions and filters index `reads` locally (0..reads.len-1), so slot remapping leaves them intact.
-                .value, .condition, .bound_condition => prog.does,
+                .value, .condition => prog.does,
             },
             .field = field,
             .reads = reads,
@@ -672,7 +662,7 @@ pub const Programs = struct {
         const reads = try p.arena.dupe(usize, &.{ slot, slot + 1 });
         const meanings = try p.arena.dupe(c.Meaning, &.{ c.Meaning.int64, c.Meaning.int64 });
         const wants = try p.arena.dupe(Wants, &.{ .value, .value });
-        const children = try p.arena.dupe(filter_ast.Filter, &.{
+        const children = try p.arena.dupe(bound_expr.BoundFilter, &.{
             .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = 0 } },
             .{ .int64 = .{ .col_idx = 1, .op = .Eq, .value = 1 } },
         });
@@ -708,37 +698,19 @@ pub const Programs = struct {
         var lower: Lower = .{ .arena = p.arena, .lp_arena = p.parse };
         const sr = resolver_mod.SchemaResolver.initSlots(rw.fields, rw.reads);
         const pred_syn = try lower.predicate(rw.node, 0);
-        const has_post_agg = for (post_agg) |f| {
-            if (f) break true;
-        } else false;
-        const saved_diag: ?Diag = if (has_post_agg and p.diag != null) p.diag.?.* else null;
-        if (filters.bindSyntaxWith(p.arena, pred_syn, sr.resolver(), p.rules, p.diag)) |bound| {
-            const read_meanings = try p.meaningsFor(fields, reads);
-            return p.add(.{
-                .does = .{ .condition = bound },
-                .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
-                .reads = reads,
-                .read_meanings = read_meanings,
-                .wants = try p.wantsOf(node, reads),
-                .scalars = rw.scalars,
-                .scalar_meanings = rw.scalar_meanings,
-            });
-        } else |err| {
-            if (!has_post_agg or (err != error.Unsigned64Operand and err != error.TypeMismatch)) return p.named(rw.fields, err);
-            if (p.diag) |d| d.* = saved_diag.?;
-            const read_meanings = try p.meaningsFor(rw.fields, rw.reads);
-            const bound_pred = bound_expr.bindPredWith(p.arena, pred_syn, &sr, read_meanings, p.rules, p.diag, post_agg) catch |err2|
-                return p.named(rw.fields, err2);
-            return p.add(.{
-                .does = .{ .bound_condition = bound_pred },
-                .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
-                .reads = reads,
-                .read_meanings = read_meanings[0..reads.len],
-                .wants = try p.wantsOf(node, reads),
-                .scalars = rw.scalars,
-                .scalar_meanings = rw.scalar_meanings,
-            });
-        }
+        const read_meanings = try p.meaningsFor(fields, reads);
+        const all_meanings = try p.meaningsFor(rw.fields, rw.reads);
+        const bound_filter = bound_expr.bindPredicate(p.arena, pred_syn, &sr, all_meanings, p.rules, p.diag, post_agg) catch |err|
+            return p.named(rw.fields, err);
+        return p.add(.{
+            .does = .{ .condition = bound_filter },
+            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = .boolean },
+            .reads = reads,
+            .read_meanings = read_meanings,
+            .wants = try p.wantsOf(node, reads),
+            .scalars = rw.scalars,
+            .scalar_meanings = rw.scalar_meanings,
+        });
     }
 
     /// What `node` wants of each slot it reads.
@@ -932,8 +904,8 @@ pub const Programs = struct {
         return switch (program.does) {
             .column, .scalar => false,
             .value => |bound| bound != .literal,
-            .coerce, .bound_condition => true,
-            .condition => |filter| computes(filter, program.read_meanings),
+            .coerce => true,
+            .condition => |filter| computes(filter),
         };
     }
 
@@ -954,14 +926,14 @@ pub const Programs = struct {
         return false;
     }
 
-    fn computes(filter: filter_ast.Filter, meanings: []const c.Meaning) bool {
+    fn computes(filter: bound_expr.BoundFilter) bool {
         return switch (filter) {
             .and_filter, .or_filter => |all| for (all.children) |one| {
-                if (computes(one, meanings)) break true;
+                if (computes(one)) break true;
             } else false,
             .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => false,
-            // Two columns whose values are compared as they are. Others may have to be converted first.
-            .expr => |both| both.left.* != .col_ref or both.right.* != .col_ref or !eval_arith.canCompareExpr(both, meanings),
+            // Direct column-to-column comparisons never fault.
+            .expr => |both| both.left.* != .col or both.right.* != .col,
             else => true,
         };
     }
@@ -970,10 +942,6 @@ pub const Programs = struct {
         var all: Demands = .{};
         const prog = p.of(id);
         if (prog.scalars.len > 0) all.exact = false;
-        if (prog.does != .condition) {
-            all.exact = false;
-            return all;
-        }
         try collect(a, prog.does.condition, prog.reads, prog.read_meanings, prog.scalars, prog.scalar_meanings, &all);
         return all;
     }
@@ -995,7 +963,7 @@ pub const Programs = struct {
 
     fn collect(
         a: std.mem.Allocator,
-        filter: filter_ast.Filter,
+        filter: bound_expr.BoundFilter,
         reads: []const usize,
         meanings: []const c.Meaning,
         scalars: []const c.ScalarId,
@@ -1024,9 +992,9 @@ pub const Programs = struct {
             },
             .expr => |ec| {
                 all.exact = false;
-                if (scalars.len > 0 and ec.left.* == .col_ref and ec.right.* == .col_ref) {
-                    const li = ec.left.col_ref.col_idx;
-                    const ri = ec.right.col_ref.col_idx;
+                if (scalars.len > 0 and ec.left.* == .col and ec.right.* == .col) {
+                    const li = ec.left.col.local;
+                    const ri = ec.right.col.local;
                     const n = reads.len;
                     const pair: ?struct { real: usize, sc: usize, op: filter_ast.Operator } =
                         if (li < n and ri >= n)
@@ -1151,7 +1119,7 @@ pub const Programs = struct {
     /// Single leaf demand for a comparison or null check, without scalar cuts.
     fn leafDemand(
         a: std.mem.Allocator,
-        filter: filter_ast.Filter,
+        filter: bound_expr.BoundFilter,
         reads: []const usize,
         meanings: []const c.Meaning,
         exact: *bool,
@@ -1208,7 +1176,7 @@ pub const Programs = struct {
     /// Returns null (and clears `exact`) if any branch is unconstrained or if depth/leaf bounds are exceeded.
     fn collectDisjunction(
         a: std.mem.Allocator,
-        or_f: filter_ast.Composite,
+        or_f: bound_expr.BoundFilter.Composite,
         reads: []const usize,
         meanings: []const c.Meaning,
         depth: usize,
@@ -1254,7 +1222,7 @@ pub const Programs = struct {
 
     fn collectBranch(
         a: std.mem.Allocator,
-        node: filter_ast.Filter,
+        node: bound_expr.BoundFilter,
         reads: []const usize,
         meanings: []const c.Meaning,
         depth: usize,
@@ -1310,7 +1278,7 @@ pub const Programs = struct {
     /// Null if the alternatives cannot be expressed as a single column's `KeySet` + `keep_null`.
     fn oneOf(
         a: std.mem.Allocator,
-        any: filter_ast.Composite,
+        any: bound_expr.BoundFilter.Composite,
         reads: []const usize,
         meanings: []const c.Meaning,
     ) !?Demand {
@@ -1318,7 +1286,7 @@ pub const Programs = struct {
         // Separate optional `col IS NULL` branches from non-null comparison branches on one column.
         var keep_null = false;
         var null_col_idx: ?usize = null;
-        var first_non_null: ?filter_ast.Filter = null;
+        var first_non_null: ?bound_expr.BoundFilter = null;
         var non_null_count: usize = 0;
         for (any.children) |child| {
             if (child == .null_check and !child.null_check.is_not) {
@@ -1636,10 +1604,6 @@ fn evaluateImpl(
 
     if (program.does == .value) {
         const work = try withScalars(a, program, scalars, tile);
-        var bridge_state: LegacyBridge = .{
-            .reads = work.reads,
-            .read_meanings = work.meanings,
-        };
         return eval_arith.evaluateBound(
             a,
             program.does.value,
@@ -1647,23 +1611,6 @@ fn evaluateImpl(
             work.reads,
             work.meanings,
             work.tile,
-            bridge_state.bridge(),
-        );
-    }
-
-    if (program.does == .bound_condition) {
-        const work = try withScalars(a, program, scalars, tile);
-        var bridge_state: LegacyBridge = .{
-            .reads = work.reads,
-            .read_meanings = work.meanings,
-        };
-        return eval_arith.evaluateBoundPred(
-            a,
-            program.does.bound_condition,
-            work.reads,
-            work.meanings,
-            work.tile,
-            bridge_state.bridge(),
         );
     }
 
@@ -1690,63 +1637,14 @@ fn evaluateImpl(
     else
         .{ .tile = tile, .reads = program.reads, .meanings = program.read_meanings };
 
-    if (try eval_tile.evaluateFilter(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile)) |col| return col;
-
-    var effective_keep = tile.keep;
-    var active_filter: filter_ast.Filter = orig_filter;
-    var fallback_work: WorkInputs = eval_work;
-    switch (try eval_tile.narrowMixedAnd(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile)) {
-        .none => {
-            if (program.scalars.len > 0 and !spec.needs_scalars) {
-                fallback_work = try withScalars(a, program, scalars, tile);
-            }
-        },
-        .all_false => {
-            const rows = try a.alloc(bool, tile.len);
-            @memset(rows, false);
-            return .{ .data = .{ .boolean = rows } };
-        },
-        .narrowed => |narrow| {
-            effective_keep = narrow.mask;
-            // Specialization replaces children 1-for-1 without flattening, so trailing slices align to `orig_filter`.
-            const orig_children = orig_filter.and_filter.children;
-            const orig_rem = orig_children[orig_children.len - narrow.remaining.len ..];
-            active_filter = if (orig_rem.len == 1)
-                orig_rem[0]
-            else
-                .{ .and_filter = .{ .children = orig_rem } };
-            if (program.scalars.len > 0 and !spec.needs_scalars) {
-                fallback_work = try withScalars(a, program, scalars, tile);
-            }
-        },
-    }
-
-    const columns = try a.alloc(filter_eval.Batch.Column, fallback_work.reads.len);
-    const lookup = try a.alloc(?usize, fallback_work.reads.len);
-    for (fallback_work.reads, fallback_work.meanings, 0..) |slot, meaning, local| {
-        if (!filter_ast.reads(active_filter, local)) {
-            lookup[local] = null;
-            continue;
-        }
-        columns[local] = try batchColumn(a, fallback_work.tile.columns[slot], meaning, fallback_work.tile.len, effective_keep);
-        lookup[local] = local;
-    }
-    var kept = try Selection.init(a, fallback_work.tile.len);
-    if (effective_keep.len > 0) for (kept.mask, effective_keep) |*word, keep| {
-        word.* &= keep;
-    };
-    const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = fallback_work.tile.len, .sel = &kept };
-    var passes = try Selection.init(a, fallback_work.tile.len);
-    @memcpy(passes.mask, kept.mask);
-    try filter_eval.evaluate(active_filter, &batch, &passes, lookup, a);
-    return eval_tile.maskToBoolColumn(a, passes.mask, fallback_work.tile.len);
+    return eval_tile.evaluateFilter(a, spec.filter, eval_work.reads, eval_work.meanings, eval_work.tile);
 }
 
-const always_false_filter: filter_ast.Filter = .{ .or_filter = .{ .children = &.{}, .null_member = true } };
-const always_true_filter: filter_ast.Filter = .{ .and_filter = .{ .children = &.{}, .null_member = false } };
+const always_false_filter: bound_expr.BoundFilter = .{ .or_filter = .{ .children = &.{}, .null_member = true } };
+const always_true_filter: bound_expr.BoundFilter = .{ .and_filter = .{ .children = &.{}, .null_member = false } };
 
 const SpecializeResult = struct {
-    filter: filter_ast.Filter,
+    filter: bound_expr.BoundFilter,
     changed: bool = false,
     needs_scalars: bool = false,
 };
@@ -1762,7 +1660,7 @@ fn flipOp(op: filter_ast.Operator) filter_ast.Operator {
     };
 }
 
-fn filterReadsScalar(f: filter_ast.Filter, real_n: usize) bool {
+fn filterReadsScalar(f: bound_expr.BoundFilter, real_n: usize) bool {
     return switch (f) {
         .and_filter, .or_filter => |comp| blk: {
             if (comp.in_set) |set| if (set.col_idx >= real_n) break :blk true;
@@ -1775,16 +1673,14 @@ fn filterReadsScalar(f: filter_ast.Filter, real_n: usize) bool {
         .expr_like => |m| exprReadsScalar(m.expr.*, real_n),
         .expr_in => |e| exprReadsScalar(e.expr.*, real_n),
         .expr_null_check => |m| exprReadsScalar(m.expr.*, real_n),
-        .lookup => false,
         inline else => |leaf| leaf.col_idx >= real_n,
     };
 }
 
-fn exprReadsScalar(e: ast.Expr, real_n: usize) bool {
+fn exprReadsScalar(e: bound_expr.BoundExpr, real_n: usize) bool {
     return switch (e) {
         .literal => false,
-        .col_ref => |cr| cr.col_idx >= real_n,
-        .binop => |b| exprReadsScalar(b.left.*, real_n) or exprReadsScalar(b.right.*, real_n),
+        .col => |col| col.local >= real_n,
         .call => |call| for (call.args) |arg| {
             if (exprReadsScalar(arg.*, real_n)) break true;
         } else false,
@@ -1796,12 +1692,24 @@ fn exprReadsScalar(e: ast.Expr, real_n: usize) bool {
             if (cs.else_) |else_e| if (exprReadsScalar(else_e.*, real_n)) break :blk true;
             break :blk false;
         },
+        .coalesce => |co| for (co.args) |arg| {
+            if (exprReadsScalar(arg.*, real_n)) break true;
+        } else false,
+        .least_greatest => |lg| for (lg.args) |arg| {
+            if (exprReadsScalar(arg.*, real_n)) break true;
+        } else false,
+        .concat_ws => |cw| for (cw.args) |arg| {
+            if (exprReadsScalar(arg.*, real_n)) break true;
+        } else false,
+        .eval_and_null => |en| for (en.children) |arg| {
+            if (exprReadsScalar(arg.*, real_n)) break true;
+        } else false,
     };
 }
 
 fn specializeFilter(
     a: std.mem.Allocator,
-    filter: filter_ast.Filter,
+    filter: bound_expr.BoundFilter,
     real_n: usize,
     real_meanings: []const c.Meaning,
     scalar_ids: []const c.ScalarId,
@@ -1813,7 +1721,7 @@ fn specializeFilter(
             if (comp.in_set) |set| return .{ .filter = filter, .needs_scalars = set.col_idx >= real_n };
             var any_changed = false;
             var any_needs = false;
-            const out = try a.alloc(filter_ast.Filter, comp.children.len);
+            const out = try a.alloc(bound_expr.BoundFilter, comp.children.len);
             for (comp.children, out) |child, *dst| {
                 const sub = try specializeFilter(a, child, real_n, real_meanings, scalar_ids, scalar_meanings, scalars);
                 dst.* = sub.filter;
@@ -1823,16 +1731,16 @@ fn specializeFilter(
             if (!any_changed) return .{ .filter = filter, .changed = false, .needs_scalars = any_needs };
             var rebuilt = comp;
             rebuilt.children = out;
-            const wrapped: filter_ast.Filter = if (filter == .and_filter)
+            const wrapped: bound_expr.BoundFilter = if (filter == .and_filter)
                 .{ .and_filter = rebuilt }
             else
                 .{ .or_filter = rebuilt };
             return .{ .filter = wrapped, .changed = true, .needs_scalars = any_needs };
         },
         .expr => |ec| {
-            if (ec.left.* == .col_ref and ec.right.* == .col_ref) {
-                const li = ec.left.col_ref.col_idx;
-                const ri = ec.right.col_ref.col_idx;
+            if (ec.left.* == .col and ec.right.* == .col) {
+                const li = ec.left.col.local;
+                const ri = ec.right.col.local;
                 const pair: ?struct { real: usize, sc: usize, op: filter_ast.Operator } =
                     if (li < real_n and ri >= real_n)
                         .{ .real = li, .sc = ri - real_n, .op = ec.op }
@@ -1870,8 +1778,8 @@ fn specializeFilter(
             return .{ .filter = filter };
         },
         .expr_null_check => |m| {
-            if (m.expr.* == .col_ref and m.expr.col_ref.col_idx >= real_n) {
-                const sid = scalar_ids[m.expr.col_ref.col_idx - real_n];
+            if (m.expr.* == .col and m.expr.col.local >= real_n) {
+                const sid = scalar_ids[m.expr.col.local - real_n];
                 if (sid.index() >= scalars.len) return error.ScalarNotReady;
                 const val = scalars[sid.index()] orelse return error.ScalarNotReady;
                 const is_null = val == .null_;
@@ -1885,7 +1793,6 @@ fn specializeFilter(
         },
         .expr_like => |m| return .{ .filter = filter, .needs_scalars = exprReadsScalar(m.expr.*, real_n) },
         .expr_in => |e| return .{ .filter = filter, .needs_scalars = exprReadsScalar(e.expr.*, real_n) },
-        .lookup => return .{ .filter = filter },
         inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .like => |leaf| return .{
             .filter = filter,
             .needs_scalars = leaf.col_idx >= real_n,
@@ -1899,7 +1806,7 @@ fn scalarCompareLeaf(
     real_m: c.Meaning,
     val: c.ScalarValue,
     scalar_m: c.Meaning,
-) ?filter_ast.Filter {
+) ?bound_expr.BoundFilter {
     if (val == .null_ or real_m == .null_only or scalar_m == .null_only) return always_false_filter;
     return switch (real_m) {
         .boolean => if (scalar_m == .boolean and val == .boolean)
@@ -2010,70 +1917,6 @@ fn scalarColumn(a: std.mem.Allocator, val: c.ScalarValue, meaning: c.Meaning, le
         },
     }
 }
-
-/// Single adapter behind which opaque `.legacy` subtrees and unmigrated `CASE` conditions call `core/expr` / `core/filter`.
-const LegacyBridge = struct {
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-
-    fn bridge(self: *const LegacyBridge) eval_arith.Bridge {
-        return .{
-            .ctx = self,
-            .eval_legacy = evalLegacyExpr,
-            .eval_filter = evalLegacyFilter,
-        };
-    }
-
-    fn evalLegacyExpr(
-        ctx: *const anyopaque,
-        a: std.mem.Allocator,
-        expr: ast.Expr,
-        meaning: c.Meaning,
-        tile: c.Tile,
-        keep: []const u64,
-    ) anyerror!c.Column {
-        const self: *const LegacyBridge = @ptrCast(@alignCast(ctx));
-        const columns = try a.alloc(filter_eval.Batch.Column, self.reads.len);
-        const lookup = try a.alloc(?usize, self.reads.len);
-        for (self.reads, self.read_meanings, 0..) |slot, rm, local| {
-            columns[local] = try batchColumn(a, tile.columns[slot], rm, tile.len, keep);
-            lookup[local] = local;
-        }
-        var kept = try Selection.init(a, tile.len);
-        if (keep.len > 0) for (kept.mask, keep[0..kept.mask.len]) |*word, kw| {
-            word.* &= kw;
-        };
-        const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
-        return tileColumn(a, try eval.evalGroupKeyExpr(a, &batch, lookup, expr), meaning, tile.len);
-    }
-
-    fn evalLegacyFilter(
-        ctx: *const anyopaque,
-        a: std.mem.Allocator,
-        filter: filter_ast.Filter,
-        tile: c.Tile,
-        mask: []u64,
-    ) anyerror!void {
-        const self: *const LegacyBridge = @ptrCast(@alignCast(ctx));
-        const columns = try a.alloc(filter_eval.Batch.Column, self.reads.len);
-        const lookup = try a.alloc(?usize, self.reads.len);
-        for (self.reads, self.read_meanings, 0..) |slot, rm, local| {
-            if (!filter_ast.reads(filter, local)) {
-                lookup[local] = null;
-                continue;
-            }
-            columns[local] = try batchColumn(a, tile.columns[slot], rm, tile.len, mask);
-            lookup[local] = local;
-        }
-        var kept = try Selection.init(a, tile.len);
-        for (kept.mask, mask[0..kept.mask.len]) |*word, kw| word.* &= kw;
-        const batch: filter_eval.Batch = .{ .cols = columns, .num_rows = tile.len, .sel = &kept };
-        var passes = try Selection.init(a, tile.len);
-        @memcpy(passes.mask, kept.mask);
-        try filter_eval.evaluate(filter, &batch, &passes, lookup, a);
-        @memcpy(mask[0..passes.mask.len], passes.mask);
-    }
-};
 
 fn coerceColumn(
     a: std.mem.Allocator,
@@ -2227,191 +2070,5 @@ fn readIntOrWide(p: c.Plain, i: usize) ?i128 {
         .int => |v| v[i],
         .wide => |v| v[i],
         else => null,
-    };
-}
-
-/// A batch says which rows are present with one level per row, and has no dictionaries of its own here. A lane that
-/// `keep` leaves out can hold anything, a code beyond the dictionary too, so its value is no more read than a NULL's.
-fn batchColumn(
-    a: std.mem.Allocator,
-    column: c.Column,
-    meaning: c.Meaning,
-    n: usize,
-    keep: []const u64,
-) !filter_eval.Batch.Column {
-    const words = (n + 63) / 64;
-    const valid = if (column.valid.len > words) column.valid[0..words] else column.valid;
-    const keep_slice = if (keep.len > words) keep[0..words] else keep;
-    const readable = if (keep_slice.len == 0) valid else if (valid.len == 0) keep_slice else blk: {
-        const both = try a.alloc(u64, words);
-        for (both, keep_slice, valid) |*word, kept, v| word.* = kept & v;
-        break :blk both;
-    };
-    const levels: ?[]u32 = if (valid.len == 0) null else try a.alloc(u32, n);
-    if (levels) |all| for (all, 0..) |*level, i| {
-        level.* = @intFromBool(c.isSet(valid, i));
-    };
-    return switch (column.data) {
-        .dictionary => |dictionary| switch (dictionary.values) {
-            inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, try spread(a, values, dictionary.codes[0..n], readable), readable, levels),
-        },
-        // The reader left it out because no one but a filter it has settled reads it.
-        .omitted => error.ColumnNotRead,
-        inline else => |values, tag| try view(a, @field(c.Lane, @tagName(tag)), meaning, values[0..n], readable, levels),
-    };
-}
-
-fn view(
-    a: std.mem.Allocator,
-    comptime lane: c.Lane,
-    meaning: c.Meaning,
-    values: anytype,
-    readable: []const u64,
-    levels: ?[]const u32,
-) !filter_eval.Batch.Column {
-    const max_def: u32 = if (levels == null) 0 else 1;
-    const has_nulls = levels != null;
-    if (meaning == .null_only) {
-        const out = try a.alloc(i32, values.len);
-        @memset(out, 0);
-        const null_defs = try a.alloc(u32, values.len);
-        @memset(null_defs, 0);
-        return .{ .i32 = .{ .values = out, .def_levels = null_defs, .max_def = 1, .has_nulls = values.len > 0 } };
-    }
-    if (meaning == .decimal) {
-        if (lane == .wide) {
-            return .{ .i128 = .{ .values = values, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-        }
-        if (lane == .int) {
-            const out = try a.alloc(i128, values.len);
-            for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(readable, i)) v else 0;
-            return .{ .i128 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-        }
-        return error.UnsupportedType;
-    }
-    if ((meaning == .date or (meaning == .time and meaning.time.unit == .millis)) and lane == .int) {
-        const out = try a.alloc(i32, values.len);
-        for (out, values, 0..) |*dst, v, i| {
-            dst.* = if (c.isSet(readable, i)) std.math.cast(i32, v) orelse return error.Overflow else 0;
-        }
-        return .{ .i32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-    }
-    if (meaning == .int and meaning.int.bits <= 32 and lane == .int) {
-        const out = try a.alloc(i32, values.len);
-        for (out, values, 0..) |*dst, v, i| {
-            if (!c.isSet(readable, i)) {
-                dst.* = 0;
-            } else if (meaning.int.signed) {
-                dst.* = std.math.cast(i32, v) orelse return error.Overflow;
-            } else {
-                const u = std.math.cast(u32, v) orelse return error.Overflow;
-                dst.* = @bitCast(u);
-            }
-        }
-        return .{ .i32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-    }
-    if (meaning == .int and !meaning.int.signed and meaning.int.bits == 64 and lane == .wide) {
-        const out = try a.alloc(i64, values.len);
-        for (out, values, 0..) |*dst, v, i| {
-            if (!c.isSet(readable, i)) {
-                dst.* = 0;
-            } else {
-                const u = std.math.cast(u64, v) orelse return error.Overflow;
-                dst.* = @bitCast(u);
-            }
-        }
-        return .{ .i64 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-    }
-    if (meaning == .float and meaning.float == .f32 and lane == .double) {
-        const out = try a.alloc(f32, values.len);
-        for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(readable, i)) @floatCast(v) else 0;
-        return .{ .f32 = .{ .values = out, .def_levels = levels, .max_def = max_def, .has_nulls = has_nulls } };
-    }
-    const flat: filter_eval.ColumnT(@typeInfo(@TypeOf(values)).pointer.child) = .{
-        .values = values,
-        .def_levels = levels,
-        .max_def = max_def,
-        .has_nulls = has_nulls,
-    };
-    return switch (lane) {
-        .boolean => .{ .boolean = flat },
-        .int => .{ .i64 = flat },
-        .wide => .{ .i128 = flat },
-        .double => .{ .f64 = flat },
-        .bytes => .{ .string = flat },
-    };
-}
-
-fn spread(a: std.mem.Allocator, values: anytype, codes: []const u32, readable: []const u64) !@TypeOf(values) {
-    const T = @typeInfo(@TypeOf(values)).pointer.child;
-    const rows = try a.alloc(T, codes.len);
-    for (rows, codes, 0..) |*row, code, i| row.* = if (c.isSet(readable, i)) values[code] else switch (T) {
-        c.Text => "",
-        bool => false,
-        else => 0,
-    };
-    return rows;
-}
-
-fn tileColumn(a: std.mem.Allocator, column: filter_eval.Batch.Column, meaning: c.Meaning, n: usize) !c.Column {
-    return switch (column) {
-        inline .i32, .i64, .i128, .f32, .f64, .string, .boolean => |flat, tag| result: {
-            var valid: []u64 = &.{};
-            if (flat.def_levels) |levels| {
-                valid = try a.alloc(u64, (n + 63) / 64);
-                @memset(valid, 0);
-                for (levels, 0..) |level, i| if (level >= flat.max_def) {
-                    valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-                };
-            }
-            const values = if (flat.codes) |codes| try spread(a, flat.dict, codes, valid) else flat.values;
-            // Boolean expressions from `core/expr` (e.g. `x > 0`, `TRUE`) evaluate as i64 0/1 with def_levels.
-            if (meaning == .boolean and tag == .i64) {
-                const out = try a.alloc(bool, n);
-                for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) v != 0 else false;
-                break :result .{ .valid = valid, .data = .{ .boolean = out } };
-            }
-            // Unsigned 64-bit values live in `.wide` (`i128`); `core/expr` stores raw u64 bits in `.i64`.
-            if (meaning == .int and !meaning.int.signed and meaning.int.bits == 64 and tag == .i64) {
-                const out = try a.alloc(i128, n);
-                for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) @as(u64, @bitCast(v)) else 0;
-                break :result .{ .valid = valid, .data = .{ .wide = out } };
-            }
-            // Narrow DECIMAL (precision <= 18) lives in the `.int` lane; `core/expr` computes it in `.i128`.
-            if (meaning.lane() == .int and tag == .i128) {
-                const out = try a.alloc(i64, n);
-                for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i))
-                    std.math.cast(i64, v) orelse return error.DecimalOverflow
-                else
-                    0;
-                break :result .{ .valid = valid, .data = .{ .int = out } };
-            }
-            break :result .{ .valid = valid, .data = switch (tag) {
-                .i32 => blk: {
-                    const out = try a.alloc(i64, n);
-                    const unsigned = meaning == .int and !meaning.int.signed;
-                    for (out, values, 0..) |*dst, v, i| {
-                        if (!c.isSet(valid, i)) {
-                            dst.* = 0;
-                        } else if (unsigned) {
-                            dst.* = @as(u32, @bitCast(v));
-                        } else {
-                            dst.* = v;
-                        }
-                    }
-                    break :blk .{ .int = out };
-                },
-                .i64 => .{ .int = values },
-                .i128 => .{ .wide = values },
-                .f32 => blk: {
-                    const out = try a.alloc(f64, n);
-                    for (out, values, 0..) |*dst, v, i| dst.* = if (c.isSet(valid, i)) v else 0;
-                    break :blk .{ .double = out };
-                },
-                .f64 => .{ .double = values },
-                .string => .{ .bytes = values },
-                .boolean => .{ .boolean = values },
-            } };
-        },
     };
 }

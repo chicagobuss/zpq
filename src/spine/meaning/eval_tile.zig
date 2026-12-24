@@ -20,7 +20,9 @@ const shapes = @import("../shapes.zig");
 const core_cmp = @import("../../core/cmp.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const in_set = @import("../../core/filter/in_set.zig");
+const bound_expr = @import("bound_expr.zig");
 const eval_arith = @import("eval_arith.zig");
+const BoundFilter = bound_expr.BoundFilter;
 
 const stack_dict_max = 4096;
 const stack_dict_words = stack_dict_max / 64;
@@ -211,26 +213,9 @@ fn lookupCmp(lane: c.Lane, op: filter_ast.Operator) *const CmpRule {
 // Tile-native filter evaluation
 // ============================================================
 
-/// Whether `filter` can be evaluated entirely on `Tile`s without touching `Batch.Column`.
-pub fn canEvaluateFilter(filter: filter_ast.Filter, read_meanings: []const c.Meaning) bool {
-    return switch (filter) {
-        .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean, .null_check, .like => true,
-        .expr => |x| eval_arith.canCompareExpr(x, read_meanings),
-        .expr_null_check => |m| eval_arith.canEvaluateExpr(m.expr.*, read_meanings),
-        .expr_like => |m| eval_arith.canEvaluateExpr(m.expr.*, read_meanings),
-        .expr_in => |e| eval_arith.canEvaluateExpr(e.expr.*, read_meanings),
-        .and_filter, .or_filter => |comp| blk: {
-            if (comp.in_set != null) break :blk true;
-            for (comp.children) |child| if (!canEvaluateFilter(child, read_meanings)) break :blk false;
-            break :blk true;
-        },
-        .lookup => false,
-    };
-}
-
 /// If `filter` is an infallible, strictly null-rejecting subtree (no `.null_check`) reading only one local column,
 /// return that local column index; else null. Such subtrees evaluate once over a dictionary's plain `values`.
-fn singleValueCol(filter: filter_ast.Filter) ?usize {
+fn singleValueCol(filter: BoundFilter) ?usize {
     return switch (filter) {
         .int32 => |l| l.col_idx,
         .int64 => |l| l.col_idx,
@@ -252,73 +237,37 @@ fn singleValueCol(filter: filter_ast.Filter) ?usize {
             break :blk first;
         },
         // `null_check` can keep NULL rows (e.g. `x IS NULL OR x = 2`), and `.expr` may fault on unused dict entries.
-        .null_check, .lookup, .expr, .expr_like, .expr_in, .expr_null_check => null,
+        .null_check, .expr, .expr_like, .expr_in, .expr_null_check => null,
     };
 }
 
 /// Evaluate `filter` directly into `mask` (clearing bits of failing/NULL rows) without allocating a bool column.
-/// Returns `false` if `filter` contains nodes not yet handled on the tile-native path (leaving `mask` untouched).
 pub fn evalFilterMask(
     a: std.mem.Allocator,
-    filter: filter_ast.Filter,
+    filter: BoundFilter,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     mask: []u64,
-) anyerror!bool {
-    if (!canEvaluateFilter(filter, read_meanings)) return false;
-    if (tile.len == 0) return true;
+) anyerror!void {
+    if (tile.len == 0) return;
     try evalNode(a, filter, reads, read_meanings, tile, mask);
-    return true;
 }
 
 /// Evaluate `filter` directly over `tile` into a `c.Column` of `.boolean` (valid on every row; false on unkept rows).
-/// Returns null if `filter` contains nodes not yet handled on the tile-native path.
 pub fn evaluateFilter(
     a: std.mem.Allocator,
-    filter: filter_ast.Filter,
+    filter: BoundFilter,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
-) anyerror!?c.Column {
-    if (!canEvaluateFilter(filter, read_meanings)) return null;
+) anyerror!c.Column {
     if (tile.len == 0) return .{ .data = .{ .boolean = &.{} } };
     const words = wordCount(tile.len);
     const mask = try a.alloc(u64, words);
     initMask(mask, tile.keep, tile.len);
     try evalNode(a, filter, reads, read_meanings, tile, mask);
     return try maskToBoolColumn(a, mask, tile.len);
-}
-
-/// Result of running the leading tile-native conjuncts of a mixed `AND` before handing remaining children to legacy eval.
-pub const MixedAndResult = union(enum) {
-    none,
-    all_false,
-    narrowed: struct { mask: []u64, remaining: []const filter_ast.Filter },
-};
-
-/// For a top-level `AND` whose leading conjuncts are tile-native (e.g. `WHERE y = 2 AND UPPER(s) = 'A'`), run only that
-/// leading native prefix first to narrow the active set without spreading dictionaries. Never reorders a later native
-/// leaf ahead of an earlier computed (potentially faulting) child, preserving left-to-right fault semantics.
-pub fn narrowMixedAnd(
-    a: std.mem.Allocator,
-    filter: filter_ast.Filter,
-    reads: []const usize,
-    read_meanings: []const c.Meaning,
-    tile: c.Tile,
-) anyerror!MixedAndResult {
-    if (filter != .and_filter) return .none;
-    const comp = filter.and_filter;
-    if (comp.in_set != null or comp.null_member) return .none;
-    var prefix: usize = 0;
-    while (prefix < comp.children.len and canEvaluateFilter(comp.children[prefix], read_meanings)) : (prefix += 1) {}
-    if (prefix == 0 or prefix == comp.children.len) return .none;
-
-    const mask = try a.alloc(u64, wordCount(tile.len));
-    initMask(mask, tile.keep, tile.len);
-    try evalAndChildren(a, comp.children[0..prefix], reads, read_meanings, tile, mask);
-    if (!anySet(mask)) return .all_false;
-    return .{ .narrowed = .{ .mask = mask, .remaining = comp.children[prefix..] } };
 }
 
 pub fn wordCount(n: usize) usize {
@@ -499,7 +448,7 @@ const LeafPlan = union(enum) {
     always_false,
 };
 
-fn planCompareLeaf(filter: filter_ast.Filter, lane: c.Lane, meaning: c.Meaning) ?LeafPlan {
+fn planCompareLeaf(filter: BoundFilter, lane: c.Lane, meaning: c.Meaning) ?LeafPlan {
     if (meaning == .null_only) return .always_false;
     return switch (filter) {
         .int32 => |leaf| if (lane == .wide)
@@ -545,7 +494,7 @@ fn planCompareLeaf(filter: filter_ast.Filter, lane: c.Lane, meaning: c.Meaning) 
 /// returning true if handled (when `n_dict <= kept_rows`), or false to fall through to sparse per-row evaluation.
 fn tryEvalDictSubtree(
     a: std.mem.Allocator,
-    filter: filter_ast.Filter,
+    filter: BoundFilter,
     local: usize,
     col: c.Column,
     meaning: c.Meaning,
@@ -596,7 +545,7 @@ fn tryEvalDictSubtree(
 /// run together once over `dict.values` via `tryEvalDictSubtree`.
 fn evalAndChildren(
     a: std.mem.Allocator,
-    children: []const filter_ast.Filter,
+    children: []const BoundFilter,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
@@ -612,7 +561,7 @@ fn evalAndChildren(
                 var end = i + 2;
                 while (end < children.len and singleValueCol(children[end]) == local) end += 1;
                 if (!(i == 0 and end == children.len)) {
-                    const sub: filter_ast.Filter = .{ .and_filter = .{ .children = children[i..end] } };
+                    const sub: BoundFilter = .{ .and_filter = .{ .children = children[i..end] } };
                     if (try tryEvalDictSubtree(a, sub, local, tile.columns[reads[local]], read_meanings[local], mask, tile.len)) {
                         i = end;
                         continue;
@@ -627,7 +576,7 @@ fn evalAndChildren(
 
 fn evalNode(
     a: std.mem.Allocator,
-    filter: filter_ast.Filter,
+    filter: BoundFilter,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
@@ -716,7 +665,6 @@ fn evalNode(
         .expr_null_check => |m| try eval_arith.evalExprNullCheck(a, m, reads, read_meanings, tile, mask),
         .expr_like => |m| try eval_arith.evalExprLike(a, m, reads, read_meanings, tile, mask),
         .expr_in => |e| try eval_arith.evalExprIn(a, e, reads, read_meanings, tile, mask),
-        else => return error.UnsupportedType,
     }
 }
 
@@ -959,7 +907,7 @@ test "eval_tile: every comparison rule matches its scalar oracle across plain, d
                 },
             };
             const dict_col: c.Column = .{ .valid = valid, .data = .{ .dictionary = .{ .values = plain_vals, .codes = codes } } };
-            const filter_node: filter_ast.Filter = switch (rule.lane) {
+            const filter_node: BoundFilter = switch (rule.lane) {
                 .boolean => .{ .boolean = .{ .col_idx = 0, .op = rule.op, .value = rhs.boolean } },
                 .int => .{ .int64 = .{ .col_idx = 0, .op = rule.op, .value = rhs.int } },
                 .wide => .{ .decimal = .{ .col_idx = 0, .op = rule.op, .value = rhs.wide } },
@@ -1035,46 +983,46 @@ test "eval_tile: unified single-column dictionary subtree (BETWEEN, OR, IS NULL 
     const meanings = [_]c.Meaning{ c.Meaning.int32, .text };
 
     // Single-code equality (`y = 2`) and inequality (`y != 2`) exercise `.only` and `.all_except` SIMD paths.
-    const eq2 = filter_ast.Filter{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 2 } };
-    const out_eq2 = (try evaluateFilter(a, eq2, &reads, &meanings, tile)).?;
-    const ne2 = filter_ast.Filter{ .int32 = .{ .col_idx = 0, .op = .NotEq, .value = 2 } };
-    const out_ne2 = (try evaluateFilter(a, ne2, &reads, &meanings, tile)).?;
+    const eq2 = BoundFilter{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 2 } };
+    const out_eq2 = try evaluateFilter(a, eq2, &reads, &meanings, tile);
+    const ne2 = BoundFilter{ .int32 = .{ .col_idx = 0, .op = .NotEq, .value = 2 } };
+    const out_ne2 = try evaluateFilter(a, ne2, &reads, &meanings, tile);
     for (0..n) |i| {
         try testing.expectEqual(i != 3 and dict_y[i % dict_y.len] == 2, out_eq2.data.boolean[i]);
         try testing.expectEqual(i != 3 and dict_y[i % dict_y.len] != 2, out_ne2.data.boolean[i]);
     }
 
     // Compound single-column subtree `(y >= 10 AND y <= 15) OR y = 99`: evaluated once over `dict_y`.
-    const nested_y = filter_ast.Filter{ .or_filter = .{ .children = &.{
+    const nested_y = BoundFilter{ .or_filter = .{ .children = &.{
         .{ .and_filter = .{ .children = &.{
             .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 10 } },
             .{ .int32 = .{ .col_idx = 0, .op = .LtEq, .value = 15 } },
         } } },
         .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 99 } },
     } } };
-    const out_nested = (try evaluateFilter(a, nested_y, &reads, &meanings, tile)).?;
+    const out_nested = try evaluateFilter(a, nested_y, &reads, &meanings, tile);
     for (0..n) |i| {
         const y = dict_y[i % dict_y.len];
         try testing.expectEqual(i != 3 and ((y >= 10 and y <= 15) or y == 99), out_nested.data.boolean[i]);
     }
 
     // `y IS NULL OR y = 2` MUST keep NULL row 3 (not null-rejecting, so singleValueCol returns null).
-    const null_or_eq = filter_ast.Filter{ .or_filter = .{ .children = &.{
+    const null_or_eq = BoundFilter{ .or_filter = .{ .children = &.{
         .{ .null_check = .{ .col_idx = 0, .is_not = false } },
         .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 2 } },
     } } };
-    const out_null_or = (try evaluateFilter(a, null_or_eq, &reads, &meanings, tile)).?;
+    const out_null_or = try evaluateFilter(a, null_or_eq, &reads, &meanings, tile);
     for (0..n) |i| {
         try testing.expectEqual(i == 3 or dict_y[i % dict_y.len] == 2, out_null_or.data.boolean[i]);
     }
 
     // Multi-column BETWEEN + LIKE (`y >= 10 AND y <= 20 AND s LIKE 'alpha%'`).
-    const between_and = filter_ast.Filter{ .and_filter = .{ .children = &.{
+    const between_and = BoundFilter{ .and_filter = .{ .children = &.{
         .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 10 } },
         .{ .int32 = .{ .col_idx = 0, .op = .LtEq, .value = 20 } },
         .{ .like = .{ .col_idx = 1, .kind = .prefix, .operand = "alpha", .negate = false } },
     } } };
-    const out = (try evaluateFilter(a, between_and, &reads, &meanings, tile)).?;
+    const out = try evaluateFilter(a, between_and, &reads, &meanings, tile);
     for (0..n) |i| {
         const y_ok = i != 3 and dict_y[i % dict_y.len] >= 10 and dict_y[i % dict_y.len] <= 20;
         const s_ok = std.mem.startsWith(u8, dict_s[i % dict_s.len], "alpha");
@@ -1082,8 +1030,8 @@ test "eval_tile: unified single-column dictionary subtree (BETWEEN, OR, IS NULL 
     }
 
     // ILIKE (case-folded general pattern) on dictionary column.
-    const ilike = filter_ast.Filter{ .like = .{ .col_idx = 1, .kind = .general, .operand = "alpha%", .negate = false, .fold = true } };
-    const out_ilike = (try evaluateFilter(a, ilike, &reads, &meanings, tile)).?;
+    const ilike = BoundFilter{ .like = .{ .col_idx = 1, .kind = .general, .operand = "alpha%", .negate = false, .fold = true } };
+    const out_ilike = try evaluateFilter(a, ilike, &reads, &meanings, tile);
     for (0..n) |i| {
         try testing.expectEqual(std.ascii.startsWithIgnoreCase(dict_s[i % dict_s.len], "alpha"), out_ilike.data.boolean[i]);
     }
@@ -1091,8 +1039,8 @@ test "eval_tile: unified single-column dictionary subtree (BETWEEN, OR, IS NULL 
     // IN set on dictionary column.
     const set = try a.create(in_set.InSet);
     set.* = .{ .col_idx = 0, .negated = false, .probe = .{ .i32 = try in_set.NumSet(i32).init(a, &.{ 2, 20 }) } };
-    const in_f = filter_ast.Filter{ .or_filter = .{ .children = &.{}, .in_set = set } };
-    const out_in = (try evaluateFilter(a, in_f, &reads, &meanings, tile)).?;
+    const in_f = BoundFilter{ .or_filter = .{ .children = &.{}, .in_set = set } };
+    const out_in = try evaluateFilter(a, in_f, &reads, &meanings, tile);
     for (0..n) |i| {
         const expected = i != 3 and (dict_y[i % dict_y.len] == 2 or dict_y[i % dict_y.len] == 20);
         try testing.expectEqual(expected, out_in.data.boolean[i]);
@@ -1130,25 +1078,25 @@ test "eval_tile: independent SQL boundary truth tables (NaN, +-0, signed limits,
     };
     const dmean = [_]c.Meaning{c.Meaning.float64};
     {
-        const eq_nan = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Eq, .value = nan } }, &reads, &dmean, dtile)).?;
+        const eq_nan = try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Eq, .value = nan } }, &reads, &dmean, dtile);
         try testing.expect(!eq_nan.data.boolean[0]);
         try testing.expect(!eq_nan.data.boolean[3]);
         try testing.expect(eq_nan.data.boolean[4]);
         try testing.expect(eq_nan.data.boolean[63]);
         try testing.expect(!eq_nan.data.boolean[65]);
 
-        const gt_inf = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Gt, .value = inf } }, &reads, &dmean, dtile)).?;
+        const gt_inf = try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Gt, .value = inf } }, &reads, &dmean, dtile);
         try testing.expect(!gt_inf.data.boolean[3]); // +inf > +inf is false
         try testing.expect(gt_inf.data.boolean[4]); // NaN > +inf is true
         try testing.expect(gt_inf.data.boolean[63]);
         try testing.expect(!gt_inf.data.boolean[65]);
 
-        const eq_zero = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Eq, .value = 0.0 } }, &reads, &dmean, dtile)).?;
+        const eq_zero = try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Eq, .value = 0.0 } }, &reads, &dmean, dtile);
         try testing.expect(eq_zero.data.boolean[1]); // -0.0 == 0.0
         try testing.expect(eq_zero.data.boolean[2]); // +0.0 == 0.0
         try testing.expect(eq_zero.data.boolean[64]); // -0.0 == 0.0 in tail word
 
-        const lt_zero = (try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Lt, .value = 0.0 } }, &reads, &dmean, dtile)).?;
+        const lt_zero = try evaluateFilter(a, .{ .double = .{ .col_idx = 0, .op = .Lt, .value = 0.0 } }, &reads, &dmean, dtile);
         try testing.expect(lt_zero.data.boolean[0]); // -inf < 0.0
         try testing.expect(!lt_zero.data.boolean[1]); // -0.0 < 0.0 is false
         try testing.expect(!lt_zero.data.boolean[4]); // NaN < 0.0 is false
@@ -1163,17 +1111,17 @@ test "eval_tile: independent SQL boundary truth tables (NaN, +-0, signed limits,
     const itile: c.Tile = .{ .len = n, .keep = &dirty_keep, .columns = &.{.{ .valid = &dirty_valid, .data = .{ .int = &ivals } }} };
     const imean = [_]c.Meaning{c.Meaning.int64};
     {
-        const eq_min = (try evaluateFilter(a, .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = std.math.minInt(i64) } }, &reads, &imean, itile)).?;
+        const eq_min = try evaluateFilter(a, .{ .int64 = .{ .col_idx = 0, .op = .Eq, .value = std.math.minInt(i64) } }, &reads, &imean, itile);
         try testing.expect(eq_min.data.boolean[0]);
         try testing.expect(!eq_min.data.boolean[1]);
         try testing.expect(!eq_min.data.boolean[2]);
         try testing.expect(eq_min.data.boolean[65]);
 
-        const lt_umax = (try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .Lt, .value = std.math.maxInt(u64) } }, &reads, &imean, itile)).?;
+        const lt_umax = try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .Lt, .value = std.math.maxInt(u64) } }, &reads, &imean, itile);
         try testing.expect(lt_umax.data.boolean[0]);
         try testing.expect(lt_umax.data.boolean[2]);
         try testing.expect(lt_umax.data.boolean[65]);
-        const gt_umax = (try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .GtEq, .value = std.math.maxInt(u64) } }, &reads, &imean, itile)).?;
+        const gt_umax = try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .GtEq, .value = std.math.maxInt(u64) } }, &reads, &imean, itile);
         try testing.expect(!gt_umax.data.boolean[0]);
         try testing.expect(!gt_umax.data.boolean[2]);
     }
@@ -1182,7 +1130,7 @@ test "eval_tile: independent SQL boundary truth tables (NaN, +-0, signed limits,
     var wvals = [_]i128{ 0, @as(i128, std.math.maxInt(i64)) + 1, std.math.maxInt(u64) };
     const wtile: c.Tile = .{ .len = 3, .columns = &.{.{ .data = .{ .wide = &wvals } }} };
     const wmean = [_]c.Meaning{c.Meaning.uint64};
-    const gt_i64max = (try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .Gt, .value = @as(u64, std.math.maxInt(i64)) } }, &reads, &wmean, wtile)).?;
+    const gt_i64max = try evaluateFilter(a, .{ .uint64 = .{ .col_idx = 0, .op = .Gt, .value = @as(u64, std.math.maxInt(i64)) } }, &reads, &wmean, wtile);
     try testing.expect(!gt_i64max.data.boolean[0]);
     try testing.expect(gt_i64max.data.boolean[1]);
     try testing.expect(gt_i64max.data.boolean[2]);

@@ -1,6 +1,7 @@
 //! Owned, schema-independent syntax shared by native frontends and versioned worker requests.
 const std = @import("std");
 const ast = @import("ast.zig");
+const digitsEnd = @import("number_text.zig").digitsEnd;
 const filter = @import("../filter/ast.zig");
 const agg = @import("agg.zig");
 
@@ -239,6 +240,132 @@ pub const Query = struct {
     hidden: []const Column = &.{},
     row_keys: []const RowKey = &.{},
 };
+
+/// Parse a numeric token into an `ast.Expr` literal (i64, i128, exact DECIMAL, or DOUBLE).
+pub fn bindNumber(text: []const u8, floating: bool) error{BadNumber}!ast.Expr {
+    if (!floating) {
+        if (std.fmt.parseInt(i64, text, 10)) |v| return .{ .literal = .{ .i64 = v } } else |err| switch (err) {
+            error.Overflow => {
+                const v = std.fmt.parseInt(i128, text, 10) catch return error.BadNumber;
+                return .{ .literal = .{ .i128 = v } };
+            },
+            else => return error.BadNumber,
+        }
+    }
+    if (!isFloatToken(text)) return error.BadNumber;
+    const value = std.fmt.parseFloat(f64, text) catch return error.BadNumber;
+    // An exponent makes a DOUBLE, as DuckDB has it; without one the digits are an exact DECIMAL.
+    if (std.mem.indexOfAny(u8, text, "eE") == null) if (try decimalLiteral(text, value)) |d| return .{ .literal = .{ .dec = d } };
+    return .{ .literal = .{ .f64 = value } };
+}
+
+pub fn isFloatToken(t: []const u8) bool {
+    var i = digitsEnd(t, 0);
+    var mantissa = i;
+    var float = false;
+    if (i < t.len and t[i] == '.') {
+        float = true;
+        const after = digitsEnd(t, i + 1);
+        mantissa += after - (i + 1);
+        i = after;
+    }
+    if (mantissa == 0) return false;
+    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+        float = true;
+        i += 1;
+        if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+        const first = i;
+        i = digitsEnd(t, i);
+        if (i == first) return false;
+    }
+    return float and i == t.len;
+}
+
+fn decimalLiteral(text: []const u8, f: f64) error{BadNumber}!?ast.DecLit {
+    var unscaled: i128 = 0;
+    var digits: u8 = 0;
+    var scale: u8 = 0;
+    var after_point = false;
+    for (text) |c| {
+        if (c == '.') {
+            after_point = true;
+            continue;
+        }
+        if (c == '_') continue;
+        if (c < '0' or c > '9') return error.BadNumber;
+        if (digits == ast.Dec.max_precision) return null;
+        unscaled = unscaled * 10 + (c - '0');
+        digits += 1;
+        if (after_point) scale += 1;
+    }
+    return .{ .unscaled = unscaled, .spec = .{ .precision = @max(digits, 1), .scale = scale }, .f = f };
+}
+
+pub fn isTryCast(name: []const u8) bool {
+    return name.len > 9 and std.ascii.eqlIgnoreCase(name[0..9], "try_cast$");
+}
+
+pub fn resolveFunc(name: []const u8) ?ast.Func {
+    if (std.ascii.eqlIgnoreCase(name, "coalesce")) return .coalesce;
+    if (std.ascii.eqlIgnoreCase(name, "strlen")) return .strlen;
+    if (std.ascii.eqlIgnoreCase(name, "decode")) return .decode;
+    if (std.ascii.eqlIgnoreCase(name, "make_date")) return .make_date;
+    if (std.ascii.eqlIgnoreCase(name, "epoch_ms")) return .epoch_ms;
+    if (std.ascii.eqlIgnoreCase(name, "epoch")) return .epoch;
+    if (std.ascii.eqlIgnoreCase(name, "epoch_us")) return .to_epoch_us;
+    if (std.ascii.eqlIgnoreCase(name, "epoch_ns")) return .to_epoch_ns;
+    if (std.ascii.eqlIgnoreCase(name, "date_trunc")) return .date_trunc;
+    if (std.ascii.eqlIgnoreCase(name, "date_part") or std.ascii.eqlIgnoreCase(name, "datepart")) return .date_part;
+    if (std.ascii.eqlIgnoreCase(name, "regexp_replace")) return .regexp_replace;
+    if (std.ascii.eqlIgnoreCase(name, "abs")) return .abs;
+    if (std.ascii.eqlIgnoreCase(name, "length")) return .length;
+    if (std.ascii.eqlIgnoreCase(name, "substring") or std.ascii.eqlIgnoreCase(name, "substr")) return .substring;
+    if (std.ascii.eqlIgnoreCase(name, "left")) return .left;
+    if (std.ascii.eqlIgnoreCase(name, "right")) return .right;
+    if (std.ascii.eqlIgnoreCase(name, "upper") or std.ascii.eqlIgnoreCase(name, "ucase")) return .upper;
+    if (std.ascii.eqlIgnoreCase(name, "lower") or std.ascii.eqlIgnoreCase(name, "lcase")) return .lower;
+    if (std.ascii.eqlIgnoreCase(name, "trim")) return .trim;
+    if (std.ascii.eqlIgnoreCase(name, "ltrim")) return .ltrim;
+    if (std.ascii.eqlIgnoreCase(name, "rtrim")) return .rtrim;
+    if (std.ascii.eqlIgnoreCase(name, "replace")) return .replace;
+    if (std.ascii.eqlIgnoreCase(name, "lpad")) return .lpad;
+    if (std.ascii.eqlIgnoreCase(name, "rpad")) return .rpad;
+    if (std.ascii.eqlIgnoreCase(name, "split_part")) return .split_part;
+    if (std.ascii.eqlIgnoreCase(name, "strftime")) return .strftime;
+    if (std.ascii.eqlIgnoreCase(name, "date_diff") or std.ascii.eqlIgnoreCase(name, "datediff")) return .date_diff;
+    if (std.ascii.eqlIgnoreCase(name, "regexp_extract")) return .regexp_extract;
+    if (std.ascii.eqlIgnoreCase(name, "floor")) return .floor;
+    if (std.ascii.eqlIgnoreCase(name, "ceil") or std.ascii.eqlIgnoreCase(name, "ceiling")) return .ceil;
+    if (std.ascii.eqlIgnoreCase(name, "sqrt")) return .sqrt;
+    if (ast.StrTest.parse(name) != null) return .str_test;
+    if (std.ascii.eqlIgnoreCase(name, "regexp_matches")) return .regexp_matches;
+    if (std.ascii.eqlIgnoreCase(name, "dayname") or std.ascii.eqlIgnoreCase(name, "monthname")) return .date_name;
+    if (std.ascii.eqlIgnoreCase(name, "last_day")) return .last_day;
+    if (std.ascii.eqlIgnoreCase(name, "strpos") or std.ascii.eqlIgnoreCase(name, "instr")) return .strpos;
+    if (std.ascii.eqlIgnoreCase(name, "concat_ws")) return .concat_ws;
+    if (std.ascii.eqlIgnoreCase(name, "ascii")) return .ascii;
+    if (std.ascii.eqlIgnoreCase(name, "chr")) return .chr;
+    if (std.ascii.eqlIgnoreCase(name, "repeat")) return .repeat;
+    if (std.ascii.eqlIgnoreCase(name, "sign")) return .sign;
+    if (std.ascii.eqlIgnoreCase(name, "trunc")) return .trunc;
+    if (ast.MathFn.parse(name) != null) return .math;
+    if (std.ascii.eqlIgnoreCase(name, "round")) return .round;
+    if (std.ascii.eqlIgnoreCase(name, "least")) return .least;
+    if (std.ascii.eqlIgnoreCase(name, "greatest")) return .greatest;
+    // The names `CAST` and `TRY_CAST` lower to; `$` is no part of a name a query can write unquoted.
+    const cast_name = if (isTryCast(name)) name[4..] else name;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$tinyint")) return .cast_i8;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$smallint")) return .cast_i16;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$integer")) return .cast_i32;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$bigint")) return .cast_i64;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$double")) return .cast_double;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$decimal")) return .cast_dec;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$varchar")) return .cast_text;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$date")) return .cast_date;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$timestamp")) return .cast_timestamp;
+    if (std.ascii.eqlIgnoreCase(cast_name, "cast$boolean")) return .cast_bool;
+    return null;
+}
 
 test "a wire literal's text must be what its tag says" {
     const T = struct {

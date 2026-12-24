@@ -2642,7 +2642,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     // All 9 are now tile-native (including DECIMAL + DOUBLE and DECIMAL / BIGINT).
     for (0..9) |i| {
         const prog = p.of(proj[i]);
-        try t.expect(prog.does.value.isNative(prog.read_meanings));
+        try t.expect(prog.does == .value);
     }
 
     // Cross-lane check: DECIMAL(18,2) + BIGINT -> DECIMAL(22,2) in `.wide` while both inputs are `.int`.
@@ -2687,7 +2687,7 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_ov: Programs = .{ .arena = aa, .parse = parse };
     const b_ov = try bind.bind(aa, &p_ov, .{ .describe = opened2.describe }, "SELECT d38 + 1.0 AS a, hi + 0.0 AS b, bi + d38s38 AS c FROM t", .{});
     const ov_proj = b_ov.relations[1].does.rows.project.?;
-    for (0..3) |i| try t.expect(p_ov.of(ov_proj[i]).does.value.isNative(p_ov.of(ov_proj[i]).read_meanings));
+    try t.expectEqual(@as(usize, 3), ov_proj.len);
 
     const ten37: i128 = 10_000_000_000_000_000_000_000_000_000_000_000_000;
     const max38: i128 = ten37 * 10 - 1; // 10^38 - 1
@@ -2738,7 +2738,6 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_sub: Programs = .{ .arena = aa, .parse = parse };
     const b_sub = try bind.bind(aa, &p_sub, .{ .describe = opened1.describe }, "SELECT d9 - d9 AS n, d18 - bi AS l_minus_r, bi - d18 AS r_minus_l, d20 - bi AS wl, bi - d20 AS wr, 0 - d18 AS zero_minus, d20 - d20 AS ww FROM t", .{});
     const sub_proj = b_sub.relations[1].does.rows.project.?;
-    for (sub_proj) |id| try t.expect(p_sub.of(id).does.value.isNative(p_sub.of(id).read_meanings));
     const ev_sub = p_sub.evaluator();
     try t.expectEqual(@as(i64, 0), (try ev_sub.eval(sub_proj[0], tile, scratch)).data.int[0]);
     const lr = (try ev_sub.eval(sub_proj[1], tile, scratch)).data.wide[1];
@@ -2774,7 +2773,6 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_mul: Programs = .{ .arena = aa, .parse = parse };
     const b_mul = try bind.bind(aa, &p_mul, .{ .describe = opened1.describe }, "SELECT d9 * d9 AS narrow, d18 * bi AS cross_lane, d20 * bi AS wl, bi * d20 AS wr, d20 * d20 AS ww FROM t", .{});
     const mul_proj = b_mul.relations[1].does.rows.project.?;
-    for (mul_proj) |id| try t.expect(p_mul.of(id).does.value.isNative(p_mul.of(id).read_meanings));
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 18, .scale = 4 } }, p_mul.of(mul_proj[0]).field.meaning);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 37, .scale = 2 } }, p_mul.of(mul_proj[1]).field.meaning);
     try t.expectEqual(C.Lane.wide, p_mul.of(mul_proj[1]).field.meaning.lane());
@@ -2798,7 +2796,6 @@ test "spine types: DECIMAL + across all five lane shapes, cross-lane promotion, 
     var p_mul_ov: Programs = .{ .arena = aa, .parse = parse };
     const b_mul_ov = try bind.bind(aa, &p_mul_ov, .{ .describe = opened_mul.describe }, "SELECT d38 * 2.0 AS a, hi * 0.0 AS b FROM t", .{});
     const mul_ov_proj = b_mul_ov.relations[1].does.rows.project.?;
-    for (mul_ov_proj) |id| try t.expect(p_mul_ov.of(id).does.value.isNative(p_mul_ov.of(id).read_meanings));
     const ten38: i128 = ten37 * 10;
     const tile_mul_bad: C.Tile = .{
         .len = 4,
@@ -3468,8 +3465,6 @@ test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision
     , .{});
     const proj = b.relations[1].does.rows.project.?;
 
-    // All 12 projections (including UINT64 -> DECIMAL(38, 0) CAST inside CASE/COALESCE) are 100% native.
-    for (0..12) |i| try t.expect(p.of(proj[i]).does.value.isNative(p.of(proj[i]).read_meanings));
     try t.expect(p.of(proj[8]).does.value == .case_);
     try t.expect(p.of(proj[9]).does.value == .coalesce);
 
@@ -3630,8 +3625,7 @@ test "spine types: BoundExpr CASE, COALESCE, LEAST/GREATEST, booleans, precision
     var p_cmp: Programs = .{ .arena = aa, .parse = parse };
     const b_cmp = try bind.bind(aa, &p_cmp, .{ .describe = opened.describe }, "SELECT x FROM t WHERE f4 = x AND (x + 1) IN (16777218, 10)", .{});
     const cmp_flt = b_cmp.relations[1].does.rows.filter.?;
-    const eval_tile_mod = @import("meaning/eval_tile.zig");
-    try t.expect(eval_tile_mod.canEvaluateFilter(p_cmp.of(cmp_flt).does.condition, p_cmp.of(cmp_flt).read_meanings));
+    try t.expect(p_cmp.of(cmp_flt).does == .condition);
     const tile_f32: C.Tile = .{
         .len = 2,
         // `b_cmp` scans only the 2 referenced columns in schema order: [x, f4].
@@ -3938,7 +3932,7 @@ test "spine types: LegacyBridge slices oversized dictionary codes to tile.len" {
     var p: Programs = .{ .arena = aa, .parse = parse };
     const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, "SELECT CASE WHEN s IS NOT NULL THEN strlen(s) ELSE 0 END AS z FROM t", .{});
     const pid = b.relations[1].does.rows.project.?[0];
-    try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+    try t.expect(p.of(pid).does == .value);
 
     const dict_vals = [_]C.Text{"a"};
     var codes: [129]u32 = @splat(0);
@@ -4115,7 +4109,7 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
         var p: Programs = .{ .arena = aa, .parse = parse };
         const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
         const pid = b.relations[1].does.rows.project.?[0];
-        try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+        try t.expect(p.of(pid).does == .value);
 
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
@@ -4180,7 +4174,6 @@ test "spine types: Step B numeric functions and DECIMAL / // % match legacy core
         var p: Programs = .{ .arena = aa, .parse = parse };
         const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, fc.sql, .{});
         const pid = b.relations[1].does.rows.project.?[0];
-        try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
         for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
@@ -5338,7 +5331,7 @@ test "spine types: Step C native CAST and TRY_CAST parity across all targets, UI
         var p: Programs = .{ .arena = aa, .parse = parse };
         const b = try bind.bind(aa, &p, .{ .describe = opened.describe }, sql, .{});
         const pid = b.relations[1].does.rows.project.?[0];
-        try t.expect(p.of(pid).does.value.isNative(p.of(pid).read_meanings));
+        try t.expect(p.of(pid).does == .value);
 
         const scan_cols = b.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, scan_cols.len);
@@ -6255,7 +6248,6 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
         const pid = bound.relations[1].does.rows.project.?[0];
         const prog = p.of(pid);
         try t.expect(prog.does == .value);
-        try t.expect(prog.does.value.isNative(prog.read_meanings));
 
         const src_cols = bound.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, src_cols.len);
@@ -6362,7 +6354,6 @@ test "spine types: native temporal functions, DATE +/- int, Column +/- INTERVAL,
             const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, ic.sql, .{});
             const pid = bound.relations[1].does.rows.project.?[0];
             const prog = p.of(pid);
-            try t.expect(prog.does.value.isNative(prog.read_meanings));
             try t.expect(prog.field.meaning.eql(ic.want_m));
 
             const src_cols = bound.relations[0].does.source.columns;
@@ -6608,7 +6599,6 @@ test "spine types: Step E native text & regex parity, dictionary memoization, re
         const pid = bound.relations[1].does.rows.project.?[0];
         const prog = p.of(pid);
         try t.expect(prog.does == .value);
-        try t.expect(prog.does.value.isNative(prog.read_meanings));
 
         const src_cols = bound.relations[0].does.source.columns;
         const tile_cols = try aa.alloc(C.Column, src_cols.len);
@@ -7620,5 +7610,390 @@ test "spine types: OR cuts prune row groups, preserve errors vs --scan-all, NULL
         const full = try runQuery.run(a, sql, true);
         defer a.free(full);
         try t.expectEqualStrings(full, fast);
+    }
+}
+
+test "spine types: Step F native BoundFilter, eval_and_null, mixed temporal/INT96/f16, and direct refusals" {
+    const t = std.testing;
+    const rows_mod = @import("work/rows.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(128 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const scratch: C.Lease = .{ .allocator = aa, .bytes = 1 << 20 };
+
+    const dec9_m: C.Meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } };
+    const dec18_m: C.Meaning = .{ .decimal = .{ .precision = 18, .scale = 4 } };
+    const ts_ms_m: C.Meaning = .{ .timestamp = .{ .unit = .millis, .utc = false } };
+    const ts_us_m: C.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } };
+    const time_ms_m: C.Meaning = .{ .time = .{ .unit = .millis, .utc = false } };
+    const time_us_m: C.Meaning = .{ .time = .{ .unit = .micros, .utc = false } };
+    const fields = [_]C.Field{
+        .{ .name = "i", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+        .{ .name = "blob", .meaning = .{ .binary = .{} }, .nullable = true },
+        .{ .name = "d", .meaning = .date, .nullable = true },
+        .{ .name = "ts_ms", .meaning = ts_ms_m, .nullable = true },
+        .{ .name = "ts_us", .meaning = ts_us_m, .nullable = true },
+        .{ .name = "t_ms", .meaning = time_ms_m, .nullable = true },
+        .{ .name = "t_us", .meaning = time_us_m, .nullable = true },
+        .{ .name = "i96", .meaning = .int96, .nullable = true },
+        .{ .name = "dec9", .meaning = dec9_m, .nullable = true },
+        .{ .name = "dec18", .meaning = dec18_m, .nullable = true },
+        .{ .name = "b1", .meaning = .boolean, .nullable = true },
+        .{ .name = "b2", .meaning = .boolean, .nullable = true },
+        .{ .name = "f32", .meaning = C.Meaning.float32, .nullable = true },
+        .{ .name = "f16", .meaning = C.Meaning.float16, .nullable = true },
+        .{ .name = "f64", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "u64", .meaning = C.Meaning.uint64, .nullable = true },
+    };
+    const Opened = struct {
+        fn describe(_: ?*anyopaque, alloc: std.mem.Allocator, _: []const u8) anyerror!C.Source {
+            return .{ .name = "t", .schema = try alloc.dupe(C.Field, &fields), .versions = &.{"1"}, .replayable = true };
+        }
+    };
+
+    // 4 rows: row 0 = alpha (i=2, 2024-01-02), row 1 = beta9 (i=0, 2023-06-01), row 2 = gamma (i=5, 2024-03-01), row 3 = NULLs.
+    var i_vals = [_]i64{ 2, 0, 5, 0 };
+    var s_dict = [_]C.Text{ "alpha", "beta9", "gamma" };
+    var s_codes = [_]u32{ 0, 1, 2, 0 };
+    var blob_vals = [_]C.Text{ "ok", "\xff\x80", "ok2", "" };
+    var d_vals = [_]i64{ 19724, 19509, 19783, 0 }; // 2024-01-02, 2023-06-01, 2024-03-01
+    var ts_ms_vals = [_]i64{ 1_000, 2_000, 3_000, 0 };
+    var ts_us_vals = [_]i64{ 5_000_000, 6_000_000, 7_000_000, 0 };
+    var t_ms_vals = [_]i64{ 12, 34, 56, 0 };
+    var t_us_vals = [_]i64{ 12_500, 34_500, 56_500, 0 };
+    var i96_vals = [_]i128{ 9_000_000_000, 10_000_000_000, 11_000_000_000, 0 };
+    var dec9_vals = [_]i64{ 150, 250, 350, 0 }; // 1.50, 2.50, 3.50
+    var dec18_vals = [_]i64{ 25000, 25000, 45000, 0 }; // 2.5000, 2.5000, 4.5000
+    var b1_vals = [_]bool{ true, false, true, false };
+    var b2_vals = [_]bool{ true, true, false, false };
+    var f32_vals = [_]f64{ 1.5, 2.5, 3.5, 0.0 };
+    var f16_vals = [_]f64{ 0.5, 1.5, 2.5, 0.0 };
+    var f64_vals = [_]f64{ 10.0, 20.0, 30.0, 0.0 };
+    var u64_vals = [_]i128{ 1, 2, 3, 0 };
+    const v3 = [_]u64{0b0111};
+    const v_null0 = [_]u64{0b0110};
+    const tile_all = [_]C.Column{
+        .{ .valid = &v3, .data = .{ .int = &i_vals } },
+        .{ .valid = &v3, .data = .{ .dictionary = .{ .values = .{ .bytes = &s_dict }, .codes = &s_codes } } },
+        .{ .valid = &v3, .data = .{ .bytes = &blob_vals } },
+        .{ .valid = &v3, .data = .{ .int = &d_vals } },
+        .{ .valid = &v3, .data = .{ .int = &ts_ms_vals } },
+        .{ .valid = &v3, .data = .{ .int = &ts_us_vals } },
+        .{ .valid = &v_null0, .data = .{ .int = &t_ms_vals } },
+        .{ .valid = &v3, .data = .{ .int = &t_us_vals } },
+        .{ .valid = &v_null0, .data = .{ .wide = &i96_vals } },
+        .{ .valid = &v3, .data = .{ .int = &dec9_vals } },
+        .{ .valid = &v3, .data = .{ .int = &dec18_vals } },
+        .{ .valid = &v3, .data = .{ .boolean = &b1_vals } },
+        .{ .valid = &v3, .data = .{ .boolean = &b2_vals } },
+        .{ .valid = &v3, .data = .{ .double = &f32_vals } },
+        .{ .valid = &v_null0, .data = .{ .double = &f16_vals } },
+        .{ .valid = &v3, .data = .{ .double = &f64_vals } },
+        .{ .valid = &v3, .data = .{ .wide = &u64_vals } },
+    };
+
+    const evalFilterSql = struct {
+        fn run(alloc: std.mem.Allocator, p_arena: *lp.arena_t, sql: []const u8, cols: []const C.Column, keep: []const u64, sc: C.Lease) ![4]bool {
+            var p: Programs = .{ .arena = alloc, .parse = p_arena };
+            const bound = try bind.bind(alloc, &p, .{ .describe = Opened.describe }, sql, .{});
+            const flt = bound.relations[1].does.rows.filter.?;
+            const scan_cols = bound.relations[0].does.source.columns;
+            const tile_cols = try alloc.alloc(C.Column, scan_cols.len);
+            for (scan_cols, tile_cols) |cid, *dst| dst.* = cols[cid.column.id.index()];
+            const out = try p.evaluator().eval(flt, .{ .len = 4, .keep = keep, .columns = tile_cols }, sc);
+            return .{ out.data.boolean[0], out.data.boolean[1], out.data.boolean[2], out.data.boolean[3] };
+        }
+    };
+
+    // 1. Native BoundFilter evaluation across text/regex/temporal/decimal/boolean expression leaves.
+    const filter_cases = [_]struct { sql: []const u8, want: [4]bool }{
+        .{ .sql = "SELECT i FROM t WHERE upper(s) = 'ALPHA'", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE length(s) = 5 AND lower(s) LIKE 'al%'", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE upper(s) IN ('ALPHA', 'GAMMA')", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE upper(s) NOT IN ('ALPHA')", .want = .{ false, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE substring(s, 1, 2) IS NULL", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE substring(s, 1, 2) IS NOT NULL", .want = .{ true, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE date_part('year', d) = 2024", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE dec9 + 1.00 = dec18", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE dec9 < dec18", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE b1 = b2", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE regexp_matches(s, '[0-9]+')", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE s = 'alpha' AND 1 // i > 0", .want = .{ false, false, false, false } },
+        // Mixed numeric-vs-boolean comparisons use numeric 0/1 semantics (never truthiness) in both orders.
+        .{ .sql = "SELECT i FROM t WHERE i + 1 = true", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE true = i + 1", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE i / 2 = true", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE true = i / 2", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE i - 2 = false", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE dec9 - 0.50 = true", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE true = dec9 - 0.50", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE CAST(i AS DECIMAL(22, 0)) - 1 = true", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE true = CAST(i AS DECIMAL(22, 0)) - 1", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(f32, f32) > true", .want = .{ true, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE true < coalesce(f32, f32)", .want = .{ true, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE f64 - 9.0 = true", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE true = f64 - 9.0", .want = .{ true, false, false, false } },
+        // Boolean expressions probed against numeric IN sets (.f64 / .f32 / .i64 / .dec) use 0/1 semantics.
+        .{ .sql = "SELECT i FROM t WHERE contains(s, 'e') IN (1e0, 2e0)", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE contains(s, 'e') IN (0e0, 2e0)", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE contains(s, 'e') NOT IN (1e0, 2e0)", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(f32, f32) IN (1.5, 2.5)", .want = .{ true, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE contains(s, 'e') IN (1, 2)", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE contains(s, 'e') IN (1.0, 2.0)", .want = .{ false, true, false, false } },
+        // High-scale decimal compare and NULL decimal overflow agree with projection.
+        .{ .sql = "SELECT i FROM t WHERE ascii(s) > 1.2345678901234567890123456789012345678", .want = .{ true, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE CAST(NULL AS DECIMAL(9, 3)) + 99999999999999999999999999999999999999 IS NULL", .want = .{ true, true, true, true } },
+        // Mixed BOOLEAN + numeric branches in CASE and COALESCE promote BOOLEAN as 0/1 (matching 0.6.4, including DOUBLE/DECIMAL).
+        .{ .sql = "SELECT i FROM t WHERE coalesce(b1, i) IS NULL", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(i, b1) IS NULL", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(i + 1, true) IS NULL", .want = .{ false, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(true, i + 1) IS NULL", .want = .{ false, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(1, b1) IS NULL", .want = .{ false, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(1, b1) = 1", .want = .{ true, true, true, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(i, true) = 1", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(b1, 1) = 1", .want = .{ true, false, true, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(i + 1, b1) = 1", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(b1, f64) IS NULL", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(f64, true) = 1", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(1.5, b1) = 1.5", .want = .{ true, true, true, true } },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(1e0, b1) = 1", .want = .{ true, true, true, true } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN b2 ELSE i END IS NULL", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN i ELSE b2 END IS NULL", .want = .{ false, false, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN b2 ELSE i END = 1", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN i ELSE b2 END = 1", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN 1 ELSE b2 END = 1", .want = .{ true, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN b2 ELSE 1 END = 1", .want = .{ true, true, false, true } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN true ELSE i + 1 END = 1", .want = .{ true, true, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN i + 1 ELSE true END IS NULL", .want = .{ false, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN f64 ELSE b2 END = 1", .want = .{ false, true, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN b2 ELSE f64 END = 1", .want = .{ true, false, false, false } },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN b2 ELSE dec9 END = 1", .want = .{ true, false, false, false } },
+        // Mixed BOOLEAN + narrow integer promotes to BIGINT (no TINYINT/INTEGER overflow on arithmetic).
+        .{ .sql = "SELECT i FROM t WHERE coalesce(b1, CAST(0 AS TINYINT)) + 127 = 128", .want = .{ true, false, true, false } },
+        .{ .sql = "SELECT i FROM t WHERE (CASE WHEN b1 THEN b2 ELSE 0 END) + 2147483647 = 2147483648", .want = .{ true, false, false, false } },
+    };
+    for (filter_cases) |fc| {
+        errdefer std.debug.print("Step F filter case failed: {s}\n", .{fc.sql});
+        const got = try evalFilterSql.run(aa, parse, fc.sql, &tile_all, &.{}, scratch);
+        try t.expectEqual(fc.want, got);
+    }
+
+    // Left-to-right fault preservation on `s = 'beta9' AND 1 // i > 0` (row 1 has s='beta9' and i=0).
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, "SELECT i FROM t WHERE s = 'beta9' AND 1 // i > 0", .{});
+        const flt = bound.relations[1].does.rows.filter.?;
+        const scan_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
+        const tile: C.Tile = .{ .len = 4, .columns = tile_cols };
+        try t.expectError(error.DivisionByZero, p.evaluator().eval(flt, tile, scratch));
+        const fail = (try p.firstFailure(flt, tile, scratch)).?;
+        try t.expectEqual(@as(usize, 1), fail.row);
+        try t.expectEqual(error.DivisionByZero, fail.err);
+    }
+
+    // 2. `eval_and_null`: NULL combined with a faulting non-trivial expression must still raise on kept rows.
+    for ([_]struct { sql: []const u8, err: anyerror, row: usize }{
+        .{ .sql = "SELECT NULL + (1 // i) AS r FROM t", .err = error.DivisionByZero, .row = 1 },
+        .{ .sql = "SELECT atan2(NULL, 1 // i) AS r FROM t", .err = error.DivisionByZero, .row = 1 },
+        .{ .sql = "SELECT make_date(NULL, 1 // i, 1) AS r FROM t", .err = error.DivisionByZero, .row = 1 },
+        .{ .sql = "SELECT strpos(decode(blob), NULL) AS r FROM t", .err = error.DecodeInvalidUtf8, .row = 1 },
+    }) |tc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe }, tc.sql, .{});
+        const pid = bound.relations[1].does.rows.project.?[0];
+        const scan_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
+        const tile: C.Tile = .{ .len = 4, .columns = tile_cols };
+        try t.expectError(tc.err, p.evaluator().eval(pid, tile, scratch));
+        const fail = (try p.firstFailure(pid, tile, scratch)).?;
+        try t.expectEqual(tc.row, fail.row);
+        try t.expectEqual(tc.err, fail.err);
+    }
+
+    // 3. Mixed temporal / INT96 / FLOAT16 promotion in CASE & COALESCE, plus CASE WHEN expression filter.
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe },
+            \\SELECT
+            \\  CASE WHEN b1 THEN d ELSE ts_us END AS c_date_ts,
+            \\  CASE WHEN b1 THEN ts_ms ELSE ts_us END AS c_ms_us,
+            \\  COALESCE(t_ms, t_us) AS c_time,
+            \\  COALESCE(i96, ts_us) AS c_i96_ts,
+            \\  COALESCE(f16, f64) AS c_f16,
+            \\  CASE WHEN upper(s) = 'ALPHA' THEN 10 WHEN date_part('year', d) = 2024 THEN 20 ELSE 0 END AS c_expr_when,
+            \\  CASE WHEN i + 1 = true THEN 1 WHEN true = i / 2 THEN 2 ELSE 0 END AS c_bool_num
+            \\FROM t
+        , .{});
+        const proj = bound.relations[1].does.rows.project.?;
+        try t.expect(p.of(proj[0]).field.meaning.eql(ts_us_m));
+        try t.expect(p.of(proj[1]).field.meaning.eql(ts_us_m));
+        try t.expect(p.of(proj[2]).field.meaning.eql(time_us_m));
+        try t.expect(p.of(proj[3]).field.meaning.eql(.int96));
+        try t.expect(p.of(proj[4]).field.meaning.eql(C.Meaning.float64));
+
+        const scan_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
+        const tile: C.Tile = .{ .len = 4, .columns = tile_cols };
+        const ev = p.evaluator();
+
+        const c_date_ts = try ev.eval(proj[0], tile, scratch);
+        try t.expectEqual(@as(i64, 19724 * std.time.us_per_day), rows_mod.value(c_date_ts, 0).?.int);
+        try t.expectEqual(@as(i64, 6_000_000), rows_mod.value(c_date_ts, 1).?.int);
+
+        const c_ms_us = try ev.eval(proj[1], tile, scratch);
+        try t.expectEqual(@as(i64, 1_000_000), rows_mod.value(c_ms_us, 0).?.int);
+        try t.expectEqual(@as(i64, 6_000_000), rows_mod.value(c_ms_us, 1).?.int);
+
+        const c_time = try ev.eval(proj[2], tile, scratch);
+        try t.expectEqual(@as(i64, 12_500), rows_mod.value(c_time, 0).?.int);
+        try t.expectEqual(@as(i64, 34_000), rows_mod.value(c_time, 1).?.int);
+
+        const c_i96_ts = try ev.eval(proj[3], tile, scratch);
+        try t.expectEqual(@as(i128, 5_000_000 * std.time.ns_per_us), rows_mod.value(c_i96_ts, 0).?.wide);
+        try t.expectEqual(@as(i128, 10_000_000_000), rows_mod.value(c_i96_ts, 1).?.wide);
+
+        const c_f16 = try ev.eval(proj[4], tile, scratch);
+        try t.expectEqual(@as(f64, 10.0), rows_mod.value(c_f16, 0).?.double);
+        try t.expectEqual(@as(f64, 1.5), rows_mod.value(c_f16, 1).?.double);
+
+        const c_expr_when = try ev.eval(proj[5], tile, scratch);
+        try t.expectEqual(@as(i64, 10), rows_mod.value(c_expr_when, 0).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(c_expr_when, 1).?.int);
+        try t.expectEqual(@as(i64, 20), rows_mod.value(c_expr_when, 2).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(c_expr_when, 3).?.int);
+
+        const c_bool_num = try ev.eval(proj[6], tile, scratch);
+        try t.expectEqual(@as(i64, 2), rows_mod.value(c_bool_num, 0).?.int);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(c_bool_num, 1).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(c_bool_num, 2).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(c_bool_num, 3).?.int);
+    }
+
+    // 3b. Mixed BOOLEAN + numeric promotion in SELECT for CASE & COALESCE (int, DOUBLE, DECIMAL, boolean literals).
+    {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        const bound = try bind.bind(aa, &p, .{ .describe = Opened.describe },
+            \\SELECT
+            \\  CASE WHEN b1 THEN b2 ELSE i END AS case_bi,
+            \\  CASE WHEN b1 THEN i ELSE b2 END AS case_ib,
+            \\  CASE WHEN b1 THEN f64 ELSE b2 END AS case_db,
+            \\  CASE WHEN b1 THEN b2 ELSE dec9 END AS case_bdec,
+            \\  COALESCE(1, b1) AS coal_1b,
+            \\  COALESCE(i + 1, b1) AS coal_ib,
+            \\  COALESCE(i + 1, true) AS coal_it,
+            \\  COALESCE(f64, true) AS coal_dt,
+            \\  COALESCE(1.5, b1) AS coal_decb,
+            \\  COALESCE(1e0, b1) AS coal_f64b,
+            \\  COALESCE(b1, i) AS coal_bi,
+            \\  COALESCE(b1, CAST(0 AS TINYINT)) + 127 AS coal_bi_add,
+            \\  (CASE WHEN b1 THEN b2 ELSE 0 END) + 2147483647 AS case_bi_add
+            \\FROM t
+        , .{});
+        const proj = bound.relations[1].does.rows.project.?;
+        try t.expect(p.of(proj[4]).field.meaning.eql(C.Meaning.int64));
+        try t.expect(p.of(proj[11]).field.meaning.eql(C.Meaning.int64));
+        try t.expect(p.of(proj[12]).field.meaning.eql(C.Meaning.int64));
+        const scan_cols = bound.relations[0].does.source.columns;
+        const tile_cols = try aa.alloc(C.Column, scan_cols.len);
+        for (scan_cols, tile_cols) |cid, *dst| dst.* = tile_all[cid.column.id.index()];
+        const tile: C.Tile = .{ .len = 4, .columns = tile_cols };
+        const ev = p.evaluator();
+
+        const case_bi = try ev.eval(proj[0], tile, scratch);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(case_bi, 0).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(case_bi, 1).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(case_bi, 2).?.int);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(case_bi, 3));
+
+        const case_ib = try ev.eval(proj[1], tile, scratch);
+        try t.expectEqual(@as(i64, 2), rows_mod.value(case_ib, 0).?.int);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(case_ib, 1).?.int);
+        try t.expectEqual(@as(i64, 5), rows_mod.value(case_ib, 2).?.int);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(case_ib, 3));
+
+        const case_db = try ev.eval(proj[2], tile, scratch);
+        try t.expectEqual(@as(f64, 10.0), rows_mod.value(case_db, 0).?.double);
+        try t.expectEqual(@as(f64, 1.0), rows_mod.value(case_db, 1).?.double);
+        try t.expectEqual(@as(f64, 30.0), rows_mod.value(case_db, 2).?.double);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(case_db, 3));
+
+        const case_bdec = try ev.eval(proj[3], tile, scratch);
+        try t.expectEqual(@as(i64, 100), rows_mod.value(case_bdec, 0).?.int);
+        try t.expectEqual(@as(i64, 250), rows_mod.value(case_bdec, 1).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(case_bdec, 2).?.int);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(case_bdec, 3));
+
+        const coal_1b = try ev.eval(proj[4], tile, scratch);
+        for (0..4) |r| try t.expectEqual(@as(i64, 1), rows_mod.value(coal_1b, r).?.int);
+
+        const coal_ib = try ev.eval(proj[5], tile, scratch);
+        try t.expectEqual(@as(i64, 3), rows_mod.value(coal_ib, 0).?.int);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(coal_ib, 1).?.int);
+        try t.expectEqual(@as(i64, 6), rows_mod.value(coal_ib, 2).?.int);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(coal_ib, 3));
+
+        const coal_it = try ev.eval(proj[6], tile, scratch);
+        try t.expectEqual(@as(i64, 3), rows_mod.value(coal_it, 0).?.int);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(coal_it, 1).?.int);
+        try t.expectEqual(@as(i64, 6), rows_mod.value(coal_it, 2).?.int);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(coal_it, 3).?.int);
+
+        const coal_dt = try ev.eval(proj[7], tile, scratch);
+        try t.expectEqual(@as(f64, 10.0), rows_mod.value(coal_dt, 0).?.double);
+        try t.expectEqual(@as(f64, 1.0), rows_mod.value(coal_dt, 3).?.double);
+
+        const coal_decb = try ev.eval(proj[8], tile, scratch);
+        for (0..4) |r| try t.expectEqual(@as(i64, 15), rows_mod.value(coal_decb, r).?.int);
+
+        const coal_f64b = try ev.eval(proj[9], tile, scratch);
+        for (0..4) |r| try t.expectEqual(@as(f64, 1.0), rows_mod.value(coal_f64b, r).?.double);
+
+        const coal_bi = try ev.eval(proj[10], tile, scratch);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(coal_bi, 0).?.int);
+        try t.expectEqual(@as(i64, 0), rows_mod.value(coal_bi, 1).?.int);
+        try t.expectEqual(@as(i64, 1), rows_mod.value(coal_bi, 2).?.int);
+        try t.expectEqual(@as(?rows_mod.Value, null), rows_mod.value(coal_bi, 3));
+
+        const coal_bi_add = try ev.eval(proj[11], tile, scratch);
+        try t.expectEqual(@as(i64, 128), rows_mod.value(coal_bi_add, 0).?.int);
+        try t.expectEqual(@as(i64, 127), rows_mod.value(coal_bi_add, 1).?.int);
+        try t.expectEqual(@as(i64, 128), rows_mod.value(coal_bi_add, 2).?.int);
+        try t.expectEqual(@as(i64, 127), rows_mod.value(coal_bi_add, 3).?.int);
+
+        const case_bi_add = try ev.eval(proj[12], tile, scratch);
+        try t.expectEqual(@as(i64, 2147483648), rows_mod.value(case_bi_add, 0).?.int);
+        try t.expectEqual(@as(i64, 2147483647), rows_mod.value(case_bi_add, 1).?.int);
+        try t.expectEqual(@as(i64, 2147483647), rows_mod.value(case_bi_add, 2).?.int);
+        try t.expectEqual(@as(i64, 2147483647), rows_mod.value(case_bi_add, 3).?.int);
+    }
+
+    // 4. Native bind-time refusals (all without `core/expr/parser.zig`).
+    for ([_]struct { sql: []const u8, err: anyerror }{
+        .{ .sql = "SELECT unknown_fn(i) AS r FROM t", .err = error.UnknownFunction },
+        .{ .sql = "SELECT abs(i, 2) AS r FROM t", .err = error.WrongArity },
+        .{ .sql = "SELECT CAST(f32 + 1 AS VARCHAR) AS r FROM t", .err = error.TypeMismatch },
+        .{ .sql = "SELECT +s AS r FROM t", .err = error.TypeMismatch },
+        .{ .sql = "SELECT -u64 AS r FROM t", .err = error.Unsigned64Operand },
+        .{ .sql = "SELECT CASE WHEN b1 THEN NULL ELSE NULL END AS r FROM t", .err = error.UnsupportedCase },
+        .{ .sql = "SELECT date_trunc('dow', ts_us) AS r FROM t", .err = error.UnsupportedDatePart },
+        .{ .sql = "SELECT i FROM t WHERE least(b1, i) IS NULL", .err = error.TypeMismatch },
+        .{ .sql = "SELECT i FROM t WHERE greatest(i, b1) IS NULL", .err = error.TypeMismatch },
+        .{ .sql = "SELECT i FROM t WHERE least(i + 1, true) IS NULL", .err = error.TypeMismatch },
+        .{ .sql = "SELECT i FROM t WHERE greatest(true, i + 1) IS NULL", .err = error.TypeMismatch },
+        .{ .sql = "SELECT least(b1, i) AS r FROM t", .err = error.TypeMismatch },
+        .{ .sql = "SELECT greatest(1, b1) AS r FROM t", .err = error.TypeMismatch },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(b1, s) IS NULL", .err = error.TypeMismatch },
+        .{ .sql = "SELECT i FROM t WHERE CASE WHEN b1 THEN b2 ELSE s END IS NULL", .err = error.UnsupportedCase },
+        .{ .sql = "SELECT i FROM t WHERE coalesce(b1, d) IS NULL", .err = error.TypeMismatch },
+    }) |rc| {
+        var p: Programs = .{ .arena = aa, .parse = parse };
+        try t.expectError(rc.err, bind.bind(aa, &p, .{ .describe = Opened.describe }, rc.sql, .{}));
     }
 }

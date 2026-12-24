@@ -20,7 +20,28 @@ const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
     .{ &.{ "spine/stage.zig", "spine/stored.zig", passing, per_entry }, &.{contract} },
     .{ &.{shapes}, &.{ contract, "spine/work/rows.zig" } },
-    // Expressions bind through `core/resolver.zig` and `core/types.zig` rather than a synthetic Parquet footer.
+    // CLI flag fragment parsing still uses `core/expr/parser.zig` prefix parsers directly.
+    .{
+        &.{"spine/meaning/flags.zig"},
+        &.{
+            contract,
+            shapes,
+            "spine/meaning/",
+            "core/types.zig",
+            "core/limits.zig",
+            "core/resolver.zig",
+            "core/rules.zig",
+            "core/cmp.zig",
+            "core/expr/ast.zig",
+            "core/expr/parser.zig",
+            "core/expr/syntax.zig",
+            "core/filter/ast.zig",
+            "core/filter/parser.zig",
+            "core/diag.zig",
+        },
+    },
+    // Expressions bind directly into `BoundExpr` / `BoundFilter` and evaluate natively on tiles (never `core/expr/eval`,
+    // `core/filter/eval`, `core/filter/selection`, or `core/expr/parser`).
     .{
         &.{"spine/meaning/"},
         &.{
@@ -34,9 +55,7 @@ const rules = [_]Rule{
             "core/cmp.zig",
             "core/expr/ast.zig",
             "core/expr/calendar.zig",
-            "core/expr/eval.zig",
             "core/expr/join_order.zig",
-            "core/expr/parser.zig",
             "core/expr/parse_admit.zig",
             "core/expr/regex.zig",
             "core/expr/sql_lower.zig",
@@ -45,7 +64,9 @@ const rules = [_]Rule{
             "core/expr/text_cast.zig",
             "core/expr/text_format.zig",
             "core/expr/text_ops.zig",
-            "core/filter/",
+            "core/filter/ast.zig",
+            "core/filter/in_set.zig",
+            "core/filter/parser.zig",
             "core/diag.zig",
         },
     },

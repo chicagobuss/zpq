@@ -535,7 +535,7 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resol
 fn bindSyntaxNumber(token: []const u8, floating: bool) Error!ast.Expr {
     // Wire values are literal tokens, not an alternate route for signs or expressions. A float token is whatever the
     // SQL lexer writes as one (`1e10`, `1e-7`, `.5`, `1.`), which the filter parser takes alike.
-    if (floating) return if (isFloatToken(token)) bindNumber(token, true) else error.BadNumber;
+    if (floating) return if (syntax.isFloatToken(token)) bindNumber(token, true) else error.BadNumber;
     var lex: Lexer = .{ .src = token };
     const number = try lex.next();
     if (number.kind != .number_int) return error.BadNumber;
@@ -1067,67 +1067,7 @@ fn findThen(src: []const u8, from: usize) Error!?usize {
     return null;
 }
 
-pub fn resolveFunc(name: []const u8) ?ast.Func {
-    if (asciiEqIgnoreCase(name, "coalesce")) return .coalesce;
-    if (asciiEqIgnoreCase(name, "strlen")) return .strlen;
-    if (asciiEqIgnoreCase(name, "decode")) return .decode;
-    if (asciiEqIgnoreCase(name, "make_date")) return .make_date;
-    if (asciiEqIgnoreCase(name, "epoch_ms")) return .epoch_ms;
-    if (asciiEqIgnoreCase(name, "epoch")) return .epoch;
-    if (asciiEqIgnoreCase(name, "epoch_us")) return .to_epoch_us;
-    if (asciiEqIgnoreCase(name, "epoch_ns")) return .to_epoch_ns;
-    if (asciiEqIgnoreCase(name, "date_trunc")) return .date_trunc;
-    if (asciiEqIgnoreCase(name, "date_part") or asciiEqIgnoreCase(name, "datepart")) return .date_part;
-    if (asciiEqIgnoreCase(name, "regexp_replace")) return .regexp_replace;
-    if (asciiEqIgnoreCase(name, "abs")) return .abs;
-    if (asciiEqIgnoreCase(name, "length")) return .length;
-    if (asciiEqIgnoreCase(name, "substring") or asciiEqIgnoreCase(name, "substr")) return .substring;
-    if (asciiEqIgnoreCase(name, "left")) return .left;
-    if (asciiEqIgnoreCase(name, "right")) return .right;
-    if (asciiEqIgnoreCase(name, "upper") or asciiEqIgnoreCase(name, "ucase")) return .upper;
-    if (asciiEqIgnoreCase(name, "lower") or asciiEqIgnoreCase(name, "lcase")) return .lower;
-    if (asciiEqIgnoreCase(name, "trim")) return .trim;
-    if (asciiEqIgnoreCase(name, "ltrim")) return .ltrim;
-    if (asciiEqIgnoreCase(name, "rtrim")) return .rtrim;
-    if (asciiEqIgnoreCase(name, "replace")) return .replace;
-    if (asciiEqIgnoreCase(name, "lpad")) return .lpad;
-    if (asciiEqIgnoreCase(name, "rpad")) return .rpad;
-    if (asciiEqIgnoreCase(name, "split_part")) return .split_part;
-    if (asciiEqIgnoreCase(name, "strftime")) return .strftime;
-    if (asciiEqIgnoreCase(name, "date_diff") or asciiEqIgnoreCase(name, "datediff")) return .date_diff;
-    if (asciiEqIgnoreCase(name, "regexp_extract")) return .regexp_extract;
-    if (asciiEqIgnoreCase(name, "floor")) return .floor;
-    if (asciiEqIgnoreCase(name, "ceil") or asciiEqIgnoreCase(name, "ceiling")) return .ceil;
-    if (asciiEqIgnoreCase(name, "sqrt")) return .sqrt;
-    if (ast.StrTest.parse(name) != null) return .str_test;
-    if (asciiEqIgnoreCase(name, "regexp_matches")) return .regexp_matches;
-    if (asciiEqIgnoreCase(name, "dayname") or asciiEqIgnoreCase(name, "monthname")) return .date_name;
-    if (asciiEqIgnoreCase(name, "last_day")) return .last_day;
-    if (asciiEqIgnoreCase(name, "strpos") or asciiEqIgnoreCase(name, "instr")) return .strpos;
-    if (asciiEqIgnoreCase(name, "concat_ws")) return .concat_ws;
-    if (asciiEqIgnoreCase(name, "ascii")) return .ascii;
-    if (asciiEqIgnoreCase(name, "chr")) return .chr;
-    if (asciiEqIgnoreCase(name, "repeat")) return .repeat;
-    if (asciiEqIgnoreCase(name, "sign")) return .sign;
-    if (asciiEqIgnoreCase(name, "trunc")) return .trunc;
-    if (ast.MathFn.parse(name) != null) return .math;
-    if (asciiEqIgnoreCase(name, "round")) return .round;
-    if (asciiEqIgnoreCase(name, "least")) return .least;
-    if (asciiEqIgnoreCase(name, "greatest")) return .greatest;
-    // The names `CAST` and `TRY_CAST` lower to; `$` is no part of a name a query can write unquoted.
-    const cast_name = if (isTryCast(name)) name[4..] else name;
-    if (asciiEqIgnoreCase(cast_name, "cast$tinyint")) return .cast_i8;
-    if (asciiEqIgnoreCase(cast_name, "cast$smallint")) return .cast_i16;
-    if (asciiEqIgnoreCase(cast_name, "cast$integer")) return .cast_i32;
-    if (asciiEqIgnoreCase(cast_name, "cast$bigint")) return .cast_i64;
-    if (asciiEqIgnoreCase(cast_name, "cast$double")) return .cast_double;
-    if (asciiEqIgnoreCase(cast_name, "cast$decimal")) return .cast_dec;
-    if (asciiEqIgnoreCase(cast_name, "cast$varchar")) return .cast_text;
-    if (asciiEqIgnoreCase(cast_name, "cast$date")) return .cast_date;
-    if (asciiEqIgnoreCase(cast_name, "cast$timestamp")) return .cast_timestamp;
-    if (asciiEqIgnoreCase(cast_name, "cast$boolean")) return .cast_bool;
-    return null;
-}
+pub const resolveFunc = syntax.resolveFunc;
 
 fn isNullLiteral(e: ast.Expr) bool {
     return e == .literal and e.literal == .null_;
@@ -1803,53 +1743,6 @@ fn temporalConstant(arena: std.mem.Allocator, file: ?*const schema.FileMetaData,
     return e;
 }
 
-/// Whether `t` is a float literal as SQL writes one: digits with at most one `.` (and a digit on one side of it), then
-/// an optional exponent of digits with a sign, and a point or an exponent at all: digits alone are an integer token.
-fn isFloatToken(t: []const u8) bool {
-    var i = digitsEnd(t, 0);
-    var mantissa = i;
-    var float = false;
-    if (i < t.len and t[i] == '.') {
-        float = true;
-        const after = digitsEnd(t, i + 1);
-        mantissa += after - (i + 1);
-        i = after;
-    }
-    if (mantissa == 0) return false;
-    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
-        float = true;
-        i += 1;
-        if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
-        const first = i;
-        i = digitsEnd(t, i);
-        if (i == first) return false;
-    }
-    return float and i == t.len;
-}
-
-/// `text` (digits with one `.`) as the exact DECIMAL SQL gives it: every digit counts toward the precision and those
-/// after the point are the scale, so `0.05` is DECIMAL(3,2). Past 38 digits it stays DOUBLE, as DuckDB has it. Anything
-/// but digits and the point is no number: `BadNumber`.
-fn decimalLiteral(text: []const u8, f: f64) Error!?ast.DecLit {
-    var unscaled: i128 = 0;
-    var digits: u8 = 0;
-    var scale: u8 = 0;
-    var after_point = false;
-    for (text) |c| {
-        if (c == '.') {
-            after_point = true;
-            continue;
-        }
-        if (c == '_') continue; // `isFloatToken` has seen to where one may be
-        if (!isDigit(c)) return error.BadNumber;
-        if (digits == ast.Dec.max_precision) return null;
-        unscaled = unscaled * 10 + (c - '0');
-        digits += 1;
-        if (after_point) scale += 1;
-    }
-    return .{ .unscaled = unscaled, .spec = .{ .precision = @max(digits, 1), .scale = scale }, .f = f };
-}
-
 fn asciiEqIgnoreCase(a: []const u8, b: []const u8) bool {
     if (a.len != b.len) return false;
     for (a, b) |x, y| {
@@ -2301,20 +2194,7 @@ pub fn negate(arena: std.mem.Allocator, inner: ast.Expr) Error!ast.Expr {
 }
 
 pub fn bindNumber(text: []const u8, floating: bool) Error!ast.Expr {
-    if (!floating) {
-        if (std.fmt.parseInt(i64, text, 10)) |v| return .{ .literal = .{ .i64 = v } } else |err| switch (err) {
-            error.Overflow => {
-                const v = std.fmt.parseInt(i128, text, 10) catch return error.BadNumber;
-                return .{ .literal = .{ .i128 = v } };
-            },
-            else => return error.BadNumber,
-        }
-    }
-    if (!isFloatToken(text)) return error.BadNumber;
-    const value = std.fmt.parseFloat(f64, text) catch return error.BadNumber;
-    // An exponent makes a DOUBLE, as DuckDB has it; without one the digits are an exact DECIMAL.
-    if (std.mem.indexOfAny(u8, text, "eE") == null) if (try decimalLiteral(text, value)) |d| return .{ .literal = .{ .dec = d } };
-    return .{ .literal = .{ .f64 = value } };
+    return syntax.bindNumber(text, floating);
 }
 
 /// The type two branches of one result share: the same type, or the wider of two signed ones, as DuckDB's common type.
@@ -2504,9 +2384,7 @@ fn bindNamedCall(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, di
     return e;
 }
 
-pub fn isTryCast(name: []const u8) bool {
-    return name.len > 9 and asciiEqIgnoreCase(name[0..9], "try_cast$");
-}
+pub const isTryCast = syntax.isTryCast;
 
 pub fn bindCall(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, func: ast.Func, args: []const *ast.Expr) Error!ast.Expr {
     // A DECIMAL cast reads a UINT64 column whole: its i128 lane holds every value.

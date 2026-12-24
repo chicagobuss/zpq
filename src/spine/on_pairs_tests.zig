@@ -571,9 +571,24 @@ const Random = struct {
     fn sql(x: Random) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         const n = 2 + x.r.uintLessThan(usize, 3);
+        const keys: []const []const u8 = &.{
+            "L.id = R.id",
+            "L.id = R.id",
+            "L.g = R.g",
+            "R.x = L.x",
+            "CAST(L.s AS INT) = R.x",
+            "L.x = CAST(R.s AS INT)",
+            "L.n + 1 = R.n + 1",
+            "1 // (L.id - K) = R.g",
+            "R.g = 9 // (R.id - K) + L.g",
+        };
+        const rest: []const []const u8 = &.{
+            "L.g < R.g", "1 // (R.id - K) < L.g", "L.n + R.n < 60", "L.n + 1 < 50",
+        };
         const shown = x.pick(&.{
             "a.id, b.id AS j, b.n AS m",    "a.id, b.x AS y",
             "count(*) AS n, sum(b.g) AS s", "1 // (a.id - K) AS q",
+            "DISTINCT a.g AS id",           "DISTINCT a.g, 1 // (b.id - K) AS q",
         });
         try out.print(x.a, "SELECT {s} FROM ", .{try x.on(shown, 'a', 'b')});
         for (names[0..n], 0..) |name, i| {
@@ -589,20 +604,6 @@ const Random = struct {
             if (i == 0) continue;
             for (0..1 + x.r.uintLessThan(usize, 3)) |k| {
                 const other = names[x.r.uintLessThan(usize, i)];
-                const keys: []const []const u8 = &.{
-                    "L.id = R.id",
-                    "L.id = R.id",
-                    "L.g = R.g",
-                    "R.x = L.x",
-                    "CAST(L.s AS INT) = R.x",
-                    "L.x = CAST(R.s AS INT)",
-                    "L.n + 1 = R.n + 1",
-                    "1 // (L.id - K) = R.g",
-                    "R.g = 9 // (R.id - K) + L.g",
-                };
-                const rest: []const []const u8 = &.{
-                    "L.g < R.g", "1 // (R.id - K) < L.g", "L.n + R.n < 60", "L.n + 1 < 50",
-                };
                 const text = x.pick(if (k > 0 and x.odds(30)) rest else keys);
                 try out.print(x.a, " {s} {s}", .{ if (k == 0) "ON" else "AND", try x.on(text, other, name) });
             }
@@ -611,15 +612,105 @@ const Random = struct {
             "L.n + 1 < 50",   "CAST(L.s AS INT) >= 0", "L.id < 20", "1 // (L.id - K) < 9",
             "L.n + R.n < 70", "L.g <> 3",
         };
-        for (0..x.r.uintLessThan(usize, 3)) |k| {
+        const conditions = x.r.uintLessThan(usize, 3);
+        for (0..conditions) |k| {
             const l, const r = .{ names[x.r.uintLessThan(usize, n)], names[x.r.uintLessThan(usize, n)] };
             try out.print(x.a, " {s} {s}", .{ if (k == 0) "WHERE" else "AND", try x.on(x.pick(wheres), l, r) });
         }
+        if (x.odds(20)) {
+            const from = names[x.r.uintLessThan(usize, names.len)];
+            try out.print(x.a, " {s} {s}EXISTS (SELECT 1 FROM '{s}/{c}' e WHERE", .{
+                if (conditions > 0) "AND" else "WHERE",
+                x.pick(&.{ "", "NOT " }),
+                x.tables.tmp.path,
+                from,
+            });
+            for (0..1 + x.r.uintLessThan(usize, 3)) |k| {
+                const text = x.pick(if (k > 0 and x.odds(50)) rest else keys);
+                const other = names[x.r.uintLessThan(usize, n)];
+                try out.print(x.a, "{s} {s}", .{ if (k == 0) "" else " AND", try x.on(text, other, 'e') });
+            }
+            try out.appendSlice(x.a, ")");
+        }
         const ends: []const []const u8 = &.{ "", "", " LIMIT 3", " ORDER BY a.g DESC LIMIT 5" };
         if (std.mem.startsWith(u8, shown, "a.id")) try out.appendSlice(x.a, x.pick(ends));
+        if (std.mem.startsWith(u8, shown, "DISTINCT")) try out.appendSlice(x.a, x.pick(ends[1..3]));
         return out.items;
     }
 };
+
+/// Whether this query has an answer. Each output says the same about it, with one and with several workers: the same rows,
+/// or some error.
+fn sameForAll(sql: []const u8, lie: ?Lie) !bool {
+    var first: ?(anyerror![]const u8) = null;
+    defer if (first) |said| if (said) |rows| t.allocator.free(rows) else |_| {};
+    for ([_]usize{ 1, 3 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
+        const how: How = .{ .workers = workers, .memory = memory, .mode = mode, .lie = lie };
+        errdefer std.debug.print("{d} workers, {?d} bytes, {t}\n", .{ workers, memory, mode });
+        const said: anyerror![]const u8 = if (run(sql, how)) |got| got.rows else |err| err;
+        const before = first orelse {
+            first = said;
+            continue;
+        };
+        // Which error it is may depend on the form, but not whether there is one.
+        if (said) |rows| {
+            defer t.allocator.free(rows);
+            try t.expectEqualStrings(try before, rows);
+        } else |err| if (before) |_| return err else |_| {}
+    };
+    return if (first.?) |_| true else |_| false;
+}
+
+test "on pairs: of the many others that a row is compared with, those before a bad one can be enough" {
+    var answered: usize = 0;
+    var tried: usize = 0;
+    for (0..8) |seed| {
+        var tables: Tables = .{ .tmp = scratch.tmpDir(.{}), .arena = .init(t.allocator) };
+        defer tables.deinit();
+        const a = tables.arena.allocator();
+        var from: std.Random.DefaultPrng = .init(seed);
+        const r = from.random();
+        const one: Tables.Row = .{ .id = 1, .g = 0, .n = 1, .x = 1, .s = "1", .there = true };
+        var few: std.MultiArrayList(Tables.Row) = .empty;
+        for (0..1 + seed % 3) |g| {
+            var row = one;
+            row.g = @intCast(g);
+            try few.append(a, row);
+        }
+        try tables.save('a', few, 100);
+        // Pairs are tested in batches of 1024. The first rows are some that only the usual form leaves out by their key.
+        // So the batches of the two forms end at different rows.
+        var many: std.MultiArrayList(Tables.Row) = .empty;
+        const last = 1020 + r.uintLessThan(usize, 1100);
+        const others = if (seed == 0) 1 else r.uintLessThan(usize, 40);
+        for (0..last + 2 + r.uintLessThan(usize, 8)) |g| {
+            var row = one;
+            row.g = @intCast(g);
+            row.s = if (g < others) "2" else "1";
+            row.n = if (g == last) 1 else if (g > last) 0 else -1;
+            try many.append(a, row);
+        }
+        try tables.save('b', many, 5000);
+        for ([_][]const u8{
+            "SELECT a.id, b.g FROM $a LEFT JOIN $b ON " ++ hard ++ " LIMIT 1",
+            "SELECT a.id, b.g FROM $a JOIN $b ON " ++ hard ++ " LIMIT 1",
+            "SELECT a.id, b.g FROM $b JOIN $a ON " ++ hard ++ " LIMIT 1",
+            "SELECT a.g FROM $a WHERE EXISTS (SELECT 1 FROM $b WHERE " ++ hard ++ ")",
+            "SELECT a.g FROM $a WHERE NOT EXISTS (SELECT 1 FROM $b WHERE " ++ hard ++ ")",
+            "SELECT a.id, b.g FROM $a LEFT JOIN $b ON " ++ hard,
+        }) |text| {
+            errdefer std.debug.print("seed {d}: {s}\n", .{ seed, text });
+            const got = try sameForAll(try tables.sql(text, .CAST), null);
+            // Only the last one asks for the bad pair.
+            try t.expectEqual(!std.mem.endsWith(u8, text, "> 0"), got);
+            answered += @intFromBool(got);
+            tried += 1;
+        }
+    }
+    try t.expectEqual(tried / 6 * 5, answered);
+}
+
+const hard = "a.id = b.id AND a.x = CAST(b.s AS INT) AND a.id // b.n > 0";
 
 test "on pairs: made-up joins end the same way for every output, also if a footer isn't true" {
     var with_form: usize = 0;
@@ -648,23 +739,7 @@ test "on pairs: made-up joins end the same way for every output, also if a foote
                     break;
                 };
             }
-            var first: ?(anyerror![]const u8) = null;
-            defer if (first) |said| if (said) |rows| t.allocator.free(rows) else |_| {};
-            for ([_]usize{ 1, 3 }) |workers| for (sinks) |mode| for ([_]?usize{ null, 16 << 20 }) |memory| {
-                const how: How = .{ .workers = workers, .memory = memory, .mode = mode, .lie = lie };
-                errdefer std.debug.print("{d} workers, {?d} bytes, {t}\n", .{ workers, memory, mode });
-                const said: anyerror![]const u8 = if (run(sql, how)) |got| got.rows else |err| err;
-                const before = first orelse {
-                    first = said;
-                    answered += @intFromBool(if (said) |_| true else |_| false);
-                    continue;
-                };
-                // Which error it is may depend on the form, but not whether there is one.
-                if (said) |rows| {
-                    defer t.allocator.free(rows);
-                    try t.expectEqualStrings(try before, rows);
-                } else |err| if (before) |_| return err else |_| {}
-            };
+            answered += @intFromBool(try sameForAll(sql, lie));
         }
     }
     // They are of use only if many of them have both forms and an answer.

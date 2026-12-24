@@ -720,16 +720,31 @@ const ProbeStore = struct {
             return .{};
         }
 
-        /// The rest of the ON condition for probe row `p_row` and the first `n` build rows in `cand_build`.
-        fn evalResidualBatch(w: *Worker, t: C.Tile, p_row: usize, n: usize) !C.Column {
+        /// The rest of the ON condition for probe row `p_row` and the first of the `n` build rows in `cand_build` from
+        /// `at` on: for all of them, or for as many as come before one that it fails for. Those can be enough.
+        fn askPairs(w: *Worker, t: C.Tile, p_row: usize, at: usize, n: usize) !struct { passes: C.Column, len: usize } {
+            var some = n;
+            while (true) {
+                const passes = w.evalResidualBatch(t, p_row, w.cand_build[at..][0..some]) catch |err| {
+                    if (err == error.OutOfMemory or some <= 1) return err;
+                    some /= 2;
+                    continue;
+                };
+                return .{ .passes = passes, .len = some };
+            }
+        }
+
+        /// The same for all of these build rows, or an error.
+        fn evalResidualBatch(w: *Worker, t: C.Tile, p_row: usize, build: []const usize) !C.Column {
             const store = w.store;
+            const n = build.len;
             @memset(w.cand_probe[0..n], p_row);
             w.eval_memory.clear();
             const a = w.eval_memory.allocator();
             const row = try w.pairOf(a, t);
             const held = store.index.payload_tile.columns;
             for (store.tests.this) |slot| row[slot] = try gather(a, t.columns[slot], w.cand_probe[0..n]);
-            for (store.tests.held) |slot| row[t.columns.len + slot] = try gather(a, held[slot], w.cand_build[0..n]);
+            for (store.tests.held) |slot| row[t.columns.len + slot] = try gather(a, held[slot], build);
             const cand_tile: C.Tile = .{ .columns = row, .len = n, .segment = t.segment };
             return store.evaluator.eval(store.also.?, cand_tile, .{
                 .allocator = a,
@@ -755,9 +770,12 @@ const ProbeStore = struct {
         }
 
         fn anyPasses(w: *Worker, t: C.Tile, p_row: usize, n: usize) !bool {
-            if (n == 0) return false;
-            const mask = try w.evalResidualBatch(t, p_row, n);
-            for (0..n) |bi| if (try residualTrue(mask, bi)) return true;
+            var at: usize = 0;
+            while (at < n) {
+                const some = try w.askPairs(t, p_row, at, n - at);
+                for (0..some.len) |i| if (try residualTrue(some.passes, i)) return true;
+                at += some.len;
+            }
             return false;
         }
 
@@ -1138,12 +1156,14 @@ const ProbeStore = struct {
         fn pairSome(w: *Worker, t: C.Tile, row: u32, found: Found, out_len: *usize) !bool {
             const held = &w.store.index.rows;
             while (w.match_idx < found.len) {
-                const n = @min(w.store.out_cap - out_len.*, found.len - w.match_idx);
+                var n = @min(w.store.out_cap - out_len.*, found.len - w.match_idx);
                 if (n == 0) return false;
                 const first = found.first + w.match_idx;
                 const passes: ?C.Column = if (w.store.also == null) null else column: {
                     for (w.cand_build[0..n], first..) |*build, place| build.* = held.at(place);
-                    break :column try w.evalResidualBatch(t, row, n);
+                    const some = try w.askPairs(t, row, 0, n);
+                    n = some.len;
+                    break :column some.passes;
                 };
                 for (first..first + n, 0..) |place, i| {
                     if (passes) |column| if (!try residualTrue(column, i)) continue;

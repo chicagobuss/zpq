@@ -568,9 +568,10 @@ const Group = struct {
             const s = w.shared;
             if (s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
             if (s.plan.keys.len > 0) {
-                try w.countedByKey(input);
+                if (s.plan.few != null) _ = s.seen.fetchAdd(std.math.lossyCast(usize, input.rows), .monotonic);
+                const few = try w.countedByKey(input);
                 mark(.group_by_times, std.math.lossyCast(usize, input.rows));
-                return .{};
+                return if (few) .{} else .{ .flow = .{ .not_proven = .proof } };
             }
             for (s.plan.counts, 0..) |slot, which|
                 try w.own.addCounted(which, 0, input.rows, if (slot) |i| input.columns[i] else null);
@@ -578,8 +579,9 @@ const Group = struct {
             return .{};
         }
 
-        /// Each value is a row that stands for all that have it, and it stands where the first of them does.
-        fn countedByKey(w: *Worker, input: c.Counted) !void {
+        /// Each value is a row that stands for all that have it, and it stands where the first of them does. False if the
+        /// groups turn out to be more than `GroupPlan.few` allows.
+        fn countedByKey(w: *Worker, input: c.Counted) !bool {
             const s = w.shared;
             if (s.plan.keys.len != 1 or input.columns.len != 1) return error.UnexpectedCounts;
             const from = input.columns[0];
@@ -612,7 +614,9 @@ const Group = struct {
                 }
                 const key: c.Column = .{ .data = try per_entry.valuesOf(a, from.values, codes, &.{}) };
                 try w.takeTimes(&.{key}, times, .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions });
+                if (s.plan.few) |enough| if (w.madeTooMany(enough, s.sizes.own)) return false;
             }
+            return true;
         }
 
         /// They never wait for their share, since what waits is one row each. So there is always a group of its own for
@@ -633,7 +637,8 @@ const Group = struct {
                 try s.foldBlock(&w.own, groups, lanes, brought);
                 w.folded +|= groups.len;
             }
-            if (w.own.size() <= s.sizes.own) return;
+            // If they have to be few, whoever called this looks whether they are.
+            if (w.own.size() <= s.sizes.own or s.plan.few != null) return;
             if (s.sizes.lists) |plan| {
                 if (w.codes) |*codes| {
                     codes.settle(&w.own);
@@ -699,13 +704,8 @@ const Group = struct {
                 else
                     s.sizes.own;
                 if (s.plan.few) |enough| {
-                    // What counts here is all that was made for nothing, so the texts of the keys too.
-                    const size = w.own.size() + w.own.texts.bytes;
-                    if (size <= @min(most, s.sizes.own)) continue;
-                    // It's only worth it to begin again if what has been read is a small part of what there is.
-                    const early = s.seen.load(.monotonic) < enough and size <= s.lease.bytes / 8 / s.workers.len;
-                    if (early) continue;
-                    return .{ .flow = .{ .not_proven = .proof } };
+                    if (w.madeTooMany(enough, @min(most, s.sizes.own))) return .{ .flow = .{ .not_proven = .proof } };
+                    continue;
                 }
                 if (w.own.size() <= most) continue;
                 if (s.sizes.lists) |plan| {
@@ -733,6 +733,17 @@ const Group = struct {
                 }
             }
             return .{};
+        }
+
+        /// Whether its own groups are too many for `GroupPlan.few`, after `enough` rows of all workers.
+        fn madeTooMany(w: *const Worker, enough: u64, most: usize) bool {
+            const s = w.shared;
+            // What counts here is all that was made for nothing, so the texts of the keys too.
+            const size = w.own.size() + w.own.texts.bytes;
+            if (size <= most) return false;
+            // It's only worth it to begin again if what has been read is a small part of what there is.
+            const early = s.seen.load(.monotonic) < enough and size <= s.lease.bytes / 8 / s.workers.len;
+            return !early;
         }
 
         /// Whether its own groups will become more than it may have, if the keys keep coming at random. Of n rows with

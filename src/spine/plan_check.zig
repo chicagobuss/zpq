@@ -48,8 +48,8 @@ pub fn canCount(
         const own = read_.columns[0].physical() orelse return false;
         if (own.wants != .value) return false;
         for (plan.totals) |total| if (total.keep != .count or total.arg != null) return false;
-    } else if (plan.loop != .general) return false;
-    if (plan.enough != null or plan.only != null or plan.few != null) return false;
+    } else if (plan.loop != .general or plan.few != null) return false;
+    if (plan.enough != null or plan.only != null) return false;
     if (plan.counts.len != plan.totals.len) return false;
     for (plan.totals, plan.counts) |total, about| {
         if (total.filter != null or total.arg2 != null or total.distinct != null) return false;
@@ -524,7 +524,7 @@ test "spine plan lets a read count groups of its only column, and what one filte
         .{ "order", .kept, false },
         .{ "purpose", .regroup, false },
         .{ "purpose", .sent, false },
-        .{ "few", 5, false },
+        .{ "few", 5, true },
         .{ "totals", @as([]const c.Total, &.{.{ .keep = .count, .arg = x }}), false },
         .{ "totals", @as([]const c.Total, &.{.{ .keep = .int, .arg = x }}), false },
         .{ "totals", @as([]const c.Total, &.{.{ .keep = .count, .filter = x }}), false },

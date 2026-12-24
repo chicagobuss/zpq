@@ -219,7 +219,7 @@ test "counts by dictionary: a query takes them where it can, and nowhere else" {
         .{ true, "SELECT sum(i) AS a FROM {f} WHERE i > 200" },
         .{ true, "SELECT i, count(*) AS n FROM {f} GROUP BY i" },
         .{ true, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC" },
-        .{ false, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC LIMIT 5" },
+        .{ true, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC LIMIT 5" },
         .{ true, "SELECT i + 1 AS j, count(*) AS n FROM {f} WHERE i % 3 = 1 GROUP BY i HAVING count(*) > 2" },
         .{ false, "SELECT i, count(*) AS n FROM {f} WHERE k <> 'alpha' GROUP BY i" },
         .{ false, "SELECT i, count(*) AS n FROM {f} WHERE i > (SELECT stddev(i) FROM {f}) GROUP BY i" },
@@ -532,6 +532,51 @@ test "counts by dictionary: more groups than a worker keeps apart, with any memo
         errdefer std.debug.print("{s}: {d} lent, {d} aside\n", .{ name, lent, aside });
         try t.expect(lent > 0 and aside > 0);
     }
+}
+
+test "counts by dictionary: with a small limit, as long as the groups are few" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // The same ten values in the first row groups, each as often as the others, so which of them are wanted is decided by
+    // where they began. Then others in each row group, none as often as those.
+    const some = try a.alloc(Row, 3000);
+    for (some, 0..) |*row, i| row.* = .{ .l = @intCast((i * 7) % 10), .s = ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" })[(i * 7) % 10] };
+    var groups: [14][]const Row = undefined;
+    for (&groups, 0..) |*group, g| {
+        if (g < 4) {
+            group.* = some;
+            continue;
+        }
+        const others = try a.alloc(Row, 2400);
+        for (others, 0..) |*row, i| {
+            const x = g * 2400 + i;
+            row.* = .{ .l = @bitCast(@as(u64, x) *% 0x9e3779b97f4a7c15), .s = try std.fmt.allocPrint(a, "the value {d}", .{x}) };
+        }
+        group.* = others;
+    }
+    const files = [_]struct { from: []const u8, few: bool }{
+        .{ .from = try made(a, &tmp, "few", groups[0..4], 12), .few = true },
+        .{ .from = try made(a, &tmp, "many", &groups, 12), .few = false },
+    };
+    for (files) |file| for ([_][]const u8{ "l", "s" }) |name| for ([_][]const u8{ "", "WHERE {c} IS NOT NULL", "WHERE {c} <> {x}" }) |where| for ([_][]const u8{ "LIMIT 3", "LIMIT 4 OFFSET 5" }) |limit| {
+        var filter = try std.mem.replaceOwned(u8, a, where, "{c}", name);
+        filter = try std.mem.replaceOwned(u8, a, filter, "{x}", if (name[0] == 'l') "4" else "'e'");
+        const sql = try std.fmt.allocPrint(a, "SELECT {s}, count(*) AS n FROM {s} {s} GROUP BY {s} ORDER BY n DESC {s}", .{ name, file.from, filter, name, limit });
+        const right = (try ask(a, sql, .{ .scan_all = true })).text;
+        for ([_]usize{ 1, 8 }) |workers| {
+            errdefer std.debug.print("{d} workers: {s}\n", .{ workers, sql });
+            // Enough for all the groups, but not for a worker to keep so many to itself. Texts take more.
+            const memory: usize = if (name[0] == 'l') 4 << 20 else 8 << 20;
+            const got = try ask(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+            try t.expectEqualStrings(right, got.text);
+            try t.expectEqual(file.few, got.counted > 0);
+            // Cells are the way for many groups, which is only taken once these were too many.
+            try t.expectEqual(file.few, shapes.rowsBy(.cells_written) + shapes.rowsBy(.cells_by_code) == 0);
+        }
+    };
 }
 
 /// A reader of files that says something else of what it has counted.

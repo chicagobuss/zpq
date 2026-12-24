@@ -164,7 +164,10 @@ pub const Layout = struct {
     /// Number of `.joined` answers, and each answer's slot in `Part.joined` (empty when `joined_count == 0`).
     joined_count: usize = 0,
     joined_index: []const ?usize = &.{},
-    /// Keep raw `text_list` buffers after `finish` so a coarser ROLLUP `regroup` step can merge them.
+    /// Number of `.quantile` answers, and each answer's slot in `Part.quantiles` (empty when `quantile_count == 0`).
+    quantile_count: usize = 0,
+    quantile_index: []const ?usize = &.{},
+    /// Keep raw `text_list` and `quantile_*` buffers after `finish` so a coarser ROLLUP `regroup` step can merge them.
     for_regroup: bool = false,
     /// Number of `.dec_sum_bytes` answers, and each answer's slot in `Part.dec_sums`.
     dec_sum_count: usize = 0,
@@ -259,6 +262,22 @@ pub const Layout = struct {
         };
         errdefer if (joined_index.len > 0) a.free(joined_index);
 
+        var quantile_count: usize = 0;
+        for (answer_list) |ans| if (ans.as == .quantile) {
+            quantile_count += 1;
+        };
+        const quantile_index: []const ?usize = if (quantile_count == 0) &.{} else blk: {
+            const idx = try a.alloc(?usize, answer_list.len);
+            @memset(idx, null);
+            var next: usize = 0;
+            for (answer_list, idx) |ans, *slot| if (ans.as == .quantile) {
+                slot.* = next;
+                next += 1;
+            };
+            break :blk idx;
+        };
+        errdefer if (quantile_index.len > 0) a.free(quantile_index);
+
         var dec_sum_count: usize = 0;
         for (answer_list) |ans| if (ans.as == .dec_sum_bytes) {
             dec_sum_count += 1;
@@ -282,6 +301,8 @@ pub const Layout = struct {
             .hll_count = hll_count,
             .joined_count = joined_count,
             .joined_index = joined_index,
+            .quantile_count = quantile_count,
+            .quantile_index = quantile_index,
             .dec_sum_count = dec_sum_count,
             .dec_sum_index = dec_sum_index,
             .words = words,
@@ -362,6 +383,7 @@ pub const Layout = struct {
         a.free(layout.totals);
         a.free(layout.answers);
         if (layout.joined_index.len > 0) a.free(layout.joined_index);
+        if (layout.quantile_index.len > 0) a.free(layout.quantile_index);
         if (layout.dec_sum_index.len > 0) a.free(layout.dec_sum_index);
         for (layout.distinct) |spec| a.free(spec.totals);
         a.free(layout.distinct);
@@ -459,6 +481,8 @@ pub const Part = struct {
     extra_bytes: usize = 0,
     /// Materialized `string_agg` outputs indexed by `joined_idx * part.len() + group`, built once in `finish`.
     joined: []?[]u8 = &.{},
+    /// Materialized `median`/`quantile_cont` outputs indexed by `quantile_idx * part.len() + group`, built in `finish`.
+    quantiles: []?f64 = &.{},
     /// Portable 24-byte signed LE two's-complement `i192` sums for `.dec_sum_bytes` answers, built in `finish`.
     dec_sums: [][24]u8 = &.{},
 
@@ -471,6 +495,7 @@ pub const Part = struct {
         part.freeTotals();
         for (part.joined) |maybe_s| if (maybe_s) |s| if (s.len > 0) a.free(s);
         if (part.joined.len > 0) a.free(part.joined);
+        if (part.quantiles.len > 0) a.free(part.quantiles);
         if (part.dec_sums.len > 0) a.free(part.dec_sums);
         a.free(part.slots);
         for (&part.records) |*list| list.deinit(a);
@@ -1273,11 +1298,10 @@ pub const Part = struct {
                 .wide => totals_of.decMeanWide(part.total(.wide, answer.of, group).*, dm.shift, dm.narrow),
                 else => unreachable,
             },
-            .quantile => |q| switch (keep) {
-                .quantile_int => part.total(.quantile_int, answer.of, group).at(q),
-                .quantile_wide => part.total(.quantile_wide, answer.of, group).at(q),
-                .quantile_double => part.total(.quantile_double, answer.of, group).at(q),
-                else => unreachable,
+            .quantile => {
+                const qi = part.layout.quantile_index[answer_idx].?;
+                const v = part.quantiles[qi * part.len() + group] orelse return null;
+                return .{ .double = v };
             },
             .joined => {
                 const ji = part.layout.joined_index[answer_idx].?;
@@ -1696,6 +1720,58 @@ pub const Part = struct {
                 };
                 part.extra_bytes = 0;
             }
+        }
+        if (part.layout.quantile_count > 0 and part.len() > 0) {
+            const total_slots = try std.math.mul(usize, part.layout.quantile_count, part.len());
+            const quantiles = try part.a.alloc(?f64, total_slots);
+            @memset(quantiles, null);
+            part.quantiles = quantiles;
+            const n_groups = part.len();
+            for (part.layout.totals, 0..) |own, which| switch (own.keep) {
+                .quantile_int, .quantile_wide, .quantile_double => |keep| {
+                    var count_q: usize = 0;
+                    for (part.layout.answers) |answer| {
+                        if (answer.as == .quantile and answer.of == which) count_q += 1;
+                    }
+                    if (count_q > 0) {
+                        var qs_stack: [32]f64 = undefined;
+                        var qi_stack: [32]usize = undefined;
+                        var out_stack: [32]?f64 = undefined;
+                        const qs = if (count_q <= qs_stack.len) qs_stack[0..count_q] else try part.a.alloc(f64, count_q);
+                        defer if (count_q > qs_stack.len) part.a.free(qs);
+                        const qis = if (count_q <= qi_stack.len) qi_stack[0..count_q] else try part.a.alloc(usize, count_q);
+                        defer if (count_q > qi_stack.len) part.a.free(qis);
+                        const out = if (count_q <= out_stack.len) out_stack[0..count_q] else try part.a.alloc(?f64, count_q);
+                        defer if (count_q > out_stack.len) part.a.free(out);
+                        var k: usize = 0;
+                        for (part.layout.answers, 0..) |answer, ai| {
+                            if (answer.as == .quantile and answer.of == which) {
+                                qs[k] = answer.as.quantile;
+                                qis[k] = part.layout.quantile_index[ai].?;
+                                k += 1;
+                            }
+                        }
+                        for (0..n_groups) |group| {
+                            switch (keep) {
+                                .quantile_int => part.total(.quantile_int, which, group).select(qs, out),
+                                .quantile_wide => part.total(.quantile_wide, which, group).select(qs, out),
+                                .quantile_double => part.total(.quantile_double, which, group).select(qs, out),
+                                else => unreachable,
+                            }
+                            for (qis, out) |qi, val| part.quantiles[qi * n_groups + group] = val;
+                        }
+                    }
+                    if (!part.layout.for_regroup) {
+                        for (0..n_groups) |group| switch (keep) {
+                            .quantile_int => part.total(.quantile_int, which, group).deinit(part.a),
+                            .quantile_wide => part.total(.quantile_wide, which, group).deinit(part.a),
+                            .quantile_double => part.total(.quantile_double, which, group).deinit(part.a),
+                            else => unreachable,
+                        };
+                    }
+                },
+                else => {},
+            };
         }
         if (part.layout.dec_sum_count > 0 and part.len() > 0) {
             const total_slots = try std.math.mul(usize, part.layout.dec_sum_count, part.len());

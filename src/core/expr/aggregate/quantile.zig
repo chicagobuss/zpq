@@ -13,6 +13,218 @@ fn lessNanLast(_: void, a: f64, b: f64) bool {
     return a < b;
 }
 
+/// Strict total order (finite ascending, -0.0 before +0.0, NaNs last by bit pattern), used when mixed zero signs or
+/// distinct NaN bit patterns require deterministic ordering across workers.
+fn lessTotal(_: void, a: f64, b: f64) bool {
+    const na = std.math.isNan(a);
+    const nb = std.math.isNan(b);
+    if (na or nb) {
+        if (na != nb) return nb; // NaNs order last
+        return @as(u64, @bitCast(a)) < @as(u64, @bitCast(b));
+    }
+    if (a < b) return true;
+    if (b < a) return false;
+    return std.math.signbit(a) and !std.math.signbit(b);
+}
+
+fn interpolate(lo: f64, hi: f64, rn: f64, frn: usize) f64 {
+    // NaNs sort last; return either NaN endpoint directly so FMA NaN propagation
+    // doesn't pick different bit patterns on x86 vs ARM.
+    if (std.math.isNan(lo)) return lo;
+    if (std.math.isNan(hi)) return hi;
+    if (std.math.isInf(lo) and std.math.isInf(hi) and lo != hi) {
+        return std.math.nan(f64);
+    }
+    const d = rn - @as(f64, @floatFromInt(frn));
+    return @mulAdd(f64, lo, 1.0 - d, hi * d);
+}
+
+/// Multiple continuous quantiles `qs` (0 to 1) of `values`, partitioned in place once for all requested `q` values.
+/// Mixed zero signs (`+0.0` and `-0.0`) or distinct NaN bit patterns fall back to `lessTotal` so results are
+/// bit-identical across worker counts; NaN endpoints and `(-Inf, +Inf)` are handled identically on x86 and ARM.
+pub fn selectMany(values: []f64, qs: []const f64, out: []?f64) void {
+    std.debug.assert(qs.len == out.len);
+    if (values.len == 0) {
+        @memset(out, null);
+        return;
+    }
+    if (qs.len == 0) return;
+
+    const scan = partitionNans(values);
+    if (scan.fallback) {
+        std.sort.pdq(f64, values, {}, lessTotal);
+        fillQuantiles(values, qs, out);
+        return;
+    }
+    if (scan.sorted) {
+        fillQuantiles(values, qs, out);
+        return;
+    }
+
+    const m = scan.m;
+    if (qs.len == 1) {
+        const rn = @as(f64, @floatFromInt(values.len - 1)) * qs[0];
+        const frn: usize = @intFromFloat(@floor(rn));
+        const crn: usize = @intFromFloat(@ceil(rn));
+        std.debug.assert(crn == frn or crn == frn + 1);
+        if (frn >= m) {
+            out[0] = if (frn == crn) values[frn] else interpolate(values[frn], values[crn], rn, frn);
+            return;
+        }
+        const xs = values[0..m];
+        if (crn >= m) {
+            out[0] = interpolate(maxSlice(xs), values[crn], rn, frn);
+            return;
+        }
+        if (frn == crn) {
+            out[0] = if (frn == 0)
+                minSlice(xs)
+            else if (frn == m - 1)
+                maxSlice(xs)
+            else
+                selectPair(xs, frn, false).lo;
+            return;
+        }
+        const pair = selectPair(xs, frn, true);
+        out[0] = interpolate(pair.lo, pair.hi, rn, frn);
+        return;
+    }
+
+    if (m > 0) {
+        const xs = values[0..m];
+        if (qs.len <= 32) {
+            var raw: [64]usize = undefined;
+            var n_raw: usize = 0;
+            for (qs) |q| {
+                const rn = @as(f64, @floatFromInt(values.len - 1)) * q;
+                const frn: usize = @intFromFloat(@floor(rn));
+                const crn: usize = @intFromFloat(@ceil(rn));
+                if (frn < m) {
+                    raw[n_raw] = frn;
+                    n_raw += 1;
+                }
+                if (crn != frn and crn < m) {
+                    raw[n_raw] = crn;
+                    n_raw += 1;
+                }
+            }
+            if (n_raw > 0) {
+                std.sort.insertion(usize, raw[0..n_raw], {}, std.sort.asc(usize));
+                var u: usize = 1;
+                for (raw[1..n_raw]) |idx| {
+                    if (idx != raw[u - 1]) {
+                        raw[u] = idx;
+                        u += 1;
+                    }
+                }
+                selectRange(xs, 0, m, raw[0..u], std.math.log2_int(usize, @max(m, 2)) + 1);
+            }
+        } else {
+            std.sort.pdq(f64, xs, {}, std.sort.asc(f64));
+        }
+    }
+    fillQuantiles(values, qs, out);
+}
+
+fn fillQuantiles(values: []const f64, qs: []const f64, out: []?f64) void {
+    const last = @as(f64, @floatFromInt(values.len - 1));
+    for (qs, out) |q, *slot| {
+        const rn = last * q;
+        const frn: usize = @intFromFloat(@floor(rn));
+        const crn: usize = @intFromFloat(@ceil(rn));
+        slot.* = if (frn == crn) values[frn] else interpolate(values[frn], values[crn], rn, frn);
+    }
+}
+
+/// Deterministic introselect placing every strictly increasing index in `targets_in` (within `lo_in..hi_in`) at its
+/// sorted position inside NaN-free `xs`. Recurses on the smaller subrange and loops on the larger (`O(log n)` stack).
+fn selectRange(xs: []f64, lo_in: usize, hi_in: usize, targets_in: []const usize, bad_in: usize) void {
+    var lo = lo_in;
+    var hi = hi_in;
+    var targets = targets_in;
+    var bad_allowed = bad_in;
+    var balanced = true;
+
+    while (targets.len > 0) {
+        const len = hi - lo;
+        if (len <= 24) {
+            std.sort.insertion(f64, xs[lo..hi], {}, std.sort.asc(f64));
+            return;
+        }
+        if (targets.len == 1) {
+            const k = targets[0];
+            if (k == lo) {
+                var best = lo;
+                for (lo + 1..hi) |i| {
+                    if (xs[i] < xs[best]) best = i;
+                }
+                std.mem.swap(f64, &xs[lo], &xs[best]);
+                return;
+            }
+            if (k == hi - 1) {
+                var best = lo;
+                for (lo + 1..hi) |i| {
+                    if (xs[i] > xs[best]) best = i;
+                }
+                std.mem.swap(f64, &xs[hi - 1], &xs[best]);
+                return;
+            }
+        }
+        if (!balanced) {
+            if (bad_allowed == 0) {
+                std.sort.pdq(f64, xs[lo..hi], {}, std.sort.asc(f64));
+                return;
+            }
+            bad_allowed -= 1;
+            breakPatterns(xs, lo, hi);
+        }
+
+        const pivot_idx = choosePivot(xs, lo, hi);
+        if (lo > 0 and !(xs[lo - 1] < xs[pivot_idx])) {
+            const eq_end = partitionEqual(xs, lo, hi, pivot_idx);
+            var skip: usize = 0;
+            while (skip < targets.len and targets[skip] < eq_end) skip += 1;
+            targets = targets[skip..];
+            lo = eq_end;
+            balanced = true;
+            continue;
+        }
+
+        const mid = partition(xs, lo, hi, pivot_idx);
+        var split: usize = 0;
+        while (split < targets.len and targets[split] < mid) split += 1;
+        const left = targets[0..split];
+        const right_start = if (split < targets.len and targets[split] == mid) split + 1 else split;
+        const right = targets[right_start..];
+
+        if (left.len == 0 and right.len == 0) return;
+        if (left.len == 0) {
+            lo = mid + 1;
+            targets = right;
+            balanced = (hi - lo) <= len - len / 8;
+            continue;
+        }
+        if (right.len == 0) {
+            hi = mid;
+            targets = left;
+            balanced = (hi - lo) <= len - len / 8;
+            continue;
+        }
+
+        if (mid - lo < hi - (mid + 1)) {
+            selectRange(xs, lo, mid, left, bad_allowed);
+            lo = mid + 1;
+            targets = right;
+            balanced = (hi - lo) <= len - len / 8;
+        } else {
+            selectRange(xs, mid + 1, hi, right, bad_allowed);
+            hi = mid;
+            targets = left;
+            balanced = (hi - lo) <= len - len / 8;
+        }
+    }
+}
+
 /// Original full-sort path, kept as the bit-exact fallback when `values` mixes `+0.0` and `-0.0` or distinct NaN
 /// bit patterns (where unstable ordering chooses which equal-comparing bit pattern lands at `frn`/`crn`).
 fn contPdq(values: []f64, q: f64) f64 {
@@ -530,6 +742,119 @@ test "quantile_cont NaN boundaries, mixed zero signs, distinct NaNs, and adversa
     for ([_]f64{ 0.0, 0.1, 0.5, 0.9, 0.99, 1.0 }) |q| {
         var a = saw;
         var b = saw_ref;
-        try expectBitEqual(contPdq(&b, q), cont(&a, q));
+        try expectBitEqual(contPdq(b[0..], q), cont(a[0..], q));
     }
+}
+
+test "selectMany matches full lessTotal sort bit-for-bit across randomized and boundary cases" {
+    var prng = std.Random.DefaultPrng.init(19);
+    const r = prng.random();
+    const pos_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
+    const neg_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0000));
+    const payload_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0123));
+
+    var buf: [2048]f64 = undefined;
+    var ref: [2048]f64 = undefined;
+    var qs_buf: [40]f64 = undefined;
+    var got_buf: [40]?f64 = undefined;
+    var want_buf: [40]?f64 = undefined;
+
+    for (0..600) |round| {
+        const n: usize = switch (round % 5) {
+            0 => 1 + r.uintLessThan(usize, 32),
+            1 => 25 + r.uintLessThan(usize, 64),
+            else => 1 + r.uintLessThan(usize, buf.len),
+        };
+        const mode = round % 10;
+        for (buf[0..n], 0..) |*x, idx| {
+            x.* = switch (mode) {
+                0 => switch (r.uintLessThan(u8, 10)) {
+                    0 => pos_nan,
+                    1 => @floatFromInt(r.uintLessThan(u8, 4)),
+                    else => r.float(f64) * 100 - 50,
+                },
+                1 => r.float(f64) * 1000 - 500,
+                2 => @floatFromInt(r.uintLessThan(u8, 3)),
+                3 => 42.5,
+                4 => @floatFromInt(idx),
+                5 => @floatFromInt(n - idx),
+                6 => @floatFromInt(@min(idx, n - 1 - idx)),
+                7 => switch (r.uintLessThan(u8, 5)) {
+                    0 => -0.0,
+                    1 => 0.0,
+                    2 => -1.0,
+                    3 => 1.0,
+                    else => neg_nan,
+                },
+                8 => switch (r.uintLessThan(u8, 6)) {
+                    0 => pos_nan,
+                    1 => neg_nan,
+                    2 => payload_nan,
+                    else => r.float(f64) * 10 - 5,
+                },
+                else => switch (r.uintLessThan(u8, 8)) {
+                    0 => pos_nan,
+                    1 => -std.math.inf(f64),
+                    2 => std.math.inf(f64),
+                    3 => -0.0,
+                    4 => 0.0,
+                    else => r.float(f64) * 10 - 5,
+                },
+            };
+        }
+        @memcpy(ref[0..n], buf[0..n]);
+
+        const k: usize = switch (round % 5) {
+            0 => 1,
+            1 => 2,
+            2 => 5,
+            3 => 11,
+            else => 40,
+        };
+        for (qs_buf[0..k], 0..) |*q, i| {
+            q.* = if (i == 0 and k == 1) switch (round % 6) {
+                0 => 0.0,
+                1 => 0.5,
+                2 => 1.0,
+                3 => 0.95,
+                4 => 1.0 / 3.0,
+                else => r.float(f64),
+            } else r.float(f64);
+        }
+
+        std.sort.pdq(f64, ref[0..n], {}, lessTotal);
+        fillQuantiles(ref[0..n], qs_buf[0..k], want_buf[0..k]);
+        selectMany(buf[0..n], qs_buf[0..k], got_buf[0..k]);
+        for (want_buf[0..k], got_buf[0..k]) |w, g| try expectBitEqual(w, g);
+
+        const got_bits: []u64 = @ptrCast(buf[0..n]);
+        const ref_bits: []u64 = @ptrCast(ref[0..n]);
+        std.sort.pdq(u64, got_bits, {}, std.sort.asc(u64));
+        std.sort.pdq(u64, ref_bits, {}, std.sort.asc(u64));
+        try testing.expectEqualSlices(u64, ref_bits, got_bits);
+    }
+
+    // Empty returns nulls; crn-only payload NaN and (-Inf, +Inf) match across k=1 and k=3.
+    var empty: [0]f64 = .{};
+    var eo: [2]?f64 = .{ 1.0, 2.0 };
+    selectMany(&empty, &.{ 0.25, 0.75 }, &eo);
+    try testing.expectEqual(@as(?f64, null), eo[0]);
+    try testing.expectEqual(@as(?f64, null), eo[1]);
+
+    const qs3 = [_]f64{ 0.0, 0.5, 1.0 };
+    var o3: [3]?f64 = undefined;
+    var cn = [_]f64{ 1.0, payload_nan };
+    selectMany(&cn, &qs3, &o3);
+    try expectBitEqual(payload_nan, o3[1]);
+    var cn1 = [_]f64{ 1.0, payload_nan };
+    var o1: [1]?f64 = undefined;
+    selectMany(&cn1, &.{0.5}, &o1);
+    try expectBitEqual(payload_nan, o1[0]);
+
+    var infs = [_]f64{ -std.math.inf(f64), std.math.inf(f64) };
+    selectMany(&infs, &qs3, &o3);
+    try expectBitEqual(std.math.nan(f64), o3[1]);
+    var infs1 = [_]f64{ -std.math.inf(f64), std.math.inf(f64) };
+    selectMany(&infs1, &.{0.5}, &o1);
+    try expectBitEqual(std.math.nan(f64), o1[0]);
 }

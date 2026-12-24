@@ -12,6 +12,7 @@ const cmp = @import("../../core/cmp.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const exact = @import("exact.zig");
 const hll = @import("hll.zig");
+const quantile = @import("../../core/expr/aggregate/quantile.zig");
 const rows = @import("rows.zig");
 const variance = @import("variance.zig");
 const Allocator = std.mem.Allocator;
@@ -1207,21 +1208,9 @@ test "totals: Hll covers all kinds, INT32 -1 vs BIGINT -1, ts_ms overflow, merge
     try t.checkAllAllocationFailures(a, RunOom.run, .{});
 }
 
-fn lessQuantile(_: void, a: f64, b: f64) bool {
-    const na = std.math.isNan(a);
-    const nb = std.math.isNan(b);
-    if (na or nb) {
-        if (na != nb) return nb; // NaNs order last
-        return @as(u64, @bitCast(a)) < @as(u64, @bitCast(b));
-    }
-    if (a < b) return true;
-    if (b < a) return false;
-    return std.math.signbit(a) and !std.math.signbit(b);
-}
-
-/// Collected values for `median` and `quantile_cont`, owned on the attempt lease and sorted once before `seal`.
-/// Uses a strict total order (finite ascending, -0.0 before +0.0, NaNs last by bit pattern) so repeated `at(q)`
-/// calls are infallible and bit-identical across worker counts.
+/// Collected values for `median` and `quantile_cont`, owned on the attempt lease and selected in place once in
+/// `Part.finish` via `core/expr/aggregate/quantile.selectMany`, so repeated `gather` calls read materialized `?f64`
+/// answers bit-identically across worker counts.
 pub fn Quantile(comptime lane: c.Lane) type {
     return struct {
         len: u64 = 0,
@@ -1287,31 +1276,14 @@ pub fn Quantile(comptime lane: c.Lane) type {
             t.len += more.len;
         }
 
-        pub fn finish(t: *Self, _: Allocator) !void {
-            if (t.len <= 1) return;
-            std.sort.pdq(f64, t.ptr[0..@intCast(t.len)], {}, lessQuantile);
+        /// Partition in place and fill `out[i]` for every `qs[i]` in one pass (reusing core quantile selection).
+        pub fn select(t: *Self, qs: []const f64, out: []?f64) void {
+            const xs: []f64 = if (t.len == 0) &.{} else t.ptr[0..@intCast(t.len)];
+            quantile.selectMany(xs, qs, out);
         }
 
-        pub fn at(t: Self, q: f64) ?rows.Value {
-            if (t.len == 0) return null;
-            const xs = t.ptr[0..@intCast(t.len)];
-            const rn = @as(f64, @floatFromInt(xs.len - 1)) * q;
-            const frn: usize = @intFromFloat(@floor(rn));
-            const crn: usize = @intFromFloat(@ceil(rn));
-            if (frn == crn) return .{ .double = xs[frn] };
-            // NaNs sort last; return either NaN endpoint directly so FMA NaN propagation
-            // doesn't pick different bit patterns on x86 vs ARM.
-            if (std.math.isNan(xs[frn])) return .{ .double = xs[frn] };
-            if (std.math.isNan(xs[crn])) return .{ .double = xs[crn] };
-            if (std.math.isInf(xs[frn]) and std.math.isInf(xs[crn]) and xs[frn] != xs[crn]) {
-                return .{ .double = std.math.nan(f64) };
-            }
-            const d = rn - @as(f64, @floatFromInt(frn));
-            return .{ .double = @mulAdd(f64, xs[frn], 1.0 - d, xs[crn] * d) };
-        }
-
-        pub fn value(t: Self) !?rows.Value {
-            return t.at(0.5);
+        pub fn value(_: Self) !?rows.Value {
+            unreachable;
         }
     };
 }
@@ -1322,26 +1294,32 @@ test "totals: Quantile covers lanes, multiple q, NaNs, signed zeros, merge, and 
 
     // Empty returns NULL.
     var empty: Quantile(.int) = .{};
-    try t.expectEqual(@as(?rows.Value, null), empty.at(0.5));
+    var eo: [1]?f64 = .{1.0};
+    empty.select(&.{0.5}, &eo);
+    try t.expectEqual(@as(?f64, null), eo[0]);
 
-    // Int lane with multiple quantiles from one sorted state.
+    // Int lane with multiple quantiles selected in one pass.
     var qi: Quantile(.int) = .{};
     defer qi.deinit(a);
     try qi.addAll(a, &.{ 9, 1, 5, 3 });
-    try qi.finish(a);
-    try t.expectEqual(@as(f64, 1.0), qi.at(0.0).?.double);
-    try t.expectEqual(@as(f64, 2.5), qi.at(0.25).?.double);
-    try t.expectEqual(@as(f64, 4.0), qi.at(0.5).?.double);
-    try t.expectEqual(@as(f64, 6.0), qi.at(0.75).?.double);
-    try t.expectEqual(@as(f64, 9.0), qi.at(1.0).?.double);
-    try t.expectEqual(@as(f64, 4.0), qi.at(0.5).?.double); // repeatable
+    const qs5 = [_]f64{ 0.0, 0.25, 0.5, 0.75, 1.0 };
+    var out5: [5]?f64 = undefined;
+    qi.select(&qs5, &out5);
+    try t.expectEqual(@as(f64, 1.0), out5[0].?);
+    try t.expectEqual(@as(f64, 2.5), out5[1].?);
+    try t.expectEqual(@as(f64, 4.0), out5[2].?);
+    try t.expectEqual(@as(f64, 6.0), out5[3].?);
+    try t.expectEqual(@as(f64, 9.0), out5[4].?);
+    var out1: [1]?f64 = undefined;
+    qi.select(&.{0.5}, &out1); // repeatable
+    try t.expectEqual(@as(f64, 4.0), out1[0].?);
 
     // Wide lane.
     var qw: Quantile(.wide) = .{};
     defer qw.deinit(a);
     try qw.addAll(a, &.{ 30, 10, 20 });
-    try qw.finish(a);
-    try t.expectEqual(@as(f64, 20.0), qw.at(0.5).?.double);
+    qw.select(&.{0.5}, &out1);
+    try t.expectEqual(@as(f64, 20.0), out1[0].?);
 
     // Double lane: -0.0 before +0.0, NaNs last ordered by bit pattern (commutative across merge order).
     const pos_nan: f64 = @bitCast(@as(u64, 0x7ff8_0000_0000_0000));
@@ -1352,33 +1330,33 @@ test "totals: Quantile covers lanes, multiple q, NaNs, signed zeros, merge, and 
     defer d2.deinit(a);
     try d1.addAll(a, &.{ pos_nan, 0.0, -0.0, neg_nan });
     try d2.addAll(a, &.{ -0.0, neg_nan, pos_nan, 0.0 });
-    try d1.finish(a);
-    try d2.finish(a);
-    for ([_]f64{ 0.0, 0.25, 0.5, 0.75, 1.0 }) |q| {
-        const v1 = d1.at(q).?.double;
-        const v2 = d2.at(q).?.double;
-        try t.expectEqual(@as(u64, @bitCast(v1)), @as(u64, @bitCast(v2)));
+    var o_d1: [5]?f64 = undefined;
+    var o_d2: [5]?f64 = undefined;
+    d1.select(&qs5, &o_d1);
+    d2.select(&qs5, &o_d2);
+    for (o_d1, o_d2) |v1, v2| {
+        try t.expectEqual(@as(u64, @bitCast(v1.?)), @as(u64, @bitCast(v2.?)));
     }
-    try t.expect(std.math.signbit(d1.at(0.0).?.double));
-    try t.expect(!std.math.signbit(d1.at(0.25).?.double));
-    try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(d1.at(0.5).?.double)));
-    try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(d1.at(0.75).?.double)));
-    try t.expectEqual(@as(u64, @bitCast(neg_nan)), @as(u64, @bitCast(d1.at(1.0).?.double)));
+    try t.expect(std.math.signbit(o_d1[0].?));
+    try t.expect(!std.math.signbit(o_d1[1].?));
+    try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(o_d1[2].?)));
+    try t.expectEqual(@as(u64, @bitCast(pos_nan)), @as(u64, @bitCast(o_d1[3].?)));
+    try t.expectEqual(@as(u64, @bitCast(neg_nan)), @as(u64, @bitCast(o_d1[4].?)));
 
     // Only crn is a negative payload-bearing NaN: preserve its exact bits.
     const custom_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0123));
     var dn: Quantile(.double) = .{};
     defer dn.deinit(a);
     try dn.addAll(a, &.{ 1.0, custom_nan });
-    try dn.finish(a);
-    try t.expectEqual(@as(u64, @bitCast(custom_nan)), @as(u64, @bitCast(dn.at(0.5).?.double)));
+    dn.select(&.{0.5}, &out1);
+    try t.expectEqual(@as(u64, @bitCast(custom_nan)), @as(u64, @bitCast(out1[0].?)));
 
     // Interpolating between -Inf and +Inf returns canonical NaN bits.
     var di: Quantile(.double) = .{};
     defer di.deinit(a);
     try di.addAll(a, &.{ -std.math.inf(f64), std.math.inf(f64) });
-    try di.finish(a);
-    try t.expectEqual(@as(u64, @bitCast(std.math.nan(f64))), @as(u64, @bitCast(di.at(0.5).?.double)));
+    di.select(&.{0.5}, &out1);
+    try t.expectEqual(@as(u64, @bitCast(std.math.nan(f64))), @as(u64, @bitCast(out1[0].?)));
 
     // Const-donor merge and OOM.
     const RunOom = struct {
@@ -1390,8 +1368,9 @@ test "totals: Quantile covers lanes, multiple q, NaNs, signed zeros, merge, and 
             try dst.addAll(alloc, &.{ 10, 2, 8 });
             try donor.addAll(alloc, &.{ 4, 6, 12 });
             try dst.merge(alloc, &donor);
-            try dst.finish(alloc);
-            try t.expectEqual(@as(f64, 7.0), dst.at(0.5).?.double);
+            var mo: [1]?f64 = undefined;
+            dst.select(&.{0.5}, &mo);
+            try t.expectEqual(@as(f64, 7.0), mo[0].?);
             try t.expectEqual(@as(u64, 3), donor.len);
         }
     };

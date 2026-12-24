@@ -1363,7 +1363,8 @@ const Planner = struct {
         const place = p.codesFrom(input, slot) orelse return;
         const source = p.sourceOf(place.relation);
         if ((source.facts orelse return).segments == null) return;
-        if (source.schema[place.column.index()].lane() == .bytes) return;
+        const column = place.slot.physical() orelse return;
+        if (source.schema[column.id.index()].lane() == .bytes) return;
         for (from) |one| {
             const target = p.stepAt(one.read);
             if (target.relation == place.relation and target.op == .read and target.op.read.mode == .decoded) {

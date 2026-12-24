@@ -342,10 +342,15 @@ test "results by entry: each row has what the program makes of it, and only want
         var s: Results = .init(t.allocator, 1 << 20, 1);
         defer s.deinit();
         var names: ?[]const u8 = null;
+        // What a tile takes is gone when the next one comes, so nothing that is remembered may be in there.
+        var brief: std.heap.ArenaAllocator = .init(t.allocator);
+        defer brief.deinit();
         for (0..6) |_| {
+            _ = brief.reset(.free_all);
+            const room: C.Lease = .{ .allocator = brief.allocator(), .bytes = 1 << 20 };
             const len = random.intRangeAtMost(usize, 1, 400);
             const words = (len + 63) / 64;
-            const codes = try a.alloc(u32, len);
+            const codes = try brief.allocator().alloc(u32, len);
             const valid = try a.alloc(u64, words);
             const kept = try a.alloc(u64, words);
             const nullable = n == 0 or random.boolean();
@@ -374,7 +379,7 @@ test "results by entry: each row has what the program makes of it, and only want
                 any = true;
                 if (!nullable or C.isSet(valid, i)) fails = fails or values[code] == f.fails;
             };
-            const got = try s.column(evaluator, .of(0), .{ .allocator = a, .bytes = 1 << 20 }, tile, 1) orelse {
+            const got = try s.column(evaluator, .of(0), room, tile, 1) orelse {
                 try t.expect(fails or !any);
                 seen.left_to_rows += 1;
                 continue;
@@ -398,7 +403,7 @@ test "results by entry: each row has what the program makes of it, and only want
                 if (names) |before| try t.expectEqualStrings(before, now);
                 names = now;
                 const asked = f.asked;
-                _ = try s.column(evaluator, .of(0), .{ .allocator = a, .bytes = 1 << 20 }, tile, 1);
+                _ = try s.column(evaluator, .of(0), room, tile, 1);
                 try t.expectEqual(asked, f.asked);
             } else seen.unnamed += 1;
         }
@@ -446,4 +451,42 @@ test "results by entry: with too little memory for the results the rows are left
         if (first) |_| break else |_| {}
     }
     try t.expect(after > 0);
+}
+
+test "results by entry: two programs over one dictionary each remember their own" {
+    const t = std.testing;
+    const Both = struct {
+        fn evaluate(ctx: *const anyopaque, program: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+            const asked: *[2]usize = @ptrCast(@alignCast(@constCast(ctx)));
+            const out = try lease.allocator.alloc(i64, tile.len);
+            for (out, tile.columns[0].data.int, 0..) |*x, value, i| if (C.isSet(tile.keep, i)) {
+                asked[program.index()] += 1;
+                x.* = value * (10 + @as(i64, @intCast(program.index())));
+            };
+            return .{ .data = .{ .int = out } };
+        }
+        fn onlySlot(_: *const anyopaque, _: C.ProgramId) ?usize {
+            return 0;
+        }
+    };
+    var asked: [2]usize = .{ 0, 0 };
+    var r: Remembering = try .init(t.allocator, .{ .ctx = &asked, .evaluate = Both.evaluate, .only_slot = Both.onlySlot }, &.{ .of(0), .of(1), .of(0) }, 1 << 20, 1);
+    defer r.deinit(t.allocator);
+    try t.expectEqual(2, r.all.len);
+    // The second segment's dictionary has the same name and other values.
+    for ([_][3]i64{ .{ 1, 2, 3 }, .{ 7, 8, 9 } }, 0..) |values, segment| {
+        for ([_][4]u32{ .{ 0, 2, 1, 0 }, .{ 1, 1, 2, 0 } }) |codes| for (0..2) |n| {
+            var brief: std.heap.ArenaAllocator = .init(t.allocator);
+            defer brief.deinit();
+            const tile: C.Tile = .{
+                .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &values }, .codes = &codes, .id = 1 } } }},
+                .len = codes.len,
+                .segment = segment,
+            };
+            const got = (try r.eval(.of(n), tile, .{ .allocator = brief.allocator(), .bytes = 1 << 20 })).data.dictionary;
+            for (codes, got.codes) |code, now| try t.expectEqual(values[code] * @as(i64, @intCast(10 + n)), got.values.int[now]);
+        };
+    }
+    // The three entries and NULL, in two segments.
+    try t.expectEqual([2]usize{ 8, 8 }, asked);
 }

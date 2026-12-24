@@ -3792,7 +3792,8 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
     }
 
     // Controls: dropping the colliding item succeeds; two avg_state items ("a", "a__count") write 4 Parquet columns;
-    // subqueries and arithmetic expressions keep avg_state as a single scalar mean column in Parquet and CSV.
+    // avg_state inside an arithmetic expression refuses with TypeMismatch; subqueries expand avg_state before output
+    // and refuse collisions with DuplicateOutputColumn across JSONL, CSV, and Parquet.
     {
         const ok_csv = try std.fmt.allocPrint(a, "{s}/ok.csv", .{dir_path});
         defer a.free(ok_csv);
@@ -3842,19 +3843,19 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
         try std.testing.expectEqualStrings("a__count__sum", sc[2].name);
         try std.testing.expectEqualStrings("a__count__count", sc[3].name);
     }
-    inline for (.{
-        "SELECT * FROM (SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}') s",
-        "SELECT avg_state(v) + 0 AS a, max(k) AS a__count FROM '{s}'",
-    }) |tmpl| {
-        const sql = try std.fmt.allocPrint(a, tmpl, .{p_in});
+    // Subquery collision matches 0.6.4 refusal (DuplicatePath on cddf0537; DuplicateOutputColumn here).
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}') s", .{p_in});
         defer a.free(sql);
-        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
-        defer tr.deinit();
-        for ([_]Format{ .parquet, .csv }) |fmt| {
-            const p = try std.fmt.allocPrint(a, "{s}/ctrl.{s}", .{ dir_path, @tagName(fmt) });
+        for ([_]Format{ .jsonl, .csv, .parquet }) |fmt| {
+            const rel = try std.fmt.allocPrint(a, "sub-dup.{s}", .{@tagName(fmt)});
+            defer a.free(rel);
+            const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, rel });
             defer a.free(p);
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+            defer tr.deinit();
             var diag: zpq.core.diag.Diag = .{};
-            try run(a, io, .{
+            try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
                 .sql = sql,
                 .output = p,
                 .format = fmt,
@@ -3862,11 +3863,355 @@ test "spine cli: avg_state expanded output name collisions refuse in flat format
                 .memory = null,
                 .explain = false,
                 .summary = false,
-            }, &tr, &diag);
-            const rel = try std.fmt.allocPrint(a, "ctrl.{s}", .{@tagName(fmt)});
-            defer a.free(rel);
-            tmp.dir.deleteFile(io, rel) catch {};
+            }, &tr, &diag));
+            try std.testing.expectEqualStrings("a__count", diag.column.get());
+            try std.testing.expect(!diag.execution_started);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, rel, .{}));
         }
+    }
+    // avg_state inside an arithmetic expression refuses with TypeMismatch across JSONL, CSV, and Parquet.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT avg_state(v) + 0 AS a, max(k) AS a__count FROM '{s}'", .{p_in});
+        defer a.free(sql);
+        for ([_]Format{ .jsonl, .csv, .parquet }) |fmt| {
+            const rel = try std.fmt.allocPrint(a, "ctrl-expr.{s}", .{@tagName(fmt)});
+            defer a.free(rel);
+            const p = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, rel });
+            defer a.free(p);
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+            defer tr.deinit();
+            var diag: zpq.core.diag.Diag = .{};
+            try std.testing.expectError(error.TypeMismatch, run(a, io, .{
+                .sql = sql,
+                .output = p,
+                .format = fmt,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &diag));
+            try std.testing.expectEqualStrings("avg_state gives a sum and a count and can't stand in an expression; use avg", diag.detail.refused.get());
+            try std.testing.expect(!diag.execution_started);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, rel, .{}));
+        }
+    }
+}
+
+test "spine cli: avg_state expands to __sum and __count in subqueries, CTEs, and UNION ALL" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const writeRg = struct {
+        fn go(
+            alloc: std.mem.Allocator,
+            io_: std.Io,
+            dir: std.Io.Dir,
+            name: []const u8,
+            schema: spine.contract.Schema,
+            tiles: []const spine.contract.Tile,
+        ) !void {
+            const ps = try spine.parquet.ParquetSink.init(alloc, schema, null);
+            defer ps.deinit();
+            const sink = ps.sink();
+            for (tiles) |tl| try sink.write(sink.ctx, .{ .tile = tl });
+            try sink.commit(sink.ctx);
+            var f = try dir.createFile(io_, name, .{ .truncate = true });
+            defer f.close(io_);
+            try f.writeStreamingAll(io_, ps.committed);
+        }
+    }.go;
+
+    const p_net = try std.fmt.allocPrint(a, "{s}/net.parquet", .{dir_path});
+    defer a.free(p_net);
+    {
+        const x_vals = [_]i64{ 9007199254740993, -9007199254740992 };
+        try writeRg(a, io, tmp.dir, "net.parquet", &.{
+            .{ .name = "x", .meaning = spine.contract.Meaning.int64, .nullable = false },
+        }, &.{.{ .len = 2, .columns = &.{.{ .data = .{ .int = &x_vals } }} }});
+    }
+
+    const p_dec = try std.fmt.allocPrint(a, "{s}/dec.parquet", .{dir_path});
+    defer a.free(p_dec);
+    {
+        const g_vals = [_]i64{ 1, 1, 2 };
+        const d_vals = [_]i128{ 100, 200, 400 };
+        const valid = [_]u64{0b111};
+        try writeRg(a, io, tmp.dir, "dec.parquet", &.{
+            .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+            .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 18, .scale = 2 } }, .nullable = true },
+        }, &.{.{ .len = 3, .columns = &.{
+            .{ .data = .{ .int = &g_vals } },
+            .{ .valid = &valid, .data = .{ .wide = &d_vals } },
+        } }});
+    }
+
+    const p_ord = try std.fmt.allocPrint(a, "{s}/ord.parquet", .{dir_path});
+    defer a.free(p_ord);
+    {
+        const g_vals = [_]i64{ 1, 2, 2 };
+        const d_vals = [_]i64{ 10, 6, 6 };
+        try writeRg(a, io, tmp.dir, "ord.parquet", &.{
+            .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+            .{ .name = "d", .meaning = spine.contract.Meaning.int64, .nullable = false },
+        }, &.{.{ .len = 3, .columns = &.{
+            .{ .data = .{ .int = &g_vals } },
+            .{ .data = .{ .int = &d_vals } },
+        } }});
+    }
+
+    const Helpers = struct {
+        fn runSpineFmt(alloc: std.mem.Allocator, io_: std.Io, opts: Options) ![]u8 {
+            var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
+            defer tr.deinit();
+            var q: spine.Query = undefined;
+            var dg: zpq.core.diag.Diag = .{};
+            try q.initSource(alloc, .{ .sql = opts.sql.? }, opts.limit, .{ .workers = opts.workers, .copies = opts.format == .parquet }, &tr, &dg);
+            defer q.deinit();
+            if (opts.format == .parquet) {
+                const ps = try spine.parquet.ParquetSink.init(alloc, q.schema(), q.parquetLayout());
+                defer ps.deinit();
+                _ = try q.run(alloc, ps.sink());
+                return alloc.dupe(u8, ps.committed);
+            }
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            _ = try runTextToWriter(alloc, &q, opts.format, &aw.writer, &dg, false, null);
+            return aw.toOwnedSlice();
+        }
+    };
+
+    const cases = [_]struct { sql: []u8, jsonl: []const u8, csv: []const u8 }{
+        .{
+            .sql = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(x) AS s FROM '{s}')", .{p_net}),
+            .jsonl = "{\"s__sum\":1,\"s__count\":2}\n",
+            .csv = "s__sum,s__count\n1,2\n",
+        },
+        .{
+            .sql = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(x) FROM '{s}')", .{p_net}),
+            .jsonl = "{\"avg_state__sum\":1,\"avg_state__count\":2}\n",
+            .csv = "avg_state__sum,avg_state__count\n1,2\n",
+        },
+        .{
+            .sql = try std.fmt.allocPrint(a, "SELECT s__sum, s__count FROM (SELECT avg_state(x) AS s FROM '{s}')", .{p_net}),
+            .jsonl = "{\"s__sum\":1,\"s__count\":2}\n",
+            .csv = "s__sum,s__count\n1,2\n",
+        },
+        .{
+            .sql = try std.fmt.allocPrint(a, "WITH t AS (SELECT x, avg_state(x) AS s FROM '{s}' GROUP BY x) SELECT sum(s__sum) AS tot, sum(s__count) AS cnt FROM t", .{p_net}),
+            .jsonl = "{\"tot\":0,\"cnt\":2}\n",
+            .csv = "tot,cnt\n0,2\n",
+        },
+        .{
+            .sql = try std.fmt.allocPrint(a, "SELECT avg_state(x) AS s FROM '{s}' UNION ALL SELECT avg_state(x) AS s FROM '{s}'", .{ p_net, p_net }),
+            .jsonl = "{\"s__sum\":1,\"s__count\":2}\n{\"s__sum\":1,\"s__count\":2}\n",
+            .csv = "s__sum,s__count\n1,2\n1,2\n",
+        },
+    };
+    defer for (cases) |c| a.free(c.sql);
+
+    for (cases, 0..) |c, ci| {
+        const j = try Helpers.runSpineFmt(a, io, .{ .sql = c.sql, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(j);
+        try std.testing.expectEqualStrings(c.jsonl, j);
+
+        const csv = try Helpers.runSpineFmt(a, io, .{ .sql = c.sql, .output = null, .format = .csv, .workers = 3, .memory = null, .explain = false, .summary = false });
+        defer a.free(csv);
+        try std.testing.expectEqualStrings(c.csv, csv);
+
+        const out_name = try std.fmt.allocPrint(a, "out_{d}.parquet", .{ci});
+        defer a.free(out_name);
+        const out_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, out_name });
+        defer a.free(out_path);
+        {
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+            defer tr.deinit();
+            var diag: zpq.core.diag.Diag = .{};
+            try run(a, io, .{
+                .sql = c.sql,
+                .output = out_path,
+                .format = .parquet,
+                .workers = 2,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &diag);
+        }
+        const read_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{out_path});
+        defer a.free(read_sql);
+        const back = try Helpers.runSpineFmt(a, io, .{ .sql = read_sql, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(back);
+        try std.testing.expectEqualStrings(c.jsonl, back);
+    }
+
+    // UNION (distinct) deduplicates the expanded (__sum, __count) pair, matching cddf0537.
+    {
+        const u_sql = try std.fmt.allocPrint(a, "SELECT avg_state(x) AS s FROM '{s}' UNION SELECT avg_state(x) AS s FROM '{s}'", .{ p_net, p_net });
+        defer a.free(u_sql);
+        const got_u = try Helpers.runSpineFmt(a, io, .{ .sql = u_sql, .output = null, .format = .jsonl, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_u);
+        try std.testing.expectEqualStrings("{\"s__sum\":1,\"s__count\":2}\n", got_u);
+    }
+
+    // Refusals: bare alias `s` is unknown in subquery and CTE across JSONL, CSV, and Parquet (and leaves no -o file).
+    const refusals = [_][]u8{
+        try std.fmt.allocPrint(a, "SELECT s FROM (SELECT avg_state(x) AS s FROM '{s}')", .{p_net}),
+        try std.fmt.allocPrint(a, "WITH t AS (SELECT x, avg_state(x) AS s FROM '{s}' GROUP BY x) SELECT s FROM t", .{p_net}),
+    };
+    defer for (refusals) |sql| a.free(sql);
+    for (refusals, 0..) |sql, ri| {
+        for ([_]Format{ .jsonl, .csv, .parquet }) |fmt| {
+            try std.testing.expectError(error.UnknownColumn, Helpers.runSpineFmt(a, io, .{ .sql = sql, .output = null, .format = fmt, .workers = 1, .memory = null, .explain = false, .summary = false }));
+        }
+        const rel = try std.fmt.allocPrint(a, "refuse_{d}.parquet", .{ri});
+        defer a.free(rel);
+        const refuse_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir_path, rel });
+        defer a.free(refuse_path);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        try std.testing.expectError(error.UnknownColumn, run(a, io, .{
+            .sql = sql,
+            .output = refuse_path,
+            .format = .parquet,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &diag));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, rel, .{}));
+    }
+
+    // DECIMAL CTE re-aggregation stays exact (DECIMAL(38, 2)).
+    {
+        const sql = try std.fmt.allocPrint(a, "WITH t AS (SELECT g, avg_state(d) AS s FROM '{s}' GROUP BY g) SELECT sum(s__sum) AS tot, sum(s__count) AS cnt FROM t", .{p_dec});
+        defer a.free(sql);
+        const got = try Helpers.runSpineFmt(a, io, .{ .sql = sql, .output = null, .format = .jsonl, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(got);
+        try std.testing.expectEqualStrings("{\"tot\":7.00,\"cnt\":3}\n", got);
+    }
+
+    // Column alias lists, empty group, ORDER BY mean on expanded subquery, non-root collisions, scalar subquery refusal.
+    {
+        const cte_alias = try std.fmt.allocPrint(a, "WITH t(a, b) AS (SELECT avg_state(x) AS s FROM '{s}') SELECT a, b FROM t", .{p_net});
+        defer a.free(cte_alias);
+        const got_ca = try Helpers.runSpineFmt(a, io, .{ .sql = cte_alias, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_ca);
+        try std.testing.expectEqualStrings("{\"a\":1,\"b\":2}\n", got_ca);
+
+        const tbl_alias = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(x) AS s FROM '{s}') AS q(u, v)", .{p_net});
+        defer a.free(tbl_alias);
+        const got_ta = try Helpers.runSpineFmt(a, io, .{ .sql = tbl_alias, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_ta);
+        try std.testing.expectEqualStrings("{\"u\":1,\"v\":2}\n", got_ta);
+
+        const empty_sub = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(d) AS s FROM '{s}' WHERE g < 0)", .{p_dec});
+        defer a.free(empty_sub);
+        const got_es = try Helpers.runSpineFmt(a, io, .{ .sql = empty_sub, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_es);
+        try std.testing.expectEqualStrings("{\"s__sum\":null,\"s__count\":0}\n", got_es);
+
+        const ord_sub = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT g, avg_state(d) AS s FROM '{s}' GROUP BY g ORDER BY s, g)", .{p_ord});
+        defer a.free(ord_sub);
+        const got_os = try Helpers.runSpineFmt(a, io, .{ .sql = ord_sub, .output = null, .format = .jsonl, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_os);
+        try std.testing.expectEqualStrings(
+            "{\"g\":2,\"s__sum\":12,\"s__count\":2}\n{\"g\":1,\"s__sum\":10,\"s__count\":1}\n",
+            got_os,
+        );
+
+        const dup1 = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT avg_state(x) AS s, max(x) AS s__count FROM '{s}')", .{p_net});
+        defer a.free(dup1);
+        try std.testing.expectError(error.DuplicateOutputColumn, Helpers.runSpineFmt(a, io, .{ .sql = dup1, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false }));
+
+        const dup2 = try std.fmt.allocPrint(a, "SELECT * FROM (SELECT max(x) AS s__count, avg_state(x) AS s FROM '{s}')", .{p_net});
+        defer a.free(dup2);
+        try std.testing.expectError(error.DuplicateOutputColumn, Helpers.runSpineFmt(a, io, .{ .sql = dup2, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false }));
+
+        const scalar = try std.fmt.allocPrint(a, "SELECT (SELECT avg_state(x) FROM '{s}') AS s FROM '{s}' LIMIT 1", .{ p_net, p_net });
+        defer a.free(scalar);
+        try std.testing.expectError(error.SubqueryNotSupported, Helpers.runSpineFmt(a, io, .{ .sql = scalar, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false }));
+
+        // Root JSONL still keeps avg_state nested even beside a column named s__count.
+        const root_ok = try std.fmt.allocPrint(a, "SELECT avg_state(x) AS s, max(x) AS s__count FROM '{s}'", .{p_net});
+        defer a.free(root_ok);
+        const got_ro = try Helpers.runSpineFmt(a, io, .{ .sql = root_ok, .output = null, .format = .jsonl, .workers = 1, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_ro);
+        try std.testing.expectEqualStrings("{\"s\":{\"sum\":1,\"count\":2},\"s__count\":9007199254740993}\n", got_ro);
+
+        // Correlated and uncorrelated scalar subqueries refuse bare avg_state and avg_state expressions.
+        for ([_]struct { sql: []u8, err: anyerror, needle: []const u8 }{
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT o.d FROM '{s}' o WHERE o.d < (SELECT avg_state(i.d) FROM '{s}' i WHERE i.g = o.g)", .{ p_ord, p_ord }),
+                .err = error.SubqueryNotSupported,
+                .needle = "must have one column, and this one has 2",
+            },
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT o.d FROM '{s}' o WHERE o.d = (SELECT avg_state(i.d) FROM '{s}' i WHERE i.g = o.g)", .{ p_ord, p_ord }),
+                .err = error.SubqueryNotSupported,
+                .needle = "must have one column, and this one has 2",
+            },
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT o.d FROM '{s}' o WHERE o.d < (SELECT avg_state(i.d) + 0 FROM '{s}' i WHERE i.g = o.g)", .{ p_ord, p_ord }),
+                .err = error.TypeMismatch,
+                .needle = "avg_state gives a sum and a count",
+            },
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT o.d FROM '{s}' o WHERE o.d < (SELECT avg_state(d) FROM '{s}')", .{ p_ord, p_ord }),
+                .err = error.SubqueryNotSupported,
+                .needle = "must have one column, and this one has 2",
+            },
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT o.d FROM '{s}' o WHERE o.d < (SELECT avg_state(d) + 0 FROM '{s}')", .{ p_ord, p_ord }),
+                .err = error.TypeMismatch,
+                .needle = "avg_state gives a sum and a count",
+            },
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT avg_state(x) + 0 AS s FROM '{s}'", .{p_net}),
+                .err = error.TypeMismatch,
+                .needle = "avg_state gives a sum and a count",
+            },
+            .{
+                .sql = try std.fmt.allocPrint(a, "SELECT CAST(avg_state(x) AS VARCHAR) AS s FROM '{s}'", .{p_net}),
+                .err = error.TypeMismatch,
+                .needle = "avg_state gives a sum and a count",
+            },
+        }) |bc| {
+            defer a.free(bc.sql);
+            var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+            defer tr.deinit();
+            var diag: zpq.core.diag.Diag = .{};
+            try std.testing.expectError(bc.err, run(a, io, .{
+                .sql = bc.sql,
+                .output = null,
+                .format = .jsonl,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.detail.refused.get(), bc.needle) != null);
+        }
+
+        // Bare ORDER BY avg_state(d) ranks by the mean (matching 0.6.4): group 2 (mean 6) before group 1 (mean 10).
+        const ord_root = try std.fmt.allocPrint(a, "SELECT g, avg_state(d) AS s FROM '{s}' GROUP BY g ORDER BY avg_state(d), g", .{p_ord});
+        defer a.free(ord_root);
+        const got_or = try Helpers.runSpineFmt(a, io, .{ .sql = ord_root, .output = null, .format = .jsonl, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_or);
+        try std.testing.expectEqualStrings(
+            "{\"g\":2,\"s\":{\"sum\":12,\"count\":2}}\n{\"g\":1,\"s\":{\"sum\":10,\"count\":1}}\n",
+            got_or,
+        );
+
+        const ord_only = try std.fmt.allocPrint(a, "SELECT g, sum(d) AS sm FROM '{s}' GROUP BY g ORDER BY avg_state(d), g", .{p_ord});
+        defer a.free(ord_only);
+        const got_oo = try Helpers.runSpineFmt(a, io, .{ .sql = ord_only, .output = null, .format = .jsonl, .workers = 2, .memory = null, .explain = false, .summary = false });
+        defer a.free(got_oo);
+        try std.testing.expectEqualStrings("{\"g\":2,\"sm\":12}\n{\"g\":1,\"sm\":10}\n", got_oo);
     }
 }
 

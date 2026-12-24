@@ -1164,26 +1164,48 @@ const Binder = struct {
     }
 
     /// The SELECT list, then ORDER BY and LIMIT over it. A term ORDER BY needs and the list lacks travels as one more
-    /// column and is dropped at the end. Bare `avg_state` items also append their hidden `(sum, count)` pair so the
-    /// pair survives sorting with its selected group while `ORDER BY` / aliases still read the ordinary mean.
+    /// column and is dropped at the end. In the outermost SELECT, bare `avg_state` items keep their mean slot and
+    /// append a hidden `(sum, count)` pair so `ORDER BY` / aliases still read the ordinary mean. In subqueries, CTEs,
+    /// and set operations, bare `avg_state` expands in place into `<name>__sum` and `<name>__count` columns.
     fn result(b: *Binder, input: c.RelationId, items: []const Item, order: []const *Node, limit: ?*Node) !Table {
         var project: std.ArrayList(c.ProgramId) = .empty;
         var fields: std.ArrayList(c.Field) = .empty;
         var names: std.ArrayList(Name) = .empty;
         const in_schema = b.schemaOf(input);
-        for (items) |item| {
+        const item_slot = try b.arena.alloc(?usize, items.len);
+        @memset(item_slot, null);
+        for (items, item_slot) |item, *slot| {
             const program = try b.value(input, item.node);
             // Only now: an alias doesn't help an expression that is wrong.
             if (item.unnamed) return error.SelectAliasRequired;
+            if (!b.is_root) if (item.avg_state) |as| {
+                const sum_name = try std.fmt.allocPrint(b.arena, "{s}__sum", .{item.name});
+                const sum_prog = try b.programs.column(in_schema, as.sum_slot);
+                var sum_field = b.programs.of(sum_prog).field;
+                sum_field.name = sum_name;
+                try project.append(b.arena, sum_prog);
+                try fields.append(b.arena, sum_field);
+                try names.append(b.arena, .{ .column = sum_name });
+
+                const count_name = try std.fmt.allocPrint(b.arena, "{s}__count", .{item.name});
+                const count_prog = try b.programs.column(in_schema, as.count_slot);
+                var count_field = b.programs.of(count_prog).field;
+                count_field.name = count_name;
+                try project.append(b.arena, count_prog);
+                try fields.append(b.arena, count_field);
+                try names.append(b.arena, .{ .column = count_name });
+                continue;
+            };
             var field = b.programs.of(program).field;
             field.name = item.name;
             var name: Name = item.from orelse .{ .column = "" };
             name.column = item.name;
+            slot.* = project.items.len;
             try project.append(b.arena, program);
             try fields.append(b.arena, field);
             try names.append(b.arena, name);
         }
-        for (items, 0..) |item, i| if (item.avg_state) |as| {
+        if (b.is_root) for (items, 0..) |item, i| if (item.avg_state) |as| {
             const sum_slot = project.items.len;
             const sum_prog = try b.programs.column(in_schema, as.sum_slot);
             try project.append(b.arena, sum_prog);
@@ -1200,8 +1222,8 @@ const Binder = struct {
         };
         const kept_count = project.items.len;
         const places = try b.arena.alloc(usize, order.len);
-        for (order, places) |term, *slot| slot.* = for (items, 0..) |item, i| {
-            if (try b.same(item.node, term.u.order_term.expr)) break i;
+        for (order, places) |term, *slot| slot.* = for (items, item_slot) |item, maybe_slot| {
+            if (try b.same(item.node, term.u.order_term.expr)) if (maybe_slot) |idx| break idx;
         } else hidden: {
             const program = try b.value(input, term.u.order_term.expr);
             try project.append(b.arena, program);
@@ -1870,6 +1892,14 @@ const Binder = struct {
         const shown = list(sub.result_columns);
         if (shown.len != 1) return b.correlated();
         const given: *Node = expression(shown[0]);
+        if (isBareAvgState(given)) {
+            Diag.refuse(b.programs.diag, "a subquery that stands for a value must have one column, and this one has 2", .{});
+            return error.SubqueryNotSupported;
+        }
+        if (try hasAvgState(given)) {
+            Diag.refuse(b.programs.diag, "avg_state gives a sum and a count and can't stand in an expression; use avg", .{});
+            return error.SubqueryNotSupported;
+        }
         if (!try b.anyAggregate(&.{given}) or try hasWindow(given) or try hasSubquery(given)) return b.correlated();
 
         const width = now.columns.len;
@@ -2601,17 +2631,23 @@ const Binder = struct {
             std.debug.assert(mc.kind == .avg);
             const arg_m = b.programs.of(mc.arg.?).field.meaning;
             const dec_scale: ?i8 = if (arg_m == .decimal) arg_m.decimal.scale else null;
+            // Outside the root SELECT, DECIMAL sums expose exact DECIMAL(38, s) so outer `sum(s__sum)` can re-aggregate.
+            const sum_kind: @FieldType(c.Call, "kind") = if (!b.is_root and dec_scale != null) .sum else .avg_state_sum;
+            const sum_meaning: c.Meaning = if (dec_scale) |s|
+                if (!b.is_root) .{ .decimal = .{ .precision = 38, .scale = s } } else .{ .binary = .{ .fixed_len = 24 } }
+            else
+                c.Meaning.float64;
             const sum_ci = for (calls.items, 0..) |existing, ci| {
-                if (existing.kind == .avg_state_sum and existing.arg == mc.arg and existing.filter == mc.filter and existing.distinct == mc.distinct) break ci;
+                if (existing.kind == sum_kind and existing.arg == mc.arg and existing.filter == mc.filter and existing.distinct == mc.distinct) break ci;
             } else added: {
                 const ci = calls.items.len;
                 try out.append(b.arena, .{
                     .name = "__sum",
-                    .meaning = if (dec_scale != null) .{ .binary = .{ .fixed_len = 24 } } else c.Meaning.float64,
+                    .meaning = sum_meaning,
                     .nullable = true,
                 });
                 try calls.append(b.arena, .{
-                    .kind = .avg_state_sum,
+                    .kind = sum_kind,
                     .arg = mc.arg,
                     .filter = mc.filter,
                     .distinct = mc.distinct,
@@ -3272,7 +3308,7 @@ const Binder = struct {
         unnamed: bool = false,
         /// If it is a column just as it is: what that hands on beside its name.
         from: ?Name = null,
-        /// Bare `avg_state(x)` in the outermost SELECT list (never expressions or subqueries).
+        /// Bare `avg_state(x)` in a SELECT list (never wrapped in an expression or window).
         avg_state_bare: bool = false,
         avg_state: ?struct { sum_slot: usize, count_slot: usize, decimal_scale: ?i8 = null } = null,
 
@@ -3388,10 +3424,11 @@ const Binder = struct {
             };
             var item: Item = .{ .node = node, .name = undefined };
             var dflt: ?[]const u8 = null;
-            if (b.is_root and node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
-                std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), "avg_state"))
-            {
+            if (isBareAvgState(node)) {
                 item.avg_state_bare = true;
+            } else if (try hasAvgState(node)) {
+                Diag.refuse(b.programs.diag, "avg_state gives a sum and a count and can't stand in an expression; use avg", .{});
+                return error.TypeMismatch;
             }
             if (call.alias) |given| {
                 item.name = given;
@@ -3446,9 +3483,31 @@ const Binder = struct {
             if (r) item.name = dflt.?;
         }
         for (items.items, 0..) |item, i| for (items.items[0..i]) |other| {
-            if ((item.chosen and other.chosen) or item.unnamed or other.unnamed or !std.ascii.eqlIgnoreCase(item.name, other.name)) continue;
-            Diag.setColumn(b.programs.diag, item.name);
-            return error.DuplicateOutputColumn;
+            if ((item.chosen and other.chosen) or item.unnamed or other.unnamed) continue;
+            if (std.ascii.eqlIgnoreCase(item.name, other.name)) {
+                Diag.setColumn(b.programs.diag, item.name);
+                return error.DuplicateOutputColumn;
+            }
+            // Root JSON/NDJSON keeps `avg_state` nested, so flat-format collisions are checked in `output/flat_names.zig`.
+            // Outside the root SELECT, `avg_state` expands immediately into `__sum` and `__count` columns.
+            if (!b.is_root and item.avg_state_bare != other.avg_state_bare) {
+                if (other.avg_state_bare) {
+                    if (matchesExpanded(other.name, item.name)) {
+                        Diag.setColumn(b.programs.diag, item.name);
+                        return error.DuplicateOutputColumn;
+                    }
+                } else {
+                    var buf: [256]u8 = undefined;
+                    if (eqlSuffixedIgnoreCase(other.name, item.name, "__sum")) {
+                        Diag.setColumn(b.programs.diag, std.fmt.bufPrint(&buf, "{s}__sum", .{item.name}) catch other.name);
+                        return error.DuplicateOutputColumn;
+                    }
+                    if (eqlSuffixedIgnoreCase(other.name, item.name, "__count")) {
+                        Diag.setColumn(b.programs.diag, std.fmt.bufPrint(&buf, "{s}__count", .{item.name}) catch other.name);
+                        return error.DuplicateOutputColumn;
+                    }
+                }
+            }
         };
         try groups.finish(&items);
         return items.items;
@@ -3522,6 +3581,39 @@ const Binder = struct {
         return if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
     }
 
+    fn eqlSuffixedIgnoreCase(name: []const u8, prefix: []const u8, suffix: []const u8) bool {
+        return name.len == prefix.len + suffix.len and
+            std.ascii.eqlIgnoreCase(name[0..prefix.len], prefix) and
+            std.ascii.eqlIgnoreCase(name[prefix.len..], suffix);
+    }
+
+    fn isBareAvgState(node: *const Node) bool {
+        return node.kind == lp.LP_EXPR_FUNCTION and node.u.function.over == null and
+            std.ascii.eqlIgnoreCase(std.mem.span(node.u.function.name), "avg_state");
+    }
+
+    fn hasAvgState(node: *Node) !bool {
+        const Find = struct {
+            found: bool = false,
+            pub fn enter(f: *@This(), one: *Node) !Walk {
+                if (f.found or tree.isQuery(one)) return .skip;
+                if (isBareAvgState(one)) {
+                    f.found = true;
+                    return .skip;
+                }
+                return .children;
+            }
+        };
+        var find: Find = .{};
+        try walk(node, &find);
+        return find.found;
+    }
+
+    fn matchesExpanded(avg_name: []const u8, other: []const u8) bool {
+        return eqlSuffixedIgnoreCase(other, avg_name, "__sum") or
+            eqlSuffixedIgnoreCase(other, avg_name, "__count");
+    }
+
     /// `name`, or the first of `name_1`, `name_2` and so on that no item has, as DuckDB writes it to a file. Letter case
     /// alone makes no other name, except among the items from `own` on.
     fn freeName(b: *Binder, items: []const Item, own: ?usize, name: []const u8) ![]const u8 {
@@ -3530,6 +3622,7 @@ const Binder = struct {
         while (for (items, 0..) |item, i| {
             const spelling: Spelling = if (i >= (own orelse items.len)) .exact else .any_case;
             if (spelling.same(item.name, free)) break true;
+            if (!b.is_root and item.avg_state_bare and matchesExpanded(item.name, free)) break true;
         } else false) {
             n += 1;
             free = try std.fmt.allocPrint(b.arena, "{s}_{d}", .{ name, n });

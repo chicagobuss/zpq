@@ -5551,7 +5551,7 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
 
     // Both text (groups=false) and Parquet (groups=true) emit Bound.Shape.is.avg_state, with scale 0 distinct from null.
     const sql =
-        \\SELECT g, avg_state(x) AS sx, avg(x) AS mx, avg_state(d0) AS sd0, avg_state(d2) AS sd2, avg_state(v) + 1 AS ev
+        \\SELECT g, avg_state(x) AS sx, avg(x) AS mx, avg_state(d0) AS sd0, avg_state(d2) AS sd2
         \\FROM tbl
         \\GROUP BY g
         \\HAVING avg_state(d2) > 1
@@ -5562,7 +5562,7 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
         const root = try admit.parseOne(a, parse, sql, .{});
         var bound = try bind.bindNode(a, &programs, .{ .describe = Tbl.desc }, root, null, groups_mode);
         const sh = bound.shape.?;
-        try t.expectEqual(@as(usize, 6), sh.len);
+        try t.expectEqual(@as(usize, 5), sh.len);
         try t.expect(sh[0].is == .column);
         try t.expectEqualStrings("sx", sh[1].name);
         try t.expectEqual(@as(?i8, null), sh[1].is.avg_state.decimal_scale);
@@ -5571,7 +5571,6 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
         try t.expectEqual(@as(?i8, 0), sh[3].is.avg_state.decimal_scale);
         try t.expectEqualStrings("sd2", sh[4].name);
         try t.expectEqual(@as(?i8, 2), sh[4].is.avg_state.decimal_scale);
-        try t.expect(sh[5].is == .column); // expression stays ordinary mean column
 
         // avg_state(x) and avg(x) share totals (no duplicate int/count totals).
         const planned = try choose.choose(a, &bound, &programs, .{ .workers = 1 });
@@ -5594,13 +5593,62 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
         try t.expectEqual(@as(usize, 1), x_cnt_totals);
     }
 
-    // Subquery avg_state stays an ordinary mean column (no shape on outer SELECT).
+    // Subquery avg_state expands into ordinary __sum and __count columns (no nested shape on outer SELECT).
     {
-        const sub_sql = "SELECT q.m FROM (SELECT avg_state(x) AS m FROM tbl) q";
-        const sub_bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sub_sql, .{});
+        diag = .{};
+        try t.expectError(error.UnknownColumn, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT q.m FROM (SELECT avg_state(x) AS m FROM tbl) q", .{}));
+        try t.expectEqualStrings("q.m", diag.column.get());
+
+        const sub_bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT * FROM (SELECT avg_state(x) AS m FROM tbl) q", .{});
         try t.expect(sub_bound.shape == null);
-        try t.expect(sub_bound.relations[sub_bound.root.index()].schema[0].meaning.eql(c.Meaning.float64));
+        const sub_schema = sub_bound.relations[sub_bound.root.index()].schema;
+        try t.expectEqual(@as(usize, 2), sub_schema.len);
+        try t.expectEqualStrings("m__sum", sub_schema[0].name);
+        try t.expect(sub_schema[0].meaning.eql(c.Meaning.float64));
+        try t.expectEqualStrings("m__count", sub_schema[1].name);
+        try t.expect(sub_schema[1].meaning.eql(c.Meaning.int64));
+
+        const dec_bound = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT * FROM (SELECT avg_state(d2) AS m FROM tbl) q", .{});
+        try t.expect(dec_bound.shape == null);
+        const dec_schema = dec_bound.relations[dec_bound.root.index()].schema;
+        try t.expectEqual(@as(usize, 2), dec_schema.len);
+        try t.expectEqualStrings("m__sum", dec_schema[0].name);
+        try t.expect(dec_schema[0].meaning.eql(.{ .decimal = .{ .precision = 38, .scale = 2 } }));
+        try t.expectEqualStrings("m__count", dec_schema[1].name);
+        try t.expect(dec_schema[1].meaning.eql(c.Meaning.int64));
+
+        diag = .{};
+        try t.expectError(error.DuplicateOutputColumn, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT * FROM (SELECT avg_state(x) AS m, max(x) AS m__count FROM tbl) q", .{}));
+        try t.expectEqualStrings("m__count", diag.column.get());
+
+        diag = .{};
+        try t.expectError(error.SubqueryNotSupported, bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT (SELECT avg_state(x) FROM tbl) AS s FROM tbl LIMIT 1", .{}));
     }
+
+    // avg_state cannot stand inside SELECT expressions or scalar subqueries (correlated or not).
+    for ([_][]const u8{
+        "SELECT avg_state(v) + 1 AS ev FROM tbl",
+        "SELECT CAST(avg_state(x) AS VARCHAR) AS s FROM tbl",
+        "SELECT o.x FROM tbl o WHERE o.x < (SELECT avg_state(x) + 0 FROM tbl)",
+        "SELECT o.x FROM tbl o WHERE o.x < (SELECT avg_state(i.x) + 0 FROM tbl i WHERE i.g = o.g)",
+        "SELECT o.x FROM tbl o WHERE o.x = (SELECT avg_state(i.x) + 0 FROM tbl i WHERE i.g = o.g)",
+    }) |bad_sql| {
+        diag = .{};
+        try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, bad_sql, .{}));
+        try t.expectEqualStrings("avg_state gives a sum and a count and can't stand in an expression; use avg", diag.detail.refused.get());
+    }
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT o.x FROM tbl o WHERE o.x < (SELECT avg_state(x) FROM tbl)", "must have one column, and this one has 2" },
+        .{ "SELECT o.x FROM tbl o WHERE o.x < (SELECT avg_state(i.x) FROM tbl i WHERE i.g = o.g)", "must have one column, and this one has 2" },
+        .{ "SELECT o.x FROM tbl o WHERE o.x = (SELECT avg_state(i.x) FROM tbl i WHERE i.g = o.g)", "must have one column, and this one has 2" },
+    }) |bad_sub| {
+        diag = .{};
+        try t.expectError(error.SubqueryNotSupported, bind.bind(a, &programs, .{ .describe = Tbl.desc }, bad_sub[0], .{}));
+        try t.expect(std.mem.indexOf(u8, diag.detail.refused.get(), bad_sub[1]) != null);
+    }
+    // Bare avg_state stays allowed in HAVING comparisons (even via shadowed alias) and bare ORDER BY.
+    _ = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT g, avg_state(x) AS x FROM tbl GROUP BY g HAVING x > 1", .{});
+    _ = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT g, sum(x) AS s FROM tbl GROUP BY g ORDER BY avg_state(x)", .{});
 
     // Refusals match today's engine (temporal errors name avg(...)).
     for ([_]struct { []const u8, []const u8 }{

@@ -170,6 +170,39 @@ pub const BoundExpr = union(enum) {
         };
     }
 
+    /// True iff this expression may evaluate to NULL given input column nullability `col_nullable`.
+    pub fn mayBeNull(self: BoundExpr, col_nullable: []const bool) bool {
+        return switch (self) {
+            .literal => |l| l.val == .null_const,
+            .col => |col| if (col.local < col_nullable.len) col_nullable[col.local] else true,
+            .call => |cl| blk: {
+                if (eval_table.mayProduceNull(cl.bound)) break :blk true;
+                for (cl.args) |arg| if (arg.mayBeNull(col_nullable)) break :blk true;
+                break :blk false;
+            },
+            .case_ => |cs| blk: {
+                const e = cs.else_ orelse break :blk true;
+                if (e.mayBeNull(col_nullable)) break :blk true;
+                for (cs.whens) |w| {
+                    const th = w.then orelse break :blk true;
+                    if (th.mayBeNull(col_nullable)) break :blk true;
+                }
+                break :blk false;
+            },
+            .coalesce => |co| blk: {
+                for (co.args) |arg| if (!arg.mayBeNull(col_nullable)) break :blk false;
+                break :blk true;
+            },
+            .least_greatest => |lg| blk: {
+                for (lg.args) |arg| if (!arg.mayBeNull(col_nullable)) break :blk false;
+                break :blk true;
+            },
+            // It leaves out what is NULL, and its separator is a constant.
+            .concat_ws => false,
+            .legacy => |leg| leg.expr.mayBeNull(),
+        };
+    }
+
     /// True iff any non-cast sub-expression reads a `FLOAT` (`f32`) column (matching `ast.Expr.involvesFloat`).
     pub fn involvesFloat(self: BoundExpr) bool {
         return switch (self) {

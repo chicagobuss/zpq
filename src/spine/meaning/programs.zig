@@ -628,9 +628,11 @@ pub const Programs = struct {
         const bound = bound_expr.bindSyntaxWith(p.arena, try lower.expression(rw.node, 0), &sr, read_meanings, p.rules, p.diag, post_agg) catch |err|
             return p.named(rw.fields, err);
         const meaning = bound.resultMeaning();
+        const read_nullable = try p.arena.alloc(bool, rw.reads.len);
+        for (rw.reads, read_nullable) |slot, *dst| dst.* = rw.fields[slot].nullable;
         return p.add(.{
             .does = .{ .value = bound },
-            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = meaning, .nullable = true },
+            .field = .{ .name = try p.nameOf(rw.node, rw.fields), .meaning = meaning, .nullable = bound.mayBeNull(read_nullable) },
             .reads = reads,
             .read_meanings = read_meanings[0..reads.len],
             .wants = try p.wantsOf(node, reads),

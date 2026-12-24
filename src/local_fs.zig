@@ -415,6 +415,70 @@ pub fn startWriteback(fd: fd_t, offset: u64, len: u64) !void {
     }
 }
 
+/// Triggers non-blocking Linux writeback (`startWriteback`) every 64 MiB written so dirty pages begin
+/// flushing while later output is still encoded. Shared by both engines' local file sinks.
+pub const Writeback = struct {
+    pub const step: u64 = 64 << 20;
+
+    written: u64 = 0,
+    flushed: u64 = 0,
+
+    pub fn room(self: Writeback) u64 {
+        return step - (self.written - self.flushed);
+    }
+
+    pub fn advance(self: *Writeback, fd: fd_t, bytes: usize) !void {
+        return self.advanceWith(fd, bytes, startWriteback);
+    }
+
+    pub fn advanceWith(self: *Writeback, fd: fd_t, bytes: usize, kick: anytype) !void {
+        self.written += bytes;
+        if (self.written - self.flushed >= step) {
+            try kick(fd, self.flushed, self.written - self.flushed);
+            self.flushed = self.written;
+        }
+    }
+
+    pub fn reset(self: *Writeback) void {
+        self.written = 0;
+        self.flushed = 0;
+    }
+};
+
+test "Writeback kicks at 64 MiB boundaries and resets cleanly for staged retries" {
+    const Fake = struct {
+        var calls: usize = 0;
+        var last_off: u64 = 0;
+        var last_len: u64 = 0;
+        fn kick(_: fd_t, off: u64, len: u64) !void {
+            calls += 1;
+            last_off = off;
+            last_len = len;
+        }
+    };
+    Fake.calls = 0;
+    var wb: Writeback = .{};
+    const fd = invalidTestFd();
+    try wb.advanceWith(fd, 32 << 20, Fake.kick);
+    try std.testing.expectEqual(@as(usize, 0), Fake.calls);
+    try std.testing.expectEqual(@as(u64, 32 << 20), wb.room());
+
+    try wb.advanceWith(fd, (32 << 20) + 128, Fake.kick);
+    try std.testing.expectEqual(@as(usize, 1), Fake.calls);
+    try std.testing.expectEqual(@as(u64, 0), Fake.last_off);
+    try std.testing.expectEqual(@as(u64, (64 << 20) + 128), Fake.last_len);
+
+    try wb.advanceWith(fd, 64 << 20, Fake.kick);
+    try std.testing.expectEqual(@as(usize, 2), Fake.calls);
+    try std.testing.expectEqual(@as(u64, (64 << 20) + 128), Fake.last_off);
+    try std.testing.expectEqual(@as(u64, 64 << 20), Fake.last_len);
+
+    wb.reset();
+    try std.testing.expectEqual(@as(u64, 0), wb.written);
+    try std.testing.expectEqual(@as(u64, 0), wb.flushed);
+    try std.testing.expectEqual(Writeback.step, wb.room());
+}
+
 pub fn openRead(path: []const u8) !fd_t {
     if (builtin.os.tag == .windows) return win.open(path, 0x80000000, 3);
     return posix.openat(posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);

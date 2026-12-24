@@ -1268,8 +1268,7 @@ pub const Output = struct {
 
 pub const FdSink = struct {
     fd: local_fs.fd_t,
-    written: u64 = 0,
-    writeback_to: u64 = 0,
+    writeback: local_fs.Writeback = .{},
     /// How a range is copied: `local_fs.copyFileRange`, but for tests that force each fallback.
     copy: *const fn (local_fs.fd_t, u64, local_fs.fd_t, usize) local_fs.CopyRangeError!usize = local_fs.copyFileRange,
     /// The file's filesystem shares blocks with the inputs' (`sharesBlocks`): only then are ranges copied.
@@ -1326,7 +1325,7 @@ pub const FdSink = struct {
             var batch: [64][]const u8 = undefined;
             var count: usize = 0;
             var bytes: usize = 0;
-            const room = (64 << 20) - (self.written - self.writeback_to);
+            const room = self.writeback.room();
             while (item < segments.len and count < batch.len and bytes < room) {
                 const segment = segments[item][offset..];
                 const take = @min(segment.len, room - bytes);
@@ -1346,11 +1345,7 @@ pub const FdSink = struct {
     }
 
     fn advance(self: *FdSink, bytes: usize) !void {
-        self.written += bytes;
-        if (self.written - self.writeback_to >= 64 << 20) {
-            try local_fs.startWriteback(self.fd, self.writeback_to, self.written - self.writeback_to);
-            self.writeback_to = self.written;
-        }
+        try self.writeback.advance(self.fd, bytes);
     }
 };
 
@@ -1412,11 +1407,11 @@ test "FdSink segments keep one contiguous writeback range across page and vector
     var sink: FdSink = .{ .fd = fd };
     try FdSink.writeFn(&sink, "header");
     try FdSink.writeSegmentsFn(&sink, &segments);
-    try std.testing.expectEqual(@as(u64, (128 << 20) + 6), sink.written);
-    try std.testing.expectEqual(@as(u64, 128 << 20), sink.writeback_to);
+    try std.testing.expectEqual(@as(u64, (128 << 20) + 6), sink.writeback.written);
+    try std.testing.expectEqual(@as(u64, 128 << 20), sink.writeback.flushed);
     try FdSink.writeFn(&sink, "footer");
-    try std.testing.expectEqual(@as(u64, (128 << 20) + 12), sink.written);
-    try std.testing.expectEqual(@as(u64, 128 << 20), sink.writeback_to);
+    try std.testing.expectEqual(@as(u64, (128 << 20) + 12), sink.writeback.written);
+    try std.testing.expectEqual(@as(u64, 128 << 20), sink.writeback.flushed);
 }
 
 test "FdSink range copies write the input's bytes whether the kernel copies all, part or none of them" {
@@ -1477,7 +1472,7 @@ test "FdSink range copies write the input's bytes whether the kernel copies all,
         for (got[4..placed.at]) |b| try t.expectEqual(@as(u8, 0), b);
         try t.expectEqualSlices(u8, src_bytes[5..], got[placed.at..][0 .. src_bytes.len - 5]);
         try t.expectEqualStrings("tail", got[placed.at + src_bytes.len - 5 ..]);
-        try t.expectEqual(@as(u64, got.len), fd_sink.written);
+        try t.expectEqual(@as(u64, got.len), fd_sink.writeback.written);
     }
 }
 

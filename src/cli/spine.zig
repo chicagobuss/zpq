@@ -313,6 +313,7 @@ const FdTarget = struct {
     fd: zpq.local_fs.fd_t,
     seekable: bool,
     share: bool = false,
+    writeback: zpq.local_fs.Writeback = .{},
 
     fn target(self: *FdTarget) spine.parquet.Target {
         const can_share = self.share and zpq.local_fs.isRegular(self.fd);
@@ -329,11 +330,13 @@ const FdTarget = struct {
     fn write(ctx: *anyopaque, bytes: []const u8) anyerror!void {
         const self: *FdTarget = @ptrCast(@alignCast(ctx));
         try zpq.local_fs.writeAll(self.fd, bytes);
+        try self.writeback.advance(self.fd, bytes.len);
     }
 
     fn reset(ctx: *anyopaque) anyerror!void {
         const self: *FdTarget = @ptrCast(@alignCast(ctx));
         try zpq.local_fs.truncateToStart(self.fd);
+        self.writeback.reset();
     }
 
     fn copyRange(
@@ -382,6 +385,7 @@ const FdTarget = struct {
             const cur = zpq.local_fs.fdStamp(in_fd) catch return error.InputChanged;
             if (!sameStamp(cur, want)) return error.InputChanged;
         }
+        try self.writeback.advance(self.fd, done);
         return done;
     }
 
@@ -4984,4 +4988,334 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         defer a.free(sql);
         try std.testing.expectError(tc.err, Helpers.runSpineJsonl(a, io, sql, 1));
     }
+}
+
+test "spine cli: twelve written Parquet queries match today's engine metadata field by field" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    // Build a multi-type input Parquet file with custom root name `"duckdb_schema"`, INT_32 (required & optional),
+    // local TIMESTAMP_MICROS, UTC TIMESTAMP_MICROS, DATE, UTF8 STRING, DOUBLE, DECIMAL(12,2), and BOOLEAN.
+    const in_name = "meta_src.parquet";
+    const in_path = try std.fs.path.join(a, &.{ dir_path, in_name });
+    defer a.free(in_path);
+    {
+        const n: usize = 200;
+        const S = zpq.core.schema;
+        const elems = [_]S.SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "duckdb_schema", .num_children = 9, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "i32_col", .num_children = null, .converted_type = .INT_32, .logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = true } }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT32, .type_length = null, .repetition_type = .OPTIONAL, .name = "i32_opt", .num_children = null, .converted_type = .INT_32, .logical_type = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = true } }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "ts_local", .num_children = null, .converted_type = .TIMESTAMP_MICROS, .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = false, .unit = .{ .MICROS = .{} } } }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "ts_utc", .num_children = null, .converted_type = .TIMESTAMP_MICROS, .logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT32, .type_length = null, .repetition_type = .REQUIRED, .name = "d", .num_children = null, .converted_type = .DATE, .logical_type = .{ .DATE = .{} }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .converted_type = .UTF8, .logical_type = .{ .STRING = .{} }, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .DOUBLE, .type_length = null, .repetition_type = .REQUIRED, .name = "f", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "dec", .num_children = null, .converted_type = .DECIMAL, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 12 } }, .scale = 2, .precision = 12, .field_id = null },
+            .{ .type = .BOOLEAN, .type_length = null, .repetition_type = .REQUIRED, .name = "b", .num_children = null, .scale = null, .precision = null, .field_id = null },
+        };
+        const out_schema: spine.contract.Schema = &.{
+            .{ .name = "i32_col", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = false },
+            .{ .name = "i32_opt", .meaning = .{ .int = .{ .bits = 32, .signed = true } }, .nullable = true },
+            .{ .name = "ts_local", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = false },
+            .{ .name = "ts_utc", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } }, .nullable = false },
+            .{ .name = "d", .meaning = .date, .nullable = false },
+            .{ .name = "s", .meaning = .text, .nullable = false },
+            .{ .name = "f", .meaning = spine.contract.Meaning.float64, .nullable = false },
+            .{ .name = "dec", .meaning = .{ .decimal = .{ .precision = 12, .scale = 2 } }, .nullable = false },
+            .{ .name = "b", .meaning = .boolean, .nullable = false },
+        };
+        const leaves = [_]spine.parquet.Layout.Leaf{
+            .{ .slot = 0, .element = 1, .path = &.{"i32_col"}, .nullable = false },
+            .{ .slot = 1, .element = 2, .path = &.{"i32_opt"}, .nullable = true },
+            .{ .slot = 2, .element = 3, .path = &.{"ts_local"}, .nullable = false },
+            .{ .slot = 3, .element = 4, .path = &.{"ts_utc"}, .nullable = false },
+            .{ .slot = 4, .element = 5, .path = &.{"d"}, .nullable = false },
+            .{ .slot = 5, .element = 6, .path = &.{"s"}, .nullable = false },
+            .{ .slot = 6, .element = 7, .path = &.{"f"}, .nullable = false },
+            .{ .slot = 7, .element = 8, .path = &.{"dec"}, .nullable = false },
+            .{ .slot = 8, .element = 9, .path = &.{"b"}, .nullable = false },
+        };
+        var i32s: [n]i64 = undefined;
+        var i32_opts: [n]i64 = undefined;
+        var valid_opt: [(n + 63) / 64]u64 = @splat(0);
+        var ts_loc: [n]i64 = undefined;
+        var ts_u: [n]i64 = undefined;
+        var ds: [n]i64 = undefined;
+        var ss: [n][]const u8 = undefined;
+        var fs: [n]f64 = undefined;
+        var decs: [n]i64 = undefined;
+        var bs: [n]bool = undefined;
+        const cats = [_][]const u8{ "alpha", "beta", "gamma", "delta" };
+        for (0..n) |i| {
+            i32s[i] = @intCast(i % 20);
+            i32_opts[i] = @intCast(i);
+            if (i % 5 != 0) valid_opt[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            ts_loc[i] = 1_700_000_000_000_000 + @as(i64, @intCast(i)) * 1_000_000;
+            ts_u[i] = 1_700_000_000_000_000 + @as(i64, @intCast(i)) * 1_000_000;
+            ds[i] = 19_000 + @as(i64, @intCast(i % 30));
+            ss[i] = cats[i % cats.len];
+            fs[i] = @as(f64, @floatFromInt(i)) * 0.5;
+            decs[i] = @as(i64, @intCast(i)) * 100 + 25;
+            bs[i] = (i % 2) == 0;
+        }
+        const ps = try spine.parquet.ParquetSink.init(a, out_schema, .{ .elements = &elems, .leaves = &leaves });
+        defer ps.deinit();
+        ps.options.dictionary_bloom = false;
+        const s = ps.sink();
+        try s.write(s.ctx, .{ .tile = .{
+            .len = n,
+            .columns = &.{
+                .{ .data = .{ .int = &i32s } },
+                .{ .valid = &valid_opt, .data = .{ .int = &i32_opts } },
+                .{ .data = .{ .int = &ts_loc } },
+                .{ .data = .{ .int = &ts_u } },
+                .{ .data = .{ .int = &ds } },
+                .{ .data = .{ .bytes = &ss } },
+                .{ .data = .{ .double = &fs } },
+                .{ .data = .{ .int = &decs } },
+                .{ .data = .{ .boolean = &bs } },
+            },
+        } });
+        try s.commit(s.ctx);
+        var f = try tmp.dir.createFile(io, in_name, .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, ps.committed);
+    }
+
+    // Also write a small CSV fixture with local & UTC timestamps, date, integer, and string for CSV->Parquet parity.
+    const csv_name = "meta_src.csv";
+    const csv_path = try std.fs.path.join(a, &.{ dir_path, csv_name });
+    defer a.free(csv_path);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = csv_name,
+        .data = "id,ts_local,ts_utc,d,s\n1,2024-01-02 03:04:05,2024-01-02T03:04:05Z,2024-01-02,alpha\n2,2024-06-15 12:30:00,2024-06-15T12:30:00Z,2024-06-15,beta\n",
+    });
+
+    const Case = struct {
+        label: []const u8,
+        sql: ?[]const u8 = null,
+        use_csv: bool = false,
+        columns: ?[]const []const u8 = null,
+        codec: ?zpq.core.schema.CompressionCodec = null,
+        bloom_filters_enabled: bool = true,
+        bloom_filters: []const zpq.engine.BloomSpec = &.{},
+    };
+    const col_subset = [_][]const u8{ "i32_col", "ts_local", "s" };
+    const bf_i32 = [_]zpq.engine.BloomSpec{.{ .column = "i32_col", .fpp = 0.05 }};
+    const cases = [_]Case{
+        .{ .label = "01_plain_copy", .sql = "SELECT * FROM '{s}'" },
+        .{ .label = "02_recompress_zstd", .sql = "SELECT * FROM '{s}'", .codec = .ZSTD },
+        .{ .label = "03_projected_columns", .columns = &col_subset },
+        .{ .label = "04_filtered_rows", .sql = "SELECT * FROM '{s}' WHERE i32_col >= 10" },
+        .{ .label = "05_literals_and_exprs", .sql = "SELECT 'a' AS tag, 1 AS n, 1.5 AS x, true AS flag, NULL AS nil, i32_col + 1 AS plus1, i32_opt + 1 AS opt_plus1, date_trunc('hour', ts_local) AS trunc_ts FROM '{s}'" },
+        .{ .label = "06_group_by_int32_key", .sql = "SELECT i32_col, i32_opt, count(*) AS n, min(ts_local) AS min_ts, max(s) AS max_s FROM '{s}' GROUP BY i32_col, i32_opt" },
+        .{ .label = "07_scalar_aggregate", .sql = "SELECT count(*) AS n, sum(i32_col) AS total, min(d) AS first_d, max(ts_utc) AS last_ts FROM '{s}'" },
+        .{ .label = "08_explicit_select", .sql = "SELECT i32_col, ts_local, ts_utc, d, s, dec, b FROM '{s}'" },
+        .{ .label = "09_csv_to_parquet", .sql = "SELECT * FROM '{s}'", .use_csv = true },
+        .{ .label = "10_coalesce_and_case", .sql = "SELECT COALESCE(i32_opt, 0) AS filled, CASE WHEN b THEN 'yes' ELSE 'no' END AS yn FROM '{s}'" },
+        .{ .label = "11_no_bloom_filters", .sql = "SELECT i32_col, s, ts_local FROM '{s}'", .bloom_filters_enabled = false },
+        .{ .label = "12_explicit_bloom_copy", .sql = "SELECT * FROM '{s}'", .bloom_filters = &bf_i32 },
+    };
+
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+
+    var diffs: usize = 0;
+    for (cases) |c| {
+        const today_name = try std.fmt.allocPrint(a, "{s}_today.parquet", .{c.label});
+        defer a.free(today_name);
+        const spine_name = try std.fmt.allocPrint(a, "{s}_spine.parquet", .{c.label});
+        defer a.free(spine_name);
+        const today_path = try std.fs.path.join(a, &.{ dir_path, today_name });
+        defer a.free(today_path);
+        const spine_path = try std.fs.path.join(a, &.{ dir_path, spine_name });
+        defer a.free(spine_path);
+
+        const src_file = if (c.use_csv) csv_path else in_path;
+        const sql_opt: ?[]u8 = if (c.sql) |tmpl| try std.mem.replaceOwned(u8, a, tmpl, "{s}", src_file) else null;
+        defer if (sql_opt) |s| a.free(s);
+
+        // Run today's engine.
+        {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const aa = arena.allocator();
+            var dg: zpq.core.diag.Diag = .{};
+            const ctx: zpq.engine.Context = .{ .gpa = a, .env = .empty, .io = io };
+            const inputs = [_][]const u8{src_file};
+            var args: zpq.engine.QueryArgs = .{
+                .inputs = &inputs,
+                .output = today_path,
+                .typed_answer = true,
+                .codec = c.codec,
+                .bloom_filters_enabled = c.bloom_filters_enabled,
+                .bloom_filters = c.bloom_filters,
+                .parallelism = 1,
+                .diag = &dg,
+            };
+            if (sql_opt) |sql| {
+                const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa, sql);
+                defer pq.deinit(aa);
+                if (!c.use_csv) {
+                    args.plan_source = try zpq.engine.meaning_plan.sqlSource(aa, pq.syntax.?, pq.result_order);
+                    args.select_cols = pq.select_cols;
+                    args.row_order = .of(pq.result_order);
+                }
+            } else if (c.columns) |cols| {
+                args.columns = cols;
+            }
+            var res = try zpq.engine.runQuery(ctx, args);
+            res.deinit(a);
+        }
+
+        // Run spine engine.
+        {
+            var dg: zpq.core.diag.Diag = .{};
+            const inputs = [_][]const u8{src_file};
+            const cols_csv: ?[]u8 = if (c.columns) |cols| try std.mem.join(a, ",", cols) else null;
+            defer if (cols_csv) |s| a.free(s);
+            try run(a, io, .{
+                .sql = sql_opt,
+                .flags = if (sql_opt == null) .{ .inputs = &inputs, .columns = cols_csv } else null,
+                .output = spine_path,
+                .format = .parquet,
+                .codec = c.codec,
+                .bloom_filters_enabled = c.bloom_filters_enabled,
+                .bloom_filters = c.bloom_filters,
+                .fsync = false,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &dg);
+        }
+
+        const tb = try tmp.dir.readFileAlloc(io, today_name, a, .limited(16 << 20));
+        defer a.free(tb);
+        const sb = try tmp.dir.readFileAlloc(io, spine_name, a, .limited(16 << 20));
+        defer a.free(sb);
+        var tm = try zpq.core.parquet.metadata.open(a, tb);
+        defer tm.deinit(a);
+        var sm = try zpq.core.parquet.metadata.open(a, sb);
+        defer sm.deinit(a);
+
+        if (tm.version != sm.version) {
+            std.debug.print("DIFF {s} version: today={d} spine={d}\n", .{ c.label, tm.version, sm.version });
+            diffs += 1;
+        }
+        if (tm.num_rows != sm.num_rows) {
+            std.debug.print("DIFF {s} num_rows: today={d} spine={d}\n", .{ c.label, tm.num_rows, sm.num_rows });
+            diffs += 1;
+        }
+        if (tm.schema.items.len != sm.schema.items.len) {
+            std.debug.print("DIFF {s} schema.len: today={d} spine={d}\n", .{ c.label, tm.schema.items.len, sm.schema.items.len });
+            diffs += 1;
+        } else {
+            for (tm.schema.items, sm.schema.items, 0..) |te, se, idx| {
+                if (!std.mem.eql(u8, te.name, se.name)) {
+                    std.debug.print("DIFF {s} schema[{d}].name: today=\"{s}\" spine=\"{s}\"\n", .{ c.label, idx, te.name, se.name });
+                    diffs += 1;
+                }
+                if (te.type != se.type) {
+                    std.debug.print("DIFF {s} schema[{d}]({s}).type: today={any} spine={any}\n", .{ c.label, idx, te.name, te.type, se.type });
+                    diffs += 1;
+                }
+                if (te.type_length != se.type_length) {
+                    std.debug.print("DIFF {s} schema[{d}]({s}).type_length: today={any} spine={any}\n", .{ c.label, idx, te.name, te.type_length, se.type_length });
+                    diffs += 1;
+                }
+                if (te.repetition_type != se.repetition_type) {
+                    // Remaining intentional difference (1): GROUP BY on a REQUIRED input column keeps REQUIRED in
+                    // spine while today's grouped writer always widened group keys to OPTIONAL (nullable `i32_opt`
+                    // stays OPTIONAL in both).
+                    const expected_tighter_key = std.mem.eql(u8, c.label, "06_group_by_int32_key") and
+                        std.mem.eql(u8, te.name, "i32_col") and
+                        te.repetition_type == .OPTIONAL and se.repetition_type == .REQUIRED;
+                    if (!expected_tighter_key) {
+                        std.debug.print("DIFF {s} schema[{d}]({s}).rep: today={any} spine={any}\n", .{ c.label, idx, te.name, te.repetition_type, se.repetition_type });
+                        diffs += 1;
+                    }
+                }
+                if (te.num_children != se.num_children) {
+                    // Remaining intentional difference (2): parquet.thrift defines SchemaElement.num_children as
+                    // optional for group nodes only; spine omits it (null) on leaves whereas today's re-encoder wrote 0.
+                    const leaf_num_children = te.type != null and te.num_children == @as(?i32, 0) and se.num_children == null;
+                    if (!leaf_num_children) {
+                        std.debug.print("DIFF {s} schema[{d}]({s}).num_children: today={any} spine={any}\n", .{ c.label, idx, te.name, te.num_children, se.num_children });
+                        diffs += 1;
+                    }
+                }
+                if (te.converted_type != se.converted_type) {
+                    // Remaining intentional difference (4): computed local TIMESTAMP_MICROS (`date_trunc`) carries
+                    // legacy ConvertedType.TIMESTAMP_MICROS in spine (matching CSV->Parquet and Parquet compatibility),
+                    // whereas today's expression builder left it null for non-UTC computed timestamps.
+                    const computed_local_ts = std.mem.eql(u8, c.label, "05_literals_and_exprs") and
+                        std.mem.eql(u8, te.name, "trunc_ts") and
+                        te.converted_type == null and se.converted_type == .TIMESTAMP_MICROS;
+                    if (!computed_local_ts) {
+                        std.debug.print("DIFF {s} schema[{d}]({s}).converted_type: today={any} spine={any}\n", .{ c.label, idx, te.name, te.converted_type, se.converted_type });
+                        diffs += 1;
+                    }
+                }
+                if (!std.meta.eql(te.logical_type, se.logical_type)) {
+                    std.debug.print("DIFF {s} schema[{d}]({s}).logical_type: today={any} spine={any}\n", .{ c.label, idx, te.name, te.logical_type, se.logical_type });
+                    diffs += 1;
+                }
+                if (te.scale != se.scale or te.precision != se.precision) {
+                    std.debug.print("DIFF {s} schema[{d}]({s}).dec: today={any}/{any} spine={any}/{any}\n", .{ c.label, idx, te.name, te.precision, te.scale, se.precision, se.scale });
+                    diffs += 1;
+                }
+            }
+        }
+        if (tm.row_groups.items.len != sm.row_groups.items.len) {
+            std.debug.print("DIFF {s} rgs: today={d} spine={d}\n", .{ c.label, tm.row_groups.items.len, sm.row_groups.items.len });
+            diffs += 1;
+        } else {
+            for (tm.row_groups.items, sm.row_groups.items, 0..) |trg, srg, ri| {
+                if (trg.num_rows != srg.num_rows or trg.columns.items.len != srg.columns.items.len) {
+                    std.debug.print("DIFF {s} rg[{d}]: today=({d},{d}) spine=({d},{d})\n", .{ c.label, ri, trg.num_rows, trg.columns.items.len, srg.num_rows, srg.columns.items.len });
+                    diffs += 1;
+                    continue;
+                }
+                for (trg.columns.items, srg.columns.items, 0..) |tc, sc, ci| {
+                    if (tc.meta_data.?.codec != sc.meta_data.?.codec) {
+                        std.debug.print("DIFF {s} rg[{d}].col[{d}].codec: today={any} spine={any}\n", .{ c.label, ri, ci, tc.meta_data.?.codec, sc.meta_data.?.codec });
+                        diffs += 1;
+                    }
+                    if ((tc.meta_data.?.bloom_filter_offset != null) != (sc.meta_data.?.bloom_filter_offset != null)) {
+                        std.debug.print("DIFF {s} rg[{d}].col[{d}].bloom: today={} spine={}\n", .{ c.label, ri, ci, tc.meta_data.?.bloom_filter_offset != null, sc.meta_data.?.bloom_filter_offset != null });
+                        diffs += 1;
+                    }
+                    // Remaining intentional difference (3): spine writes ColumnIndex/OffsetIndex for aggregate
+                    // Parquet outputs too, whereas today's separate aggregate writer omitted page indexes.
+                    const agg_case = std.mem.eql(u8, c.label, "06_group_by_int32_key") or std.mem.eql(u8, c.label, "07_scalar_aggregate");
+                    if ((tc.column_index_offset != null) != (sc.column_index_offset != null)) {
+                        if (!(agg_case and tc.column_index_offset == null and sc.column_index_offset != null)) {
+                            std.debug.print("DIFF {s} rg[{d}].col[{d}].col_idx: today={} spine={}\n", .{ c.label, ri, ci, tc.column_index_offset != null, sc.column_index_offset != null });
+                            diffs += 1;
+                        }
+                    }
+                    if ((tc.offset_index_offset != null) != (sc.offset_index_offset != null)) {
+                        if (!(agg_case and tc.offset_index_offset == null and sc.offset_index_offset != null)) {
+                            std.debug.print("DIFF {s} rg[{d}].col[{d}].off_idx: today={} spine={}\n", .{ c.label, ri, ci, tc.offset_index_offset != null, sc.offset_index_offset != null });
+                            diffs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        const t_ord = if (tm.column_orders) |o| o.items else &.{};
+        const s_ord = if (sm.column_orders) |o| o.items else &.{};
+        if (!std.mem.eql(i16, t_ord, s_ord)) {
+            std.debug.print("DIFF {s} column_orders: today={any} spine={any}\n", .{ c.label, t_ord, s_ord });
+            diffs += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 0), diffs);
 }

@@ -837,6 +837,7 @@ pub fn buildLayout(
     shape: ?[]const C.Bound.Shape,
     sources: []const []const Element,
     plain_copy: bool,
+    root_name: []const u8,
 ) !Layout {
     std.debug.assert(sources.len == out_schema.len);
     var build: Build = .{ .arena = arena, .out_schema = out_schema, .sources = sources, .plain_copy = plain_copy };
@@ -848,7 +849,7 @@ pub fn buildLayout(
     };
     var root_children: usize = 0;
     for (all) |one| root_children += if (one.is == .avg_state) 2 else 1;
-    try build.elements.append(arena, groupElement("schema", null, root_children));
+    try build.elements.append(arena, groupElement(root_name, null, root_children));
     for (all) |one| _ = try build.add(one);
     return .{ .elements = build.elements.items, .leaves = build.leaves.items, .coalesce = plain_copy };
 }
@@ -857,7 +858,7 @@ pub fn buildLayout(
 fn flatLayout(arena: Allocator, out_schema: C.Schema) !Layout {
     const none = try arena.alloc([]const Element, out_schema.len);
     @memset(none, &.{});
-    return buildLayout(arena, out_schema, null, none, true);
+    return buildLayout(arena, out_schema, null, none, true, "schema");
 }
 
 const Build = struct {
@@ -1068,7 +1069,10 @@ fn buildSchemaElement(f: C.Field) schema.SchemaElement {
             } else {
                 e.type = .BYTE_ARRAY;
             }
-            if (b.always_base64) e.logical_type = .{ .BSON = .{} };
+            if (b.always_base64) {
+                e.converted_type = .BSON;
+                e.logical_type = .{ .BSON = .{} };
+            }
         },
         .uuid => {
             e.type = .FIXED_LEN_BYTE_ARRAY;
@@ -1088,7 +1092,7 @@ fn buildSchemaElement(f: C.Field) schema.SchemaElement {
         .time => |cl| {
             e.type = if (cl.unit == .millis) .INT32 else .INT64;
             e.logical_type = .{ .TIME = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
-            if (cl.utc) e.converted_type = switch (cl.unit) {
+            e.converted_type = switch (cl.unit) {
                 .millis => .TIME_MILLIS,
                 .micros => .TIME_MICROS,
                 .nanos => null,
@@ -1097,7 +1101,9 @@ fn buildSchemaElement(f: C.Field) schema.SchemaElement {
         .timestamp => |cl| {
             e.type = .INT64;
             e.logical_type = .{ .TIMESTAMP = .{ .isAdjustedToUTC = cl.utc, .unit = timeUnit(cl.unit) } };
-            if (cl.utc) e.converted_type = switch (cl.unit) {
+            // Legacy compatibility: annotate millisecond and microsecond timestamps with TIMESTAMP_MILLIS /
+            // TIMESTAMP_MICROS for both local and UTC columns so older readers recognize them.
+            e.converted_type = switch (cl.unit) {
                 .millis => .TIMESTAMP_MILLIS,
                 .micros => .TIMESTAMP_MICROS,
                 .nanos => null,
@@ -2550,7 +2556,7 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
     };
     var arena: std.heap.ArenaAllocator = .init(a);
     defer arena.deinit();
-    const layout = try buildLayout(arena.allocator(), &out_schema, &shape, &.{ &.{}, &.{} }, false);
+    const layout = try buildLayout(arena.allocator(), &out_schema, &shape, &.{ &.{}, &.{} }, false, "schema");
     try t.expectEqual(@as(usize, 3), layout.elements.len);
     try t.expectEqualStrings("st__sum", layout.elements[1].name);
     try t.expectEqual(@as(?i32, 38), layout.elements[1].precision);

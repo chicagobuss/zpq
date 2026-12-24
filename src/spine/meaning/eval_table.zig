@@ -474,6 +474,7 @@ pub fn rule(
         pub const op: OpId = op_val;
         pub const arity: usize = arity_val;
         pub const needs_scratch: bool = needs_scratch_val;
+        pub const may_produce_null: bool = is_optional;
         pub const Ctx = k_info.param_types[0].?;
         pub const A0 = A0T;
         pub const A1 = A1T;
@@ -3157,6 +3158,22 @@ pub fn isBinArithRule(bound: BoundRule) bool {
 }
 
 /// True iff `bound` is any `CAST` / `TRY_CAST` rule (used by `BoundExpr.involvesFloat`).
+/// Whether `bound` can produce a NULL result when all of its inputs are non-null
+/// (kernels with optional payloads, respecting `ctx.lenient` on casts and `make_date`).
+pub fn mayProduceNull(bound: BoundRule) bool {
+    @setEvalBranchQuota(20_000);
+    inline for (rules, 0..) |Rule, idx| {
+        if (bound.rule_idx == idx) {
+            if (!comptime Rule.may_produce_null) return false;
+            if (comptime @typeInfo(Rule.Ctx) == .@"struct" and @hasField(Rule.Ctx, "lenient")) {
+                return bound.getCtx(Rule.Ctx).lenient;
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
 pub fn isCastRule(bound: BoundRule) bool {
     @setEvalBranchQuota(20_000);
     inline for (rules, 0..) |Rule, idx| {

@@ -93,3 +93,10 @@ pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anye
 pub fn isCsv(src: C.Source) bool {
     return (@import("read/snapshot.zig").file(src, 0) orelse return false).csv != null;
 }
+
+/// Root schema element name of file 0 of a Parquet source (e.g. `"duckdb_schema"` or `"schema"`), or null.
+pub fn rootName(src: C.Source) ?[]const u8 {
+    const f = @import("read/snapshot.zig").file(src, 0) orelse return null;
+    const meta = f.meta orelse return null;
+    return if (meta.schema.items.len > 0) meta.schema.items[0].name else null;
+}

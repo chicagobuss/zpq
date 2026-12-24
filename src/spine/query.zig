@@ -185,7 +185,12 @@ pub const Query = struct {
         q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
         q.answer = try answerOf(arena, &q.bound, &q.plan);
-        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, q.isPlainCopy());
+        const plain_copy = q.isPlainCopy();
+        const root_name: []const u8 = if (q.keepsRootName())
+            read.rootName(q.bound.sources[0]) orelse "schema"
+        else
+            "schema";
+        q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, plain_copy, root_name);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
     }
@@ -313,7 +318,24 @@ pub const Query = struct {
                     originOf(bound, programs, rel.inputs[1], slot - lw);
             },
             .window => |w| if (slot < w.kept.len) originOf(bound, programs, rel.inputs[0], w.kept[slot]) else null,
-            .group, .regroup, .union_all => null,
+            .group => |g| blk: {
+                const prog_id = if (slot < g.keys.len)
+                    g.keys[slot]
+                else call: {
+                    const call = g.calls[slot - g.keys.len];
+                    break :call switch (call.kind) {
+                        .min, .max, .arg_min, .arg_max => call.arg orelse break :blk null,
+                        else => break :blk null,
+                    };
+                };
+                const prog = programs.of(prog_id);
+                break :blk if (prog.does == .column) originOf(bound, programs, rel.inputs[0], prog.does.column) else null;
+            },
+            .regroup => |g| if (slot < g.keys.len)
+                originOf(bound, programs, rel.inputs[0], g.keys[slot])
+            else
+                originOf(bound, programs, rel.inputs[0], g.calls[slot - g.keys.len]),
+            .union_all => null,
         };
     }
 
@@ -386,6 +408,32 @@ pub const Query = struct {
                 .group => return true,
                 .sort, .rows => {
                     if (rel.inputs.len == 0) return false;
+                    id = rel.inputs[0];
+                },
+                else => return false,
+            }
+        }
+    }
+
+    /// Whether the query keeps the single input file's own schema (plain copy, `--columns`, or filtered `SELECT *`)
+    /// so its root schema element name (`duckdb_schema`, `spark_schema`, etc.) stays as in the source file.
+    fn keepsRootName(q: *const Query) bool {
+        if (q.bound.sources.len != 1) return false;
+        if (q.isPlainCopy()) return true;
+        var id = q.bound.root;
+        while (true) {
+            const rel = q.bound.relations[id.index()];
+            switch (rel.does) {
+                .source => |s| return s.columns.len == q.bound.sources[s.id.index()].schema.len,
+                .rows => |r| {
+                    if (r.project) |proj| {
+                        const in_schema = q.bound.relations[rel.inputs[0].index()].schema;
+                        if (proj.len != in_schema.len) return false;
+                        for (proj, 0..) |pid, i| {
+                            const prog = q.programs.of(pid);
+                            if (prog.does != .column or prog.does.column != i) return false;
+                        }
+                    }
                     id = rel.inputs[0];
                 },
                 else => return false,

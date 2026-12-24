@@ -478,8 +478,9 @@ DISTINCT sets and string arenas draw from it; a query that does not fit retries 
 For a hard ceiling, run zpq under a
 cgroup `memory.max` or `ulimit -v`. Scans, filters, printed rows, writes, S3 streaming and low- to
 medium-cardinality aggregation stay within the budget. Its default
-(`src/core/system.zig`) is three quarters of the memory size on Lambda; on Linux, 80% of available memory, but no more
-than three quarters of a cgroup v2 `memory.max`; on macOS, half of physical memory; and 512 MiB where none of these
+(`src/core/system.zig`) is three quarters of the memory size on Lambda; on Linux, 80% of available memory, but at
+least 40 MiB, and no more than three quarters of a cgroup v2 `memory.max`; on macOS, half of physical memory; and
+512 MiB where none of these
 can be read. Give it as bytes, or as a number (fractions allowed) followed by `K`, `M`, `G` or `T`, with or without a
 `B`, in any case, all powers of 1024: `--max-memory 2GB`, `--max-memory 1.5g`, `--max-memory 1073741824`. A space,
 an exponent (`1e9`) or a `MiB` spelling is refused (exit 2).

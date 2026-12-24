@@ -190,9 +190,9 @@ usage:
                  SIZE is bytes, or a number (fractions allowed) with K,
                  M, G or T, B optional, any case, in powers of 1024:
                  1024, 512MB, 1.5g. No space; MiB and 1e9 are refused.
-                 Unset: 80% of available memory on Linux (at most 3/4
-                 of a cgroup memory.max), half of RAM on macOS, else
-                 512 MiB. Example: --max-memory 2GB.
+                 Unset: 80% of available memory on Linux (at least
+                 40MB, at most 3/4 of a cgroup memory.max), half of
+                 RAM on macOS, else 512 MiB. Example: --max-memory 2GB.
                  This is a working budget, not an RSS cap. Outside it:
                  the binary, thread stacks, resident mapped input pages,
                  each worker's first 2 MiB and its codec state (about

@@ -27,7 +27,8 @@ const builtin = @import("builtin");
 
 /// Discover available system memory in bytes, returning:
 /// - 75% of AWS Lambda memory if running in a Lambda container.
-/// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, and no more than 75% of a cgroup v2 memory limit.
+/// - 80% of MemAvailable (from /proc/meminfo) or freeram on Linux, but at least `least_default` there, and no more than
+///   75% of a cgroup v2 memory limit.
 /// - 50% of total physical memory (via sysctl) on macOS.
 /// - 512 MB fallback on other platforms or on failure.
 pub fn discoverAvailableMemory(env: ?std.process.Environ) usize {
@@ -235,17 +236,29 @@ test "window capacity keeps byte budget authoritative over worker count" {
     try std.testing.expectEqual(@as(usize, 0), windowCapacity(256 * mb, 1 * mb, 0));
 }
 
+/// The smallest limit with which every query is meant to run. A host that is short of memory for a moment has next to
+/// none available, and a small query needn't fail for that: the kernel makes room for this much, or swaps.
+const least_default: usize = 40 << 20;
+
 fn linuxDiscover() usize {
-    const host: usize = if (readLinuxMeminfo()) |mem|
-        mem * 8 / 10 // 80% of MemAvailable
-    else if (queryLinuxSysinfo()) |mem|
-        mem * 8 / 10 // 80% of free ram
-    else
-        512 * 1024 * 1024;
+    return defaultLimit(readLinuxMeminfo() orelse queryLinuxSysinfo(), cgroupMemoryLimit());
+}
+
+fn defaultLimit(available: ?usize, cgroup_limit: ?usize) usize {
+    const host: usize = if (available) |bytes| @max(bytes / 10 * 8, least_default) else 512 << 20;
     // A container or `systemd-run -p MemoryMax=` caps the process below what the host has free: budget for the cap,
     // with the same headroom a Lambda tier gets.
-    const cap = cgroupMemoryLimit() orelse return host;
-    return @min(host, cap * 3 / 4);
+    return @min(host, (cgroup_limit orelse return host) / 4 * 3);
+}
+
+test "the default limit has a lower bound where the host has nothing free, and none where a container is small" {
+    const mb = 1 << 20;
+    try std.testing.expectEqual(@as(usize, 800 * mb), defaultLimit(1000 * mb, null));
+    try std.testing.expectEqual(@as(usize, 40 * mb), defaultLimit(0, null));
+    try std.testing.expectEqual(@as(usize, 40 * mb), defaultLimit(3 * mb, 1024 * mb));
+    try std.testing.expectEqual(@as(usize, 24 * mb), defaultLimit(0, 32 * mb));
+    try std.testing.expectEqual(@as(usize, 96 * mb), defaultLimit(8000 * mb, 128 * mb));
+    try std.testing.expectEqual(@as(usize, 512 * mb), defaultLimit(null, null));
 }
 
 /// The tightest cgroup v2 `memory.max` over this process's cgroup and its ancestors, or null when none is set.

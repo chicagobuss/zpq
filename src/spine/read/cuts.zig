@@ -46,6 +46,10 @@ pub const Segment = struct {
 
     /// All cuts together. Until the driver knows the keys of a `keys_of`, it restricts nothing.
     pub fn judge(s: Segment, cuts: []const C.Cut) Verdict {
+        return s.judgeDepth(cuts, 0);
+    }
+
+    fn judgeDepth(s: Segment, cuts: []const C.Cut, depth: usize) Verdict {
         var out: Verdict = .every;
         for (cuts) |cut| {
             out = out.both(switch (cut) {
@@ -56,6 +60,16 @@ pub const Segment = struct {
                     if (theirs(all, first, s.rows).len > 0) .some else .none
                 else
                     .some,
+                .any => |branches| blk: {
+                    if (branches.len == 0) break :blk .none;
+                    if (depth >= 16) break :blk .some;
+                    var any_out: Verdict = .none;
+                    for (branches) |branch| {
+                        any_out = any_out.either(s.judgeDepth(branch, depth + 1));
+                        if (any_out == .every) break;
+                    }
+                    break :blk any_out;
+                },
                 .keys_of, .scalar_cmp => .some,
             });
             if (out == .none) return .none;
@@ -69,7 +83,7 @@ pub const Segment = struct {
         const filter = plan.filter orelse return null;
         if (!filter.implied) return null;
         for (plan.cuts) |cut| {
-            if (cut == .column and s.judge(&.{cut}) != .every) return null;
+            if (cut != .keys_of and s.judge(&.{cut}) != .every) return null;
         }
         return filter.program;
     }
@@ -115,7 +129,7 @@ pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cut
             for (theirs(all, from, len)) |at| set(bits, @intCast(at - from));
             keep = both(keep, bits);
         },
-        .keys_of, .scalar_cmp => {},
+        .any, .keys_of, .scalar_cmp => {},
     };
     return keep;
 }

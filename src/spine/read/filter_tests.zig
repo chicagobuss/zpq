@@ -384,7 +384,7 @@ test "spine read: a dictionary without a wanted value spares its row group, and 
         .{ .where = "k BETWEEN 10 AND 100", .spared = 24, .entries = 24 + 3 * 24 },
         .{ .where = "k IN (11, 12, 553607021793)", .spared = 23, .entries = 24 + 3 * 24 },
         .{ .where = "k = 3", .spared = 0, .entries = 24 + 3 * 24 },
-        .{ .where = "k = 12 OR k IS NULL", .spared = 0, .entries = 3 * 24 }, // no cut says so
+        .{ .where = "k = 12 OR k IS NULL", .spared = 0, .entries = 24 + 3 * 24 }, // keep_null cut checks footer; dictionary doesn't rule out NULLs
         .{ .where = "k = -5", .spared = 0, .entries = 24 },
         .{ .where = "k > 1099139536872", .spared = 0, .entries = 24 + 3 * 3 },
     }) |case| for ([_]usize{ 1, 8 }) |workers| {

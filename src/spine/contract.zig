@@ -1212,6 +1212,11 @@ pub const Cut = union(enum) {
         /// a chunk has none of them can only be wrong, so the values decide.
         seen: bool = false,
     },
+    /// Disjunction of non-empty AND branches; each branch is an AND of `.column` or nested `.any` cuts
+    /// (never `.keys_of`, `.scalar_cmp`, or `seen = true`).
+    /// An `.any` with no branches is `.none`; an empty branch is `.every`. The planner emits neither.
+    /// Top-level cut indices stay 1-to-1 between `ReadPlan.cuts` and the driver's resolved cuts.
+    any: []const []const Cut,
     /// Plan only. The keys that an earlier phase will have sealed, a join
     /// table's or the candidate groups'. The driver makes it a column cut
     /// before it opens the reader, or `positions`.

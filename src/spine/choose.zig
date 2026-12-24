@@ -334,8 +334,8 @@ const Planner = struct {
                 const from = vals.pop().?;
                 if (!p.scan_all) if (f.rows.filter) |filter| {
                     const demands = try p.programs.demands(p.arena, filter);
-                    try p.narrow(from, relation.inputs[0], demands);
-                    try p.settle(from, relation.inputs[0], f.rows, demands.exact);
+                    const told = try p.narrow(from, relation.inputs[0], demands, !p.programs.canFail(filter));
+                    try p.settle(from, relation.inputs[0], f.rows, demands.exact and told);
                 };
                 for (from) |*one| try one.steps.append(p.arena, try p.step(f.id, &.{}, .{ .rows = f.rows }));
                 try vals.append(p.arena, try p.sealIfShared(f.id, from));
@@ -813,33 +813,71 @@ const Planner = struct {
         }
     }
 
-    /// Rows of relation `id` that can't meet these demands are of no use to anyone. Tell the reads they come from.
-    fn narrow(p: *Planner, from: []const Draft, id: c.RelationId, demands: Programs.Demands) !void {
+    /// Rows of relation `id` that can't meet these demands are of no use to anyone. Tell the reads they come from, and
+    /// return whether each of them was told all. `or_too`: also what an OR demands, whose other side nobody works out
+    /// for a row that is left out.
+    fn narrow(p: *Planner, from: []const Draft, id: c.RelationId, demands: Programs.Demands, or_too: bool) !bool {
+        const asked = demands.list.items.len + demands.disj.items.len + demands.scalars.items.len;
+        var all = from.len > 0;
         for (from) |one| {
-            const target = p.readOf(one) orelse continue;
-            if (p.canHaveFailed(one)) continue;
-            const plan = &target.op.read;
+            const target = p.readOf(one);
+            if (target == null or p.canHaveFailed(one)) {
+                all = false;
+                continue;
+            }
+            const plan = &target.?.op.read;
             // All in one list, since a condition can have thousands of parts.
-            var cuts: std.ArrayList(c.Cut) = try .initCapacity(p.arena, plan.cuts.len + demands.list.items.len + demands.scalars.items.len);
+            var cuts: std.ArrayList(c.Cut) = try .initCapacity(p.arena, plan.cuts.len + asked);
             cuts.appendSliceAssumeCapacity(plan.cuts);
             for (demands.list.items) |d| {
-                const place = p.origin(id, d.slot) orelse continue;
-                if (target.relation != place.relation) continue;
-                const own = place.slot.physical() orelse continue;
-                cuts.appendAssumeCapacity(.{ .column = .{ .id = own.id, .set = d.set, .keep_null = d.keep_null } });
+                if (d.from_or and !or_too) continue;
+                cuts.appendAssumeCapacity(p.cutOf(id, target.?.relation, d) orelse continue);
             }
+            if (or_too) for (demands.disj.items) |branches| {
+                cuts.appendAssumeCapacity(try p.anyOf(id, target.?.relation, branches, &all) orelse continue);
+            };
             for (demands.scalars.items) |d| {
                 const producer = p.scalar_steps[d.scalar.index()] orelse return error.MissingScalarProducer;
-                const place = p.origin(id, d.slot) orelse continue;
-                if (target.relation != place.relation) continue;
-                const own = place.slot.physical() orelse continue;
-                cuts.appendAssumeCapacity(.{ .scalar_cmp = .{ .producer = producer, .column = own.id, .op = d.op } });
-                if (std.mem.indexOfScalar(c.StepId, target.inputs, producer) == null) {
-                    target.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.inputs, &.{producer} });
+                const own = p.columnOf(id, target.?.relation, d.slot) orelse continue;
+                cuts.appendAssumeCapacity(.{ .scalar_cmp = .{ .producer = producer, .column = own, .op = d.op } });
+                if (std.mem.indexOfScalar(c.StepId, target.?.inputs, producer) == null) {
+                    target.?.inputs = try std.mem.concat(p.arena, c.StepId, &.{ target.?.inputs, &.{producer} });
                 }
             }
+            if (cuts.items.len < plan.cuts.len + asked) all = false;
             plan.cuts = cuts.items;
         }
+        return all;
+    }
+
+    /// The column that the read of relation `from` gets for `slot` of relation `id`, if it is one of its file.
+    fn columnOf(p: *const Planner, id: c.RelationId, from: c.RelationId, slot: usize) ?c.ColumnId {
+        const place = p.origin(id, slot) orelse return null;
+        if (place.relation != from) return null;
+        return (place.slot.physical() orelse return null).id;
+    }
+
+    fn cutOf(p: *const Planner, id: c.RelationId, from: c.RelationId, d: Programs.Demand) ?c.Cut {
+        const own = p.columnOf(id, from, d.slot) orelse return null;
+        return .{ .column = .{ .id = own, .set = d.set, .keep_null = d.keep_null } };
+    }
+
+    /// The cut that says these sides of an OR. Nothing can be said if one side has no demand on this read. If a side has
+    /// others too, the cut leaves out fewer rows than the OR, and `all` becomes false.
+    fn anyOf(p: *const Planner, id: c.RelationId, from: c.RelationId, sides: []const []const Programs.DemandNode, all: *bool) anyerror!?c.Cut {
+        if (sides.len == 0) return null;
+        const branches = try p.arena.alloc([]const c.Cut, sides.len);
+        for (sides, branches) |side, *branch| {
+            var cuts: std.ArrayList(c.Cut) = try .initCapacity(p.arena, side.len);
+            for (side) |node| cuts.appendAssumeCapacity(switch (node) {
+                .column => |d| p.cutOf(id, from, d),
+                .any => |inner| try p.anyOf(id, from, inner, all),
+            } orelse continue);
+            if (cuts.items.len == 0) return null;
+            if (cuts.items.len < side.len) all.* = false;
+            branch.* = cuts.items;
+        }
+        return .{ .any = branches };
     }
 
     /// The same for rows whose column `slot` is none of the keys that the earlier step `held` will have sealed. `seen`:
@@ -1809,7 +1847,7 @@ const Planner = struct {
         const told = plan.filter orelse return false; // which is so if nothing may be left out unread
         if (told.program != filter or !told.implied) return false;
         const demands = try p.programs.demands(p.arena, filter);
-        if (!demands.exact or demands.scalars.items.len > 0) return false;
+        if (!demands.exact or demands.scalars.items.len > 0 or demands.disj.items.len > 0) return false;
         if (demands.list.items.len == 0 or demands.list.items.len != plan.cuts.len) return false;
         return for (demands.list.items, plan.cuts) |asked, cut| {
             if (cut != .column or !slots[asked.slot].reads(cut.column.id)) break false;

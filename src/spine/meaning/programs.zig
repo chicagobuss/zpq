@@ -896,19 +896,27 @@ pub const Programs = struct {
         return out;
     }
 
-    /// What a condition asks of single columns, one demand for each comparison.
+    /// What a condition asks of single columns, one demand for each comparison, plus disjunctions of AND branches.
     pub const Demands = struct {
         list: std.ArrayList(Demand) = .empty,
+        disj: std.ArrayList([]const []const DemandNode) = .empty,
         scalars: std.ArrayList(ScalarDemand) = .empty,
         /// Every row that passes the condition meets all demands. If this is set, every other row fails one.
         exact: bool = true,
     };
-    pub const Demand = struct { slot: usize, set: c.KeySet, keep_null: bool };
+    pub const Demand = struct { slot: usize, set: c.KeySet, keep_null: bool, from_or: bool = false };
+    pub const DemandNode = union(enum) {
+        column: Demand,
+        any: []const []const DemandNode,
+    };
     pub const ScalarDemand = struct {
         slot: usize,
         scalar: c.ScalarId,
         op: c.KeySet.Cmp,
     };
+
+    const max_cut_depth: usize = 16;
+    const max_cut_leaves: usize = 64;
 
     /// Whether there can be a row it fails on, as a division by zero does. There is none if it only passes a column on,
     /// or compares columns with constants or with each other.
@@ -993,8 +1001,18 @@ pub const Programs = struct {
                 if (every.null_member) all.exact = false;
                 return;
             },
-            .or_filter => |any| try oneOf(a, any, reads, meanings) orelse {
-                all.exact = false;
+            .or_filter => |any| {
+                if (any.null_member) all.exact = false;
+                if (try oneOf(a, any, reads, meanings)) |single| {
+                    try all.list.append(a, single);
+                    return;
+                }
+                var leaves: usize = 0;
+                if (try collectDisjunction(a, any, reads, meanings, 0, &leaves, &all.exact)) |branches| {
+                    try all.disj.append(a, branches);
+                } else {
+                    all.exact = false;
+                }
                 return;
             },
             .expr => |ec| {
@@ -1123,7 +1141,166 @@ pub const Programs = struct {
         return c.KeySet.compared(a, val, cmpOp(leaf.op));
     }
 
-    /// `x IN (...)`, or the same written with OR. Null if the alternatives are anything but values of one column.
+    /// Single leaf demand for a comparison or null check, without scalar cuts.
+    fn leafDemand(
+        a: std.mem.Allocator,
+        filter: filter_ast.Filter,
+        reads: []const usize,
+        meanings: []const c.Meaning,
+        exact: *bool,
+    ) !?Demand {
+        return switch (filter) {
+            .null_check => |check| {
+                const slot = realSlot(reads, check.col_idx) orelse return null;
+                return .{
+                    .slot = slot,
+                    .set = if (check.is_not) .all else .none,
+                    .keep_null = !check.is_not,
+                };
+            },
+            .int32 => |leaf| {
+                const slot = realSlot(reads, leaf.col_idx) orelse return null;
+                const widened: filter_ast.Leaf(i64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
+                const set = try compared(a, widened);
+                if (set == .all) exact.* = false;
+                return .{ .slot = slot, .set = set, .keep_null = false };
+            },
+            .float => |leaf| {
+                const slot = realSlot(reads, leaf.col_idx) orelse return null;
+                const widened: filter_ast.Leaf(f64) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
+                const set = try compared(a, widened);
+                if (set == .all) exact.* = false;
+                return .{ .slot = slot, .set = set, .keep_null = false };
+            },
+            .uint64 => |leaf| {
+                const slot = realSlot(reads, leaf.col_idx) orelse return null;
+                const lane = meanings[leaf.col_idx].lane();
+                const widened: filter_ast.Leaf(i128) = .{ .col_idx = leaf.col_idx, .op = leaf.op, .value = leaf.value };
+                const set = try comparedDecimal(a, widened, lane);
+                if (set == .all) exact.* = false;
+                return .{ .slot = slot, .set = set, .keep_null = false };
+            },
+            .decimal => |leaf| {
+                const slot = realSlot(reads, leaf.col_idx) orelse return null;
+                const lane = meanings[leaf.col_idx].lane();
+                const set = try comparedDecimal(a, leaf, lane);
+                if (set == .all) exact.* = false;
+                return .{ .slot = slot, .set = set, .keep_null = false };
+            },
+            inline .int64, .double, .string, .boolean => |leaf| {
+                const slot = realSlot(reads, leaf.col_idx) orelse return null;
+                const set = try compared(a, leaf);
+                if (set == .all) exact.* = false;
+                return .{ .slot = slot, .set = set, .keep_null = false };
+            },
+            else => null,
+        };
+    }
+
+    /// Collect a sound disjunction of non-empty AND branches for an `or_filter`.
+    /// Returns null (and clears `exact`) if any branch is unconstrained or if depth/leaf bounds are exceeded.
+    fn collectDisjunction(
+        a: std.mem.Allocator,
+        or_f: filter_ast.Composite,
+        reads: []const usize,
+        meanings: []const c.Meaning,
+        depth: usize,
+        leaves: *usize,
+        exact: *bool,
+    ) anyerror!?[]const []const DemandNode {
+        if (or_f.children.len == 0 or depth >= max_cut_depth) {
+            exact.* = false;
+            return null;
+        }
+        if (or_f.null_member) exact.* = false;
+        var branches: std.ArrayList([]const DemandNode) = .empty;
+        for (or_f.children) |child| {
+            if (child == .or_filter) {
+                if (child.or_filter.children.len == 0) {
+                    // Empty OR (`false` or `unknown` from e.g. `OR CAST(NULL AS BOOLEAN)` / `OR a = NULL`):
+                    // never adds TRUE rows in a positive WHERE.
+                    if (child.or_filter.null_member) exact.* = false;
+                    continue;
+                }
+                // Flatten nested ORs into the same disjunction without DNF expansion.
+                const sub = try collectDisjunction(a, child.or_filter, reads, meanings, depth + 1, leaves, exact) orelse {
+                    exact.* = false;
+                    return null;
+                };
+                try branches.appendSlice(a, sub);
+                continue;
+            }
+            var branch: std.ArrayList(DemandNode) = .empty;
+            const ok = try collectBranch(a, child, reads, meanings, depth + 1, leaves, exact, &branch);
+            if (!ok or branch.items.len == 0 or leaves.* > max_cut_leaves) {
+                exact.* = false;
+                return null;
+            }
+            try branches.append(a, branch.items);
+        }
+        if (branches.items.len == 0) {
+            exact.* = false;
+            return null;
+        }
+        return branches.items;
+    }
+
+    fn collectBranch(
+        a: std.mem.Allocator,
+        node: filter_ast.Filter,
+        reads: []const usize,
+        meanings: []const c.Meaning,
+        depth: usize,
+        leaves: *usize,
+        exact: *bool,
+        out: *std.ArrayList(DemandNode),
+    ) anyerror!bool {
+        switch (node) {
+            .and_filter => |every| {
+                if (depth >= max_cut_depth) {
+                    exact.* = false;
+                    return false;
+                }
+                if (every.null_member) exact.* = false;
+                for (every.children) |child| {
+                    if (!try collectBranch(a, child, reads, meanings, depth + 1, leaves, exact, out)) return false;
+                }
+                return true;
+            },
+            .or_filter => |any| {
+                if (any.null_member) exact.* = false;
+                if (try oneOf(a, any, reads, meanings)) |single| {
+                    leaves.* += 1;
+                    if (leaves.* > max_cut_leaves) return false;
+                    try out.append(a, .{ .column = single });
+                    return true;
+                }
+                var sub_exact = exact.*;
+                if (try collectDisjunction(a, any, reads, meanings, depth, leaves, &sub_exact)) |sub| {
+                    exact.* = sub_exact;
+                    try out.append(a, .{ .any = sub });
+                } else {
+                    // Dropping an unconstrained conjunct from an AND branch widens the branch soundly;
+                    // the branch remains valid if another conjunct constrains it.
+                    exact.* = false;
+                }
+                return leaves.* <= max_cut_leaves;
+            },
+            else => {
+                if (try leafDemand(a, node, reads, meanings, exact)) |d| {
+                    leaves.* += 1;
+                    if (leaves.* > max_cut_leaves) return false;
+                    try out.append(a, .{ .column = d });
+                } else {
+                    exact.* = false;
+                }
+                return true;
+            },
+        }
+    }
+
+    /// `x IN (...)`, `x = a OR x = b [OR x IS NULL]`, or `x < c OR x IS NULL` on one column.
+    /// Null if the alternatives cannot be expressed as a single column's `KeySet` + `keep_null`.
     fn oneOf(
         a: std.mem.Allocator,
         any: filter_ast.Composite,
@@ -1131,42 +1308,94 @@ pub const Programs = struct {
         meanings: []const c.Meaning,
     ) !?Demand {
         if (any.children.len == 0) return null;
-        switch (any.children[0]) {
+        // Separate optional `col IS NULL` branches from non-null comparison branches on one column.
+        var keep_null = false;
+        var null_col_idx: ?usize = null;
+        var first_non_null: ?filter_ast.Filter = null;
+        var non_null_count: usize = 0;
+        for (any.children) |child| {
+            if (child == .null_check and !child.null_check.is_not) {
+                keep_null = true;
+                if (null_col_idx) |prev| {
+                    if (prev != child.null_check.col_idx) return null;
+                } else {
+                    null_col_idx = child.null_check.col_idx;
+                }
+            } else {
+                if (first_non_null == null) first_non_null = child;
+                non_null_count += 1;
+            }
+        }
+        if (non_null_count == 0) {
+            const slot = realSlot(reads, null_col_idx.?) orelse return null;
+            return .{ .slot = slot, .set = .none, .keep_null = true, .from_or = true };
+        }
+        // Single comparison + `col IS NULL` on the same column (e.g. `col < x OR col IS NULL`).
+        if (non_null_count == 1 and keep_null) {
+            var leaf_exact = true;
+            const d = try leafDemand(a, first_non_null.?, reads, meanings, &leaf_exact) orelse return null;
+            const null_slot = realSlot(reads, null_col_idx.?) orelse return null;
+            if (d.slot != null_slot or !leaf_exact or d.set == .all) return null;
+            return .{ .slot = d.slot, .set = d.set, .keep_null = true, .from_or = true };
+        }
+        switch (first_non_null.?) {
             .int32 => |first| {
                 const slot = realSlot(reads, first.col_idx) orelse return null;
-                const keys = try a.alloc(i64, any.children.len);
-                for (keys, any.children) |*key, child| {
+                if (null_col_idx) |nc| if (nc != first.col_idx) return null;
+                const keys = try a.alloc(i64, non_null_count);
+                var n: usize = 0;
+                for (any.children) |child| {
+                    if (child == .null_check and !child.null_check.is_not) continue;
                     if (child != .int32) return null;
                     if (child.int32.op != .Eq or child.int32.col_idx != first.col_idx) return null;
-                    key.* = child.int32.value;
+                    keys[n] = child.int32.value;
+                    n += 1;
                 }
-                return dedupKeys(i64, slot, keys);
+                var d = dedupKeys(i64, slot, keys[0..n]);
+                d.keep_null = keep_null;
+                d.from_or = keep_null;
+                return d;
             },
             .float => |first| {
                 const slot = realSlot(reads, first.col_idx) orelse return null;
-                const keys = try a.alloc(f64, any.children.len);
-                for (keys, any.children) |*key, child| {
+                if (null_col_idx) |nc| if (nc != first.col_idx) return null;
+                const keys = try a.alloc(f64, non_null_count);
+                var n: usize = 0;
+                for (any.children) |child| {
+                    if (child == .null_check and !child.null_check.is_not) continue;
                     if (child != .float) return null;
                     if (child.float.op != .Eq or child.float.col_idx != first.col_idx) return null;
-                    key.* = child.float.value;
+                    keys[n] = child.float.value;
+                    n += 1;
                 }
-                return dedupKeys(f64, slot, keys);
+                var d = dedupKeys(f64, slot, keys[0..n]);
+                d.keep_null = keep_null;
+                d.from_or = keep_null;
+                return d;
             },
             .uint64 => |first| {
                 const slot = realSlot(reads, first.col_idx) orelse return null;
+                if (null_col_idx) |nc| if (nc != first.col_idx) return null;
                 const lane = meanings[first.col_idx].lane();
                 if (lane == .wide) {
-                    const keys = try a.alloc(i128, any.children.len);
-                    for (keys, any.children) |*key, child| {
+                    const keys = try a.alloc(i128, non_null_count);
+                    var n: usize = 0;
+                    for (any.children) |child| {
+                        if (child == .null_check and !child.null_check.is_not) continue;
                         if (child != .uint64) return null;
                         if (child.uint64.op != .Eq or child.uint64.col_idx != first.col_idx) return null;
-                        key.* = child.uint64.value;
+                        keys[n] = child.uint64.value;
+                        n += 1;
                     }
-                    return dedupKeys(i128, slot, keys);
+                    var d = dedupKeys(i128, slot, keys[0..n]);
+                    d.keep_null = keep_null;
+                    d.from_or = keep_null;
+                    return d;
                 }
-                const keys = try a.alloc(i64, any.children.len);
+                const keys = try a.alloc(i64, non_null_count);
                 var n: usize = 0;
                 for (any.children) |child| {
+                    if (child == .null_check and !child.null_check.is_not) continue;
                     if (child != .uint64) return null;
                     if (child.uint64.op != .Eq or child.uint64.col_idx != first.col_idx) return null;
                     if (std.math.cast(i64, child.uint64.value)) |v| {
@@ -1174,24 +1403,35 @@ pub const Programs = struct {
                         n += 1;
                     }
                 }
-                if (n == 0) return .{ .slot = slot, .set = .none, .keep_null = false };
-                return dedupKeys(i64, slot, keys[0..n]);
+                if (n == 0) return .{ .slot = slot, .set = .none, .keep_null = keep_null, .from_or = keep_null };
+                var d = dedupKeys(i64, slot, keys[0..n]);
+                d.keep_null = keep_null;
+                d.from_or = keep_null;
+                return d;
             },
             .decimal => |first| {
                 const slot = realSlot(reads, first.col_idx) orelse return null;
+                if (null_col_idx) |nc| if (nc != first.col_idx) return null;
                 const lane = meanings[first.col_idx].lane();
                 if (lane == .wide) {
-                    const keys = try a.alloc(i128, any.children.len);
-                    for (keys, any.children) |*key, child| {
+                    const keys = try a.alloc(i128, non_null_count);
+                    var n: usize = 0;
+                    for (any.children) |child| {
+                        if (child == .null_check and !child.null_check.is_not) continue;
                         if (child != .decimal) return null;
                         if (child.decimal.op != .Eq or child.decimal.col_idx != first.col_idx) return null;
-                        key.* = child.decimal.value;
+                        keys[n] = child.decimal.value;
+                        n += 1;
                     }
-                    return dedupKeys(i128, slot, keys);
+                    var d = dedupKeys(i128, slot, keys[0..n]);
+                    d.keep_null = keep_null;
+                    d.from_or = keep_null;
+                    return d;
                 }
-                const keys = try a.alloc(i64, any.children.len);
+                const keys = try a.alloc(i64, non_null_count);
                 var n: usize = 0;
                 for (any.children) |child| {
+                    if (child == .null_check and !child.null_check.is_not) continue;
                     if (child != .decimal) return null;
                     if (child.decimal.op != .Eq or child.decimal.col_idx != first.col_idx) return null;
                     if (std.math.cast(i64, child.decimal.value)) |v| {
@@ -1199,20 +1439,30 @@ pub const Programs = struct {
                         n += 1;
                     }
                 }
-                if (n == 0) return .{ .slot = slot, .set = .none, .keep_null = false };
-                return dedupKeys(i64, slot, keys[0..n]);
+                if (n == 0) return .{ .slot = slot, .set = .none, .keep_null = keep_null, .from_or = keep_null };
+                var d = dedupKeys(i64, slot, keys[0..n]);
+                d.keep_null = keep_null;
+                d.from_or = keep_null;
+                return d;
             },
             inline .int64, .double, .string => |first, tag| {
                 const slot = realSlot(reads, first.col_idx) orelse return null;
+                if (null_col_idx) |nc| if (nc != first.col_idx) return null;
                 const T = @TypeOf(first.value);
-                const keys = try a.alloc(T, any.children.len);
-                for (keys, any.children) |*key, child| {
+                const keys = try a.alloc(T, non_null_count);
+                var n: usize = 0;
+                for (any.children) |child| {
+                    if (child == .null_check and !child.null_check.is_not) continue;
                     if (child != tag) return null;
                     const leaf = @field(child, @tagName(tag));
                     if (leaf.op != .Eq or leaf.col_idx != first.col_idx) return null;
-                    key.* = leaf.value;
+                    keys[n] = leaf.value;
+                    n += 1;
                 }
-                return dedupKeys(T, slot, keys);
+                var d = dedupKeys(T, slot, keys[0..n]);
+                d.keep_null = keep_null;
+                d.from_or = keep_null;
+                return d;
             },
             else => return null,
         }

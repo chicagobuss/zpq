@@ -166,16 +166,34 @@ pub const Footer = struct {
     pub fn judged(f: *const Footer, a: A, at: usize, n: usize, also: ?u32, cuts: []const C.Cut) !Segment {
         var on: std.ArrayList(u32) = .empty;
         for (f.kept.columns) |id| {
-            const asked = also == id or for (cuts) |cut| {
-                if (cut == .column and cut.column.id.index() == id) break true;
-            } else false;
-            if (asked) try on.append(a, id);
+            if (also == id or cutMentions(cuts, id, 0)) try on.append(a, id);
         }
         const rg = try a.create(schema.RowGroup);
         rg.* = try f.kept.group(a, f.meta, at, on.items);
         return .{ .n = n, .rows = try f.kept.groups[at].count(), .footer = .{ .meta = f.meta, .rg = rg } };
     }
 };
+
+fn cutMentions(cuts: []const C.Cut, id: u32, depth: usize) bool {
+    if (depth > 16) return false;
+    for (cuts) |cut| switch (cut) {
+        .column => |c| if (c.id.index() == id) return true,
+        .any => |branches| for (branches) |br| if (cutMentions(br, id, depth + 1)) return true,
+        .positions, .keys_of, .scalar_cmp => {},
+    };
+    return false;
+}
+
+fn markWanted(cuts: []const C.Cut, need: []bool, depth: usize) void {
+    if (depth > 16) return;
+    for (cuts) |cut| switch (cut) {
+        .column => |c| if (c.id.index() < need.len) {
+            need[c.id.index()] = true;
+        },
+        .any => |branches| for (branches) |br| markWanted(br, need, depth + 1),
+        .positions, .keys_of, .scalar_cmp => {},
+    };
+}
 
 /// What an open needs of a file's footer: what learn.zig kept, or else what is read from `bytes` now.
 pub fn forOpen(
@@ -209,9 +227,7 @@ pub fn wanted(a: A, plan: C.ReadPlan, cuts: []const C.Cut, meta: *const schema.F
     if (plan.best_first) |by| {
         if (by.column.index() < need.len) need[by.column.index()] = true;
     }
-    for ([_][]const C.Cut{ cuts, plan.cuts }) |list| for (list) |cut| if (cut == .column) {
-        if (cut.column.id.index() < need.len) need[cut.column.id.index()] = true;
-    };
+    for ([_][]const C.Cut{ cuts, plan.cuts }) |list| markWanted(list, need, 0);
     var ids: std.ArrayList(u32) = .empty;
     for (need, 0..) |one, id| if (one) try ids.append(a, @intCast(id));
     return ids.items;

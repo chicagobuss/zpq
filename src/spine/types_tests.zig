@@ -7391,3 +7391,221 @@ test "spine types: deep UNION, INTERSECT, EXCEPT, and UNION ALL chains bind and 
         if (w.err) |e| return e;
     }
 }
+
+test "spine types: OR cuts prune row groups, preserve errors vs --scan-all, NULL/NaN, multi-page arms, and filtered Parquet copy" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const runQuery = struct {
+        fn run(alloc: std.mem.Allocator, sql: []const u8, scan_all: bool) ![]u8 {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = 1, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            var aw: std.Io.Writer.Allocating = .init(alloc);
+            errdefer aw.deinit();
+            var sink = jsonl.Sink.init(q.schema(), &aw.writer, null);
+            _ = try q.run(alloc, sink.sink());
+            return try aw.toOwnedSlice();
+        }
+
+        fn keptGroups(alloc: std.mem.Allocator, sql: []const u8, scan_all: bool) !usize {
+            var q: Query = undefined;
+            try q.init(alloc, sql, .{ .workers = 1, .all_workers = true, .scan_all = scan_all }, null, null);
+            defer q.deinit();
+            const rplan = for (q.plan.attempts[0].steps) |step| {
+                if (step.op == .read) break step.op.read;
+            } else return error.MissingRead;
+            const src = q.bound.sources[rplan.source.index()];
+            const reader = try read.open(
+                null,
+                .{ .allocator = alloc, .bytes = 16 << 20 },
+                src,
+                rplan,
+                1,
+                rplan.cuts,
+                q.programs.evaluator(),
+                .{},
+            );
+            defer reader.deinit();
+            var kept_groups: usize = 0;
+            var seg: usize = 0;
+            while (try reader.segment(0, seg)) : (seg += 1) {
+                var saw_any = false;
+                while (try reader.nextTile(0, .{})) |_| saw_any = true;
+                if (saw_any) kept_groups += 1;
+            }
+            return kept_groups;
+        }
+    };
+
+    // 1. Multi-row-group sorted file (5 row groups x 4 rows = 20 rows):
+    // RG0: a=[0..3], RG1: a=[100..103], RG2: a=[200..203] (with NULL in row 10), RG3: a=[300..303], RG4: a=[1000..1003].
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "a", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "b", .meaning = C.Meaning.int64, .nullable = true },
+        .{ .name = "f", .meaning = C.Meaning.float64, .nullable = true },
+    };
+    const ids = [_]i64{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    const as = [_]i64{ 0, 1, 2, 3, 100, 101, 102, 103, 200, 201, 0, 203, 300, 301, 302, 303, 1000, 1001, 1002, 1003 };
+    const bs = [_]i64{ 10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33, 40, 41, 42, 43, 50, 51, 52, 53 };
+    const fs = [_]f64{
+        -5.0,  -0.0,              1.0,   2.0,
+        10.0,  20.0,              30.0,  40.0,
+        50.0,  std.math.nan(f64), 0.0,   60.0,
+        70.0,  80.0,              90.0,  95.0,
+        110.0, 120.0,             130.0, 140.0,
+    };
+    // Row 10 has a = NULL and f = NULL.
+    const valid_a = [_]u64{((@as(u64, 1) << 20) - 1) & ~(@as(u64, 1) << 10)};
+    {
+        const ps = try parquet_out.ParquetSink.init(a, &fields, null);
+        defer ps.deinit();
+        ps.options.cuts.rows = 4;
+        const s = ps.sink();
+        try s.write(s.ctx, .{ .tile = .{
+            .len = 20,
+            .columns = &.{
+                .{ .data = .{ .int = &ids } },
+                .{ .valid = &valid_a, .data = .{ .int = &as } },
+                .{ .data = .{ .int = &bs } },
+                .{ .valid = &valid_a, .data = .{ .double = &fs } },
+            },
+        } });
+        try s.commit(s.ctx);
+        var file = try tmp.dir.createFile(futex_io, "or_cuts.parquet", .{ .truncate = true });
+        defer file.close(futex_io);
+        try file.writeStreamingAll(futex_io, ps.committed);
+    }
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "or_cuts.parquet", a);
+    defer a.free(path);
+
+    // Every OR / NOT BETWEEN / compound / OR UNKNOWN / float NaN query must match --scan-all identically,
+    // and integer range / compound / OR IS NULL / OR UNKNOWN queries must prune the 3 non-matching row groups directly.
+    for ([_]struct { sql: []const u8, expect_groups: usize }{
+        .{ .sql = "SELECT id, a FROM '{s}' WHERE a < 10 OR a > 999 ORDER BY id", .expect_groups = 2 },
+        .{ .sql = "SELECT id, a FROM '{s}' WHERE a NOT BETWEEN 10 AND 999 ORDER BY id", .expect_groups = 2 },
+        .{ .sql = "SELECT id, a, b FROM '{s}' WHERE (a = 1 AND b = 11) OR (a = 1002 AND b = 52) ORDER BY id", .expect_groups = 2 },
+        .{ .sql = "SELECT id, a FROM '{s}' WHERE a < 2 OR a IS NULL ORDER BY id", .expect_groups = 2 },
+        .{ .sql = "SELECT id, a FROM '{s}' WHERE a < 10 OR a > 999 OR CAST(NULL AS BOOLEAN) ORDER BY id", .expect_groups = 2 },
+        .{ .sql = "SELECT id, a FROM '{s}' WHERE a < 10 OR a > 999 OR a = NULL ORDER BY id", .expect_groups = 2 },
+        .{ .sql = "SELECT id, f FROM '{s}' WHERE f < 0.0 OR f > 100.0 ORDER BY id", .expect_groups = 3 },
+        .{ .sql = "SELECT id, f FROM '{s}' WHERE f < 0.0 OR f IS NULL ORDER BY id", .expect_groups = 2 },
+    }) |tc| {
+        const sql = try std.mem.replaceOwned(u8, a, tc.sql, "{s}", path);
+        defer a.free(sql);
+        const fast = try runQuery.run(a, sql, false);
+        defer a.free(fast);
+        const full = try runQuery.run(a, sql, true);
+        defer a.free(full);
+        try t.expectEqualStrings(full, fast);
+        const fast_groups = try runQuery.keptGroups(a, sql, false);
+        const full_groups = try runQuery.keptGroups(a, sql, true);
+        try t.expectEqual(@as(usize, 5), full_groups);
+        try t.expectEqual(tc.expect_groups, fast_groups);
+    }
+
+    // 2. Mixed filtered Parquet output (copies = true): RG0 & RG4 all-pass, RG1-RG3 pruned -> exact match vs --scan-all.
+    {
+        const sql = try std.fmt.allocPrint(a, "SELECT id, a FROM '{s}' WHERE a < 10 OR a > 999", .{path});
+        defer a.free(sql);
+        const pq = try runParquet(a, sql, true, 1);
+        defer a.free(pq.bytes);
+        var out_file = try tmp.dir.createFile(futex_io, "or_out.parquet", .{ .truncate = true });
+        defer out_file.close(futex_io);
+        try out_file.writeStreamingAll(futex_io, pq.bytes);
+        const opath = try tmp.dir.realPathFileAlloc(futex_io, "or_out.parquet", a);
+        defer a.free(opath);
+        const readback_sql = try std.fmt.allocPrint(a, "SELECT id, a FROM '{s}' ORDER BY id", .{opath});
+        defer a.free(readback_sql);
+        const got = try runJsonl(a, readback_sql, 1);
+        defer a.free(got);
+        const exp_sql = try std.fmt.allocPrint(a, "SELECT id, a FROM '{s}' WHERE a < 10 OR a > 999 ORDER BY id", .{path});
+        defer a.free(exp_sql);
+        const exp = try runQuery.run(a, exp_sql, true);
+        defer a.free(exp);
+        try t.expectEqualStrings(exp, got);
+    }
+
+    // 3. Error safety vs --scan-all on z=a=b=0 (a nullable, null_count=0):
+    // Earlier fallible projection `1 // z AS v` must never be hidden by an outer OR or collapsed `OR IS NULL` cut.
+    {
+        const z_fields = [_]C.Field{
+            .{ .name = "z", .meaning = C.Meaning.int64, .nullable = false },
+            .{ .name = "a", .meaning = C.Meaning.int64, .nullable = true },
+            .{ .name = "b", .meaning = C.Meaning.int64, .nullable = false },
+        };
+        const z0 = [_]i64{0};
+        const valid_one = [_]u64{1};
+        try writeParquetFile(a, tmp.dir, "z0.parquet", &z_fields, .{
+            .len = 1,
+            .columns = &.{
+                .{ .data = .{ .int = &z0 } },
+                .{ .valid = &valid_one, .data = .{ .int = &z0 } },
+                .{ .data = .{ .int = &z0 } },
+            },
+        });
+        const zpath = try tmp.dir.realPathFileAlloc(futex_io, "z0.parquet", a);
+        defer a.free(zpath);
+
+        inline for ([_][]const u8{
+            "SELECT a, v FROM (SELECT a, 1 // z AS v FROM '{s}') s WHERE 1 // v > 0 AND (a = 1 OR a IS NULL)",
+            "SELECT a, v FROM (SELECT a, 1 // z AS v FROM '{s}') s WHERE 1 // v > 0 AND (a < 0 OR a IS NULL)",
+            "SELECT a, v FROM (SELECT a, b, 1 // z AS v FROM '{s}') s WHERE 1 // v > 0 AND (a = 1 OR b = 2)",
+            "SELECT a, v FROM (SELECT a, b, 1 // z AS v FROM '{s}') s WHERE (1 // v > 0 AND a = 1) OR b = 2",
+        }) |tmpl| {
+            const sql = try std.fmt.allocPrint(a, tmpl, .{zpath});
+            defer a.free(sql);
+            try t.expectError(error.DivisionByZero, runQuery.run(a, sql, false));
+            try t.expectError(error.DivisionByZero, runQuery.run(a, sql, true));
+        }
+
+        // Plain `v > 0` is infallible so `a = 1 OR a IS NULL` pushes below the projection in both modes.
+        {
+            const sql = try std.fmt.allocPrint(a, "SELECT a, v FROM (SELECT a, 1 // z AS v FROM '{s}') s WHERE v > 0 AND (a = 1 OR a IS NULL)", .{zpath});
+            defer a.free(sql);
+            const fast = try runQuery.run(a, sql, false);
+            defer a.free(fast);
+            const full = try runQuery.run(a, sql, true);
+            defer a.free(full);
+            try t.expectEqualStrings("", fast);
+            try t.expectEqualStrings("", full);
+        }
+
+        inline for ([_][]const u8{
+            "SELECT a FROM '{s}' WHERE (1 // z > 0 AND a = 1) OR b = 2",
+            "SELECT a FROM '{s}' WHERE 1 // z > 0 AND (a = 1 OR b = 2)",
+        }) |tmpl| {
+            const sql = try std.fmt.allocPrint(a, tmpl, .{zpath});
+            defer a.free(sql);
+            const fast = runQuery.run(a, sql, false);
+            const full = runQuery.run(a, sql, true);
+            if (full) |exp| {
+                defer a.free(exp);
+                const got = try fast;
+                defer a.free(got);
+                try t.expectEqualStrings(exp, got);
+            } else |err| {
+                try t.expectError(err, fast);
+            }
+        }
+    }
+
+    // 4. Multi-page page-indexed fixtures where a page is excluded by only one arm of an OR (plus NULL/NaN pages):
+    // answers must match --scan-all identically.
+    for ([_][]const u8{
+        "SELECT count(*) AS n, sum(id) AS s FROM 'ci/fixtures/parquet/decimal_int96_page_index.parquet' WHERE id < 40 OR d18 < 0.1",
+        "SELECT count(*) AS n, sum(id) AS s FROM 'ci/fixtures/parquet/null_pages.parquet' WHERE v >= 900 OR v IS NULL",
+        "SELECT count(*) AS n, sum(id) AS s FROM 'ci/fixtures/parquet/null_pages.parquet' WHERE id BETWEEN 250 AND 260 OR v = 900",
+        "SELECT count(*) AS n, sum(id) AS s FROM 'ci/fixtures/parquet/nan_pages.parquet' WHERE d < 2 OR d > 50",
+        "SELECT count(*) AS n, sum(id) AS s FROM 'ci/fixtures/parquet/nan_pages.parquet' WHERE d >= 100 OR d IS NULL",
+    }) |sql| {
+        const fast = try runQuery.run(a, sql, false);
+        defer a.free(fast);
+        const full = try runQuery.run(a, sql, true);
+        defer a.free(full);
+        try t.expectEqualStrings(full, fast);
+    }
+}

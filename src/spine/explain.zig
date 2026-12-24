@@ -264,6 +264,7 @@ pub const Explain = struct {
                 },
                 sc.producer.index(),
             }),
+            .any => |branches| try e.out.print(", any of {d} branches", .{branches.len}),
             .column => |column| {
                 const name = source.schema[column.id.index()].name;
                 switch (column.set) {

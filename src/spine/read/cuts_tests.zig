@@ -385,3 +385,147 @@ test "spine read: cuts scale drifted DECIMAL stats and honor unsigned INT32 mode
         try std.testing.expectEqual(.some, seg_dep.judge(&.{.{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{max_u32} } }, .keep_null = false } }}));
     }
 }
+
+test "cuts: Cut.any evaluates min within branch, max across branches, missing stats, NULL/NaN, and Segment.passes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Two-column INT64 + DOUBLE schema: col 0 = a (INT64), col 1 = b (INT64), col 2 = f (DOUBLE).
+    const mkCol = struct {
+        fn mk(alloc: std.mem.Allocator, name: []const u8, pt: schema.Type, lo: ?[]const u8, hi: ?[]const u8, nulls: ?i64) !schema.ColumnChunk {
+            var path: std.ArrayList([]const u8) = .empty;
+            try path.append(alloc, name);
+            return .{ .file_path = null, .file_offset = 0, .meta_data = .{
+                .type = pt,
+                .encodings = .empty,
+                .path_in_schema = path,
+                .codec = .UNCOMPRESSED,
+                .num_values = 10,
+                .total_uncompressed_size = 0,
+                .total_compressed_size = 0,
+                .data_page_offset = 0,
+                .index_page_offset = null,
+                .dictionary_page_offset = null,
+                .statistics = if (lo != null or hi != null or nulls != null) .{
+                    .min_value = lo,
+                    .max_value = hi,
+                    .null_count = nulls,
+                } else null,
+            } };
+        }
+        fn le(alloc: std.mem.Allocator, v: anytype) ![]const u8 {
+            const bytes = std.mem.toBytes(std.mem.nativeToLittle(@TypeOf(v), v));
+            return alloc.dupe(u8, &bytes);
+        }
+    };
+
+    var elems: std.ArrayList(schema.SchemaElement) = .empty;
+    try elems.append(a, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "root",
+        .num_children = 3,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    for ([_]struct { name: []const u8, pt: schema.Type }{
+        .{ .name = "a", .pt = .INT64 },
+        .{ .name = "b", .pt = .INT64 },
+        .{ .name = "f", .pt = .DOUBLE },
+    }) |col| {
+        try elems.append(a, .{
+            .type = col.pt,
+            .type_length = null,
+            .repetition_type = .OPTIONAL,
+            .name = col.name,
+            .num_children = null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        });
+    }
+    const meta: schema.FileMetaData = .{
+        .version = 2,
+        .schema = elems,
+        .num_rows = 10,
+        .row_groups = .empty,
+        .created_by = "zpq",
+    };
+
+    // RG with a in [200, 500] (no nulls), b in [10, 20] (no nulls), f in [1.0, 5.0] (no nulls).
+    var rg: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 10 };
+    try rg.columns.append(a, try mkCol.mk(a, "a", .INT64, try mkCol.le(a, @as(i64, 200)), try mkCol.le(a, @as(i64, 500)), 0));
+    try rg.columns.append(a, try mkCol.mk(a, "b", .INT64, try mkCol.le(a, @as(i64, 10)), try mkCol.le(a, @as(i64, 20)), 0));
+    try rg.columns.append(a, try mkCol.mk(a, "f", .DOUBLE, try mkCol.le(a, @as(f64, 1.0)), try mkCol.le(a, @as(f64, 5.0)), 0));
+    const seg: cuts.Segment = .{ .n = 0, .rows = 10, .footer = .{ .meta = &meta, .rg = &rg } };
+
+    // 1. a < 100 OR a > 1000 -> .none on [200, 500].
+    const br_lt = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .range = .{ .int = .{ .upper = 100, .upper_inclusive = false } } }, .keep_null = false } }};
+    const br_gt = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .range = .{ .int = .{ .lower = 1000, .lower_inclusive = false } } }, .keep_null = false } }};
+    const or_two: C.Cut = .{ .any = &.{ &br_lt, &br_gt } };
+    try std.testing.expectEqual(.none, seg.judge(&.{or_two}));
+
+    // 2. a < 100 OR a >= 200 -> .every (second branch proves all rows pass, 0 nulls).
+    const br_ge200 = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .range = .{ .int = .{ .lower = 200, .lower_inclusive = true } } }, .keep_null = false } }};
+    const or_every: C.Cut = .{ .any = &.{ &br_lt, &br_ge200 } };
+    try std.testing.expectEqual(.every, seg.judge(&.{or_every}));
+
+    // 3. Segment.passes must check .any cuts when implied = true.
+    const br_some = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .range = .{ .int = .{ .upper = 300, .upper_inclusive = false } } }, .keep_null = false } }};
+    const or_some: C.Cut = .{ .any = &.{ &br_some, &br_gt } };
+    try std.testing.expectEqual(.some, seg.judge(&.{or_some}));
+    const plan_some: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{.{ .column = .{ .id = .of(0) } }},
+        .cuts = &.{or_some},
+        .filter = .{ .program = .of(1), .reads = &.{.of(0)}, .only = &.{}, .implied = true },
+    };
+    try std.testing.expectEqual(@as(?C.ProgramId, null), seg.passes(plan_some));
+    const plan_every: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{.{ .column = .{ .id = .of(0) } }},
+        .cuts = &.{or_every},
+        .filter = .{ .program = .of(1), .reads = &.{.of(0)}, .only = &.{}, .implied = true },
+    };
+    try std.testing.expectEqual(@as(?C.ProgramId, .of(1)), seg.passes(plan_every));
+
+    // 4. (a = 1 AND b = 15) OR (a = 300 AND b = 99) -> both branches .none -> .none.
+    const br_ab1 = [_]C.Cut{
+        .{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{1} } }, .keep_null = false } },
+        .{ .column = .{ .id = .of(1), .set = .{ .keys = .{ .int = &.{15} } }, .keep_null = false } },
+    };
+    const br_ab2 = [_]C.Cut{
+        .{ .column = .{ .id = .of(0), .set = .{ .keys = .{ .int = &.{300} } }, .keep_null = false } },
+        .{ .column = .{ .id = .of(1), .set = .{ .keys = .{ .int = &.{99} } }, .keep_null = false } },
+    };
+    try std.testing.expectEqual(.none, seg.judge(&.{.{ .any = &.{ &br_ab1, &br_ab2 } }}));
+
+    // 5. Missing stats on one branch -> .some (never drops).
+    var rg_miss: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 10 };
+    try rg_miss.columns.append(a, try mkCol.mk(a, "a", .INT64, try mkCol.le(a, @as(i64, 200)), try mkCol.le(a, @as(i64, 500)), 0));
+    try rg_miss.columns.append(a, try mkCol.mk(a, "b", .INT64, null, null, null));
+    try rg_miss.columns.append(a, try mkCol.mk(a, "f", .DOUBLE, try mkCol.le(a, @as(f64, 1.0)), try mkCol.le(a, @as(f64, 5.0)), 0));
+    const seg_miss: cuts.Segment = .{ .n = 0, .rows = 10, .footer = .{ .meta = &meta, .rg = &rg_miss } };
+    const br_b99 = [_]C.Cut{.{ .column = .{ .id = .of(1), .set = .{ .keys = .{ .int = &.{99} } }, .keep_null = false } }};
+    try std.testing.expectEqual(.some, seg_miss.judge(&.{.{ .any = &.{ &br_lt, &br_b99 } }}));
+
+    // 6. Empty .any is .none; empty branch is .every.
+    try std.testing.expectEqual(.none, seg.judge(&.{.{ .any = &.{} }}));
+    try std.testing.expectEqual(.every, seg.judge(&.{.{ .any = &.{&.{}} }}));
+
+    // 7. Float NaN: f < 0.0 OR f > 10.0 on [1.0, 5.0] without NaN vs with NaN in min/max.
+    const br_flt = [_]C.Cut{.{ .column = .{ .id = .of(2), .set = .{ .range = .{ .double = .{ .upper = 0.0, .upper_inclusive = false } } }, .keep_null = false } }};
+    const br_fgt = [_]C.Cut{.{ .column = .{ .id = .of(2), .set = .{ .range = .{ .double = .{ .lower = 10.0, .lower_inclusive = false } } }, .keep_null = false } }};
+    // Because float stats without NaN-free guarantee can still contain NaN (NaN > 10.0), prune.zig keeps .some.
+    try std.testing.expectEqual(.some, seg.judge(&.{.{ .any = &.{ &br_flt, &br_fgt } }}));
+    // When max is NaN, must NEVER prune (.some).
+    var rg_nan: schema.RowGroup = .{ .columns = .empty, .total_byte_size = 0, .num_rows = 10 };
+    try rg_nan.columns.append(a, try mkCol.mk(a, "a", .INT64, try mkCol.le(a, @as(i64, 200)), try mkCol.le(a, @as(i64, 500)), 0));
+    try rg_nan.columns.append(a, try mkCol.mk(a, "b", .INT64, try mkCol.le(a, @as(i64, 10)), try mkCol.le(a, @as(i64, 20)), 0));
+    try rg_nan.columns.append(a, try mkCol.mk(a, "f", .DOUBLE, try mkCol.le(a, @as(f64, 1.0)), try mkCol.le(a, std.math.nan(f64)), 0));
+    const seg_nan: cuts.Segment = .{ .n = 0, .rows = 10, .footer = .{ .meta = &meta, .rg = &rg_nan } };
+    try std.testing.expectEqual(.some, seg_nan.judge(&.{.{ .any = &.{ &br_flt, &br_fgt } }}));
+}

@@ -473,7 +473,7 @@ const RunningAttempt = struct {
                     .keep_null = false,
                 } };
             },
-            .column, .positions => {},
+            .column, .positions, .any => {},
         };
         const source = a.query.plan.bound.sources[plan.source.index()];
         var lent_ = try a.lent(spec, plan, workers, before);

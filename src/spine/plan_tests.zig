@@ -300,7 +300,7 @@ test "plan: a cut says less than the filter where it must, and then the filter s
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] t (a, b, d), a one of 2 values, b is null, b is not null
+        \\    from [0] t (a, b, d), a one of 2 values, b is null, b is not null, any of 2 branches
         \\    [1] where b != 'x' AND (a = 1 OR a = 2 OR a = 1) AND b IS NULL AND (a = 1 OR d = 2.0) select a
         \\    [2] select a
         \\    =>    [3] in input order
@@ -4107,7 +4107,7 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\    from [0] dim (k, name, rate)
         \\    =>    [1] table of k with name, rate
         \\  phase 1
-        \\    from [2] far (a, b), a only as found in [1]
+        \\    from [2] far (a, b), a only as found in [1], any of 2 branches
         \\    [3] inner join with [1] on a
         \\    [4] where b = 'x' AND rate > 1.0 OR b = 'y' AND rate > 2.0
         \\    [5] select a, name
@@ -4121,7 +4121,7 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] t (a, b, d), a = 1
+        \\    from [0] t (a, b, d), a = 1, any of 3 branches; the filter asks no more than this
         \\    [1] where a = 1 AND (b = 'x' OR b = 'y' OR d > 2.0) select a
         \\    [2] select a
         \\    =>    [3] in input order
@@ -4134,7 +4134,7 @@ test "plan: a condition in every branch of an OR stands before it, as a key or f
         \\2: 1 -> select a
         \\attempt 0: 1 worker, no memory limit
         \\  phase 0
-        \\    from [0] t (a, b), a = 1
+        \\    from [0] t (a, b), a = 1, any of 2 branches; the filter asks no more than this
         \\    [1] where a = 1 AND (a = 1 AND b = 'x' OR a = 1) select a
         \\    [2] select a
         \\    =>    [3] in input order
@@ -5482,5 +5482,93 @@ test "plan: predicate pushdown moves infallible key filters below GROUP BY, DIST
         const bound = try bind.bind(aa, &programs, .{ .describe = Tbl.desc }, "SELECT k, sum(v) AS sv FROM t GROUP BY k HAVING k = 7 AND sum(v) > 10", .{});
         try t.expectEqual(@as(usize, 1), Tbl.hasFilterOverSource(bound));
         try t.expect(Tbl.hasFilterAbove(bound, .group));
+    }
+}
+
+test "plan: OR cuts build Cut.any, keep single-column KeySet where possible, guard canFail, and cap leaves" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+
+    const readCuts = struct {
+        const schema: c.Schema = &.{
+            .{ .name = "a", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "b", .meaning = c.Meaning.int64, .nullable = true },
+            .{ .name = "tag", .meaning = .text, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            return .{ .name = name, .versions = &.{"1"}, .replayable = true, .schema = schema };
+        }
+        fn of(alloc: std.mem.Allocator, p: *lp.arena_t, sql: []const u8) !c.ReadPlan {
+            var programs: Programs = .{ .arena = alloc, .parse = p };
+            const bound = try bind.bind(alloc, &programs, .{ .describe = desc }, sql, .{});
+            const plan = try choose.choose(alloc, &bound, &programs, .{});
+            const att = plan.attempts[0];
+            for (att.steps) |st| {
+                if (st.op == .read) return st.op.read;
+            }
+            return error.NoReadStep;
+        }
+    };
+
+    // 1. Two ranges on one column and NOT BETWEEN install Cut.any with 2 branches.
+    inline for ([_][]const u8{
+        "SELECT a FROM t WHERE a < 100 OR a > 1000",
+        "SELECT a FROM t WHERE a NOT BETWEEN 100 AND 1000",
+        "SELECT a FROM t WHERE (a = 1 AND b = 2) OR (a = 3 AND b = 4)",
+    }) |sql| {
+        const rp = try readCuts.of(aa, parse, sql);
+        try t.expectEqual(@as(usize, 1), rp.cuts.len);
+        try t.expect(rp.cuts[0] == .any);
+        try t.expectEqual(@as(usize, 2), rp.cuts[0].any.len);
+        try t.expect(rp.filter != null and rp.filter.?.implied);
+    }
+
+    // 2. Single-column `a < 100 OR a IS NULL` and `a = 1 OR a = 2 OR a IS NULL` collapse to a single `.column` cut.
+    {
+        const rp1 = try readCuts.of(aa, parse, "SELECT a FROM t WHERE a < 100 OR a IS NULL");
+        try t.expectEqual(@as(usize, 1), rp1.cuts.len);
+        try t.expect(rp1.cuts[0] == .column);
+        try t.expect(rp1.cuts[0].column.keep_null);
+        try t.expect(rp1.cuts[0].column.set == .range);
+
+        const rp2 = try readCuts.of(aa, parse, "SELECT a FROM t WHERE a = 1 OR a = 2 OR a IS NULL");
+        try t.expectEqual(@as(usize, 1), rp2.cuts.len);
+        try t.expect(rp2.cuts[0] == .column);
+        try t.expect(rp2.cuts[0].column.keep_null);
+        try t.expect(rp2.cuts[0].column.set == .keys);
+    }
+
+    // 3. Fallible filter (canFail) must NOT install Cut.any or newly collapsed OR IS NULL cuts.
+    inline for ([_][]const u8{
+        "SELECT a FROM t WHERE (1 // b > 0 AND a = 1) OR b = 2",
+        "SELECT a FROM t WHERE 1 // b > 0 AND (a = 1 OR b = 2)",
+        "SELECT a FROM t WHERE 1 // b > 0 AND (a = 1 OR a IS NULL)",
+        "SELECT a FROM t WHERE 1 // b > 0 AND (a < 0 OR a IS NULL)",
+    }) |sql| {
+        const rp = try readCuts.of(aa, parse, sql);
+        try t.expectEqual(@as(usize, 0), rp.cuts.len);
+        try t.expect(rp.filter == null or !rp.filter.?.implied);
+    }
+
+    // 4. Unconstrained opaque branch drops the entire Cut.any.
+    {
+        const rp = try readCuts.of(aa, parse, "SELECT a FROM t WHERE a = 1 OR upper(tag) = 'X'");
+        try t.expectEqual(@as(usize, 0), rp.cuts.len);
+        try t.expect(rp.filter == null or !rp.filter.?.implied);
+    }
+
+    // 5. Over leaf cap (> 64 leaves) drops the entire Cut.any and clears implied.
+    {
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(aa, "SELECT a FROM t WHERE (a = 0 AND b = 0)");
+        for (1..40) |i| {
+            try buf.appendSlice(aa, try std.fmt.allocPrint(aa, " OR (a = {d} AND b = {d})", .{ i, i }));
+        }
+        const rp = try readCuts.of(aa, parse, buf.items);
+        try t.expectEqual(@as(usize, 0), rp.cuts.len);
+        try t.expect(rp.filter == null or !rp.filter.?.implied);
     }
 }

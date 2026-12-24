@@ -206,6 +206,7 @@ fn trusted(a: std.mem.Allocator, attempt: c.Attempt) ![]const u8 {
                 try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} in the keys of a table\n", .{ from, one.at.column.index() }));
             },
             .positions => {},
+            .any => |sides| try lines.append(a, try std.fmt.allocPrint(a, "{d} in one of {any}\n", .{ from, sides })),
             .scalar_cmp => |one| try lines.append(a, try std.fmt.allocPrint(a, "{d}.{d} {t} a value\n", .{ from, one.column.index(), one.op })),
         };
         if (plan.filter) |filter| if (filter.implied) try lines.append(a, try std.fmt.allocPrint(a, "{d} is cut as its filter asks\n", .{from}));

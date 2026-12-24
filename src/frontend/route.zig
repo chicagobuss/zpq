@@ -22,7 +22,7 @@ pub const Engine = enum {
 };
 
 /// The engine for whoever doesn't ask for one.
-pub const default: Engine = .today;
+pub const default: Engine = .spine;
 
 /// What can be asked for beside the query itself that the new engine can't do yet, or not in full. What it can't do of
 /// a query's own meaning it refuses by name where it finds that out.

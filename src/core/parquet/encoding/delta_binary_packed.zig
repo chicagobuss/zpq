@@ -309,11 +309,15 @@ pub fn Decoder(comptime T: type) type {
         fn readNextBlock(self: *Self) Error!void {
             self.block_min_delta = try self.readZigzagT();
             if (self.pos + self.num_mini_blocks > self.bytes.len) return error.UnexpectedEndOfStream;
+            // The last block may need fewer miniblocks than it has. The others have no data, and their widths may be
+            // anything.
+            const left = self.total_value_count - self.values_emitted;
             var i: u32 = 0;
             while (i < self.num_mini_blocks) : (i += 1) {
                 const bw = self.bytes[self.pos];
-                if (bw > max_bw) return error.InvalidHeader;
-                self.mini_block_bit_widths[i] = bw;
+                const needed = @as(u64, i) * self.mini_block_size < left;
+                if (needed and bw > max_bw) return error.InvalidHeader;
+                self.mini_block_bit_widths[i] = if (needed) bw else 0;
                 self.pos += 1;
             }
             self.block_data_start = self.pos;
@@ -972,4 +976,28 @@ test "a malformed i64 miniblock width is rejected before its dispatcher" {
     var decoder = try Decoder(i64).init(&bytes);
     var out: [33]i64 = undefined;
     try std.testing.expectError(error.InvalidHeader, decoder.decode(&out));
+}
+
+test "widths of miniblocks that hold no value may be anything" {
+    var out: [40]i32 = undefined;
+    var want: [40]i32 = undefined;
+    for (&want, 0..) |*v, i| v.* = @intCast(i * i);
+    // Of 33 values one is in the header and 32 fill the first miniblock. The next one takes a second.
+    for ([_]usize{ 2, 33, 34 }, [_]usize{ 1, 1, 2 }) |n, needed| {
+        const enc = try encode(i32, testing.allocator, want[0..n], 128, 4);
+        defer testing.allocator.free(enc);
+        const widths = enc[6..10]; // after 128 (two bytes), 4, the count, the first value and the smallest delta
+        for (widths[needed..]) |w| try testing.expectEqual(0, w);
+        @memset(widths[needed..], 0xff);
+        // What comes behind the stream is still found.
+        const more = try std.mem.concat(testing.allocator, u8, &.{ enc, "next" });
+        defer testing.allocator.free(more);
+        var d = try Decoder(i32).init(more);
+        try testing.expectEqual(n, try d.decode(out[0..n]));
+        try testing.expectEqualSlices(i32, want[0..n], out[0..n]);
+        try testing.expectEqualStrings("next", more[d.pos..]);
+        widths[needed - 1] = 0xff;
+        var bad = try Decoder(i32).init(enc);
+        try testing.expectError(error.InvalidHeader, bad.decode(out[0..n]));
+    }
 }

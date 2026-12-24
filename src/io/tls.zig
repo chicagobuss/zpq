@@ -1046,7 +1046,8 @@ fn writeAllBy(fd: socket_t, buf: []const u8, idle_ms: u32, stage: ?u64, send_rat
                 expireBlockedTestWait(clock_ms.?, deadline);
                 continue;
             }
-            const r = sendNoSignal(fd, buf[off..]);
+            // One blocking send of everything would return only at its end if the peer reads fast, and the clock with it.
+            const r = sendNoSignal(fd, buf[off..][0..@min(buf.len - off, 4096)]);
             switch (posix.errno(r)) {
                 .SUCCESS => {},
                 .INTR => continue,

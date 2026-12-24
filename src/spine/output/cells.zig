@@ -34,8 +34,21 @@ pub fn write(
         inline else => |values, lane| one(Style, w, field.meaning, @unionInit(c.Plain, @tagName(lane), values), row),
     };
     written catch |err| {
-        if (err == error.InvalidUtf8 or err == error.InvalidBinaryValue) Diag.setColumn(diag, field.name);
+        switch (@as(anyerror, err)) {
+            error.InvalidUtf8, error.InvalidBinaryValue => Diag.setColumn(diag, field.name),
+            error.InvalidTimeValue => Diag.set(diag, field.name, .{ .invalid_time = .{ .value = integerAt(column, row) } }),
+            else => {},
+        }
         return err;
+    };
+}
+
+/// What a date or time is stored as.
+fn integerAt(column: c.Column, row: usize) i64 {
+    return switch (column.data) {
+        .int => |values| values[row],
+        .dictionary => |d| if (d.values == .int) d.values.int[d.codes[row]] else 0,
+        else => 0,
     };
 }
 

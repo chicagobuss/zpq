@@ -204,6 +204,23 @@ test "csv: empty writes header, empty string quotes, invalid UTF-8 sets diag, fr
     try std.testing.expectEqualStrings("s", diag.column.get());
 }
 
+test "csv: a TIME outside the day is refused with its column and its value" {
+    const schema = [_]C.Field{.{ .name = "at", .meaning = .{ .time = .{ .unit = .millis, .utc = false } } }};
+    const times = [_]i64{ 0, -1, 86_400_001 };
+    const codes = [_]u32{ 2, 1 };
+    for ([_]C.Column{
+        .{ .data = .{ .int = times[1..] } },
+        .{ .data = .{ .dictionary = .{ .codes = &codes, .values = .{ .int = &times } } } },
+    }, [_]i128{ -1, 86_400_001 }) |column, value| {
+        var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer aw.deinit();
+        var diag: Diag = .{};
+        try std.testing.expectError(error.InvalidTimeValue, cells.write(Style, &aw.writer, schema[0], column, 0, &diag));
+        try std.testing.expectEqualStrings("at", diag.column.get());
+        try std.testing.expectEqual(value, diag.detail.invalid_time.value);
+    }
+}
+
 test "csv: DATE, TIME, TIMESTAMP, INT96, BINARY, BSON, UUID, and INTERVAL formatting" {
     const schema = [_]C.Field{
         .{ .name = "d", .meaning = .date },

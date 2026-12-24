@@ -425,14 +425,14 @@ pub fn reached(path: shapes.Path) Reached {
         .window_gone_back => .{ .by = .{
             .sql = "SELECT sum(n) AS n, sum(s) AS s, sum(m) AS m FROM (SELECT count(*) OVER " ++ a_month ++ " AS n, " ++
                 "sum(v) OVER " ++ a_month ++ " AS s, min(v) OVER " ++ a_month ++ " AS m FROM (SELECT v, " ++
-                "CASE WHEN v % 2 = 0 " ++
-                "THEN CAST(DATE '2024-01-01' + CAST(k % 100 AS INTEGER) AS TIMESTAMP) + INTERVAL 5 HOUR " ++
-                "ELSE CAST(DATE '2024-01-01' + CAST(k % 100 AS INTEGER) AS TIMESTAMP) END AS due FROM " ++ F ++
-                "duckdb_v1_dictionary.parquet'))",
+                "CASE v WHEN 0 THEN TIMESTAMP '2024-02-29 00:00:00' WHEN 1 THEN TIMESTAMP '2024-02-29 04:00:00' " ++
+                "WHEN 2 THEN TIMESTAMP '2024-03-29 05:00:00' WHEN 3 THEN TIMESTAMP '2024-03-30 00:00:00' " ++
+                "WHEN 4 THEN TIMESTAMP '2024-03-30 05:00:00' WHEN 5 THEN TIMESTAMP '2024-03-31 00:00:00' " ++
+                "ELSE TIMESTAMP '2024-03-31 05:00:00' END AS due FROM " ++ F ++ "duckdb_v1_dictionary.parquet'))",
             .answer =
-            \\{"n":10414415000,"s":31285970000,"m":800}
+            \\{"n":17955105000,"s":43223280000,"m":171400}
             ,
-            .rows = 1000,
+            .rows = 50_000,
             .workers = 8,
         } },
         .join_by_number, .join_passes_on => .{ .by = .{

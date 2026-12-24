@@ -356,17 +356,15 @@ def join_refusal(types, specs):
     return None
 
 
-def limit_hits_inexact(specs):
-    """ORDER BY k LIMIT 4 reads the first four rows. A later inexact integer stays unread."""
-    seen = 0
+def limit_reads_inexact(specs):
+    """ORDER BY k LIMIT 4 reads the files up to the fourth row, each of them whole: they have one row group."""
+    rows = 0
     for spec in specs:
-        vals = values_of(spec) + ([None] if spec.get("nullable") else [])
-        for v in vals:
-            if seen >= 4:
-                return False
-            seen += 1
-            if spec["type"] in ("i64", "u64") and isinstance(v, int) and not isinstance(v, bool) and int(float(v)) != v:
-                return True
+        if spec["type"] in ("i64", "u64") and any(int(float(v)) != v for v in values_of(spec) if v is not None):
+            return True
+        rows += len(values_of(spec)) + bool(spec.get("nullable"))
+        if rows >= 4:
+            return False
     return False
 
 
@@ -395,7 +393,7 @@ def case_for(ident, glob, sql, outputs_h, order, typ, name, types, specs):
         kind = join_refusal(types, specs)
     elif reads_values(name) and typ == "refuses":
         kind = error_name(types, specs)
-        if kind == "double" and name in ("order", "sub_order") and not limit_hits_inexact(specs):
+        if kind == "double" and name in ("order", "sub_order") and not limit_reads_inexact(specs):
             kind, typ = None, "DOUBLE"
     if kind:
         body = {"id": ident, "input": glob, "timeout_s": 60,

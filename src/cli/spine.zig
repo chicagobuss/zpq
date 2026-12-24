@@ -395,9 +395,7 @@ fn parquetTo(
     profiler: ?*zpq.profile.Profiler,
 ) !Ran {
     var dst = to;
-    var target = dst.target();
-    target.bloom_alloc = gpa;
-    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target);
+    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
     file.options = how;
     file.timed = timed or (zpq.profile.enabled and profiler != null);
     file.profiler = profiler;

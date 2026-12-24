@@ -173,9 +173,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         .seekable = true,
         .share = try spine.output_file.sharesBlocks(setting.env, inputs.items, fd),
     };
-    var place = target.target();
-    place.bloom_alloc = setting.gpa;
-    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), place);
+    var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), target.target());
     file.options = .{
         .codec = to.codec,
         .zstd = .{ .lambda = to.compress_priority.lambda() },

@@ -86,8 +86,7 @@ probability 0.01, built from its dictionary entries rather than by hashing every
 non-dictionary pages gets no automatic filter. Whole-group copies preserve source filters. Page merging unions
 complete compatible source filters, dropping incomplete or incompatible coverage. Neither copies nor codec changes
 create a filter unless `--bloom-filter` asks for one; only explicit requests rebuild an incompatible filter.
-Automatic filters are initially sized from the dictionary entry count; their retained bytes, like explicitly requested
-filters, are outside `--max-memory`.
+Automatic filters are initially sized from the dictionary entry count.
 
 `--no-bloom-filters` (JSON: `"bloom_filters_enabled": false`) disables automatic creation. Explicit
 `--bloom-filter COL[:FPP]` specifications still apply, including to columns without dictionary encoding. The opt out
@@ -101,17 +100,18 @@ With a power-of-two block count, halving by OR-ing adjacent block pairs gives ex
 have filled at half the size, so the result is the size their distinct count calls for. Sizes are powers of two from 32
 bytes to 128 MiB, which every reader accepts.
 
-Filters are written after the last row group, one column's after another, with `bloom_filter_offset` and
-`bloom_filter_length` both set. Other writers go row group by row group, so an equality on one column finds its
-filters scattered among the others'; in a zpq-written file they are contiguous and a reader fetches them in one ranged
-read (split for parallelism). Readers locate each filter through its own offset, so the order is invisible to them.
+Filters are written together, one column's after another, with `bloom_filter_offset` and `bloom_filter_length` both
+set. Other writers go row group by row group, so an equality on one column finds its filters scattered among the
+others'; in a zpq-written file they are contiguous and a reader fetches them in one ranged read (split for
+parallelism). Up to 8 MiB of filters wait for each other and are written after the last row group. A file with more of
+them has several such places: whenever 8 MiB would be exceeded, the filters so far are written between two row groups,
+and an equality takes one read for each place. With `--max-memory` below 1 GiB, it is a 128th of the limit instead of
+8 MiB. Readers locate each filter through its own offset, so neither the order nor the place matters to them.
 Memory, per requested column at 0.01: while a chunk is encoded its filter is first sized as if every present value
 were distinct, about 1.2 bytes per present value rounded up to a power of two (so up to 2.4, and at most 128 MiB), and
-folded once the chunk is filled. The folded filter is held until the file closes: 1.2 to 2.4 bytes per distinct value
-per chunk, so a write with a filter on a unique key holds up to 2.4 bytes per row of that column until it closes. This
-is outside `--max-memory`. A copied chunk's filter is copied out of the input when its row group is written (a
-windowed S3 input releases the row group before the footer) and held until the file closes, also outside
-`--max-memory`: its stored size, whatever probability it was written at.
+folded once the chunk is filled. The folded filter takes 1.2 to 2.4 bytes per distinct value of the chunk. A copied
+chunk's filter keeps its stored size, whatever probability it was written at. Everything here counts against
+`--max-memory`, the filters that wait to be written too.
 
 A byte copy keeps each copied chunk's filter, whatever probability it was written at; a requested column whose source
 chunk has none is decoded to build one. A re-encoded row group gets automatic dictionary filters and any explicitly requested filters. Dropped columns

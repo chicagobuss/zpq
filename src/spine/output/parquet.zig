@@ -8,7 +8,8 @@
 //!   group ends, from the rows alone. It is encoded and written as soon as it's full.
 //! - A raw row group goes straight to `Target` without a copy of its compressed bytes. Rows collected
 //!   before it are written first, as a row group of their own.
-//! - The page indexes of all encoded chunks follow the row groups.
+//! - The page indexes of all encoded chunks follow the row groups, and then the Bloom filters. If there are many of
+//!   those, some are written between row groups (`parquet_filters.zig`).
 //! - Seekable targets (`Target.reset != null`, e.g. a temp file) are `.staged`: `abort` frees buffers
 //!   and the next `begin` performs a checked truncate+rewind to byte 0 before any write. Non-seekable
 //!   targets (`Target.reset == null`, e.g. stdout) are `.irreversible`: `PAR1` is delayed until the first
@@ -18,6 +19,7 @@ const C = @import("../contract.zig");
 const typed = @import("parquet_rows.zig");
 const keeper = @import("parquet_keeper.zig");
 const copied = @import("parquet_copied.zig");
+const Filters = @import("parquet_filters.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
@@ -67,8 +69,6 @@ pub const Target = struct {
     /// Optional descriptor duplication/close hooks for pinning borrowed fds of retained frames.
     dup_fd: ?*const fn (*anyopaque, std.posix.fd_t) ?std.posix.fd_t = null,
     close_fd: ?*const fn (*anyopaque, std.posix.fd_t) void = null,
-    /// Optional uncounted allocator for retained Bloom filter bytes (held outside `--max-memory` until close).
-    bloom_alloc: ?Allocator = null,
 };
 
 /// Written Bloom filter counts and byte totals for `--summary=json` reporting.
@@ -173,9 +173,8 @@ pub const ParquetSink = struct {
 
     /// Attempt-scoped allocations (all backed by `self.alloc()`, freed on BOTH `commit` and `abort`).
     footer_arena: ?std.heap.ArenaAllocator = null,
-    /// Retained Bloom filter bytes (backed by `ext_target.bloom_alloc` / `fallback_alloc` outside `--max-memory`,
-    /// freed on BOTH `commit` and `abort`).
-    bloom_arena: ?std.heap.ArenaAllocator = null,
+    /// Bloom filters that are still to be written.
+    filters: Filters = .{},
     out_elems: ?[]schema.SchemaElement = null,
     /// Settled along with them.
     leaves: []const Layout.Leaf = &.{},
@@ -279,17 +278,6 @@ pub const ParquetSink = struct {
         return self.footer_arena.?.allocator();
     }
 
-    fn bloomAllocator(self: *ParquetSink) Allocator {
-        if (self.bloom_arena == null) {
-            const backing: Allocator = if (self.ext_target) |t|
-                t.bloom_alloc orelse self.alloc()
-            else
-                self.fallback_alloc orelse self.alloc();
-            self.bloom_arena = std.heap.ArenaAllocator.init(backing);
-        }
-        return self.bloom_arena.?.allocator();
-    }
-
     inline fn clocksOn(self: *const ParquetSink) bool {
         return self.timed or (profile.enabled and self.profiler != null);
     }
@@ -369,13 +357,12 @@ pub const ParquetSink = struct {
             if (self.room) |*room| room.release();
             self.room = null;
 
+            self.filters.deinit(a);
             self.row_groups.deinit(a);
             self.row_groups = .empty;
         }
         if (self.footer_arena) |*fa| fa.deinit();
         self.footer_arena = null;
-        if (self.bloom_arena) |*ba| ba.deinit();
-        self.bloom_arena = null;
         self.out_elems = null;
         self.writer = .nobody;
         self.lease = null;
@@ -528,7 +515,6 @@ pub const ParquetSink = struct {
                 self.options.cuts,
                 if (self.layout) |l| l.coalesce else true,
                 self.options.bloom_fpp,
-                self.bloomAllocator(),
                 fds,
                 &self.byte_copy,
                 &self.chunks_recompressed,
@@ -637,7 +623,6 @@ pub const ParquetSink = struct {
         // 2. Ensure header and write every chunk in file order.
         try self.ensureHeader();
         var out: SinkOut = .{ .sink = self };
-        const ba = self.bloomAllocator();
         for (chunks, self.leaves) |ch, leaf| switch (ch) {
             .copied => |c| {
                 const own = try c.write(fa, &out);
@@ -667,7 +652,7 @@ pub const ParquetSink = struct {
                 var own = cloned.columns.items[0];
                 try page_index.attach(fa, &own, enc.pages, &out_elems[leaf.element]);
                 if (enc.bloom.len > 0) {
-                    own.bloom_out = try ba.dupe(u8, enc.bloom);
+                    own.bloom_out = enc.bloom;
                     self.bloom_stats.written += 1;
                     self.bloom_stats.bytes += own.bloom_out.len;
                     self.bloom_stats.built += 1;
@@ -683,6 +668,7 @@ pub const ParquetSink = struct {
             .total_byte_size = fastpath.uncompressedBytes(cols.items),
             .num_rows = @intCast(n),
         });
+        try self.filters.add(a, self.options.cuts, &out, self.row_groups.items);
         self.total_rows += @intCast(n);
     }
 
@@ -720,7 +706,7 @@ pub const ParquetSink = struct {
         try self.ensureHeader();
         var out: SinkOut = .{ .sink = self };
         try page_index.placeCarried(&out, self.row_groups.items);
-        try fastpath.placeFilters(&out, self.row_groups.items);
+        try self.filters.write(self.alloc(), &out, self.row_groups.items);
 
         const out_elems = try self.resolvedSchema();
         if (self.writer == .zpq) for (self.row_groups.items) |*group| {
@@ -2620,7 +2606,7 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
     }
 }
 
-test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refusals" {
+test "parquet output: BloomStats, held filters are charged, and resolveBlooms refusals" {
     const t = std.testing;
     const a = t.allocator;
     const ledger = @import("../../core/ledger.zig");
@@ -2666,7 +2652,7 @@ test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refus
         }
     }
 
-    // 2. Retained Bloom filter bytes live on Target.bloom_alloc outside SharedBudget and reset across abort -> begin.
+    // 2. Bloom filters that are held count against the budget, and are let go of across abort -> begin.
     {
         const out_schema = [_]C.Field{
             .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = false },
@@ -2703,44 +2689,40 @@ test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refus
         defer out_buf.bytes.deinit(a);
         var budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
         var charged: ledger.Charged = .{ .child = a, .budget = &budget };
-        var bloom_budget: ledger.SharedBudget = .{ .limit = 4 * 1024 * 1024 };
-        var bloom_charged: ledger.Charged = .{ .child = a, .budget = &bloom_budget };
 
         var ps = ParquetSink.initTarget(&out_schema, null, .{
             .ctx = &out_buf,
             .write = SinkBuf.write,
             .reset = SinkBuf.reset,
-            .bloom_alloc = bloom_charged.allocator(),
         });
         defer ps.deinit();
         ps.options.cuts.rows = 128;
         ps.options.dictionary_bloom = true;
         const s = ps.sink();
 
-        // Attempt 0: write 2 RGs (256 rows) so bloom_arena holds filters, then abort.
+        // Attempt 0: write 2 RGs (256 rows) so filters are held, then abort.
         try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
         try s.write(s.ctx, .{ .tile = tile });
         try t.expect(ps.bloom_stats.written > 0);
         try t.expectEqual(ps.bloom_stats.written, ps.bloom_stats.built);
         try t.expectEqual(@as(usize, 0), ps.bloom_stats.carried);
-        try t.expect(bloom_budget.used.load(.monotonic) >= ps.bloom_stats.bytes);
+        try t.expectEqual(ps.bloom_stats.bytes, ps.filters.held);
+        try t.expect(budget.used.load(.monotonic) >= ps.filters.held);
         s.abort(s.ctx);
         try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-        try t.expectEqual(@as(usize, 0), bloom_budget.used.load(.monotonic));
         try t.expectEqual(@as(usize, 0), ps.bloom_stats.written);
 
-        // Attempt 1: commit with dictionary_bloom = true -> filters written and both budgets freed.
+        // Attempt 1: commit with dictionary_bloom = true -> filters written and the budget freed.
         try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
         try s.write(s.ctx, .{ .tile = tile });
         try s.commit(s.ctx);
         try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-        try t.expectEqual(@as(usize, 0), bloom_budget.used.load(.monotonic));
         try t.expectEqual(@as(usize, 4), ps.bloom_stats.written);
         try t.expectEqual(@as(usize, 4), ps.bloom_stats.built);
         try t.expectEqual(@as(usize, 0), ps.bloom_stats.carried);
         try t.expect(ps.bloom_stats.bytes > 0);
 
-        // Copy those 2 RGs with carried Bloom filters: bloom_stats.carried tracks them on bloom_alloc.
+        // Copy those 2 RGs with carried Bloom filters: bloom_stats.carried tracks them.
         const built_bytes = try a.dupe(u8, out_buf.bytes.items);
         defer a.free(built_bytes);
         var src_meta = try metadata.open(a, built_bytes);
@@ -2754,7 +2736,6 @@ test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refus
             .ctx = &out_buf,
             .write = SinkBuf.write,
             .reset = SinkBuf.reset,
-            .bloom_alloc = bloom_charged.allocator(),
         });
         defer ps_copy.deinit();
         ps_copy.options.cuts.rows = 128;
@@ -2769,9 +2750,45 @@ test "parquet output: BloomStats, uncounted bloom_alloc, and resolveBlooms refus
         }
         try sc.commit(sc.ctx);
         try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-        try t.expectEqual(@as(usize, 0), bloom_budget.used.load(.monotonic));
         try t.expectEqual(@as(usize, 4), ps_copy.bloom_stats.written);
         try t.expectEqual(@as(usize, 4), ps_copy.bloom_stats.carried);
         try t.expectEqual(@as(usize, 0), ps_copy.bloom_stats.built);
+
+        // Six row groups whose filters come to more than their share: those of the first ones lie before the later row
+        // groups, column by column, and each is the one that the file has when there is room for all.
+        var files: [2][]u8 = undefined;
+        var made: usize = 0;
+        defer for (files[0..made]) |one| a.free(one);
+        for ([_]u64{ 64 << 20, 2400 }) |bytes| {
+            out_buf.bytes.clearRetainingCapacity();
+            var one = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &out_buf, .write = SinkBuf.write, .reset = SinkBuf.reset });
+            defer one.deinit();
+            one.options.cuts = .{ .rows = 128, .bytes = bytes };
+            one.options.dictionary_bloom = true;
+            const so = one.sink();
+            try so.begin.?(so.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+            for (0..3) |_| {
+                try so.write(so.ctx, .{ .tile = tile });
+                try t.expect(one.filters.held <= Filters.most(one.options.cuts));
+            }
+            try so.commit(so.ctx);
+            try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+            files[made] = try a.dupe(u8, out_buf.bytes.items);
+            made += 1;
+        }
+        var arena_state = std.heap.ArenaAllocator.init(a);
+        defer arena_state.deinit();
+        const roomy, const tight = .{ try metadata.open(arena_state.allocator(), files[0]), try metadata.open(arena_state.allocator(), files[1]) };
+        try t.expectEqual(@as(usize, 6), tight.row_groups.items.len);
+        var early: usize = 0;
+        for (roomy.row_groups.items, tight.row_groups.items) |*wide, *own| for (wide.columns.items, own.columns.items) |*w, *o| {
+            const filter = fastpath.carriedFilter(files[1], o);
+            try t.expect(filter.len > 0);
+            try t.expectEqualSlices(u8, fastpath.carriedFilter(files[0], w), filter);
+            const last = tight.row_groups.items[5].columns.items[0].meta_data.?;
+            if (o.meta_data.?.bloom_filter_offset.? < last.dictionary_page_offset.?) early += 1;
+            try t.expect(w.meta_data.?.bloom_filter_offset.? > roomy.row_groups.items[5].columns.items[1].meta_data.?.data_page_offset);
+        };
+        try t.expect(early > 0 and early < 12);
     }
 }

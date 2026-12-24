@@ -140,8 +140,8 @@ pub const Chunk = struct {
     policy: writer_statistics.Policy = .trust,
     /// Explicit `--bloom-filter` FPP for this output leaf (null when not explicitly requested).
     bloom_fpp: ?f64 = null,
-    /// Uncounted allocator for retained Bloom filter bytes (held outside `--max-memory`).
-    bloom_alloc: Allocator,
+    /// What it takes until its row group is written.
+    emit: Allocator,
     /// Scratch allocator for decoding a copied chunk when building an explicit Bloom filter.
     scratch_alloc: Allocator,
     /// True if `bloom_out` was built newly (not carried verbatim from the source).
@@ -253,13 +253,11 @@ pub const Chunk = struct {
         }
         dst.offset_index_out = &.{};
         if (validCarriedBloom(src.bloom)) |b| {
-            dst.bloom_out = try c.bloom_alloc.dupe(u8, b);
+            dst.bloom_out = b;
             c.bloom_built = false;
         } else if (c.bloom_fpp) |fpp| {
-            dst.bloom_out = if (bloom_ready) |b|
-                try c.bloom_alloc.dupe(u8, b)
-            else
-                (try buildCopiedChunkBloom(c.bloom_alloc, c.scratch_alloc, src, meta, fpp)) orelse &.{};
+            dst.bloom_out = bloom_ready orelse
+                try buildCopiedChunkBloom(c.emit, c.scratch_alloc, src, meta, fpp) orelse &.{};
             c.bloom_built = dst.bloom_out.len > 0;
         } else {
             dst.bloom_out = &.{};
@@ -412,7 +410,7 @@ pub const Chunk = struct {
                         else
                             &.{};
                         dst_col.bloom_out = if (src_col.bloom_out.len > 0)
-                            try c.bloom_alloc.dupe(u8, src_col.bloom_out)
+                            try c.emit.dupe(u8, src_col.bloom_out)
                         else
                             &.{};
                     }
@@ -726,7 +724,6 @@ pub const Group = struct {
     cuts: typed.Cuts,
     coalesce: bool,
     bloom_fpp: []const ?f64,
-    bloom_alloc: Allocator,
     fds: *FdCache,
     stats: *ByteCopyStats,
     chunks_recompressed: *usize,
@@ -764,7 +761,6 @@ pub const Group = struct {
         cuts: typed.Cuts,
         coalesce: bool,
         bloom_fpp: []const ?f64,
-        bloom_alloc: Allocator,
         fds: *FdCache,
         stats: *ByteCopyStats,
         chunks_recompressed: *usize,
@@ -779,7 +775,6 @@ pub const Group = struct {
             .cuts = cuts,
             .coalesce = coalesce,
             .bloom_fpp = bloom_fpp,
-            .bloom_alloc = bloom_alloc,
             .fds = fds,
             .stats = stats,
             .chunks_recompressed = chunks_recompressed,
@@ -1002,7 +997,7 @@ pub const Group = struct {
                 .leaf = g.leaves[i],
                 .mode = mode,
                 .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
-                .bloom_alloc = g.bloom_alloc,
+                .emit = ea,
                 .scratch_alloc = g.allocator,
                 .stats = g.stats,
                 .chunks_recompressed = g.chunks_recompressed,
@@ -1045,7 +1040,7 @@ pub const Group = struct {
                         .leaf = g.leaves[i],
                         .mode = .{ .coalesced = .{ .run = run, .col_index = i } },
                         .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
-                        .bloom_alloc = g.bloom_alloc,
+                        .emit = ea,
                         .scratch_alloc = g.allocator,
                         .stats = g.stats,
                         .chunks_recompressed = g.chunks_recompressed,

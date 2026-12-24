@@ -447,6 +447,8 @@ pub fn main(init: std.process.Init) !void {
         .{ .files = &.{}, .contracts = verdicts.Table.init(arena) }
     else
         try loadInputs(arena, io, case_files.items, parity_case == null);
+    if (worker_lock == null and !self_test and (forced.items.len > 0 or namesEngine(inputs.files)))
+        try proveEngines(gpa, arena, io, init.minimal.environ, zpq_bin);
     // The expression program's parity check logs from the runner and every CLI it starts.
     const parity_log: ?[]const u8 = if (std.c.getenv("ZPQ_EXPR_PARITY_LOG")) |p| std.mem.span(p) else null;
     if (comptime case_workers.supported) {
@@ -681,6 +683,35 @@ const engine_switch = "ZPQ_ENGINE";
 /// The switches that both engines read: the sizes of the processor's caches, and whether a copied file may share blocks.
 fn readByBoth(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "ZPQ_HW_") or std.mem.eql(u8, name, "ZPQ_SHARE_BLOCKS");
+}
+
+fn namesEngine(files: []const File) bool {
+    for (files) |file| for (file.cases) |c| if (c.force) |f| if (f.map.contains(engine_switch)) return true;
+    return false;
+}
+
+/// Asks the program for each engine once, before the first case. Only a program built with `-Dengine-switch` listens to
+/// `ZPQ_ENGINE`. Any other runs the same engine either way, and its answers look right.
+fn proveEngines(gpa: std.mem.Allocator, arena: std.mem.Allocator, io: std.Io, environ: std.process.Environ, zpq_bin: []const u8) !void {
+    const start = "\"engine\":\"";
+    for ([_]?[]const u8{ null, "today", "spine" }) |asked| {
+        var env = try environ.createMap(arena);
+        if (asked) |name| try env.put(engine_switch, name) else _ = env.swapRemove(engine_switch);
+        const out = try oracle_mod.captureTimed(gpa, io, &.{
+            zpq_bin,                                                       "query",
+            "--summary=json",                                              "--query",
+            "SELECT count(*) AS n FROM 'packaging/fixtures/tiny.parquet'",
+        }, &env, null);
+        defer gpa.free(out.stdout);
+        defer gpa.free(out.stderr);
+        const ran = if (std.mem.indexOf(u8, out.stderr, start)) |at| std.mem.sliceTo(out.stderr[at + start.len ..], '"') else "without a name";
+        if (asked == null) {
+            std.debug.print("check: engine {s}, unless a case asks for one\n", .{ran});
+        } else if (!std.mem.eql(u8, asked.?, ran)) {
+            std.debug.print("check: ZPQ_ENGINE={s} runs the engine {s}; the cases need a zpq built with -Dengine-switch\n", .{ asked.?, ran });
+            return error.EngineNotChosen;
+        }
+    }
 }
 
 /// Some cases were written for the earlier engine: they set switches (`force`), name its fast paths or read its traces.

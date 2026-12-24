@@ -143,6 +143,23 @@ test "shifted: calls over one column are read from one sum and one count" {
     try file.expectTotals("SELECT sum(i) FROM $", 1);
 }
 
+test "shifted: the answer of a subquery is no column" {
+    var file: File = try .init(&.{ .{ .i = 10 }, .{ .i = null }, .{ .i = -3 }, .{ .g = 2, .i = 4 }, .{ .g = 2, .i = null } });
+    defer file.deinit();
+    const most = "(SELECT max(i) FROM $)";
+    try file.expect("SELECT sum(" ++ most ++ " + 1) AS a FROM $", "{\"a\":55}\n");
+    try file.expect("SELECT sum(1 + " ++ most ++ ") AS a, sum(" ++ most ++ " - 1) AS b FROM $", "{\"a\":55,\"b\":45}\n");
+    try file.expect(
+        "SELECT sum(" ++ most ++ " + 1) FILTER (WHERE i > 3) AS a, sum(i + 1) AS b, avg(" ++ most ++ " + 1) AS c, avg(i) AS d FROM $",
+        "{\"a\":22,\"b\":14,\"c\":11,\"d\":3.6666666666666665}\n",
+    );
+    try file.expect("SELECT g, sum(" ++ most ++ " + 1) AS a, sum(i + 1) AS b FROM $ GROUP BY g ORDER BY g",
+        \\{"g":1,"a":33,"b":9}
+        \\{"g":2,"a":22,"b":5}
+        \\
+    );
+}
+
 test "shifted: an empty file has no sum" {
     var file: File = try .init(&.{});
     defer file.deinit();

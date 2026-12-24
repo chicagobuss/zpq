@@ -540,6 +540,8 @@ pub const Programs = struct {
         const left, const right = .{ sum.call.args[0].*, sum.call.args[1].* };
         const column_, const number = if (left == .col) .{ left, right } else .{ right, left };
         if (column_ != .col or number != .literal or (minus and left != .col)) return null;
+        // The answer of a scalar subquery looks like a column too, and comes after those that are read.
+        if (column_.col.local >= program.reads.len) return null;
         const n = number.literal.int_lit orelse return null;
         return .{
             .slot = program.reads[column_.col.local],

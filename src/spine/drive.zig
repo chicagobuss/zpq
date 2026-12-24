@@ -95,8 +95,8 @@ fn fillInputs(r: *c.Run) void {
     for (r.plan.bound.sources) |source| {
         r.summary.files_in += if (source.paths.len == 0) 1 else source.paths.len;
         const facts = source.facts orelse continue;
-        if (facts.rows) |n| r.summary.rows_in += n;
-        if (facts.segments) |n| r.summary.row_groups_in += n;
+        if (facts.rows) |n| r.summary.rows_in +|= n;
+        if (facts.segments) |n| r.summary.row_groups_in +|= n;
     }
 }
 

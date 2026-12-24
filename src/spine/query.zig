@@ -457,8 +457,8 @@ pub const Query = struct {
             for (snap.files) |file| state.summary.bytes_in += file.len;
             if (source.facts != null) continue;
             const has = snap.counts();
-            state.summary.rows_in += has.rows;
-            state.summary.row_groups_in += has.groups;
+            state.summary.rows_in +|= has.rows;
+            state.summary.row_groups_in +|= has.groups;
         }
     }
 

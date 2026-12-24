@@ -555,8 +555,7 @@ const Does = @FieldType(c.Bound.Relation, "does");
 const With = struct { name: []const u8, table: ?Table = null, before: ?*const With };
 const OuterScope = struct { names: []const Name, parent: ?*const OuterScope = null };
 
-/// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
-/// `can_fail` is cumulative across every merged term so an earlier fallible filter stays a barrier before `bindFilters`.
+/// The slots of a grouped relation that hold what its aggregates come to.
 const AggRange = struct {
     start: usize = 0,
     end: usize = 0,
@@ -575,6 +574,8 @@ const Grouped = struct {
     agg_slots: AggRange,
 };
 
+/// All conditions of one relation. Not `bound`: its program is only the last of them so far, see `bindFilters`.
+/// `can_fail` is cumulative across every merged term so an earlier fallible filter stays a barrier before `bindFilters`.
 const Filter = struct { all: *Node, bound: bool, can_fail: bool, agg_slots: AggRange = .{} };
 
 const Binder = struct {

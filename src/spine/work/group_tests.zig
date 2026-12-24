@@ -615,6 +615,55 @@ test "a grid grows with the rows that come, past what one tile is worth, and wha
     };
 }
 
+test "a key that has new values in each dictionary doesn't make a grid for every block of rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Few models, and in each segment as many new users as half of its rows.
+    const segments = 40;
+    const n = 6000;
+    const step: c.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{ by_name[0], by_name[0], by_name[1] },
+        .op = .{
+            .group = .{
+                .keys = &.{ .of(0), .of(1) },
+                .totals = &.{.{ .keep = .count }},
+                .loop = .coded,
+                // A filter has left out most.
+                .size = .{ .rows = 20 * segments * n, .segments = segments },
+            },
+        },
+    };
+    var counted: std.testing.FailingAllocator = .init(t.allocator, .{});
+    const store = try group.start(step, &.{}, .{ .allocator = counted.allocator(), .bytes = 1 << 30 }, 1, evaluator);
+    defer store.deinit(store.ctx);
+    const worker = store.worker(store.ctx, 0);
+    const models = [_]c.Text{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" };
+    const users = try a.alloc(c.Text, n / 2);
+    const x = try a.alloc(u32, n);
+    const y = try a.alloc(u32, n);
+    for (0..segments) |segment| {
+        for (users, 0..) |*user, i| user.* = try std.fmt.allocPrint(a, "{d}.{d}", .{ segment, i });
+        for (x, y, 0..) |*model, *user, i| {
+            model.* = @intCast(i * 7 % models.len);
+            user.* = @intCast(i / 2);
+        }
+        _ = try worker.tile(worker.ctx, .{ .columns = &.{
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &models }, .codes = x, .id = 0 } } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = users }, .codes = y, .id = 1 } } },
+        }, .len = n, .segment = segment });
+        _ = try worker.endSegment(worker.ctx, segment, null);
+    }
+    try drain(store, 1);
+    const table = (try store.seal(store.ctx)).sealed.groups;
+    try t.expectEqual(segments * n, table.len);
+    // What the rows pay for in grids, and as much again for the groups themselves.
+    errdefer std.debug.print("{d} bytes a row\n", .{counted.allocated_bytes / (segments * n)});
+    try t.expect(counted.allocated_bytes < 2 * 16 * 8 * segments * n);
+}
+
 test "rows only counted by code give the same groups, in the same order, as rows that are looked up" {
     var prng = std.Random.DefaultPrng.init(11);
     const random = prng.random();

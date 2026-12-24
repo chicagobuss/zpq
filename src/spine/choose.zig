@@ -362,6 +362,7 @@ const Planner = struct {
                     }
                     if (early and f.probe.does == .keep)
                         try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks);
+                    if (f.join.left_keys.len == 1) try p.looksUp(one.*, relation.inputs[0], f.join.left_keys[0]);
                     try one.steps.append(p.arena, asks);
                 }
                 try vals.append(p.arena, try p.sealIfShared(f.id, from));
@@ -872,6 +873,17 @@ const Planner = struct {
         keep.step = probe;
         const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns };
         plan.tests = try std.mem.concat(p.arena, c.KeyTest, &.{ plan.tests, &.{one_more} });
+    }
+
+    /// Tell the read `from` that a join looks up `key` of relation `id`, if that is one of its columns.
+    fn looksUp(p: *Planner, from: Draft, id: c.RelationId, key: c.ProgramId) !void {
+        const target = p.readOf(from) orelse return;
+        const program = p.programs.of(key);
+        if (program.does != .column) return;
+        const place = p.origin(id, program.does.column) orelse return;
+        if (target.relation != place.relation) return;
+        const plan = &target.op.read;
+        plan.looked_up = try std.mem.concat(p.arena, c.ColumnId, &.{ plan.looked_up, &.{place.column} });
     }
 
     /// Tell the read of source `id` the filter of `rows`, so that it can begin with the columns that the filter reads.

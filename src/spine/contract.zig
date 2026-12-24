@@ -916,6 +916,9 @@ pub const ReadPlan = struct {
     /// they come in. READ may ask in their place, after its filter and with the lookup that it is lent for each, and
     /// leave the other columns undecoded where no row stays. It marks a tile with those that it has asked for.
     tests: []const KeyTest = &.{},
+    /// The keys that probes of this arm look up. READ had better leave them in codes, if the file has some: what an entry
+    /// of a dictionary finds is looked up once, however many rows have it.
+    looked_up: []const ColumnId = &.{},
     /// Raw is for identity copies. Forward a filtered frame only with proof
     /// of the whole predicate, including NULLs. Otherwise send tiles. That
     /// doesn't hold for a read with a copy-only slot: it sends frames alone.

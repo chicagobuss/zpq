@@ -388,8 +388,9 @@ pub const Tiles = struct {
         return t.tests.len + 1;
     }
 
-    /// Whether a test that is made in this row group asks with the column.
+    /// Whether a test that is made in this row group asks with the column, or a join does later.
     fn isAsked(t: *const Tiles, plan: C.ReadPlan, id: C.ColumnId) bool {
+        if (std.mem.indexOfScalar(C.ColumnId, plan.looked_up, id) != null) return true;
         for (t.tests) |i| if (std.mem.indexOfScalar(C.ColumnId, plan.tests[i].columns, id) != null) return true;
         return false;
     }

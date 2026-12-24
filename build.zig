@@ -1551,9 +1551,6 @@ fn archiveFlags(target: std.Build.ResolvedTarget, shared: bool) []const []const 
     return if (hidesArchiveSymbols(target, shared)) &.{"-fvisibility=hidden"} else &.{};
 }
 
-/// libzstd from `vendor/zstd/lib`: the sources, macros and headers the allyourcodebase/zstd package built before it
-/// was vendored (compression and decompression, legacy frames from v0.5, no dictionary builder, the x86-64 Huffman
-/// decoder in assembly).
 /// A release build over musl takes mimalloc as its process allocator (`core.memory.processAllocator`): musl's malloc
 /// and Zig's `smp_allocator` both map and unmap pages as allocation-heavy folds grow, and every `munmap` stalls the
 /// other threads. glibc, macOS, Debug/ReleaseSafe and libzpq keep their heaps; the C codecs keep musl's malloc, since
@@ -1584,6 +1581,8 @@ fn mimallocLibrary(
     return lib;
 }
 
+/// libzstd from `vendor/zstd/lib`: compression and decompression, no pre-1.0 legacy decoders
+/// (`ZSTD_LEGACY_SUPPORT=0`), no dictionary builder, and the x86-64 Huffman decoder in assembly.
 fn zstdLibrary(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1627,9 +1626,6 @@ fn zstdLibrary(
         "decompress/huf_decompress.c",
         "decompress/zstd_ddict.c",
         "decompress/zstd_decompress_block.c",
-        "legacy/zstd_v05.c",
-        "legacy/zstd_v06.c",
-        "legacy/zstd_v07.c",
     }, .flags = archiveFlags(target, shared) });
     // zpq's AVX-512 Huffman encoder, wired in by patches/0001 (vendor/README.md). Every target builds it; off x86-64
     // it is a stub and zstd's own encoder runs. huf4x_check.c is for the unit tests: nothing else references it, so
@@ -1648,7 +1644,7 @@ fn zstdLibrary(
     if (hidesArchiveSymbols(target, shared)) {
         for ([_][]const u8{ "ZSTDLIB_VISIBLE", "ZSTDERRORLIB_VISIBLE", "ZDICTLIB_VISIBLE" }) |m| lib.root_module.addCMacro(m, "");
     }
-    lib.root_module.addCMacro("ZSTD_LEGACY_SUPPORT", "5");
+    lib.root_module.addCMacro("ZSTD_LEGACY_SUPPORT", "0");
     if (target.result.os.tag != .wasi) lib.root_module.addCMacro("ZSTD_MULTITHREAD", "1");
     lib.installHeader(b.path("vendor/zstd/lib/zstd.h"), "zstd.h");
     lib.installHeader(b.path("vendor/zstd/lib/zdict.h"), "zdict.h");

@@ -296,3 +296,35 @@ test "first groups: with a wrong footer the answer is the same at every memory l
         try t.expect(refused > 0 and answered > 20);
     }
 }
+
+test "largest groups: the same if the rows that are counted are kept for others too" {
+    var file: File = undefined;
+    try file.init();
+    defer file.deinit();
+    const a = file.arena.allocator();
+    const top = "(SELECT s, count(*) AS n FROM x GROUP BY s ORDER BY n DESC LIMIT 5)";
+    for ([_][]const u8{
+        "WITH x AS (SELECT s, v FROM '{s}' WHERE v > 500) SELECT * FROM " ++ top ++ " q UNION ALL SELECT s, v FROM x",
+        "WITH x AS (SELECT s, v FROM '{s}' WHERE v > 500) SELECT x.s, x.v, q.n FROM x JOIN " ++ top ++ " q ON x.s = q.s",
+        "WITH x AS (SELECT s, v FROM '{s}' WHERE v > 500) SELECT * FROM (SELECT s, count(*) AS n FROM '{s}' GROUP BY s " ++
+            "ORDER BY n DESC LIMIT 5) q UNION ALL SELECT s, v FROM x UNION ALL SELECT s, v FROM x",
+    }) |form| {
+        errdefer std.debug.print("in {s}\n", .{form});
+        const sql = try file.of(form);
+        const want = try run(a, sql, .{ .workers = 1, .scan_all = true }, null);
+        try t.expect(!want.failed);
+        var refused: usize = 0;
+        for ([_]usize{ 1, 4 }) |workers| {
+            const free = try run(a, sql, .{ .workers = workers, .all_workers = true }, null);
+            try t.expectEqualStrings(want.said, free.said);
+            var limit: usize = 64 << 10;
+            while (limit < 64 << 20) : (limit += limit / 3) {
+                errdefer std.debug.print("{d} workers, {d} bytes\n", .{ workers, limit });
+                const got = try run(a, sql, .{ .workers = workers, .memory = limit, .all_workers = true }, null);
+                try t.expectEqualStrings(if (got.failed) "ExceededMemoryBudget" else want.said, got.said);
+                refused += @intFromBool(got.failed);
+            }
+        }
+        try t.expect(refused > 0);
+    }
+}

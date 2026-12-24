@@ -2627,6 +2627,41 @@ test "plan: the different values of each group are kept in sets first where the 
     }
 }
 
+test "plan: rows that are kept for several others are looked at as they are, and a file by its codes" {
+    // What several read is kept, unless there is so little memory that each of them reads the file once more.
+    const x = "WITH x AS (SELECT b FROM t WHERE a > 1) ";
+    const top = "SELECT * FROM (SELECT b, count(*) AS n FROM x GROUP BY b ORDER BY n DESC LIMIT 5) q ";
+    const more = "UNION ALL SELECT b, CAST(1 AS BIGINT) FROM x ";
+    for ([_]struct { []const u8, bool }{
+        .{ x ++ top, true },
+        .{ x ++ top ++ more, false },
+        .{ x ++ top ++ more ++ more, false },
+        .{ x ++ "SELECT * FROM (SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5) q " ++ more ++ more, true },
+    }) |case| {
+        const sql, const from_file = case;
+        errdefer std.debug.print("in {s}\n", .{sql});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(a, &programs, written);
+        const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .memory = 20 << 20 });
+        var looks: usize = 0;
+        for (plan.attempts) |attempt| for (attempt.phases) |phase| for (phase.arms) |arm| {
+            const last = attempt.steps[phase.into.index()];
+            if (last.op != .group or last.op.group.loop != .candidates) continue;
+            looks += 1;
+            const from = attempt.steps[arm.read.index()];
+            if (from_file) try t.expect(from.op == .read);
+            if (from.op == .read) try t.expectEqual(.codes, from.op.read.mode);
+        };
+        try t.expect(looks > 0);
+    }
+}
+
 test "plan: groups are left out only where nobody can tell" {
     for ([_]struct { []const u8, std.meta.Tag(c.GroupPlan.Loop) }{
         .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", .first },

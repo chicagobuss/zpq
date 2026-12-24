@@ -411,10 +411,7 @@ const Planner = struct {
                     const extreme = f.grouping.keys.len == 0 and (call.kind == .min or call.kind == .max);
                     if ((call.distinct or extreme) and call.arg != null and p.canCode(f.over, from, &.{call.arg.?})) break true;
                 } else false;
-                if (coded or values) for (from) |one| {
-                    const target = p.stepAt(one.read);
-                    if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
-                };
+                if (coded or values) p.readCodes(from);
                 const under = p.relationAt(f.over).inputs[0];
                 var plan = try p.grouped(f.grouping, p.relationAt(under).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
@@ -1385,6 +1382,15 @@ const Planner = struct {
         return p.origin(id, slot);
     }
 
+    /// Have these read hand on codes wherever a file has some. Rows that are kept for several others are no read: they
+    /// come as they were kept.
+    fn readCodes(p: *Planner, from: []const Draft) void {
+        for (from) |one| {
+            const target = p.stepAt(one.read);
+            if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
+        }
+    }
+
     /// Whether these come in codes: columns, or programs over one, from `.read` arms whose sources have footers, unlike CSV.
     fn canCode(p: *const Planner, id: c.RelationId, from: []const Draft, columns: []const c.ProgramId) bool {
         if (from.len == 0) return false;
@@ -1731,9 +1737,7 @@ const Planner = struct {
         const group = p.relationAt(top.group);
         const key = group.does.group.keys[top.key.?];
         const found = try p.firstLook(top);
-        if (p.programs.of(key).field.lane() == .bytes) for (from) |one| {
-            p.stepAt(one.read).op.read.mode = .codes;
-        };
+        if (p.programs.of(key).field.lane() == .bytes) p.readCodes(from);
         try p.narrowToKeys(from, group.inputs[0], p.programs.of(key).does.column, found, true);
     }
 
@@ -1744,9 +1748,7 @@ const Planner = struct {
         const grouping = group.does.group;
         const keys = if (top.key) |key| try p.arena.dupe(c.ProgramId, grouping.keys[key..][0..1]) else grouping.keys;
         const from = try p.arms(input);
-        for (keys) |key| if (p.programs.of(key).field.lane() == .bytes) for (from) |one| {
-            p.stepAt(one.read).op.read.mode = .codes;
-        };
+        for (keys) |key| if (p.programs.of(key).field.lane() == .bytes) p.readCodes(from);
         const first = switch (top.loop) {
             .first => |first| first,
             else => return p.phase(from, top.group, &.{}, .{ .group = try p.grouped(grouping, p.relationAt(input).schema, top.loop) }),

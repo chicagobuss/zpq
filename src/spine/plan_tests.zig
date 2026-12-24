@@ -406,6 +406,7 @@ test "bind: types that don't go together are named, the innermost first" {
         .{ "-tm", "-TIME", "a TIME takes no arithmetic" },
         .{ "-s", "-VARCHAR", "" },
         .{ "+d", "+DATE", "a DATE takes only" },
+        .{ "+(+'a')", "+'a'", "" },
         .{ "CAST(s AS DATE)", "CAST(VARCHAR AS DATE)", "only a DATE" },
         .{ "TRY_CAST(d AS BIGINT)", "TRY_CAST(DATE AS BIGINT)", "" },
         .{ "TRY_CAST(s AS DECIMAL(10, 2))", "TRY_CAST(VARCHAR AS DECIMAL)", "" },

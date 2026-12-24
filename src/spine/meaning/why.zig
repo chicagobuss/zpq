@@ -127,7 +127,7 @@ pub fn unfitCall(d: *Diag, name: []const u8, args: []const Unfit) void {
     what.append(if (target == null) name else if (syntax.isTryCast(name)) "TRY_CAST" else "CAST");
     what.append("(");
     // The digits of a DECIMAL are arguments of its CAST.
-    for (if (target == null) args else args[0..1], 0..) |arg, i| {
+    for (if (target == null) args else args[0..@min(1, args.len)], 0..) |arg, i| {
         if (i > 0) what.append(", ");
         arg.show(&what);
         unfit.add(arg.is(), arg.text != null);

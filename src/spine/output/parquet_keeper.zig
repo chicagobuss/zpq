@@ -175,7 +175,8 @@ const Store = struct {
     file: typed.File,
     workers: []Worker,
     /// So many bytes of row groups that are copied as they are may wait here for their turn, and so many do. What is
-    /// written before them is in the machine's memory too until the disk has it, but in nobody's budget.
+    /// written before them is in the machine's memory too until the disk has it, but in nobody's budget. If one can't
+    /// be taken in, the attempt is over, so it doesn't matter that it still counts.
     room: usize,
     waiting: usize = 0,
     timed: bool = false,

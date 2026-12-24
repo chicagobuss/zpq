@@ -308,9 +308,27 @@ const BindCtx = struct {
         return h;
     }
 
-    /// Add what `syn` is, one level below `depth`.
+    /// The values that `syn`, which is at `depth`, puts together.
+    fn meetBelow(self: BindCtx, to: *std.ArrayList(why.Unfit), syn: syntax.Expr, depth: u32) !void {
+        switch (syn) {
+            .null_, .bool_, .string, .number, .column => {},
+            .plus => |inner| {
+                var signed = inner;
+                while (signed.* == .plus) signed = signed.plus;
+                try self.meet(to, signed, depth);
+            },
+            .negate, .cast_text => |inner| try self.meet(to, inner, depth + 1),
+            .binary => |b| for ([_]*const syntax.Expr{ b.left, b.right }) |side| try self.meet(to, side, depth + 1),
+            .call => |call| for (call.args) |arg| try self.meet(to, arg, depth + 1),
+            .case_ => |cs| {
+                for (cs.whens) |when| if (when.then) |then| try self.meet(to, then, depth + 1);
+                if (cs.else_) |last| try self.meet(to, last, depth + 1);
+            },
+        }
+    }
+
     fn meet(self: BindCtx, to: *std.ArrayList(why.Unfit), syn: *const syntax.Expr, depth: u32) !void {
-        const bound = try bindNode(self, syn.*, depth + 1);
+        const bound = try bindNode(self, syn.*, depth);
         try to.append(self.arena, .{ .meaning = bound.meaning(), .text = if (syn.* == .string) syn.string else null });
     }
 };
@@ -1045,20 +1063,11 @@ noinline fn noteTypes(ctx: BindCtx, syn: syntax.Expr, depth: u32, err: anyerror)
     var quiet = ctx;
     quiet.diag = null;
     var below: std.ArrayList(why.Unfit) = .empty;
-    switch (syn) {
-        .null_, .bool_, .string, .number, .column => return err,
-        .plus, .negate => |inner| try quiet.meet(&below, inner, depth),
-        .cast_text => |inner| try quiet.meet(&below, inner, depth),
-        .binary => |b| for ([_]*const syntax.Expr{ b.left, b.right }) |side| try quiet.meet(&below, side, depth),
-        .call => |call| for (call.args) |arg| try quiet.meet(&below, arg, depth),
-        .case_ => |cs| {
-            for (cs.whens) |when| if (when.then) |then| try quiet.meet(&below, then, depth);
-            if (cs.else_) |last| try quiet.meet(&below, last, depth);
-        },
-    }
+    // If something else is wrong below, nothing is said of the types.
+    quiet.meetBelow(&below, syn, depth) catch |other| return if (other == error.OutOfMemory) other else err;
     const met = below.items;
     switch (syn) {
-        .null_, .bool_, .string, .number, .column => unreachable,
+        .null_, .bool_, .string, .number, .column => {},
         .plus => why.unfitSigned(d, "+", met[0]),
         .negate => why.unfitSigned(d, "-", met[0]),
         .cast_text => why.unfitCall(d, "cast$varchar", met),

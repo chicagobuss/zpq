@@ -291,17 +291,17 @@ test "names: a table of a WITH that nobody reads isn't looked at" {
         // The inner one of that name is meant.
         .{ "WITH u AS (SELECT * FROM 'missing.csv') SELECT n FROM (WITH U AS (SELECT count(*) AS n FROM 'two.csv') SELECT * FROM u) AS s", "{\"n\":3}" },
         .{ "SELECT n FROM (WITH u AS (SELECT * FROM 'missing.csv') SELECT count(*) AS n FROM 'two.csv') AS s", "{\"n\":3}" },
-        .{ "WITH u AS (SELECT * FROM 'missing.csv') SELECT 1 AS n UNION ALL SELECT 2 AS n", "{\"n\":1}\n{\"n\":2}" },
-        .{ "WITH u AS (SELECT a FROM 'two.csv') SELECT 1 AS n UNION ALL SELECT max(a) AS n FROM u", "{\"n\":1}\n{\"n\":3}" },
+        .{ "WITH u AS (SELECT * FROM 'missing.csv') SELECT min(a) AS n FROM 'two.csv' UNION ALL SELECT max(a) AS n FROM 'two.csv'", "{\"n\":1}\n{\"n\":3}" },
+        .{ "WITH u AS (SELECT a FROM 'two.csv') SELECT min(a) AS n FROM 'two.csv' UNION ALL SELECT max(a) AS n FROM u", "{\"n\":1}\n{\"n\":3}" },
         // It is read wherever its name stands.
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT count(*) AS n FROM u", "UnknownColumn" },
         .{ "WITH u AS (SELECT nope FROM 'two.csv'), v AS (SELECT * FROM u) SELECT count(*) AS n FROM v", "UnknownColumn" },
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT count(*) AS n FROM 'two.csv' WHERE a IN (SELECT * FROM u)", "UnknownColumn" },
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT (SELECT max(nope) FROM u) AS n FROM 'two.csv'", "UnknownColumn" },
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT n FROM (WITH v AS (SELECT * FROM u) SELECT count(*) AS n FROM v) AS s", "UnknownColumn" },
-        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT 1 AS n UNION ALL SELECT nope AS n FROM u", "UnknownColumn" },
+        .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT a AS n FROM 'two.csv' UNION ALL SELECT nope AS n FROM u", "UnknownColumn" },
         // Two of one name are one too many, read or not.
-        .{ "WITH u AS (SELECT 1 AS x), U AS (SELECT 2 AS x) SELECT count(*) AS n FROM 'two.csv'", "CteDuplicate" },
+        .{ "WITH u AS (SELECT a FROM 'two.csv'), U AS (SELECT id FROM 'two.csv') SELECT count(*) AS n FROM 'two.csv'", "CteDuplicate" },
     });
 }
 

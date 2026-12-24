@@ -5049,7 +5049,7 @@ test "plan: avg_state uses Bound.Shape.is.avg_state, shares totals with avg, kee
     for ([_]struct { []const u8, []const u8 }{
         .{ "SELECT avg_state(dt) AS m FROM tbl", "avg(DATE)" },
         .{ "SELECT avg_state(t96) AS m FROM tbl", "avg(INT96)" },
-        .{ "SELECT avg_state(tsns) AS m FROM tbl", "avg(TIMESTAMP)" },
+        .{ "SELECT avg_state(tsns) AS m FROM tbl", "avg(TIMESTAMP_NS WITH TIME ZONE)" },
     }) |case| {
         diag = .{};
         try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Tbl.desc }, case[0], .{}));

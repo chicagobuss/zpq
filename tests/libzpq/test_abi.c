@@ -512,6 +512,13 @@ static void test_cycles(int n) {
     }
 }
 
+/* A build that lets ZPQ_ENGINE choose the engine ends an answer with its name. A release has no such field. */
+static void drop_engine(char *answer) {
+    char *name = answer ? strstr(answer, ",\"engine\":\"") : NULL;
+    char *end = name ? strchr(name + strlen(",\"engine\":\""), '"') : NULL;
+    if (end) memmove(name, end + 1, strlen(end + 1) + 1);
+}
+
 static void test_sql(zpq_ctx *c) {
     const char *requests[] = {
         "{\"sql\":\"SELECT count(*) AS n FROM 'ci/fixtures/parquet/mixed_codec.parquet'\",\"parallelism\":3}",
@@ -531,6 +538,7 @@ static void test_sql(zpq_ctx *c) {
         char *out = NULL;
         int k = i % 4;
         int rc = run(c, requests[k], &out);
+        drop_engine(out);
         CHECK(rc == ZPQ_OK && out && strcmp(out, answers[k]) == 0, "SQL %d rc %d: %s", i, rc, out);
         zpq_free(out);
         if (i == 499) half = rss_kb();

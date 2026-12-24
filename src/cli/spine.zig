@@ -273,7 +273,7 @@ const FdWriter = struct {
 fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag, timed: bool) !spine.contract.Run {
     return switch (format) {
         .jsonl => blk: {
-            var out = spine.jsonl.Sink.initShape(q.schema(), q.shape(), writer, null);
+            var out = spine.jsonl.Sink.initShape(q.schema(), q.shape(), writer, diag);
             break :blk try q.runInto(gpa, out.sink(), timed);
         },
         .json => blk: {
@@ -742,6 +742,36 @@ test "spine cli: toFile refuses input-is-output (direct and symlink) and directo
     var it = tmp.dir.iterate();
     while (try it.next(io)) |entry| {
         try std.testing.expect(!std.mem.endsWith(u8, entry.name, ".zpq-tmp"));
+    }
+}
+
+test "spine cli: text that is no UTF-8 is refused with the name of its column, whatever the format" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fields = [_]spine.contract.Field{ .{ .name = "id", .meaning = .int64 }, .{ .name = "bad", .meaning = .text } };
+    const made = try spine.parquet.ParquetSink.init(a, &fields, null);
+    defer made.deinit();
+    const to = made.sink();
+    var ids = [_]i64{ 1, 2 };
+    var texts = [_]spine.contract.Text{ "good", "\xff" };
+    try to.write(to.ctx, .{ .tile = .{ .len = 2, .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &texts } } } } });
+    try to.commit(to.ctx);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.parquet", .data = made.committed });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const out = try std.fs.path.join(a, &.{ dir, "out" });
+    defer a.free(out);
+    const sql = try std.fmt.allocPrint(a, "SELECT id, bad AS said FROM '{s}/in.parquet'", .{dir});
+    defer a.free(sql);
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+    for ([_]Format{ .jsonl, .json, .csv, .arrow }) |format| {
+        errdefer std.debug.print("{t}\n", .{format});
+        var diag: zpq.core.diag.Diag = .{};
+        try std.testing.expectError(error.InvalidUtf8, run(a, io, .{ .sql = sql, .output = out, .format = format, .fsync = false, .workers = 1, .memory = null, .explain = false, .summary = false }, &transport, &diag));
+        try std.testing.expectEqualStrings("said", diag.column.get());
     }
 }
 

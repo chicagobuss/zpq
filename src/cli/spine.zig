@@ -126,6 +126,12 @@ pub fn run(
         bloom_fpp = try spine.parquet.resolveBlooms(bloom_arena.allocator(), q.schema(), q.parquetLayout(), options.bloom_filters, diag);
     }
 
+    // JSON/NDJSON keep avg_state as one object under its alias; flattening formats expand it to __sum/__count.
+    switch (options.format) {
+        .parquet, .csv, .arrow => try spine.flat_names.check(diag, q.shape()),
+        .jsonl, .json => {},
+    }
+
     if (options.explain) {
         if (options.explain_out) |writer| {
             const explain: spine.Explain = .{
@@ -357,7 +363,7 @@ fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t,
         .profiler = profiler,
     };
     errdefer stream.abort();
-    var out: spine.arrow.Sink = .init(try .of(arena.allocator(), q.schema(), q.shape()), stream.batches(), diag);
+    var out: spine.arrow.Sink = .init(try .of(arena.allocator(), q.schema(), q.shape(), diag), stream.batches(), diag);
     var state = try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
     try stream.finish();
     state.summary.sink_ns += stream.sink_ns;
@@ -383,7 +389,7 @@ fn toStdout(
     const empty = zpq.local_fs.isRegular(fd) and (zpq.local_fs.fileSize(fd) catch 1) == 0;
     if (options.format != .parquet or empty or !q.gainsFromAttempts())
         return writeTo(gpa, q, options, how, .{ .fd = fd, .seekable = empty }, diag);
-    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), options.summary, options.profiler);
+    return toPipe(gpa, io, q, how, fd, Aside.open(gpa, io), options.summary, options.profiler, diag);
 }
 
 /// The answer in the format asked for. `how` is for Parquet alone.
@@ -391,7 +397,7 @@ fn writeTo(gpa: std.mem.Allocator, q: *const spine.Query, options: Options, how:
     return switch (options.format) {
         .jsonl, .json, .csv => textTo(gpa, q, options.format, to.fd, diag, options.summary, options.profiler),
         .arrow => arrowTo(gpa, q, to.fd, diag, options.summary, options.profiler),
-        .parquet => parquetTo(gpa, q, how, to, options.summary, options.profiler),
+        .parquet => parquetTo(gpa, q, how, to, options.summary, options.profiler, diag),
     };
 }
 
@@ -402,9 +408,11 @@ fn parquetTo(
     to: spine.output_file.Target,
     timed: bool,
     profiler: ?*zpq.profile.Profiler,
+    diag: ?*zpq.core.diag.Diag,
 ) !Ran {
     var dst = to;
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), dst.target());
+    file.diag = diag;
     file.options = how;
     file.timed = timed or (zpq.profile.enabled and profiler != null);
     file.profiler = profiler;
@@ -439,17 +447,18 @@ fn toPipe(
     place: ?Aside,
     timed: bool,
     profiler: ?*zpq.profile.Profiler,
+    diag: ?*zpq.core.diag.Diag,
 ) !Ran {
     if (place) |aside| {
         defer aside.close(io);
-        if (parquetTo(gpa, q, how, .{ .fd = aside.out, .seekable = true }, timed, profiler)) |ran| {
+        if (parquetTo(gpa, q, how, .{ .fd = aside.out, .seekable = true }, timed, profiler, diag)) |ran| {
             try aside.copyTo(gpa, fd);
             var out = ran;
             if (timed and ran.output_started != 0) out.output_ns = @intCast(monoNs() - ran.output_started);
             return out;
         } else |err| if (err != error.NoSpaceLeft) return err;
     }
-    return parquetTo(gpa, q, how, .{ .fd = fd, .seekable = false }, timed, profiler);
+    return parquetTo(gpa, q, how, .{ .fd = fd, .seekable = false }, timed, profiler, diag);
 }
 
 /// Where a Parquet file is written before it goes into a pipe. It has no name any more by the time there is anything in
@@ -593,7 +602,7 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
                         break :full .{ .in = aside.in, .out = try zpq.local_fs.createFile("/dev/full") };
                     },
                 };
-                const ran = try toPipe(std.testing.allocator, io, &q, .{}, fd, place, false, null);
+                const ran = try toPipe(std.testing.allocator, io, &q, .{}, fd, place, false, null, null);
                 try std.testing.expectEqual(if (way == 1) 0 else q.plan.attempts.len - 1, ran.state.attempt);
             }
             bytes.* = try zpq.local_fs.readFile(a, path);
@@ -3589,6 +3598,278 @@ test "spine cli: avg_state matches today across JSON, NDJSON, CSV, Parquet, wide
     }
 }
 
+test "spine cli: avg_state expanded output name collisions refuse in flat formats and allow JSON" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const p_in = try std.fmt.allocPrint(a, "{s}/in.parquet", .{dir_path});
+    defer a.free(p_in);
+    {
+        const k_vals = [_]i64{ 1, 2, 3 };
+        const v_vals = [_]f64{ 10.0, 20.0, 30.0 };
+        const schema: spine.contract.Schema = &.{
+            .{ .name = "k", .meaning = spine.contract.Meaning.int64, .nullable = false },
+            .{ .name = "v", .meaning = spine.contract.Meaning.float64, .nullable = false },
+        };
+        const ps = try spine.parquet.ParquetSink.init(a, schema, null);
+        defer ps.deinit();
+        const sink = ps.sink();
+        try sink.write(sink.ctx, .{ .tile = .{
+            .columns = &.{
+                .{ .valid = &.{}, .data = .{ .int = &k_vals } },
+                .{ .valid = &.{}, .data = .{ .double = &v_vals } },
+            },
+            .len = 3,
+        } });
+        try sink.commit(sink.ctx);
+        var f = try tmp.dir.createFile(io, "in.parquet", .{ .truncate = true });
+        defer f.close(io);
+        try f.writeStreamingAll(io, ps.committed);
+    }
+
+    const out_path = try std.fmt.allocPrint(a, "{s}/dupe.out", .{dir_path});
+    defer a.free(out_path);
+    const sql_count = try std.fmt.allocPrint(a, "SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}'", .{p_in});
+    defer a.free(sql_count);
+
+    // JSONL and JSON keep avg_state as one object under "a" and answer normally.
+    for ([_]struct { Format, []const u8 }{
+        .{ .jsonl, "{\"a\":{\"sum\":60,\"count\":3},\"a__count\":3}\n" },
+        .{ .json, "[{\"a\":{\"sum\":60,\"count\":3},\"a__count\":3}]\n" },
+    }) |case| {
+        const ok_path = try std.fmt.allocPrint(a, "{s}/ok.{s}", .{ dir_path, @tagName(case[0]) });
+        defer a.free(ok_path);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql_count,
+            .output = ok_path,
+            .format = case[0],
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &diag);
+        const rel = try std.fmt.allocPrint(a, "ok.{s}", .{@tagName(case[0])});
+        defer a.free(rel);
+        const bytes = try tmp.dir.readFileAlloc(io, rel, a, .limited(4096));
+        defer a.free(bytes);
+        try std.testing.expectEqualStrings(case[1], bytes);
+
+        var exp_aw: std.Io.Writer.Allocating = .init(a);
+        defer exp_aw.deinit();
+        try run(a, io, .{
+            .sql = sql_count,
+            .output = null,
+            .format = case[0],
+            .workers = 1,
+            .memory = null,
+            .explain = true,
+            .explain_out = &exp_aw.writer,
+            .summary = false,
+        }, &tr, &diag);
+        try std.testing.expect(exp_aw.written().len > 0);
+        try std.testing.expect(std.mem.startsWith(u8, exp_aw.written(), "{"));
+    }
+
+    // Flattening formats (Parquet, CSV, Arrow) refuse before creating any output file or writing bytes.
+    for ([_]Format{ .parquet, .csv, .arrow }) |fmt| {
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
+            .sql = sql_count,
+            .output = out_path,
+            .format = fmt,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &diag));
+        try std.testing.expectEqualStrings("a__count", diag.column.get());
+        try std.testing.expect(!diag.execution_started);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dupe.out", .{}));
+
+        var exp_aw: std.Io.Writer.Allocating = .init(a);
+        defer exp_aw.deinit();
+        var exp_diag: zpq.core.diag.Diag = .{};
+        try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
+            .sql = sql_count,
+            .output = null,
+            .format = fmt,
+            .workers = 1,
+            .memory = null,
+            .explain = true,
+            .explain_out = &exp_aw.writer,
+            .summary = false,
+        }, &tr, &exp_diag));
+        try std.testing.expectEqualStrings("a__count", exp_diag.column.get());
+        try std.testing.expectEqual(@as(usize, 0), exp_aw.written().len);
+    }
+
+    // a__sum, reversed order, case-insensitive, GROUP BY key, unaliased, and FILTER: refuse in flat, succeed in JSONL.
+    inline for (.{
+        .{ "SELECT avg_state(v) AS a, max(k) AS a__sum FROM '{s}'", "a__sum" },
+        .{ "SELECT max(k) AS a__count, avg_state(v) AS a FROM '{s}'", "a__count" },
+        .{ "SELECT avg_state(v) AS a, max(k) AS A__COUNT FROM '{s}'", "A__COUNT" },
+        .{ "SELECT k AS a__count, avg_state(v) AS a FROM '{s}' GROUP BY k", "a__count" },
+        .{ "SELECT avg_state(v), max(k) AS avg_state__count FROM '{s}'", "avg_state__count" },
+        .{ "SELECT avg_state(v) FILTER (WHERE k > 0) AS a, max(k) AS a__count FROM '{s}'", "a__count" },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, case[0], .{p_in});
+        defer a.free(sql);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        for ([_]Format{ .parquet, .csv, .arrow }) |fmt| {
+            var diag: zpq.core.diag.Diag = .{};
+            try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
+                .sql = sql,
+                .output = out_path,
+                .format = fmt,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &diag));
+            try std.testing.expectEqualStrings(case[1], diag.column.get());
+            try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dupe.out", .{}));
+        }
+        const ok_jl = try std.fmt.allocPrint(a, "{s}/ok-case.jsonl", .{dir_path});
+        defer a.free(ok_jl);
+        var ok_diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = ok_jl,
+            .format = .jsonl,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &ok_diag);
+        tmp.dir.deleteFile(io, "ok-case.jsonl") catch {};
+    }
+
+    // Flags path: colliding aggregate, GROUP BY key, and --column-order alias refuse in CSV and succeed in JSONL.
+    for ([_]struct { fq: spine.FlagQuery, col: []const u8 }{
+        .{ .fq = .{ .inputs = &.{p_in}, .aggregate = "avg_state(v) AS a, max(k) AS a__count" }, .col = "a__count" },
+        .{ .fq = .{ .inputs = &.{p_in}, .aggregate = "avg_state(v) AS a", .group_by = "k AS a__count" }, .col = "a__count" },
+        .{ .fq = .{ .inputs = &.{p_in}, .group_by = "k", .aggregate = "avg_state(v) AS a, max(k) AS b", .column_order = "a, b AS a__count" }, .col = "a__count" },
+    }) |case| {
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        try std.testing.expectError(error.DuplicateOutputColumn, run(a, io, .{
+            .flags = case.fq,
+            .output = out_path,
+            .format = .csv,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &diag));
+        try std.testing.expectEqualStrings(case.col, diag.column.get());
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "dupe.out", .{}));
+
+        const ok_jl = try std.fmt.allocPrint(a, "{s}/ok-flag.jsonl", .{dir_path});
+        defer a.free(ok_jl);
+        var ok_diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .flags = case.fq,
+            .output = ok_jl,
+            .format = .jsonl,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &ok_diag);
+        tmp.dir.deleteFile(io, "ok-flag.jsonl") catch {};
+    }
+
+    // Controls: dropping the colliding item succeeds; two avg_state items ("a", "a__count") write 4 Parquet columns;
+    // subqueries and arithmetic expressions keep avg_state as a single scalar mean column in Parquet and CSV.
+    {
+        const ok_csv = try std.fmt.allocPrint(a, "{s}/ok.csv", .{dir_path});
+        defer a.free(ok_csv);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .flags = .{ .inputs = &.{p_in}, .group_by = "k", .aggregate = "avg_state(v) AS a, max(k) AS a__count", .column_order = "a" },
+            .output = ok_csv,
+            .format = .csv,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &diag);
+        const bytes = try tmp.dir.readFileAlloc(io, "ok.csv", a, .limited(4096));
+        defer a.free(bytes);
+        try std.testing.expect(std.mem.startsWith(u8, bytes, "a__sum,a__count\n"));
+        try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, bytes, "\n"));
+    }
+    {
+        const ok_pq = try std.fmt.allocPrint(a, "{s}/two.parquet", .{dir_path});
+        defer a.free(ok_pq);
+        const ok_sql = try std.fmt.allocPrint(a, "SELECT avg_state(v) AS a, avg_state(k) AS a__count FROM '{s}'", .{p_in});
+        defer a.free(ok_sql);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = ok_sql,
+            .output = ok_pq,
+            .format = .parquet,
+            .workers = 1,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &tr, &diag);
+        var q: spine.Query = undefined;
+        const rd_sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{ok_pq});
+        defer a.free(rd_sql);
+        try q.initSource(a, .{ .sql = rd_sql }, null, .{ .workers = 1 }, &tr, &diag);
+        defer q.deinit();
+        const sc = q.schema();
+        try std.testing.expectEqual(@as(usize, 4), sc.len);
+        try std.testing.expectEqualStrings("a__sum", sc[0].name);
+        try std.testing.expectEqualStrings("a__count", sc[1].name);
+        try std.testing.expectEqualStrings("a__count__sum", sc[2].name);
+        try std.testing.expectEqualStrings("a__count__count", sc[3].name);
+    }
+    inline for (.{
+        "SELECT * FROM (SELECT avg_state(v) AS a, max(k) AS a__count FROM '{s}') s",
+        "SELECT avg_state(v) + 0 AS a, max(k) AS a__count FROM '{s}'",
+    }) |tmpl| {
+        const sql = try std.fmt.allocPrint(a, tmpl, .{p_in});
+        defer a.free(sql);
+        var tr: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+        defer tr.deinit();
+        for ([_]Format{ .parquet, .csv }) |fmt| {
+            const p = try std.fmt.allocPrint(a, "{s}/ctrl.{s}", .{ dir_path, @tagName(fmt) });
+            defer a.free(p);
+            var diag: zpq.core.diag.Diag = .{};
+            try run(a, io, .{
+                .sql = sql,
+                .output = p,
+                .format = fmt,
+                .workers = 1,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &tr, &diag);
+            const rel = try std.fmt.allocPrint(a, "ctrl.{s}", .{@tagName(fmt)});
+            defer a.free(rel);
+            tmp.dir.deleteFile(io, rel) catch {};
+        }
+    }
+}
+
 test "spine cli: exact variance and stddev cover all types, Astra edge cases, workers, flags, and refusals" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -5688,7 +5969,7 @@ test "spine cli: --profile and --profile-summary cover SQL, pruning, Parquet, CS
         defer q.deinit();
         const fd = try zpq.local_fs.createNewFile(pq_out);
         defer zpq.local_fs.close(fd);
-        const ran = try parquetTo(a, &q, .{}, .{ .fd = fd, .seekable = true }, false, p);
+        const ran = try parquetTo(a, &q, .{}, .{ .fd = fd, .seekable = true }, false, p, null);
         p.finish();
 
         var trace_aw: std.Io.Writer.Allocating = .init(a);

@@ -82,8 +82,9 @@ zpq query "$f" --group-by group --aggregate 'avg_state(value) AS state'
 {"group":"b","state":{"sum":30,"count":1}}
 ```
 
-The overall mean is the sum of the `sum`s divided by the sum of the `count`s. In CSV and Parquet, `avg_state` comes out
-as two columns, `state__sum` and `state__count`.
+The overall mean is the sum of the `sum`s divided by the sum of the `count`s. In CSV, Parquet, and Arrow, `avg_state`
+comes out as two columns, `state__sum` and `state__count`. Merging them is exact for DECIMAL, and for integers as long
+as each sum fits in a DOUBLE exactly (up to 2^53); beyond that, merge `sum(x)` and `count(x)` instead, which are exact.
 
 ## 3. Computed columns to Parquet
 

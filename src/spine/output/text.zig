@@ -84,6 +84,7 @@ pub fn Sink(comptime Format: type) type {
 
         fn open(s: *Self) !void {
             if (s.opened) return;
+            if (@hasDecl(Format, "check")) try Format.check(s.shape, s.diag);
             try Format.open(s.writer, s.schema, s.shape);
             s.opened = true;
         }

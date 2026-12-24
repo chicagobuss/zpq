@@ -438,10 +438,12 @@ As in SQL, `sum / min / max / avg` over no non-null values are NULL (JSON `null`
 avg_state's pair becomes `{"sum": null, "count": 0}`) while `count` is 0.
 `avg(x)` is the mean, one value in every format: DOUBLE for integer and floating `x` (the sum, its integers summed
 exactly, divided once by the count), DECIMAL for a DECIMAL `x` (below). `avg_state(x)` is the same average as mergeable
-state for fan-out: `{"sum": .., "count": ..}` in JSON and NDJSON, `<name>__sum` and `<name>__count` columns in CSV and
-Parquet (a DOUBLE or exact DECIMAL(38, s) sum, a non-null INT64 count), so per-file answers merge exactly with
-`sum(<name>__sum) / sum(<name>__count)`; you cannot average means. A double avg is the avg_state sum over its count,
-bit for bit, and a DECIMAL avg is the avg_state sum over its count rounded once to the DECIMAL type (below).
+state for fan-out: `{"sum": .., "count": ..}` in JSON and NDJSON, `<name>__sum` and `<name>__count` columns in CSV,
+Parquet, and Arrow (a DOUBLE or exact DECIMAL(38, s) sum, a non-null INT64 count). Merging per-file answers with
+`sum(<name>__sum) / sum(<name>__count)` is exact for DECIMAL, and for integers as long as each per-file sum fits in a
+DOUBLE exactly (up to 2^53); past 2^53, merge `sum(x)` and `count(x)` instead, which are exact. You cannot average
+means. Within one query, a double avg is the avg_state sum over its count, bit for bit, and a DECIMAL avg is the
+avg_state sum over its count rounded once to the DECIMAL type (below).
 `-o out.parquet` writes the result as parquet: one row, or one row per group with the same columns and values as the
 JSON (avg_state as `<name>__sum` / `<name>__count`), with one difference: the Parquet column of an integer `sum` is an
 INT64, so a sum past the INT64 range (`sum` of BIGINT or UBIGINT values that add past 9223372036854775807) prints in

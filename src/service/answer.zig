@@ -67,7 +67,7 @@ pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: spine.Query.Sou
     const q = &running.q;
     var names: std.heap.ArenaAllocator = .init(setting.gpa);
     defer names.deinit();
-    const columns: spine.arrow.Columns = try .of(names.allocator(), q.schema(), q.shape());
+    const columns: spine.arrow.Columns = try .of(names.allocator(), q.schema(), q.shape(), setting.diag);
     var sink: spine.arrow.Sink = .init(columns, out, setting.diag);
     _ = try q.run(setting.gpa, sink.sink());
     return memory.dupe(u8, "{}");

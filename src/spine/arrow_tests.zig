@@ -574,7 +574,7 @@ test "arrow: the state of an average is two columns, wherever a tile has its sum
         .{ .name = "d", .is = .{ .avg_state = .{ .sum = 1, .count = 0, .decimal_scale = 2 } } },
         .{ .name = "g", .is = .{ .column = .{ .slot = 2, .nullable = false } } },
         .{ .name = "f", .is = .{ .avg_state = .{ .sum = 3, .count = 0, .decimal_scale = null } } },
-    });
+    }, null);
     const wanted = [_]c.Field{
         .{ .name = "d__sum", .meaning = .{ .decimal = .{ .precision = 38, .scale = 2 } }, .nullable = true },
         .{ .name = "d__count", .meaning = .int64 },
@@ -603,6 +603,22 @@ test "arrow: the state of an average is two columns, wherever a tile has its sum
     try t.expectEqualStrings("d__sum", diag.column.get());
     try s.commit(s.ctx);
     try t.expectEqual(3, compared.rows);
+}
+
+test "arrow: avg_state expanded name collision refuses with DuplicateOutputColumn" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const slots = [_]c.Field{
+        .{ .name = "", .meaning = .int64 },
+        .{ .name = "", .meaning = .float64, .nullable = true },
+        .{ .name = "a__count", .meaning = .int64 },
+    };
+    var diag: Diag = .{};
+    try t.expectError(error.DuplicateOutputColumn, arrow.Columns.of(arena.allocator(), &slots, &.{
+        .{ .name = "a", .is = .{ .avg_state = .{ .sum = 1, .count = 0, .decimal_scale = null } } },
+        .{ .name = "a__count", .is = .{ .column = .{ .slot = 2, .nullable = false } } },
+    }, &diag));
+    try t.expectEqualStrings("a__count", diag.column.get());
 }
 
 test "arrow: a column ends before its texts have more bytes than an i32 can say" {

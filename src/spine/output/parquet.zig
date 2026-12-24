@@ -20,6 +20,7 @@ const typed = @import("parquet_rows.zig");
 const keeper = @import("parquet_keeper.zig");
 const copied = @import("parquet_copied.zig");
 const Filters = @import("parquet_filters.zig");
+const flat_names = @import("flat_names.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
@@ -48,6 +49,8 @@ pub const Layout = struct {
     /// Plain copies coalesce consecutive small source row groups; filtered queries retain source grouping
     /// for row groups proved fully matching.
     coalesce: bool = true,
+    /// First colliding flattened `avg_state` column name, checked before emitting Parquet output.
+    duplicate_column: ?[]const u8 = null,
 
     pub const Leaf = typed.Leaf;
 };
@@ -166,6 +169,7 @@ pub const ParquetSink = struct {
     options: Options = .{},
     /// External byte target when constructed via `initTarget`; null means use internal `mem_buf`.
     ext_target: ?Target = null,
+    diag: ?*Diag = null,
     write_lock: std.Io.Mutex = .init,
 
     /// Attempt-scoped lease installed by `begin()` (null only in standalone unit tests that skip `drive.run`).
@@ -399,10 +403,18 @@ pub const ParquetSink = struct {
         return elems;
     }
 
+    fn checkLayout(self: *const ParquetSink) error{DuplicateOutputColumn}!void {
+        if (self.layout) |l| if (l.duplicate_column) |dup| {
+            Diag.setColumn(self.diag, dup);
+            return error.DuplicateOutputColumn;
+        };
+    }
+
     fn beginFn(ctx: *anyopaque, lease: C.Lease) anyerror!void {
         const self: *ParquetSink = @ptrCast(@alignCast(ctx));
         self.write_lock.lockUncancelable(futex_io);
         defer self.write_lock.unlock(futex_io);
+        try self.checkLayout();
 
         self.freeAttemptState();
         self.lease = lease;
@@ -446,6 +458,7 @@ pub const ParquetSink = struct {
         const self: *ParquetSink = @ptrCast(@alignCast(ctx));
         self.write_lock.lockUncancelable(futex_io);
         defer self.write_lock.unlock(futex_io);
+        try self.checkLayout();
 
         switch (offer) {
             .frame => |f| {
@@ -704,6 +717,7 @@ pub const ParquetSink = struct {
         const self: *ParquetSink = @ptrCast(@alignCast(ctx));
         self.write_lock.lockUncancelable(futex_io);
         defer self.write_lock.unlock(futex_io);
+        try self.checkLayout();
 
         try self.flushCopied();
         try self.endRowGroup();
@@ -864,7 +878,12 @@ pub fn buildLayout(
     if (!how.keep_ids or try repeatsAnId(arena, elements)) for (elements) |*element| {
         element.field_id = null;
     };
-    return .{ .elements = elements, .leaves = build.leaves.items, .coalesce = how.plain_copy };
+    return .{
+        .elements = elements,
+        .leaves = build.leaves.items,
+        .coalesce = how.plain_copy,
+        .duplicate_column = try flat_names.firstDuplicate(arena, shape),
+    };
 }
 
 pub const How = struct {
@@ -2638,6 +2657,32 @@ test "parquet: avg_state shape writes DECIMAL(38, s) and fails DecimalOverflow b
         } } }));
         try t.expectEqual(@as(usize, 0), ps.bytes_written);
     }
+}
+
+test "parquet: avg_state expanded name collision refuses before writing header" {
+    const t = std.testing;
+    const a = t.allocator;
+    const out_schema = [_]C.Field{
+        .{ .name = "__sum", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "a__count", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const shape = [_]C.Bound.Shape{
+        .{ .name = "a", .is = .{ .avg_state = .{ .sum = 0, .count = 1, .decimal_scale = null } } },
+        .{ .name = "a__count", .is = .{ .column = .{ .slot = 2, .nullable = false } } },
+    };
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const layout = try buildLayout(arena.allocator(), &out_schema, &shape, &.{ &.{}, &.{}, &.{} }, .{ .plain_copy = false });
+    try t.expectEqualStrings("a__count", layout.duplicate_column.?);
+    const ps = try ParquetSink.init(a, &out_schema, layout);
+    defer ps.deinit();
+    var diag: Diag = .{};
+    ps.diag = &diag;
+    const s = ps.sink();
+    try t.expectError(error.DuplicateOutputColumn, s.commit(s.ctx));
+    try t.expectEqualStrings("a__count", diag.column.get());
+    try t.expectEqual(@as(usize, 0), ps.committed.len);
 }
 
 test "parquet output: BloomStats, held filters are charged, and resolveBlooms refusals" {

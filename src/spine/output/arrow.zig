@@ -5,6 +5,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const frames = @import("frames.zig");
+const flat_names = @import("flat_names.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
@@ -149,7 +150,8 @@ pub const Columns = struct {
     }
 
     /// `shape` is the answer's (`Bound.shape`): an `avg_state` is two columns here.
-    pub fn of(arena: Allocator, schema: C.Schema, shape: ?[]const C.Bound.Shape) !Columns {
+    pub fn of(arena: Allocator, schema: C.Schema, shape: ?[]const C.Bound.Shape, diag: ?*Diag) !Columns {
+        try flat_names.check(diag, shape);
         var fields: std.ArrayList(C.Field) = .empty;
         var slots: std.ArrayList(usize) = .empty;
         for (shape orelse return .all(schema)) |one| switch (one.is) {

@@ -8,6 +8,7 @@ const Diag = @import("../../core/diag.zig").Diag;
 const dec_sum = @import("../../core/dec_sum.zig");
 const json_string = @import("../../engine/json_string.zig");
 const cells = @import("cells.zig");
+const flat_names = @import("flat_names.zig");
 const text = @import("text.zig");
 
 pub const Sink = text.Sink(Format);
@@ -29,6 +30,10 @@ fn writeCsvSuffixed(w: *std.Io.Writer, name: []const u8, suffix: []const u8) !vo
 const Format = struct {
     pub const name = "csv";
     pub const between = "";
+
+    pub fn check(shape: ?[]const C.Bound.Shape, diag: ?*Diag) !void {
+        try flat_names.check(diag, shape);
+    }
 
     pub fn open(w: *std.Io.Writer, schema: C.Schema, shape: ?[]const C.Bound.Shape) !void {
         if (shape) |all| {
@@ -284,4 +289,24 @@ test "csv: avg_state shape emits __sum/__count headers, exact negative 39-digit 
             ",0,,0\n",
         aw.written(),
     );
+}
+
+test "csv: avg_state expanded name collision refuses before writing header" {
+    const schema = [_]C.Field{
+        .{ .name = "__sum", .meaning = C.Meaning.float64, .nullable = true },
+        .{ .name = "__count", .meaning = C.Meaning.int64, .nullable = false },
+        .{ .name = "a__count", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const shape = [_]C.Bound.Shape{
+        .{ .name = "a", .is = .{ .avg_state = .{ .sum = 0, .count = 1, .decimal_scale = null } } },
+        .{ .name = "a__count", .is = .{ .column = .{ .slot = 2, .nullable = false } } },
+    };
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var diag: Diag = .{};
+    var out = Sink.initShape(&schema, &shape, &aw.writer, &diag);
+    const s = out.sink();
+    try std.testing.expectError(error.DuplicateOutputColumn, s.commit(s.ctx));
+    try std.testing.expectEqualStrings("a__count", diag.column.get());
+    try std.testing.expectEqual(@as(usize, 0), aw.written().len);
 }

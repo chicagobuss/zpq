@@ -531,3 +531,51 @@ test "a request over a store that goes silent makes one round of attempts" {
     try t.expect(r.server.stalled > 0);
     try t.expect(r.server.stalled <= 8 * @as(u32, zpq.io.retry.max_attempts));
 }
+
+test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    const sql_text = "SELECT avg_state(id) AS a, max(id) AS a__count FROM " ++ f;
+    const ndjson = try ask(a, &pool, "ZPQ_ENGINE=spine", "{\"sql\":\"" ++ sql_text ++ "\"}");
+    try t.expectStringStartsWith(ndjson, "{\"ok\":true");
+    try t.expect(std.mem.indexOf(u8, ndjson, "\\\"a\\\":{\\\"sum\\\":") != null);
+    try t.expect(std.mem.indexOf(u8, ndjson, "\\\"a__count\\\":") != null);
+
+    const Never = struct {
+        called: bool = false,
+        fn schema(ctx: *anyopaque, _: spine.contract.Schema) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return error.UnexpectedSchema;
+        }
+        fn batch(ctx: *anyopaque, _: spine.arrow.Batch) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return error.UnexpectedBatch;
+        }
+        fn todaySchema(ctx: *anyopaque, _: []const zpq.core.expr.agg.OutputCol) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return error.UnexpectedSchema;
+        }
+        fn todayBatch(ctx: *anyopaque, _: []const zpq.core.expr.agg.OutputCol, _: usize, _: usize) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.called = true;
+            return error.UnexpectedBatch;
+        }
+    };
+    var never: Never = .{};
+    const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
+    const got = try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, "{\"sql\":\"" ++ sql_text ++ "\"}", &pool, null, null, .{
+        .today = .{ .ctx = &never, .schema_fn = Never.todaySchema, .batch_fn = Never.todayBatch },
+        .spine = .{ .ctx = &never, .schema = Never.schema, .batch = Never.batch },
+    });
+    errdefer std.debug.print("{s}\n", .{got});
+    try t.expect(!never.called);
+    try t.expect(std.mem.indexOf(u8, got, "\"reason\":\"DuplicateOutputColumn\"") != null);
+    try t.expect(std.mem.indexOf(u8, got, "\"column\":\"a__count\"") != null);
+}

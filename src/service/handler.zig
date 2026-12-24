@@ -425,14 +425,23 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         };
         qa.profiler = profiler;
         var trace: ?TraceTarget = if (req.profile_url) |url| .{ .url = url } else null;
-        if (trace) |*to| {
-            const files = filesNamed(plan_storage.allocator(), &req, if (decoded_plan) |*plan| plan else null) catch |err|
-                return budgetRefusal(allocator, &plan_storage.charged, err);
-            to.keepOff(allocator, env, files) catch |err| return refusedTrace(allocator, err);
-            // The new engine says so itself, once it knows the files behind a text or a pattern. Today's doesn't.
-            to.apart = runs_on == .today and req.sql == null and for (files) |file| {
-                if (std.mem.indexOfScalar(u8, file, '*') != null) break false;
-            } else true;
+        // What a request writes can be none of the files that it names, however they are spelled. The new engine compares
+        // again, its output too, once it knows the files behind a text or a pattern.
+        if (req.output_url != null or trace != null) {
+            var names: TypedStorage = undefined;
+            names.init(allocator, &plan_ledger);
+            defer names.deinit();
+            if (trace) |*to| {
+                const files = filesNamed(names.allocator(), &req, if (decoded_plan) |*plan| plan else null) catch |err|
+                    return budgetRefusal(allocator, &names.charged, err);
+                to.keepOff(names.allocator(), env, files) catch |err|
+                    return if (err == error.ProfileUrlConflict) refusedTrace(allocator, err) else budgetRefusal(allocator, &names.charged, err);
+                to.apart = runs_on == .today and req.sql == null and for (files) |file| {
+                    if (std.mem.indexOfScalar(u8, file, '*') != null) break false;
+                } else true;
+            }
+            if (runs_on == .today) if (req.output_url) |output| zpq.io.same_object.checkNotInput(names.allocator(), env, output, req.inputs) catch |err|
+                return budgetRefusal(allocator, &names.charged, err);
         }
         qa.columnar_sink = if (columns) |taker| taker.today else null;
 

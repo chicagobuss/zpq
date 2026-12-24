@@ -1012,3 +1012,38 @@ test "an answer is never longer with its profile than the request allows" {
         for (seen) |n| try t.expect(n > 0);
     }
 }
+
+test "with an endpoint of one's own, no other Azure address of a file is written either" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fake: zpq.io.fake_azure.FakeAzure = undefined;
+    try fake.start(a);
+    defer fake.deinit();
+    fake.path_prefix = "/testacct";
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
+    const endpoint = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}/testacct", .{fake.port}, 0);
+    const unnamed = [_:null]?[*:0]const u8{ endpoint, "AZURE_STORAGE_ANONYMOUS=1" };
+    const misnamed = [_:null]?[*:0]const u8{ endpoint, "AZURE_STORAGE_ANONYMOUS=1", "AZURE_STORAGE_ACCOUNT=another" };
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+
+    const short = "az://ctr/in.parquet";
+    const web = "https://testacct.blob.core.windows.net/ctr/in.parquet";
+    const local = "ci/fixtures/parquet/nullable_mix.parquet";
+    const traced = "{\"error\":\"bad_request\",\"reason\":\"ProfileUrlConflict\",\"field\":\"profile_url\"}";
+    const written = "{\"error\":\"engine\",\"reason\":\"InputOutputSame\"";
+    // Without a variable that names an account, and with one that names another.
+    for ([_][:null]const ?[*:0]const u8{ &unnamed, &misnamed }) |lines| for ([_][2][]const u8{ .{ short, web }, .{ web, short } }) |pair| for ([_][]const u8{ "", ",\"row_groups\":[[0,1]]" }) |sliced| {
+        for ([_]struct { []const u8, []const u8 }{
+            .{ try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"]{s},\"aggregate\":\"count(*)\",\"profile_url\":\"{s}\"}}", .{ pair[0], sliced, pair[1] }), traced },
+            .{ try std.fmt.allocPrint(a, "{{\"inputs\":[\"" ++ local ++ "\"]{s},\"output_url\":\"{s}\",\"profile_url\":\"{s}\"}}", .{ sliced, pair[0], pair[1] }), traced },
+            .{ try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"]{s},\"output_url\":\"{s}\"}}", .{ pair[0], sliced, pair[1] }), written },
+        }) |case| {
+            errdefer std.debug.print("{s}\n", .{case[0]});
+            try fake.putBlob("ctr", "in.parquet", bytes, null);
+            try t.expectStringStartsWith(try service.handle(t.io, a, .{ .block = .{ .slice = lines } }, case[0], &pool, null), case[1]);
+            try t.expectEqualSlices(u8, bytes, (try fake.getBlobCopy(a, "ctr", "in.parquet")).?);
+        }
+    };
+}

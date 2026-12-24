@@ -876,6 +876,9 @@ const Build = struct {
         first: usize,
         /// Whether it has everything that its file has of it.
         whole: bool = true,
+        /// Whether it can have several values and lost all of its fields but one. In a LIST with several fields such a
+        /// group is what the list has. With one it's how a list holds that field, and only the field would be in it.
+        one_left: bool = false,
     };
 
     fn add(b: *Build, one: C.Bound.Shape) !Added {
@@ -935,20 +938,25 @@ const Build = struct {
                 const at = b.elements.items.len;
                 const how: schema.FieldRepetitionType = if (group.there == null) .REQUIRED else .OPTIONAL;
                 try b.elements.append(b.arena, groupElement(one.name, how, group.fields.len));
-                var added: ?Added = null;
-                for (group.fields) |field| {
+                var added: Added = undefined;
+                var list_stays = true;
+                for (group.fields, 0..) |field, n| {
                     const inside = try b.add(field);
-                    if (added == null) added = inside;
-                    if (!inside.whole) added.?.whole = false;
+                    if (n == 0) added = .{ .first = inside.first };
+                    if (!inside.whole) added.whole = false;
+                    if (inside.one_left) list_stays = false;
                 }
                 // What else its file says of the group.
-                const own = b.sources[added.?.first];
+                const own = b.sources[added.first];
                 if (own.len > b.path.items.len) {
                     var e = own[b.path.items.len - 1];
                     e.name = one.name;
-                    if (e.num_children != @as(i32, @intCast(group.fields.len))) added.?.whole = false;
+                    if (e.num_children != @as(i32, @intCast(group.fields.len))) {
+                        added.whole = false;
+                        added.one_left = e.repetition_type == .REPEATED and group.fields.len == 1;
+                    }
                     // A MAP without its values, or a VARIANT without its metadata, is none. A LIST may have anything in it.
-                    if (!added.?.whole and !isList(&e)) {
+                    if (!added.whole and !(isList(&e) and list_stays)) {
                         e.converted_type = null;
                         e.logical_type = null;
                         e.logical_type_raw = "";
@@ -958,7 +966,7 @@ const Build = struct {
                     e.num_children = @intCast(group.fields.len);
                     b.elements.items[at] = e;
                 }
-                return added.?;
+                return added;
             },
         }
     }

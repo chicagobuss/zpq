@@ -721,6 +721,20 @@ test "spine nested: some leaves of a group are copied, and what is left of a MAP
     const lists = dir ++ "format_repeated_group.parquet";
     const map = dir ++ "nested_key_shape.parquet";
     const variant = dir ++ "format_variant.parquet";
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const old = old: {
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, lists, a, .unlimited);
+        var meta = try metadata.open(a, bytes);
+        meta.schema.items[2].converted_type = .LIST;
+        var footer: thrift.Writer = .init(a);
+        try meta.write(&footer);
+        const rows = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(footer.bytes().len), .little);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "old.parquet", .data = try std.mem.concat(a, u8, &.{ rows, footer.bytes(), &len, "PAR1" }) });
+        break :old try tmp.dir.realPathFileAlloc(t.io, "old.parquet", a);
+    };
     // The last word is what the first group with an annotation says it is. VARIANT is passed on without knowing it.
     for ([_][4][]const u8{
         .{ nested, "st.a", "st?{a?}", "" },
@@ -729,6 +743,11 @@ test "spine nested: some leaves of a group are copied, and what is left of a MAP
         .{ lists, "phoneNumbers.phone.number", "phoneNumbers?{phone!{number!}}", "" },
         .{ lists, "id,phoneNumbers.phone.kind", "id! phoneNumbers?{phone!{kind?}}", "" },
         .{ dir ++ "list_int64.parquet", "l.list.element", "l?{list!{element?}}", "LIST" },
+        // A list the old way: what it has is `phone`, as long as that has several fields.
+        .{ old, "phoneNumbers", "phoneNumbers?{phone!{number! kind?}}", "LIST" },
+        .{ old, "phoneNumbers.phone.number,phoneNumbers.phone.kind", "phoneNumbers?{phone!{number! kind?}}", "LIST" },
+        .{ old, "phoneNumbers.phone.number", "phoneNumbers?{phone!{number!}}", "" },
+        .{ old, "id,phoneNumbers.phone.kind", "id! phoneNumbers?{phone!{kind?}}", "" },
         .{ map, "tags", "tags?{key_value!{key! value?}}", "MAP" },
         .{ map, "tags.key_value.key,tags.key_value.value", "tags?{key_value!{key! value?}}", "MAP" },
         .{ map, "tags.key_value.key", "tags?{key_value!{key!}}", "" },

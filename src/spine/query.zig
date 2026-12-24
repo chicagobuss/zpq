@@ -754,6 +754,9 @@ test "summary: a WHERE in one arm of a UNION ALL leaves the other arms' rows cou
         // Here `c` is joined with both arms, and they aren't with each other.
         .{ .sql = "SELECT count(*) AS n FROM (SELECT id FROM $ WHERE id < 3 UNION ALL SELECT id FROM $) u JOIN $ c ON c.id = u.id", .files = 3, .matched = 13 },
         .{ .sql = "SELECT id FROM $ ORDER BY id + (SELECT max(id) FROM $ WHERE id < 3)", .files = 2, .matched = 13 },
+        // `x` is read once, for a join with such a table and for an arm of its own.
+        .{ .sql = "WITH x AS (SELECT id FROM $) SELECT a.id FROM $ a JOIN x ON a.id = x.id WHERE a.id < 3 UNION ALL SELECT id FROM x", .files = 2, .matched = 13 },
+        .{ .sql = "WITH x AS (SELECT id FROM $) SELECT id FROM x UNION ALL SELECT a.id FROM $ a JOIN x ON a.id = x.id WHERE a.id < 0", .files = 2, .matched = 10 },
     }) |one| {
         const sql = try std.mem.replaceOwned(u8, a, one.sql, "$", quoted);
         defer a.free(sql);
@@ -765,6 +768,41 @@ test "summary: a WHERE in one arm of a UNION ALL leaves the other arms' rows cou
             try t.expect(got.rows_matched <= got.rows_scanned and got.rows_scanned <= got.rows_in);
         };
     }
+}
+
+test "summary: matched rows are counted in a query of thousands of arms on a small stack" {
+    const t = std.testing;
+    const a = t.allocator;
+    var sql: std.ArrayList(u8) = .empty;
+    defer sql.deinit(a);
+    const file = "'packaging/fixtures/tiny.parquet'";
+    try sql.appendSlice(a, "WITH t AS (SELECT id FROM " ++ file ++ ") SELECT count(*) AS n FROM (SELECT id FROM t");
+    for (0..5000) |_| try sql.appendSlice(a, " UNION ALL SELECT id FROM t");
+    try sql.appendSlice(a, ") u JOIN " ++ file ++ " b ON b.id = u.id WHERE b.id < 3");
+    var q: Query = undefined;
+    try q.init(a, sql.items, .{ .workers = 1 }, null, null);
+    defer q.deinit();
+    const Small = struct {
+        q: *Query,
+        failed: ?anyerror = null,
+        matched: u64 = 0,
+        fn run(s: *@This()) void {
+            var into: std.Io.Writer.Allocating = .init(t.allocator);
+            defer into.deinit();
+            var sink = jsonl.Sink.init(s.q.schema(), &into.writer, null);
+            const ran = s.q.runInto(t.allocator, sink.sink(), true) catch |err| {
+                s.failed = err;
+                return;
+            };
+            s.matched = ran.summary.rows_matched;
+        }
+    };
+    var small: Small = .{ .q = &q };
+    const thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Small.run, .{&small});
+    thread.join();
+    if (small.failed) |err| return err;
+    // Those of `b`. All that `t` has is joined with it.
+    try t.expectEqual(@as(u64, 2), small.matched);
 }
 
 test "summary: a CSV WHERE is counted by the rows step" {

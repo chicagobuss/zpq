@@ -12,92 +12,16 @@ const coalescer = @import("../../io/coalescer.zig");
 const runTree = @import("../../core/spawn.zig").runTree;
 const host = @import("host.zig");
 const Footer = @import("footer.zig").Footer;
-const By = @import("cuts.zig").By;
 const A = std.mem.Allocator;
 
-/// For each file what rules out each of its row groups.
+/// For each file whether each of its row groups is ruled out.
 pub const RuledOut = struct {
-    files: []const []const By = &.{},
+    files: []const []const bool = &.{},
     /// Any filter may have been read.
     asked: bool = false,
 
-    pub fn by(r: RuledOut, file: usize, at: usize) By {
-        return if (r.files.len > 0 and r.files[file].len > 0) r.files[file][at] else .nothing;
-    }
-};
-
-/// Whoever reads a chunk sees its dictionary first and can stop there, unless a store has sent the rest by then. To ask
-/// a store for dictionaries before anything else spares that, and is a round trip for nothing if they have the value.
-const Pages = struct {
-    objects: []const host.Object,
-    /// Fewer bytes than these come about as fast as the answer whether they are wanted.
-    enough: usize,
-    /// The most that the pages of a batch take, and one of them, as it is stored and opened.
-    room: usize,
-    largest: usize,
-    threads: usize,
-
-    /// What the pages of a row group take at most, 0 if none is worth asking for, and how many round trips that is.
-    const Takes = struct { bytes: usize = 0, trips: usize = 1 };
-
-    fn takes(p: Pages, rg: *const schema.RowGroup) Takes {
-        var all: Takes = .{};
-        for (rg.columns.items) |*chunk| {
-            const cm = if (chunk.meta_data) |*cm| cm else continue;
-            if (cm.bloom_filter_offset != null) continue;
-            const len = membership.dictionaryLen(cm) orelse continue;
-            if (len > p.largest) continue;
-            // Its header has to say first how long it is.
-            if (len == 0) all.trips = 2;
-            all.bytes += if (len == 0) p.largest else @intCast(len);
-        }
-        return all;
-    }
-
-    /// Whether reading all row groups that dictionaries may rule out takes long beside asking for the first of them.
-    fn payOff(
-        p: Pages,
-        brief: A,
-        footers: []const ?*const Footer,
-        plan: C.ReadPlan,
-        cuts: []const C.Cut,
-        columns: []const u32,
-    ) !bool {
-        var arena: std.heap.ArenaAllocator = .init(brief);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var bytes: usize = 0;
-        var trips: usize = 1;
-        for (footers, p.objects) |footer, object| if (footer) |f| for (0..f.kept.groups.len) |at| {
-            _ = arena.reset(.retain_capacity);
-            bytes +|= spared(p, a, f, at, object.len, plan, cuts, columns, &trips) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                // What is the matter with an entry is said by whoever opens the row group.
-                else => continue,
-            };
-            if (bytes >= trips *| p.enough) return true;
-        };
-        return false;
-    }
-
-    fn spared(
-        p: Pages,
-        a: A,
-        f: *const Footer,
-        at: usize,
-        len: usize,
-        plan: C.ReadPlan,
-        cuts: []const C.Cut,
-        columns: []const u32,
-        trips: *usize,
-    ) !usize {
-        const rg = try f.kept.few(a, f.meta, at, columns);
-        const own = p.takes(&rg);
-        if (own.bytes == 0 or (try f.judged(a, at, at, null, cuts)).judge(cuts) != .some) return 0;
-        trips.* = @max(trips.*, own.trips);
-        var n: usize = 0;
-        for ((try f.group(a, at, at, len, plan)).spans) |span| n +|= span.len;
-        return n;
+    pub fn has(r: RuledOut, file: usize, at: usize) bool {
+        return r.files.len > 0 and r.files[file].len > 0 and r.files[file][at];
     }
 };
 
@@ -110,6 +34,55 @@ const most_values = 8 << 10;
 const per_column = 2 << 10;
 const per_value = 2 * @sizeOf(membership.Key);
 
+/// To ask dictionaries instead of filters. Whoever reads a chunk sees its dictionary first and can stop there, but a
+/// store has sent the rest by then.
+pub const Pages = struct {
+    /// For each file how much there is to read of each of its row groups, and 0 of one that isn't asked about.
+    spares: []const []const usize,
+    /// Less than this comes about as fast as the answer whether it is wanted.
+    enough: usize,
+    /// The most that the pages of a batch take, and one of them, as it is stored and opened.
+    room: usize,
+    largest: usize,
+    threads: usize,
+
+    /// How much the pages of a row group take. If its footer doesn't say how long one is, it may be the whole chunk.
+    fn takes(p: Pages, rg: *const schema.RowGroup) usize {
+        var n: usize = 0;
+        for (rg.columns.items) |*chunk| {
+            const cm = if (chunk.meta_data) |*cm| cm else continue;
+            if (cm.bloom_filter_offset != null) continue;
+            const len = membership.dictionaryLen(cm) orelse continue;
+            if (len > p.largest) continue;
+            const all = std.math.cast(usize, cm.total_compressed_size) orelse continue;
+            n += if (len > 0) @intCast(len) else @min(p.largest, all);
+        }
+        return n;
+    }
+
+    /// Whether there is enough to spare, and the pages take little beside it.
+    fn payOff(p: Pages, brief: A, footers: []const ?*const Footer, columns: []const u32) !bool {
+        var arena: std.heap.ArenaAllocator = .init(brief);
+        defer arena.deinit();
+        var spared: usize = 0;
+        var taken: usize = 0;
+        for (footers, p.spares) |footer, all| for (all, 0..) |bytes, at| {
+            if (bytes == 0) continue;
+            _ = arena.reset(.retain_capacity);
+            const f = footer.?;
+            const rg = f.kept.few(arena.allocator(), f.meta, at, columns) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            const n = p.takes(&rg);
+            if (n == 0) continue;
+            spared +|= bytes;
+            taken +|= n;
+        };
+        return spared >= p.enough and taken <= spared / 8;
+    }
+};
+
 /// Ask the filters of `footers`, one for each file and null for a CSV file. `from.source(n)` reads the files from the
 /// `n`th on. What is returned lives in `a`, and all that is taken from `brief` is given back. `room` is what the reader
 /// may take in all: with too little of it nothing is asked, and that is settled beforehand.
@@ -121,6 +94,7 @@ pub fn ask(
     cuts: []const C.Cut,
     room: usize,
     from: anytype,
+    pages: ?Pages,
 ) !RuledOut {
     var arena: std.heap.ArenaAllocator = .init(brief);
     defer arena.deinit();
@@ -129,7 +103,6 @@ pub fn ask(
         if (f) |one| break one;
     } else return .{};
 
-    var pages: ?Pages = from.pages(plan);
     var asked: std.ArrayList(@FieldType(C.Cut, "column")) = .empty;
     var columns: std.ArrayList(u32) = .empty;
     // Counted before anything is made of them: a list may have more values than there is room for.
@@ -152,9 +125,7 @@ pub fn ask(
     }
     if (asked.items.len == 0) return .{};
     std.mem.sort(u32, columns.items, {}, std.sort.asc(u32));
-    if (pages) |p| if (!try p.payOff(brief, footers, plan, cuts, columns.items)) {
-        pages = null;
-    };
+    if (pages) |p| if (!try p.payOff(brief, footers, columns.items)) return .{};
     const most = @min(batch, room / 16 / (columns.items.len * per_column + values * per_value));
     if (most == 0) return .{};
     // They are asked of row groups that have these columns alone, one after another.
@@ -169,7 +140,7 @@ pub fn ask(
         else => .{ .and_filter = .{ .children = wanted.items } },
     };
 
-    const files = try a.alloc([]By, footers.len);
+    const files = try a.alloc([]bool, footers.len);
     @memset(files, &.{});
     var any = false;
     var some: std.heap.ArenaAllocator = .init(brief);
@@ -192,25 +163,26 @@ pub fn ask(
             var meta = first.meta.*;
             meta.row_groups = .empty;
             var place: std.ArrayList(usize) = .empty;
-            const groups = if (footers[file]) |f| blk: {
-                break :blk if (pages != null or hasAny(f, columns.items)) f.kept.groups.len else 0;
-            } else 0;
+            const any_here = if (footers[file]) |f| pages != null or hasAny(f, columns.items) else false;
+            const groups = if (any_here) footers[file].?.kept.groups.len else 0;
             if (groups > 0) {
                 const f = footers[file].?;
                 meta = f.meta.*;
                 meta.row_groups = .empty;
                 while (at < groups and n < most and (pages == null or held < pages.?.room)) : (at += 1) {
+                    if (pages) |p| if (p.spares[file][at] == 0) continue;
                     n += 1;
                     // What is the matter with an entry is said by whoever opens the row group.
                     const rg = f.kept.few(s, f.meta, at, columns.items) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => continue,
                     };
-                    const has = for (rg.columns.items) |chunk| {
+                    const takes = if (pages) |p| p.takes(&rg) else 0;
+                    held += takes;
+                    const has = if (pages != null) takes > 0 else for (rg.columns.items) |chunk| {
                         if (chunk.meta_data) |cm| if (cm.bloom_filter_offset != null) break true;
                     } else false;
-                    const takes = if (pages) |p| p.takes(&rg).bytes else 0;
-                    if (!has and takes == 0) continue;
+                    if (!has) continue;
                     // Only those that their statistics leave.
                     _ = judged.reset(.retain_capacity);
                     const segment = f.judged(judged.allocator(), at, at, null, cuts) catch |err| switch (err) {
@@ -218,7 +190,6 @@ pub fn ask(
                         else => continue,
                     };
                     if (segment.judge(cuts) != .some) continue;
-                    held += takes;
                     try meta.row_groups.append(s, rg);
                     try place.append(s, at);
                 }
@@ -230,26 +201,24 @@ pub fn ask(
             at = 0;
             n += 1;
         }
-        const stats = try membership.load(s, brief, filter, metas.items, from.source(start), .{
-            .dictionaries = pages != null,
+        const how: membership.Options = if (pages) |p| .{
+            .filters = false,
             .dictionaries_apart = true,
-            .largest_dictionary = if (pages) |p| p.largest else 0,
-            .threads = if (pages) |p| p.threads else 1,
-        });
+            .largest_dictionary = p.largest,
+            .threads = p.threads,
+        } else .{ .dictionaries = false };
+        const stats = try membership.load(s, brief, filter, metas.items, from.source(start), how);
         for (metas.items, places.items, start..) |*meta, place, i| for (meta.row_groups.items, place) |*rg, where| {
             if (prune.pruneRowGroup(rg, filter, meta) != .skip) continue;
             if (files[i].len == 0) {
-                files[i] = try a.alloc(By, footers[i].?.kept.groups.len);
-                @memset(files[i], .nothing);
+                files[i] = try a.alloc(bool, footers[i].?.kept.groups.len);
+                @memset(files[i], false);
             }
-            files[i][where] = for (rg.columns.items) |*chunk| {
-                if (chunk.absent.len > 0 and chunk.meta_data.?.bloom_filter_offset != null) break .filter;
-            } else .dictionary;
+            files[i][where] = true;
             any = true;
         };
         // They spared too little to go on reading them.
-        if (stats.bloom_stopped) break;
-        if (stats.dict_stopped) pages = null;
+        if (stats.bloom_stopped or stats.dict_stopped) break;
     }
     return .{ .files = if (any) files else &.{}, .asked = true };
 }
@@ -332,11 +301,6 @@ pub const Local = struct {
         l.rest = .{ .files = l.files[start..] };
         return l.rest.source();
     }
-
-    /// Whoever comes to a row group looks at its dictionaries first.
-    pub fn pages(_: *const Local, _: C.ReadPlan) ?Pages {
-        return null;
-    }
 };
 
 /// Files in a store, read by several requests at once.
@@ -351,7 +315,6 @@ pub const Remote = struct {
     window: usize,
     /// See `Transport.request`.
     request: usize,
-    workers: usize,
     start: usize = 0,
     /// The file of a request that failed.
     failed: ?usize = null,
@@ -372,25 +335,6 @@ pub const Remote = struct {
                 .split = split,
                 .window = r.window,
             },
-        };
-    }
-
-    /// Null for a read that may end early: it may be over by the time that the dictionaries are here. With fixed sizes
-    /// the memory that a query takes may not depend on what they say.
-    pub fn pages(r: *const Remote, plan: C.ReadPlan) ?Pages {
-        if (plan.wanted != null or plan.first_rows != null or plan.best_first != null) return null;
-        if (plan.window.jobs == 0) return null;
-        const enough = 4 *| r.request *| @min(plan.window.jobs, r.at_once);
-        var all: usize = 0;
-        for (r.ends) |end| all +|= end;
-        if (all < enough) return null;
-        return .{
-            .objects = r.objects,
-            .enough = enough,
-            // Half of the window for the pages, at least 16 of them, and a quarter for those that are being opened.
-            .room = r.window / 2,
-            .largest = r.window / 32,
-            .threads = std.math.clamp(r.workers, 1, 8),
         };
     }
 

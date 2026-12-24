@@ -61,8 +61,10 @@ const Piece = struct {
     raw: bool,
     /// What the footer says of its rows: whether the cuts leave none, or all of them pass the WHERE.
     footer_says: segments.Verdict,
-    /// What leaves none of them if the footer leaves some. Then `footer_says` is `none` too.
-    by: segments.By,
+    /// It leaves some, and a Bloom filter none. Then `footer_says` is `none` too.
+    by_bloom: bool,
+    /// The same for the dictionaries that were asked before anything else of it.
+    by_dictionary: bool = false,
     /// About how much its tile takes while it is lent.
     decoded: usize,
     /// What it takes of the window if it comes page by page. Null if it comes whole.
@@ -119,6 +121,8 @@ const Remote = struct {
     arena: Arena,
     workers: []Worker = &.{},
     pieces: []Piece = &.{},
+    files: []File = &.{},
+    transport: *store.Transport,
     plan: C.ReadPlan,
     cuts: []const C.Cut,
     /// See `parquet.mustCopy`.
@@ -141,6 +145,8 @@ const Remote = struct {
     front: usize = 0,
     /// Nothing from here on is asked for ahead of time. No limit once a worker has come this far.
     ahead: usize = std.math.maxInt(usize),
+    /// Whether the dictionaries of the pieces from there on are still to be asked.
+    unasked: bool = false,
     /// The first piece that can't be had, and why. Workers take the pieces in order, so whoever gets as far as a later
     /// one has this one before it, and the query doesn't need the later one any more.
     failed: struct { n: usize = std.math.maxInt(usize), why: anyerror = error.Unexpected } = .{},
@@ -350,7 +356,7 @@ const Remote = struct {
             .size = p.size,
             .raw = p.raw,
             .footer_says = p.footer_says,
-            .by = p.by,
+            .by_bloom = p.by_bloom,
             .decoded = p.decoded,
             .share = p.share,
             .least = p.least,
@@ -539,6 +545,45 @@ const Remote = struct {
         const object: *const store.Object = @ptrCast(@alignCast(ctx));
         return object.fetch(a, start, try a.alloc(u8, len));
     }
+    /// Ask for the dictionaries of the pieces from the `first`th on, which nobody has sent for yet, and let go of those
+    /// that they rule out. That only spares something: if it fails, whoever reads a piece says what is the matter.
+    fn askDictionaries(r: *Remote, first: usize, workers: usize) void {
+        r.letGo(r.pieces[first..], workers) catch {};
+    }
+    fn letGo(r: *Remote, pieces: []Piece, workers: usize) !void {
+        const window = r.plan.window;
+        // With fixed sizes the memory that a query takes may not depend on what they say. And the first rows of a
+        // source are those of its first row groups, whatever is in them.
+        if (r.cuts.len == 0 or window.jobs == 0 or r.plan.first_rows != null) return;
+        var arena: Arena = .init(r.memory());
+        defer arena.deinit();
+        const a = arena.allocator();
+        const spares = try a.alloc([]usize, r.files.len);
+        for (spares, r.files) |*all, *f| {
+            all.* = try a.alloc(usize, f.footer.kept.groups.len);
+            @memset(all.*, 0);
+        }
+        for (pieces) |*p| {
+            if (p.state == .waiting and p.footer_says == .some) spares[p.path][p.at] = p.size;
+        }
+        const ruled_out = try askBloom(r, a, r.memory(), r.free, .{
+            .spares = spares,
+            .enough = 8 *| r.transport.request,
+            // Half of the window for the pages, at least 16 of them, and a quarter for those that are being opened.
+            .room = window.bytes / 2,
+            .largest = window.bytes / 32,
+            .threads = std.math.clamp(workers, 1, 8),
+        });
+        for (pieces) |*p| if (p.state == .waiting and ruled_out.has(p.path, p.at)) {
+            counts.add(.ruled_out_by_dictionary);
+            p.by_dictionary = true;
+            p.footer_says = .none;
+            p.state = .gone;
+            p.spans = &.{};
+            p.size = 0;
+            p.decoded = 0;
+        };
+    }
     // What the driver calls.
 
     fn segment(ctx: *anyopaque, id: usize, n: usize) !bool {
@@ -557,11 +602,17 @@ const Remote = struct {
         }
         w.n = n;
         w.from = 0;
-        segments.count(r.pieces[n].footer_says, r.pieces[n].by, r.from_steps, id);
         if (n >= r.ahead) {
+            // Those before it had too few rows and hold nothing any more. Now all others are due, and until it is known
+            // which of them can be spared nobody has anything to do.
+            if (r.unasked) r.askDictionaries(r.ahead, r.workers.len);
+            r.unasked = false;
             r.ahead = std.math.maxInt(usize);
             r.changed();
         }
+        const p = &r.pieces[n];
+        segments.count(p.footer_says, p.by_bloom, r.from_steps, id);
+        if (p.by_dictionary and id < r.from_steps.seen.len) r.from_steps.seen[id].dict_pruned += 1;
         return true;
     }
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
@@ -712,16 +763,11 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     planning.end(.plan_ranges, profile.args(.{ chunks.items.len, all.len, requests, wanted, r.pieces.len, gone }));
 }
 
-/// What is read of filters and dictionaries takes no more than the window that the row groups get later.
-fn askBloom(
-    r: *Remote,
-    brief: A,
-    room: usize,
-    t: *store.Transport,
-    files: []const File,
-    workers: usize,
-) !bloom.RuledOut {
+/// What is read of filters or dictionaries takes no more than the window that the row groups get later.
+fn askBloom(r: *Remote, a: A, brief: A, room: usize, pages: ?bloom.Pages) !bloom.RuledOut {
     if (r.cuts.len == 0) return .{};
+    const files = r.files;
+    const t = r.transport;
     const feet = try brief.alloc(?*const footers.Footer, files.len);
     defer brief.free(feet);
     const objects = try brief.alloc(store.Object, files.len);
@@ -741,10 +787,9 @@ fn askBloom(
         .at_once = if (r.plan.window.jobs == 0) 1 else t.atOnce(),
         .window = r.plan.window.bytes,
         .request = t.request,
-        .workers = workers,
     };
-    errdefer if (from.failed) |file| r.from_steps.fail(0, .{ .file = file });
-    return bloom.ask(r.arena.allocator(), brief, feet, r.plan, r.cuts, room, &from);
+    errdefer if (from.failed) |file| if (pages == null) r.from_steps.fail(0, .{ .file = file });
+    return bloom.ask(a, brief, feet, r.plan, r.cuts, room, &from, pages);
 }
 
 pub fn open(
@@ -761,7 +806,15 @@ pub fn open(
     if (plan.window.segments == 0) return error.WindowTooSmall;
     const copies = try parquet.mustCopy(src, plan);
     const r = try lease.allocator.create(Remote);
-    r.* = .{ .arena = .init(lease.allocator), .plan = plan, .cuts = cuts, .copies = copies, .from_steps = lent, .free = lease.bytes };
+    r.* = .{
+        .arena = .init(lease.allocator),
+        .transport = t,
+        .plan = plan,
+        .cuts = cuts,
+        .copies = copies,
+        .from_steps = lent,
+        .free = lease.bytes,
+    };
     if (r.plan.window.bytes == 0) r.plan.window.bytes = lease.bytes;
     errdefer Remote.deinit(r);
     const a = r.arena.allocator();
@@ -801,7 +854,8 @@ pub fn open(
             f.footer_at = end.footerAt();
         }
     }
-    const ruled_out = try askBloom(r, lease.allocator, lease.bytes, t, files, workers);
+    r.files = files;
+    const ruled_out = try askBloom(r, a, lease.allocator, lease.bytes, null);
     for (files, 0..) |*f, i| {
         errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         for (0..f.footer.kept.groups.len) |at| {
@@ -811,13 +865,9 @@ pub fn open(
                 lent.fail(0, parquet.placeOf(err, i, at));
                 return err;
             };
-            const ruled_by = if (by_footer == null) .nothing else ruled_out.by(i, at);
-            switch (ruled_by) {
-                .nothing => {},
-                .filter => counts.add(.ruled_out_by_bloom),
-                .dictionary => counts.add(.ruled_out_by_dictionary),
-            }
-            const left = if (ruled_by != .nothing) null else by_footer;
+            const by_bloom = by_footer != null and ruled_out.has(i, at);
+            if (by_bloom) counts.add(.ruled_out_by_bloom);
+            const left = if (by_bloom) null else by_footer;
             const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
             const spans = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
             try pieces.append(a, .{
@@ -830,7 +880,7 @@ pub fn open(
                 .size = sizeOf(spans),
                 .raw = raw,
                 .footer_says = if (left) |g| (if (g.passed != null) .every else .some) else .none,
-                .by = ruled_by,
+                .by_bloom = by_bloom,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .least = if (left) |g| (if (plan.window.part > 0) try feed.leastRoom(g, plan) else 0) else 0,
@@ -850,6 +900,7 @@ pub fn open(
         r.visits = visits;
     };
     const promising_mark = if (r.visits) |visits| visits.promising else sufficient;
+    if (promising_mark == null) r.askDictionaries(0, workers) else r.unasked = true;
     var soon: usize = 0;
     for (r.pieces) |p| r.largest = @max(r.largest, p.decoded);
     for (r.pieces, 0..) |*p, n| {

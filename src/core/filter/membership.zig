@@ -780,6 +780,8 @@ pub const Options = struct {
     min_wave_prune: f64 = 0.25,
     /// Threads that decompress and scan a wave's dictionaries; 0 means one per CPU. The verdicts do not depend on it.
     threads: usize = 0,
+    /// Whether to read filters. Not if they were asked before.
+    filters: bool = true,
     /// Whether to read dictionaries too. A reader that looks at them anyway, when it comes to their row group, doesn't
     /// want them read before.
     dictionaries: bool = true,
@@ -1348,7 +1350,7 @@ const Probing = struct {
         const targets = try findTargets(self.arena, self.filter, leaves.items, self.metas);
         self.verdicts = try self.scratch.alloc(Verdict, self.metas.len);
         @memset(self.verdicts, .unknown);
-        try self.stage(.bloom, targets.items);
+        if (self.opts.filters) try self.stage(.bloom, targets.items);
         if (self.opts.dictionaries) try self.stage(.dictionary, targets.items);
     }
 

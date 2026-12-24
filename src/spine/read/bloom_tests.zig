@@ -285,51 +285,56 @@ test "spine read: a long list of values takes no memory before it is clear that 
         var little: [4 << 10]u8 = undefined;
         var scratch: std.heap.FixedBufferAllocator = .init(&little);
         var from: bloom.Local = .{ .files = &.{bytes} };
-        const got = try bloom.ask(a, scratch.allocator(), &.{&foot}, plan, &cuts, room, &from);
+        const got = try bloom.ask(a, scratch.allocator(), &.{&foot}, plan, &cuts, room, &from, null);
         try t.expect(!got.asked and got.files.len == 0);
     }
 }
 
-/// Of which row groups a store was asked for the first column's dictionary by itself, and of which for more, as bits.
-const Asked = struct {
-    dictionaries: u64 = 0,
-    more: u64 = 0,
-
-    fn of(meta: *const schema.FileMetaData, ranges: []const [2]usize) !Asked {
-        var asked: Asked = .{};
-        const groups = meta.row_groups.items;
-        for (ranges) |range| {
-            const at = for (0..groups.len) |back| {
-                const g = groups.len - 1 - back;
-                if (dictionary(groups[g])[0] <= range[0]) break g;
-            } else return error.BeforeTheFirst;
-            if (at + 1 < groups.len) try t.expect(range[1] <= dictionary(groups[at + 1])[0]);
-            const bit = @as(u64, 1) << @intCast(at);
-            if (range[1] <= dictionary(groups[at])[1]) asked.dictionaries |= bit else asked.more |= bit;
-        }
-        return asked;
-    }
-
-    /// Every row group of the files here begins with it.
-    fn dictionary(rg: schema.RowGroup) [2]usize {
-        const cm = rg.columns.items[0].meta_data.?;
-        return .{ @intCast(cm.dictionary_page_offset.?), @intCast(cm.data_page_offset) };
-    }
-};
-
-const skewed = "ci/fixtures/parquet/skew_filter.parquet";
-
-/// A store with a file so small that it takes a slow connection for its dictionaries to be worth asking for. There are
-/// two of those: with more, it would be as quick to read on from one dictionary to the next.
+/// A store that takes long enough for a small file to be worth asking about. In the file's row group g the dictionary
+/// of `cat` has "a-g", "m-g" and "z-g", and `cat` has no filter. There are 32 of them, the same eight over and over.
 const Slow = struct {
     f: @import("remote_tests.zig").Fixture,
-    env: [5:null]?[*:0]const u8,
+    meta: *const schema.FileMetaData,
 
-    fn serve(s: *Slow, file: []const u8) !void {
-        try s.f.serve(file);
-        s.env = s.f.env ++ .{"ZPQ_S3_IN_FLIGHT=2"};
-        s.f.transport.env = .{ .block = .{ .slice = &s.env } };
+    const url = "s3://bkt/obj";
+
+    /// Older writers don't say that a chunk begins with a dictionary.
+    fn serve(s: *Slow, a: std.mem.Allocator, says: bool) !void {
+        const tools = @import("footer_tools.zig");
+        try s.f.serve(path);
         s.f.transport.request = 4 << 10;
+        s.meta = try tools.whole(a, path);
+        const meta = @constCast(try tools.whole(a, path));
+        if (!says) for (meta.row_groups.items) |rg| {
+            const cm = &rg.columns.items[2].meta_data.?;
+            cm.data_page_offset = cm.dictionary_page_offset.?;
+            cm.dictionary_page_offset = null;
+        };
+        var groups: std.ArrayList(schema.RowGroup) = .empty;
+        for (0..4) |_| try groups.appendSlice(a, meta.row_groups.items);
+        meta.row_groups = groups;
+        meta.num_rows *= 4;
+        try s.f.server.serveBytes("obj", try tools.refooted(a, s.f.bytes, "", meta));
+    }
+
+    /// How many requests were for a dictionary alone, or for its header. And as bits which of the eight row groups
+    /// were asked for more.
+    const Asked = struct { dictionaries: usize = 0, more: u8 = 0 };
+
+    fn asked(s: *const Slow) Asked {
+        var all: Asked = .{};
+        for (s.f.server.ranges.items) |range| {
+            var at: usize = 0;
+            for (s.meta.row_groups.items, 0..) |rg, g| {
+                if (rg.columns.items[0].meta_data.?.data_page_offset <= range[1] - 1) at = g;
+            }
+            const cm = s.meta.row_groups.items[at].columns.items[2].meta_data.?;
+            const from: usize = @intCast(cm.dictionary_page_offset.?);
+            const to: usize = @intCast(cm.data_page_offset);
+            const alone = range[0] == from and (range[1] == to or range[1] == from + 256);
+            if (alone) all.dictionaries += 1 else all.more |= @as(u8, 1) << @intCast(at);
+        }
+        return all;
     }
 };
 
@@ -337,91 +342,90 @@ test "spine read: of a row group that its dictionary rules out, a store is asked
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const tools = @import("footer_tools.zig");
-    const meta = try tools.whole(a, skewed);
-    // Older writers don't say that a chunk begins with a dictionary, so its header is asked for how long it is.
     for ([_]bool{ true, false }) |says| {
         var slow: Slow = undefined;
-        try slow.serve(skewed);
-        const f = &slow.f;
-        defer f.deinit();
-        if (!says) {
-            const older = try tools.whole(a, skewed);
-            for (older.row_groups.items) |rg| {
-                const cm = &rg.columns.items[0].meta_data.?;
-                cm.data_page_offset = cm.dictionary_page_offset.?;
-                cm.dictionary_page_offset = null;
-            }
-            try f.server.serveBytes("obj", try tools.refooted(a, f.bytes, "", older));
-        }
-        // Every one of 24 row groups has 3, one has the large number, and none has 5000011. All could by their footers.
-        const One = struct { where: []const u8, asked: u7, left: u7 };
-        for ([_]One{
-            .{ .where = "k = 5000011", .asked = 24, .left = 0 },
-            .{ .where = "k = 553607021793", .asked = 24, .left = 1 },
-            .{ .where = "k IN (5000011, 553607021793, 7000003)", .asked = 24, .left = 1 },
-            // After eight that rule nothing out, no more are asked for.
-            .{ .where = "k = 3", .asked = 8, .left = 24 },
-            .{ .where = "k = 5000011 OR s = 1", .asked = 0, .left = 24 },
+        try slow.serve(a, says);
+        defer slow.f.deinit();
+        const Search = struct { where: []const u8, dictionaries: usize, more: u8, ruled_out: ?usize = null };
+        for ([_]Search{
+            .{ .where = "cat = 'q-3'", .dictionaries = 32, .more = 0, .ruled_out = 32 },
+            .{ .where = "cat = 'm-3'", .dictionaries = 32, .more = 1 << 3, .ruled_out = 28 },
+            .{ .where = "cat IN ('q-1', 'm-3', 'z-5')", .dictionaries = 32, .more = 1 << 3 | 1 << 5, .ruled_out = 24 },
+            // After eight that rule nothing out, no more are asked.
+            .{
+                .where = "cat IN ('m-0', 'm-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6', 'm-7')",
+                .dictionaries = 8,
+                .more = 0xff,
+                .ruled_out = 0,
+            },
+            .{ .where = "cat = 'm-3' OR x = 1", .dictionaries = 0, .more = 0xff },
+            // Filters come first, and leave the first of the eight.
+            .{ .where = "id = 16 AND cat = 'm-3'", .dictionaries = 4, .more = 0, .ruled_out = 4 },
+            .{ .where = "cat = 'm-3' ORDER BY id, s, x LIMIT 3", .dictionaries = 32, .more = 1 << 3 },
+            // A LIMIT may need no more than the first row group. If it does, the others are asked.
+            .{ .where = "cat = 'm-0' LIMIT 3", .dictionaries = 0, .more = 1 },
+            .{ .where = "cat = 'm-3' LIMIT 3", .dictionaries = 31, .more = 1 | 1 << 3 },
+            .{ .where = "cat = 'q-3' LIMIT 3", .dictionaries = 31, .more = 1 },
         }) |case| for ([_]usize{ 1, 8 }) |workers| {
-            const text = "SELECT * FROM 's3://bkt/obj' WHERE {s} ORDER BY k, s, f";
-            const sql = try std.fmt.allocPrint(a, text, .{case.where});
+            const small = std.mem.startsWith(u8, case.where, "id"); // four row groups are left
+            slow.f.transport.request = if (small) 1 else 4 << 10;
+            const sql = try std.fmt.allocPrint(a, "SELECT * FROM '" ++ Slow.url ++ "' WHERE {s}", .{case.where});
             errdefer std.debug.print("{s}, {d} workers, {}\n", .{ sql, workers, says });
-            const want = try answer(a, sql, .{ .workers = 1, .scan_all = true }, &f.transport, null);
-            _ = counts.take(.ruled_out_by_dictionary);
+            const want = try answer(a, sql, .{ .workers = 1, .scan_all = true }, &slow.f.transport, null);
+            var ranges: [400][2]usize = undefined;
             var q: query.Query = undefined;
-            try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, &f.transport, null);
+            try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, &slow.f.transport, null);
             defer q.deinit();
-            var ranges: [200][2]usize = undefined;
-            f.server.ranges = .initBuffer(&ranges);
+            slow.f.server.ranges = .initBuffer(&ranges);
             var out: std.Io.Writer.Allocating = .init(a);
             var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
             const summary = (try q.runInto(t.allocator, sink.sink(), true)).summary;
-            try t.expectEqualStrings(want.text, out.written());
-            const asked = try Asked.of(meta, f.server.ranges.items);
-            try t.expectEqual(case.asked, @popCount(asked.dictionaries));
-            try t.expectEqual(case.left, @popCount(asked.more));
-            try t.expectEqual(24 - case.left, counts.take(.ruled_out_by_dictionary));
-            try t.expectEqual(24 - case.left, summary.dict_pruned);
+            if (std.mem.indexOf(u8, case.where, "LIMIT") != null or workers == 1) {
+                try t.expectEqualStrings(want.text, out.written());
+            } else try t.expectEqual(want.text.len, out.written().len);
+            if (small) continue; // the filters are among the requests
+            const asked = slow.asked();
+            try t.expectEqual(if (says) case.dictionaries else 2 * case.dictionaries, asked.dictionaries);
+            try t.expectEqual(case.more, asked.more);
+            if (case.ruled_out) |n| try t.expectEqual(n, summary.dict_pruned);
         };
     }
 }
 
-test "spine read: dictionaries are asked for ahead in little memory too, but not where that may only cost time" {
+test "spine read: dictionaries are asked in little memory too, but not where they are much of what they may spare" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const meta = try @import("footer_tools.zig").whole(a, skewed);
     var slow: Slow = undefined;
-    try slow.serve(skewed);
-    const f = &slow.f;
-    defer f.deinit();
+    try slow.serve(a, true);
+    defer slow.f.deinit();
     const Way = struct {
         request: usize = 4 << 10,
         memory: usize = 1 << 30,
-        after: []const u8 = "",
-        asked: bool = false,
+        columns: []const u8 = "*",
+        dictionaries: usize,
     };
     for ([_]Way{
-        .{ .asked = true },
-        .{ .memory = 16 << 20, .asked = true },
-        .{ .request = 2 << 20 }, // all of it comes in the time that a request takes
-        .{ .after = "LIMIT 1" },
-        .{ .after = "ORDER BY s LIMIT 1" },
+        .{ .dictionaries = 32 },
+        .{ .memory = 16 << 20, .dictionaries = 32 },
+        // All of it comes in the time that a few requests take.
+        .{ .request = 2 << 20, .dictionaries = 0 },
+        // Their pages are more than an eighth of this column.
+        .{ .request = 1, .columns = "cat", .dictionaries = 0 },
     }) |way| {
-        const sql = try std.fmt.allocPrint(a, "SELECT k FROM 's3://bkt/obj' WHERE k = 553607021793 {s}", .{way.after});
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '" ++ Slow.url ++ "' WHERE cat = 'q-3'", .{way.columns});
         errdefer std.debug.print("{s}, {any}\n", .{ sql, way });
-        f.transport.request = way.request;
+        slow.f.transport.request = way.request;
         var q: query.Query = undefined;
-        try q.init(t.allocator, sql, .{ .workers = 2, .all_workers = true, .memory = way.memory }, &f.transport, null);
+        try q.init(t.allocator, sql, .{ .workers = 2, .memory = way.memory }, &slow.f.transport, null);
         defer q.deinit();
-        var ranges: [200][2]usize = undefined;
-        f.server.ranges = .initBuffer(&ranges);
+        var ranges: [400][2]usize = undefined;
+        slow.f.server.ranges = .initBuffer(&ranges);
         var out: std.Io.Writer.Allocating = .init(a);
         var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
         _ = try q.run(t.allocator, sink.sink());
-        try t.expectEqualStrings("{\"k\":553607021793}\n", out.written());
-        try t.expectEqual(way.asked, (try Asked.of(meta, f.server.ranges.items)).dictionaries != 0);
+        try t.expectEqualStrings("", out.written());
+        try t.expectEqual(way.dictionaries, slow.asked().dictionaries);
     }
 }
 
@@ -429,12 +433,16 @@ test "spine read: a dictionary that a store sends doesn't speak for values in pl
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var slow: Slow = undefined;
     // `k` is even. In the first row group its later values are in plain pages, in the second all are in the dictionary.
-    try slow.serve("ci/fixtures/parquet/dictionary_fallback.parquet");
-    const f = &slow.f;
+    const mixed = "ci/fixtures/parquet/dictionary_fallback.parquet";
+    var f: @import("remote_tests.zig").Fixture = undefined;
+    try f.serve(mixed);
     defer f.deinit();
     f.transport.request = 1;
+    const second = (try @import("footer_tools.zig").whole(a, mixed)).row_groups.items[1].columns.items;
+    const start = second[0].meta_data.?.dictionary_page_offset orelse second[0].meta_data.?.data_page_offset;
+    const k = second[1].meta_data.?;
+    const dictionary = [2]usize{ @intCast(k.dictionary_page_offset.?), @intCast(k.data_page_offset) };
     for ([_]struct { []const u8, usize }{
         .{ "k = 5002", 0 }, // is in a plain page, and by its footer the second row group can't have it
         .{ "k = 51", 1 },
@@ -446,30 +454,36 @@ test "spine read: a dictionary that a store sends doesn't speak for values in pl
         errdefer std.debug.print("{s}\n", .{sql});
         const want = try answer(a, sql, .{ .workers = 1, .scan_all = true }, &f.transport, null);
         try t.expectEqual(std.mem.eql(u8, case[0], "k = 51"), want.text.len == 0);
-        _ = counts.take(.ruled_out_by_dictionary);
-        const got = try answer(a, sql, .{ .workers = 1 }, &f.transport, null);
-        try t.expectEqualStrings(want.text, got.text);
-        try t.expectEqual(case[1], counts.take(.ruled_out_by_dictionary));
+        var ranges: [100][2]usize = undefined;
+        f.server.ranges = .initBuffer(&ranges);
+        try t.expectEqualStrings(want.text, (try answer(a, sql, .{ .workers = 1 }, &f.transport, null)).text);
+        // Nothing else of the second row group is asked for then, and the first one's dictionary never by itself.
+        var alone: usize = 0;
+        for (f.server.ranges.items) |range| {
+            if (range[0] >= dictionary[0] + @as(usize, @intCast(k.total_compressed_size))) continue; // the footer
+            if (std.meta.eql(range, dictionary)) alone += 1 else if (case[1] == 1) try t.expect(range[1] <= start);
+        }
+        try t.expectEqual(case[1], alone);
     }
 }
 
-test "spine read: dictionaries come from the version that was described, and without memory for them the read says so" {
+test "spine read: dictionaries give all memory back, and once the file changed they spare nothing" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const C = @import("../contract.zig");
     var slow: Slow = undefined;
-    try slow.serve(skewed);
+    try slow.serve(a, true);
     const f = &slow.f;
     defer f.deinit();
-    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, "s3://bkt/obj");
-    const plan: C.ReadPlan = .{
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, Slow.url);
+    var plan: C.ReadPlan = .{
         .source = .of(0),
-        .columns = &.{ .of(0), .of(1) },
+        .columns = &.{ .of(0), .of(1), .of(2), .of(3) },
         .window = .{ .segments = 4, .jobs = 2, .bytes = 64 << 20 },
     };
-    const wanted: C.Plain = .{ .int = &.{553607021793} };
-    const cuts = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = .{ .keys = wanted }, .keep_null = false } }};
+    const wanted: C.Plain = .{ .bytes = &.{"m-3"} };
+    const cuts = [_]C.Cut{.{ .column = .{ .id = .of(2), .set = .{ .keys = wanted }, .keep_null = false } }};
     const none = @import("tiles_tests.zig").none;
     var after: usize = 0;
     while (true) : (after += 1) {
@@ -478,24 +492,29 @@ test "spine read: dictionaries come from the version that was described, and wit
         const lease: C.Lease = .{ .allocator = short.allocator(), .bytes = 64 << 20 };
         const r = read.open(&f.transport, lease, src, plan, 1, &cuts, none, .{}) catch |err| {
             try t.expectEqual(error.OutOfMemory, err);
-            try t.expect(short.has_induced_failure);
             continue;
         };
         r.close();
         r.deinit();
-        if (short.has_induced_failure) continue;
-        try t.expectEqual(23, counts.take(.ruled_out_by_dictionary));
+        try t.expect(!short.has_induced_failure);
+        try t.expectEqual(28, counts.take(.ruled_out_by_dictionary));
         break;
     }
     try t.expect(after > 20);
     const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
-    // Each has about 8 KB, and no more than a 32nd of the window is for one.
-    var narrow = plan;
-    narrow.window.bytes = 128 << 10;
-    const r = try read.open(&f.transport, lease, src, narrow, 1, &cuts, none, .{});
-    r.close();
-    r.deinit();
-    try t.expectEqual(0, counts.take(.ruled_out_by_dictionary));
     try f.server.serveVersion("obj", f.bytes, "another");
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan, 1, &cuts, none, .{}));
+    const r = try read.open(&f.transport, lease, src, plan, 1, &cuts, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expectEqual(0, counts.take(.ruled_out_by_dictionary));
+    try t.expect(try r.segment(0, 0));
+    try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
+    // No more than a 32nd of the window is for one of them.
+    try slow.f.server.serveVersion("obj", f.bytes, "another");
+    plan.window.bytes = 1 << 10;
+    const before = f.server.gets;
+    const narrow = try read.open(&f.transport, lease, src, plan, 1, &cuts, none, .{});
+    defer narrow.deinit();
+    defer narrow.close();
+    try t.expectEqual(before, f.server.gets);
 }

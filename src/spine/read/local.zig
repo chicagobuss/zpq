@@ -78,7 +78,7 @@ fn askBloom(
         all.* = f.backing.slice();
     }
     var from: bloom.Local = .{ .files = bytes };
-    const out = try bloom.ask(a, lease.allocator, feet, plan, cuts, lease.bytes, &from);
+    const out = try bloom.ask(a, lease.allocator, feet, plan, cuts, lease.bytes, &from, null);
     if (out.asked) for (files, 0..) |*f, i| if (f.csv == null) f.backing.intact(f.path) catch |err| {
         lent.fail(0, .{ .file = i });
         return err;
@@ -129,7 +129,7 @@ const Piece = struct {
     /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
     nothing: bool = false,
     /// It was the Bloom filter.
-    by: segments.By = .nothing,
+    by_bloom: bool = false,
     /// If it is one of several of its row group.
     part: ?Part = null,
 
@@ -271,7 +271,7 @@ const Local = struct {
             w.letGo();
             w.segment = .{ .n = p.n, .rows = 0 };
             // What has been ruled out since is counted by whoever found it.
-            if (p.nothing and p.csv == null) segments.count(.none, p.by, r.lent, id);
+            if (p.nothing and p.csv == null) segments.count(.none, p.by_bloom, r.lent, id);
             if (found == .none_passes) (tiles.Step{ .next = .passed, .rows = try p.rows() }).count(r.lent, id);
         } else if (p.csv) |part| {
             w.segment = .{ .n = p.n, .rows = part.rows };
@@ -283,7 +283,7 @@ const Local = struct {
             _ = w.group_arena.reset(.free_all);
             w.group = try r.groupOf(w.group_arena.allocator(), p);
             w.segment = w.group.segment;
-            if (!p.goesOn()) segments.count(if (w.group.passed != null) .every else .some, .nothing, r.lent, id);
+            if (!p.goesOn()) segments.count(if (w.group.passed != null) .every else .some, false, r.lent, id);
         }
         w.from = 0;
         w.to = w.segment.rows;
@@ -640,10 +640,10 @@ pub fn open(
                 lent.fail(0, P.placeOf(err, path, at));
                 return err;
             };
-            const ruled_by = if (none or by_footer == null) .nothing else ruled_out.by(path, at);
-            if (ruled_by == .filter) counts.add(.ruled_out_by_bloom);
-            const left = if (none or ruled_by != .nothing) null else by_footer;
-            r.pieces[i] = .{ .file = f, .n = i, .at = at, .first = first, .nothing = left == null, .by = ruled_by };
+            const by_bloom = !none and by_footer != null and ruled_out.has(path, at);
+            if (by_bloom) counts.add(.ruled_out_by_bloom);
+            const left = if (none or by_bloom) null else by_footer;
+            r.pieces[i] = .{ .file = f, .n = i, .at = at, .first = first, .nothing = left == null, .by_bloom = by_bloom };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;
             if (plan.reaches(before)) end = i;

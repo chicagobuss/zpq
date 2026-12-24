@@ -27,6 +27,10 @@ Parquet for a pipe is usually written to an unnamed file under `TMPDIR` or `/tmp
 is complete. If `TMPDIR` isn't set and `/tmp` lives in memory, as on many Linux systems, that is `/var/tmp`. Without
 room on a disk, one worker writes straight into the pipe.
 
+A Parquet file keeps the field IDs of its input's columns when they all come from one table and none would be there
+twice. After a join of tables with IDs, a GROUP BY or an aggregate, it has none, because a reader that goes by ID would
+take one column for another. A column that is computed has none either.
+
 The JSON output has no whitespace between tokens. Each row object has one key per output column, in column order:
 - for `--columns`, the order of the file's schema;
 - for `--select` and SQL, the order of the list;

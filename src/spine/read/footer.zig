@@ -231,6 +231,18 @@ pub const Group = struct {
     pub fn count(g: Group) error{BadMetadata}!usize {
         return std.math.cast(usize, g.rows) orelse error.BadMetadata;
     }
+
+    fn with(g: Group, chunks: []schema.ColumnChunk) !schema.RowGroup {
+        var rg: schema.RowGroup = .{
+            .columns = .fromOwnedSlice(chunks),
+            .total_byte_size = g.bytes,
+            .num_rows = g.rows,
+        };
+        // Passed before; this drops an unusable page index again.
+        var rows: i64 = 0;
+        try metadata.checkRowGroupFields(&rg, &rows);
+        return rg;
+    }
 };
 
 /// The row groups of one file, and what else is needed to read their entries.
@@ -240,6 +252,8 @@ pub const Kept = struct {
     columns: []const u32,
     /// What the chunks of each of them take without compression, all together. Null if an entry doesn't say.
     unpacked: []const ?u64,
+    /// Whether any chunk of each of them says that it has a Bloom filter.
+    bloom: []const bool,
     created_by: ?[]const u8,
     column_orders: ?[]const i16,
 
@@ -259,8 +273,10 @@ pub const Kept = struct {
             .len = len,
             .columns = columns,
             .unpacked = try a.alloc(?u64, columns.len),
+            .bloom = try a.alloc(bool, columns.len),
         };
         @memset(pass.unpacked, 0);
+        @memset(pass.bloom, false);
         var reader: thrift.Reader = .init(bytes);
         reader.readStructBegin();
         // Lists that come before the schema, which writers don't do, have to wait for it.
@@ -284,9 +300,15 @@ pub const Kept = struct {
             .groups = pass.groups.items,
             .columns = try a.dupe(u32, columns),
             .unpacked = pass.unpacked,
+            .bloom = pass.bloom,
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
         };
+    }
+
+    pub fn hasBloom(k: Kept, id: u32) bool {
+        const i = std.mem.indexOfScalar(u32, k.columns, id) orelse return false;
+        return k.bloom[i];
     }
 
     /// Row group `n` as a footer parsed whole has it, but only with `columns`, some of those that were kept, ascending.
@@ -295,33 +317,40 @@ pub const Kept = struct {
     pub fn group(k: Kept, a: A, meta: *const schema.FileMetaData, n: usize, columns: []const u32) !schema.RowGroup {
         const kept = k.groups[n];
         const own = meta.asStored();
-        const leaves = own.leaf_index.?.leaves.items;
-        const all = try a.alloc(schema.ColumnChunk, leaves.len);
+        const all = try a.alloc(schema.ColumnChunk, own.leaf_index.?.leaves.items.len);
         @memset(all, .{ .file_path = null, .file_offset = 0, .meta_data = null });
         var left = columns;
         for (k.columns, 0..) |id, i| {
             if (left.len == 0) break;
             if (left[0] != id) continue;
             left = left[1..];
-            counts.add(.footer_entries);
-            var reader: thrift.Reader = .init(kept.entries[if (i == 0) 0 else kept.ends[i - 1]..kept.ends[i]]);
-            const chunk = &all[id];
-            schema.ColumnChunk.readInto(a, &reader, chunk) catch |err| return damaged(err);
-            const cm = if (chunk.meta_data) |*cm| cm else continue;
-            const leaf = leaves[id];
-            // Checked when it was kept: it says the same, or may be left out.
-            cm.path_in_schema = .fromOwnedSlice(@constCast(leaf.path));
-            cm.writer_stats = writers.policy(k.created_by, cm.type, .{ .element = own.schema.items[leaf.element] });
+            try k.entry(a, &own, n, i, &all[id]);
         }
-        var rg: schema.RowGroup = .{
-            .columns = .fromOwnedSlice(all),
-            .total_byte_size = kept.bytes,
-            .num_rows = kept.rows,
-        };
-        // Passed before; this drops an unusable page index again.
-        var rows: i64 = 0;
-        try metadata.checkRowGroupFields(&rg, &rows);
-        return rg;
+        return kept.with(all);
+    }
+
+    /// Row group `n` with `columns` alone, one after another whatever their ids are: a file may have thousands of
+    /// others, and many row groups. All of them were kept, ascending.
+    pub fn few(k: Kept, a: A, meta: *const schema.FileMetaData, n: usize, columns: []const u32) !schema.RowGroup {
+        const own = meta.asStored();
+        const chunks = try a.alloc(schema.ColumnChunk, columns.len);
+        for (columns, chunks) |id, *chunk| {
+            try k.entry(a, &own, n, std.mem.indexOfScalar(u32, k.columns, id) orelse return error.BadColumn, chunk);
+        }
+        return k.groups[n].with(chunks);
+    }
+
+    /// Parse the entry of the kept column `i` in row group `n`.
+    fn entry(k: Kept, a: A, own: *const schema.FileMetaData, n: usize, i: usize, chunk: *schema.ColumnChunk) !void {
+        const kept = k.groups[n];
+        counts.add(.footer_entries);
+        var reader: thrift.Reader = .init(kept.entries[if (i == 0) 0 else kept.ends[i - 1]..kept.ends[i]]);
+        schema.ColumnChunk.readInto(a, &reader, chunk) catch |err| return damaged(err);
+        const cm = if (chunk.meta_data) |*cm| cm else return;
+        const leaf = own.leaf_index.?.leaves.items[k.columns[i]];
+        // Checked when it was kept: it says the same, or may be left out.
+        cm.path_in_schema = .fromOwnedSlice(@constCast(leaf.path));
+        cm.writer_stats = writers.policy(k.created_by, cm.type, .{ .element = own.schema.items[leaf.element] });
     }
 };
 
@@ -331,6 +360,7 @@ const Pass = struct {
     len: usize,
     columns: []const u32,
     unpacked: []?u64,
+    bloom: []bool,
     leaves: ?metadata.LeafPaths = null,
     groups: std.ArrayList(Group) = .empty,
     rows: i64 = 0,
@@ -358,7 +388,7 @@ const Pass = struct {
         const ends = try p.a.alloc(u32, p.columns.len);
         var end: usize = 0;
         var sound = true;
-        for (parts, ends, p.columns, p.unpacked) |*to, *at, id, *unpacked| {
+        for (parts, ends, p.columns, p.unpacked, p.bloom) |*to, *at, id, *unpacked, *has_bloom| {
             if (id >= entries.items.len) return error.BadColumn;
             to.* = entries.items[id];
             end += to.len;
@@ -371,6 +401,7 @@ const Pass = struct {
             const more = std.math.cast(u64, cm.total_uncompressed_size);
             unpacked.* = if (unpacked.* != null and more != null) unpacked.*.? +| more.? else null;
             if (chunkRange(cm, p.len) == null) sound = false;
+            if (cm.bloom_filter_offset != null) has_bloom.* = true;
         }
         return .{
             .rows = rg.num_rows,

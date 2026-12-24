@@ -14,6 +14,7 @@ const snapshot = @import("snapshot.zig");
 const counts = @import("counts.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const best = @import("best.zig");
+const bloom = @import("bloom.zig");
 const Coming = @import("coming.zig");
 const Arena = std.heap.ArenaAllocator;
 
@@ -56,6 +57,33 @@ pub fn explainCsv(a: std.mem.Allocator, source: C.Source, at: C.Place, err: anye
     @import("../../engine/csv_write.zig").explain(diag, err, &failure, names, cfg.strict);
 }
 
+/// The filters of a file that changed meanwhile say nothing, whatever they said.
+fn askBloom(
+    a: std.mem.Allocator,
+    lease: C.Lease,
+    files: []const File,
+    plan: C.ReadPlan,
+    cuts: []const C.Cut,
+    lent: C.Lent,
+) !bloom.RuledOut {
+    if (cuts.len == 0) return .{};
+    const feet = try lease.allocator.alloc(?*const footers.Footer, files.len);
+    defer lease.allocator.free(feet);
+    const bytes = try lease.allocator.alloc([]const u8, files.len);
+    defer lease.allocator.free(bytes);
+    for (files, feet, bytes) |*f, *foot, *all| {
+        foot.* = if (f.batches == null) &f.footer else null;
+        all.* = f.backing.slice();
+    }
+    var from: bloom.Local = .{ .files = bytes };
+    const out = try bloom.ask(a, lease.allocator, feet, plan, cuts, lease.bytes, &from);
+    if (out.asked) for (files, 0..) |*f, i| if (f.batches == null) f.backing.intact(f.path) catch |err| {
+        lent.fail(0, .{ .file = i });
+        return err;
+    };
+    return out;
+}
+
 const Backing = union(enum) {
     mapped: fs.Mapped,
     bytes: []const u8,
@@ -92,7 +120,7 @@ const Piece = struct {
     n: usize,
     at: usize,
     csv: ?Batch = null,
-    /// The cuts leave no row, as far as its footer says.
+    /// The cuts leave no row, as far as its footer says, or a Bloom filter of its columns.
     nothing: bool = false,
 };
 const Worker = struct {
@@ -355,6 +383,7 @@ pub fn open(
         f.footer = try footers.forOpen(a, lease.allocator, snap, metadata.footerOf(bytes), bytes.len, plan, cuts);
         total += f.footer.kept.groups.len;
     }
+    const ruled_out = try askBloom(a, lease, files, plan, cuts, lent);
     r.pieces = try a.alloc(Piece, total);
     const by = if (source.schema.len > 0) plan.best_first else null;
     const looks = try a.alloc(best.Look, if (by == null) 0 else total);
@@ -380,10 +409,13 @@ pub fn open(
         for (0..f.footer.kept.groups.len) |at| {
             // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
-            const left = f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
+            const by_footer = f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
                 lent.fail(0, P.placeOf(err, path, at));
                 return err;
             };
+            const by_bloom = by_footer != null and ruled_out.has(path, at);
+            if (by_bloom) counts.add(.ruled_out_by_bloom);
+            const left = if (by_bloom) null else by_footer;
             r.pieces[i] = .{ .file = f, .n = i, .at = at, .nothing = left == null };
             if (by) |one| looks[i] = if (left) |segment| try .at(a, one, source.schema, segment, cuts) else .nothing;
             i += 1;

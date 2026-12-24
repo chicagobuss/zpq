@@ -28,10 +28,17 @@ const Feeds = @import("feed.zig").Feeds;
 const tiles = @import("tiles.zig");
 const coalescer = @import("../../io/coalescer.zig");
 const footers = @import("footer.zig");
+const bloom = @import("bloom.zig");
+const counts = @import("counts.zig");
 const Arena = std.heap.ArenaAllocator;
 const A = std.mem.Allocator;
 
-const File = struct { object: store.Object, footer: footers.Footer };
+const File = struct {
+    object: store.Object,
+    footer: footers.Footer,
+    /// Where in the object that begins.
+    footer_at: usize,
+};
 const Piece = struct {
     file: *const File,
     /// The file's place among all, the row group's in it, and the segment that is.
@@ -518,6 +525,32 @@ fn join(r: *Remote) !void {
     }
 }
 
+/// The filters' bytes take no more than the window that the row groups get later.
+fn askBloom(r: *Remote, brief: A, room: usize, t: *store.Transport, files: []const File) !bloom.RuledOut {
+    if (r.cuts.len == 0) return .{};
+    const feet = try brief.alloc(?*const footers.Footer, files.len);
+    defer brief.free(feet);
+    const objects = try brief.alloc(store.Object, files.len);
+    defer brief.free(objects);
+    const ends = try brief.alloc(usize, files.len);
+    defer brief.free(ends);
+    for (files, feet, objects, ends) |*f, *foot, *object, *end| {
+        foot.* = &f.footer;
+        object.* = f.object;
+        end.* = f.footer_at;
+    }
+    var from: bloom.Remote = .{
+        .objects = objects,
+        .ends = ends,
+        .brief = brief,
+        // With fixed sizes the memory it takes may not depend on how requests overlap.
+        .at_once = if (r.plan.window.jobs == 0) 1 else t.atOnce(),
+        .window = r.plan.window.bytes,
+    };
+    errdefer if (from.failed) |file| r.from_steps.fail(0, .{ .file = file });
+    return bloom.ask(r.arena.allocator(), brief, feet, r.plan, r.cuts, room, &from);
+}
+
 pub fn open(
     ctx: ?*anyopaque,
     lease: C.Lease,
@@ -560,19 +593,28 @@ pub fn open(
             const bytes: []const u8 = if (ready) &.{} else try learn.remoteBytes(ctx, lease.allocator, src, i);
             defer lease.allocator.free(bytes);
             f.footer = try footers.forOpen(a, lease.allocator, one, bytes, f.object.len, plan, cuts);
+            f.footer_at = one.len - 8 - one.footer_len;
         } else {
             const end: store.End = try .fetch(t, lease.allocator, addr, pinned);
             defer end.deinit();
             f.object = try .open(t, addr, try a.dupe(u8, end.version), end.len(), null);
             f.footer = try footers.forOpen(a, lease.allocator, null, end.footer(), end.len(), plan, cuts);
+            f.footer_at = end.footerAt();
         }
+    }
+    const ruled_out = try askBloom(r, lease.allocator, lease.bytes, t, files);
+    for (files, 0..) |*f, i| {
+        errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         for (0..f.footer.kept.groups.len) |at| {
             _ = brief_arena.reset(.free_all);
             const n = pieces.items.len;
-            const left = f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts) catch |err| {
+            const by_footer = f.footer.groupLeft(brief, at, n, f.object.len, plan, cuts) catch |err| {
                 lent.fail(0, parquet.placeOf(err, i, at));
                 return err;
             };
+            const by_bloom = by_footer != null and ruled_out.has(i, at);
+            if (by_bloom) counts.add(.ruled_out_by_bloom);
+            const left = if (by_bloom) null else by_footer;
             const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
             const spans = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
             try pieces.append(a, .{

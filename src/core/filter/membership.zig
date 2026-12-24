@@ -780,6 +780,9 @@ pub const Options = struct {
     min_wave_prune: f64 = 0.25,
     /// Threads that decompress and scan a wave's dictionaries; 0 means one per CPU. The verdicts do not depend on it.
     threads: usize = 0,
+    /// Whether to read dictionaries too. A reader that looks at them anyway, when it comes to their row group, doesn't
+    /// want them read before.
+    dictionaries: bool = true,
 };
 
 pub const Stats = struct {
@@ -1338,7 +1341,7 @@ const Probing = struct {
         self.verdicts = try self.scratch.alloc(Verdict, self.metas.len);
         @memset(self.verdicts, .unknown);
         try self.stage(.bloom, targets.items);
-        try self.stage(.dictionary, targets.items);
+        if (self.opts.dictionaries) try self.stage(.dictionary, targets.items);
     }
 
     /// Probe every target `stage` can still help, in file order. On a remote source the first `opts.wave` row groups

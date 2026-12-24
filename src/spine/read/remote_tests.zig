@@ -13,7 +13,7 @@ const Diag = @import("../../core/diag.zig").Diag;
 const FakeS3 = @import("../../io/fake_s3.zig").FakeS3;
 
 const url = "s3://bkt/obj";
-const Fixture = struct {
+pub const Fixture = struct {
     server: FakeS3,
     bytes: []u8,
     endpoint: [64]u8,
@@ -25,7 +25,7 @@ const Fixture = struct {
     fn start(f: *Fixture) !void {
         return f.serve("ci/fixtures/parquet/bloom_keys.parquet");
     }
-    fn serve(f: *Fixture, path: []const u8) !void {
+    pub fn serve(f: *Fixture, path: []const u8) !void {
         f.bytes = try @import("../../local_fs.zig").readFile(t.allocator, path);
         errdefer t.allocator.free(f.bytes);
         try f.server.start(t.allocator);
@@ -42,7 +42,7 @@ const Fixture = struct {
         f.endings = .init(t.allocator, &f.budget, read.Endings.usual);
         f.transport.tail = 8; // most tests count what comes after the footers
     }
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.endings.deinit();
         f.transport.deinit();
         f.server.deinit();

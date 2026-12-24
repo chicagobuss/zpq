@@ -18,7 +18,7 @@ const Diag = @import("../../core/diag.zig").Diag;
 
 const az_url = "az://ctr/obj";
 
-const Fixture = struct {
+pub const Fixture = struct {
     server: FakeAzure,
     bytes: []u8,
     endpoint: [64]u8,
@@ -31,7 +31,7 @@ const Fixture = struct {
         return f.serve("ci/fixtures/parquet/bloom_keys.parquet");
     }
 
-    fn serve(f: *Fixture, path: []const u8) !void {
+    pub fn serve(f: *Fixture, path: []const u8) !void {
         f.bytes = try fs.readFile(t.allocator, path);
         errdefer t.allocator.free(f.bytes);
         try f.server.start(t.allocator);
@@ -55,7 +55,7 @@ const Fixture = struct {
         return f.server.heads + f.server.gets;
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *Fixture) void {
         f.endings.deinit();
         f.transport.deinit();
         f.server.deinit();

@@ -9,6 +9,8 @@ pub const What = enum {
     ruled_out_by_dictionary,
     /// Runs of pages that no tile was made of, because the page index has none of the wanted values in them.
     ruled_out_by_page,
+    /// Row groups that weren't read, because a Bloom filter has none of the wanted values though the footer allows them.
+    ruled_out_by_bloom,
     /// Chunks that weren't in memory and that the kernel was told of before anybody read them.
     told_ahead,
     /// How often a local file was opened.

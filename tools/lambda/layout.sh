@@ -6,7 +6,9 @@
 # Builds zpq-lambda for x86_64 and aarch64 with symbols, runs each under qemu-user (qemu-x86_64, qemu-aarch64) to its
 # first /next, through a cold and then a warm TPC-H Q1 over the local file, and, given the S3 copy and AWS_*
 # credentials in the environment, through the same two over S3; then lists the code that ran, first and in that order. Any lineitem
-# slice of ~100k rows will do. Run it when the start-up or first-request code moves; a stale list only costs locality.
+# slice of ~100k rows will do. With S3_ENDPOINT_URL the S3 copy may be on a stand-in: only that phase uses it, and the
+# start still connects to the region's host with TLS, which works with any keys, since it sends no request.
+# Run it when the start-up or first-request code moves; a stale list only costs locality.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 input=$(realpath "$1"); s3=${2:-}
@@ -22,8 +24,8 @@ for arch in x86_64 aarch64; do
   zig build lambda -Doptimize=ReleaseFast -Dcpu=baseline -Dtarget=$arch-linux-musl -Dlambda-layout="$work/seed.ld" \
     --verbose-link --prefix "$out" 2> "$out.build" || { cat "$out.build"; exit 1; }
   grep -o 'ld.lld .*' "$out.build" | head -1 > "$out.link"
-  python3 tools/lambda/trace.py qemu-$arch "$out/bin/zpq-lambda" "$out.next.log"
-  python3 tools/lambda/trace.py qemu-$arch "$out/bin/zpq-lambda" "$out.local.log" "$work/local.json"
+  env -u S3_ENDPOINT_URL python3 tools/lambda/trace.py qemu-$arch "$out/bin/zpq-lambda" "$out.next.log"
+  env -u S3_ENDPOINT_URL python3 tools/lambda/trace.py qemu-$arch "$out/bin/zpq-lambda" "$out.local.log" "$work/local.json"
   logs=("$out.next.log" "$out.local.log")
   if [ -n "$s3" ]; then
     python3 tools/lambda/trace.py qemu-$arch "$out/bin/zpq-lambda" "$out.s3.log" "$work/s3.json"

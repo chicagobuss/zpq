@@ -43,7 +43,7 @@ def serve(server):
 server = socket.socket()
 server.bind(("127.0.0.1", 0)); server.listen(8)
 threading.Thread(target=serve, args=(server,), daemon=True).start()
-env = {k: v for k, v in os.environ.items() if k.startswith("AWS_") and k != "AWS_PROFILE"}
+env = {k: v for k, v in os.environ.items() if k.startswith("AWS_") and k != "AWS_PROFILE" or k == "S3_ENDPOINT_URL"}
 env.update(PATH="/usr/bin:/bin", AWS_LAMBDA_RUNTIME_API=f"127.0.0.1:{server.getsockname()[1]}",
            AWS_REGION=os.environ.get("AWS_REGION", "us-west-2"), AWS_LAMBDA_FUNCTION_MEMORY_SIZE="3008")
 p = subprocess.Popen([qemu, "-cpu", "max", "-d", "in_asm", "-D", log, binary], env=env, start_new_session=True)

@@ -17,8 +17,8 @@ const Allocator = std.mem.Allocator;
 
 /// The most keys a grid is made for.
 pub const most_keys = 4;
-/// How many places of a grid each row pays for that has come. A place costs a cycle or two to make, and what a row
-/// saves if its pair is known is a hundred times that.
+/// How many places each row pays for that has come, in all of the worker's grids together. A place costs a cycle or two
+/// to make, and what a row saves if its pair is known is a hundred times that.
 const places_a_row = 16;
 
 /// One worker's.
@@ -50,6 +50,11 @@ pub const Codes = struct {
     asked: usize = 0,
     /// About how many come in all, and how many with the same dictionary. Zero if nobody knows.
     coming: struct { rows: usize = 0, alike: usize = 0 } = .{},
+    /// So many places have been made so far, also those in grids that were too small later on.
+    made: usize = 0,
+    /// How many rows have to come before there can be a grid again. If they couldn't pay for one, twice as many may.
+    /// Until then nobody numbers their keys for nothing.
+    try_at: usize = 0,
     /// Whether a grid would take more memory than there is for it. The numbers never get fewer, so that is final.
     no_grid: bool = false,
 
@@ -327,6 +332,7 @@ pub const Codes = struct {
         lanes: rows.Lanes,
         buffer: *[rows.block]u32,
     ) !?[]const u32 {
+        if (codes.grid.len == 0 and codes.seen < codes.try_at) return null;
         var numbers: [most_keys][rows.block]u32 = undefined;
         var fits = true;
         for (codes.numbers, codes.known[0..keys.len], numbers[0..keys.len], 0..) |*number, *known, *into, i| {
@@ -379,8 +385,9 @@ pub const Codes = struct {
     }
 
     /// Make a grid with more room for each key than its numbers need now: for all the values of the dictionary it has,
-    /// and some that others may bring, but for no more than twice as many as rows have had. False if that is more than
-    /// the rows so far are worth, and then there is no grid at all.
+    /// and some that others may bring, but for no more than twice as many as rows have had. If each dictionary brings
+    /// others, it is half as many again, or the next ones would need another grid at once. False if that is more than
+    /// the rows so far have paid for, and then there is no grid at all.
     fn widen(codes: *Codes, own: *Part) !bool {
         if (codes.grid.len > 0) codes.settle(own);
         while (true) {
@@ -392,16 +399,17 @@ pub const Codes = struct {
             for (codes.numbers, codes.known[0..codes.numbers.len]) |*number, known| {
                 const now = number.values.len();
                 const all = known.by_code.len;
-                if (now > number.side) number.side = std.math.clamp(all + all / 4, now + 1, now * 2);
+                if (now > number.side) number.side = std.math.clamp(all + all / 4, now + now / 2, now * 2);
                 n = std.math.mul(usize, n, number.side) catch std.math.maxInt(usize);
             }
             const most = if (codes.only_counts) codes.most / 2 else codes.most;
             codes.no_grid = n > most;
-            if (codes.no_grid or n > @max(codes.seen, rows.block) *| places_a_row) {
-                // The next rows try again, with what is known by then.
+            if (codes.no_grid or codes.made +| n > @max(codes.seen, rows.block) *| places_a_row) {
                 for (codes.numbers) |*number| number.side = 0;
+                codes.try_at = codes.seen *| 2;
                 return false;
             }
+            codes.made += n;
             codes.grid = try codes.a.alloc(u32, n);
             @memset(codes.grid, 0);
             if (codes.only_counts) {

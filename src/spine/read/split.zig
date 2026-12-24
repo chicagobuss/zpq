@@ -245,7 +245,7 @@ pub const Some = struct {
                 twice = again;
             }
             own +|= begun;
-            left -= begun;
+            left -|= begun;
         }
         return out.items;
     }

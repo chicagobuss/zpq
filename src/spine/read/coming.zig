@@ -149,9 +149,9 @@ pub fn here(file: fs.Mapped, start: usize, stop: usize) bool {
 /// and page by page, while everybody waits. This each worker does for itself. The system keeps the pages, so to read
 /// one again is no error, and costs little.
 pub fn over(file: fs.Mapped, spans: []const parquet.Span) void {
-    if (!works) return;
-    var from: usize = 0;
-    var to: usize = 0;
+    if (!works or spans.len == 0) return;
+    var from = spans[0].start;
+    var to = from;
     for (spans) |span| {
         // Chunks that are next to each other go together.
         if (span.start < from or span.start > to + near) {

@@ -184,6 +184,10 @@ test "spine read: parts of a file that nobody reads any more leave the mapping, 
     });
     try t.expectEqual(2, counts.take(.dropped));
     try t.expectEqualSlices(u8, bytes, file.bytes);
+    // What is before the first one stays, however near to the start of the file that is: here there is no whole page.
+    Coming.over(file, &.{.{ .start = 2 * page + 1, .len = page }});
+    Coming.over(file, &.{});
+    try t.expectEqual(0, counts.take(.dropped));
 
     // The reader does it with the row groups it is through with.
     const from = "ci/fixtures/parquet/filtered_records_indexed.parquet";

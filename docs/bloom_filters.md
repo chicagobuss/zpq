@@ -35,49 +35,30 @@ reads as "no filter", never as an error.
 
 ## Reading them
 
-Reads go through `membership.Source`: a mapping for local files (slices, nothing copied), the S3 range fetcher
-(`engine.S3Membership`), and later any other reader. Each source states its `Cost`: a request's fixed cost as the bytes
-the medium moves in that time, the requests in flight at once, and the longest request it serves whole.
+A filter is asked before anything else of its row group is read, for local files and in S3 or Azure alike:
 
-- Only row groups statistics keep, and only columns with an open `=` literal, are read.
-- Bytes the retained suffix already holds are sliced from it and are not planned. What remains goes through the same
-  dispatch planner as column data: the in-flight cap, the 8 MiB split, the latency cap, twice the selected bytes, and
-  the fetch window charged to each file. A column whose filters touch is one span when that span's buffers fit. A
-  row-group-major run keeps a filter's own requests when the gap between them fails those caps.
-- The S3 source assumes Lambda's in-region costs (about 25 ms a request, 80 MB/s a connection). A successful footer
-  request's time to first byte — a cold suffix, a stale 200/206, or a 304 — is that sample. A slower one means a
-  distant link, and then the plan uses that round trip and the bandwidth the first filter reads achieved. Until one
-  has been timed, and in-region, the calibration stands: the first reads also open connections, which a few hundred
-  kilobytes cannot tell apart from slow bandwidth.
-- When the length is known (`bloom_filter_length`), just the 32-byte blocks the literals select can be read instead
-  of whole filters. Blocks are located through the header every known writer emits; they count only once a real
-  header from the same file matched that shape. Blocks must save a quarter of the estimated time to be chosen, since
-  whole filters can be kept warm and blocks cannot.
-- On a mapping, every header page and then every block page a probe needs is requested at once (`MADV_WILLNEED`),
-  so a cold page cache costs two rounds of parallel reads rather than one disk read per filter.
-- On a remote source, lengths the footer omits are read first, a window at a time, and those header bytes are released
-  before any filter body is admitted. A contiguous run is then one pass only when the one buffer it allocates fits
-  the charged window and one round trip of bandwidth (8 MiB at most). Split requests and a suffix tail write into
-  that buffer, so the charge is the buffer and not a second copy. A cache hit is copied into the same buffer for the
-  wave and released with it; a hit that vanishes before the copy is a miss, and the GET fills that same buffer. A
-  filter that does not fit the window is not read, wherever the file stores it; its row group stays, and
-  `bloom_skipped_oversize` counts it. Each
-  wave plans its candidate filters once and admits a prefix of that plan; the planner's arrays live in the wave and
-  are released with the bodies. What does not fit is the next wave, planned once there. A larger run, and a
-  row-group-major run, reads a first wave of at most eight row groups and stops when they prune fewer than a quarter;
-  what follows is window-sized. Dictionaries keep the first-wave rule either way.
-- Whole filters are kept in the warm Lambda's metadata cache under the object's ETag, revalidated with the footer. The
-  cache may hold a sixteenth of the function's memory for filters and footers together, at most 256 MiB, and a query's
-  default `max_memory` is what it leaves.
+- **For which conditions.** `=` and `IN` with values that are known before the scan, on a column that has filters. Not
+  for `IS NULL`, BOOLEAN, DECIMAL, FLOAT16 and INT96 columns, a comparison with NaN, or the keys of a join. If the
+  conditions name more than 8,192 values, no filter is read: with that many, hardly any row group would be ruled out.
+- **For which row groups.** Only those about which statistics leave a doubt.
+- **Whole filters or blocks.** If the footer says how long a filter is (`bloom_filter_length`), zpq can read just the
+  32-byte blocks that the values select. It does so if that saves at least a quarter of the estimated time. Blocks count
+  only once a header read from the same file had the expected shape.
+- **Local files** are mapped. On Linux, all the pages that a probe needs are asked for at once, headers first and then
+  blocks, so a file that isn't in memory costs two rounds of parallel reads and not one after another per filter.
+- **Files in a store** are read with several requests at once, each at most 8 MiB. Filters that lie near each other share
+  one. The plan assumes 25 ms for a request and 80 MB/s for what it brings.
+- **When it isn't worth it.** For files in a store the filters of a few row groups are read first. If they rule out
+  fewer than a quarter of those, zpq stops asking. A filter that doesn't fit the memory set aside for them isn't read,
+  and its row group stays.
 
-Dictionaries are read only for chunks without a filter, in row groups still kept, through the same source and the
-same first-wave rule (on a mapping the wave bounds decode time instead). Where a filter says "maybe", the literal is
-almost always there; its false positives are too rare to pay for reading the dictionary too. A dictionary covers its chunk when
-`encoding_stats` list a dictionary page and only dictionary-encoded data pages. Without `encoding_stats`, only
-parquet-java's v1 signature (PLAIN_DICTIONARY beside nothing but level encodings) is trusted; a v2 chunk may have
-fallen back to PLAIN pages without saying so.
+A filter that is damaged, or of a kind zpq doesn't know, is no filter. A request that fails is an error.
 
-The query summary's `membership` object reports what was probed, read and pruned.
+A dictionary can rule out a row group too: if every data page of the filter's column is coded by it and none of its
+values passes, no other column of that row group is decoded.
+
+`--scan-all` reads neither. The query summary's `membership` object has the row groups that each of them ruled out,
+`bloom_pruned` and `dict_pruned`.
 
 ## Writing them
 

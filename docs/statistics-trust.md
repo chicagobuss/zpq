@@ -14,11 +14,13 @@ prune data using corroborated statistics. The metadata shortcuts have separate t
   row-group pruning below. An inner or semi join on one integer or DATE key skips the probe row groups wholly outside the
   keys the filtered dimension kept. The top-K cut (`... JOIN ... ORDER BY f.id LIMIT n`) reads only the probe row groups
   whose bounds can still reach the n-th key. Internally consistent but false bounds can change the result, as for row-group pruning. `--scan-all`
-  turns both off, and `ZPQ_JOIN_TOPK=0` turns off the top-K cut.
+  turns both off.
 - **`IN` and `EXISTS`** on one integer or DATE key keep a bit for each value between the footer's bounds, if those are
   close enough together. A key outside them ends the query with an error that says so; `--scan-all` runs it without them.
-- **Row-group pruning** uses footer/page statistics that pass type/order and consistency checks. Internally
-  consistent but false bounds can still skip matching rows and change the result; `--scan-all` ignores statistics.
+- **Row-group pruning** uses footer/page statistics that pass type/order and consistency checks. It goes both ways: a
+  row group in which no row can match is skipped, and one in which every row must match is read without testing the
+  filter again. Internally consistent but false bounds can therefore still skip matching rows, or let rows through that
+  don't match; `--scan-all` ignores statistics and tests every row.
   See the [validation contract](output-format.md#validation-and-skipped-data).
 
 Floats compare in total order, as they sort: NaN equals NaN and lies above every number, so `x > 5` and `NOT (x < 5)`
@@ -26,26 +28,35 @@ keep NaN rows. Float bounds leave NaN out, so a chunk whose max is below 5 can s
 prunes such a chunk only when NaN is proven absent: by a `nan_count` of zero in the chunk's statistics or its page
 index (a file declaring IEEE_754_TOTAL_ORDER must write one), or by the NaN probe, which reads the float chunk alone and
 tests its values (its dictionary, when every page is coded) before any row group is planned. A missing count means NaN
-may be present. zpq writes `nan_count` for every float chunk it encodes; a chunk it byte-copies keeps its source's
-statistics, count or no count. The probe runs for row output, writes and S3 reads; aggregates over local files use it
-only for uncompressed chunks, where it costs less than the scan it replaces.
+may be present. Such a chunk is never taken to match as a whole either, so every value in it is tested. zpq writes `nan_count` for every float chunk it encodes; a chunk it byte-copies keeps its source's
+statistics, count or no count. The probe runs for uncompressed chunks of local files. For compressed chunks and for S3
+and Azure, the filter's column is read first, and the row group's other columns only if one of its rows passes.
 
-If you know your writer's statistics are accurate, `--trust-stats` answers `min / max / sum` from metadata in
-microseconds, without reading a data page:
+If you know your writer's statistics are accurate, `--trust-stats` answers totals over a whole table from the footers,
+without reading a data page:
 
 ```bash
 zpq query data.parquet --aggregate "min(price), max(price)" --trust-stats
 ```
 
+It answers `min` and `max` of signed integers, floats, decimals, dates, times and timestamps, `count(column)`, and `sum`
+where the column has the same value in every row that has one. Each has to be a plain column: no `WHERE` or `GROUP BY`,
+no `FILTER`, no `DISTINCT` and no expression inside. Every other total in the same query is worked out from the rows, and
+so is one of these if the footers leave anything open:
+
+- a bound or a null count is missing in one row group, a bound is marked as inexact, or the two contradict each other;
+- the greatest value or the sum of a float column where the count of NaN is missing or isn't zero. `min` leaves NaN out;
+- a float whose answer would be zero, since bounds don't say whether it is `0.0` or `-0.0`;
+- a float sum that could round, so that the order of adding would show;
+- a column that the files store in different types or decimal scales, if a value might not fit the common one.
+
 `--trust-stats` also reads a float chunk's missing `nan_count` as zero, so `>` and `>=` prune on its bounds as if it
-held no NaN; a NaN row in such a chunk is then lost.
+held no NaN; a NaN row in such a chunk is then lost. An answer never relies on that: without a count, `max` and `sum`
+read the column.
 
 `--trust-stats` trades correctness on files with bad statistics for speed, per query. `--scan-all` uses no
 statistics at all: row-group pruning is off and every filter is evaluated on decoded values (`count(*)` still comes
 from the row counts).
 
-For supported flat OPTIONAL primitive columns that contain no nulls, `--fast-levels` can skip materializing definition
-levels. The check reads the encoded level stream rather than trusting writer statistics, and falls back to the normal
-decoder unless one RLE run proves that the entire page is present. Aggregate scans use this proof automatically;
-`ZPQ_LEVEL_RUNS=0` selects their legacy plain-value level handling.
-Projection/write paths still require `--fast-levels`.
+`--fast-levels` is still accepted and changes nothing: whether a page has NULLs is always read from its levels, never from
+statistics.

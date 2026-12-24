@@ -37,7 +37,9 @@ The JSON output has no whitespace between tokens. Each row object has one key pe
 - for `--select` and SQL, the order of the list;
 - for an aggregate, the GROUP BY keys and then the aggregates, in the order given, or in SQL's SELECT order.
 
-A key is the column's name or its alias. A STRUCT leaf is named by its dotted path (`"st.a"`). Repeated columns (LIST,
+A key is the column's name or its alias. A STRUCT leaf is named by its dotted path (`"st.a"`). In a query, `x.y` without
+quotes is, in this order, column `y` of table `x`, a column whose own name is `x.y`, or field `y` of struct `x`. `"x"."y"`
+is never the column `x.y`, and `"x.y"` always is. Repeated columns (LIST,
 MAP) are refused in row output.
 
 A query that fails part-way can leave a partial answer on stdout, and exits non-zero. Check the exit status
@@ -51,8 +53,9 @@ undetected. This is a query contract, not a whole-file integrity check, and is s
 below.
 
 Columns that a filter doesn't look at are read after it, and only as far as rows are left. A page whose rows the filter
-rejects need not be decoded, so its corruption is not reported. The pages that are decoded follow the canonical error
-order below.
+rejects need not be decoded, so its corruption is not reported. To reach a later row in the same page, zpq reads the
+intervening levels and checks that the stream has enough data. A well-formed dictionary code in a skipped row can go
+unchecked against the dictionary size. The pages that are decoded follow the canonical error order below.
 
 Separately, zpq prunes on footer/page statistics that pass corroboration: compatible type/order, counts,
 bounds and consistency checks, plus the [known writer-version policy](writer-statistics.md). Corroboration does not compare those claims with all decoded values.
@@ -101,13 +104,21 @@ no rows: nothing in NDJSON, and `[]` in JSON.
 ## Join order
 
 Without `ORDER BY`, a join's rows (and first-seen `GROUP BY` groups over a join) follow a deterministic stream order that
-is identical at every `-j` and `--max-memory`, whether or not output order shows: for `INNER` plans (no `LEFT`), the largest
+is identical at every `-j` and `--max-memory`: for `INNER` plans (no `LEFT`), the largest
 table by footer rows overall (for a materialized CTE or derived table, its rows; ties broken by earlier `FROM` position) is
 read in input order as the probe; when a `LEFT` join is present, the largest such table in table 0's `INNER`-only component
 probes (a `LEFT` join's null-supplying side never probes), matching build rows for each probe row follow build input order,
 repeated rows appear in their natural probe-order positions rather than grouped together, and an unmatched `LEFT` probe row
 emits in its probe position with `NULL`s on the null-supplying side. Because table sizes decide which table probes, a `LEFT`
 or `INNER` join's row order can differ from the order of its written left table; add `ORDER BY` when SQL output order matters.
+
+Where the answer is the same in any order (one row of totals, or groups with an `ORDER BY` that has all their keys), zpq may read
+another table and hold the largest one: if the footers show that the conditions leave at most a sixteenth as many of its rows as the
+other table is certain to have. `--explain` says so. The side that is
+read is also the one whose statistics are used to skip row groups by the held keys, so with a false footer the answer can go by which
+one that is (see "Validation and skipped data").
+
+Which table is joined next goes by the keys that can't fail. A key such as `CAST(a.s AS INT) = b.n` counts only if the join has no other.
 
 ```
 $ zpq query tiny.parquet --group-by group --aggregate 'count(*) AS n, avg(value) AS mean'
@@ -214,7 +225,7 @@ $ zpq query tiny.parquet --filter 'value > 10' --aggregate 'count(*) AS n' --sum
 | `rows` | rows in the answer, printed or written; after GROUP BY, HAVING, ORDER BY and LIMIT (1 for a scalar aggregate) |
 | `rows_in` | every row of every input file |
 | `rows_scanned` | rows in the row groups read: `rows_in` less what statistics or Bloom filters ruled out, and, under a LIMIT, never reached |
-| `rows_matched` | rows of `rows_scanned` the filter kept (all, without one): what an aggregate folds, a write writes, and row output prints before ORDER BY and LIMIT |
+| `rows_matched` | rows of `rows_scanned` the filter kept (all, without one): what an aggregate folds, a write writes, and row output prints before ORDER BY and LIMIT. Each arm of a `UNION ALL` counts for itself. In a join, a table without a `WHERE` of its own adds nothing if a table it is joined with has one |
 
 `rows_matched <= rows_scanned <= rows_in` always holds. A row output under a LIMIT stops reading once the limit is met,
 so its `rows_scanned` and `rows_matched` count only what was read. The counts are the same at every `-j`, except for

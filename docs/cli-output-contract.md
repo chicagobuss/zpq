@@ -47,16 +47,17 @@ overrides that default. `-o -` selects stdout and defaults to NDJSON; explicit P
 TIMESTAMP in nanoseconds and FLOAT16 as DOUBLE, a struct stays whole, and lists and maps are refused. Arrow IPC takes
 the fields of a struct, but not the struct.
 Parquet and Arrow IPC aggregate output reject integer sums outside int64 (`AggIntTooWide`); text output retains exact i128 sums.
-An S3 `-o` takes Parquet copies and filtered writes only: text formats, Arrow IPC, aggregate writes and limited Parquet writes
-to S3 are unsupported. `--explain` still prints one aggregate plan JSON object without executing or writing an answer,
-even when `-o` is supplied.
+An S3 or Azure `-o` destination takes Parquet output (copies, filtered writes, aggregates, and limited writes); text
+formats and Arrow IPC are refused (`writing ... to S3 or Azure is not supported; use Parquet output`, exit 2).
+`--explain` still prints one plan JSON object without executing or writing an answer, even when `-o` is supplied.
 
 An UPDATE prints no rows. It writes the edited file in place, or to `-o FILE`, which can't be `-`, and nothing at all if no
 value changes. `--format` and `--limit` are refused (exit 2).
 
 `--limit N` caps final result rows for every format and destination, after grouping and ordering. SQL LIMIT has the
 same semantics; combining it with `--limit` is an error. LIMIT 0 validates the query and schema without decoding data
-pages. Empty NDJSON is zero bytes, empty JSON is `[]` followed by a newline, and empty Parquet retains its schema.
+pages. A subquery used as a value is the exception: it runs before the query, so it reads its pages and can fail with
+an error of its own, such as a division by zero. Empty NDJSON is zero bytes, empty JSON is `[]` followed by a newline, and empty Parquet retains its schema.
 A scalar aggregate over empty input still emits one row unless the final limit or offset excludes it. Column order,
 input/group order, exact numeric digits and nulls are the same in every format: avg is one value, avg_state its
 `{sum,count}` object in JSON and its split columns in CSV and Parquet. Grouped results still materialize.

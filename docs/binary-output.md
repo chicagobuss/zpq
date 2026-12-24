@@ -25,7 +25,7 @@ The form applies wherever a value leaves as text: rows (`--format ndjson` / `jso
 results, libzpq's SQL NDJSON and the Lambda's `agg` response. It is chosen from the column a value passes through
 unchanged: a bare column, an alias of one, a GROUP BY key that is a column, or a min/max of one. A computed string
 (`CASE ... THEN 'x'`, concatenation) is text. Filters, ordering and min/max compare the stored bytes, unsigned,
-whatever the printed form. `--explain` prints names and counts, never values; `zpq inspect` prints statistics bounds
+whatever the printed form. `--explain` prints names, counts and the constants written in the query itself, never values from a file; `zpq inspect` prints statistics bounds
 that are not valid STRING text as hex.
 
 In CSV (`--format csv`) a value JSON prints as a string is that field's text, a UUID unquoted; one JSON prints as an

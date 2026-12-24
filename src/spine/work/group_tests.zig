@@ -667,8 +667,8 @@ test "a key that has new values in each dictionary doesn't make a grid for every
             },
         },
     };
-    var counted: std.testing.FailingAllocator = .init(t.allocator, .{});
-    const store = try group.start(step, &.{}, .{ .allocator = counted.allocator(), .bytes = 1 << 30 }, 1, evaluator);
+    Codes.test_places = 0;
+    const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator);
     defer store.deinit(store.ctx);
     const worker = store.worker(store.ctx, 0);
     const models = [_]c.Text{ "a", "b", "c", "d", "e", "f", "g", "h", "i", "j" };
@@ -690,9 +690,9 @@ test "a key that has new values in each dictionary doesn't make a grid for every
     try drain(store, 1);
     const table = (try store.seal(store.ctx)).sealed.groups;
     try t.expectEqual(segments * n, table.len);
-    // What the rows pay for in grids, and as much again for the groups themselves.
-    errdefer std.debug.print("{d} bytes a row\n", .{counted.allocated_bytes / (segments * n)});
-    try t.expect(counted.allocated_bytes < 2 * 16 * 8 * segments * n);
+    // Count grid places directly. Growing unrelated group storage can copy every block without remap.
+    try t.expect(Codes.test_places > 0);
+    try t.expect(Codes.test_places <= 16 * segments * n);
 }
 
 test "rows only counted by code give the same groups, in the same order, as rows that are looked up" {

@@ -150,10 +150,13 @@ const Cells = struct {
     }
 };
 
-/// Where a group's keys and totals stand. They are made of whole words, in one record or in two.
+/// Without remap, limit the extra copy during growth to about an eighth of a wide group of similar totals.
+const record_count = if (std.posix.MREMAP == void) 8 else 2;
+
+/// Where a group's keys and totals stand. They are made of whole words, in one or more records.
 pub const Layout = struct {
     keys: []Key,
-    totals: []const Total,
+    totals: []Total,
     answers: []const c.Answer,
     /// Shared distinct sets: one per unique `(arg, filter, lane)` among distinct totals.
     distinct: []const Distinct = &.{},
@@ -173,7 +176,7 @@ pub const Layout = struct {
     dec_sum_count: usize = 0,
     dec_sum_index: []const ?usize = &.{},
     /// How long a group's records are.
-    words: [2]usize,
+    words: [record_count]usize,
     /// So many words at the beginning of the first one say which group it is: its hash, then the keys.
     prefix: usize,
     /// The hash says the only key there is, so that isn't there once more.
@@ -190,7 +193,7 @@ pub const Layout = struct {
     /// `follows`: from the others, so two groups that have those in common have this one too.
     const Key = struct { lane: c.Lane, in: Words, follows: bool = false };
     const Total = struct { keep: totals_of.Keep, in: Words };
-    const Words = struct { record: u1, at: usize };
+    const Words = struct { record: u3, at: usize };
 
     pub const Distinct = struct {
         lane: c.Lane,
@@ -203,7 +206,8 @@ pub const Layout = struct {
     /// `apart`: the totals have a record of their own, for a loop that knows a row's group without its key.
     /// When `answers` is empty, each total produces one `.itself` answer in order.
     pub fn init(a: Allocator, keys: c.Schema, totals: []const c.Total, answers: []const c.Answer, apart: bool) !Layout {
-        var words: [2]usize = .{ 1, 0 };
+        var words: [record_count]usize = @splat(0);
+        words[0] = 1;
         const hashed = keys.len == 1 and rows.saidByHash(keys[0].lane());
         const key_list = try a.alloc(Key, keys.len);
         errdefer a.free(key_list);
@@ -348,6 +352,26 @@ pub const Layout = struct {
         return with_sets;
     }
 
+    /// Without remap the ledger must fit both copies of a growing record. In the fixed attempt spread the
+    /// totals over smaller records, keeping their order so the initial values in 'nothing' stay the same.
+    pub fn balance(layout: *Layout) void {
+        const target = (layout.nothing.len + record_count - 1) / record_count;
+        var words: [record_count]usize = @splat(0);
+        var record: usize = 0;
+        var start: usize = 0;
+        for (layout.totals) |*total| {
+            const at = total.in.at + total.in.record * layout.words[0];
+            if (at - start >= target and record + 1 < record_count) {
+                words[record] = at - start;
+                start = at;
+                record += 1;
+            }
+            total.in = .{ .record = @intCast(record), .at = at - start };
+        }
+        words[record] = layout.nothing.len - start;
+        layout.words = words;
+    }
+
     /// From now on these keys alone tell the groups apart. Whoever hashes a key has to go by the same ones.
     pub fn onlyBy(layout: *Layout, enough: []const u32) void {
         for (layout.keys) |*key| key.follows = true;
@@ -376,7 +400,7 @@ pub const Layout = struct {
 
     /// The most that a group takes, but for texts.
     pub fn mostBytes(layout: *const Layout) usize {
-        const words = layout.words[0] + layout.words[1] + layout.null_words;
+        const words = layout.nothing.len + layout.null_words;
         const slots = 2; // of half a word, and right after there are twice as many
         return (words + slots) * @sizeOf(u64) + if (layout.positions) @as(usize, @sizeOf(c.Position)) else 0;
     }
@@ -436,7 +460,7 @@ pub const Aside = struct {
     pub fn size(aside: *const Aside) usize {
         const part = &aside.part;
         const each: usize = if (part.layout.positions) @sizeOf(c.Position) else 0;
-        const words = part.nulls.items.len + part.records[0].items.len + part.records[1].items.len + aside.first.len / 2;
+        const words = part.nulls.items.len + part.len() * part.layout.nothing.len + aside.first.len / 2;
         return words * @sizeOf(u64) + part.len() * each + part.texts.bytes + aside.apart;
     }
 
@@ -468,7 +492,7 @@ pub const Part = struct {
     /// How many groups there are.
     n: usize = 0,
     /// By group: its records, as the layout has them.
-    records: [2]std.ArrayList(u64) = @splat(.empty),
+    records: [record_count]std.ArrayList(u64) = @splat(.empty),
     /// By group: a bit for each key that is NULL. Empty as long as none is, and then nobody needs to look.
     nulls: std.ArrayList(u64) = .empty,
     /// The text keys, unless it `borrows` them from someone who keeps them for as long.
@@ -646,8 +670,8 @@ pub const Part = struct {
 
     /// About how much memory the rows go to, all over it.
     pub fn size(part: *const Part) usize {
-        const words = part.layout.words;
-        const each = (words[0] + words[1]) * @sizeOf(u64) + part.layout.hll_count * hll.registers;
+        const words = part.layout.nothing.len;
+        const each = words * @sizeOf(u64) + part.layout.hll_count * hll.registers;
         return part.slots.len * @sizeOf(u32) + part.len() * each + part.extra_bytes;
     }
 
@@ -1156,7 +1180,12 @@ pub const Part = struct {
         const new = part.records[0].addManyAsSliceAssumeCapacity(layout.words[0]);
         for (new[0..layout.prefix], row[0..layout.prefix]) |*to, word| to.* = word;
         for (new[layout.prefix..], layout.nothing[layout.prefix..layout.words[0]]) |*to, word| to.* = word;
-        if (layout.words[1] > 0) part.records[1].appendSliceAssumeCapacity(layout.nothing[layout.words[0]..]);
+        var at = layout.words[0];
+        for (part.records[1..], layout.words[1..]) |*list, words| {
+            if (words == 0) break;
+            list.appendSliceAssumeCapacity(layout.nothing[at..][0..words]);
+            at += words;
+        }
         if (text > 0) {
             const own = part.records[0].items.ptr + group * layout.words[0];
             for (layout.keys) |key| if (key.lane == .bytes) {

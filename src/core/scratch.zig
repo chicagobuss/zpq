@@ -204,6 +204,10 @@ test "scratch memory lends a block again for the next tile, and to only one at a
     try t.expect(fifth.ptr != fourth.ptr);
     // As large as it was taken, not as it was lent.
     const grown = try a.realloc(third, 210 << 10);
+    // Without remap, realloc borrows a fourth block and gives the old one back.
+    const blocks = s.large.items.len;
+    try t.expectEqual(3, blocks - s.idle);
+    try t.expect(s.idle <= 1);
     @memset(grown, 1);
     @memset(fourth, 2);
     @memset(fifth, 3);
@@ -211,7 +215,7 @@ test "scratch memory lends a block again for the next tile, and to only one at a
     s.clear();
     // One more is made in place of the smallest.
     _ = try a.alloc(u8, 500 << 10);
-    try t.expectEqual(3, s.large.items.len);
+    try t.expectEqual(blocks, s.large.items.len);
     s.clear();
     // Too much to keep.
     _ = try a.alloc(u8, 900 << 10);

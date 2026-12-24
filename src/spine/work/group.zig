@@ -213,6 +213,7 @@ fn startFrom(
     std.debug.assert(!plan.for_regroup or plan.order == .appearance);
     s.layout.positions = plan.order == .appearance or plan.order == .told;
     s.layout.least = lease.least;
+    if (lease.least and std.posix.MREMAP == void) s.layout.balance();
     if (finer == null) {
         var programs: std.ArrayList(c.ProgramId) = .empty;
         defer programs.deinit(a);

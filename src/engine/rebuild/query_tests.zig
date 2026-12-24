@@ -652,7 +652,8 @@ test "rebuild query: a file read from its mapping answers and refuses as one rea
         try testing.expectEqualStrings(want, &std.fmt.bytesToHex(digest, .lower));
         // Every pass had a reader of its own, or none had.
         try testing.expectEqual(@as(usize, 0), mapped.readers);
-        try testing.expect(read.readers >= 2);
+        // The row-group reader is Linux-only. Elsewhere even a forced pread must use the mapping.
+        if (linux) try testing.expect(read.readers >= 2) else try testing.expectEqual(0, read.readers);
     }
     // A pass draws the same from the ledger either way; only the reader's own few records differ. So on one worker
     // the two ways answer from the same limit, to within a step or two of this walk: right at the limit either may
@@ -5475,12 +5476,13 @@ test "rebuild query: foldByCode range drops optional map under a tight ledger an
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 25,000 rows, span [0, 10000] (ids = 10,002 -> group_of = 40,008 bytes).
-    const n = 25_000;
+    // The map must cost more than the ordinary fold needs even with larger pages.
+    // 100,000 rows, span [0, 45000] (45,002 ids, 180,008 bytes).
+    const n = 100_000;
     const ks = try a.alloc(i64, n);
     const vs = try a.alloc(i64, n);
     for (0..n) |i| {
-        ks[i] = if (i == 0) 0 else if (i == 1) 10_000 else @intCast(i % 20);
+        ks[i] = if (i == 0) 0 else if (i == 1) 45_000 else @intCast(i % 20);
         vs[i] = @intCast((i % 7) + 1);
     }
     const path = try std.fmt.allocPrint(a, "{s}/tight.parquet", .{tmp.path});
@@ -5503,7 +5505,7 @@ test "rebuild query: foldByCode range drops optional map under a tight ledger an
     var saw_fallback = false;
     var saw_ok = false;
     var lo: usize = 0;
-    var hi: usize = 4 << 20;
+    var hi: usize = 12 << 20;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
         if (planTextWith(sql, mid, null, &why, .{ .threads = 1 })) |text| {

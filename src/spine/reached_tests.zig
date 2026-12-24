@@ -169,7 +169,7 @@ pub fn reached(path: shapes.Path) Reached {
             .workers = 8,
             .memory = 32 << 20,
         } },
-        // Half of the rows have the same key.
+        // Half of the rows have the same key. Leave room to grow the lists without remap.
         .group_found_own => .{ .by = .{
             .sql = "SELECT count(*) AS n, min(k) AS low, max(k) AS high FROM " ++ F ++
                 "topn_descending.parquet' GROUP BY CASE WHEN k % 2 = 0 THEN -1 ELSE k END ORDER BY n DESC, low LIMIT 2",
@@ -178,7 +178,7 @@ pub fn reached(path: shapes.Path) Reached {
             \\{"n":1,"low":1,"high":1}
             ,
             .rows = 20_000,
-            .memory = 8 << 20,
+            .memory = 10 << 20,
         } },
         // Four rows of each group follow one another.
         .group_sets_aside => .{ .by = .{

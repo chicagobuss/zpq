@@ -23,6 +23,7 @@ const places_a_row = 16;
 
 /// One worker's.
 pub const Codes = struct {
+    pub threadlocal var test_places: usize = 0;
     a: Allocator,
     /// How many places a grid or a dictionary's codes may take.
     most: usize,
@@ -416,6 +417,7 @@ pub const Codes = struct {
                 return false;
             }
             codes.made += n;
+            if (@import("builtin").is_test) test_places += n;
             codes.grid = try codes.a.alloc(u32, n);
             @memset(codes.grid, 0);
             if (codes.only_counts) {

@@ -1151,7 +1151,7 @@ pub const Part = struct {
                 continue;
             }
             const answer = part.layout.answers[i - keys.len];
-            const whole = if (answer.as == .itself) try part.totalColumn(a, answer.of, from, count) else null;
+            const whole = if (answer.as == .itself and answer.plus == 0) try part.totalColumn(a, answer.of, from, count) else null;
             column.* = whole orelse
                 try rows.columnFrom(a, field_.lane(), count, Column{ .part = part, .n = i, .from = from }, false);
         }

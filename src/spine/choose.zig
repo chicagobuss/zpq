@@ -346,7 +346,7 @@ const Planner = struct {
                     const target = p.stepAt(one.read);
                     if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
                 };
-                var plan = try p.grouped(f.grouping, p.relationAt(p.relationAt(f.id).inputs[0]).schema, if (coded) .coded else .general);
+                var plan = try p.grouped(f.grouping, p.relationAt(p.relationAt(f.over).inputs[0]).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
                 if (coded) plan.size = p.sizeOf(from);
                 if (!coded and f.over == f.id) plan.enough = try p.enoughFor(f.id, from);

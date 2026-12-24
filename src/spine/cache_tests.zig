@@ -98,7 +98,7 @@ test "spine: a query that just fits into its memory does so whatever the caches 
         }
     };
     try expectEdge(Many{ .sql = wide.written(), .then = "" }, 0, 200);
-    try expectEdge(Many{ .sql = wide.written(), .then = " ORDER BY s1 DESC LIMIT 10" }, 0, 200);
+    try expectEdge(Many{ .sql = wide.written(), .then = " ORDER BY s2 DESC LIMIT 10" }, 0, 200);
     // Values that are told apart by their codes, for which there are marks by the size of the cache.
     const Few = struct {
         fn at(_: @This(), n: usize, workers: usize) !bool {

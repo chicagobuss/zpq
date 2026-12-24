@@ -259,6 +259,12 @@ pub fn setInvocationDeadline(ms: ?u64) void {
     invocation_deadline_ms.store(if (ms) |m| monoMs() +| @max(1, m) else 0, .monotonic);
 }
 
+/// Whether nothing may run any more `ms` from now.
+pub fn pastInvocation(ms: u64) bool {
+    const last = invocation_deadline_ms.load(.monotonic);
+    return last != 0 and monoMs() +| ms >= last;
+}
+
 pub const ClientContext = boring.tls_client.ClientContext;
 
 /// An IPv4 address, in network byte order.

@@ -16,6 +16,7 @@
 
 const std = @import("std");
 const clock = @import("../clock.zig");
+const tls = @import("tls.zig");
 const Io = std.Io;
 
 /// Attempts one request gets, counting only those charged to the budget (see `Failure`). With the default policy the
@@ -114,6 +115,8 @@ pub const Attempts = struct {
 
     /// Account for a failed attempt, sleeping its backoff when it is charged. False when the request should give up.
     /// A stale failure forces a fresh connection next, so it is always followed by a chargeable attempt.
+    /// It gives up too if the invocation's deadline comes before the next attempt would: no request can succeed then, and
+    /// whoever waits has to hear why while there is time.
     pub fn retryAfter(self: *Attempts, io: Io, failure: Failure) Io.Cancelable!bool {
         switch (failure) {
             .fatal => return false,
@@ -125,7 +128,10 @@ pub const Attempts = struct {
                 self.fresh = failure == .stalled;
                 self.charged += 1;
                 if (self.charged >= max_attempts) return false;
-                try sleepBackoff(io, self.policy, self.charged - 1);
+                const ms = backoffMs(self.policy, self.charged - 1);
+                if (tls.pastInvocation(ms)) return false;
+                // Cancelable: a group cancellation during the sleep propagates instead of stalling shutdown.
+                if (ms > 0) try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
                 return true;
             },
         }
@@ -143,15 +149,6 @@ pub fn backoffMs(policy: Policy, attempt: u8) u64 {
     if (ceiling == 0) return 0;
     var prng = std.Random.DefaultPrng.init(@bitCast(clock.monoNs()));
     return prng.random().uintAtMost(u64, ceiling);
-}
-
-/// Sleep the full-jitter backoff for `attempt` on the supplied event
-/// loop. Cancelable: a group cancellation during the sleep propagates
-/// instead of stalling shutdown.
-pub fn sleepBackoff(io: Io, policy: Policy, attempt: u8) Io.Cancelable!void {
-    const ms = backoffMs(policy, attempt);
-    if (ms == 0) return;
-    try io.sleep(.fromMilliseconds(@intCast(ms)), .awake);
 }
 
 test "retryableStatus classifies the S3 retry classes" {
@@ -266,4 +263,19 @@ test "a timeout mid-request is charged, forces a new connection, and is never re
     // Stalls spend the budget like any charged failure: they cannot go on forever.
     try t.expectEqual(@as(usize, max_attempts - 1), n);
     try t.expectEqual(max_attempts, a.charged);
+}
+
+test "no attempt is made that the invocation's deadline would cut off" {
+    const t = std.testing;
+    defer tls.setInvocationDeadline(null);
+    const at_once: Policy = .{ .base_ms = 0, .cap_ms = 0 };
+    tls.setInvocationDeadline(60_000);
+    var early: Attempts = .{ .policy = at_once };
+    try t.expect(try early.retryAfter(t.io, .stalled));
+    tls.setInvocationDeadline(1);
+    clock.sleepNs(2 * std.time.ns_per_ms);
+    for ([_]Failure{ .transient, .stalled }) |failure| {
+        var late: Attempts = .{ .policy = at_once };
+        try t.expect(!try late.retryAfter(t.io, failure));
+    }
 }

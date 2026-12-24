@@ -136,7 +136,9 @@ pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: boo
     return missing;
 }
 
-fn here(file: fs.Mapped, start: usize, stop: usize) bool {
+/// Whether all of that is in memory, as far as anybody can tell.
+pub fn here(file: fs.Mapped, start: usize, stop: usize) bool {
+    if (!works) return true;
     const page = std.heap.pageSize();
     const at = std.mem.alignBackward(usize, start, page);
     const end = std.mem.alignForward(usize, stop, page);

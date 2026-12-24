@@ -225,7 +225,11 @@ test "spine read: parts of row groups keep count of the row groups, and of their
     split.tested = small;
     defer split.tested = usual;
     // Two workers take turns, so each comes to parts that the other one began, and one worker goes through all.
-    for ([_]usize{ 1, 2 }) |workers| {
+    defer split.absent = false;
+    var parts: ?usize = null;
+    for ([_]usize{ 1, 2, 2 }, 0..) |workers, round| {
+        // The pages of a column are alike here, but for its last one, so the first one says it all.
+        split.absent = round == 2;
         const r = try read.open(null, lease, src, plan, workers, &.{cut}, none, .{});
         defer r.deinit();
         defer r.close();
@@ -256,6 +260,8 @@ test "spine read: parts of row groups keep count of the row groups, and of their
         try t.expectEqualSlices(usize, &sizes, &seen);
         try t.expectEqual(n, r.groups_before.len);
         try t.expect(n > sizes.len + 2);
+        try t.expectEqual(parts orelse n, n);
+        parts = n;
         try t.expect(std.sort.isSorted(u64, r.groups_before, {}, std.sort.asc(u64)));
     }
     // Whoever asks for a few rows by their positions gets those, and nothing is divided for them.
@@ -400,6 +406,8 @@ test "spine read: damage in a divided row group is found at the same row, in the
             const want = try answer(a, sql, .{ .workers = 1 }, null);
             for ([_]usize{ 1, 3, 8 }) |workers| {
                 errdefer std.debug.print("{any}: {s}, {d} workers\n", .{ harm, words, workers });
+                split.absent = workers == 3;
+                defer split.absent = false;
                 const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, small);
                 try t.expectEqual(want.failed, got.failed);
                 // How much is written before an error goes by the workers, whether anything is divided or not.

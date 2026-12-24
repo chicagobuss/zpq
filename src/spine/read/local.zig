@@ -420,7 +420,8 @@ const Local = struct {
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
                 // Whoever has all of it looks for a NaN once.
                 if (nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
-                break :starts try split.starts(a, brief, g, p.file.backing.slice(), r.plan, each);
+                const mapped = if (p.file.backing == .mapped) p.file.backing.mapped else null;
+                break :starts try split.starts(a, brief, g, p.file.backing.slice(), mapped, r.plan, each);
             };
             const found: ?*std.atomic.Value(Piece.Found) = if (starts.len == 0) null else try a.create(std.atomic.Value(Piece.Found));
             if (found) |own| own.* = .init(.nothing_yet);

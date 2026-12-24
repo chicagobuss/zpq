@@ -4,15 +4,23 @@
 //! So a part often begins inside a page. Whoever reads it unpacks that page and passes over the rows before its own,
 //! and unpacks the dictionary too, just as the readers of the other parts do. A division is only made where that is
 //! little next to the part's own bytes. It goes by the file and the plan, and never by how many workers there are.
+//!
+//! Only page headers are looked at. Where a chunk isn't in memory each of them would wait for the disk, before anybody
+//! has begun to read. So there it is the first page's alone, and the others are taken to be like it.
 const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
 const Page = @import("feed.zig").Page;
+const Coming = @import("coming.zig");
+const Mapped = @import("host.zig").Fs.Mapped;
 const A = std.mem.Allocator;
 
 const testing = @import("builtin").is_test;
 /// For tests: the least work in a part, so that small files are divided too. Null divides nothing.
 pub threadlocal var tested: if (testing) ?u64 else void = if (testing) fewest else {};
+
+/// For tests: take no chunk to be in memory.
+pub threadlocal var absent: if (testing) bool else void = if (testing) false else {};
 
 pub inline fn allowed() bool {
     return !testing or tested != null;
@@ -60,13 +68,14 @@ pub fn least(all: u64) u64 {
 }
 
 /// The rows that the parts of `g` begin with, without row 0. None if it is better read whole, or if a page header can't
-/// be read: what is the matter with it is said by whoever gets there. Only headers are looked at. `bytes` is the file,
-/// and `each` the least work in a part.
+/// be read: what is the matter with it is said by whoever gets there. `bytes` is the file, and `each` the least
+/// work in a part.
 pub fn starts(
     a: A,
     brief: A,
     g: parquet.RowGroup,
     bytes: []const u8,
+    mapped: ?Mapped,
     plan: C.ReadPlan,
     each: u64,
 ) error{OutOfMemory}![]const usize {
@@ -79,7 +88,9 @@ pub fn starts(
     @memset(again, 0);
     for (0..plan.columns.len) |i| {
         const span = (g.chunk(plan, i, bytes.len) catch return &.{}) orelse continue;
-        walk(bytes[span.start..][0..span.len], rows, again) catch return &.{};
+        const there = !(testing and absent) and
+            (mapped == null or Coming.here(mapped.?, span.start, span.start + span.len));
+        walk(bytes[span.start..][0..span.len], rows, again, there) catch return &.{};
     }
     var out: std.ArrayList(usize) = .empty;
     const size: Size = .{ .rows = rows, .work = all };
@@ -114,8 +125,8 @@ const Size = struct {
     }
 };
 
-/// Add what a column's chunk costs again at each of the places.
-fn walk(chunk: []const u8, rows: usize, again: []u64) !void {
+/// Add what a column's chunk costs again at each of the places. Without `all` only its first page of values is looked at.
+fn walk(chunk: []const u8, rows: usize, again: []u64, all: bool) !void {
     var rest = chunk;
     var row: usize = 0;
     var dictionary: u64 = 0;
@@ -126,6 +137,12 @@ fn walk(chunk: []const u8, rows: usize, again: []u64) !void {
         if (page.dictionary) {
             dictionary = page.unpacked;
             continue;
+        }
+        if (!all and page.rows > 0) {
+            for (again, 0..) |*one, i| {
+                if (i * grid % page.rows != 0) one.* +|= page.unpacked;
+            }
+            break;
         }
         const end = row + page.rows;
         var at = std.mem.alignForward(usize, row + 1, grid);

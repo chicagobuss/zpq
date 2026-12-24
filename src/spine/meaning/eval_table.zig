@@ -1164,6 +1164,9 @@ const DecAddSubFamily = struct {
     pub fn kernel(comptime op: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx, L, R) anyerror!Out {
         return decAddSub(op, L, R, Out);
     }
+    pub fn vec(comptime op: ast.Op, comptime L: type, comptime R: type, comptime Out: type) type {
+        return vecDec(op, L, R, Out, DecAddCtx, decAddSub(op, L, R, Out));
+    }
 };
 
 const DecMulFamily = struct {
@@ -1174,7 +1177,111 @@ const DecMulFamily = struct {
     pub fn kernel(comptime _: ast.Op, comptime L: type, comptime R: type, comptime Out: type) fn (DecMulCtx, L, R) anyerror!Out {
         return decMul(L, R, Out);
     }
+    pub fn vec(comptime _: ast.Op, comptime L: type, comptime R: type, comptime Out: type) type {
+        return vecDec(.mul, L, R, Out, DecMulCtx, decMul(L, R, Out));
+    }
 };
+
+/// `+ - *` of decimals, a block of rows at a time. If the largest numbers in it are small enough, no row's result can be
+/// out of bounds, and all are worked out in 64 bits without asking. Every lane counts for that, also one that isn't
+/// wanted, so it's only done where many are. Otherwise each wanted row is checked by itself, and the first one that fails is the one that is told.
+fn vecDec(
+    comptime op: ast.Op,
+    comptime L: type,
+    comptime R: type,
+    comptime Out: type,
+    comptime Ctx: type,
+    comptime kernel: fn (Ctx, L, R) anyerror!Out,
+) type {
+    return struct {
+        pub fn run(ctx: Ctx, lhs: anytype, rhs: anytype, active: ?[]const u64, out: []Out) anyerror!void {
+            var from: usize = 0;
+            while (from < out.len) : (from += gather_chunk) {
+                const n = @min(gather_chunk, out.len - from);
+                if (areMany(active, from, n) and areSmall(ctx, lhs, rhs, from, n)) {
+                    shapes.mark(.eval_decimal_small, n);
+                    quick(ctx, lhs, rhs, from, out[from..][0..n]);
+                } else for (from / 64..(from + n + 63) / 64) |w| {
+                    const base = w * 64;
+                    const rem = @min(64, out.len - base);
+                    var bits = if (active) |mask| mask[w] else fullMask(rem);
+                    if (bits != fullMask(rem)) @memset(out[base..][0..rem], 0);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const i = base + @ctz(bits);
+                        out[i] = try kernel(ctx, lhs.at(i), rhs.at(i));
+                    }
+                }
+            }
+        }
+
+        /// Of a few rows each is checked sooner than the whole block is looked at.
+        fn areMany(active: ?[]const u64, from: usize, n: usize) bool {
+            var wanted: usize = 0;
+            for ((active orelse return true)[from / 64 .. (from + n + 63) / 64]) |word| wanted += @popCount(word);
+            return wanted >= n / 8;
+        }
+
+        fn areSmall(ctx: Ctx, lhs: anytype, rhs: anytype, from: usize, n: usize) bool {
+            const l = mostOf(L, lhs, from, n) orelse return false;
+            const r = mostOf(R, rhs, from, n) orelse return false;
+            if (op == .mul) return l < ctx.l_bound and r < ctx.r_bound and l * r < ctx.bound;
+            const x = std.math.mul(u128, l, @intCast(ctx.l_factor)) catch return false;
+            const y = std.math.mul(u128, r, @intCast(ctx.r_factor)) catch return false;
+            // So the two together are below 2^63, and each of them and of the factors is too.
+            if (x >= 1 << 62 or y >= 1 << 62) return false;
+            return x < ctx.l_bound and y < ctx.r_bound and x + y < ctx.bound;
+        }
+
+        fn quick(ctx: Ctx, lhs: anytype, rhs: anytype, from: usize, out: []Out) void {
+            if (op == .mul) {
+                for (out, from..) |*to, i| {
+                    const x: i64 = @truncate(lhs.at(i));
+                    const y: i64 = @truncate(rhs.at(i));
+                    to.* = if (Out == i64) x *% y else std.math.mulWide(i64, x, y);
+                }
+            } else if (ctx.l_factor == 1 and ctx.r_factor == 1) {
+                for (out, from..) |*to, i| to.* = both(@truncate(lhs.at(i)), @truncate(rhs.at(i)));
+            } else {
+                const l: i64 = @intCast(ctx.l_factor);
+                const r: i64 = @intCast(ctx.r_factor);
+                for (out, from..) |*to, i| to.* = both(l *% @as(i64, @truncate(lhs.at(i))), r *% @as(i64, @truncate(rhs.at(i))));
+            }
+        }
+
+        inline fn both(x: i64, y: i64) i64 {
+            return if (op == .add) x +% y else x -% y;
+        }
+    };
+}
+
+/// A power of two that no number of these rows is further from zero than. Null if one doesn't fit in 64 bits.
+fn mostOf(comptime T: type, from: anytype, first: usize, n: usize) ?u128 {
+    const Some = @Vector(8, i64);
+    const sign: @Vector(8, u6) = @splat(63);
+    var bits: u64 = 0;
+    if (@TypeOf(from) == ConstSrc(T)) {
+        const x = std.math.cast(i64, from.val) orelse return null;
+        bits = @bitCast(x ^ (x >> 63));
+    } else {
+        const values = from.vals[first..][0..n];
+        var all: Some = @splat(0);
+        var above: Some = @splat(0);
+        var i: usize = 0;
+        while (i + 8 <= n) : (i += 8) {
+            const some: @Vector(8, T) = values[i..][0..8].*;
+            const x: Some = @truncate(some);
+            all |= x ^ (x >> sign);
+            if (T == i128) above |= @as(Some, @truncate(some >> @splat(64))) ^ (x >> sign);
+        }
+        bits = @bitCast(@reduce(.Or, all));
+        if (@reduce(.Or, above) != 0) return null;
+        for (values[i..]) |value| {
+            const x = std.math.cast(i64, value) orelse return null;
+            bits |= @bitCast(x ^ (x >> 63));
+        }
+    }
+    return @as(u128, 1) << @intCast(64 - @clz(bits));
+}
 
 // ---- DECIMAL % (exact DECIMAL when `Dec.mod` fits 38 digits) ----
 
@@ -2579,8 +2686,8 @@ pub const rules = blk: {
         family(&.{ .{ .bin = .add }, .{ .bin = .sub }, .{ .bin = .mul }, .{ .bin = .intdiv }, .{ .bin = .mod } }, &wide_sigs, WideFamily, .{ .scalar_only = .wide_128 }),
 
         // Binary DECIMAL (`+ - * %` exact + shared DECIMAL-to-DOUBLE for `/`, `//`, `DECIMAL op DOUBLE`, overflowing `%`)
-        family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &dec_sigs, DecAddSubFamily, .{ .scalar_only = .wide_128 }),
-        family(&.{.{ .bin = .mul }}, &dec_sigs, DecMulFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &dec_sigs, DecAddSubFamily, .{ .vector = vec_width }),
+        family(&.{.{ .bin = .mul }}, &dec_sigs, DecMulFamily, .{ .vector = vec_width }),
         family(&.{.{ .bin = .mod }}, &dec_sigs, DecModFamily, .{ .scalar_only = .wide_128 }),
         family(&.{.dec_float_bin}, &dec_float_sigs, DecFloatFamily, .{ .scalar_only = .wide_128 }),
 
@@ -3592,19 +3699,14 @@ fn ScalarDispatch(
             const dwords = wordCount(dvals.len);
             var stack_used: [stack_dict_max / 64]u64 = undefined;
             const used_mask: []u64 = if (dwords <= stack_used.len) stack_used[0..dwords] else try a.alloc(u64, dwords);
-            @memset(used_mask, 0);
-
-            const words = wordCount(len);
-            for (0..words) |w| {
-                const base = w * 64;
-                const rem = @min(64, len - base);
-                var bits = if (active) |m| m[w] else fullMask(rem);
-                while (bits != 0) : (bits &= bits - 1) {
-                    const bi: u6 = @intCast(@ctz(bits));
-                    const code = d.codes[base + bi];
-                    used_mask[code >> 6] |= @as(u64, 1) << @as(u6, @truncate(code));
-                }
+            var stack_seen: [stack_dict_max]bool = undefined;
+            const seen = if (dvals.len <= stack_seen.len) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
+            markUsed(d.codes[0..len], active, seen);
+            for (used_mask, 0..) |*word, w| {
+                word.* = 0;
+                for (seen[w * 64 .. @min(seen.len, w * 64 + 64)], 0..) |one, bit| word.* |= @as(u64, @intFromBool(one)) << @intCast(bit);
             }
+            const words = wordCount(len);
 
             const dict_out = try a.alloc(Out, dvals.len);
             @memset(dict_out, zeroOf(Out));
@@ -3787,6 +3889,23 @@ noinline fn evalVectorRuleTile(
     return .{ .column = .{ .valid = out_valid, .data = wrapColData(Rule.Out, out) } };
 }
 
+/// Set those of `used` that some wanted row has as its code. The rows after that are left out once all are set. Nothing
+/// that is written is read again for the next row: with few entries that would make each row wait for the one before.
+fn markUsed(codes: []const u32, active: ?[]const u64, used: []bool) void {
+    @memset(used, false);
+    for (0..wordCount(codes.len)) |w| {
+        if (w > 0 and w % 16 == 0 and used.len <= 1024 and std.mem.indexOfScalar(u8, @ptrCast(used), 0) == null) return;
+        const rest = codes[w * 64 ..];
+        const all = fullMask(@min(64, rest.len));
+        var bits = if (active) |mask| mask[w] else all;
+        if (bits == ~@as(u64, 0)) {
+            for (rest[0..64]) |code| used[code] = true;
+        } else {
+            while (bits != 0) : (bits &= bits - 1) used[rest[@ctz(bits)]] = true;
+        }
+    }
+}
+
 fn evalOneDictVector(
     comptime Rule: type,
     ctx: Rule.Ctx,
@@ -3849,21 +3968,16 @@ fn evalOneDictVector(
     shapes.mark(.eval_arith_dict_lazy, len);
     var stack_seen: [stack_dict_max]bool = undefined;
     const seen: []bool = if (dvals.len <= stack_dict_max) stack_seen[0..dvals.len] else try a.alloc(bool, dvals.len);
-    @memset(seen, false);
-    @memset(dict_out, zeroOf(Rule.Out));
-    const words = wordCount(len);
-    for (0..words) |w| {
-        const base = w * 64;
-        const rem = @min(64, len - base);
-        var bits = if (active) |m| m[w] else fullMask(rem);
-        while (bits != 0) : (bits &= bits - 1) {
-            const bi: u6 = @intCast(@ctz(bits));
-            const code = d.codes[base + bi];
-            if (!seen[code]) {
-                dict_out[code] = (try callOne(ctx, dvals[code], other_a, a)).?;
-                seen[code] = true;
+    markUsed(d.codes[0..len], active, seen);
+    for (dict_out, dvals, seen) |*to, value, one| {
+        to.* = if (!one) zeroOf(Rule.Out) else (callOne(ctx, value, other_a, a) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            // The error of the first row that has one, and not of the first entry.
+            for (d.codes[0..len], 0..) |code, row| {
+                if (c.isSet(active orelse &.{}, row)) _ = try callOne(ctx, dvals[code], other_a, a);
             }
-        }
+            return err;
+        }).?;
     }
     return .{ .valid = col.valid, .data = .{ .dictionary = .{ .values = wrapPlain(Rule.Out, dict_out), .codes = d.codes[0..len] } } };
 }
@@ -4272,6 +4386,107 @@ test "eval_table: comptime rule table loop-vs-scalar oracle across arities, plai
             try t.expect(exercised);
         }
     }
+}
+
+test "eval_table: decimals say the same a block at a time as one by one, and fail at the same row" {
+    const t = std.testing;
+    var random_state: std.Random.DefaultPrng = .init(7);
+    const random = random_state.random();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const most = 2500;
+    const small = shapes.rowsBy(.eval_decimal_small);
+    inline for (dec_sigs) |sig| inline for (.{ ast.Op.add, .sub, .mul }) |op| {
+        const L, const R, const Out = sig;
+        const Ctx = if (op == .mul) DecMulCtx else DecAddCtx;
+        const kernel = if (op == .mul) decMul(L, R, Out) else decAddSub(op, L, R, Out);
+        const Blocks = vecDec(op, L, R, Out, Ctx, kernel);
+        const none = std.math.maxInt(u128);
+        const bound: u128 = @intCast(ast.pow10(if (Out == i64) 18 else 38));
+        const contexts = if (op == .mul) [_]Ctx{
+            .{ .l_bound = none, .r_bound = none, .bound = bound },
+            .{ .l_bound = none, .r_bound = none, .bound = 1000 },
+            .{ .l_bound = 300, .r_bound = none, .bound = bound },
+            .{ .l_bound = none, .r_bound = 300, .bound = bound },
+        } else [_]Ctx{
+            .{ .l_factor = 1, .r_factor = 1, .l_bound = none, .r_bound = none, .bound = bound },
+            .{ .l_factor = 100, .r_factor = 1, .l_bound = none, .r_bound = none, .bound = bound },
+            .{ .l_factor = 1, .r_factor = ast.pow10(18), .l_bound = none, .r_bound = none, .bound = bound },
+            .{ .l_factor = 1, .r_factor = ast.pow10(30), .l_bound = none, .r_bound = none, .bound = bound },
+            .{ .l_factor = 1, .r_factor = 10, .l_bound = 300, .r_bound = none, .bound = bound },
+            .{ .l_factor = 10, .r_factor = 1, .l_bound = none, .r_bound = 300, .bound = 1000 },
+        };
+        for (contexts) |ctx| for ([_]usize{ 1, 7, 64, 65, 1023, 1024, 1025, most }) |n| for (0..10) |round| {
+            _ = arena.reset(.retain_capacity);
+            const a = arena.allocator();
+            const l = try a.alloc(L, n);
+            const r = try a.alloc(R, n);
+            const l_bits = random.uintAtMost(u7, if (round < 4) 9 else @bitSizeOf(L) - 1);
+            const r_bits = random.uintAtMost(u7, if (round < 4) 9 else @bitSizeOf(R) - 1);
+            for (l) |*x| x.* = random.int(L) >> @intCast(@bitSizeOf(L) - 1 - l_bits);
+            for (r) |*x| x.* = random.int(R) >> @intCast(@bitSizeOf(R) - 1 - r_bits);
+            // One row that is far off, at an end of a word or of a block.
+            const far = ([_]usize{ 0, 63, 64, 1023, 1024, most - 1 })[random.uintLessThan(usize, 6)];
+            if (round % 2 == 1 and far < n) {
+                if (random.boolean()) l[far] = if (random.boolean()) std.math.minInt(L) else std.math.maxInt(L);
+                if (random.boolean()) r[far] = if (random.boolean()) std.math.minInt(R) else std.math.maxInt(R);
+            }
+            const mask = try a.alloc(u64, wordCount(n));
+            for (mask, 0..) |*word, w| {
+                word.* = random.int(u64) & fullMask(@min(64, n - w * 64));
+                // In some rounds there are only a few, too few for a block at a time.
+                if (round % 5 == 4) for (0..4) |_| {
+                    word.* &= random.int(u64);
+                };
+            }
+            if (round % 4 == 1 and far < n) mask[far / 64] &= ~(@as(u64, 1) << @intCast(far % 64));
+            const active: ?[]const u64 = if (round % 3 == 0) null else mask;
+            const ls = SliceSrc(L){ .vals = l };
+            const rs = SliceSrc(R){ .vals = r };
+            const out = try a.alloc(Out, n);
+            try sameByBlock(Blocks, kernel, ctx, ls, rs, active, out);
+            try sameByBlock(Blocks, kernel, ctx, ConstSrc(L){ .val = l[0] }, rs, active, out);
+            try sameByBlock(Blocks, kernel, ctx, ls, ConstSrc(R){ .val = r[0] }, active, out);
+        };
+    };
+    try t.expect(shapes.rowsBy(.eval_decimal_small) > small);
+}
+
+fn sameByBlock(comptime Blocks: type, comptime kernel: anytype, ctx: anytype, l: anytype, r: anytype, active: ?[]const u64, out: anytype) !void {
+    const got = Blocks.run(ctx, l, r, active, out);
+    for (out, 0..) |have, i| if (c.isSet(active orelse &.{}, i)) {
+        const want = kernel(ctx, l.at(i), r.at(i)) catch |err| return std.testing.expectError(err, got);
+        if (got) |_| try std.testing.expectEqual(want, have) else |_| {}
+    };
+    try got;
+}
+
+test "eval_table: the entries that a block has are those of its wanted rows" {
+    var random_state: std.Random.DefaultPrng = .init(11);
+    const random = random_state.random();
+    var codes: [5000]u32 = undefined;
+    var used: [3000]bool = undefined;
+    var want: [3000]bool = undefined;
+    var mask: [wordCount(codes.len)]u64 = undefined;
+    for ([_]u32{ 1, 2, 11, 1024, 1025, 3000 }) |entries| for ([_]usize{ 1, 64, 1023, 1025, 5000 }) |n| for (0..8) |round| {
+        // Some entries come only at the end, after all others have been seen for long.
+        for (codes[0..n], 0..) |*code, i| code.* = random.uintLessThan(u32, if (i + 1 == n or entries == 1) entries else entries - 1);
+        if (round % 2 == 0) codes[n - 1] = entries - 1;
+        for (mask[0..wordCount(n)], 0..) |*word, w| {
+            word.* = random.int(u64);
+            if (round >= 4) for (0..5) |_| {
+                word.* |= random.int(u64);
+            };
+            word.* &= fullMask(@min(64, n - w * 64));
+        }
+        const active: ?[]const u64 = if (round % 4 == 3) null else mask[0..wordCount(n)];
+        @memset(&want, false);
+        for (codes[0..n], 0..) |code, i| if (c.isSet(active orelse &.{}, i)) {
+            want[code] = true;
+        };
+        markUsed(codes[0..n], active, used[0..entries]);
+        try std.testing.expectEqualSlices(bool, want[0..entries], used[0..entries]);
+    };
 }
 
 test "eval_table: empty keep mask skips constant-only faults and optional rules keep private validity" {

@@ -415,6 +415,8 @@ pub const Path = enum {
     eval_arith_pure_vec,
     eval_arith_dict_lazy,
     eval_arith_gathered,
+    /// Decimals so small that no row of a block can be out of bounds.
+    eval_decimal_small,
     sort_topk_bulk,
     sort_topk_dict,
     sort_topk_choose,

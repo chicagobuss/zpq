@@ -52,6 +52,13 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 12_000,
         } },
+        .eval_decimal_small => .{ .by = .{
+            .sql = "SELECT sum(d9 * d9) AS a, sum(d18 - d9o) AS b FROM " ++ F ++ "decimal_int96_page_index.parquet'",
+            .answer =
+            \\{"a":284446238.4500,"b":112175.6427}
+            ,
+            .rows = 6000,
+        } },
         .group_by_grid, .eval_arith_gathered => .{ .by = .{
             .sql = "SELECT k, i, sum(i * i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i ORDER BY k, i LIMIT 2",
             .answer =

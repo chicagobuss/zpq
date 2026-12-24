@@ -20,6 +20,19 @@ pub const Transport = if (has_host) @import("object.zig").Transport else struct 
     pub fn of(_: ?*anyopaque) !*@This() {
         return error.UnsupportedSource;
     }
+    // Nobody has one of these to ask.
+    pub fn atOnce(_: *const @This()) usize {
+        unreachable;
+    }
+    pub fn saysAtOnce(_: *const @This()) bool {
+        unreachable;
+    }
+    pub fn window(_: *const @This()) ?usize {
+        unreachable;
+    }
+    pub fn memory(_: *const @This()) usize {
+        unreachable;
+    }
 };
 pub const Object = if (has_host) @import("object.zig").Object else struct {
     len: usize = 0,

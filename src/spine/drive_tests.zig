@@ -1134,6 +1134,62 @@ test "rows that are out stay out, and the next attempt writes only what comes af
     };
 }
 
+test "a sink that ran out of memory can say which rows it took, and the next attempt goes on after them" {
+    const Some = struct {
+        out: Out = .{ .staged = false },
+        /// The offer that it has no memory for, and how many rows of it it takes.
+        at: usize,
+        takes: usize,
+        can_say: bool = true,
+        taken: u64 = 0,
+
+        fn sink(s: *@This()) c.Sink {
+            var made = s.out.sink();
+            made.ctx = s;
+            made.write = write;
+            made.took = took;
+            made.commit = commit;
+            made.abort = abort;
+            return made;
+        }
+        fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
+            const s: *@This() = @ptrCast(@alignCast(ctx));
+            defer s.at -%= 1;
+            if (s.at != 0) return Out.write(&s.out, offer);
+            s.taken = 0;
+            for (offer.tile.columns[0].data.int, 0..) |row, lane| if (c.isSet(offer.tile.keep, lane) and s.taken < s.takes) {
+                try s.out.rows.append(std.testing.allocator, row);
+                s.taken += 1;
+            };
+            return error.OutOfMemory;
+        }
+        fn took(ctx: *anyopaque) ?u64 {
+            const s: *const @This() = @ptrCast(@alignCast(ctx));
+            return if (s.can_say) s.taken else null;
+        }
+        fn commit(_: *anyopaque) anyerror!void {}
+        fn abort(_: *anyopaque) void {}
+    };
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = true }};
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    for (each_worker_count) |workers| for (0..4) |at| for (0..3) |takes| for ([_]bool{ true, false }) |can_say| {
+        for (0..20) |_| {
+            var some: Some = .{ .at = at, .takes = takes, .can_say = can_say };
+            defer some.out.rows.deinit(std.testing.allocator);
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sink = some.sink() };
+            const ran = bench.run(&.{ attemptOf(in_order, workers, edges), attemptOf(in_order, 1, &.{}) });
+            const failed = some.at > at; // it has counted past zero
+            if (can_say or !failed) {
+                try ran;
+                try std.testing.expectEqualSlices(i64, all, some.out.rows.items);
+            } else {
+                try std.testing.expectError(error.OutOfMemory, ran);
+                try std.testing.expect(some.out.rows.items.len < all.len);
+            }
+        }
+    };
+}
+
 test "whether an answer fits the limit doesn't depend on which segment was read first" {
     // Either of the two long segments fits, but not both, and rows are out before the first of them is read.
     const file: File = &.{ &.{rowsOf(&.{1})}, &.{rowsOf(&.{ 2, 3, 4 })}, &.{rowsOf(&.{ 5, 6, 7 })} };

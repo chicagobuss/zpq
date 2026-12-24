@@ -626,7 +626,12 @@ const RunningAttempt = struct {
             return;
         }
         a.query.torn = a.sink.mode != .staged;
-        try a.sink.write(a.sink.ctx, new);
+        a.sink.write(a.sink.ctx, new) catch |err| {
+            const took = a.sink.took orelse return err;
+            a.query.written += took(a.sink.ctx) orelse return err;
+            a.query.torn = false;
+            return err;
+        };
         a.query.torn = false;
         a.query.written += kept(new);
     }

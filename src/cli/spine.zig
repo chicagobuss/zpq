@@ -289,12 +289,12 @@ fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format
 }
 
 /// An Arrow stream. If the query fails when part of it is out already, whoever reads it is told that it is broken off.
-fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, memory: ?usize, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool) !Ran {
+fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t, diag: *zpq.core.diag.Diag, timed: bool) !Ran {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var stream: @import("arrow_ipc.zig").Stream = .{ .arena = arena.allocator(), .diag = diag, .writer = .{ .fd = fd }, .timed = timed };
     errdefer stream.abort();
-    var out: spine.arrow.Sink = .init(gpa, try .of(arena.allocator(), q.schema(), q.shape()), memory, stream.batches(), diag);
+    var out: spine.arrow.Sink = .init(gpa, try .of(arena.allocator(), q.schema(), q.shape()), stream.batches(), diag);
     defer out.deinit();
     var state = try q.runInto(gpa, out.sink(), timed);
     try stream.finish();
@@ -451,7 +451,7 @@ fn toStdout(
 fn writeTo(gpa: std.mem.Allocator, q: *const spine.Query, options: Options, how: spine.parquet.Options, to: FdTarget, diag: *zpq.core.diag.Diag) !Ran {
     return switch (options.format) {
         .jsonl, .json, .csv => textTo(gpa, q, options.format, to.fd, diag, options.summary),
-        .arrow => arrowTo(gpa, q, options.memory, to.fd, diag, options.summary),
+        .arrow => arrowTo(gpa, q, to.fd, diag, options.summary),
         .parquet => parquetTo(gpa, q, how, to, options.summary),
     };
 }

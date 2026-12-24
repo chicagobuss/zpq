@@ -188,6 +188,8 @@ pub const Rows = struct {
     pub const Of = Columns;
     const run = 1024;
     const Words = [run / 64]u64;
+    /// A run may always bring this many bytes, however few make a batch.
+    const least = C.Lease.least_bytes;
 
     const Column = struct {
         /// Which rows have a value. No bits at all as long as every one does.
@@ -234,6 +236,7 @@ pub const Rows = struct {
     pub fn clear(r: *Rows) void {
         r.rows = 0;
         r.size = 0;
+        r.body.clearRetainingCapacity();
         for (r.columns) |*own| {
             own.there.words.clearRetainingCapacity();
             own.values.clearRetainingCapacity();
@@ -246,14 +249,14 @@ pub const Rows = struct {
         var lane = from;
         while (lane < tile.len) {
             if (r.rows == batch_rows or (r.rows > 0 and r.size >= enough)) return .{ .lane = lane, .why = .enough };
-            lane = r.take(tile, lane, null) catch |err|
+            lane = r.take(tile, lane, enough, null) catch |err|
                 return .{ .lane = lane, .why = if (err == error.BatchFull) .enough else .refused };
         }
         return .{ .lane = lane, .why = .end };
     }
 
     /// Takes a run of rows from the lane `from` on, and says where it ended. If it fails, it has taken none.
-    fn take(r: *Rows, tile: C.Tile, from: usize, diag: ?*Diag) !usize {
+    fn take(r: *Rows, tile: C.Tile, from: usize, enough: usize, diag: ?*Diag) !usize {
         const fields = r.of.fields;
         try r.begin();
         var buffer: [run]u32 = undefined;
@@ -264,26 +267,46 @@ pub const Rows = struct {
             buffer[n] = @intCast(end);
             n += @intFromBool(C.isSet(tile.keep, end));
         }
-        // Where a text ends is an i32, so a batch can have no more of them.
-        for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
-            const fit = textsThatFit(r.of.in(tile, i), buffer[0..n], std.math.maxInt(i32) - own.texts.items.len) catch |err|
-                return blame(diag, field, err);
-            if (fit == n) continue;
-            if (fit == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
-            end = buffer[fit];
-            n = fit;
-        };
-        const lanes = buffer[0..n];
+        const lanes = try r.fitting(tile, buffer[0..n], enough, diag);
+        if (lanes.len < n) end = buffer[lanes.len];
         errdefer r.cut();
         for (r.columns, fields, 0..) |*own, field, i|
             r.takeColumn(own, r.of.in(tile, i), field.meaning, .of(field.meaning), lanes) catch |err|
                 return if (err == error.OutOfMemory) err else blame(diag, field, err);
-        try r.count(n);
+        try r.count(lanes.len);
         return end;
     }
 
+    /// Those of `lanes`, from the first on, with which there are `enough` bytes or all are in. That is known before
+    /// anything is copied: a dictionary takes little to say a long text a thousand times.
+    fn fitting(r: *Rows, tile: C.Tile, lanes: []const u32, enough: usize, diag: ?*Diag) ![]const u32 {
+        const fields = r.of.fields;
+        var bits: u64 = 0;
+        for (fields) |field| bits += 1 + switch (Cell.of(field.meaning)) {
+            .bit => 1,
+            else => |cell| 8 * cell.width(),
+        };
+        var bytes: [run]u64 = undefined;
+        @memset(bytes[0..lanes.len], bits / 8);
+        for (fields, 0..) |field, i| if (Cell.of(field.meaning) == .text)
+            addLengths(bytes[0..lanes.len], r.of.in(tile, i), lanes) catch |err| return blame(diag, field, err);
+        const room = @max(enough -| r.size, least);
+        var sum: u64 = 0;
+        var n = for (bytes[0..lanes.len], 1..) |more, k| {
+            sum += more;
+            if (sum >= room) break k;
+        } else lanes.len;
+        // Where a text ends is an i32, so a batch can have no more of them.
+        const most = std.math.maxInt(i32);
+        if (r.size + sum > most) for (r.columns, fields, 0..) |own, field, i| if (Cell.of(field.meaning) == .text) {
+            n = @min(n, try textsThatFit(r.of.in(tile, i), lanes[0..n], most - own.texts.items.len));
+            if (n == 0) return if (r.rows > 0) error.BatchFull else blame(diag, field, error.ArrowBinaryBatchTooLarge);
+        };
+        return lanes[0..n];
+    }
+
     /// Takes all rows of a small batch with the same columns, or none if it fails.
-    fn join(r: *Rows, batch: Batch) !void {
+    pub fn join(r: *Rows, batch: Batch) !void {
         const a = r.allocator;
         const all_there: [wordsFor(batch_rows / small)]u64 = comptime @splat(~@as(u64, 0));
         const rows = r.rows + batch.rows;
@@ -332,7 +355,7 @@ pub const Rows = struct {
         for (r.columns, r.of.fields) |own, field| for (own.lengths(.of(field.meaning), r.rows + more)) |len| {
             size += std.mem.alignForward(usize, len, Batch.alignment);
         };
-        try r.body.ensureTotalCapacity(r.allocator, size);
+        try r.body.list.ensureTotalCapacityPrecise(r.allocator, size);
         r.rows += more;
         r.size = size;
     }
@@ -369,6 +392,10 @@ pub const Rows = struct {
             },
             .text => {
                 const ends = try own.values.more(i32, a, lanes.len);
+                // If they are more than all that is there, they get no more than they need.
+                var bytes: usize = 0;
+                for (lanes) |lane| bytes += if (C.isSet(column.valid, lane)) (try valueAt(.bytes, column, lane)).len else 0;
+                if (bytes > @max(least, own.texts.items.len)) try own.texts.ensureTotalCapacityPrecise(a, own.texts.items.len + bytes);
                 for (lanes, ends) |lane, *end| {
                     if (C.isSet(column.valid, lane)) {
                         const text = try valueAt(.bytes, column, lane);
@@ -401,11 +428,13 @@ pub const Rows = struct {
         }
     }
 
-    /// Without what some columns have beyond the rows that all of them have.
+    /// Without what some columns have beyond the rows that all of them have. Then every column is as it was, which `size`
+    /// relies on: one in which only rows that are gone had no value says nothing any more about who has one.
     fn cut(r: *Rows) void {
         for (r.columns, r.of.fields) |*own, field| {
             const cell: Cell = .of(field.meaning);
             own.there.cut(r.rows);
+            if (own.there.zeros(r.rows) == 0) own.there.words.clearRetainingCapacity();
             own.bits.cut(r.rows);
             if (cell == .bit) continue;
             own.values.list.shrinkRetainingCapacity(@min(own.values.list.items.len, r.rows * cell.width()));
@@ -453,6 +482,15 @@ pub const Rows = struct {
 
 fn retain(frame: C.Frame, a: Allocator) !C.Frame {
     const batch: *const Batch = @ptrCast(@alignCast(frame.metadata.?));
+    const own = try kept(batch.*, a);
+    var held = frame;
+    held.metadata = own;
+    held.bytes = own.body;
+    return held;
+}
+
+/// A copy, all of it from `a`, which is an arena.
+fn kept(batch: Batch, a: Allocator) !*const Batch {
     const own = try a.create(Batch);
     own.* = .{
         .rows = batch.rows,
@@ -463,10 +501,7 @@ fn retain(frame: C.Frame, a: Allocator) !C.Frame {
             break :blk body;
         },
     };
-    var kept = frame;
-    kept.metadata = own;
-    kept.bytes = own.body;
-    return kept;
+    return own;
 }
 
 /// Bytes that values of up to `alignment` bytes can lie in.
@@ -481,10 +516,6 @@ fn Aligned(comptime alignment: usize) type {
             const at = s.list.items.len;
             try s.list.resize(a, at + n * @sizeOf(T));
             return @alignCast(std.mem.bytesAsSlice(T, s.list.items[at..]));
-        }
-
-        fn ensureTotalCapacity(s: *Self, a: Allocator, n: usize) !void {
-            try s.list.ensureTotalCapacity(a, n);
         }
 
         fn clearRetainingCapacity(s: *Self) void {
@@ -563,6 +594,12 @@ fn sums(out: anytype, column: C.Column, lanes: []const u32) !void {
         to.* = if (C.isSet(column.valid, lane)) @intCast(try dec_sum.fit38(try dec_sum.readI192Le(try valueAt(.bytes, column, lane)))) else 0;
 }
 
+fn addLengths(bytes: []u64, column: C.Column, lanes: []const u32) !void {
+    for (bytes, lanes) |*sum, lane| if (C.isSet(column.valid, lane)) {
+        sum.* += (try valueAt(.bytes, column, lane)).len;
+    };
+}
+
 /// How many of the texts in `lanes`, from the first on, have at most `room` bytes together.
 pub fn textsThatFit(column: C.Column, lanes: []const u32, room: usize) !usize {
     var left = room;
@@ -620,42 +657,69 @@ pub const Out = struct {
     batch: *const fn (*anyopaque, Batch) anyerror!void,
 };
 
-/// Hands on batches of rows. What is not yet a batch when an attempt ends stays for the next, which goes on after it.
-/// No attempt's memory can hold that, so it isn't counted, and there is only little of it if the query has little.
+/// Hands on batches of rows. All that it holds comes from the attempt at hand and counts there. What is not yet a batch
+/// when that ends goes out before the next one starts, so that this one has as much memory as if it were the only one.
 pub const Sink = struct {
-    rows: Rows,
-    enough: usize,
+    columns: Columns,
     out: Out,
-    begun: bool = false,
     diag: ?*Diag,
+    rows: Rows,
+    enough: usize = batch_bytes,
+    begun: bool = false,
+    /// How many rows of the last offer it has taken.
+    taken: u64 = 0,
+    /// Whoever gets the batches failed, and may have a part of one.
+    broken: bool = false,
+    /// Between two attempts the query holds nothing else, and this is in nobody's budget.
+    between: std.heap.ArenaAllocator,
+    left: union(enum) { nothing, batch: *const Batch, lost } = .nothing,
 
-    /// `memory`: how much the query may use.
-    pub fn init(a: Allocator, columns: Columns, memory: ?usize, out: Out, diag: ?*Diag) Sink {
-        const enough = if (memory) |bytes| @min(batch_bytes, bytes / frames.small_part) else batch_bytes;
-        return .{ .rows = .init(a, columns), .enough = enough, .out = out, .diag = diag };
+    /// `between`: memory for the rows that an attempt leaves.
+    pub fn init(between: Allocator, columns: Columns, out: Out, diag: ?*Diag) Sink {
+        return .{ .columns = columns, .out = out, .diag = diag, .rows = .init(.failing, columns), .between = .init(between) };
     }
 
     pub fn deinit(s: *Sink) void {
-        s.rows.deinit();
+        s.between.deinit();
     }
 
     pub fn sink(s: *Sink) C.Sink {
-        return .{ .ctx = s, .encode = encode, .write = write, .commit = commit, .abort = abort };
+        return .{ .ctx = s, .begin = begin, .encode = encode, .write = write, .took = took, .commit = commit, .abort = abort };
+    }
+
+    fn begin(ctx: *anyopaque, lease: C.Lease) anyerror!void {
+        const s: *Sink = @ptrCast(@alignCast(ctx));
+        s.rows = .init(lease.allocator, s.columns);
+        s.enough = @min(batch_bytes, @max(C.Lease.least_bytes, lease.bytes / frames.small_part));
+        switch (s.left) {
+            .nothing => return,
+            .lost => return error.OutOfMemory,
+            .batch => |batch| try s.give(batch.*),
+        }
+        s.left = .nothing;
+        _ = s.between.reset(.free_all);
     }
 
     fn write(ctx: *anyopaque, offer: C.Offer) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
+        s.taken = 0;
         switch (offer) {
             .tile => |tile| {
-                if (tile.columns.len != s.rows.of.width) return error.SchemaMismatch;
+                if (tile.columns.len != s.columns.width) return error.SchemaMismatch;
                 var lane: usize = 0;
                 while (true) {
+                    const before = s.rows.rows;
                     const filled = s.rows.fill(tile, lane, s.enough);
+                    s.taken += s.rows.rows - before;
                     lane = filled.lane;
                     switch (filled.why) {
                         .end => return,
                         .enough => try s.handOn(),
-                        .refused => lane = try s.rows.take(tile, lane, s.diag), // which says why
+                        .refused => { // and this says why
+                            const some = s.rows.rows;
+                            lane = try s.rows.take(tile, lane, s.enough, s.diag);
+                            s.taken += s.rows.rows - some;
+                        },
                     }
                 }
             },
@@ -665,35 +729,52 @@ pub const Sink = struct {
                 const is_small = batch.rows <= batch_rows / small and batch.body.len <= s.enough / small;
                 if (!is_small or s.rows.rows + batch.rows > batch_rows or s.rows.size >= s.enough) try s.handOn();
                 if (is_small) return s.rows.join(batch.*);
-                try s.begin();
-                try s.out.batch(s.out.ctx, batch.*);
+                try s.give(batch.*);
             },
         }
     }
 
-    fn begin(s: *Sink) !void {
-        if (s.begun) return;
-        try s.out.schema(s.out.ctx, s.rows.of.fields);
-        s.begun = true;
+    fn took(ctx: *anyopaque) ?u64 {
+        const s: *const Sink = @ptrCast(@alignCast(ctx));
+        return if (s.broken) null else s.taken;
     }
 
     fn handOn(s: *Sink) !void {
         if (s.rows.rows == 0) return;
-        try s.begin();
-        try s.out.batch(s.out.ctx, s.rows.lend());
+        try s.give(s.rows.lend());
         s.rows.clear();
+    }
+
+    fn give(s: *Sink, batch: ?Batch) !void {
+        if (s.broken) return error.WriteFailed;
+        errdefer s.broken = true;
+        if (!s.begun) try s.out.schema(s.out.ctx, s.columns.fields);
+        s.begun = true;
+        if (batch) |some| try s.out.batch(s.out.ctx, some);
     }
 
     fn commit(ctx: *anyopaque) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         try s.handOn();
-        try s.begin();
+        try s.give(null);
+        s.empty();
     }
 
-    fn abort(_: *anyopaque) void {}
+    fn abort(ctx: *anyopaque) void {
+        const s: *Sink = @ptrCast(@alignCast(ctx));
+        if (s.rows.rows > 0 and !s.broken)
+            s.left = if (kept(s.rows.lend(), s.between.allocator())) |batch| .{ .batch = batch } else |_| .lost;
+        s.empty();
+    }
+
+    /// The attempt gets its memory back.
+    fn empty(s: *Sink) void {
+        s.rows.deinit();
+        s.rows = .init(.failing, s.columns);
+    }
 
     fn encode(ctx: *const anyopaque, lease: C.Lease, workers: usize) anyerror!C.RunningStep {
         const s: *const Sink = @ptrCast(@alignCast(ctx));
-        return frames.start(Rows, s.rows.of, batch_bytes, lease, workers);
+        return frames.start(Rows, s.columns, batch_bytes, lease, workers);
     }
 };

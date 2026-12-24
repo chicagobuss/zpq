@@ -267,6 +267,8 @@ const Compared = struct {
     presence: usize = 0,
     /// Tiles with fewer rows than were gone through.
     short: usize = 0,
+    /// Steps over rows that nobody asked for.
+    passed: usize = 0,
     /// Any error will do, as long as there is one.
     lax: bool = false,
 
@@ -326,7 +328,10 @@ const Compared = struct {
             var places: std.ArrayList(i64) = .empty;
             for (asked, 0..) |row, i| if (row <= last and (i == 0 or row > asked[i - 1]))
                 try places.append(a, @intCast(1000 + row));
-            for ([_]usize{ 16 << 10, 256 }) |most| for ([_]bool{ false, true }) |fed| {
+            defer Tiles.unknown = false;
+            for ([_]usize{ 16 << 10, 256 }) |most| for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ false, true } }) |how| {
+                const fed = how[0];
+                Tiles.unknown = how[1];
                 const feeds: ?*Feeds = if (fed) try .init(t.allocator, .{ .mapped = f.bytes }, g, all_of, 1, false) else null;
                 defer if (feeds) |one| one.deinit();
                 var x: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = most }, 1, none);
@@ -341,7 +346,15 @@ const Compared = struct {
                     const from: From = if (feeds) |one| .{ .feeds = one } else f.parts();
                     const step = try x.offer(&scratch, g, from, all_of, row, &.{.{ .positions = places.items }});
                     defer row += step.rows;
-                    const tile = if (step.next == .offer) step.next.offer.tile else continue;
+                    const tile = if (step.next == .offer) step.next.offer.tile else {
+                        seen.passed += 1;
+                        continue;
+                    };
+                    // Known rows that are far from each other don't share a tile.
+                    if (!Tiles.unknown) for (0..tile.len / 512) |i| {
+                        const some = tile.keep[8 * i ..][0..8];
+                        try t.expect(std.mem.indexOfNone(u64, some, &.{0}) != null);
+                    };
                     try t.expect(tile.first >= row and tile.first + tile.len <= row + step.rows);
                     seen.short += @intFromBool(tile.len < step.rows);
                     var one: Text = .{};
@@ -394,7 +407,8 @@ test "spine read: tiles hold the values of the whole row group, whatever their s
         try seen.all(f);
     }
     try t.expect(seen.same > 2000 and seen.failed > 10 and seen.ids > 100 and seen.presence > 1000);
-    try t.expect(seen.short > 1000);
+    errdefer std.debug.print("{d} short, {d} passed\n", .{ seen.short, seen.passed });
+    try t.expect(seen.short > 1000 and seen.passed > 1000);
 }
 
 test "spine read: which rows have a group comes out of one reading of a column below it" {

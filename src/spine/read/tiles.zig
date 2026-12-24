@@ -12,6 +12,7 @@ const Feed = @import("feed.zig").Feed;
 const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
 const judging = @import("cuts.zig");
+const testing = @import("builtin").is_test;
 const page_index = @import("pages.zig");
 const schema = @import("../../core/schema.zig");
 const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
@@ -193,7 +194,13 @@ pub const Tiles = struct {
                 counts.add(.ruled_out_by_page);
                 return .{ .next = .passed, .rows = passed };
             }
-            const n = @min(wanted, try t.end(from), from - from % t.rows + t.rows) - from;
+            const some: Known = Known.after(g, cuts, from, wanted) orelse .{ .from = from, .to = wanted };
+            if (some.from > from) {
+                for (t.columns) |*col| col.behind += some.from - from;
+                t.at = some.from;
+                return .{ .next = .passed, .rows = some.from - from };
+            }
+            const n = @min(some.to, try t.end(from), from - from % t.rows + t.rows) - from;
             const out = t.tile(scratch.allocator(), g, plan, from, n, cuts) catch |err| {
                 // Some of the readers may have gone on, and others not.
                 t.drop();
@@ -386,6 +393,39 @@ pub const Tiles = struct {
         t.at = from + n;
         return if (any) out else null;
     }
+
+    /// For the tests: tiles are cut as if nobody knew the rows before.
+    pub threadlocal var unknown: if (testing) bool else void = if (testing) false else {};
+
+    /// The next rows that are wanted, where which ones these are is known before anything is read. A tile ends where the
+    /// next one is far away: with some winners in each tile, all of its columns would be unpacked for a few rows.
+    const Known = struct {
+        from: usize,
+        to: usize,
+
+        /// So many rows cost about as much as another tile.
+        const far = 256;
+
+        /// Null if nobody knows, and nothing but `to` if none is left before that.
+        fn after(g: parquet.RowGroup, cuts: []const C.Cut, from: usize, to: usize) ?Known {
+            if (testing and unknown) return null;
+            const first = g.segment.first orelse return null;
+            const all = for (cuts) |cut| {
+                if (cut == .positions) break cut.positions;
+            } else return null;
+            const rows = judging.theirs(all, first + @as(i64, @intCast(from)), to - from);
+            if (rows.len == 0) return .{ .from = to, .to = to };
+            var last = rows[0];
+            for (rows[1..]) |row| {
+                if (row - last > far) break;
+                last = row;
+            }
+            const start: usize = @intCast(rows[0] - first);
+            const stop: usize = @intCast(last - first);
+            // Whole words of rows, since the codes of a page lie in groups.
+            return .{ .from = @max(from, start - start % 64), .to = @min(to, stop - stop % 64 + 64) };
+        }
+    };
 
     /// The rows of a tile from the first that is wanted to the last. Where that is few of them, a tile has no others,
     /// and the columns that are read last pass over these.

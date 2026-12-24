@@ -30,7 +30,6 @@ pub const Gap = enum {
     fanout_command,
     fan_out,
     aggregate_to_file,
-    row_groups,
     profile,
     stage_timestamps,
     parquet_output,
@@ -39,9 +38,8 @@ pub const Gap = enum {
     pub fn name(gap: Gap) []const u8 {
         return switch (gap) {
             .fanout_command => "The command fanout",
-            .fan_out => "A request with a plan, or for a part of an aggregate",
+            .fan_out => "A request with a plan or row_groups, or for a part of an aggregate",
             .aggregate_to_file => "An aggregate with output_url",
-            .row_groups => "The option row-groups",
             .profile => "The option profile",
             .stage_timestamps => "The option stage-timestamps",
             .parquet_output => "Parquet output",

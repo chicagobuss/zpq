@@ -6185,3 +6185,60 @@ test "plan: OR cuts build Cut.any, keep single-column KeySet where possible, gua
         try t.expect(rp.filter == null or !rp.filter.?.implied);
     }
 }
+
+test "fanout borrowed groups run HAVING, windows, order and LIMIT without reading scalar inputs" {
+    const drive = @import("drive.zig");
+    const json = @import("output/json.zig");
+    const Given = struct {
+        fn trap(_: ?*anyopaque, _: c.Lease, _: c.Source, _: c.ReadPlan, _: usize, _: []const c.Cut, _: c.Evaluator, _: c.Lent) anyerror!c.Reader {
+            return error.UnexpectedFileRead;
+        }
+
+        fn gather(_: *const anyopaque, indices: []const usize, _: c.Lease) !c.Tile {
+            try t.expectEqualSlices(usize, &.{ 0, 1, 2 }, indices);
+            return .{ .columns = &.{
+                .{ .data = .{ .int = &.{ 9, 7, 6 } } },
+                .{ .data = .{ .int = &.{ 1, 3, 4 } } },
+            }, .len = indices.len };
+        }
+    };
+    for ([_]usize{ 0, 1, 3 }, [_][]const u8{
+        "[]\n",
+        "[{\"a\":6,\"n\":5,\"pos\":2}]\n",
+        "[{\"a\":6,\"n\":5,\"pos\":2},{\"a\":7,\"n\":4,\"pos\":1}]\n",
+    }) |limit, want| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const ledger = @import("../core/ledger.zig");
+        var budget: ledger.SharedBudget = .{ .limit = 16 << 20 };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        defer std.debug.assert(budget.used.load(.monotonic) == 0);
+        const sql = try std.fmt.allocPrint(a, "SELECT a, count(*)+1 AS n, row_number() OVER (ORDER BY a DESC) AS pos " ++
+            "FROM t WHERE a > (SELECT max(k) FROM dim) GROUP BY a HAVING count(*)>1 ORDER BY n DESC LIMIT {d}", .{limit});
+        var gathered: @import("query.zig").Gather = undefined;
+        try gathered.init(&charged, .{ .text = .{ .sql = sql }, .split = "t", .program = "test" }, .{ .describe = describe }, &.{}, null);
+        defer gathered.deinit();
+        const bound = gathered.cut.bound;
+        try t.expect(bound.scalars.len > 0);
+        const id = gathered.cut.group;
+        const plan = gathered.plan;
+        try t.expectEqual(1, plan.attempts.len);
+        const attempt = plan.attempts[0];
+        try t.expectEqual(id, attempt.borrowed_group.?);
+        for (attempt.steps) |s| try t.expect(s.op != .read and s.op != .scalar);
+        var out = std.Io.Writer.Allocating.init(a);
+        var sink = json.Sink.init(bound.relations[bound.root.index()].schema, &out.writer, null);
+        var host: drive.Host = .{ .allocator = t.allocator, .open = Given.trap, .start = @import("work.zig").start };
+        var run: c.Run = .{ .plan = &plan };
+        try t.expectError(error.ProductMissing, drive.run(host, &run, sink.sink()));
+        const view: c.GroupTable = .{ .ctx = &bound, .len = 3, .gather = Given.gather };
+        host.borrowed = .{ .schema = attempt.steps[0].schema, .product = .{ .groups = view } };
+        try t.expectError(error.UnexpectedProduct, drive.run(host, &run, sink.sink()));
+        host.borrowed.?.product = .{ .mergeable = .{ .view = view, .state = @ptrCast(&bound) } };
+        host.borrowed.?.schema = &.{};
+        try t.expectError(error.UnexpectedProduct, drive.run(host, &run, sink.sink()));
+        try gathered.finish(host.borrowed.?.product.mergeable, &out.writer);
+        try t.expectEqualStrings(want, out.written());
+    }
+}

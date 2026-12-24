@@ -517,7 +517,7 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //   libzpq:     7.02 unstripped / 3.80 stripped GiB (ReleaseFast, with both query engines) -> 8.5 / 4.6 GiB
 //   core_tests: 12.99 GiB unstripped, ReleaseSafe, with both query engines -> 13.9 GiB (1.07x, so that it still runs
 //               under 14 GiB); 6.36 stripped GiB -> 7.7 GiB
-//   fanout:     0.79 unstripped / 0.42 stripped GiB -> 1.0 / 0.6 GiB
+//   fanout:     3.07 unstripped / 1.67 stripped GiB with the coordinator and planner -> 3.7 / 2.1 GiB
 // aarch64 stripped and Debug peaks measured on aarch64-linux (23 GB VM, cold `-j1`; unstripped keeps provisional multipliers):
 //   cli:        6.98 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.4 GiB stripped
 //               11.45 GiB unstripped, ReleaseFast on x86_64, with both query engines -> 13.8 GiB
@@ -534,7 +534,12 @@ const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch6
 const mem_libzpq_static = mem_libzpq_shared;
 const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 7.7, .aarch64 = 15.5 }, .debug_aarch64 = 12.3 };
 const mem_fuzz_tests = mem_core_tests;
-const mem_fanout: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 }, .debug_aarch64 = 1.3 };
+// The fan-out tests now link the planner. Use the CLI bounds on aarch64 until measured there.
+const mem_fanout: StepMemory = .{
+    .unstripped = .{ .x86_64 = 3.7, .aarch64 = mem_cli.unstripped.aarch64 },
+    .stripped = .{ .x86_64 = 2.1, .aarch64 = mem_cli.stripped.aarch64 },
+    .debug_aarch64 = mem_cli.debug_aarch64,
+};
 const mem_units_core = mem_core_tests;
 // Borrowed provisional ReleaseSafe unit-test bounds (used only with -Dunits-optimize=ReleaseSafe).
 const mem_units_lambda = mem_lambda;

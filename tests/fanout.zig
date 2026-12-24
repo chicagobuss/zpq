@@ -165,12 +165,8 @@ fn duckdb(scratch: std.mem.Allocator, script: []const u8) ![]const u8 {
 fn request(scratch: std.mem.Allocator, c: Case) !V {
     return zpq.engine.fanout.parse(scratch, try std.json.Stringify.valueAlloc(scratch, c, .{ .emit_null_optional_fields = false }));
 }
-/// The answer of one worker to all of it, on the engine that the workers of a fan-out use: `row_groups` asks for that one.
-fn alone(scratch: std.mem.Allocator, t: zpq.engine.fanout.Transport, c: Case) !V {
-    var req = try request(scratch, c);
-    var every: std.json.Array = .init(scratch);
-    try every.appendNTimes(.null, c.inputs.len);
-    try req.object.put(scratch, "row_groups", .{ .array = every });
+/// An ordinary request runs all the files on one process, on the same engine as the parts.
+fn alone(scratch: std.mem.Allocator, t: zpq.engine.fanout.Transport, req: V) !V {
     return zpq.engine.fanout.parse(scratch, try t.invoke(t.ctx, scratch, 0, try std.json.Stringify.valueAlloc(scratch, req, .{})));
 }
 fn oracle(scratch: std.mem.Allocator, c: Case) !V {
@@ -192,6 +188,73 @@ fn oracleWithOrder(scratch: std.mem.Allocator, c: Case, suffix: []const u8) !V {
     return zpq.engine.fanout.parse(scratch, try duckdb(scratch, sql));
 }
 
+fn coordinate(scratch: std.mem.Allocator, client: *zpq.io.invoke.Client, req: V, options: zpq.fanout.coordinator.Options) !V {
+    const memory = zpq.core.memory;
+    var budget: memory.SharedBudget = .{ .limit = 384 << 20 };
+    var charged: memory.Charged = .{ .child = a, .budget = &budget, .maps_large = true };
+    defer std.debug.assert(budget.used.load(.monotonic) == 0);
+    const report = zpq.fanout.coordinator.run(scratch, &charged, client, req, options) catch |err| return charged.refusal(err);
+    return zpq.engine.fanout.parse(scratch, try std.json.Stringify.valueAlloc(scratch, report, .{}));
+}
+
+/// A successful retry still has to return the real groups of that particular share.
+fn forward(client: *zpq.io.invoke.Client, index: usize, req: *fake.Request) void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const t = client.transport();
+    const answer = t.invoke(t.ctx, arena.allocator(), index, req.body) catch {
+        req.deinit();
+        return;
+    };
+    req.replyAndClose(a, 200, "", answer) catch {};
+}
+
+fn throughHandler(fixture: *Fixture, scratch: std.mem.Allocator, env: std.process.Environ, req: V, expected: zpq.route.Engine) !V {
+    var urls: [4][]const u8 = undefined;
+    for (&urls, fixture.endpoints) |*url, endpoint| url.* = try std.fmt.allocPrint(scratch, "http://{s}", .{endpoint.authority});
+    const body = try std.json.Stringify.valueAlloc(scratch, .{ .endpoints = urls, .workers = 4, .request = req }, .{});
+    const response = try zpq.fanout.handle(io, scratch, env, &fixture.pool, body);
+    const out = try zpq.engine.fanout.parse(scratch, response);
+    try std.testing.expectEqual(expected == .spine, out.object.contains("worker_totals"));
+    const stats = (try get(out, "worker_stats")).array.items;
+    try std.testing.expectEqual(4, stats.len);
+    if (zpq.route.nameForTests(.spine) != null) {
+        try std.testing.expectEqualStrings(@tagName(expected), (try get(out, "engine")).string);
+        for (stats) |stat| try std.testing.expectEqualStrings(@tagName(expected), (try get(stat, "engine")).string);
+    } else {
+        try std.testing.expect(!out.object.contains("engine"));
+        for (stats) |stat| try std.testing.expect(!stat.object.contains("engine"));
+    }
+    return out;
+}
+
+test "fanout handler chooses the requested engine for an ordinary aggregate and reports each worker" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const req = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"" ++ grouped ++ "\"],\"aggregate\":\"count(*) AS n\"}");
+    var first: ?V = null;
+    inline for (.{ "", "spine", "today" }) |name| {
+        var fixture: Fixture = undefined;
+        if (name.len == 0) try fixture.start() else try fixture.startWithEnv(&.{.{ "ZPQ_ENGINE", name }});
+        defer fixture.stop();
+        const lines = [_:null]?[*:0]const u8{"ZPQ_ENGINE=" ++ name};
+        const env: std.process.Environ = if (name.len == 0) .empty else .{ .block = .{ .slice = &lines } };
+        const expected: zpq.route.Engine = if (zpq.route.nameForTests(.spine) != null and std.mem.eql(u8, name, "today")) .today else .spine;
+        const out = try throughHandler(&fixture, scratch, env, req, expected);
+        if (name.len == 0) {
+            const tier = [_:null]?[*:0]const u8{"AWS_LAMBDA_FUNCTION_MEMORY_SIZE=512"};
+            const small = try throughHandler(&fixture, scratch, .{ .block = .{ .slice = &tier } }, req, .spine);
+            try std.testing.expectEqual(384 << 20, try numeric(try get(small, "coordinator_limit_bytes")));
+            try std.testing.expect(same(try get(out, "agg"), try get(small, "agg")));
+        }
+        const agg = try get(out, "agg");
+        if (first) |value| try std.testing.expect(same(value, agg));
+        first = agg;
+    }
+}
+
 test "fanout parity: eight query shapes, wrong counts, globs, real Invoke and DuckDB" {
     var fixture: Fixture = undefined;
     try fixture.start();
@@ -202,13 +265,13 @@ test "fanout parity: eight query shapes, wrong counts, globs, real Invoke and Du
         defer arena.deinit();
         const scratch = arena.allocator();
         const req = try request(scratch, c);
-        const whole = try zpq.engine.fanout.parse(scratch, try client.transport().invoke(client.transport().ctx, scratch, 0, try std.json.Stringify.valueAlloc(scratch, req, .{})));
+        const whole = try alone(scratch, client.transport(), req);
         const ref = try oracle(scratch, c);
         for ([_]usize{ 1, 2, 4, 16 }) |workers| {
             const counts = try scratch.alloc(u64, c.inputs.len);
             @memset(counts, 3);
             for ([_]?[]const u64{ null, counts }) |hint| {
-                const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = workers, .concurrency = 4, .counts = hint });
+                const out = try coordinate(scratch, &client, req, .{ .workers = workers, .concurrency = 4, .counts = hint });
                 for ((try get(out, "worker_stats")).array.items) |stat| {
                     const pool = try get(stat, "pool");
                     for ([_][]const u8{ "get_requests", "head_requests", "bytes_fetched", "tls_handshake_ms_sum", "ttfb_ms_sum" }) |key|
@@ -231,7 +294,7 @@ test "fanout parity: eight query shapes, wrong counts, globs, real Invoke and Du
     defer arena.deinit();
     const scratch = arena.allocator();
     const req = try request(scratch, .{ .inputs = &.{"ci/fixtures/parquet/full_matc*.parquet"}, .aggregate = "count(*) AS n" });
-    const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = 4, .concurrency = 4 });
+    const out = try coordinate(scratch, &client, req, .{ .workers = 4, .concurrency = 4 });
     try std.testing.expectEqual(@as(f64, 1600), try numeric(try get(try get(out, "agg"), "n")));
 }
 
@@ -248,7 +311,12 @@ test "fanout Invoke retries transient failures exactly once per split and report
         calls: usize = 5,
         retries: u64 = 1,
     };
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
     const Server = struct {
+        client: *zpq.io.invoke.Client,
         server: fake.FakeServer,
         fault: Fault,
         calls: std.atomic.Value(usize) = .init(0),
@@ -278,9 +346,7 @@ test "fanout Invoke retries transient failures exactly once per split and report
                         "";
                     req.replyAndClose(a, self.fault.status, headers, body) catch return;
                 } else {
-                    req.replyAndClose(a, 200, "",
-                        \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"count","name":"n"}],"agg":{"_a0":1}}
-                    ) catch return;
+                    forward(self.client, n, &req);
                 }
             }
         }
@@ -299,7 +365,7 @@ test "fanout Invoke retries transient failures exactly once per split and report
         .{ .status = 200, .function_error = true, .repeat = true, .expected = error.WorkerFunctionFailed, .calls = 1, .retries = 0 },
         .{ .truncated = true, .function_error = true, .expected = error.WorkerFunctionFailed, .calls = 1, .retries = 0 },
     }) |fault| {
-        var server: Server = .{ .server = try fake.FakeServer.start(), .fault = fault };
+        var server: Server = .{ .client = &client, .server = try fake.FakeServer.start(), .fault = fault };
         defer server.server.deinit();
         const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
         defer {
@@ -317,7 +383,7 @@ test "fanout Invoke retries transient failures exactly once per split and report
             .endpoints = &.{url},
             .workers = if (fault.expected == null) 4 else 1,
             .concurrency = 4,
-            .request = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"unused\"],\"aggregate\":\"count(*) AS n\"}"),
+            .request = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"" ++ full ++ "\"],\"aggregate\":\"count(*) AS n\"}"),
         };
         const body = try std.json.Stringify.valueAlloc(scratch, event, .{});
         const result = zpq.fanout.handle(io, a, .empty, &pool, body);
@@ -334,7 +400,7 @@ test "fanout Invoke retries transient failures exactly once per split and report
             const answer = try result;
             defer a.free(answer);
             const parsed = try zpq.engine.fanout.parse(scratch, answer);
-            try std.testing.expectEqual(@as(f64, 4), try numeric(try get(try get(parsed, "agg"), "n")));
+            try std.testing.expectEqual(@as(f64, 1600), try numeric(try get(try get(parsed, "agg"), "n")));
             try std.testing.expectEqual(@as(f64, 1), try numeric(try get(try get(parsed, "transport"), "retries")));
             const kind = if (fault.close or fault.truncated) "transport_retries" else if (fault.status == 429 or std.mem.eql(u8, fault.code, "TooManyRequestsException")) "throttle_retries" else "server_retries";
             try std.testing.expectEqual(@as(f64, 1), try numeric(try get(try get(parsed, "transport"), kind)));
@@ -364,7 +430,12 @@ test "fanout Invoke retries transient failures exactly once per split and report
 
 test "fanout Invoke waits for its own calls when Lambda has fewer slots than workers, and gives up when it has none" {
     const workers = 128;
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
     const Server = struct {
+        client: *zpq.io.invoke.Client,
         server: fake.FakeServer,
         slots: usize,
         refusal_ms: u64,
@@ -391,15 +462,13 @@ test "fanout Invoke waits for its own calls when Lambda has fewer slots than wor
             _ = self.most.fetchMax(before + 1, .monotonic);
             // The first calls run for longer than three attempts last with nothing running.
             if (self.answered.fetchAdd(1, .monotonic) < self.slots) zpq.clock.sleepNs(6 * std.time.ns_per_s);
-            req.replyAndClose(a, 200, "",
-                \\{"partial_version":2,"schema_fingerprint":"s","plan_digest":"p","groups":[],"avg_decimal":{},"aggregates":[{"function":"count","name":"n"}],"agg":{"_a0":1}}
-            ) catch {};
+            forward(self.client, before, &req);
         }
     };
     // The last refuses more slowly than the shortest wait, so calls about to be refused are still out after it. This
     // server closes every connection without saying so: calls sent on a kept one break, which is no sign of a free slot.
     for ([_]usize{ 10, 0, 0 }, [_]u64{ 0, 0, 600 }) |slots, refusal_ms| {
-        var server: Server = .{ .server = try fake.FakeServer.start(), .slots = slots, .refusal_ms = refusal_ms };
+        var server: Server = .{ .client = &client, .server = try fake.FakeServer.start(), .slots = slots, .refusal_ms = refusal_ms };
         defer server.server.deinit();
         const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
         defer {
@@ -416,7 +485,7 @@ test "fanout Invoke waits for its own calls when Lambda has fewer slots than wor
         const body = try std.json.Stringify.valueAlloc(scratch, zpq.fanout.Event{
             .endpoints = &.{try std.fmt.allocPrint(scratch, "http://127.0.0.1:{d}", .{server.server.port})},
             .workers = workers,
-            .request = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"unused\"],\"aggregate\":\"count(*) AS n\"}"),
+            .request = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"" ++ full ++ "\"],\"aggregate\":\"count(*) AS n\"}"),
         }, .{});
         const result = zpq.fanout.handle(io, a, .empty, &pool, body);
         if (slots > 0) {
@@ -425,7 +494,7 @@ test "fanout Invoke waits for its own calls when Lambda has fewer slots than wor
             const parsed = try zpq.engine.fanout.parse(scratch, text);
             try std.testing.expectEqual(@as(usize, workers), server.answered.load(.monotonic));
             try std.testing.expectEqual(slots, server.most.load(.monotonic));
-            try std.testing.expectEqual(@as(f64, workers), try numeric(try get(try get(parsed, "agg"), "n")));
+            try std.testing.expectEqual(@as(f64, 1600), try numeric(try get(try get(parsed, "agg"), "n")));
             try std.testing.expectEqual(@as(f64, @floatFromInt(server.refused.load(.monotonic))), try numeric(try get(try get(parsed, "transport"), "throttle_retries")));
         } else {
             try std.testing.expectError(error.InvokeHttpFailed, result);
@@ -487,7 +556,7 @@ test "fanout parity: grouped AVG orders ASC and DESC with NULL last against Duck
     var client = fixture.client();
     const c: Case = .{ .inputs = &.{path}, .aggregate = "avg(x) AS a", .group_by = "k" };
     for ([_][]const u8{ "a ASC, k", "a DESC, k" }) |ordering| {
-        const out = try zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, c), .{
+        const out = try coordinate(scratch, &client, try request(scratch, c), .{
             .workers = 4,
             .concurrency = 4,
             .order_by = ordering,
@@ -496,7 +565,8 @@ test "fanout parity: grouped AVG orders ASC and DESC with NULL last against Duck
         const rows = (try get(out, "agg")).array.items;
         try std.testing.expectEqual(3, rows.len);
         try std.testing.expectEqual(3, expected.array.items.len);
-        try std.testing.expect((try get(rows[0], "a")) == .float and (try get(rows[1], "a")) == .float);
+        _ = try numeric(try get(rows[0], "a"));
+        _ = try numeric(try get(rows[1], "a"));
         try std.testing.expect((try get(rows[2], "a")) == .null);
         for (rows, expected.array.items) |l, r| if (!same(l, r)) return error.OrderMismatch;
     }
@@ -512,21 +582,21 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
     const scratch = arena.allocator();
     const quoted: Case = .{ .inputs = &.{full}, .aggregate = "count(*) FILTER (WHERE s != 'O''Reilly)') AS \"count value\", avg(x) AS \"average value\"", .group_by = "b AS \"group name\"" };
     const req = try request(scratch, quoted);
-    const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = 3, .concurrency = 4 });
+    const out = try coordinate(scratch, &client, req, .{ .workers = 3, .concurrency = 4 });
     const quoted_ref = try oracle(scratch, quoted);
     if (!same(try get(out, "agg"), quoted_ref)) {
         std.debug.print("quoted got={s} ref={s}\n", .{ try std.json.Stringify.valueAlloc(scratch, try get(out, "agg"), .{}), try std.json.Stringify.valueAlloc(scratch, quoted_ref, .{}) });
         return error.QuotedMismatch;
     }
     for ([_][]const u8{ "count(DISTINCT s) AS d", "median(x) AS m", "quantile(x, 0.9) AS q", "sum(x) OVER (PARTITION BY b) AS w", "sum(x) / count(*) AS r", "x AS y" }) |agg| {
-        const refused = zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, .{ .inputs = &.{"missing.parquet"}, .aggregate = agg }), .{ .workers = 4, .concurrency = 4 });
+        const refused = coordinate(scratch, &client, try request(scratch, .{ .inputs = &.{"missing.parquet"}, .aggregate = agg }), .{ .workers = 4, .concurrency = 4 });
         if (refused) |_| return error.ExpectedRefusal else |_| {}
     }
     // A fan-out takes expressions, not a query: its worker refuses a subquery, as it does any value it does not read.
     const value: Case = .{ .inputs = &.{full}, .aggregate = "count(*) AS n", .filter = "n > (SELECT avg(n) FROM '" ++ full ++ "')" };
-    try std.testing.expectError(error.WorkerRefused, zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, value), .{ .workers = 4, .concurrency = 4 }));
+    try std.testing.expectError(error.WorkerRefused, coordinate(scratch, &client, try request(scratch, value), .{ .workers = 4, .concurrency = 4 }));
     const ordered: Case = .{ .inputs = &.{grouped}, .aggregate = "sum(i) AS si, count(*) AS c", .group_by = "k" };
-    const ordered_out = try zpq.engine.fanout.run(scratch, a, client.transport(), try request(scratch, ordered), .{ .workers = 8, .concurrency = 4, .order_by = "si DESC, k", .limit = 5 });
+    const ordered_out = try coordinate(scratch, &client, try request(scratch, ordered), .{ .workers = 8, .concurrency = 4, .order_by = "si DESC, k", .limit = 5 });
     const expected = try oracleWithOrder(scratch, ordered, "ORDER BY si DESC, k LIMIT 5");
     const got = try get(ordered_out, "agg");
     try std.testing.expectEqual(5, got.array.items.len);
@@ -551,6 +621,13 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
         return error.CliFailed;
     }
     const cli_answer = try zpq.engine.fanout.parse(scratch, cli_result.stdout);
+    try std.testing.expect(try numeric(try get(cli_answer, "coordinator_peak_bytes")) > 0);
+    try argv.appendSlice(scratch, &.{ "--max-memory", "1" });
+    const small = try std.process.run(scratch, io, .{ .argv = argv.items });
+    try std.testing.expect(small.term == .exited and small.term.exited != 0);
+    try std.testing.expectEqualStrings("", small.stdout);
+    try std.testing.expect(std.mem.indexOf(u8, small.stderr, "coordinator needs more memory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, small.stderr, "--max-memory") != null);
     try std.testing.expectEqual(@as(f64, 1600), try numeric(try get(try get(cli_answer, "agg"), "n")));
     var coordinator_rt = try fake.FakeServer.start();
     defer coordinator_rt.deinit();
@@ -561,14 +638,65 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
     const event: zpq.fanout.Event = .{ .endpoints = urls, .workers = 4, .concurrency = 4, .request = try request(scratch, .{ .inputs = &.{full}, .aggregate = "count(*) AS n" }) };
     const coordinated = try zpq.engine.fanout.parse(scratch, try fake.invoke(&coordinator_rt, scratch, try std.json.Stringify.valueAlloc(scratch, event, .{})));
     try std.testing.expectEqual(@as(f64, 1600), try numeric(try get(try get(coordinated, "agg"), "n")));
+    // The fixture gives this coordinator a 1024 MiB Lambda tier.
+    try std.testing.expectEqual(768 << 20, try numeric(try get(coordinated, "coordinator_limit_bytes")));
     if (std.testing.environ.getPosix("ZPQ_FANOUT_S3_INPUT")) |input| {
         const remote: Case = .{ .inputs = &.{input}, .aggregate = all };
         const remote_req = try request(scratch, remote);
-        const remote_out = try zpq.engine.fanout.run(scratch, a, client.transport(), remote_req, .{ .workers = 4, .concurrency = 4 });
+        const remote_out = try coordinate(scratch, &client, remote_req, .{ .workers = 4, .concurrency = 4 });
         const local_ref = try oracle(scratch, .{ .inputs = &.{full}, .aggregate = all });
         try std.testing.expect(same(try get(remote_out, "agg"), local_ref.array.items[0]));
         std.debug.print("rustfs fanout: 4 real workers, S3-only input, DuckDB answer matched\n", .{});
     }
+}
+
+test "fanout settles the split type even when an individual share overflows" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(io, "zig-out");
+    const small = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-max-int.parquet");
+    const large = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-max-bigint.parquet");
+    defer std.Io.Dir.cwd().deleteFile(io, small) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, large) catch {};
+    _ = try duckdb(scratch, try std.fmt.allocPrint(scratch,
+        \\COPY (SELECT 2147483647::INTEGER AS i) TO '{s}' (FORMAT parquet);
+        \\COPY (SELECT 1::BIGINT AS i) TO '{s}' (FORMAT parquet);
+    , .{ small, large }));
+    // One at a time, in both orders, to exercise an error before and after the first good answer.
+    for ([_][2][]const u8{ .{ small, large }, .{ large, small } }) |paths| {
+        const req = try request(scratch, .{ .inputs = &paths, .aggregate = "max(i+1) AS mx" });
+        const out = try coordinate(scratch, &client, req, .{ .workers = 2, .concurrency = 1 });
+        try std.testing.expectEqual(2, try numeric(try get(out, "rounds")));
+        try std.testing.expectEqual(2147483648, try numeric(try get(try get(out, "agg"), "mx")));
+    }
+}
+
+// Each h is a distinct key. Match each of the thousands of groups exactly once.
+fn sameByH(left: V, right: V) bool {
+    if (left != .array or right != .array or left.array.items.len != right.array.items.len) return false;
+    if (left.array.items.len == 0) return true;
+    // DuckDB quotes DECIMAL. Sort both sides according to the type emitted by zpq.
+    const text = left.array.items[0].object.get("h").? == .string;
+    const byH = struct {
+        fn less(as_text: bool, x: V, y: V) bool {
+            const l = x.object.get("h").?;
+            const r = y.object.get("h").?;
+            if (as_text) return std.mem.lessThan(u8, l.string, r.string);
+            return (numeric(l) catch unreachable) < (numeric(r) catch unreachable);
+        }
+    };
+    std.mem.sort(V, left.array.items, text, byH.less);
+    std.mem.sort(V, right.array.items, text, byH.less);
+    for (left.array.items, right.array.items) |l, r| if (!same(l, r)) {
+        std.debug.print("first difference {any} and {any}\n", .{ l.object.get("h").?, r.object.get("h").? });
+        return false;
+    };
+    return true;
 }
 
 test "fanout parity: a column stored as two types merges where one type holds both, and refuses elsewhere" {
@@ -610,8 +738,8 @@ test "fanout parity: a column stored as two types merges where one type holds bo
             .{ .inputs = &paths, .aggregate = "count(*) AS c, count(h) AS n", .group_by = "g" },
         }, 0..) |c, shape| for ([_]?[]const u64{ null, &.{ 2, 2 } }) |hint| {
             const req = try request(scratch, c);
-            const opt: zpq.engine.fanout.Options = .{ .workers = 4, .concurrency = 4, .counts = hint };
-            const out = zpq.engine.fanout.run(scratch, a, client.transport(), req, opt);
+            const opt: zpq.fanout.coordinator.Options = .{ .workers = 4, .concurrency = 4, .counts = hint };
+            const out = coordinate(scratch, &client, req, opt);
             if (!pair.merges and shape < 3) {
                 try std.testing.expectError(error.SchemaMismatch, out);
                 continue;
@@ -621,7 +749,17 @@ test "fanout parity: a column stored as two types merges where one type holds bo
             const ref = try zpq.engine.fanout.parse(scratch, try duckdb(scratch, try std.fmt.allocPrint(scratch,
                 \\SELECT {s}{s}{s} FROM read_parquet(['{s}','{s}'], union_by_name=true) {s};
             , .{ by, sep, c.aggregate, paths[0], paths[1], if (c.group_by != null) "GROUP BY ALL" else "" })));
+            if (!pair.merges and shape == 3) try std.testing.expectEqual(1, try numeric(try get(try out, "rounds")));
             const got = try get(try out, "agg");
+            if (shape == 2) {
+                if (!sameByH(got, ref)) {
+                    std.debug.print("{s} and {s}, got {d} groups, expected {d}\n", .{
+                        pair.types[order[0]], pair.types[order[1]], got.array.items.len, ref.array.items.len,
+                    });
+                    return error.AnswerMismatch;
+                }
+                continue;
+            }
             if (!same(got, if (c.group_by == null) ref.array.items[0] else ref)) {
                 std.debug.print("{s} first: {s} by {s}\n", .{ pair.types[order[0]], c.aggregate, by });
                 return error.AnswerMismatch;
@@ -723,7 +861,7 @@ test "fanout parity: a column stored as any two types answers, or refuses, as on
                 (c.filter != null and !std.mem.eql(u8, c.filter.?, shape.filter.?));
             if (l == 1 and (!reads_literal or std.mem.eql(u8, x.literal, y.literal))) continue;
             const req = try request(scratch, c);
-            const whole = try alone(scratch, t, c);
+            const whole = try alone(scratch, t, req);
             const want = whole.object.get("agg");
             answered += @intFromBool(want != null);
             // Named files go to the workers unprepared; a pattern is prepared first.
@@ -734,7 +872,7 @@ test "fanout parity: a column stored as any two types answers, or refuses, as on
             var globbed = c;
             globbed.inputs = &patterns;
             for ([_]V{ req, try request(scratch, globbed) }) |sent| {
-                const got = zpq.engine.fanout.run(scratch, a, t, sent, .{ .workers = 2, .concurrency = 2 });
+                const got = coordinate(scratch, &client, sent, .{ .workers = 2, .concurrency = 2 });
                 if (got) |out| {
                     if (want) |w| if (same(try get(out, "agg"), w)) continue;
                 } else |_| if (want == null) continue;
@@ -767,7 +905,7 @@ test "fanout parity: schema disagreement and plan version refusals before I/O" {
     _ = try duckdb(scratch, try std.mem.concat(scratch, u8, &.{ "COPY (SELECT 1.00::DECIMAL(15,2) AS x) TO '", dec, "' (FORMAT parquet); COPY (SELECT true AS x) TO '", flag, "' (FORMAT parquet);" }));
     const mixed = try request(scratch, .{ .inputs = &.{ dec, flag }, .aggregate = "count(*) AS c", .group_by = "x" });
     for ([_]?[]const u64{ null, &.{ 1, 1 }, &.{ 1, 0 } }) |hint| {
-        try std.testing.expectError(error.SchemaMismatch, zpq.engine.fanout.run(scratch, a, client.transport(), mixed, .{ .workers = 2, .concurrency = 4, .counts = hint }));
+        try std.testing.expectError(error.SchemaMismatch, coordinate(scratch, &client, mixed, .{ .workers = 2, .concurrency = 4, .counts = hint }));
     }
     const bad = [_]struct { body: []const u8, reason: []const u8 }{
         .{ .body = "{\"inputs\":[\"missing\"],\"plan_version\":3,\"plan\":{}}", .reason = "UnsupportedPlanVersion" },
@@ -850,7 +988,7 @@ test "fanout joins: bounded replicated S3 dimensions, inner left semi anti, gene
             std.debug.print("join {s} worker: {s}\n", .{ kind, try std.json.Stringify.valueAlloc(scratch, probe, .{}) });
             return error.WorkerJoinFailed;
         }
-        const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = 4, .concurrency = 4 });
+        const out = try throughHandler(&fixture, scratch, .empty, req, .today);
         for ((try get(out, "worker_stats")).array.items) |stat| {
             const pool = try get(stat, "pool");
             try std.testing.expect(try numeric(try get(pool, "get_requests")) > 0);
@@ -970,21 +1108,24 @@ test "named fanout compares successful worker snapshots, including long and empt
     const event = try zpq.engine.fanout.parse(scratch, "{\"inputs\":[\"" ++ path ++ "\"],\"aggregate\":\"sum(n) AS total\"}");
     var first = tagged_fixture.client();
     var second = untagged_fixture.client();
-    const tagged_result = try zpq.engine.fanout.run(scratch, a, first.transport(), event, .{ .workers = 2 });
-    const untagged_result = try zpq.engine.fanout.run(scratch, a, second.transport(), event, .{ .workers = 2 });
+    const tagged_result = try coordinate(scratch, &first, event, .{ .workers = 2 });
+    const untagged_result = try coordinate(scratch, &second, event, .{ .workers = 2 });
     try std.testing.expect(same(try get(tagged_result, "agg"), try get(untagged_result, "agg")));
+
+    const pool = try get(try get(tagged_result, "worker_totals"), "pool");
+    for ([_][]const u8{ "get_requests", "head_requests", "bytes_fetched", "retries" }) |field| {
+        var sum: f64 = 0;
+        for ((try get(tagged_result, "worker_stats")).array.items) |stat| {
+            sum += try numeric(try get(try get(stat, "pool"), field));
+        }
+        try std.testing.expectEqual(sum, try numeric(try get(pool, field)));
+    }
+    try std.testing.expect(try numeric(try get(pool, "get_requests")) > 0);
 
     const endpoints = [_]zpq.io.invoke.Endpoint{ tagged_fixture.endpoints[0], untagged_fixture.endpoints[0] };
     first.endpoints = &endpoints;
-    var changed: zpq.core.diag.Text = .{};
-    try std.testing.expectError(error.InputChanged, zpq.engine.fanout.run(
-        scratch,
-        a,
-        first.transport(),
-        event,
-        .{ .workers = 2, .changed_input = &changed },
-    ));
-    try std.testing.expectEqualStrings(path, changed.get());
+    try std.testing.expectError(error.SourceChanged, coordinate(scratch, &first, event, .{ .workers = 2 }));
+    try std.testing.expectEqualStrings(path, first.pool.changed_input.get());
 }
 
 test "fanout aligned joins: boundaries, both sides split, oversized source, small dimensions and snapshot refusal" {
@@ -1311,8 +1452,8 @@ test "fanout parity: non-finite DOUBLE and FLOAT sums, averages, min, max, and o
     };
     for (run_cases) |rc| {
         const req = try request(scratch, rc.c);
-        const whole = try alone(scratch, client.transport(), rc.c);
-        const out = try zpq.engine.fanout.run(scratch, a, client.transport(), req, .{ .workers = rc.workers, .concurrency = 4 });
+        const whole = try alone(scratch, client.transport(), req);
+        const out = try coordinate(scratch, &client, req, .{ .workers = rc.workers, .concurrency = 4 });
         const got_agg = try get(out, "agg");
         const whole_agg = try get(whole, "agg");
         if (!same(got_agg, whole_agg)) {
@@ -1325,5 +1466,315 @@ test "fanout parity: non-finite DOUBLE and FLOAT sums, averages, min, max, and o
             });
             return error.AnswerMismatch;
         }
+    }
+}
+
+/// The worker processes are reused, as in a warm Lambda. Each share is a separate Invoke.
+fn compareSql(scratch: std.mem.Allocator, fixture: *Fixture, sql: []const u8, widths: []const usize) !void {
+    const single = try std.process.run(scratch, io, .{
+        .argv = &.{ opts.cli_bin, "query", "--spine", "--format", "json", "--query", sql },
+    });
+    if (single.term != .exited or single.term.exited != 0) {
+        std.debug.print("single process {s}\n{s}\n", .{ sql, single.stderr });
+        return error.CliFailed;
+    }
+    for (widths) |width| {
+        var argv: std.ArrayList([]const u8) = .empty;
+        try argv.appendSlice(scratch, &.{
+            opts.cli_bin,    "fanout", "--workers", try std.fmt.allocPrint(scratch, "{d}", .{width}),
+            "--concurrency", "4",      "--sql",     sql,
+        });
+        for (fixture.endpoints) |endpoint| {
+            try argv.appendSlice(scratch, &.{ "--endpoint", try std.fmt.allocPrint(scratch, "http://{s}", .{endpoint.authority}) });
+        }
+        const many = try std.process.run(scratch, io, .{ .argv = argv.items });
+        if (many.term != .exited or many.term.exited != 0) {
+            std.debug.print("{d} shares {s}\n{s}\n", .{ width, sql, many.stderr });
+            return error.CliFailed;
+        }
+        const answer = try zpq.engine.fanout.parse(scratch, many.stdout);
+        try std.testing.expectEqual(@as(f64, @floatFromInt(width)), try numeric(try get(answer, "workers")));
+        const raw = std.mem.trimEnd(u8, many.stdout, "\n");
+        const rows = std.mem.trimEnd(u8, single.stdout, "\n");
+        const suffix = try std.mem.concat(scratch, u8, &.{ "\"agg\":", rows, "}" });
+        try std.testing.expectStringEndsWith(raw, suffix);
+    }
+}
+
+test "fanout SQL uses one grouping and runs the rest after all shares arrive" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    const from = " FROM '" ++ grouped ++ "'";
+    for ([_][]const u8{
+        "SELECT count(*) AS n, sum(i) AS s, avg(x) AS m" ++ from ++ " WHERE i > 17",
+        "SELECT k, sum(i)+1 AS s, count(*) AS n" ++ from ++ " GROUP BY k HAVING count(*)>1 ORDER BY s DESC, k LIMIT 5",
+        "SELECT k, row_number() OVER (ORDER BY count(*) DESC,k) AS pos" ++ from ++ " GROUP BY k ORDER BY pos LIMIT 4",
+        "SELECT k,count(*) AS n" ++ from ++ " WHERE i > (SELECT min(n) FROM '" ++ full ++ "') GROUP BY k",
+        "SELECT k, sum(x) AS sx" ++ from ++ " GROUP BY k LIMIT 0",
+        "SELECT count(DISTINCT k) AS n" ++ from,
+        "SELECT k, count(*) AS n, sum(i) AS s" ++ from ++ " GROUP BY ROLLUP(k) ORDER BY k",
+        "SELECT count(*) AS n, min(i) AS lo, sum(i) AS s" ++ from ++ " WHERE i IS NULL AND i IS NOT NULL",
+    }) |sql| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8, 128 });
+    }
+}
+
+test "fanout SQL on local TPC-H lineitem and region" {
+    const lineitem = std.testing.environ.getPosix("ZPQ_FANOUT_LINEITEM") orelse return;
+    const region = std.testing.environ.getPosix("ZPQ_FANOUT_REGION") orelse return error.MissingRegionFixture;
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    for ([_][]const u8{
+        "select count(*) as n, sum(l_quantity) as units, avg(l_extendedprice) as price from '@lineitem' where l_discount > 0.03",
+        "select l_returnflag, l_linestatus, sum(l_quantity) as qty, count(*) as n from '@lineitem' where l_shipdate < date '1998-09-01' group by l_returnflag, l_linestatus order by l_returnflag, l_linestatus",
+        "select l_shipmode, sum(l_quantity) + count(*) as score from '@lineitem' group by l_shipmode having count(*) > 1000 order by score desc, l_shipmode limit 3",
+        "select l_shipmode, count(*) as n, row_number() over (order by count(*) desc, l_shipmode) as pos from '@lineitem' group by l_shipmode order by pos limit 4",
+        "select l_linenumber, count(*) as n from '@lineitem' where l_linenumber in (select r_regionkey from '@region') group by l_linenumber",
+        "select l_returnflag, sum(cast(l_extendedprice as double) * cast(l_discount as double)) as revenue, avg(l_discount) as discount from '@lineitem' group by l_returnflag",
+    }) |text| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        const fact = try std.mem.replaceOwned(u8, scratch, text, "@lineitem", lineitem);
+        const sql = try std.mem.replaceOwned(u8, scratch, fact, "@region", region);
+        try compareSql(scratch, &fixture, sql, &.{ 1, 8, 128 });
+    }
+}
+
+test "fanout SQL joins replicate the small table for inner, left, semi and anti" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    const fact = " FROM '" ++ grouped ++ "' f ";
+    const dim = "(SELECT DISTINCT n FROM '" ++ full ++ "') d ON f.i = d.n";
+    for ([_][]const u8{
+        "SELECT f.k,count(*) AS n" ++ fact ++ "JOIN " ++ dim ++ " GROUP BY f.k ORDER BY f.k",
+        "SELECT f.k,count(d.n) AS n" ++ fact ++ "LEFT JOIN " ++ dim ++ " GROUP BY f.k ORDER BY f.k",
+        "SELECT f.k,count(*) AS n" ++ fact ++ "WHERE f.i IN (SELECT n FROM '" ++ full ++ "') GROUP BY f.k ORDER BY f.k",
+        "SELECT f.k,count(*) AS n" ++ fact ++ "WHERE f.i NOT IN (SELECT n FROM '" ++ full ++ "') GROUP BY f.k ORDER BY f.k",
+    }) |sql| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8 });
+    }
+}
+
+test "fanout refuses a different program before reading any input" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    for ([_][]const u8{ "missing.parquet", "missing-*.parquet" }) |path| {
+        const req = try request(scratch, .{ .inputs = &.{path}, .aggregate = "count(*) AS n" });
+        try std.testing.expectError(error.OtherProgram, coordinate(scratch, &client, req, .{
+            .program = "different",
+            .workers = 1,
+        }));
+    }
+}
+
+test "fanout says why a worker cannot split the query" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const req = try request(scratch, .{ .inputs = &.{full}, .aggregate = "count(DISTINCT n), sum(x)" });
+    try std.testing.expectError(error.CannotSplit, coordinate(scratch, &client, req, .{ .workers = 2 }));
+    var buffer: [256]u8 = undefined;
+    const detail = client.pool.errorMessage(io, error.CannotSplit, &buffer);
+    try std.testing.expect(std.mem.indexOf(u8, detail, "DISTINCT") != null);
+}
+
+test "fanout SQL refuses an incompatible or failed last share before writing any answer" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    const Fail = struct {
+        fn serve(server: *fake.FakeServer, body: []const u8) void {
+            var req = server.acceptRequest(a) catch return;
+            req.replyAndClose(a, 200, "", body) catch {};
+        }
+    };
+    for ([_][2][]const u8{
+        .{ "{\"partial_version\":2,\"groups\":\"AAAA\"}", "UnsupportedPartialVersion" },
+        .{ "{\"error\":\"engine\",\"reason\":\"ExceededMemoryBudget\"}", "ExceededMemoryBudget" },
+    }) |failure| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var bad = try fake.FakeServer.start();
+        defer bad.deinit();
+        const thread = try std.Thread.spawn(.{}, Fail.serve, .{ &bad, failure[0] });
+        defer {
+            bad.stop();
+            thread.join();
+        }
+        const result = try std.process.run(scratch, io, .{ .argv = &.{
+            opts.cli_bin, "fanout",                                                                         "--sql",         "SELECT count(*) AS n FROM '" ++ full ++ "'",
+            "--endpoint", try std.fmt.allocPrint(scratch, "http://{s}", .{fixture.endpoints[0].authority}), "--endpoint",    try std.fmt.allocPrint(scratch, "http://127.0.0.1:{d}", .{bad.port}),
+            "--workers",  "2",                                                                              "--concurrency", "1",
+        } });
+        try std.testing.expect(result.term == .exited and result.term.exited != 0);
+        try std.testing.expectEqualStrings("", result.stdout);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, failure[1]) != null);
+        if (std.mem.eql(u8, failure[1], "ExceededMemoryBudget")) {
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, "worker needs more memory") != null);
+            try std.testing.expect(std.mem.indexOf(u8, result.stderr, "coordinator needs more memory") == null);
+        }
+    }
+}
+
+test "fanout join preparation protects tied arg_min and preserves duplicate matches" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    try std.Io.Dir.cwd().createDirPath(io, "zig-out");
+    const left = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-two.parquet");
+    const right = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-three.parquet");
+    const duplicate = try zpq.test_scratch.filePath(scratch, "zig-out/fanout-duplicates.parquet");
+    defer std.Io.Dir.cwd().deleteFile(io, left) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, right) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, duplicate) catch {};
+    _ = try duckdb(scratch, try std.fmt.allocPrint(scratch,
+        \\COPY (SELECT * FROM (VALUES (1), (2)) s(k)) TO '{s}' (FORMAT parquet);
+        \\COPY (SELECT * FROM (VALUES (2,7),(1,7),(3,7)) b(id, score)) TO '{s}' (FORMAT parquet);
+        \\COPY (SELECT * FROM (VALUES (1,4),(1,3),(2,9),(2,8)) d(id, v)) TO '{s}' (FORMAT parquet);
+    , .{ left, right, duplicate }));
+    const text = try std.fmt.allocPrint(scratch, "SELECT arg_min(s.k,b.score) AS a FROM '{s}' s JOIN '{s}' b ON s.k=b.id", .{ left, right });
+    const single = try std.process.run(scratch, io, .{
+        .argv = &.{ opts.cli_bin, "query", "--spine", "--format", "json", "--query", text },
+    });
+    try std.testing.expectEqualStrings("[{\"a\":2}]\n", single.stdout);
+    const req = try zpq.engine.fanout.parse(scratch, try std.json.Stringify.valueAlloc(scratch, .{ .sql = text }, .{}));
+    const tied = try coordinate(scratch, &client, req, .{ .workers = 2 });
+    try std.testing.expectEqual(1, try numeric(try get(tied, "preparations")));
+    try std.testing.expectEqual(1, try numeric(try get(tied, "rounds")));
+    try std.testing.expectEqual(2, try numeric(try get((try get(tied, "agg")).array.items[0], "a")));
+
+    const multi = try std.fmt.allocPrint(scratch,
+        \\SELECT arg_min(d.v,b.score) AS a, count(*) AS n
+        \\FROM '{s}' f JOIN '{s}' b ON f.n % 3=b.id JOIN '{s}' d ON d.id=b.id
+    , .{ full, right, duplicate });
+    try compareSql(scratch, &fixture, multi, &.{ 1, 8 });
+}
+
+// The local TPC-H file has 128 row groups and DECIMAL(15,2) measures. DuckDB returns AVG
+// as DOUBLE, so ask it for the six places of the result type here.
+test "fanout TPC-H aggregate flags and SQL top groups match DuckDB at benchmark widths" {
+    const path = std.testing.environ.getPosix("ZPQ_FANOUT_LINEITEM") orelse return;
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var meta_arena = std.heap.ArenaAllocator.init(a);
+    defer meta_arena.deinit();
+    const meta = meta_arena.allocator();
+    const info = try duckdb(meta, try std.fmt.allocPrint(meta, "SELECT num_rows, num_row_groups FROM parquet_file_metadata('{s}')", .{path}));
+    const footer = (try zpq.engine.fanout.parse(meta, info)).array.items[0];
+    const by_status = "l_returnflag, l_linestatus";
+    const sums = "sum(l_quantity) AS units, sum(l_extendedprice) AS price, ";
+    const status = sums ++ "avg(l_discount) AS disc, count(*) AS n";
+    const expected_status = sums ++ "CAST(avg(l_discount) AS DECIMAL(19,6)) AS disc, count(*) AS n";
+    const supplier = "count(*) AS n, sum(l_quantity) AS units";
+    const inputs = &[_][]const u8{path};
+    const Trial = struct {
+        ask: Case,
+        widths: []const usize,
+        order: ?[]const u8 = null,
+    };
+    for ([_]Trial{
+        .{
+            .ask = .{ .inputs = inputs, .aggregate = supplier, .filter = "l_quantity > 45" },
+            .widths = &.{64},
+        },
+        .{
+            .ask = .{ .inputs = inputs, .aggregate = status, .group_by = by_status },
+            .widths = &.{ 8, 64, 128 },
+        },
+        .{
+            .ask = .{ .inputs = inputs, .aggregate = supplier, .group_by = "l_suppkey" },
+            .widths = &.{ 8, 64 },
+        },
+        .{
+            .ask = .{ .inputs = inputs, .aggregate = status, .group_by = by_status },
+            .widths = &.{64},
+            .order = "ORDER BY 3 DESC LIMIT 3",
+        },
+        .{
+            .ask = .{ .inputs = inputs, .aggregate = supplier, .group_by = "l_suppkey" },
+            .widths = &.{64},
+            .order = "ORDER BY 3 DESC LIMIT 10",
+        },
+    }, 0..) |trial, number| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var reference = trial.ask;
+        if (std.mem.eql(u8, reference.aggregate, status)) reference.aggregate = expected_status;
+        const expected = try oracleWithOrder(scratch, reference, trial.order orelse "");
+        const sql = if (trial.order) |order| try std.fmt.allocPrint(
+            scratch,
+            "SELECT {s}, {s} FROM '{s}' GROUP BY {s} {s}",
+            .{ trial.ask.group_by.?, trial.ask.aggregate, path, trial.ask.group_by.?, order },
+        ) else null;
+        const req = if (sql) |text|
+            try zpq.engine.fanout.parse(scratch, try std.json.Stringify.valueAlloc(scratch, .{ .sql = text }, .{}))
+        else
+            try request(scratch, trial.ask);
+        for (trial.widths) |width| {
+            errdefer std.debug.print("TPC-H trial {d} width {d}\n", .{ number, width });
+            const out = try coordinate(scratch, &client, req, .{ .workers = width, .concurrency = 4 });
+            try std.testing.expectEqual(@as(f64, @floatFromInt(width)), try numeric(try get(out, "workers")));
+            try std.testing.expectEqual(1, try numeric(try get(out, "rounds")));
+            try std.testing.expectEqual(0, try numeric(try get(out, "preparations")));
+            const totals = try get(out, "worker_totals");
+            try std.testing.expectEqual(try numeric(try get(footer, "num_rows")), try numeric(try get(totals, "rows_in")));
+            try std.testing.expectEqual(try numeric(try get(footer, "num_row_groups")), try numeric(try get(totals, "row_groups_in")));
+            var longest: f64 = 0;
+            for ((try get(out, "worker_stats")).array.items) |stat| longest = @max(longest, try numeric(try get(stat, "total_ms")));
+            try std.testing.expectEqual(longest, try numeric(try get(totals, "max_total_ms")));
+            for ([_][]const u8{ "get_requests", "head_requests", "bytes_fetched", "retries" }) |field| {
+                try std.testing.expectEqual(0, try numeric(try get(try get(totals, "pool"), field)));
+            }
+            const got = try get(out, "agg");
+            if (trial.ask.group_by == null) {
+                try std.testing.expect(same(got, expected.array.items[0]));
+            } else {
+                if (trial.order != null) {
+                    try std.testing.expectEqual(expected.array.items.len, got.array.items.len);
+                    for (expected.array.items, got.array.items) |one, many| {
+                        try std.testing.expectEqual(try numeric(try get(one, "units")), try numeric(try get(many, "units")));
+                    }
+                }
+                if (std.mem.eql(u8, trial.ask.group_by.?, "l_suppkey")) {
+                    // The order of ties is the single process's. Compare membership with DuckDB by key.
+                    var by_key: std.AutoHashMapUnmanaged(u64, V) = .empty;
+                    for (expected.array.items) |row| {
+                        try by_key.putNoClobber(scratch, @intFromFloat(try numeric(try get(row, "l_suppkey"))), row);
+                    }
+                    for (got.array.items) |row| {
+                        const key: u64 = @intFromFloat(try numeric(try get(row, "l_suppkey")));
+                        const one = by_key.fetchRemove(key) orelse return error.UnexpectedKey;
+                        try std.testing.expect(same(row, one.value));
+                    }
+                    try std.testing.expectEqual(0, by_key.count());
+                } else try std.testing.expect(same(got, expected));
+            }
+        }
+        if (sql) |text| try compareSql(scratch, &fixture, text, trial.widths);
     }
 }

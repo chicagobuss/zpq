@@ -162,10 +162,15 @@ pub const Lists = struct {
 
     const Header = extern struct {
         /// The address of the one with the rows before, or zero.
-        before: usize,
+        before: usize align(@alignOf(u64)),
         /// Zero as long as rows can still come.
         rows: u32,
         more: Form.More,
+
+        // The rows come right after it, and they are words of 64 bits.
+        comptime {
+            std.debug.assert(@sizeOf(Header) % @alignOf(u64) == 0);
+        }
     };
 
     /// The texts of a dictionary are kept once, not once for each row.

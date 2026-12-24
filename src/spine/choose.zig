@@ -887,8 +887,9 @@ const Planner = struct {
         if (program.does != .column) return;
         const place = p.origin(id, program.does.column) orelse return;
         if (target.relation != place.relation) return;
+        const own = place.slot.physical() orelse return;
         const plan = &target.op.read;
-        plan.looked_up = try std.mem.concat(p.arena, c.ColumnId, &.{ plan.looked_up, &.{place.column} });
+        plan.looked_up = try std.mem.concat(p.arena, c.ColumnId, &.{ plan.looked_up, &.{own.id} });
     }
 
     /// Tell the read of source `id` the filter of `rows`, so that it can begin with the columns that the filter reads.

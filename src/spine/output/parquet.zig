@@ -2790,5 +2790,35 @@ test "parquet output: BloomStats, held filters are charged, and resolveBlooms re
             try t.expect(w.meta_data.?.bloom_filter_offset.? > roomy.row_groups.items[5].columns.items[1].meta_data.?.data_page_offset);
         };
         try t.expect(early > 0 and early < 12);
+
+        // Row groups that are copied one by one, and two merged into one: the footer keeps nothing of their filters.
+        const bloom = @import("../../core/parquet/bloom.zig");
+        var large: std.ArrayList(u8) = .empty;
+        defer large.deinit(a);
+        var header: [bloom.max_header_bytes]u8 = undefined;
+        try large.appendSlice(a, bloom.writeHeader(64 << 10, &header));
+        try large.appendNTimes(a, 0xff, 64 << 10);
+        for (roomy.row_groups.items) |*rg| for (rg.columns.items) |*col| {
+            col.bloom_out = large.items;
+        };
+        for ([_]usize{ 128, 256 }) |rows| {
+            out_buf.bytes.clearRetainingCapacity();
+            var one = ParquetSink.initTarget(&out_schema, null, .{ .ctx = &out_buf, .write = SinkBuf.write, .reset = SinkBuf.reset });
+            defer one.deinit();
+            one.options.cuts.rows = rows;
+            const so = one.sink();
+            try so.begin.?(so.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+            for (0..roomy.row_groups.items.len) |rg_i| {
+                const f = try makeFrameForRg(files[0], &roomy, rg_i);
+                var offer = f.offer;
+                offer.frame.metadata = &f.desc;
+                try so.write(so.ctx, offer);
+            }
+            try t.expectEqual(6 * 128 / rows, one.row_groups.items.len);
+            try t.expectEqual(2 * 6 * 128 / rows * large.items.len, one.filters.held);
+            try t.expect(one.footer_arena.?.queryCapacity() < large.items.len);
+            try so.commit(so.ctx);
+            try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+        }
     }
 }

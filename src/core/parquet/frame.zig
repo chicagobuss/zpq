@@ -74,6 +74,11 @@ pub const RawRowGroup = struct {
         };
         const rg = try a.create(schema.RowGroup);
         rg.* = try cloneRowGroup(a, g.rg);
+        for (g.rg.columns.items, rg.columns.items) |*src, *dst| {
+            if (src.bloom_out.len > 0) dst.bloom_out = try a.dupe(u8, src.bloom_out);
+            if (src.column_index_out.len > 0) dst.column_index_out = try a.dupe(u8, src.column_index_out);
+            if (src.offset_index_out.len > 0) dst.offset_index_out = try a.dupe(u8, src.offset_index_out);
+        }
         const chunks = if (g.chunks.len == 0) &.{} else blk: {
             const out = try a.alloc(Chunk, g.chunks.len);
             for (g.chunks, out) |c, *dst| {
@@ -122,17 +127,12 @@ pub fn cloneSchema(a: Allocator, from: []const schema.SchemaElement) ![]schema.S
     return all;
 }
 
+/// What a footer has of a row group. The Bloom filters and indexes that go with it are left behind.
 pub fn cloneRowGroup(a: Allocator, from: *const schema.RowGroup) !schema.RowGroup {
     var writer: thrift.Writer = .init(a);
     try from.write(&writer);
     var reader: thrift.Reader = .init(try a.dupe(u8, writer.bytes()));
-    const out: schema.RowGroup = try .read(a, &reader);
-    for (from.columns.items, out.columns.items) |*src, *dst| {
-        if (src.bloom_out.len > 0) dst.bloom_out = try a.dupe(u8, src.bloom_out);
-        if (src.column_index_out.len > 0) dst.column_index_out = try a.dupe(u8, src.column_index_out);
-        if (src.offset_index_out.len > 0) dst.offset_index_out = try a.dupe(u8, src.offset_index_out);
-    }
-    return out;
+    return .read(a, &reader);
 }
 
 test "frame: cloneWithSpan owns metadata, reslices shared span, keeps stamp, and clears borrowed fd" {

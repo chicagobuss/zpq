@@ -468,6 +468,13 @@ test "partial: an answer that got damaged is an error, whatever is wrong with it
     for ([_]usize{ 0, 7, 8, 15, 16, bytes.len / 2, bytes.len - 1 }) |len|
         try t.expectError(error.DamagedGroups, table.merged(question, &.{.{ .share = own[0].share, .bytes = bytes[0..len] }}, &.{0}));
     const wrong = try a.dupe(u8, bytes);
+    // The first Zstd frame follows the decoded and compressed lengths. Even with a
+    // recomputed checksum an impossible decoded size must fail before allocation.
+    const frame = std.mem.indexOf(u8, bytes, "\x28\xb5\x2f\xfd") orelse return error.MissingFrame;
+    std.mem.writeInt(u64, wrong[frame - 16 ..][0..8], std.math.maxInt(u64), .little);
+    std.mem.writeInt(u64, wrong[bytes.len - 8 ..][0..8], std.hash.XxHash64.hash(0, wrong[0 .. bytes.len - 8]), .little);
+    try t.expectError(error.DamagedGroups, table.merged(question, &.{.{ .share = own[0].share, .bytes = wrong }}, &.{0}));
+    @memcpy(wrong, bytes);
     for (0..bytes.len) |at| {
         wrong[at] ^= 0xff;
         defer wrong[at] = bytes[at];

@@ -189,8 +189,12 @@ fn oracleWithOrder(scratch: std.mem.Allocator, c: Case, suffix: []const u8) !V {
 }
 
 fn coordinate(scratch: std.mem.Allocator, client: *zpq.io.invoke.Client, req: V, options: zpq.fanout.coordinator.Options) !V {
+    return coordinateAt(scratch, client, req, options, 384 << 20);
+}
+
+fn coordinateAt(scratch: std.mem.Allocator, client: *zpq.io.invoke.Client, req: V, options: zpq.fanout.coordinator.Options, limit: usize) !V {
     const memory = zpq.core.memory;
-    var budget: memory.SharedBudget = .{ .limit = 384 << 20 };
+    var budget: memory.SharedBudget = .{ .limit = limit };
     var charged: memory.Charged = .{ .child = a, .budget = &budget, .maps_large = true };
     defer std.debug.assert(budget.used.load(.monotonic) == 0);
     const report = zpq.fanout.coordinator.run(scratch, &charged, client, req, options) catch |err| return charged.refusal(err);
@@ -2039,4 +2043,27 @@ test "fanout replay: two shares need an exact version for a common remote path" 
         proxy.backend.endpoints = &.{ v1, v1, v2, v1, v2 };
         try std.testing.expectError(error.SourceChanged, proxy.run(s, pair, 2, &.{ .pass, .pass, .pass, pin, pin }));
     }
+}
+
+test "fanout replay: highly compressible groups are limited by decoded memory" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const s = arena.allocator();
+    var tmp = zpq.test_scratch.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(s, &.{ tmp.path, "long.parquet" });
+    _ = try duckdb(s, try std.fmt.allocPrint(s, "COPY (SELECT repeat('a',3000000) s) TO '{s}' (FORMAT PARQUET, COMPRESSION ZSTD)", .{path}));
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    const text = try std.fmt.allocPrint(s, "SELECT length(max(s)) AS n FROM '{s}'", .{path});
+    var req = try zpq.engine.fanout.parse(s, try std.json.Stringify.valueAlloc(s, .{ .sql = text }, .{}));
+    for ([_]usize{ 1, 2 }) |width| {
+        const got = try coordinate(s, &client, req, .{ .workers = width });
+        try std.testing.expectEqual(3000000, try numeric(try get((try get(got, "agg")).array.items[0], "n")));
+    }
+    try std.testing.expectError(error.ExceededMemoryBudget, coordinateAt(s, &client, req, .{ .workers = 2 }, 2 << 20));
+    try req.object.put(s, "max_memory", .{ .integer = 2 << 20 });
+    try std.testing.expectError(error.ExceededMemoryBudget, coordinate(s, &client, req, .{ .workers = 2 }));
 }

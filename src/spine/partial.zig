@@ -365,7 +365,7 @@ pub const Share = struct {
 };
 
 const magic = "zpq-part";
-/// Groups are compressed so many bytes at a time, and whoever puts them together never has more of them than that.
+/// Target size for a piece. The last block can take it past the target, even for one long value.
 const most_at_once = 1 << 20;
 
 /// The split table's types, in all files that were looked at, as `Question.settled` wants them.
@@ -650,16 +650,19 @@ pub const Merger = struct {
         }
         if (!std.mem.eql(u8, opened.fingerprint, &m.cut.fingerprint)) return error.OtherQuery;
 
-        var room: std.heap.ArenaAllocator = .init(m.lease.allocator);
-        defer room.deinit();
         while (true) {
-            const len = try opened.in.word();
+            const len = std.math.cast(usize, try opened.in.word()) orelse return error.DamagedGroups;
             if (len == 0) break;
-            if (len > 2 * most_at_once and len > bytes.len * 1000) return error.DamagedGroups;
-            defer _ = room.reset(.retain_capacity);
             const small = try opened.in.text(try opened.in.word());
-            try m.merged.add(share.index, try compression.decompress(room.allocator(), small, .ZSTD, @intCast(len)));
+            // Repeated text can compress arbitrarily well. Reserve the whole decoded piece
+            // against the lease before unpacking it, with no unchecked arena size arithmetic.
+            if (len > std.math.maxInt(isize)) return error.DamagedGroups;
+            if (len > m.lease.bytes) return error.ExceededMemoryBudget;
+            const decoded = try compression.decompress(m.lease.allocator, small, .ZSTD, len);
+            defer m.lease.allocator.free(decoded);
+            try m.merged.add(share.index, decoded);
         }
+        if (opened.in.left.len != 0) return error.DamagedGroups;
     }
 
     fn sameTables(m: *Merger, tables: []const Opened.Table, width: u32) !void {

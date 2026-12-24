@@ -96,6 +96,7 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
     _ = running.run(setting, sink.sink(), false) catch |err| return noRoom(err);
     const w = response.end() catch |err| return noRoom(err);
     writeDecimalNames(w, q) catch |err| return noRoom(err);
+    zpq.route.writeNameForTests(w, .spine) catch |err| return noRoom(err);
     w.writeByte('}') catch |err| return noRoom(err);
     return response.out.toOwnedSlice();
 }
@@ -402,6 +403,7 @@ fn writeReading(w: *std.Io.Writer, s: spine.contract.Summary, pool: *handler.Per
     try engine.writeMembershipJson(w, .{ .row_groups_bloom = s.bloom_pruned, .row_groups_dict = s.dict_pruned });
     try w.writeByte(',');
     try handler.writePoolStats(w, pool.stats());
+    try zpq.route.writeNameForTests(w, .spine);
     try w.writeByte('}');
 }
 

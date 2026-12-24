@@ -907,7 +907,7 @@ test "lambda answers SQL, and names what it can't answer" {
     try expectResponses("lambda sql", &.{
         .{
             .body = "{\"sql\":\"WITH t AS (SELECT s, count(*) AS n FROM " ++ escapes ++ " GROUP BY s) SELECT n, s FROM t ORDER BY s DESC LIMIT 2\"}",
-            .want = "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":1,\\\"s\\\":\\\"c\\\"}\\n{\\\"n\\\":1,\\\"s\\\":\\\"b\\\"}\\n\"}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":1,\\\"s\\\":\\\"c\\\"}\\n{\\\"n\\\":1,\\\"s\\\":\\\"b\\\"}\\n\"",
         },
         .{ .body = "{\"sql\":\"SELECT no_such FROM " ++ escapes ++ "\"}", .want = "\"error\":\"engine\",\"reason\":\"UnknownColumn\"" },
         .{ .body = "{\"sql\":\"SELECT s FROM " ++ escapes ++ "\",\"aggregate\":\"count(*)\"}", .want = "ConflictingSqlFields" },

@@ -119,6 +119,11 @@ pub fn nameForTests(engine: Engine) ?[]const u8 {
     return if (build_options.engine_switch) @tagName(engine) else null;
 }
 
+/// The name as the last field of a JSON object: a summary, or the response to a request.
+pub fn writeNameForTests(w: anytype, engine: Engine) !void {
+    if (nameForTests(engine)) |name| try w.print(",\"engine\":\"{s}\"", .{name});
+}
+
 const t = std.testing;
 
 const spine: Choice = .{ .engine = .spine };

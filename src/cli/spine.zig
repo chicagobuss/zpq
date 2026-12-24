@@ -261,7 +261,7 @@ fn writeSummary(q: *const spine.Query, output: ?[]const u8, ran: Ran, memory: us
             s.sink_ns / std.time.ns_per_ms,
         },
     );
-    if (zpq.route.nameForTests(.spine)) |name| try w.print(",\"engine\":\"{s}\"", .{name});
+    try zpq.route.writeNameForTests(w, .spine);
     try w.writeAll("}\n");
     try w.flush();
 }

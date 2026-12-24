@@ -1702,7 +1702,7 @@ fn writeSummaryTo(w: anytype, output: ?[]const u8, rows: usize, s: SummaryStats,
         s.timings.footer_ns / ms,                 c.decode_ns / ms,                         c.eval_ns / ms,
         if (s.aggregate) c.encode_ns / ms else 0, if (s.aggregate) 0 else c.encode_ns / ms, c.sink_ns / ms,
     });
-    if (zpq.route.nameForTests(.today)) |name| try w.print(",\"engine\":\"{s}\"", .{name});
+    try zpq.route.writeNameForTests(w, .today);
     try w.writeAll("}\n");
 }
 

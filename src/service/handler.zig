@@ -345,14 +345,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         defer if (profiler) |p| p.destroy();
         if (req.profile and zpq.profile.enabled) {
             var meta = zpq.profile.Meta.discover(env);
-            meta.engine = zpq.route.nameForTests(runs_on);
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
             meta.s3_preconnect_ns = pool.preconnect_ns;
-            if (runs_on == .spine) {
-                meta.engine = "spine";
-                meta.parallelism = workersOf(req.parallelism, env);
-            }
+            meta.engine = if (runs_on == .spine) "spine" else zpq.route.nameForTests(.today);
+            if (runs_on == .spine) meta.parallelism = workersOf(req.parallelism, env);
             // Read, not stored: requests on one pool may run at once (libzpq).
             if (pool.initialized.load(.acquire))
                 meta.s3_preconnect_opened = pool.inner.preconnect_parked.load(.monotonic);
@@ -1145,6 +1142,7 @@ fn executeBound(query: SqlQuery, b: engine.sql_open.Bound) ![]u8 {
     try rows.finish();
     try out.writer.writeByte('"');
     try writeDecimalList(&out.writer, decimal.names.items);
+    try zpq.route.writeNameForTests(&out.writer, .today);
     try out.writer.writeAll("}");
     return out.toOwnedSlice();
 }
@@ -2011,6 +2009,7 @@ fn aggregateResponse(w: *std.Io.Writer, ar: engine.AggResult, total_ms: i64, poo
             try w.print("\"{s}\"", .{std.fmt.bytesToHex(fp, .lower)});
         } else try w.writeAll("null");
     }
+    try zpq.route.writeNameForTests(w, .today);
     try w.writeByte('}');
 }
 
@@ -2117,6 +2116,7 @@ fn writeResponse(
     try engine.writeMembershipJson(w, wr.membership);
     try w.writeByte(',');
     try writePoolStats(w, stats);
+    try zpq.route.writeNameForTests(w, .today);
     try w.writeByte('}');
     return aw.toOwnedSlice();
 }
@@ -2780,7 +2780,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             try std.testing.expect(std.mem.indexOf(u8, trace, good_clean) != null);
             try std.testing.expect(std.mem.indexOf(u8, trace, marker) == null);
             // Whoever compares the two engines sees in the profile which one this was.
-            try std.testing.expect(std.mem.indexOf(u8, trace, "\"engine\":\"today\"") != null);
+            try std.testing.expect(std.mem.indexOf(u8, trace, "\"engine\":\"spine\"") != null);
         }
     }
 

@@ -1,4 +1,5 @@
-//! The same requests on both engines: what a program gets back doesn't show which one it was.
+//! The same requests on both engines: what a program gets back doesn't show which one it was. Only a program built for
+//! tests says it, so `ask` can prove that it was the right one.
 
 const std = @import("std");
 const t = std.testing;
@@ -11,7 +12,19 @@ const k = "'ci/fixtures/parquet/group_order.parquet'";
 
 fn ask(a: std.mem.Allocator, pool: *service.PersistentPool, engine: [*:0]const u8, body: []const u8) ![]u8 {
     const env = [1:null]?[*:0]const u8{engine};
-    return service.handle(t.io, a, .{ .block = .{ .slice = &env } }, body, pool, null);
+    return asIfReleased(a, engine, try service.handle(t.io, a, .{ .block = .{ .slice = &env } }, body, pool, null));
+}
+
+/// The response without the engine's name, which has to be the one that was asked for. Errors have none.
+fn asIfReleased(a: std.mem.Allocator, engine: [*:0]const u8, response: []u8) ![]u8 {
+    if (!std.mem.startsWith(u8, response, "{\"ok\":true")) return response;
+    defer a.free(response);
+    const name = try std.fmt.allocPrint(a, ",\"engine\":\"{s}\"", .{std.mem.span(engine)["ZPQ_ENGINE=".len..]});
+    defer a.free(name);
+    errdefer std.debug.print("{s} answered {s}\n", .{ engine, response });
+    try t.expectEqual(1, std.mem.count(u8, response, name));
+    const at = std.mem.indexOf(u8, response, name).?;
+    return std.mem.concat(a, u8, &.{ response[0..at], response[at + name.len ..] });
 }
 
 test "a SQL request gets the same response from both engines" {
@@ -382,7 +395,7 @@ const Replaced = struct {
     }
 
     fn askRemote(r: *Replaced, a: std.mem.Allocator) ![]u8 {
-        return service.handle(t.io, a, .{ .block = .{ .slice = &r.env } }, remote, &r.pool, null);
+        return asIfReleased(a, r.env[0].?, try service.handle(t.io, a, .{ .block = .{ .slice = &r.env } }, remote, &r.pool, null));
     }
 
     const Asked = struct { answers: [2]u32 = @splat(0), changed: u32 = 0, failed: u32 = 0 };
@@ -502,7 +515,11 @@ const Silent = struct {
     }
 
     fn askOnce(s: *Silent, env: std.process.Environ, a: std.mem.Allocator, told: *[]const u8) void {
-        told.* = service.handle(t.io, a, env, Replaced.remote, &s.r.pool, null) catch |err| @errorName(err);
+        const got = service.handle(t.io, a, env, Replaced.remote, &s.r.pool, null) catch |err| {
+            told.* = @errorName(err);
+            return;
+        };
+        told.* = asIfReleased(a, s.engine, got) catch |err| @errorName(err);
     }
 
     fn runBeside(s: *Silent, a: std.mem.Allocator) void {

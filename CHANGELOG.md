@@ -50,7 +50,8 @@ three Mini cases whose answers differed within floating-point tolerance.
   An OR filter can skip a group or page when every branch rules it out.
 - [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity
   after throttling. **Upgrade coordinators and workers together.** Workers accept structured plans
-  v1 and v2. Partial results now use v2 to carry exact DECIMAL averages. If workers share a remote
+  v1 and v2. The original aggregate workers now use v2 partial results for exact DECIMAL averages.
+  SQL fan-out has its own protocol. If workers share a remote
   path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
 
 ### Changes for existing scripts

@@ -25,8 +25,9 @@ one away before you build the second.
 | `threads` | 1 to 8. The module for one thread takes only 1 | 1 |
 | `max_memory` | What the query may hold, in bytes, up to 512 MiB | 256 MiB |
 
-Every SELECT that `zpq query` runs over one file works here too: joins of `input` with itself, windows, `WITH`, set
-operations, whole rows. It is the same engine, with the same answers.
+Use the CLI's SELECT syntax for one Parquet file, including joins of `input` with itself, windows,
+`WITH`, set operations and whole rows. The result must fit the response budget and be writable as NDJSON.
+The module has no other input files and cannot write a Parquet file.
 
 It returns 0 for an answer, 1 for an error, and -1 if there was no memory left even for the error. Read the response at
 `zpq_response_ptr()`, `zpq_response_len()` bytes long:
@@ -64,8 +65,9 @@ Every other name means the same as in the CLI.
 
 ## Setting it up
 
-Both modules are WASI reactors: call `_initialize` once before anything else. The one with threads also exports
-`wasi_thread_start` and `zpq_pool_threads` (how many threads its pool has). It imports its memory, a shared
+Both modules are WASI reactors: call `_initialize` once before anything else. The threaded module exports
+`wasi_thread_start` and `zpq_pool_threads`. The latter counts all threads retained by the pool, including idle
+ones. It can exceed the number requested for one query. The module imports its memory, a shared
 `WebAssembly.Memory` with `initial: 512` and `maximum: 16384` pages, and `wasi.thread-spawn`, which has to start
 `wasi_thread_start` in a worker. Browsers allow shared memory only on a page that is cross-origin isolated (the COOP and
 COEP headers).

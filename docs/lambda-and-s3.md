@@ -1,6 +1,6 @@
 # zpq on AWS Lambda, and reading S3
 
-How zpq runs on AWS Lambda, the fan-out coordinator, and how it reaches S3.
+How zpq runs on AWS Lambda, the fan-out coordinator, and how it reaches S3 and Azure Blob Storage.
 
 `zpq-lambda` is a static binary for the `provided.al2023` runtime, built for fast cold starts. On 2026-10-05 in
 us-west-2, with every function at 3008 MB, zpq 0.4.0's median Lambda `Init Duration` was 18–22 ms on arm64 and
@@ -19,6 +19,10 @@ capacity to save tens of milliseconds. When Lambda reuses a sandbox on its own, 
 more than 4 s are closed rather than reused (they do not survive a frozen sandbox), and a reused connection found dead
 is retried at once on a new one. See [`docs/lambda_capabilities.md`](lambda_capabilities.md) and the request and
 response format in [`docs/lambda_requests.md`](lambda_requests.md).
+
+For one query, a request can name Parquet files on S3 or Azure Blob Storage. Use `sql` for a SELECT or
+`inputs` with `output_url` for a structured Parquet write. Keep `profile_url` separate from all inputs
+and outputs. See [remote output](remote-output.md) for the write options and how to check a lost reply.
 
 ## Fanning one query out: `zpq fanout`
 
@@ -74,7 +78,12 @@ Lambda Invoke path; a URL with a path uses that path verbatim. Local endpoint re
 uses the same HTTP/TLS pool and SigV4 signer as S3; function ARNs and qualifiers are preserved. AWS mode requires
 `--region` or `AWS_REGION` / `AWS_DEFAULT_REGION` and execution-role credentials in the environment.
 
-Use the same build for the coordinator and all workers. The coordinator checks the program revision,
+Use the same build for the coordinator and all workers. Upgrade them together. If you invoke workers
+yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`
+(version 1). The original `partial_aggregate` protocol uses version 2, carrying `avg_decimal` for
+DECIMAL averages. Workers accept both nested structured plans (v1) and flat node lists (v2).
+
+The coordinator checks the program revision,
 query, grouping, share and file versions. It emits an answer only after every share has arrived and
 passed those checks. A worker can send up to 6 MiB including the JSON envelope. The coordinator buffers
 up to four reply bodies at a time. Decoding, the merged groups and the rest of the query share
@@ -135,7 +144,7 @@ alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `Aligne
 Set `"join_strategy":"replicated"` for a known small side, skipping alignment preparation. Queries that prepare
 alignment report `footer_ms:null`. Direct replicated splits report `footer_ms:0`.
 
-The fact inputs must be explicit S3 paths; joins with glob inputs are refused. Every build input must also be S3.
+For a JSON join the fact inputs must be explicit S3 paths. SQL fan-out can use globs. Every build input must also be S3.
 Inner and left joins require unique build keys; semi joins test membership, and anti joins use `NOT IN` NULL
 semantics. Keys must use the engine's integer-compatible key types; string and composite keys are not supported.
 Stars and nested dimensions are accepted, and each auxiliary replicated build must fit its cap even beside an aligned
@@ -152,8 +161,8 @@ schema and the common query before physical key restrictions. The versioned `par
 `partial_aligned_join_aggregate` operations make older workers refuse before input I/O. Immutable qualified workers
 cache positive capability acknowledgements. There is no shuffle or exchange pass.
 
-A query reads each remote file at one version, on S3 and on Azure Blob Storage: every answer names the version it is of,
-and if that isn't the one the query began with, the query fails with `SourceChanged` instead of mixing the two. The
+For S3 and Azure Blob Storage, zpq checks the version of each remote file as it reads. If it detects a
+change during the query, it fails with `SourceChanged`. The
 version is the store's ETag, strong or weak, quoted or not. For a store that sends none it is the file's length together
 with its `Last-Modified`. With a weak ETag or none a change between two reads may go unnoticed, for example if the new
 file has the same length and was written within the same second. So a query over such files never starts again after its
@@ -183,8 +192,8 @@ Every S3 connection has deadlines, in milliseconds, each overridable from the en
 | the slowest transfer let run, in KiB/s (0: none is bounded by size) | 64 | `ZPQ_S3_MIN_RATE_KIBS` |
 | CompleteMultipartUpload in all | 900 000 | `ZPQ_S3_COMPLETE_TIMEOUT_MS` |
 
-The idle timeout restarts at every byte, so a transfer that keeps moving is cut off only by the whole-request
-bound: the longer of 30 s and its bytes at the minimum rate, which a server trickling a byte at a time cannot outlast.
+The idle timeout restarts at every byte. The whole-request bound is the longer of 30 s and the time
+to transfer the bytes at the minimum rate. A server trickling a byte at a time cannot outlast it.
 PUT uploads (`UploadPart` / `Put Block` and single `PutObject` / `Put Blob`) also check a 10-second sliding send-rate
 window against `ZPQ_S3_MIN_RATE_KIBS` and retry on a fresh connection (avoiding the stalled peer address when multiple
 addresses are available) if outgoing throughput drops below that floor.

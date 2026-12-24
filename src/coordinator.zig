@@ -137,6 +137,10 @@ fn refusal(v: V) ?anyerror {
     if (v.object.contains("error")) {
         const name = v.object.get("reason") orelse return error.InvalidWorkerResponse;
         if (name != .string) return error.InvalidWorkerResponse;
+        // We choose the operation. A 0.6 worker rejects partial and prepare_partial as a bad field.
+        if (v.object.get("field")) |field| {
+            if (field == .string and std.mem.eql(u8, field.string, "operation")) return error.UnsupportedPartialVersion;
+        }
         inline for (.{
             error.CannotSplit,
             error.NotPrepared,
@@ -614,4 +618,18 @@ fn round(
         .stats = try std.json.parseFromSliceLeaky(V, a, report, .{ .allocate = .alloc_always, .parse_numbers = false }),
         .rows = try a.dupe(u8, rows),
     };
+}
+
+test "fanout recognizes a 0.6 worker that rejects the operation" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const old = try checked(arena.allocator(),
+        \\{"error":"bad_json","reason":"BadFieldType","field":"operation"}
+    );
+    try std.testing.expectEqual(@as(?anyerror, error.UnsupportedPartialVersion), refusal(old));
+
+    const other = try checked(arena.allocator(),
+        \\{"error":"bad_json","reason":"BadFieldType","field":"limit"}
+    );
+    try std.testing.expectEqual(@as(?anyerror, error.WorkerRefused), refusal(other));
 }

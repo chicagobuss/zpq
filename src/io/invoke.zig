@@ -140,6 +140,9 @@ pub const Pool = struct {
         if (err == error.InexactSourceVersion)
             return std.fmt.bufPrint(buffer, "InexactSourceVersion: the store gives no strong ETag for '{s}'. " ++
                 "Several workers need an exact version. Use --workers 1.", .{self.changed_input.get()}) catch @errorName(err);
+        if (err == error.UnsupportedPartialVersion)
+            return "UnsupportedPartialVersion: a worker runs another version of zpq. " ++
+                "Update the Lambda function to the same version as the program.";
         if ((err == error.InputChanged or err == error.SourceChanged) and self.changed_input.len > 0)
             return std.fmt.bufPrint(buffer, "{s}: '{s}'", .{ @errorName(err), @import("../core/remote_url.zig").stripQuery(self.changed_input.get()) }) catch @errorName(err);
         if (err == error.ExceededMemoryBudget) if (self.coordinator_limit) |bytes| {

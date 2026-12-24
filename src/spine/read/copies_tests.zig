@@ -258,7 +258,7 @@ test "spine read: what is counted is asked for, comes once, and says so if the f
             if (field.lane() == .bytes) break i;
         } else unreachable;
         var seen: [1]C.Seen = @splat(.{});
-        const plan: C.ReadPlan = .{ .source = .of(0), .columns = columns[at..][0..1], .counts = asks };
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = columns[at..][0..1], .counts = if (asks) .times else .none };
         const r = try read.open(null, lease, src, plan, 1, &.{}, none, .{ .seen = &seen });
         defer r.deinit();
         defer r.close();

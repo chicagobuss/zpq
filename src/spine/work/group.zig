@@ -39,6 +39,7 @@ const Form = @import("lists.zig").Form;
 const Lists = @import("lists.zig").Lists;
 const shares_of = @import("shares.zig");
 const block = @import("block.zig");
+const per_entry = @import("../per_entry.zig");
 const Block = block.Block;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const hw = @import("../../core/hw.zig");
@@ -325,6 +326,8 @@ const Brought = union(enum) {
     },
     /// They are finer groups themselves, those from `first` on, and bring what they have come to.
     totals: struct { of: *const Part, first: usize },
+    /// They are values of the only key, by lane so many rows have each, and all that is asked is how many there are.
+    times: []const u64,
     /// They are values that finer groups have had, for one DISTINCT argument.
     had: struct { which: usize, values: c.Column },
 };
@@ -560,14 +563,89 @@ const Group = struct {
         }
 
         /// All rows of a row group at once, by how often each value of a column comes. The plan has seen to it that
-        /// there are no keys, and that every total is of a column as it is.
+        /// every total is of a column as it is, and with a key that there is only that column, and rows to count.
         pub fn counted(w: *Worker, input: c.Counted) !Reply {
             const s = w.shared;
-            if (s.plan.keys.len > 0 or s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
+            if (s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
+            if (s.plan.keys.len > 0) {
+                try w.countedByKey(input);
+                mark(.group_by_times, std.math.lossyCast(usize, input.rows));
+                return .{};
+            }
             for (s.plan.counts, 0..) |slot, which|
                 try w.own.addCounted(which, 0, input.rows, if (slot) |i| input.columns[i] else null);
             mark(.group_by_times, std.math.lossyCast(usize, input.rows));
             return .{};
+        }
+
+        /// Each value is a row that stands for all that have it, and it stands where the first of them does.
+        fn countedByKey(w: *Worker, input: c.Counted) !void {
+            const s = w.shared;
+            if (s.plan.keys.len != 1 or input.columns.len != 1) return error.UnexpectedCounts;
+            const from = input.columns[0];
+            if (from.first.len != from.times.len or from.absent > 0) return error.UnexpectedCounts;
+            w.scratch.clear();
+            const a = w.scratch.allocator();
+            var n: usize = 0;
+            for (from.times) |times| n += @intFromBool(times > 0);
+            const all = try a.alloc(u32, n);
+            n = 0;
+            for (from.times, 0..) |times, code| if (times > 0) {
+                all[n] = @intCast(code);
+                n += 1;
+            };
+            // Of values that are one key, such as 0 and -0, the group has the one that came first.
+            std.mem.sortUnstable(u32, all, from.first, struct {
+                fn before(first: []const u32, x: u32, y: u32) bool {
+                    return first[x] < first[y];
+                }
+            }.before);
+            var left: []const u32 = all;
+            while (left.len > 0) {
+                const codes = left[0..@min(left.len, c.Lease.most_rows)];
+                left = left[codes.len..];
+                const times = try a.alloc(u64, codes.len);
+                const positions = try a.alloc(c.Position, codes.len);
+                for (times, positions, codes) |*count, *at, code| {
+                    count.* = from.times[code];
+                    at.* = .{ .segment = input.segment, .row = from.first[code] };
+                }
+                const key: c.Column = .{ .data = try per_entry.valuesOf(a, from.values, codes, &.{}) };
+                try w.takeTimes(&.{key}, times, .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions });
+            }
+        }
+
+        /// They never wait for their share, since what waits is one row each. So there is always a group of its own for
+        /// them, unless it `lends`, and what may be too much of that goes on only after it.
+        fn takeTimes(w: *Worker, keys: []const c.Column, times: []const u64, input: c.Tile) !void {
+            const s = w.shared;
+            const brought: Brought = .{ .times = times };
+            if (w.lends) {
+                _ = try w.lend(false, keys, keys, brought, input, 0);
+                return;
+            }
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            while (rows.nextBlock(input, &from, &buffer)) |lanes| {
+                var room: [rows.block]u32 = undefined;
+                const groups = room[0..lanes.each.len];
+                try w.find(false, keys, keys, input, lanes, groups);
+                try s.foldBlock(&w.own, groups, lanes, brought);
+                w.folded +|= groups.len;
+            }
+            if (w.own.size() <= s.sizes.own) return;
+            if (s.sizes.lists) |plan| {
+                if (w.codes) |*codes| {
+                    codes.settle(&w.own);
+                    codes.deinit();
+                }
+                w.codes = null;
+                if (w.waiting == null)
+                    w.waiting = try .init(s.lease.allocator, &s.form.?, plan, keys.len + s.form.?.values.len);
+                w.close = true;
+                w.waits = false;
+                try w.setAside();
+            } else if (s.locks.len > 0) try w.handOver();
         }
 
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
@@ -1053,7 +1131,7 @@ const Group = struct {
                         of.args[spec.first_total] orelse continue,
                         if (of.keeps.len > 0) of.keeps[spec.first_total] else &.{},
                     },
-                    .totals => return,
+                    .totals, .times => return,
                     .had => |of| if (of.which == which) .{ of.values, &.{} } else continue,
                 };
                 const a = w.shared.lease.allocator;
@@ -1458,6 +1536,12 @@ const Group = struct {
                 // Those of DISTINCT calls come from the values, once each of them is there only once.
                 for (s.layout.totals, 0..) |_, which| if (!s.layout.isDistinct(which)) {
                     try part.merge(which, groups, lanes, from.of, from.first);
+                };
+                return;
+            },
+            .times => |times| {
+                for (s.layout.totals, 0..) |_, which| for (groups.?, lanes.each) |group, lane| {
+                    part.total(.count, which, group).n += times[lane];
                 };
                 return;
             },

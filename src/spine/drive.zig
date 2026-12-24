@@ -1187,20 +1187,28 @@ const Worker = struct {
         try w.follow(i, reply);
     }
 
-    /// Give the first step what the reader has counted. Only a read whose plan asks for it may do that.
+    /// Give the keeper what the reader has counted. Only a read whose plan asks for it may do that. If there is a filter
+    /// in between, the reader has to have applied that very one.
     fn pushCounted(w: *Worker, counted: c.Counted, segment: usize) !void {
-        const asked = if (w.arm.read) |read| read.plan.counts else false;
-        if (!asked or w.states.len == 0) return error.UnexpectedCounts;
-        const state = w.states[0];
+        const plan = if (w.arm.read) |read| read.plan else return error.UnexpectedCounts;
+        const filter = if (plan.filter) |filter| filter.program else null;
+        if (plan.counts == .none or counted.passed_filter != filter) return error.UnexpectedCounts;
+        const to: usize = @intFromBool(filter != null);
+        if (w.states.len != to + 1) return error.UnexpectedCounts;
+        if (filter != null) switch (w.arm.attempt.steps[w.arm.arm_steps[0].index()].op) {
+            .rows => |rows| if (rows.filter != filter or rows.project != null) return error.UnexpectedCounts,
+            else => return error.UnexpectedCounts,
+        };
+        const state = w.states[to];
         const take = state.counted orelse return error.UnexpectedCounts;
         if (builtin.mode == .debug) counted.check() catch |err|
             std.debug.panic("{t} in what a reader has counted", .{err});
         var stamped = counted;
         stamped.segment = segment;
         const began = if (w.arm.timed) clock.monoNs() else 0;
-        const reply = take(state.ctx, stamped) catch |err| return w.failIn(0, err);
-        w.addClock(0, began);
-        try w.follow(0, reply);
+        const reply = take(state.ctx, stamped) catch |err| return w.failIn(to, err);
+        w.addClock(to, began);
+        try w.follow(to, reply);
     }
 
     fn follow(w: *Worker, i: usize, first: c.Reply) anyerror!void {

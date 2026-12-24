@@ -1130,10 +1130,11 @@ pub const ReadPlan = struct {
     /// row: which segments are never read must not decide whether a query
     /// fails. A reader that knows no bounds may ignore it.
     best_first: ?BestFirst = null,
-    /// The only step after this read takes a `Counted` for a whole row group in place of its rows, and gets the same from
-    /// it. READ hands one out where it can count all columns by their dictionaries, and rows everywhere else.
-    /// `plan_check.zig` has what else has to be true of such a read and its step.
-    counts: bool = false,
+    /// The keeper after this read takes a `Counted` for a whole row group in place of its rows, and gets the same from it.
+    /// READ hands one out where it can count all columns by their dictionaries, and rows everywhere else. With a `filter`
+    /// it counts only what that keeps, and the step that has the same one is passed by. `places`: it also says where each
+    /// value comes first. `plan_check.zig` has what else has to be true of such a read and its steps.
+    counts: enum { none, times, places } = .none,
     window: Window = .{},
 
     /// Whether READ may make several segments of a large row group. Not where
@@ -1315,13 +1316,15 @@ pub const Offer = union(enum) { tile: Tile, frame: Frame };
 pub const Next = union(enum) { offer: Offer, passed, counted: Counted };
 /// All rows of a row group, as how often each value comes. Nothing says which rows have it, nor what the other columns
 /// have there, so this is only for a step for which neither matters. It isn't an `Offer`: it goes from the reader to the
-/// first step and can't be handed on. It lives as long as a tile.
+/// keeper and can't be handed on. It lives as long as a tile.
 pub const Counted = struct {
     /// As in `Tile`.
     segment: u64 = 0,
     rows: u64,
     /// One for each slot of the read.
     columns: []const Counts,
+    /// The filter that these rows have passed, if there is one: the others aren't in here.
+    passed_filter: ?ProgramId = null,
 
     pub const Counts = struct {
         /// The column's dictionary. One that comes 0 times says nothing, and no step may look at it.
@@ -1330,6 +1333,8 @@ pub const Counted = struct {
         times: []const u64,
         /// How many rows are NULL.
         absent: u64,
+        /// The first row that has each of them, as in `Tile.first`, if `ReadPlan.counts` asks for that. Then none is NULL.
+        first: []const u32 = &.{},
     };
 
     /// Whether every column has just as many rows as there are.
@@ -1339,6 +1344,7 @@ pub const Counted = struct {
                 inline else => |values| values.len,
             };
             if (entries != column.times.len) return error.BadCounts;
+            if (column.first.len > 0 and (column.first.len != entries or column.absent > 0)) return error.BadCounts;
             var rows = column.absent;
             for (column.times) |n| rows = try std.math.add(u64, rows, n);
             if (rows != counted.rows) return error.BadCounts;

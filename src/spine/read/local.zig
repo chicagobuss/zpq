@@ -398,11 +398,14 @@ const Local = struct {
     }
     /// All rows of the segment as counts, if the plan asks for that and the segment is a whole row group.
     fn countRows(r: *Local, w: *Worker) !?tiles.Step {
-        if (!r.plan.counts or r.cuts.len > 0 or r.copies or w.piece.csv != null or w.piece.part != null or w.from > 0) return null;
+        // Those of the plan ask no more than its filter does, and that is asked of every value.
+        if (r.cuts.len != r.plan.cuts.len or r.plan.filter == null and r.cuts.len > 0) return null;
+        if (r.plan.counts == .none or r.copies or w.piece.csv != null or w.piece.part != null or w.from > 0) return null;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan) orelse return null;
-        return .{ .next = .{ .counted = counted }, .rows = w.to };
+        const matched: usize = if (counted.passed_filter == null) 0 else @intCast(counted.rows);
+        return .{ .next = .{ .counted = counted }, .rows = w.to, .matched = matched };
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.to - w.from;

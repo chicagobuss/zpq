@@ -256,6 +256,8 @@ pub const Tiles = struct {
             if (own.id.index() >= g.rg.columns.items.len) return null;
             if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse return null))) return null;
         }
+        // The rows say this in no time, and in their own way.
+        if (plan.filter != null and try t.noneIsWanted(scratch, g, .{ .parts = file }, plan)) return null;
         const last = core_page.last_value;
         const counted = t.countThose(scratch, g, file, plan) catch |err| none: {
             if (err == error.Canceled) return error.Canceled;
@@ -267,6 +269,10 @@ pub const Tiles = struct {
             scratch.clear();
         } else counts.add(.counted_by_entry);
         return counted;
+    }
+
+    fn noneIsWanted(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan) error{Canceled}!bool {
+        return t.takesNone(scratch, g, file, plan, 0) catch |err| if (err == error.Canceled) error.Canceled else false;
     }
 
     fn countThose(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Counted {
@@ -290,23 +296,61 @@ pub const Tiles = struct {
                 return null;
             }
         }
+        const places = plan.counts == .places;
         for (columns, t.columns) |*to, *col| {
             const r = &col.reader.?;
             r.enter();
             switch (r.raw.*) {
                 inline else => |*own| {
                     if (@TypeOf(own.*).Value == C.Text) r.armBytePage(own);
-                    const found = try own.readAllHistogram(g.to, false) orelse return null;
+                    const found = try own.readAllHistogram(g.to, places) orelse {
+                        // It is likely the same in the next one, and there it might be known just as late.
+                        if (places) t.many_entries = true;
+                        return null;
+                    };
                     if (found != .hist) return null;
                     to.* = .{
                         .values = try col.cast.entries(a, found.hist.dict) orelse return null,
                         .times = found.hist.hist,
                         .absent = g.to - found.hist.num_present,
+                        .first = if (places) found.hist.first orelse return null else &.{},
                     };
                 },
             }
         }
-        return .{ .rows = g.to, .columns = columns };
+        const filter = plan.filter orelse return .{ .rows = g.to, .columns = columns };
+        // A NULL has no entry that the filter could be asked about.
+        if (columns.len != 1 or columns[0].absent > 0) return null;
+        const own = &columns[0];
+        const some = C.Lease.most_rows;
+        const codes = try a.alloc(u32, some);
+        const keep = try a.alloc(u64, some / 64);
+        const times = try a.dupe(u64, own.times);
+        var kept_rows: u64 = 0;
+        var next: usize = 0;
+        while (next < times.len) {
+            // One that no row has could make it fail.
+            var n: usize = 0;
+            while (next < times.len and n < some) : (next += 1) {
+                codes[n] = @intCast(next);
+                n += @intFromBool(times[next] > 0);
+            }
+            if (n == 0) break;
+            scratch.clear();
+            const brief = scratch.allocator();
+            const column: C.Column = .{ .data = try per_entry.valuesOf(brief, own.values, codes[0..n], &.{}) };
+            const asked: C.Tile = .{ .columns = &.{column}, .len = n, .segment = g.segment.n };
+            const room: C.Lease = .{ .allocator = brief, .bytes = t.bytes };
+            _ = try passing(keep[0 .. (n + 63) / 64], try t.evaluator.eval(filter.program, asked, room), asked);
+            for (codes[0..n], 0..) |code, i| if (C.isSet(keep, i)) {
+                kept_rows += times[code];
+            } else {
+                times[code] = 0;
+            };
+        }
+        if (kept_rows == 0) return null;
+        own.times = times;
+        return .{ .rows = kept_rows, .columns = columns, .passed_filter = filter.program };
     }
 
     /// Whether the filter takes nothing that the dictionary of its only column has, and that is all there is.

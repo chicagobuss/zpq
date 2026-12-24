@@ -1,9 +1,12 @@
-//! Totals of all rows from how often each entry of a dictionary comes. They have to be what the rows give, whatever is in
+//! Totals and groups of rows from how often each entry of a dictionary comes. They have to be what the rows give, whatever is in
 //! the file, and `scan_all` asks for the rows.
 const std = @import("std");
 const t = std.testing;
 const c = @import("contract.zig");
+const drive = @import("drive.zig");
 const query = @import("query.zig");
+const read = @import("read.zig");
+const work = @import("work.zig");
 const shapes = @import("shapes.zig");
 const parquet = @import("output/parquet.zig");
 const metadata = @import("../core/parquet/metadata.zig");
@@ -207,7 +210,18 @@ test "counts by dictionary: a query takes them where it can, and nowhere else" {
         .{ true, "SELECT sum(i) AS a, count(*) AS b, avg(i) AS c FROM {f}" },
         .{ true, "SELECT min(i) AS a, max(k) AS b FROM {f}" },
         .{ true, "SELECT a FROM (SELECT sum(i) AS a FROM {f}) WHERE a > 0" },
-        .{ false, "SELECT sum(i) AS a FROM {f} WHERE i > 200" },
+        .{ true, "SELECT sum(i) AS a FROM {f} WHERE i > 200" },
+        .{ true, "SELECT i, count(*) AS n FROM {f} GROUP BY i" },
+        .{ true, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC" },
+        .{ false, "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC LIMIT 5" },
+        .{ true, "SELECT i + 1 AS j, count(*) AS n FROM {f} WHERE i % 3 = 1 GROUP BY i HAVING count(*) > 2" },
+        .{ false, "SELECT i, count(*) AS n FROM {f} WHERE k <> 'alpha' GROUP BY i" },
+        .{ false, "SELECT i, count(*) AS n FROM {f} WHERE i > (SELECT stddev(i) FROM {f}) GROUP BY i" },
+        .{ false, "SELECT i, count(*) AS n, sum(i) AS s FROM {f} GROUP BY i" },
+        .{ false, "SELECT i, k, count(*) AS n FROM {f} GROUP BY i, k" },
+        .{ false, "SELECT i % 7 AS j, count(*) AS n FROM {f} GROUP BY i % 7" },
+        .{ false, "SELECT i, count(*) FILTER (WHERE i > 9) AS n FROM {f} GROUP BY i" },
+        .{ false, "SELECT i, count(*) AS n FROM (SELECT i FROM {f} WHERE i > 9 LIMIT 5000) GROUP BY i" },
         .{ false, "SELECT sum(i * 3) AS a FROM {f}" },
         .{ false, "SELECT sum(i) FILTER (WHERE i > 200) AS a FROM {f}" },
         .{ false, "SELECT count(DISTINCT i) AS a, sum(i) AS b FROM {f}" },
@@ -354,9 +368,15 @@ test "counts by dictionary: a damaged page is reported as it is by the rows" {
             defer a.free(other);
             other[at] ^= 0xff;
             try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = other });
-            const sql = try std.mem.replaceOwned(u8, a, "SELECT sum(i) AS a, min(k) AS b, count(*) AS n FROM {f}", "{f}", from);
-            _ = try same(a, sql);
-            failed += @intFromBool((try ask(a, sql, .{})).text[0] != '{');
+            for ([_][]const u8{
+                "SELECT sum(i) AS a, min(k) AS b, count(*) AS n FROM {f}",
+                "SELECT i, count(*) AS n FROM {f} WHERE i <> 200 GROUP BY i ORDER BY n DESC",
+                "SELECT k, count(*) AS n FROM {f} GROUP BY k",
+            }) |form| {
+                const sql = try std.mem.replaceOwned(u8, a, form, "{f}", from);
+                _ = try same(a, sql);
+                failed += @intFromBool((try ask(a, sql, .{})).text[0] != '{');
+            }
         }
         if (group > 2) break;
     };
@@ -374,4 +394,179 @@ test "counts by dictionary: every way for a column not to add up is noticed" {
     }) |bad| try t.expectError(error.BadCounts, (c.Counted{ .rows = 5, .columns = &.{bad} }).check());
     const over: c.Counted.Counts = .{ .values = values, .times = &.{ std.math.maxInt(u64), 6 }, .absent = 0 };
     try t.expectError(error.Overflow, (c.Counted{ .rows = 5, .columns = &.{over} }).check());
+}
+
+test "counts by dictionary: groups of a column, and what a filter leaves of it, are those of the rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Of values that are one key the first is handed out, and of each group its place is where it began. Some begin only
+    // after two tiles, and in another order than the dictionary of the row group before has them.
+    var late: [40_000]Row = undefined;
+    for (&late, 0..) |*row, i| {
+        const x: i64 = @intCast(i);
+        const k = if (i < 35_000) @mod(x * x, 13) else 60 - @mod(x, 40);
+        row.* = .{ .i = k - 5, .l = (k - 5) * (1 << 40), .u = @intCast(k), .d = @floatFromInt(k - 5), .s = ([_][]const u8{ "", "b", "a", "long enough to be no short text" })[@intCast(@mod(k, 4))] };
+    }
+    const zeros: []const Row = &.{ .{ .i = 0, .l = 0, .u = 0, .d = -0.0, .s = "" }, .{ .i = 7, .l = 7, .u = 7, .d = 0, .s = "x" }, .{ .i = 7, .l = 7, .u = 7, .d = nan, .s = "x" }, .{ .i = -9, .l = -9, .u = 9, .d = -nan, .s = "y" }, .{ .i = 1, .l = 1, .u = 1, .d = inf, .s = "z" } };
+    const files = [_]struct { name: []const u8, groups: []const []const Row, times: usize }{
+        .{ .name = "late", .groups = &.{ &late, late[30_000..], late[0..20_000] }, .times = 1 },
+        .{ .name = "zeros", .groups = &.{ zeros, zeros[1..], zeros[0..2] }, .times = 1500 },
+        // One row group has a NULL, and another nothing else.
+        .{ .name = "nulls", .groups = &.{ zeros, zeros ++ &[_]Row{.{}}, &.{.{}}, zeros[2..] }, .times = 900 },
+    };
+    const forms = [_][]const u8{
+        "SELECT {c}, count(*) AS n FROM {f} WHERE {w} GROUP BY {c}",
+        "SELECT {c}, count(*) AS n FROM {f} WHERE {w} GROUP BY {c} ORDER BY n DESC",
+        "SELECT {c}, count(*) AS n FROM {f} WHERE {w} GROUP BY {c} ORDER BY n, {c} LIMIT 3",
+        "SELECT count(*) AS n, min({c}) AS a, count({c}) AS b FROM {f} WHERE {w}",
+        "SELECT n, count(*) AS m FROM (SELECT {c}, count(*) AS n FROM {f} WHERE {w} GROUP BY {c}) GROUP BY n",
+        "SELECT {c}, count(*) AS n FROM {f} WHERE {w} GROUP BY {c} UNION ALL SELECT {c}, 1 AS n FROM {f} WHERE {c} IS NULL",
+    };
+    const numbers = [_][]const u8{ "true", "{c} <> 0", "{c} > 1", "{c} = 7", "{c} > 1000", "{c} >= -100000", "{c} IN (0, 1, 7)", "{c} < 0 OR {c} > 6", "{c} IS NOT NULL", "{c} IS NULL", "coalesce({c}, 7) = 7", "10 / ({c} - 8) > 0", "10 / ({c} - 7) > 0", "NOT {c} BETWEEN 1 AND 7" };
+    const texts = [_][]const u8{ "true", "{c} <> ''", "{c} LIKE '%x%'", "{c} > 'a'", "length({c}) = 1", "{c} = 'nothing'", "coalesce({c}, 'x') = 'x'", "CAST({c} AS INTEGER) = 1" };
+    for (files) |file| {
+        const from = try made(a, &tmp, file.name, file.groups, file.times);
+        inline for (@typeInfo(Row).@"struct".field_names) |name| {
+            var counted: u64 = 0;
+            for (if (comptime std.mem.eql(u8, name, "s")) &texts else &numbers) |filter| for (forms) |form| {
+                var some = try std.mem.replaceOwned(u8, a, form, "{w}", filter);
+                some = try std.mem.replaceOwned(u8, a, some, "{f}", from);
+                counted += try same(a, try std.mem.replaceOwned(u8, a, some, "{c}", name));
+            };
+            errdefer std.debug.print("{s} of {s}\n", .{ name, file.name });
+            try t.expect(counted > 0);
+        }
+    }
+}
+
+test "counts by dictionary: more groups than a worker keeps apart, with any memory limit" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Every other row group has each value once, and so no dictionary. So rows and counts take turns, and some of the
+    // groups get both.
+    const each = 800;
+    var groups: [12][]const Row = undefined;
+    for (&groups, 0..) |*group, g| {
+        const some = try a.alloc(Row, if (g % 2 == 0) 12 * each else 8 * each);
+        for (some, 0..) |*row, i| {
+            const x = (if (g % 4 == 3) g - 1 else g) * each + if (g % 2 == 0) i / 1200 * 100 + i % 100 else i;
+            // Numbers so far apart that a dictionary is the shortest way to write them.
+            row.* = .{ .l = @bitCast(@as(u64, x) *% 0x9e3779b97f4a7c15), .s = try std.fmt.allocPrint(a, "the value {d}", .{x}) };
+        }
+        group.* = some;
+    }
+    const from = try made(a, &tmp, "x", &groups, 1);
+    for ([_][]const u8{ "l", "s" }) |name| {
+        const sql = try std.fmt.allocPrint(a, "SELECT sum(n) AS n, count(*) AS m, min(k) AS a, max(n) AS b FROM (SELECT {s} AS k, count(*) AS n FROM {s} WHERE {s} IS NOT NULL GROUP BY {s})", .{ name, from, name, name });
+        const right = (try ask(a, sql, .{ .scan_all = true })).text;
+        var lent: u64 = 0;
+        var aside: u64 = 0;
+        for ([_]usize{ 1, 4 }) |workers| {
+            var fitted = false;
+            var memory: usize = 1 << 20;
+            while (memory < 64 << 20) : (memory += memory / 2) {
+                errdefer std.debug.print("{s}, {d} workers, {d} bytes\n", .{ name, workers, memory });
+                const got = try ask(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+                const fits = std.mem.eql(u8, right, got.text);
+                if (!fits) try t.expect(got.text[0] != '{' and !fitted);
+                fitted = fits;
+                if (got.counted == 0) continue;
+                lent += shapes.rowsBy(.group_hands_over);
+                aside += shapes.rowsBy(.group_sets_aside);
+            }
+            try t.expect(fitted);
+        }
+        errdefer std.debug.print("{s}: {d} lent, {d} aside\n", .{ name, lent, aside });
+        try t.expect(lent > 0 and aside > 0);
+    }
+}
+
+/// A reader of files that says something else of what it has counted.
+const Forging = struct {
+    how: enum { nothing, no_filter, another, no_places, not_asked },
+    inner: c.Reader = undefined,
+    vtable: c.Reader.VTable = undefined,
+
+    fn open(ctx: ?*anyopaque, lease: c.Lease, source: c.Source, plan: c.ReadPlan, workers: usize, cuts: []const c.Cut, evaluator: c.Evaluator, lent: c.Lent) !c.Reader {
+        const r = of(ctx.?);
+        r.inner = try read.open(null, lease, source, plan, workers, cuts, evaluator, lent);
+        r.vtable = .{ .segment = segment, .nextTile = nextTile, .close = close, .deinit = deinit };
+        return .{ .ctx = r, .vtable = &r.vtable };
+    }
+    fn of(ctx: *anyopaque) *Forging {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn segment(ctx: *anyopaque, worker: usize, n: usize) !bool {
+        return of(ctx).inner.segment(worker, n);
+    }
+    fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
+        const r = of(ctx);
+        var next = try r.inner.nextTile(worker, feedback) orelse return null;
+        if (r.how == .not_asked) return .{ .counted = .{ .rows = 0, .columns = &.{} } };
+        if (next == .counted) switch (r.how) {
+            .nothing, .not_asked => {},
+            .no_filter => next.counted.passed_filter = null,
+            .another => next.counted.passed_filter = .of(99),
+            .no_places => {
+                const own = struct {
+                    var column: [1]c.Counted.Counts = undefined;
+                };
+                own.column[0] = next.counted.columns[0];
+                own.column[0].first = &.{};
+                next.counted.columns = &own.column;
+            },
+        };
+        return next;
+    }
+    fn close(ctx: *anyopaque) void {
+        of(ctx).inner.close();
+    }
+    fn deinit(ctx: *anyopaque) void {
+        of(ctx).inner.deinit();
+    }
+};
+
+test "counts by dictionary: what a reader has counted without being asked, or after another filter, is refused" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const from = "'" ++ fixtures ++ "group_order.parquet'";
+    const plain = "SELECT i, count(*) AS n FROM " ++ from ++ " GROUP BY i";
+    const filtered = "SELECT i, count(*) AS n FROM " ++ from ++ " WHERE i <> 200 GROUP BY i";
+    for ([_]struct { @FieldType(Forging, "how"), []const u8, bool }{
+        .{ .nothing, plain, true },
+        .{ .nothing, filtered, true },
+        .{ .no_filter, plain, true },
+        .{ .no_filter, filtered, false },
+        .{ .another, plain, false },
+        .{ .another, filtered, false },
+        .{ .no_places, plain, false },
+        .{ .no_places, filtered, false },
+        .{ .not_asked, "SELECT i, k FROM " ++ from, false },
+        .{ .not_asked, "SELECT i, sum(i) AS n FROM " ++ from ++ " GROUP BY i", false },
+    }) |case| {
+        errdefer std.debug.print("{t}: {s}\n", .{ case[0], case[1] });
+        var forging: Forging = .{ .how = case[0] };
+        var q: query.Query = undefined;
+        try q.init(t.allocator, case[1], .{}, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        var state: c.Run = .{ .plan = &q.plan };
+        const host: drive.Host = .{
+            .allocator = t.allocator,
+            .held = q.keeps(),
+            .open = Forging.open,
+            .transport = &forging,
+            .start = work.start,
+        };
+        const ran = drive.run(host, &state, sink.sink());
+        if (case[2]) _ = try ran else try t.expectError(error.UnexpectedCounts, ran);
+    }
 }

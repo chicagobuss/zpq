@@ -1685,8 +1685,9 @@ const Planner = struct {
             else => return,
         } else null;
         plan.counts = slots;
-        read_.read.counts = plan_check.canCount(p.programs, read_.read, from[0].steps.items, plan.*);
-        if (!read_.read.counts) plan.counts = &.{};
+        if (plan_check.canCount(p.programs, read_.read, p.steps.items, from[0].steps.items, plan.*)) {
+            read_.read.counts = if (plan.keys.len > 0) .places else .times;
+        } else plan.counts = &.{};
     }
 
     /// Have these read hand on codes wherever a file has some. Rows that are kept for several others are no read: they

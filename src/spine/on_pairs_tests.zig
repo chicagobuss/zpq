@@ -215,6 +215,10 @@ test "on pairs: a row that nobody is compared with is no error, whatever the wor
             "ON a.g = b.g AND int(a.s AS INT) + 1 = b.x AND a.n < b.n" },
         // Of two keys that can fail the first stays one.
         .{ .needs_pairs, "SELECT a.id, b.id AS i FROM $a JOIN $b ON a.id + 2500 = b.id AND " ++ same },
+        // A semi join with few rows, which could be asked before the others. That must not be in one form only.
+        .{ .any, "SELECT count(*) AS c, sum(b.n) AS n FROM $a JOIN $b ON b.id = a.id AND a.x = int(b.s AS INT) " ++
+            "JOIN $d ON d.id = a.x WHERE EXISTS (SELECT 1 FROM $z WHERE z.id = a.id AND int(z.s AS INT) = z.x " ++
+            "AND z.n < 50)" },
         // Above the join, beside it and in a subquery.
         .{ .needs_pairs, "SELECT a.g, count(*) AS n, sum(b.x) AS x" ++ joined ++
             "GROUP BY a.g ORDER BY n DESC, a.g LIMIT 7" },

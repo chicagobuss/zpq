@@ -17,6 +17,10 @@ const gpa = std.testing.allocator;
 const fixture = "ci/fixtures/parquet/full_match.parquet";
 const pattern = "ci/fixtures/parquet/full_matc*.parquet";
 
+const no_environment = "POSIX environment fixture";
+/// Workers do their part of an aggregate with today's engine: the new one refuses it.
+const workers_env: std.process.Environ = if (zpq.test_skip.lacks(.posix)) .empty else zpq.io.s3.testEnviron(&.{"ZPQ_ENGINE=today"});
+
 const Kind = enum { new, old, silent };
 const Seen = struct { op: enum { capabilities, prepare, query }, version: u32, flat: bool };
 
@@ -61,7 +65,7 @@ const World = struct {
             }
         }
         if (kind == .old and version == 2) return a.dupe(u8, "{\"error\":\"bad_json\",\"reason\":\"UnsupportedPlanVersion\"}");
-        const answer = try handler.handle(std.testing.io, gpa, .empty, body, &self.pool, null);
+        const answer = try handler.handle(std.testing.io, gpa, workers_env, body, &self.pool, null);
         defer gpa.free(answer);
         return a.dupe(u8, answer);
     }
@@ -113,7 +117,7 @@ fn requestOf(a: std.mem.Allocator, c: Case, inputs: []const []const u8) !V {
 /// What one process answers whole, with no coordinator and no plan: the reference.
 fn whole(a: std.mem.Allocator, c: Case, pool: *handler.PersistentPool) !V {
     const text = try std.json.Stringify.valueAlloc(a, try requestOf(a, c, &.{fixture}), .{});
-    const answer = try handler.handle(std.testing.io, gpa, .empty, text, pool, null);
+    const answer = try handler.handle(std.testing.io, gpa, workers_env, text, pool, null);
     defer gpa.free(answer);
     const parsed = try fanout.parse(a, try a.dupe(u8, answer));
     return parsed.object.get("agg") orelse {
@@ -195,6 +199,7 @@ const historical = [_]struct { aggregate: []const u8, group_by: ?[]const u8, fil
 };
 
 test "plan wire: every mix of old and new workers negotiates, and answers as one process does" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     const Fleet = struct { kinds: []const Kind, version: u32 };
     const fleets = [_]Fleet{
         .{ .kinds = &.{.new}, .version = 2 },
@@ -229,6 +234,7 @@ test "plan wire: every mix of old and new workers negotiates, and answers as one
 }
 
 test "plan wire: a worker with no structured plan in common with the rest leaves the fleet with nothing to send" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -243,7 +249,7 @@ test "plan wire: a worker with no structured plan in common with the rest leaves
 
 /// A body that sends `plan` as version `version` to `query`, and the response's `reason` (or "ok").
 fn reason(a: std.mem.Allocator, pool: *handler.PersistentPool, body: []const u8) ![]const u8 {
-    const answer = try handler.handle(std.testing.io, gpa, .empty, body, pool, null);
+    const answer = try handler.handle(std.testing.io, gpa, workers_env, body, pool, null);
     defer gpa.free(answer);
     const parsed = try fanout.parse(a, try a.dupe(u8, answer));
     if (parsed.object.get("error") == null) return "ok";
@@ -255,6 +261,7 @@ fn planBody(a: std.mem.Allocator, version: []const u8, plan: []const u8) ![]cons
 }
 
 test "plan wire: the worker's entry point refuses a plan that is not a plan of the version it names, each by its name" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -311,6 +318,7 @@ fn chain(a: std.mem.Allocator, links: usize) !syntax.Query {
 }
 
 test "plan wire: a plan of either version is admitted at the same depth, and deeper is refused by name, not by the stack" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -349,6 +357,7 @@ test "plan wire: a plan of either version is admitted at the same depth, and dee
 }
 
 test "plan wire: version 1 is what it was: the plan's bytes, its digest and its admission" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -359,7 +368,7 @@ test "plan wire: version 1 is what it was: the plan's bytes, its digest and its 
         var body = try requestOf(a, c, &.{pattern});
         try body.object.put(a, "operation", .{ .string = "prepare_aggregate" });
         try body.object.put(a, "plan_version", .{ .integer = 1 });
-        const answer = try handler.handle(std.testing.io, gpa, .empty, try std.json.Stringify.valueAlloc(a, body, .{}), &pool, null);
+        const answer = try handler.handle(std.testing.io, gpa, workers_env, try std.json.Stringify.valueAlloc(a, body, .{}), &pool, null);
         defer gpa.free(answer);
         var prepared = try std.json.parseFromSliceLeaky(V, a, answer, .{});
         try std.testing.expectEqual(@as(i64, 1), prepared.object.get("plan_version").?.integer);
@@ -373,7 +382,7 @@ test "plan wire: version 1 is what it was: the plan's bytes, its digest and its 
         try std.testing.expect(std.mem.indexOf(u8, members, &std.fmt.bytesToHex(hash[0..16].*, .lower)) != null);
         // Version 2 of the same preparation is the same plan: decoded, they are one query.
         try body.object.put(a, "plan_version", .{ .integer = 2 });
-        const answer2 = try handler.handle(std.testing.io, gpa, .empty, try std.json.Stringify.valueAlloc(a, body, .{}), &pool, null);
+        const answer2 = try handler.handle(std.testing.io, gpa, workers_env, try std.json.Stringify.valueAlloc(a, body, .{}), &pool, null);
         defer gpa.free(answer2);
         var prepared2 = try std.json.parseFromSliceLeaky(V, a, answer2, .{});
         try std.testing.expectEqual(@as(i64, 2), prepared2.object.get("plan_version").?.integer);
@@ -392,7 +401,7 @@ test "plan wire: version 1 is what it was: the plan's bytes, its digest and its 
     try std.testing.expectEqualStrings("UnsupportedPlanVersion", try reason(a, &pool, "{\"operation\":\"prepare_aggregate\",\"plan_version\":3,\"inputs\":[\"" ++ pattern ++ "\"],\"aggregate\":\"count(*) AS n\"}"));
     // Capabilities say what a coordinator negotiates on: the plan versions, and the partial version, which is another
     // thing.
-    const caps = try handler.handle(std.testing.io, gpa, .empty, "{\"operation\":\"capabilities\"}", &pool, null);
+    const caps = try handler.handle(std.testing.io, gpa, workers_env, "{\"operation\":\"capabilities\"}", &pool, null);
     defer gpa.free(caps);
     const parsed = try std.json.parseFromSliceLeaky(V, a, caps, .{});
     try std.testing.expectEqual(@as(usize, 2), parsed.object.get("structured_plan_versions").?.array.items.len);
@@ -403,6 +412,7 @@ test "plan wire: version 1 is what it was: the plan's bytes, its digest and its 
 }
 
 test "plan wire: version 1 is what the integration base wrote: the plan's bytes and its digest, from a captured worker" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -416,7 +426,7 @@ test "plan wire: version 1 is what the integration base wrote: the plan's bytes 
         try std.testing.expect(std.mem.indexOf(u8, members, h.digest) != null);
         const Wire = struct { operation: []const u8, plan_version: u32, inputs: []const []const u8, aggregate: []const u8, group_by: ?[]const u8, filter: ?[]const u8 };
         const prepare = try std.json.Stringify.valueAlloc(a, Wire{ .operation = "prepare_aggregate", .plan_version = 1, .inputs = &.{pattern}, .aggregate = h.aggregate, .group_by = h.group_by, .filter = h.filter }, .{ .emit_null_optional_fields = false });
-        const answer = try handler.handle(std.testing.io, gpa, .empty, prepare, &pool, null);
+        const answer = try handler.handle(std.testing.io, gpa, workers_env, prepare, &pool, null);
         defer gpa.free(answer);
         const at = std.mem.indexOf(u8, answer, "\"plan\":").? + "\"plan\":".len;
         try std.testing.expect(std.mem.startsWith(u8, answer[at..], h.plan));
@@ -426,7 +436,7 @@ test "plan wire: version 1 is what the integration base wrote: the plan's bytes 
             if (h.group_by) |g| try std.fmt.allocPrint(a, ",\"group_by\":{f}", .{std.json.fmt(g, .{})}) else "",
             if (h.filter) |f| try std.fmt.allocPrint(a, ",\"filter\":{f}", .{std.json.fmt(f, .{})}) else "",
         });
-        const answered = try handler.handle(std.testing.io, gpa, .empty, partial, &pool, null);
+        const answered = try handler.handle(std.testing.io, gpa, workers_env, partial, &pool, null);
         defer gpa.free(answered);
         const parsed = try std.json.parseFromSliceLeaky(V, a, answered, .{});
         try std.testing.expectEqualStrings(h.digest, parsed.object.get("plan_digest").?.string);
@@ -439,7 +449,7 @@ fn plainBody(a: std.mem.Allocator, comptime fmt: []const u8, args: anytype) ![]c
 
 /// The whole of the worker's answer to `body` when it refuses it, so a test pins the bytes a coordinator would read.
 fn refusalText(a: std.mem.Allocator, pool: *handler.PersistentPool, body: []const u8) ![]const u8 {
-    const answer = try handler.handle(std.testing.io, gpa, .empty, body, pool, null);
+    const answer = try handler.handle(std.testing.io, gpa, workers_env, body, pool, null);
     defer gpa.free(answer);
     return a.dupe(u8, answer);
 }
@@ -448,6 +458,7 @@ const decimals = "ci/fixtures/parquet/decimal_exact.parquet";
 const wire_plan_error = "{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"plan\"}";
 
 test "plan wire: a binary node with the binder's own negation is refused by name in both versions, and unary minus still answers" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -476,6 +487,7 @@ test "plan wire: a binary node with the binder's own negation is refused by name
 }
 
 test "plan wire: a node used more than once, or by nothing, is one wire error, and the worker says which field" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -504,6 +516,7 @@ test "plan wire: a node used more than once, or by nothing, is one wire error, a
 }
 
 test "plan wire: an aligned preparation is version 1: version 2 is refused for it before an input is touched" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -522,6 +535,7 @@ test "plan wire: an aligned preparation is version 1: version 2 is refused for i
 }
 
 test "plan wire: a plan version 1 cannot carry is refused by the worker before a glob is expanded or an input opened" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -563,6 +577,7 @@ const Gate = struct {
 };
 
 test "plan wire: a structured aggregate is admitted like a text one, and what its plan holds comes out of its budget" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -698,6 +713,7 @@ fn wideFilterPlan(a: std.mem.Allocator, conjuncts: usize, tail: []const u8) ![]c
 }
 
 test "plan wire: a plan is typed storage of the query: none of it exists before admission and all of it is gone before the admission is given back" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -718,7 +734,7 @@ test "plan wire: a plan is typed storage of the query: none of it exists before 
 
     // Admitted and answered: the plan's block is made after the gate and freed before it is released.
     {
-        const answer = try handler.handle(std.testing.io, pa, .empty, good, &pool, null);
+        const answer = try handler.handle(std.testing.io, pa, workers_env, good, &pool, null);
         defer pa.free(answer);
         try std.testing.expect(std.mem.startsWith(u8, answer, "{\"ok\":true"));
         try std.testing.expectEqual(@as(usize, 1), gate.acquired);
@@ -729,7 +745,7 @@ test "plan wire: a plan is typed storage of the query: none of it exists before 
     }
     // Admitted and refused as malformed, by the plan's own wire error: the same, on the error path.
     {
-        const answer = try handler.handle(std.testing.io, pa, .empty, wrong, &pool, null);
+        const answer = try handler.handle(std.testing.io, pa, workers_env, wrong, &pool, null);
         defer pa.free(answer);
         try std.testing.expectEqualStrings(wire_plan_error, answer);
         try std.testing.expectEqual(@as(usize, 2), gate.acquired);
@@ -744,7 +760,7 @@ test "plan wire: a plan is typed storage of the query: none of it exists before 
         gate.refuse = refusal;
         for ([_][]const u8{ good, wrong }) |body| {
             const before = probe.allocs.load(.monotonic);
-            const answer = try handler.handle(std.testing.io, pa, .empty, body, &pool, null);
+            const answer = try handler.handle(std.testing.io, pa, workers_env, body, &pool, null);
             defer pa.free(answer);
             try std.testing.expect(std.mem.indexOf(u8, answer, "\"error\":\"budget\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, answer, @errorName(refusal)) != null);
@@ -758,10 +774,11 @@ test "plan wire: a plan is typed storage of the query: none of it exists before 
     try std.testing.expectEqual(@as(usize, 2), gate.released);
     // A caller whose handle is going away gets no answer.
     gate.refuse = error.Closed;
-    try std.testing.expectError(error.ContextClosed, handler.handle(std.testing.io, pa, .empty, good, &pool, null));
+    try std.testing.expectError(error.ContextClosed, handler.handle(std.testing.io, pa, workers_env, good, &pool, null));
 }
 
 test "plan wire: a join as deep as a request may carry it still has the digest a worker of the integration base answered" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -810,6 +827,7 @@ fn writeStringParquet(a: std.mem.Allocator, path: []const u8, values: []const []
 }
 
 test "plan wire: --filter text codes (02, 2, true, '02') match locally and through fan-out in v1 and v2" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -838,7 +856,7 @@ test "plan wire: --filter text codes (02, 2, true, '02') match locally and throu
         const c: Case = .{ .aggregate = "count(*) AS c", .filter = fc.filter };
         // Local one-process answer.
         const local_req = try std.json.Stringify.valueAlloc(a, try requestOf(a, c, &.{file_path}), .{});
-        const local_ans = try handler.handle(std.testing.io, gpa, .empty, local_req, &reference, null);
+        const local_ans = try handler.handle(std.testing.io, gpa, workers_env, local_req, &reference, null);
         defer gpa.free(local_ans);
         const local_v = try fanout.parse(a, try a.dupe(u8, local_ans));
         const local_c = try std.fmt.parseInt(i64, local_v.object.get("agg").?.object.get("c").?.number_string, 10);
@@ -865,7 +883,7 @@ test "plan wire: --filter text codes (02, 2, true, '02') match locally and throu
             "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[{f}],\"row_groups\":[[0,1,1]],\"aggregate\":\"count(*) AS c\",\"filter\":{f}}}}}",
             .{ std.json.fmt(file_path, .{}), std.json.fmt(fc.filter, .{}) },
         );
-        const p_ans = try handler.handle(std.testing.io, gpa, .empty, partial, &reference, null);
+        const p_ans = try handler.handle(std.testing.io, gpa, workers_env, partial, &reference, null);
         defer gpa.free(p_ans);
         const p_v = try fanout.parse(a, try a.dupe(u8, p_ans));
         const p_c = try std.fmt.parseInt(i64, p_v.object.get("agg").?.object.get("_a0").?.number_string, 10);
@@ -874,6 +892,7 @@ test "plan wire: --filter text codes (02, 2, true, '02') match locally and throu
 }
 
 test "plan wire: SQL VARCHAR-vs-INT64 equality and IN survive v1 and v2 plan round trips on a worker" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -907,7 +926,7 @@ test "plan wire: SQL VARCHAR-vs-INT64 equality and IN survive v1 and v2 plan rou
                 "{{\"inputs\":[{f}],\"plan_version\":{d},\"plan\":{s}}}",
                 .{ std.json.fmt(file_path, .{}), ver, plan_json },
             );
-            const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+            const ans = try handler.handle(std.testing.io, gpa, workers_env, body, &pool, null);
             defer gpa.free(ans);
             const v = try fanout.parse(a, try a.dupe(u8, ans));
             const got_c = try std.fmt.parseInt(i64, v.object.get("agg").?.object.get("c").?.number_string, 10);
@@ -999,6 +1018,7 @@ fn directSqlAggJson(a: std.mem.Allocator, file_path: []const u8, sql: []const u8
 }
 
 test "plan wire: zero-call SQL GROUP BY and DISTINCT keep SQL dialect across v1 and v2 worker round trips" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1056,7 +1076,7 @@ test "plan wire: zero-call SQL GROUP BY and DISTINCT keep SQL dialect across v1 
             if (sc.want_err) |we| {
                 try std.testing.expectEqualStrings(we, try reason(a, &pool, body));
             } else {
-                const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+                const ans = try handler.handle(std.testing.io, gpa, workers_env, body, &pool, null);
                 defer gpa.free(ans);
                 const got_v = try fanout.parse(a, try a.dupe(u8, ans));
                 const got_agg = got_v.object.get("agg") orelse {
@@ -1072,6 +1092,7 @@ test "plan wire: zero-call SQL GROUP BY and DISTINCT keep SQL dialect across v1 
 }
 
 test "plan wire: decoded plans take filter meaning from literal kind and temporal check from each call" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, no_environment);
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1118,7 +1139,7 @@ test "plan wire: decoded plans take filter meaning from literal kind and tempora
         if (jc.want_err) |we| {
             try std.testing.expectEqualStrings(we, try reason(a, &pool, body));
         } else {
-            const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+            const ans = try handler.handle(std.testing.io, gpa, workers_env, body, &pool, null);
             defer gpa.free(ans);
             const got_v = try fanout.parse(a, try a.dupe(u8, ans));
             const agg = got_v.object.get("agg") orelse {
@@ -1148,7 +1169,7 @@ test "plan wire: decoded plans take filter meaning from literal kind and tempora
                 "{{\"inputs\":[{f}],\"plan_version\":{d},\"plan\":{s}}}",
                 .{ std.json.fmt(file_path, .{}), ver, plan_json },
             );
-            const ans = try handler.handle(std.testing.io, gpa, .empty, body, &pool, null);
+            const ans = try handler.handle(std.testing.io, gpa, workers_env, body, &pool, null);
             defer gpa.free(ans);
             const got_v = try fanout.parse(a, try a.dupe(u8, ans));
             const got_n = try std.fmt.parseInt(i64, got_v.object.get("agg").?.object.get("_a0").?.number_string, 10);

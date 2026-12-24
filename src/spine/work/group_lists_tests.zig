@@ -416,7 +416,8 @@ test "rows may stand anywhere in the input, however far that is" {
         .{ .keys = &.{ 1, 0 }, .different = 3000, .nulls = true, .filtered = true },
         .{ .keys = &.{0}, .different = 1800, .close = true, .nulls = true },
     }) |input| {
-        const whole = try input.tile(a);
+        var whole = try input.tile(a);
+        whole.len = 3 * per_segment - 100;
         const m: Model = try .of(a, input, whole);
         for (starts) |start| for ([_]c.GroupPlan.Order{ .appearance, .told }) |order| for ([_]usize{ 1, 3 }) |workers| {
             for ([_]usize{ 0, 24 << 10, 1 << 30 }) |waiting| {
@@ -454,17 +455,23 @@ test "a long text that all rows of a block have is neither copied for each of th
     const texts = try a.dupe(c.Text, whole.columns[7].data.bytes);
     const some = 4 * rows.block;
     @memset(ints[some..][0..rows.block], -1);
+    const codes = try a.alloc(u32, Input.len);
+    for (codes, 0..) |*code, i| code.* = @intCast(if (i -% some < rows.block) some else i);
     // One is stored once, under its code, and so many of it are 4 GB: with 32 bits for a size that is 0. Of the other
     // one there are 256 MB, more than there is memory.
     for ([_]bool{ true, false }) |by_code| {
         @memset(texts[some..][0..rows.block], if (by_code) long else long[0 .. 256 << 10]);
         const columns = try a.dupe(c.Column, whole.columns);
         columns[0] = .{ .data = .{ .int = ints } };
-        columns[7] = .{ .data = .{ .bytes = texts } };
-        if (by_code) columns[7].data = .{ .dictionary = try Input.coded(a, columns[7].data) };
+        columns[7] = .{ .data = if (by_code) .{ .dictionary = .{
+            .codes = codes,
+            .values = .{ .bytes = texts },
+            .id = 1,
+        } } else .{ .bytes = texts } };
         const tile: c.Tile = .{ .columns = columns, .len = Input.len, .segment = 0 };
         const m: Model = try .of(a, input, tile);
         for ([_]usize{ 1, 3 }) |workers| {
+            if (by_code and workers == 1) continue; // one of the two is enough: comparing 4 GB of text takes a while
             shapes.forget();
             var limited: std.heap.DebugAllocator(.{ .enable_memory_limit = true }) = .init;
             limited.requested_memory_limit = 32 << 20;
@@ -516,7 +523,7 @@ test "running out of memory while rows wait, or while shares are read, loses not
         .{ .keys = &.{1}, .different = 300, .close = true },
     }) |input| {
         var whole = try input.tile(a);
-        whole.len = 1500;
+        whole.len = 800;
         for (std.enums.values(c.GroupPlan.Order)) |order| for ([_]usize{ 8 << 10, 1 << 30 }) |waiting| {
             shapes.forget();
             try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting });

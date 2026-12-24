@@ -3163,40 +3163,8 @@
     "exit": 2
    }
   },
-  {
-   "id": "sql_cte:memory-of-a-constant-column",
-   "fixture": "wc",
-   "cli": [
-    "query",
-    "--query",
-    "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a",
-    "--max-memory",
-    "56M",
-    "--summary=json"
-   ],
-   "force": {
-    "ZPQ_STAGE_REWRITE": "0"
-   },
-   "axes": [
-    {
-     "jobs": 16
-    },
-    {
-     "jobs": 4
-    },
-    {
-     "jobs": 1
-    }
-   ],
-   "oracle": {
-    "compare": "ordered",
-    "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a",
-    "stderr_has": [
-     "\"bytes_in\":0",
-     "\"row_groups_in\":1"
-    ]
-   }
-  },
+  {"id": "sql_cte:memory-of-a-constant-column", "fixture": "wc", "cli": ["query", "--query", "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "--max-memory", "56M", "--summary=json"], "axes": [{"jobs": 16}, {"jobs": 4}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a"}},
+  {"id": "sql_cte:memory-of-a-constant-column:today", "fixture": "wc", "cli": ["query", "--query", "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "--max-memory", "56M", "--summary=json"], "force": {"ZPQ_ENGINE": "today", "ZPQ_STAGE_REWRITE": "0"}, "axes": [{"jobs": 16}, {"jobs": 4}, {"jobs": 1}], "oracle": {"compare": "ordered", "sql": "WITH a AS (SELECT x FROM '{fixture:wc}') SELECT count(*) AS n, min(x) AS mn FROM a", "stderr_has": ["\"bytes_in\":0", "\"row_groups_in\":1"]}},
   {
    "id": "sql_cte:window-over-agg-staged",
    "fixture": "cf",

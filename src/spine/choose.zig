@@ -40,6 +40,9 @@ const least_ahead_bytes = 1 << 20;
 const most_again = 16;
 /// Up to how many wanted rows a sort may ask for the best row groups first.
 const most_held = 4096;
+/// Sets for the values of each group are quick as long as the groups themselves stay in a worker's own cache. That is
+/// so with up to about so many different keys in each row group. All together have a few times as many.
+const most_with_sets = 4096;
 
 pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Programs, settings: Settings) !c.Plan {
     var p: Planner = .{
@@ -1401,13 +1404,14 @@ const Planner = struct {
         } else below;
     }
 
-    /// Groups that are made of the different values of each, made in one go from what those are made of. It is slower,
-    /// but a value that a DISTINCT keeps takes less than half the room of a group. So the attempts that have to do with
-    /// the least memory work them out like this. The answer is the same, and in the same order: a group begins where
-    /// the first of its values does. Null if they aren't made of such, or if their calls wouldn't come to the same.
+    /// Groups that are made of the different values of each, made in one go from what those are made of. A value that a
+    /// DISTINCT keeps takes less than half the room of a group. So the attempts that have to do with the least memory
+    /// work them out like this, and so do the others where it is likely to be quicker. The answer is the same, and in
+    /// the same order: a group begins where the first of its values does. Null if they aren't made of such, or if their
+    /// calls wouldn't come to the same.
     fn atOnce(p: *const Planner, id: c.RelationId) !?struct { c.RelationId, c.Grouping } {
-        if (!p.fixed) return null;
         const below = p.valuesBelow(id) orelse return null;
+        if (!p.fixed and !p.setsPay(below)) return null;
         const grouping = p.relationAt(id).does.group;
         const all = p.relationAt(below).does.group.keys;
         const n = grouping.keys.len;
@@ -1427,6 +1431,46 @@ const Planner = struct {
             call.distinct = true;
         }
         return .{ below, .{ .keys = all[0..n], .calls = calls } };
+    }
+
+    /// Whether it is likely to be quicker to keep the different values of each group in sets than to make groups of them
+    /// first. The rows aren't sorted by share for a set, so each one looks somewhere else among all values. That is less
+    /// work only if there are few groups, and if most rows have a value that was there shortly before. The footers say
+    /// neither, but how much room a column takes tells enough to choose between two ways to the same answer.
+    fn setsPay(p: *const Planner, below: c.RelationId) bool {
+        const relation = p.relationAt(below);
+        const keys = relation.does.group.keys;
+        var groups: u64 = 1;
+        for (keys[0 .. keys.len - 1]) |key| {
+            const facts, const column = p.storedAs(relation.inputs[0], key) orelse return false;
+            if (column >= facts.dictionaries.len) return false;
+            const bytes = facts.dictionaries[column] orelse return false;
+            // Hardly any value takes less than four bytes in a dictionary.
+            groups *|= @max(1, bytes / 4 / @max(1, facts.segments orelse return false));
+        }
+        if (groups > most_with_sets) return false;
+        const value = keys[keys.len - 1];
+        const facts, const column = p.storedAs(relation.inputs[0], value) orelse return false;
+        if (column >= facts.unpacked.len) return false;
+        const each: u64 = switch (p.programs.of(value).field.meaning) {
+            .int => |int| if (int.bits <= 32) 4 else int.bits / 8,
+            .float => |float| if (float == .f64) 8 else 4,
+            .decimal => |decimal| if (decimal.precision <= 9) 4 else if (decimal.precision <= 18) 8 else 16,
+            .time => |clock| if (clock.unit == .millis) 4 else 8,
+            .timestamp => 8,
+            .date => 4,
+            // A set would keep each text on its own. Groups have each of a dictionary's once.
+            else => return false,
+        };
+        return (facts.unpacked[column] orelse return false) <= (facts.rows orelse return false) *| each / 2;
+    }
+
+    /// What the footers say of the source's column that a key over relation `id` is, and which one that is.
+    fn storedAs(p: *const Planner, id: c.RelationId, key: c.ProgramId) ?struct { c.Facts, usize } {
+        const program = p.programs.of(key);
+        if (program.does != .column) return null;
+        const place = p.origin(id, program.does.column) orelse return null;
+        return .{ p.sourceOf(place.relation).facts orelse return null, place.column.index() };
     }
 
     /// The first rows by a source's column are wanted. Let the read begin where the footers promise the best values, so

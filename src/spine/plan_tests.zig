@@ -40,6 +40,22 @@ const tables = [_]c.Source{
     .{ .name = "sizes", .schema = dim, .versions = &.{"1"}, .replayable = true, .facts = .{
         .unpacked = sized(1, 1, 9 << 20).unpacked,
     } },
+    // A million rows. The footers say how much room each column takes, and how much of that its dictionaries.
+    .{ .name = "visits", .versions = &.{"1"}, .replayable = true, .schema = &.{
+        .{ .name = "region", .meaning = .int32 },
+        .{ .name = "device", .meaning = .text },
+        .{ .name = "place", .meaning = .int32 },
+        .{ .name = "person", .meaning = .int64 },
+        .{ .name = "visit", .meaning = .int64 },
+        .{ .name = "address", .meaning = .int32 },
+        .{ .name = "page", .meaning = .text },
+        .{ .name = "plain", .meaning = .int32 },
+    }, .facts = .{
+        .rows = 1_000_000,
+        .segments = 10,
+        .unpacked = &.{ 900_000, 200_000, 2_500_000, 3_100_000, 8_600_000, 2_000_001, 3_000_000, 4_000_000 },
+        .dictionaries = &.{ 60_000, 4000, 1_200_000, 1_500_000, 2_400_000, 800_000, 1_000_000, null },
+    } },
     .{ .name = "odd", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "id", .meaning = .{ .int = .{} } },
         .{ .name = "price", .meaning = .text },
@@ -2539,6 +2555,35 @@ test "plan: with little memory the different values of each group are kept in se
             try t.expectEqual(sets and total.keep != .max_int, total.distinct != null);
         }
         if (sets) try t.expectEqual(keys, last.keys.len);
+    }
+}
+
+test "plan: the different values of each group are kept in sets first where the footers promise that to be quick" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, bool }{
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", true },
+        .{ "SELECT device, count(DISTINCT person) AS n FROM visits WHERE device <> '' GROUP BY device", true },
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region ORDER BY n DESC LIMIT 5", true },
+        .{ "SELECT device, avg(DISTINCT region) AS n, max(region) AS m FROM visits GROUP BY device", true },
+        // Few of each key, but perhaps many of both.
+        .{ "SELECT device, region, count(DISTINCT person) AS n FROM visits GROUP BY device, region", false },
+        // Many groups, and nobody knows how many.
+        .{ "SELECT place, count(DISTINCT person) AS n FROM visits GROUP BY place", false },
+        .{ "SELECT plain, count(DISTINCT person) AS n FROM visits GROUP BY plain", false },
+        .{ "SELECT region + 1 AS r, count(DISTINCT person) AS n FROM visits GROUP BY r", false },
+        // Nearly every value is a new one, or as far as anybody knows.
+        .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", false },
+        .{ "SELECT region, count(DISTINCT address) AS n FROM visits GROUP BY region", false },
+        .{ "SELECT region, count(DISTINCT person + 1) AS n FROM visits GROUP BY region", false },
+        .{ "SELECT region, count(DISTINCT page) AS n FROM visits GROUP BY region", false },
+    }) |case| {
+        const sql, const sets = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        const first = try firstGrouping(arena.allocator(), sql, .usual);
+        try t.expectEqual(sets, first.totals.len > 0 and first.totals[0].distinct != null);
+        const last = try firstGrouping(arena.allocator(), sql, .last);
+        try t.expect(last.totals[0].distinct != null);
     }
 }
 

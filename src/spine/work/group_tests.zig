@@ -5,6 +5,7 @@ const c = @import("../contract.zig");
 const candidates = @import("candidates.zig");
 const Codes = @import("group_coded.zig").Codes;
 const group = @import("group.zig");
+const Layout = @import("groups.zig").Layout;
 const Part = @import("groups.zig").Part;
 const rows = @import("rows.zig");
 const shapes = @import("../shapes.zig");
@@ -613,6 +614,36 @@ test "a grid grows with the rows that come, past what one tile is worth, and wha
         try pairs(side, 8 * workers * (2 * n * @sizeOf(u32)), 16 << 10, id, workers);
         try t.expect(shapes.rowsBy(.group_begins_lists) > 0);
     };
+}
+
+test "what a place of the grid has counted goes to its group before the word for it is full" {
+    const a = t.allocator;
+    const both: c.Schema = &.{ by_name[0], by_name[0] };
+    const layout: Layout = try .init(a, both, &.{.{ .keep = .count }}, &.{}, true);
+    defer layout.deinit(a);
+    var own: Part = .init(a, &layout);
+    defer own.deinit();
+    var codes: Codes = try .init(a, both, 1, std.math.maxInt(usize));
+    defer codes.deinit();
+    codes.only_counts = true;
+    const values: c.Plain = .{ .bytes = &.{ "a", "b" } };
+    const keys = [_]c.Column{
+        .{ .data = .{ .dictionary = .{ .values = values, .codes = &.{ 0, 1, 1 }, .id = 0 } } },
+        .{ .data = .{ .dictionary = .{ .values = values, .codes = &.{ 0, 0, 1 }, .id = 0 } } },
+    };
+    const input: c.Tile = .{ .columns = &keys, .len = 3 };
+    try t.expect(try codes.start(&own, &keys, input));
+    var groups: [3]u32 = undefined;
+    try t.expect(try codes.findAll(&own, &keys, input, .of(&.{ 0, 1, 2 }), &groups));
+    // As after so many rows with each of these keys.
+    const many = std.math.maxInt(u32) - 1;
+    for (codes.grid, codes.grid_counts) |known, *n| n.* = if (known > 0) many else 0;
+    codes.counted = many;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    for (0..3) |_| try t.expect(try codes.countKnown(arena.allocator(), &own, &keys, input) == null);
+    codes.settle(&own);
+    for (groups) |one| try t.expectEqual(many + 3, own.total(.count, 0, one).n);
 }
 
 test "a key that has new values in each dictionary doesn't make a grid for every block of rows" {

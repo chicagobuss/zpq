@@ -82,9 +82,9 @@ pub const Codes = struct {
         side: usize = 0,
     };
 
-    /// All workers' places take no more than an eighth of the memory.
+    /// All workers' places take no more than an eighth of the memory, and each has a number of 32 bits.
     pub fn init(a: Allocator, keys: c.Schema, workers: usize, memory: usize) !Codes {
-        var codes: Codes = .{ .a = a, .most = memory / 8 / workers / @sizeOf(u32) };
+        var codes: Codes = .{ .a = a, .most = @min(std.math.maxInt(u32), memory / 8 / workers / @sizeOf(u32)) };
         if (keys.len < 2) return codes;
         codes.numbers = try a.alloc(Number, keys.len);
         errdefer a.free(codes.numbers);
@@ -190,12 +190,13 @@ pub const Codes = struct {
         // What is only counted can't have begun before the rows that its group is known by.
         std.debug.assert(input.positions.len == 0);
         if (if (keys.len == 1) !codes.known[0].again else codes.grid.len == 0) return input;
-        // One place can't have been counted more often than this.
-        codes.counted +|= input.len;
-        if (codes.counted > std.math.maxInt(u32)) {
+        // One place can't have been counted more often than all rows were. No word holds more than that everywhere, so
+        // this asks before it adds.
+        if (input.len > std.math.maxInt(u32) - codes.counted) {
             codes.settle(own);
-            codes.counted = input.len;
+            codes.counted = 0;
         }
+        codes.counted += input.len;
         const others = try a.alloc(u64, (input.len + 63) / 64);
         @memset(others, 0);
         var any = false;

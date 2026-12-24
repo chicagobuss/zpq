@@ -237,8 +237,8 @@ fn startFrom(
     if (plan.loop == .coded) for (s.workers) |*w| {
         w.codes = try .init(a, step.schema[0..plan.keys.len], workers, lease.bytes);
         if (plan.size) |size| w.codes.?.coming = .{
-            .rows = @intCast(size.rows / workers),
-            .alike = @intCast(size.rows / @max(1, size.segments)),
+            .rows = std.math.lossyCast(usize, size.rows / workers),
+            .alike = std.math.lossyCast(usize, size.rows / @max(1, size.segments)),
         };
         w.codes.?.only_counts = for (plan.totals) |total| {
             if (total.keep != .count or total.arg != null or total.filter != null) break false;
@@ -507,10 +507,10 @@ const Group = struct {
             if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
             if (!by_code or !w.codes.?.only_counts) return w.addOwn(by_code, keys, by, brought, input, 0);
             const left = try w.codes.?.countKnown(w.scratch.allocator(), &w.own, keys, input) orelse {
-                w.folded += @intCast(all);
+                w.folded +|= @intCast(all);
                 return .{};
             };
-            w.folded += @intCast(all - countBits(left.keep, &.{}, left.len));
+            w.folded +|= @intCast(all - countBits(left.keep, &.{}, left.len));
             return w.addOwn(by_code, keys, by, brought, left, 0);
         }
 
@@ -539,7 +539,7 @@ const Group = struct {
                 try w.find(by_code, keys, by, input, lanes, groups);
                 try s.foldBlock(&w.own, groups, lanes, brought);
                 try w.note(groups, null, lanes, brought);
-                w.folded += lanes.each.len;
+                w.folded +|= lanes.each.len;
                 const by_codes = if (w.codes) |*codes| codes.pays(by_code, w.own.len()) else false;
                 const most = if (by_codes)
                     s.lease.bytes / 8 / s.workers.len

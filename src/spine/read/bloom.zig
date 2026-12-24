@@ -55,7 +55,7 @@ pub const Pages = struct {
             const len = membership.dictionaryLen(cm) orelse continue;
             if (len > p.largest) continue;
             const all = std.math.cast(usize, cm.total_compressed_size) orelse continue;
-            n += if (len > 0) @intCast(len) else @min(p.largest, all);
+            n +|= if (len > 0) @intCast(len) else @min(p.largest, all);
         }
         return n;
     }
@@ -178,7 +178,7 @@ pub fn ask(
                         else => continue,
                     };
                     const takes = if (pages) |p| p.takes(&rg) else 0;
-                    held += takes;
+                    held +|= takes;
                     const has = if (pages != null) takes > 0 else for (rg.columns.items) |chunk| {
                         if (chunk.meta_data) |cm| if (cm.bloom_filter_offset != null) break true;
                     } else false;

@@ -58,7 +58,7 @@ pub fn start(
     errdefer a.destroy(store);
     const all = try a.alloc(Store.Worker, workers);
     for (all) |*w| w.* = .{ .store = store, .scratch = .of(a, lease.bytes, workers) };
-    store.* = .{ .a = a, .file = file, .workers = all, .timed = timed, .encode_into = encode_ns, .profiler = profiler };
+    store.* = .{ .a = a, .file = file, .workers = all, .room = lease.bytes / 2, .timed = timed, .encode_into = encode_ns, .profiler = profiler };
     return .{ .step = stage.running(Store, store), .nextFrame = Store.nextFrame, .wait = Store.wait, .wake = Store.wake };
 }
 
@@ -109,6 +109,8 @@ const Group = struct {
     /// A row group that is copied as it is in its source, in `copy`.
     whole: ?C.Frame = null,
     copy: ?Scratch = null,
+    /// How many bytes of pages that is.
+    waits: usize = 0,
     /// Or one that is copied with another codec.
     recoded: ?*copied.Recoded = null,
 
@@ -172,6 +174,10 @@ const Store = struct {
     a: Allocator,
     file: typed.File,
     workers: []Worker,
+    /// So many bytes of row groups that are copied as they are may wait here for their turn, and so many do. What is
+    /// written before them is in the machine's memory too until the disk has it, but in nobody's budget.
+    room: usize,
+    waiting: usize = 0,
     timed: bool = false,
     /// Where the summed encode time goes when the keeper is sealed. Null if clocks are off.
     encode_into: ?*u64 = null,
@@ -400,6 +406,7 @@ const Store = struct {
                 defer s.unlock();
                 if (w.hands == .group) {
                     out = s.groups.items[s.front];
+                    s.waiting -= out.?.waits;
                     s.front += 1;
                     // A copied group has no columns, so perhaps nobody has looked at it since.
                     s.next = @max(s.next, s.front);
@@ -537,8 +544,15 @@ const Store = struct {
 
     fn wholeOf(s: *Store, input: C.Frame) !*Group {
         const group = try s.a.create(Group);
-        group.* = .{ .copy = .init(s.a, 0) };
+        group.* = .{ .copy = .init(s.a, 0), .waits = copied.pagesOf(input) };
         errdefer group.deinit(s.a);
+        {
+            s.lock.lockUncancelable(futex_io);
+            defer s.unlock();
+            // One worker alone writes them one after the other without a copy.
+            if (group.waits > s.room -| s.waiting) return error.OutOfMemory;
+            s.waiting += group.waits;
+        }
         group.whole = try input.retain(input, group.copy.?.allocator());
         return group;
     }
@@ -665,3 +679,27 @@ const Store = struct {
         a.destroy(s);
     }
 };
+
+test "keeper: no more row groups wait as copies than half of the memory has room for" {
+    const t = std.testing;
+    const same = struct {
+        fn retain(f: C.Frame, _: Allocator) anyerror!C.Frame {
+            return f;
+        }
+    };
+    var store: Store = .{ .a = t.allocator, .file = undefined, .workers = &.{}, .room = 100 };
+    defer store.groups.deinit(t.allocator);
+    var w: Store.Worker = .{ .store = &store, .scratch = .init(t.allocator, 0) };
+    const f: C.Frame = .{ .rows = 1, .format = "", .bytes = &(@as([60]u8, @splat(0))), .retain = same.retain };
+    try store.groups.append(t.allocator, try store.wholeOf(f));
+    try t.expectError(error.OutOfMemory, store.wholeOf(f));
+    // The first one is written, so there is room again.
+    store.handing = true;
+    w.hands = .group;
+    w.handedOut();
+    try store.groups.append(t.allocator, try store.wholeOf(f));
+    store.handing = true;
+    w.hands = .group;
+    w.handedOut();
+    try t.expectEqual(0, store.waiting);
+}

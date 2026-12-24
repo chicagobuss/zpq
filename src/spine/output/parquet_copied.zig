@@ -1271,6 +1271,15 @@ pub fn validateChunkPages(bytes: []const u8) !void {
     }
 }
 
+/// How many bytes of pages a raw frame has.
+pub fn pagesOf(f: C.Frame) usize {
+    if (f.bytes.len > 0) return f.bytes.len; // all columns, in one piece
+    const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return 0));
+    var n: usize = 0;
+    for (raw.chunks) |chunk| n += chunk.bytes.len;
+    return n;
+}
+
 /// Reject raw frames whose physical+logical+repetition schema disagrees with the fixed output layout.
 /// Supports both whole-file schemas (`g.chunks.len == 0`) and projected chunk lists (`g.chunks.len > 0`).
 pub fn checkFrameSchema(

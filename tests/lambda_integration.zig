@@ -1290,21 +1290,9 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
     defer killChild(&child);
 
     const plain = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true";
-    // The new engine doesn't record its requests yet, and says nothing about them. It does say how it connected.
-    {
-        const resp = try invoke(&server, a, plain ++ "}");
-        defer a.free(resp);
-        const parsed = try std.json.parseFromSlice(std.json.Value, a, resp, .{});
-        defer parsed.deinit();
-        const prof = parsed.value.object.get("profile").?.object;
-        try std.testing.expect(prof.get("phases").?.object.get("decode") != null);
-        try std.testing.expect(prof.get("io") == null);
-        try std.testing.expect(prof.get("meta").?.object.get("s3_preconnect_ns").? == .integer);
-    }
-    // With `row_groups` it is part of a fan-out, which has another engine.
-    const body = plain ++ ",\"row_groups\":[null,null]}";
+    // With `row_groups` a request is part of a fan-out, which has another engine. Both say the same about S3.
     // Cold, then warm: the second revalidates its cached footers.
-    for (0..2) |_| {
+    for ([_][]const u8{ plain ++ "}", plain ++ ",\"row_groups\":[null,null]}" }) |body| for (0..2) |_| {
         const resp = try invoke(&server, a, body);
         defer a.free(resp);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, resp, .{});
@@ -1320,8 +1308,9 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
         try std.testing.expect(io.get("merged").?.integer >= 2);
         try std.testing.expect(io.get("ranges").?.integer >= io.get("merged").?.integer);
         try std.testing.expect(prof.object.get("phases").?.object.get("io") != null);
+        try std.testing.expect(prof.object.get("meta").?.object.get("s3_preconnect_ns").? == .integer);
         try std.testing.expect(resp.len < 64 * 1024);
-    }
+    };
 }
 
 test "lambda profile honors the request memory budget without changing the answer" {

@@ -1693,7 +1693,14 @@ test "parquet output: a file is the same however its rows come and however much 
         .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 30, .scale = 2 } }, .nullable = true },
     };
     const Way = struct {
-        const Form = enum { plain, codes };
+        const Form = enum {
+            plain,
+            codes,
+            /// Each tile has its texts in another order, in the memory of the one before.
+            turning,
+            /// Some tiles in codes and some not, and the first one is.
+            mixed,
+        };
 
         /// Every other row, of `rows` in each tile.
         fn file(a: Allocator, cuts: Cuts, lease: usize, rows: usize, form: Form) !struct { bytes: []const u8, peak: usize } {
@@ -1708,8 +1715,11 @@ test "parquet output: a file is the same however its rows come and however much 
             try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = lease });
 
             var from: usize = 0;
+            var turned: [words_.len]C.Text = undefined;
             while (from < count) : (from += rows) {
                 const len = @min(rows, count - from);
+                const turn = if (form == .turning) from / rows % words_.len else 0;
+                for (&turned, 0..) |*to, i| to.* = words_[(i + turn) % words_.len];
                 const words = (len + 63) / 64;
                 const keep = try a.alloc(u64, words);
                 @memset(keep, 0);
@@ -1728,14 +1738,15 @@ test "parquet output: a file is the same however its rows come and however much 
                     // What is left out may be anything.
                     n[lane] = if (row % 2 == 0) @intCast(row * 7919) else std.math.maxInt(i64);
                     text[lane] = words_[row % words_.len];
-                    codes[lane] = if (row % 2 == 0 and row % 5 != 0) @intCast(row % words_.len) else 999;
+                    codes[lane] = if (row % 2 == 0 and row % 5 != 0) @intCast((row + words_.len - turn) % words_.len) else 999;
                     flags[lane] = row % 3 == 0;
                     wide[lane] = @as(i128, @intCast(row)) << 60;
                 }
-                const texts: C.Column = .{ .valid = valid, .data = switch (form) {
-                    .plain => .{ .bytes = text },
-                    .codes => .{ .dictionary = .{ .values = .{ .bytes = &words_ }, .codes = codes } },
-                } };
+                const by_row = form == .plain or (form == .mixed and from / rows % 3 == 2);
+                const texts: C.Column = .{ .valid = valid, .data = if (by_row)
+                    .{ .bytes = text }
+                else
+                    .{ .dictionary = .{ .values = .{ .bytes = &turned }, .codes = codes, .id = 7 } } };
                 try s.write(s.ctx, .{ .tile = .{ .len = len, .keep = keep, .columns = &.{
                     .{ .data = .{ .int = n } },
                     texts,
@@ -1796,7 +1807,7 @@ test "parquet output: a file is the same however its rows come and however much 
             }
         }
         try t.expectEqualSlices(i16, &@as([4]i16, @splat(schema.COLUMN_ORDER_TYPE_DEFINED)), meta.column_orders.?.items);
-        for (if (small) &[_]usize{4096} else &[_]usize{ 1, 3, 64, 704, 4096, count }) |rows| for ([_]Way.Form{ .plain, .codes }) |form| {
+        for (if (small) &[_]usize{4096} else &[_]usize{ 1, 3, 64, 704, 4096, count }) |rows| for (std.enums.values(Way.Form)) |form| {
             const again = try Way.file(a, cuts, 1 << 30, rows, form);
             try t.expectEqualSlices(u8, first.bytes, again.bytes);
         };

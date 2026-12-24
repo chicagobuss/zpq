@@ -174,6 +174,8 @@ const Column = struct {
     width: ?u64,
     most: u32,
     values: Lists,
+    /// Text that comes in codes is in here, and not in `values`.
+    coded: ?Coded = null,
     /// The definition level of each row, or nothing as long as each has the highest.
     levels: std.ArrayList(u32) = .empty,
 
@@ -209,6 +211,8 @@ const Column = struct {
         switch (c.values) {
             inline else => |*list| list.clearAndFree(a),
         }
+        if (c.coded) |*coded| coded.deinit(a);
+        c.coded = null;
         c.levels.clearAndFree(a);
     }
 
@@ -227,10 +231,44 @@ const Column = struct {
             return n * width;
         }
         var sum: u64 = 0;
-        for (c.values.string.items[from..to], from..) |text, row| {
+        if (c.coded) |*coded| {
+            for (coded.codes.items[from..to], from..) |code, row| {
+                if (c.present(row)) sum += 8 * (4 + @as(u64, coded.entries.items[code].len));
+            }
+        } else for (c.values.string.items[from..to], from..) |text, row| {
             if (c.present(row)) sum += 8 * (4 + @as(u64, text.len));
         }
         return sum;
+    }
+
+    /// The text of these rows, where one without a value has none.
+    fn texts(c: *const Column, from: usize, out: [][]const u8) void {
+        const coded = if (c.coded) |*coded| coded else return @memcpy(out, c.values.string.items[from..][0..out.len]);
+        for (out, coded.codes.items[from..][0..out.len], from..) |*to, code, row| {
+            to.* = if (c.present(row)) coded.entries.items[code] else "";
+        }
+    }
+};
+
+/// The text of a column, each different one once, and which of them each row has. So nobody has to hash the text of
+/// every row, neither here nor in the encoder.
+const Coded = struct {
+    codes: std.ArrayList(u32) = .empty,
+    entries: std.ArrayList([]const u8) = .empty,
+    places: std.StringHashMapUnmanaged(u32) = .empty,
+    /// Which entry each code of the last dictionary was. For a later tile that is a guess, since it may have another
+    /// dictionary, whatever lies where this one did.
+    found: []Found = &.{},
+
+    const Found = struct { tile: u32 = 0, place: u32 = 0 };
+    /// Stands for a row without a value.
+    const absent = std.math.maxInt(u32);
+
+    fn deinit(coded: *Coded, a: Allocator) void {
+        coded.codes.deinit(a);
+        coded.entries.deinit(a);
+        coded.places.deinit(a);
+        a.free(coded.found);
     }
 };
 
@@ -249,6 +287,8 @@ pub const Rows = struct {
     bits: u64 = 0,
     /// The same for the rows before some of them, so that nobody has to go through all to find out where a group ends.
     marks: std.ArrayList(Mark) = .empty,
+    /// How many tiles have come.
+    tiles: u32 = 0,
 
     const Mark = struct { rows: usize, bits: u64 };
     /// So many bytes of text that come at once are long.
@@ -281,6 +321,7 @@ pub const Rows = struct {
     /// is where the rest begins.
     pub fn fill(r: *Rows, tile: C.Tile, from: *usize) !Filled {
         var buffer: [work.block]u32 = undefined;
+        r.tiles += 1;
         while (true) {
             std.debug.assert(!r.full());
             var next = from.*;
@@ -342,6 +383,7 @@ pub const Rows = struct {
             switch (column.values) {
                 inline else => |*list| list.items.len = @min(list.items.len, len),
             }
+            if (column.coded) |*coded| coded.codes.items.len = @min(coded.codes.items.len, len);
             column.levels.items.len = @min(column.levels.items.len, len);
         }
         while (r.marks.items.len > 0 and r.marks.items[r.marks.items.len - 1].rows > len) _ = r.marks.pop();
@@ -365,6 +407,7 @@ pub const Rows = struct {
 
     /// Take in these rows as well, with their text.
     pub fn add(r: *Rows, other: *const Rows, from: usize, to: usize) !void {
+        r.tiles += 1;
         for (r.columns, other.columns) |*column, *its| {
             if (its.levels.items.len > 0)
                 try r.takeLevels(column, its.levels.items[from..to])
@@ -373,7 +416,20 @@ pub const Rows = struct {
                 column.levels.appendNTimesAssumeCapacity(column.most, to - from);
             }
             switch (column.values) {
-                .string => |*list| try r.takeText(list, its.values.string.items[from..to]),
+                .string => |*list| if (its.coded) |*theirs| {
+                    if (try r.takeCodes(column, theirs.entries.items, theirs.codes.items[from..to])) continue;
+                    var buffer: [work.block][]const u8 = undefined;
+                    var at = from;
+                    while (at < to) {
+                        const some = buffer[0..@min(buffer.len, to - at)];
+                        its.texts(at, some);
+                        try r.takeText(list, some);
+                        at += some.len;
+                    }
+                } else {
+                    try r.byRow(column);
+                    try r.takeText(list, its.values.string.items[from..to]);
+                },
                 inline else => |*list, tag| {
                     try r.room(list, to - from);
                     list.appendSliceAssumeCapacity(@field(its.values, @tagName(tag)).items[from..to]);
@@ -396,17 +452,86 @@ pub const Rows = struct {
         try r.room(list, values.len);
         var bytes: usize = 0;
         for (values) |value| bytes += value.len;
-        const own = if (bytes < long) try r.text.allocator().alloc(u8, bytes) else own: {
-            try r.longer.ensureUnusedCapacity(r.allocator, 1);
-            r.longer.appendAssumeCapacity(try r.allocator.alloc(u8, bytes));
-            break :own r.longer.items[r.longer.items.len - 1];
-        };
+        const own = try r.bytesFor(bytes);
         var at: usize = 0;
         for (values) |value| {
             @memcpy(own[at..][0..value.len], value);
             list.appendAssumeCapacity(own[at..][0..value.len]);
             at += value.len;
         }
+    }
+
+    fn bytesFor(r: *Rows, n: usize) ![]u8 {
+        if (n < long) return r.text.allocator().alloc(u8, n);
+        try r.longer.ensureUnusedCapacity(r.allocator, 1);
+        r.longer.appendAssumeCapacity(try r.allocator.alloc(u8, n));
+        return r.longer.items[r.longer.items.len - 1];
+    }
+
+    fn keep(r: *Rows, text: []const u8) ![]const u8 {
+        const own = try r.bytesFor(text.len);
+        @memcpy(own, text);
+        return own;
+    }
+
+    /// Take in text by its codes in a dictionary, or say that it has to come by row. That is so once some of the column
+    /// has, and where a row group can't have so many different texts that the file gets a dictionary too.
+    fn takeCodes(r: *Rows, column: *Column, dictionary: []const []const u8, codes: []const u32) !bool {
+        if (r.len == 0 and column.coded == null) column.coded = .{};
+        const coded = if (column.coded) |*coded| coded else return false;
+        const a = r.allocator;
+        if (dictionary.len > r.cuts.rows) {
+            try r.byRow(column);
+            return false;
+        }
+        if (dictionary.len > coded.found.len) {
+            const more = try a.alloc(Coded.Found, dictionary.len);
+            @memcpy(more[0..coded.found.len], coded.found);
+            @memset(more[coded.found.len..], .{});
+            a.free(coded.found);
+            coded.found = more;
+        }
+        try r.room(&coded.codes, codes.len);
+        for (codes) |code| {
+            if (code == Coded.absent) {
+                if (coded.entries.items.len == 0) try coded.entries.append(a, "");
+                coded.codes.appendAssumeCapacity(0);
+                continue;
+            }
+            const found = &coded.found[code];
+            if (found.tile != r.tiles) {
+                const place = try r.placeOf(coded, dictionary[code], found.*);
+                found.* = .{ .tile = r.tiles, .place = place };
+            }
+            coded.codes.appendAssumeCapacity(found.place);
+        }
+        if (coded.entries.items.len > encoder.stringDictMaxEntries(r.cuts.rows)) try r.byRow(column);
+        return true;
+    }
+
+    fn placeOf(r: *Rows, coded: *Coded, text: []const u8, guess: Coded.Found) !u32 {
+        if (guess.tile > 0 and std.mem.eql(u8, coded.entries.items[guess.place], text)) return guess.place;
+        try coded.entries.ensureUnusedCapacity(r.allocator, 1);
+        const at = try coded.places.getOrPut(r.allocator, text);
+        if (at.found_existing) return at.value_ptr.*;
+        at.key_ptr.* = r.keep(text) catch |err| {
+            coded.places.removeByPtr(at.key_ptr);
+            return err;
+        };
+        at.value_ptr.* = @intCast(coded.entries.items.len);
+        coded.entries.appendAssumeCapacity(at.key_ptr.*);
+        return at.value_ptr.*;
+    }
+
+    /// From here on the column has its text by row.
+    fn byRow(r: *Rows, column: *Column) !void {
+        const coded = if (column.coded) |*coded| coded else return;
+        const list = &column.values.string;
+        const n = coded.codes.items.len;
+        try r.room(list, n);
+        column.texts(0, list.addManyAsSliceAssumeCapacity(n));
+        coded.deinit(r.allocator);
+        column.coded = null;
     }
 
     /// Where a row has no value, the encoder gets a zero.
@@ -460,6 +585,13 @@ pub const Rows = struct {
                 }
             },
             .text => {
+                if (from.data == .dictionary and from.data.dictionary.values == .bytes) {
+                    const its = from.data.dictionary;
+                    var codes: [work.block]u32 = undefined;
+                    const own = codes[0..lanes.each.len];
+                    for (own, lanes.each) |*code, lane| code.* = if (C.isSet(from.valid, lane)) its.codes[lane] else Coded.absent;
+                    if (try r.takeCodes(column, its.values.bytes, own)) return;
+                } else try r.byRow(column);
                 var buffer: [work.block]C.Text = undefined;
                 try r.takeText(&column.values.string, try valuesOf(.bytes, from, lanes, &buffer));
             },
@@ -525,9 +657,25 @@ pub fn encodable(a: Allocator, parts: []const Part, n: usize) !Encoded {
         }
         break :together all;
     };
+    if (try codesOf(a, parts, n, len)) |its| return .{ .string = .{
+        .values = &.{},
+        .codes = its.codes,
+        .dict = its.entries,
+        .def_levels = levels,
+        .max_def = first.most,
+        .has_nulls = below,
+    } };
     switch (first.values) {
         inline else => |list, tag| {
-            const values = if (parts.len == 1) list.items[parts[0].from..parts[0].to] else together: {
+            const values = if (tag == .string and parts.len > 1) together: {
+                const all = try a.alloc([]const u8, len);
+                var at: usize = 0;
+                for (parts) |part| {
+                    part.rows.columns[n].texts(part.from, all[at..][0 .. part.to - part.from]);
+                    at += part.to - part.from;
+                }
+                break :together all;
+            } else if (parts.len == 1) list.items[parts[0].from..parts[0].to] else together: {
                 const all = try a.alloc(std.meta.Elem(@TypeOf(list.items)), len);
                 var at: usize = 0;
                 for (parts) |part| {
@@ -545,6 +693,34 @@ pub fn encodable(a: Allocator, parts: []const Part, n: usize) !Encoded {
             });
         },
     }
+}
+
+/// Which text each row of column `n` has, if all these rows have it in codes.
+fn codesOf(a: Allocator, parts: []const Part, n: usize, len: usize) !?struct { codes: []const u32, entries: []const []const u8 } {
+    for (parts) |part| if (part.rows.columns[n].coded == null) return null;
+    if (parts.len == 1) {
+        const coded = &parts[0].rows.columns[n].coded.?;
+        return .{ .codes = coded.codes.items[parts[0].from..parts[0].to], .entries = coded.entries.items };
+    }
+    const codes = try a.alloc(u32, len);
+    var entries: std.ArrayList([]const u8) = .empty;
+    var places: std.StringHashMapUnmanaged(u32) = .empty;
+    var at: usize = 0;
+    for (parts) |part| {
+        const coded = &part.rows.columns[n].coded.?;
+        const found = try a.alloc(u32, coded.entries.items.len);
+        @memset(found, Coded.absent);
+        for (codes[at..][0 .. part.to - part.from], coded.codes.items[part.from..part.to]) |*code, own| {
+            if (found[own] == Coded.absent) {
+                const place = try places.getOrPutValue(a, coded.entries.items[own], @intCast(entries.items.len));
+                if (place.value_ptr.* == entries.items.len) try entries.append(a, place.key_ptr.*);
+                found[own] = place.value_ptr.*;
+            }
+            code.* = found[own];
+        }
+        at += part.to - part.from;
+    }
+    return .{ .codes = codes, .entries = entries.items };
 }
 
 fn valuesOf(comptime lane: C.Lane, from: C.Column, lanes: Lanes, buffer: *[work.block]work.Of(lane)) ![]const work.Of(lane) {
@@ -571,5 +747,72 @@ fn within(comptime Fits: type, comptime To: type, comptime err: anyerror) type {
         fn as(value: anytype) To {
             return @bitCast(@as(Fits, @intCast(value)));
         }
+    };
+}
+
+test "parquet rows: text in codes makes the same chunk as text by row, from one place and from several" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const elem: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .OPTIONAL, .name = "s", .num_children = null, .converted_type = .UTF8, .scale = null, .precision = null, .field_id = null };
+    const n = 4096;
+    // So many different texts: one, a few, just as many as a row group's dictionary may have, one more, and more than
+    // are left alone here.
+    for ([_]usize{ 1, 7, n / 4, n / 4 + 1, n / 2, 2 * n }) |different| for ([_]usize{ 1, 3 }) |sources| {
+        const file: File = .{
+            .out_schema = &.{.{ .name = "s", .meaning = .text, .nullable = true }},
+            .elements = &.{elem},
+            .leaves = &.{.{ .slot = 0, .element = 0, .path = &.{"s"}, .nullable = true }},
+            .options = .{ .cuts = .{ .rows = n } },
+        };
+        // Each source has a dictionary of its own, with every text once.
+        var chunks: [3][]const u8 = undefined;
+        // A third of the rows doesn't have quite as many.
+        const some_missing = sources == 3 and different == n / 4 + 1;
+        for (&chunks, 0..) |*chunk, way| {
+            var all: [3]Rows = undefined;
+            for (all[0..sources]) |*rows| rows.* = try .init(t.allocator, file);
+            defer for (all[0..sources]) |*rows| rows.deinit();
+            for (all[0..sources], 0..) |*rows, source| {
+                const texts = try a.alloc([]const u8, different);
+                for (texts, 0..) |*text, i| text.* = try std.fmt.allocPrint(a, "text {d}", .{(i + 11 * source) % different});
+                const lanes = n / sources;
+                const codes = try a.alloc(u32, lanes);
+                const by_row = try a.alloc([]const u8, lanes);
+                const valid = try a.alloc(u64, (lanes + 63) / 64);
+                @memset(valid, 0);
+                for (codes, by_row, 0..) |*code, *text, lane| {
+                    code.* = @intCast(lane * 7919 % different);
+                    text.* = texts[code.*];
+                    if (lane % 9 != 4) valid[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
+                }
+                var from: usize = 0;
+                try t.expectEqual(@as(Rows.Filled, if (sources == 1) .full else .all_in), try rows.fill(.{ .len = lanes, .columns = &.{.{
+                    .valid = valid,
+                    .data = if (way == 0) .{ .bytes = by_row } else .{ .dictionary = .{ .values = .{ .bytes = texts }, .codes = codes } },
+                }} }, &from));
+                if (!some_missing) try t.expectEqual(way > 0 and different <= n / 4, rows.columns[0].coded != null);
+            }
+            // Side by side, or all taken in by one more, with an odd row left out at each end.
+            var together: Rows = try .init(t.allocator, file);
+            defer together.deinit();
+            var parts: [3]Part = undefined;
+            for (all[0..sources], parts[0..sources]) |*rows, *part| {
+                part.* = .{ .rows = rows, .from = 1, .to = rows.len - 1 };
+                if (way == 2) try together.add(rows, 1, rows.len - 1);
+            }
+            const from: []const Part = if (way == 2) &.{.{ .rows = &together, .from = 0, .to = together.len }} else parts[0..sources];
+            const values = try encodable(a, from, 0);
+            if (!some_missing) try t.expectEqual(way > 0 and different <= n / 4, values.string.codes != null);
+            var bits: u64 = 0;
+            for (from) |part| bits += part.rows.before(part.to) - part.rows.before(part.from);
+            const made = try file.encode(a, a, 0, values);
+            const bytes = if (made.segments.len == 0) made.bytes else try std.mem.concat(a, u8, made.segments);
+            try t.expectEqual(made.byteLen(), bytes.len);
+            chunk.* = try std.fmt.allocPrint(a, "{d} {any} {s}", .{ bits, made.meta.encodings, bytes });
+        }
+        try t.expectEqualStrings(chunks[0], chunks[1]);
+        try t.expectEqualStrings(chunks[0], chunks[2]);
     };
 }

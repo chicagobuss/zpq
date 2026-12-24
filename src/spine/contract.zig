@@ -1505,6 +1505,9 @@ pub const Evaluator = struct {
     evaluate: *const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!Column,
     /// Which row of a tile fails first, and how. For whoever evaluates several programs over one tile.
     first_failure: ?*const fn (*const anyopaque, ProgramId, Tile, Lease) anyerror!?Failure = null,
+    /// A slot of the tile if the result for a row, and whether it fails, depend on nothing but that slot's value, NULL
+    /// among them, as long as this evaluator is bound. Null for a program that only passes a column on, and if in doubt.
+    only_slot: ?*const fn (*const anyopaque, ProgramId) ?usize = null,
     /// Bind an attempt-local evaluator once per attempt before the first phase.
     /// Borrows the live `scalars` slice (starts empty on every attempt/retry):
     /// `null` means unsealed (or released), `.null_` means SQL NULL. Only the
@@ -1525,6 +1528,11 @@ pub const Evaluator = struct {
     pub fn firstFailure(e: Evaluator, program: ProgramId, tile: Tile, scratch: Lease) !?Failure {
         const f = e.first_failure orelse return null;
         return f(e.ctx, program, tile, scratch);
+    }
+
+    pub fn onlySlot(e: Evaluator, program: ProgramId) ?usize {
+        const f = e.only_slot orelse return null;
+        return f(e.ctx, program);
     }
 };
 

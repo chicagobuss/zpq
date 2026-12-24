@@ -17,6 +17,7 @@ const schema = @import("../../core/schema.zig");
 const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
 const counts = @import("counts.zig");
 const by_entry = @import("by_entry.zig");
+const per_entry = @import("../per_entry.zig");
 const passing = @import("../passing.zig").passing;
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
@@ -318,7 +319,7 @@ pub const Tiles = struct {
                         word.* &= valid;
                     };
                     const own = cols[i].data.dictionary;
-                    cols[i].data = try by_entry.valuesOf(a, own.values, own.codes[0..n], some);
+                    cols[i].data = try per_entry.valuesOf(a, own.values, own.codes[0..n], some);
                 }
             } else if (known != null and from + n < g.segment.rows and
                 covers(&g.rg.columns.items[plan.columns[i].column.id.index()].meta_data.?) and

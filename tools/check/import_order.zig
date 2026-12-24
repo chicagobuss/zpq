@@ -14,7 +14,7 @@ const contract = "spine/contract.zig";
 const shapes = "spine/shapes.zig";
 /// Which rows a condition lets through: a reader asks it of its filter, and the rows step of any other.
 const passing = "spine/passing.zig";
-/// What is remembered of each entry of a dictionary: by a reader for its filter, and by steps for keys.
+/// What is remembered of each entry of a dictionary: by a reader for its filter, and by steps for expressions.
 const per_entry = "spine/per_entry.zig";
 const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
@@ -80,7 +80,7 @@ const rules = [_]Rule{
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
         &.{ "spine/work.zig", "spine/work/" },
-        &.{ contract, shapes, passing, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/scratch.zig" },
+        &.{ contract, shapes, passing, per_entry, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/scratch.zig" },
     },
     // The one place that writes to a file here. How row groups are laid out it takes from the Parquet writer.
     .{

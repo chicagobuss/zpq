@@ -121,7 +121,7 @@ pub const Programs = struct {
     list: std.ArrayList(Program) = .empty,
 
     pub fn evaluator(p: *const Programs) c.Evaluator {
-        return .{ .ctx = p, .evaluate = evaluate, .first_failure = failureOf, .bind = bindScalars };
+        return .{ .ctx = p, .evaluate = evaluate, .first_failure = failureOf, .only_slot = onlySlotOf, .bind = bindScalars };
     }
 
     pub const Failure = eval_tile.Failure;
@@ -457,6 +457,15 @@ pub const Programs = struct {
             .read_meanings = try p.arena.dupe(c.Meaning, &.{fields[slot].meaning}),
             .wants = &.{.value},
         });
+    }
+
+    /// See `Evaluator.only_slot`. The value of a scalar subquery is the same for all rows.
+    pub fn onlySlot(p: *const Programs, id: c.ProgramId) ?usize {
+        const program = p.of(id);
+        return switch (program.does) {
+            .column, .scalar => null,
+            .value, .coerce, .condition => if (program.reads.len == 1) program.reads[0] else null,
+        };
     }
 
     /// Null unless it is a column of whole numbers, as it is or with a constant added or taken away.
@@ -1493,7 +1502,7 @@ fn bindScalars(e: c.Evaluator, arena: std.mem.Allocator, scalars: []const ?c.Sca
     const p: *const Programs = @ptrCast(@alignCast(e.ctx));
     const view_ptr = try arena.create(BoundView);
     view_ptr.* = .{ .programs = p, .scalars = scalars };
-    return .{ .ctx = view_ptr, .evaluate = evaluateBound, .first_failure = failureOfBound };
+    return .{ .ctx = view_ptr, .evaluate = evaluateBound, .first_failure = failureOfBound, .only_slot = onlySlotOfBound };
 }
 
 const WorkInputs = struct {
@@ -1548,6 +1557,16 @@ fn failureOf(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Le
 fn failureOfBound(ctx: *const anyopaque, id: c.ProgramId, tile: c.Tile, scratch: c.Lease) anyerror!?c.Failure {
     const v: *const BoundView = @ptrCast(@alignCast(ctx));
     return v.programs.firstFailureWith(v.scalars, id, tile, scratch);
+}
+
+fn onlySlotOf(ctx: *const anyopaque, id: c.ProgramId) ?usize {
+    const p: *const Programs = @ptrCast(@alignCast(ctx));
+    return p.onlySlot(id);
+}
+
+fn onlySlotOfBound(ctx: *const anyopaque, id: c.ProgramId) ?usize {
+    const v: *const BoundView = @ptrCast(@alignCast(ctx));
+    return v.programs.onlySlot(id);
 }
 
 fn evaluateWith(

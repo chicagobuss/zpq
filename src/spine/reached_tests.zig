@@ -60,10 +60,10 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 6000,
         } },
         .group_by_grid, .eval_arith_gathered => .{ .by = .{
-            .sql = "SELECT k, i, sum(i * i) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i ORDER BY k, i LIMIT 2",
+            .sql = "SELECT k, i, sum(i * length(k)) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i ORDER BY k, i LIMIT 2",
             .answer =
-            \\{"k":"alpha","i":498,"s":553792932}
-            \\{"k":"beta","i":396,"s":167322672}
+            \\{"k":"alpha","i":498,"s":5560170}
+            \\{"k":"beta","i":396,"s":1690128}
             ,
             .rows = 12_000,
         } },
@@ -207,16 +207,24 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 100_000,
             .workers = 8,
         } },
-        .flat_run, .flat_picked => .{ .by = .{
+        .flat_run, .flat_picked, .flat_by_code => .{ .by = .{
             .sql = switch (path) {
-                .flat_run => "SELECT i + 1 AS j FROM " ++ F ++ "group_order.parquet'",
-                else => "SELECT i + 1 AS j FROM " ++ F ++ "group_order.parquet' WHERE i % 2 = 0",
+                .flat_run => "SELECT t + 1 AS j FROM " ++ F ++ "census_topk.parquet'",
+                .flat_picked => "SELECT t + 1 AS j FROM " ++ F ++ "census_topk.parquet' WHERE u % 2 = 0",
+                else => "SELECT i + 1 AS j FROM " ++ F ++ "group_order.parquet'",
             },
             .written = "SELECT count(*) AS n, sum(j) AS s FROM $",
-            .answer = if (path == .flat_run) "{\"n\":12000,\"s\":4592095}" else "{\"n\":6533,\"s\":2834299}",
-            .rows = if (path == .flat_run) 12_000 else 5000,
+            .answer = switch (path) {
+                .flat_run => "{\"n\":8000,\"s\":489489218637}",
+                .flat_picked => "{\"n\":3961,\"s\":231468134620}",
+                else => "{\"n\":12000,\"s\":4592095}",
+            },
+            .rows = switch (path) {
+                .flat_run => 8000,
+                .flat_picked => 3000,
+                else => 12_000,
+            },
         } },
-        .flat_by_code => .{ .not_yet = "no plan hands on codes to whoever writes the answer" },
         // Both take what an earlier step has made: its groups, and the values that DISTINCT has had there.
         .group_of_groups, .group_of_values => .{ .by = .{
             .sql = "SELECT k, GROUPING(k, i) AS g, count(*) AS n, count(DISTINCT i % 7) AS d FROM " ++ F ++
@@ -307,12 +315,21 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 8000,
         } },
         .eval_arith_dict_lazy, .hash_each_value => .{ .by = .{
-            .sql = "SELECT i, sum(i % 7) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY i ORDER BY i LIMIT 2",
+            .sql = "SELECT i, sum(i % 7 + length(k)) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY i ORDER BY i LIMIT 2",
             .answer =
-            \\{"i":199,"s":9699}
-            \\{"i":396,"s":4268}
+            \\{"i":199,"s":16165}
+            \\{"i":396,"s":8536}
             ,
             .rows = if (path == .hash_each_value) 24 else 12_000,
+        } },
+        .eval_by_entry => .{ .by = .{
+            .sql = "SELECT upper(k) AS u, sum(i % 7) AS s, max(k || '!') AS m FROM " ++ F ++
+                "group_order.parquet' GROUP BY upper(k) ORDER BY u LIMIT 2",
+            .answer =
+            \\{"u":"ALPHA","s":2233,"m":"alpha!"}
+            \\{"u":"BETA","s":4268,"m":"beta!"}
+            ,
+            .rows = 36_000,
         } },
         .sort_topk_bulk => .{ .by = .{
             .sql = "SELECT n, v FROM " ++ F ++ "topk_skew.parquet' ORDER BY n DESC, v LIMIT 3",

@@ -58,6 +58,35 @@ pub fn entries(dictionary: c.Dictionary) usize {
     };
 }
 
+/// The values of these codes, as if they had never been in a dictionary. A lane that `some` leaves out can have any code
+/// and gets a value that says nothing. Without `some` all are wanted.
+pub fn valuesOf(a: std.mem.Allocator, from: c.Plain, codes: []const u32, some: []const u64) !@FieldType(c.Column, "data") {
+    switch (from) {
+        inline else => |values, lane| {
+            const T = std.meta.Elem(@TypeOf(values));
+            const nothing: T = switch (lane) {
+                .boolean => false,
+                .bytes => "",
+                else => 0,
+            };
+            const to = try a.alloc(T, codes.len);
+            if (some.len == 0) {
+                for (to, codes) |*value, code| value.* = values[code];
+            } else for (some[0 .. (codes.len + 63) / 64], 0..) |word, k| {
+                const end = @min(codes.len, k * 64 + 64);
+                const out = to[k * 64 .. end];
+                const own = codes[k * 64 .. end];
+                if (word == ~@as(u64, 0)) {
+                    for (out, own) |*value, code| value.* = values[code];
+                } else for (out, own, 0..) |*value, code, i| {
+                    value.* = if (word >> @intCast(i) & 1 != 0) values[code] else nothing;
+                }
+            }
+            return @unionInit(@FieldType(c.Column, "data"), @tagName(lane), to);
+        },
+    }
+}
+
 test "per entry: what is known holds for one dictionary of one segment" {
     const t = std.testing;
     var p: PerEntry(u8) = .{};

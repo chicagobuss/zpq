@@ -357,6 +357,7 @@ const Planner = struct {
                     const told = try p.narrow(from, relation.inputs[0], demands, !p.programs.canFail(filter));
                     try p.settle(from, relation.inputs[0], f.rows, demands.exact and told);
                 };
+                if (f.rows.project) |project| for (project) |program| p.askForCodes(from, relation.inputs[0], program);
                 for (from) |*one| try one.steps.append(p.arena, try p.step(f.id, &.{}, .{ .rows = f.rows }));
                 try vals.append(p.arena, try p.sealIfShared(f.id, from));
             },
@@ -414,8 +415,13 @@ const Planner = struct {
                     const target = p.stepAt(one.read);
                     if (target.op == .read and target.op.read.mode == .decoded) target.op.read.mode = .codes;
                 };
-                var plan = try p.grouped(f.grouping, p.relationAt(p.relationAt(f.over).inputs[0]).schema, if (coded) .coded else .general);
+                const under = p.relationAt(f.over).inputs[0];
+                var plan = try p.grouped(f.grouping, p.relationAt(under).schema, if (coded) .coded else .general);
                 plan.for_regroup = p.regroups(f.id);
+                for (plan.keys) |key| p.askForCodes(from, under, key);
+                for (plan.totals) |total| for ([_]?c.ProgramId{ total.filter, total.arg, total.arg2 }) |program| {
+                    if (program) |one| p.askForCodes(from, under, one);
+                };
                 if (coded) plan.size = p.sizeOf(from);
                 plan.enough = fewer;
                 const tables = if (plan.enough) |found| found.once else &.{};
@@ -1349,13 +1355,45 @@ const Planner = struct {
         return @intCast(list.items.len - 1);
     }
 
-    /// Whether these are direct columns from `.read` arms whose sources have footers, unlike CSV.
+    /// A program over one column alone is worked out once for each entry of a dictionary, if the read hands on codes. It
+    /// does so with texts anyway.
+    fn askForCodes(p: *Planner, from: []const Draft, input: c.RelationId, id: c.ProgramId) void {
+        const slot = p.programs.onlySlot(id) orelse return;
+        if (p.programs.of(id).wants[0] != .value) return;
+        const place = p.codesFrom(input, slot) orelse return;
+        const source = p.sourceOf(place.relation);
+        if ((source.facts orelse return).segments == null) return;
+        if (source.schema[place.column.index()].lane() == .bytes) return;
+        for (from) |one| {
+            const target = p.stepAt(one.read);
+            if (target.relation == place.relation and target.op == .read and target.op.read.mode == .decoded) {
+                target.op.read.mode = .codes;
+            }
+        }
+    }
+
+    /// The source's column that column `slot` of relation `id` has its codes from: that column itself, or what programs
+    /// make of it and nothing else.
+    fn codesFrom(p: *const Planner, id: c.RelationId, slot: usize) ?Origin {
+        const relation = p.relationAt(id);
+        if (relation.does == .rows) if (relation.does.rows.project) |project| {
+            if (p.programs.onlySlot(project[slot])) |only| return p.codesFrom(relation.inputs[0], only);
+            const program = p.programs.of(project[slot]);
+            return if (program.does == .column) p.codesFrom(relation.inputs[0], program.does.column) else null;
+        } else return p.codesFrom(relation.inputs[0], slot);
+        return p.origin(id, slot);
+    }
+
+    /// Whether these come in codes: columns, or programs over one, from `.read` arms whose sources have footers, unlike CSV.
     fn canCode(p: *const Planner, id: c.RelationId, from: []const Draft, columns: []const c.ProgramId) bool {
         if (from.len == 0) return false;
         const relation = p.relationAt(id);
         for (columns) |key_id| {
             const key = p.programs.of(key_id);
-            if (key.does != .column or !p.comesInCodes(relation.inputs[0], key.does.column)) return false;
+            if (key.does == .column and p.comesInCodes(relation.inputs[0], key.does.column)) continue;
+            const slot = if (key.does == .column) key.does.column else p.programs.onlySlot(key_id) orelse return false;
+            const place = p.codesFrom(relation.inputs[0], slot) orelse return false;
+            if ((p.sourceOf(place.relation).facts orelse return false).segments == null) return false;
         }
         for (from) |one| {
             if (p.readOf(one) == null) return false;

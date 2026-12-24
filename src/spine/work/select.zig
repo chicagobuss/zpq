@@ -9,6 +9,7 @@ const c = @import("../contract.zig");
 const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
+const Remembering = @import("results_by_entry.zig").Remembering;
 
 fn kept(keep: []const u64, n: usize) u64 {
     if (keep.len == 0) return n;
@@ -28,16 +29,25 @@ pub fn start(step: c.Step, _: []const c.Product, lease: c.Lease, workers: usize,
     const counted = try a.alloc(c.Seen, workers);
     errdefer a.free(counted);
     const s = try a.create(Select);
-    s.* = .{ .plan = step.op.rows, .evaluator = evaluator, .lease = lease, .workers = all, .counted = counted };
-    @memset(s.counted, .{});
-    for (s.workers, 0..) |*w, n| w.* = .{ .shared = s, .n = n, .scratch = .of(a, lease.bytes, workers) };
+    errdefer a.destroy(s);
+    @memset(counted, .{});
+    s.* = .{ .plan = step.op.rows, .lease = lease, .workers = all, .counted = counted };
+    for (s.workers, 0..) |*w, n|
+        w.* = .{ .shared = s, .n = n, .scratch = .of(a, lease.bytes, workers), .programs = .{ .evaluator = evaluator } };
+    errdefer for (s.workers) |*w| w.programs.deinit(a);
+    const project = s.plan.project orelse &.{};
+    const programs = try a.alloc(c.ProgramId, project.len + 1);
+    defer a.free(programs);
+    @memcpy(programs[0..project.len], project);
+    if (s.plan.filter) |filter| programs[project.len] = filter;
+    const asked = programs[0 .. project.len + @intFromBool(s.plan.filter != null)];
+    for (s.workers) |*w| w.programs = try .init(a, evaluator, asked, lease.bytes, workers);
     return stage.running(Select, s);
 }
 
 const Select = struct {
     const Reply = stage.Reply(@This());
     plan: c.RowsPlan,
-    evaluator: c.Evaluator,
     lease: c.Lease,
     workers: []Worker,
     counted: []c.Seen,
@@ -47,6 +57,7 @@ const Select = struct {
         n: usize,
         /// What the last result is made of. The next one takes its place.
         scratch: Scratch,
+        programs: Remembering,
         /// The tile at hand, and how many of its rows are through.
         input: c.Tile = .{ .columns = &.{}, .len = 0 },
         done: usize = 0,
@@ -98,14 +109,14 @@ const Select = struct {
             out.passed_filter = null;
             // The reader may have proven already that all these rows pass.
             if (s.plan.filter) |filter| if (input.passed_filter != filter) {
-                const passes = try s.evaluator.eval(filter, input, lease);
+                const passes = try w.programs.eval(filter, input, lease);
                 const keep = try lease.allocator.alloc(u64, (input.len + 63) / 64);
                 if (!try passing(keep, passes, input)) return null;
                 out.keep = keep;
             };
             if (s.plan.project) |proj| {
                 const columns = try lease.allocator.alloc(c.Column, proj.len);
-                for (columns, proj) |*column, program| column.* = try s.evaluator.eval(program, out, lease);
+                for (columns, proj) |*column, program| column.* = try w.programs.eval(program, out, lease);
                 out.columns = columns;
             }
             return out;
@@ -128,7 +139,10 @@ const Select = struct {
 
     pub fn deinit(s: *Select) void {
         const a = s.lease.allocator;
-        for (s.workers) |*w| w.scratch.deinit();
+        for (s.workers) |*w| {
+            w.scratch.deinit();
+            w.programs.deinit(a);
+        }
         a.free(s.workers);
         a.free(s.counted);
         a.destroy(s);

@@ -283,6 +283,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .eval_arith_dict_lazy,
             .eval_arith_gathered,
             .eval_decimal_small,
+            .eval_by_entry,
             .sort_topk_bulk,
             .sort_topk_dict,
             .sort_topk_choose,

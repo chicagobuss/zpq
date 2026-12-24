@@ -32,6 +32,7 @@ const mark = @import("../shapes.zig").mark;
 const Settled = @import("settled.zig").Settled;
 const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
+const Remembering = @import("results_by_entry.zig").Remembering;
 const turns_of = @import("turns.zig");
 const Form = @import("lists.zig").Form;
 const Lists = @import("lists.zig").Lists;
@@ -190,12 +191,22 @@ fn startFrom(
         .n = n,
         .scratch = .of(a, lease.bytes, workers),
         .own = .init(a, &s.layout),
+        .programs = .{ .evaluator = evaluator },
         .stage = if (finer == null) .sort else .regroup,
     };
     // Groups that others are made of say to those where they begin.
     std.debug.assert(!plan.for_regroup or plan.order == .appearance);
     s.layout.positions = plan.order != .any;
     s.layout.least = lease.least;
+    if (finer == null) {
+        var programs: std.ArrayList(c.ProgramId) = .empty;
+        defer programs.deinit(a);
+        try programs.appendSlice(a, plan.keys);
+        for (plan.totals) |total| for ([_]?c.ProgramId{ total.filter, total.arg, total.arg2 }) |program| {
+            if (program) |one| try programs.append(a, one);
+        };
+        for (s.workers) |*w| w.programs = try .init(a, evaluator, programs.items, lease.bytes, workers);
+    }
     // Some more than workers, so that nobody waits long for the last one.
     s.parts.list = try a.alloc(Part, if (workers == 1) 1 else try std.math.ceilPowerOfTwo(usize, 4 * workers));
     for (s.parts.list) |*part| {
@@ -351,6 +362,7 @@ const Group = struct {
         shared: *Group,
         n: usize,
         scratch: Scratch,
+        programs: Remembering,
         own: Part,
         /// By `Layout.distinct`: the values it has seen since it last gave them to all.
         pairs: []distinct.Set = &.{},
@@ -391,7 +403,7 @@ const Group = struct {
             const lease: c.Lease = .{ .allocator = a, .bytes = s.lease.bytes };
             const keys = try a.alloc(c.Column, s.plan.keys.len);
             for (keys, s.plan.keys) |*key, program| {
-                key.* = s.evaluator.eval(program, input, lease) catch |err| {
+                key.* = w.programs.eval(program, input, lease) catch |err| {
                     return resolveTileError(s, input, lease, err);
                 };
             }
@@ -422,7 +434,7 @@ const Group = struct {
                         filter_any[i] = filter_any[prev];
                         continue;
                     }
-                    const fcol = s.evaluator.eval(fprog, input, lease) catch |err| {
+                    const fcol = w.programs.eval(fprog, input, lease) catch |err| {
                         return resolveTileError(s, input, lease, err);
                     };
                     const words = try a.alloc(u64, (input.len + 63) / 64);
@@ -447,7 +459,7 @@ const Group = struct {
                 }
                 var eval_tile = input;
                 if (has_filters and filter_keeps[i].len > 0) eval_tile.keep = filter_keeps[i];
-                arg.* = s.evaluator.eval(program, eval_tile, lease) catch |err| {
+                arg.* = w.programs.eval(program, eval_tile, lease) catch |err| {
                     return resolveTileError(s, input, lease, err);
                 };
             }
@@ -487,7 +499,7 @@ const Group = struct {
                     } else {
                         eval_tile.keep = base_keep;
                     }
-                    arg2.* = s.evaluator.eval(program, eval_tile, lease) catch |err| {
+                    arg2.* = w.programs.eval(program, eval_tile, lease) catch |err| {
                         return resolveTileError(s, input, lease, err);
                     };
                 }
@@ -1097,6 +1109,7 @@ const Group = struct {
             w.freePairs();
             w.names.clearAndFree(w.shared.lease.allocator);
             w.scratch.release();
+            w.programs.deinit(w.shared.lease.allocator);
             if (w.codes) |*codes| codes.deinit();
             w.codes = null;
             w.shared.lease.allocator.free(w.settled);
@@ -1150,6 +1163,7 @@ const Group = struct {
                 },
                 .sort => {
                     w.scratch.release();
+                    w.programs.deinit(a);
                     w.freeMarks();
                     if (w.codes) |*codes| {
                         codes.settle(&w.own);

@@ -796,6 +796,15 @@ pub const SliceReader = struct {
 
     /// Before anything else is read: whether the chunk begins with a dictionary, which `dictionary` then has.
     pub fn takeDictionary(self: *SliceReader) !bool {
+        return self.takeIt(false);
+    }
+
+    /// The same, but only if every data page is coded by it, as all their headers say.
+    pub fn takeDictionaryOfEveryPage(self: *SliceReader) !bool {
+        return self.takeIt(true);
+    }
+
+    fn takeIt(self: *SliceReader, of_every_page: bool) !bool {
         switch (self.raw.*) {
             inline else => |*r| {
                 if (@TypeOf(r.*).Value == []const u8) {
@@ -803,7 +812,8 @@ pub const SliceReader = struct {
                     r.releaseExpansion();
                     self.armBytePage(r);
                 }
-                if (try r.takeDictionary() == null) return false;
+                const taken = if (of_every_page) try r.dictionaryOfEveryPage() else try r.takeDictionary();
+                if (taken == null) return false;
                 if (@TypeOf(r.*).Value == []const u8) try self.holdDictionary(r);
                 return true;
             },

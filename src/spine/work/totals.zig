@@ -105,6 +105,9 @@ pub const Int = struct {
     pub fn addAll(t: *Int, _: Allocator, values: []const i64) !void {
         t.twice = t.twice + 2 * sumOf(values) | @intFromBool(values.len > 0);
     }
+    pub fn addTimes(t: *Int, _: Allocator, x: i64, times: u64) !void {
+        t.twice = t.twice + 2 * (@as(i128, x) * times) | @intFromBool(times > 0);
+    }
     /// The upper halves of so few values can't overflow. They say what the sum is but for less than a `block` times 2^32,
     /// and the lowest 64 bits of the sum, which wraps, say the rest.
     fn sumOf(values: []const i64) i128 {
@@ -164,6 +167,9 @@ pub const Wide = struct {
     pub fn addAll(t: *Wide, _: Allocator, values: []const i128) !void {
         for (values) |x| t.addMany(x, 1);
     }
+    pub fn addTimes(t: *Wide, _: Allocator, x: i128, times: u64) !void {
+        if (times > 0) t.addMany(@as(i192, x) * times, times);
+    }
     pub fn merge(t: *Wide, _: Allocator, more: *const Wide) !void {
         t.addMany(more.sum.get(), more.sum.n);
     }
@@ -203,6 +209,9 @@ pub const Double = struct {
     }
     pub fn addAll(t: *Double, a: Allocator, values: []const f64) !void {
         try t.sum.addAll(a, values);
+    }
+    pub fn addTimes(t: *Double, a: Allocator, x: f64, times: u64) !void {
+        try t.sum.addTimes(a, x, times);
     }
     pub fn merge(t: *Double, a: Allocator, more: *const Double) !void {
         try t.sum.merge(a, more.sum);
@@ -955,6 +964,39 @@ pub fn Moving(comptime keep: Keep) type {
             return if (odd.minus_zero == own.n) -0.0 else 0.0;
         }
     };
+}
+
+test "a value that comes many times adds up to what it does one by one, and zero is a value" {
+    const t = std.testing;
+    var random = std.Random.DefaultPrng.init(11);
+    const r = random.random();
+    inline for (.{ Int, Wide, Double }) |Total| for (0..500) |_| {
+        var once: Total = .{};
+        var counted: Total = .{};
+        defer if (@hasDecl(Total, "deinit")) {
+            once.deinit(t.allocator);
+            counted.deinit(t.allocator);
+        };
+        for (0..r.uintLessThan(usize, 4)) |_| {
+            const x = if (r.boolean()) 0 else oneOf(Total.Arg, r);
+            const times = r.uintLessThan(u64, 20);
+            for (0..times) |_| try once.add(t.allocator, x);
+            try counted.addTimes(t.allocator, x, times);
+        }
+        const a = once.value() catch |err| {
+            try t.expectError(err, counted.value());
+            continue;
+        };
+        try t.expect(sameValue(a, try counted.value()));
+    };
+    var zero: Int = .{};
+    try zero.addTimes(t.allocator, 0, 0);
+    try t.expectEqual(null, try zero.value());
+    try zero.addTimes(t.allocator, 0, 3);
+    try t.expectEqual(0, (try zero.value()).?.wide);
+    try zero.addTimes(t.allocator, 5, 2);
+    try zero.addTimes(t.allocator, -10, 1);
+    try t.expectEqual(0, (try zero.value()).?.wide);
 }
 
 fn oneOf(comptime T: type, r: std.Random) T {

@@ -77,11 +77,18 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 64_000,
         } },
         .group_settled => .{ .by = .{
-            .sql = "SELECT min(i) AS a, max(i) AS b, max(k) AS c FROM " ++ F ++ "group_order.parquet'",
+            .sql = "SELECT min(i) AS a, max(i) AS b, max(k) AS c FROM " ++ F ++ "group_order.parquet' WHERE i <> 300",
             .answer =
             \\{"a":199,"b":498,"c":"zeta"}
             ,
             .rows = 30_000,
+        } },
+        .group_by_times => .{ .by = .{
+            .sql = "SELECT sum(i) AS a, count(*) AS b, avg(i) AS c, min(k) AS d FROM " ++ F ++ "group_order.parquet'",
+            .answer =
+            \\{"a":4580095,"b":12000,"c":381.6745833333333,"d":"alpha"}
+            ,
+            .rows = 12_000,
         } },
         // The other keys follow from an order's own.
         .group_by_enough => .{ .by = .{

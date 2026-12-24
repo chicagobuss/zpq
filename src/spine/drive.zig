@@ -1125,6 +1125,7 @@ const Worker = struct {
                     try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
                 },
                 .passed => {},
+                .counted => |counted| if (!arm.drops_all) try w.pushCounted(counted, n),
             }
             if (!probed_first) {
                 probed_first = true;
@@ -1184,6 +1185,22 @@ const Worker = struct {
         } catch |err| return w.failIn(i, err);
         w.addClock(i, began);
         try w.follow(i, reply);
+    }
+
+    /// Give the first step what the reader has counted. Only a read whose plan asks for it may do that.
+    fn pushCounted(w: *Worker, counted: c.Counted, segment: usize) !void {
+        const asked = if (w.arm.read) |read| read.plan.counts else false;
+        if (!asked or w.states.len == 0) return error.UnexpectedCounts;
+        const state = w.states[0];
+        const take = state.counted orelse return error.UnexpectedCounts;
+        if (builtin.mode == .debug) counted.check() catch |err|
+            std.debug.panic("{t} in what a reader has counted", .{err});
+        var stamped = counted;
+        stamped.segment = segment;
+        const began = if (w.arm.timed) clock.monoNs() else 0;
+        const reply = take(state.ctx, stamped) catch |err| return w.failIn(0, err);
+        w.addClock(0, began);
+        try w.follow(0, reply);
     }
 
     fn follow(w: *Worker, i: usize, first: c.Reply) anyerror!void {

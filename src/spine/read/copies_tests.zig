@@ -234,3 +234,50 @@ test "spine read: a file whose rows are only counted is asked about once for eac
         try t.expect(tiles > 2);
     }
 }
+
+test "spine read: what is counted is asked for, comes once, and says so if the file changes" {
+    var tmp = @import("../../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const counts = @import("counts.zig");
+    const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/group_order.parquet");
+    const all: usize = @intCast((try metadata.open(a, bytes)).row_groups.items[0].num_rows);
+    const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 64 << 20 };
+    for (0..8) |case| {
+        const asks, const changes, const stop = .{ case & 1 != 0, case & 2 != 0, case & 4 != 0 };
+        errdefer std.debug.print("asks {}, changes {}, stop {}\n", .{ asks, changes, stop });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+        const src = try read.describe(null, a, t.allocator, null, path);
+        const columns = try a.alloc(C.ReadSlot, src.schema.len);
+        for (columns, 0..) |*slot, i| slot.* = .of(i);
+        // One column that has a dictionary, as text.
+        const at = for (src.schema, 0..) |field, i| {
+            if (field.lane() == .bytes) break i;
+        } else unreachable;
+        var seen: [1]C.Seen = @splat(.{});
+        const plan: C.ReadPlan = .{ .source = .of(0), .columns = columns[at..][0..1], .counts = asks };
+        const r = try read.open(null, lease, src, plan, 1, &.{}, none, .{ .seen = &seen });
+        defer r.deinit();
+        defer r.close();
+        _ = counts.take(.asked_if_intact);
+        try t.expect(try r.segment(0, 0));
+        const next = (try r.nextTile(0, .{})).?;
+        if (!asks) {
+            try t.expect(next == .offer);
+            continue;
+        }
+        try next.counted.check();
+        try t.expectEqual(all, next.counted.rows);
+        try t.expectEqual(2, counts.take(.asked_if_intact));
+        try t.expectEqual(all, seen[0].scanned);
+        if (changes) {
+            try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = bytes });
+            try t.expectError(error.SourceChanged, r.nextTile(0, .{ .stop = stop }));
+        } else try t.expectEqual(null, try r.nextTile(0, .{ .stop = stop }));
+        try t.expectEqual(all, seen[0].scanned);
+    }
+}

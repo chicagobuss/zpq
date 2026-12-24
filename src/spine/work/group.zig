@@ -559,6 +559,17 @@ const Group = struct {
             } }, input);
         }
 
+        /// All rows of a row group at once, by how often each value of a column comes. The plan has seen to it that
+        /// there are no keys, and that every total is of a column as it is.
+        pub fn counted(w: *Worker, input: c.Counted) !Reply {
+            const s = w.shared;
+            if (s.plan.keys.len > 0 or s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
+            for (s.plan.counts, 0..) |slot, which|
+                try w.own.addCounted(which, 0, input.rows, if (slot) |i| input.columns[i] else null);
+            mark(.group_by_times, input.rows);
+            return .{};
+        }
+
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
         fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
             if (w.shared.plan.few != null) _ = w.shared.seen.fetchAdd(@intCast(countBits(input.keep, &.{}, input.len)), .monotonic);

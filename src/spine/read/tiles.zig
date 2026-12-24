@@ -15,7 +15,9 @@ const judging = @import("cuts.zig");
 const testing = @import("builtin").is_test;
 const page_index = @import("pages.zig");
 const schema = @import("../../core/schema.zig");
+const core_page = @import("../../core/parquet/page.zig");
 const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
+const likely = @import("../../core/filter/membership.zig").dictionaryLikely;
 const counts = @import("counts.zig");
 const by_entry = @import("by_entry.zig");
 const per_entry = @import("../per_entry.zig");
@@ -31,6 +33,8 @@ const grid = C.Lease.most_rows;
 /// A page of plain texts ends one too, if that has at least so many rows. The texts are then lent from the page, where
 /// a tile that goes on into the next page has to copy them.
 const least = 4 << 10;
+/// A dictionary with no more entries than that is always worth counting by.
+const least_entries = 256;
 
 /// A row group's bytes: all that are wanted, or the pages as they are read.
 pub const From = union(enum) { parts: parquet.Parts, feeds: *Feeds };
@@ -96,6 +100,8 @@ pub const Tiles = struct {
     matched: usize = 0,
     /// See `Step`.
     none: bool = false,
+    /// A dictionary was too large to count by it. The next row groups are likely to be the same, so nobody tries again.
+    many_entries: bool = false,
 
     pub fn init(
         lease: C.Lease,
@@ -229,6 +235,78 @@ pub const Tiles = struct {
                 .none = t.none,
             };
         }
+    }
+
+    /// All rows of a row group, as how often each entry of its dictionaries comes. That takes far less than to say of
+    /// every row what it has: a run of rows is one step. Null if one of the columns isn't all in a dictionary, or can't
+    /// be counted for any other reason, be it damage or a lack of memory. Then nothing is left of this, and the rows say
+    /// what is the matter, if anything is.
+    pub fn countRows(
+        t: *Tiles,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        file: parquet.Parts,
+        plan: C.ReadPlan,
+    ) error{Canceled}!?C.Counted {
+        if (t.many_entries or g.from != 0 or plan.columns.len == 0) return null;
+        for (plan.columns) |slot| {
+            const own = slot.physical() orelse return null;
+            if (own.wants != .value) return null;
+            // The file may not have the column.
+            if (own.id.index() >= g.rg.columns.items.len) return null;
+            if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse return null))) return null;
+        }
+        const last = core_page.last_value;
+        const counted = t.countThose(scratch, g, file, plan) catch |err| none: {
+            if (err == error.Canceled) return error.Canceled;
+            break :none null;
+        };
+        if (counted == null) {
+            core_page.last_value = last;
+            t.drop();
+            scratch.clear();
+        } else counts.add(.counted_by_entry);
+        return counted;
+    }
+
+    fn countThose(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Counted {
+        if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, &.{})) return null;
+        const a = t.group.allocator();
+        const columns = try a.alloc(C.Counted.Counts, t.columns.len);
+        // All of them are asked first, since the pages of one are for nothing if another can't be counted.
+        for (t.columns, plan.columns) |*col, slot| {
+            if (col.null_type) return null;
+            const r = if (col.reader) |*r| r else return null;
+            r.enter();
+            const sure = covers(&g.rg.columns.items[slot.column.id.index()].meta_data.?);
+            const taken = if (sure) try r.takeDictionary() else try r.takeDictionaryOfEveryPage();
+            if (!taken) return null;
+            const entries = switch (r.raw.*) {
+                inline else => |*own| own.dictionary.?.len,
+            };
+            // With so many of them there is little to gain, and it could take more than the rows do.
+            if (entries > @max(least_entries, g.to / 8)) {
+                t.many_entries = true;
+                return null;
+            }
+        }
+        for (columns, t.columns) |*to, *col| {
+            const r = &col.reader.?;
+            r.enter();
+            switch (r.raw.*) {
+                inline else => |*own| {
+                    if (@TypeOf(own.*).Value == C.Text) r.armBytePage(own);
+                    const found = try own.readAllHistogram(g.to, false) orelse return null;
+                    if (found != .hist) return null;
+                    to.* = .{
+                        .values = try col.cast.entries(a, found.hist.dict) orelse return null,
+                        .times = found.hist.hist,
+                        .absent = g.to - found.hist.num_present,
+                    };
+                },
+            }
+        }
+        return .{ .rows = g.to, .columns = columns };
     }
 
     /// Whether the filter takes nothing that the dictionary of its only column has, and that is all there is.

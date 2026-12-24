@@ -33,6 +33,8 @@ pub const What = enum {
     stretches,
     /// Parts of a mapped file that were taken out of the mapping, as nobody reads them any more.
     dropped,
+    /// Row groups that were handed out as how often each entry of the dictionaries comes.
+    counted_by_entry,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

@@ -1429,6 +1429,27 @@ pub const Part = struct {
         }
     }
 
+    /// Add so many rows to one total of a group, of which `from` says how often each value comes. No `from`: the total
+    /// counts the rows.
+    pub fn addCounted(part: *Part, which: usize, group: usize, all: u64, from: ?c.Counted.Counts) !void {
+        switch (part.layout.totals[which].keep) {
+            .count => part.total(.count, which, group).n += all - if (from) |column| column.absent else 0,
+            inline .int, .wide, .double, .min_bool, .max_bool, .min_int, .max_int, .min_wide, .max_wide, .min_double, .max_double, .min_bytes, .max_bytes => |keep| {
+                const Total = totals_of.Of(keep);
+                const column = from orelse return error.UnexpectedCounts;
+                const values = switch (column.values) {
+                    inline else => |values| if (@TypeOf(values) == []const Total.Arg) values else return error.UnexpectedCounts,
+                };
+                const kept = part.total(keep, which, group);
+                for (values, column.times) |x, times| if (@hasDecl(Total, "addTimes"))
+                    try kept.addTimes(part.a, x, times)
+                else if (times > 0)
+                    try kept.add(part.a, x);
+            },
+            else => return error.UnexpectedCounts,
+        }
+    }
+
     /// What finer groups have come to goes to those they belong to. Lane 0 is group `first` of `other`.
     pub fn merge(part: *Part, which: usize, groups: ?[]const u32, lanes: rows.Lanes, other: *const Part, first: usize) !void {
         switch (part.layout.totals[which].keep) {

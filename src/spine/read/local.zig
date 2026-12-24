@@ -342,7 +342,7 @@ const Local = struct {
     /// Rows are left in most tiles, so the chunks that are only wanted then are read to their end.
     fn count(r: *Local, w: *Worker, next_is: C.Next) void {
         w.seen += 1;
-        w.left += @intFromBool(next_is == .offer);
+        w.left += @intFromBool(next_is != .passed);
         if (w.told or w.left < 2 or !w.mostStay()) return;
         w.told = true;
         _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, false, false);
@@ -369,9 +369,10 @@ const Local = struct {
         }
         // This is about what was lent before, and about what is read now. Where nothing is read, the last check will do.
         if (r.reads(w)) try file.backing.intact(file.path);
-        const step = try r.decode(w);
+        const step = try r.countRows(w) orelse try r.decode(w);
         // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
-        if (step.next == .passed) try file.backing.intact(file.path);
+        // And what has been counted says so of all rows at once, so it is asked before anybody has it.
+        if (step.next != .offer) try file.backing.intact(file.path);
         // Of several workers that find it at once, the first one counts it.
         const again = step.none and if (w.piece.part) |part|
             part.found.swap(if (step.ruled_out) .ruled_out else .none_passes, .acq_rel) == .ruled_out
@@ -394,6 +395,14 @@ const Local = struct {
         if (p.csv != null or p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
         if (p.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
         Coming.over(p.file.backing.mapped, w.group.spans);
+    }
+    /// All rows of the segment as counts, if the plan asks for that and the segment is a whole row group.
+    fn countRows(r: *Local, w: *Worker) !?tiles.Step {
+        if (!r.plan.counts or r.cuts.len > 0 or r.copies or w.piece.csv != null or w.piece.part != null or w.from > 0) return null;
+        const bytes = w.piece.file.backing.slice();
+        const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
+        const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan) orelse return null;
+        return .{ .next = .{ .counted = counted }, .rows = w.to };
     }
     fn decode(r: *Local, w: *Worker) !tiles.Step {
         const left = w.to - w.from;

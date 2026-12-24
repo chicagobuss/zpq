@@ -39,6 +39,21 @@ pub const Sum = struct {
         s.asWide().?.add(x);
     }
 
+    /// Add `x` so many times. That is as much as adding its products with the powers of two that make up `times`, and
+    /// those are exact. Where one could be too large for a double, nothing of it is added like that.
+    pub fn addTimes(s: *Sum, a: Allocator, x: f64, times: u64) !void {
+        if (times == 0) return;
+        // Zero and what isn't finite are the same however often they come.
+        if (times == 1 or x == 0 or !std.math.isFinite(x)) return s.add(a, x);
+        const highest: u6 = @intCast(63 - @clz(times));
+        if (!std.math.isFinite(x * @as(f64, @floatFromInt(@as(u64, 1) << highest)))) {
+            try s.widen(a);
+            return s.asWide().?.addTimes(x, times);
+        }
+        var left = times;
+        while (left != 0) : (left &= left - 1) try s.add(a, x * @as(f64, @floatFromInt(left & -%left)));
+    }
+
     pub fn merge(s: *Sum, a: Allocator, more: Sum) !void {
         if (more.empty()) return;
         if (more.asWide()) |wide| {
@@ -153,17 +168,29 @@ const Wide = struct {
             w.special += x;
             return;
         }
+        w.put(x, 1, 2);
+    }
+
+    /// The same as to `add` it so many times, for a finite one.
+    fn addTimes(w: *Wide, x: f64, times: u64) void {
+        w.put(x, times, 3);
+    }
+
+    /// Add the product of a finite `x` and `times`, which fits in so many words wherever it begins in the first one.
+    inline fn put(w: *Wide, x: f64, times: u64, comptime n: usize) void {
+        const Product = @Int(.unsigned, 64 * n);
         const bits: u64 = @bitCast(x);
         const exponent: usize = @intCast(bits >> 52 & 0x7ff);
         const fraction = bits & (1 << 52) - 1 | @as(u64, @intFromBool(exponent > 0)) << 52;
         const shift = @max(exponent, 1) - 1;
         const at = shift / 64;
-        const pair = @as(u128, fraction) << @intCast(shift % 64);
-        const both_words: [2]u64 = .{ @truncate(pair), @truncate(pair >> 64) };
+        const product = @as(Product, fraction) * times << @intCast(shift % 64);
+        var its: [n]u64 = undefined;
+        inline for (&its, 0..) |*word, i| word.* = @truncate(product >> (64 * i));
         var carry: u1 = 0;
         for (w.words[at..], 0..) |*word, i| {
-            const more = if (i < 2) both_words[i] else 0;
-            if (i >= 2 and carry == 0) break;
+            const more = if (i < n) its[i] else 0;
+            if (i >= n and carry == 0) break;
             const once, const twice = if (bits >> 63 == 0) step: {
                 const sum = @addWithOverflow(word.*, more);
                 word.*, const again = @addWithOverflow(sum[0], carry);
@@ -300,6 +327,42 @@ test "a sum may be too large for a moment" {
         try t.expectEqual(wide.value(), one.value().?);
         try t.expectEqual(wide.value(), many.value().?);
     }
+}
+
+test "a value that comes many times adds up to what it does one by one" {
+    const t = std.testing;
+    const max = std.math.floatMax(f64);
+    const min = std.math.floatTrueMin(f64);
+    const inf = std.math.inf(f64);
+    var random = std.Random.DefaultPrng.init(37);
+    const r = random.random();
+    const some = [_]f64{ 0, -0.0, 0.1, -0.1, 1, 3e200, -7e-200, min, -min, max, -max, max / 2, max / 4, inf, -inf, std.math.nan(f64) };
+    for (0..3000) |round| {
+        var once: Sum = .{};
+        defer once.deinit(t.allocator);
+        var counted: Sum = .{};
+        defer counted.deinit(t.allocator);
+        for (0..r.uintLessThan(usize, 6)) |_| {
+            const x = if (r.boolean()) some[r.uintLessThan(usize, some.len)] else @as(f64, @bitCast(r.int(u64)));
+            const times = r.uintLessThan(u64, 40);
+            for (0..times) |_| try once.add(t.allocator, x);
+            try counted.addTimes(t.allocator, x, times);
+        }
+        errdefer std.debug.print("round {d}\n", .{round});
+        try t.expectEqual(once.value() == null, counted.value() == null);
+        const a, const b = .{ once.value() orelse continue, counted.value().? };
+        if (std.math.isNan(a)) try t.expect(std.math.isNan(b)) else try t.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
+    }
+    // Neither product is a double, and their difference is.
+    var large: Sum = .{};
+    defer large.deinit(t.allocator);
+    try large.addTimes(t.allocator, max, 3);
+    try large.addTimes(t.allocator, -max, 2);
+    try t.expectEqual(max, large.value().?);
+    // The most that can come, which nobody could add one by one.
+    try large.addTimes(t.allocator, -max, std.math.maxInt(u63));
+    try large.addTimes(t.allocator, max, std.math.maxInt(u63) - 1);
+    try t.expectEqual(0, large.value().?);
 }
 
 test "a sum doesn't depend on the order, nor on which parts were added up apart" {

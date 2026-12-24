@@ -10,6 +10,7 @@ const std = @import("std");
 const c = @import("contract.zig");
 const enough = @import("meaning/enough.zig");
 const trust = @import("trust.zig");
+const plan_check = @import("plan_check.zig");
 const Programs = @import("meaning/programs.zig").Programs;
 
 pub const Settings = struct {
@@ -247,7 +248,7 @@ fn planFrom(
         }
         one.edges = edges.items;
     }
-    if (std.debug.runtime_safety) @import("plan_check.zig").check(planned.attempts.items, programs);
+    if (std.debug.runtime_safety) plan_check.check(planned.attempts.items, programs);
     return .{ .bound = bound, .attempts = planned.attempts.items };
 }
 
@@ -707,6 +708,7 @@ const Planner = struct {
                     .wanted = asked_for.wanted,
                 };
                 if (plan.enough) |found| for (found.once) |table| try inputs.append(p.arena, table.step);
+                try p.askForCounts(from, &plan, inputs.items);
                 const done = try p.phase(from, f.id, inputs.items, .{ .group = plan });
                 p.sealed[f.id.index()] = done;
                 try vals.append(p.arena, try p.arm(done));
@@ -1669,6 +1671,22 @@ const Planner = struct {
     /// is asked once for each entry of a dictionary. With several keys that would take a hash of all of them for each row.
     fn countsByCode(p: *const Planner, id: c.RelationId, from: []const Draft, keys: []const c.ProgramId) bool {
         return keys.len == 1 and p.canCode(id, from, keys);
+    }
+
+    /// Totals of all rows, each of one column as it is, need no rows: how often each value comes says the same. With
+    /// fixed sizes there are rows only, since what is once added can't be taken back if memory runs out.
+    fn askForCounts(p: *Planner, from: []const Draft, plan: *c.GroupPlan, inputs: []const c.StepId) !void {
+        if (p.fixed or p.scan_all or inputs.len > 0 or from.len != 1) return;
+        const read_ = &p.stepAt(from[0].read).op;
+        if (read_.* != .read) return;
+        const slots = try p.arena.alloc(?usize, plan.totals.len);
+        for (slots, plan.totals) |*slot, total| slot.* = if (total.arg) |arg| switch (p.programs.of(arg).does) {
+            .column => |own| own,
+            else => return,
+        } else null;
+        plan.counts = slots;
+        read_.read.counts = plan_check.canCount(p.programs, read_.read, from[0].steps.items, plan.*);
+        if (!read_.read.counts) plan.counts = &.{};
     }
 
     /// Have these read hand on codes wherever a file has some. Rows that are kept for several others are no read: they

@@ -258,6 +258,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_sets_aside,
             .group_share_read,
             .group_settled,
+            // It takes no tiles either, but what a reader has counted. `counted_tests.zig` has some.
+            .group_by_times,
             // Only a plan with a join leaves keys out. `enough_tests.zig` has some.
             .group_by_enough,
             // Only a plan for the largest counts does. `cells_tests.zig` has some.

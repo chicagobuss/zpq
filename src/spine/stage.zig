@@ -4,6 +4,7 @@
 //!     Shared.deinit(s) void
 //!     Shared.seal(s) !Outcome      only in a keeper: once, after every worker has drained
 //!     Worker.tile(w, Tile) !Reply
+//!     Worker.counted(w, Counted) !Reply              only if a read may count for it
 //!     Worker.frame(w, Frame) !Reply                  only if the step takes undecoded chunks
 //!     Worker.lookup(w) Lookup                        only a probe that a reader can ask in its place
 //!     Worker.more(w) !Reply                          only if it ever answers `more`
@@ -79,6 +80,9 @@ fn workerOf(comptime Shared: type, worker: *Shared.Worker) c.StepWorker {
         fn tile(ctx: *anyopaque, input: c.Tile) anyerror!c.Reply {
             return (try of(ctx).tile(input)).any();
         }
+        fn counted(ctx: *anyopaque, input: c.Counted) anyerror!c.Reply {
+            return (try of(ctx).counted(input)).any();
+        }
         fn frame(ctx: *anyopaque, input: c.Frame) anyerror!c.Reply {
             return if (@hasDecl(Worker, "frame")) (try of(ctx).frame(input)).any() else error.UnexpectedFrame;
         }
@@ -96,6 +100,7 @@ fn workerOf(comptime Shared: type, worker: *Shared.Worker) c.StepWorker {
         .ctx = worker,
         .lookup = if (@hasDecl(Worker, "lookup")) worker.lookup() else null,
         .tile = Of.tile,
+        .counted = if (@hasDecl(Worker, "counted")) Of.counted else null,
         .frame = Of.frame,
         .more = Of.more,
         .endSegment = Of.endSegment,

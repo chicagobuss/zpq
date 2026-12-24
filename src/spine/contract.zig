@@ -788,6 +788,9 @@ pub const GroupPlan = struct {
     /// Report a failed proof as soon as the groups of a worker are more than it keeps to itself, but not before so many
     /// rows have come. For a query that has another way then.
     few: ?u64 = null,
+    /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
+    /// counts all rows. Otherwise empty, and the step takes no `Counted`.
+    counts: []const ?usize = &.{},
     /// What there is to read before any row is left out, if the files say so. For the coded loop, to tell early whether
     /// codes are worth it.
     size: ?struct { rows: u64, segments: u64 } = null,
@@ -1127,6 +1130,10 @@ pub const ReadPlan = struct {
     /// row: which segments are never read must not decide whether a query
     /// fails. A reader that knows no bounds may ignore it.
     best_first: ?BestFirst = null,
+    /// The only step after this read takes a `Counted` for a whole row group in place of its rows, and gets the same from
+    /// it. READ hands one out where it can count all columns by their dictionaries, and rows everywhere else.
+    /// `plan_check.zig` has what else has to be true of such a read and its step.
+    counts: bool = false,
     window: Window = .{},
 
     /// Whether READ may make several segments of a large row group. Not where
@@ -1304,8 +1311,40 @@ pub const Offer = union(enum) { tile: Tile, frame: Frame };
 /// and none of them is wanted. These are at most a tile, or a whole segment
 /// that its dictionaries rule out. It returns instead of searching on, because
 /// only the driver knows whether the segment is still needed. No step hears of
-/// it.
-pub const Next = union(enum) { offer: Offer, passed };
+/// it. `counted`: a whole row group at once, only if `ReadPlan.counts` asks for that.
+pub const Next = union(enum) { offer: Offer, passed, counted: Counted };
+/// All rows of a row group, as how often each value comes. Nothing says which rows have it, nor what the other columns
+/// have there, so this is only for a step for which neither matters. It isn't an `Offer`: it goes from the reader to the
+/// first step and can't be handed on. It lives as long as a tile.
+pub const Counted = struct {
+    /// As in `Tile`.
+    segment: u64 = 0,
+    rows: u64,
+    /// One for each slot of the read.
+    columns: []const Counts,
+
+    pub const Counts = struct {
+        /// The column's dictionary. One that comes 0 times says nothing, and no step may look at it.
+        values: Plain,
+        /// How many rows have each of them.
+        times: []const u64,
+        /// How many rows are NULL.
+        absent: u64,
+    };
+
+    /// Whether every column has just as many rows as there are.
+    pub fn check(counted: Counted) !void {
+        for (counted.columns) |column| {
+            const entries = switch (column.values) {
+                inline else => |values| values.len,
+            };
+            if (entries != column.times.len) return error.BadCounts;
+            var rows = column.absent;
+            for (column.times) |n| rows = try std.math.add(u64, rows, n);
+            if (rows != counted.rows) return error.BadCounts;
+        }
+    }
+};
 /// Frozen membership, shared through the last pump. A range denotes a
 /// proven gapless set. The sorted form has unique keys in ascending order.
 pub const Membership = union(enum) {
@@ -1763,6 +1802,8 @@ pub const StepWorker = struct {
     /// What this worker asks a join's other side with, for a reader that does it in this step's place.
     lookup: ?Lookup = null,
     tile: *const fn (*anyopaque, Tile) anyerror!Reply,
+    /// Only for the first step after a read with `ReadPlan.counts`.
+    counted: ?*const fn (*anyopaque, Counted) anyerror!Reply = null,
     /// Only a step that can use undecoded chunks takes one.
     frame: *const fn (*anyopaque, Frame) anyerror!Reply,
     /// Asked for as long as the last reply said more.

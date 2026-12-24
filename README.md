@@ -1,8 +1,8 @@
 # zpq
 
 zpq is a small Unix tool for Parquet. It queries, joins, filters, aggregates, windows and rewrites local CSV files and Parquet
-files on your disk or straight from S3 or Azure Blob Storage. Output is NDJSON, JSON, CSV, Arrow IPC or Parquet, ready for the next tool in the
-pipe.
+files on your disk or straight from S3 or Azure Blob Storage. Output is NDJSON, JSON, CSV, Arrow IPC or Parquet,
+ready for the next tool in the pipe.
 
 zpq does the least work a query needs for an exact answer. It checks footers and statistics first, then reads only the
 pages that matter. DECIMAL values stay in exact integers. Queries return the same rows in the same order at any thread
@@ -160,7 +160,7 @@ longer, and [Benchmarks](https://zpq.chicagobuss.dev/numbers.html) for the metho
   `UNION ALL`, `INTERSECT`, `EXCEPT`; `INTERSECT ALL`, `EXCEPT ALL` and `UNION [ALL] BY NAME` are refused), `SELECT`
   window functions and frames (including `FLOAT`/`DOUBLE` `SUM`/`AVG` and `QUALIFY`; `GROUPS`, `EXCLUDE`, `IGNORE NULLS`,
   named `WINDOW` and `DISTINCT`/`FILTER` on windows are refused), and joins ([what they take](docs/capabilities.md)),
-  without `FULL JOIN`, `NATURAL JOIN` and `LATERAL`. Unsupported SQL is refused by name before any row is read, with
+  without `FULL JOIN`, `NATURAL JOIN` and `LATERAL`. Unsupported SQL is refused by name before execution, with
   exit 2 (including join kinds, join key types, and set-operation shape/types); errors raised while running (such as
   out-of-memory or a `sum` past 64 bits under `-o`) exit 1 (`zpq --help`,
   [docs/cli-output-contract.md](docs/cli-output-contract.md)).

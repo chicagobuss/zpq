@@ -62,12 +62,13 @@ three Mini cases whose answers differed within floating-point tolerance.
   `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` and incompatible set operations. File and
   execution errors can exit 1. An error can arrive before the header. `WITH … UPDATE` is refused
   instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit around
-  164 levels. Computed expressions are limited to 33 levels.
+  164 levels. The binder limits computed expressions to 33 levels. Use a separate subquery to
+  project a nested field before referring to it in a join. EXISTS with LIMIT or under OR is refused.
 - **Types.** Boolean arithmetic such as `flag + 1` is refused. Quote an integer literal to compare
   it as text to a VARCHAR. Use typed literals for dates and times. An empty integer UNION branch may
   need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
   comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
-  casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction keeps nanoseconds.
+  casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
   Cast to TIMESTAMP before using `strftime`.
 - **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
   38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,

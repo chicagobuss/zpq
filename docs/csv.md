@@ -20,7 +20,8 @@ is named `.csv`, `.tsv` or `.txt` (any case), or when `--input-format csv` is gi
 and refused as Parquet when it is not.
 
 Several files, by a glob or by name, are read in order as one table. They need the same columns in the same order and with the
-same types, each file's types being its own: a column that is BIGINT in one file and DECIMAL in another is refused.
+compatible types for the values the query reads. Each file is typed separately. If `v` is BIGINT in one
+and DECIMAL in another, `SELECT v` is refused, but `SELECT count(v)` can still count the non-NULL values.
 `--csv-types` settles it, or a SELECT for each file with a CAST, combined with UNION ALL.
 
 ## Dialect
@@ -46,7 +47,7 @@ reinterpreted:
 | type | its values |
 |---|---|
 | BIGINT | `-?(0\|[1-9][0-9]*)` in range: no `+`, no leading zeros (`02134` is text), no padding, no `-0` |
-| DECIMAL(p,s) | canonical decimals up to 38 digits, and integers too wide for BIGINT; precision is the data's. A column holding a negative zero (`-0.000`) is DOUBLE instead, which keeps the sign |
+| DECIMAL(p,s) | canonical decimals up to 38 digits, and integers too wide for BIGINT; precision is the data's. A column holding a negative zero (`-0` or `-0.000`) can be DOUBLE instead, which keeps the sign |
 | DOUBLE | exponent, `inf` or `nan` text whose double has the same digits: at most 15 significant digits, no overflow or underflow (`1e-400` is text) |
 | DATE | `YYYY-MM-DD`, a valid date |
 | TIMESTAMP | `YYYY-MM-DD[ T]HH:MM:SS[.f]`, microseconds; nanoseconds (TIMESTAMP_NS) when a fraction needs them and every value is within 1677-2262 |
@@ -62,7 +63,8 @@ The types come from all values of the file, not from a sample, so they are the s
 ## Filters, expressions and columns
 
 Columns named with `--columns` or a plain `SELECT a, b` are written in the order given. The fields a query does not read
-are still framed (a malformed one is refused, also for a `count(*)`), but their values are not converted.
+are still checked during type inference (a malformed record is refused even for a `count(*)`). The scan
+then converts just the fields it needs.
 
 A query is bound as it would be over the Parquet the file writes to, with the same functions, types and names, and its answer
 is the one that Parquet gives, the same at every `-j`, including floating-point sums, averages, and variances (which are
@@ -73,7 +75,7 @@ type, past 18 digits as well.
 
 ## Refusals
 
-A refused file exits 1 and leaves no output. The message says where: the line (counted from 1, newlines inside quoted
+A malformed file gives exit 1. A failed write leaves a named destination unchanged. The message says where: the line (counted from 1, newlines inside quoted
 fields included, as an editor counts them) and the byte offset (from 0) of the field or record at fault, and its
 column where a field is: the malformed field, the value that does not fit its type, or, for a record with the
 incorrect number of fields, the first field missing or the first past the header's (named `columnN` there, 0-based). An

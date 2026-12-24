@@ -5,11 +5,15 @@ set is listed here. Nothing on this page changes an answer or a byte of a writte
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `ZPQ_S3_IN_FLIGHT` | up to 64 | How many requests to S3 or Azure are under way together, 1 to 64. Unset, a small memory limit means fewer |
-| `ZPQ_S3_WINDOW_KIB` | from the memory limit | How much of remote files may wait in memory, fetched or decoded, in KiB. Unset: half of the limit, but no more than 64 MiB or a quarter of the limit, whichever is larger |
+| `ZPQ_S3_IN_FLIGHT` | 64 outside Lambda, 8 on arm64 Lambda and 16 on x86_64 Lambda | Concurrent S3 or Azure read requests, 1 to 64. Without an override the planner may use fewer under a small budget |
+| `ZPQ_S3_WINDOW_KIB` | from the memory limit | Remote read-ahead window in KiB, at least 1. See below |
 | `ZPQ_S3_FOOTER_PROBE` | set by zpq | How many bytes of a file's end are asked for first, 8 to 16777216. A footer that is longer takes a second request |
 | `ZPQ_SHARE_BLOCKS` | on | `0`: a copied Parquet file doesn't share blocks with its source on file systems that can do that |
 | `ZPQ_HUGEPAGE` | decided by zpq | `on` or `off`: whether large tables ask Linux for huge pages |
+
+For an ordinary remote read, let M be the smaller of the plan's peak allowance and available memory.
+The default window is `max(1 MiB, M/4, min(M/2, 64 MiB))`. At 40 MiB that gives 20 MiB. At 512 MiB
+it gives 128 MiB. The smallest retry can skip read-ahead altogether. Uploads have their own limits.
 
 A value of the three `ZPQ_S3_` variables above that isn't a whole number in range ends the query with an error that names
 the variable and the range. Timeouts of S3 and Azure: see the Lambda and S3 guide (`lambda-and-s3.md` in the source repository). Cache sizes:

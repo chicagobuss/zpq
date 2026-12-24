@@ -11,9 +11,12 @@ text when UTF-8, else `{"base64":...}`; UUIDs and INTERVALs in their own forms
 ([docs/binary-output.md](binary-output.md)).
 Encrypted Parquet is refused: zpq does not decrypt.
 
+Read Parquet locally, on S3 or on Azure Blob Storage. [CSV input](csv.md) is local only. The same SELECT
+can read both formats. NDJSON (JSONL) is an output format.
+
 **Filter** with `= != <> < <= > >=`, `IN` / `NOT IN`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `AND` /
 `OR` / `NOT` and grouping parentheses (`--filter`: at most 33 deep), plus row-group stat pruning
-before any bytes are fetched. Keywords and parentheses inside a quoted literal are the literal's; a quote inside one is
+before the reader fetches the data pages. Keywords and parentheses inside a quoted literal are the literal's; a quote inside one is
 doubled (`'O''Reilly'`), and an unterminated quote is an error. NOT is three-valued: a row whose operand is NULL
 passes neither `p` nor `NOT p`. `ILIKE` takes a literal ASCII pattern and folds ASCII letters (and the two characters whose lower case is
 `k` and `i`: KELVIN SIGN and I WITH DOT ABOVE) as DuckDB's `lower` does; a pattern with another non-ASCII character is refused
@@ -59,18 +62,22 @@ in CASE and FILTER still cannot reference other columns.
 
 **Joins** (`zpq query --query`): `INNER`, `LEFT [OUTER]`, `RIGHT [OUTER]` and `CROSS JOIN`, comma joins, `JOIN` and `LEFT JOIN ... USING`
 with one column or several, and nested joins such as `a LEFT JOIN (b JOIN c ON ...) ON ...`, over any number of tables. Any input can
-stand on either side: a Parquet or CSV file, a glob, a file on S3, a CTE, a derived table, or the same file again. A key may be there more
+stand on either side: a local Parquet or CSV file, a glob, a Parquet file on S3 or Azure, a CTE, a derived table, or the same file again. A key may be there more
 than once on both sides, joins may close a cycle, and `ON` takes any condition: several equalities, a key that is worked out
 (`a.k = b.k + 1`), a comparison (`a.v < b.v`), or none (`ON TRUE`).
 
 An equality between the two sides is looked up in a hash table. Its two sides may be integers, DECIMALs, FLOAT or DOUBLE in any
 combination, two texts or BLOBs (compared by their bytes), or two values of one other type: BOOLEAN, DATE, TIME, TIMESTAMP or UUID.
 Other pairs are refused as `JoinKeyTypeMismatch` (exit 2), such as a number with a text or a DATE with a TIMESTAMP: cast one side.
-`INTERVAL` is no key (`JoinKeyType`, exit 2), and a LIST, MAP or STRUCT column can't go through a join.
+`INTERVAL` is no key (`JoinKeyType`, exit 2), and a LIST, MAP or STRUCT cannot be a join key.
+A whole struct can go through a join to Parquet output. For a nested field such as `a.st.x`, select
+`st.x AS x` inside a derived table first and join on `a.x`.
 
-Without `ORDER BY`, the rows come in the order of the largest table ([Join order](output-format.md#join-order)), the same with any
-number of workers and any memory limit. All other tables are held in memory, with only the rows that pass their own conditions and the
-columns that the query needs. A `LEFT JOIN` always holds its right side, and a `RIGHT JOIN` its left. If they don't fit into
+Without `ORDER BY`, the rows come in the order of the largest eligible table ([Join order](output-format.md#join-order)), the same with any
+number of workers and any memory limit. Tables other than the one being scanned are held in memory, with only the rows that pass their own conditions and the
+columns that the query needs. A `LEFT JOIN` holds its right side, and a `RIGHT JOIN` its left.
+For totals or groups ordered by all their keys, zpq may hold the larger table when the footer proves
+a filter will shrink it enough. Check `--explain` for the choice. If they don't fit into
 `--max-memory`, the query ends with exit 1 and says how much it had and asked for; nothing is written to a scratch file.
 `SELECT *`, `t.*` and `USING` name their columns as DuckDB does (a repeated name becomes `id_1`).
 
@@ -87,7 +94,7 @@ A condition in `ON` that fails on a row, such as `CAST(a.s AS INT) = b.n` where 
 with one of the other table. If the join has other equalities, only pairs that agree in those are compared. With several joins, the
 sizes of the tables decide which pairs that is, never the number of workers, the memory limit or the output.
 
-Not supported, and refused by name before any row is read: `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` (all `UnsupportedJoin`,
+Not supported, and refused by name before execution: `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` (all `UnsupportedJoin`,
 exit 2), `LATERAL` (`LateralNotSupported`, exit 2), a correlated `NOT IN`, `IN` and `EXISTS` outside of `WHERE` or under `OR`, `EXISTS`
 with `LIMIT`, and a correlated value in the SELECT list (`SubqueryNotSupported` or `UnsupportedQuery`, exit 2). `SEMI JOIN`, `ANTI JOIN`,
 `ASOF JOIN`, `= ANY` and `< ALL` are syntax errors here.
@@ -148,7 +155,7 @@ one column there, and its fields go by the new name: with `q(k, l)`, `l.a`.
 
 **A subquery as a value** (`WHERE x > (SELECT avg(y) FROM 'f')`): in `WHERE`, `HAVING`, `SELECT`, a join's conditions and any
 expression in them. It must give one column (multi-column subqueries are refused as `SubqueryNotSupported`, and a whole
-struct as `NestedColumnSelected`). No row is NULL, as in DuckDB, and more than one row is `SubqueryRows`. Each uncorrelated
+struct as `NestedColumnSelected`). An empty result gives NULL, and more than one row is `SubqueryRows`. Each uncorrelated
 scalar subquery runs once inside the query engine as a typed value, before the query, under the same memory limit, and
 compares as a column of its type does (including `FLOAT`, `TIME`, `TIMESTAMP WITH TIME ZONE`, `TIMESTAMP_NS`, `UINT64`
 in expressions, `NaN`, infinities, and text containing NUL bytes; a FLOAT column against a DOUBLE value compares as
@@ -169,7 +176,7 @@ run of one `AND` or of one `OR` counts once, as DuckDB's flattened conjunctions 
 of a `WHERE` or join `ON` comparison (`WHERE id < 1 + 1 + ...`) is folded to a literal, so at the default limit 992 operators
 answer in `WHERE` (991 in `ON`). A subquery held by an expression (`IN (SELECT ...)`,
 `EXISTS`, a scalar subquery) costs six levels, as it does DuckDB; a derived table, a CTE and the branch of a set operation start
-afresh. The refusal gives the query's own depth. `--max-expression-depth N` raises the limit to N, any whole number from 1; libzpq takes
+afresh. A chain of derived tables can reach the parser limit at about 164 nested SELECTs. The refusal gives the query's own depth. `--max-expression-depth N` raises the limit to N, any whole number from 1; libzpq takes
 it as the `max_expression_depth` option of `zpq_open`, and the service and the Lambda as the operator's `ZPQ_MAX_EXPRESSION_DEPTH`,
 never as a request field (a request that named it could raise its own admission limit); the WASM build keeps the default. It lengthens
 only a constant chain on the value side of a `WHERE` or join `ON` comparison (which zpq folds to a literal). Parentheses, calls, CASE, subqueries, CTEs, derived tables and parenthesized set operations are held to what the parser reads (1000 levels, `QueryTooDeep`, exit 2) and to the thread's stack
@@ -483,7 +490,7 @@ JSON (avg_state as `<name>__sum` / `<name>__count`), with one difference: the Pa
 INT64, so a sum past the INT64 range (`sum` of BIGINT or UBIGINT values that add past 9223372036854775807) prints in
 JSON and CSV but fails under `-o`, `--format arrow`, and inside a CTE, with `AggIntTooWide` (exit 1); use
 `SUM(CAST(x AS DECIMAL(38,0)))` for a wider typed result.
-`count(*)` is answered straight from row-group metadata; `min / max / sum` are computed by decoding the data unless you
+An unfiltered `count(*)` over Parquet can use row-group metadata. For `min / max / sum`, zpq reads the values unless you
 opt into trusting file statistics — see [Statistics: trust is opt-in](statistics-trust.md). `--max-memory`
 limits what a query holds at once, whatever it does and whatever `-j` is. It is a working budget, not a guarantee on the
 process's resident memory. Footers, plans, decoded pages, tables, rows to sort, fetched bytes and encoded output all draw
@@ -495,7 +502,7 @@ from one budget before they are allocated:
   rows it has to keep. That's nearly the same for any number of workers. We test limits from 40 MB on; below that, a
   query runs if it can.
 - **Input larger than memory:** files are read a row group per worker and a few thousand rows at a time. From S3 and
-  Azure, up to half of the limit is fetched ahead, but no more than 64 MiB or a quarter of the limit, whichever is larger.
+  Azure, the [read-ahead window](execution_knobs.md) depends on available memory and the plan.
 - **Parquet output:** a row group that zpq encodes takes at most a sixteenth of the limit. That is the one thing
   `--max-memory` changes in a file, and only if you give it: see "Output layout" below.
 
@@ -503,7 +510,7 @@ What the process holds beside the limit: the binary, thread stacks, mapped input
 With 1 to 16 workers, a sort at its limit took up to 8 MiB more than that. For a hard ceiling, run zpq under a
 cgroup `memory.max` or `ulimit -v`. The default limit
 (`src/core/system.zig`) is three quarters of the memory size on Lambda; on Linux, 80% of available memory, but at
-least 40 MiB, and no more than three quarters of a cgroup v2 `memory.max`; on macOS, half of physical memory; and
+least 40 MiB before applying the cap of three quarters of a cgroup v2 `memory.max`; on macOS, half of physical memory; and
 512 MiB where none of these
 can be read. Give it as bytes, or as a number (fractions allowed) followed by `K`, `M`, `G` or `T`, with or without a
 `B`, in any case, all powers of 1024: `--max-memory 2GB`, `--max-memory 1.5g`, `--max-memory 1073741824`. A space,
@@ -511,8 +518,9 @@ an exponent (`1e9`) or a `MiB` spelling is refused (exit 2).
 
 Environment settings are documented in [settings from the environment](execution_knobs.md).
 
-Add `--explain` to a query to print its plan as one JSON object instead of running it. That works for every query zpq
-runs, in SQL or with flags. It reads footers, but no pages:
+Add `--explain` to a SELECT or a flag query to print its plan as one JSON object instead of running it.
+It reads Parquet footers without reading data pages. For CSV it inspects the file to determine types.
+UPDATE refuses `--explain`.
 
 | Field | What it says |
 |---|---|
@@ -609,7 +617,7 @@ Its last name is enough where only one column has it.
 - **Elsewhere a struct is no value:** `SELECT st` as text, `count(st)` and `WHERE st = 1` are refused
   (`NestedColumnSelected`). Name a field instead.
 
-**Files that disagree on a column's type.** A query over several files refuses a column that has types which don't go
+**Parquet files that disagree on a column's type.** A query over several files refuses a column that has types which don't go
 together, but only if it needs the column's values. `count(h)`, `h IS NULL` and `h IS NOT NULL` ask only whether there is
 a value, so they work, also through a subquery or a join. A column that one of the files lacks is refused in any case.
 
@@ -699,8 +707,10 @@ accepted and changes nothing.
 direct reads. It is still accepted and changes nothing, as is `--fast-levels`: columns without NULLs are always read
 that way. See [Local reads](local_io.md).
 
-**Stream** S3-to-S3 with in-flight memory bounded independently of file size: multipart upload as the encoder
-produces bytes, a sliding row-group window for re-encode backpressure, and parallel fetch across files.
+**Remote output.** A SELECT or flag query can write Parquet straight to S3 or Azure Blob Storage with
+`-o`. Text and Arrow output require a local destination. Uploads overlap encoding and draw their part
+buffers from the query budget. Keep the output and any trace separate from every input, including the
+right side of a join.
 
 ```bash
 zpq query data.parquet -o out.parquet \

@@ -61,7 +61,9 @@ pub fn describeMany(
 }
 
 pub const Use = @import("read/describe.zig").Use;
+pub const Piece = @import("read/describe.zig").Piece;
 pub const describeMemory = @import("read/describe.zig").describeMemory;
+pub const withoutRows = @import("read/describe.zig").withoutRows;
 
 /// See `learn.zig`.
 pub fn learn(

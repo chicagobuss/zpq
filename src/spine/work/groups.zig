@@ -130,6 +130,7 @@ const nowhere: c.Position = .{ .segment = std.math.maxInt(u64), .row = std.math.
 /// Some of the groups, as rows: the keys, then the calls.
 fn gather(ctx: *const anyopaque, indices: []const usize, lease: c.Lease) anyerror!c.Tile {
     const parts: *const Parts = @ptrCast(@alignCast(ctx));
+    if (parts.list.len > 0 and parts.list[0].layout.purpose == .sent) return error.AnswersNotWorkedOut;
     const a = lease.allocator;
     const columns = try a.alloc(c.Column, parts.schema.len);
     for (columns, parts.schema, 0..) |*column, field, i| {
@@ -170,8 +171,8 @@ pub const Layout = struct {
     /// Number of `.quantile` answers, and each answer's slot in `Part.quantiles` (empty when `quantile_count == 0`).
     quantile_count: usize = 0,
     quantile_index: []const ?usize = &.{},
-    /// Keep raw `text_list` and `quantile_*` buffers after `finish` so a coarser ROLLUP `regroup` step can merge them.
-    for_regroup: bool = false,
+    /// Unless it is for the answers, keep raw `text_list` and `quantile_*` buffers after `finish`: they are merged again.
+    purpose: c.GroupPlan.Purpose = .answers,
     /// Number of `.dec_sum_bytes` answers, and each answer's slot in `Part.dec_sums`.
     dec_sum_count: usize = 0,
     dec_sum_index: []const ?usize = &.{},
@@ -1734,6 +1735,12 @@ pub const Part = struct {
     /// whether they will be asked for by when they began.
     pub fn finish(part: *Part, in_order: bool) !void {
         part.dropSlots();
+        if (part.layout.purpose != .sent) try part.workOut();
+        if (in_order) try part.sort();
+    }
+
+    /// The answers that take work, and whether all others can be handed out.
+    fn workOut(part: *Part) !void {
         for (part.layout.totals, 0..) |own, which| switch (own.keep) {
             inline else => |keep| if (@hasDecl(totals_of.Of(keep), "finish")) {
                 for (0..part.len()) |group| try part.total(keep, which, group).finish(part.a);
@@ -1752,7 +1759,7 @@ pub const Part = struct {
                 }
             };
             // Free raw collected buffers once every `.joined` output is materialized, unless a coarser step will merge them.
-            if (!part.layout.for_regroup) {
+            if (part.layout.purpose == .answers) {
                 for (part.layout.totals, 0..) |own, which| if (own.keep == .text_list) {
                     for (0..part.len()) |group| part.total(.text_list, which, group).deinit(part.a);
                 };
@@ -1799,7 +1806,7 @@ pub const Part = struct {
                             for (qis, out) |qi, val| part.quantiles[qi * n_groups + group] = val;
                         }
                     }
-                    if (!part.layout.for_regroup) {
+                    if (part.layout.purpose == .answers) {
                         for (0..n_groups) |group| switch (keep) {
                             .quantile_int => part.total(.quantile_int, which, group).deinit(part.a),
                             .quantile_wide => part.total(.quantile_wide, which, group).deinit(part.a),
@@ -1834,7 +1841,9 @@ pub const Part = struct {
         for (part.layout.answers, 0..) |answer, i| if (part.layout.canFail(answer)) {
             for (0..part.len()) |group| _ = try part.answerValue(i, group);
         };
-        if (!in_order) return;
+    }
+
+    fn sort(part: *Part) !void {
         part.sorted = try part.a.alloc(u32, part.len());
         for (part.sorted, 0..) |*group, i| group.* = @intCast(i);
         std.mem.sortUnstable(u32, part.sorted, part.positions.items, earlier);

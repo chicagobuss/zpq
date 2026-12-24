@@ -3,6 +3,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const schema = @import("../../core/schema.zig");
+const thrift = @import("../../core/thrift.zig");
 const column_types = @import("../../core/parquet/column_types.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
@@ -40,6 +41,11 @@ pub const Use = struct {
     workers: usize = 1,
     /// Use them for a small file too.
     all_workers: bool = false,
+    /// For whoever has only a part of a table. By name that is asked for: which part of the file is meant, and in which
+    /// version. All of any if there are none.
+    pieces: []const Piece = &.{},
+    /// And what `withoutRows` said of the whole table, whose types these files have to be read as.
+    settled: ?[]const u8 = null,
 
     /// Which columns of a CSV file it may use. Null for all.
     fn of(use: Use, a: A, first: []const []const u8) !?[]const bool {
@@ -60,6 +66,9 @@ pub const Use = struct {
         return asked;
     }
 };
+
+/// A part of a file.
+pub const Piece = struct { path: []const u8, span: Snapshot.Span = .{}, version: ?[]const u8 = null };
 
 /// Bind a caller-owned in-memory Parquet or CSV file to the same `Snapshot` and `local.zig` reader path.
 pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []const u8, use: Use) !C.Source {
@@ -86,7 +95,22 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     }
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
-    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, null);
+    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, use.settled, null);
+}
+
+/// A Parquet file without rows, with the columns that all files of `src` settled on. So whoever has it knows the table
+/// as if it had the files. Null for CSV.
+pub fn withoutRows(a: A, src: C.Source) !?[]const u8 {
+    var meta = ((Snapshot.file(src, 0) orelse return null).meta orelse return null).*;
+    meta.num_rows = 0;
+    meta.row_groups = .empty;
+    meta.created_by = null;
+    meta.column_orders = null;
+    var writer: thrift.Writer = .init(a);
+    try meta.write(&writer);
+    const bytes = writer.bytes();
+    const len = std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(bytes.len)));
+    return try std.mem.concat(a, u8, &.{ "PAR1", bytes, &len, "PAR1" });
 }
 
 fn describeCsvBytes(
@@ -137,7 +161,12 @@ pub fn describeMany(
     if (cloud) |t| try t.check(diag);
     var all_paths: std.ArrayList([]const u8) = .empty;
     var all_addrs: std.ArrayList(store.Address) = .empty;
-    for (inputs) |inp| {
+    if (use.pieces.len != 0 and use.pieces.len != inputs.len) return error.InvalidPlan;
+    var pieces: std.ArrayList(Piece) = .empty;
+    defer pieces.deinit(brief);
+    for (inputs, 0..) |inp, nth| {
+        const piece: Piece = if (use.pieces.len > 0) use.pieces[nth] else .{ .path = inp };
+        if (!piece.span.sound()) return error.InvalidPlan;
         errdefer Diag.keepInput(diag, inp, null);
         // The folder may have many files that don't match, and their names are of no use after this.
         var listing: std.heap.ArenaAllocator = .init(brief);
@@ -160,6 +189,7 @@ pub fn describeMany(
                 try all_addrs.append(arena, .{ .public = own, .open = own });
             }
         }
+        try pieces.appendNTimes(brief, piece, all_paths.items.len - pieces.items.len);
     }
     const paths = all_paths.items;
     const name = inputs[0];
@@ -194,6 +224,7 @@ pub fn describeMany(
             }).?;
             defer end.deinit();
             versions[i] = try arena.dupe(u8, end.version);
+            if (pieces.items[i].version) |want| if (!std.mem.eql(u8, want, versions[i])) return error.SourceChanged;
             // A local file's version is what the file system says of it.
             if (store.isRemote(path) and !store.isExact(end.version)) exact = false;
             // What came before the footer is kept for as long as nobody needs the memory, and reading the footer may.
@@ -204,6 +235,7 @@ pub fn describeMany(
                 .meta = meta,
                 .len = end.len(),
                 .footer_len = end.footer_len,
+                .span = pieces.items[i].span,
                 .kept = place,
                 .address = all_addrs.items[i],
             };
@@ -213,7 +245,8 @@ pub fn describeMany(
             return if (err == error.EmptyFile and input_format == .csv) error.CsvEmpty else unopened(diag, path, err);
         defer file.unmap();
         versions[i] = try arena.dupe(u8, &@import("local.zig").version(file.stamp));
-        kept.* = .{ .len = file.bytes.len };
+        if (pieces.items[i].version) |want| if (!std.mem.eql(u8, want, versions[i])) return error.SourceChanged;
+        kept.* = .{ .len = file.bytes.len, .span = pieces.items[i].span };
         if (isCsv(path, file.bytes, input_format)) {
             footers = false;
             own.* = try describeCsvBytes(arena, brief, file.bytes, csv_opts, use, kept, diag);
@@ -232,7 +265,7 @@ pub fn describeMany(
         file.intact(path) catch return error.SourceChanged;
         warm.described(i);
     }
-    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, diag);
+    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, diag);
 }
 
 /// A local file that can't be opened, by the few names that frontends know. `Diag.cause` says why.
@@ -258,6 +291,7 @@ fn finishDescribe(
     footers: bool,
     remote: bool,
     exact: bool,
+    settled: ?[]const u8,
     diag: ?*Diag,
 ) !C.Source {
     const snapshot = try arena.create(Snapshot.Snapshot);
@@ -273,7 +307,7 @@ fn finishDescribe(
         .remote = remote,
     };
     // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
-    if (footers) try settle(transport, arena, file_arena, source, metas, diag);
+    if (footers) try settle(transport, arena, file_arena, source, metas, settled, diag);
     for (metas, files, columns, 0..) |*meta, *kept, *own, i| if (kept.meta != null) {
         const same = i > 0 and files[i - 1].meta != null and meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
         own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
@@ -327,13 +361,17 @@ fn settle(
     brief_arena: *std.heap.ArenaAllocator,
     source: C.Source,
     metas: []schema.FileMetaData,
+    /// `Use.settled`
+    given: ?[]const u8,
     diag: ?*Diag,
 ) !void {
     const first = &metas[0];
-    for (metas[1..]) |*m| {
+    const to: ?schema.FileMetaData = if (given) |bytes| try footer.schemaOf(arena, try metadata.footerOf(bytes), null) else null;
+    if (to == null) for (metas[1..]) |*m| {
         if (m.schema.items.ptr != first.schema.items.ptr) break;
     } else return;
     for (metas[1..]) |*m| if (m.schema.items.len != first.schema.items.len) return;
+    if (to) |*whole| if (whole.schema.items.len != first.schema.items.len) return error.SourceChanged;
     _ = brief_arena.reset(.free_all);
     const brief = brief_arena.allocator();
 
@@ -342,7 +380,8 @@ fn settle(
     while (leaves.next()) |leaf| {
         var unsigned: usize = 0;
         for (metas) |*m| unsigned += @intFromBool(schema.isUnsignedInt64(m.schema.items[leaves.pos - 1]));
-        if (unsigned > 0 and unsigned < metas.len) try ids.append(brief, @intCast(leaf.index));
+        const other = if (to) |*whole| !schema.isUnsignedInt64(whole.schema.items[leaves.pos - 1]) else false;
+        if (unsigned > 0 and (unsigned < metas.len or other)) try ids.append(brief, @intCast(leaf.index));
     }
     const own = try brief.dupe(schema.FileMetaData, metas);
     if (ids.items.len > 0) for (own, 0..) |*m, i| {
@@ -353,7 +392,8 @@ fn settle(
         for (groups, 0..) |*rg, n| rg.* = try known.kept.group(brief, m, n, known.kept.columns);
         m.row_groups = .fromOwnedSlice(groups);
     };
-    for (try column_types.settle(arena, own), metas) |*settled, *m| {
+    const types = if (to) |*whole| try column_types.towards(arena, own, whole) else &.{};
+    for (try column_types.settleAs(arena, own, types), metas) |*settled, *m| {
         m.* = settled.*;
         // These were for settling alone, and go.
         m.row_groups = .empty;

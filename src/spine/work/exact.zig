@@ -5,6 +5,7 @@
 //! too far apart in size, goes on in one integer wide enough for every double there is.
 
 const std = @import("std");
+const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Sum = struct {
@@ -52,6 +53,23 @@ pub const Sum = struct {
     pub fn value(s: Sum) ?f64 {
         if (s.empty()) return null;
         return if (s.asWide()) |wide| wide.value() else s.high;
+    }
+
+    /// Both doubles. If the sum is in a `Wide`, all of that follows after the block.
+    pub fn sent(s: *const Sum) [2]u64 {
+        return .{ if (s.asWide() != null) 0 else @bitCast(s.high), @bitCast(s.low) };
+    }
+    pub fn sendApart(s: *const Sum, out: *wire.Out) !void {
+        const wide = s.asWide() orelse return;
+        for (wide.words) |word| try out.word(word);
+        try out.word(@bitCast(wide.special));
+    }
+    pub fn received(words: [2]u64, in: *wire.In) !Sum {
+        if (words[1] != @as(u64, @bitCast(in_wide))) return .{ .high = @bitCast(words[0]), .low = @bitCast(words[1]) };
+        const wide = try in.brief.create(Wide);
+        for (&wide.words) |*word| word.* = try in.word();
+        wide.special = @bitCast(try in.word());
+        return .{ .high = @bitCast(@as(u64, @intFromPtr(wide))), .low = in_wide };
     }
 
     fn empty(s: Sum) bool {

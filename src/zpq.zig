@@ -5,6 +5,8 @@
 //! must remain free of allocations beyond what callers pass in.
 
 pub const fanout = @import("fanout.zig");
+/// Version and revision. Another program may mean something else by the same query.
+pub const program: []const u8 = @import("build_options").program;
 pub const core = struct {
     pub const path_registry = @import("core/path_registry.zig");
     pub const selected_batch = @import("core/selected_batch.zig");

@@ -33,10 +33,17 @@ const Check = struct {
     fn run(v: *Check) Error!void {
         for (v.attempt.steps, 0..) |step, i| {
             v.reader = .of(i);
+            if (i == 0) if (v.attempt.borrowed_group) |relation| {
+                if (step.relation != relation or step.op != .group or step.op.group.purpose != .regroup or step.inputs.len != 0)
+                    return error.WrongProduct;
+                // Its programs and their scalar inputs belong to the workers.
+                continue;
+            };
             // The scalar operation defines a slot. Everywhere else a slot reads it.
             if (step.op != .scalar) try v.references(step.op);
         }
         for (v.attempt.phases, 0..) |phase, at| {
+            if (v.attempt.borrowed_group != null and phase.into.index() == 0) return error.WrongProduct;
             try v.inputs(at, phase.into);
             for (phase.arms) |arm| {
                 const source = v.attempt.steps[arm.read.index()];
@@ -48,7 +55,10 @@ const Check = struct {
                     v.reader = phase.into;
                     try v.live(at, arm.read);
                 }
-                for (arm.steps) |id| try v.inputs(at, id);
+                for (arm.steps) |id| {
+                    if (v.attempt.borrowed_group != null and id.index() == 0) return error.WrongProduct;
+                    try v.inputs(at, id);
+                }
             }
         }
     }
@@ -60,7 +70,7 @@ const Check = struct {
 
     fn live(v: *Check, at: usize, input: c.StepId) Error!void {
         v.producer = input.index();
-        for (v.attempt.phases[0..at]) |phase| {
+        if (input.index() != 0 or v.attempt.borrowed_group == null) for (v.attempt.phases[0..at]) |phase| {
             if (phase.into == input) break;
         } else return error.NotSealed;
         // Release looks through the entire suffix. If it sees this use immediately before the
@@ -117,7 +127,7 @@ const Check = struct {
         } else if (T == @FieldType(c.Cut, "keys_of")) {
             switch (try v.producerOp(value.producer)) {
                 .keys, .build => {},
-                .group => |g| if (g.for_regroup or g.order != .appearance) return error.WrongProduct,
+                .group => |g| if (g.purpose != .answers or g.order != .appearance) return error.WrongProduct,
                 else => return error.WrongProduct,
             }
         } else if (T == c.Sealed(c.Keys)) {
@@ -126,7 +136,8 @@ const Check = struct {
             if (try v.producerOp(value.step) != .build) return error.WrongProduct;
         } else if (T == c.Sealed(c.MergeableGroups)) {
             switch (try v.producerOp(value.step)) {
-                inline .group, .regroup => |g| if (!g.for_regroup) return error.WrongProduct,
+                .group => |g| if (g.purpose != .regroup) return error.WrongProduct,
+                .regroup => |g| if (!g.for_regroup) return error.WrongProduct,
                 else => return error.WrongProduct,
             }
         }
@@ -242,7 +253,7 @@ test "spine plan requires each cut, join, late fetch and grouping to name its pr
         .totals = &.{},
         .enough = .{ .keys = &.{0}, .once = &.{.{ .step = .of(0) }} },
     } });
-    try missing(&p, .{ .group = .{ .keys = &.{}, .totals = &.{}, .for_regroup = true } }, .{
+    try missing(&p, .{ .group = .{ .keys = &.{}, .totals = &.{}, .purpose = .regroup } }, .{
         .regroup = .{ .groups = .{ .step = .of(0) }, .keys = &.{}, .calls = &.{} },
     });
 }
@@ -353,4 +364,21 @@ test "spine plan rejects a listed producer of the wrong kind" {
     try t.expectError(error.WrongProduct, v.run());
     steps[0].op = scalar;
     try v.run();
+}
+
+test "spine plan borrows only step zero and never produces it" {
+    const p: Programs = .{ .arena = t.allocator, .parse = undefined };
+    const group = stepOf(.{ .group = .{ .keys = &.{}, .totals = &.{}, .purpose = .regroup } });
+    const steps = [_]c.Step{ group, group, stepOf(.{ .limit = .{} }) };
+    var attempt = attemptOf(&steps, &.{.{ .into = .of(2), .arms = &.{.{ .read = .of(0), .steps = &.{} }} }});
+    var v: Check = .{ .attempt = &attempt, .programs = &p };
+    try t.expectError(error.NotSealed, v.run());
+    attempt.borrowed_group = .of(1);
+    try t.expectError(error.WrongProduct, v.run());
+    attempt.borrowed_group = .of(0);
+    try v.run();
+    attempt.phases = &.{.{ .into = .of(2), .arms = &.{.{ .read = .of(1), .steps = &.{} }} }};
+    try t.expectError(error.NotSealed, v.run());
+    attempt.phases = &.{.{ .into = .of(0), .arms = &.{} }};
+    try t.expectError(error.WrongProduct, v.run());
 }

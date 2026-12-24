@@ -16,10 +16,13 @@ const hll = @import("hll.zig");
 const quantile = @import("../../core/expr/aggregate/quantile.zig");
 const rows = @import("rows.zig");
 const variance = @import("variance.zig");
+const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Keep = @FieldType(c.Total, "keep");
 
+/// One that can go to another program says itself in `sent_words` numbers, and what doesn't fit there it sends after
+/// those of the whole block (`sendApart`). `received` makes it again, and may borrow from what came.
 pub fn Of(comptime keep: Keep) type {
     return switch (keep) {
         .count => Count,
@@ -78,6 +81,13 @@ pub const Count = struct {
     pub fn merge(t: *Count, _: Allocator, more: *const Count) !void {
         t.n += more.n;
     }
+    pub const sent_words = 1;
+    pub fn sent(t: *const Count) [1]u64 {
+        return .{t.n};
+    }
+    pub fn received(words: [1]u64, _: *wire.In) !Count {
+        return .{ .n = words[0] };
+    }
     pub fn value(t: Count) !?rows.Value {
         return .{ .int = @intCast(t.n) };
     }
@@ -130,6 +140,14 @@ pub const Int = struct {
     pub fn plus(t: Int, count: u64, by: i64) Int {
         return .{ .twice = t.twice + 2 * @as(i128, by) * count };
     }
+    pub const sent_words = 2;
+    pub fn sent(t: *const Int) [2]u64 {
+        const word = wire.zigzag(i128, t.twice);
+        return .{ @truncate(word), @truncate(word >> 64) };
+    }
+    pub fn received(words: [2]u64, _: *wire.In) !Int {
+        return .{ .twice = wire.unzigzag(i128, @as(u128, words[1]) << 64 | words[0]) };
+    }
     pub fn value(t: Int) !?rows.Value {
         return if (t.twice & 1 == 0) null else .{ .wide = t.twice >> 1 };
     }
@@ -148,6 +166,16 @@ pub const Wide = struct {
     }
     pub fn merge(t: *Wide, _: Allocator, more: *const Wide) !void {
         t.addMany(more.sum.get(), more.sum.n);
+    }
+    pub const sent_words = 4;
+    pub fn sent(t: *const Wide) [4]u64 {
+        const word = wire.zigzag(i192, t.sum.get());
+        return .{ @truncate(word), @truncate(word >> 64), @truncate(word >> 128), t.sum.n };
+    }
+    pub fn received(words: [4]u64, _: *wire.In) !Wide {
+        var t: Wide = .{};
+        t.addMany(wire.unzigzag(i192, @as(u192, words[2]) << 128 | @as(u192, words[1]) << 64 | words[0]), words[3]);
+        return t;
     }
     pub fn value(t: Wide) !?rows.Value {
         return if (try t.sum.result()) |sum| .{ .wide = sum } else null;
@@ -178,6 +206,16 @@ pub const Double = struct {
     }
     pub fn merge(t: *Double, a: Allocator, more: *const Double) !void {
         try t.sum.merge(a, more.sum);
+    }
+    pub const sent_words = 2;
+    pub fn sent(t: *const Double) [2]u64 {
+        return t.sum.sent();
+    }
+    pub fn sendApart(t: *const Double, out: *wire.Out) !void {
+        try t.sum.sendApart(out);
+    }
+    pub fn received(words: [2]u64, in: *wire.In) !Double {
+        return .{ .sum = try .received(words, in) };
     }
     pub fn value(t: Double) !?rows.Value {
         return if (t.sum.value()) |sum| .{ .double = sum } else null;
@@ -211,6 +249,13 @@ pub fn ExtremeBool(comptime is_max: bool) type {
         }
         pub fn merge(t: *Self, _: Allocator, more: *const Self) !void {
             t.state = @max(t.state, more.state);
+        }
+        pub const sent_words = 1;
+        pub fn sent(t: *const Self) [1]u64 {
+            return .{t.state};
+        }
+        pub fn received(words: [1]u64, _: *wire.In) !Self {
+            return .{ .state = words[0] };
         }
         pub fn value(t: Self) !?rows.Value {
             if (t.state == 0) return null;
@@ -250,6 +295,13 @@ pub fn ExtremeInt(comptime is_max: bool) type {
         pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
             if (more.has != 0) try t.add(a, more.val);
         }
+        pub const sent_words = 2;
+        pub fn sent(t: *const Self) [2]u64 {
+            return .{ wire.zigzag(i64, t.val), t.has };
+        }
+        pub fn received(words: [2]u64, _: *wire.In) !Self {
+            return .{ .val = wire.unzigzag(i64, words[0]), .has = words[1] };
+        }
         pub fn value(t: Self) !?rows.Value {
             return if (t.has == 0) null else .{ .int = t.val };
         }
@@ -286,6 +338,14 @@ pub fn ExtremeWide(comptime is_max: bool) type {
         }
         pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
             if (more.has != 0) try t.add(a, more.val);
+        }
+        pub const sent_words = 3;
+        pub fn sent(t: *const Self) [3]u64 {
+            const word = wire.zigzag(i128, t.val);
+            return .{ @truncate(word), @truncate(word >> 64), t.has };
+        }
+        pub fn received(words: [3]u64, _: *wire.In) !Self {
+            return .{ .val = wire.unzigzag(i128, @as(u128, words[1]) << 64 | words[0]), .has = words[2] };
         }
         pub fn value(t: Self) !?rows.Value {
             return if (t.has == 0) null else .{ .wide = t.val };
@@ -324,6 +384,13 @@ pub fn ExtremeDouble(comptime is_max: bool) type {
         }
         pub fn merge(t: *Self, _: Allocator, more: *const Self) !void {
             t.state = @max(t.state, more.state);
+        }
+        pub const sent_words = 1;
+        pub fn sent(t: *const Self) [1]u64 {
+            return .{t.state};
+        }
+        pub fn received(words: [1]u64, _: *wire.In) !Self {
+            return .{ .state = words[0] };
         }
         pub fn value(t: Self) !?rows.Value {
             if (t.state == 0) return null;
@@ -415,6 +482,20 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
 
         pub fn merge(t: *Self, a: Allocator, more: *const Self) !void {
             if (more.has()) try t.add(a, more.slice());
+        }
+
+        /// One more than the length, or 0 for none.
+        pub const sent_words = 1;
+        pub fn sent(t: *const Self) [1]u64 {
+            return .{if (t.has()) t.len + 1 else 0};
+        }
+        pub fn sendApart(t: *const Self, out: *wire.Out) !void {
+            if (t.has()) try out.raw(t.slice());
+        }
+        pub fn received(words: [1]u64, in: *wire.In) !Self {
+            if (words[0] == 0) return .{};
+            const text = try in.text(words[0] - 1);
+            return .{ .ptr = @constCast(text.ptr), .len = text.len, .cap_flag = 1 };
         }
 
         pub fn value(t: Self) !?rows.Value {
@@ -607,6 +688,52 @@ pub fn ArgExtreme(comptime is_max: bool) type {
             if (!t.has()) return 0;
             const val = if (t.valLane() == .bytes) t.val.bytes.capacity() else 0;
             return val + if (t.argLane() == .bytes) t.arg.bytes.capacity() else 0;
+        }
+
+        /// Where its row stands, what the lanes are, and both cells. Of a text a cell has the length.
+        pub const sent_words = 7;
+        pub fn sent(t: *const Self) [7]u64 {
+            if (!t.has()) return @splat(0);
+            const val = cellWords(t.valLane(), t.val);
+            const arg = cellWords(t.argLane(), t.arg);
+            return .{ t.pos.segment, t.pos.row, t.flags, val[0], val[1], arg[0], arg[1] };
+        }
+        pub fn sendApart(t: *const Self, out: *wire.Out) !void {
+            if (!t.has()) return;
+            if (t.valLane() == .bytes) try out.raw(t.val.bytes.slice());
+            if (t.argLane() == .bytes) try out.raw(t.arg.bytes.slice());
+        }
+        pub fn received(words: [7]u64, in: *wire.In) !Self {
+            if (words[2] == 0) return .{};
+            const last = @typeInfo(c.Lane).@"enum".field_names.len - 1;
+            if (words[2] & 1 == 0 or words[2] >> 7 != 0 or words[2] >> 1 & 7 > last or words[2] >> 4 & 7 > last)
+                return error.DamagedGroups;
+            var t: Self = .{ .pos = try in.position(words[0], words[1]), .flags = words[2] };
+            t.val = try cellOf(t.valLane(), words[3..5].*, in);
+            t.arg = try cellOf(t.argLane(), words[5..7].*, in);
+            return t;
+        }
+
+        fn cellWords(lane: c.Lane, cell: Cell) [2]u64 {
+            return switch (lane) {
+                .boolean => .{ @intFromBool(cell.boolean), 0 },
+                .int => .{ wire.zigzag(i64, cell.int), 0 },
+                .wide => .{ @truncate(wire.zigzag(i128, cell.wide)), @truncate(wire.zigzag(i128, cell.wide) >> 64) },
+                .double => .{ @bitCast(cell.double), 0 },
+                .bytes => .{ cell.bytes.len, 0 },
+            };
+        }
+        fn cellOf(lane: c.Lane, words: [2]u64, in: *wire.In) !Cell {
+            return switch (lane) {
+                .boolean => .{ .boolean = words[0] != 0 },
+                .int => .{ .int = wire.unzigzag(i64, words[0]) },
+                .wide => .{ .wide = wire.unzigzag(i128, @as(u128, words[1]) << 64 | words[0]) },
+                .double => .{ .double = @bitCast(words[0]) },
+                .bytes => text: {
+                    const text = try in.text(words[0]);
+                    break :text .{ .bytes = .{ .ptr = @constCast(text.ptr), .len = text.len } };
+                },
+            };
         }
 
         pub fn value(t: Self) !?rows.Value {
@@ -1184,6 +1311,17 @@ pub fn Hll(comptime kind: hll.Kind) type {
             t.sketch = mem;
         }
 
+        pub const sent_words = 1;
+        pub fn sent(t: *const Self) [1]u64 {
+            return .{@intFromBool(t.sketch != null)};
+        }
+        pub fn sendApart(t: *const Self, out: *wire.Out) !void {
+            if (t.sketch) |s| try out.raw(s);
+        }
+        pub fn received(words: [1]u64, in: *wire.In) !Self {
+            return if (words[0] == 0) .{} else .{ .sketch = @constCast((try in.raw(hll.registers))[0..hll.registers]) };
+        }
+
         pub fn value(t: Self) !?rows.Value {
             return .{ .int = if (t.sketch) |s| hll.count(s) else 0 };
         }
@@ -1564,6 +1702,16 @@ pub const Variance = struct {
     }
     pub fn merge(t: *Variance, a: Allocator, more: *const Variance) !void {
         try t.acc.merge(a, &more.acc);
+    }
+    pub const sent_words = variance.Accumulator.sent_words;
+    pub fn sent(t: *const Variance) [sent_words]u64 {
+        return t.acc.sent();
+    }
+    pub fn sendApart(t: *const Variance, out: *wire.Out) !void {
+        try t.acc.sendApart(out);
+    }
+    pub fn received(words: [sent_words]u64, in: *wire.In) !Variance {
+        return .{ .acc = try .received(words, in) };
     }
     pub fn extraBytes(t: *const Variance) usize {
         return t.acc.extraBytes();

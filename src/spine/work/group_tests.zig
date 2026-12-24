@@ -293,7 +293,7 @@ test "groups put together by fewer keys are those that the rows make by these ke
             var slots: [answers.len]usize = undefined;
             for (&slots, ways[way.of].keys.len..) |*slot, at| slot.* = at;
             const store = if (which == 0) rows: {
-                step.op.group.for_regroup = true;
+                step.op.group.purpose = .regroup;
                 break :rows try group.start(step, &.{}, lease, workers[0], evaluator);
             } else again: {
                 step.inputs = &inputs;
@@ -352,7 +352,7 @@ test "only groups that still have all they have come to can be put together" {
         .len = 100,
         .gather = for_readers.groups.gather,
     } };
-    step.op.group.for_regroup = true;
+    step.op.group.purpose = .regroup;
     const kept = try group.start(step, &.{}, lease, 1, evaluator);
     defer kept.deinit(kept.ctx);
     const right = (try feed(kept, &input, 90, 1, random)).sealed;
@@ -2576,7 +2576,7 @@ test "ROLLUP regroup merges approx_count_distinct without mutating donor" {
         .relation = .of(0),
         .inputs = &.{},
         .schema = fine_schema,
-        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .for_regroup = true } },
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .purpose = .regroup } },
     }, &.{}, lease, 1, evaluator);
     defer fine.deinit(fine.ctx);
     _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);
@@ -2788,7 +2788,7 @@ test "ROLLUP regroup merges median and quantile_cont without mutating donor" {
         .relation = .of(0),
         .inputs = &.{},
         .schema = fine_schema,
-        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = coarse_answers, .for_regroup = true } },
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = coarse_answers, .purpose = .regroup } },
     }, &.{}, lease, 1, evaluator);
     defer fine.deinit(fine.ctx);
     _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);
@@ -2991,7 +2991,7 @@ test "ROLLUP regroup merges string_agg preserving original Position order withou
         .relation = .of(0),
         .inputs = &.{},
         .schema = fine_schema,
-        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = answers, .for_regroup = true } },
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = answers, .purpose = .regroup } },
     }, &.{}, lease, 1, evaluator);
     defer fine.deinit(fine.ctx);
     _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);
@@ -3177,7 +3177,7 @@ test "ROLLUP regroup merges exact variance without mutating donor" {
         .relation = .of(0),
         .inputs = &.{},
         .schema = fine_schema,
-        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = answers, .for_regroup = true } },
+        .op = .{ .group = .{ .keys = &.{.of(0)}, .totals = totals_spec, .answers = answers, .purpose = .regroup } },
     }, &.{}, lease, 1, evaluator);
     defer fine.deinit(fine.ctx);
     _ = try fine.worker(fine.ctx, 0).tile(fine.worker(fine.ctx, 0).ctx, tile);

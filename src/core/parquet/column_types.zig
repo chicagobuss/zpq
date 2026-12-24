@@ -151,6 +151,24 @@ pub fn changed(
     return out.items;
 }
 
+/// What `metas` have to settle at if they are only some of a query's files, and all of them settled at the schema of `to`:
+/// its types, where one of these stores another. A column that can't be read as that stays, for `refuse`.
+pub fn towards(arena: std.mem.Allocator, metas: []const schema.FileMetaData, to: *const schema.FileMetaData) ![]const Settled {
+    var out: std.ArrayList(Settled) = .empty;
+    for (metas) |*m| if (m.schema.items.len != to.schema.items.len) return out.items;
+    var it: schema.LeafIterator = .init(to.schema.items);
+    while (it.next()) |leaf| {
+        const at = it.pos - 1;
+        for (metas) |*m| {
+            if (!sameType(&m.schema.items[at], leaf.element)) break;
+        } else continue;
+        const one: Settled = .{ .column = leaf.index, .element = leaf.element.* };
+        _ = given(arena, metas, &.{one}, leaf.index, at) catch |err| if (err == error.SchemaMismatch) continue else return err;
+        try out.append(arena, one);
+    }
+    return out.items;
+}
+
 /// The type `types` give a leaf, which must be one that each file's own settles at beside it: another process sent it.
 fn given(
     arena: std.mem.Allocator,

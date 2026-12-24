@@ -290,6 +290,8 @@ pub const Plan = struct {
     attempts: []const Attempt, // enter at zero, edges point strictly forward
 };
 pub const Attempt = struct {
+    /// Step zero already holds the sealed groups of this relation. The caller owns them through the last phase.
+    borrowed_group: ?RelationId = null,
     steps: []const Step, // dependency order
     phases: []const Phase,
     workers: usize,
@@ -777,8 +779,7 @@ pub const GroupPlan = struct {
     /// One per output aggregate column. Empty defaults to 1-to-1 `.itself` on `totals`.
     answers: []const Answer = &.{},
     loop: Loop = .general,
-    /// Seal `MergeableGroups`, for a step that puts them together.
-    for_regroup: bool = false,
+    purpose: Purpose = .answers,
     /// Fewer keys that make the same groups.
     enough: ?Enough = null,
     order: Order = .appearance,
@@ -816,6 +817,15 @@ pub const GroupPlan = struct {
             by_position,
         };
     };
+    pub const Purpose = enum {
+        answers,
+        /// Seal `MergeableGroups`, for a step that puts them together. The answers are there too.
+        regroup,
+        /// Seal `MergeableGroups` whose answers nobody works out: these are the groups of only a part of the input, and
+        /// another program puts them together with the others'. A sum that is too large here may not be in the end.
+        sent,
+    };
+
     pub const Enough = struct {
         /// Indices of `GroupPlan.keys`, in order, at least one.
         keys: []const u32,
@@ -845,7 +855,7 @@ pub const RegroupPlan = struct {
     /// By their slots there, as are the calls.
     keys: []const usize,
     calls: []const usize,
-    /// As in `GroupPlan`.
+    /// Whether another step puts these together.
     for_regroup: bool = false,
 };
 /// Key programs see their own input. The residual sees left then right
@@ -1568,7 +1578,8 @@ pub const GroupTable = struct {
 /// Groups that others by fewer keys can be made of, since all that they have come to is still there: their totals, and
 /// for every DISTINCT call the values it has had.
 pub const MergeableGroups = struct {
-    /// To read them like any others.
+    /// To read them like any others. Of groups to be `sent` only `len` means anything: `gather` is an error, because
+    /// nobody has worked out their answers.
     view: GroupTable,
     state: *const GroupState,
 };
@@ -1810,6 +1821,9 @@ pub const Sink = struct {
     /// if that one will do. The driver uses it on the same terms as `encode`,
     /// and a sink has one of the two at most.
     keep: ?*const fn (*const anyopaque, Lease, usize) anyerror!?OutputKeeper = null,
+    /// Only for a plan that ends with groups to be `sent`, and then it has to be there, in a sink that is `staged`:
+    /// takes them instead of any rows. They are gone when it returns, and another attempt may bring all of them again.
+    groups: ?*const fn (*anyopaque, MergeableGroups, Lease) anyerror!void = null,
     /// Offers arrive one at a time, in the order of the answer.
     write: *const fn (*anyopaque, Offer) anyerror!void,
     /// Optional, for a resumable sink that holds rows back or takes memory from its lease. Asked when an attempt has

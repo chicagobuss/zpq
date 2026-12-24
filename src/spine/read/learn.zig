@@ -50,7 +50,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         const end = if (wanted.len > 0) try ahead.take(i) else null;
         defer if (end) |one| one.deinit();
         f.footer = if (end) |one|
-            Footer.read(a, brief, described, one.footer(), one.len(), ids) catch |err|
+            Footer.read(a, brief, described, one.footer(), one.len(), ids, f.span) catch |err|
                 return invalid(diag, source.paths[i], err)
         else
             try footerOf(ctx, a, brief, source, i, described, ids, diag);
@@ -108,28 +108,29 @@ pub fn footerOf(
     diag: ?*Diag,
 ) !Footer {
     const path = source.paths[i];
+    const span: snapshot.Span = if (snapshot.file(source, i)) |seen| seen.span else .{};
     errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
     if (source.remote) {
         const bytes = try remoteBytes(ctx, brief, source, i);
         defer brief.free(bytes);
-        return Footer.read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns) catch |err|
+        return Footer.read(a, brief, described, bytes, snapshot.file(source, i).?.len, columns, span) catch |err|
             invalid(diag, path, err);
     }
     if (snapshot.file(source, i)) |seen| {
         if (seen.whole) |bytes|
-            return readMapped(a, brief, described, bytes, columns) catch |err| invalid(diag, path, err);
+            return readMapped(a, brief, described, bytes, columns, span) catch |err| invalid(diag, path, err);
         if (seen.kept) |kept| {
             const bytes = kept.endings.take(kept.ending);
             defer kept.endings.free(bytes);
             if (bytes.len > 0)
-                return Footer.read(a, brief, described, bytes, seen.len, columns) catch |err| invalid(diag, path, err);
+                return Footer.read(a, brief, described, bytes, seen.len, columns, span) catch |err| invalid(diag, path, err);
         }
     }
     // A footer can be larger than all the memory a query may use, so a local one is read where it is. If the file
     // changed meanwhile, neither what was read nor what was found to be damaged means anything.
     const map = try @import("local.zig").map(path, source.versions[i]);
     defer map.unmap();
-    const footer = readMapped(a, brief, described, map.bytes, columns);
+    const footer = readMapped(a, brief, described, map.bytes, columns, span);
     if (footer) |_| {} else |err| if (err == error.OutOfMemory) return err;
     map.intact(path) catch return error.SourceChanged;
     return footer catch |err| invalid(diag, path, err);
@@ -141,8 +142,9 @@ fn readMapped(
     described: *const schema.FileMetaData,
     file: []const u8,
     columns: []const u32,
+    span: snapshot.Span,
 ) !Footer {
-    return .read(a, brief, described, try metadata.footerOf(file), file.len, columns);
+    return .read(a, brief, described, try metadata.footerOf(file), file.len, columns, span);
 }
 
 /// The footer of remote path `i`, without its trailer, from the version that describe saw. It is a block of its own from

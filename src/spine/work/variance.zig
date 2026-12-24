@@ -11,6 +11,7 @@
 //! with `S2` in units of `2^-2148`).
 
 const std = @import("std");
+const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Kind = enum {
@@ -296,6 +297,34 @@ pub const Accumulator = struct {
             }
         }
         return acc.mergeViaWide(a, more);
+    }
+
+    pub const sent_words = 7;
+    /// All of it. If it is in a `Wide`, that follows after the block.
+    pub fn sent(acc: *const Accumulator) [sent_words]u64 {
+        const d1 = wire.zigzag(i128, acc.d1);
+        const payload = if (acc.tag == .wide) 0 else acc.payload;
+        return .{ acc.n, @truncate(d1), @truncate(d1 >> 64), @truncate(acc.d2), @truncate(acc.d2 >> 64), payload, @backingInt(acc.tag) };
+    }
+    pub fn sendApart(acc: *const Accumulator, out: *wire.Out) !void {
+        if (acc.tag != .wide) return;
+        for (acc.widePtr().s1) |word| try out.word(word);
+        for (acc.widePtr().s2) |word| try out.word(word);
+    }
+    pub fn received(words: [sent_words]u64, in: *wire.In) !Accumulator {
+        var acc: Accumulator = .{
+            .n = words[0],
+            .d1 = wire.unzigzag(i128, @as(u128, words[2]) << 64 | words[1]),
+            .d2 = @as(u128, words[4]) << 64 | words[3],
+            .payload = words[5],
+            .tag = std.enums.fromInt(Tag, words[6]) orelse return error.DamagedGroups,
+        };
+        if (acc.tag != .wide) return acc;
+        const wide = try in.brief.create(Wide);
+        for (&wide.s1) |*word| word.* = try in.word();
+        for (&wide.s2) |*word| word.* = try in.word();
+        acc.payload = @intFromPtr(wide);
+        return acc;
     }
 
     pub fn answer(acc: Accumulator, kind: Kind) ?f64 {

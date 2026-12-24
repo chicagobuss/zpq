@@ -1,0 +1,204 @@
+//! Groups on their way from one program to another, before their answers are worked out. A block has up to `rows.block`
+//! of them, and in it stands one column after the other: the keys, where the groups begin, and what each total has. All
+//! that is a number goes as whole words less the smallest of the block, in as few bytes as the largest needs.
+
+const std = @import("std");
+const c = @import("../contract.zig");
+const groups_of = @import("groups.zig");
+const rows = @import("rows.zig");
+const totals_of = @import("totals.zig");
+const wire = @import("wire.zig");
+const Allocator = std.mem.Allocator;
+const Parts = groups_of.Parts;
+const Part = groups_of.Part;
+const Layout = groups_of.Layout;
+const Out = wire.Out;
+const In = wire.In;
+
+/// The groups `from` and after, as they are numbered.
+pub fn write(out: *Out, parts: *const Parts, from: usize, n: usize) !void {
+    std.debug.assert(n > 0 and n <= rows.block);
+    const layout = parts.list[0].layout;
+    const places = parts.order[from..][0..n];
+    var room: [rows.block]u64 = undefined;
+    const words = room[0..n];
+    try out.word(n);
+    for (layout.keys, 0..) |key, k| {
+        var valid: [rows.block / 8]u8 = @splat(0);
+        var absent = false;
+        for (places, 0..) |place, i| {
+            if (parts.list[place.part].value(k, place.group) == null) absent = true else valid[i / 8] |= @as(u8, 1) << @intCast(i % 8);
+        }
+        try out.raw(&.{@intFromBool(absent)});
+        if (absent) try out.raw(valid[0 .. (n + 7) / 8]);
+        switch (key.lane) {
+            inline .boolean, .int, .double => |lane| {
+                for (places, words) |place, *word| word.* = if (parts.list[place.part].value(k, place.group)) |x|
+                    wordOf(lane, @field(x, @tagName(lane)))
+                else
+                    wordOf(lane, std.mem.zeroes(rows.Of(lane)));
+                try out.column(words);
+            },
+            .wide => inline for (0..2) |half| {
+                for (places, words) |place, *word| {
+                    const x = if (parts.list[place.part].value(k, place.group)) |x| wire.zigzag(i128, x.wide) else 0;
+                    word.* = @truncate(x >> (64 * half));
+                }
+                try out.column(words);
+            },
+            .bytes => {
+                for (places, words) |place, *word| word.* = if (parts.list[place.part].value(k, place.group)) |x| x.bytes.len else 0;
+                try out.column(words);
+                for (places) |place| if (parts.list[place.part].value(k, place.group)) |x| try out.raw(x.bytes);
+            },
+        }
+    }
+    for (places, words) |place, *word| word.* = parts.list[place.part].startOf(place.group).segment;
+    try out.column(words);
+    for (places, words) |place, *word| word.* = parts.list[place.part].startOf(place.group).row;
+    try out.column(words);
+    for (layout.totals, 0..) |own, which| switch (own.keep) {
+        inline else => |keep| if (comptime !canSend(keep)) return error.UnsupportedAggregate else {
+            const Total = totals_of.Of(keep);
+            for (0..Total.sent_words) |at| {
+                for (places, words) |place, *word| word.* = parts.list[place.part].total(keep, which, place.group).sent()[at];
+                try out.column(words);
+            }
+            if (@hasDecl(Total, "sendApart"))
+                for (places) |place| try parts.list[place.part].total(keep, which, place.group).sendApart(out);
+        },
+    };
+}
+
+/// Whether a total's state can go to another program. The others grow with the number of rows.
+pub fn canSend(comptime keep: totals_of.Keep) bool {
+    return @hasDecl(totals_of.Of(keep), "sent_words");
+}
+
+fn wordOf(comptime lane: c.Lane, x: rows.Of(lane)) u64 {
+    return switch (lane) {
+        .boolean => @intFromBool(x),
+        // In the order of the numbers.
+        .int => @as(u64, @bitCast(x)) ^ 1 << 63,
+        .double => @bitCast(x),
+        else => comptime unreachable,
+    };
+}
+fn ofWord(comptime lane: c.Lane, word: u64) !rows.Of(lane) {
+    return switch (lane) {
+        .boolean => if (word > 1) error.DamagedGroups else word == 1,
+        .int => @bitCast(word ^ 1 << 63),
+        .double => @bitCast(word),
+        else => comptime unreachable,
+    };
+}
+
+/// Groups of the same keys and totals from many programs, put together.
+pub const Merged = struct {
+    a: Allocator,
+    layout: Layout,
+    part: [1]Part,
+    parts: Parts,
+    brief: std.heap.ArenaAllocator,
+
+    /// `schema`: the keys, then the answers. All of it is borrowed. The rest has to stay where it is.
+    pub fn init(m: *Merged, a: Allocator, schema: c.Schema, keys: usize, totals: []const c.Total, answers: []const c.Answer) !void {
+        for (totals) |total| switch (total.keep) {
+            inline else => |keep| if (!canSend(keep) or total.distinct != null) return error.UnsupportedAggregate,
+        };
+        m.* = .{
+            .a = a,
+            .layout = try .init(a, schema[0..keys], totals, answers, false),
+            .part = undefined,
+            .parts = .{ .schema = schema, .totals = totals },
+            .brief = .init(a),
+        };
+        m.layout.purpose = .regroup;
+        m.part[0] = .init(a, &m.layout);
+        m.parts.list = &m.part;
+    }
+
+    pub fn deinit(m: *Merged) void {
+        m.part[0].deinit();
+        m.a.free(m.parts.order);
+        m.layout.deinit(m.a);
+        m.brief.deinit();
+    }
+
+    /// Add the blocks in `bytes`, which nobody needs afterwards.
+    pub fn add(m: *Merged, share: u32, bytes: []const u8) !void {
+        var in: In = .{ .left = bytes, .brief = m.brief.allocator(), .share = share };
+        while (in.left.len > 0) {
+            defer _ = m.brief.reset(.retain_capacity);
+            try m.block(&in);
+        }
+    }
+
+    fn block(m: *Merged, in: *In) !void {
+        const part = &m.part[0];
+        const n = std.math.cast(usize, try in.word()) orelse return error.DamagedGroups;
+        if (n == 0 or n > rows.block) return error.DamagedGroups;
+        const keys = try in.brief.alloc(c.Column, m.layout.keys.len);
+        for (keys, m.layout.keys) |*key, own| key.* = try keyColumn(in, own.lane, n);
+
+        const positions = try in.brief.alloc(c.Position, n);
+        for (positions, try in.column(n), try in.column(n)) |*position, segment, row| position.* = try in.position(segment, row);
+
+        var lane_room: [rows.block]u32 = undefined;
+        var hashes: [rows.block]u64 = undefined;
+        var groups: [rows.block]u32 = undefined;
+        for (lane_room[0..n], 0..) |*lane, i| lane.* = @intCast(i);
+        const lanes: rows.Lanes = .of(lane_room[0..n]);
+        rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes[0..n], null);
+        try part.findAll(keys, .{ .columns = keys, .len = n, .positions = positions }, lanes, hashes[0..n], groups[0..n]);
+
+        for (m.layout.totals, 0..) |own, which| switch (own.keep) {
+            inline else => |keep| if (comptime !canSend(keep)) unreachable else {
+                const Total = totals_of.Of(keep);
+                var columns: [Total.sent_words][]const u64 = undefined;
+                for (&columns) |*column| column.* = try in.column(n);
+                for (groups[0..n], 0..) |group, i| {
+                    var words: [Total.sent_words]u64 = undefined;
+                    for (&words, columns) |*word, column| word.* = column[i];
+                    const more = try Total.received(words, in);
+                    try part.total(keep, which, group).merge(m.a, &more);
+                }
+            },
+        };
+    }
+
+    fn keyColumn(in: *In, lane: c.Lane, n: usize) !c.Column {
+        const a = in.brief;
+        var valid: []u64 = &.{};
+        if ((try in.raw(1))[0] != 0) {
+            valid = try a.alloc(u64, (n + 63) / 64);
+            @memset(valid, 0);
+            for (try in.raw((n + 7) / 8), 0..) |byte, i| valid[i / 8] |= @as(u64, byte) << @intCast(i % 8 * 8);
+        }
+        return .{ .valid = valid, .data = switch (lane) {
+            inline .boolean, .int, .double => |which| data: {
+                const all = try a.alloc(rows.Of(which), n);
+                for (all, try in.column(n)) |*x, word| x.* = try ofWord(which, word);
+                break :data @unionInit(@FieldType(c.Column, "data"), @tagName(which), all);
+            },
+            .wide => data: {
+                const all = try a.alloc(i128, n);
+                for (all, try in.column(n), try in.column(n)) |*x, low, high| x.* = wire.unzigzag(i128, @as(u128, high) << 64 | low);
+                break :data .{ .wide = all };
+            },
+            .bytes => data: {
+                const all = try a.alloc(c.Text, n);
+                for (all, try in.column(n)) |*x, len| x.* = try in.text(len);
+                break :data .{ .bytes = all };
+            },
+        } };
+    }
+
+    /// No more come. The answers are worked out now, and fail here if one can't be.
+    pub fn finish(m: *Merged) !c.MergeableGroups {
+        try m.part[0].finish(true);
+        try m.parts.count(m.a);
+        try m.parts.number(m.a, 0, 1);
+        return m.parts.mergeable();
+    }
+};

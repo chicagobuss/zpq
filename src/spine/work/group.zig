@@ -148,7 +148,7 @@ pub fn startAgain(
         .keys = &.{}, // there is nothing to work out
         .totals = groups.totals,
         .answers = answers,
-        .for_regroup = plan.for_regroup,
+        .purpose = if (plan.for_regroup) .regroup else .answers,
     };
     return startFrom(step, like, .{ .groups = groups, .keys = plan.keys }, products, lease, workers, evaluator, null);
 }
@@ -176,7 +176,7 @@ fn startFrom(
         .workers = &.{},
         .parts = .{ .schema = step.schema, .totals = plan.totals },
     };
-    s.layout.for_regroup = plan.for_regroup;
+    s.layout.purpose = plan.purpose;
     errdefer s.free();
     if (plan.enough) |enough| {
         for (enough.once) |table| {
@@ -210,7 +210,7 @@ fn startFrom(
         w.sieve = try .init(a, cells, if (s.by) |by| by.len else plan.keys.len, if (s.singles) plan.only.?.wanted else 0);
     };
     // Groups that others are made of say to those where they begin.
-    std.debug.assert(!plan.for_regroup or plan.order == .appearance);
+    std.debug.assert(plan.purpose == .answers or plan.order == .appearance);
     s.layout.positions = plan.order == .appearance or plan.order == .told;
     s.layout.least = lease.least;
     if (lease.least and std.posix.MREMAP == void) s.layout.balance();
@@ -1247,7 +1247,7 @@ const Group = struct {
                 .share => {
                     for (w.pairs, s.pairs, 0..) |*own, *shared, which| {
                         // One worker that never had to give any has them all.
-                        if (own.len == 0 or (shares.len == 1 and shared.sets.len == 0 and !s.plan.for_regroup)) continue;
+                        if (own.len == 0 or (shares.len == 1 and shared.sets.len == 0 and s.plan.purpose == .answers)) continue;
                         try w.give(which);
                         own.deinit(a);
                     }
@@ -1260,7 +1260,7 @@ const Group = struct {
                         const sets = s.pairs[n / each].sets;
                         if (sets.len == 0) continue;
                         try s.addUp(n / each, &sets[n % each]);
-                        if (!s.plan.for_regroup) sets[n % each].deinit(a);
+                        if (s.plan.purpose == .answers) sets[n % each].deinit(a);
                     }
                     w.stage = .finish;
                 },
@@ -1626,7 +1626,7 @@ const Group = struct {
         const left = s.leavesShares() and s.workers[0].shares != null;
         if (!left) for (s.workers) |*w| w.free();
         if (s.cells) |cells| if (!s.singles and !s.enoughHave(cells.least)) return .{ .not_proven = .proof };
-        if (s.plan.for_regroup) {
+        if (s.plan.purpose != .answers) {
             s.parts.values = s.pairs;
             return .{ .sealed = .{ .mergeable = s.parts.mergeable() } };
         }

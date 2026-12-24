@@ -32,6 +32,8 @@ pub const Host = struct {
     open: c.Open,
     transport: ?*anyopaque = null,
     start: c.Start,
+    /// The merger keeps the state and the schema it was bound against alive until run returns.
+    borrowed: ?struct { schema: c.Schema, product: c.Product } = null,
     /// Optional profiler borrowed for the duration of the run.
     profiler: ?*profile.Profiler = null,
 };
@@ -46,6 +48,7 @@ pub const Host = struct {
 /// to run. What each plan ends with is, which needs the same every time.
 pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     if (profile.enabled and host.profiler != null) r.timed = true;
+    try checkEnd(r.plan, sink);
     r.attempt = whereToBegin(r.plan, sink);
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
@@ -87,6 +90,19 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
             if (r.plan.attempts[r.attempt].budget.peak != std.math.maxInt(usize)) memory.trimHeap();
         }
     }
+}
+
+/// Groups to be `sent` need a sink that takes them, and one that takes them gets nothing else. It has to be staged, since
+/// another attempt brings all of them again.
+fn checkEnd(plan: *const c.Plan, sink: c.Sink) error{ AnswerNotHandedOut, InvalidPlan }!void {
+    for (plan.attempts) |*spec| {
+        const sends = spec.phases.len > 0 and switch (spec.steps[spec.phases[spec.phases.len - 1].into.index()].op) {
+            .group => |group| group.purpose == .sent,
+            else => false,
+        };
+        if (sends != (sink.groups != null)) return error.AnswerNotHandedOut;
+    }
+    if (sink.groups != null and sink.mode != .staged) return error.InvalidPlan;
 }
 
 /// Where no attempt could go on after rows that are out, only one will do that a row can't fail for nothing. With a
@@ -264,6 +280,22 @@ const RunningAttempt = struct {
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);
         @memset(a.products, null);
+        if (a.spec.borrowed_group) |id| {
+            const input = a.host.borrowed orelse return error.ProductMissing;
+            if (a.spec.steps.len == 0 or id.index() >= a.query.plan.bound.relations.len) return error.UnexpectedProduct;
+            const step = a.spec.steps[0];
+            const rel = a.query.plan.bound.relations[id.index()];
+            if (input.product != .mergeable or step.op != .group or step.op.group.purpose != .regroup or step.relation != id or rel.does != .group or
+                step.inputs.len != 0 or step.schema.ptr != rel.schema.ptr or step.schema.len != rel.schema.len or
+                input.schema.ptr != rel.schema.ptr or input.schema.len != rel.schema.len) return error.UnexpectedProduct;
+            for (a.spec.phases) |phase| {
+                if (phase.into.index() == 0) return error.UnexpectedProduct;
+                for (phase.arms) |arm_spec| for (arm_spec.steps) |next_step| {
+                    if (next_step.index() == 0) return error.UnexpectedProduct;
+                };
+            }
+            a.products[0] = input.product;
+        } else if (a.host.borrowed != null) return error.UnexpectedProduct;
         a.scalars = try a.arena.alloc(?c.ScalarValue, a.query.plan.bound.scalars.len);
         @memset(a.scalars, null);
         a.evaluator = try a.query.plan.bound.evaluator.bind(a.query.plan.bound.evaluator, a.arena, a.scalars);
@@ -295,7 +327,11 @@ const RunningAttempt = struct {
             errdefer a.query.in_join = a.isOfJoin(spec.into);
             switch (try outcome) {
                 // What the last phase holds nobody would read, and an earlier phase that kept nothing leaves nothing to read.
-                .sealed => |product| if (last) return error.AnswerNotHandedOut else {
+                .sealed => |product| if (last) {
+                    const take = a.sink.groups orelse return error.AnswerNotHandedOut;
+                    if (product != .mergeable) return error.AnswerNotHandedOut;
+                    try take(a.sink.ctx, product.mergeable, a.lease(spec.into));
+                } else {
                     a.products[spec.into.index()] = product;
                     if (a.spec.steps[spec.into.index()].op == .scalar) {
                         const sid = a.spec.steps[spec.into.index()].op.scalar;

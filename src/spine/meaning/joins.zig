@@ -87,7 +87,31 @@ fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, witho
     return both;
 }
 
+/// Whether the rows of a relation come in the order of this table's.
+pub fn beginsWith(bound: *const c.Bound, relation: c.RelationId, first: c.SourceId) bool {
+    var at = bound.relations[relation.index()];
+    while (true) switch (at.does) {
+        .source => |source| return source.id == first,
+        .rows, .join => at = bound.relations[at.inputs[0].index()],
+        else => return false,
+    };
+}
+
+/// One form for both the whole table and each share. Where a key might fail on an unmatched row, use the
+/// pair form directly so the worker has just one grouping and one mapping of totals to answers.
+pub fn orderedAlone(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound) !c.Bound {
+    return orderedFrom(arena, programs, bound, null);
+}
+
+/// When first is given the share must drive the join, even if it is smaller than a replicated table.
+pub fn orderedFrom(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, first: ?c.SourceId) !c.Bound {
+    const pairs = needsPairs(programs, bound);
+    const form: Form = .{ .largest_read = true, .has_other = pairs, .on_pairs = pairs, .first = first };
+    return bind.narrowed(arena, programs, try arranged(arena, programs, bound, form) orelse return bound);
+}
+
 const Form = struct {
+    first: ?c.SourceId = null,
     /// See `Without`.
     largest_read: bool,
     /// There is the usual form and the one for keys that fail. What can fail stands in different places in the two. So a
@@ -150,6 +174,7 @@ fn inOrder(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form: 
         .arena = arena,
         .programs = programs,
         .bound = &bound,
+        .first = form.first,
         .readers = try arena.alloc(usize, old.len),
         .sizes = try arena.alloc(Size, old.len),
         .now = try arena.alloc(c.RelationId, old.len),
@@ -333,6 +358,8 @@ const Orderer = struct {
     arena: std.mem.Allocator,
     programs: *Programs,
     bound: *const c.Bound,
+    /// The table to read, if somebody has said so.
+    first: ?c.SourceId,
     /// By relation: how many others read it.
     readers: []usize,
     sizes: []Size,
@@ -501,9 +528,12 @@ const Orderer = struct {
         } else false;
     }
 
-    /// The member to read: the largest, and the first of equals. If one may turn out to be larger than all whose size
+    /// The member to read: the one that has to be, or else the largest, and the first of equals. If one may turn out to be larger than all whose size
     /// is settled, the first member stays the first.
     fn largest(o: *const Orderer, members: []const Member, eligible: []const bool) usize {
+        if (o.first) |source| for (members, eligible, 0..) |member, may, i| {
+            if (may and beginsWith(o.bound, member.relation, source)) return i;
+        };
         var best: ?usize = null;
         var most: u64 = 0;
         var perhaps: u64 = 0;

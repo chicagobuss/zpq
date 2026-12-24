@@ -24,9 +24,8 @@ pub fn build(b: *std.Build) void {
 
     // "Build the binary you want." The SQL frontend (liteparser, ~950 KB C)
     // is opt-in: on by default for the CLI, off for a minimal lean-core build
-    // (`-Dsql=false`). The Lambda binary never includes it regardless — it's
-    // JSON-event-driven and cold-start scales with size.
-    const sql = b.option(bool, "sql", "Compile the SQL frontend into the CLI (default true; Lambda never includes it)") orelse true;
+    // (`-Dsql=false`). The Lambda always parses SQL for its workers.
+    const sql = b.option(bool, "sql", "Compile the SQL frontend into the CLI (default true; Lambda always includes it)") orelse true;
 
     // BoringSSL comes prebuilt: from vendor/boring_tls/prebuilt/<arch>-<os>/
     // when present, else downloaded and sha256-checked by a build step.
@@ -297,7 +296,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     // The incremental linker needs unique archive members, which the source build provides.
     var cli_deps = deps;
     if (cfg.cli_boringssl_from_source) cli_deps.boring_tls = libzpq_deps.boring_tls;
-    const cli_zpq = addBinaryModules(b, cli_deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.expr_parity, cfg.engine_switch);
+    const cli_zpq = addBinaryModules(b, cli_deps, target, optimize, .cli, cfg.sql, cfg.strip, cfg.expr_parity, cfg.engine_switch, cfg.revision);
     cli_zpq.root.addImport("arrow_data", b.createModule(.{ .root_source_file = srcFile(b, "libzpq/arrow.zig"), .imports = &.{.{ .name = "zpq", .module = cli_zpq.zpq }} }));
     const cli_version = b.addOptions();
     cli_version.addOption([]const u8, "revision", cfg.revision);
@@ -322,7 +321,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     const check = b.addExecutable(.{ .name = "zpq-check", .root_module = check_module });
     declareLlvmMemory(check, optimize, mem_check, false);
 
-    const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.expr_parity, cfg.engine_switch);
+    const lambda_zpq = addBinaryModules(b, deps, target, optimize, .lambda, cfg.sql, cfg.strip, cfg.expr_parity, cfg.engine_switch, cfg.revision);
     const lambda = b.addExecutable(.{ .name = "zpq-lambda", .root_module = lambda_zpq.root });
     addCpuStart(b, lambda, target);
     declareLlvmMemory(lambda, optimize, mem_lambda, false);
@@ -334,7 +333,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     }
 
     // libzpq: the JSON handler behind a C ABI (include/zpq.h).
-    const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = cfg.expr_parity, .engine_switch = cfg.engine_switch });
+    const libzpq_core = addCoreModule(b, libzpq_deps, target, optimize, .{ .sql = true, .expr_parity = cfg.expr_parity, .engine_switch = cfg.engine_switch, .revision = cfg.revision });
     const libzpq_mod = b.createModule(.{
         .root_source_file = srcFile(b, "libzpq/libzpq.zig"),
         .target = target,
@@ -455,7 +454,8 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
             .link_libc = true,
             .imports = &.{
                 .{ .name = "integration_opts", .module = fanout_opts.createModule() },
-                .{ .name = "zpq", .module = test_core.zpq },
+                // In-process coordinators must carry the same revision as the real worker processes.
+                .{ .name = "zpq", .module = cli_zpq.zpq },
             },
         }),
         .filters = &.{"fanout"},
@@ -1323,6 +1323,9 @@ const CoreOptions = struct {
     expr_parity: bool = false,
     /// Let `ZPQ_ENGINE` choose the engine (`build_options.engine_switch`).
     engine_switch: bool = false,
+    /// What tells this program from another (`build_options.program`): the workers of a query all have to be the same one.
+    /// Tests have the same whatever commit they are of, so that their build can come from the cache.
+    revision: []const u8 = "tests",
     /// Register the module under this name for dependents
     /// (`b.dependency("zpq", ...).module(name)`).
     export_as: ?[]const u8 = null,
@@ -1351,6 +1354,7 @@ fn addCoreModule(
     opts.addOption(bool, "expr_parity", options.expr_parity);
     opts.addOption(bool, "engine_switch", options.engine_switch);
     opts.addOption([]const u8, "version", deps.version);
+    opts.addOption([]const u8, "program", b.fmt("{s}+{s}", .{ deps.version, options.revision }));
     opts.addOption(bool, "use_mimalloc", deps.mimalloc != null);
     const opts_mod = opts.createModule();
 
@@ -1453,12 +1457,13 @@ fn addBinaryModules(
     strip: bool,
     expr_parity: bool,
     engine_switch: bool,
+    revision: []const u8,
 ) BinaryModules {
     const is_lambda = binary == .lambda;
     // The engine takes every query as a parsed statement, so the Lambda has the SQL parser too, whatever `-Dsql` says of
     // the CLI. A larger program doesn't start later: only the parts that a start touches are read from the disk.
     const enable_sql = is_lambda or sql;
-    const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity, .engine_switch = engine_switch });
+    const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity, .engine_switch = engine_switch, .revision = revision });
 
     const root_mod = b.createModule(.{
         .root_source_file = srcFile(b, if (is_lambda) "lambda/main.zig" else "cli/main.zig"),

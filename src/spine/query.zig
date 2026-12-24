@@ -8,6 +8,7 @@ const MemoryStop = @import("../core/diag.zig").MemoryStop;
 const ledger = @import("../core/ledger.zig");
 const admit = @import("meaning/admit.zig");
 const bind = @import("meaning/bind.zig");
+const asked = @import("meaning/asked.zig");
 const flags = @import("meaning/flags.zig");
 pub const forms = @import("meaning/forms.zig");
 const tree = @import("meaning/tree.zig");
@@ -24,11 +25,13 @@ const profile = @import("../profile.zig");
 const clock = @import("../clock.zig");
 
 pub const contract = c;
+pub const partial = @import("partial.zig");
 pub const Admit = admit.Admit;
 pub const FlagQuery = flags.FlagQuery;
 pub const Explain = explain.Explain;
 pub const Transport = read.Transport;
 pub const MemoryFile = read.MemoryFile;
+pub const Piece = read.Piece;
 pub const jsonl = @import("output/jsonl.zig");
 pub const json = @import("output/json.zig");
 pub const csv = @import("output/csv.zig");
@@ -56,6 +59,8 @@ pub const Query = struct {
         sql: []const u8,
         flags: FlagQuery,
         memory: struct { sql: []const u8, files: []const MemoryFile },
+        /// What one of many workers does of a query that they answer together.
+        part: partial.Part,
     };
 
     /// What it keeps from first to last counts towards its memory limit like everything else: its meaning, its plans
@@ -70,6 +75,8 @@ pub const Query = struct {
     parse: *lp.arena_t,
     programs: Programs,
     bound: c.Bound,
+    /// Only of a `Source.part`.
+    cut: ?partial.Cut,
     plan: c.Plan,
     answer: c.Schema,
     parquet_layout: parquet.Layout,
@@ -115,6 +122,23 @@ pub const Query = struct {
         return q.initSourceProfiled(allocator, source, limit, settings, transport, diag, null);
     }
 
+    /// Binds and cuts, and stops there: `cut` and `bound` say what there is to split, with all files of the split table and
+    /// their versions. Nothing can run, so all that may follow is `deinit`.
+    pub fn initCut(
+        q: *Query,
+        allocator: std.mem.Allocator,
+        question: partial.Question,
+        files: []const []const u8,
+        settings: choose.Settings,
+        transport: ?*Transport,
+        diag: ?*Diag,
+    ) !void {
+        const pieces = try allocator.alloc(read.Piece, files.len);
+        defer allocator.free(pieces);
+        for (pieces, files) |*piece, file| piece.* = .{ .path = file };
+        return q.initSource(allocator, .{ .part = .{ .question = question, .files = pieces, .only_cut = true } }, null, settings, transport, diag);
+    }
+
     pub fn initSourceProfiled(
         q: *Query,
         allocator: std.mem.Allocator,
@@ -141,6 +165,7 @@ pub const Query = struct {
         if (transport) |t| t.profiler = profiler;
         q.open_ns = 0;
         q.parse_ns = 0;
+        q.cut = null;
         q.prepare(source, limit, settings, profiler) catch |err| {
             if (profile.enabled) if (profiler) |p| {
                 const lim: u64 = if (q.held.limit == std.math.maxInt(usize)) 0 else q.held.limit;
@@ -186,49 +211,54 @@ pub const Query = struct {
             .use = .{ .workers = @max(1, settings.workers), .all_workers = settings.all_workers },
         };
         const parse_span = profile.Span.begin(prof);
-        switch (source) {
-            .sql => |sql| {
-                const root = try admit.parseOne(arena, q.parse, sql, settings.admit);
-                if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
-                files.use.names = try tree.mentioned(arena, root, null);
-                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
+        const text: asked.Text = switch (source) {
+            .sql => |sql| .{ .sql = sql },
+            .flags => |given| text: {
+                files.inputs = given.inputs;
+                break :text .{ .flags = given };
             },
-            .flags => |fq_in| {
-                var fq = fq_in;
-                if (limit) |lim| {
-                    if (fq.limit != null) return error.LimitConflict;
-                    fq.limit = lim;
-                }
-                q.programs.rules = Programs.Rules.flags;
-                const built = try flags.build(arena, q.parse, fq, q.programs.diag);
-                files.inputs = fq.inputs;
-                chosen.some_columns = built.column_set != null;
-                files.use.names = try tree.mentioned(arena, built.node, built.column_set);
-                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), built.node, built.column_set, settings.copies);
-            },
-            .memory => |m| {
-                const root = try admit.parseOne(arena, q.parse, m.sql, settings.admit);
-                if (limit) |lim| try tree.attachLimit(arena, q.parse, root, lim);
+            .memory => |m| text: {
                 files.memory = m.files;
-                files.use.names = try tree.mentioned(arena, root, null);
-                q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), root, null, settings.copies);
+                break :text .{ .sql = m.sql };
             },
-        }
+            .part => |part| text: {
+                if (limit != null) return error.LimitConflict;
+                files.split = part;
+                break :text part.question.text;
+            },
+        };
+        const beside = if (source == .part) source.part.question.limit else limit;
+        const query = try asked.parse(arena, &q.programs, text, beside, settings.admit);
+        if (query.column_set != null) chosen.some_columns = true;
+        files.use.names = query.names;
+        if (source == .part) {
+            if (source.part.only_cut) {
+                q.cut = try q.cutSomewhere(&files, source.part.question, query);
+                q.bound = q.cut.?.bound;
+                return parse_span.end(.parse_query, profile.args(.{}));
+            }
+            q.cut = try partial.bindParsed(arena, &q.programs, files.catalog(), source.part.question, query);
+            q.bound = q.cut.?.bound;
+            for (q.bound.sources) |one| if (read.isCsv(one)) return partial.noCsv(&q.programs);
+            if (source.part.question.settled == null and partial.joins(&q.cut.?)) return error.NotPrepared;
+            chosen.sends = true;
+        } else q.bound = try bind.bindNode(arena, &q.programs, files.catalog(), query.root, query.column_set, settings.copies);
         parse_span.end(.parse_query, profile.args(.{}));
         const plan_span = profile.Span.begin(prof);
-        const trusted = chosen.trust_stats and !chosen.scan_all;
+        const trusted = chosen.trust_stats and !chosen.scan_all and q.cut == null;
         const learning = if (settings.timed) clock.monoNs() else 0;
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, q.programs.diag);
         if (settings.timed) q.open_ns += since(learning);
         if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
-        const sources = try arena.alloc([]const parquet.Element, q.bound.relations[q.bound.root.index()].schema.len);
+        const last = if (q.cut) |cut| cut.group else q.bound.root;
+        const sources = try arena.alloc([]const parquet.Element, q.bound.relations[last.index()].schema.len);
         // An ID in a file says which column of its table that is. So the answer has those of one table, or none, and a
         // column of groups, like a maximum, isn't the table's column any more.
         var ids_of: ?c.SourceId = null;
         var keep_ids = true;
         for (sources, 0..) |*dst, slot| {
-            const orig = originOf(&q.bound, &q.programs, q.bound.root, slot) orelse {
+            const orig = originOf(&q.bound, &q.programs, last, slot) orelse {
                 dst.* = &.{};
                 continue;
             };
@@ -239,7 +269,7 @@ pub const Query = struct {
             };
         }
         // Whoever wants all rows read compares that with the ordinary way to answer.
-        q.bound = try joins.orderedWith(arena, &q.programs, q.bound, .{
+        q.bound = if (q.cut) |*cut| try partial.worked(arena, &q.programs, cut, q.bound) else try joins.orderedWith(arena, &q.programs, q.bound, .{
             .one_form = chosen.one_form or chosen.scan_all,
             .largest_read = chosen.largest_read or chosen.scan_all,
         });
@@ -276,6 +306,76 @@ pub const Query = struct {
         }
     }
 
+    /// The cut by the table that is named, or else by the largest one that can be split.
+    fn cutSomewhere(q: *Query, files: *Files, question: partial.Question, query: asked.Asked) !partial.Cut {
+        const arena = q.arena.allocator();
+        const diag = q.programs.diag;
+        var seen: Files.Seen = .empty;
+        files.seen = &seen;
+        defer files.seen = null;
+        if (question.split != null) return q.cutBy(files, question) catch |err| {
+            if (err != error.CannotSplit) return err;
+            const why = if (diag) |d| d.* else return err;
+            const other = q.largestCut(files, &seen, question) catch |next| {
+                diag.?.* = why;
+                return if (next == error.OutOfMemory) next else err;
+            };
+            return partial.instead(&q.programs, &other, why.detail.refused.get());
+        };
+        // Which tables there are, and how large they are.
+        _ = try bind.bindNode(arena, &q.programs, files.catalog(), query.root, query.column_set, false);
+        return q.largestCut(files, &seen, question);
+    }
+
+    /// By any table but the one that is named. If there is none, the reason is the largest table's.
+    fn largestCut(q: *Query, files: *Files, seen: *const Files.Seen, question: partial.Question) !partial.Cut {
+        const arena = q.arena.allocator();
+        const diag = q.programs.diag;
+        const before: Diag = if (diag) |d| d.* else .{};
+        var why: ?Diag = null;
+        const Table = struct {
+            name: []const u8,
+            rows: u64,
+            fn larger(_: void, a: @This(), b: @This()) bool {
+                return a.rows > b.rows;
+            }
+        };
+        var tables: std.ArrayList(Table) = .empty;
+        for (seen.items) |one| {
+            if (read.isCsv(one.source)) return partial.noCsv(&q.programs);
+            if (question.split) |named| if (std.mem.eql(u8, one.name, named)) continue;
+            const source = if (seen.items.len == 1) one.source else try read.learn(q.transport, arena, files.brief, one.source, &.{}, diag);
+            try tables.append(arena, .{ .name = one.name, .rows = if (source.facts) |facts| facts.rows orelse 0 else 0 });
+        }
+        std.mem.sort(Table, tables.items, {}, Table.larger);
+        for (tables.items) |table| {
+            var own = question;
+            own.split = table.name;
+            if (diag) |d| d.* = before;
+            return q.cutBy(files, own) catch |err| {
+                if (err != error.CannotSplit) return err;
+                if (why == null) why = if (diag) |d| d.* else .{};
+                continue;
+            };
+        }
+        if (diag) |d| if (why) |first| {
+            d.* = first;
+        };
+        return error.CannotSplit;
+    }
+
+    /// Binding uses up what the parser made of the text, so each attempt begins with the text.
+    fn cutBy(q: *Query, files: *Files, question: partial.Question) !partial.Cut {
+        const arena = q.arena.allocator();
+        var cut = try partial.bind(arena, &q.programs, files.catalog(), question);
+        for (cut.bound.sources) |one| if (read.isCsv(one)) return partial.noCsv(&q.programs);
+        if (partial.joins(&cut)) {
+            cut.bound.sources = try learned(arena, files.brief, q.transport, &cut.bound, false, q.programs.diag);
+            try partial.checkOrder(arena, &q.programs, &cut);
+        }
+        return cut;
+    }
+
     fn since(began: i64) u64 {
         return @intCast(@max(0, clock.monoNs() - began));
     }
@@ -299,18 +399,40 @@ pub const Query = struct {
         inputs: ?[]const []const u8 = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
+        /// One table is only a part of what its name says.
+        split: ?partial.Part = null,
+        /// Whoever binds a query more than once needn't look at its tables again.
+        seen: ?*Seen = null,
         use: read.Use,
         /// Where the time that this takes is added up.
         open_ns: ?*u64 = null,
+
+        const Seen = std.ArrayList(struct { name: []const u8, source: c.Source });
 
         fn catalog(files: *Files) bind.Catalog {
             return .{ .ctx = files, .describe = describe, .ordered_columns = isCsv };
         }
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
+            const seen = files.seen orelse return files.look(arena, name);
+            for (seen.items) |one| if (std.mem.eql(u8, one.name, name)) return one.source;
+            const source = try files.look(arena, name);
+            try seen.append(arena, .{ .name = name, .source = source });
+            return source;
+        }
+        fn look(files: *const Files, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const began = if (files.open_ns != null) clock.monoNs() else 0;
             defer if (files.open_ns) |sum| {
                 sum.* += since(began);
+            };
+            var use = files.use;
+            var names: []const []const u8 = files.inputs orelse &.{name};
+            if (files.split) |split| if (split.question.split) |own_name| if (std.mem.eql(u8, name, own_name)) {
+                const own = try arena.alloc([]const u8, split.files.len);
+                for (own, split.files) |*path, file| path.* = file.path;
+                names = own;
+                use.pieces = split.files;
+                use.settled = split.question.settled;
             };
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name, files.use);
             return read.describeMany(
@@ -318,8 +440,8 @@ pub const Query = struct {
                 arena,
                 files.brief,
                 files.endings,
-                files.inputs orelse &.{name},
-                files.use,
+                names,
+                use,
                 files.diag,
             );
         }
@@ -706,6 +828,62 @@ pub const Query = struct {
             .value = at.value,
         } };
     }
+
+    pub const SplitFiles = struct {
+        inputs: []const []const u8,
+        row_group_counts: []const u64,
+        read_bytes: []const u64,
+        versions: []const ?[]const u8,
+        others: []const Other,
+        pub const Other = struct { name: []const u8, schema: []const u8 };
+    };
+
+    /// For glob preparation. Learn only the split table, retaining the columns that binding found in use.
+    pub fn splitFiles(q: *Query, split: c.SourceId) !SplitFiles {
+        const arena = q.arena.allocator();
+        const brief = q.charged.allocator();
+        var source = q.bound.sources[split.index()];
+        if (source.facts == null) {
+            var columns: std.ArrayList(c.ColumnId) = .empty;
+            for (q.bound.relations) |rel| {
+                if (rel.does != .source or rel.does.source.id != split) continue;
+                for (rel.does.source.columns) |slot| if (slot.physical()) |col| try columns.append(arena, col.id);
+            }
+            source = try read.learn(q.transport, arena, brief, source, columns.items, q.programs.diag);
+        }
+        const files = (snapshot.all(source) orelse return error.CannotSplit).files;
+        if (files.len == 0 or files.len != source.paths.len) return error.NoInputs;
+        const counts = try arena.alloc(u64, files.len);
+        const weights = try arena.alloc(u64, files.len);
+        const versions = try arena.alloc(?[]const u8, files.len);
+        for (files, 0..) |file, i| {
+            const kept = (file.footer orelse return error.CannotSplit).kept;
+            counts[i] = kept.groups.len;
+            weights[i] = 0;
+            for (0..kept.groups.len) |n| {
+                var scratch = std.heap.ArenaAllocator.init(brief);
+                defer scratch.deinit();
+                const group = try kept.few(scratch.allocator(), file.meta.?, n, kept.columns);
+                for (group.columns.items) |chunk| {
+                    const meta = chunk.meta_data orelse return error.BadMetadata;
+                    weights[i] +|= std.math.cast(u64, meta.total_compressed_size) orelse return error.BadMetadata;
+                }
+            }
+            versions[i] = if (snapshot.version(source, i)) |raw| blk: {
+                const enc = std.base64.standard.Encoder;
+                break :blk enc.encode(try arena.alloc(u8, enc.calcSize(raw.len)), raw);
+            } else null;
+        }
+        // The coordinator has to be able to bind a scalar subquery or join at preparation too.
+        var others: std.ArrayList(SplitFiles.Other) = .empty;
+        for (q.cut.?.tables, q.bound.sources) |table, other| {
+            if (table.is_split) continue;
+            const raw = try read.withoutRows(arena, other) orelse return error.CannotSplit;
+            const enc = std.base64.standard.Encoder;
+            try others.append(arena, .{ .name = table.name, .schema = enc.encode(try arena.alloc(u8, enc.calcSize(raw.len)), raw) });
+        }
+        return .{ .inputs = source.paths, .row_group_counts = counts, .read_bytes = weights, .versions = versions, .others = others.items };
+    }
 };
 
 test "summary: matched <= scanned <= rows_in, and the same counts at 1, 3 and 8 workers" {
@@ -1018,5 +1196,242 @@ test "summary: UNION ALL of two CSV files counts both, even under LIMIT" {
         const got = try counted(a, sql, 1);
         try t.expectEqual(@as(u64, 2), got.files_in);
         try t.expectEqual(@as(u64, 7), got.rows_in);
+    }
+}
+
+test "fanout preparation weighs only columns read in the expanded files" {
+    const t = std.testing;
+    const from = " FROM 'ci/fixtures/parquet/full_matc*.parquet'";
+    for ([_][]const u8{ "SELECT count(*)" ++ from, "SELECT max(n)" ++ from }, 0..) |sql, i| {
+        var q: Query = undefined;
+        const name = "ci/fixtures/parquet/full_matc*.parquet";
+        try q.initCut(t.allocator, .{ .text = .{ .sql = sql }, .split = name, .program = "test" }, &.{name}, .{}, null, null);
+        defer q.deinit();
+        const files = try q.splitFiles(q.cut.?.split);
+        try t.expectEqual(1, files.inputs.len);
+        try t.expect(files.row_group_counts[0] > 0);
+        try t.expectEqual(i == 1, files.read_bytes[0] > 0);
+    }
+}
+
+/// The only driving table, through derived tables and WITH. A join needs the footers to
+/// choose its driving table, so the worker that prepares the query names it instead.
+pub fn splitTable(a: std.mem.Allocator, charged: *ledger.Charged, sql: []const u8) !?[]const u8 {
+    const parse = lp.arena_create_counted(16 * 1024, Query.countBlock, charged) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var node = try admit.parseOne(a, parse, sql, .{});
+    // Only a preparation with all the footers can prove the driving table of a join.
+    var look: struct {
+        join: bool = false,
+        pub fn enter(l: *@This(), n: *tree.Node) !tree.Walk {
+            switch (n.kind) {
+                lp.LP_JOIN_CLAUSE, lp.LP_EXPR_EXISTS => {},
+                lp.LP_EXPR_IN => if (n.u.in.select == null) return .children,
+                else => return .children,
+            }
+            l.join = true;
+            return .stop;
+        }
+    } = .{};
+    try tree.walk(node, &look);
+    if (look.join) return null;
+    var names: std.ArrayList(*tree.Node) = .empty;
+    while (true) switch (node.kind) {
+        lp.LP_STMT_SELECT => {
+            if (node.u.select.with) |with| try names.appendSlice(a, tree.list(with.*.u.with.ctes));
+            node = node.u.select.from orelse return error.CannotSplit;
+        },
+        lp.LP_JOIN_CLAUSE => return null,
+        lp.LP_FROM_SUBQUERY => node = node.u.from_subquery.select orelse return error.CannotSplit,
+        lp.LP_FROM_TABLE => {
+            const table = node.u.from_table;
+            const name = std.mem.span(table.name);
+            if (table.single_quoted == 0) {
+                while (names.pop()) |cte| {
+                    if (!std.ascii.eqlIgnoreCase(name, try tree.unquoted(a, cte.u.cte.name))) continue;
+                    node = cte.u.cte.select orelse return error.CannotSplit;
+                    break;
+                } else return try a.dupe(u8, name);
+                continue;
+            }
+            return try a.dupe(u8, name);
+        },
+        else => return error.CannotSplit,
+    };
+}
+
+test "fanout split name follows the driving input past joins, scalar subqueries and WITH" {
+    const t = std.testing;
+    var budget: ledger.SharedBudget = .{ .limit = 8 << 20 };
+    var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+    defer std.debug.assert(budget.used.load(.monotonic) == 0);
+    for ([_][]const u8{
+        "SELECT (SELECT count(*) FROM dim) FROM 'f*.parquet'",
+        "SELECT count(*) FROM 'f*.parquet' f JOIN dim d ON f.k = d.k",
+        "SELECT * FROM (SELECT count(*) FROM 'f*.parquet') t",
+        "WITH d AS (SELECT * FROM dim), f AS (SELECT * FROM 'f*.parquet') SELECT * FROM f",
+    }) |sql| {
+        var tmp = std.heap.ArenaAllocator.init(charged.allocator());
+        defer tmp.deinit();
+        const split = try splitTable(tmp.allocator(), &charged, sql);
+        if (std.mem.indexOf(u8, sql, " JOIN ") != null)
+            try t.expect(split == null)
+        else
+            try t.expectEqualStrings("f*.parquet", split.?);
+    }
+}
+
+/// Owns the binding of the merged groups until the tail's last row. It has no reader transport.
+pub const Gather = struct {
+    charged: *ledger.Charged,
+    arena: std.heap.ArenaAllocator,
+    parse: *lp.arena_t,
+    programs: Programs,
+    cut: partial.Cut,
+    plan: c.Plan,
+    schema: c.Schema,
+
+    /// The schema catalog borrows its footer bytes, but every answer is released after add.
+    pub fn copySchemas(a: std.mem.Allocator, schemas: partial.Schemas) !partial.Schemas {
+        const footers = try a.alloc(MemoryFile, schemas.files.len);
+        for (footers, schemas.files) |*copy, file| copy.* = .{
+            .name = try a.dupe(u8, file.name),
+            .bytes = try a.dupe(u8, file.bytes),
+        };
+        return .{ .files = footers, .at = schemas.at };
+    }
+
+    pub const Order = struct { name: []const u8, desc: bool };
+    pub fn init(
+        g: *Gather,
+        charged: *ledger.Charged,
+        question: partial.Question,
+        catalog: bind.Catalog,
+        orders: []const Order,
+        limit: ?usize,
+    ) !void {
+        g.charged = charged;
+        g.arena = .init(charged.allocator());
+        errdefer g.arena.deinit();
+        const a = g.arena.allocator();
+        g.parse = lp.arena_create_counted(16 * 1024, Query.countBlock, charged) orelse return error.OutOfMemory;
+        errdefer lp.arena_destroy(g.parse);
+        g.programs = .{ .arena = a, .parse = g.parse };
+        g.cut = try partial.bind(a, &g.programs, catalog, question);
+        if (orders.len != 0) try g.orderBy(orders, limit);
+        const bound = &g.cut.bound;
+        g.plan = try choose.afterGroup(a, bound, &g.programs, g.cut.group, charged.budget.limit);
+        g.schema = try Query.answerOf(a, bound, &g.plan);
+    }
+
+    /// The flag form names output columns. Use the same typed sort and limit as SQL.
+    fn orderBy(g: *Gather, orders: []const Order, limit: ?usize) !void {
+        const a = g.arena.allocator();
+        const bound = &g.cut.bound;
+        const fields = bound.relations[bound.root.index()].schema;
+        const keys = try a.alloc(c.SortKey, orders.len);
+        for (orders, keys) |order, *key| {
+            const slot = for (fields, 0..) |field, i| {
+                if (std.mem.eql(u8, field.name, order.name)) break i;
+            } else return error.UnknownOrderColumn;
+            key.* = .{
+                .expr = try g.programs.column(fields, slot),
+                .direction = if (order.desc) .desc else .asc,
+                .nulls = .last,
+            };
+        }
+        const inputs = try a.dupe(c.RelationId, &.{bound.root});
+        const relations = try a.alloc(c.Bound.Relation, bound.relations.len + 1);
+        @memcpy(relations[0..bound.relations.len], bound.relations);
+        relations[bound.relations.len] = .{
+            .inputs = inputs,
+            .schema = fields,
+            .does = .{ .sort = .{ .keys = keys, .limit = limit } },
+        };
+        bound.root = .of(bound.relations.len);
+        bound.relations = relations;
+    }
+
+    pub fn deinit(g: *Gather) void {
+        lp.arena_destroy(g.parse);
+        g.arena.deinit();
+    }
+
+    pub fn finish(g: *Gather, groups: c.MergeableGroups, writer: *std.Io.Writer) !void {
+        const bound = &g.cut.bound;
+        var sink = json.Sink.initShape(g.schema, bound.shape, writer, null);
+        var run: c.Run = .{ .plan = &g.plan };
+        try drive.run(.{
+            .allocator = g.charged.allocator(),
+            .held = g.charged.budget.used.load(.monotonic),
+            .open = noRead,
+            .start = work.start,
+            .borrowed = .{ .schema = bound.relations[g.cut.group.index()].schema, .product = .{ .mergeable = groups } },
+        }, &run, sink.sink());
+    }
+
+    fn noRead(_: ?*anyopaque, _: c.Lease, _: c.Source, _: c.ReadPlan, _: usize, _: []const c.Cut, _: c.Evaluator, _: c.Lent) anyerror!c.Reader {
+        return error.UnexpectedFileRead;
+    }
+};
+
+test "fanout reads the upper levels of ROLLUP and count distinct from merged groups" {
+    const t = std.testing;
+    const path = "ci/fixtures/parquet/group_order.parquet";
+    const from = " FROM '" ++ path ++ "'";
+    for ([_][]const u8{
+        "SELECT count(DISTINCT k) AS n" ++ from,
+        "SELECT k, count(*) AS n, sum(i) AS s" ++ from ++ " GROUP BY ROLLUP(k) ORDER BY k",
+        "SELECT k, sum(i)+1 AS s" ++ from ++ " GROUP BY k HAVING count(*)>1 ORDER BY s DESC, k LIMIT 5",
+        "SELECT k, row_number() OVER (ORDER BY count(*) DESC, k) AS pos" ++ from ++ " GROUP BY k ORDER BY pos LIMIT 4",
+    }) |sql| {
+        var q: Query = undefined;
+        try q.init(t.allocator, sql, .{}, null, null);
+        defer q.deinit();
+        var expected = std.Io.Writer.Allocating.init(t.allocator);
+        defer expected.deinit();
+        var sink = json.Sink.initShape(q.schema(), q.shape(), &expected.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+
+        const question: partial.Question = .{ .text = .{ .sql = sql }, .split = path, .program = "test" };
+        var budget: ledger.SharedBudget = .{ .limit = 64 << 20 };
+        var charged: ledger.Charged = .{ .budget = &budget, .child = t.allocator };
+        defer std.debug.assert(budget.used.load(.monotonic) == 0);
+        var scratch: std.heap.ArenaAllocator = .init(charged.allocator());
+        defer scratch.deinit();
+        var g: Gather = undefined;
+        var m: partial.Merger = undefined;
+        var ready = false;
+        defer if (ready) {
+            m.deinit();
+            g.deinit();
+        };
+        for ([_]u32{ 2, 1, 0 }) |i| {
+            const share: partial.Share = .{
+                .index = i,
+                .of = 3,
+                .files = &.{.{ .path = path, .span = .{ .start = i, .end = i + 1, .of = 3 } }},
+            };
+            var worker: Query = undefined;
+            const part: partial.Part = .{ .question = question, .files = share.files };
+            try worker.initSource(t.allocator, .{ .part = part }, null, .{}, null, null);
+            defer worker.deinit();
+            const answer, _ = try partial.answer(&worker, t.allocator, &share, question.program, 6 << 20, false);
+            defer t.allocator.free(answer);
+            if (!ready) {
+                const a = scratch.allocator();
+                const schemas = try partial.Schemas.of(a, answer);
+                const owned = try Gather.copySchemas(a, schemas);
+                try g.init(&charged, question, owned.catalog(), &.{}, null);
+                errdefer g.deinit();
+                try m.init(.{ .allocator = charged.allocator(), .bytes = budget.limit }, &g.cut, question.program);
+                ready = true;
+            }
+            try m.add(&share, answer);
+        }
+        var result = std.Io.Writer.Allocating.init(charged.allocator());
+        defer result.deinit();
+        try g.finish(try m.finish(), &result.writer);
+        try t.expectEqualStrings(expected.written(), result.written());
     }
 }

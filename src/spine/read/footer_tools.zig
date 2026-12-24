@@ -45,3 +45,13 @@ pub fn restate(ctx: ?*anyopaque, a: A, src: C.Source, id: usize, how: anytype) !
     }
     footer.kept.groups = groups;
 }
+
+/// The Parquet file `bytes` with `more` behind its pages, and a footer that says `meta`.
+pub fn refooted(a: A, bytes: []const u8, more: []const u8, meta: *const schema.FileMetaData) ![]u8 {
+    var out: thrift.Writer = .init(a);
+    try meta.write(&out);
+    const pages = bytes[0 .. bytes.len - 8 - std.mem.readInt(u32, bytes[bytes.len - 8 ..][0..4], .little)];
+    var len: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len, @intCast(out.bytes().len), .little);
+    return std.mem.concat(a, u8, &.{ pages, more, out.bytes(), &len, "PAR1" });
+}

@@ -57,7 +57,7 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     }
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
-    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, null);
+    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, null);
 }
 
 fn describeCsvBytes(arena: A, bytes: []const u8, csv_opts: csv.Options, kept: *Snapshot.File, diag: ?*Diag) !Columns {
@@ -85,12 +85,12 @@ pub fn describeMany(
     const tr: ?*store.Transport = if (transport) |ctx| try store.Transport.of(ctx) else null;
     const input_format: Snapshot.InputFormat = if (tr) |t| t.input_format else .auto;
     const csv_opts: csv.Options = if (tr) |t| t.csv else .{};
-    const first_remote = store.isRemote(inputs[0]);
-    for (inputs[1..]) |inp| {
-        if (store.isRemote(inp) != first_remote) return error.UnsupportedQuery;
-    }
-    if (first_remote and input_format == .csv) return error.CsvRemoteInput;
-    const cloud = if (first_remote) try store.Transport.of(transport) else null;
+    // One remote file makes the whole list one for the reader that asks for byte ranges, whatever they come from.
+    const any_remote = for (inputs) |inp| {
+        if (store.isRemote(inp)) break true;
+    } else false;
+    if (any_remote and input_format == .csv) return error.CsvRemoteInput;
+    const cloud = if (any_remote) try store.Transport.of(transport) else null;
     var all_paths: std.ArrayList([]const u8) = .empty;
     var all_addrs: std.ArrayList(store.Address) = .empty;
     for (inputs) |inp| {
@@ -98,8 +98,8 @@ pub fn describeMany(
         // The folder may have many files that don't match, and their names are of no use after this.
         var listing: std.heap.ArenaAllocator = .init(brief);
         defer listing.deinit();
-        if (cloud) |t| {
-            const expanded = try store.expand(t, listing.allocator(), inp);
+        if (store.isRemote(inp)) {
+            const expanded = try store.expand(cloud.?, listing.allocator(), inp);
             if (expanded.len == 0) return error.NoFiles;
             for (expanded) |found| {
                 const addr = try found.dupe(arena);
@@ -109,7 +109,12 @@ pub fn describeMany(
         } else {
             const expanded = try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null);
             if (expanded.len == 0) return error.NoFiles;
-            for (expanded) |path| try all_paths.append(arena, try arena.dupe(u8, path));
+            for (expanded) |path| {
+                if (any_remote and isCsv(path, &.{}, input_format)) return error.CsvRemoteInput;
+                const own = try arena.dupe(u8, path);
+                try all_paths.append(arena, own);
+                try all_addrs.append(arena, .{ .public = own, .open = own });
+            }
         }
     }
     const paths = all_paths.items;
@@ -130,6 +135,7 @@ pub fn describeMany(
         for (wanted, all_addrs.items) |*one, addr| one.* = .{ .address = addr };
         try ahead.start(t, endings, wanted);
     }
+    var exact = true;
     for (paths, files, metas, columns, 0..) |path, *kept, *meta, *own, i| {
         _ = file_arena.reset(.free_all);
         errdefer if (diag) |d| if (d.input == null) Diag.keepInput(d, path, null);
@@ -142,6 +148,8 @@ pub fn describeMany(
             }).?;
             defer end.deinit();
             versions[i] = try arena.dupe(u8, end.version);
+            // A local file's version is what the file system says of it.
+            if (store.isRemote(path) and !store.isExact(end.version)) exact = false;
             meta.* = footer.schemaOf(arena, end.footer(), like) catch |err| return footer.invalid(diag, path, err);
             kept.* = .{
                 .meta = meta,
@@ -175,7 +183,7 @@ pub fn describeMany(
         }
         file.intact(path) catch return error.SourceChanged;
     }
-    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, diag);
+    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, diag);
 }
 
 /// A local file that can't be opened, by the few names that frontends know. `Diag.cause` says why.
@@ -200,6 +208,7 @@ fn finishDescribe(
     columns: []Columns,
     footers: bool,
     remote: bool,
+    exact: bool,
     diag: ?*Diag,
 ) !C.Source {
     const snapshot = try arena.create(Snapshot.Snapshot);
@@ -209,6 +218,7 @@ fn finishDescribe(
         .schema = &.{},
         .paths = paths,
         .versions = versions,
+        .versions_exact = exact,
         .opened = snapshot,
         .replayable = true,
         .remote = remote,

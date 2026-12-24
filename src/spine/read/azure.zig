@@ -62,7 +62,6 @@ pub const Object = struct {
         a: A,
         method: http.Method,
         range: ?s3.Range,
-        if_match: ?[]const u8,
         into: ?[]u8,
     ) !http.Response {
         const az = o.credentials.azure orelse return error.NoCredentials;
@@ -76,22 +75,17 @@ pub const Object = struct {
             path: []const u8,
             method: http.Method,
             range: ?s3.Range,
-            if_match: ?[]const u8,
             into: ?[]u8,
 
             fn send(self: @This(), ra: A, conn: *tls.Connection) !http.Response {
                 var range_buf: [64]u8 = undefined;
-                var extra: [2]http.Header = undefined;
+                var extra: [1]http.Header = undefined;
                 var n_extra: usize = 0;
                 if (self.range) |r| {
                     extra[n_extra] = .{
                         .name = "Range",
                         .value = std.fmt.bufPrint(&range_buf, "bytes={d}-{d}", .{ r.start, r.end }) catch return error.BadResponse,
                     };
-                    n_extra += 1;
-                }
-                if (self.if_match) |etag| {
-                    extra[n_extra] = .{ .name = "If-Match", .value = etag };
                     n_extra += 1;
                 }
                 const auth = azure_auth.authorizeRequest(
@@ -110,7 +104,7 @@ pub const Object = struct {
                     .host = self.host,
                     .path = auth.target,
                     .headers = auth.headers,
-                    .keep_error_status = self.range != null or self.if_match != null,
+                    .keep_error_status = self.range != null,
                 };
                 const resp = if (self.into) |target|
                     try http.sendRequestInto(ra, conn, request, target, null)
@@ -130,48 +124,38 @@ pub const Object = struct {
             .path = path,
             .method = method,
             .range = range,
-            .if_match = if_match,
             .into = into,
         }, Send.send) catch |err|
             return o.transport.refused(o.name, err, s3.transportFailureFor(op, .azure, o.url.bucket, o.url.key, err));
     }
 
     fn headProperties(o: Object, a: A, expected: ?[]const u8) !HeadInfo {
-        const resp = try o.sendRequest(a, .HEAD, null, expected, null);
-        if (expected) |etag| {
-            if (resp.status == 404 or resp.status == 412) return error.SourceChanged;
-            (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
-        }
+        const resp = try o.sendRequest(a, .HEAD, null, null);
+        if (expected != null and resp.status == 404) return error.SourceChanged;
         if (resp.status != 200) return o.refused(.HeadObject, resp);
-        const tag = resp.header("ETag") orelse return error.MissingETag;
-        // A weak tag (W/"...") promises the same meaning, not the same bytes.
-        if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
         const clen = resp.header("Content-Length") orelse return error.BadResponse;
         const len = std.fmt.parseInt(usize, std.mem.trim(u8, clen, " \t"), 10) catch return error.BadResponse;
-        return .{ .version = try a.dupe(u8, tag), .len = len };
+        return .{ .version = try a.dupe(u8, try store.versionOf(a, resp, len, expected)), .len = len };
     }
 
     pub fn get(o: Object, a: A, range: store.Range, version: ?[]const u8, into: ?[]u8) !store.Part {
         switch (range) {
             .span => |r| {
                 if (r.len == 0) return error.BadRange;
-                const resp = try o.sendRequest(a, .GET, .span(r.start, r.start + r.len - 1), version, into);
-                if (version) |etag| {
-                    // 404 = deleted, 412 = If-Match failed, 416 = blob shrank past our pinned range (e.g. server ignored If-Match).
-                    if (resp.status == 404 or resp.status == 412 or resp.status == 416) return error.SourceChanged;
-                    (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
-                }
+                const resp = try o.sendRequest(a, .GET, .span(r.start, r.start + r.len - 1), into);
+                // Gone, or shorter than it was.
+                if (version != null and (resp.status == 404 or resp.status == 416)) return error.SourceChanged;
                 if (resp.status != 206) return o.refused(.GetObject, resp);
-                return .from(resp);
+                return .from(a, resp, version);
             },
             .last => |n| return o.last(a, n, try o.headProperties(a, version), into),
         }
     }
 
     /// The last `n` bytes, or null if the blob is still at `version`. That takes the one request that says how long it is.
-    pub fn newer(o: Object, a: A, n: usize, version: []const u8) !?store.Part {
+    pub fn newer(o: Object, a: A, n: usize, version: []const u8, len: usize) !?store.Part {
         const head = try o.headProperties(a, null);
-        return if (std.mem.eql(u8, head.version, version)) null else try o.last(a, n, head, null);
+        return if (head.len == len and store.isStill(head.version, version)) null else try o.last(a, n, head, null);
     }
 
     fn last(o: Object, a: A, n: usize, head: HeadInfo, into: ?[]u8) !store.Part {

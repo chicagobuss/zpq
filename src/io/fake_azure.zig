@@ -87,6 +87,10 @@ pub const FakeAzure = struct {
     not_modifieds: u32 = 0,
     suffix_rejections: u32 = 0,
     ignore_if_match: bool = false,
+    /// Requests that said which version they want.
+    if_matches: u32 = 0,
+    /// Send no ETag, and this as Last-Modified.
+    untagged: ?[]const u8 = null,
     fail_next_status: u16 = 0,
     fail_next_code: []const u8 = "ServerBusy",
     fail_next_count: u32 = 0,
@@ -341,6 +345,7 @@ pub const FakeAzure = struct {
     fn handleHead(self: *FakeAzure, a: std.mem.Allocator, fd: posix.fd_t, container: []const u8, name: []const u8, req: RawReq) bool {
         self.lock();
         self.heads += 1;
+        self.if_matches += @intFromBool(req.header("If-Match") != null);
         const found = self.findBlobLocked(container, name);
         if (found == null) {
             self.unlock();
@@ -352,6 +357,10 @@ pub const FakeAzure = struct {
         };
         const size = found.?.data.len;
         const ignore_im = self.ignore_if_match;
+        const said: http.Header = if (self.untagged) |date|
+            .{ .name = "Last-Modified", .value = date }
+        else
+            .{ .name = "ETag", .value = etag };
         self.unlock();
 
         if (!ignore_im) if (req.header("If-Match")) |im| {
@@ -379,7 +388,7 @@ pub const FakeAzure = struct {
         self.unlock();
         return sendHeadOk(a, fd, &.{
             .{ .name = "Content-Length", .value = clen },
-            .{ .name = "ETag", .value = etag },
+            said,
             .{ .name = "Accept-Ranges", .value = "bytes" },
         });
     }
@@ -396,6 +405,7 @@ pub const FakeAzure = struct {
         }
         self.lock();
         self.gets += 1;
+        self.if_matches += @intFromBool(req.header("If-Match") != null);
         const found = self.findBlobLocked(container, name);
         if (found == null) {
             self.unlock();
@@ -410,6 +420,10 @@ pub const FakeAzure = struct {
             return false;
         };
         const ignore_im = self.ignore_if_match;
+        const said: http.Header = if (self.untagged) |date|
+            .{ .name = "Last-Modified", .value = date }
+        else
+            .{ .name = "ETag", .value = etag };
         self.unlock();
 
         if (!ignore_im) if (req.header("If-Match")) |im| {
@@ -442,7 +456,7 @@ pub const FakeAzure = struct {
             self.unlock();
             const cr = std.fmt.allocPrint(a, "bytes {d}-{d}/{d}", .{ range_start, clamped_end, data.len }) catch return false;
             return sendResp(a, fd, 206, "Partial Content", &.{
-                .{ .name = "ETag", .value = etag },
+                said,
                 .{ .name = "Content-Range", .value = cr },
             }, slice);
         }

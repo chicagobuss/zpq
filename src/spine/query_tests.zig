@@ -191,3 +191,51 @@ test "spine query: nor into another version of an object" {
         try runs(&world, &transport, meanwhile, &want, if (meanwhile == null) null else error.SourceChanged);
     }
 }
+
+test "spine query: nor again at all if a store can't tell two versions of an object apart" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tools = @import("read/footer_tools.zig");
+    const path = "ci/fixtures/parquet/bloom_keys.parquet";
+    const bytes = try fs.readFile(a, path);
+    const meta = @constCast(try tools.whole(a, path));
+    const old = try tools.refooted(a, bytes, "", meta);
+    // The same row groups the other way round, so in as many bytes.
+    std.mem.reverse(@TypeOf(meta.row_groups.items[0]), meta.row_groups.items);
+    const new = try tools.refooted(a, bytes, "", meta);
+    try t.expect(old.len == new.len and !std.mem.eql(u8, old, new));
+    var server: FakeS3 = undefined;
+    try server.start(t.allocator);
+    defer server.deinit();
+    server.modified = "Tue, 22 Dec 2026 10:00:00 GMT";
+    var endpoint: [64]u8 = undefined;
+    var env = [4:null]?[*:0]const u8{
+        "AWS_ACCESS_KEY_ID=fake-access",
+        "AWS_SECRET_ACCESS_KEY=sk",
+        "AWS_REGION=us-east-1",
+        try std.fmt.bufPrintSentinel(&endpoint, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{server.port}, 0),
+    };
+    var transport: query.Transport = .{ .gpa = t.allocator, .io = t.io, .env = .{ .block = .{ .slice = &env } } };
+    defer transport.deinit();
+    var want: [4000]i64 = undefined;
+    for (&want, 0..) |*row, n| row.* = @intCast(16 * (n % 500) + 2 * (n / 500));
+    var world: World = .{ .path = "s3://bkt/obj", .old = old, .new = new, .server = &server };
+    for ([_]@FieldType(FakeS3, "get_etag"){ .omit, .weak }) |kind| for ([_]usize{ 2, 8 }) |workers| for (0..10) |_| {
+        server.get_etag = kind;
+        try world.reset();
+        var q: query.Query = undefined;
+        const sql = "SELECT * FROM 's3://bkt/obj'";
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true, .memory = 64 << 20 }, &transport, null);
+        defer q.deinit();
+        var out: Out = .{ .world = &world, .meanwhile = World.replaced };
+        defer out.rows.deinit(t.allocator);
+        const ran = q.run(out.allocator(), out.sink());
+        // It may come through in the memory that it has. If not, that is the end.
+        if (ran) |_| try t.expect(!out.failed and out.rows.items.len == want.len) else |err| switch (err) {
+            error.OutOfMemory, error.ExceededMemoryBudget => {},
+            else => return err,
+        }
+        try t.expectEqualSlices(i64, want[0..out.rows.items.len], out.rows.items);
+    };
+}

@@ -49,9 +49,14 @@ pub const Source = struct {
     /// An empty list means unversioned. Otherwise require one per path in order
     /// (one for name when paths is empty). An empty entry means unknown.
     /// Check every new read against the corresponding known version, including
-    /// retries. A mismatch is SourceChanged. Reusing a validated snapshot alone
-    /// requires no request. On S3 pin every subsequent range with If-Match.
+    /// retries, before using any of its bytes. A mismatch is SourceChanged, and
+    /// so is a validator of another kind. Reusing a validated snapshot alone
+    /// requires no request. A store may refuse a request that names a version,
+    /// so what counts is the validator that its answer returns.
     versions: []const []const u8 = &.{},
+    /// Each path has a validator suitable for exact replay. Set false if any
+    /// path has only a best-effort validator, such as a weak ETag or a date.
+    versions_exact: bool = true,
     /// Immutable reader metadata captured with paths and versions by describe.
     /// Only the matching open may interpret it. Bound owns all backing storage
     /// through the last run. Keep transport and per-open state out of it.
@@ -111,7 +116,7 @@ pub const Source = struct {
 
     /// A later scan may rely on earlier results only for the same input.
     pub fn canReplayPinned(s: Source) bool {
-        if (!s.replayable or s.versions.len != @max(1, s.paths.len)) return false;
+        if (!s.replayable or !s.versions_exact or s.versions.len != @max(1, s.paths.len)) return false;
         for (s.versions) |version| if (version.len == 0) return false;
         return true;
     }
@@ -1425,6 +1430,9 @@ test "a repeat scan needs a known version for every path" {
     try std.testing.expect(!s.canReplayPinned());
     s.versions = &.{ "v1", "v2" };
     try std.testing.expect(s.canReplayPinned());
+    s.versions_exact = false;
+    try std.testing.expect(!s.canReplayPinned());
+    s.versions_exact = true;
     s.replayable = false;
     try std.testing.expect(!s.canReplayPinned());
 }

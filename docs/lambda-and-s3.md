@@ -114,6 +114,14 @@ schema and the common query before physical key restrictions. The versioned `par
 `partial_aligned_join_aggregate` operations make older workers refuse before input I/O. Immutable qualified workers
 cache positive capability acknowledgements. There is no shuffle or exchange pass.
 
+A query reads each remote file at one version, on S3 and on Azure Blob Storage: every answer names the version it is of,
+and if that isn't the one the query began with, the query fails with `SourceChanged` instead of mixing the two. The
+version is the store's ETag, strong or weak, quoted or not. For a store that sends none it is the file's length together
+with its `Last-Modified`. With a weak ETag or none a change between two reads may go unnoticed, for example if the new
+file has the same length and was written within the same second. So a query over such files never starts again after its
+first rows are out, never reads them twice to answer `ORDER BY ... LIMIT` faster, and later queries read their footers
+anew. This is apart from the aligned joins above, which need a strong ETag for each source.
+
 S3 access: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` (on Lambda, the execution
 role's). `S3_`-prefixed variables of the same names, plus `S3_ENDPOINT_URL`, take precedence and target S3-compatible
 stores such as R2 or RustFS. `S3_NO_SIGN_REQUEST=1` sends requests unsigned, for buckets that allow public reads; like

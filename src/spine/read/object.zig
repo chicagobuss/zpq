@@ -9,6 +9,7 @@
 const std = @import("std");
 const s3 = @import("s3.zig");
 const azure = @import("azure.zig");
+const disk = @import("disk.zig");
 const io_s3 = @import("../../io/s3.zig");
 const http = @import("../../io/http.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
@@ -141,13 +142,14 @@ pub const Address = struct {
 const Store = union(enum) {
     s3: s3.Object,
     azure: azure.Object,
+    disk: disk.Object,
 
     /// Settles the name and its credentials, and sends nothing.
     fn open(t: *Transport, addr: Address) !Store {
         inline for (@typeInfo(Store).@"union".field_names, stores) |name, store| {
             if (store.owns(addr.open)) return @unionInit(Store, name, try store.open(t, addr));
         }
-        return error.UnknownStore;
+        return .{ .disk = try .open(t, addr) };
     }
 };
 const stores = @typeInfo(Store).@"union".field_types;
@@ -179,12 +181,9 @@ pub const Part = struct {
     total: usize,
     version: []const u8,
 
-    /// From a 206 whose headers follow HTTP, as those of the stores do.
-    pub fn from(resp: http.Response) !Part {
+    /// From a 206 whose headers follow HTTP, as those of the stores do. Any version but `expected` is SourceChanged.
+    pub fn from(a: A, resp: http.Response, expected: ?[]const u8) !Part {
         if (resp.status != 206) return error.BadResponse;
-        const tag = resp.header("ETag") orelse return error.MissingETag;
-        // A weak tag (W/"...") promises the same meaning, not the same bytes.
-        if (tag.len < 3 or tag[0] != '"' or tag[tag.len - 1] != '"') return error.BadETag;
         const text = resp.header("Content-Range") orelse return error.BadResponse;
         if (!std.mem.startsWith(u8, text, "bytes ")) return error.BadResponse;
         const dash = std.mem.indexOfScalar(u8, text, '-') orelse return error.BadResponse;
@@ -192,10 +191,60 @@ pub const Part = struct {
         const start = std.fmt.parseInt(usize, text[6..dash], 10) catch return error.BadResponse;
         const last = std.fmt.parseInt(usize, text[dash + 1 .. slash], 10) catch return error.BadResponse;
         const total = std.fmt.parseInt(usize, text[slash + 1 ..], 10) catch return error.BadResponse;
+        // First: of another version any part may come.
+        const version = try versionOf(a, resp, total, expected);
         if (last < start or last >= total or resp.body.len != last - start + 1) return error.BadResponse;
-        return .{ .bytes = resp.body, .start = start, .total = total, .version = tag };
+        return .{ .bytes = resp.body, .start = start, .total = total, .version = version };
     }
 };
+
+/// What tells the version of an object that answers from others: its ETag as the store writes it, quoted or not, weak or
+/// not. If the store sends none, that is the object's length and when it was modified. Then one that is replaced within
+/// the same second by another of the same length looks the same. `isExact` says which are more than such a hint. An answer
+/// with another kind of tag than expected, or suddenly with one or without, is of another version.
+///
+/// No request says which version it wants (If-Match): some stores refuse to hear it, and a weak tag never matches there.
+/// Each answer says which it is of, and that shows the same changes.
+pub fn versionOf(a: A, resp: http.Response, total: usize, expected: ?[]const u8) ![]const u8 {
+    const tag = std.mem.trim(u8, resp.header("ETag") orelse "", " \t");
+    if (!io_s3.sameEtag(tag, "")) {
+        if (expected) |one| if (!isStill(tag, one)) return error.SourceChanged;
+        return tag;
+    }
+    const modified = std.mem.trim(u8, resp.header("Last-Modified") orelse "", " \t");
+    const version = try std.fmt.allocPrint(a, "\x00{d} {s}", .{ total, modified });
+    if (expected) |one| if (!std.mem.eql(u8, version, one)) return error.SourceChanged;
+    return version;
+}
+
+/// Whether an object at version `known` still is, if it now has `tag`. From an exact one only the very same tag will do:
+/// which answer came first must not decide what is proven. Otherwise quotes make no difference, but `W/` does.
+pub fn isStill(tag: []const u8, known: []const u8) bool {
+    if (isExact(known)) return std.mem.eql(u8, tag, known);
+    return std.mem.startsWith(u8, tag, "W/") == std.mem.startsWith(u8, known, "W/") and io_s3.sameEtag(tag, known);
+}
+
+/// Whether no other content of the object has this version: it is one strong ETag, written as HTTP says. Anything else
+/// may be shared, and in a request it may mean something else, as `*` does.
+pub fn isExact(version: []const u8) bool {
+    if (version.len < 3 or version[0] != '"' or version[version.len - 1] != '"') return false;
+    return for (version[1 .. version.len - 1]) |char| {
+        if (char <= ' ' or char == '"' or char == 0x7f) break false;
+    } else true;
+}
+
+test "only a single strong tag says that nothing changed" {
+    for ([_][]const u8{ "\"a\"", "\"d41d8cd9-3\"", "\"W/a\"" }) |tag| try std.testing.expect(isExact(tag));
+    for ([_][]const u8{ "", "*", "a", "\"\"", "\"", "W/\"a\"", "\"a\", \"b\"", "\"a", "\"a\nb\"", "\x0012 " }) |tag|
+        try std.testing.expect(!isExact(tag));
+    // The tag now, and the one that is known.
+    for ([_][2][]const u8{ .{ "\"a\"", "\"a\"" }, .{ "a", "a" }, .{ "\"a\"", "a" }, .{ "W/\"a\"", "W/\"a\"" }, .{ "*", "*" } }) |two|
+        try std.testing.expect(isStill(two[0], two[1]));
+    for ([_][2][]const u8{
+        .{ "a", "\"a\"" },       .{ "W/\"a\"", "\"a\"" }, .{ "", "\"a\"" }, .{ "\"b\"", "\"a\"" },
+        .{ "\"a\"", "W/\"a\"" }, .{ "W/\"a\"", "a" },     .{ "b", "a" },    .{ "a", "\x0012 " },
+    }) |two| try std.testing.expect(!isStill(two[0], two[1]));
+}
 
 /// The end of an object: its footer, and what came along before it.
 pub const End = struct {
@@ -218,13 +267,14 @@ pub const End = struct {
         defer arena.deinit();
         var names: std.heap.ArenaAllocator = .init(a);
         defer names.deinit();
-        const memory: ?Memory = if (t.known) |cache| try .of(cache, t.io, names.allocator(), store) else null;
+        const cache = if (store == .disk) null else t.known;
+        const memory: ?Memory = if (cache) |known| try .of(known, t.io, names.allocator(), store) else null;
         const before = if (expected != null) null else if (memory) |m| try m.recall(a) else null;
         const last = @max(8, t.tail);
         const part = if (before) |end| changed: {
             errdefer end.deinit();
             const now = switch (store) {
-                inline else => |o| try o.newer(arena.allocator(), last, end.version),
+                inline else => |o| try o.newer(arena.allocator(), last, end.version, end.len()),
             } orelse {
                 memory.?.cache.noteRevalidated(t.io);
                 return end;
@@ -306,6 +356,7 @@ const Memory = struct {
     /// part of it: the environment can name another endpoint for every query.
     fn of(cache: *MetaCache, on: std.Io, a: A, store: Store) !Memory {
         switch (store) {
+            .disk => unreachable, // nothing is kept of it
             inline else => |o| {
                 const url = try o.url.decode(a);
                 const host = try io_s3.hostFor(a, o.credentials, url.bucket);
@@ -330,9 +381,10 @@ const Memory = struct {
     }
 
     /// An end that finds no room is not kept. Nor is that of an object that came whole: asking for it again takes one
-    /// request, but asking whether it changed takes one and then another for its rows.
+    /// request, but asking whether it changed takes one and then another for its rows. Nor is one whose version may stand
+    /// for other bytes too: that nothing changed would say nothing.
     fn remember(m: Memory, end: End) void {
-        if (end.start == 0) return m.cache.invalidate(m.io, m.scope, m.key);
+        if (end.start == 0 or !isExact(end.version)) return m.cache.invalidate(m.io, m.scope, m.key);
         m.cache.put(m.io, m.scope, m.key, end.version, end.len(), end.start, end.bytes) catch {};
     }
 };
@@ -361,7 +413,8 @@ pub const Object = struct {
         const part = switch (obj.store) {
             inline else => |o| try o.get(request.allocator(), range, obj.version, into),
         };
-        if (part.start != start or part.bytes.len != into.len or part.total != obj.len) return error.BadResponse;
+        if (part.total != obj.len) return error.SourceChanged;
+        if (part.start != start or part.bytes.len != into.len) return error.BadResponse;
         return part.bytes;
     }
 };

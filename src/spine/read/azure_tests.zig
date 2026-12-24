@@ -557,7 +557,7 @@ test "spine azure: row groups page by page match local output across codecs and 
     }
 }
 
-test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_if_match, and query attempts" {
+test "spine azure: version (ETag) pinning across describe, open, ranges, and query attempts" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -582,26 +582,16 @@ test "spine azure: version (ETag) pinning across describe, open, ranges, ignore_
     try t.expectEqual(@as(u32, 4), f.requests());
     try t.expect(try r.nextTile(0, .{}) == null);
 
-    // Replace blob mid-query: next range fails with SourceChanged (412 costs 0 payload bytes).
-    const before_bytes = f.server.get_bytes;
+    // Replace blob mid-query: next range fails with SourceChanged.
     try f.server.putBlob("ctr", "obj", f.bytes[1..], null);
     try t.expect(try r.segment(0, 1));
     try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
-    try t.expectEqual(before_bytes, f.server.get_bytes);
 
-    // Open without cached footers sends described ETag on HEAD (0 payload bytes on 412).
+    // Open without cached footers compares the described ETag with that of its HEAD, and asks for no bytes.
+    const before_bytes = f.server.get_bytes;
     src.opened = null;
     try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
     try t.expectEqual(before_bytes, f.server.get_bytes);
-
-    // Server ignoring If-Match still fails with SourceChanged via ETag verification.
-    f.server.lock();
-    f.server.ignore_if_match = true;
-    f.server.unlock();
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
-    f.server.lock();
-    f.server.ignore_if_match = false;
-    f.server.unlock();
 
     // Full spine.Query retry between two attempts (like query_tests.zig): unchanged succeeds on attempt 1,
     // replaced between attempts fails with SourceChanged.
@@ -1153,17 +1143,16 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
         try t.expectEqual(lists0, fake.lists);
     }
 
-    // 3. Blob replaced between HEAD and the first GET fails with SourceChanged under both 412 and ignore_if_match,
-    //    whether the replacement is smaller (416 on ignore_if_match) or same size (206 with mismatched ETag).
+    // 3. Blob replaced between HEAD and the first GET fails with SourceChanged, whether the replacement is smaller (416)
+    //    or same size (206 with mismatched ETag).
     const same_size_alt = try a.dupe(u8, target_bytes);
     same_size_alt[0] ^= 0xff;
     for ([_][]const u8{ decoy_bytes, same_size_alt }) |replacement| {
-        for ([_]bool{ false, true }) |ignore_im| {
+        {
             var f: Fixture = undefined;
             try f.start();
             defer f.deinit();
             f.transport.tail = 64 << 10;
-            f.server.ignore_if_match = ignore_im;
             f.server.replace_after_head = .{
                 .container = "ctr",
                 .name = "obj",
@@ -1174,7 +1163,6 @@ test "spine azure: percent-encoded HTTPS names, literal `?` in az:// names, and 
             try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, &f.endings, az_url));
             try t.expectEqual(@as(u32, 1), f.server.heads);
             try t.expectEqual(@as(u32, 1), f.server.gets);
-            if (!ignore_im) try t.expectEqual(@as(u64, 0), f.server.get_bytes);
             try t.expectEqual(@as(u32, 0), f.server.suffix_rejections);
         }
     }
@@ -1523,4 +1511,68 @@ test "spine azure: a row group that is too large to copy is refused, whatever th
     try f.serve("ci/fixtures/parquet/mixed_text_join.parquet");
     defer f.deinit();
     try @import("copies_tests.zig").copiedOrRefused(&f.transport, az_url, f.bytes, 751_162);
+}
+
+test "spine azure: any ETag or none will do, no request asks for a version, and local files may be in the list" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const date = "Tue, 22 Dec 2026 10:00:00 GMT";
+    const file = "ci/fixtures/parquet/bloom_keys.parquet";
+    const near = try Dump.all(a, null, try read.describe(null, a, t.allocator, null, file), plan(8));
+    const twice = try std.mem.concat(a, u8, &.{ near.text.items, near.text.items });
+    for ([_]struct { tag: []const u8 = "\"unused\"", modified: ?[]const u8 = null }{
+        .{ .tag = "0x8D1" },
+        .{ .tag = "W/\"0x8D1\"" },
+        .{ .modified = date },
+        .{ .modified = "" },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.tag, case.modified orelse "tagged" });
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        try f.server.putBlob("ctr", "obj", f.bytes, case.tag);
+        f.server.untagged = case.modified;
+        const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &.{ az_url, file }, null);
+        // None of these is a strong tag, and one such file is enough.
+        try t.expect(src.remote and src.replayable and !src.canReplayPinned());
+        try t.expectEqualStrings(twice, (try Dump.all(a, &f.transport, src, plan(8))).text.items);
+        try t.expectEqual(0, f.server.if_matches);
+        // Another length is another version whatever the store says of it.
+        try f.server.putBlob("ctr", "obj", f.bytes[1..], if (case.modified == null) "0x8D2" else null);
+        try t.expectError(error.SourceChanged, Dump.all(a, &f.transport, src, plan(8)));
+    }
+}
+
+test "spine azure: a footer is known only as long as its blob has the same length and the same strong ETag" {
+    if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX socket fixture");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var cache: @import("../../io/meta_cache.zig").MetaCache = undefined;
+    cache.init(t.allocator, 4);
+    defer cache.deinit();
+    f.transport.known = &cache;
+    f.transport.tail = 8;
+    const other = try fs.readFile(a, "ci/fixtures/parquet/count_certificate_plain.parquet");
+    for ([_][2][]const u8{ .{ "\"a\"", "\"a\"" }, .{ "\"a\"", "W/\"a\"" }, .{ "\"a\"", "a" }, .{ "W/\"a\"", "W/\"a\"" }, .{ "*", "*" } }) |tags| {
+        errdefer std.debug.print("{s} then {s}\n", .{ tags[0], tags[1] });
+        for ([_][]const u8{ f.bytes, other }, tags) |bytes, tag| {
+            try f.server.putBlob("ctr", "obj", bytes, tag);
+            const src = try read.describe(&f.transport, a, t.allocator, null, az_url);
+            const facts = (try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}, null)).facts.?;
+            const meta = try @import("../../core/parquet/metadata.zig").open(a, bytes);
+            try t.expectEqual(@as(usize, @intCast(meta.num_rows)), facts.rows.?);
+        }
+    }
+    // Nor may the tag turn into a lesser one between the request for the length and the one for the bytes.
+    for ([_][]const u8{ "a", "W/\"a\"" }) |later| {
+        try f.server.putBlob("ctr", "obj", f.bytes, "\"a\"");
+        f.server.replace_after_head = .{ .container = "ctr", .name = "obj", .data = f.bytes, .etag = later };
+        try t.expectError(error.SourceChanged, read.describe(&f.transport, a, t.allocator, null, az_url));
+    }
 }

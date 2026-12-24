@@ -59,7 +59,13 @@ pub const FakeS3 = struct {
     /// Answer an If-None-Match for a version that is no longer there with the whole object (200), whatever the Range.
     changed_comes_whole: bool = false,
     reject_if_match: ?u16 = null,
-    get_etag: enum { always, omit, omit_conditional, weak_range } = .always,
+    get_etag: enum { always, omit, omit_conditional, weak_range, weak, bare } = .always,
+    /// The ETag of every object GET whatever it is of, as it goes into the header.
+    tag: ?[]const u8 = null,
+    /// Send no ETag with a 304.
+    silent_304: bool = false,
+    /// The Last-Modified of every object GET, if any.
+    modified: ?[]const u8 = null,
     /// Object byte ranges served by GETs, for metadata-only and range-planning assertions.
     get_bytes: u64 = 0,
     lowest_get_offset: ?usize = null,
@@ -522,17 +528,25 @@ pub const FakeS3 = struct {
             };
             const known = header(head, "If-None-Match");
             if (known) |tag| {
-                const quoted = try std.fmt.allocPrint(a, "\"{s}\"", .{o.etag});
-                const same = try std.fmt.allocPrint(a, "ETag: {s}\r\n", .{quoted});
-                if (std.mem.eql(u8, tag, quoted)) return self.reply(fd, lose, 304, same, "", null);
+                const now = self.tag orelse try std.fmt.allocPrint(a, "\"{s}\"", .{o.etag});
+                const same = if (self.silent_304) "" else try std.fmt.allocPrint(a, "ETag: {s}\r\n", .{now});
+                if (std.mem.eql(u8, tag, "*") or @import("s3.zig").sameEtag(tag, now)) return self.reply(fd, lose, 304, same, "", null);
             }
             const range = if (known != null and self.changed_comes_whole) null else header(head, "Range");
-            const weak = self.get_etag == .weak_range and if (range) |r| std.mem.startsWith(u8, r, "bytes=") and
-                !std.mem.startsWith(u8, r, "bytes=-") else false;
-            const etag_header = if (self.get_etag != .omit and !(self.get_etag == .omit_conditional and if_match != null))
-                try std.fmt.allocPrint(a, "ETag: {s}\"{s}\"\r\n", .{ if (weak) "W/" else "", o.etag })
+            const weak = self.get_etag == .weak or self.get_etag == .weak_range and
+                if (range) |r| std.mem.startsWith(u8, r, "bytes=") and !std.mem.startsWith(u8, r, "bytes=-") else false;
+            const modified = if (self.modified) |date| try std.fmt.allocPrint(a, "Last-Modified: {s}\r\n", .{date}) else "";
+            const before = switch (self.get_etag) {
+                .bare => "",
+                else => if (weak) "W/\"" else "\"",
+            };
+            const after = if (self.get_etag == .bare) "" else "\"";
+            const etag_header = if (self.tag) |tag|
+                try std.fmt.allocPrint(a, "ETag: {s}\r\n{s}", .{ tag, modified })
+            else if (self.get_etag != .omit and !(self.get_etag == .omit_conditional and if_match != null))
+                try std.fmt.allocPrint(a, "ETag: {s}{s}{s}\r\n{s}", .{ before, o.etag, after, modified })
             else
-                "";
+                modified;
             const no_key = "<Error><Code>NoSuchKey</Code></Error>";
             const data = o.data orelse return self.reply(fd, lose, 404, "", no_key, null);
             var lo: usize = 0;

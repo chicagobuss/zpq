@@ -29,7 +29,7 @@ pub const Ahead = struct {
     /// The file that is due, and the first that may still have to be asked for.
     turn: usize = 0,
     next: usize = 0,
-    /// Requests under way, and how many may be: half as many each time that memory runs short.
+    /// Requests under way, and how many may be: half as many each time that memory runs short or the store wants fewer.
     busy: usize = 0,
     at_once: usize = 0,
     /// A file found no room. Nobody asks for more until that one is due.
@@ -127,12 +127,19 @@ pub const Ahead = struct {
                 h.due.waitUncancelable(io, &h.lock);
                 continue;
             };
+            const at_once = h.at_once;
             h.lock.unlock(io);
             const end = h.wanted[i].fetch(h.transport, h.charged.allocator());
             h.lock.lockUncancelable(io);
             h.busy -= 1;
             h.files[i] = if (end) |got| .{ .here = got } else |err| switch (err) {
                 error.OutOfMemory => .tight,
+                // Of all that were asked at once and refused, the first one halves it.
+                error.SlowDown => if (at_once < 2) .{ .failed = err } else again: {
+                    h.at_once = @min(h.at_once, at_once / 2);
+                    h.next = @min(h.next, i);
+                    break :again .waiting;
+                },
                 else => .{ .failed = err },
             };
             if (h.files[i] == .tight) h.tight = true;

@@ -45,21 +45,17 @@ pub const Object = struct {
                 .last => |n| .suffix(n),
                 .span => |r| .span(r.start, r.start + r.len - 1),
             },
-            .if_match = version,
             .into = into,
         }) catch |err| return o.unanswered(err);
-        if (version) |etag| {
-            // Gone, or replaced since. `verify` looks at nothing else.
-            if (resp.status == 404) return error.SourceChanged;
-            (s3.ReadPin{ .etag = etag }).verify(resp) catch return error.SourceChanged;
-        }
+        // Gone, or shorter than it was.
+        if (version != null and (resp.status == 404 or resp.status == 416)) return error.SourceChanged;
         // An empty object has no last bytes.
         if (range == .last and resp.status == 416) return error.TooSmall;
-        return o.partOf(resp);
+        return o.partOf(a, resp, version);
     }
 
-    fn partOf(o: Object, resp: anytype) !store.Part {
-        if (resp.status == 206) return .from(resp);
+    fn partOf(o: Object, a: A, resp: anytype, version: ?[]const u8) !store.Part {
+        if (resp.status == 206) return .from(a, resp, version);
         const why = s3.refusal(.GetObject, o.url.bucket, o.url.key, resp, o.credentials);
         return o.transport.refused(o.name, why.err, why.failure);
     }
@@ -71,17 +67,18 @@ pub const Object = struct {
     /// The last `n` bytes, or null if the object is still at `version`. For one that changed some stores send the range
     /// (206), and others the whole object, as if no range had been asked for (200). A large one is refused as soon as
     /// its length is known, and the connection is closed. Then the end is asked for by itself.
-    pub fn newer(o: Object, a: A, n: usize, version: []const u8) !?store.Part {
+    pub fn newer(o: Object, a: A, n: usize, version: []const u8, _: usize) !?store.Part {
         const ask: s3.GetOpts = .{ .range = .suffix(n), .if_none_match = version };
         const answer = s3.getViaPoolWithOpts(o.io, o.pool, a, o.credentials, o.url, ask) catch |err| switch (err) {
             error.BodyTooLarge => null,
             else => return o.unanswered(err),
         };
         if (answer) |resp| switch (resp.status) {
-            304 => return null,
+            // The store compares as if both tags were weak, so it has to say that this one is the same strong one.
+            304 => if (store.isStill(std.mem.trim(u8, resp.header("ETag") orelse "", " \t"), version)) return null,
             200 => {},
             416 => return error.TooSmall,
-            else => return try o.partOf(resp),
+            else => return try o.partOf(a, resp, null),
         };
         return try o.get(a, .{ .last = n }, null, null);
     }

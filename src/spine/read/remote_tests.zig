@@ -10,9 +10,11 @@ const query = @import("../query.zig");
 const MetaCache = @import("../../io/meta_cache.zig").MetaCache;
 const Diag = @import("../../core/diag.zig").Diag;
 
+const FakeS3 = @import("../../io/fake_s3.zig").FakeS3;
+
 const url = "s3://bkt/obj";
 const Fixture = struct {
-    server: @import("../../io/fake_s3.zig").FakeS3,
+    server: FakeS3,
     bytes: []u8,
     endpoint: [64]u8,
     env: [4:null]?[*:0]const u8,
@@ -301,7 +303,7 @@ fn within(lower: ?i64, upper: ?i64) C.Cut {
     return .{ .column = .{ .id = .of(0), .set = .{ .range = range }, .keep_null = false } };
 }
 
-test "spine read: every S3 open sends the described ETag on the trailer GET" {
+test "spine read: every S3 open compares the version of the trailer GET with the described one" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var f: Fixture = undefined;
@@ -319,15 +321,8 @@ test "spine read: every S3 open sends the described ETag on the trailer GET" {
         try t.expect(try r.segment(0, 0));
         try t.expectEqual(500, (try r.nextTile(0, .{})).?.offer.tile.len);
     }
-    // The fake server uses object length as its ETag. A 412 must cost no payload.
+    // The fake server uses object length as its ETag.
     try f.server.serveBytes("obj", f.bytes[1..]);
-    const before = f.server.get_bytes;
-    try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
-    try t.expectEqual(before, f.server.get_bytes);
-    // An endpoint that ignores If-Match must still return the same validator.
-    f.server.lock();
-    f.server.ignore_if_match = true;
-    f.server.unlock();
     try t.expectError(error.SourceChanged, read.open(&f.transport, lease, src, plan(2), 1, &.{}, none, .{}));
 }
 
@@ -1415,4 +1410,163 @@ fn oneFrame(ctx: ?*anyopaque, a: std.mem.Allocator, src: C.Source, p: C.ReadPlan
     defer r.close();
     try t.expect(try r.segment(0, 0));
     try t.expect((try r.nextTile(0, .{})).?.offer == .frame);
+}
+
+test "spine read: S3 may write its ETag in any way or send none, and is never asked for a version" {
+    for ([_]struct { tag: @FieldType(FakeS3, "get_etag"), modified: ?[]const u8 = null }{
+        .{ .tag = .always },
+        .{ .tag = .weak },
+        .{ .tag = .bare },
+        .{ .tag = .omit, .modified = "Tue, 22 Dec 2026 10:00:00 GMT" },
+        .{ .tag = .omit },
+    }) |case| {
+        errdefer std.debug.print("{t} {s}\n", .{ case.tag, case.modified orelse "" });
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        var cache: MetaCache = undefined;
+        cache.init(t.allocator, 4);
+        defer cache.deinit();
+        f.transport.known = &cache;
+        f.server.get_etag = case.tag;
+        f.server.modified = case.modified;
+        f.server.reject_if_match = 501;
+        const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+        // Any other tag than a strong one may be shared by files that differ.
+        try t.expect(src.replayable and src.canReplayPinned() == (case.tag == .always));
+        try t.expectEqual(@intFromBool(case.tag == .always), cache.len);
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+        const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expect(try r.segment(0, 0));
+        try t.expectEqual(500, (try r.nextTile(0, .{})).?.offer.tile.len);
+        try t.expect(try r.nextTile(0, .{}) == null);
+        // Another length is another version whatever the store says of it. So is another date.
+        f.server.lock();
+        if (case.modified != null) f.server.modified = "Tue, 22 Dec 2026 10:00:01 GMT";
+        f.server.unlock();
+        if (case.modified == null) try f.server.serveBytes("obj", f.bytes[1..]);
+        try t.expect(try r.segment(0, 1));
+        try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
+        // It is so short now that nothing is left where the range begins.
+        try f.server.serveBytes("obj", f.bytes[0..2]);
+        const late = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
+        defer late.deinit();
+        defer late.close();
+        try t.expect(try late.segment(0, 0));
+        try t.expectError(error.SourceChanged, late.nextTile(0, .{}));
+    }
+}
+
+test "spine read: local files and those of S3 are read as one list, in its order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    const file = "ci/fixtures/parquet/bloom_keys.parquet";
+    const near = try Dump.all(a, null, try read.describe(null, a, t.allocator, null, file), plan(8));
+    const twice = try std.mem.concat(a, u8, &.{ near.text.items, near.text.items });
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = f.bytes });
+    const own = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/x.parquet", .{tmp.sub_path});
+    for ([_]usize{ 8, 1 << 20 }) |tail| for ([_][2][]const u8{ .{ own, url }, .{ url, own } }) |inputs| {
+        f.transport.tail = tail;
+        const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &inputs, null);
+        try t.expect(src.remote and src.canReplayPinned());
+        for (inputs, src.paths) |input, path| try t.expectEqualStrings(input, path);
+        try t.expectEqualStrings(twice, (try Dump.all(a, &f.transport, src, plan(8))).text.items);
+    };
+    var missing: Diag = .{};
+    const gone: []const []const u8 = &.{ url, "ci/fixtures/parquet/not_there.parquet" };
+    try t.expectError(error.OpenFailed, read.describeMany(&f.transport, a, t.allocator, &f.endings, gone, &missing));
+    try t.expectEqualStrings(gone[1], missing.input.?);
+    const csv: []const []const u8 = &.{ url, "x.csv" };
+    try t.expectError(error.CsvRemoteInput, read.describeMany(&f.transport, a, t.allocator, &f.endings, csv, null));
+    // The local one is replaced after it was described.
+    f.transport.tail = 8;
+    const src = try read.describeMany(&f.transport, a, t.allocator, &f.endings, &.{ url, own }, null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = f.bytes[1..] });
+    try t.expectError(error.SourceChanged, Dump.all(a, &f.transport, src, plan(8)));
+}
+
+test "spine read: footers that S3 wouldn't send all at once are asked for again, fewer at a time" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    for ([_][]const u8{ "d/a.parquet", "d/b.parquet", "d/c.parquet", "d/d.parquet" }) |key|
+        try f.server.serveBytes(key, f.bytes);
+    // One file is refused until its request gives up.
+    f.server.fail = "GET /bkt/d/b.";
+    f.server.fails_left = @import("../../io/retry.zig").max_attempts;
+    const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, "s3://bkt/d/*.parquet");
+    try t.expectEqual(4, src.paths.len);
+    try t.expectEqual(0, f.server.fails_left);
+}
+
+test "spine read: an S3 file is another one if its ETag comes, goes, or turns weak or bare" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    f.server.modified = "Tue, 22 Dec 2026 10:00:00 GMT";
+    const Kind = @FieldType(FakeS3, "get_etag");
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+    for ([_][2]Kind{ .{ .always, .weak }, .{ .weak, .always }, .{ .always, .omit }, .{ .omit, .always }, .{ .always, .bare } }) |kinds| {
+        errdefer std.debug.print("{t} then {t}\n", .{ kinds[0], kinds[1] });
+        f.server.get_etag = kinds[0];
+        const src = try read.describe(&f.transport, a, t.allocator, null, url);
+        const r = try read.open(&f.transport, lease, src, plan(8), 1, &.{}, none, .{});
+        defer r.deinit();
+        defer r.close();
+        f.server.get_etag = kinds[1];
+        try t.expect(try r.segment(0, 0));
+        try t.expectError(error.SourceChanged, r.nextTile(0, .{}));
+    }
+}
+
+test "spine read: a footer that was read is known only by a strong ETag" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var cache: MetaCache = undefined;
+    cache.init(t.allocator, 4);
+    defer cache.deinit();
+    f.transport.known = &cache;
+    f.transport.tail = 8;
+    const other = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/count_certificate_plain.parquet");
+    // The store answers each time that nothing changed, if it is asked. It may not say what that means.
+    for ([_][2][]const u8{
+        .{ "*", "*" },
+        .{ "a", "a" },
+        .{ "W/\"a\"", "W/\"a\"" },
+        .{ "\"a\", \"b\"", "\"a\", \"b\"" },
+        .{ "\"a\"", "W/\"a\"" },
+        .{ "\"a\"", "a" },
+        .{ "\"b\"", "\"b\"" },
+    }) |tags| {
+        f.server.silent_304 = tags[0][0] == '"' and tags[0][1] == 'b';
+        errdefer std.debug.print("{s} then {s}\n", .{ tags[0], tags[1] });
+        for ([_][]const u8{ f.bytes, other }, tags) |bytes, tag| {
+            try f.server.serveBytes("obj", bytes);
+            f.server.tag = tag;
+            const src = try read.describe(&f.transport, a, t.allocator, null, url);
+            const facts = (try read.learn(&f.transport, a, t.allocator, src, &.{.of(0)}, null)).facts.?;
+            const meta = try @import("../../core/parquet/metadata.zig").open(a, bytes);
+            try t.expectEqual(@as(usize, @intCast(meta.num_rows)), facts.rows.?);
+        }
+    }
 }

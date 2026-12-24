@@ -493,7 +493,7 @@ test "ArrayList over Charged draws identical peak bytes over fresh and fragmente
 }
 
 test "a large block over Charged grows by what is new, and by nothing else" {
-    if (comptime !Charged.moves_pages) return error.SkipZigTest;
+    if (comptime !Charged.moves_pages) return @import("../test_skip.zig").skipNeeding(.linux, "mremap page growth");
     const t = std.testing;
     for ([_]bool{ true, false }) |maps_large| {
         var budget: SharedBudget = .{ .limit = 20 << 20 };

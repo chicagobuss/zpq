@@ -1062,14 +1062,22 @@ test "scratch goes in TMPDIR, not beside a read-only input, when there is no out
     const from_long = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", long_dir);
     try std.testing.expect(std.mem.startsWith(u8, from_long, long_dir));
     // A TMPDIR that cannot be written, does not exist, or exceeds PATH_MAX is skipped for the next candidate.
-    const other = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", ro);
-    try std.testing.expect(!std.mem.startsWith(u8, other, ro));
+    const is_root = if (comptime @import("builtin").os.tag == .linux)
+        std.os.linux.geteuid() == 0
+    else
+        std.posix.system.geteuid() == 0;
+    if (!is_root) {
+        const other = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", ro);
+        try std.testing.expect(!std.mem.startsWith(u8, other, ro));
+    }
     const from_missing = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", missing);
     try std.testing.expect(std.mem.startsWith(u8, from_missing, "/tmp/.zpq-cte-"));
     const from_too_long = try scratchDirPathWith(a, &.{reads_ro}, null, ".zpq-cte-", too_long);
     try std.testing.expect(std.mem.startsWith(u8, from_too_long, "/tmp/.zpq-cte-"));
     // A directory that cannot be made is named for what it is, and only where a query makes it.
-    try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/sub", .{ro})));
+    if (!is_root) {
+        try std.testing.expectError(error.NoScratchDir, createScratch(std.testing.io, try std.fmt.allocPrint(a, "{s}/sub", .{ro})));
+    }
 }
 
 test "an input in /tmp does not stop scratch going in /tmp, with TMPDIR unset" {

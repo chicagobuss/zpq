@@ -276,6 +276,23 @@ pub const Attempt = struct {
     /// Some tables that the attempts before it keep, it reads again from their files. That may take less memory than
     /// theirs, or more: it opens such a file while it already holds what the reading before that went into.
     reads_again: bool = false,
+
+    /// The driver releases a product after a phase if no remaining phase reads it.
+    /// The planner checks the same decision against the actual references in each operation.
+    pub fn neededFrom(a: *const Attempt, at: usize, id: StepId) bool {
+        for (a.phases[at..]) |phase| {
+            if (a.takes(phase.into, id)) return true;
+            for (phase.arms) |one| {
+                if (one.read == id or a.takes(one.read, id)) return true;
+                for (one.steps) |step| if (a.takes(step, id)) return true;
+            }
+        }
+        return false;
+    }
+
+    fn takes(a: *const Attempt, step: StepId, id: StepId) bool {
+        return std.mem.indexOfScalar(StepId, a.steps[step.index()].inputs, id) != null;
+    }
 };
 pub const Reason = enum { proof, capacity };
 /// target indexes Plan.attempts. Of the edges for a reason the first that can

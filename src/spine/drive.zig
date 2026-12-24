@@ -771,7 +771,7 @@ const RunningAttempt = struct {
     fn release(a: *RunningAttempt, at: usize) void {
         for (a.running, a.products, 0..) |*running, *product, n| {
             const step = running.* orelse continue;
-            if (a.neededFrom(at, .of(n))) continue;
+            if (a.spec.neededFrom(at, .of(n))) continue;
             step.deinit(step.ctx);
             running.* = null;
             product.* = null;
@@ -779,21 +779,6 @@ const RunningAttempt = struct {
                 a.scalars[a.spec.steps[n].op.scalar.index()] = null;
             }
         }
-    }
-
-    fn neededFrom(a: *const RunningAttempt, at: usize, id: c.StepId) bool {
-        for (a.spec.phases[at..]) |phase| {
-            if (a.takes(phase.into, id)) return true;
-            for (phase.arms) |one| {
-                if (one.read == id or a.takes(one.read, id)) return true;
-                for (one.steps) |step| if (a.takes(step, id)) return true;
-            }
-        }
-        return false;
-    }
-
-    fn takes(a: *const RunningAttempt, step: c.StepId, id: c.StepId) bool {
-        return std.mem.indexOfScalar(c.StepId, a.spec.steps[step.index()].inputs, id) != null;
     }
 };
 

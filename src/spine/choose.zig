@@ -144,6 +144,7 @@ pub fn choose(arena: std.mem.Allocator, bound: *const c.Bound, programs: *Progra
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         one.edges = edges.items;
     }
+    if (std.debug.runtime_safety) @import("plan_check.zig").check(attempts.items, programs);
     return .{ .bound = bound, .attempts = attempts.items };
 }
 

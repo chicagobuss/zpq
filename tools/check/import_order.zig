@@ -70,8 +70,11 @@ const rules = [_]Rule{
             "core/diag.zig",
         },
     },
-    .{ &.{"spine/choose.zig"}, &.{ contract, "spine/meaning/programs.zig", "spine/meaning/enough.zig" } },
-    .{ &.{"spine/explain.zig"}, &.{ contract, "spine/meaning/programs.zig" } },
+    .{
+        &.{"spine/choose.zig"},
+        &.{ contract, "spine/meaning/programs.zig", "spine/meaning/enough.zig", "spine/plan_check.zig" },
+    },
+    .{ &.{ "spine/explain.zig", "spine/plan_check.zig" }, &.{ contract, "spine/meaning/programs.zig" } },
     // Globs and the types of a CSV file are still worked out inside the older path: hence the last two.
     .{
         &.{ "spine/read.zig", "spine/read/" },

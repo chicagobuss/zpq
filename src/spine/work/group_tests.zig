@@ -2410,25 +2410,25 @@ test "spine group: approx_count_distinct matches across workers, handles empty/a
                 },
             } },
         };
-        // Row 0 ts_ms overflow beats row 1 DivisionByZero.
-        {
-            const st = try group.start(spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, feval);
-            defer st.deinit(st.ctx);
-            const w = st.worker(st.ctx, 0);
-            try t.expectError(error.ConversionOutOfRange, w.tile(w.ctx, .{
-                .len = 3,
-                .columns = &.{ .{ .data = .{ .int = &ts_row0 } }, .{ .data = .{ .int = &dummy } }, .{ .data = .{ .int = &dummy } } },
-            }));
-        }
-        // Row 1 DivisionByZero beats row 2 ts_ms overflow.
-        {
-            const st = try group.start(spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, feval);
-            defer st.deinit(st.ctx);
-            const w = st.worker(st.ctx, 0);
-            try t.expectError(error.DivisionByZero, w.tile(w.ctx, .{
-                .len = 3,
-                .columns = &.{ .{ .data = .{ .int = &ts_row2 } }, .{ .data = .{ .int = &dummy } }, .{ .data = .{ .int = &dummy } } },
-            }));
+        // Whichever comes first counts, be the values plain or codes.
+        const codes = [_]u32{ 0, 1, 2 };
+        for ([_]struct { []const i64, anyerror }{
+            .{ &ts_row0, error.ConversionOutOfRange }, // before row 1's
+            .{ &ts_row2, error.DivisionByZero }, // before its own in row 2
+        }) |case| {
+            const values, const err = case;
+            for ([_]c.Column{
+                .{ .data = .{ .int = values } },
+                .{ .data = .{ .dictionary = .{ .codes = &codes, .values = .{ .int = values } } } },
+            }) |stamps| {
+                const st = try group.start(spec, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 1, feval);
+                defer st.deinit(st.ctx);
+                const w = st.worker(st.ctx, 0);
+                try t.expectError(err, w.tile(w.ctx, .{
+                    .len = 3,
+                    .columns = &.{ stamps, .{ .data = .{ .int = &dummy } }, .{ .data = .{ .int = &dummy } } },
+                }));
+            }
         }
     }
 

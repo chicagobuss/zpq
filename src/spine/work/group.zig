@@ -1583,7 +1583,11 @@ const Group = struct {
                         const acol = try s.evaluator.eval(aprog, arg_prefix, lease);
                         for (0..limit_row) |r| {
                             if (!c.isSet(arg_prefix.keep, r) or !c.isSet(acol.valid, r)) continue;
-                            _ = hll.hashTsMs(acol.data.int[r]) catch |err| {
+                            const ms = switch (acol.data) {
+                                .dictionary => |d| d.values.int[d.codes[r]],
+                                else => acol.data.int[r],
+                            };
+                            _ = hll.hashTsMs(ms) catch |err| {
                                 if (best == null or r < best.?.row) best = .{ .row = r, .err = err };
                                 if (best.?.row == 0) return best.?.err;
                                 break;

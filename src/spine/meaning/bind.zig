@@ -3177,7 +3177,8 @@ const Binder = struct {
             } else {
                 item.name = (if (select_.joined) sql_names.ofJoin(b.arena, node) else sql_names.of(b.arena, node)) catch |err| switch (err) {
                     error.Unnameable => unnamed: {
-                        item.unnamed = !b.unnamed_select and names.texts == null;
+                        if (names.texts) |texts| break :unnamed texts[at];
+                        item.unnamed = !b.unnamed_select;
                         break :unnamed try b.textOf(node);
                     },
                     else => return err,

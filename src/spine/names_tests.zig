@@ -202,6 +202,21 @@ test "names: an aggregate goes by its function alone if nothing is grouped or co
     });
 }
 
+test "names: a window over groups is called as it is written, without a frame that nobody wrote" {
+    try expectNames("'amount.csv' AS f", &.{
+        .{ "g, rank() OVER (ORDER BY count(*))", "GROUP BY g", "g | rank() OVER (ORDER BY count(*))" },
+        .{ "sum(count(*)) OVER (), max(sum(f.id)) OVER (PARTITION BY f.g)", "GROUP BY g", "sum(count(*)) OVER () | max(sum(id)) OVER (PARTITION BY g)" },
+        .{
+            "sum(count(*)) OVER (ORDER BY g ROWS UNBOUNDED PRECEDING)",                         "GROUP BY g",
+            "sum(count(*)) OVER (ORDER BY g ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+        },
+    });
+    try expectNames("'amount.csv' AS f JOIN 'dup.csv' AS d ON f.id = d.id", &.{
+        .{ "f.g, rank() OVER (ORDER BY sum(f.Amount))", "GROUP BY f.g", "g | rank() OVER (ORDER BY sum(Amount))" },
+        .{ "f.g % 2, rank() OVER (ORDER BY f.g)", "GROUP BY f.g", "f.g % 2 | rank() OVER (ORDER BY f.g)" },
+    });
+}
+
 test "names: in a join the tables' names stay where something is computed from the groups" {
     try expectNames("'amount.csv' AS f JOIN 'dup.csv' AS d ON f.id = d.id", &.{
         .{ "f.id * 2, d.q", "", "(f.id * 2) | q" },

@@ -59,8 +59,8 @@ pub fn names(s: Select, items: []const Select.Item) !Names {
     const short = try s.arena.alloc([]const u8, items.len);
     const long = try s.arena.alloc([]const u8, items.len);
     for (items, short, long) |item, *less, *all| {
-        all.* = try tree.text(s.memory, item.node);
-        less.* = try withoutTables(s, item.node);
+        all.* = try written(s, item.node, .tables);
+        less.* = try written(s, item.node, .no_tables);
     }
     var keyed = s.keys.len > 0;
     var computed = false;
@@ -159,7 +159,7 @@ fn isKey(s: Select, item: Select.Item, at: usize, text: []const u8) !bool {
         if (key.kind == lp.LP_EXPR_LITERAL_INT) {
             const place = std.fmt.parseInt(usize, std.mem.span(key.u.literal.value), 10) catch continue;
             if (place == at + 1) return true;
-        } else if (std.mem.eql(u8, try withoutTables(s, key), text)) {
+        } else if (std.mem.eql(u8, try written(s, key, .no_tables), text)) {
             return true;
         } else if (item.alias) |alias| {
             if (key.kind == lp.LP_EXPR_COLUMN_REF and key.u.column_ref.table == null and
@@ -188,8 +188,8 @@ fn computes(s: Select, having: *Node) !bool {
             }
             const parts: Parts = try .of(node);
             if (parts.isConstant() or (!parts.column and try isArithmetic(node))) return .skip;
-            const text = try withoutTables(l.s, node);
-            for (l.s.keys) |key| if (std.mem.eql(u8, try withoutTables(l.s, key), text)) return .skip;
+            const text = try written(l.s, node, .no_tables);
+            for (l.s.keys) |key| if (std.mem.eql(u8, try written(l.s, key, .no_tables), text)) return .skip;
             l.found = true;
             return .stop;
         }
@@ -199,16 +199,17 @@ fn computes(s: Select, having: *Node) !bool {
     return look.found;
 }
 
-/// The text of `node` without the names of the tables in it. A name in front of the dot that is a group of the file's
-/// columns stays.
-fn withoutTables(s: Select, node: *const Node) ![]const u8 {
+/// The text of `node`, without the frame that the parser gives every window that was written without one, and if asked
+/// without the names of the tables. A name in front of the dot that is a group of the file's columns stays.
+fn written(s: Select, node: *const Node, with: enum { tables, no_tables }) ![]const u8 {
     const Drop = struct {
-        columns: []const bind.Name,
+        columns: ?[]const bind.Name,
         pub fn enter(d: *@This(), one: *Node) !Walk {
+            if (one.kind == lp.LP_WINDOW_DEF and isUsual(one.u.window_def.frame)) one.u.window_def.frame = null;
             if (one.kind != lp.LP_EXPR_COLUMN_REF) return .children;
             const ref = &one.u.column_ref;
             if (ref.table == null or ref.schema != null) return .skip;
-            for (d.columns) |name| {
+            for (d.columns orelse return .skip) |name| {
                 if (name.there or name.path.len > 0) continue;
                 if (!std.ascii.eqlIgnoreCase(name.table, std.mem.span(ref.table))) continue;
                 if (!std.ascii.eqlIgnoreCase(name.column, std.mem.span(ref.column))) continue;
@@ -218,9 +219,16 @@ fn withoutTables(s: Select, node: *const Node) ![]const u8 {
             }
             return .skip;
         }
+
+        fn isUsual(frame: ?*Node) bool {
+            const f = (frame orelse return false).u.window_frame;
+            return f.type == lp.LP_FRAME_RANGE and f.exclude == lp.LP_EXCLUDE_NONE and
+                f.start != null and f.start.*.u.frame_bound.type == lp.LP_BOUND_UNBOUNDED_PRECEDING and
+                f.end != null and f.end.*.u.frame_bound.type == lp.LP_BOUND_CURRENT_ROW;
+        }
     };
     const copy = try tree.clone(s.memory, node);
-    var drop: Drop = .{ .columns = s.columns };
+    var drop: Drop = .{ .columns = if (with == .no_tables) s.columns else null };
     try walk(copy, &drop);
     return tree.text(s.memory, copy);
 }

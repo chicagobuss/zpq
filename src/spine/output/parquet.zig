@@ -721,7 +721,7 @@ pub const ParquetSink = struct {
         var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
         defer footer_buf_arena.deinit();
         const fmd: schema.FileMetaData = .{
-            .version = 2,
+            .version = self.options.parquet_version.footer(),
             .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(out_elems),
             .num_rows = self.total_rows,
             .created_by = switch (self.writer) {

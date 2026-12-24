@@ -80,6 +80,7 @@ pub const Options = struct {
     /// Requested output codec. Null keeps each raw-copied chunk's source codec and encodes tiles with SNAPPY.
     codec: ?schema.CompressionCodec = null,
     zstd: compression.ZstdPlan = .{},
+    parquet_version: schema.ParquetVersion = .v2,
     /// Where rows that are encoded are cut. `Cuts.under` puts in what the caller allows to be held.
     cuts: Cuts = .{},
     /// A copied chunk that gets another codec is recompressed in runs of pages, each of so many unpacked bytes or more.
@@ -113,6 +114,7 @@ pub const File = struct {
             .in_optional_group = leaf.around.len > 0,
             .codec = file.options.codec orelse .SNAPPY,
             .zstd = file.options.zstd,
+            .parquet_version = file.options.parquet_version,
             .bloom_fpp = file.falsePositives(n),
             .dictionary_bloom = file.options.dictionary_bloom,
         });

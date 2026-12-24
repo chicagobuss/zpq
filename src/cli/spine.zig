@@ -14,6 +14,9 @@ pub const Options = struct {
     output: ?[]const u8,
     format: Format = .jsonl,
     codec: ?zpq.core.schema.CompressionCodec = null,
+    parquet_version: zpq.core.schema.ParquetVersion = .v2,
+    compress_priority: zpq.engine.CompressPriority = .size,
+    row_group: zpq.engine.RowGroupTarget = .{},
     bloom_filters_enabled: bool = true,
     bloom_filters: []const zpq.engine.BloomSpec = &.{},
     fsync: bool = zpq.output_publication.default_fsync,
@@ -118,7 +121,12 @@ pub fn run(
     // Only a limit that somebody asks for may change what is written.
     const how: spine.parquet.Options = .{
         .codec = options.codec,
-        .cuts = .under(.{}, options.memory),
+        .zstd = .{ .lambda = options.compress_priority.lambda() },
+        .parquet_version = options.parquet_version,
+        .cuts = .under(.{
+            .rows = std.math.cast(usize, options.row_group.rows) orelse std.math.maxInt(usize),
+            .bytes = options.row_group.bytes,
+        }, options.memory),
         .dictionary_bloom = options.bloom_filters_enabled,
         .bloom_fpp = bloom_fpp,
     };
@@ -5231,4 +5239,249 @@ test "spine cli: twelve written Parquet queries match today's engine metadata fi
         }
     }
     try t.expectEqual(@as(usize, 0), diffs);
+}
+
+test "spine cli: --row-group-size, --row-group-bytes, --parquet-version, and --compress-priority match today" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir_path);
+
+    const src_path = "ci/fixtures/parquet/bloom_keys.parquet";
+    var transport: spine.Transport = .{ .gpa = a, .io = io, .env = .empty };
+    defer transport.deinit();
+
+    // 1. --row-group-size 1000 on re-encode (4,000 rows -> 4 row groups of 1,000 rows), byte-identical across -j1/-j4
+    //    and matching today's row group boundaries.
+    {
+        const sql = "SELECT id, s, cat, id + 1 AS v FROM '" ++ src_path ++ "'";
+        const p_today = try std.fs.path.join(a, &.{ dir_path, "rgs_today.parquet" });
+        defer a.free(p_today);
+        const p_j1 = try std.fs.path.join(a, &.{ dir_path, "rgs_j1.parquet" });
+        defer a.free(p_j1);
+        const p_j4 = try std.fs.path.join(a, &.{ dir_path, "rgs_j4.parquet" });
+        defer a.free(p_j4);
+
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa, sql);
+        defer pq.deinit(aa);
+        var dg: zpq.core.diag.Diag = .{};
+        var res = try zpq.engine.runQuery(.{ .gpa = a, .env = .empty, .io = io }, .{
+            .inputs = &.{src_path},
+            .plan_source = try zpq.engine.meaning_plan.sqlSource(aa, pq.syntax.?, pq.result_order),
+            .output = p_today,
+            .typed_answer = true,
+            .row_group = .{ .rows = 1000 },
+            .parallelism = 1,
+            .diag = &dg,
+        });
+        res.deinit(a);
+
+        for ([_]struct { path: []const u8, w: usize }{ .{ .path = p_j1, .w = 1 }, .{ .path = p_j4, .w = 4 } }) |w| {
+            try run(a, io, .{
+                .sql = sql,
+                .output = w.path,
+                .format = .parquet,
+                .row_group = .{ .rows = 1000 },
+                .fsync = false,
+                .workers = w.w,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &dg);
+        }
+
+        const bt = try tmp.dir.readFileAlloc(io, "rgs_today.parquet", a, .limited(16 << 20));
+        defer a.free(bt);
+        const b1 = try tmp.dir.readFileAlloc(io, "rgs_j1.parquet", a, .limited(16 << 20));
+        defer a.free(b1);
+        const b4 = try tmp.dir.readFileAlloc(io, "rgs_j4.parquet", a, .limited(16 << 20));
+        defer a.free(b4);
+        try t.expectEqualSlices(u8, b1, b4);
+
+        var mt = try zpq.core.parquet.metadata.open(a, bt);
+        defer mt.deinit(a);
+        var ms = try zpq.core.parquet.metadata.open(a, b1);
+        defer ms.deinit(a);
+        try t.expectEqual(@as(usize, 4), ms.row_groups.items.len);
+        try t.expectEqual(mt.row_groups.items.len, ms.row_groups.items.len);
+        for (mt.row_groups.items, ms.row_groups.items) |trg, srg| {
+            try t.expectEqual(trg.num_rows, srg.num_rows);
+        }
+    }
+
+    // 2. --row-group-size 1 on plain copy prevents coalescing small source row groups (8 RGs preserved verbatim).
+    {
+        const sql = "SELECT * FROM '" ++ src_path ++ "'";
+        const p_out = try std.fs.path.join(a, &.{ dir_path, "rgs1_copy.parquet" });
+        defer a.free(p_out);
+        var dg: zpq.core.diag.Diag = .{};
+        try run(a, io, .{
+            .sql = sql,
+            .output = p_out,
+            .format = .parquet,
+            .row_group = .{ .rows = 1 },
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &dg);
+        const bytes = try tmp.dir.readFileAlloc(io, "rgs1_copy.parquet", a, .limited(16 << 20));
+        defer a.free(bytes);
+        var m = try zpq.core.parquet.metadata.open(a, bytes);
+        defer m.deinit(a);
+        try t.expectEqual(@as(usize, 8), m.row_groups.items.len);
+    }
+
+    // 3. --row-group-bytes 16384 cuts re-encoded output into multiple row groups, identical across -j1/-j4.
+    {
+        const sql = "SELECT id, s, cat FROM '" ++ src_path ++ "'";
+        const p_j1 = try std.fs.path.join(a, &.{ dir_path, "rgb_j1.parquet" });
+        defer a.free(p_j1);
+        const p_j4 = try std.fs.path.join(a, &.{ dir_path, "rgb_j4.parquet" });
+        defer a.free(p_j4);
+        var dg: zpq.core.diag.Diag = .{};
+        for ([_]struct { path: []const u8, w: usize }{ .{ .path = p_j1, .w = 1 }, .{ .path = p_j4, .w = 4 } }) |w| {
+            try run(a, io, .{
+                .sql = sql,
+                .output = w.path,
+                .format = .parquet,
+                .row_group = .{ .bytes = 16384 },
+                .fsync = false,
+                .workers = w.w,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &dg);
+        }
+        const b1 = try tmp.dir.readFileAlloc(io, "rgb_j1.parquet", a, .limited(16 << 20));
+        defer a.free(b1);
+        const b4 = try tmp.dir.readFileAlloc(io, "rgb_j4.parquet", a, .limited(16 << 20));
+        defer a.free(b4);
+        try t.expectEqualSlices(u8, b1, b4);
+        var m = try zpq.core.parquet.metadata.open(a, b1);
+        defer m.deinit(a);
+        try t.expect(m.row_groups.items.len > 1);
+        try t.expectEqual(@as(i64, 4000), m.num_rows);
+    }
+
+    // 4. --parquet-version v1 writes footer version=1 and v1 encodings (no RLE_DICTIONARY / DELTA_*), matching today.
+    {
+        const sql = "SELECT id, s, cat FROM '" ++ src_path ++ "'";
+        const p_today = try std.fs.path.join(a, &.{ dir_path, "v1_today.parquet" });
+        defer a.free(p_today);
+        const p_spine = try std.fs.path.join(a, &.{ dir_path, "v1_spine.parquet" });
+        defer a.free(p_spine);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa, sql);
+        defer pq.deinit(aa);
+        var dg: zpq.core.diag.Diag = .{};
+        var res = try zpq.engine.runQuery(.{ .gpa = a, .env = .empty, .io = io }, .{
+            .inputs = &.{src_path},
+            .plan_source = try zpq.engine.meaning_plan.sqlSource(aa, pq.syntax.?, pq.result_order),
+            .output = p_today,
+            .typed_answer = true,
+            .parquet_version = .v1,
+            .parallelism = 1,
+            .diag = &dg,
+        });
+        res.deinit(a);
+        try run(a, io, .{
+            .sql = sql,
+            .output = p_spine,
+            .format = .parquet,
+            .parquet_version = .v1,
+            .fsync = false,
+            .workers = 2,
+            .memory = null,
+            .explain = false,
+            .summary = false,
+        }, &transport, &dg);
+        const bt = try tmp.dir.readFileAlloc(io, "v1_today.parquet", a, .limited(16 << 20));
+        defer a.free(bt);
+        const bs = try tmp.dir.readFileAlloc(io, "v1_spine.parquet", a, .limited(16 << 20));
+        defer a.free(bs);
+        var mt = try zpq.core.parquet.metadata.open(a, bt);
+        defer mt.deinit(a);
+        var ms = try zpq.core.parquet.metadata.open(a, bs);
+        defer ms.deinit(a);
+        try t.expectEqual(@as(i32, 1), ms.version);
+        try t.expectEqual(mt.version, ms.version);
+        for (mt.row_groups.items, ms.row_groups.items) |trg, srg| {
+            for (trg.columns.items, srg.columns.items) |tc, sc| {
+                try t.expectEqualSlices(zpq.core.schema.Encoding, tc.meta_data.?.encodings.items, sc.meta_data.?.encodings.items);
+                for (sc.meta_data.?.encodings.items) |enc| {
+                    try t.expect(enc != .RLE_DICTIONARY and enc != .DELTA_BINARY_PACKED and enc != .DELTA_LENGTH_BYTE_ARRAY and enc != .DELTA_BYTE_ARRAY);
+                }
+            }
+        }
+    }
+
+    // 5. --compress-priority speed vs size with --codec zstd produces valid ZSTD output matching today's compressed sizes.
+    {
+        const sql = "SELECT id, s, cat FROM '" ++ src_path ++ "'";
+        const p_today_sp = try std.fs.path.join(a, &.{ dir_path, "zstd_today_speed.parquet" });
+        defer a.free(p_today_sp);
+        const p_spine_sp1 = try std.fs.path.join(a, &.{ dir_path, "zstd_spine_speed1.parquet" });
+        defer a.free(p_spine_sp1);
+        const p_spine_sp4 = try std.fs.path.join(a, &.{ dir_path, "zstd_spine_speed4.parquet" });
+        defer a.free(p_spine_sp4);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const pq = try zpq.core.expr.sql_parser.parseSqlPlan(aa, sql);
+        defer pq.deinit(aa);
+        var dg: zpq.core.diag.Diag = .{};
+        var res = try zpq.engine.runQuery(.{ .gpa = a, .env = .empty, .io = io }, .{
+            .inputs = &.{src_path},
+            .plan_source = try zpq.engine.meaning_plan.sqlSource(aa, pq.syntax.?, pq.result_order),
+            .output = p_today_sp,
+            .typed_answer = true,
+            .codec = .ZSTD,
+            .compress_priority = .speed,
+            .parallelism = 1,
+            .diag = &dg,
+        });
+        res.deinit(a);
+        for ([_]struct { path: []const u8, w: usize }{ .{ .path = p_spine_sp1, .w = 1 }, .{ .path = p_spine_sp4, .w = 4 } }) |w| {
+            try run(a, io, .{
+                .sql = sql,
+                .output = w.path,
+                .format = .parquet,
+                .codec = .ZSTD,
+                .compress_priority = .speed,
+                .fsync = false,
+                .workers = w.w,
+                .memory = null,
+                .explain = false,
+                .summary = false,
+            }, &transport, &dg);
+        }
+        const bt = try tmp.dir.readFileAlloc(io, "zstd_today_speed.parquet", a, .limited(16 << 20));
+        defer a.free(bt);
+        const b1 = try tmp.dir.readFileAlloc(io, "zstd_spine_speed1.parquet", a, .limited(16 << 20));
+        defer a.free(b1);
+        const b4 = try tmp.dir.readFileAlloc(io, "zstd_spine_speed4.parquet", a, .limited(16 << 20));
+        defer a.free(b4);
+        try t.expectEqualSlices(u8, b1, b4);
+        var mt = try zpq.core.parquet.metadata.open(a, bt);
+        defer mt.deinit(a);
+        var ms = try zpq.core.parquet.metadata.open(a, b1);
+        defer ms.deinit(a);
+        try t.expectEqual(mt.row_groups.items.len, ms.row_groups.items.len);
+        for (mt.row_groups.items, ms.row_groups.items) |trg, srg| {
+            for (trg.columns.items, srg.columns.items) |tc, sc| {
+                try t.expectEqual(zpq.core.schema.CompressionCodec.ZSTD, sc.meta_data.?.codec);
+                try t.expectEqual(tc.meta_data.?.total_compressed_size, sc.meta_data.?.total_compressed_size);
+            }
+        }
+    }
 }

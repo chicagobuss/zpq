@@ -625,6 +625,9 @@ fn runSpine(
                 .path = path,
                 .codec = options.codec,
                 .limit = options.max_memory_explicit,
+                .parquet_version = options.parquet_version,
+                .compress_priority = options.compress_priority,
+                .row_group = options.row_group,
                 .dictionary_blooms = options.bloom_filters_enabled,
                 .blooms = options.bloom_filters,
                 .fsync = options.fsync,
@@ -721,17 +724,12 @@ fn engineFor(
 
 /// What a request asks for beside its query that not every engine can do.
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
-    const default: engine.RowGroupTarget = .{};
     const fan_out = req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial();
     return .init(.{
         .fan_out = fan_out,
         // Its answer would have to go into the response and into the file.
         .aggregate_to_file = req.output_url != null and (req.aggregate != null or req.group_by != null) and !fan_out,
         .remote_output = if (req.output_url) |url| zpq.core.remote_url.isRemoteUrl(url) else false,
-        .parquet_version = if (req.parquet_version) |v| !std.mem.eql(u8, v, "v2") else false,
-        .compress_priority = if (req.compress_priority) |p| !std.mem.eql(u8, p, "size") else false,
-        .row_group_size = if (req.row_group_size) |n| n != default.rows else false,
-        .row_group_bytes = req.row_group_bytes != null,
         .row_groups = req.row_groups != null,
         .profile = req.profile,
     });

@@ -223,6 +223,45 @@ test "both engines give the same columns of a file a Bloom filter, and refuse th
     );
 }
 
+test "a file is cut and packed as its request says, as today's engine does it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var plain: []const u8 = "";
+    for ([_][]const u8{
+        "",
+        "\"row_group_size\":1000,",
+        "\"row_group_bytes\":30000,",
+        "\"parquet_version\":\"v1\",",
+        "\"compress_priority\":\"speed\",",
+    }) |options| {
+        errdefer std.debug.print("{s}\n", .{options});
+        var said_of: [2][]const u8 = undefined;
+        for (&said_of, [_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }) |*is, engine| {
+            tmp.dir.deleteFile(t.io, "out.parquet") catch {};
+            const got = try said(a, &pool, engine, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/census_topk.parquet\"]," ++
+                "\"select\":\"u, s, t + 1 AS next\",\"output_codec\":\"zstd\",{s}\"output_url\":\"{s}/out.parquet\"}}", .{ options, dir }));
+            try t.expectEqualStrings("", if (got.get("reason")) |reason| reason.string else "");
+            const file = try zpq.core.parquet.metadata.open(a, try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited));
+            var out: std.Io.Writer.Allocating = .init(a);
+            try out.writer.print("version {d}", .{file.version});
+            for (file.row_groups.items) |group| {
+                try out.writer.print(", {d} rows in", .{group.num_rows});
+                for (group.columns.items) |column| try out.writer.print(" {d}", .{column.meta_data.?.total_compressed_size});
+            }
+            is.* = out.written();
+        }
+        try t.expectEqualStrings(said_of[0], said_of[1]);
+        // Each option does something to this file.
+        if (options.len == 0) plain = said_of[1] else try t.expect(!std.mem.eql(u8, plain, said_of[1]));
+    }
+}
+
 /// The columns of an answer by name, and how many rows there are.
 const Taken = struct {
     arena: std.mem.Allocator,

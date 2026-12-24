@@ -137,6 +137,9 @@ pub const Written = struct {
     /// The memory limit that the request names. Only that may change what is written.
     limit: ?usize,
     /// Whether columns with a dictionary get a Bloom filter by themselves, and those that get one because they are named.
+    parquet_version: zpq.core.schema.ParquetVersion,
+    compress_priority: engine.CompressPriority,
+    row_group: engine.RowGroupTarget,
     dictionary_blooms: bool,
     blooms: []const engine.BloomSpec,
     fsync: bool,
@@ -173,7 +176,17 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     var place = target.target();
     place.bloom_alloc = setting.gpa;
     var file = spine.parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), place);
-    file.options = .{ .codec = to.codec, .cuts = .under(.{}, to.limit), .dictionary_bloom = to.dictionary_blooms, .bloom_fpp = blooms };
+    file.options = .{
+        .codec = to.codec,
+        .zstd = .{ .lambda = to.compress_priority.lambda() },
+        .parquet_version = to.parquet_version,
+        .cuts = .under(.{
+            .rows = std.math.cast(usize, to.row_group.rows) orelse std.math.maxInt(usize),
+            .bytes = to.row_group.bytes,
+        }, to.limit),
+        .dictionary_bloom = to.dictionary_blooms,
+        .bloom_fpp = blooms,
+    };
     file.timed = true;
     defer file.deinit();
     var state = try q.runInto(setting.gpa, file.sink(), true);

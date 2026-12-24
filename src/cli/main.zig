@@ -395,10 +395,6 @@ const QueryOptions = struct {
     fn gaps(self: *const QueryOptions) zpq.route.Gaps {
         return .init(.{
             .remote_output = if (self.output) |path| zpq.core.remote_url.isRemoteUrl(path) else false,
-            .parquet_version = self.parquet_version != .v2,
-            .compress_priority = self.compress_priority != .size,
-            .row_group_size = self.row_group.rows != engine.default_row_group_rows,
-            .row_group_bytes = self.row_group.bytes != engine.default_row_group_bytes,
             .profile = self.profile_out.trace_path != null,
             .profile_summary = self.profile_out.summary != null,
             .stage_timestamps = self.stage_timestamps,
@@ -984,6 +980,9 @@ fn runSpine(
             .arrow => .arrow,
         },
         .codec = options.codec,
+        .parquet_version = options.parquet_version,
+        .compress_priority = options.compress_priority,
+        .row_group = options.row_group,
         .bloom_filters_enabled = options.bloom_filters_enabled,
         .bloom_filters = options.bloom_filters.items,
         .fsync = options.fsync,
@@ -2353,10 +2352,6 @@ test "each option that is a gap is told as that one and no other" {
             .fanout_command, .fan_out, .aggregate_to_file, .row_groups => continue, // no option of a query
             .parquet_output => continue, // as it stands
             .remote_output => o.output = "s3://b/k.parquet",
-            .parquet_version => o.parquet_version = .v1,
-            .compress_priority => o.compress_priority = .speed,
-            .row_group_size => o.row_group.rows = 1024,
-            .row_group_bytes => o.row_group.bytes = 1 << 20,
             .profile => o.profile_out.trace_path = "trace.json",
             .profile_summary => o.profile_out.summary = .json,
             .stage_timestamps => o.stage_timestamps = true,

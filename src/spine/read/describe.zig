@@ -104,9 +104,12 @@ fn describeCsvBytes(
     @memset(types, null);
     const conflicts = try arena.alloc(?C.Source.Conflict, described.fields.len);
     @memset(conflicts, null);
-    const may_not_fit = try arena.alloc(bool, described.fields.len);
-    @memset(may_not_fit, false); // Every value was looked at.
-    return .{ .fields = described.fields, .unsupported = types, .conflicts = conflicts, .may_not_fit = may_not_fit };
+    return .{
+        .fields = described.fields,
+        .unsupported = types,
+        .conflicts = conflicts,
+        .may_not_fit = described.may_not_fit,
+    };
 }
 
 /// The files of several names, in the order of the names, as one source. What stays comes from `arena`; all that is
@@ -497,7 +500,7 @@ fn nameOf(a: A, e: *const schema.SchemaElement) ![]const u8 {
     return if (e.type) |ty| @tagName(ty) else "a group with repeated fields";
 }
 
-const CsvDescribed = struct { fields: []C.Field, cfg: Snapshot.CsvConfig };
+const CsvDescribed = struct { fields: []C.Field, may_not_fit: []bool, cfg: Snapshot.CsvConfig };
 
 fn csvFields(a: A, brief: A, bytes: []const u8, csv_opts: csv.Options, use: Use, diag: ?*Diag) !CsvDescribed {
     var failure: csv.Failure = .{};
@@ -537,13 +540,19 @@ fn csvFieldsOf(
     // Whoever is strict has the types of a sample. A DECIMAL still gets as many digits as all of its values need.
     const sampled = if (csv_opts.strict and csv_opts.sample_bytes < bytes.len) (try csv.plan(a, bytes, csv_opts, failure)).types else p.types;
     const fields = try a.alloc(C.Field, p.names.len);
-    for (fields, p.names, p.types, sampled) |*f, name, whole, sample| {
+    const may_not_fit = try a.alloc(bool, fields.len);
+    for (fields, may_not_fit, p.names, p.types, sampled, 0..) |*f, *may_not, name, whole, sample, i| {
         const same = whole.kind == sample.kind and whole.scale == sample.scale and whole.decimalInt64() == sample.decimalInt64();
         f.* = .{ .name = name, .nullable = true, .meaning = csv_reader.meaningOf(if (same and whole.kind == .decimal) whole else sample) };
+        // A type that was found in all values holds them all, and the reader goes by nothing but its meaning. One that
+        // was given or found in a sample may not hold them, unless it takes any text.
+        const given = i < p.pinned.len and p.pinned[i];
+        may_not.* = f.lane() != .bytes and (given or !std.meta.eql(f.meaning, csv_reader.meaningOf(whole)));
     }
     const first: csv_reader.Part = .{ .start = head.start, .end = head.end, .rows = 1 };
     return .{
         .fields = fields,
+        .may_not_fit = may_not_fit,
         .cfg = .{
             .dialect = p.dialect,
             .header = p.header,
@@ -589,12 +598,26 @@ test "spine read: every type that a CSV file can have means something, and a sam
     const sample: csv.Options = .{ .strict = true, .sample_bytes = 6 };
     const more = try csvFields(a, t.allocator, "n\n1.5\n100.5\n", sample, .{}, null);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 4, .scale = 1 } }, more.fields[0].meaning);
-    for ([_][]const u8{ "n\n1.5\n2.25\n", "n\n1.5\nx\n", "n\n1.5\n1e5\n" }) |bytes|
-        try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 2, .scale = 1 } }, (try csvFields(a, t.allocator, bytes, sample, .{}, null)).fields[0].meaning);
+    try t.expectEqualSlices(bool, &.{false}, more.may_not_fit);
+    for ([_][]const u8{ "n\n1.5\n2.25\n", "n\n1.5\nx\n", "n\n1.5\n1e5\n" }) |bytes| {
+        const less = try csvFields(a, t.allocator, bytes, sample, .{}, null);
+        try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 2, .scale = 1 } }, less.fields[0].meaning);
+        try t.expectEqualSlices(bool, &.{true}, less.may_not_fit);
+    }
+    // A later value with an offset, or with more digits than microseconds have, is a timestamp too, but no such one.
+    const time = "t\n2024-01-02 03:04:05.123456";
+    for ([_][2][]const u8{ .{ "", "" }, .{ "", "789" }, .{ "", "Z" }, .{ "789", "" } }, 0..) |ends, i| {
+        const bytes = try std.mem.concat(a, u8, &.{ time, ends[0], time[1..], ends[1], "\n" });
+        const first: csv.Options = .{ .strict = true, .sample_bytes = time.len + ends[0].len + 1 };
+        const some = try csvFields(a, t.allocator, bytes, first, .{}, null);
+        try t.expect(some.fields[0].meaning == .timestamp);
+        try t.expectEqualSlices(bool, &.{i == 1 or i == 2}, some.may_not_fit);
+    }
     const pinned: csv.Options = .{ .types = &.{.{ .column = "n", .type = .{ .kind = .decimal, .int_digits = 8, .scale = 2 } }} };
     const given = try csvFields(a, t.allocator, "k,n\n1,1.5\n", pinned, .{}, null);
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, given.fields[1].meaning);
     try t.expectEqualSlices(bool, &.{ false, true }, given.cfg.pinned);
+    try t.expectEqualSlices(bool, &.{ false, true }, given.may_not_fit);
 
     var diag: Diag = .{};
     try t.expectError(error.CsvMalformed, csvFields(a, t.allocator, "a\"b,c\n", .{}, .{}, &diag));

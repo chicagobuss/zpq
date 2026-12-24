@@ -295,3 +295,103 @@ test "spine read: a small footer is read once, and for a large one the file has 
         try t.expectError(error.SourceChanged, read.open(null, lease, src, plan, 1, &.{}, undefined, .{}));
     }
 }
+
+test "spine read: with several threads for the footers of many files all is as with one, also what is wrong first" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Of some the footer is kept from describe, and those of others are too large for that.
+    const groups = try a.alloc(Most, 500);
+    for (groups, 0..) |*most, i| most.* = i;
+    for (0..20) |i| {
+        var name: [16]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "{d:0>2}.parquet", .{i});
+        try write(a, tmp.dir, file, .signed, groups[0..if (i % 3 == 0) 500 else 90 + i]);
+    }
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const all = try std.fs.path.join(a, &.{ folder, "*.parquet" });
+    const ledger = @import("../../core/ledger.zig");
+    for ([_]enum { good, damaged, changed }{ .good, .damaged, .changed }) |state| {
+        errdefer std.debug.print("{t}\n", .{state});
+        const place = try std.fs.path.join(a, &.{ folder, "07.parquet" });
+        if (state == .damaged) for ([_][]const u8{ "07.parquet", "15.parquet" }) |name| {
+            const bytes = try tmp.dir.readFileAlloc(t.io, name, a, .limited(1 << 20));
+            // The last row group's list of columns, which describe doesn't look at.
+            const from = std.mem.lastIndexOf(u8, bytes, "x").?;
+            bytes[from] = 'z';
+            try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = bytes });
+        };
+        var want: ?C.Source = null;
+        var least: usize = 0;
+        for ([_]usize{ 1, 8 }) |workers| {
+            var budget: ledger.SharedBudget = .{ .limit = 1 << 30 };
+            var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+            const brief = charged.allocator();
+            const src = try read.describeMany(null, a, brief, null, &.{all}, .{ .workers = workers }, null);
+            if (state == .changed) {
+                try std.Io.sleep(t.io, .fromMilliseconds(20), .awake); // or the time of the change may look the same
+                const other = try tmp.dir.readFileAlloc(t.io, "08.parquet", a, .limited(1 << 20));
+                try tmp.dir.writeFile(t.io, .{ .sub_path = "07.parquet", .data = other });
+            }
+            var diag: Diag = .{};
+            _ = counts.take(.footer_read_early);
+            const known = read.learn(null, a, brief, src, &.{.of(1)}, &diag) catch |err| {
+                try t.expect(err == @as(anyerror, switch (state) {
+                    .good => return err,
+                    .damaged => error.NotParquet,
+                    .changed => error.SourceChanged,
+                }));
+                try t.expectEqualStrings(place, diag.input.?);
+                try t.expectEqual(0, budget.used.load(.monotonic));
+                // Those before the first one that is damaged.
+                try t.expectEqual(@as(usize, if (workers == 1) 0 else 7), counts.take(.footer_read_early));
+                continue;
+            };
+            try t.expect(state == .good);
+            try t.expectEqual(@as(usize, if (workers == 1) 0 else 20), counts.take(.footer_read_early));
+            try t.expectEqual(0, budget.used.load(.monotonic));
+            if (want) |one| {
+                try t.expectEqual(one.facts.?.rows, known.facts.?.rows);
+                try t.expectEqual(one.facts.?.segments, known.facts.?.segments);
+                try t.expectEqualSlices(?u64, one.facts.?.unpacked, known.facts.?.unpacked);
+                for (snapshot.all(one).?.files, snapshot.all(known).?.files) |x, y| {
+                    try t.expectEqualDeep(x.footer.?.kept, y.footer.?.kept);
+                }
+            } else want = known;
+            // The least memory that is enough for one thread is enough for several, and so is any more.
+            if (workers == 1) {
+                try t.expect(try fits(brief, &budget, src, 16 << 20));
+                var enough: usize = 16 << 20;
+                while (enough - least > 1) {
+                    const middle = least + (enough - least) / 2;
+                    if (try fits(brief, &budget, src, middle)) enough = middle else least = middle;
+                }
+                least = enough;
+            } else {
+                try t.expect(!try fits(brief, &budget, src, least - 1));
+                var early: [2]bool = @splat(false);
+                var more: usize = 0;
+                while (least + more < 40 << 20) : (more += more / 8 + 64) {
+                    errdefer std.debug.print("{d} and {d} more\n", .{ least, more });
+                    try t.expect(try fits(brief, &budget, src, least + more));
+                    early[@intFromBool(counts.take(.footer_read_early) > 0)] = true;
+                }
+                try t.expectEqual([2]bool{ true, true }, early);
+            }
+        }
+    }
+}
+
+/// Whether so much memory is enough to learn all of `src`, with what stays in it too.
+fn fits(brief: A, budget: *@import("../../core/ledger.zig").SharedBudget, src: C.Source, limit: usize) !bool {
+    budget.limit = limit;
+    var stays: std.heap.ArenaAllocator = .init(brief);
+    defer stays.deinit();
+    _ = read.learn(null, stays.allocator(), brief, src, &.{.of(1)}, null) catch |err| {
+        try t.expectEqual(error.OutOfMemory, err);
+        return false;
+    };
+    return true;
+}

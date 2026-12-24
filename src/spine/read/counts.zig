@@ -35,6 +35,8 @@ pub const What = enum {
     dropped,
     /// Row groups that were handed out as how often each entry of the dictionaries comes.
     counted_by_entry,
+    /// Footers that a thread had read before their turn.
+    footer_read_early,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

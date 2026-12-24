@@ -35,6 +35,8 @@ pub const CsvConfig = struct {
 /// One per path, in order.
 pub const Snapshot = struct {
     files: []const File,
+    /// How many threads the query may use, for `learn`.
+    workers: usize = 1,
 
     /// The rows and row groups of all files. A CSV file has rows alone.
     pub fn counts(snap: *const Snapshot) struct { rows: u64, groups: u64 } {

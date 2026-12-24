@@ -95,7 +95,7 @@ pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []c
     }
     var file_arena: std.heap.ArenaAllocator = .init(brief);
     defer file_arena.deinit();
-    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, use.settled, null);
+    return finishDescribe(null, arena, &file_arena, paths[0], paths, versions, files, metas, columns, footers, false, true, use.settled, 1, null);
 }
 
 /// A Parquet file without rows, with the columns that all files of `src` settled on. So whoever has it knows the table
@@ -265,7 +265,7 @@ pub fn describeMany(
         file.intact(path) catch return error.SourceChanged;
         warm.described(i);
     }
-    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, diag);
+    return finishDescribe(transport, arena, &file_arena, try arena.dupe(u8, store.publicName(name)), paths, versions, files, metas, columns, footers, cloud != null, exact, use.settled, use.workers, diag);
 }
 
 /// A local file that can't be opened, by the few names that frontends know. `Diag.cause` says why.
@@ -292,10 +292,11 @@ fn finishDescribe(
     remote: bool,
     exact: bool,
     settled: ?[]const u8,
+    workers: usize,
     diag: ?*Diag,
 ) !C.Source {
     const snapshot = try arena.create(Snapshot.Snapshot);
-    snapshot.* = .{ .files = files };
+    snapshot.* = .{ .files = files, .workers = workers };
     var source: C.Source = .{
         .name = public_name,
         .schema = &.{},

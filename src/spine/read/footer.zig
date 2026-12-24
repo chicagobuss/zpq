@@ -102,13 +102,24 @@ pub const Footer = struct {
         columns: []const u32,
         span: Span,
     ) !Footer {
-        const kept: Kept = try .read(a, brief, bytes, len, columns, span);
+        return of(a, described, try .read(a, brief, bytes, len, columns, span));
+    }
+
+    /// What stays of `kept` lives in `a` already.
+    fn of(a: A, described: *const schema.FileMetaData, kept: Kept) !Footer {
         const meta = try a.create(schema.FileMetaData);
         meta.* = described.*;
         // Statistics are only as good as whoever wrote them.
         meta.created_by = kept.created_by;
         meta.column_orders = if (kept.column_orders) |orders| .fromOwnedSlice(@constCast(orders)) else null;
         return .{ .meta = meta, .kept = kept };
+    }
+
+    /// All of it in one block of `a`, but for what `described` holds. So if there is no room, nothing was taken.
+    pub fn copy(f: *const Footer, a: A, described: *const schema.FileMetaData) !Footer {
+        const room = try a.alignedAlloc(u8, .of(schema.FileMetaData), @sizeOf(schema.FileMetaData) + f.kept.size());
+        var fixed: std.heap.FixedBufferAllocator = .init(room);
+        return .of(fixed.allocator(), described, try f.kept.copy(fixed.allocator()));
     }
 
     pub fn has(f: *const Footer, columns: []const u32) bool {
@@ -338,6 +349,34 @@ pub const Kept = struct {
             .created_by = if (meta.created_by) |by| try a.dupe(u8, by) else null,
             .column_orders = if (meta.column_orders) |orders| try a.dupe(i16, orders.items) else null,
         };
+    }
+
+    /// What `copy` takes, with room to begin each part where it has to.
+    fn size(k: Kept) usize {
+        const apart = @alignOf(Group);
+        var n = k.groups.len * (@sizeOf(Group) + 2 * apart) + 8 * apart;
+        for (k.groups) |g| n += g.entries.len + g.ends.len * @sizeOf(u32);
+        n += k.columns.len * (@sizeOf(u32) + 2 * @sizeOf(?u64) + @sizeOf(bool));
+        if (k.created_by) |by| n += by.len;
+        if (k.column_orders) |orders| n += orders.len * @sizeOf(i16);
+        return n;
+    }
+
+    fn copy(k: Kept, a: A) !Kept {
+        var own = k;
+        const groups = try a.dupe(Group, k.groups);
+        for (groups) |*g| {
+            g.entries = try a.dupe(u8, g.entries);
+            g.ends = try a.dupe(u32, g.ends);
+        }
+        own.groups = groups;
+        own.columns = try a.dupe(u32, k.columns);
+        own.unpacked = try a.dupe(?u64, k.unpacked);
+        own.bloom = try a.dupe(bool, k.bloom);
+        own.dictionaries = try a.dupe(?u64, k.dictionaries);
+        if (k.created_by) |by| own.created_by = try a.dupe(u8, by);
+        if (k.column_orders) |orders| own.column_orders = try a.dupe(i16, orders);
+        return own;
     }
 
     pub fn hasBloom(k: Kept, id: u32) bool {

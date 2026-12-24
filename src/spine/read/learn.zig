@@ -2,13 +2,16 @@
 //! It keeps their entries for the reader, adds up sizes for the planner, and lets that ask for more. A footer that can't
 //! be trusted is refused here, whichever columns are read and also if none is.
 const std = @import("std");
+const builtin = @import("builtin");
 const C = @import("../contract.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
 const host = @import("host.zig");
+const marks = @import("counts.zig");
 const snapshot = @import("snapshot.zig");
 const facts = @import("facts.zig");
 const split = @import("split.zig");
+const runTree = @import("../../core/spawn.zig").runTree;
 const Footer = @import("footer.zig").Footer;
 const invalid = @import("footer.zig").invalid;
 const both = @import("footer.zig").both;
@@ -39,6 +42,9 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     var ahead: host.Ahead = .{ .brief = brief };
     defer ahead.deinit();
     if (wanted.len > 0) try ahead.start(try .of(ctx), kept.?.endings, wanted);
+    var early: Early = .{};
+    defer early.deinit(brief);
+    if (!source.remote) early.read(ctx, brief, source, files, seen.workers, ids);
     for (files, 0..) |*f, i| {
         const described = f.meta orelse {
             rows = null; // a CSV file says nothing about itself
@@ -53,7 +59,7 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
             Footer.read(a, brief, described, one.footer(), one.len(), ids, f.span) catch |err|
                 return invalid(diag, source.paths[i], err)
         else
-            try footerOf(ctx, a, brief, source, i, described, ids, diag);
+            early.take(brief, a, i, described) orelse try footerOf(ctx, a, brief, source, i, described, ids, diag);
         f.footer.?.kept.trusted = source.trusted;
         if (f.kept) |own| own.endings.footerRead(own.ending);
         const entries = f.footer.?.kept;
@@ -65,8 +71,9 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
         segments += entries.groups.len;
         for (entries.groups) |group| pieces +|= split.most(try group.count());
     }
+    early.deinit(brief);
     const own = try a.create(snapshot.Snapshot);
-    own.* = .{ .files = files };
+    own.* = .{ .files = files, .workers = seen.workers };
     var out = source;
     out.opened = own;
     out.facts = if (rows) |all| .{
@@ -79,6 +86,118 @@ pub fn learn(ctx: ?*anyopaque, a: A, brief: A, source: C.Source, columns: []cons
     } else null;
     return out;
 }
+
+/// The footers of many local files, read by several threads before their turn. All that this takes is one block, which
+/// is there before they start; without room for it there is none of this. A footer is copied out of it at once or not at
+/// all, and before anything else is read the block goes. So nobody lacks memory because of it. Only whoever goes through
+/// the files in their order says what is wrong with one, for it reads again what isn't here.
+const Early = struct {
+    room: []align(at) u8 = &.{},
+    footers: []?Footer = &.{},
+
+    const at = 16;
+    /// About what it takes to be worth a thread's while: 0.2 ms of work.
+    const least = 128 << 10;
+
+    const Shared = struct {
+        ctx: ?*anyopaque,
+        source: C.Source,
+        files: []const snapshot.File,
+        columns: []const u32,
+        footers: []?Footer,
+        next: std.atomic.Value(usize) = .init(0),
+    };
+    const Reader = struct {
+        shared: *Shared,
+        /// What it hands over, and what it needs for one footer at a time.
+        stays: std.heap.FixedBufferAllocator,
+        brief: std.heap.FixedBufferAllocator,
+
+        fn run(r: *Reader) void {
+            const s = r.shared;
+            while (true) {
+                const i = s.next.fetchAdd(1, .monotonic);
+                if (i >= s.files.len) return;
+                const described = s.files[i].meta orelse continue;
+                r.brief.reset();
+                const a = r.stays.allocator();
+                const brief = r.brief.allocator();
+                s.footers[i] = footerOf(s.ctx, a, brief, s.source, i, described, s.columns, null) catch continue;
+            }
+        }
+    };
+
+    fn read(
+        e: *Early,
+        ctx: ?*anyopaque,
+        brief: A,
+        source: C.Source,
+        files: []const snapshot.File,
+        workers: usize,
+        columns: []const u32,
+    ) void {
+        var bytes: usize = 0;
+        var largest: usize = 0;
+        for (files) |f| {
+            bytes +|= f.footer_len;
+            largest = @max(largest, f.footer_len);
+        }
+        const n = @min(workers, files.len, bytes / least);
+        if (n < 2) return;
+        // What stays is some of the bytes. A row group that is parsed takes several times what it has in the file.
+        // Whatever doesn't fit is read in its turn.
+        const stays = std.mem.alignForward(usize, 2 *| (bytes / n) +| largest, at);
+        const each = std.mem.alignForward(usize, stays +| 8 *| largest +| (64 << 10), at);
+        const own = std.mem.alignForward(usize, files.len * @sizeOf(?Footer) + n * @sizeOf(Reader), at);
+        const all = own +| n *| each;
+        e.room = brief.alignedAlloc(u8, .fromByteUnits(at), all) catch return;
+        var first: std.heap.FixedBufferAllocator = .init(e.room[0..own]);
+        const readers = first.allocator().alloc(Reader, n) catch return e.deinit(brief);
+        const footers = first.allocator().alloc(?Footer, files.len) catch return e.deinit(brief);
+        @memset(footers, null);
+        var shared: Shared = .{ .ctx = ctx, .source = source, .files = files, .columns = columns, .footers = footers };
+        for (readers, 0..) |*r, i| {
+            const some = e.room[own + i * each ..][0..each];
+            r.* = .{ .shared = &shared, .stays = .init(some[0..stays]), .brief = .init(some[stays..]) };
+        }
+        makeRoom(files.len);
+        // If none starts, all is read in its turn.
+        _ = runTree(Reader, readers, .{}, Reader.run);
+        e.footers = footers;
+    }
+
+    /// The reader opens all files at once. When Linux has no more room in its table of a process's open files, it makes
+    /// a larger one, and if there are other threads it first waits for every processor to be through with the old one:
+    /// 10 ms, more than all footers take. So it is made large enough while there are none.
+    fn makeRoom(files: usize) void {
+        if (builtin.os.tag != .linux) return;
+        const linux = std.os.linux;
+        const limit = std.posix.getrlimit(.NOFILE) catch return;
+        // A query may have several such tables, and what is asked for has to be allowed.
+        const last = @min(@max(1024, 2 *| files), limit.cur, 1 << 20) -| 1;
+        for (0..3) |fd| {
+            const rc = linux.fcntl(@intCast(fd), linux.F.DUPFD_CLOEXEC, last);
+            if (linux.errno(rc) != .SUCCESS) continue;
+            _ = linux.close(@intCast(rc));
+            return;
+        }
+    }
+
+    /// File `i`'s footer in `a`, or null if it is to be read now. Then there is nothing left of this.
+    fn take(e: *Early, brief: A, a: A, i: usize, described: *const schema.FileMetaData) ?Footer {
+        if (e.footers.len > 0) if (e.footers[i]) |footer| if (footer.copy(a, described)) |own| {
+            marks.add(.footer_read_early);
+            return own;
+        } else |_| {};
+        e.deinit(brief);
+        return null;
+    }
+
+    fn deinit(e: *Early, brief: A) void {
+        brief.free(e.room);
+        e.* = .{};
+    }
+};
 
 /// What to ask for if the footers aren't all here any more. Nothing if they are, or if nothing was ever kept.
 fn missing(brief: A, source: C.Source, files: []const snapshot.File) ![]const host.Ahead.Wanted {

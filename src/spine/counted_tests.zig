@@ -97,7 +97,7 @@ const inf = std.math.inf(f64);
 const Row = struct { i: ?i64 = null, l: ?i64 = null, u: ?i128 = null, d: ?f64 = null, s: ?[]const u8 = null };
 
 /// A file with a row group for each list of rows. Every one of them comes so many times, in no order that would make
-/// anything but a dictionary the shortest way to write them.
+/// anything but a dictionary the shortest way to write them. If each comes once, they stay in the order of the list.
 fn made(a: std.mem.Allocator, tmp: *t.TmpDir, name: []const u8, groups: []const []const Row, times: usize) ![]const u8 {
     const fields: []const c.Field = &.{
         .{ .name = "i", .meaning = .int32, .nullable = true },
@@ -116,7 +116,7 @@ fn made(a: std.mem.Allocator, tmp: *t.TmpDir, name: []const u8, groups: []const 
         if (sink.rows) |*rows| rows.cuts.rows = n;
         const which = try a.alloc(usize, n);
         for (which, 0..) |*one, i| one.* = i % some.len;
-        random.random().shuffle(usize, which);
+        if (times > 1) random.random().shuffle(usize, which);
         var columns: [fields.len]c.Column = undefined;
         inline for (@typeInfo(Row).@"struct".field_names, .{ "int", "int", "wide", "double", "bytes" }, 0..) |field, lane, at| {
             const T = @typeInfo(@FieldType(Row, field)).optional.child;
@@ -246,6 +246,65 @@ test "counts by dictionary: the parts of a divided row group come as rows, and w
         mixed = mixed or divided;
     }
     try t.expect(mixed);
+}
+
+test "counts by dictionary: many sums that add something to one column are one sum and one count" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const least = std.math.minInt(i32);
+    const most = std.math.maxInt(i32);
+    // The sums of these are more than 32 bits hold, and those of the last column more than 64 bits do.
+    const some: []const Row = &.{ .{ .i = most, .l = std.math.maxInt(i64) }, .{ .i = most, .l = 5 }, .{ .i = 0, .l = -5 }, .{ .i = least, .l = 0 }, .{} };
+    const from = try made(a, &tmp, "x", &.{ some, some[4..], some[0..2] }, 1000);
+    for ([_][]const u8{ "i", "l" }) |name| {
+        var sql: std.Io.Writer.Allocating = .init(a);
+        try sql.writer.print("SELECT sum({s}) AS s0", .{name});
+        for (1..90) |n| try sql.writer.print("{s}sum({s} + {d}) AS s{d}", .{ ", ", name, n, n });
+        try sql.writer.print(" FROM {s}", .{from});
+        const counted = try same(a, sql.written());
+        // A value of 64 bits may have no room for what is added, and only its row can say so.
+        if (name[0] == 'l') {
+            try t.expectEqual(0, counted);
+            try t.expect((try ask(a, sql.written(), .{})).text[0] != '{');
+            continue;
+        }
+        // One group has no value at all, and so no dictionary.
+        try t.expectEqual(7000, counted);
+        const got = (try ask(a, sql.written(), .{})).text;
+        const sum: i64 = 1000 * (4 * @as(i64, most) + least);
+        const wanted = try std.fmt.allocPrint(a, "{{\"s0\":{d},\"s1\":{d},", .{ sum, sum + 6000 });
+        try t.expectEqualStrings(wanted, got[0..wanted.len]);
+        try t.expect(std.mem.endsWith(u8, got, try std.fmt.allocPrint(a, "\"s89\":{d}}}", .{sum + 89 * 6000})));
+    }
+}
+
+test "counts by dictionary: a sum that is too large for a moment is right once the rest has come" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var some: [1024]Row = @splat(.{ .d = 0 });
+    some[0].d = max;
+    some[1].d = 0x1p968;
+    some[2].d = 0x1.8p969;
+    some[8].d = -max;
+    // The same few values as rows, one after the other: too few for a dictionary.
+    const few: []const Row = &.{ some[0], some[1], some[2], some[8] };
+    for ([_][]const Row{ &some, few }, [_]f64{ 0x1p960, 0x1p968 }, 0..) |rows, mean, case| {
+        const from = try made(a, &tmp, if (case == 0) "many" else "few", &.{rows}, 1);
+        const sum = try std.fmt.allocPrint(a, "SELECT sum(d) AS x FROM {s}", .{from});
+        const avg = try std.fmt.allocPrint(a, "SELECT avg(d) AS x FROM {s}", .{from});
+        try t.expectEqual(if (case == 0) @as(u64, 1024) else 0, try same(a, sum));
+        _ = try same(a, avg);
+        for ([_][]const u8{ sum, avg }, [_]f64{ 0x1p970, mean }) |sql, right| {
+            const got = (try ask(a, sql, .{})).text;
+            try t.expectEqual(right, try std.fmt.parseFloat(f64, got["{\"x\":".len .. got.len - 1]));
+        }
+    }
 }
 
 test "counts by dictionary: any memory limit that is enough for the rows is enough for the counts" {

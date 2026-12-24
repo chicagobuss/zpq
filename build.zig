@@ -145,13 +145,12 @@ pub fn build(b: *std.Build) void {
     //   const zpq = b.dependency("zpq", .{ .target = t, .optimize = o })
     //       .module("zpq");
     //
-    // The SQL frontend stays out: it's a CLI concern, and excluding it means
-    // consumers never link the liteparser C sources. Everything else (codecs,
-    // TLS, S3) comes along — the module is the same surface the binaries use.
-    _ = addCoreModule(b, a.deps, target, optimize, .{
-        .sql = false,
-        .export_as = "zpq",
-    });
+    // SQL is always in: the engine behind `spine` takes every query as a parsed statement. The module is the same
+    // surface the binaries use, and examples/query.zig is built and tested against it.
+    const exported = addCoreModule(b, a.deps, target, optimize, .{ .sql = true, .export_as = "zpq" });
+    const example = b.addRunArtifact(b.addExecutable(.{ .name = "zpq-example", .root_module = exampleModule(b, exported, target, optimize) }));
+    example.addPassthruArgs();
+    b.step("example", "Run examples/query.zig: zig build example -- \"SELECT ...\"").dependOn(&example.step);
 
     // ----- Tests -----
     b.step("test-fanout", "Run native fanout parity against real Lambda workers").dependOn(&b.addRunArtifact(a.fanout_tests).step);
@@ -399,6 +398,11 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
     const cli_tests = b.addTest(.{ .root_module = cli_zpq.root, .filters = filters });
     const units_core = b.addTest(.{ .root_module = test_core.zpq, .filters = filters });
     const units_service = b.addTest(.{ .root_module = test_service, .filters = filters });
+    const example_tests = b.addTest(.{
+        .root_module = exampleModule(b, addCoreModule(b, deps, target, optimize, .{ .sql = true }), target, optimize),
+        .filters = filters,
+    });
+    declareLlvmMemory(example_tests, optimize, mem_units_libzpq, false);
     declareLlvmMemory(units_core, optimize, mem_units_core, false);
     declareLlvmMemory(lambda_tests, optimize, mem_units_lambda, false);
     declareLlvmMemory(cli_tests, optimize, mem_units_cli, false);
@@ -410,6 +414,7 @@ fn artifacts(b: *std.Build, cfg: Config, optimize: std.lang.Optimize) Artifacts 
         .{ .exe = cli_tests, .bin = "zpq-cli-test", .stage = "units-cli" },
         .{ .exe = units_service, .bin = "zpq-service-test", .stage = "units-service" },
         .{ .exe = libzpq_tests, .bin = "zpq-libzpq-test", .stage = "units-libzpq" },
+        .{ .exe = example_tests, .bin = "zpq-example-test", .stage = "units-example" },
     }) catch @panic("OOM");
 
     // The core unit tests linked against BoringSSL built from source: the pinned prebuilt archives repeat members,
@@ -1373,6 +1378,16 @@ fn addCoreModule(
         zpq_mod.addImport("liteparser_c", deps.liteparser_c);
     }
     return .{ .zpq = zpq_mod, .build_options = opts_mod };
+}
+
+/// What docs/zig-module.md tells a project to write, with the example as that project.
+fn exampleModule(b: *std.Build, core: Core, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("examples/query.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "zpq", .module = core.zpq }},
+    });
 }
 
 // libc's initialization calls compiler-rt before constructors or Zig's main. Check at ELF entry, while only

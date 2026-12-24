@@ -3,7 +3,7 @@
   "shards": {
     "units-core": {"stages": ["units-core"], "minutes": 25},
     "units-core-hw0": {"stages": ["units-core-hw0"], "minutes": 3},
-    "units": {"stages": ["units-lambda", "units-cli", "units-service", "units-libzpq"], "minutes": 3},
+    "units": {"stages": ["units-lambda", "units-cli", "units-service", "units-libzpq", "units-example"], "minutes": 3},
     "cases": {"stages": ["integration", "arrow-ipc", "check-self", "keyed-k0", "rows-switch", "stage-rewrites", "group-meaning", "r-fuzz", "mixed-files", "bench-self", "release-checks", "fanout-self", "cases-fresh-1"], "minutes": 12},
     "cases-2": {"stages": ["cases-fresh-2"], "minutes": 3},
     "cases-3": {"stages": ["cases-fresh-3"], "minutes": 3},
@@ -14,7 +14,7 @@
     "cpu": {"stages": ["cpu-parity-1", "cpu-parity-2", "cpu-parity-3", "depth-parity-1", "depth-parity-2", "depth-parity-3"], "minutes": 12},
     "deep": {"stages": ["deep"], "minutes": 8},
     "libzpq": {"stages": ["libzpq"], "minutes": 8},
-    "night-units": {"stages": ["units-core", "units-lambda", "units-cli", "units-service", "units-libzpq", "integration"], "minutes": 17},
+    "night-units": {"stages": ["units-core", "units-lambda", "units-cli", "units-service", "units-libzpq", "units-example", "integration"], "minutes": 17},
     "night-cases": {"stages": ["cases-fresh-1", "cases-fresh-2", "cases-fresh-3", "corpus", "corpus-odd", "canonical", "clickbench"], "minutes": 32, "needs": ["clickbench"]},
     "night-mixed": {"stages": ["check-self", "keyed-k0", "rows-switch", "stage-rewrites", "group-meaning", "mixed-files", "r-fuzz", "bench-self", "release-checks"], "minutes": 22},
     "night-cpu": {"stages": ["cpu-parity-1", "cpu-parity-2", "cpu-parity-3"], "minutes": 26},

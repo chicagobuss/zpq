@@ -3345,6 +3345,10 @@ const Binder = struct {
             switch (node.kind) {
                 lp.LP_EXPR_SUBQUERY => return l.b.bindScalarSubquery(node, l.names),
                 lp.LP_EXPR_EXISTS => return l.b.unsupported("A subquery in an expression"),
+                lp.LP_EXPR_IN => if (node.u.in.select != null) {
+                    Diag.refuse(l.b.programs.diag, "IN (SELECT ...) is only supported in WHERE, by itself or joined to other conditions by AND", .{});
+                    return error.SubqueryNotSupported;
+                },
                 lp.LP_EXPR_FUNCTION => {
                     // These look like calls. Where they mean something, they have been replaced by now.
                     if (stars.isColumns(node)) return stars.refused(l.b.programs.diag);

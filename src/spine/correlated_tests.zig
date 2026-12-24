@@ -183,7 +183,18 @@ test "subquery: aggregates and windows in it are its own, wherever it stands" {
     try expectLeft("o.k IN (SELECT row_number() OVER (ORDER BY s.v) - 2 FROM $s)", &.{ 5, 10, 30 });
     try expectLeft("o.k IN (SELECT max(s.k) FROM $s UNION ALL SELECT 3 FROM $s)", &.{ 10, 30, 9 });
     try expectLeft("o.v < (SELECT max(row_number) + 5 FROM (SELECT row_number() OVER (ORDER BY s.v) AS row_number FROM $s))", &.{ 5, 7 });
-    try files.expect(&.{ o, s }, "SELECT k, count(*) AS n FROM $o GROUP BY k HAVING k IN (SELECT rank() OVER (ORDER BY s.k) FROM $s) ORDER BY k", "{\"k\":1,\"n\":1}\n{\"k\":2,\"n\":2}\n{\"k\":3,\"n\":1}\n");
+    // In other places an IN has no query yet, and says so instead of taking the query's columns for its own.
+    for ([_][]const u8{
+        "SELECT k, count(*) AS n FROM $o GROUP BY k HAVING k IN (SELECT rank() OVER (ORDER BY s.v) FROM $s)",
+        "SELECT o.k, o.k IN (SELECT max(s.k) FROM $s) AS b FROM $o",
+        "SELECT o.v FROM $o WHERE o.v = 7 OR o.k IN (SELECT s.k FROM $s)",
+        "SELECT o.v FROM $o ORDER BY o.k IN (SELECT max(s.k) FROM $s)",
+        "SELECT max(o.v) IN (SELECT s.v FROM $s) AS b FROM $o",
+        "SELECT o.k IN (SELECT s.k FROM $s) AS b, count(*) AS n FROM $o GROUP BY o.k IN (SELECT s.k FROM $s)",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectError(error.SubqueryNotSupported, files.expect(&.{ o, s }, sql, ""));
+    }
     // Beside a query of its own they are still where they can't be.
     for ([_][]const u8{ "max(o.v) IN (SELECT s.v FROM $s)", "sum(o.v) > 3", "EXISTS (SELECT 1 FROM $s) AND count(*) > 1" }) |where| {
         errdefer std.debug.print("{s}\n", .{where});

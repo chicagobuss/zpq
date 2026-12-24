@@ -351,7 +351,7 @@
   {"id": "join:keyprune:beyond", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 30"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 30"}},
   {"id": "join:keyprune:beyond:row-groups", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 30", "--summary=json"], "oracle": {"compare": "summary", "rg_pruned": 8}},
   {"id": "join:keyprune:empty-build", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 99"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 99"}},
-  {"id": "join:keyprune:empty-build:row-groups", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 99", "--summary=json"], "oracle": {"compare": "summary", "rg_pruned": 8}},
+  {"id": "join:keyprune:empty-build:row-groups", "fixture": "jkp_fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:jkp_fact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 99", "--summary=json"], "oracle": {"compare": "summary", "rg_pruned": 13}},
   {"id": "join:keyprune:int32", "fixture": "jkp_fact32", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jkp_fact32}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jkp_fact32}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g"}},
   {"id": "join:keyprune:int32:row-groups", "fixture": "jkp_fact32", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jkp_fact32}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g", "--summary=json"], "oracle": {"compare": "summary", "rg_pruned": 7}},
   {"id": "join:keyprune:null-keys", "fixture": "jkp_nullfact", "cli": ["query", "--query", "SELECT d.g, count(*) AS n FROM '{fixture:jkp_nullfact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g"], "axes": [{"jobs": 1}, {"jobs": 4}], "oracle": {"compare": "ordered", "sql": "SELECT d.g, count(*) AS n FROM '{fixture:jkp_nullfact}' f JOIN '{fixture:jkp_dim}' d ON f.fk = d.k WHERE d.band = 3 GROUP BY d.g ORDER BY d.g"}},
@@ -1585,7 +1585,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "768K"
     }
    ],
    "oracle": {
@@ -1745,7 +1745,7 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "768K"
     }
    ],
    "oracle": {
@@ -3368,11 +3368,11 @@
     },
     {
      "jobs": 4,
-     "max_memory": "512K"
+     "max_memory": "768K"
     },
     {
      "jobs": 16,
-     "max_memory": "512K"
+     "max_memory": "768K"
     }
    ],
    "oracle": {

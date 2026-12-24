@@ -286,13 +286,20 @@ const Written = struct {
     }
 
     fn of(a: std.mem.Allocator, words: []const u8, settings: Settings) !Written {
+        return from(a, .{ .sql = words }, settings, true);
+    }
+
+    /// `together`: whether the writer may put small row groups together, as it does otherwise.
+    fn from(a: std.mem.Allocator, source: query.Query.Source, settings: Settings, together: bool) !Written {
         var q: query.Query = undefined;
         var copies = settings;
         copies.copies = true;
-        try q.init(t.allocator, words, copies, null, null);
+        try q.initSource(t.allocator, source, null, copies, null, null);
         defer q.deinit();
         var w: Written = .{ .a = a };
-        var sink = parquet.ParquetSink.initTarget(q.schema(), q.parquetLayout(), .{ .ctx = &w, .write = write });
+        var layout = q.parquetLayout();
+        layout.coalesce = layout.coalesce and together;
+        var sink = parquet.ParquetSink.initTarget(q.schema(), layout, .{ .ctx = &w, .write = write });
         defer sink.deinit();
         _ = try q.run(t.allocator, sink.sink());
         w.copied = sink.raw_rgs_copied;
@@ -705,4 +712,57 @@ test "spine nested: a file with lists is written as it is, and only as a whole" 
 
     const twice: Written = try .of(a, "SELECT * FROM 'ci/fixtures/parquet/format_repeated_grou*.parquet'", .{});
     try t.expectEqual(1, twice.copied);
+}
+
+test "spine nested: some leaves of a group are copied, and what is left of a MAP is none" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lists = dir ++ "format_repeated_group.parquet";
+    const map = dir ++ "nested_key_shape.parquet";
+    const variant = dir ++ "format_variant.parquet";
+    // The last word is what the first group with an annotation says it is. VARIANT is passed on without knowing it.
+    for ([_][4][]const u8{
+        .{ nested, "st.a", "st?{a?}", "" },
+        .{ nested, "st.deep.r,id", "id! st?{deep?{r!}}", "" },
+        .{ nested, "req.o,st.f,st.a", "st?{a? f?} req!{o?}", "" },
+        .{ lists, "phoneNumbers.phone.number", "phoneNumbers?{phone!{number!}}", "" },
+        .{ lists, "id,phoneNumbers.phone.kind", "id! phoneNumbers?{phone!{kind?}}", "" },
+        .{ dir ++ "list_int64.parquet", "l.list.element", "l?{list!{element?}}", "LIST" },
+        .{ map, "tags", "tags?{key_value!{key! value?}}", "MAP" },
+        .{ map, "tags.key_value.key,tags.key_value.value", "tags?{key_value!{key! value?}}", "MAP" },
+        .{ map, "tags.key_value.key", "tags?{key_value!{key!}}", "" },
+        .{ map, "ts,tags.key_value.value", "tags?{key_value!{value?}} ts?", "" },
+        .{ variant, "var", "var!{metadata! value!}", "UNKNOWN" },
+        .{ variant, "var.value", "var!{value!}", "" },
+    }) |case| {
+        errdefer std.debug.print("{s} of {s}\n", .{ case[1], case[0] });
+        const w: Written = try .from(a, .{ .flags = .{ .inputs = &.{case[0]}, .columns = case[1] } }, .{}, false);
+        try t.expectEqualStrings(case[2], try w.fields());
+        const all: Written = try .from(a, .{ .flags = .{ .inputs = &.{case[0]} } }, .{}, false);
+        const from = try metadata.open(a, all.bytes.items);
+        const to = try metadata.open(a, w.bytes.items);
+        const says = for (to.schema.items) |*e| {
+            if (e.num_children == null) continue;
+            if (e.effectiveLogicalType()) |its| break @tagName(its);
+            if (e.converted_type != null or e.logical_type_raw.len > 0) break "something else";
+        } else "";
+        try t.expectEqualStrings(case[3], says);
+        // Its chunks are those of the whole file, with every level they have there.
+        try t.expectEqual(from.row_groups.items.len, all.copied);
+        try t.expectEqual(from.row_groups.items.len, w.copied);
+        try t.expectEqual(from.row_groups.items.len, to.row_groups.items.len);
+        for (from.row_groups.items, 0..) |own, i| for (to.row_groups.items[i].columns.items) |copy| {
+            const name = copy.meta_data.?.path_in_schema.items;
+            const chunk = for (own.columns.items) |one| {
+                const path = one.meta_data.?.path_in_schema.items;
+                if (path.len == name.len and for (path, name) |x, y| {
+                    if (!std.mem.eql(u8, x, y)) break false;
+                } else true) break one.meta_data.?;
+            } else return error.UnknownColumn;
+            const at = fast.chunkRange(&chunk, all.bytes.items.len).?;
+            const there = fast.chunkRange(&copy.meta_data.?, w.bytes.items.len).?;
+            try t.expectEqualSlices(u8, all.bytes.items[at.start..][0..at.len], w.bytes.items[there.start..][0..there.len]);
+        };
+    }
 }

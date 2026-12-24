@@ -870,8 +870,14 @@ const Build = struct {
     path: std.ArrayList([]const u8) = .empty,
     around: std.ArrayList(usize) = .empty,
 
-    /// Returns the slot of its first column.
-    fn add(b: *Build, one: C.Bound.Shape) !usize {
+    const Added = struct {
+        /// The slot of its first column.
+        first: usize,
+        /// Whether it has everything that its file has of it.
+        whole: bool = true,
+    };
+
+    fn add(b: *Build, one: C.Bound.Shape) !Added {
         try b.path.append(b.arena, one.name);
         defer _ = b.path.pop();
         switch (one.is) {
@@ -893,7 +899,7 @@ const Build = struct {
                 var element = if (repeated) own[own.len - 1] else try elementOf(b.arena, field, own, b.plain_copy);
                 element.name = one.name;
                 try b.elements.append(b.arena, element);
-                return column.slot;
+                return .{ .first = column.slot };
             },
             .avg_state => |as| {
                 const sum_field, const count_field = try one.pair(b.arena);
@@ -914,7 +920,7 @@ const Build = struct {
                     .nullable = false,
                 });
                 try b.elements.append(b.arena, buildSchemaElement(count_field));
-                return as.sum;
+                return .{ .first = as.sum };
             },
             .group => |group| {
                 if (group.fields.len == 0) return error.BadColumn;
@@ -928,22 +934,30 @@ const Build = struct {
                 const at = b.elements.items.len;
                 const how: schema.FieldRepetitionType = if (group.there == null) .REQUIRED else .OPTIONAL;
                 try b.elements.append(b.arena, groupElement(one.name, how, group.fields.len));
-                var first: ?usize = null;
+                var added: ?Added = null;
                 for (group.fields) |field| {
-                    const slot = try b.add(field);
-                    if (first == null) first = slot;
+                    const inside = try b.add(field);
+                    if (added == null) added = inside;
+                    if (!inside.whole) added.?.whole = false;
                 }
                 // What else its file says of the group.
-                const own = b.sources[first.?];
+                const own = b.sources[added.?.first];
                 if (own.len > b.path.items.len) {
                     var e = own[b.path.items.len - 1];
                     e.name = one.name;
+                    if (e.num_children != @as(i32, @intCast(group.fields.len))) added.?.whole = false;
+                    // A MAP without its values, or a VARIANT without its metadata, is none. A LIST may have anything in it.
+                    if (!added.?.whole and !isList(&e)) {
+                        e.converted_type = null;
+                        e.logical_type = null;
+                        e.logical_type_raw = "";
+                    }
                     // In a LIST or MAP nobody asked which groups can be missing.
                     if (!isRepeated(own)) e.repetition_type = how;
                     e.num_children = @intCast(group.fields.len);
                     b.elements.items[at] = e;
                 }
-                return first.?;
+                return added.?;
             },
         }
     }
@@ -953,6 +967,11 @@ const Build = struct {
 fn isRepeated(own: []const Element) bool {
     for (own) |e| if (e.repetition_type == .REPEATED) return true;
     return false;
+}
+
+fn isList(e: *const Element) bool {
+    if (e.effectiveLogicalType()) |logical| return logical == .LIST;
+    return e.converted_type == .LIST;
 }
 
 fn groupElement(name: []const u8, how: ?schema.FieldRepetitionType, fields: usize) schema.SchemaElement {

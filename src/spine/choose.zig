@@ -1726,15 +1726,11 @@ const Planner = struct {
     }
 
     /// The columns of the file that make up the answer, if it has them just as they are there: in the same order, and
-    /// groups only as a whole.
+    /// each in the groups that are around it.
     fn asInFile(p: *const Planner, root: c.RelationId) !?[]const c.ColumnId {
         var columns: std.ArrayList(c.ColumnId) = .empty;
         if (p.bound.shape) |all| {
-            for (all) |one| {
-                const at = columns.items.len;
-                if (!try p.addColumns(root, one, 0, &columns)) return null;
-                if (one.is == .group and !p.isWholeGroup(root, columns.items[at..])) return null;
-            }
+            for (all) |one| if (!try p.addColumns(root, one, 0, &columns)) return null;
         } else for (0..p.relationAt(root).schema.len) |slot| {
             if (!try p.addColumn(root, slot, 0, &columns)) return null;
         }
@@ -1760,22 +1756,6 @@ const Planner = struct {
         try to.append(p.arena, own);
         for (p.sourceOf(place.relation).nested) |one| if (one.column == own) return one.path.len == depth + 1;
         return depth == 0;
-    }
-
-    /// Whether the columns are all those of one group at the top of the file.
-    fn isWholeGroup(p: *const Planner, root: c.RelationId, columns: []const c.ColumnId) bool {
-        var below = root;
-        while (p.relationAt(below).does != .source) below = p.relationAt(below).inputs[0];
-        const nested = p.sourceOf(below).nested;
-        const name = for (nested) |one| {
-            if (columns.len > 0 and one.column == columns[0]) break one.path[0];
-        } else return false;
-        var n: usize = 0;
-        for (nested) |one| if (std.mem.eql(u8, one.path[0], name)) {
-            if (n == columns.len or one.column != columns[n]) return false;
-            n += 1;
-        };
-        return n == columns.len;
     }
 
     /// The answer is columns of one source as they are, and its rows are all those that `plan`, the read of that source,

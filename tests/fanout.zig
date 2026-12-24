@@ -433,7 +433,9 @@ test "fanout Invoke retries transient failures exactly once per split and report
 }
 
 test "fanout Invoke waits for its own calls when Lambda has fewer slots than workers, and gives up when it has none" {
-    const workers = 128;
+    // Send one batch. With no slots, each queued first attempt can keep the other calls waiting through
+    // another backoff. The 200-share test covers queueing beyond the coordinator's 64 open calls.
+    const workers = 64;
     var fixture: Fixture = undefined;
     try fixture.start();
     defer fixture.stop();
@@ -497,6 +499,7 @@ test "fanout Invoke waits for its own calls when Lambda has fewer slots than wor
             defer a.free(text);
             const parsed = try zpq.engine.fanout.parse(scratch, text);
             try std.testing.expectEqual(@as(usize, workers), server.answered.load(.monotonic));
+            try std.testing.expect(server.refused.load(.monotonic) > 0);
             try std.testing.expectEqual(slots, server.most.load(.monotonic));
             try std.testing.expectEqual(@as(f64, 1600), try numeric(try get(try get(parsed, "agg"), "n")));
             try std.testing.expectEqual(@as(f64, @floatFromInt(server.refused.load(.monotonic))), try numeric(try get(try get(parsed, "transport"), "throttle_retries")));

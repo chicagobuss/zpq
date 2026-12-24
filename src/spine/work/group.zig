@@ -623,7 +623,7 @@ const Group = struct {
             var any_fast_count = false;
             const settled = try w.scratch.allocator().alloc(bool, w.settled.len);
             @memset(settled, false);
-            const kept = if (settled.len > 0) countBits(input.keep, &.{}, input.len) else 0;
+            const kept: usize = if (settled.len > 0) @intCast(countBits(input.keep, &.{}, input.len)) else 0;
             for (s.plan.totals, args, 0..) |total, arg, which| {
                 if (s.layout.isDistinct(which)) continue;
                 if (total.keep != .count) {

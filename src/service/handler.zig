@@ -1620,7 +1620,11 @@ test "typed storage is charged for the backing blocks it obtains, unused capacit
     try std.testing.expectEqual(@as(usize, 0), bad_ledger.used.load(.monotonic));
 }
 
+/// Workers do their part of an aggregate with today's engine: the new one refuses it.
+const workers_env: std.process.Environ = if (zpq.test_skip.lacks(.posix)) .empty else s3.testEnviron(&.{"ZPQ_ENGINE=today"});
+
 test "a plan whose backing is one byte over the declared budget is refused by the budget, before its fault is found" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
     const a = std.testing.allocator;
     var pool: PersistentPool = .sized(256 << 20);
     defer pool.deinit();
@@ -1634,7 +1638,7 @@ test "a plan whose backing is one byte over the declared budget is refused by th
         fn ask(alloc: std.mem.Allocator, p: *PersistentPool, plan: []const u8, max_memory: usize) ![]u8 {
             const body = try std.fmt.allocPrint(alloc, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"max_memory\":{d},\"plan\":{s}}}", .{ wire_fixture, max_memory, plan });
             defer alloc.free(body);
-            return handle(std.testing.io, alloc, .empty, body, p, null);
+            return handle(std.testing.io, alloc, workers_env, body, p, null);
         }
     }.ask;
     const exact = try at(a, &pool, wrong, backing);
@@ -1657,6 +1661,7 @@ fn snapshotBody(a: std.mem.Allocator, entries: usize, max_memory: usize) ![]u8 {
 }
 
 test "an unaligned partial with source snapshots pays for them once: its share is the budget less what the ledger holds" {
+    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
     const a = std.testing.allocator;
     const entries = 60_000;
     // What the ledger holds once the snapshots, the fragments and the digest are in it, and what the snapshots alone are
@@ -1700,13 +1705,13 @@ test "an unaligned partial with source snapshots pays for them once: its share i
     defer pool.deinit();
     const fits = try snapshotBody(a, entries, total + (2 << 20));
     defer a.free(fits);
-    const answer = try handle(std.testing.io, a, .empty, fits, &pool, null);
+    const answer = try handle(std.testing.io, a, workers_env, fits, &pool, null);
     defer a.free(answer);
     try std.testing.expect(std.mem.indexOf(u8, answer, "\"error\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, answer, "\"plan_digest\"") != null);
     const edge = try snapshotBody(a, entries, total);
     defer a.free(edge);
-    const refused = try handle(std.testing.io, a, .empty, edge, &pool, null);
+    const refused = try handle(std.testing.io, a, workers_env, edge, &pool, null);
     defer a.free(refused);
     try std.testing.expect(std.mem.indexOf(u8, refused, "\"reason\":\"ExceededMemoryBudget\"") != null);
 }
@@ -2738,6 +2743,9 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
     const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
     const lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount" };
     const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+    // Only today's engine makes a profile.
+    const profiled_lines = [_:null]?[*:0]const u8{ ep, "AZURE_STORAGE_ACCOUNT=exampleaccount", "ZPQ_ENGINE=today" };
+    const profiled: std.process.Environ = .{ .block = .{ .slice = &profiled_lines } };
 
     var pool: PersistentPool = .sized(256 << 20);
     defer pool.deinit();
@@ -2749,7 +2757,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             "{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*) AS n, sum(val) AS s\",\"profile\":true,\"profile_url\":\"{s}\"}}",
             .{ good_url, trace_url },
         );
-        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        const resp = try handle(std.testing.io, gpa, profiled, body, &pool, null);
         defer gpa.free(resp);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
@@ -2772,7 +2780,7 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             "{{\"inputs\":[\"{s}\"],\"output_url\":\"{s}\",\"profile\":true}}",
             .{ good_url, out_url },
         );
-        const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        const resp = try handle(std.testing.io, gpa, profiled, body, &pool, null);
         defer gpa.free(resp);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp, "\"output\":\"" ++ out_clean ++ "\"") != null);
@@ -2914,12 +2922,12 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             try std.fmt.allocPrint(a, "SELECT * '{s}'", .{good_url}),
             try std.fmt.allocPrint(a, "SELECT no_such_col FROM '{s}'", .{good_url}),
         };
-        for (sql_cases) |sql_text| {
-            const body = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\",\"profile\":true}}", .{sql_text});
-            const resp = try handle(std.testing.io, gpa, env, body, &pool, null);
+        for (sql_cases) |sql_text| for ([_]bool{ false, true }) |profile| {
+            const body = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\",\"profile\":{}}}", .{ sql_text, profile });
+            const resp = try handle(std.testing.io, gpa, if (profile) profiled else env, body, &pool, null);
             defer gpa.free(resp);
             try std.testing.expect(std.mem.indexOf(u8, resp, "\"error\":\"engine\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
-        }
+        };
     }
 }

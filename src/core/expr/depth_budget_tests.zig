@@ -44,13 +44,14 @@ test "a flat WHERE beside an expression at the depth limit lowers and binds" {
     const a = arena.allocator();
     const file = try testFile(a);
     const head = "SELECT count(*) AS n FROM 't' WHERE ";
-    // The expression is 32 terms, 31 for a call's argument one level lower; one more is refused by lowering. Neither
-    // the AND nor the OR nor the OR over an AND is a grouping parenthesis, so none of them takes a level.
+    const limit = parser.MAX_EXPR_DEPTH;
+    // The expression is `limit` terms, `limit - 1` for a call's argument one level lower; one more is refused by lowering.
+    // Neither the AND nor the OR nor the OR over an AND is a grouping parenthesis, so none of them takes a level.
     for ([_]struct { lead: []const u8, name: []const u8, sep: []const u8, tail: []const u8, terms: usize }{
-        .{ .lead = "a > 0 AND ", .name = "a", .sep = " + ", .tail = " > 0", .terms = 32 },
-        .{ .lead = "a > 0 OR ", .name = "a", .sep = " + ", .tail = " > 0", .terms = 32 },
-        .{ .lead = "a > 100 OR (b > 0 AND ", .name = "a", .sep = " + ", .tail = " > 0)", .terms = 32 },
-        .{ .lead = "a > 0 AND starts_with(", .name = "s", .sep = " || ", .tail = ", 's')", .terms = 31 },
+        .{ .lead = "a > 0 AND ", .name = "a", .sep = " + ", .tail = " > 0", .terms = limit },
+        .{ .lead = "a > 0 OR ", .name = "a", .sep = " + ", .tail = " > 0", .terms = limit },
+        .{ .lead = "a > 100 OR (b > 0 AND ", .name = "a", .sep = " + ", .tail = " > 0)", .terms = limit },
+        .{ .lead = "a > 0 AND starts_with(", .name = "s", .sep = " || ", .tail = ", 's')", .terms = limit - 1 },
     }) |shape| {
         const within = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ head, shape.lead, try repeat(a, shape.name, shape.sep, shape.terms), shape.tail });
         try lowerAndBind(a, &file, within);
@@ -69,15 +70,16 @@ test "a compound condition and a NULLIF in a CASE at the depth limit lower and b
     // an argument of the condition of another is reached through a crossing, which the height of a tree does not
     // count: its own level is what lowering counts, 3 per cycle, and binding must admit all of it. `nullif(a, 1)` is a
     // CASE whose condition compares two expressions; `nullif(s, 'x')` one whose condition compares a column.
+    const limit = parser.MAX_EXPR_DEPTH;
     for ([_]struct { lead: []const u8, value: []const u8, wrappers: usize }{
-        .{ .lead = "a + (", .value = "CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END", .wrappers = 30 },
-        .{ .lead = "a + (", .value = "CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END", .wrappers = 30 },
-        .{ .lead = "a + (", .value = "nullif(a, 1)", .wrappers = 30 },
-        .{ .lead = "s || (", .value = "nullif(s, 'x')", .wrappers = 30 },
-        .{ .lead = "a + (", .value = "CASE WHEN starts_with(CASE WHEN a > 1 AND a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END", .wrappers = 28 },
-        .{ .lead = "a + (", .value = "CASE WHEN starts_with(CASE WHEN a > 1 OR a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END", .wrappers = 28 },
-        .{ .lead = "a + (", .value = "CASE WHEN starts_with(CAST(nullif(a, 1) AS VARCHAR), '2') THEN 1 ELSE 0 END", .wrappers = 27 },
-        .{ .lead = "a + (", .value = "CASE WHEN starts_with(nullif(s, 'x'), 's') THEN 1 ELSE 0 END", .wrappers = 28 },
+        .{ .lead = "a + (", .value = "CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END", .wrappers = limit - 2 },
+        .{ .lead = "a + (", .value = "CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END", .wrappers = limit - 2 },
+        .{ .lead = "a + (", .value = "nullif(a, 1)", .wrappers = limit - 2 },
+        .{ .lead = "s || (", .value = "nullif(s, 'x')", .wrappers = limit - 2 },
+        .{ .lead = "a + (", .value = "CASE WHEN starts_with(CASE WHEN a > 1 AND a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END", .wrappers = limit - 4 },
+        .{ .lead = "a + (", .value = "CASE WHEN starts_with(CASE WHEN a > 1 OR a > 2 THEN 's' ELSE 'b' END, 's') THEN 1 ELSE 0 END", .wrappers = limit - 4 },
+        .{ .lead = "a + (", .value = "CASE WHEN starts_with(CAST(nullif(a, 1) AS VARCHAR), '2') THEN 1 ELSE 0 END", .wrappers = limit - 5 },
+        .{ .lead = "a + (", .value = "CASE WHEN starts_with(nullif(s, 'x'), 's') THEN 1 ELSE 0 END", .wrappers = limit - 4 },
     }) |shape| {
         for ([_]usize{ shape.wrappers, shape.wrappers + 1 }) |wrappers| {
             var text: std.ArrayList(u8) = .empty;
@@ -100,14 +102,13 @@ test "a CASE whose condition is a boolean string function of another CASE nests 
     defer arena.deinit();
     const a = arena.allocator();
     const file = try testFile(a);
-    // Each CASE is three levels below the last: its condition, the call, the call's argument. The innermost column
-    // is the tenth CASE's third level, 30; an eleventh puts it at 33. Binding counts the cycle shorter, so a plan
-    // that lowered always binds.
-    for ([_]usize{ 10, 11 }) |cases| {
+    // Each CASE is three levels below the last: its condition, the call, the call's argument.
+    const max_cases = parser.MAX_EXPR_DEPTH / 3;
+    for ([_]usize{ max_cases, max_cases + 1 }) |cases| {
         var value: []const u8 = "s";
         for (0..cases) |_| value = try std.fmt.allocPrint(a, "CASE WHEN starts_with({s}, 's') THEN 's' ELSE 'b' END", .{value});
         const sql = try std.fmt.allocPrint(a, "SELECT {s} AS v FROM 't'", .{value});
-        if (cases == 10) {
+        if (cases == max_cases) {
             try lowerAndBind(a, &file, sql);
         } else {
             try testing.expectError(error.ExpressionTooDeep, lowerAndBind(a, &file, sql));
@@ -122,7 +123,7 @@ test "bind: a comparison's sides at the top of a filter are as deep as a bare ex
     const file = try testFile(a);
     // No crossing, so no extra level: a plan that is no CASE's condition binds its comparison as it binds the same
     // expression alone, at the limit and one past it.
-    for (30..36) |n| {
+    for (parser.MAX_EXPR_DEPTH - 2..parser.MAX_EXPR_DEPTH + 4) |n| {
         const items = try parser.parseSelectSyntax(a, try repeat(a, "a", " + ", n));
         const left = try a.create(syntax.Expr);
         left.* = items[0].expr;

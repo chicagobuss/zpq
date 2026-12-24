@@ -1048,24 +1048,20 @@ test "meaning: unary plus folds without consuming recursion depth" {
     const meta = makeTestMeta(&elems);
     const str = SingleTableResolver.init(&meta);
 
-    // 31 binary additions on `++v` fit within recursion depth 32 once unary plus folds away.
-    const p_ok = try ParsedQuery.parseFlags(a, .{
-        .aggregate = "sum(++v" ++
-            "+1+1+1+1+1+1+1+1+1+1" ++
-            "+1+1+1+1+1+1+1+1+1+1" ++
-            "+1+1+1+1+1+1+1+1+1+1" ++
-            "+1)",
-    });
+    // `MAX_EXPR_DEPTH - 1` binary additions on `++v` fit within `MAX_EXPR_DEPTH` once unary plus folds away.
+    var ok_buf: std.ArrayList(u8) = .empty;
+    try ok_buf.appendSlice(a, "sum(++v");
+    for (0..expr_parser.MAX_EXPR_DEPTH - 1) |_| try ok_buf.appendSlice(a, "+1");
+    try ok_buf.append(a, ')');
+    const p_ok = try ParsedQuery.parseFlags(a, .{ .aggregate = ok_buf.items });
     _ = try bindAggregate(a, &p_ok, str.resolver(), .{});
 
-    // 33 binary additions still exceed recursion depth 32.
-    const p_deep = try ParsedQuery.parseFlags(a, .{
-        .aggregate = "sum(++v" ++
-            "+1+1+1+1+1+1+1+1+1+1" ++
-            "+1+1+1+1+1+1+1+1+1+1" ++
-            "+1+1+1+1+1+1+1+1+1+1" ++
-            "+1+1+1)",
-    });
+    // `MAX_EXPR_DEPTH + 1` binary additions still exceed `MAX_EXPR_DEPTH`.
+    var deep_buf: std.ArrayList(u8) = .empty;
+    try deep_buf.appendSlice(a, "sum(++v");
+    for (0..expr_parser.MAX_EXPR_DEPTH + 1) |_| try deep_buf.appendSlice(a, "+1");
+    try deep_buf.append(a, ')');
+    const p_deep = try ParsedQuery.parseFlags(a, .{ .aggregate = deep_buf.items });
     try t.expectError(error.ExpressionTooDeep, bindAggregate(a, &p_deep, str.resolver(), .{}));
 
     // Unary plus still rejects non-numeric operands.

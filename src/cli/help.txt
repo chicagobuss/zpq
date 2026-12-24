@@ -224,7 +224,7 @@ usage:
                  as QueryTooDeep); a run of one AND or one OR counts
                  once. Nesting (parentheses, calls, CASE, subqueries)
                  stays capped at 1000, and other computed expressions
-                 stay capped at 32 levels (ExpressionTooDeep). A long
+                 stay capped at 33 levels (ExpressionTooDeep). A long
                  chain's tree is drawn from --max-memory.
                  Example: --max-expression-depth 20000.
   --cache        read through the page cache so the next query runs warm.

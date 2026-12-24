@@ -683,279 +683,292 @@ pub fn fromAstExpr(
             rp.* = rhs;
             return .{ .call = .{ .bound = bound, .args = try arena.dupe(*const BoundExpr, &.{ lp, rp }), .depth = b.depth } };
         },
-        .case_ => |cs| {
-            const whens = try arena.alloc(BoundExpr.When, cs.whens.len);
-            var branch_list: std.ArrayList(BoundExpr) = .empty;
-            for (cs.whens, whens) |w, *dst| {
-                const cond = try bindFilter(arena, w.cond, read_meanings);
-                const then_ptr: ?*const BoundExpr = if (w.then) |th| blk: {
-                    const b_th = try fromAstExpr(arena, th.*, read_meanings);
-                    try branch_list.append(arena, b_th);
-                    const p = try arena.create(BoundExpr);
-                    p.* = b_th;
-                    break :blk p;
-                } else null;
-                dst.* = .{ .cond = cond, .then = then_ptr };
-            }
-            const else_ptr: ?*const BoundExpr = if (cs.else_) |el| blk: {
-                const b_el = try fromAstExpr(arena, el.*, read_meanings);
-                try branch_list.append(arena, b_el);
+        .case_ => |cs| return fromAstCase(arena, cs, read_meanings),
+        .call => |call| return fromAstCall(arena, e, call, read_meanings),
+    }
+}
+
+noinline fn fromAstCase(
+    arena: std.mem.Allocator,
+    cs: ast.Case,
+    read_meanings: []const c.Meaning,
+) anyerror!BoundExpr {
+    const whens = try arena.alloc(BoundExpr.When, cs.whens.len);
+    var branch_list: std.ArrayList(BoundExpr) = .empty;
+    for (cs.whens, whens) |w, *dst| {
+        const cond = try bindFilter(arena, w.cond, read_meanings);
+        const then_ptr: ?*const BoundExpr = if (w.then) |th| blk: {
+            const b_th = try fromAstExpr(arena, th.*, read_meanings);
+            try branch_list.append(arena, b_th);
+            const p = try arena.create(BoundExpr);
+            p.* = b_th;
+            break :blk p;
+        } else null;
+        dst.* = .{ .cond = cond, .then = then_ptr };
+    }
+    const else_ptr: ?*const BoundExpr = if (cs.else_) |el| blk: {
+        const b_el = try fromAstExpr(arena, el.*, read_meanings);
+        try branch_list.append(arena, b_el);
+        const p = try arena.create(BoundExpr);
+        p.* = b_el;
+        break :blk p;
+    } else null;
+    const common = try resolveCommonMeaning(branch_list.items, false, true);
+    return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr, .depth = cs.depth } };
+}
+
+noinline fn fromAstCall(
+    arena: std.mem.Allocator,
+    e: ast.Expr,
+    call: ast.Call,
+    read_meanings: []const c.Meaning,
+) anyerror!BoundExpr {
+    switch (call.func) {
+        .coalesce, .least, .greatest => {
+            const args = try arena.alloc(*const BoundExpr, call.args.len);
+            var vals: std.ArrayList(BoundExpr) = .empty;
+            for (call.args, args) |raw, *dst| {
+                const b_arg = try fromAstExpr(arena, raw.*, read_meanings);
+                try vals.append(arena, b_arg);
                 const p = try arena.create(BoundExpr);
-                p.* = b_el;
-                break :blk p;
-            } else null;
-            const common = try resolveCommonMeaning(branch_list.items, false, true);
-            return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr, .depth = cs.depth } };
-        },
-        .call => |call| {
-            switch (call.func) {
-                .coalesce, .least, .greatest => {
-                    const args = try arena.alloc(*const BoundExpr, call.args.len);
-                    var vals: std.ArrayList(BoundExpr) = .empty;
-                    for (call.args, args) |raw, *dst| {
-                        const b_arg = try fromAstExpr(arena, raw.*, read_meanings);
-                        try vals.append(arena, b_arg);
-                        const p = try arena.create(BoundExpr);
-                        p.* = b_arg;
-                        dst.* = p;
-                    }
-                    const common = try resolveCommonMeaning(vals.items, call.func != .coalesce, false);
-                    return switch (call.func) {
-                        .coalesce => .{ .coalesce = .{ .meaning = common, .args = args, .depth = call.depth } },
-                        .least => .{ .least_greatest = .{ .meaning = common, .is_greatest = false, .args = args, .depth = call.depth } },
-                        .greatest => .{ .least_greatest = .{ .meaning = common, .is_greatest = true, .args = args, .depth = call.depth } },
-                        else => unreachable,
-                    };
-                },
-                .concat_ws => {
-                    const sep = call.args[0].literal.str;
-                    const args = try arena.alloc(*const BoundExpr, call.args.len - 1);
-                    for (call.args[1..], args) |raw, *dst| {
-                        const p = try arena.create(BoundExpr);
-                        p.* = try fromAstExpr(arena, raw.*, read_meanings);
-                        dst.* = p;
-                    }
-                    return .{ .concat_ws = .{
-                        .meaning = try meaningFromAstExpr(e),
-                        .sep = sep,
-                        .args = args,
-                        .depth = call.depth,
-                    } };
-                },
-                .make_timestamp => {
-                    const out_m: c.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } };
-                    if (call.lenient) {
-                        return .{ .literal = .{ .meaning = out_m, .val = .null_const, .depth = call.depth } };
-                    }
-                    return .{ .literal = .{ .meaning = out_m, .val = .{ .int_const = call.args[0].literal.i64 }, .depth = call.depth } };
-                },
-                .make_date => {
-                    if (call.args.len == 1) {
-                        if (call.lenient) {
-                            return .{ .literal = .{ .meaning = .date, .val = .null_const, .depth = call.depth } };
-                        }
-                        const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                        if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .date, &.{a0}, call.depth);
-                        const bound = eval_table.bindFunc(.make_date, &.{a0.operand()}) orelse return error.TypeMismatch;
-                        return wrapCall1Arena(arena, bound, a0, call.depth);
-                    }
-                    const y = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const m = try fromAstExpr(arena, call.args[1].*, read_meanings);
-                    const d = try fromAstExpr(arena, call.args[2].*, read_meanings);
-                    if (y.meaning() == .null_only or m.meaning() == .null_only or d.meaning() == .null_only) {
-                        return makeEvalOrNull(arena, .date, &.{ y, m, d }, call.depth);
-                    }
-                    const bound = eval_table.bindFunc(.make_date, &.{ y.operand(), m.operand(), d.operand() }) orelse return error.TypeMismatch;
-                    return wrapCallNArena(arena, bound, &.{ y, m, d }, call.depth);
-                },
-                .widen_timestamp_ns => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .int96) return a0;
-                    const bound = eval_table.bindFunc(.widen_timestamp_ns, &.{a0.operand()}) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .store_timestamp_ns => return error.UnsupportedType,
-                .cast_date, .cast_timestamp => {
-                    const is_date = call.func == .cast_date;
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only) {
-                        const out_m: c.Meaning = if (is_date) .date else .{ .timestamp = .{ .unit = .micros, .utc = false } };
-                        return makeEvalOrNull(arena, out_m, &.{a0}, call.depth);
-                    }
-                    if (!is_date and a0.meaning() == .time) {
-                        const target = timeUnitOfTemporal(call.temporal orelse return error.TypeMismatch) orelse return error.TypeMismatch;
-                        const bound = eval_table.bindWidenTime(a0.operand(), target) orelse return error.TypeMismatch;
-                        return wrapCall1Arena(arena, bound, a0, call.depth);
-                    }
-                    const bound = eval_table.bindCastTemporal(a0.operand(), is_date, call.lenient) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .cast_i8, .cast_i16, .cast_i32, .cast_i64 => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const width: ast.IntType = switch (call.func) {
-                        .cast_i8 => .i8,
-                        .cast_i16 => .i16,
-                        .cast_i32 => .i32,
-                        .cast_i64 => .i64,
-                        else => unreachable,
-                    };
-                    if (a0.meaning() == .null_only) return makeEvalOrNull(arena, eval_table.meaningOfIntType(width), &.{a0}, call.depth);
-                    const bound = eval_table.bindCastInt(a0.operand(), width, call.lenient) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .cast_double => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.float64, &.{a0}, call.depth);
-                    const bound = eval_table.bindFuncWith(.cast_double, &.{a0.operand()}, .{ .cast_double = .{ .lenient = call.lenient } }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .cast_dec => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const dec = call.dec orelse return error.TypeMismatch;
-                    if (a0.meaning() == .null_only) {
-                        return makeEvalOrNull(arena, .{ .decimal = .{ .precision = dec.precision, .scale = @intCast(dec.scale) } }, &.{a0}, call.depth);
-                    }
-                    const bound = eval_table.bindFuncWith(.cast_dec, &.{a0.operand()}, .{ .cast_dec = .{ .dec = dec, .lenient = call.lenient } }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .cast_bool => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .boolean, &.{a0}, call.depth);
-                    const bound = eval_table.bindFunc(.cast_bool, &.{a0.operand()}) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .cast_text => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .text, &.{a0}, call.depth);
-                    const bound = eval_table.bindFuncWith(.cast_text, &.{a0.operand()}, .{ .cast_text = .{ .lenient = call.lenient, .bare_col = a0 == .col } }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .to_epoch_ms, .to_epoch_us, .to_epoch_ns => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const unit: calendar.EpochUnit = switch (call.func) {
-                        .to_epoch_ms => .ms,
-                        .to_epoch_us => .us,
-                        .to_epoch_ns => .ns,
-                        else => unreachable,
-                    };
-                    const bound = eval_table.bindToEpoch(a0.operand(), unit) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .date_part, .date_trunc => {
-                    const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(call.func, &.{a1.operand()}, .{ .date_part = call.part.? }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a1, call.depth);
-                },
-                .date_diff => {
-                    const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
-                    const a2 = try fromAstExpr(arena, call.args[2].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(.date_diff, &.{ a1.operand(), a2.operand() }, .{ .diff_part = call.diff.? }) orelse return error.TypeMismatch;
-                    return wrapCallNArena(arena, bound, &.{ a1, a2 }, call.depth);
-                },
-                .date_name => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(.date_name, &.{a0.operand()}, .{ .date_name_dow = call.part == .dow }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .strftime => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(.strftime, &.{a0.operand()}, .{ .strftime = call.format.?.* }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .regexp_replace => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(.regexp_replace, &.{a0.operand()}, .{ .re_replace = call.replace.? }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .regexp_extract => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(.regexp_extract, &.{a0.operand()}, .{ .re_extract = call.extract.? }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .regexp_matches => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const bound = eval_table.bindFuncWith(.regexp_matches, &.{a0.operand()}, .{ .re_match = call.match.? }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .strpos => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only or (call.args[1].* == .literal and call.args[1].literal == .null_)) {
-                        return makeEvalOrNull(arena, c.Meaning.int64, &.{a0}, call.depth);
-                    }
-                    const bound = eval_table.bindFuncWith(.strpos, &.{a0.operand()}, .{ .str_lit = call.args[1].literal.str }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .str_test => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only or (call.args[1].* == .literal and call.args[1].literal == .null_)) {
-                        return makeEvalOrNull(arena, .boolean, &.{a0}, call.depth);
-                    }
-                    const bound = eval_table.bindFuncWith(.str_test, &.{a0.operand()}, .{ .str_test = .{ .kind = call.str_test.?, .needle = call.args[1].literal.str } }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .repeat => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const tf: eval_table.TextFn = switch (call.func) {
-                        .substring => .{ .substring = .{
-                            .start = call.args[1].literal.i64,
-                            .len = if (call.args.len == 3) call.args[2].literal.i64 else null,
-                        } },
-                        .left => .{ .left = call.args[1].literal.i64 },
-                        .right => .{ .right = call.args[1].literal.i64 },
-                        .repeat => .{ .repeat = call.args[1].literal.i64 },
-                        .upper => .upper,
-                        .lower => .lower,
-                        .trim => .trim,
-                        .ltrim => .ltrim,
-                        .rtrim => .rtrim,
-                        .replace => .{ .replace = .{ .from = call.args[1].literal.str, .to = call.args[2].literal.str } },
-                        .lpad => .{ .lpad = .{ .width = call.args[1].literal.i64, .pad = call.args[2].literal.str } },
-                        .rpad => .{ .rpad = .{ .width = call.args[1].literal.i64, .pad = call.args[2].literal.str } },
-                        .split_part => .{ .split_part = .{ .sep = call.args[1].literal.str, .n = call.args[2].literal.i64 } },
-                        else => unreachable,
-                    };
-                    const bound = eval_table.bindTextFn(a0.operand(), tf) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .round => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const digits: i32 = if (call.args.len == 2) @intCast(call.args[1].literal.i64) else 0;
-                    if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.int64, &.{a0}, call.depth);
-                    const bound = eval_table.bindFuncWith(.round, &.{a0.operand()}, .{ .round_digits = digits }) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
-                .math => {
-                    const mf = call.math.?;
-                    if (call.args.len == 1) {
-                        const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                        if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.float64, &.{a0}, call.depth);
-                        const bound = eval_table.bindFuncWith(.math, &.{a0.operand()}, .{ .math_fn = mf }) orelse return error.TypeMismatch;
-                        return wrapCall1Arena(arena, bound, a0, call.depth);
-                    }
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
-                    if (a0.meaning() == .null_only or a1.meaning() == .null_only) {
-                        return makeEvalOrNull(arena, c.Meaning.float64, &.{ a0, a1 }, call.depth);
-                    }
-                    const bound = eval_table.bindFuncWith(.math, &.{ a0.operand(), a1.operand() }, .{ .math_fn = mf }) orelse return error.TypeMismatch;
-                    return wrapCallNArena(arena, bound, &.{ a0, a1 }, call.depth);
-                },
-                .epoch_ms, .epoch, .last_day, .strlen, .length, .decode, .ascii, .chr, .abs, .floor, .ceil, .sqrt, .sign, .trunc => {
-                    const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                    if (a0.meaning() == .null_only) {
-                        const out_m: c.Meaning = switch (call.func) {
-                            .decode => .text,
-                            .sign => c.Meaning.int8,
-                            .trunc => c.Meaning.int64,
-                            .floor, .ceil, .sqrt => c.Meaning.float64,
-                            else => try meaningFromAstExpr(e),
-                        };
-                        return makeEvalOrNull(arena, out_m, &.{a0}, call.depth);
-                    }
-                    const bound = eval_table.bindFunc(call.func, &.{a0.operand()}) orelse return error.TypeMismatch;
-                    return wrapCall1Arena(arena, bound, a0, call.depth);
-                },
+                p.* = b_arg;
+                dst.* = p;
             }
+            const common = try resolveCommonMeaning(vals.items, call.func != .coalesce, false);
+            return switch (call.func) {
+                .coalesce => .{ .coalesce = .{ .meaning = common, .args = args, .depth = call.depth } },
+                .least => .{ .least_greatest = .{ .meaning = common, .is_greatest = false, .args = args, .depth = call.depth } },
+                .greatest => .{ .least_greatest = .{ .meaning = common, .is_greatest = true, .args = args, .depth = call.depth } },
+                else => unreachable,
+            };
+        },
+        .concat_ws => {
+            const sep = call.args[0].literal.str;
+            const args = try arena.alloc(*const BoundExpr, call.args.len - 1);
+            for (call.args[1..], args) |raw, *dst| {
+                const p = try arena.create(BoundExpr);
+                p.* = try fromAstExpr(arena, raw.*, read_meanings);
+                dst.* = p;
+            }
+            return .{ .concat_ws = .{
+                .meaning = try meaningFromAstExpr(e),
+                .sep = sep,
+                .args = args,
+                .depth = call.depth,
+            } };
+        },
+        .make_timestamp => {
+            const out_m: c.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } };
+            if (call.lenient) {
+                return .{ .literal = .{ .meaning = out_m, .val = .null_const, .depth = call.depth } };
+            }
+            return .{ .literal = .{ .meaning = out_m, .val = .{ .int_const = call.args[0].literal.i64 }, .depth = call.depth } };
+        },
+        .make_date => {
+            if (call.args.len == 1) {
+                if (call.lenient) {
+                    return .{ .literal = .{ .meaning = .date, .val = .null_const, .depth = call.depth } };
+                }
+                const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+                if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .date, &.{a0}, call.depth);
+                const bound = eval_table.bindFunc(.make_date, &.{a0.operand()}) orelse return error.TypeMismatch;
+                return wrapCall1Arena(arena, bound, a0, call.depth);
+            }
+            const y = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const m = try fromAstExpr(arena, call.args[1].*, read_meanings);
+            const d = try fromAstExpr(arena, call.args[2].*, read_meanings);
+            if (y.meaning() == .null_only or m.meaning() == .null_only or d.meaning() == .null_only) {
+                return makeEvalOrNull(arena, .date, &.{ y, m, d }, call.depth);
+            }
+            const bound = eval_table.bindFunc(.make_date, &.{ y.operand(), m.operand(), d.operand() }) orelse return error.TypeMismatch;
+            return wrapCallNArena(arena, bound, &.{ y, m, d }, call.depth);
+        },
+        .widen_timestamp_ns => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .int96) return a0;
+            const bound = eval_table.bindFunc(.widen_timestamp_ns, &.{a0.operand()}) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .store_timestamp_ns => return error.UnsupportedType,
+        .cast_date, .cast_timestamp => {
+            const is_date = call.func == .cast_date;
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only) {
+                const out_m: c.Meaning = if (is_date) .date else .{ .timestamp = .{ .unit = .micros, .utc = false } };
+                return makeEvalOrNull(arena, out_m, &.{a0}, call.depth);
+            }
+            if (!is_date and a0.meaning() == .time) {
+                const target = timeUnitOfTemporal(call.temporal orelse return error.TypeMismatch) orelse return error.TypeMismatch;
+                const bound = eval_table.bindWidenTime(a0.operand(), target) orelse return error.TypeMismatch;
+                return wrapCall1Arena(arena, bound, a0, call.depth);
+            }
+            const bound = eval_table.bindCastTemporal(a0.operand(), is_date, call.lenient) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .cast_i8, .cast_i16, .cast_i32, .cast_i64 => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const width: ast.IntType = switch (call.func) {
+                .cast_i8 => .i8,
+                .cast_i16 => .i16,
+                .cast_i32 => .i32,
+                .cast_i64 => .i64,
+                else => unreachable,
+            };
+            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, eval_table.meaningOfIntType(width), &.{a0}, call.depth);
+            const bound = eval_table.bindCastInt(a0.operand(), width, call.lenient) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .cast_double => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.float64, &.{a0}, call.depth);
+            const bound = eval_table.bindFuncWith(.cast_double, &.{a0.operand()}, .{ .cast_double = .{ .lenient = call.lenient } }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .cast_dec => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const dec = call.dec orelse return error.TypeMismatch;
+            if (a0.meaning() == .null_only) {
+                return makeEvalOrNull(arena, .{ .decimal = .{ .precision = dec.precision, .scale = @intCast(dec.scale) } }, &.{a0}, call.depth);
+            }
+            const bound = eval_table.bindFuncWith(.cast_dec, &.{a0.operand()}, .{ .cast_dec = .{ .dec = dec, .lenient = call.lenient } }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .cast_bool => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .boolean, &.{a0}, call.depth);
+            const bound = eval_table.bindFunc(.cast_bool, &.{a0.operand()}) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .cast_text => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .text, &.{a0}, call.depth);
+            const bound = eval_table.bindFuncWith(.cast_text, &.{a0.operand()}, .{ .cast_text = .{ .lenient = call.lenient, .bare_col = a0 == .col } }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .to_epoch_ms, .to_epoch_us, .to_epoch_ns => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const unit: calendar.EpochUnit = switch (call.func) {
+                .to_epoch_ms => .ms,
+                .to_epoch_us => .us,
+                .to_epoch_ns => .ns,
+                else => unreachable,
+            };
+            const bound = eval_table.bindToEpoch(a0.operand(), unit) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .date_part, .date_trunc => {
+            const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
+            const bound = eval_table.bindFuncWith(call.func, &.{a1.operand()}, .{ .date_part = call.part.? }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a1, call.depth);
+        },
+        .date_diff => {
+            const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
+            const a2 = try fromAstExpr(arena, call.args[2].*, read_meanings);
+            const bound = eval_table.bindFuncWith(.date_diff, &.{ a1.operand(), a2.operand() }, .{ .diff_part = call.diff.? }) orelse return error.TypeMismatch;
+            return wrapCallNArena(arena, bound, &.{ a1, a2 }, call.depth);
+        },
+        .date_name => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const bound = eval_table.bindFuncWith(.date_name, &.{a0.operand()}, .{ .date_name_dow = call.part == .dow }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .strftime => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const bound = eval_table.bindFuncWith(.strftime, &.{a0.operand()}, .{ .strftime = call.format.?.* }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .regexp_replace => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const bound = eval_table.bindFuncWith(.regexp_replace, &.{a0.operand()}, .{ .re_replace = call.replace.? }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .regexp_extract => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const bound = eval_table.bindFuncWith(.regexp_extract, &.{a0.operand()}, .{ .re_extract = call.extract.? }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .regexp_matches => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const bound = eval_table.bindFuncWith(.regexp_matches, &.{a0.operand()}, .{ .re_match = call.match.? }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .strpos => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only or (call.args[1].* == .literal and call.args[1].literal == .null_)) {
+                return makeEvalOrNull(arena, c.Meaning.int64, &.{a0}, call.depth);
+            }
+            const bound = eval_table.bindFuncWith(.strpos, &.{a0.operand()}, .{ .str_lit = call.args[1].literal.str }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .str_test => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only or (call.args[1].* == .literal and call.args[1].literal == .null_)) {
+                return makeEvalOrNull(arena, .boolean, &.{a0}, call.depth);
+            }
+            const bound = eval_table.bindFuncWith(.str_test, &.{a0.operand()}, .{ .str_test = .{ .kind = call.str_test.?, .needle = call.args[1].literal.str } }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .repeat => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const tf: eval_table.TextFn = switch (call.func) {
+                .substring => .{ .substring = .{
+                    .start = call.args[1].literal.i64,
+                    .len = if (call.args.len == 3) call.args[2].literal.i64 else null,
+                } },
+                .left => .{ .left = call.args[1].literal.i64 },
+                .right => .{ .right = call.args[1].literal.i64 },
+                .repeat => .{ .repeat = call.args[1].literal.i64 },
+                .upper => .upper,
+                .lower => .lower,
+                .trim => .trim,
+                .ltrim => .ltrim,
+                .rtrim => .rtrim,
+                .replace => .{ .replace = .{ .from = call.args[1].literal.str, .to = call.args[2].literal.str } },
+                .lpad => .{ .lpad = .{ .width = call.args[1].literal.i64, .pad = call.args[2].literal.str } },
+                .rpad => .{ .rpad = .{ .width = call.args[1].literal.i64, .pad = call.args[2].literal.str } },
+                .split_part => .{ .split_part = .{ .sep = call.args[1].literal.str, .n = call.args[2].literal.i64 } },
+                else => unreachable,
+            };
+            const bound = eval_table.bindTextFn(a0.operand(), tf) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .round => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const digits: i32 = if (call.args.len == 2) @intCast(call.args[1].literal.i64) else 0;
+            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.int64, &.{a0}, call.depth);
+            const bound = eval_table.bindFuncWith(.round, &.{a0.operand()}, .{ .round_digits = digits }) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
+        },
+        .math => {
+            const mf = call.math.?;
+            if (call.args.len == 1) {
+                const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+                if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.float64, &.{a0}, call.depth);
+                const bound = eval_table.bindFuncWith(.math, &.{a0.operand()}, .{ .math_fn = mf }) orelse return error.TypeMismatch;
+                return wrapCall1Arena(arena, bound, a0, call.depth);
+            }
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
+            if (a0.meaning() == .null_only or a1.meaning() == .null_only) {
+                return makeEvalOrNull(arena, c.Meaning.float64, &.{ a0, a1 }, call.depth);
+            }
+            const bound = eval_table.bindFuncWith(.math, &.{ a0.operand(), a1.operand() }, .{ .math_fn = mf }) orelse return error.TypeMismatch;
+            return wrapCallNArena(arena, bound, &.{ a0, a1 }, call.depth);
+        },
+        .epoch_ms, .epoch, .last_day, .strlen, .length, .decode, .ascii, .chr, .abs, .floor, .ceil, .sqrt, .sign, .trunc => {
+            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
+            if (a0.meaning() == .null_only) {
+                const out_m: c.Meaning = switch (call.func) {
+                    .decode => .text,
+                    .sign => c.Meaning.int8,
+                    .trunc => c.Meaning.int64,
+                    .floor, .ceil, .sqrt => c.Meaning.float64,
+                    else => try meaningFromAstExpr(e),
+                };
+                return makeEvalOrNull(arena, out_m, &.{a0}, call.depth);
+            }
+            const bound = eval_table.bindFunc(call.func, &.{a0.operand()}) orelse return error.TypeMismatch;
+            return wrapCall1Arena(arena, bound, a0, call.depth);
         },
     }
 }
@@ -1089,217 +1102,221 @@ fn bindNode(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
             }
             return error.TypeMismatch;
         },
-        .case_ => |cs| {
-            const whens = try ctx.arena.alloc(BoundExpr.When, cs.whens.len);
-            const raw_thens = try ctx.arena.alloc(?BoundExpr, cs.whens.len);
-            var raw_else: ?BoundExpr = null;
-            for (cs.whens, whens, raw_thens) |w, *dst, *th_slot| {
-                const cond = try bindPredicateAt(ctx, w.cond, depth * bind_levels_per_group);
-                th_slot.* = if (w.then) |th| try bindNode(ctx, th.*, depth + 1) else null;
-                dst.* = .{ .cond = cond, .then = null };
-            }
-            if (cs.else_) |el| raw_else = try bindNode(ctx, el.*, depth + 1);
-
-            // Temporal promotion across non-NULL CASE branches (matching `core/expr/parser.zig:bindCase`).
-            var has_int96 = false;
-            var common_us = false;
-            var has_time_ms = false;
-            var has_time_us = false;
-            for (raw_thens) |mb| if (mb) |b| noteBranchTemporal(b.meaning(), &has_int96, &common_us, &has_time_ms, &has_time_us);
-            if (raw_else) |b| noteBranchTemporal(b.meaning(), &has_int96, &common_us, &has_time_ms, &has_time_us);
-
-            const promote_time_us = has_time_ms and has_time_us;
-            var branch_list: std.ArrayList(BoundExpr) = .empty;
-            var deepest: u32 = 0;
-
-            for (raw_thens, whens) |mb, *dst| {
-                if (mb) |orig| {
-                    var b = orig;
-                    if (b.meaning() != .null_only) {
-                        try rejectNonAggU64(b);
-                        if (b.meaning() == .interval) return error.TypeMismatch;
-                        b = try promoteBranchTemporal(ctx, b, promote_time_us, has_int96, common_us);
-                        deepest = @max(deepest, b.depth());
-                    }
-                    try branch_list.append(ctx.arena, b);
-                    const p = try ctx.arena.create(BoundExpr);
-                    p.* = b;
-                    dst.then = p;
-                }
-            }
-            const else_ptr: ?*const BoundExpr = if (raw_else) |orig| blk: {
-                var b = orig;
-                if (b.meaning() != .null_only) {
-                    try rejectNonAggU64(b);
-                    if (b.meaning() == .interval) return error.TypeMismatch;
-                    b = try promoteBranchTemporal(ctx, b, promote_time_us, has_int96, common_us);
-                    deepest = @max(deepest, b.depth());
-                }
-                try branch_list.append(ctx.arena, b);
-                const p = try ctx.arena.create(BoundExpr);
-                p.* = b;
-                break :blk p;
-            } else null;
-
-            const common = try resolveCommonMeaning(branch_list.items, false, true);
-            const h = try ctx.checkHeight(deepest);
-            return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr, .depth = h } };
-        },
-        .call => |call| {
-            if (std.ascii.eqlIgnoreCase(call.name, "coalesce")) {
-                return bindCoalesceOrExtreme(ctx, call.args, .coalesce, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "least")) {
-                return bindCoalesceOrExtreme(ctx, call.args, .least, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "greatest")) {
-                return bindCoalesceOrExtreme(ctx, call.args, .greatest, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "abs")) {
-                return bindNumericUnary(ctx, .abs, call.args, .none, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "floor")) {
-                return bindNumericUnary(ctx, .floor, call.args, .none, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "ceil") or std.ascii.eqlIgnoreCase(call.name, "ceiling")) {
-                return bindNumericUnary(ctx, .ceil, call.args, .none, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "trunc")) {
-                return bindTrunc(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "round")) {
-                return bindRound(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "sqrt")) {
-                return bindNumericUnary(ctx, .sqrt, call.args, .none, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "sign")) {
-                return bindNumericUnary(ctx, .sign, call.args, .none, depth);
-            }
-            if (ast.MathFn.parse(call.name)) |mf| {
-                if (mf.arity() == 1) {
-                    return bindNumericUnary(ctx, .math, call.args, .{ .math_fn = mf }, depth);
-                }
-                return bindAtan2(ctx, call.args, depth);
-            }
-            if (parseCastTarget(call.name)) |ct| {
-                return bindCastCall(ctx, ct.kind, ct.lenient, call.args, depth);
-            }
-            if (std.mem.eql(u8, call.name, "interval$")) {
-                return bindIntervalLiteral(call.args);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "make_date")) {
-                return bindMakeDate(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "epoch_ms")) {
-                return bindEpochMs(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "epoch")) {
-                return bindEpoch(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "epoch_us")) {
-                return bindToEpochCall(ctx, .us, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "epoch_ns")) {
-                return bindToEpochCall(ctx, .ns, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "date_part") or std.ascii.eqlIgnoreCase(call.name, "datepart")) {
-                return bindDatePartOrTrunc(ctx, .date_part, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "date_trunc")) {
-                return bindDatePartOrTrunc(ctx, .date_trunc, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "date_diff") or std.ascii.eqlIgnoreCase(call.name, "datediff")) {
-                return bindDateDiff(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "dayname")) {
-                return bindDateName(ctx, true, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "monthname")) {
-                return bindDateName(ctx, false, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "last_day")) {
-                return bindLastDay(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "strftime")) {
-                return bindStrftime(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "strlen")) {
-                return bindSimpleUnary(ctx, .strlen, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "length")) {
-                return bindSimpleUnary(ctx, .length, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "ascii")) {
-                return bindSimpleUnary(ctx, .ascii, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "chr")) {
-                return bindSimpleUnary(ctx, .chr, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "decode")) {
-                return bindDecode(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "strpos") or std.ascii.eqlIgnoreCase(call.name, "instr")) {
-                return bindStrpos(ctx, call.args, depth);
-            }
-            if (ast.StrTest.parse(call.name)) |st| {
-                return bindStrTest(ctx, st, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "concat_ws")) {
-                return bindConcatWs(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "substring") or std.ascii.eqlIgnoreCase(call.name, "substr")) {
-                return bindSubstring(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "left")) {
-                return bindTextInt1(ctx, .left, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "right")) {
-                return bindTextInt1(ctx, .right, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "repeat")) {
-                return bindTextInt1(ctx, .repeat, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "upper") or std.ascii.eqlIgnoreCase(call.name, "ucase")) {
-                return bindTextUnary(ctx, .upper, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "lower") or std.ascii.eqlIgnoreCase(call.name, "lcase")) {
-                return bindTextUnary(ctx, .lower, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "trim")) {
-                return bindTextUnary(ctx, .trim, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "ltrim")) {
-                return bindTextUnary(ctx, .ltrim, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "rtrim")) {
-                return bindTextUnary(ctx, .rtrim, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "replace")) {
-                return bindReplace(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "lpad")) {
-                return bindPad(ctx, true, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "rpad")) {
-                return bindPad(ctx, false, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "split_part")) {
-                return bindSplitPart(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "regexp_replace")) {
-                return bindRegexpReplace(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "regexp_extract")) {
-                return bindRegexpExtract(ctx, call.args, depth);
-            }
-            if (std.ascii.eqlIgnoreCase(call.name, "regexp_matches")) {
-                return bindRegexpMatches(ctx, call.args, depth);
-            }
-            return error.UnknownFunction;
-        },
+        .case_ => |cs| return bindCase(ctx, cs, depth),
+        .call => |call| return bindCall(ctx, call, depth),
         .cast_text => |inner| return bindCastTextNode(ctx, inner, false, depth),
     }
+}
+
+noinline fn bindCase(ctx: BindCtx, cs: @FieldType(syntax.Expr, "case_"), depth: u32) anyerror!BoundExpr {
+    const whens = try ctx.arena.alloc(BoundExpr.When, cs.whens.len);
+    const raw_thens = try ctx.arena.alloc(?BoundExpr, cs.whens.len);
+    var raw_else: ?BoundExpr = null;
+    for (cs.whens, whens, raw_thens) |w, *dst, *th_slot| {
+        const cond = try bindPredicateAt(ctx, w.cond, depth * bind_levels_per_group);
+        th_slot.* = if (w.then) |th| try bindNode(ctx, th.*, depth + 1) else null;
+        dst.* = .{ .cond = cond, .then = null };
+    }
+    if (cs.else_) |el| raw_else = try bindNode(ctx, el.*, depth + 1);
+
+    // Temporal promotion across non-NULL CASE branches (matching `core/expr/parser.zig:bindCase`).
+    var has_int96 = false;
+    var common_us = false;
+    var has_time_ms = false;
+    var has_time_us = false;
+    for (raw_thens) |mb| if (mb) |b| noteBranchTemporal(b.meaning(), &has_int96, &common_us, &has_time_ms, &has_time_us);
+    if (raw_else) |b| noteBranchTemporal(b.meaning(), &has_int96, &common_us, &has_time_ms, &has_time_us);
+
+    const promote_time_us = has_time_ms and has_time_us;
+    var branch_list: std.ArrayList(BoundExpr) = .empty;
+    var deepest: u32 = 0;
+
+    for (raw_thens, whens) |mb, *dst| {
+        if (mb) |orig| {
+            var b = orig;
+            if (b.meaning() != .null_only) {
+                try rejectNonAggU64(b);
+                if (b.meaning() == .interval) return error.TypeMismatch;
+                b = try promoteBranchTemporal(ctx, b, promote_time_us, has_int96, common_us);
+                deepest = @max(deepest, b.depth());
+            }
+            try branch_list.append(ctx.arena, b);
+            const p = try ctx.arena.create(BoundExpr);
+            p.* = b;
+            dst.then = p;
+        }
+    }
+    const else_ptr: ?*const BoundExpr = if (raw_else) |orig| blk: {
+        var b = orig;
+        if (b.meaning() != .null_only) {
+            try rejectNonAggU64(b);
+            if (b.meaning() == .interval) return error.TypeMismatch;
+            b = try promoteBranchTemporal(ctx, b, promote_time_us, has_int96, common_us);
+            deepest = @max(deepest, b.depth());
+        }
+        try branch_list.append(ctx.arena, b);
+        const p = try ctx.arena.create(BoundExpr);
+        p.* = b;
+        break :blk p;
+    } else null;
+
+    const common = try resolveCommonMeaning(branch_list.items, false, true);
+    const h = try ctx.checkHeight(deepest);
+    return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr, .depth = h } };
+}
+
+noinline fn bindCall(ctx: BindCtx, call: @FieldType(syntax.Expr, "call"), depth: u32) anyerror!BoundExpr {
+    if (std.ascii.eqlIgnoreCase(call.name, "coalesce")) {
+        return bindCoalesceOrExtreme(ctx, call.args, .coalesce, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "least")) {
+        return bindCoalesceOrExtreme(ctx, call.args, .least, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "greatest")) {
+        return bindCoalesceOrExtreme(ctx, call.args, .greatest, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "abs")) {
+        return bindNumericUnary(ctx, .abs, call.args, .none, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "floor")) {
+        return bindNumericUnary(ctx, .floor, call.args, .none, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "ceil") or std.ascii.eqlIgnoreCase(call.name, "ceiling")) {
+        return bindNumericUnary(ctx, .ceil, call.args, .none, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "trunc")) {
+        return bindTrunc(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "round")) {
+        return bindRound(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "sqrt")) {
+        return bindNumericUnary(ctx, .sqrt, call.args, .none, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "sign")) {
+        return bindNumericUnary(ctx, .sign, call.args, .none, depth);
+    }
+    if (ast.MathFn.parse(call.name)) |mf| {
+        if (mf.arity() == 1) {
+            return bindNumericUnary(ctx, .math, call.args, .{ .math_fn = mf }, depth);
+        }
+        return bindAtan2(ctx, call.args, depth);
+    }
+    if (parseCastTarget(call.name)) |ct| {
+        return bindCastCall(ctx, ct.kind, ct.lenient, call.args, depth);
+    }
+    if (std.mem.eql(u8, call.name, "interval$")) {
+        return bindIntervalLiteral(call.args);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "make_date")) {
+        return bindMakeDate(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "epoch_ms")) {
+        return bindEpochMs(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "epoch")) {
+        return bindEpoch(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "epoch_us")) {
+        return bindToEpochCall(ctx, .us, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "epoch_ns")) {
+        return bindToEpochCall(ctx, .ns, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "date_part") or std.ascii.eqlIgnoreCase(call.name, "datepart")) {
+        return bindDatePartOrTrunc(ctx, .date_part, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "date_trunc")) {
+        return bindDatePartOrTrunc(ctx, .date_trunc, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "date_diff") or std.ascii.eqlIgnoreCase(call.name, "datediff")) {
+        return bindDateDiff(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "dayname")) {
+        return bindDateName(ctx, true, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "monthname")) {
+        return bindDateName(ctx, false, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "last_day")) {
+        return bindLastDay(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "strftime")) {
+        return bindStrftime(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "strlen")) {
+        return bindSimpleUnary(ctx, .strlen, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "length")) {
+        return bindSimpleUnary(ctx, .length, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "ascii")) {
+        return bindSimpleUnary(ctx, .ascii, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "chr")) {
+        return bindSimpleUnary(ctx, .chr, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "decode")) {
+        return bindDecode(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "strpos") or std.ascii.eqlIgnoreCase(call.name, "instr")) {
+        return bindStrpos(ctx, call.args, depth);
+    }
+    if (ast.StrTest.parse(call.name)) |st| {
+        return bindStrTest(ctx, st, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "concat_ws")) {
+        return bindConcatWs(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "substring") or std.ascii.eqlIgnoreCase(call.name, "substr")) {
+        return bindSubstring(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "left")) {
+        return bindTextInt1(ctx, .left, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "right")) {
+        return bindTextInt1(ctx, .right, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "repeat")) {
+        return bindTextInt1(ctx, .repeat, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "upper") or std.ascii.eqlIgnoreCase(call.name, "ucase")) {
+        return bindTextUnary(ctx, .upper, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "lower") or std.ascii.eqlIgnoreCase(call.name, "lcase")) {
+        return bindTextUnary(ctx, .lower, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "trim")) {
+        return bindTextUnary(ctx, .trim, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "ltrim")) {
+        return bindTextUnary(ctx, .ltrim, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "rtrim")) {
+        return bindTextUnary(ctx, .rtrim, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "replace")) {
+        return bindReplace(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "lpad")) {
+        return bindPad(ctx, true, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "rpad")) {
+        return bindPad(ctx, false, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "split_part")) {
+        return bindSplitPart(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "regexp_replace")) {
+        return bindRegexpReplace(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "regexp_extract")) {
+        return bindRegexpExtract(ctx, call.args, depth);
+    }
+    if (std.ascii.eqlIgnoreCase(call.name, "regexp_matches")) {
+        return bindRegexpMatches(ctx, call.args, depth);
+    }
+    return error.UnknownFunction;
 }
 
 fn noteBranchTemporal(m: c.Meaning, has_int96: *bool, common_us: *bool, has_time_ms: *bool, has_time_us: *bool) void {

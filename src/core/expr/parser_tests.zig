@@ -832,9 +832,9 @@ test "parse: a TIME stays a TIME through CASE, coalesce, least and greatest, in 
     }
     // DuckDB's TIME_NS meets neither of the others, and no TIME is a number or a moment.
     for ([_][]const u8{
-        "coalesce(us, ns)", "least(ms, ns)",  "CASE WHEN n > 0 THEN ns ELSE us END", "coalesce(us, n)", "least(n, us)",
-        "coalesce(us, d)",  "least(d, us)",   "CASE WHEN n > 0 THEN us ELSE d END",  "us - ms",         "us + 1",
-        "-us",              "abs(us)",        "us % 2",                              "hour(us)",        "epoch(us)",
+        "coalesce(us, ns)", "least(ms, ns)",    "CASE WHEN n > 0 THEN ns ELSE us END", "coalesce(us, n)", "least(n, us)",
+        "coalesce(us, d)",  "least(d, us)",     "CASE WHEN n > 0 THEN us ELSE d END",  "us - ms",         "us + 1",
+        "-us",              "abs(us)",          "us % 2",                              "hour(us)",        "epoch(us)",
         "epoch_ms(us)",     "CAST(us AS DATE)",
     }) |src|
         if (parseExprOnly(a, src, &file, null)) |_| return error.TestUnexpectedResult else |_| {};
@@ -1164,7 +1164,7 @@ test "parse and bind: a flat condition in a CASE at the depth limit takes the fr
     // The CASE is two levels (itself and its values), so the 30th wrapper is the last it fits under; a 31st is refused
     // on both routes by the height of the tree. The structured route binds the condition a level lower, which a flat
     // AND, OR or NOT must survive.
-    for ([_]usize{ 29, 30, 31 }) |wrappers| {
+    for ([_]usize{ MAX_EXPR_DEPTH - 3, MAX_EXPR_DEPTH - 2, MAX_EXPR_DEPTH - 1 }) |wrappers| {
         for ([_][]const u8{
             "CASE WHEN a > 1 AND a > 2 THEN 1 ELSE 0 END",
             "CASE WHEN a > 1 OR a > 2 THEN 1 ELSE 0 END",
@@ -1178,7 +1178,7 @@ test "parse and bind: a flat condition in a CASE at the depth limit takes the fr
             const items = try parseSelectSyntax(a, text.items);
             const structured: ?anyerror = if (bindSyntax(a, items[0].expr, &file, null)) |_| null else |err| err;
             try testing.expectEqual(fragment, structured);
-            try testing.expectEqual(@as(?anyerror, if (wrappers == 31) error.ExpressionTooDeep else null), structured);
+            try testing.expectEqual(@as(?anyerror, if (wrappers == MAX_EXPR_DEPTH - 1) error.ExpressionTooDeep else null), structured);
         }
     }
 }

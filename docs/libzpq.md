@@ -172,8 +172,8 @@ Every output pointer given is cleared before anything else. On a non-OK status `
   (`WHERE id < 1 + 1 + ...`: 992 operators at the default, 991 in `ON`), which zpq folds to a literal. Nothing that
   nests moves with it (parser/CTE/subquery nesting remains capped at 1000, `QueryTooDeep`), and every other computed
   expression (in `SELECT`, `GROUP BY`, `ORDER BY`, `QUALIFY`, or non-constant expressions), `HAVING`, and
-  post-aggregate arithmetic remain capped at 32 levels (`ExpressionTooDeep`, `FilterTooDeep`, `PostAggregateTooDeep`);
-  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 96 bound nodes). A
+  post-aggregate arithmetic remain capped at 33 levels (`ExpressionTooDeep`, `FilterTooDeep`, `PostAggregateTooDeep`);
+  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 99 bound nodes). A
   long chain's tree is drawn from the request's memory budget as it is parsed. See [capabilities.md](capabilities.md),
   "Expression depth".
 - `"preconnect"`: `true` opens connections to the S3 endpoint now, as the Lambda does during init, so the first

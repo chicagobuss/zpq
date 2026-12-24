@@ -16,18 +16,18 @@ pub const Limits = struct {
     /// crossing continues the count where it was and never restarts it: a condition starts at the level of the CASE that
     /// holds it, and the expressions a comparison holds start one level below the group the comparison is in. Lowering
     /// counts the same way, and what it admits binding must too. The expression core lifts the cap (EC5).
-    expression_depth: u32 = 32,
+    expression_depth: u32 = 33,
 
     /// How deep grouping parentheses nest in a filter. Class: recursion; evaluation also keeps one selection copy per OR
     /// level. Shares the budget of `expression_depth`.
-    filter_group_depth: u32 = 32,
+    filter_group_depth: u32 = 33,
 
     /// How deep arithmetic over aggregates nests (`sum(x) + 1 + ...`). Class: recursion in the result stage's
     /// evaluator, which walks the expression once per result row.
-    post_aggregate_depth: u32 = 32,
+    post_aggregate_depth: u32 = 33,
 
     /// How deep a HAVING clause nests. Class: recursion.
-    having_depth: u32 = 32,
+    having_depth: u32 = 33,
 
     /// How deep an expression is printed for its default column name; a deeper one must be given an alias. Class:
     /// recursion.

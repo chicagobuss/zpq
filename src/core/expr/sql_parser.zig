@@ -2869,10 +2869,11 @@ test "sql_parser: comparison plans keep literal leaves and bind expression opera
 test "sql_parser: a CASE condition continues the depth of the expression it sits in" {
     const a = std.testing.allocator;
     const case_depth = 10;
+    const max_pairs = limits.default.filter_group_depth - case_depth - 1;
     // The condition is one level below its CASE, and each `AND (.. OR (..))` pair in it one more (a NOT chain does
-    // not count: NOTs are pushed to the leaves first). With the CASE ten levels down, 21 pairs fill the 32 an
-    // expression and its predicates share, and a 22nd is refused as nesting.
-    for ([_]struct { pairs: usize, ok: bool }{ .{ .pairs = 21, .ok = true }, .{ .pairs = 22, .ok = false } }) |t| {
+    // not count: NOTs are pushed to the leaves first). With the CASE ten levels down, `max_pairs` fill the budget an
+    // expression and its predicates share, and one more is refused as nesting.
+    for ([_]struct { pairs: usize, ok: bool }{ .{ .pairs = max_pairs, .ok = true }, .{ .pairs = max_pairs + 1, .ok = false } }) |t| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(a);
         try text.appendSlice(a, "SELECT ");

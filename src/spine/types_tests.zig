@@ -4240,12 +4240,14 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         }
     }.run;
 
-    // 1. Left-linear addition chain: 31 adds (height 32) answers; 32 adds (height 33) refuses.
+    const max_depth = @import("../core/limits.zig").default.expression_depth;
+
+    // 1. Left-linear addition chain: max_depth - 1 adds (height max_depth) answers; max_depth adds refuses.
     //    Check projection, WHERE filter, and GROUP BY key.
     {
         var ok_buf: std.ArrayList(u8) = .empty;
         try ok_buf.appendSlice(aa, "a");
-        for (0..31) |_| try ok_buf.appendSlice(aa, " + 1");
+        for (0..max_depth - 1) |_| try ok_buf.appendSlice(aa, " + 1");
         try checkBorder(aa, parse, sr, ok_buf.items, null);
 
         var bad_buf: std.ArrayList(u8) = .empty;
@@ -4253,7 +4255,7 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         try bad_buf.appendSlice(aa, " + 1");
         try checkBorder(aa, parse, sr, bad_buf.items, error.ExpressionTooDeep);
 
-        // Filter & GROUP BY key at the same 31/32 boundary.
+        // Filter & GROUP BY key at the same boundary.
         for ([_][]const u8{
             try std.fmt.allocPrint(aa, "SELECT a FROM t WHERE ({s}) > 0", .{ok_buf.items}),
             try std.fmt.allocPrint(aa, "SELECT ({s}) AS k, COUNT(*) FROM t GROUP BY ({s})", .{ ok_buf.items, ok_buf.items }),
@@ -4271,11 +4273,11 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
     }
 
     // 2. Nested CASE with AND / OR conditions:
-    //    - bare leaf `a` (height 1): 31 CASEs (height 32) answers; 32 CASEs (height 33) refuses.
-    //    - binary leaf `a + 1` (height 2): 30 CASEs (height 32) answers; 31 CASEs (height 33) refuses.
+    //    - bare leaf `a` (height 1): max_depth - 1 CASEs answers; max_depth CASEs refuses.
+    //    - binary leaf `a + 1` (height 2): max_depth - 2 CASEs answers; max_depth - 1 CASEs refuses.
     for ([_][]const u8{ "AND", "OR" }) |op_word| {
         var expr: []const u8 = "a";
-        for (0..31) |_| {
+        for (0..max_depth - 1) |_| {
             expr = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr });
         }
         try checkBorder(aa, parse, sr, expr, null);
@@ -4283,7 +4285,7 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         try checkBorder(aa, parse, sr, too_deep, error.ExpressionTooDeep);
 
         var expr2: []const u8 = "a + 1";
-        for (0..30) |_| {
+        for (0..max_depth - 2) |_| {
             expr2 = try std.fmt.allocPrint(aa, "CASE WHEN a > 0 {s} a < 100 THEN {s} ELSE 0 END", .{ op_word, expr2 });
         }
         try checkBorder(aa, parse, sr, expr2, null);
@@ -4292,18 +4294,18 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
     }
 
     // 3. NULLIF lowering (`CASE WHEN x = v THEN NULL ELSE x END`):
-    //    - 30 adds inside NULLIF (height 32) answers; 31 adds inside NULLIF (height 33) refuses.
-    //    - Nested NULLIF through WHEN condition (`filter_parser.bindSyntaxInWith`): 32 levels answer; 33 refuse.
+    //    - max_depth - 2 adds inside NULLIF answers; max_depth - 1 refuses.
+    //    - Nested NULLIF through WHEN condition (`filter_parser.bindSyntaxInWith`): max_depth levels answer; max_depth + 1 refuse.
     {
         var inner_ok: std.ArrayList(u8) = .empty;
         try inner_ok.appendSlice(aa, "a");
-        for (0..30) |_| try inner_ok.appendSlice(aa, " + 1");
+        for (0..max_depth - 2) |_| try inner_ok.appendSlice(aa, " + 1");
         try checkBorder(aa, parse, sr, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), null);
         try inner_ok.appendSlice(aa, " + 1");
         try checkBorder(aa, parse, sr, try std.fmt.allocPrint(aa, "NULLIF({s}, 0)", .{inner_ok.items}), error.ExpressionTooDeep);
 
         var expr: []const u8 = "a";
-        for (0..32) |k| {
+        for (0..max_depth) |k| {
             expr = try std.fmt.allocPrint(aa, "NULLIF({d}, {s})", .{ k + 1, expr });
         }
         try checkBorder(aa, parse, sr, expr, null);
@@ -4311,30 +4313,30 @@ test "spine types: expression depth limit matches legacy at 32 ok / 33 refused a
         try checkBorder(aa, parse, sr, too_deep, error.ExpressionTooDeep);
     }
 
-    // 4. `.legacy` leaf (`strlen(s)`, height 2) inside native arithmetic (`+ 1`) and native `COALESCE`:
-    //    30 wrapping levels (height 32) answer; 31 wrapping levels (height 33) refuse.
+    // 4. `strlen(s)` (height 2) inside arithmetic (`+ 1`) and `COALESCE`:
+    //    max_depth - 2 wrapping levels answer; max_depth - 1 refuse.
     {
         var add_ok: std.ArrayList(u8) = .empty;
         try add_ok.appendSlice(aa, "strlen(s)");
-        for (0..30) |_| try add_ok.appendSlice(aa, " + 1");
+        for (0..max_depth - 2) |_| try add_ok.appendSlice(aa, " + 1");
         try checkBorder(aa, parse, sr, add_ok.items, null);
         try add_ok.appendSlice(aa, " + 1");
         try checkBorder(aa, parse, sr, add_ok.items, error.ExpressionTooDeep);
 
         var coal: []const u8 = "strlen(s)";
-        for (0..30) |_| coal = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
+        for (0..max_depth - 2) |_| coal = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
         try checkBorder(aa, parse, sr, coal, null);
         const coal_deep = try std.fmt.allocPrint(aa, "COALESCE(a, {s})", .{coal});
         try checkBorder(aa, parse, sr, coal_deep, error.ExpressionTooDeep);
     }
 
-    // 5. Native expression (`a + 1 + ...`) inside `.legacy` outer call (`upper(CAST(... AS VARCHAR))`):
-    //    29 adds inside CAST+upper (height 32) answers; 30 adds (height 33) refuses.
-    //    Also pin native `CAST(a + 1 + ... AS VARCHAR)` directly (30 ok / 31 refused).
+    // 5. Expression (`a + 1 + ...`) inside outer call (`upper(CAST(... AS VARCHAR))`):
+    //    max_depth - 3 adds inside CAST+upper answers; max_depth - 2 refuses.
+    //    Also pin `CAST(a + 1 + ... AS VARCHAR)` directly (max_depth - 2 ok / max_depth - 1 refused).
     {
         var inner: std.ArrayList(u8) = .empty;
         try inner.appendSlice(aa, "a");
-        for (0..29) |_| try inner.appendSlice(aa, " + 1");
+        for (0..max_depth - 3) |_| try inner.appendSlice(aa, " + 1");
         const ok_leg = try std.fmt.allocPrint(aa, "upper(CAST({s} AS VARCHAR))", .{inner.items});
         try checkBorder(aa, parse, sr, ok_leg, null);
         try inner.appendSlice(aa, " + 1");
@@ -8117,4 +8119,90 @@ test "spine types: EXISTS and NOT EXISTS with GROUP BY and HAVING" {
         defer a.free(sql);
         try t.expectError(rc.err, runJsonl(a, sql, 1));
     }
+}
+
+test "spine types: deepest allowed expressions (33 levels) run on a 1 MiB stack and 34 refuses ExpressionTooDeep" {
+    const t = std.testing;
+    const a = t.allocator;
+    const max_depth = @import("../core/limits.zig").default.expression_depth;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fields = [_]C.Field{
+        .{ .name = "a", .meaning = C.Meaning.int64, .nullable = false },
+    };
+    const vals = [_]i64{ 1, 2 };
+    try writeParquetFile(a, tmp.dir, "ec.parquet", &fields, .{
+        .len = 2,
+        .columns = &.{.{ .data = .{ .int = &vals } }},
+    });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "ec.parquet", a);
+    defer a.free(path);
+
+    const Runner = struct {
+        path: []const u8,
+        err: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.runInner() catch |e| {
+                self.err = e;
+            };
+        }
+
+        fn sumTerms(alloc: std.mem.Allocator, term: []const u8, count: usize) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (0..count) |i| {
+                if (i != 0) try out.appendSlice(alloc, " + ");
+                try out.appendSlice(alloc, term);
+            }
+            return out.toOwnedSlice(alloc);
+        }
+
+        fn runInner(self: *@This()) !void {
+            const alloc = std.testing.allocator;
+            // 1. Post-agg sum(a) added 33 times (ec0:depth-postagg:33) at the full limit.
+            {
+                const expr = try sumTerms(alloc, "sum(a)", max_depth);
+                defer alloc.free(expr);
+                const sql = try std.fmt.allocPrint(alloc, "SELECT {s} AS v FROM '{s}'", .{ expr, self.path });
+                defer alloc.free(sql);
+                const got = try runJsonl(alloc, sql, 1);
+                defer alloc.free(got);
+                const want = try std.fmt.allocPrint(alloc, "{{\"v\":{d}}}\n", .{3 * max_depth});
+                defer alloc.free(want);
+                try std.testing.expectEqualStrings(want, got);
+            }
+            // 2. Projection and WHERE filter at full limit (33 terms).
+            {
+                const expr = try sumTerms(alloc, "a", max_depth);
+                defer alloc.free(expr);
+                const sql = try std.fmt.allocPrint(alloc, "SELECT {s} AS v FROM '{s}' WHERE {s} > 0 ORDER BY v", .{ expr, self.path, expr });
+                defer alloc.free(sql);
+                const got = try runJsonl(alloc, sql, 1);
+                defer alloc.free(got);
+                const want = try std.fmt.allocPrint(alloc, "{{\"v\":{d}}}\n{{\"v\":{d}}}\n", .{ max_depth, 2 * max_depth });
+                defer alloc.free(want);
+                try std.testing.expectEqualStrings(want, got);
+            }
+            // 3. One past the limit (34 terms) refuses with ExpressionTooDeep in both post-agg and filter.
+            {
+                const post = try sumTerms(alloc, "sum(a)", max_depth + 1);
+                defer alloc.free(post);
+                const sql_post = try std.fmt.allocPrint(alloc, "SELECT {s} AS v FROM '{s}'", .{ post, self.path });
+                defer alloc.free(sql_post);
+                try std.testing.expectError(error.ExpressionTooDeep, runJsonl(alloc, sql_post, 1));
+
+                const filt = try sumTerms(alloc, "a", max_depth + 1);
+                defer alloc.free(filt);
+                const sql_filt = try std.fmt.allocPrint(alloc, "SELECT count(*) AS n FROM '{s}' WHERE {s} > 0", .{ self.path, filt });
+                defer alloc.free(sql_filt);
+                try std.testing.expectError(error.ExpressionTooDeep, runJsonl(alloc, sql_filt, 1));
+            }
+        }
+    };
+
+    var r: Runner = .{ .path = path };
+    const th = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, Runner.run, .{&r});
+    th.join();
+    if (r.err) |e| return e;
 }

@@ -56,7 +56,8 @@ test "tree evaluation stack and allocation baseline at supported depths" {
         allocations: [4]usize = @splat(0),
 
         fn eval(self: *@This()) void {
-            var nodes: [32]ast.Expr = undefined;
+            const max_depth = @import("../limits.zig").default.expression_depth;
+            var nodes: [max_depth]ast.Expr = undefined;
             nodes[0] = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64 } };
             for (1..self.depth) |i| nodes[i] = .{ .binop = .{
                 .op = .add,
@@ -81,9 +82,10 @@ test "tree evaluation stack and allocation baseline at supported depths" {
         }
 
         fn run(self: *@This()) void {
+            const max_depth = @import("../limits.zig").default.expression_depth;
             for ([_]bool{ false, true }, 0..) |key, k| {
                 self.key = key;
-                for ([_]usize{ 8, 32 }, 0..) |depth, i| {
+                for ([_]usize{ 8, max_depth }, 0..) |depth, i| {
                     self.depth = depth;
                     self.marks[2 * k + i] = @import("../stack_guard.zig").highWater(eval, .{self});
                     self.allocations[2 * k + i] = self.bytes;

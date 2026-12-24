@@ -3130,28 +3130,56 @@ pub const BoundRule = struct {
     }
 };
 
-fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand, extra: CallExtra) ?BoundRule {
+const BindEntry = struct {
+    op: OpId,
+    arity: u8,
+    in_lanes: [3]c.Lane,
+    bind: *const fn ([3]Operand, CallExtra) ?BoundRule,
+};
+
+fn makeRuleBinder(comptime Rule: type, comptime idx: usize) *const fn ([3]Operand, CallExtra) ?BoundRule {
+    return &struct {
+        fn f(operands: [3]Operand, extra: CallExtra) ?BoundRule {
+            const res = Rule.bindArgs(operands, extra) orelse return null;
+            std.debug.assert(res.meaning.lane() == Rule.out_lane);
+            return .{
+                .rule_idx = @intCast(idx),
+                .meaning = res.meaning,
+                .ctx_bytes = BoundRule.putCtx(Rule.Ctx, res.ctx),
+            };
+        }
+    }.f;
+}
+
+const bind_entries: [rules.len]BindEntry = blk: {
     @setEvalBranchQuota(20_000);
+    var out: [rules.len]BindEntry = undefined;
+    for (rules, 0..) |Rule, idx| {
+        var lanes: [3]c.Lane = .{ .int, .int, .int };
+        for (0..Rule.arity) |i| lanes[i] = Rule.in_lanes[i];
+        out[idx] = .{
+            .op = Rule.op,
+            .arity = Rule.arity,
+            .in_lanes = lanes,
+            .bind = makeRuleBinder(Rule, idx),
+        };
+    }
+    break :blk out;
+};
+
+fn bindRuleArity(op: OpId, comptime arity: usize, operands: [3]Operand, extra: CallExtra) ?BoundRule {
     var matched: ?BoundRule = null;
-    inline for (rules, 0..) |Rule, idx| {
-        if (comptime Rule.arity == arity) {
-            if (OpId.eql(op, Rule.op)) {
-                var lanes_match = true;
-                inline for (0..arity) |i| {
-                    if (operands[i].meaning.lane() != Rule.in_lanes[i]) lanes_match = false;
-                }
-                if (lanes_match) {
-                    if (Rule.bindArgs(operands, extra)) |res| {
-                        std.debug.assert(res.meaning.lane() == Rule.out_lane);
-                        std.debug.assert(matched == null);
-                        matched = .{
-                            .rule_idx = @intCast(idx),
-                            .meaning = res.meaning,
-                            .ctx_bytes = BoundRule.putCtx(Rule.Ctx, res.ctx),
-                        };
-                        if (builtin.mode != .debug) return matched;
-                    }
-                }
+    for (&bind_entries) |e| {
+        if (e.arity != arity or !OpId.eql(op, e.op)) continue;
+        var lanes_match = true;
+        inline for (0..arity) |i| {
+            if (operands[i].meaning.lane() != e.in_lanes[i]) lanes_match = false;
+        }
+        if (lanes_match) {
+            if (e.bind(operands, extra)) |res| {
+                std.debug.assert(matched == null);
+                matched = res;
+                if (builtin.mode != .debug) return matched;
             }
         }
     }

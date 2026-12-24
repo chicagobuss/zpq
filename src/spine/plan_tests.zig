@@ -1882,18 +1882,21 @@ test "plan: a store is asked for as much at once as the memory allows, and the w
 }
 
 test "plan: a read is told how many rows may be enough only if a LIMIT without an order takes its own" {
+    const W = c.ReadPlan.Wanted;
     // For each read, in the order of the steps.
-    for ([_]struct { []const u8, []const ?usize }{
+    for ([_]struct { []const u8, []const ?W }{
         .{ "SELECT a FROM t", &.{null} },
-        .{ "SELECT a FROM t LIMIT 4", &.{4} },
-        .{ "SELECT a + 1 AS n FROM far LIMIT 4 OFFSET 3", &.{7} },
+        .{ "SELECT a FROM t LIMIT 4", &.{.{ .rows = 4 }} },
+        .{ "SELECT a + 1 AS n FROM far LIMIT 4 OFFSET 3", &.{.{ .rows = 7 }} },
         .{ "SELECT a FROM t OFFSET 3", &.{null} },
-        .{ "SELECT a FROM t UNION ALL SELECT a FROM far LIMIT 4", &.{ 4, 4 } },
-        // Not every row counts. What is here is read by all workers at once then.
-        .{ "SELECT a FROM t WHERE a > 1 LIMIT 4", &.{null} },
-        .{ "SELECT a FROM far WHERE a > 1 LIMIT 4", &.{4} },
+        .{ "SELECT a FROM t UNION ALL SELECT a FROM far LIMIT 4", &.{ .{ .rows = 4 }, .{ .rows = 4 } } },
+        // Not every row counts: local filtered/joined reads probe the first surviving segment's first tile;
+        // remote reads stay segment-bounded.
+        .{ "SELECT a FROM t WHERE a > 1 LIMIT 4", &.{.{ .rows = 4, .first_tile = true }} },
+        .{ "SELECT a FROM far WHERE a > 1 LIMIT 4", &.{.{ .rows = 4 }} },
+        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4, .first_tile = true } } },
         // The other side of a join, or what is grouped or put in order, is read whole.
-        .{ "SELECT far.a FROM far JOIN dim ON far.a = dim.k LIMIT 4", &.{ null, 4 } },
+        .{ "SELECT far.a FROM far JOIN dim ON far.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4 } } },
         .{ "SELECT a, count(*) AS n FROM far GROUP BY a LIMIT 4", &.{null} },
         .{ "SELECT a FROM far ORDER BY a LIMIT 4", &.{null} },
         .{ "SELECT a FROM (SELECT a FROM far LIMIT 9) LIMIT 4", &.{null} },
@@ -2247,7 +2250,7 @@ test "plan: what is wrong with one condition is said before that all of them tog
     defer arena.deinit();
     const a = arena.allocator();
     // An OR takes one level more beside another condition than by itself.
-    const nots: [32][4]u8 = @splat("NOT ".*);
+    const nots: [@import("../core/limits.zig").default.filter_group_depth][4]u8 = @splat("NOT ".*);
     const deep = try std.fmt.allocPrint(a, "SELECT a FROM t WHERE a > 0 AND ({s}(a = 4) OR a = 5)", .{std.mem.asBytes(&nots)});
     _ = try refusal(try std.mem.concat(a, u8, &.{ deep, " AND bad = 1" }), error.UnknownColumn);
     _ = try refusal(deep, error.FilterTooDeep);

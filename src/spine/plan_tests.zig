@@ -311,7 +311,8 @@ test "plan: a condition from outside is no cut if a step that comes before it ca
     }) |case| {
         var reads: std.ArrayList(u8) = .empty;
         var lines = std.mem.splitScalar(u8, try explained(a, parse, case[0], .{}), '\n');
-        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "    from [")) try reads.print(a, "{s}\n", .{line[4..]});
+        // Those of the table, not of what an earlier phase holds.
+        while (lines.next()) |line| if (std.mem.indexOf(u8, line, "] t (") != null) try reads.print(a, "{s}\n", .{line[4..]});
         try t.expectEqualStrings(case[1], reads.items);
     }
 }

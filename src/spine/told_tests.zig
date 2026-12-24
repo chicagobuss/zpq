@@ -367,7 +367,7 @@ test "trusted footers: false ones are believed, but not if everything is to be r
     defer f.deinit();
     try f.say(id("n"), 0, struct {
         fn change(st: *schema.Statistics) void {
-            st.min_value = &std.mem.toBytes(std.mem.nativeToLittle(i64, -9));
+            st.min_value = &comptime std.mem.toBytes(std.mem.nativeToLittle(i64, -9));
         }
     }.change);
     const sql = "SELECT min(n) AS n FROM {f}";
@@ -432,7 +432,7 @@ test "trusted footers: a file that can't have NULLs and counts some answers noth
             const st = &meta.row_groups.items[0].columns.items[0].meta_data.?.statistics.?;
             const contradicts = !nullable and claimed != null and claimed != 0;
             if (!nullable) st.null_count = claimed;
-            if (contradicts) st.min_value = &std.mem.toBytes(std.mem.nativeToLittle(i64, -9));
+            if (contradicts) st.min_value = &comptime std.mem.toBytes(std.mem.nativeToLittle(i64, -9));
             const name = if (nullable) "may.parquet" else "must.parquet";
             const file = try tools.refooted(a, made.committed, "", &meta);
             try f.tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = file });
@@ -448,7 +448,7 @@ test "trusted footers: a file that can't have NULLs and counts some answers noth
     try f.expect(sql, 4, 1);
     var meta = try metadata.open(a, try f.tmp.dir.readFileAlloc(t.io, "must.parquet", a, .unlimited));
     const st = &meta.row_groups.items[0].columns.items[0].meta_data.?.statistics.?;
-    st.* = .{ .min_value = &std.mem.toBytes(std.mem.nativeToLittle(i64, 5)), .max_value = st.max_value };
+    st.* = .{ .min_value = &comptime std.mem.toBytes(std.mem.nativeToLittle(i64, 5)), .max_value = st.max_value };
     const bytes = try f.tmp.dir.readFileAlloc(t.io, "must.parquet", a, .unlimited);
     try f.tmp.dir.writeFile(t.io, .{ .sub_path = "must.parquet", .data = try tools.refooted(a, bytes, "", &meta) });
     try f.expect(sql, 1, 1);

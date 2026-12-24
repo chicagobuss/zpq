@@ -21,6 +21,7 @@
     {"id": "cli:contract:all:file:json:summary", "fixture": "input", "cli": ["query", "{path}", "-o", "{out.blob}", "--format", "json", "--summary=json"], "oracle": {"compare": "summary", "codec": null}},
     {"id": "cli:contract:all:file:parquet", "fixture": "input", "cli": ["query", "{path}", "-o", "{out.blob}", "--format", "parquet"], "oracle": {"compare": "golden", "golden": "contract/all.parquet.json"}},
     {"id": "cli:contract:all:file:parquet:summary", "fixture": "input", "cli": ["query", "{path}", "-o", "{out.blob}", "--format", "parquet", "--summary=json"], "oracle": {"compare": "summary", "codec": "SNAPPY"}},
+    {"id": "cli:contract:byte-copy:summary", "input": "ci/fixtures/parquet/int96_bug4903.parquet", "cli": ["query", "{path}", "-o", "{out.blob}", "--format", "parquet", "--summary=json"], "oracle": {"compare": "summary", "codec": "SNAPPY", "byte_copy": true}},
     {"id": "cli:contract:all:file:parquet:duckdb", "fixture": "input", "cli": ["query", "{path}", "-o", "{out}"], "oracle": {"compare": "readers_agree"}},
     {"id": "cli:contract:all:named-json-is-parquet", "fixture": "input", "cli": ["query", "{path}", "-o", "{out.json}"], "oracle": {"compare": "golden", "golden": "contract/all.parquet.json"}},
     {"id": "cli:contract:all:stdout-parquet", "fixture": "input", "cli": ["query", "{path}", "--format", "parquet"], "oracle": {"compare": "golden", "golden": "contract/all.parquet.json"}},

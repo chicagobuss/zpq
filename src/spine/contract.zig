@@ -384,6 +384,12 @@ pub const Summary = struct {
     fold_ns: u64 = 0,
     encode_ns: u64 = 0,
     sink_ns: u64 = 0,
+    /// By the clock on the wall, one after another: opening the files, planning, the run itself, and the end of a
+    /// Parquet file.
+    open_ns: u64 = 0,
+    parse_ns: u64 = 0,
+    scan_ns: u64 = 0,
+    footer_ns: u64 = 0,
     copied: u64 = 0,
     /// Serializes clock adds on targets that have no 64-bit atomics.
     clock_lock: std.atomic.Value(u8) = .init(0),

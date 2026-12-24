@@ -27,6 +27,8 @@ pub const Settings = struct {
     trust_stats: bool = false,
     /// Don't look for a quicker form of a query with joins. For tests that compare the two.
     one_form: bool = false,
+    /// Measure how long it takes to open the files and to plan.
+    timed: bool = false,
     /// Parse admission policy; defaults to DuckDB's expression depth limit.
     admit: ?Programs.Admit = .{},
     far: Far = .{},

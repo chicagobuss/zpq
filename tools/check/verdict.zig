@@ -30,6 +30,8 @@ pub const Spec = struct {
     codec: ?[]const u8 = null,
     /// `summary`: membership filters (Bloom or dictionary) must have pruned a row group.
     pruned: bool = false,
+    /// `summary`: bytes of the input were copied as they are, and `byte_copy` says how.
+    byte_copy: bool = false,
     /// `summary`: exactly this many row groups ruled out by statistics (`row_groups_pruned`).
     rg_pruned: ?usize = null,
     /// `bloom`: which chunks carry a filter. "dictionary": exactly the chunks with a dictionary page, plus `names`;
@@ -3620,9 +3622,21 @@ fn modeJsonParses(in: Inputs, _: Spec) !Reason {
 /// bytes printed when the answer went to stdout, and the declared Parquet codec (or none for text).
 fn modeSummary(in: Inputs, spec: Spec) !Reason {
     const line = std.mem.trim(u8, in.stderr, " \n");
-    const v = (compare.parse(in.arena, line) catch
-        return fail(in, "summary is not JSON: {s}", .{line[0..@min(line.len, 120)]})).object;
-    if (!std.mem.eql(u8, v.get("type").?.string, "summary")) return fail(in, "not a summary", .{});
+    const said = compare.parse(in.arena, line) catch
+        return fail(in, "summary is not JSON: {s}", .{line[0..@min(line.len, 120)]});
+    const v = if (said == .object) said.object else return fail(in, "not a summary", .{});
+    const kind = v.get("type") orelse return fail(in, "not a summary", .{});
+    if (kind != .string or !std.mem.eql(u8, kind.string, "summary")) return fail(in, "not a summary", .{});
+    for ([_]struct { []const u8, bool }{
+        .{ "output_us", true },
+        .{ "total_us", true },
+        .{ "rows", spec.row_count != null },
+        .{ "bytes_out", in.path.len == 0 },
+        .{ "row_groups_pruned", spec.rg_pruned != null },
+        .{ "byte_copy", spec.byte_copy },
+    }) |field| if (field[1] and !v.contains(field[0])) return fail(in, "summary has no {s}", .{field[0]});
+    // An UPDATE has fields of its own.
+    if (!v.contains("statement")) if (try missingField(in, v)) |why| return why;
     if (spec.row_count) |n| if (try num(v.get("rows").?) != n) return fail(in, "summary rows {d}, want {d}", .{
         try num(v.get("rows").?),
         n,
@@ -3649,6 +3663,35 @@ fn modeSummary(in: Inputs, spec: Spec) !Reason {
         if ((got == null) != (want == null) or (got != null and
             !std.mem.eql(u8, got.?, want.?))) return fail(in, "summary codec", .{});
     }
+    return null;
+}
+
+/// What docs/output-format.md promises of every query's summary, whatever it did: programs read these fields.
+fn missingField(in: Inputs, v: std.json.ObjectMap) !Reason {
+    for ([_][]const u8{
+        "output",            "rows_in",               "rows_scanned",     "rows_matched",
+        "bytes_in",          "bytes_out",             "files_in",         "row_groups_in",
+        "row_groups_pruned", "row_groups_full_match", "cols_stat_pruned", "codec",
+        "membership",        "max_memory",            "total_ms",         "wall_ms",
+        "worker_ms",
+    }) |name| if (!v.contains(name)) return fail(in, "summary has no {s}", .{name});
+    var wall: i128 = 0;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "membership", &.{ "bloom_pruned", "dict_pruned" } },
+        .{ "wall_ms", &.{ "open", "parse", "scan", "footer" } },
+        .{ "worker_ms", &.{ "decode", "filter", "fold", "encode", "sink" } },
+    }) |group| {
+        const inner = v.get(group[0]).?;
+        if (inner != .object) return fail(in, "summary {s} is not an object", .{group[0]});
+        for (group[1]) |name| {
+            const value = inner.object.get(name) orelse return fail(in, "summary has no {s}.{s}", .{ group[0], name });
+            if (std.mem.eql(u8, group[0], "wall_ms")) wall += try num(value);
+        }
+    }
+    if (wall > try num(v.get("total_ms").?)) return fail(in, "wall_ms adds up to more than total_ms", .{});
+    if (try num(v.get("rows_matched").?) > try num(v.get("rows_scanned").?) or
+        try num(v.get("rows_scanned").?) > try num(v.get("rows_in").?))
+        return fail(in, "summary rows_matched <= rows_scanned <= rows_in does not hold", .{});
     return null;
 }
 

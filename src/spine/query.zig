@@ -21,6 +21,7 @@ const snapshot = @import("read/snapshot.zig");
 const work = @import("work.zig");
 const explain = @import("explain.zig");
 const profile = @import("../profile.zig");
+const clock = @import("../clock.zig");
 
 pub const contract = c;
 pub const Admit = admit.Admit;
@@ -70,6 +71,9 @@ pub const Query = struct {
     answer: c.Schema,
     parquet_layout: parquet.Layout,
     transport: ?*Transport,
+    /// What `Summary` says of the time before the run. 0 unless the settings ask for it.
+    open_ns: u64,
+    parse_ns: u64,
 
     /// `transport`: how to reach files that are not on this machine. `diag`: what an error was about.
     pub fn init(
@@ -131,6 +135,8 @@ pub const Query = struct {
         errdefer lp.arena_destroy(q.parse);
         q.programs = .{ .arena = arena, .parse = q.parse, .diag = diag };
         q.transport = transport;
+        q.open_ns = 0;
+        q.parse_ns = 0;
         q.prepare(source, limit, settings, profiler) catch |err| {
             if (profile.enabled) if (profiler) |p| {
                 const lim: u64 = if (q.held.limit == std.math.maxInt(usize)) 0 else q.held.limit;
@@ -165,12 +171,14 @@ pub const Query = struct {
         const prof = profile.threadOf(profiler, .main);
         // What is given back before planning goes on counts too while it is there.
         const brief = q.charged.allocator();
+        const began = if (settings.timed) clock.monoNs() else 0;
         var chosen = settings;
         var files: Files = .{
             .transport = q.transport,
             .brief = brief,
             .endings = &q.endings,
             .diag = q.programs.diag,
+            .open_ns = if (settings.timed) &q.open_ns else null,
             .use = .{ .workers = @max(1, settings.workers), .all_workers = settings.all_workers },
         };
         const parse_span = profile.Span.begin(prof);
@@ -205,7 +213,9 @@ pub const Query = struct {
         parse_span.end(.parse_query, profile.args(.{}));
         const plan_span = profile.Span.begin(prof);
         const trusted = chosen.trust_stats and !chosen.scan_all;
+        const learning = if (settings.timed) clock.monoNs() else 0;
         q.bound.sources = try learned(arena, brief, q.transport, &q.bound, trusted, q.programs.diag);
+        if (settings.timed) q.open_ns += since(learning);
         if (trusted) q.bound = try told.answered(arena, &q.programs, q.bound);
         // Before `ordered`, which takes a join's key from either table. In a file it has the type of the one it is asked of.
         const sources = try arena.alloc([]const parquet.Element, q.bound.relations[q.bound.root.index()].schema.len);
@@ -235,6 +245,7 @@ pub const Query = struct {
         q.parquet_layout = try parquet.buildLayout(arena, q.answer, q.bound.shape, sources, plain_copy, root_name);
         // Only the parser's memory can pass the limit, and binding adds to it too.
         if (q.held.used.load(.monotonic) > q.held.limit) return error.OutOfMemory;
+        if (settings.timed) q.parse_ns = since(began) -| q.open_ns;
         if (profile.enabled and prof != null) {
             var total_rgs: u64 = 0;
             var known_rgs = false;
@@ -244,6 +255,10 @@ pub const Query = struct {
             };
             plan_span.end(.plan, profile.args(.{ q.plan.attempts.len, chosen.workers, total_rgs, @intFromBool(known_rgs) }));
         }
+    }
+
+    fn since(began: i64) u64 {
+        return @intCast(@max(0, clock.monoNs() - began));
     }
 
     /// The parser's memory comes and goes in blocks of its own. It can't handle a refusal, but it stops at the next
@@ -266,12 +281,18 @@ pub const Query = struct {
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
         use: read.Use,
+        /// Where the time that this takes is added up.
+        open_ns: ?*u64 = null,
 
         fn catalog(files: *Files) bind.Catalog {
             return .{ .ctx = files, .describe = describe, .ordered_columns = isCsv };
         }
         fn describe(ctx: ?*anyopaque, arena: std.mem.Allocator, name: []const u8) !c.Source {
             const files: *const Files = @ptrCast(@alignCast(ctx.?));
+            const began = if (files.open_ns != null) clock.monoNs() else 0;
+            defer if (files.open_ns) |sum| {
+                sum.* += since(began);
+            };
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name, files.use);
             return read.describeMany(
                 files.transport,
@@ -550,6 +571,7 @@ pub const Query = struct {
             .start = work.start,
             .profiler = profiler,
         };
+        const began = if (timed) clock.monoNs() else 0;
         drive.run(host, &state, sink) catch |err| {
             const last = &q.plan.attempts[state.attempt];
             if (state.stopped) |at| Diag.set(q.programs.diag, "", .{ .memory = .{
@@ -565,6 +587,11 @@ pub const Query = struct {
             return err;
         };
         fillInputs(q, &state);
+        if (timed) {
+            state.summary.open_ns = q.open_ns;
+            state.summary.parse_ns = q.parse_ns;
+            state.summary.scan_ns = since(began);
+        }
         if (profile.enabled) if (profiler) |p| if (state.summary.row_groups_in > 0) {
             p.notePrune(.{
                 .row_groups = state.summary.row_groups_in,

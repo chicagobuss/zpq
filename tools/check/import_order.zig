@@ -98,7 +98,7 @@ const rules = [_]Rule{
         &.{"spine/drive.zig"},
         &.{ contract, shapes, "spine/stored.zig", "core/blocking.zig", "core/ledger.zig", "core/memory.zig", "core/spawn.zig", "profile.zig", "clock.zig" },
     },
-    .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig", "core/ledger.zig", "profile.zig" } },
+    .{ &.{"spine/query.zig"}, &.{ "spine/", "core/diag.zig", "core/ledger.zig", "profile.zig", "clock.zig" } },
 };
 
 /// Legacy text-rewriting passes that `spine/` may never depend on directly or indirectly.

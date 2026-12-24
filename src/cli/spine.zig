@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
+const writeByteCopy = @import("summary.zig").writeByteCopy;
 const spine = zpq.spine;
 /// Whoever calls `run` reports the error that it returns. What is said here goes into the same report.
 const diagnosticPrint = zpq.frontend.diagnosticPrint;
@@ -86,6 +87,7 @@ pub fn run(
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
         .admit = options.admit,
+        .timed = options.summary,
     }, transport, diag, options.profiler) catch |err| {
         if (err == error.LimitConflict) {
             diagnosticPrint("zpq query: --limit conflicts with SQL LIMIT\n", .{});
@@ -175,6 +177,7 @@ const Ran = struct {
     parquet: bool = false,
     codec: ?zpq.core.schema.CompressionCodec = null,
     codec_mixed: bool = false,
+    copied: spine.parquet.ByteCopyStats = .{},
 };
 
 fn monoNs() i128 {
@@ -213,14 +216,22 @@ fn writeSummary(output: ?[]const u8, ran: Ran, memory: usize, total_ns: i128) !v
     else
         try w.print("\"{s}\"", .{@tagName(ran.codec orelse .SNAPPY)});
     try w.print(
-        ",\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0,\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n",
+        ",\"membership\":{{\"bloom_pruned\":{d},\"dict_pruned\":{d}}},\"paths\":[],\"max_memory\":{d},\"funded_workers\":0",
+        .{ s.bloom_pruned, s.dict_pruned, memory },
+    );
+    if (ran.copied.copied > 0) try writeByteCopy(w, ran.copied.copied, ran.copied.kernel, ran.copied.pad);
+    // The phases on the wall run one after another and add up to total_ms at most. Those of the workers are summed over
+    // all of them.
+    try w.print(
+        ",\"total_ms\":{d},\"total_us\":{d},\"output_us\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}}}\n",
         .{
-            s.bloom_pruned,
-            s.dict_pruned,
-            memory,
             @divTrunc(total_ns, std.time.ns_per_ms),
             @divTrunc(total_ns, std.time.ns_per_us),
             @divTrunc(ran.output_ns, std.time.ns_per_us),
+            s.open_ns / std.time.ns_per_ms,
+            s.parse_ns / std.time.ns_per_ms,
+            s.scan_ns / std.time.ns_per_ms,
+            s.footer_ns / std.time.ns_per_ms,
             s.decode_ns / std.time.ns_per_ms,
             s.filter_ns / std.time.ns_per_ms,
             s.fold_ns / std.time.ns_per_ms,
@@ -384,8 +395,7 @@ fn parquetTo(
     file.profiler = profiler;
     defer file.deinit();
     var state = try q.runIntoProfiled(gpa, file.sink(), timed, profiler);
-    state.summary.encode_ns += file.encode_ns;
-    state.summary.sink_ns += file.sink_ns;
+    file.addTo(&state.summary);
     if (zpq.profile.enabled) if (profiler) |p| p.noteSinkClocks(file.encode_ns, file.sink_ns);
     const output_ns: u64 = if (!timed) 0 else blk: {
         const started = if (file.output_started_ns != 0) file.output_started_ns else @as(i64, @intCast(monoNs()));
@@ -399,6 +409,7 @@ fn parquetTo(
         .parquet = true,
         .codec = file.codec_seen,
         .codec_mixed = file.codec_mixed,
+        .copied = file.byte_copy,
     };
 }
 

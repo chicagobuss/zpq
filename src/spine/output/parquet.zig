@@ -218,6 +218,8 @@ pub const ParquetSink = struct {
     output_started_ns: i64 = 0,
     encode_ns: u64 = 0,
     sink_ns: u64 = 0,
+    /// From the last row group to the end of the file.
+    footer_ns: u64 = 0,
     codec_seen: ?schema.CompressionCodec = null,
     codec_mixed: bool = false,
     /// Byte-copy accounting (copied/kernel/pad bytes) for future summary reporting.
@@ -418,6 +420,7 @@ pub const ParquetSink = struct {
         self.output_started_ns = 0;
         self.encode_ns = 0;
         self.sink_ns = 0;
+        self.footer_ns = 0;
         self.codec_seen = null;
         self.codec_mixed = false;
 
@@ -691,6 +694,7 @@ pub const ParquetSink = struct {
         self.output_started_ns = 0;
         self.encode_ns = 0;
         self.sink_ns = 0;
+        self.footer_ns = 0;
         self.codec_seen = null;
         self.codec_mixed = false;
         if (had_output) self.needs_reset = true;
@@ -703,6 +707,8 @@ pub const ParquetSink = struct {
 
         try self.flushCopied();
         try self.endRowGroup();
+        const on = self.clocksOn();
+        const began = if (on) clock.monoNs() else 0;
         try self.ensureHeader();
         var out: SinkOut = .{ .sink = self };
         try page_index.placeCarried(&out, self.row_groups.items);
@@ -745,6 +751,15 @@ pub const ParquetSink = struct {
         }
         // Release all attempt-charged memory so `budget.used == 0` on normal exit.
         self.freeAttemptState();
+        if (on) self.footer_ns = @intCast(@max(0, clock.monoNs() - began));
+    }
+
+    /// Add what was measured here to the summary of the run that wrote this file.
+    pub fn addTo(self: *const ParquetSink, summary: *C.Summary) void {
+        summary.encode_ns += self.encode_ns;
+        summary.sink_ns += self.sink_ns;
+        summary.footer_ns = self.footer_ns;
+        summary.scan_ns -|= self.footer_ns;
     }
 };
 

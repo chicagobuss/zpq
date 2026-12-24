@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const zpq = @import("zpq");
+const writeByteCopy = @import("summary.zig").writeByteCopy;
 const nowMonoNs = zpq.clock.monoNs;
 const build_options = @import("build_options");
 
@@ -1609,10 +1610,7 @@ fn runUpdate(
         s.rows_in, s.row_groups_pruned, s.rows_matched, s.values_changed, s.pages_rewritten, s.bytes_out,
     });
     if (!s.unchanged) {
-        const path = if (s.kernel_bytes == s.copied_bytes) "range_copy" else if (s.kernel_bytes == 0) "write" else "mixed";
-        try w.print(",\"byte_copy\":{{\"bytes\":{d},\"kernel_bytes\":{d},\"written_bytes\":{d},\"pad_bytes\":{d},\"path\":\"{s}\"}}", .{
-            s.copied_bytes, s.kernel_bytes, s.copied_bytes - s.kernel_bytes, s.pad_bytes, path,
-        });
+        try writeByteCopy(&w, s.copied_bytes, s.kernel_bytes, s.pad_bytes);
     }
     try w.print(",\"total_ms\":{d},\"total_us\":{d}}}\n", .{
         @divTrunc(elapsed, std.time.ns_per_ms), @divTrunc(elapsed, std.time.ns_per_us),
@@ -1694,16 +1692,7 @@ fn writeSummaryTo(w: anytype, output: ?[]const u8, rows: usize, s: SummaryStats,
     try w.writeAll(",\"paths\":");
     try c.paths.writeJson(w);
     try w.print(",\"max_memory\":{d},\"funded_workers\":{d}", .{ s.max_memory, c.funded_workers });
-    if (c.copied_bytes > 0) {
-        // Kernel bytes were shared with the input (a reflink filesystem) or copied without user space; nothing here
-        // can tell which.
-        const path = if (c.kernel_bytes == c.copied_bytes)
-            "range_copy"
-        else if (c.kernel_bytes == 0) "write" else "mixed";
-        try w.print(",\"byte_copy\":{{\"bytes\":{d},\"kernel_bytes\":{d},\"written_bytes\":{d},\"pad_bytes\":{d},\"path\":\"{s}\"}}", .{
-            c.copied_bytes, c.kernel_bytes, c.copied_bytes - c.kernel_bytes, c.pad_bytes, path,
-        });
-    }
+    if (c.copied_bytes > 0) try writeByteCopy(w, c.copied_bytes, c.kernel_bytes, c.pad_bytes);
     // Wall-clock phases run one after another (S3 reads also continue under the scan) and sum to at most total_ms.
     // Worker phases are summed over every worker, so with N workers they can reach N times the scan's wall time.
     const ms = std.time.ns_per_ms;

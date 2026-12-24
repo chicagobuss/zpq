@@ -49,6 +49,7 @@ const Running = struct {
             .scan_all = setting.scan_all,
             .trust_stats = setting.trust_stats,
             .admit = setting.admit,
+            .timed = true,
         }, &r.transport, setting.diag);
     }
 
@@ -188,8 +189,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
     file.timed = true;
     defer file.deinit();
     var state = try q.runInto(setting.gpa, file.sink(), true);
-    state.summary.encode_ns += file.encode_ns;
-    state.summary.sink_ns += file.sink_ns;
+    file.addTo(&state.summary);
 
     // The response is there before the file gets its name: if there is no memory for it, an earlier file stays.
     const response = writtenResponse(setting, memory, to.path, state.summary, file.bytes_written, started) catch |err|
@@ -236,10 +236,17 @@ fn writeCounts(w: *std.Io.Writer, s: spine.contract.Summary) !void {
 /// How long it took, and each step summed over the workers.
 fn writeTimes(w: *std.Io.Writer, s: spine.contract.Summary, started: i64, more_wall: []const u8) !void {
     const ms = std.time.ns_per_ms;
-    try w.print(",\"total_ms\":{d},\"wall_ms\":{{\"open\":0,\"parse\":0,\"scan\":0,\"footer\":0{s}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}", .{
-        @divTrunc(nowNs() - started, ms), more_wall,
-        s.decode_ns / ms,                 s.filter_ns / ms,
-        s.fold_ns / ms,                   s.encode_ns / ms,
+    try w.print(",\"total_ms\":{d},\"wall_ms\":{{\"open\":{d},\"parse\":{d},\"scan\":{d},\"footer\":{d}{s}}},\"worker_ms\":{{\"decode\":{d},\"filter\":{d},\"fold\":{d},\"encode\":{d},\"sink\":{d}}}", .{
+        @divTrunc(nowNs() - started, ms),
+        s.open_ns / ms,
+        s.parse_ns / ms,
+        s.scan_ns / ms,
+        s.footer_ns / ms,
+        more_wall,
+        s.decode_ns / ms,
+        s.filter_ns / ms,
+        s.fold_ns / ms,
+        s.encode_ns / ms,
         s.sink_ns / ms,
     });
 }

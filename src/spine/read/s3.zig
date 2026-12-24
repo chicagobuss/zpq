@@ -20,7 +20,7 @@ fn fromEnv(env: std.process.Environ) !s3.Credentials {
 }
 
 test "in the Lambda every bucket is asked for at the region's host" {
-    if (comptime @import("../../test_skip.zig").lacks(.posix)) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const keys = .{ "AWS_REGION=us-east-1", "AWS_ACCESS_KEY_ID=a", "AWS_SECRET_ACCESS_KEY=sk" };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

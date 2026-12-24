@@ -1,5 +1,5 @@
 //! By what a statement can be told from others before anything is known of its tables: the names of functions and of
-//! files, and the kinds of statements, joins and set operations in its text. `frontend/route.zig` asks for the forms
+//! files, and the kinds of joins and set operations in its text. `frontend/route.zig` asks for the forms
 //! whose statements today's engine keeps.
 //!
 //! What takes the type of a column or an expression to find out is no form. Types can depend on what the files hold,
@@ -31,7 +31,6 @@ pub const Statement = struct {
 pub const Form = union(enum) {
     /// A call of the function with this name, wherever it stands.
     function: []const u8,
-    update,
     /// UNION, INTERSECT or EXCEPT. UNION ALL is none of them.
     set_operation,
     /// CROSS, NATURAL or FULL.
@@ -46,7 +45,6 @@ pub const Form = union(enum) {
     pub fn name(form: Form) []const u8 {
         return switch (form) {
             .function => |called| called,
-            .update => "UPDATE",
             .set_operation => "A set operation other than UNION ALL",
             .join_kind => "A join other than INNER, LEFT and RIGHT",
             .join_in_parentheses => "A join in parentheses",
@@ -64,7 +62,6 @@ pub const Form = union(enum) {
         return switch (form) {
             .function => |called| node.kind == lp.LP_EXPR_FUNCTION and
                 std.ascii.eqlIgnoreCase(called, std.mem.span(node.u.function.name)),
-            .update => node.kind == lp.LP_STMT_UPDATE,
             .set_operation => node.kind == lp.LP_COMPOUND_SELECT and node.u.compound.op != lp.LP_COMPOUND_UNION_ALL,
             .join_kind => node.kind == lp.LP_JOIN_CLAUSE and
                 node.u.join.join_type & (lp.LP_JOIN_CROSS | lp.LP_JOIN_NATURAL | lp.LP_JOIN_FULL) != 0,

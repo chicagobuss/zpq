@@ -25,7 +25,6 @@ test "a form is found wherever it stands" {
         // Nobody reads this one. It counts all the same: the text says median.
         .{ median, "WITH unused AS (SELECT median(x) AS m FROM 't') SELECT 1 AS one FROM 't'" },
         .{ .{ .function = "rollup" }, "SELECT k, count(*) AS n FROM 't' GROUP BY ROLLUP (k)" },
-        .{ .update, "UPDATE 't' SET x = 1 WHERE k = 2" },
         .{ .set_operation, "SELECT x FROM 't' UNION SELECT x FROM 'u'" },
         .{ .set_operation, "SELECT x FROM 't' UNION ALL SELECT x FROM 'u' EXCEPT SELECT x FROM 'v'" },
         .{ .set_operation, "SELECT x FROM (SELECT x FROM 't' INTERSECT SELECT x FROM 'u') s" },
@@ -48,7 +47,6 @@ test "what only looks like a form is none" {
         .{ median, "SELECT median FROM 't'" },
         .{ median, "SELECT 'median(x)' AS m, \"median(x)\" FROM 't' -- median(x)" },
         .{ median, "SELECT x AS median FROM 'median.parquet' median" },
-        .{ .update, "SELECT update_id FROM 't'" },
         .{ .set_operation, "SELECT x FROM 't' UNION ALL SELECT x FROM 'u'" },
         .{ .join_kind, "SELECT a.x FROM 't' a, 'u' b WHERE a.k = b.k" },
         .{ .join_kind, "SELECT a.x FROM 't' a LEFT OUTER JOIN 'u' b ON a.k = b.k RIGHT JOIN 'v' c ON a.k = c.k" },
@@ -71,7 +69,7 @@ test "a statement with an exception goes there with all that is in it" {
         "SELECT var_samp(x) AS v, median(x) AS m FROM 't'",
     }) |sql| {
         try expectFirst(median, sql, &.{median});
-        try expectFirst(null, sql, &.{.update});
+        try expectFirst(null, sql, &.{.set_operation});
     }
 }
 
@@ -95,7 +93,7 @@ test "flags are read like the SELECT they stand for" {
         .aggregate = "count(*) AS n, avg_state(x) AS s",
     } } };
     try t.expectEqualDeep(state, (try forms.first(t.allocator, asked, &.{ median, state }, null)).?);
-    try t.expectEqual(null, try forms.first(t.allocator, asked, &.{ median, .update }, null));
+    try t.expectEqual(null, try forms.first(t.allocator, asked, &.{ median, .set_operation }, null));
 }
 
 test "an input is CSV if one of them is called so, or if whoever asks says so" {
@@ -118,7 +116,7 @@ test "an input is CSV if one of them is called so, or if whoever asks says so" {
 test "an exception is a function that the new engine lacks, or a form that is no function" {
     try t.expect((Form{ .function = "rollup" }).missing());
     for ([_][]const u8{ "sum", "COUNT", "median", "string_agg", "no_such_function" }) |name| try t.expect(!(Form{ .function = name }).missing());
-    try t.expect((@as(Form, .update)).missing());
+    try t.expect((@as(Form, .set_operation)).missing());
 }
 
 fn quiet(_: []const u8) void {}

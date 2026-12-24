@@ -937,6 +937,10 @@ fn runQuery(
         }
     }
     try options.checkTogether();
+    // An UPDATE is no query. It changes values where they are in the file, and neither engine has a part in that.
+    if (comptime build_options.enable_sql) if (options.query) |sql|
+        if (try zpq.core.expr.sql_parser.parseSqlUpdate(arena, sql, admission(&options, init.minimal.environ))) |update|
+            return runUpdate(init, gpa, arena, update, &options);
     const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
     const statement: zpq.route.Statement = if (build_options.enable_sql) options.statement(init.minimal.environ) else {};
     switch ((try zpq.route.choose(gpa, asked, options.gaps(), statement, diag)).engine) {
@@ -1059,17 +1063,6 @@ fn runParsed(
     // The SQL frontend is an opt-in build feature. When compiled out (`-Dsql=false`, or any Lambda build)
     // `sql_parser` is an empty stub, so its calls must sit inside a comptime-TRUE branch.
     if (comptime build_options.enable_sql) {
-        // A prebuilt plan is a SELECT a rule built: there is no UPDATE to look for in its text.
-        const update = if (options.prebuilt != null) null else update: {
-            break :update try zpq.core.expr.sql_parser.parseSqlUpdate(arena, q_str, admission(options, env));
-        };
-        if (update) |up| {
-            if (options.format != null or options.limit != null or explain or options.codec != null or options.bloom_filters.items.len > 0 or options.profile_out.wanted()) {
-                diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});
-                return error.BadArgs;
-            }
-            return runUpdate(io, gpa, arena, up, output, options.fsync, options.summary, max_memory orelse zpq.core.system.discoverAvailableMemory(env));
-        }
         return engine.sql_open.run(void, .{
             .ctx = ctx,
             .arena = arena,
@@ -1512,18 +1505,22 @@ fn parseCsvTypes(
     if (out.items.len == 0) return error.BadArgs;
 }
 
-/// `UPDATE 'file' SET ... WHERE ...` (`engine.update`): in place unless `output` names another file.
+/// `UPDATE 'file' SET ... WHERE ...` (`engine.update`): in place unless `-o` names another file.
 fn runUpdate(
-    io: std.Io,
+    init: std.process.Init,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     up: zpq.core.expr.sql_parser.ParsedUpdate,
-    output: ?[]const u8,
-    fsync: bool,
-    summary: bool,
-    max_memory: usize,
+    options: *const QueryOptions,
 ) !void {
     const started = nowMonoNs();
+    if (options.format != null or options.limit != null or options.explain or options.codec != null or
+        options.bloom_filters.items.len > 0 or options.profile_out.wanted())
+    {
+        diagnosticPrint("zpq query: UPDATE refuses --format, --limit, --explain, --codec, --bloom-filter, --profile and --profile-summary: its output is the edited file (-o, --fsync/--no-fsync, --max-memory and --summary=json apply)\n", .{});
+        return error.BadArgs;
+    }
+    const output = options.output;
     if (output) |o| if (std.mem.eql(u8, o, "-")) {
         diagnosticPrint("zpq query: UPDATE writes a file; -o - names none\n", .{});
         return error.BadArgs;
@@ -1531,13 +1528,13 @@ fn runUpdate(
     const sets = try arena.alloc(engine.update.Set, up.sets.len);
     for (sets, up.sets) |*s, u| s.* = .{ .column = u.column, .assignment = u.assignment };
     var problem: engine.update.Problem = .{};
-    const s = engine.update.run(gpa, io, .{
+    const s = engine.update.run(gpa, init.io, .{
         .target = up.table,
         .output = output,
         .where = up.where,
         .sets = sets,
-        .fsync = fsync,
-        .max_memory = max_memory,
+        .fsync = options.fsync,
+        .max_memory = options.max_memory orelse zpq.core.system.discoverAvailableMemory(init.minimal.environ),
     }, &problem) catch |err| {
         if (problem.len > 0) {
             diagnosticPrint("zpq query: {s}\n", .{problem.text()});
@@ -1546,7 +1543,7 @@ fn runUpdate(
         }
         return err;
     };
-    if (!summary) return;
+    if (!options.summary) return;
     const elapsed = nowMonoNs() - started;
     var w: StdoutWriter = .{ .fd = std.Io.File.stderr().handle };
     try w.writeAll("{\"type\":\"summary\",\"ok\":true,\"statement\":\"update\",\"output\":");

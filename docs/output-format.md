@@ -284,4 +284,4 @@ Every field is whole milliseconds (`_ms`, rounded down) or microseconds (`_us`).
   N times `wall_ms.scan`. A `worker_ms.decode` above `wall_ms.scan` is many workers decoding at once, not a slow decode.
 
 libzpq's responses use the same row counters and the same `wall_ms` and `worker_ms` objects. Their other fields are in
-[lambda_requests.md](lambda_requests.md).
+the guide to Lambda requests in zpq's repository.

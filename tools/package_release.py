@@ -27,7 +27,7 @@ SHARED_FILES = {"LICENSE": ROOT / "LICENSE",
                 "share/fish/vendor_completions.d/zpq.fish": ROOT / "packaging/completions/zpq.fish",
                 "share/zpq/tiny.parquet": ROOT / "packaging/fixtures/tiny.parquet",
                 **{"share/doc/zpq/" + n: ROOT / "docs" / n
-                   for n in ("getting-started.md", "capabilities.md", "statistics-trust.md", "local_io.md", "output-format.md", "binary-output.md",
+                   for n in ("getting-started.md", "capabilities.md", "statistics-trust.md", "local_io.md", "output-format.md", "csv.md", "binary-output.md",
                              "writer-statistics.md", "decode-errors.md", "hardware-execution.md",
                              "execution_knobs.md", "byte_topk.md", "capabilities.md", "cli-output-contract.md",
                              "statistics-trust.md", "local_io.md")}}

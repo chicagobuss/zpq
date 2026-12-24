@@ -592,7 +592,7 @@ const Planner = struct {
                         if (p.programs.canFail(key)) break true;
                     } else false;
                     if (early and !says_failed and f.probe.does == .keep)
-                        try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks);
+                        try p.askEarly(one.*, relation.inputs[0], f.join.left_keys, asks, f.join.again);
                     if (f.join.left_keys.len == 1) try p.looksUp(one.*, relation.inputs[0], f.join.left_keys[0]);
                     try one.steps.append(p.arena, asks);
                 }
@@ -1154,7 +1154,7 @@ const Planner = struct {
     }
 
     /// Tell the read of `from` that it can ask for `keys`, columns of relation `id`, in place of the step `probe`.
-    fn askEarly(p: *Planner, from: Draft, id: c.RelationId, keys: []const c.ProgramId, probe: c.StepId) !void {
+    fn askEarly(p: *Planner, from: Draft, id: c.RelationId, keys: []const c.ProgramId, probe: c.StepId, seen: bool) !void {
         const target = p.readOf(from) orelse return;
         const plan = &target.op.read;
         const columns = try p.arena.alloc(c.ColumnId, keys.len);
@@ -1171,7 +1171,7 @@ const Planner = struct {
         }
         const keep = &p.stepAt(probe).op.probe.does.keep;
         keep.step = probe;
-        const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns };
+        const one_more: c.KeyTest = .{ .step = probe, .held = keep.table.step, .columns = columns, .seen = seen };
         plan.tests = try std.mem.concat(p.arena, c.KeyTest, &.{ plan.tests, &.{one_more} });
     }
 

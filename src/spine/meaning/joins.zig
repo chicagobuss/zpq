@@ -41,7 +41,7 @@ pub fn orderedWith(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound
     const needs_pairs = needsPairs(programs, bound);
     var out = try quickest(arena, programs, bound, without, needs_pairs);
     if (!needs_pairs) return out;
-    const form: Form = .{ .largest_read = without.largest_read, .on_pairs = true };
+    const form: Form = .{ .largest_read = without.largest_read, .has_other = true, .on_pairs = true };
     const other = (try arranged(arena, programs, bound, form)).?;
     const added = try beside(arena, out, try bind.narrowed(arena, programs, other));
     out.relations = added.relations;
@@ -73,7 +73,7 @@ fn needsPairs(programs: *const Programs, bound: c.Bound) bool {
 /// Without the form for keys that fail. If there will be one, the usual form is `needed` in any case: the quicker one may
 /// not go by the same footers.
 fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, without: Without, needed: bool) !c.Bound {
-    const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read });
+    const own = try arranged(arena, programs, bound, .{ .largest_read = without.largest_read, .has_other = needed });
     const usual = if (own) |out| try bind.narrowed(arena, programs, out) else bound;
     if (without.one_form) return usual;
     const other = try last_rows.of(arena, programs, if (own) |*out| out else &bound) orelse return usual;
@@ -90,6 +90,10 @@ fn quickest(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, witho
 const Form = struct {
     /// See `Without`.
     largest_read: bool,
+    /// There is the usual form and the one for keys that fail. What can fail stands in different places in the two. So a
+    /// SEMI JOIN that is moved past what can't would be moved further in one of them, and other rows would come to
+    /// what can. It stays where it is then.
+    has_other: bool,
     /// Each join as its `on_pairs` has it.
     on_pairs: bool = false,
 };
@@ -100,8 +104,10 @@ fn arranged(arena: std.mem.Allocator, programs: *Programs, bound: c.Bound, form:
         if (relation.does == .join) break;
     } else return null;
     var out = try inOrder(arena, programs, bound, form);
-    out = try semi_joins.askedFirst(arena, programs, out);
-    out = try semi_joins.fewerGroups(arena, programs, out);
+    if (!form.has_other) {
+        out = try semi_joins.askedFirst(arena, programs, out);
+        out = try semi_joins.fewerGroups(arena, programs, out);
+    }
     const relations = try arena.dupe(c.Bound.Relation, out.relations);
     for (relations) |*relation| if (relation.does == .join and relation.does.join.left_keys.len == 0) {
         // Without an equality every row of the other side is a match, and so it is with a key that all rows share.

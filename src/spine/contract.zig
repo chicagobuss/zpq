@@ -1150,6 +1150,8 @@ pub const KeyTest = struct {
     held: StepId,
     /// One for each key. The read has a slot for each that wants its value.
     columns: []const ColumnId,
+    /// As in a column cut: an earlier read has found these keys in the same columns.
+    seen: bool = false,
 };
 pub const BestFirst = struct {
     column: ColumnId,

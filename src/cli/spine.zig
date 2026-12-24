@@ -4843,11 +4843,15 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
 
     const Helpers = struct {
         fn runSpineJsonl(alloc: std.mem.Allocator, io_: std.Io, sql: []const u8, workers: usize) ![]u8 {
+            return runSpineJsonlScan(alloc, io_, sql, workers, false);
+        }
+
+        fn runSpineJsonlScan(alloc: std.mem.Allocator, io_: std.Io, sql: []const u8, workers: usize, scan_all: bool) ![]u8 {
             var tr: spine.Transport = .{ .gpa = alloc, .io = io_, .env = .empty };
             defer tr.deinit();
             var q: spine.Query = undefined;
             var dg: zpq.core.diag.Diag = .{};
-            try q.initSource(alloc, .{ .sql = sql }, null, .{ .workers = workers }, &tr, &dg);
+            try q.initSource(alloc, .{ .sql = sql }, null, .{ .workers = workers, .scan_all = scan_all }, &tr, &dg);
             defer q.deinit();
             var aw: std.Io.Writer.Allocating = .init(alloc);
             errdefer aw.deinit();
@@ -4912,6 +4916,54 @@ test "spine cli: post-agg u64 and round survive HAVING pushdown, windows, HAVING
         const sql = try std.fmt.allocPrint(a, "SELECT max(u) AS m FROM '{s}' WHERE g=1 GROUP BY g HAVING max(u)+1>0", .{edge});
         defer a.free(sql);
         try std.testing.expectError(error.IntegerOverflowAdd, Helpers.runSpineJsonl(a, io, sql, 1));
+    }
+
+    // NULL comparisons and LIKE NULL must evaluate operands before returning UNKNOWN (workers 1 and 3, scan_all).
+    {
+        const null_cmp_schema: spine.contract.Schema = &.{
+            .{ .name = "g", .meaning = spine.contract.Meaning.int32, .nullable = false },
+            .{ .name = "u", .meaning = spine.contract.Meaning.uint64, .nullable = false },
+        };
+        const ng = [_]i64{ 1, 2 };
+        const nu = [_]i128{ 10, std.math.maxInt(u64) };
+        try writeRg(a, io, tmp.dir, "null_cmp.parquet", null_cmp_schema, .{
+            .len = 2,
+            .columns = &.{
+                .{ .data = .{ .int = @constCast(&ng) } },
+                .{ .data = .{ .wide = @constCast(&nu) } },
+            },
+        });
+        const null_cmp = try std.fmt.allocPrint(a, "{s}/null_cmp.parquet", .{dir_path});
+        defer a.free(null_cmp);
+
+        for ([_][]const u8{
+            "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = NULL OR g=2",
+            "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = NULL",
+            "SELECT g FROM '{s}' GROUP BY g HAVING NULL = max(u)+1",
+            "SELECT g FROM '{s}' GROUP BY g HAVING max(u)+1 = CAST(NULL AS BIGINT)",
+            "SELECT g FROM '{s}' GROUP BY g HAVING (CASE WHEN max(u)+1>0 THEN 'a' ELSE 'b' END) LIKE NULL",
+        }) |tmpl| {
+            const sql = try std.mem.replaceOwned(u8, a, tmpl, "{s}", null_cmp);
+            defer a.free(sql);
+            for ([_]usize{ 1, 3 }) |workers| {
+                try std.testing.expectError(error.IntegerOverflowAdd, Helpers.runSpineJsonlScan(a, io, sql, workers, true));
+            }
+        }
+
+        for ([_]struct { tmpl: []const u8, want: []const u8 }{
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = NULL", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING NULL = max(u)-1", .want = "" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING max(u)-1 = NULL OR g=2", .want = "{\"g\":2}\n" },
+            .{ .tmpl = "SELECT g FROM '{s}' GROUP BY g HAVING (CASE WHEN max(u)-1>0 THEN 'a' ELSE 'b' END) LIKE NULL", .want = "" },
+        }) |tc| {
+            const sql = try std.mem.replaceOwned(u8, a, tc.tmpl, "{s}", null_cmp);
+            defer a.free(sql);
+            for ([_]usize{ 1, 3 }) |workers| {
+                const got = try Helpers.runSpineJsonlScan(a, io, sql, workers, true);
+                defer a.free(got);
+                try std.testing.expectEqualStrings(tc.want, got);
+            }
+        }
     }
 
     // Negative tests: window outputs, group keys, and derived-table columns are never marked `from_agg`.

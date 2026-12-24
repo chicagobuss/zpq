@@ -110,7 +110,6 @@ pub fn evalBoundPredMask(
     bridge: Bridge,
 ) anyerror!void {
     switch (pred) {
-        .always_false => @memset(mask, 0),
         .filter => |f| {
             if (!try eval_tile.evalFilterMask(a, f, reads, read_meanings, tile, mask)) {
                 try bridge.eval_filter(bridge.ctx, a, f, tile, mask);
@@ -137,13 +136,9 @@ pub fn evalBoundPredMask(
         },
         .cmp => |x| {
             if (!eval_table.hasAnyKept(mask, tile.len)) return;
-            if (x.kind == .always_unknown) {
-                @memset(mask, 0);
-                return;
-            }
             const lv = try evalBoundVal(a, x.left, reads, read_meanings, tile, mask, bridge);
             const rv = try evalBoundVal(a, x.right, reads, read_meanings, tile, mask, bridge);
-            if (lv == .null_const or rv == .null_const) {
+            if (x.kind == .always_unknown or lv == .null_const or rv == .null_const) {
                 @memset(mask, 0);
                 return;
             }
@@ -230,7 +225,7 @@ pub fn evalBoundPredMask(
         .like => |lk| {
             if (!eval_table.hasAnyKept(mask, tile.len)) return;
             const val = try evalBoundVal(a, lk.expr, reads, read_meanings, tile, mask, bridge);
-            if (val == .null_const) {
+            if (lk.pattern_null or val == .null_const) {
                 @memset(mask, 0);
                 return;
             }
@@ -1778,4 +1773,61 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     const dtile: c.Tile = .{ .len = 66, .columns = &.{ .{ .data = .{ .int = &d1 } }, .{ .data = .{ .int = &d2 } } } };
     const date_out = (try eval_tile.evaluateFilter(a, date_cmp, &.{ 0, 1 }, &.{ .date, .date }, dtile)).?;
     for (0..66) |i| try testing.expectEqual(i % 3 == 0, date_out.data.boolean[i]);
+}
+
+test "eval_arith: BoundPred evaluates operands before returning UNKNOWN on NULL comparison or LIKE" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const dummy_bridge: Bridge = .{
+        .ctx = undefined,
+        .eval_legacy = struct {
+            fn f(_: *const anyopaque, _: std.mem.Allocator, _: ast.Expr, _: c.Meaning, _: c.Tile, _: []const u64) anyerror!c.Column {
+                unreachable;
+            }
+        }.f,
+        .eval_filter = struct {
+            fn f(_: *const anyopaque, _: std.mem.Allocator, _: filter_ast.Filter, _: c.Tile, _: []u64) anyerror!void {
+                unreachable;
+            }
+        }.f,
+    };
+
+    const reads = [_]usize{0};
+    const meanings = [_]c.Meaning{c.Meaning.uint64};
+    var vals = [_]i128{ 10, std.math.maxInt(u64) };
+    const tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .wide = &vals } }} };
+
+    const col_expr: bound_expr.BoundExpr = .{ .col = .{ .local = 0, .meaning = c.Meaning.uint64, .from_agg = true } };
+    const one_expr: bound_expr.BoundExpr = .{ .literal = .{ .meaning = c.Meaning.int64, .val = .{ .int_const = 1 }, .int_lit = 1 } };
+    const null_expr: bound_expr.BoundExpr = .{ .literal = .{ .meaning = .null_only, .val = .null_const } };
+    const add_expr: bound_expr.BoundExpr = .{ .call = .{
+        .bound = eval_table.bindBinOp(.add, col_expr.operand(), one_expr.operand()).?,
+        .args = &.{ &col_expr, &one_expr },
+        .depth = 2,
+    } };
+    const sub_expr: bound_expr.BoundExpr = .{ .call = .{
+        .bound = eval_table.bindBinOp(.sub, col_expr.operand(), one_expr.operand()).?,
+        .args = &.{ &col_expr, &one_expr },
+        .depth = 2,
+    } };
+
+    // Both operand orders of `always_unknown` must evaluate the arithmetic side and raise overflow.
+    const lhs_null: bound_expr.BoundPred = .{ .cmp = .{ .op = .Eq, .left = add_expr, .right = null_expr, .kind = .always_unknown } };
+    const rhs_null: bound_expr.BoundPred = .{ .cmp = .{ .op = .Eq, .left = null_expr, .right = add_expr, .kind = .always_unknown } };
+    try testing.expectError(error.IntegerOverflowAdd, evaluateBoundPred(a, lhs_null, &reads, &meanings, tile, dummy_bridge));
+    try testing.expectError(error.IntegerOverflowAdd, evaluateBoundPred(a, rhs_null, &reads, &meanings, tile, dummy_bridge));
+
+    // Non-overflowing operand still yields all false.
+    const sub_null: bound_expr.BoundPred = .{ .cmp = .{ .op = .Eq, .left = sub_expr, .right = null_expr, .kind = .always_unknown } };
+    const out = try evaluateBoundPred(a, sub_null, &reads, &meanings, tile, dummy_bridge);
+    try testing.expect(!out.data.boolean[0] and !out.data.boolean[1]);
+
+    // LIKE with NULL pattern evaluates its operand before returning all false.
+    const like_null: bound_expr.BoundPred = .{ .like = .{ .expr = add_expr, .kind = .general, .operand = "", .negate = false, .fold = false, .pattern_null = true } };
+    try testing.expectError(error.IntegerOverflowAdd, evaluateBoundPred(a, like_null, &reads, &meanings, tile, dummy_bridge));
+    const like_ok: bound_expr.BoundPred = .{ .like = .{ .expr = sub_expr, .kind = .general, .operand = "", .negate = false, .fold = false, .pattern_null = true } };
+    const like_out = try evaluateBoundPred(a, like_ok, &reads, &meanings, tile, dummy_bridge);
+    try testing.expect(!like_out.data.boolean[0] and !like_out.data.boolean[1]);
 }

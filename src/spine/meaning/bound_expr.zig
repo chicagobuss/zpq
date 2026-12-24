@@ -257,7 +257,6 @@ const BindCtx = struct {
 
 pub const BoundPred = union(enum) {
     filter: filter_ast.Filter,
-    always_false,
     and_: []const BoundPred,
     or_: []const BoundPred,
     cmp: Cmp,
@@ -269,7 +268,7 @@ pub const BoundPred = union(enum) {
     pub const Cmp = struct { op: filter_ast.Operator, left: BoundExpr, right: BoundExpr, kind: CmpKind };
     pub const NullCheck = struct { expr: BoundExpr, is_not: bool };
     pub const InList = struct { expr: BoundExpr, values: []const BoundExpr, kinds: []const CmpKind, negate: bool };
-    pub const Like = struct { expr: BoundExpr, kind: filter_ast.LikeKind, operand: []const u8, negate: bool, fold: bool };
+    pub const Like = struct { expr: BoundExpr, kind: filter_ast.LikeKind, operand: []const u8, negate: bool, fold: bool, pattern_null: bool = false };
 };
 
 fn hasPostAgg(post_agg: []const bool) bool {
@@ -396,7 +395,14 @@ fn bindPredNode(ctx: BindCtx, pred: syntax.Predicate, negated: bool, depth: u32)
                     .negate = lk.negate != negated,
                     .fold = bl.fold,
                 } },
-                .or_filter => .always_false,
+                .or_filter => .{ .like = .{
+                    .expr = e,
+                    .kind = .general,
+                    .operand = "",
+                    .negate = lk.negate != negated,
+                    .fold = lk.fold,
+                    .pattern_null = true,
+                } },
                 else => unreachable,
             };
         },

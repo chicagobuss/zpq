@@ -6,6 +6,7 @@
 //! window has one per partition, so neither knows any of these rules.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
 const cmp = @import("../../core/cmp.zig");
@@ -98,14 +99,16 @@ pub const Int = struct {
     /// and the lowest 64 bits of the sum, which wraps, say the rest.
     fn sumOf(values: []const i64) i128 {
         std.debug.assert(values.len <= rows.block);
-        const Some = @Vector(16, u64);
+        // WebAssembly without vectors makes a variable of every lane, and a processor has too few registers for so many.
+        const lanes = if (builtin.cpu.arch.isWasm()) 1 else 16;
+        const Some = @Vector(lanes, u64);
         // Several can be shifted in one instruction only without a sign, so each is made larger by 2^63.
         const more: u64 = 1 << 63;
         var sums: Some = @splat(0);
         var tops: Some = @splat(0);
         var n: usize = 0;
-        while (n + 16 <= values.len) : (n += 16) {
-            const some: Some = @bitCast(values[n..][0..16].*);
+        while (n + lanes <= values.len) : (n += lanes) {
+            const some: Some = @bitCast(values[n..][0..lanes].*);
             sums +%= some;
             tops += (some ^ @as(Some, @splat(more))) >> @splat(32);
         }

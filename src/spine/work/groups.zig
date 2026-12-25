@@ -2558,6 +2558,79 @@ fn expectGrowth(least: bool) !void {
     try t.expect(if (least) part.slots.len < 2 * keys.len else part.slots.len > 2 * keys.len);
 }
 
+test "groups: the least and the largest text of each move with it and merge, whether they stand in the record or not" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const calls = [_]c.Total{ .{ .keep = .min_bytes, .arg = .of(1) }, .{ .keep = .max_bytes, .arg = .of(1) } };
+    var layout: Layout = try .init(t.allocator, &.{.{ .name = "k", .meaning = .int64 }}, &calls, &.{}, false);
+    defer layout.deinit(t.allocator);
+    // 23 bytes have room in the record. Each group gets all of these in turn and begins with another than the next one.
+    const lengths = [_]usize{ 23, 24, 3, 40, 22, 90, 1 };
+    const rounds = 8;
+    const at_once = 100;
+    for ([_]bool{ false, true }) |turned| {
+        var parts: [2]Part = @splat(.init(t.allocator, &layout));
+        defer for (&parts) |*part| part.deinit();
+        var want: [2][rounds * at_once][2]c.Text = undefined;
+        for (&parts, &want, 0..) |*part, *texts_of, which_part| for (0..2 * rounds) |n| {
+            const round = n / 2;
+            // More groups come each time, so the records of those before have to move.
+            for (0..round + 1) |some| {
+                var keys: [at_once]i64 = undefined;
+                var texts: [at_once]c.Text = undefined;
+                var hashes: [at_once]u64 = undefined;
+                var lanes: [at_once]u32 = undefined;
+                var groups: [at_once]u32 = undefined;
+                for (&keys, &texts, &lanes, 0..) |*key, *text, *lane, i| {
+                    const k = some * at_once + i;
+                    key.* = @intCast(k);
+                    lane.* = @intCast(i);
+                    const new = try arena.allocator().alloc(u8, lengths[(k + n + 3 * which_part) % lengths.len]);
+                    @memset(new, 'x');
+                    // Further out each time, once at the one end and once at the other.
+                    new[0] = @intCast(if (n % 2 == 0) 100 + n + which_part else 99 - n - which_part);
+                    text.* = new;
+                    if (some == round and n % 2 == 0) texts_of[k] = .{ new, new };
+                    texts_of[k][if (n % 2 == 0) 1 else 0] = new;
+                }
+                const columns: [2]c.Column = .{ .{ .data = .{ .int = &keys } }, .{ .data = .{ .bytes = &texts } } };
+                const input: c.Tile = .{ .columns = &columns, .len = at_once };
+                const all: rows.Lanes = .of(&lanes);
+                rows.hash(.{ .columns = columns[0..1] }, all.indices(), .equal, &hashes, null);
+                try part.findAll(columns[0..1], input, all, &hashes, &groups);
+                const base: c.Position = .{ .segment = 0, .row = 0 };
+                for (0..calls.len) |which| try part.fold(which, &groups, all, columns[1], null, base);
+            }
+        };
+        for (&parts, &want) |*part, *texts_of| try expectTexts(part, texts_of);
+        const into = &parts[@intFromBool(turned)];
+        const other = &parts[@intFromBool(!turned)];
+        try into.takeRange(other, 0, other.len());
+        // Those of the second part are further out at both ends.
+        try expectTexts(into, &want[1]);
+        var aside = try into.setAside(t.allocator, 4, 1 << 20);
+        defer aside.deinit();
+        try aside.part.finish();
+        try expectTexts(&aside.part, &want[1]);
+        try expectTexts(other, &want[@intFromBool(!turned)]);
+    }
+}
+
+fn expectTexts(part: *const Part, want: []const [2]c.Text) !void {
+    const t = std.testing;
+    try t.expectEqual(want.len, part.len());
+    // All are lent before the first is looked at.
+    const lent = try t.allocator.alloc([2]c.Text, part.len());
+    defer t.allocator.free(lent);
+    for (lent, 0..) |*texts, group| for (texts, 1..) |*text, column| {
+        text.* = part.value(column, group).?.bytes;
+    };
+    for (lent, 0..) |texts, group| for (texts, want[@intCast(part.value(0, group).?.int)]) |got, text| {
+        try t.expectEqualStrings(text, got);
+    };
+}
+
 test "groups: texts of one length and one hash are told apart, wherever the first row of each stands in a block" {
     const t = std.testing;
     const layout: Layout = try .init(t.allocator, &.{

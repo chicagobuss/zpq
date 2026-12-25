@@ -15,6 +15,8 @@ pub const What = enum {
     ruled_out_by_nan,
     /// Chunks that weren't in memory and that the kernel was told of before anybody read them.
     told_ahead,
+    /// The bytes of those that the kernel was told of.
+    bytes_told,
     /// How often a local file was opened.
     files_opened,
     /// How often a reader asked whether the local file that it reads is still the same.
@@ -42,7 +44,11 @@ pub const What = enum {
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));
 
 pub inline fn add(what: What) void {
-    if (builtin.is_test) _ = counts[@backingInt(what)].fetchAdd(1, .monotonic);
+    addMany(what, 1);
+}
+
+pub inline fn addMany(what: What, n: usize) void {
+    if (builtin.is_test) _ = counts[@backingInt(what)].fetchAdd(n, .monotonic);
 }
 
 /// How many since this was last asked.

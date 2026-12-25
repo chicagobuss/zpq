@@ -9,6 +9,7 @@ const bloom = @import("../../core/parquet/bloom.zig");
 const Segment = @import("cuts.zig").Segment;
 const forFilterOnly = @import("cuts.zig").forFilterOnly;
 const decidesOrTests = @import("cuts.zig").decidesOrTests;
+const covers = @import("../../core/filter/membership.zig").dictionaryCoversChunk;
 const fast = @import("../../core/writer/fastpath.zig");
 const consumer = @import("../../core/consumer/types.zig");
 const RGSrc = consumer.RGSrc;
@@ -19,6 +20,8 @@ pub const Span = struct {
     len: usize,
     /// Whether it takes these bytes to say which rows are wanted. If not, they are only wanted once a row is left.
     decides: bool = true,
+    /// So many bytes at its start are a dictionary that may rule out the row group. Zero if there is none that could.
+    asks: usize = 0,
 };
 
 /// Which file of its source a raw copy is from. The descriptor is only lent.
@@ -130,6 +133,7 @@ pub const RowGroup = struct {
         for (0..plan.columns.len) |i| {
             var span = try g.chunk(plan, i, len) orelse continue;
             span.decides = !choosy or decidesOrTests(plan, plan.columns[i].column.id, passed != null);
+            span.asks = g.asked(plan, plan.columns[i].column.id);
             if (span.len > 0) spans.appendAssumeCapacity(span);
         }
         std.mem.sort(Span, spans.items, {}, struct {
@@ -150,6 +154,17 @@ pub const RowGroup = struct {
         const cm = g.rg.columns.items[id].meta_data orelse return error.BadMetadata;
         const all = fast.chunkRange(&cm, len) orelse return error.InvalidColumnOffsets;
         return .{ .start = all.start, .len = all.len };
+    }
+
+    /// The size of the dictionary page of column `id`, if a cut can be decided by it and it is a small part of the chunk.
+    fn asked(g: RowGroup, plan: C.ReadPlan, id: C.ColumnId) usize {
+        const cut = for (plan.cuts) |cut| {
+            if (cut == .column and cut.column.id == id and !cut.column.keep_null and !cut.column.seen and cut.column.set != .all) break true;
+        } else false;
+        if (g.passed != null or !cut) return 0;
+        const cm = &(g.rg.columns.items[id.index()].meta_data orelse return 0);
+        const len = g.dictionaryOf(id.index()) orelse return 0;
+        return if (covers(cm) and len <= g.storedOf(id.index()) / 8) len else 0;
     }
 
     pub fn size(g: RowGroup) usize {

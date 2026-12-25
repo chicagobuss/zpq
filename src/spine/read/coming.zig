@@ -4,7 +4,8 @@
 //!
 //! A worker that begins a row group tells of its chunks, and then of those of the next ones, for all workers. What is
 //! told and not yet begun stays below what the disk takes at once. Chunks that are only wanted once a row passes the
-//! filter are told of when rows do, and ahead of time while that was so in the row group before. A file that is in
+//! filter are told of when rows do, and ahead of time while that was so in the row group before. Where a dictionary may
+//! rule out the row group, that is told of first, and the rest once it hasn't. A file that is in
 //! memory costs one question for each chunk, and nobody looks ahead in it. All of it is advice: what isn't told of is
 //! read all the same.
 const std = @import("std");
@@ -34,6 +35,8 @@ workers: usize = 1,
 promising: usize = std.math.maxInt(usize),
 /// Whether rows were left in most tiles of the row group that ended last.
 stays: std.atomic.Value(bool) = .init(false),
+/// Whether the last row group that a dictionary was asked about was left by it.
+leaves: std.atomic.Value(bool) = .init(false),
 /// One worker at a time looks ahead. The others go on with their own work.
 busy: std.atomic.Value(bool) = .init(false),
 /// What the disk says of itself: asked for with the first chunk that isn't in memory.
@@ -96,10 +99,11 @@ pub const Look = struct {
         defer if (c.begun.load(.seq_cst) > n) {
             _ = c.giveBack(n);
         };
+        const first = c.asksFirst(spans);
         const all = c.stays.load(.monotonic);
         for (spans) |span| {
-            if (!span.decides and !all) continue;
-            const end = span.start + span.len;
+            if (if (first) span.asks == 0 else !span.decides and !all) continue;
+            const end = span.start + if (first) span.asks else span.len;
             if (end <= c.from) continue;
             const start = @max(span.start, c.from);
             if (here(file, start, end)) continue;
@@ -120,14 +124,26 @@ pub const Look = struct {
     }
 };
 
-/// Tell of a segment that a worker is in: of the chunks that decide which rows are wanted, or of the others.
+/// Whether a dictionary has to say first that the others are wanted.
+pub fn asksFirst(c: *const Coming, spans: []const parquet.Span) bool {
+    if (c.leaves.load(.monotonic)) return false;
+    return for (spans) |span| {
+        if (span.asks > 0) break true;
+    } else false;
+}
+
+/// Tell of a segment that a worker is in: of the dictionaries that are asked first, of the chunks that decide which rows are wanted, or of the others.
 /// Whether one of them wasn't in memory. With `again` it was told of before it began, and what the disk hasn't brought
 /// yet isn't counted a second time.
-pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: bool, again: bool) bool {
+pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, which: Which, again: bool) bool {
     if (!works) return false;
     var missing = false;
-    for (spans) |span| if (span.decides == decide) {
-        const end = span.start + span.len;
+    for (spans) |span| if (switch (which) {
+        .asked => span.asks > 0,
+        .deciding => span.decides,
+        .others => !span.decides,
+    }) {
+        const end = span.start + if (which == .asked) span.asks else span.len;
         if (here(file, span.start, end)) continue;
         missing = true;
         _ = c.chunk(file, span.start, end, null);
@@ -135,6 +151,8 @@ pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, decide: boo
     };
     return missing;
 }
+
+pub const Which = enum { asked, deciding, others };
 
 /// Whether all of that is in memory, as far as anybody can tell.
 pub fn here(file: fs.Mapped, start: usize, stop: usize) bool {
@@ -193,6 +211,7 @@ fn chunk(c: *Coming, file: fs.Mapped, start: usize, stop: usize, early: ?*Count)
             _ = own.fetchAdd(n, .seq_cst);
         }
         kernel.willNeed(fd, at, base + at, n);
+        counts.addMany(.bytes_told, n);
         at += n;
     }
     return stop;

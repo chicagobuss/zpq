@@ -180,7 +180,22 @@ const Worker = struct {
     seen: usize = 0,
     left: usize = 0,
     told: bool = false,
+    /// Whether the kernel knows only of dictionaries yet, and of nothing else before one of them has left the row group.
+    asks: bool = false,
+    home: *Local,
 
+    /// The dictionaries haven't ruled out the row group.
+    fn isLeft(ctx: *anyopaque) void {
+        const w: *Worker = @ptrCast(@alignCast(ctx));
+        if (!w.asks) return;
+        w.asks = false;
+        const c = &w.home.coming;
+        c.leaves.store(true, .monotonic);
+        w.told = c.stays.load(.monotonic);
+        const file = w.piece.file.backing.mapped;
+        _ = c.now(file, w.group.spans, .deciding, false);
+        if (w.told) _ = c.now(file, w.group.spans, .others, false);
+    }
     fn mostStay(w: *const Worker) bool {
         return 2 * w.left >= w.seen;
     }
@@ -303,10 +318,16 @@ const Local = struct {
         if (p.csv == null and p.file.backing == .mapped) {
             const file = p.file.backing.mapped;
             w.told = r.coming.stays.load(.monotonic);
+            w.asks = !nothing and !stays and r.coming.asksFirst(w.group.spans);
+            if (w.asks) {
+                if (r.coming.now(file, w.group.spans, .asked, again)) cold = true;
+                w.asks = cold;
+                if (cold) w.told = true; // the others are for `isLeft`
+            }
             // Whoever took the row group's first piece tells of all of it.
-            if (!nothing and !p.goesOn()) {
-                if (r.coming.now(file, w.group.spans, true, again)) cold = true;
-                if (w.told and r.coming.now(file, w.group.spans, false, again)) cold = true;
+            if (!nothing and !w.asks and !p.goesOn()) {
+                if (r.coming.now(file, w.group.spans, .deciding, again)) cold = true;
+                if (w.told and r.coming.now(file, w.group.spans, .others, again)) cold = true;
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
@@ -345,7 +366,7 @@ const Local = struct {
         w.left += @intFromBool(next_is != .passed);
         if (w.told or w.left < 2 or !w.mostStay()) return;
         w.told = true;
-        _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, false, false);
+        _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, .others, false);
     }
     fn goOn(r: *Local, id: usize, fb: C.Feedback) !?C.Next {
         const w = &r.workers[id];
@@ -380,6 +401,7 @@ const Local = struct {
             false;
         w.len = step.rows;
         r.count(w, step.next);
+        if (step.ruled_out) r.coming.leaves.store(false, .monotonic);
         if (!again) step.count(r.lent, id);
         return step.next;
     }
@@ -691,7 +713,9 @@ pub fn open(
         .scratch = .of(lease.allocator, lease.bytes, workers),
         .tiles = .init(lease, workers, evaluator),
         .group_arena = .init(lease.allocator),
+        .home = r,
     };
+    for (r.workers) |*w| w.tiles.left = .{ .ctx = w, .call = Worker.isLeft };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
     const vtable = if (r.visits == null) &Local.vtable else &Local.best_first;
     return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before };

@@ -32,34 +32,36 @@ fn leaveMemory(path: []const u8) !bool {
 }
 
 /// Opening a file touches its first bytes and its footer. Around those the kernel reads more than what is asked for, on
-/// some disks megabytes. So here the rows are far away from both.
-fn writeApart(io: std.Io, a: std.mem.Allocator, from: []const u8, dir: std.Io.Dir, name: []const u8) !void {
+/// some disks megabytes. So here the rows are far away from both, and row groups `between` from each other.
+fn writeApart(io: std.Io, a: std.mem.Allocator, from: []const u8, dir: std.Io.Dir, name: []const u8, between: usize) !void {
     const apart = 64 << 20;
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, from, a, .limited(1 << 20));
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, from, a, .limited(16 << 20));
     const meta = try metadata.open(a, bytes);
-    for (meta.row_groups.items) |*rg| for (rg.columns.items) |*chunk| {
+    const file = try dir.createFile(io, name, .{});
+    defer file.close(io);
+    const all = apart + between * meta.row_groups.items.len;
+    // The indexes stay together, behind all rows.
+    try file.writePositionalAll(io, bytes[4..], 4 + all);
+    for (meta.row_groups.items, 0..) |*rg, i| for (rg.columns.items) |*chunk| {
         const cm = &chunk.meta_data.?;
-        chunk.file_offset += apart;
-        cm.data_page_offset += apart;
-        for ([_]*?i64{
-            &cm.dictionary_page_offset,
-            &cm.bloom_filter_offset,
-            &chunk.column_index_offset,
-            &chunk.offset_index_offset,
-        }) |at| if (at.*) |*offset| {
-            offset.* += apart;
-        };
+        const away: i64 = @intCast(apart + between * i);
+        const start: usize = @intCast(cm.dictionary_page_offset orelse cm.data_page_offset);
+        try file.writePositionalAll(io, bytes[start..][0..@intCast(cm.total_compressed_size)], start + @as(usize, @intCast(away)));
+        chunk.file_offset += away;
+        cm.data_page_offset += away;
+        if (cm.dictionary_page_offset) |*offset| offset.* += away;
+        for ([_]*?i64{ &cm.bloom_filter_offset, &chunk.column_index_offset, &chunk.offset_index_offset }) |at|
+            if (at.*) |*offset| {
+                offset.* += @intCast(all);
+            };
     };
     var footer: thrift.Writer = .init(a);
     try meta.write(&footer);
     var ending: [8]u8 = "0000PAR1".*;
     std.mem.writeInt(u32, ending[0..4], @intCast(footer.bytes().len), .little);
-    const file = try dir.createFile(io, name, .{});
-    defer file.close(io);
     try file.writePositionalAll(io, "PAR1", 0);
-    try file.writePositionalAll(io, bytes[4..], 4 + apart);
-    try file.writePositionalAll(io, footer.bytes(), bytes.len + 2 * apart);
-    try file.writePositionalAll(io, &ending, bytes.len + 2 * apart + footer.bytes().len);
+    try file.writePositionalAll(io, footer.bytes(), bytes.len + all + apart);
+    try file.writePositionalAll(io, &ending, bytes.len + all + apart + footer.bytes().len);
 }
 
 test "spine read: the kernel is told of chunks that aren't in memory, and of none that nobody may want" {
@@ -71,7 +73,7 @@ test "spine read: the kernel is told of chunks that aren't in memory, and of non
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const from = "ci/fixtures/parquet/filtered_records_indexed.parquet";
-    try writeApart(io, a, from, tmp.dir, "x.parquet");
+    try writeApart(io, a, from, tmp.dir, "x.parquet", 0);
     const path = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
     if (!try leaveMemory(path)) return error.SkipZigTest;
     // 16 row groups. The conditions are such that no footer and no dictionary settles them.
@@ -127,8 +129,60 @@ test "spine read: the kernel is told of chunks that aren't in memory, and of non
     // Nor is one that was told of and hasn't come yet when its row group begins. Each is at a place that nobody has read.
     for ([_]bool{ true, false }, [_]usize{ 4 << 20, 8 << 20 }) |again, away| {
         const other = [_]@TypeOf(spans[0]){.{ .start = middle + away, .len = page, .decides = true }};
-        try t.expect(c.now(file, &other, true, again));
+        try t.expect(c.now(file, &other, .deciding, again));
         try t.expectEqual(@intFromBool(!again), counts.take(.told_ahead));
+    }
+}
+
+test "spine read: a dictionary that rules out a row group is all that is read of it" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Six row groups of 40,000 rows. Their footers all allow every value from 0 to 999, and each has a tenth of those.
+    const c = @import("../contract.zig");
+    const writes = @import("../query.zig").parquet;
+    const n = 40_000;
+    const tile = c.Lease.most_rows;
+    const keys = try a.alloc(i64, n);
+    const others = try a.alloc(i64, n);
+    const ps = try writes.ParquetSink.init(a, &.{ .{ .name = "k", .meaning = .int64 }, .{ .name = "v", .meaning = .int64 } }, null);
+    defer ps.deinit();
+    ps.options.cuts = .{ .rows = n };
+    const out = ps.sink();
+    var prng: std.Random.DefaultPrng = .init(3);
+    for (0..6) |group| {
+        for (keys, others, 0..) |*key, *other, i| {
+            key.* = if (i < 2) @intCast(999 * i) else @intCast(prng.random().uintLessThan(usize, 99) * 10 + group + 1);
+            other.* = prng.random().int(i64);
+        }
+        var from: usize = 0;
+        while (from < n) : (from += tile) {
+            const to = @min(n, from + tile);
+            try out.write(out.ctx, .{ .tile = .{ .len = to - from, .columns = &.{ .{ .data = .{ .int = keys[from..to] } }, .{ .data = .{ .int = others[from..to] } } } } });
+        }
+    }
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(io, .{ .sub_path = "near.parquet", .data = ps.committed });
+    try writeApart(io, a, try tmp.dir.realPathFileAlloc(io, "near.parquet", a), tmp.dir, "k.parquet", 8 << 20);
+    const path = try tmp.dir.realPathFileAlloc(io, "k.parquet", a);
+    if (!try leaveMemory(path)) return error.SkipZigTest;
+    for ([_]usize{ 1, 3 }) |workers| {
+        var told: [2]usize = undefined;
+        // One row group has some of the first, and all have some of the second. No Bloom filter knows of a range.
+        for (&told, [_][]const u8{ "k BETWEEN 16 AND 19", "k BETWEEN 15 AND 999" }) |*bytes, where| {
+            const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE {s}", .{ path, where });
+            const want = try answer(a, sql, workers);
+            try t.expect(try leaveMemory(path));
+            _ = counts.take(.bytes_told);
+            try t.expectEqualStrings(want, try answer(a, sql, workers));
+            bytes.* = counts.take(.bytes_told);
+        }
+        errdefer std.debug.print("{d} workers, {d} and {d} bytes\n", .{ workers, told[0], told[1] });
+        try t.expect(told[0] * 14 < told[1]);
     }
 }
 

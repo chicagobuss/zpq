@@ -102,6 +102,8 @@ pub const Tiles = struct {
     none: bool = false,
     /// A dictionary was too large to count by it. The next row groups are likely to be the same, so nobody tries again.
     many_entries: bool = false,
+    /// Whom to tell that the dictionaries leave a row group, before any other page of it is read.
+    left: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void } = null,
 
     pub fn init(
         lease: C.Lease,
@@ -624,6 +626,7 @@ pub const Tiles = struct {
         if (from == g.from) for (t.columns, plan.columns) |*col, slot| {
             if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
         };
+        if (t.left) |left| left.call(left.ctx);
         if (file == .parts and g.passed == null) {
             defer scratch.clear();
             t.out = try page_index.ruledOut(t.group.allocator(), scratch.allocator(), g, file.parts, cuts);

@@ -205,6 +205,10 @@ pub const Tiles = struct {
         cuts: []const C.Cut,
     ) !Step {
         if (from < g.from or from >= g.to) return error.BadCursor;
+        // Each tile is twice as large as the one before it, up to `most`.
+        if (from == g.from) if (enough(plan, cuts)) |rows| {
+            t.rows = @min(t.rows, std.math.ceilPowerOfTwo(usize, rows) catch t.most);
+        };
         while (true) {
             errdefer t.drop();
             if (t.at != from and !try t.open(scratch, g, file, plan, from, cuts)) {
@@ -256,6 +260,14 @@ pub const Tiles = struct {
                 .none = t.none,
             };
         }
+    }
+
+    /// How many rows of the first tile a LIMIT may want, if all that are read go on. The others would be decoded for
+    /// nothing, in every column. Where some are left out nobody knows how many it takes.
+    fn enough(plan: C.ReadPlan, cuts: []const C.Cut) ?usize {
+        const wanted = plan.wanted orelse return null;
+        if (plan.filter != null or cuts.len > 0 or plan.tests.len > 0) return null;
+        return @max(64, wanted.rows);
     }
 
     /// All rows of a row group, as how often each entry of its dictionaries comes. That takes far less than to say of

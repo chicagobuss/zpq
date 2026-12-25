@@ -999,6 +999,45 @@ test "summary: two WHEREs on one arm count the outer one once" {
     };
 }
 
+test "summary: a LIMIT that every row counts for decodes hardly more than it wants" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const n = 20_000;
+    const tile = c.Lease.most_rows;
+    const ids = try a.alloc(i64, n);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast(i);
+    const ps = try parquet.ParquetSink.init(a, &.{.{ .name = "id", .meaning = .int64 }}, null);
+    defer ps.deinit();
+    const out = ps.sink();
+    for ([_][2]usize{ .{ 0, tile }, .{ tile, n } }) |part| {
+        const some = ids[part[0]..part[1]];
+        try out.write(out.ctx, .{ .tile = .{ .len = some.len, .columns = &.{.{ .data = .{ .int = some } }} } });
+    }
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "ids.parquet", .data = ps.committed });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "ids.parquet", a);
+    defer a.free(path);
+    for ([_]struct { []const u8, u64 }{
+        .{ "LIMIT 1", 64 },
+        .{ "LIMIT 10", 64 },
+        .{ "LIMIT 10 OFFSET 60", 128 },
+        .{ "LIMIT 65", 128 },
+        .{ "LIMIT 129", 256 },
+        .{ "LIMIT 17000", n },
+        .{ "", n },
+        // Nobody knows how many rows it takes.
+        .{ "WHERE id % 2 = 0 LIMIT 10", tile },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' {s}", .{ path, case[0] });
+        defer a.free(sql);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], (try countedScan(a, sql, 1, false)).rows_scanned);
+    }
+}
+
 test "summary: a WHERE in one arm of a UNION ALL leaves the other arms' rows counted" {
     const t = std.testing;
     const a = t.allocator;

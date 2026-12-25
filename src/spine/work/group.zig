@@ -1548,14 +1548,14 @@ const Group = struct {
                 var most: usize = 0;
                 for (s.workers) |*from| most += from.mostFor(range, all);
                 try part.expect(most);
-                try part.expectRecords(most);
+                try part.expectRecords(most, shares);
             }
             for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));
             for (s.workers) |*from| try from.giveTo(part, range, all);
             // Which groups are in which range is chance, so one says how many there are in all if it has some.
             if (range == n * each and each > 1 and part.len() >= enough_groups) {
                 const groups = part.len() * each;
-                try part.expectRecords(groups + groups / 16);
+                try part.expectRecords(groups + groups / 16, shares);
             }
         }
     }

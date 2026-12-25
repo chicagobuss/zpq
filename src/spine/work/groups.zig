@@ -1194,13 +1194,15 @@ pub const Part = struct {
 
     /// About so many groups there will be in all. Their records then have their place at once, and need not move again and
     /// again while they grow. That is in large pages if there are any: whoever reads groups in another order than they lie
-    /// here would otherwise look for the page of nearly every one.
-    pub fn expectRecords(part: *Part, groups: usize) !void {
+    /// here would otherwise look for the page of nearly every one. `parts`: so many will ask for as much. There have to be
+    /// enough large pages for all of them: for the first one that gets none, the system moves others' memory to make some,
+    /// and meanwhile no worker gets any at all.
+    pub fn expectRecords(part: *Part, groups: usize, parts: usize) !void {
         const layout = part.layout;
         if (layout.least or groups <= part.len()) return;
         var bytes: usize = 0;
         for (layout.words) |words| bytes += groups * words * @sizeOf(u64);
-        const advise = bytes >= 2 * huge_pages.huge_page_size and huge_pages.worthAdvising(bytes);
+        const advise = bytes >= 2 * huge_pages.huge_page_size and huge_pages.worthAdvising(bytes * parts);
         for (&part.records, layout.words) |*list, words| {
             if (words == 0) continue;
             try list.ensureTotalCapacityPrecise(part.a, groups * words);

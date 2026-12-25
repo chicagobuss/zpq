@@ -1002,13 +1002,16 @@ fn countIn(store: c.RunningStep, segment: u64, texts: []const c.Text, counts: []
     return countInTiles(store, segment, texts, counts, nulls, 1, null);
 }
 
-test "whether groups are few enough goes by all the memory they take, texts included" {
+test "whether rows are read twice goes by how much they add to the groups, texts included" {
     const per_tile = 1000;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    // Two keys with as many different values, but the texts of one take most of the memory.
-    var before: [2]usize = undefined;
-    for (&before, [_]usize{ 7, 107 }) |*taken, length| {
+    // Keys that come so many times each, of so many bytes. If more is added for each row, it takes less to begin again.
+    for ([_]struct { times: usize, length: usize, twice: bool }{
+        .{ .times = 1, .length = 7, .twice = true },
+        .{ .times = 16, .length = 7, .twice = false },
+        .{ .times = 16, .length = 507, .twice = true },
+    }) |case| {
         const st = try group.start(.{
             .relation = .of(0),
             .inputs = &.{},
@@ -1022,13 +1025,13 @@ test "whether groups are few enough goes by all the memory they take, texts incl
         }, &.{}, .{ .allocator = t.allocator, .bytes = 32 << 20 }, 1, evaluator);
         defer st.deinit(st.ctx);
         const w = st.worker(st.ctx, 0);
-        taken.* = for (0..500) |n| {
+        const twice = for (0..1000) |n| {
             _ = arena.reset(.retain_capacity);
             const texts = try arena.allocator().alloc(c.Text, per_tile);
             for (texts, n * per_tile..) |*text, i| {
-                const all = try arena.allocator().alloc(u8, length);
+                const all = try arena.allocator().alloc(u8, case.length);
                 @memset(all, 'x');
-                _ = try std.fmt.bufPrint(all, "{d:0>7}", .{i});
+                _ = try std.fmt.bufPrint(all, "{d:0>7}", .{i / case.times});
                 text.* = all;
             }
             const reply = try w.tile(w.ctx, .{
@@ -1036,11 +1039,11 @@ test "whether groups are few enough goes by all the memory they take, texts incl
                 .len = per_tile,
                 .columns = &.{.{ .data = .{ .bytes = texts } }},
             });
-            if (reply.flow == .not_proven) break n * per_tile;
-        } else return error.NeverTooMany;
+            if (reply.flow == .not_proven) break true;
+        } else false;
+        errdefer std.debug.print("{d} times {d} bytes\n", .{ case.times, case.length });
+        try t.expectEqual(case.twice, twice);
     }
-    const short, const long = before;
-    try t.expect(long * 2 < short);
 }
 
 /// The same segment as `parts` tiles or fewer. Each has a copy of the texts that is gone when the next one comes.

@@ -746,7 +746,7 @@ test "counts by dictionary: more groups than a worker keeps apart, with any memo
     }
 }
 
-test "counts by dictionary: with a small limit, as long as the groups are few" {
+test "counts by dictionary: with a small limit, unless the groups are so large that it is quicker to read twice" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -765,7 +765,7 @@ test "counts by dictionary: with a small limit, as long as the groups are few" {
         const others = try a.alloc(Row, 2400);
         for (others, 0..) |*row, i| {
             const x = g * 2400 + i;
-            row.* = .{ .l = @bitCast(@as(u64, x) *% 0x9e3779b97f4a7c15), .s = try std.fmt.allocPrint(a, "the value {d}", .{x}) };
+            row.* = .{ .l = @bitCast(@as(u64, x) *% 0x9e3779b97f4a7c15), .s = try std.fmt.allocPrint(a, "the value {d:0>600}", .{x}) };
         }
         group.* = others;
     }
@@ -780,13 +780,15 @@ test "counts by dictionary: with a small limit, as long as the groups are few" {
         const right = (try ask(a, sql, .{ .scan_all = true })).text;
         for ([_]usize{ 1, 8 }) |workers| {
             errdefer std.debug.print("{d} workers: {s}\n", .{ workers, sql });
-            // Enough for all the groups, but not for a worker to keep so many to itself. Texts take more.
-            const memory: usize = if (name[0] == 'l') 4 << 20 else 8 << 20;
+            // Not enough for a worker to keep all to itself. All numbers fit, and not all texts.
+            const memory: usize = if (name[0] == 'l') 6 << 20 else 8 << 20;
             const got = try ask(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
             try t.expectEqualStrings(right, got.text);
-            try t.expectEqual(file.few, got.counted > 0);
-            // Cells are the way for many groups, which is only taken once these were too many.
-            try t.expectEqual(file.few, shapes.rowsBy(.cells_written) + shapes.rowsBy(.cells_by_code) == 0);
+            // Other ways read twice and count no dictionaries. One is only taken once the groups of this one were too many,
+            // and too large beside their rows.
+            const all = file.few or name[0] == 'l';
+            try t.expectEqual(all, got.counted > 0);
+            if (all) try t.expectEqual(0, shapes.rowsBy(.cells_written) + shapes.rowsBy(.cells_by_code));
         }
     };
 }

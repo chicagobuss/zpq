@@ -308,7 +308,7 @@ const Top = struct {
     group: c.RelationId,
     key: ?usize = 0,
     loop: union(enum) {
-        /// No look, but all groups, as long as they are few.
+        /// No look, but all groups, unless it takes less to read twice.
         few,
         candidates: usize,
         first: c.GroupPlan.First,

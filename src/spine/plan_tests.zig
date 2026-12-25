@@ -2101,7 +2101,7 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         },
         &.{},
     };
-    // Where it costs little to read twice, all groups are made only as long as they are few. Otherwise their rows are
+    // Where it costs little to read twice, all groups are made only if that takes less. Otherwise their rows are
     // counted by all workers before.
     const twice: []const []const E = &.{
         &.{

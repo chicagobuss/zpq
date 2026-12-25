@@ -221,7 +221,7 @@ pub const Explain = struct {
                         .told => ", in any order and with their places",
                         .any => ", in any order",
                     });
-                    if (g.few != null) try e.out.writeAll(", as long as they are few");
+                    if (g.few != null) try e.out.writeAll(", unless there are so many that it is quicker to read twice");
                     if (g.only) |only| try e.out.print(", only what can be of the {d} largest by [{d}]{s}", .{
                         only.wanted, only.cells.step.index(),
                         switch (only.ties) {

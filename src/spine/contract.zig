@@ -787,8 +787,8 @@ pub const GroupPlan = struct {
     order: Order = .appearance,
     /// Leave out rows that belong to none of the largest groups. Only for the general loop.
     only: ?Only = null,
-    /// Report a failed proof as soon as the groups of a worker are more than it keeps to itself, but not before so many
-    /// rows have come. For a query that has another way then.
+    /// There is another way that reads all rows twice, but makes only few of the groups. Where more rows than this are to
+    /// be read, report a failed proof once a worker has more groups than it keeps to itself, if that way takes less.
     few: ?u64 = null,
     /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
     /// counts all rows. Otherwise empty, and the step takes no `Counted`.

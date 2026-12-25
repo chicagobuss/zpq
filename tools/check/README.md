@@ -408,8 +408,8 @@ leaves `zig-out/receipts/NAME.log` and `NAME.json`: the SHA and whether the tree
 oracle, the case files' tree hash, the fixtures, and the counts its runner printed. `zpq-check verdict` passes a tier
 only when every stage has a receipt for HEAD from a clean tree, its log still hashes as recorded, it ran something,
 failed nothing and skipped nothing it may not. A stage that tests only the earlier engine prints
-`ONLY THE EARLIER ENGINE: ` and what it tests; its line and the verdict say so beside the pass (`path-parity` and
-`stage-rewrites`). A unit test that cannot run on a platform says so with
+`ONLY THE EARLIER ENGINE: ` and what it tests; its line and the verdict say so beside the pass (`path-parity`). A unit
+test that cannot run on a platform says so with
 `if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "epoll")` (`src/test_skip.zig`): it is taken
 only where the target lacks the need, and the runner's log line carries it. The receipt keeps each skip's need and
 the host's OS, and the verdict excuses a skip only where that host does not meet the need (a Linux host never excuses
@@ -443,7 +443,8 @@ through it, and on Linux the shipped Lambda through the fake runtime (`zig build
 prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each in six cells: ndjson, Arrow and Parquet
 at `-j 1` and `-j 16`. Arrow and Parquet answers are compared as a logical table plus schema, never as bytes; NDJSON
 compares typed values (`1` and `1.0` differ). With `--oracle duckdb --engine spine` the new engine's answers are held to
-DuckDB's, and the written queries of `stage_rewrites.py` come first. The full tier's `r-fuzz` stage runs that at a fixed
+DuckDB's, and the written queries of `stage_rewrites.py` come first. (That script checks the earlier engine's rewrites, which no
+query reaches any more, so no gate runs it.) The full tier's `r-fuzz` stage runs that at a fixed
 seed, 20,000 queries (about 2 minutes), the nightly at a new seed each time, and the release gate 500,000. Without the
 two options it compares the earlier engine with itself, `ZPQ_STAGE_REWRITE=1` against `=0`, which isolates what the
 rewrites change and can't see a bug both paths share.

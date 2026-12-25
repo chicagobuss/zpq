@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Standing differential gate for R stage-boundary rewrites: default vs ZPQ_STAGE_REWRITE=0.
+"""Differential check of the earlier engine's R stage-boundary rewrites: default vs ZPQ_STAGE_REWRITE=0.
+
+No query reaches those rewrites any more, so no gate runs this. `fuzz_r.py` takes its queries for the new engine from here.
 
 Generates compact deterministic Parquet fixtures in `--workdir` (including all reviewer
 reproducers B1-B6 and the portable 61+3 R2/D23 matrix), runs each query through the normal
@@ -3628,7 +3630,6 @@ def main():
         out_p.write_text(json.dumps(payload, indent=2) + "\n")
 
     print(f"stage-rewrites: {checks - len(failures)}/{checks} checks passed")
-    print("ONLY THE EARLIER ENGINE: its stage rewrites (r-fuzz asks the new engine the same queries)")
     for f in failures:
         print(f"stage-rewrites: FAIL {f}", file=sys.stderr)
     return 1 if failures else 0

@@ -264,7 +264,7 @@
       "constfilter:cf_dict:false-int:distinct"
     ],
     "evidence": "unavailable",
-    "note": "registration only: the stage rewrites run in the CLI's and the service's multi-stage dispatch, which this in-process single-stage runner never reaches. The default against ZPQ_STAGE_REWRITE=0 is held to equal answers by the stage-rewrites stage (commit tier) and the r-fuzz stage (full tier)"
+    "note": "registration only: the stage rewrites run in the CLI's and the service's multi-stage dispatch, which this in-process single-stage runner never reaches. The default against ZPQ_STAGE_REWRITE=0 is held to equal answers by tools/check/stage_rewrites.py, which no gate runs any more: no query reaches the rewrites"
   },
   {
     "name": "ZPQ_CD_REPEAT",

@@ -731,12 +731,6 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
-    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "stage-rewrites", "plain", 600)) |r| {
-        r.addArgs(&.{ "--", python, "tools/check/stage_rewrites.py", "--workdir" });
-        r.addArg(b.pathJoin(&.{ parquet_dir, "stage-rewrites" }));
-        r.addArg("--binary");
-        r.addArtifactArg(fast.cli);
-    };
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "group-meaning", "plain", 300)) |r| {
         r.addArgs(&.{ "--", python, "tools/check/group_meaning.py", "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "group-meaning" }));

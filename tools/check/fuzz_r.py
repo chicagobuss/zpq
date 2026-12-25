@@ -177,7 +177,7 @@ def run_zpq(zpq_bin: str, sql: str, fmt: str, threads: int, rewrite_on: Optional
     env = dict(os.environ)
     env.pop("ZPQ_STAGE_REWRITE", None)
     env.pop("ZPQ_STAGE_TRACE", None)
-    env["ZPQ_ENGINE"] = "today"
+    env["ZPQ_ENGINE"] = ENGINE
     if rewrite_on is not None:
         env["ZPQ_STAGE_REWRITE"] = "1" if rewrite_on else "0"
     if rewrite_on:
@@ -1779,6 +1779,7 @@ def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table],
 
 
 REWRITE = "both"  # `--rewrite`: which stage-rewrite settings `--oracle duckdb` runs zpq under
+ENGINE = "today"  # `--engine`: what zpq runs the queries with. The stage rewrites are the earlier engine's alone
 
 
 def eval_query_duckdb(args_tuple) -> Dict[str, Any]:
@@ -1788,17 +1789,17 @@ def eval_query_duckdb(args_tuple) -> Dict[str, Any]:
     skipped = CASE_FILE in sql
     ref = None if skipped else duck_table(sql)
     cells, thread_mismatch, first = [], None, None
-    for mode in ("on", "off") if REWRITE == "both" else (REWRITE,):
+    for mode in ("new engine",) if ENGINE == "spine" else ("on", "off") if REWRITE == "both" else (REWRITE,):
         runs = {}
         for fmt, threads in CELLS:
-            r = runs[(fmt, threads)] = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=mode == "on", timeout_s=timeout_s)
+            r = runs[(fmt, threads)] = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=None if ENGINE == "spine" else mode == "on", timeout_s=timeout_s)
             first = first or (r if mode == "on" else None)
             cls, sev, detail = compare_to_duckdb(sql, fmt, r, ref, skipped)
             cells.append({"mode": mode, "fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail,
                           "rc_on": r.rc, "rc_off": None, "err_on": r.err_class, "err_off": None})
         for fmt in ("ndjson", "arrow", "parquet"):
             if not thread_mismatch and not same_answer(fmt, runs[(fmt, 1)], runs[(fmt, 16)]):
-                thread_mismatch = f"rewrite {mode}, {fmt}: -j1 (rc={runs[(fmt, 1)].rc}) vs -j16 (rc={runs[(fmt, 16)].rc})"
+                thread_mismatch = f"{mode}, {fmt}: -j1 (rc={runs[(fmt, 1)].rc}) vs -j16 (rc={runs[(fmt, 16)].rc})"
     admitted = first is not None and first.decision == "admit"
     return {"idx": idx, "tag": tag, "sql": sql, "decision": (first.decision if first else None) or "none",
             "rule": (first.rule if admitted else None) or "none", "reason": "none",
@@ -2048,7 +2049,12 @@ def main() -> int:
     ap.add_argument("--rewrite", choices=["on", "off", "both"], default="both",
                     help="with --oracle duckdb: the stage-rewrite settings zpq runs under (default: both, each judged "
                          "against DuckDB's answer; the rewrites are off by default, so `off` alone never tests them)")
+    ap.add_argument("--engine", choices=["spine", "today"], default="today",
+                    help="spine: the engine that zpq uses, against DuckDB (needs --oracle duckdb); today: the earlier "
+                         "engine, which only a zpq built with -Dengine-switch can be told to use")
     args = ap.parse_args()
+    if args.engine == "spine" and args.oracle != "duckdb":
+        ap.error("--engine spine has no stage rewrites to compare: give --oracle duckdb")
     if args.self_test:
         self_test()
         return 0
@@ -2067,7 +2073,8 @@ def main() -> int:
     configure(fix_dir)
     make_case_twin()
 
-    global ORACLE, REWRITE
+    global ORACLE, REWRITE, ENGINE
+    ENGINE = args.engine
     ORACLE = args.oracle == "duckdb"
     REWRITE = args.rewrite
     t0 = time.time()
@@ -2140,7 +2147,7 @@ def main() -> int:
         print("  rules:", dict(rules))
     for mode, counts in sorted(by_mode.items(), reverse=True) or [("", classes)]:
         if mode:
-            print(f"  -- rewrite {mode}")
+            print(f"  -- {mode}" if args.engine == "spine" else f"  -- rewrite {mode}")
         for key, n in sorted(counts.items()):
             print(f"  {key:44s} {n:8d}" + ("   <- finding" if is_finding(key.split(":")[0]) else ""))
     print(f"  thread_mismatches {thread_mismatches}")

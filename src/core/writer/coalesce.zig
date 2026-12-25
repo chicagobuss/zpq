@@ -316,9 +316,19 @@ pub const Plan = struct {
         return .{ .sources = sources, .columns = columns, .rows = rows, .strip_carried_claims = opts.strip_carried_claims };
     }
     pub fn write(p: Plan, a: std.mem.Allocator, out: anytype) !schema.RowGroup {
-        var columns: std.ArrayList(schema.ColumnChunk) = .empty;
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
+        return p.writeWithScratch(a, &scratch, out);
+    }
+    /// Write using a caller-owned `scratch` arena backed directly by a non-arena allocator so per-page
+    /// `reset(.retain_capacity)` reclaims superseded buffers instead of leaking them into `a`.
+    pub fn writeWithScratch(
+        p: Plan,
+        a: std.mem.Allocator,
+        scratch: *std.heap.ArenaAllocator,
+        out: anytype,
+    ) !schema.RowGroup {
+        var columns: std.ArrayList(schema.ColumnChunk) = .empty;
         for (p.columns) |col| {
             const cm0 = p.sources[0].rg.columns.items[col.ci].meta_data.?;
             var chunk = fast.shiftChunk(&p.sources[0].rg.columns.items[col.ci], 0);
@@ -1434,4 +1444,55 @@ test "coalesce strips untrusted page-header stats and does not resurrect them on
         _ = try plan.write(a, &out);
         try std.testing.expect(!try hasPageStats(a, sink.buffer.items));
     }
+}
+
+test "coalesce writeWithScratch matches write byte-for-byte while reusing a separate scratch arena" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sources = [_]Source{
+        try testSource(a, &.{ 10, 20 }, &.{ 0, 1, 0, 1 }, false, false),
+        try testSource(a, &.{ 20, 30 }, &.{ 0, 1, 1, 0 }, true, false),
+        try testSource(a, null, &.{ 40, 50 }, false, false),
+    };
+    const plan = (try Plan.init(a, &sources, null, .{})).?;
+    const streaming = @import("streaming.zig");
+    var sink_a: streaming.MemorySink = .{ .arena = a };
+    var out_a: streaming.SinkOut = .{ .sink = sink_a.sink() };
+    const rg_a = try plan.write(a, &out_a);
+
+    var meta_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer meta_arena.deinit();
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    var sink_b: streaming.MemorySink = .{ .arena = meta_arena.allocator() };
+    var out_b: streaming.SinkOut = .{ .sink = sink_b.sink() };
+    const rg_b = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_b);
+    try std.testing.expect(scratch.queryCapacity() > 0);
+    // Free scratch before reading rg_b so any slice escaping from scratch fails under testing.allocator.
+    _ = scratch.reset(.free_all);
+    try std.testing.expectEqualSlices(u8, sink_a.buffer.items, sink_b.buffer.items);
+    try std.testing.expectEqual(rg_a.num_rows, rg_b.num_rows);
+    try std.testing.expectEqual(rg_a.total_byte_size, rg_b.total_byte_size);
+    try std.testing.expectEqualSlices(
+        u8,
+        rg_a.columns.items[0].column_index_out,
+        rg_b.columns.items[0].column_index_out,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        rg_a.columns.items[0].offset_index_out,
+        rg_b.columns.items[0].offset_index_out,
+    );
+    try std.testing.expectEqualSlices(u8, rg_a.columns.items[0].bloom_out, rg_b.columns.items[0].bloom_out);
+
+    var sink_c: streaming.MemorySink = .{ .arena = meta_arena.allocator() };
+    var out_c: streaming.SinkOut = .{ .sink = sink_c.sink() };
+    _ = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_c);
+    const warm_cap = scratch.queryCapacity();
+    var sink_d: streaming.MemorySink = .{ .arena = meta_arena.allocator() };
+    var out_d: streaming.SinkOut = .{ .sink = sink_d.sink() };
+    _ = try plan.writeWithScratch(meta_arena.allocator(), &scratch, &out_d);
+    try std.testing.expectEqual(warm_cap, scratch.queryCapacity());
+    try std.testing.expectEqualSlices(u8, sink_a.buffer.items, sink_d.buffer.items);
 }

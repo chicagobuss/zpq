@@ -467,7 +467,7 @@ pub const Chunk = struct {
                         .stamps = run.stamps,
                         .stats = c.stats,
                     };
-                    const raw_merged = try run.plan.write(run.write_arena.allocator(), &wrapped_out);
+                    const raw_merged = try run.plan.writeWithScratch(c.emit, run.write_arena, &wrapped_out);
                     const cloned = try frame.cloneRowGroup(kept, &raw_merged);
                     for (cloned.columns.items, raw_merged.columns.items) |*dst_col, src_col| {
                         dst_col.column_index_out = if (src_col.column_index_out.len > 0)
@@ -819,7 +819,7 @@ pub const Recoded = struct {
 /// - `g.allocator` is the attempt's budget-counted `lease.allocator` (`SharedBudget`), so `entries`, `fds`,
 ///   and all four arenas (`arena`, `emit_arena`, `plan_arena`, `write_arena`) count 100% against `--max-memory`,
 ///   including the bounded capacity retained across groups (`groupRetainLimit` <= min(16 MiB, cuts.bytes, budget/4),
-///   `scratchRetainLimit` <= min(4 MiB, cuts.bytes/2, budget/16)).
+///   `planRetainLimit` <= min(cuts.bytes, budget/8), `scratchRetainLimit` <= min(cuts.bytes/2, budget/16)).
 /// - Rejected mixed-codec trials in `tryCoalescePrefix` reset `plan_arena` with `.free_all`, and `deinit()`
 ///   releases every arena byte back to zero on both `commit` and `abort`.
 pub const Group = struct {
@@ -1076,9 +1076,14 @@ pub const Group = struct {
         return true;
     }
 
+    fn planRetainLimit(g: *const Group) usize {
+        const by_cut: usize = @intCast(@min(g.cuts.bytes, std.math.maxInt(usize)));
+        return @min(by_cut, g.budget_bytes / 8);
+    }
+
     fn scratchRetainLimit(g: *const Group) usize {
         const by_cut: usize = @intCast(@min(g.cuts.bytes / 2, std.math.maxInt(usize)));
-        return @min(@as(usize, 4 << 20), @min(by_cut, g.budget_bytes / 16));
+        return @min(by_cut, g.budget_bytes / 16);
     }
 
     fn groupRetainLimit(g: *const Group) usize {
@@ -1090,7 +1095,7 @@ pub const Group = struct {
     /// are emitted (and resetting the group for reuse). Out of memory propagates directly, never altering layout.
     pub fn next(g: *Group) !?Emit {
         const scratch_limit = g.scratchRetainLimit();
-        _ = g.plan_arena.reset(.{ .retain_with_limit = scratch_limit });
+        _ = g.plan_arena.reset(.{ .retain_with_limit = g.planRetainLimit() });
         _ = g.emit_arena.reset(.{ .retain_with_limit = scratch_limit });
         if (g.cursor >= g.entries.items.len) {
             g.reset();
@@ -1116,7 +1121,7 @@ pub const Group = struct {
         g.full = false;
         g.cursor = 0;
         _ = g.write_arena.reset(.{ .retain_with_limit = scratch_limit });
-        _ = g.plan_arena.reset(.{ .retain_with_limit = scratch_limit });
+        _ = g.plan_arena.reset(.{ .retain_with_limit = g.planRetainLimit() });
         _ = g.emit_arena.reset(.{ .retain_with_limit = scratch_limit });
         _ = g.arena.reset(.{ .retain_with_limit = g.groupRetainLimit() });
     }
@@ -3223,5 +3228,275 @@ test "copied: every path checks chunk pages once and rejects damaged pages befor
         s.abort(s.ctx);
         try t.expectEqual(@as(usize, 2), validate_chunk_calls.load(.monotonic));
         try t.expectEqual(@as(usize, 0), tgt.out.items.len);
+    }
+}
+
+test "copied: coalesced row groups reuse plan_arena and write_arena without repeating large allocations" {
+    const t = std.testing;
+    const a = t.allocator;
+    const ledger = @import("../../core/ledger.zig");
+    const rle = @import("../../core/parquet/encoding/hybrid_rle.zig");
+    const out_schema = [_]C.Field{
+        .{ .name = "a", .meaning = .text, .nullable = false },
+        .{ .name = "b", .meaning = .text, .nullable = false },
+    };
+
+    const CountingAllocator = struct {
+        child: Allocator,
+        large_allocs: usize = 0,
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (len >= (1 << 20)) self.large_allocs += 1;
+            return self.child.rawAlloc(len, alignment, ret);
+        }
+        fn resize(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawResize(mem, alignment, new_len, ret);
+        }
+        fn remap(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.child.rawRemap(mem, alignment, new_len, ret);
+        }
+        fn free(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(mem, alignment, ret);
+        }
+    };
+
+    const dict_entries: usize = 256;
+    const val_len: usize = 4096;
+    const n_rows: usize = 64;
+    const makeDictFrame = struct {
+        fn go(
+            alloc: Allocator,
+            schema_fields: C.Schema,
+            tag: u8,
+            file_id: usize,
+        ) !struct { bytes: []u8, meta: schema.FileMetaData, desc: frame.RawRowGroup, fr: C.Frame } {
+            var buf: std.ArrayList(u8) = .empty;
+            // Prefix with magic so dictionary_page_offset >= 4; schema.zig normalizes offsets < 4 to null.
+            try buf.appendSlice(alloc, "PAR1");
+            var meta: schema.FileMetaData = .{
+                .version = 2,
+                .schema = .empty,
+                .row_groups = .empty,
+                .num_rows = n_rows,
+                .created_by = schema.ZPQ_CREATED_BY,
+            };
+            try meta.schema.append(alloc, .{
+                .type = null,
+                .type_length = null,
+                .repetition_type = null,
+                .name = "schema",
+                .num_children = @intCast(schema_fields.len),
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            });
+            var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = n_rows, .total_byte_size = 0 };
+            var lw = thrift.Writer.init(alloc);
+            try (schema.LogicalType{ .STRING = .{} }).write(&lw);
+            for (schema_fields, 0..) |fld, ci| {
+                try meta.schema.append(alloc, .{
+                    .type = .BYTE_ARRAY,
+                    .type_length = null,
+                    .repetition_type = .REQUIRED,
+                    .name = fld.name,
+                    .num_children = null,
+                    .converted_type = .UTF8,
+                    .scale = null,
+                    .precision = null,
+                    .field_id = null,
+                    .logical_type = .{ .STRING = .{} },
+                    .logical_type_raw = lw.bytes(),
+                });
+                const dict_off = buf.items.len;
+                var dict_plain: std.ArrayList(u8) = .empty;
+                for (0..dict_entries) |di| {
+                    var lb: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &lb, val_len, .little);
+                    try dict_plain.appendSlice(alloc, &lb);
+                    const start = dict_plain.items.len;
+                    try dict_plain.appendNTimes(alloc, @truncate(tag +% @as(u8, @truncate(ci))), val_len);
+                    dict_plain.items[start] = @truncate(di);
+                    dict_plain.items[start + 1] = @truncate(di >> 8);
+                }
+                var dw = thrift.Writer.init(alloc);
+                try (schema.PageHeader{
+                    .type = .DICTIONARY_PAGE,
+                    .uncompressed_page_size = @intCast(dict_plain.items.len),
+                    .compressed_page_size = @intCast(dict_plain.items.len),
+                    .crc = null,
+                    .data_page_header = null,
+                    .data_page_header_v2 = null,
+                    .dictionary_page_header = .{ .num_values = dict_entries, .encoding = .PLAIN, .is_sorted = false },
+                }).write(&dw);
+                try buf.appendSlice(alloc, dw.bytes());
+                try buf.appendSlice(alloc, dict_plain.items);
+                const data_off = buf.items.len;
+                var uncompressed: usize = dw.bytes().len + dict_plain.items.len;
+                // 8 data pages of 8 rows each using RLE_DICTIONARY so remapping and per-page scratch reset run.
+                for (0..8) |pi| {
+                    var ids: [8]u32 = undefined;
+                    for (&ids, 0..) |*id, k| id.* = @intCast((pi * 8 + k) % dict_entries);
+                    const width: u8 = 8;
+                    const encoded = try rle.encode(alloc, &ids, width);
+                    var pbody: std.ArrayList(u8) = .empty;
+                    try pbody.append(alloc, width);
+                    try pbody.appendSlice(alloc, encoded);
+                    var pw = thrift.Writer.init(alloc);
+                    try (schema.PageHeader{
+                        .type = .DATA_PAGE,
+                        .uncompressed_page_size = @intCast(pbody.items.len),
+                        .compressed_page_size = @intCast(pbody.items.len),
+                        .crc = null,
+                        .data_page_header = .{
+                            .num_values = ids.len,
+                            .encoding = .RLE_DICTIONARY,
+                            .definition_level_encoding = .RLE,
+                            .repetition_level_encoding = .RLE,
+                        },
+                        .data_page_header_v2 = null,
+                        .dictionary_page_header = null,
+                    }).write(&pw);
+                    try buf.appendSlice(alloc, pw.bytes());
+                    try buf.appendSlice(alloc, pbody.items);
+                    uncompressed += pw.bytes().len + pbody.items.len;
+                }
+                var path: schema.StringList = .empty;
+                try path.append(alloc, fld.name);
+                var encs: schema.EncodingList = .empty;
+                try encs.appendSlice(alloc, &.{ .PLAIN, .RLE, .RLE_DICTIONARY });
+                try rg.columns.append(alloc, .{
+                    .file_path = null,
+                    .file_offset = @intCast(data_off),
+                    .meta_data = .{
+                        .type = .BYTE_ARRAY,
+                        .codec = .UNCOMPRESSED,
+                        .num_values = n_rows,
+                        .encodings = encs,
+                        .path_in_schema = path,
+                        .data_page_offset = @intCast(data_off),
+                        .dictionary_page_offset = @intCast(dict_off),
+                        .index_page_offset = null,
+                        .total_compressed_size = @intCast(buf.items.len - dict_off),
+                        .total_uncompressed_size = @intCast(uncompressed),
+                    },
+                });
+                rg.total_byte_size += @intCast(uncompressed);
+            }
+            try meta.row_groups.append(alloc, rg);
+            const built = try buildChunksFrame(alloc, buf.items, &meta, 0, null, null, 0, file_id, null);
+            return .{ .bytes = buf.items, .meta = meta, .desc = built.desc, .fr = built.frame };
+        }
+    }.go;
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+    var src_a = try makeDictFrame(sa, &out_schema, 0x10, 0);
+    var src_b = try makeDictFrame(sa, &out_schema, 0x80, 1);
+    src_a.desc.meta = &src_a.meta;
+    src_b.desc.meta = &src_b.meta;
+    src_a.fr.metadata = &src_a.desc;
+    src_b.fr.metadata = &src_b.desc;
+
+    const Out = struct {
+        bytes: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bytes.appendSlice(t.allocator, bytes);
+        }
+    };
+
+    // 1. Ample budget (256 MiB): plan_arena (> 4 MiB) and write_arena stay warm across RGs 1..3.
+    {
+        var target: Out = .{};
+        defer target.bytes.deinit(a);
+        var budget: ledger.SharedBudget = .{ .limit = 256 << 20 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget, .maps_large = true };
+        var count: CountingAllocator = .{ .child = charged.allocator() };
+        var ps = parquet_sink.ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Out.write });
+        defer ps.deinit();
+        ps.options.cuts.rows = n_rows * 2;
+        ps.options.cuts.bytes = 64 << 20;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = count.allocator(), .bytes = budget.limit });
+
+        var warm_large_allocs: usize = 0;
+        var warm_plan_cap: usize = 0;
+        var warm_write_cap: usize = 0;
+        for (0..4) |rg_i| {
+            try s.write(s.ctx, .{ .frame = src_a.fr });
+            try s.write(s.ctx, .{ .frame = src_b.fr });
+            const cg = &ps.copied_group.?;
+            if (rg_i == 0) {
+                warm_large_allocs = count.large_allocs;
+                warm_plan_cap = cg.plan_arena.queryCapacity();
+                warm_write_cap = cg.write_arena.queryCapacity();
+                try t.expect(warm_plan_cap > (4 << 20));
+                try t.expect(warm_write_cap > 0 and warm_write_cap < (4 << 20));
+            } else {
+                try t.expectEqual(warm_large_allocs, count.large_allocs);
+                try t.expectEqual(warm_plan_cap, cg.plan_arena.queryCapacity());
+                try t.expectEqual(warm_write_cap, cg.write_arena.queryCapacity());
+            }
+        }
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+
+        var dm = try metadata_mod.open(a, target.bytes.items);
+        defer dm.deinit(a);
+        try t.expectEqual(@as(usize, 4), dm.row_groups.items.len);
+        try t.expectEqual(@as(i64, @intCast(n_rows * 8)), dm.num_rows);
+        for (dm.row_groups.items) |rg| {
+            try t.expectEqual(@as(i64, @intCast(n_rows * 2)), rg.num_rows);
+            for (rg.columns.items, 0..) |col, ci| {
+                const cm = col.meta_data.?;
+                const rng = fastpath.chunkRange(&cm, target.bytes.items.len).?;
+                var cr = column_mod.ColumnChunkReader([]const u8).init(
+                    target.bytes.items[rng.start..][0..rng.len],
+                    cm.codec,
+                    .{ .max_def = 0, .max_rep = 0 },
+                    sa,
+                );
+                const got = try cr.readAll(n_rows * 2);
+                try t.expectEqual(n_rows * 2, got.values.len);
+                for (0..n_rows) |ri| {
+                    try t.expectEqual(@as(usize, val_len), got.values[ri].len);
+                    try t.expectEqual(@as(u8, @truncate(ri % dict_entries)), got.values[ri][0]);
+                    try t.expectEqual(@as(u8, @truncate(0x10 +% @as(u8, @truncate(ci)))), got.values[ri][2]);
+                    try t.expectEqual(@as(u8, @truncate(ri % dict_entries)), got.values[n_rows + ri][0]);
+                    try t.expectEqual(@as(u8, @truncate(0x80 +% @as(u8, @truncate(ci)))), got.values[n_rows + ri][2]);
+                }
+            }
+        }
+    }
+
+    // 2. Tight budget (40 MiB): retained capacities stay capped by planRetainLimit (5 MiB) and
+    // scratchRetainLimit (2.5 MiB).
+    {
+        var target: Out = .{};
+        defer target.bytes.deinit(a);
+        var budget: ledger.SharedBudget = .{ .limit = 40 << 20 };
+        var charged: ledger.Charged = .{ .child = a, .budget = &budget, .maps_large = true };
+        var ps = parquet_sink.ParquetSink.initTarget(&out_schema, null, .{ .ctx = &target, .write = Out.write });
+        defer ps.deinit();
+        ps.options.cuts.rows = n_rows * 2;
+        ps.options.cuts.bytes = 64 << 20;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = charged.allocator(), .bytes = budget.limit });
+        for (0..2) |_| {
+            try s.write(s.ctx, .{ .frame = src_a.fr });
+            try s.write(s.ctx, .{ .frame = src_b.fr });
+            const cg = &ps.copied_group.?;
+            try t.expect(cg.plan_arena.queryCapacity() <= budget.limit / 8);
+            try t.expect(cg.write_arena.queryCapacity() <= budget.limit / 16);
+        }
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
     }
 }

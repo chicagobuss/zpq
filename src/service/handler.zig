@@ -510,6 +510,13 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
         }
         if (req.sql) |sql| {
+            // `Request.parse` lets nothing stand beside `sql` that would send it here.
+            if (comptime !zpq.route.reachesToday(.empty)) {
+                const captured: Captured = .begin();
+                defer captured.end();
+                var diag: Diag = .{};
+                return explained(allocator, zpq.route.refuse(null, &diag), &diag);
+            }
             const response = try runSql(io, allocator, env, pool, qa, sql, result_cap);
             const p = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);

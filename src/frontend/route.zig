@@ -65,6 +65,25 @@ comptime {
 /// is refused for them here: by themselves they are only names that an exception can have.
 const partly: Gaps = .initOne(.parquet_output);
 
+/// Whether a query that can have these gaps, and no others, may get to today's engine in this program. Whoever would call
+/// that engine asks here first, while compiling. So a program without a way to it doesn't contain it, and gets it back
+/// with the first exception that needs it.
+pub fn reachesToday(comptime gaps: Gaps) bool {
+    // Tests ask for an engine by name, and without the SQL parser there is no other one.
+    if (build_options.engine_switch or !build_options.enable_sql) return true;
+    return keeps(kept, gaps);
+}
+
+fn keeps(exceptions: Exceptions, gaps: Gaps) bool {
+    return exceptions.forms.len > 0 or exceptions.gaps.intersectWith(gaps).count() > 0;
+}
+
+/// Refuses a query by the name of what this program can't do. Without one, that is to run today's engine.
+pub fn refuse(what: ?[]const u8, diag: ?*Diag) error{UnsupportedQuery} {
+    Diag.set(diag, "", .{ .unsupported = .of(what orelse "Today's engine") });
+    return error.UnsupportedQuery;
+}
+
 pub const Choice = struct {
     engine: Engine,
     /// The exception that sent the query to today's engine.
@@ -104,10 +123,7 @@ fn decide(
 ) !Choice {
     if (engine == .today) return .{ .engine = .today };
     var refused = gaps.differenceWith(exceptions.gaps).differenceWith(partly).iterator();
-    if (refused.next()) |gap| {
-        Diag.set(diag, "", .{ .unsupported = .of(gap.name()) });
-        return error.UnsupportedQuery;
-    }
+    if (refused.next()) |gap| return refuse(gap.name(), diag);
     var excepted = gaps.intersectWith(exceptions.gaps).iterator();
     if (excepted.next()) |gap| return .{ .engine = .today, .because = gap.name() };
     if (exceptions.forms.len > 0) if (statement) |asked|
@@ -230,6 +246,18 @@ test "a query with an exception in it goes to today's engine whole" {
 }
 
 fn quiet(_: []const u8) void {}
+
+test "a program has today's engine where an exception leads to it" {
+    for ([_]struct { Exceptions, Gaps, bool }{
+        .{ .{}, .full, false },
+        .{ kept, .empty, false },
+        .{ kept, .initMany(&.{ .stage_timestamps, .parquet_output }), false },
+        .{ kept, .initMany(&.{ .parquet_output, .legacy_worker }), true },
+        .{ .{ .gaps = .initOne(.parquet_output) }, .initOne(.parquet_output), true },
+    }) |case| try t.expectEqual(case[2], keeps(case[0], case[1]));
+    // This one was built for tests, so they can ask for it by name.
+    try t.expect(reachesToday(.empty));
+}
 
 test "tests can choose the engine, and only by a word that is one" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

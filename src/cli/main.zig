@@ -376,6 +376,9 @@ const QueryOptions = struct {
         } } };
     }
 
+    /// All that `gaps` can find.
+    const possible_gaps: zpq.route.Gaps = .initMany(&.{ .stage_timestamps, .parquet_output });
+
     /// What is asked for beside the query that not every engine can do.
     fn gaps(self: *const QueryOptions) zpq.route.Gaps {
         return .init(.{
@@ -920,9 +923,13 @@ fn runQuery(
             return runUpdate(init, gpa, arena, update, &options);
     const asked: ?zpq.route.Engine = if (options.spine) .spine else try zpq.route.forTests(init.minimal.environ);
     const statement: zpq.route.Statement = if (build_options.enable_sql) options.statement(init.minimal.environ) else {};
-    switch ((try zpq.route.choose(gpa, asked, options.gaps(), statement, diag)).engine) {
+    const choice = try zpq.route.choose(gpa, asked, options.gaps(), statement, diag);
+    switch (choice.engine) {
         .spine => if (build_options.enable_sql) return runSpine(init, gpa, &options, statement, diag, arena) else unreachable,
-        .today => return runParsed(init, &options, diag, arena),
+        .today => if (comptime zpq.route.reachesToday(QueryOptions.possible_gaps))
+            return runParsed(init, &options, diag, arena)
+        else
+            return zpq.route.refuse(choice.because, diag),
     }
 }
 

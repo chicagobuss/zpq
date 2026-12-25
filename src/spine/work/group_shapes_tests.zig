@@ -269,6 +269,9 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_all_wait,
             .group_sets_aside,
             .group_share_read,
+            .distinct_waited,
+            .distinct_bits,
+            .distinct_bits_shared,
             .group_in_pieces,
             .group_settled,
             // It takes no tiles either, but what a reader has counted. `counted_tests.zig` has some.

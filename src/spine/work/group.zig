@@ -12,8 +12,9 @@
 //! worker has too many, its other rows wait in lists by share (`lists.zig`) until all of a share are there. If the
 //! groups are read by somebody who doesn't mind their order, not even the drain puts them together: whoever reads a
 //! share does. Rows can't wait for ever, though. When they take too much memory they go to the shares while the input
-//! comes in, each worker adding its own to one where nobody else is. DISTINCT calls have no lists: there it is like
-//! that from the start.
+//! comes in, each worker adding its own to one where nobody else is. The value of a DISTINCT call waits too, if there is
+//! room and there may be many groups, and then all rows do from the first one on. So all of a group's values come at once,
+//! and which of them are new takes one small table (`distinct.Seen`). Otherwise they go to sets, and rows never wait.
 //!
 //! Groups by fewer keys can be made of groups that are there: each of those goes the way of a row, but what it brings to
 //! its group are totals and not values.
@@ -147,7 +148,7 @@ pub const Sizes = struct {
         return @min(sizes.own, sizes.cache);
     }
 
-    fn of(form: ?Form, memory: usize, workers: usize, shares: usize, cache: usize) Sizes {
+    fn of(form: ?Form, values: bool, memory: usize, workers: usize, shares: usize, cache: usize) Sizes {
         const waiting = @min(most_waiting, memory / 16) / workers;
         // The end of each list had better be in the worker's own cache, and what belongs to it.
         const most = std.math.floorPowerOfTwo(usize, @max(256, cache / 1024));
@@ -157,7 +158,9 @@ pub const Sizes = struct {
             .cache = cache,
             .asides_together = waiting >= 1 << 20,
             .as_groups = memory / 4 / workers,
-            .all = .{ .waiting = memory / 4 / workers, .as_groups = memory / 2 / workers },
+            // The values of a DISTINCT need room in either case: in a set each takes nearly as much as the row does. The
+            // rows and what groups they come to are still no more than all there is.
+            .all = .{ .waiting = memory / @as(usize, if (values) 2 else 4) / workers, .as_groups = memory / 2 / workers },
             .lists = if (form) |*one| Lists.planned(one, waiting, @max(64, shares), @max(most, shares)) else null,
         };
     }
@@ -295,12 +298,17 @@ fn startFrom(
         part.skip = @intCast(std.math.log2_int(usize, s.parts.list.len));
     }
     // In a list there is room for a call's one argument, but not for totals or values that groups have already had.
-    const waits = finer == null and plan.keys.len > 0 and for (plan.totals) |total| {
-        if (total.distinct != null or !totals_of.isPlain(total.keep)) break false;
+    const any_distinct = s.layout.distinct.len > 0;
+    const values_may = plan.values_wait and plan.purpose == .answers and plan.order != .kept;
+    const waits = finer == null and plan.keys.len > 0 and (!any_distinct or values_may) and for (plan.totals) |total| {
+        if (!totals_of.isPlain(total.keep)) break false;
     } else true;
     if (waits) s.form = try .init(a, &s.layout, plan.totals);
+    s.values_wait = waits and any_distinct;
     const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
-    s.sizes = sizes orelse .of(s.form, lease.bytes, workers, s.parts.list.len, cache);
+    s.sizes = sizes orelse .of(s.form, s.values_wait, lease.bytes, workers, s.parts.list.len, cache);
+    if (s.form == null) s.sizes.lists = null; // which a test may ask for all the same
+    s.values_wait = s.values_wait and s.sizes.lists != null;
     if (s.sizes.lists) |*lists| {
         const rows_coming = if (plan.size) |size| size.rows else std.math.maxInt(u64);
         const most = @max(s.sizes.waiting, s.sizes.all.waiting) * workers;
@@ -320,22 +328,29 @@ fn startFrom(
         break;
     };
     if (s.layout.distinct.len > 0) {
+        const near_room = try s.nearValues(lease.bytes, workers);
         for (s.workers) |*w| {
             w.pairs = try a.alloc(distinct.Set, s.layout.distinct.len);
             @memset(w.pairs, .{ .own = true, .least = lease.least });
-            // Values that finer groups have had come without codes.
-            if (finer != null) continue;
+            if (near_room) |room| {
+                w.bits = try a.alloc(?distinct.Bits, w.pairs.len);
+                for (w.bits, s.layout.distinct) |*bits, spec|
+                    bits.* = if (spec.near) |near| .{ .near = near, .left = room } else null;
+            }
+            // Values that finer groups have had come without codes, and those that wait are looked at only once.
+            if (finer != null or s.values_wait) continue;
             w.marks = try a.alloc(distinct.Marks, w.pairs.len);
             // With an eighth of the memory at most for those of all workers.
             const room = @min(s.sizes.cache / 2, lease.bytes / 8 / workers) / w.marks.len;
-            @memset(w.marks, .{ .most = room });
+            // Where a value has a bit, it is no more work to set that.
+            for (w.marks, s.layout.distinct) |*marks, spec| marks.* = .{ .most = if (spec.near == null) room else 0 };
         }
         s.pairs = try a.alloc(distinct.Shared, s.layout.distinct.len);
         @memset(s.pairs, .{ .least = lease.least });
         if (workers > 1) for (s.pairs) |*shared| try shared.init(a);
     }
     // Some of the keys can be enough for codes, and all of them, which count if a table has a row twice, too many.
-    const by_codes = plan.loop == .coded and (if (s.by) |some| some.len else plan.keys.len) <= group_coded.most_keys;
+    const by_codes = plan.loop == .coded and !s.values_wait and (if (s.by) |some| some.len else plan.keys.len) <= group_coded.most_keys;
     if (by_codes) for (s.workers) |*w| {
         w.codes = try .init(a, step.schema[0..plan.keys.len], s.by, workers, lease.bytes);
         if (plan.size) |size| w.codes.?.coming = .{
@@ -427,7 +442,11 @@ const Group = struct {
     pairs: []distinct.Shared = &.{},
     /// What a row has while it waits for its share. Null if none ever does.
     form: ?Form = null,
+    /// Whether every row waits, so that the values of its DISTINCT calls do: `GroupPlan.values_wait`, if there is room.
+    values_wait: bool = false,
     sizes: Sizes = undefined,
+    /// What the bits of the shares' groups may still take.
+    bits_room: distinct.Room = .{},
     /// Whether any worker has added to the shares before the drain.
     begun_shares: std.atomic.Value(bool) = .init(false),
     /// What a reader takes that doesn't mind the order.
@@ -467,6 +486,8 @@ const Group = struct {
         pairs: []distinct.Set = &.{},
         /// By the same, what makes most rows with few values short work. None once the groups aren't its own.
         marks: []distinct.Marks = &.{},
+        /// And a bit for each of them, where that is better. Empty if it isn't for any.
+        bits: []?distinct.Bits = &.{},
         /// By total, without groups: which rows can't change it. Empty if there is none to know that of.
         settled: []Settled = &.{},
         /// What its own groups are called in the shares, as far as anybody had to know yet.
@@ -487,6 +508,9 @@ const Group = struct {
         /// last two of those.
         doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
         all_wait: ?bool = null,
+        /// How many of its waiting rows have another key, as of when there were `sampled` of them.
+        sample: Lists.Sample = .{},
+        sampled: usize = 0,
         /// Its earlier groups, if rows with the same keys stand close together: then these got no more, and the next
         /// ones have the cache to themselves.
         asides: std.ArrayList(groups_of.Aside) = .empty,
@@ -672,7 +696,7 @@ const Group = struct {
         /// groups turn out to be too many for `GroupPlan.few`.
         fn countedByKey(w: *Worker, input: c.Counted) !bool {
             const s = w.shared;
-            if (s.plan.keys.len != 1 or input.columns.len != 1) return error.UnexpectedCounts;
+            if (s.plan.keys.len != 1 or input.columns.len != 1 or s.values_wait) return error.UnexpectedCounts;
             const from = input.columns[0];
             const places = from.first.len > 0;
             // Without places nobody asks where a group begins, and NULL is a value like others.
@@ -792,6 +816,13 @@ const Group = struct {
             w.had +|= all;
             w.read +|= input.len;
             if (w.waits) return w.wait(keys, by, brought, input, 0);
+            if (w.shared.values_wait) {
+                const s = w.shared;
+                w.waiting = try .init(s.lease.allocator, &s.form.?, s.sizes.lists.?, keys.len + s.form.?.values.len);
+                w.waits = true;
+                w.looked = if (try w.keepsFrequent(keys, by, input)) .{} else null;
+                return w.wait(keys, by, brought, input, 0);
+            }
             if (w.codes) |*codes| codes.seen +|= @intCast(all);
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, by, input) else false;
             if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
@@ -918,10 +949,21 @@ const Group = struct {
             const s = w.shared;
             const own = &w.waiting.?;
             const bytes = w.aside.bytes + own.size();
-            const as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
-            if (bytes <= s.sizes.waiting and as_groups <= s.sizes.as_groups) return false;
+            var as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
+            // Unless all rows wait, the values of a DISTINCT go to its sets.
+            const in_sets = own.valuesInSets(&s.layout);
+            if (bytes <= s.sizes.waiting and as_groups +| in_sets <= s.sizes.as_groups) return false;
             // Once a share has groups, the rows that come to it later look for them all over the memory again.
             if (s.begun_shares.load(.monotonic)) return true;
+            if (s.values_wait) {
+                // To give rows away costs far more here than elsewhere. So it isn't enough that each could have a group of
+                // its own. What the first rows say need not be so for the next ones.
+                if (own.rows >= 2 * w.sampled) {
+                    w.sampled = own.rows;
+                    w.sample = own.sample();
+                }
+                as_groups = w.sample.of(as_groups);
+            }
             const all = w.all_wait orelse known: {
                 w.all_wait = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
                 if (w.all_wait.?) {
@@ -1077,7 +1119,7 @@ const Group = struct {
                         if (w.tooMany()) try w.giveRows();
                     }
                 }
-                if (w.looked != null or !w.repeats()) continue;
+                if (w.looked != null or s.values_wait or !w.repeats()) continue;
                 // Its groups had rows enough as long as they were new, and now hardly get any. So it is the rows close
                 // to each other that have the same keys, and it's the same with the next ones.
                 w.close = true;
@@ -1086,6 +1128,58 @@ const Group = struct {
                 return w.addOwn(false, keys, by, brought, input, from);
             }
             return .{};
+        }
+
+        /// Values wait for all others of their group, and one with very many rows would be work for one worker alone. So
+        /// keys that many of the first rows have get a group of this worker's own, and their values a bit each. Whether
+        /// there are any. A row whose values don't all have one waits like any other.
+        fn keepsFrequent(w: *Worker, keys: []const c.Column, by: []const c.Column, input: c.Tile) !bool {
+            for (w.shared.layout.distinct) |spec| if (spec.near == null) return false;
+            const enough = 64; // one in so many rows
+            var room: [4 * rows.block]struct { hash: u64, lane: u32 } = undefined;
+            var n: usize = 0;
+            var from: usize = 0;
+            var lane_room: [rows.block]u32 = undefined;
+            while (n + rows.block <= room.len) {
+                const some = rows.nextBlock(input, &from, &lane_room) orelse break;
+                var hashes: [rows.block]u64 = undefined;
+                rows.hash(.{ .columns = by }, some.indices(), .equal, hashes[0..some.each.len], null);
+                for (some.each, hashes[0..some.each.len]) |lane, hash| {
+                    room[n] = .{ .hash = hash, .lane = lane };
+                    n += 1;
+                }
+            }
+            const all = room[0..n];
+            std.mem.sortUnstable(@TypeOf(room[0]), all, {}, struct {
+                fn before(_: void, x: @TypeOf(room[0]), y: @TypeOf(room[0])) bool {
+                    return if (x.hash == y.hash) x.lane < y.lane else x.hash < y.hash;
+                }
+            }.before);
+            var first: usize = 0;
+            while (first < n) {
+                var end = first + 1;
+                while (end < n and all[end].hash == all[first].hash) end += 1;
+                if (end - first >= @max(enough / 8, n / enough))
+                    _ = try w.own.findOne(keys, all[first].lane, all[first].hash, try input.position(all[first].lane));
+                first = end;
+            }
+            for (0..w.bits.len) |which| try w.haveBits(which);
+            return w.own.len() > 0;
+        }
+
+        /// Of rows that have `found` a group here, only those stay whose DISTINCT values all have a bit there.
+        fn keepFitting(w: *const Worker, brought: Brought, all: rows.Lanes, groups: []const u32, found: []bool) void {
+            const of = brought.values;
+            for (w.shared.layout.distinct, w.bits) |spec, *bits| {
+                const arg = of.args[spec.first_total] orelse continue;
+                const keep: []const u64 = if (of.keeps.len > 0) of.keeps[spec.first_total] else &.{};
+                switch (Block(i64).of(arg, all)) {
+                    inline else => |from| for (all.each, groups, found, 0..) |lane, group, *is, i| {
+                        if (!is.* or !c.isSet(keep, lane) or !c.isSet(arg.valid, lane)) continue;
+                        is.* = bits.*.?.fits(group, from.at(i).?);
+                    },
+                }
+            }
         }
 
         /// Add those of `all` whose group is this worker's own. With keys of which some are in most rows, these are
@@ -1106,6 +1200,7 @@ const Group = struct {
             var group_room: [rows.block]u32 = undefined;
             var found_room: [rows.block]bool = undefined;
             w.own.lookUp(keys, all, hashes[0..len], group_room[0..len], found_room[0..len]);
+            if (s.values_wait) w.keepFitting(brought, all, group_room[0..len], found_room[0..len]);
             var known_room: [rows.block]u32 = undefined;
             var known: usize = 0;
             var left: usize = 0;
@@ -1127,6 +1222,7 @@ const Group = struct {
             mark(.group_found_own, known);
             try w.own.beginBy(input, known_room[0..known], group_room[0..known], w.own.latest);
             try s.foldBlock(&w.own, group_room[0..known], .of(known_room[0..known]), brought);
+            if (s.values_wait) try w.note(group_room[0..known], null, .of(known_room[0..known]), brought);
             return left;
         }
 
@@ -1136,14 +1232,14 @@ const Group = struct {
             mark(.group_gives_rows, w.waiting.?.rows);
             s.begun_shares.store(true, .monotonic);
             if (s.locks.len == 0) {
-                try w.giveTo(&s.parts.list[0], 0, 1);
+                try w.giveTo(&s.parts.list[0], 0, 1, ToSets{ .worker = w, .share = 0 });
             } else {
                 const left = try w.scratch.allocator().alloc(u32, s.locks.len);
                 for (left, w.n * 4..) |*share, n| share.* = @intCast(n % left.len);
                 var turns: turns_of.Turns = .{ .locks = s.locks, .left = left };
                 while (turns.next()) |share| {
                     defer s.locks[share].give();
-                    try w.giveTo(&s.parts.list[share], share, s.locks.len);
+                    try w.giveTo(&s.parts.list[share], share, s.locks.len, ToSets{ .worker = w, .share = share });
                 }
             }
             w.waiting.?.clear();
@@ -1161,8 +1257,37 @@ const Group = struct {
             return most;
         }
 
-        /// Add what waits for share `n` of `shares` here. There are as many lists, or more.
-        fn giveTo(w: *Worker, part: *Part, n: usize, shares: usize) !void {
+        /// Where the values of waiting rows go whose groups may get more later on. `worker` is who adds them.
+        const ToSets = struct {
+            worker: *Worker,
+            share: usize,
+
+            pub fn add(
+                to: ToSets,
+                comptime lane: c.Lane,
+                spec: groups_of.Layout.Distinct,
+                hashes: []const u64,
+                groups: []u32,
+                rests: []const distinct.Rest(lane),
+            ) !void {
+                const w = to.worker;
+                const s = w.shared;
+                for (groups) |*group| group.* = try Part.nameOf(to.share, s.parts.list.len, group.*);
+                try w.addPairs(lane, s.layout.total_distinct[spec.first_total].?, hashes, groups, rests);
+            }
+        };
+
+        /// How many rows wait in one list.
+        fn rowsFor(w: *Worker, list: usize) usize {
+            var n: usize = 0;
+            var walk = if (w.waiting) |*lists| lists.of(list) else return 0;
+            while (walk.next()) |some| n += some.len;
+            return n;
+        }
+
+        /// Add what waits for share `n` of `shares` here. There are as many lists, or more. `sets`: as for
+        /// `Part.takeRows`.
+        fn giveTo(w: *Worker, part: *Part, n: usize, shares: usize, sets: anytype) !void {
             const lists = if (w.waiting) |*some| some else return;
             const form = &w.shared.form.?;
             const each = lists.ends.len / shares;
@@ -1171,7 +1296,7 @@ const Group = struct {
                 try part.takeRange(&aside.part, aside.first[n * each], aside.first[(n + 1) * each]);
             for (n * each..(n + 1) * each) |list| {
                 var walk = lists.of(list);
-                while (walk.next()) |some| try part.takeRows(form, some);
+                while (walk.next()) |some| try part.takeRows(form, some, sets);
             }
         }
 
@@ -1192,6 +1317,7 @@ const Group = struct {
             }
             for (w.pairs, 0..) |_, which| try w.give(which);
             w.freeMarks();
+            w.freeBits();
             w.own.deinit();
             w.names.clearAndFree(a);
             if (w.codes) |*codes| if (!codes.share()) {
@@ -1332,6 +1458,15 @@ const Group = struct {
                     if (hashes) |of| key_room[n] = of[i];
                     n += @intFromBool(c.isSet(keep, lane) and c.isSet(arg.valid, lane));
                 }
+                if (n == 0) continue;
+                if (hashes == null and which < w.bits.len) if (w.bits[which]) |*bits| {
+                    const all = n;
+                    try w.haveBits(which);
+                    n = switch (Block(i64).of(arg, .of(lane_room[0..n]))) {
+                        inline else => |from| bits.take(from, lane_room[0..n], group_room[0..n]),
+                    };
+                    mark(if (bits.shared) .distinct_bits_shared else .distinct_bits, all - n);
+                };
                 // Those that are marked come only from the worker's own groups.
                 if (marks) |own| {
                     const all = n;
@@ -1370,10 +1505,21 @@ const Group = struct {
                     rest.* = to.rest;
                 },
             }
+            try w.addPairs(lane, which, hashes, groups, rests);
+        }
+
+        fn addPairs(
+            w: *Worker,
+            comptime lane: c.Lane,
+            which: usize,
+            hashes: []const u64,
+            groups: []const u32,
+            rests: []const distinct.Rest(lane),
+        ) !void {
             var at: usize = 0;
             while (true) {
                 at += try w.pairs[which].add(lane, w.shared.lease.allocator, hashes[at..], groups[at..], rests[at..]);
-                if (at == n) return;
+                if (at == hashes.len) return;
                 try w.give(which);
             }
         }
@@ -1385,8 +1531,8 @@ const Group = struct {
             mark(.distinct_shared, own.len);
             const a = s.lease.allocator;
             // With one worker its groups are the only share, and called there as they are here. Once it `lends`, the
-            // groups of its rows are the shares'.
-            const known = s.parts.list.len == 1 or w.lends;
+            // groups of its rows are the shares', and those of rows that have waited always are.
+            const known = s.parts.list.len == 1 or w.lends or s.values_wait;
             if (!known) try w.nameGroups();
             const names = if (known) null else w.names.items;
             switch (s.layout.distinct[which].lane) {
@@ -1407,11 +1553,50 @@ const Group = struct {
             }
         }
 
+        /// See to it that each of its groups has words for the values of a DISTINCT argument, if there is room.
+        fn haveBits(w: *Worker, which: usize) !void {
+            const s = w.shared;
+            const a = s.lease.allocator;
+            const bits = &w.bits[which].?;
+            const n = w.own.len();
+            // Groups whose rows wait can still be left in other shares than these.
+            const may_share = s.locks.len > 0 and !s.values_wait;
+            if (!bits.shared and try bits.have(a, n, may_share)) return;
+            const list = &bits.by_group.list;
+            if (bits.shared and list.items.len == n) return;
+            try w.nameGroups();
+            if (bits.shared) {
+                try list.ensureTotalCapacity(a, n);
+                for (list.items.len..n) |group| list.appendAssumeCapacity(try w.sharedBits(which, group, false));
+                return;
+            }
+            var all: distinct.ByGroup = .{};
+            errdefer all.list.deinit(a);
+            try all.list.ensureTotalCapacity(a, n);
+            for (0..n) |group| all.list.appendAssumeCapacity(try w.sharedBits(which, group, bits.by_group.of(group) != null));
+            for (list.items, all.list.items[0..list.items.len]) |own, to| if (own) |words|
+                distinct.unite(to.?, words[0..bits.near.words()]);
+            bits.share(a, all);
+        }
+
+        fn sharedBits(w: *Worker, which: usize, group: usize, must: bool) !?[*]u64 {
+            const s = w.shared;
+            const shares = s.parts.list;
+            const share = Part.shareIn(w.names.items[group], shares.len);
+            s.locks[share].take();
+            defer s.locks[share].give();
+            return shares[share].bitsOf(which, Part.groupIn(w.names.items[group], shares.len), &s.bits_room, must);
+        }
+
         /// Add some of its own groups to a share. Only for who has its lock, or in the drain has taken it.
         fn takeTo(w: *Worker, part: *Part, share: usize, groups: []const u32) !void {
             const names: ?Part.Names = if (w.names.items.len == 0) null else //
                 .{ .by_group = w.names.items, .share = share, .shares = w.shared.parts.list.len };
             try part.takeAll(&w.own, groups, names);
+            for (w.bits, 0..) |*some, which| if (some.*) |*bits| if (!bits.shared) for (groups) |group| {
+                const words = bits.by_group.of(group) orelse continue;
+                try part.takeBits(which, try part.findThat(&w.own, group), words[0..bits.near.words()], &w.shared.bits_room);
+            };
         }
 
         fn freeAsides(w: *Worker) void {
@@ -1455,7 +1640,15 @@ const Group = struct {
             for (w.pairs) |*set| set.deinit(a);
             a.free(w.pairs);
             w.pairs = &.{};
+            w.freeBits();
             w.freeMarks();
+        }
+
+        fn freeBits(w: *Worker) void {
+            const a = w.shared.lease.allocator;
+            for (w.bits) |*some| if (some.*) |*bits| bits.deinit(a);
+            a.free(w.bits);
+            w.bits = &.{};
         }
 
         fn freeMarks(w: *Worker) void {
@@ -1470,7 +1663,9 @@ const Group = struct {
             const s = w.shared;
             const a = s.lease.allocator;
             const shares = s.parts.list;
-            const no_values = s.pairs.len == 0;
+            // The same for all workers: none has more to come, so none gives any rows away from here on.
+            const all_come = s.countsAtOnce();
+            const no_values = s.pairs.len == 0 or all_come;
             switch (w.stage) {
                 .regroup => {
                     const parts = s.finer.?.groups.list;
@@ -1505,6 +1700,10 @@ const Group = struct {
                     w.codes = null;
                     if (shares.len == 1 and w.waiting == null) {
                         std.mem.swap(Part, &w.own, &shares[0]);
+                        // The groups are called what they were, so their bits can go along.
+                        for (w.bits, 0..) |*some, which| if (some.*) |*bits| try shares[0].giveBits(which, &bits.by_group);
+                        w.freeBits();
+                        try shares[0].addBits();
                         w.stage = if (no_values) .finish else .share;
                         return .again;
                     }
@@ -1516,7 +1715,10 @@ const Group = struct {
                 },
                 .take => {
                     while (s.next(.take, shares.len)) |n| {
-                        try s.takeShare(&shares[n], n, shares.len);
+                        if (no_values)
+                            try s.takeShare(&shares[n], n, shares.len, {})
+                        else
+                            try s.takeShare(&shares[n], n, shares.len, Worker.ToSets{ .worker = w, .share = n });
                         if (no_values) try s.finish(n);
                     }
                     w.stage = if (no_values) .deal else .share;
@@ -1585,10 +1787,15 @@ const Group = struct {
     fn leavesShares(s: *const Group) bool {
         if (s.plan.order == .appearance or s.plan.order == .kept or s.begun_shares.load(.monotonic)) return false;
         // Nor may a reader have any before it's sure that these are the ones.
-        if (s.layout.distinct.len > 0 or s.layout.hasLast() or s.cells != null) return false;
+        if (s.layout.distinct.len > 0 and !s.values_wait or s.layout.hasLast() or s.cells != null) return false;
         return for (s.layout.answers) |answer| {
             if (s.layout.canFail(answer)) break false;
         } else true;
+    }
+
+    /// Whether every value of the DISTINCT calls still waits with its row when the drain begins.
+    fn countsAtOnce(s: *const Group) bool {
+        return s.values_wait and !s.begun_shares.load(.monotonic);
     }
 
     /// By how many ranges of their hashes the workers sort their own groups for the drain: as many as there are lists,
@@ -1599,7 +1806,8 @@ const Group = struct {
     }
 
     /// Add what the workers have for share `n` of `shares`, one range after the other if there are several in a share.
-    fn takeShare(s: *Group, part: *Part, n: usize, shares: usize) !void {
+    /// `sets`: as for `Part.takeRows`.
+    fn takeShare(s: *Group, part: *Part, n: usize, shares: usize, sets: anytype) !void {
         const all = s.workers[0].shares.?.first.len - 1;
         const each = all / shares;
         part.skip = @intCast(std.math.log2_int(usize, all));
@@ -1612,7 +1820,14 @@ const Group = struct {
                 try part.expectRecords(most, shares, s.lease.bytes);
             }
             for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));
-            for (s.workers) |*from| try from.giveTo(part, range, all);
+            if (s.values_wait and @TypeOf(sets) == void) {
+                var coming: usize = 0;
+                for (s.workers) |*from| coming += from.rowsFor(range);
+                // A bit beyond the cache is still better than to begin small. All workers' take a small part of the memory.
+                try part.expectValues(coming, @min(2 * s.sizes.cache, s.lease.bytes / 32 / s.workers.len));
+                mark(.distinct_waited, coming);
+            }
+            for (s.workers) |*from| try from.giveTo(part, range, all, sets);
             // Which groups are in which range is chance, so one says how many there are in all if it has some.
             if (range == n * each and each > 1 and part.len() >= enough_groups) {
                 // If it was not chance, then there are no more than what waits can make.
@@ -1620,6 +1835,7 @@ const Group = struct {
                 try part.expectRecords(@min(groups +| groups / 16, s.mostFor(n, shares)), shares, s.lease.bytes);
             }
         }
+        try part.addBits();
     }
 
     /// How many groups all that the workers have for share `n` of `shares` can make.
@@ -1651,8 +1867,44 @@ const Group = struct {
 
     fn fill(ctx: *anyopaque, part: *Part, share: usize) anyerror!void {
         const s: *Group = @ptrCast(@alignCast(ctx));
-        try s.takeShare(part, share, s.sharesLeft());
+        try s.takeShare(part, share, s.sharesLeft(), {});
         mark(.group_share_read, part.len());
+    }
+
+    /// Which values have bits, and how many words of its own a worker may have for each argument. Null if there are none.
+    fn nearValues(s: *Group, memory: usize, workers: usize) !?usize {
+        const plan = s.plan;
+        if (plan.values_within.len == 0 or plan.keys.len == 0 or plan.purpose != .answers or s.lease.least) return null;
+        const size = plan.size orelse return null;
+        // No more than a quarter of the memory, nor than a set would take if every row had another value.
+        const all = @min(memory / 4, std.math.lossyCast(usize, size.rows) *| 16) / s.layout.distinct.len;
+        const alone = workers == 1 or s.values_wait;
+        // Those of a worker's own are for what its caches still hold, if there is a choice.
+        const own = if (workers == 1) all else if (alone) all / 2 / workers else @min(2 * s.sizes.cache / s.layout.distinct.len, all / 4 / workers);
+        var any = false;
+        for (s.layout.distinct) |*spec| if (spec.lane == .int) if (plan.values_within[spec.first_total]) |within| {
+            spec.near = .of(within, if (alone) own else all);
+            any = any or spec.near != null;
+        };
+        if (!any) return null;
+        s.bits_room = .{ .left = .init(all * s.layout.distinct.len / @sizeOf(u64)) };
+        return own / @sizeOf(u64);
+    }
+
+    /// Of some values that were in a set, those whose group has no bit for them move to the front. Returns how many.
+    fn withoutBits(s: *const Group, which: usize, some: *distinct.Set.Some(.int), all: usize) usize {
+        if (s.layout.distinct[which].near == null) return all;
+        const shares = s.parts.list;
+        var n: usize = 0;
+        for (some.groups[0..all], some.hashes[0..all]) |name, hash| {
+            const part = &shares[Part.shareIn(name, shares.len)];
+            const group = Part.groupIn(name, shares.len);
+            const x = distinct.valueOf(.int, .{ .hash = hash, .rest = {} }, part.hashOf(group));
+            some.groups[n] = name;
+            some.hashes[n] = hash;
+            n += @intFromBool(!part.hasBit(which, group, x));
+        }
+        return n;
     }
 
     /// Add the values in a set to the totals of their groups. No other set has any of them.
@@ -1670,8 +1922,9 @@ const Group = struct {
                 var sorted: distinct.Set.Some(lane) = undefined;
                 var from: usize = 0;
                 while (true) {
-                    const n = set.next(lane, &from, set.places, &some);
-                    if (n == 0) return;
+                    const all = set.next(lane, &from, set.places, &some);
+                    if (all == 0) return;
+                    const n = if (lane == .int) s.withoutBits(which, &some, all) else all;
                     if (shares.len == 1) {
                         try shares[0].foldDistinct(lane, spec, some.groups[0..n], some.hashes[0..n], some.rests[0..n]);
                         continue;

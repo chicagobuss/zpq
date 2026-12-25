@@ -3,6 +3,8 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const group = @import("group.zig");
+const groups = @import("groups.zig");
+const lists_of = @import("lists.zig");
 const rows = @import("rows.zig");
 const shapes = @import("../shapes.zig");
 const sort = @import("sort.zig");
@@ -375,6 +377,119 @@ test "groups of rows that waited are the same as of rows that didn't, in every o
     }
 }
 
+/// The same input, and calls that take each value of a group once. As many as `totals`, so that `Model` has room.
+const distinct_totals: *const [totals.len]c.Total = &.{
+    .{ .keep = .count, .arg = v, .distinct = .int },
+    .{ .keep = .int, .arg = v, .distinct = .int },
+    .{ .keep = .count, .arg = s, .distinct = .bytes },
+    .{ .keep = .count, .arg = d, .distinct = .double },
+    .{ .keep = .count, .arg = .of(3), .distinct = .wide },
+    .{ .keep = .count, .arg = v, .filter = f, .distinct = .int },
+    .{ .keep = .count },
+};
+/// Only integers have bits, so here all DISTINCT values can.
+const near_totals: *const [totals.len]c.Total = &.{
+    .{ .keep = .count, .arg = v, .distinct = .int },
+    .{ .keep = .int, .arg = v, .distinct = .int },
+    .{ .keep = .count },
+    .{ .keep = .count },
+    .{ .keep = .count },
+    .{ .keep = .count, .arg = v, .filter = f, .distinct = .int },
+    .{ .keep = .count },
+};
+const distinct_answers: *const [totals.len]c.Field = &.{
+    .{ .name = "nv", .meaning = .int64 },
+    .{ .name = "sv", .meaning = .int128, .nullable = true },
+    .{ .name = "ns", .meaning = .int64 },
+    .{ .name = "nd", .meaning = .int64 },
+    .{ .name = "nw", .meaning = .int64 },
+    .{ .name = "nf", .meaning = .int64 },
+    .{ .name = "n", .meaning = .int64 },
+};
+
+fn distinctStep(a: A, input: Input, order: c.GroupPlan.Order, values_wait: bool) !c.Step {
+    var step = try stepOf(a, input, order, totals.len);
+    @memcpy(@constCast(step.schema[input.keys.len..]), distinct_answers);
+    step.op.group.totals = distinct_totals;
+    step.op.group.values_wait = values_wait;
+    return step;
+}
+
+/// What those come to: each value in words is remembered with its key, and counts when it is new.
+fn distinctModel(a: A, input: Input, whole: c.Tile, called: *const [totals.len]c.Total) !Model {
+    var m: Model = .{};
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (0..whole.len) |i| {
+        if (!c.isSet(whole.keep, i)) continue;
+        const name = try nameOf(a, input.keys, whole.columns, i);
+        const got = try m.groups.getOrPut(a, name);
+        if (!got.found_existing) {
+            got.value_ptr.* = .{ .row = i, .values = @splat(.{ .int = 0 }) };
+            got.value_ptr.values[1] = null;
+        }
+        const own = &got.value_ptr.values;
+        const passes = if (rows.value(whole.columns[8], i)) |b| b.boolean else false;
+        for (called, own, 0..) |total, *to, which| {
+            const arg = total.arg orelse {
+                to.*.?.int += 1;
+                continue;
+            };
+            if (total.filter != null and !passes) continue;
+            const x = rows.value(whole.columns[arg.index()], i) orelse continue;
+            const pair = try std.fmt.allocPrint(a, "{d}{s}{s}", .{ which, name, try nameOf(a, &.{arg.index()}, whole.columns, i) });
+            if ((try seen.getOrPut(a, pair)).found_existing) continue;
+            if (which == 1) {
+                const sum = if (to.*) |y| y.wide else 0;
+                to.* = .{ .wide = sum + x.int };
+            } else to.*.?.int += 1;
+        }
+    }
+    return m;
+}
+
+test "the values of a DISTINCT are the same if they wait with their rows, go to sets, or do both" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for (inputs ++ [_]Input{
+        // Few groups with many rows, one of them with more than all others.
+        .{ .keys = &.{0}, .different = 3, .nulls = true },
+        .{ .keys = &.{ 1, 0 }, .different = 40, .same = 7, .codes = true, .nulls = true, .filtered = true },
+    }, 0..) |input, which| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const whole = try input.tile(a);
+        const m = try distinctModel(a, input, whole, distinct_totals);
+        for ([_]usize{ 1, 3 }) |workers| for ([_]c.GroupPlan.Order{ .appearance, .told, .any }) |order| {
+            for ([_]bool{ false, true }) |wait| for ([_]usize{ 0, 24 << 10, 1 << 30 }) |waiting| {
+                errdefer std.debug.print("input {d}, {d} workers, {t}, {d} bytes wait if they do: {}\n", .{
+                    which, workers, order, waiting, wait,
+                });
+                const step = try distinctStep(a, input, order, wait);
+                const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+                shapes.forget();
+                const running = try group.startWith(step, &.{}, lease, workers, evaluator, .{
+                    .own = 16 << 10,
+                    .lists = if (waiting == 0) null else .{ .shares = 32, .chunk = 1 << 10 },
+                    .waiting = waiting,
+                    // The table for the values of a range begins with fewer places than most need.
+                    .cache = 32 << 10,
+                    .look = 512,
+                });
+                defer running.deinit(running.ctx);
+                const outcome = try feed(running, a, whole, workers, zero);
+                try compare(a, outcome.sealed, input, whole, &m, totals.len, order, zero);
+                const in_lists = wait and waiting > 0;
+                const fits = in_lists and waiting == 1 << 30;
+                try t.expectEqual(in_lists, shapes.rowsBy(.group_waits) > 0);
+                try t.expectEqual(in_lists and !fits, shapes.rowsBy(.group_gives_rows) > 0);
+                try t.expectEqual(fits, shapes.rowsBy(.distinct_waited) > 0);
+                if (fits) try t.expectEqual(0, shapes.rowsBy(.distinct_shared));
+                if (fits) try t.expectEqual(order != .appearance, shapes.rowsBy(.group_share_read) > 0);
+            };
+        };
+    }
+}
+
 test "all rows wait if the input says that they fit, and if that isn't so the answer is the same" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -469,6 +584,214 @@ test "all groups in a share's first range: no room is taken for as many in each 
     try compare(a, outcome.sealed, input, whole, &try .of(a, input, whole), totals.len, .appearance, zero);
     // A record takes fewer than 40 words, and there are no more groups than rows.
     try t.expect(largest.bytes < Input.len * 40 * @sizeOf(u64));
+}
+
+test "the values of a DISTINCT are the same if they have a bit each, wait, go to sets, or do two of these" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const Said = struct { lo: i64, hi: i64, bits: bool };
+    const Way = struct { own: usize, waiting: usize = 0, all_kinds: bool = false };
+    for ([_]Input{
+        .{ .keys = &.{0}, .different = 3, .nulls = true },
+        // There is no room for the bits of all these groups.
+        .{ .keys = &.{0}, .different = 300, .same = 3, .nulls = true, .filtered = true },
+        .{ .keys = &.{ 1, 0 }, .different = 40, .same = 7, .codes = true },
+    }, 0..) |input, which| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        const whole = try input.tile(a);
+        const all_kinds = try distinctModel(a, input, whole, distinct_totals);
+        const near = try distinctModel(a, input, whole, near_totals);
+        for ([_]Said{
+            .{ .lo = -1000, .hi = 1000, .bits = true },
+            // The footers know less than all values.
+            .{ .lo = -200, .hi = 100, .bits = true },
+            .{ .lo = 1000, .hi = 1000, .bits = true },
+            .{ .lo = 5000, .hi = 6000, .bits = false },
+            .{ .lo = std.math.minInt(i64), .hi = std.math.maxInt(i64), .bits = false },
+            .{ .lo = 7, .hi = -7, .bits = false },
+        }) |said| for ([_]usize{ 1, 3 }) |workers| for ([_]c.GroupPlan.Order{ .appearance, .any }) |order| {
+            for ([_]Way{
+                .{ .own = 1 << 20 },
+                // With so little a worker hands its groups over soon, and the next rows go to the shares.
+                .{ .own = 2 << 10 },
+                // A worker has only the groups with most rows, and the others wait: until all are there, or not so long.
+                .{ .own = 1 << 20, .waiting = 1 << 30 },
+                .{ .own = 1 << 20, .waiting = 24 << 10 },
+                // Where one call's values can't have bits all rows wait.
+                .{ .own = 1 << 20, .waiting = 1 << 30, .all_kinds = true },
+            }) |way| {
+                const waits = way.waiting > 0;
+                const called = if (way.all_kinds or !waits) distinct_totals else near_totals;
+                errdefer std.debug.print("input {d}, {d} to {d}, {d} workers, {t}, {any}\n", .{
+                    which, said.lo, said.hi, workers, order, way,
+                });
+                var step = try distinctStep(a, input, order, waits);
+                step.op.group.totals = called;
+                const within = try a.alloc(?c.KeysPlan.Span, totals.len);
+                for (within, called) |*of, total| of.* = if (total.distinct == .int) .{ .lo = said.lo, .hi = said.hi } else null;
+                step.op.group.values_within = within;
+                step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+                shapes.forget();
+                const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 16 << 20 }, workers, evaluator, .{
+                    .own = way.own,
+                    .lists = if (waits) .{ .shares = 32, .chunk = 1 << 10 } else null,
+                    .waiting = way.waiting,
+                    .cache = 32 << 10,
+                    .look = 512,
+                });
+                defer running.deinit(running.ctx);
+                const outcome = try feed(running, a, whole, workers, zero);
+                try compare(a, outcome.sealed, input, whole, if (called == near_totals) &near else &all_kinds, totals.len, order, zero);
+                const shared = shapes.rowsBy(.distinct_bits_shared);
+                const bits = shapes.rowsBy(.distinct_bits) + shared;
+                // Only workers that keep their groups to the end share the words of these, and only if they are many.
+                if (waits or workers == 1) try t.expectEqual(0, shared);
+                if (!waits and workers > 1 and which == 1 and said.lo == -1000 and way.own == 1 << 20) try t.expect(shared > 0);
+                if (way.all_kinds) {
+                    try t.expectEqual(0, bits);
+                } else if (waits) {
+                    // Seven rows in ten have the same key in the last input, and every third one in the first.
+                    if (!said.bits or said.hi == said.lo) continue;
+                    if (which != 1) try t.expect(bits > 0);
+                } else {
+                    // A worker that hands over early may not have had a value with a bit.
+                    if (!said.bits or way.own == 1 << 20) try t.expectEqual(said.bits, bits > 0);
+                    if (said.hi == 100 and workers > 1) try t.expect(shapes.rowsBy(.distinct_shared) > 0);
+                }
+            }
+        };
+    }
+}
+
+test "a worker's own bits are still there once it shares them, even if there is no more room for new ones" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input: Input = .{ .keys = &.{0}, .different = 1 << 30, .nulls = true };
+    const whole = try input.tile(a);
+    // `feed` gives the last worker its segments first. When the first one begins, the others have used up the room. It has
+    // twenty groups that nobody else has, and later on as many as they have.
+    const ints: []i64 = @constCast(whole.columns[0].data.int);
+    for (ints, 0..) |*key, i| key.* = if (i < per_segment) 1_000_000 + @mod(key.*, 20) else @mod(key.*, 2000);
+    var step = try distinctStep(a, input, .any, false);
+    step.op.group.totals = near_totals;
+    const within = try a.alloc(?c.KeysPlan.Span, totals.len);
+    for (within, near_totals) |*of, total| of.* = if (total.distinct == .int) .{ .lo = -1000, .hi = 1000 } else null;
+    step.op.group.values_within = within;
+    step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+    shapes.forget();
+    const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 16 << 20 }, 3, evaluator, .{
+        .own = 1 << 20,
+        .lists = null,
+        .waiting = 0,
+        .cache = 32 << 10,
+        .look = 512,
+    });
+    defer running.deinit(running.ctx);
+    const outcome = try feed(running, a, whole, 3, zero);
+    try compare(a, outcome.sealed, input, whole, &try distinctModel(a, input, whole, near_totals), totals.len, .any, zero);
+    for ([_]shapes.Path{ .distinct_bits, .distinct_bits_shared, .distinct_shared }) |path| try t.expect(shapes.rowsBy(path) > 0);
+}
+
+test "values that all wait aren't counted as ones in a set" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const input: Input = .{ .keys = &.{0}, .different = 1 << 30 };
+    // There is room for the groups that the rows could be, and in the second case for half of them. The sets have none.
+    for ([_]bool{ true, false }) |wait| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("room for all: {}\n", .{wait});
+        const whole = try input.tile(a);
+        var step = try distinctStep(a, input, .any, true);
+        step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+        const plan = step.op.group;
+        const layout: groups.Layout = try .init(a, step.schema[0..input.keys.len], plan.totals, plan.answers, false);
+        // What `allFit` asks for, with a third to spare.
+        const as_groups = Input.len * layout.mostBytes() * 3 / 2 + 1024;
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 1, evaluator, .{
+            .own = 16 << 10,
+            .lists = .{ .shares = 32, .chunk = 1 << 10 },
+            .waiting = 24 << 10,
+            .all = .{ .waiting = 64 << 20, .as_groups = if (wait) as_groups else as_groups / 2 },
+            .cache = 1 << 20,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, 1, zero);
+        try compare(a, outcome.sealed, input, whole, &try distinctModel(a, input, whole, distinct_totals), totals.len, .any, zero);
+        try t.expectEqual(wait, shapes.rowsBy(.distinct_waited) > 0);
+        try t.expectEqual(!wait, shapes.rowsBy(.group_gives_rows) > 0);
+    }
+}
+
+test "rows with the values of a DISTINCT may take half of the memory, and their groups the other half" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const memory = 4 << 20;
+    for ([_]struct { usize, bool }{ .{ 10, true }, .{ 13, false } }) |case| {
+        const tenths, const wait = case;
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("{d} tenths of what fits\n", .{tenths});
+        const input: Input = .{ .keys = &.{0}, .different = 1 << 30 };
+        const whole = try input.tile(a);
+        var step = try distinctStep(a, input, .any, true);
+        const plan = &step.op.group;
+        const layout: groups.Layout = try .init(a, step.schema[0..input.keys.len], plan.totals, plan.answers, false);
+        const form: lists_of.Form = try .init(a, &layout, plan.totals);
+        // `allFit` wants a third to spare. A little less, since the last chunk of each list isn't full.
+        const each = @max(form.words.get(.nothing) * @sizeOf(u64), layout.mostBytes());
+        const fits = memory / 2 / 3 * 2 / each * 8 / 10;
+        plan.size = .{ .rows = fits * tenths / 10, .segments = 1 };
+        shapes.forget();
+        const running = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = memory }, 1, evaluator);
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, 1, zero);
+        try compare(a, outcome.sealed, input, whole, &try distinctModel(a, input, whole, distinct_totals), totals.len, .any, zero);
+        try t.expect(shapes.rowsBy(if (wait) .group_all_wait else .group_gives_rows) > 0);
+        try t.expectEqual(wait, shapes.rowsBy(.group_gives_rows) == 0);
+    }
+}
+
+test "rows with DISTINCT values wait if there is room for the groups that their keys make, and not for one each" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const Keys = enum { few, all, few_then_all };
+    for ([_]Keys{ .few, .all, .few_then_all }) |keys| for ([_]usize{ 1, 3 }) |workers| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("{t} keys, {d} workers\n", .{ keys, workers });
+        const input: Input = .{ .keys = &.{0}, .different = 1 << 30 };
+        const whole = try input.tile(a);
+        const ints: []i64 = @constCast(whole.columns[0].data.int);
+        const same = switch (keys) {
+            .few => whole.len,
+            .all => 0,
+            .few_then_all => whole.len / 3,
+        };
+        for (ints[0..same]) |*key| key.* = @mod(key.*, 30);
+        var step = try distinctStep(a, input, .any, true);
+        step.op.group.size = .{ .rows = Input.len, .segments = 1 };
+        const layout: groups.Layout = try .init(a, step.schema[0..1], step.op.group.totals, step.op.group.answers, false);
+        shapes.forget();
+        const running = try group.startWith(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 20 }, workers, evaluator, .{
+            .own = 16 << 10,
+            .lists = .{ .shares = 32, .chunk = 1 << 10 },
+            .waiting = 24 << 10,
+            // Room for a third of the groups that all rows could be.
+            .all = .{ .waiting = 64 << 20, .as_groups = Input.len * layout.mostBytes() / 3 / workers },
+            .cache = 1 << 20,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, workers, zero);
+        try compare(a, outcome.sealed, input, whole, &try distinctModel(a, input, whole, distinct_totals), totals.len, .any, zero);
+        // With other keys later on it had better see that in time.
+        try t.expectEqual(keys == .few, shapes.rowsBy(.group_gives_rows) == 0);
+    };
 }
 
 test "a worker's groups go beyond its cache only if the rows so far say that they will be few enough" {
@@ -599,9 +922,11 @@ test "running out of memory while rows wait, or while shares are read, loses not
     defer arena.deinit();
     const a = arena.allocator();
     const Once = struct {
-        fn run(gpa: A, scratch: A, input: Input, from: c.Tile, order: c.GroupPlan.Order, waiting: usize) !void {
-            const step = try stepOf(scratch, input, order, totals.len);
-            const running = try group.startWith(step, &.{}, .{ .allocator = gpa, .bytes = 1 << 20 }, 2, evaluator, .{
+        fn run(gpa: A, scratch: A, input: Input, from: c.Tile, order: c.GroupPlan.Order, waiting: usize, values: bool) !void {
+            const step = if (values) try distinctStep(scratch, input, order, true) else try stepOf(scratch, input, order, totals.len);
+            // With so little nobody keeps anything between two tiles. Else they would try to, and do without if that fails.
+            const lease: c.Lease = .{ .allocator = gpa, .bytes = 1 << 10 };
+            const running = try group.startWith(step, &.{}, lease, 2, evaluator, .{
                 .own = 4 << 10,
                 .lists = .{ .shares = 8, .chunk = 1 << 10 },
                 .waiting = waiting,
@@ -611,7 +936,7 @@ test "running out of memory while rows wait, or while shares are read, loses not
             });
             defer running.deinit(running.ctx);
             const outcome = try feed(running, scratch, from, 2, zero);
-            const reader = try stored.open(outcome.sealed, .{ .allocator = gpa, .bytes = 1 << 20 }, 1);
+            const reader = try stored.open(outcome.sealed, lease, 1);
             defer reader.deinit();
             var n: usize = 0;
             while (try reader.segment(0, n)) : (n += 1) while (try reader.nextTile(0, .{})) |_| {};
@@ -625,9 +950,58 @@ test "running out of memory while rows wait, or while shares are read, loses not
         whole.len = 800;
         for ([_]c.GroupPlan.Order{ .appearance, .told, .any }) |order| for ([_]usize{ 8 << 10, 1 << 30 }) |waiting| {
             shapes.forget();
-            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting });
+            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting, false });
             try t.expectEqual(input.close, shapes.rowsBy(.group_sets_aside) > 0);
         };
+        // The values of a DISTINCT wait too, until all are there or until they have to go to sets.
+        whole.len = 400;
+        for ([_]c.GroupPlan.Order{ .any, .appearance }, [_]usize{ 8 << 10, 1 << 30 }) |order, waiting| {
+            shapes.forget();
+            try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, input, whole, order, waiting, true });
+            try t.expectEqual(waiting == 1 << 30, shapes.rowsBy(.distinct_waited) > 0);
+        }
+    }
+}
+
+test "running out of memory where values have bits loses nothing" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const input: Input = .{ .keys = &.{0}, .different = 12, .same = 4, .nulls = true };
+    var whole = try input.tile(a);
+    whole.len = 400;
+    const Once = struct {
+        fn run(gpa: A, scratch: A, from: c.Tile, own: usize, waits: bool, rows_said: usize) !void {
+            var step = try distinctStep(scratch, input, .any, waits);
+            if (waits) step.op.group.totals = near_totals;
+            const within = try scratch.alloc(?c.KeysPlan.Span, totals.len);
+            // Some values go to sets, or wait.
+            for (within, step.op.group.totals) |*of, total| of.* = if (total.distinct == .int) .{ .lo = -500, .hi = 700 } else null;
+            step.op.group.values_within = within;
+            step.op.group.size = .{ .rows = rows_said, .segments = 1 };
+            const lease: c.Lease = .{ .allocator = gpa, .bytes = 1 << 20 };
+            const running = try group.startWith(step, &.{}, lease, 2, evaluator, .{
+                .own = own,
+                .lists = if (waits) .{ .shares = 8, .chunk = 1 << 10 } else null,
+                .waiting = 1 << 30,
+                .cache = 1 << 20,
+                .look = 64,
+            });
+            defer running.deinit(running.ctx);
+            _ = try feed(running, scratch, from, 2, zero);
+        }
+    };
+    // With fewer rows there is less room for bits, so that the workers can't each have their own.
+    for ([_]struct { usize, bool, usize, shapes.Path }{
+        .{ 1 << 10, false, Input.len, .distinct_bits },
+        .{ 1 << 20, false, Input.len, .distinct_bits },
+        .{ 1 << 20, true, Input.len, .distinct_bits },
+        .{ 1 << 20, false, 600, .distinct_bits_shared },
+    }) |case| {
+        const own, const waits, const rows_said, const bits = case;
+        shapes.forget();
+        try t.checkAllAllocationFailures(t.allocator, Once.run, .{ a, whole, own, waits, rows_said });
+        try t.expect(shapes.rowsBy(bits) > 0);
     }
 }
 

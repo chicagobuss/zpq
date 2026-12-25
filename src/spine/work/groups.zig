@@ -410,7 +410,7 @@ pub const Layout = struct {
     totals: []Total,
     answers: []const c.Answer,
     /// Shared distinct sets: one per unique `(arg, filter, lane)` among distinct totals.
-    distinct: []const Distinct = &.{},
+    distinct: []Distinct = &.{},
     /// For each total: its index in `distinct`, or null if not distinct. Empty when `distinct` is empty.
     total_distinct: []const ?u32 = &.{},
     /// Number of HLL totals (`hll_*`), so `Part.size()` reflects their 1,024-byte sketches per group.
@@ -452,6 +452,8 @@ pub const Layout = struct {
         totals: []const u32,
         /// Representative index in `GroupPlan.totals` (supplies `arg` and `filter`).
         first_total: u32,
+        /// Which values have a bit in groups that keep them so.
+        near: ?distinct.Near = null,
     };
 
     /// `apart`: the totals have a record of their own, for a loop that knows a row's group without its key.
@@ -775,6 +777,10 @@ pub const Part = struct {
     quantiles: []?f64 = &.{},
     /// Portable 24-byte signed LE two's-complement `i192` sums for `.dec_sum_bytes` answers, built in `finish`.
     dec_sums: [][24]u8 = &.{},
+    /// By `Layout.distinct`, the values of the groups whose rows come now. None if they are kept somewhere else.
+    seen: []distinct.Seen = &.{},
+    /// By the same, the values that some groups had as bits before their other rows came. None if there are no such.
+    bits: []distinct.ByGroup = &.{},
 
     pub fn init(a: Allocator, layout: *const Layout) Part {
         return .{ .a = a, .layout = layout };
@@ -794,6 +800,8 @@ pub const Part = struct {
         part.positions.deinit(a);
         a.free(part.sorted);
         a.free(part.first);
+        part.dropSeen();
+        part.dropBits();
         part.* = .init(a, part.layout);
     }
 
@@ -803,6 +811,7 @@ pub const Part = struct {
         // One share can have far more groups than the others. Then this would be most of the work for all after it.
         if (part.n * 16 < part.slots.len) part.dropSlots();
         part.texts.deinit(part.a);
+        part.dropBits();
         part.forget();
     }
 
@@ -1207,6 +1216,100 @@ pub const Part = struct {
         if (all > part.most) try part.grow(all);
     }
 
+    /// All rows of some groups come now, about so many. So their DISTINCT calls count a value as soon as it's new.
+    /// `most`: how many bytes their tables may begin with.
+    pub fn expectValues(part: *Part, coming: usize, most: usize) !void {
+        const all = part.layout.distinct;
+        if (part.seen.len == 0) {
+            part.seen = try part.a.alloc(distinct.Seen, all.len);
+            @memset(part.seen, .{});
+        }
+        for (part.seen, all) |*seen, spec| switch (spec.lane) {
+            inline else => |lane| try seen.begin(lane, part.a, coming, most / all.len),
+        };
+    }
+
+    fn haveBits(part: *Part) !void {
+        if (part.bits.len > 0) return;
+        part.bits = try part.a.alloc(distinct.ByGroup, part.layout.distinct.len);
+        @memset(part.bits, .{});
+    }
+
+    /// Where the bits of a group are for one DISTINCT argument: `ByGroup.get`.
+    pub fn bitsOf(part: *Part, which: usize, group: usize, room: *distinct.Room, must: bool) !?[*]u64 {
+        try part.haveBits();
+        return part.bits[which].get(part.a, group, part.layout.distinct[which].near.?.words(), room, must);
+    }
+
+    /// These groups are called here what they are there, and none has any bits here.
+    pub fn giveBits(part: *Part, which: usize, all: *distinct.ByGroup) !void {
+        try part.haveBits();
+        std.debug.assert(part.bits[which].list.items.len == 0);
+        std.mem.swap(distinct.ByGroup, &part.bits[which], all);
+    }
+
+    /// A worker's `group` has had the values of these bits, and is called `here` in this one.
+    pub fn takeBits(part: *Part, which: usize, here: usize, words: []const u64, room: *distinct.Room) !void {
+        distinct.unite((try part.bitsOf(which, here, room, true)).?, words);
+    }
+
+    fn dropBits(part: *Part) void {
+        for (part.bits, part.layout.distinct[0..part.bits.len]) |*by, spec| if (spec.near) |near| by.deinit(part.a, near);
+        part.a.free(part.bits);
+        part.bits = &.{};
+    }
+
+    /// Whether the group has a bit for this value.
+    pub inline fn hasBit(part: *const Part, which: usize, group: usize, x: i64) bool {
+        if (part.bits.len == 0) return false;
+        const words = part.bits[which].of(group) orelse return false;
+        return part.layout.distinct[which].near.?.has(words, x);
+    }
+
+    /// All bits are here, so their values go to the totals.
+    pub fn addBits(part: *Part) !void {
+        for (part.bits, part.layout.distinct[0..part.bits.len]) |*by, spec| {
+            const near = spec.near orelse continue;
+            const only_counts = for (spec.totals) |of| {
+                if (part.layout.totals[of].keep != .count) break false;
+            } else true;
+            for (by.list.items, 0..) |some, group| {
+                const words = (some orelse continue)[0..near.words()];
+                if (only_counts) {
+                    var n: u64 = 0;
+                    for (words) |word| n += @popCount(word);
+                    for (spec.totals) |of| part.total(.count, of, group).n += n;
+                } else try part.foldBits(spec, near, group, words);
+            }
+        }
+    }
+
+    fn foldBits(part: *Part, spec: Layout.Distinct, near: distinct.Near, group: usize, words: []const u64) !void {
+        const key = part.hashOf(group);
+        const groups: [rows.block]u32 = @splat(@intCast(group));
+        var hashes: [rows.block]u64 = undefined;
+        var rests: [rows.block]void = undefined;
+        var n: usize = 0;
+        for (words, 0..) |word, at| {
+            if (n + 64 > rows.block) {
+                try part.foldDistinct(.int, spec, groups[0..n], hashes[0..n], rests[0..n]);
+                n = 0;
+            }
+            var left = word;
+            while (left != 0) : (left &= left - 1) {
+                hashes[n] = distinct.hashed(.int, near.valueAt(at, @intCast(@ctz(left))), key, 0).hash;
+                n += 1;
+            }
+        }
+        try part.foldDistinct(.int, spec, groups[0..n], hashes[0..n], rests[0..n]);
+    }
+
+    fn dropSeen(part: *Part) void {
+        for (part.seen) |*seen| seen.deinit(part.a);
+        part.a.free(part.seen);
+        part.seen = &.{};
+    }
+
     /// About so many groups there will be in all. Their records then have their place at once, and need not move again and
     /// again while they grow. That is in large pages if there are any: whoever reads groups in another order than they lie
     /// here would otherwise look for the page of nearly every one. `parts`: so many will ask for as much. There have to be
@@ -1321,8 +1424,9 @@ pub const Part = struct {
         try list.ensureTotalCapacityPrecise(part.a, list.items.len + list.items.len / 16 + more);
     }
 
-    /// Add rows that waited in a list, each of which begins as its group's record does.
-    pub fn takeRows(part: *Part, form: *const lists.Form, waiting: lists.Some) !void {
+    /// Add rows that have waited in lists, each of which begins as its group's record does. `sets` gets the values of DISTINCT calls. It is void if all rows of these
+    /// groups come one after the other, as `expectValues` was told.
+    pub fn takeRows(part: *Part, form: *const lists.Form, waiting: lists.Some, sets: anytype) !void {
         var from: usize = 0;
         while (from < waiting.len) : (from += rows.block) {
             const some = waiting.part(from, @min(rows.block, waiting.len - from));
@@ -1333,7 +1437,12 @@ pub const Part = struct {
             if (form.position) |at| for (groups, 0..) |group, i| {
                 part.hasRowAt(group, some.position(i, at));
             };
-            for (part.layout.totals, form.of_total, 0..) |own, of, which| switch (own.keep) {
+            for (part.layout.distinct) |spec| switch (spec.lane) {
+                inline else => |lane| switch (some.values(rows.Of(lane), form, form.of_total[spec.first_total].?)) {
+                    inline else => |values| try part.takeValues(lane, spec, groups, values, sets),
+                },
+            };
+            for (part.layout.totals, form.of_total, 0..) |own, of, which| if (!part.layout.isDistinct(which)) switch (own.keep) {
                 inline else => |keep| if (comptime !totals_of.isPlain(keep)) unreachable else {
                     const Arg = totals_of.Of(keep).Arg;
                     if (of) |n| switch (some.values(Arg, form, n)) {
@@ -1345,6 +1454,34 @@ pub const Part = struct {
                 },
             };
         }
+    }
+
+    /// Of rows that have waited, the values of one DISTINCT argument.
+    fn takeValues(
+        part: *Part,
+        comptime lane: c.Lane,
+        spec: Layout.Distinct,
+        groups: []const u32,
+        values: anytype,
+        sets: anytype,
+    ) !void {
+        const which = part.layout.total_distinct[spec.first_total].?;
+        var some: distinct.Set.Some(lane) = undefined;
+        var n: usize = 0;
+        for (groups, 0..) |group, i| {
+            const x = values.at(i) orelse continue;
+            if (lane == .int and @TypeOf(sets) == void and part.hasBit(which, group, x)) continue;
+            const text = if (lane == .bytes) rows.hashText(x) else 0;
+            const to = (if (@TypeOf(sets) == void) distinct.Seen.asked else distinct.hashed)(lane, x, part.hashOf(group), text);
+            some.hashes[n] = to.hash;
+            some.groups[n] = group;
+            some.rests[n] = to.rest;
+            n += 1;
+        }
+        if (@TypeOf(sets) != void) return sets.add(lane, spec, some.hashes[0..n], some.groups[0..n], some.rests[0..n]);
+        const seen = &part.seen[which];
+        n = try seen.fresh(lane, part.a, some.hashes[0..n], some.groups[0..n], some.rests[0..n]);
+        try part.foldDistinct(lane, spec, some.groups[0..n], some.hashes[0..n], some.rests[0..n]);
     }
 
     const EveryRow = struct {
@@ -2064,6 +2201,7 @@ pub const Part = struct {
     /// No more rows or groups come. Fails if an answer can't be handed out (e.g. decimal SUM/AVG overflow).
     pub fn finish(part: *Part) !void {
         part.dropSlots();
+        part.dropSeen();
         if (part.layout.purpose != .sent) try part.workOut();
     }
 

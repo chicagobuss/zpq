@@ -731,7 +731,7 @@ const Planner = struct {
                     try inputs.append(p.arena, try p.firstLook(f.top.?))
                 else if (f.top != null and !only_few)
                     try p.onlyTop(f.top.?, from);
-                const fewer = if (f.over == f.id) try p.enoughFor(f.id, from) else null;
+                const fewer = try p.enoughFor(p.relationAt(f.over).inputs[0], f.grouping.keys, from);
                 const by = if (fewer) |found| some: {
                     const some = try p.arena.alloc(c.ProgramId, found.keys.len);
                     for (some, found.keys) |*one, key| one.* = f.grouping.keys[key];
@@ -754,6 +754,20 @@ const Planner = struct {
                     if (program) |one| p.askForCodes(from, under, one);
                 };
                 plan.size = p.sizeOf(from);
+                plan.values_wait = !p.fixed and for (f.grouping.calls) |call| {
+                    if (!call.distinct or p.setsPay(under, plan.keys, call.arg.?)) continue;
+                    if (try p.bitsPay(under, plan.keys, call.arg.?) == null) break true;
+                } else false;
+                if (!p.fixed) for (plan.totals, 0..) |total, n| {
+                    if (total.distinct != .int) continue;
+                    const span = try p.bitsPay(under, if (plan.values_wait) null else plan.keys, total.arg.?) orelse continue;
+                    if (plan.values_within.len == 0) {
+                        const all = try p.arena.alloc(?c.KeysPlan.Span, plan.totals.len);
+                        @memset(all, null);
+                        plan.values_within = all;
+                    }
+                    @constCast(plan.values_within)[n] = span;
+                };
                 plan.enough = fewer;
                 if (cells) |asked_for| plan.only = .{
                     .cells = .{ .step = inputs.items[0] },
@@ -1402,10 +1416,10 @@ const Planner = struct {
 
     // ---- quicker ways ----
 
-    /// The keys that tell the groups apart if some tables have each key once. They have to be there while the groups are
-    /// made, so all rows come straight from those joins.
-    fn enoughFor(p: *const Planner, id: c.RelationId, from: []const Draft) !?c.GroupPlan.Enough {
-        const found = try enough.of(p.arena, p.bound, p.programs, id) orelse return null;
+    /// Which of these keys of relation `under` tell its groups apart if some tables have each key once. They have to be
+    /// there while the groups are made, so all rows come straight from those joins.
+    fn enoughFor(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, from: []const Draft) !?c.GroupPlan.Enough {
+        const found = try enough.of(p.arena, p.bound, p.programs, under, keys) orelse return null;
         const once = try p.arena.alloc(c.Sealed(c.Matches), found.once.len);
         for (once, found.once) |*table, join| for (from, 0..) |one, i| {
             const held = for (one.steps.items) |sid| {
@@ -2026,7 +2040,7 @@ const Planner = struct {
         if (rows <= rows_at_once or rows <= @as(u64, p.peak) / @sizeOf(u64)) return true;
         const keys = p.relationAt(group).does.group.keys;
         var only: usize = 0;
-        if (try enough.of(p.arena, p.bound, p.programs, group)) |some| {
+        if (try enough.of(p.arena, p.bound, p.programs, p.relationAt(group).inputs[0], keys)) |some| {
             if (some.keys.len > 1) return false;
             only = some.keys[0];
         } else if (keys.len > 1) return false;
@@ -2115,17 +2129,19 @@ const Planner = struct {
     }
 
     /// Groups that are made of the different values of each, made in one go from what those are made of. A value that a
-    /// DISTINCT keeps takes less than half the room of a group. So the attempts that have to do with the least memory
-    /// work them out like this, and so do the others where it is likely to be quicker. The answer is the same, and in
+    /// DISTINCT keeps takes less than half the room of a group, and no row has to find two groups. The answer is the same, and in
     /// the same order: a group begins where the first of its values does. Null if they aren't made of such, or if their
-    /// calls wouldn't come to the same.
+    /// calls wouldn't come to the same, or if somebody asks for the values themselves.
     fn atOnce(p: *const Planner, id: c.RelationId) !?struct { c.RelationId, c.Grouping } {
         const below = p.valuesBelow(id) orelse return null;
         // The workers have made these already, and what they made them of can't be read here.
         if (p.borrowed == below) return null;
-        if (!p.fixed and !p.setsPay(below)) return null;
-        const grouping = p.relationAt(id).does.group;
+        // Values can wait for the others of their group only where nobody asks for more than what they come to.
+        const wait = !(p.sends and id == p.root) and !p.regroups(id);
         const all = p.relationAt(below).does.group.keys;
+        const own = all.len - 1;
+        if (!p.fixed and !wait and !p.setsPay(p.relationAt(below).inputs[0], all[0..own], all[own])) return null;
+        const grouping = p.relationAt(id).does.group;
         const n = grouping.keys.len;
         const value = p.programs.of(all[n]).field;
         if (grouping.calls.len == 0 or value.meaning == .null_only or value.meaning == .interval) return null;
@@ -2145,36 +2161,60 @@ const Planner = struct {
         return .{ below, .{ .keys = all[0..n], .calls = calls } };
     }
 
-    /// Whether it is likely to be quicker to keep the different values of each group in sets than to make groups of them
-    /// first. The rows aren't sorted by share for a set, so each one looks somewhere else among all values. That is less
-    /// work only if there are few groups, and if most rows have a value that was there shortly before. The footers say
-    /// neither, but how much room a column takes tells enough to choose between two ways to the same answer.
-    fn setsPay(p: *const Planner, below: c.RelationId) bool {
-        const relation = p.relationAt(below);
-        const keys = relation.does.group.keys;
+    /// Whether it is likely to be quicker to put each value of relation `under` into a set at once than to let it wait
+    /// until all rows of its group are there. The rows aren't sorted by share for a set, so each one looks somewhere else
+    /// among all values. That is less work only if there are few groups, and if most rows have a value that was there
+    /// shortly before. The footers say neither, but how much room a column takes tells enough to choose between two ways
+    /// to the same answer.
+    fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) bool {
         var groups: u64 = 1;
-        for (keys[0 .. keys.len - 1]) |key| {
-            const facts, const column = p.storedAs(relation.inputs[0], key) orelse return false;
+        for (keys) |key| {
+            const facts, const column = p.storedAs(under, key) orelse return false;
             if (column >= facts.dictionaries.len) return false;
             const bytes = facts.dictionaries[column] orelse return false;
             // Hardly any value takes less than four bytes in a dictionary.
             groups *|= @max(1, bytes / 4 / @max(1, facts.segments orelse return false));
         }
         if (groups > most_with_sets) return false;
-        const value = keys[keys.len - 1];
-        const facts, const column = p.storedAs(relation.inputs[0], value) orelse return false;
+        const facts, const column = p.storedAs(under, value) orelse return false;
         if (column >= facts.unpacked.len) return false;
-        const each: u64 = switch (p.programs.of(value).field.meaning) {
+        // A set would keep each text on its own. Groups have each of a dictionary's once.
+        const each = bytesEach(p.programs.of(value).field.meaning) orelse return false;
+        return (facts.unpacked[column] orelse return false) <= (facts.rows orelse return false) *| each / 2;
+    }
+
+    /// Between which numbers `value` is, if few groups have so many different ones of them that a bit for each is likely
+    /// to be the least work. Then all bits of a worker stay about as close by as the rows' values themselves. The
+    /// footers may promise too much or too little: what has no bit goes to a set, or waits. Without `keys` it is only for
+    /// groups that turn out to have very many rows.
+    fn bitsPay(p: *const Planner, under: c.RelationId, keys: ?[]const c.ProgramId, value: c.ProgramId) !?c.KeysPlan.Span {
+        if (p.scan_all) return null; // then nothing the footers say of the values is used, not even to choose
+        var groups: u64 = if (keys == null) 64 else 1;
+        for (keys orelse &.{}) |key| {
+            const facts, const column = p.storedAs(under, key) orelse return null;
+            const bytes = (if (column < facts.dictionaries.len) facts.dictionaries[column] else null) orelse return null;
+            const each = bytesEach(p.programs.of(key).field.meaning) orelse 4;
+            groups *|= @max(1, bytes / each / @max(1, facts.segments orelse return null));
+        }
+        if (groups > most_with_sets) return null;
+        const facts, const column = p.storedAs(under, value) orelse return null;
+        const span = (try facts.column(.of(column))).bounds orelse return null;
+        if (span.hi < span.lo) return null;
+        const last = @as(u64, @bitCast(span.hi)) -% @as(u64, @bitCast(span.lo));
+        return if (groups *| (last / 8 + 1) <= facts.rows orelse return null) span else null;
+    }
+
+    /// How many bytes a value takes in a plain page. Null if they aren't all as long.
+    fn bytesEach(meaning: c.Meaning) ?u64 {
+        return switch (meaning) {
             .int => |int| if (int.bits <= 32) 4 else int.bits / 8,
             .float => |float| if (float == .f64) 8 else 4,
             .decimal => |decimal| if (decimal.precision <= 9) 4 else if (decimal.precision <= 18) 8 else 16,
             .time => |clock| if (clock.unit == .millis) 4 else 8,
             .timestamp => 8,
             .date => 4,
-            // A set would keep each text on its own. Groups have each of a dictionary's once.
-            else => return false,
+            else => null,
         };
-        return (facts.unpacked[column] orelse return false) <= (facts.rows orelse return false) *| each / 2;
     }
 
     /// What the footers say of the source's column that a key over relation `id` is, and which one that is.
@@ -2334,7 +2374,7 @@ const Planner = struct {
                 return p.phase(from, top.group, &.{}, .{ .group = plan });
             },
             .cells => |asked| {
-                const by = try p.enoughFor(top.group, from);
+                const by = try p.enoughFor(input, keys, from);
                 const its = if (by) |some| blk: {
                     const all = try p.arena.alloc(c.ProgramId, some.keys.len);
                     for (all, some.keys) |*key, i| key.* = keys[i];

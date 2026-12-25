@@ -147,7 +147,8 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 8000,
         } },
-        // Rows wait until all of their group are there. Not with DISTINCT: then they go to the shares at once.
+        // Rows wait until all of their group are there. Not with DISTINCT if a dictionary says that there are few groups:
+        // then they go to the shares at once, however many there are.
         // A worker hands over only the groups it holds by then. If one is far ahead of the others, those are too few.
         .group_hands_over, .group_shared_by_code => .{ .by = .{
             .sql = "SELECT k, count(DISTINCT v) AS n, count(*) AS m, min(v) AS low, max(v) AS high FROM " ++ F ++
@@ -162,12 +163,13 @@ pub fn reached(path: shapes.Path) Reached {
             .tries = 10,
         } },
         // A worker keeps groups of its own up to 384 KB: with five totals that is a third of its even share of the rows.
+        // None of them wait, since there is no place in a list for what an `arg_max` needs.
         .group_shared_by_key => .{ .by = .{
-            .sql = "SELECT count(DISTINCT v) AS n, max(v) AS high, min(v) AS low, sum(v) AS s, avg(v) AS a, count(*) AS m " ++
+            .sql = "SELECT count(DISTINCT v) AS n, max(v) AS high, min(v) AS low, sum(v) AS s, arg_max(v, v) AS a, count(*) AS m " ++
                 "FROM " ++ F ++ "ordered_budget.parquet' GROUP BY k ORDER BY n, high, s LIMIT 2",
             .answer =
-            \\{"n":3,"high":0.6000000000000001,"low":0,"s":0.7000000000000001,"a":0.23333333333333336,"m":3}
-            \\{"n":3,"high":0.7000000000000001,"low":0.1,"s":1,"a":0.3333333333333333,"m":3}
+            \\{"n":3,"high":0.6000000000000001,"low":0,"s":0.7000000000000001,"a":0.6000000000000001,"m":3}
+            \\{"n":3,"high":0.7000000000000001,"low":0.1,"s":1,"a":0.7000000000000001,"m":3}
             ,
             .rows = 20_000,
             .workers = 8,
@@ -327,6 +329,39 @@ pub fn reached(path: shapes.Path) Reached {
             \\{"k":"mu","g":1,"n":3233,"d":1}
             ,
             .rows = 10,
+        } },
+        // Nobody knows how many different keys there are, so the values wait for the others of their group.
+        .distinct_waited => .{ .by = .{
+            .sql = "SELECT v + 1 AS g, count(DISTINCT k) AS d, count(*) AS n FROM " ++ F ++
+                "repeat_keys.parquet' GROUP BY g ORDER BY d DESC, g LIMIT 2",
+            .answer =
+            \\{"g":1,"d":8,"n":64}
+            \\{"g":2,"d":8,"n":64}
+            ,
+            .rows = 64_000,
+            .workers = 8,
+        } },
+        // The footers say that there are few groups, and few numbers for them.
+        .distinct_bits => .{ .by = .{
+            .sql = "SELECT k, count(DISTINCT i) AS d, sum(DISTINCT i) AS s FROM " ++ F ++
+                "group_order.parquet' GROUP BY k ORDER BY d DESC, k LIMIT 2",
+            .answer =
+            \\{"k":"alpha","d":1,"s":498}
+            \\{"k":"beta","d":1,"s":396}
+            ,
+            .rows = 12_000,
+        } },
+        // The bits of all groups are more than one worker of eight may have of its own.
+        .distinct_bits_shared => .{ .by = .{
+            .sql = "SELECT f, count(DISTINCT k) AS d, sum(DISTINCT k) AS s FROM " ++ F ++
+                "count_certificate_dict.parquet' GROUP BY f ORDER BY d DESC, f LIMIT 3",
+            .answer =
+            \\{"f":null,"d":2712,"s":-77728592}
+            \\{"f":-1,"d":1087,"s":-31110953}
+            \\{"f":-2,"d":1086,"s":-31081450}
+            ,
+            .rows = 8000,
+            .workers = 8,
         } },
         // Each value is new once in every row group.
         .distinct_marked => .{ .by = .{

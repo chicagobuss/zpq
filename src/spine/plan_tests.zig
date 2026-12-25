@@ -2990,7 +2990,7 @@ test "plan: groups are only numbered for who goes by that, and nobody who could 
         .{ "SELECT n, count(*) AS m FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x GROUP BY n ORDER BY n", .any },
         .{ "SELECT max(m) AS m FROM (SELECT n, count(*) AS m FROM (SELECT DISTINCT a, b AS n FROM t) AS x GROUP BY n) AS y", .any },
         .{ "SELECT count(DISTINCT a) AS n FROM t", .any },
-        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .told },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .appearance },
         .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b ORDER BY n DESC, b", .any },
         .{ "SELECT x.a FROM (SELECT DISTINCT a FROM t) AS x JOIN dim ON x.a = dim.k", .appearance },
         // A join has the other side's rows by their keys, and those with the same ones in the order they came.
@@ -3093,7 +3093,7 @@ fn firstGrouping(a: std.mem.Allocator, sql: []const u8, way: enum { quick, usual
     } else error.NoGroup;
 }
 
-test "plan: with little memory the different values of each group are kept in sets, where that is the same" {
+test "plan: the different values of each group wait for each other, or go to sets with little memory, where that is the same" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     for ([_]struct { []const u8, usize, bool }{
@@ -3112,14 +3112,14 @@ test "plan: with little memory the different values of each group are kept in se
     }) |case| {
         const sql, const keys, const sets = case;
         errdefer std.debug.print("{s}\n", .{sql});
-        const usual = try firstGrouping(arena.allocator(), sql, .usual);
-        for (usual.totals) |total| try t.expectEqual(null, total.distinct);
-        const last = try firstGrouping(arena.allocator(), sql, .last);
-        try t.expectEqual(sets, last.keys.len < usual.keys.len);
-        for (last.totals) |total| {
-            try t.expectEqual(sets and total.keep != .max_int, total.distinct != null);
+        inline for (.{ .usual, .last }) |which| {
+            const grouping = try firstGrouping(arena.allocator(), sql, which);
+            try t.expectEqual(keys, grouping.keys.len);
+            try t.expectEqual(sets and which == .usual, grouping.values_wait);
+            for (grouping.totals) |total| {
+                try t.expectEqual(sets and total.keep != .max_int, total.distinct != null);
+            }
         }
-        if (sets) try t.expectEqual(keys, last.keys.len);
     }
 }
 
@@ -3146,9 +3146,56 @@ test "plan: the different values of each group are kept in sets first where the 
         const sql, const sets = case;
         errdefer std.debug.print("{s}\n", .{sql});
         const first = try firstGrouping(arena.allocator(), sql, .usual);
-        try t.expectEqual(sets, first.totals.len > 0 and first.totals[0].distinct != null);
+        try t.expect(first.totals[0].distinct != null);
+        try t.expectEqual(!sets, first.values_wait);
         const last = try firstGrouping(arena.allocator(), sql, .last);
-        try t.expect(last.totals[0].distinct != null);
+        try t.expect(last.totals[0].distinct != null and !last.values_wait);
+    }
+}
+
+test "plan: values get a bit each only if the footers say that few groups have numbers that lie close together" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const visits = for (tables) |table| {
+        if (std.mem.eql(u8, table.name, "visits")) break table;
+    } else unreachable;
+    const By = enum { region, plain };
+    // A region is one of 1,500, and nobody knows of how many places `plain` is one. There are a million rows.
+    for ([_]struct { By, i64, bool, bool, bool }{
+        // Where the keys are few, a byte for each row is enough for the bits of all groups, or the values wait.
+        .{ .region, 5327, false, true, false },
+        .{ .region, 5328, false, true, true },
+        // Where they may be many the values wait, and those of very frequent keys can still have bits.
+        .{ .plain, 5328, false, true, true },
+        .{ .plain, 1 << 40, false, false, true },
+        // With --scan-all nobody asks the footers.
+        .{ .region, 5327, true, false, true },
+        .{ .plain, 5328, true, false, true },
+    }) |case| {
+        const by, const last, const scan_all, const bits, const wait = case;
+        errdefer std.debug.print("{t}, to {d}, scan_all {}\n", .{ by, last, scan_all });
+        var facts: [8]c.ColumnFacts = @splat(.{});
+        facts[4].bounds = .{ .lo = 0, .hi = last };
+        var source = visits;
+        source.facts.?.about = known(&facts);
+        const Of = struct {
+            fn describe(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+                return @as(*const c.Source, @ptrCast(@alignCast(ctx.?))).*;
+            }
+        };
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const sql = try std.fmt.allocPrint(a, "SELECT {t}, count(DISTINCT visit) AS n FROM visits GROUP BY {t}", .{ by, by });
+        const bound = try joins.ordered(a, &programs, try bind.bind(a, &programs, .{ .ctx = &source, .describe = Of.describe }, sql, .{}));
+        const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .scan_all = scan_all });
+        const grouping = for (plan.attempts[plan.attempts.len / 2 - 1].steps) |step| {
+            if (step.op == .group) break step.op.group;
+        } else return error.NoGroup;
+        try t.expectEqual(wait, grouping.values_wait);
+        try t.expectEqual(bits, grouping.values_within.len > 0);
+        if (bits) try t.expectEqual(c.KeysPlan.Span{ .lo = 0, .hi = last }, grouping.values_within[0].?);
     }
 }
 

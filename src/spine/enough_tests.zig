@@ -183,8 +183,9 @@ const cases = [_]Case{
     .{ .sql = "SELECT p.place, p.name, r.v, count(*) AS n FROM {rows} r JOIN {people} p ON r.v = p.place GROUP BY p.place, p.name, r.v", .enough = .{ 1, 1 }, .twice = true },
     .{ .sql = "SELECT p.place, p.name, p.k, r.few, r.v, count(*) AS n FROM {rows} r JOIN {people} p ON r.v = p.place GROUP BY p.place, p.name, p.k, r.few, r.v", .enough = .{ 2, 1 }, .twice = true },
     .{ .sql = "SELECT r.v, p.name, count(*) AS n, sum(r.other) AS s FROM {rows} r JOIN {people} p ON r.v = p.place GROUP BY r.v, p.name", .enough = .{ 1, 1 }, .twice = true },
-    // The values are a key too: first there is a group for each different one, and then those are counted.
-    .{ .sql = "SELECT p.name, count(DISTINCT r.other) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, p.k", .enough = .{ 2, 1 } },
+    // The values are no key: they are told apart within each group, and the groups go by the person alone.
+    .{ .sql = "SELECT p.name, count(DISTINCT r.other) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name, p.k", .enough = .{ 1, 1 } },
+    .{ .sql = "SELECT p.name, count(DISTINCT p.k) AS n FROM {rows} r JOIN {people} p ON r.id = p.k GROUP BY p.name" },
     // The first join's table leads to the next one's.
     .{ .sql = "SELECT p.k, p.name, w.name AS place, sum(r.v) AS s FROM {rows} r JOIN {people} p ON r.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name", .enough = .{ 1, 2 } },
     .{ .sql = "SELECT p.k, w.name AS place, sum(r.v) AS s FROM {rows} r LEFT JOIN {people} p ON r.id = p.k LEFT JOIN {places} w ON p.place = w.k GROUP BY p.k, w.name", .enough = .{ 1, 2 } },

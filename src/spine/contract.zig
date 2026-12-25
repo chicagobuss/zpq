@@ -793,6 +793,13 @@ pub const GroupPlan = struct {
     /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
     /// counts all rows. Otherwise empty, and the step takes no `Counted`.
     counts: []const ?usize = &.{},
+    /// Whether the values of DISTINCT calls had better wait with their rows until all of a group are there. Otherwise
+    /// each goes to a set at once. That is quicker only for few groups, if most rows have a value that was there shortly
+    /// before.
+    values_wait: bool = false,
+    /// By total, or empty: between which numbers the values of its DISTINCT call are, if few groups and few numbers make it
+    /// worth a bit for each value of a group. Another value may come all the same.
+    values_within: []const ?KeysPlan.Span = &.{},
     /// What there is to read before any row is left out, if the files say so. The step tells by it early whether codes are
     /// worth it, and whether all rows can wait until they are grouped.
     size: ?struct { rows: u64, segments: u64 } = null,

@@ -18,13 +18,18 @@ pub const Enough = struct {
     once: []const c.RelationId,
 };
 
-/// Null if every key is needed, or if it would take long to find out.
-pub fn of(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, group: c.RelationId) !?Enough {
-    const relation = bound.relations[group.index()];
-    const keys = relation.does.group.keys;
+/// Of a grouping by these keys of the rows of relation `from`. Null if every key is needed, or if it would take long to
+/// find out.
+pub fn of(
+    arena: std.mem.Allocator,
+    bound: *const c.Bound,
+    programs: *const Programs,
+    from: c.RelationId,
+    keys: []const c.ProgramId,
+) !?Enough {
     if (keys.len < 2) return null;
     var facts: Facts = .{ .arena = arena, .bound = bound, .programs = programs };
-    const input = facts.visit(relation.inputs[0], false) catch |err| switch (err) {
+    const input = facts.visit(from, false) catch |err| switch (err) {
         error.TooMany => return null,
         else => |e| return e,
     };

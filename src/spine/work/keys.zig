@@ -560,12 +560,19 @@ pub const whole_words = @sizeOf(usize) >= 8;
 inline fn addBits(word: *u64, new: u64, alone: bool) void {
     if (alone) {
         word.* |= new;
-    } else if (!whole_words) {
-        // One half after the other: nobody looks for a key before all are there.
+    } else if (!whole_words or @atomicLoad(u64, word, .monotonic) & new != new) {
+        addShared(word, new);
+    }
+}
+
+/// Others may be adding to the same word. Nobody may look at it before all bits are there: it can be that one half has
+/// got its bits and the other one hasn't.
+pub inline fn addShared(word: *u64, new: u64) void {
+    if (whole_words) {
+        _ = @atomicRmw(u64, word, .Or, new, .monotonic);
+    } else {
         const halves: *[2]u32 = @ptrCast(word);
         for (halves, @as([2]u32, @bitCast(new))) |*half, bits| _ = @atomicRmw(u32, half, .Or, bits, .monotonic);
-    } else if (@atomicLoad(u64, word, .monotonic) & new != new) {
-        _ = @atomicRmw(u64, word, .Or, new, .monotonic);
     }
 }
 

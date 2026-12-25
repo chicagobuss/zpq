@@ -14,12 +14,21 @@
 //! is as much work for many workers as a million groups. What the calls come to is added up when no more rows come and
 //! every pair is there once.
 //!
+//! That is for few groups, or little memory. Otherwise a value waits with its row until all rows of its group are there
+//! (`lists.zig`). Then a small table, `Seen`, tells the pairs of one range of groups after the other apart, and what is
+//! new counts at once.
+//!
+//! Where few groups have whole numbers that lie close together, a worker keeps a bit for each number of a group (`Bits`),
+//! and in the end what several workers have is put together. A pair that finds no bit there goes to a set, so at the end
+//! those of the sets count that have no bit.
+//!
 //! Where the values come as codes and few groups have a few of them, most rows bring nothing new. A worker's `Marks`
 //! say so without a look at the value.
 
 const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
+const addShared = @import("keys.zig").addShared;
 const rows = @import("rows.zig");
 const block = @import("block.zig");
 const turns_of = @import("turns.zig");
@@ -149,6 +158,165 @@ pub const Marks = struct {
             n += @intFromBool(had.* == 0);
             had.* = 1;
         }
+        return n;
+    }
+};
+
+/// Some numbers that lie close together, each of which has a bit in a group's words.
+pub const Near = struct {
+    lo: i64,
+    /// How many there are, from `lo` on.
+    values: u64,
+
+    /// Null if the words of one group take more than so many bytes.
+    pub fn of(within: c.KeysPlan.Span, most_bytes: usize) ?Near {
+        if (within.hi < within.lo) return null;
+        const last = @as(u64, @bitCast(within.hi)) -% @as(u64, @bitCast(within.lo));
+        // One more than all numbers there are is none that fits here, however much memory there is.
+        if (last == std.math.maxInt(u64) or last / 64 >= most_bytes / @sizeOf(u64)) return null;
+        return .{ .lo = within.lo, .values = last + 1 };
+    }
+
+    pub fn words(near: Near) usize {
+        return @intCast(std.math.divCeil(u64, near.values, 64) catch unreachable);
+    }
+
+    /// Its number, if it has a bit.
+    inline fn bitOf(near: Near, x: i64) ?u64 {
+        const at = @as(u64, @bitCast(x)) -% @as(u64, @bitCast(near.lo));
+        return if (at < near.values) at else null;
+    }
+
+    pub inline fn has(near: Near, of_group: [*]const u64, x: i64) bool {
+        const at = near.bitOf(x) orelse return false;
+        return of_group[@intCast(at / 64)] >> @truncate(at) & 1 != 0;
+    }
+
+    pub fn valueAt(near: Near, word: usize, bit: u6) i64 {
+        return @bitCast(@as(u64, @bitCast(near.lo)) +% (@as(u64, word) * 64 + bit));
+    }
+};
+
+/// The words of each group that has any, as many for all of them.
+pub const ByGroup = struct {
+    list: std.ArrayList(?[*]u64) = .empty,
+
+    pub fn deinit(by: *ByGroup, a: Allocator, near: Near) void {
+        for (by.list.items) |some| if (some) |words| a.free(words[0..near.words()]);
+        by.list.deinit(a);
+        by.* = .{};
+    }
+
+    pub inline fn of(by: *const ByGroup, group: usize) ?[*]u64 {
+        return if (group < by.list.items.len) by.list.items[group] else null;
+    }
+
+    /// The group's words, all of them zero if it had none and `room` has some left. Null if it hasn't, unless it `must`.
+    pub fn get(by: *ByGroup, a: Allocator, group: usize, words: usize, room: *Room, must: bool) !?[*]u64 {
+        if (by.list.items.len <= group) try by.list.appendNTimes(a, null, group + 1 - by.list.items.len);
+        const to = &by.list.items[group];
+        if (to.* != null) return to.*;
+        if (!room.take(words) and !must) return null;
+        const new = try a.alloc(u64, words);
+        @memset(new, 0);
+        to.* = new.ptr;
+        return to.*;
+    }
+};
+
+/// How many words the groups of all workers may still have together.
+pub const Room = struct {
+    left: std.atomic.Value(usize) = .init(0),
+
+    fn take(room: *Room, words: usize) bool {
+        var now = room.left.load(.monotonic);
+        while (now >= words) now = room.left.cmpxchgWeak(now, now - words, .monotonic, .monotonic) orelse return true;
+        return false;
+    }
+};
+
+/// The group has had these too. Others may be adding to the same words.
+pub fn unite(to: [*]u64, more: []const u64) void {
+    for (to, more) |*word, own| if (own != 0) addShared(word, own);
+}
+
+/// Which numbers each of a worker's groups has had, for one DISTINCT argument.
+///
+/// As long as all words fit into its cache they are the worker's own, and nothing is quicker. Beyond that a copy for each
+/// worker would only be more memory to go through. Then there is one for all of them, which belongs to the shares.
+pub const Bits = struct {
+    near: Near,
+    /// How many more words there may be of its own.
+    left: usize,
+    /// Whether the words are the shares'.
+    shared: bool = false,
+    by_group: ByGroup = .{},
+
+    pub fn deinit(bits: *Bits, a: Allocator) void {
+        if (bits.shared) bits.by_group.list.deinit(a) else bits.by_group.deinit(a, bits.near);
+    }
+
+    /// There are so many groups now, and each gets words of the worker's own. If there is no room, those that are left get
+    /// none, or if the words `may_share` it returns false.
+    pub fn have(bits: *Bits, a: Allocator, groups: usize, may_share: bool) !bool {
+        const list = &bits.by_group.list;
+        const each = bits.near.words();
+        while (list.items.len < groups) {
+            try list.ensureUnusedCapacity(a, 1);
+            if (each > bits.left) {
+                if (may_share) return false;
+                list.appendAssumeCapacity(null);
+                continue;
+            }
+            const words = try a.alloc(u64, each);
+            @memset(words, 0);
+            bits.left -= each;
+            list.appendAssumeCapacity(words.ptr);
+        }
+        return true;
+    }
+
+    /// From here on its groups have these words, which have all that is in its own.
+    pub fn share(bits: *Bits, a: Allocator, by_group: ByGroup) void {
+        bits.deinit(a);
+        bits.by_group = by_group;
+        bits.shared = true;
+    }
+
+    /// Whether the group can have a bit for this value.
+    pub inline fn fits(bits: *const Bits, group: usize, x: i64) bool {
+        return bits.near.bitOf(x) != null and bits.by_group.of(group) != null;
+    }
+
+    /// Take the values of these rows. Those that have no bit move to the front, and it returns how many there are.
+    pub fn take(bits: *const Bits, from: anytype, lanes: []u32, groups: []u32) usize {
+        return if (bits.shared) bits.takeAll(true, from, lanes, groups) else bits.takeAll(false, from, lanes, groups);
+    }
+
+    fn takeAll(bits: *const Bits, comptime shared: bool, from: anytype, lanes: []u32, groups: []u32) usize {
+        var n: usize = 0;
+        var known: usize = 0;
+        var to: [rows.block]struct { word: *u64, bit: u64 } = undefined;
+        for (0..lanes.len) |i| {
+            const lane = lanes[i];
+            const group = groups[i];
+            if (bits.near.bitOf(from.at(i).?)) |at| if (bits.by_group.list.items[group]) |words| {
+                const word = &words[@intCast(at / 64)];
+                const bit = @as(u64, 1) << @truncate(at);
+                if (shared) {
+                    // A write that no other worker may come between waits for its line, and all after it do too. So all
+                    // lines are asked for first.
+                    @prefetch(word, .{ .rw = .write });
+                    to[known] = .{ .word = word, .bit = bit };
+                    known += 1;
+                } else word.* |= bit;
+                continue;
+            };
+            lanes[n] = lane;
+            groups[n] = group;
+            n += 1;
+        }
+        for (to[0..known]) |one| addShared(one.word, one.bit);
         return n;
     }
 };
@@ -469,6 +637,160 @@ pub const Set = struct {
     }
 };
 
+/// The pairs of some groups whose rows come all at once. It is there only to say which are new, so it is as quick as can
+/// be and not small, and the texts stay where they are.
+///
+/// Integers that stand close together share a place: 64 of them that follow each other, with a bit for each. If a group
+/// has many of the values in some range, that makes the table up to 64 times smaller, so it stays in a cache. If it has
+/// few of them, a place takes eight bytes more than a pair would, and there is nothing to decide between the two.
+pub const Seen = struct {
+    /// By place, and as many as the largest range had. Where there is no pair the group is none.
+    hashes: []u64 = &.{},
+    groups: []u32 = &.{},
+    /// Of integers which ones of the 64 were there. What stands as their hash is then what they have in common.
+    bits: []u64 = &.{},
+    uppers: []u64 = &.{},
+    texts: []c.Text = &.{},
+    /// How many places there are now, a power of two.
+    places: usize = 0,
+    len: usize = 0,
+    /// And how many are enough even if no row has the same pair as another.
+    enough: usize = 0,
+
+    const none = std.math.maxInt(u32);
+
+    pub fn deinit(seen: *Seen, a: Allocator) void {
+        a.free(seen.hashes);
+        a.free(seen.groups);
+        a.free(seen.bits);
+        a.free(seen.uppers);
+        a.free(seen.texts);
+        seen.* = .{};
+    }
+
+    /// Forget all pairs. About so many rows come next, and each may have a new one. Then a table that is large enough from
+    /// the first row on is best, since a step from one to the next costs more than a few places too many. `most`: how
+    /// many bytes to begin with all the same, since millions of rows may also have the same few pairs.
+    pub fn begin(seen: *Seen, comptime lane: c.Lane, a: Allocator, pairs: usize, most: usize) !void {
+        const each = @sizeOf(u64) + @sizeOf(u32) + @sizeOf(Rest(lane)) + @as(usize, if (lane == .int) @sizeOf(u64) else 0);
+        const enough = std.math.ceilPowerOfTwo(usize, @max(rows.block, pairs) *| 2) catch std.math.maxInt(usize) / 2 + 1;
+        const places = @max(2 * rows.block, @min(enough, std.math.floorPowerOfTwo(usize, @max(1, most / each))));
+        if (places > seen.groups.len) {
+            seen.deinit(a);
+            try seen.make(lane, a, places);
+        }
+        seen.places = places;
+        seen.enough = enough;
+        seen.len = 0;
+        @memset(seen.groups[0..places], none);
+    }
+
+    fn make(seen: *Seen, comptime lane: c.Lane, a: Allocator, places: usize) !void {
+        errdefer seen.deinit(a);
+        seen.hashes = try a.alloc(u64, places);
+        seen.groups = try a.alloc(u32, places);
+        if (lane == .int) seen.bits = try a.alloc(u64, places);
+        if (lane == .wide) seen.uppers = try a.alloc(u64, places);
+        if (lane == .bytes) seen.texts = try a.alloc(c.Text, places);
+    }
+
+    /// What `fresh` is given of a value. Of an integer it isn't mixed yet, so that close ones still are.
+    pub inline fn asked(comptime lane: c.Lane, x: rows.Of(lane), key: u64, text: u64) Hashed(lane) {
+        return if (lane == .int) .{ .hash = @as(u64, @bitCast(x)) ^ key, .rest = {} } else hashed(lane, x, key, text);
+    }
+
+    /// Those that aren't there yet move to the front, with the hashes that `hashed` gives them. Returns how many they are.
+    pub fn fresh(
+        seen: *Seen,
+        comptime lane: c.Lane,
+        a: Allocator,
+        hashes: []u64,
+        groups: []u32,
+        rests: []Rest(lane),
+    ) !usize {
+        if (2 * (seen.len + hashes.len) > seen.places) try seen.grow(lane, a, hashes.len);
+        var n: usize = 0;
+        if (lane == .int) {
+            for (hashes, groups) |word, group| {
+                const at = seen.find(lane, word >> 6, group, {});
+                const first = seen.groups[at] == none;
+                const had = if (first) 0 else seen.bits[at];
+                const bit = @as(u64, 1) << @truncate(word);
+                seen.put(lane, at, word >> 6, group, {});
+                seen.bits[at] = had | bit;
+                seen.len += @intFromBool(first);
+                hashes[n] = word;
+                groups[n] = group;
+                n += @intFromBool(had & bit == 0);
+            }
+            for (hashes[0..n]) |*hash| hash.* = mix(hash.*);
+            return n;
+        }
+        for (hashes, groups, rests) |hash, group, rest| {
+            const at = seen.find(lane, hash, group, rest);
+            const new = seen.groups[at] == none;
+            seen.put(lane, at, hash, group, rest);
+            hashes[n] = hash;
+            groups[n] = group;
+            rests[n] = rest;
+            n += @intFromBool(new);
+        }
+        seen.len += n;
+        return n;
+    }
+
+    inline fn put(seen: *Seen, comptime lane: c.Lane, at: usize, hash: u64, group: u32, rest: Rest(lane)) void {
+        seen.hashes[at] = hash;
+        seen.groups[at] = group;
+        switch (lane) {
+            .wide => seen.uppers[at] = rest,
+            .bytes => seen.texts[at] = rest,
+            else => {},
+        }
+    }
+
+    /// Where the pair is, or the place that it would take.
+    inline fn find(seen: *const Seen, comptime lane: c.Lane, hash: u64, group: u32, rest: Rest(lane)) usize {
+        // All of these groups' hashes begin alike, but the pairs' don't.
+        const mask = seen.places - 1;
+        var at = @as(usize, @truncate(if (lane == .int) mix(hash) else hash)) & mask;
+        while (seen.groups[at] != none) : (at = (at + 1) & mask) {
+            if (seen.hashes[at] != hash or seen.groups[at] != group) continue;
+            const same = switch (lane) {
+                .boolean, .int, .double => true,
+                .wide => seen.uppers[at] == rest,
+                .bytes => bytes.keyEql(seen.texts[at], rest),
+            };
+            if (same) break;
+        }
+        return at;
+    }
+
+    fn grow(seen: *Seen, comptime lane: c.Lane, a: Allocator, more: usize) !void {
+        var old = seen.*;
+        // In a few large steps, but not beyond what all rows could need.
+        const least = try std.math.ceilPowerOfTwo(usize, 2 * (seen.len + more));
+        const places = @max(least, @min(seen.enough, 8 *| seen.places));
+        seen.* = .{};
+        defer old.deinit(a);
+        try seen.make(lane, a, places);
+        seen.places = places;
+        seen.enough = old.enough;
+        seen.len = old.len;
+        @memset(seen.groups, none);
+        for (old.hashes[0..old.places], old.groups[0..old.places], 0..) |hash, group, i| if (group != none) {
+            const rest: Rest(lane) = switch (lane) {
+                .wide => old.uppers[i],
+                .bytes => old.texts[i],
+                else => {},
+            };
+            const at = seen.find(lane, hash, group, rest);
+            seen.put(lane, at, hash, group, rest);
+            if (lane == .int) seen.bits[at] = old.bits[i];
+        };
+    }
+};
+
 /// The sets that the workers have in common.
 pub const Shared = struct {
     /// None until a worker brings pairs. If there are several workers they have to be there before.
@@ -562,6 +884,27 @@ pub const Shared = struct {
         }
     };
 };
+
+test "distinct: numbers have a bit each only if there is room for all of them" {
+    const t = std.testing;
+    const min, const max = .{ std.math.minInt(i64), std.math.maxInt(i64) };
+    // All integers there are, and all but one of them, whatever a footer says and however much memory there is.
+    try t.expectEqual(null, Near.of(.{ .lo = min, .hi = max }, std.math.maxInt(usize)));
+    if (@sizeOf(usize) >= 8) for ([_]c.KeysPlan.Span{ .{ .lo = min, .hi = max - 1 }, .{ .lo = min + 1, .hi = max } }) |within| {
+        const near = Near.of(within, std.math.maxInt(usize)).?;
+        try t.expectEqual(std.math.maxInt(u64), near.values);
+        try t.expectEqual(1 << 58, near.words());
+        try t.expectEqual(null, near.bitOf(within.lo -% 1));
+        try t.expectEqual(std.math.maxInt(u64) - 1, near.bitOf(within.hi).?);
+    };
+    try t.expectEqual(null, Near.of(.{ .lo = 5, .hi = 4 }, 1 << 20));
+    // Two words for 65 to 128 numbers, and one for as many as it has bits.
+    for ([_]struct { i64, usize, ?usize }{ .{ 0, 8, 1 }, .{ 63, 8, 1 }, .{ 64, 15, null }, .{ 64, 16, 2 }, .{ 127, 16, 2 }, .{ 128, 16, null } }) |case| {
+        const last, const most, const words = case;
+        const near = Near.of(.{ .lo = -40, .hi = last - 40 }, most);
+        try t.expectEqual(words, if (near) |some| some.words() else null);
+    }
+}
 
 test "distinct: a value comes back from its hash" {
     const t = std.testing;
@@ -742,4 +1085,81 @@ test "distinct: a text can be longer than its place says" {
         try t.expectEqualStrings("yes", if (std.mem.eql(u8, text[0..len], set.textAt(set.home(5)))) "yes" else "no");
         try t.expectEqual(0, try set.add(.bytes, a, &.{5}, &.{0}, &.{"y"}));
     }
+}
+
+test "distinct: integers that share a place are as new as others" {
+    const a = std.testing.allocator;
+    var seen: Seen = .{};
+    defer seen.deinit(a);
+    var prng: std.Random.DefaultPrng = .init(11);
+    const random = prng.random();
+    // Close together, far apart, and on both sides of zero. The second range finds nothing of the first. In the last one
+    // the groups' keys have the same hash, so only the group's number tells their pairs apart.
+    for ([_]struct { i64, i64, bool }{
+        .{ 1, 700, false },
+        .{ 1, 700, false },
+        .{ 1 << 40, 5000, false },
+        .{ 63, 300, false },
+        .{ std.math.maxInt(i64) / 5000, 5000, false },
+        .{ 1, 700, true },
+    }) |shape| {
+        const step, const values, const alike = shape;
+        var model: std.AutoHashMapUnmanaged(struct { u32, i64 }, void) = .empty;
+        defer model.deinit(a);
+        try seen.begin(.int, a, 100, 1 << 10);
+        for (0..40) |_| {
+            var hashes: [rows.block]u64 = undefined;
+            var groups: [rows.block]u32 = undefined;
+            var rests: [rows.block]void = undefined;
+            var expected: std.ArrayList(struct { u32, i64 }) = .empty;
+            defer expected.deinit(a);
+            for (&hashes, &groups) |*hash, *group| {
+                group.* = random.uintLessThan(u32, 3);
+                const x = (random.intRangeLessThan(i64, 0, values) - @divTrunc(values, 2)) * step;
+                hash.* = Seen.asked(.int, x, keyFor(if (alike) 0 else group.*), 0).hash;
+                if (!(try model.getOrPut(a, .{ group.*, x })).found_existing) try expected.append(a, .{ group.*, x });
+            }
+            const n = try seen.fresh(.int, a, &hashes, &groups, &rests);
+            try std.testing.expectEqual(expected.items.len, n);
+            for (expected.items, hashes[0..n], groups[0..n]) |want, hash, group| {
+                try std.testing.expectEqual(want[0], group);
+                try std.testing.expectEqual(want[1], valueOf(.int, .{ .hash = hash, .rest = {} }, keyFor(if (alike) 0 else group)));
+            }
+        }
+    }
+}
+
+test "distinct: a table that gets no room to grow gives back what it had" {
+    inline for (.{ .int, .wide, .bytes }) |lane| try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(a: Allocator) !void {
+            var seen: Seen = .{};
+            defer seen.deinit(a);
+            for (0..2) |_| {
+                try seen.begin(lane, a, 1, 1);
+                const places = seen.places;
+                for (0..4) |round| {
+                    var hashes: [rows.block]u64 = undefined;
+                    var groups: [rows.block]u32 = @splat(0);
+                    var rests: [rows.block]Rest(lane) = undefined;
+                    for (&hashes, &rests, round * rows.block..) |*hash, *rest, i| {
+                        // No two integers are close.
+                        const to = Seen.asked(lane, switch (lane) {
+                            .int => @as(i64, @intCast(i << 6)),
+                            .wide => @as(i128, i) << 64,
+                            .bytes => "a text",
+                            else => comptime unreachable,
+                        }, 0, i);
+                        hash.* = to.hash;
+                        rest.* = to.rest;
+                    }
+                    try std.testing.expectEqual(rows.block, try seen.fresh(lane, a, &hashes, &groups, &rests));
+                }
+                try std.testing.expect(seen.places > places);
+            }
+        }
+    }.run, .{});
+}
+
+fn keyFor(group: u32) u64 {
+    return mix(group +% 1);
 }

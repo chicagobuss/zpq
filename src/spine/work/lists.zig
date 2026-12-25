@@ -68,7 +68,7 @@ pub const Form = struct {
         for (totals, of_total, 0..) |total, *of, n| {
             of.* = null;
             if (total.arg == null and total.filter == null) continue;
-            const lane: ?c.Lane = switch (total.keep) {
+            const lane: ?c.Lane = if (total.distinct) |lane| lane else switch (total.keep) {
                 .count => null,
                 .int, .min_int, .max_int => .int,
                 .wide, .min_wide, .max_wide => .wide,
@@ -278,10 +278,57 @@ pub const Lists = struct {
         return l.chunks * l.chunk + l.texts.bytes;
     }
 
-    /// How many bytes they would take at most as groups, if each were one. That can be more than there are addresses:
-    /// any number of rows can have one text in common.
+    /// How many bytes they would take at most as groups, if each were one. That can be more than there are addresses: any
+    /// number of rows can have one text in common.
     pub fn asGroups(l: *const Lists, layout: *const Layout) usize {
         return l.rows *| layout.mostBytes() +| l.said;
+    }
+
+    /// Of how many rows how many have a key that none of the others has first. Of all rows with the same hash bits, or of
+    /// the last ones of these if there are very many.
+    pub const Sample = struct {
+        rows: usize = 1,
+        different: usize = 1,
+
+        /// So much of `most`, which is for rows that all have another key.
+        pub fn of(some: Sample, most: usize) usize {
+            return @intCast(@min(std.math.maxInt(usize), std.math.mulWide(usize, most, some.different) / some.rows));
+        }
+    };
+
+    /// How often a key comes again, by some of the lists. More rows can come to them after that.
+    pub fn sample(l: *const Lists) Sample {
+        var room: [4096]u64 = undefined;
+        var n: usize = 0;
+        for (l.ends) |end| {
+            if (end == 0) continue;
+            const before = n;
+            var at = (end - 1) & ~(l.chunk - 1);
+            while (at != 0) : (at = header(at).before) {
+                const own = header(at);
+                const words = l.form.words.get(own.more);
+                const len = if (own.rows > 0) own.rows else (end - at - @sizeOf(Header)) / @sizeOf(u64) / words;
+                const first: [*]const u64 = @ptrFromInt(at + @sizeOf(Header));
+                if (n + len > room.len) break;
+                for (room[n..][0..len], 0..) |*hash, i| hash.* = first[i * words];
+                n += len;
+            }
+            if (at == 0) continue;
+            // Of part of a list it would be too many, so that is only for the first one.
+            if (before > 0) n = before;
+            break;
+        }
+        if (n == 0) return .{};
+        std.mem.sortUnstable(u64, room[0..n], {}, std.sort.asc(u64));
+        var different: usize = 1;
+        for (room[0 .. n - 1], room[1..n]) |one, next| different += @intFromBool(one != next);
+        return .{ .rows = n, .different = different };
+    }
+
+    /// And how many beside that, if each row brought every DISTINCT call a value that its set keeps.
+    pub fn valuesInSets(l: *const Lists, layout: *const Layout) usize {
+        const a_value = 3 * @sizeOf(u64); // a hash, a group, what the hash doesn't say, and some empty places
+        return l.rows *| (layout.distinct.len * a_value);
     }
 
     /// The rows have gone into groups that have their own texts. The memory is kept for the next ones.

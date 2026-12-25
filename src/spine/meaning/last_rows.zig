@@ -173,7 +173,7 @@ const Later = struct {
             else => return false,
         };
         const risky = l.risky[base.index()];
-        const found = if (group != null) try enough.of(l.arena, l.bound, l.programs, base) orelse return false else null;
+        const found = if (group != null) try enough.of(l.arena, l.bound, l.programs, l.relationAt(base).inputs[0], group.?.keys) orelse return false else null;
         const free: ?[]bool = if (group) |own| free: {
             const free = try l.arena.alloc(bool, own.keys.len);
             @memset(free, true);

@@ -1018,6 +1018,7 @@ const Planner = struct {
                 const relation = p.relationAt(f.id);
                 const from = vals.pop().?;
                 if (!p.scan_all) p.bestFirst(from, relation.inputs[0], f.sort);
+                if (f.sort.keys.len == 0) if (f.sort.limit) |most| p.mayStop(from, most +| f.sort.offset);
                 const done = try p.phase(from, f.id, &.{}, .{ .sort = try p.sorted(f.sort) });
                 p.sealed[f.id.index()] = done;
                 try vals.append(p.arena, try p.arm(done));

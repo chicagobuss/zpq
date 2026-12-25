@@ -131,6 +131,91 @@ fn countBits(mask: []const u64) usize {
     return total;
 }
 
+fn countKept(keep: []const u64, len: usize) usize {
+    if (len == 0) return 0;
+    if (keep.len == 0) return len;
+    const full = len / 64;
+    var n: usize = 0;
+    for (keep[0..full]) |w| n += @popCount(w);
+    const rem = len % 64;
+    if (rem > 0) n += @popCount(keep[full] & ((@as(u64, 1) << @intCast(rem)) - 1));
+    return n;
+}
+
+/// Owned dense tile for keyless `LIMIT` segments waiting in order or already kept.
+const OwnedTile = struct {
+    mem: ?Scratch,
+    tile: C.Tile,
+
+    fn deinit(self: *OwnedTile) void {
+        if (self.mem) |*m| m.deinit();
+        self.mem = null;
+    }
+
+    fn gatherFromTile(alloc: Allocator, tmp: *Scratch, input: C.Tile, drop: usize, take: usize) !OwnedTile {
+        std.debug.assert(take > 0);
+        const which: rows.Indices = if (input.keep.len == 0)
+            .{ .range = .{ .start = drop, .len = take } }
+        else blk: {
+            tmp.clear();
+            const lanes = try tmp.allocator().alloc(u32, take);
+            const in_words = (input.len + 63) / 64;
+            var rem_drop = drop;
+            var n: usize = 0;
+            for (0..in_words) |wi| {
+                var word = input.keep[wi];
+                const base = wi * 64;
+                if (base + 64 > input.len) word &= (@as(u64, 1) << @intCast(input.len - base)) - 1;
+                while (word != 0 and n < take) : (word &= word - 1) {
+                    if (rem_drop > 0) {
+                        rem_drop -= 1;
+                        continue;
+                    }
+                    lanes[n] = @intCast(base + @ctz(word));
+                    n += 1;
+                }
+                if (n == take) break;
+            }
+            std.debug.assert(n == take);
+            break :blk .{ .lanes = lanes };
+        };
+        var mem: Scratch = .init(alloc, 0);
+        errdefer mem.deinit();
+        const tile = try rows.gather(mem.allocator(), .{ .columns = input.columns }, which, .{
+            .segment = input.segment,
+            .first = input.first,
+        });
+        return .{ .mem = mem, .tile = tile };
+    }
+
+    fn sliceDense(alloc: Allocator, tile: C.Tile, drop: usize, take: usize) !OwnedTile {
+        std.debug.assert(tile.keep.len == 0 and take > 0);
+        var mem: Scratch = .init(alloc, 0);
+        errdefer mem.deinit();
+        const out = try rows.gather(mem.allocator(), .{ .columns = tile.columns }, .{
+            .range = .{ .start = drop, .len = take },
+        }, .{ .segment = tile.segment, .first = tile.first });
+        return .{ .mem = mem, .tile = out };
+    }
+};
+
+const KeylessSeg = struct {
+    queue: std.ArrayList(OwnedTile) = .empty,
+    front: usize = 0,
+    rows: usize = 0,
+    ended: bool = false,
+
+    fn hasQueued(self: *const KeylessSeg) bool {
+        return self.front < self.queue.items.len;
+    }
+
+    fn deinit(self: *KeylessSeg, a: Allocator) void {
+        for (self.queue.items[self.front..]) |*t| t.deinit();
+        self.queue.deinit(a);
+        self.* = .{};
+    }
+};
+
 /// Filter a word-aligned chunk `[chunk_start .. chunk_start + chunk_len)` against the current `cap`-th best row
 /// across all sort keys: `lt1 | (eq1 & (lt2 | (eq2 & ...)))`. Key `ki` is skipped whenever no lane stays tied on
 /// earlier keys. On the final key, ties stay in iff `strict_pos` is false (some lane may precede `cutoff_pos`).
@@ -700,6 +785,13 @@ pub const SortStore = struct {
     /// Rows offered from settled visits into `first`, counted in tests only.
     test_settled_rows: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
+    // For keyless LIMIT/OFFSET (empty when keys.len > 0), under `lock`:
+    skip: usize = 0,
+    left: usize = 0,
+    enough_seg: u64 = 0,
+    kept_tiles: std.ArrayList(OwnedTile) = .empty,
+    keyless_waiting: std.ArrayList(KeylessSeg) = .empty,
+
     const Visit = struct { held: Held, rest: C.Rest };
 
     pub const Worker = struct {
@@ -737,6 +829,7 @@ pub const SortStore = struct {
             const s = w.shared;
             if (input.len == 0 or s.cap == 0) return .{};
             try checkSchema(s.schema, input.columns);
+            if (s.plan.keys.len == 0) return w.tileKeyless(input);
 
             w.scratch.clear();
             const lease: C.Lease = .{ .allocator = w.scratch.allocator(), .bytes = 0 };
@@ -746,13 +839,6 @@ pub const SortStore = struct {
             if (held.keys == null and keys.len > 0) held.keys = try .initColumns(s.allocator, keys);
 
             const cap = s.cap;
-            if (keys.len == 0) {
-                for (0..input.len) |r| if (C.isSet(input.keep, r)) {
-                    try held.offer(s, .{ .columns = input.columns }, .{ .columns = keys }, r, try input.position(r));
-                };
-                if (!held.best and held.rows.len >= cap) try held.keepBest(s);
-                return .{};
-            }
 
             if (!held.best and w.floor_gen != s.cutoff_gen.load(.acquire)) {
                 s.lock.lockUncancelable(futex_io);
@@ -893,8 +979,128 @@ pub const SortStore = struct {
             if (!held.best and held.rows.len >= cap) try held.keepBest(s);
         }
 
+        fn tileKeyless(w: *Worker, input: C.Tile) !Reply {
+            const s = w.shared;
+            if (s.plan.limit.? == 0) return .{};
+            const kept = countKept(input.keep, input.len);
+            if (kept == 0) return .{};
+
+            s.lock.lockUncancelable(futex_io);
+            if (s.enough or s.broken or s.left == 0 or input.segment < s.next) {
+                s.lock.unlock(futex_io);
+                return .{};
+            }
+            if (input.segment == s.next) {
+                if (s.keyless_waiting.items.len > 0 and s.keyless_waiting.items[0].hasQueued()) {
+                    {
+                        errdefer {
+                            s.broken = true;
+                            s.lock.unlock(futex_io);
+                        }
+                        try s.drainKeylessSeg(input.segment);
+                    }
+                    if (s.enough) {
+                        s.lock.unlock(futex_io);
+                        return .{ .enough = s.enough_seg };
+                    }
+                }
+                if (s.skip >= kept) {
+                    s.skip -= kept;
+                    s.lock.unlock(futex_io);
+                    return .{};
+                }
+                const drop = s.skip;
+                const take = @min(kept - drop, s.left);
+                if (take < tile_rows) {
+                    {
+                        errdefer {
+                            s.broken = true;
+                            s.lock.unlock(futex_io);
+                        }
+                        try s.appendSmallFromTile(input, drop, take);
+                        if (s.first.rows.len >= tile_rows) try s.flushSmallKeyless();
+                    }
+                    s.skip = 0;
+                    s.left -= take;
+                    if (s.left == 0) {
+                        s.enough = true;
+                        s.enough_seg = input.segment;
+                        s.freeKeylessWaiting();
+                        s.lock.unlock(futex_io);
+                        return .{ .enough = s.enough_seg };
+                    }
+                    s.lock.unlock(futex_io);
+                    return .{};
+                }
+                s.lock.unlock(futex_io);
+
+                var owned = try OwnedTile.gatherFromTile(s.allocator, &w.scratch, input, drop, take);
+                var moved = false;
+                defer if (!moved) owned.deinit();
+
+                s.lock.lockUncancelable(futex_io);
+                defer s.lock.unlock(futex_io);
+                if (s.enough or s.broken or s.left == 0 or input.segment < s.next) return .{};
+                errdefer s.broken = true;
+                if (s.first.rows.len > 0) try s.flushSmallKeyless();
+                try s.kept_tiles.append(s.allocator, owned);
+                moved = true;
+                s.skip = 0;
+                s.left -= take;
+                if (s.left == 0) {
+                    s.enough = true;
+                    s.enough_seg = input.segment;
+                    s.freeKeylessWaiting();
+                    return .{ .enough = s.enough_seg };
+                }
+                return .{};
+            }
+
+            const off: usize = @intCast(input.segment - s.next);
+            const need = s.skip +| s.left;
+            const already = if (off < s.keyless_waiting.items.len) s.keyless_waiting.items[off].rows else 0;
+            const avail = need -| already;
+            if (avail == 0) {
+                s.lock.unlock(futex_io);
+                return .{};
+            }
+            const take = @min(kept, avail);
+            s.lock.unlock(futex_io);
+
+            var owned = try OwnedTile.gatherFromTile(s.allocator, &w.scratch, input, 0, take);
+            var moved = false;
+            defer if (!moved) owned.deinit();
+
+            s.lock.lockUncancelable(futex_io);
+            defer s.lock.unlock(futex_io);
+            if (s.enough or s.broken or s.left == 0 or input.segment < s.next) return .{};
+            if (input.segment == s.next) {
+                errdefer s.broken = true;
+                if (s.keyless_waiting.items.len > 0 and s.keyless_waiting.items[0].hasQueued()) {
+                    try s.drainKeylessSeg(input.segment);
+                    if (s.enough) return .{ .enough = s.enough_seg };
+                }
+                try s.consumeOwnedTile(&owned, &moved);
+                if (s.left == 0) {
+                    s.enough = true;
+                    s.enough_seg = input.segment;
+                    s.freeKeylessWaiting();
+                    return .{ .enough = s.enough_seg };
+                }
+                return .{};
+            }
+            const cur_off: usize = @intCast(input.segment - s.next);
+            while (s.keyless_waiting.items.len <= cur_off) try s.keyless_waiting.append(s.allocator, .{});
+            const seg = &s.keyless_waiting.items[cur_off];
+            try seg.queue.append(s.allocator, owned);
+            moved = true;
+            seg.rows += take;
+            return .{};
+        }
+
         pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !Reply {
             const s = w.shared;
+            if (s.plan.keys.len == 0) return s.endKeyless(segment);
             const r = rest orelse return .{};
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
@@ -960,7 +1166,164 @@ pub const SortStore = struct {
         s.waiting.clearAndFree(s.allocator);
     }
 
+    fn freeKeylessWaiting(s: *SortStore) void {
+        for (s.keyless_waiting.items) |*seg| seg.deinit(s.allocator);
+        s.keyless_waiting.clearAndFree(s.allocator);
+    }
+
+    fn appendSmallFromTile(s: *SortStore, input: C.Tile, drop: usize, take: usize) !void {
+        if (s.first.rows.cols.len != s.schema.len) s.first = try .init(s);
+        const src: rows.Source = .{ .columns = input.columns };
+        var rem_drop = drop;
+        var added: usize = 0;
+        for (0..input.len) |r| {
+            if (!C.isSet(input.keep, r)) continue;
+            if (rem_drop > 0) {
+                rem_drop -= 1;
+                continue;
+            }
+            try s.first.rows.appendFrom(src, r);
+            added += 1;
+            if (added == take) break;
+        }
+        std.debug.assert(added == take);
+    }
+
+    fn flushSmallKeyless(s: *SortStore) !void {
+        const m = s.first.rows.len;
+        if (m == 0) return;
+        const tile = try rows.gather(s.sorted.allocator(), .{ .set = &s.first.rows }, .{
+            .range = .{ .start = 0, .len = m },
+        }, .{});
+        try s.kept_tiles.append(s.allocator, .{ .mem = null, .tile = tile });
+        s.first.clear();
+    }
+
+    fn consumeOwnedTile(s: *SortStore, item: *OwnedTile, moved: *bool) !void {
+        const n = item.tile.len;
+        if (s.skip >= n) {
+            s.skip -= n;
+            item.deinit();
+            moved.* = true;
+            return;
+        }
+        if (s.skip == 0 and n <= s.left) {
+            if (n < tile_rows) {
+                try s.appendSmallFromTile(item.tile, 0, n);
+                if (s.first.rows.len >= tile_rows) try s.flushSmallKeyless();
+                s.left -= n;
+                item.deinit();
+            } else {
+                if (s.first.rows.len > 0) try s.flushSmallKeyless();
+                try s.kept_tiles.append(s.allocator, item.*);
+                item.mem = null;
+                s.left -= n;
+            }
+            moved.* = true;
+            return;
+        }
+        const drop = s.skip;
+        const take = @min(n - drop, s.left);
+        if (take < tile_rows) {
+            try s.appendSmallFromTile(item.tile, drop, take);
+            if (s.first.rows.len >= tile_rows) try s.flushSmallKeyless();
+            s.skip = 0;
+            s.left -= take;
+            item.deinit();
+        } else {
+            if (s.first.rows.len > 0) try s.flushSmallKeyless();
+            var sliced = try OwnedTile.sliceDense(s.allocator, item.tile, drop, take);
+            errdefer sliced.deinit();
+            try s.kept_tiles.append(s.allocator, sliced);
+            s.skip = 0;
+            s.left -= take;
+            item.deinit();
+        }
+        moved.* = true;
+    }
+
+    fn drainKeylessSeg(s: *SortStore, seg_id: u64) !void {
+        while (s.keyless_waiting.items.len > 0) {
+            const seg = &s.keyless_waiting.items[0];
+            if (!seg.hasQueued()) {
+                seg.front = 0;
+                seg.queue.clearRetainingCapacity();
+                return;
+            }
+            const item = &seg.queue.items[seg.front];
+            var moved = false;
+            try s.consumeOwnedTile(item, &moved);
+            seg.front += 1;
+            if (s.left == 0) {
+                s.enough = true;
+                s.enough_seg = seg_id;
+                s.freeKeylessWaiting();
+                return;
+            }
+        }
+    }
+
+    fn settleKeyless(s: *SortStore) !?u64 {
+        while (s.keyless_waiting.items.len > 0) {
+            const seg = &s.keyless_waiting.items[0];
+            if (seg.hasQueued()) {
+                try s.drainKeylessSeg(s.next);
+                if (s.enough) return s.enough_seg;
+            }
+            if (!s.keyless_waiting.items[0].ended) break;
+            s.keyless_waiting.items[0].deinit(s.allocator);
+            _ = s.keyless_waiting.orderedRemove(0);
+            s.next += 1;
+        }
+        return null;
+    }
+
+    fn endKeyless(s: *SortStore, segment: u64) !Reply {
+        s.lock.lockUncancelable(futex_io);
+        defer s.lock.unlock(futex_io);
+        if (s.enough or s.broken or s.left == 0 or segment < s.next) return .{};
+        if (segment == s.next and (s.keyless_waiting.items.len == 0 or !s.keyless_waiting.items[0].hasQueued())) {
+            if (s.keyless_waiting.items.len > 0) {
+                s.keyless_waiting.items[0].deinit(s.allocator);
+                _ = s.keyless_waiting.orderedRemove(0);
+            }
+            s.next += 1;
+        } else {
+            const off: usize = @intCast(segment - s.next);
+            while (s.keyless_waiting.items.len <= off) try s.keyless_waiting.append(s.allocator, .{});
+            s.keyless_waiting.items[off].ended = true;
+        }
+        errdefer s.broken = true;
+        return .{ .enough = try s.settleKeyless() };
+    }
+
+    fn sealKeyless(s: *SortStore) !C.Outcome {
+        for (s.workers) |*w| w.scratch.release();
+        if (!s.enough and !s.broken and s.left > 0) {
+            while (s.keyless_waiting.items.len > 0) {
+                try s.drainKeylessSeg(s.next);
+                if (s.enough) break;
+                s.keyless_waiting.items[0].deinit(s.allocator);
+                _ = s.keyless_waiting.orderedRemove(0);
+                s.next += 1;
+            }
+        }
+        s.freeKeylessWaiting();
+        try s.flushSmallKeyless();
+        s.first.clear();
+        const tiles = try s.sorted.allocator().alloc(C.Tile, s.kept_tiles.items.len);
+        var at: usize = 0;
+        for (s.kept_tiles.items, tiles) |item, *dst| {
+            dst.* = item.tile;
+            dst.segment = 0;
+            dst.first = at;
+            at += item.tile.len;
+        }
+        return .{ .sealed = .{ .rows = .{ .tiles = tiles } } };
+    }
+
     pub fn seal(s: *SortStore) !C.Outcome {
+        if (s.plan.keys.len == 0) return s.sealKeyless();
         const a = s.allocator;
         // Once there was enough, what the workers still hold comes from segments that don't count.
         if (s.enough) for (s.workers) |*w| w.held.clear();
@@ -1026,6 +1389,10 @@ pub const SortStore = struct {
             w.scratch.deinit();
         }
         s.freeWaiting();
+        s.freeKeylessWaiting();
+        s.keyless_waiting.deinit(a);
+        for (s.kept_tiles.items) |*item| item.deinit();
+        s.kept_tiles.deinit(a);
         s.first.deinit();
         a.free(s.workers);
         s.sorted.deinit();
@@ -1053,6 +1420,8 @@ pub fn start(
         .schema = step.schema,
         .plan = plan,
         .cap = plan.offset +| (plan.limit orelse return error.InvalidStepOp),
+        .skip = plan.offset,
+        .left = plan.limit.?,
         .evaluator = evaluator,
         .workers = &.{},
         .sorted = .init(a, 0),
@@ -1799,4 +2168,347 @@ fn runFloorOom(a: Allocator) !void {
 
 test "sort: worker floor and lazy settle leak nothing under allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, runFloorOom, .{});
+}
+
+// ---- keyless LIMIT / OFFSET ----
+
+test "sort: keyless LIMIT stops early and matches exact input order across 1, 2, 8, and 32 workers" {
+    const a = std.testing.allocator;
+    const schema = [_]C.Field{
+        .{ .name = "id", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+    };
+    const Seg = struct { tiles: []const struct { ids: []const i64, tags: []const C.Text, keep: []const u64 } };
+    var big_ids: [300]i64 = undefined;
+    var big_tags: [300]C.Text = undefined;
+    for (0..300) |i| {
+        big_ids[i] = 1000 + @as(i64, @intCast(i));
+        big_tags[i] = if (i % 3 == 0) "big_a" else "big_b";
+    }
+    const segs = [_]Seg{
+        .{ .tiles = &.{} }, // empty segment 0
+        .{
+            .tiles = &.{
+                .{ .ids = &.{ 1, 2, 3, 4 }, .tags = &.{ "a", "b", "c", "d" }, .keep = &.{0b1011} },
+                .{ .ids = &.{ 5, 6 }, .tags = &.{ "e", "f" }, .keep = &.{0b00} }, // all filtered out
+            },
+        },
+        .{ .tiles = &.{.{ .ids = &big_ids, .tags = &big_tags, .keep = &.{} }} }, // >= tile_rows
+        .{ .tiles = &.{} }, // empty segment 3
+        .{ .tiles = &.{.{ .ids = &.{ 2000, 2001, 2002 }, .tags = &.{ "x", "y", "z" }, .keep = &.{} }} },
+    };
+    var want: std.ArrayList(i64) = .empty;
+    defer want.deinit(a);
+    for (segs) |seg| for (seg.tiles) |tl| for (tl.ids, 0..) |id, r| {
+        if (C.isSet(tl.keep, r)) try want.append(a, id);
+    };
+
+    const offset: usize = 2;
+    const limit: usize = 302; // spans seg 1 (row 4), seg 2 (all 300), and seg 4 (row 2000)
+    const want_slice = want.items[offset .. offset + limit];
+    var order_arr = [_]usize{ 4, 2, 0, 3, 1 };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .sort = .{ .limit = limit, .offset = offset } },
+    };
+    for ([_]usize{ 1, 2, 8, 32 }) |workers| {
+        const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
+        defer st.deinit(st.ctx);
+        var enough: ?u64 = null;
+        for (order_arr, 0..) |seg_id, idx| {
+            const w = st.worker(st.ctx, idx % workers);
+            for (segs[seg_id].tiles) |tl| {
+                const cols = [_]C.Column{
+                    .{ .data = .{ .int = tl.ids } },
+                    .{ .data = .{ .bytes = tl.tags } },
+                };
+                const rep = try w.tile(w.ctx, .{
+                    .columns = &cols,
+                    .len = tl.ids.len,
+                    .segment = seg_id,
+                    .keep = tl.keep,
+                });
+                if (rep.enough) |e| {
+                    try std.testing.expectEqual(null, enough);
+                    enough = e;
+                }
+            }
+            const rep = try w.endSegment(w.ctx, seg_id, null);
+            if (rep.enough) |e| {
+                try std.testing.expectEqual(null, enough);
+                enough = e;
+            }
+        }
+        try std.testing.expectEqual(@as(?u64, 4), enough);
+        const out = try st.seal(st.ctx);
+        var got: std.ArrayList(i64) = .empty;
+        defer got.deinit(a);
+        for (out.sealed.rows.tiles) |tl| try got.appendSlice(a, tl.columns[0].data.int);
+        try std.testing.expectEqualSlices(i64, want_slice, got.items);
+    }
+    order_arr = .{ 0, 1, 2, 3, 4 };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 2, col_eval);
+    defer st.deinit(st.ctx);
+    var enough: ?u64 = null;
+    for (order_arr) |seg_id| {
+        const w = st.worker(st.ctx, seg_id % 2);
+        for (segs[seg_id].tiles) |tl| {
+            const cols = [_]C.Column{
+                .{ .data = .{ .int = tl.ids } },
+                .{ .data = .{ .bytes = tl.tags } },
+            };
+            const rep = try w.tile(w.ctx, .{ .columns = &cols, .len = tl.ids.len, .segment = seg_id, .keep = tl.keep });
+            if (rep.enough) |e| {
+                try std.testing.expectEqual(null, enough);
+                enough = e;
+            }
+        }
+        const rep = try w.endSegment(w.ctx, seg_id, null);
+        if (rep.enough) |e| {
+            try std.testing.expectEqual(null, enough);
+            enough = e;
+        }
+    }
+    try std.testing.expectEqual(@as(?u64, 4), enough);
+}
+
+test "sort: keyless LIMIT 0, OFFSET past end, LIMIT larger than table, and seal without endSegment" {
+    const a = std.testing.allocator;
+    const schema = [_]C.Field{.{ .name = "id", .meaning = .{ .int = .{} } }};
+    const ids = [_]i64{ 10, 20, 30 };
+    const cols = [_]C.Column{.{ .data = .{ .int = &ids } }};
+
+    // LIMIT 0 with OFFSET > 0
+    {
+        const step: C.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &schema,
+            .op = .{ .sort = .{ .limit = 0, .offset = 5 } },
+        };
+        const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, col_eval);
+        defer st.deinit(st.ctx);
+        const w = st.worker(st.ctx, 0);
+        _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 3, .segment = 0 });
+        try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
+    }
+    // OFFSET past end
+    {
+        const step: C.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &schema,
+            .op = .{ .sort = .{ .limit = 5, .offset = 10 } },
+        };
+        const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 1, col_eval);
+        defer st.deinit(st.ctx);
+        const w = st.worker(st.ctx, 0);
+        _ = try w.tile(w.ctx, .{ .columns = &cols, .len = 3, .segment = 0 });
+        _ = try w.endSegment(w.ctx, 0, null);
+        try std.testing.expectEqual(@as(usize, 0), (try st.seal(st.ctx)).sealed.rows.tiles.len);
+    }
+    // LIMIT larger than table, sealed directly without endSegment (out-of-order segments)
+    {
+        const step: C.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &schema,
+            .op = .{ .sort = .{ .limit = 100, .offset = 1 } },
+        };
+        const st = try start(step, &.{}, .{ .allocator = a, .bytes = 4096 }, 2, col_eval);
+        defer st.deinit(st.ctx);
+        const ids1 = [_]i64{ 40, 50 };
+        _ = try st.worker(st.ctx, 1).tile(st.worker(st.ctx, 1).ctx, .{
+            .columns = &.{.{ .data = .{ .int = &ids1 } }},
+            .len = 2,
+            .segment = 1,
+        });
+        _ = try st.worker(st.ctx, 0).tile(st.worker(st.ctx, 0).ctx, .{
+            .columns = &cols,
+            .len = 3,
+            .segment = 0,
+        });
+        const out = try st.seal(st.ctx);
+        try std.testing.expectEqualSlices(i64, &.{ 20, 30, 40, 50 }, out.sealed.rows.tiles[0].columns[0].data.int);
+    }
+}
+
+test "sort: keyless large OFFSET drops skipped rows and keeps memory bounded" {
+    var tracked: Tracked = .{ .inner = std.testing.allocator };
+    const schema = [_]C.Field{
+        .{ .name = "id", .meaning = .{ .int = .{} } },
+        .{ .name = "payload", .meaning = .text },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .sort = .{ .limit = 10, .offset = 90_000 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = tracked.allocator(), .bytes = 1 << 20 }, 1, col_eval);
+    defer st.deinit(st.ctx);
+    const w = st.worker(st.ctx, 0);
+
+    var ids: [250]i64 = undefined;
+    var ps: [250]C.Text = undefined;
+    const blob: [64]u8 = @splat('y');
+    var enough: ?u64 = null;
+    for (0..400) |seg| {
+        for (0..250) |j| {
+            ids[j] = @intCast(seg * 250 + j);
+            ps[j] = &blob;
+        }
+        const cols = [_]C.Column{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &ps } } };
+        const rep = try w.tile(w.ctx, .{ .columns = &cols, .len = 250, .segment = seg });
+        if (rep.enough) |e| {
+            enough = e;
+            break;
+        }
+        _ = try w.endSegment(w.ctx, seg, null);
+    }
+    try std.testing.expectEqual(@as(?u64, 360), enough);
+    const out = try st.seal(st.ctx);
+    try std.testing.expectEqual(@as(usize, 10), out.sealed.rows.tiles[0].len);
+    try std.testing.expectEqualSlices(
+        i64,
+        &.{ 90_000, 90_001, 90_002, 90_003, 90_004, 90_005, 90_006, 90_007, 90_008, 90_009 },
+        out.sealed.rows.tiles[0].columns[0].data.int,
+    );
+    try std.testing.expect(tracked.peak < 256 * 1024);
+}
+
+fn runKeylessOomScenario(a: Allocator) !void {
+    const schema = [_]C.Field{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .sort = .{ .limit = 260, .offset = 2 } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 2, col_eval);
+    defer st.deinit(st.ctx);
+    var ids: [270]i64 = undefined;
+    var tags: [270]C.Text = undefined;
+    for (0..270) |i| {
+        ids[i] = @intCast(i + 10);
+        tags[i] = if (i % 2 == 0) "even" else "odd";
+    }
+    // Feed segment 1 (>= tile_rows) before segment 0 (< tile_rows) with keep mask & NULLs.
+    const dict = [_]C.Text{ "alpha", "beta" };
+    const t0_k = [_]i64{ 1, 2, 3, 4 };
+    const t0_codes = [_]u32{ 0, 1, 0, 1 };
+    const t0_valid = [_]u64{0b1011};
+    const t0_keep = [_]u64{0b1111};
+    const w1 = st.worker(st.ctx, 1);
+    _ = try w1.tile(w1.ctx, .{
+        .columns = &.{ .{ .data = .{ .int = &ids } }, .{ .data = .{ .bytes = &tags } } },
+        .len = 270,
+        .segment = 1,
+    });
+    _ = try w1.endSegment(w1.ctx, 1, null);
+    const w0 = st.worker(st.ctx, 0);
+    _ = try w0.tile(w0.ctx, .{
+        .columns = &.{
+            .{ .valid = &t0_valid, .data = .{ .int = &t0_k } },
+            .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &dict }, .codes = &t0_codes } } },
+        },
+        .len = 4,
+        .segment = 0,
+        .keep = &t0_keep,
+    });
+    _ = try w0.endSegment(w0.ctx, 0, null);
+    const out = try st.seal(st.ctx);
+    var got: usize = 0;
+    for (out.sealed.rows.tiles) |tl| got += tl.len;
+    try std.testing.expectEqual(@as(usize, 260), got);
+}
+
+test "sort: keyless LIMIT OOM safety" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, runKeylessOomScenario, .{});
+}
+
+fn feedZeroColRun(a: Allocator, seg_lens: []const usize, order_arr: []const usize, limit: usize, offset: usize) !struct { rows: usize, enough: ?u64 } {
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{},
+        .op = .{ .sort = .{ .limit = limit, .offset = offset } },
+    };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, 4, col_eval);
+    defer st.deinit(st.ctx);
+    var enough: ?u64 = null;
+    for (order_arr, 0..) |seg_id, idx| {
+        const w = st.worker(st.ctx, idx % 4);
+        const len = seg_lens[seg_id];
+        if (len > 0) {
+            const rep = try w.tile(w.ctx, .{ .columns = &.{}, .len = len, .segment = seg_id });
+            if (rep.enough) |e| {
+                try std.testing.expectEqual(null, enough);
+                enough = e;
+            }
+        }
+        const rep = try w.endSegment(w.ctx, seg_id, null);
+        if (rep.enough) |e| {
+            try std.testing.expectEqual(null, enough);
+            enough = e;
+        }
+    }
+    const out = try st.seal(st.ctx);
+    var got: usize = 0;
+    for (out.sealed.rows.tiles) |tl| {
+        try std.testing.expectEqual(@as(usize, 0), tl.columns.len);
+        got += tl.len;
+    }
+    return .{ .rows = got, .enough = enough };
+}
+
+fn runZeroColOomScenario(a: Allocator) !void {
+    const seg_lens = [_]usize{ 80, 120, 100, 90 };
+    const order_arr = [_]usize{ 3, 1, 0, 2 };
+    const res = try feedZeroColRun(a, &seg_lens, &order_arr, 300, 25);
+    try std.testing.expectEqual(@as(usize, 300), res.rows);
+    try std.testing.expectEqual(@as(?u64, 3), res.enough);
+}
+
+test "sort: keyless zero-column LIMIT preserves all rows across small and large tiles" {
+    const a = std.testing.allocator;
+    // 5 segments x 100 rows (< tile_rows), LIMIT 250 -> exact 250 rows, enough = 2
+    {
+        const lens = [_]usize{ 100, 100, 100, 100, 100 };
+        for ([_][5]usize{ .{ 0, 1, 2, 3, 4 }, .{ 4, 2, 0, 3, 1 } }) |ord| {
+            const res = try feedZeroColRun(a, &lens, &ord, 250, 0);
+            try std.testing.expectEqual(@as(usize, 250), res.rows);
+            try std.testing.expectEqual(@as(?u64, 2), res.enough);
+        }
+    }
+    // 10 filtered-like small tiles of 18 rows, LIMIT 150 -> exact 150 rows, enough = 8
+    {
+        const lens = [_]usize{ 18, 18, 18, 18, 18, 18, 18, 18, 18, 18 };
+        const ord = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const res = try feedZeroColRun(a, &lens, &ord, 150, 0);
+        try std.testing.expectEqual(@as(usize, 150), res.rows);
+        try std.testing.expectEqual(@as(?u64, 8), res.enough);
+    }
+    // 12 segments x 50 rows, OFFSET 25 LIMIT 300 (crosses tile_rows=256 and flushes) -> exact 300 rows, enough = 6
+    {
+        const lens = [_]usize{ 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50, 50 };
+        const ord = [_]usize{ 6, 4, 2, 0, 1, 3, 5, 7, 8, 9, 10, 11 };
+        const res = try feedZeroColRun(a, &lens, &ord, 300, 25);
+        try std.testing.expectEqual(@as(usize, 300), res.rows);
+        try std.testing.expectEqual(@as(?u64, 6), res.enough);
+    }
+    // Mix of small (< tile_rows) and large (>= tile_rows) tiles with empty segments
+    {
+        const lens = [_]usize{ 0, 30, 300, 0, 40, 20 };
+        const ord = [_]usize{ 5, 2, 0, 4, 1, 3 };
+        const res = try feedZeroColRun(a, &lens, &ord, 360, 10);
+        try std.testing.expectEqual(@as(usize, 360), res.rows);
+        try std.testing.expectEqual(@as(?u64, 4), res.enough);
+    }
+    try std.testing.checkAllAllocationFailures(a, runZeroColOomScenario, .{});
 }

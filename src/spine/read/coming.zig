@@ -186,7 +186,7 @@ pub fn over(file: fs.Mapped, spans: []const parquet.Span) void {
     var from = spans[0].start;
     var to = from;
     for (spans) |span| {
-        // Chunks that are next to each other go together.
+        // Chunks that are near each other go together, and what is between them.
         if (span.start < from or span.start > to + near) {
             drop(file, from, to);
             from = span.start;
@@ -198,8 +198,9 @@ pub fn over(file: fs.Mapped, spans: []const parquet.Span) void {
 }
 
 /// For less than this it isn't worth asking the kernel. In the tests everything is given back that can be.
-const least_dropped = if (builtin.is_test) 1 else 1 << 20;
-const near = 64 << 10;
+const least_dropped = if (builtin.is_test) 1 else 128 << 10;
+/// What lies between two chunks costs next to nothing if nobody has read it, and one call for both is cheaper than two.
+const near = 1 << 20;
 
 fn drop(file: fs.Mapped, start: usize, stop: usize) void {
     const page = std.heap.pageSize();

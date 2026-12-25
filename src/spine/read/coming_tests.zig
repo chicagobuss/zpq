@@ -234,19 +234,20 @@ test "spine read: parts of a file that nobody reads any more leave the mapping, 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const page = std.heap.pageSize();
-    const bytes = try a.alloc(u8, 100 * page + 7);
+    const bytes = try a.alloc(u8, 1000 * page + 7);
     for (bytes, 0..) |*b, i| b.* = @truncate(i / page + i);
     try tmp.dir.writeFile(io, .{ .sub_path = "x", .data = bytes });
     const file = try fs.mapFile(try tmp.dir.realPathFileAlloc(io, "x", a));
     defer file.unmap();
     try t.expectEqualSlices(u8, bytes, file.bytes);
     _ = counts.take(.dropped);
-    // Two that are next to each other, one far away that ends with the file, and one within a page.
+    // Two that are next to each other and one that is near, one far away that ends with the file, and one within a page.
     Coming.over(file, &.{
         .{ .start = 4, .len = page + 9 },
         .{ .start = page + 13, .len = 3 * page },
-        .{ .start = 60 * page + 1, .len = 5 },
-        .{ .start = 90 * page, .len = 10 * page + 7 },
+        .{ .start = 60 * page, .len = 5 * page },
+        .{ .start = 400 * page + 1, .len = 5 },
+        .{ .start = 990 * page, .len = 10 * page + 7 },
     });
     try t.expectEqual(2, counts.take(.dropped));
     try t.expectEqualSlices(u8, bytes, file.bytes);

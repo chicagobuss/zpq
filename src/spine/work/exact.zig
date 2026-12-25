@@ -1,15 +1,15 @@
 //! Sums of doubles that come out the same whatever the order of adding, and so with any number of workers.
 //!
 //! Adding two doubles loses at most what a third double can hold. As long as the exact sum fits in two, that is all a
-//! sum needs, and the first of the two is the exact sum, rounded once. A sum that doesn't fit, because its values are
-//! too far apart in size, goes on in one integer wide enough for every double there is.
+//! sum needs: to add these two rounds it once. A sum that doesn't fit, because its values are too far apart in size,
+//! goes on in one integer wide enough for every double there is.
 
 const std = @import("std");
 const wire = @import("wire.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Sum = struct {
-    /// The exact sum is `high + low`, and `high` is what it rounds to.
+    /// The exact sum is `high + low`. What that rounds to matters only at the end, so nobody works it out for each value.
     high: f64 = 0,
     /// Never NaN in such a sum. So adding to one that isn't, because it has no values yet or is in a `Wide`, is seen by
     /// the check that every addition needs anyway.
@@ -35,6 +35,7 @@ pub const Sum = struct {
             s.* = .{ .high = x, .low = 0 };
             return;
         }
+        if (s.closer() and s.fits(x)) return;
         try s.widen(a);
         s.asWide().?.add(x);
     }
@@ -67,7 +68,9 @@ pub const Sum = struct {
     /// Null if nothing was added.
     pub fn value(s: Sum) ?f64 {
         if (s.empty()) return null;
-        return if (s.asWide()) |wide| wide.value() else s.high;
+        if (s.asWide()) |wide| return wide.value();
+        // Zero has a sign, and to add another would lose it.
+        return if (s.low == 0) s.high else s.high + s.low;
     }
 
     /// Both doubles. If the sum is in a `Wide`, all of that follows after the block.
@@ -102,10 +105,18 @@ pub const Sum = struct {
         const low, const too_much = both(s.low, lost);
         // Where something wasn't a finite number, it has left a NaN here.
         if (too_much != 0) return false;
-        const sum, const rest = if (low == 0) .{ high, 0 } else both(high, low);
-        // The two can still round to more than there is, and what comes next may take that back. A `Wide` has room for it.
-        if (!std.math.isFinite(sum)) return false;
-        s.high, s.low = .{ sum, rest };
+        s.high, s.low = .{ high, low };
+        return true;
+    }
+
+    /// What was lost can have become as large as one of the values. In `high` there may be room for a part of that, and
+    /// then `low` has more for what comes. Whether that is so.
+    fn closer(s: *Sum) bool {
+        if (std.math.isNan(s.low)) return false; // no values, or a `Wide`
+        const high, const low = both(s.high, s.low);
+        // The two can round to more than there is, and what comes next may take that back. A `Wide` has room for it.
+        if (low == s.low or !std.math.isFinite(high)) return false;
+        s.high, s.low = .{ high, low };
         return true;
     }
 

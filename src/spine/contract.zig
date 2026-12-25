@@ -754,6 +754,8 @@ pub const Answer = struct {
 pub const GroupPlan = struct {
     /// The most keys that `Loop.coded` goes by. Whether they have few enough values together only the rows can tell.
     pub const most_coded = 4;
+    /// Into how many parts the memory is divided, of which the bits of `values_within` take one, unless sizes are fixed.
+    pub const bits_part = 3;
     pub const Loop = union(enum) {
         general,
         coded,

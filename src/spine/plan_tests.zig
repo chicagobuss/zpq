@@ -6799,10 +6799,12 @@ test "plan: rows are counted for the most different values where neither they no
         // Each group has more rows than there are values, on average at least.
         .{ .{ .rows = rows, .k = 1000, .v = 1500 }, fits - 1, .cells },
         .{ .{ .rows = rows, .k = 1000, .v = 1499 }, fits - 1, .only_all },
-        // Bits for all values of all groups take 12,500 bytes for each of these.
-        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000, .near = true }, 4 * 12_500_000, .all },
-        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000, .near = true }, 4 * 12_500_000 - 1, .cells },
-        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000 }, 4 * 12_500_000, .cells },
+        // Bits for all values of all groups take 12,500 bytes for each of these, and may take a part of the memory.
+        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000, .near = true }, c.GroupPlan.bits_part * 12_500_000, .all },
+        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000, .near = true }, c.GroupPlan.bits_part * 12_500_000 - 1, .cells },
+        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000 }, c.GroupPlan.bits_part * 12_500_000, .cells },
+        // So few groups that they have bits for more values than if nobody knew how many there are.
+        .{ .{ .rows = 1_000_000, .k = 4, .v = 1_000_000, .near = true }, c.GroupPlan.bits_part * 500_000, .only_all },
     }) |case| for ([_][]const u8{
         "SELECT k, count(DISTINCT v) AS d FROM some GROUP BY k ORDER BY d DESC LIMIT 10",
         "SELECT k, count(DISTINCT v) AS d, count(*) AS n FROM some GROUP BY k ORDER BY d DESC, k LIMIT 10",
@@ -6817,6 +6819,11 @@ test "plan: rows are counted for the most different values where neither they no
         const written = try bind.bind(arena.allocator(), &programs, .{ .ctx = &of, .describe = Of.describe_ }, sql, .{});
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2, .memory = memory });
+        // With fixed sizes the bits come first, and then all that can be answered without them still is.
+        if (of.near) for (plan.attempts[plan.attempts.len - 2 ..], [_]bool{ true, false }) |attempt, bits| {
+            try t.expect(attempt.budget.fixed);
+            for (attempt.steps) |step| if (step.op == .group) try t.expectEqual(bits, step.op.group.values_within.len > 0);
+        };
         var counts: usize = 0;
         for (plan.attempts, 0..) |attempt, i| for (attempt.steps) |step| switch (step.op) {
             .cells => |cells| {

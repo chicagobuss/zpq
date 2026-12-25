@@ -138,3 +138,24 @@ test "distinct: what a footer says of the values changes no answer, whether or n
         }
     }
 }
+
+test "distinct: close values that a bit each has room for are answered under a limit that is too small for sets" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // A bit each takes 1.2 million bytes, and nearly every row has another pair, so sets would take twenty times as much.
+    var prng: std.Random.DefaultPrng = .init(81);
+    const r = prng.random();
+    const all = try a.alloc(Row, 750 * per_group);
+    for (all) |*row| row.* = .{ .few = 0, .many = r.uintLessThan(u16, 600), .v = r.uintLessThan(u16, 16_000) };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = try writeFile(a, all) });
+    const sql = try std.fmt.allocPrint(a, "SELECT many, count(DISTINCT v) AS d FROM '{s}/x.parquet' GROUP BY many ORDER BY d DESC, many LIMIT 9", .{tmp.path});
+    const want = try limits.answer(a, sql, .{ .workers = 1 });
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        errdefer std.debug.print("{d} workers\n", .{workers});
+        const memory = 3 << 20;
+        try t.expectEqualStrings(want, try limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true }));
+    }
+}

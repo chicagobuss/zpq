@@ -1935,10 +1935,12 @@ const Group = struct {
     /// Which values have bits, and how many words of its own a worker may have for each argument. Null if there are none.
     fn nearValues(s: *Group, memory: usize, workers: usize) !?usize {
         const plan = s.plan;
-        if (plan.values_within.len == 0 or plan.keys.len == 0 or plan.purpose != .answers or s.lease.least) return null;
+        if (plan.values_within.len == 0 or plan.keys.len == 0 or plan.purpose != .answers) return null;
         const size = plan.size orelse return null;
-        // No more than a quarter of the memory, nor than a set would take if every row had another value.
-        const all = @min(memory / 4, std.math.lossyCast(usize, size.rows) *| 16) / s.layout.distinct.len;
+        // No more than a set would take if every row had another value, nor than a part of the memory. With fixed sizes
+        // nothing goes by that, and there is an attempt without bits.
+        const room = if (s.lease.least) std.math.maxInt(usize) else memory / c.GroupPlan.bits_part;
+        const all = @min(room, std.math.lossyCast(usize, size.rows) *| 16) / s.layout.distinct.len;
         const alone = workers == 1 or s.values_wait;
         // Those of a worker's own are for what its caches still hold, if there is a choice.
         const own = if (workers == 1) all else if (alone) all / 2 / workers else @min(2 * s.sizes.cache / s.layout.distinct.len, all / 4 / workers);

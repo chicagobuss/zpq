@@ -126,6 +126,11 @@ pub const Explain = struct {
                 if (attempt.budget.fixed) try e.out.writeAll("with the smallest sizes, ");
                 try e.out.writeAll("reads again what it can, ");
             }
+            if (attempt.budget.fixed) for (attempt.steps) |some| {
+                if (some.op != .group or some.op.group.values_within.len == 0) continue;
+                try e.out.writeAll("with bits for DISTINCT values, ");
+                break;
+            };
             try e.out.print("{d} worker{s}, ", .{ attempt.workers, if (attempt.workers == 1) "" else "s" });
             if (attempt.budget.peak == std.math.maxInt(usize))
                 try e.out.writeAll("no memory limit")

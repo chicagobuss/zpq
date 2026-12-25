@@ -456,6 +456,8 @@ const Planner = struct {
     sends: bool,
     peak: usize,
     fixed: bool = false,
+    /// With `fixed`: whether values have bits all the same.
+    fixed_bits: bool = false,
     far: Settings.Far = .{},
     top: ?Top = null,
     /// What the attempt at hand answers.
@@ -534,11 +536,32 @@ const Planner = struct {
                     try attempts.append(p.arena, try p.attempt());
                     @memcpy(p.again, again);
                 }
+                // A bit each can take far less memory than sets of the values, or far more if most groups have few. So
+                // with fixed sizes there is one attempt with them first, and all that can be answered without them still
+                // is.
+                if (p.fixed and usual) {
+                    p.fixed_bits = true;
+                    defer p.fixed_bits = false;
+                    const one = try p.attempt();
+                    if (hasBits(one)) {
+                        try ways.append(p.arena, way);
+                        try attempts.append(p.arena, one);
+                    }
+                }
                 try ways.append(p.arena, way);
                 try attempts.append(p.arena, try p.attempt());
                 if (both) @memset(p.again, false);
             }
         }
+    }
+
+    /// Whether a step gives values bits: `values_within` alone doesn't, without keys or if others need the values.
+    fn hasBits(one: c.Attempt) bool {
+        return for (one.steps) |some| {
+            if (some.op != .group) continue;
+            const plan = some.op.group;
+            if (plan.values_within.len > 0 and plan.keys.len > 0 and plan.purpose == .answers and plan.size != null) break true;
+        } else false;
     }
 
     /// The readers of each relation that `root` and the subqueries are made of.
@@ -850,9 +873,11 @@ const Planner = struct {
                 };
                 plan.size = p.sizeOf(from);
                 plan.values_wait = !p.fixed and try p.valuesWait(under, f.grouping, cells != null);
-                if (!p.fixed) for (plan.totals, 0..) |total, n| {
+                if (!p.fixed or p.fixed_bits) for (plan.totals, 0..) |total, n| {
                     if (total.distinct != .int) continue;
-                    const span = try p.bitsPay(under, if (plan.values_wait) null else plan.keys, total.arg.?) orelse continue;
+                    // With fixed sizes for either reason, so that every attempt that has bits has one like it there.
+                    const span = (if (plan.values_wait) null else try p.bitsPay(under, plan.keys, total.arg.?)) orelse
+                        (if (plan.values_wait or p.fixed) try p.bitsPay(under, null, total.arg.?) else null) orelse continue;
                     if (plan.values_within.len == 0) {
                         const all = try p.arena.alloc(?c.KeysPlan.Span, plan.totals.len);
                         @memset(all, null);
@@ -2072,7 +2097,7 @@ const Planner = struct {
             var groups: u64 = 1;
             for (cells.keys) |key| groups *|= try p.different(under, key) orelse std.math.maxInt(u64);
             const last = @as(u64, @bitCast(span.hi)) -% @as(u64, @bitCast(span.lo));
-            if (groups *| (last / 8 + 1) <= memory / 4) return true;
+            if (groups *| (last / 8 + 1) <= memory / c.GroupPlan.bits_part) return true;
         }
         // They don't wait if there is room for the groups of all values, or for sets of them.
         if (!try p.haveBits(under, cells.keys, value) and hasRoomApart(p.bytesApart(under, cells.keys, value), memory)) return true;

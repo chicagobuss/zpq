@@ -51,8 +51,8 @@ with zpq.Zpq(max_memory="4GB") as z:
 
 `zpq_run` also accepts `{"sql":"SELECT ... FROM 'data.parquet'", "parallelism":3}`. It uses the CLI's SQL
 frontend, binder, planner, path expansion (local and S3 globs), multi-stage execution (CTEs, derived tables, set
-operations, and window functions), and NDJSON serializers. Staged scratch files are charged against the request's
-`max_memory` and refused as `ScratchTooLarge` if they exceed it. Successful responses are
+operations, and window functions), and NDJSON serializers. On the 0.7.0 engine, SQL runs in memory without staging
+scratch files (`ScratchTooLarge` applies only to the 0.6 engine path). Successful responses are
 `{"ok":true,"ndjson":"{\"n\":42}\n"}`: the decoded `ndjson` string is byte-identical to the CLI's stdout for
 that SQL and options. Empty results carry an empty string. When the answer has DECIMAL columns, the response also
 names them, `"decimal":["price","total"]`; a structured aggregate's response does the same beside its `agg`. These requests use ABI version 1.
@@ -67,19 +67,21 @@ with zpq.Zpq(max_memory="1GB") as z:
 `query()` returns a list of row dicts; `query_raw()` returns exact NDJSON. For columnar results, see Arrow below.
 Exact by default: the values of the DECIMAL columns the response names come back as `decimal.Decimal`, every digit
 kept (`"83332533333.00"` is `Decimal('83332533333.00')`, not `83332533333.0`), in `query()` rows and in `run()`'s
-`agg`; other numbers are int or float as Python's JSON decoder reads them. `decimal=False` gives floats throughout,
-as before. `run()` continues to return the response envelope, including for SQL.
+`agg`; other numbers are int or float as Python's JSON decoder reads them. `decimal=False` returns `float` for
+non-zero scale and `int` for scale-0 `DECIMAL`s. `run()` continues to return the response envelope, including for SQL.
 
 SQL excludes the structured fields `inputs`, `s3_url`, `filter`, `columns`, `select`, `aggregate`, `group_by`,
-`column_order`, `output_url`, `output_codec`, `parquet_version`, `compress_priority`, and `bloom_filters` (null counts as absent).
+`column_order`, `output_url`, `output_codec`, `parquet_version`, `compress_priority`, `bloom_filters`,
+`row_group_size`, `row_group_bytes`, `row_groups`, and `plan` (null counts as absent).
 `parquet_version` is `"v1"` or `"v2"` (default); it selects the value-encoding profile for newly encoded
-pages and the footer version. Copies preserve the input chunk's encodings; v1 is not a strict Parquet 1.0 file.
+pages and the footer version. With `"v1"`, ordinary columns are re-encoded (only copy-only columns stay copied);
+v1 is not a strict Parquet 1.0 file.
 Automatic dictionary Bloom filters default on; `"bloom_filters_enabled": false` opts out.
 Explicit `bloom_filters` specifications still apply, and copied source filters are preserved.
 `parallelism` is a nonnegative integer (0 chooses automatically). Common options remain available: `max_memory`,
-`budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. `"cache": true` is the
-CLI's `--cache`: read through the page cache, never `O_DIRECT`, so the next query on the file runs warm. Read mode
-is otherwise selected through `ZPQ_IO_PROFILE`, exactly as for the CLI. Shutdown has the existing semantics: queued queries are refused; running
+`budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. On the 0.7.0 engine,
+`ordered`, `cache`, and `ZPQ_IO_PROFILE` have no effect (local reads always use `mmap` and `madvise` through the page
+cache); they still affect the 0.6 engine path. Shutdown has the existing semantics: queued queries are refused; running
 queries finish. No per-query cancellation API exists.
 
 SQL failures use the existing `ZPQ_OK` plus error envelope contract. Parser/binder/engine errors carry
@@ -101,14 +103,14 @@ zig build libzpq -Doptimize=ReleaseFast [-Dtarget=...] [--prefix DIR]
 |---|---|---|---|
 | (native, Linux x86_64 glibc) | `libzpq.so` | libc.so.6, at the host's glibc version | built and tested: C ABI, ASan, leak loop, Python, differential |
 | `x86_64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libpthread, libdl) | built; C ABI test run |
-| `aarch64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libpthread, libdl) | cross-built, exports checked |
+| `aarch64-linux-gnu.2.28` | `libzpq.so` | glibc ≥ 2.28 (libc, libpthread, libdl) | built; native `libzpq` shard runs in CI |
 | `x86_64-linux-musl` | `libzpq.so` | musl's libc.so | built; C ABI test run on Alpine 3.24 |
 | `aarch64-linux-musl` | `libzpq.so` | musl's libc.so | cross-built, exports checked |
-| `aarch64-macos` | `libzpq.dylib` | libSystem; macOS ≥ 15 by default | cross-built, exports checked; not run |
+| `aarch64-macos` | `libzpq.dylib` | libSystem; macOS ≥ 15 by default | built; native `libzpq` shard runs in CI |
 | `x86_64-macos` | `libzpq.dylib` | libSystem; macOS ≥ 15 by default | cross-built, exports checked; not run |
 
 A native build links against the host's glibc and may need that version or later. For a library to ship to other
-machines, name the oldest glibc in the target, as above (`x86_64-linux-gnu` alone also means 2.28). On macOS the
+machines, name the oldest glibc in the target, as above (`x86_64-linux-gnu` alone defaults to Zig 0.17.1's glibc 2.31). On macOS the
 oldest release goes in the target the same way (`-Dtarget=aarch64-macos.13.0`); the default is the toolchain's.
 Windows is not built.
 
@@ -171,7 +173,7 @@ Every output pointer given is cleared before anything else. On a non-OK status `
   (`WHERE id < 1 + 1 + ...`: 992 operators at the default, 991 in `ON`), which zpq folds to a literal. Nothing that
   nests moves with it (parser/CTE/subquery nesting remains capped at 1000, `QueryTooDeep`), and every other computed
   expression (in `SELECT`, `GROUP BY`, `ORDER BY`, `QUALIFY`, or non-constant expressions), `HAVING`, and
-  post-aggregate arithmetic remain capped at 33 levels (`ExpressionTooDeep`, `FilterTooDeep`, `PostAggregateTooDeep`);
+  post-aggregate arithmetic remain capped at 33 levels (`ExpressionTooDeep` on 0.7.0, `FilterTooDeep`; `PostAggregateTooDeep` is 0.6-only);
   SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 99 bound nodes). A
   long chain's tree is drawn from the request's memory budget as it is parsed. See [capabilities.md](capabilities.md),
   "Expression depth".
@@ -186,6 +188,14 @@ Every output pointer given is cleared before anything else. On a non-OK status `
 `bloom_filters`, `profile` and the rest. Inputs and `output_url` may be local paths as well as `s3://` URLs. A request
 must aggregate (`aggregate` / `group_by`) or write (`output_url`); anything else answers
 `{"error":"bad_request","reason":"NoOperation"}`.
+
+Local `output_url` files are staged in an exclusive sibling temporary file and renamed only after a successful write.
+Failures preserve an existing target and remove staging files. The JSON request accepts `"fsync": true` or
+`"fsync": false` to control syncing the output data before rename (the CLI equivalents are `--fsync` and `--no-fsync`).
+Syncing is on by default; use `"fsync": false` or `--no-fsync` to opt out. On Linux, large Parquet writes also start
+writeback in roughly 64 MiB ranges while later output is encoded. This hint does not wait for completion; the final
+data sync remains the fence. This applies to local files; remote output and standard output do not use this option.
+When `fsync` is enabled, the parent directory is also synced after the atomic rename on POSIX systems.
 
 ## Threads and contexts
 
@@ -205,8 +215,8 @@ must aggregate (`aggregate` / `group_by`) or write (`output_url`); anything else
   (`ZPQ_S3_CONNECT_TIMEOUT_MS`, `ZPQ_S3_HANDSHAKE_TIMEOUT_MS`, `ZPQ_S3_FIRST_BYTE_TIMEOUT_MS`,
   `ZPQ_S3_IDLE_TIMEOUT_MS`: 5, 5, 10 and 10 s by default) over its retries, which can hold `zpq_close` for a minute
   or more. A host that needs a faster shutdown can lower those timeouts.
-- One context per process is the intended use. Several work, but each sets and restores the SIGPIPE/SIGIO handlers
-  (below), so close them in the reverse order they were opened.
+- One context per process is the intended use. Several work: SIGPIPE/SIGIO handler installation is reference-counted,
+  so contexts can close in any order.
 
 ## Memory
 
@@ -247,8 +257,8 @@ Outside the ceiling altogether:
 ## What libzpq does to the process
 
 - **Signals.** While a context is open, SIGPIPE and SIGIO have no-op handlers (Zig's `std.Io.Threaded`), so a
-  closed socket fails a write instead of killing the process; `zpq_close` restores the previous handlers.
-- **Alternate signal stack.** Threads zpq starts install Zig's alternate signal stack (256 KiB each). Under
+  closed socket fails a write instead of killing the process; the previous handlers are restored when the last context closes.
+- **Alternate signal stack.** In `Debug` and `ReleaseSafe` builds, threads zpq starts install Zig's alternate signal stack (256 KiB each). Under
   AddressSanitizer, set `ASAN_OPTIONS=use_sigaltstack=0`, or ASan tries to unmap that stack as its own when the
   thread exits.
 - **File descriptors.** A query holds one descriptor per local input until it ends, so it reads the file it opened
@@ -259,12 +269,13 @@ Outside the ceiling altogether:
 - **Environment.** Each call reads the process environment as it is called: S3 credentials, endpoint and region, as
   the CLI reads them. Don't change it with `setenv` while a call runs. A cleared environment (`clearenv()`) is an
   empty one.
-- **Process-wide state.** Beyond the context, the only process-wide state is a few caches, each set once and then
-  only read: the TLS client contexts (CA stores) and the io_uring and gzip-backend probes.
-- **Local files are memory-mapped.** A local input is read through `mmap`. If another process truncates the file
-  while a query reads it, the next access past the new end raises SIGBUS, which kills the host process unless it
-  handles that signal. Don't let files a query reads be truncated or rewritten in place while it runs (write a new
-  file and rename it instead). S3 inputs are unaffected.
+- **Process-wide state.** Beyond the context, process-wide state is limited to caches initialized once and then only read
+  (TLS client contexts / CA stores, hardware cache topology, and io_uring/gzip-backend probes) plus the reference-counted
+  SIGPIPE/SIGIO handlers and the SIGBUS guard table below.
+- **Local files are memory-mapped.** A local input is read through `mmap`. `local_fs.mapFile` installs a SIGBUS guard
+  covering up to 512 active mappings; if another process truncates a guarded file while a query reads it, the query
+  fails cleanly with `InputChanged` / `SourceChanged` instead of crashing the host process. Even so, write a new file
+  and rename it rather than rewriting inputs in place. S3 and Azure inputs are unaffected.
 - **Failures.** A bad request, a bad or hostile file, or a failing or hostile network peer is an error response, never
   a crash: the paths a request reaches are audited for panics, and the footer, page decoding and the expression and
   filter parsers are fuzzed. A broken internal invariant still aborts the process with a message, as it would the
@@ -323,7 +334,7 @@ curl -s localhost:8099/query -d '{"inputs": ["data.parquet"], "aggregate": "coun
   - queries whose budgets add up past the ceiling, all answered; close and shutdown while queries wait for their
     budget;
   - 1,000 open/run/close cycles, and resident memory over 10,000 calls (the second half must not grow it);
-- the same program under AddressSanitizer and LeakSanitizer, with a tenth of the calls (the system compiler builds
+- the same program under AddressSanitizer (and LeakSanitizer on Linux), with `LOOP` scaled to a tenth of the calls (the system compiler builds
   it; `zig cc` has no sanitizer runtime);
 - `tests/libzpq/test_python.py`: the binding, its options and queued budgets, 480 calls from 16 threads, and the
   HTTP service. It also checks `close` and service shutdown with a query in flight and a keep-alive connection idle
@@ -335,17 +346,9 @@ curl -s localhost:8099/query -d '{"inputs": ["data.parquet"], "aggregate": "coun
 `tests/libzpq/sql_differential.py` compares SQL NDJSON bytes at `-j1/3/16`, mixes 1,000 queries in one context
 with RSS checks, compares CLI error messages, and overlaps successful and failed SQL on 16 caller threads.
 Set `ZPQ_CLICKBENCH` to the sub1 parquet path and `ZPQ_CLICKBENCH_QUERIES` to the ClickBench queries.sql to
-include its 20-query slice alongside the 30 study shapes. `run.sh` invokes it after the existing gates.
+include its 20-query slice alongside the 30+ (32) study shapes. `run.sh` invokes `test_abi.c`, `test_python.py`,
+`differential.py`, and `sql_differential.py` (plus `test_arrow.c` when built with PyArrow).
 
-Local `output_url` files are staged in an exclusive sibling temporary file and renamed
-only after a successful write. Failures preserve an existing target and remove staging
-files. The JSON request accepts `"fsync": true` or `"fsync": false` to control syncing
-the output data before rename (the CLI equivalents are `--fsync` and `--no-fsync`).
-Syncing is on by default; use `"fsync": false` or `--no-fsync` to opt out. On Linux,
-large Parquet writes also start writeback in roughly 64 MiB ranges while later output
-is encoded. This hint does not wait for completion; the final data sync remains the fence.
-This applies to local files; S3 and standard output do not use this option. When `fsync` is enabled, the parent
-directory is also synced after the atomic rename on POSIX systems.
 ## Arrow C stream results
 
 `zpq_run_arrow(ctx, request, len, &stream, &error)` selects a columnar answer instead of JSON. It is an additive
@@ -370,7 +373,7 @@ library loaded until the last callback has run. Never pass an Arrow structure to
 `max_result_bytes` caps the cumulative sizes of exported validity, offset, and value buffers, excluding schema and
 structure bookkeeping. The default remains max(query memory budget, 1 GiB). A batch that would exceed the cap
 fails before it is handed out. Retaining batches holds caller-owned memory; the producer has one pending batch
-slot, with batches of at most 65,536 rows. `max_memory` keeps its existing declared query-budget meaning.
+slot, with batches of at most 65,536 rows or 1 MiB of values. `max_memory` keeps its existing declared query-budget meaning.
 
 | Source/result type | Arrow type |
 |---|---|
@@ -386,7 +389,8 @@ slot, with batches of at most 65,536 rows. `max_memory` keeps its existing decla
 | TIMESTAMP millis / micros / nanos | timestamp with that unit; UTC when adjustedToUTC, otherwise no zone |
 | legacy INT96 | timestamp(ns, UTC), refused when outside Arrow's int64 range |
 | TIME millis / micros / nanos | time32(ms) / time64(us) / time64(ns) |
-| unsupported nested or logical type, DECIMAL past 38 digits | explicit error |
+| `null_only` | int32 (`"i"`) |
+| `INTERVAL`, unsupported nested or logical type, DECIMAL past 38 digits | explicit error (`ArrowLogicalTypeNotSupported` for `INTERVAL`) |
 
 Nulls use validity bitmaps. FLOAT16 follows the engine's existing widening to float64. Aggregate result types use
 the same typed columns as Parquet output (including integer overflow refusal and avg_state's separate sum/count
@@ -409,7 +413,7 @@ The reader also speaks the [Arrow PyCapsule stream protocol](https://arrow.apach
 consumer reads the batches not yet read, and its EOF or release ends the context call, as `close()` does. Polars'
 `pl.from_arrow` reads any stream that is not a PyArrow object as one Series of structs.
 
-`python/check_arrow.py --out /tmp/zpq-arrow-check --clickbench CLICKBENCH_DIRECTORY` checks typed PyArrow results and
+`python3 python/check_arrow.py --out /tmp/zpq-arrow-check --clickbench CLICKBENCH_DIRECTORY` checks typed PyArrow results and
 NDJSON values at the schema's numeric width, plus retention and refusal behavior. `src/libzpq/test_arrow.c` exercises
 early release, partial reads, moved structures, independent result lifetimes, and a mid-stream result-cap error;
 compile it against the built library with `gcc -fsanitize=address`, and run it with the generated

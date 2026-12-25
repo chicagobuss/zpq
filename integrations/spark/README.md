@@ -13,12 +13,12 @@ A `libzpq`-backed Apache Spark DataSource V2 (`org.apache.spark.sql.connector.ca
   - `.option("zpq.scan_all", true)` ignores the files' statistics, Bloom filters and dictionaries and tests every row, like `zpq query --scan-all`. Use it for files whose statistics you don't trust. It is off by default.
 - **`ZpqScanBuilder` & `ZpqFilterTranslator` (Pushdown)**
   - `SupportsPushDownRequiredColumns`: prunes unreferenced columns before building the `libzpq` request.
-  - `SupportsPushDownFilters`: translates Spark `Filter` trees (`EqualTo`, `EqualNullSafe`, `<`, `<=`, `>`, `>=`, `In`, `IsNull`, `IsNotNull`, `StringStartsWith`, `StringEndsWith`, `StringContains`, `And`, `Or`, `Not`) into `libzpq` filter syntax.
+  - `SupportsPushDownFilters`: translates Spark `Filter` trees (`EqualTo`, `<`, `<=`, `>`, `>=`, `In`, `IsNull`, `IsNotNull`, `StringStartsWith`, `StringEndsWith`, `StringContains`, `And`, `Or`, `Not`) into `libzpq` filter syntax.
   - `SupportsPushDownAggregates`: pushes `COUNT(*)`, `COUNT(col)`, `SUM(col)`, `MIN(col)`, `MAX(col)`, `AVG(col)` (via Spark's partial `SUM` + `COUNT` rewrite on non-overflowing types), and `GROUP BY` columns into `libzpq` structured requests (`"group_by"`, `"aggregate"`). Spark merges the per-split partial aggregates.
 - **`ZpqScan` & `ZpqPartitionReader` (Row-Group Splitting & Handoff)**
-  - Structured aggregate and empty-schema count scans split input files into row-group slices using `ZpqPaths.splitRowGroups` (matching `tools/serverless/fanout.py`) and pass `"row_groups": [[startRg, endRg]]` to `libzpq`.
-  - Row-returning scans execute `{"sql": "SELECT ... FROM 'file' WHERE ..."}` per file (or, with `.option("rowMode", "parquet")`, write filtered/projected Parquet slices via `"output_url"`).
-  - `ZpqJson` parses `libzpq`'s JSON/NDJSON responses directly into Spark Catalyst `InternalRow`s, keeping exact `BigDecimal` precision/scale, `DateType` epoch days, `TimestampType` microseconds, and decoding `{"base64":"..."}` binary payloads losslessly.
+  - Structured aggregate and empty-schema count scans split input files into row-group slices using `ZpqPaths.splitRowGroups` and pass `"row_groups": [[startRg, endRg]]` to `libzpq`.
+  - By default (`rowMode=arrow`), row-returning scans import `libzpq`'s Arrow C stream using Arrow Java 19.0.0's `Data.importArrayStream`, wrap the vectors as Spark `ColumnarBatch` objects, and split row scans by row group. Each imported batch stays alive until the next pull or reader close. Spark's unsigned Parquet widening and `binaryAsString` policy are applied by column accessors. `rowMode=ndjson` selects the NDJSON SQL reader (`{"sql": "SELECT ... FROM 'file' WHERE ..."}`), and `rowMode=parquet` writes filtered/projected Parquet slices via `"output_url"`.
+  - For `rowMode=ndjson` and aggregate scans, `ZpqJson` parses `libzpq`'s JSON/NDJSON responses directly into Spark Catalyst `InternalRow`s, keeping exact `BigDecimal` precision/scale, `DateType` epoch days, `TimestampType` microseconds, and decoding `{"base64":"..."}` binary payloads losslessly.
 
 ## Requirements
 
@@ -26,16 +26,21 @@ A `libzpq`-backed Apache Spark DataSource V2 (`org.apache.spark.sql.connector.ca
   ```sh
   zig build libzpq -Doptimize=ReleaseFast
   ```
-- OpenJDK 22+ (tested with OpenJDK 25.0.5) for `java.lang.foreign` FFM.
+- OpenJDK 25 (`build.sh` compiles with `--release 25`) for `java.lang.foreign` FFM.
 - Apache Spark 4.x (tested with Spark 4.2.1).
+- Apache Maven artifact `org.apache.arrow:arrow-c-data:19.0.0` (matching Spark 4.2.1's Arrow jars), supplied via `ZPQ_ARROW_C_DATA_JAR`.
 
 ## Building
 
 ```sh
+JAVA_HOME=/path/to/jdk-25 \
+SPARK_HOME=/path/to/spark \
+ZPQ_ARROW_C_DATA_JAR=/path/to/arrow-c-data-19.0.0.jar \
+ZPQ_SPARK_JAR=zig-out/spark/zpq-spark.jar \
 ./integrations/spark/build.sh
 ```
 
-By default `build.sh` reads `ZPQ_SPARK_OUT_DIR` (default `zig-out/spark` in the repo), compiles against `$ZPQ_SPARK_HOME/jars/*`, and writes `$ZPQ_SPARK_OUT_DIR/zpq-spark.jar`.
+`build.sh` requires `ZPQ_ARROW_C_DATA_JAR`, reads `JAVA_HOME`, `SPARK_HOME`, `ZPQ_SPARK_OUT_DIR` (default `zig-out/spark` in the repo), and `ZPQ_SPARK_JAR`, compiles against `$SPARK_HOME/jars/*` and `$ZPQ_ARROW_C_DATA_JAR`, and writes the JAR.
 
 ## Usage
 
@@ -50,14 +55,14 @@ spark.sql("SELECT AdvEngineID, COUNT(*) AS c FROM hits WHERE AdvEngineID <> 0 GR
     .show();
 ```
 
-Run `spark-submit` with `--enable-native-access=ALL-UNNAMED`:
+Run `spark-submit` with `--enable-native-access=ALL-UNNAMED` and include `arrow-c-data-19.0.0.jar` in `--jars`:
 
 ```sh
 spark-submit \
   --master "local[16]" \
   --conf "spark.driver.extraJavaOptions=--enable-native-access=ALL-UNNAMED" \
   --conf "spark.executor.extraJavaOptions=--enable-native-access=ALL-UNNAMED" \
-  --jars /path/to/zpq-spark.jar \
+  --jars /path/to/zpq-spark.jar,/path/to/arrow-c-data-19.0.0.jar \
   ...
 ```
 
@@ -66,6 +71,9 @@ spark-submit \
 `integrations/spark/check_correctness.sh` builds the JAR and runs `dev.zpq.spark.ZpqCorrectnessSuite`, executing 15 queries (13 ClickBench queries + 2 exact `DATE` and `DECIMAL` queries) through both `spark.read.parquet` and `spark.read.format("zpq")`. It sorts both result sets canonically, compares every cell (including exact `BigDecimal` value + scale and exact `Date` equality), and exits non-zero on any mismatch:
 
 ```sh
+JAVA_HOME=/path/to/jdk-25 \
+SPARK_HOME=/path/to/spark \
+ZPQ_ARROW_C_DATA_JAR=/path/to/arrow-c-data-19.0.0.jar \
 ./integrations/spark/check_correctness.sh
 ```
 
@@ -78,38 +86,21 @@ file whose statistics are false, with and without `zpq.scan_all`.
 
 ## Benchmark Suite
 
-`dev.zpq.spark.ZpqBenchSuite` runs the Phase 4 informal timings (`local[16]`, median of 3) and the NDJSON-vs-`output_url` handoff measurement:
+`dev.zpq.spark.ZpqBenchSuite` runs informal timings (`local[16]`, median of 3) and the NDJSON-vs-`output_url` handoff measurement, and `dev.zpq.spark.ZpqArrowBench` compares warm Parquet, NDJSON, and Arrow medians of three for pushed queries and unpushed 169K/4M-row scans:
 
 ```sh
 # Warm in-session timings + NDJSON-vs-columnar breakdown:
 spark-submit --master "local[16]" \
   --conf "spark.driver.extraJavaOptions=--enable-native-access=ALL-UNNAMED" \
+  --jars /path/to/arrow-c-data-19.0.0.jar \
   --class dev.zpq.spark.ZpqBenchSuite \
   zig-out/spark/zpq-spark.jar warm
 
 # Single cold query execution (engine = parquet | zpq):
 spark-submit --master "local[16]" \
   --conf "spark.driver.extraJavaOptions=--enable-native-access=ALL-UNNAMED" \
+  --jars /path/to/arrow-c-data-19.0.0.jar \
   --class dev.zpq.spark.ZpqBenchSuite \
   zig-out/spark/zpq-spark.jar single zpq CB_Q20
 ```
-# Arrow C Data batches
-
-The default result mode on `exp/arrow-cdata` is `rowMode=arrow`. The data source imports libzpq's Arrow C stream
-using Arrow Java 19.0.0's `Data.importArrayStream`, wraps the vectors as Spark `ColumnarBatch` objects, and splits
-row scans by row group. It keeps each imported batch alive until the next pull or reader close. Spark's unsigned
-Parquet widening and `binaryAsString` policy are applied by column accessors. Empty-schema count scans keep their
-metadata count path. `rowMode=ndjson` selects the earlier row reader; `rowMode=parquet` selects its staging path.
-
-Supply the Apache Maven artifact `org.apache.arrow:arrow-c-data:19.0.0` (matching Spark 4.2.1's Arrow jars) using
-`ZPQ_ARROW_C_DATA_JAR=/assigned/output/arrow-c-data-19.0.0.jar` when building and `spark-submit --jars` when running.
-Its jar includes the JNI C Data shim. `java.io.tmpdir` must point at the assigned output directory for native
-extraction and Spark scratch. Keep the probe's shared JDK, Spark installation, and input data read-only; set
-`ZPQ_SPARK_OUT_DIR`, `JAVA_HOME`, and `SPARK_HOME` to select separate output and runtime locations.
-
-Run the existing correctness suite with `check_correctness.sh`, setting `ZPQ_SPARK_OUT_DIR` to assigned output,
-`ZPQ_SPARK_JDK_DIR` and `ZPQ_SPARK_HOME` to the shared runtimes, and passing ClickBench and decimal/date inputs.
-`dev.zpq.spark.ZpqArrowBench` takes the ClickBench directory and compares warm Parquet, NDJSON, and Arrow medians
-of three for the original pushed queries and the unpushed 169K/4M-row cases. Timing is informal and should record
-desktop load and the native build mode.
 

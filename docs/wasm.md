@@ -65,20 +65,22 @@ Every other name means the same as in the CLI.
 
 ## Setting it up
 
-Both modules are WASI reactors: call `_initialize` once before anything else. The threaded module exports
-`wasi_thread_start` and `zpq_pool_threads`. The latter counts all threads retained by the pool, including idle
-ones. It can exceed the number requested for one query. The module imports its memory, a shared
-`WebAssembly.Memory` with `initial: 512` and `maximum: 16384` pages, and `wasi.thread-spawn`, which has to start
+Both modules are WASI reactors: call `_initialize` once before anything else. The serial module exports `memory`.
+The threaded module exports `wasi_thread_start` and `zpq_pool_threads` (which counts all threads retained by the pool,
+including idle ones, and can exceed the number requested for one query), and imports `env.memory` (a shared
+`WebAssembly.Memory` with `initial: 512` and `maximum: 16384` pages) and `wasi.thread-spawn`, which has to start
 `wasi_thread_start` in a worker. Browsers allow shared memory only on a page that is cross-origin isolated (the COOP and
 COEP headers).
 
 ## Testing
 
 ```
+zig build wasm-compile
 node tools/wasm-spine-smoke.mjs --native zig-out/bin/zpq --serial serial.wasm --threaded threads.wasm
 ```
 
-This compares the modules' answers with a native `zpq` on the fixtures in `ci/fixtures/parquet`, with 1 to 8 threads
-and under small memory limits. A module from `zig build zpq-wasm-spine` also exports `zpq_spine_run`, which takes
-several files and every output format; it is there for this test and isn't an interface to build on. The test runs in
-Node, so test a page's own workers and headers in a browser.
+`zig build wasm-compile` type-checks both serial and threaded modules for `wasm32-wasi`. The smoke script compares the
+modules' answers with a native `zpq` on the fixtures in `ci/fixtures/parquet`, with 1 to 8 threads and under small
+memory limits. A module built with `zig build zpq-wasm-spine -Dtarget=wasm32-wasi` also exports `zpq_spine_run`, which
+takes several files and formats `"explain"`, `"jsonl"`, `"json"`, `"csv"` and `"parquet"` (not `"arrow"`); it is there
+for this test and isn't an interface to build on. The test runs in Node, so test a page's own workers and headers in a browser.

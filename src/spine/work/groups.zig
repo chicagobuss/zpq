@@ -311,7 +311,9 @@ fn keyColumnOf(layout: *const Layout, groups: anytype, a: Allocator, key: usize,
             var filled: Filled(lane) = try .init(a, count);
             for (filled.out, 0..) |*to, i| {
                 const part, const group = groups.at(i);
-                to.* = part.keyIn(lane, part.field(own.in).in(group));
+                const cell = part.field(own.in).in(group);
+                if (lane == .bytes) text_word.fetch(cell[0]); // whoever gets the column reads them next
+                to.* = part.keyIn(lane, cell);
             }
             for (0..count) |i| {
                 const part, const group = groups.at(i);
@@ -1222,6 +1224,7 @@ pub const Part = struct {
             var room: [rows.block]u32 = undefined;
             const groups = room[0..some.len];
             try part.makeRoom(some.len);
+            part.fetchTexts(some);
             try part.findRows(some, groups);
             if (form.position) |at| for (groups, 0..) |group, i| {
                 part.hasRowAt(group, some.position(i, at));
@@ -1238,6 +1241,15 @@ pub const Part = struct {
                 },
             };
         }
+    }
+
+    /// The rows of a share lie side by side, but their texts are where each worker had room for them. A group that is new
+    /// has its first row's, so by the time another row asks for it that is in the cache too.
+    fn fetchTexts(part: *const Part, some: lists.Some) void {
+        if (part.layout.hashed) return;
+        for (part.layout.keys) |key| if (key.lane == .bytes and !key.follows) {
+            for (0..some.len) |i| text_word.fetch(some.row(i)[key.in.at]);
+        };
     }
 
     const EveryRow = struct {

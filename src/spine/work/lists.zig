@@ -473,6 +473,13 @@ pub const Lists = struct {
         return @ptrFromInt(at);
     }
 
+    /// A chunk can be anywhere, so it had better be on its way while the rows before it are taken.
+    fn fetch(l: *const Lists, chunk: usize) void {
+        if (chunk == 0) return;
+        var line = chunk;
+        while (line < chunk + l.chunk) : (line += std.atomic.cache_line) @prefetch(@as([*]const u8, @ptrFromInt(line)), .{});
+    }
+
     /// The rows of one share, some at a time.
     pub fn of(l: *Lists, share: usize) Walk {
         return .{ .lists = l, .at = l.close(share) };
@@ -486,6 +493,7 @@ pub const Lists = struct {
             if (walk.at == 0) return null;
             const own = header(walk.at);
             defer walk.at = own.before;
+            walk.lists.fetch(own.before);
             return .{
                 .first = @ptrFromInt(walk.at + @sizeOf(Header)),
                 .len = own.rows,

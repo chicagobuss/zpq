@@ -51,6 +51,11 @@ pub inline fn text(word: u64) Text {
     return @as([*]const u8, @ptrFromInt(at))[0..len];
 }
 
+/// Have it on its way to the cache before someone reads it.
+pub inline fn fetch(word: u64) void {
+    @prefetch(@as([*]const u8, @ptrFromInt(@as(usize, @intCast(word & (1 << address) - 1)))), .{});
+}
+
 pub inline fn is(word: u64, some: Text) bool {
     return word >> address == @min(some.len, long) and bytes.keyEql(text(word), some);
 }

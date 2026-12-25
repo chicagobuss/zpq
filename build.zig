@@ -518,6 +518,7 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //               8.02 GiB unstripped, ReleaseSafe, with both query engines -> 8.9 GiB (1.11x, so that it still runs under 9 GiB)
 //   libzpq:     7.02 unstripped / 3.80 stripped GiB (ReleaseFast, with both query engines) -> 8.5 / 4.6 GiB
 //               4.66 GiB stripped, ReleaseSafe, with both query engines -> 5.6 GiB
+//   units of the service and of libzpq: 8.86 unstripped GiB, ReleaseSafe, with both query engines -> 10.7 GiB
 //   core_tests: 12.99 GiB unstripped, ReleaseSafe, with both query engines -> 13.9 GiB (1.07x, so that it still runs
 //               under 14 GiB); 7.75 stripped GiB -> 9.3 GiB
 //   fanout:     3.07 unstripped / 1.67 stripped GiB with the coordinator and planner -> 3.7 / 2.1 GiB
@@ -547,8 +548,12 @@ const mem_units_core = mem_core_tests;
 // Borrowed provisional ReleaseSafe unit-test bounds (used only with -Dunits-optimize=ReleaseSafe).
 const mem_units_lambda = mem_lambda;
 const mem_units_cli = mem_cli;
-const mem_units_service = mem_libzpq_shared;
-const mem_units_libzpq = mem_libzpq_shared;
+const mem_units_service: StepMemory = .{
+    .unstripped = .{ .x86_64 = 10.7, .aarch64 = mem_libzpq_shared.unstripped.aarch64 },
+    .stripped = mem_libzpq_shared.stripped,
+    .debug_aarch64 = mem_libzpq_shared.debug_aarch64,
+};
+const mem_units_libzpq = mem_units_service;
 const mem_check_tests = mem_check;
 const mem_small: StepMemory = .{ .unstripped = .{ .x86_64 = 1.0, .aarch64 = 1.3 }, .stripped = .{ .x86_64 = 0.6, .aarch64 = 0.8 }, .debug_aarch64 = 1.3 };
 

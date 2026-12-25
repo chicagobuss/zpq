@@ -10,6 +10,7 @@
 //!         RunningAttempt.arm  the threads: workers and pumps over one reader
 //!           Worker            the segments, the tiles, the steps
 
+const build_options = @import("build_options");
 const builtin = @import("builtin");
 const std = @import("std");
 const c = @import("contract.zig");
@@ -826,9 +827,20 @@ const RunningAttempt = struct {
     fn lease(a: *const RunningAttempt, by: ?c.StepId) c.Lease {
         const charged = if (by) |id| &a.borrowed[id.index()] else a.own;
         const all = charged.allocator();
+        const most = mostRows();
         if (a.spec.budget.fixed)
-            return .{ .allocator = all, .bytes = c.Lease.least_bytes, .rows = c.Lease.least_rows, .least = true };
-        return .{ .allocator = all, .bytes = @max(c.Lease.least_bytes, charged.budget.available()) };
+            return .{ .allocator = all, .bytes = c.Lease.least_bytes, .rows = @min(most, c.Lease.least_rows), .least = true };
+        return .{ .allocator = all, .bytes = @max(c.Lease.least_bytes, charged.budget.available()), .rows = most };
+    }
+
+    /// `ZPQ_TILE_ROWS`, a power of two, makes tiles end after fewer rows. Answers and refusals may not depend on where
+    /// they end. Only programs built for tests (`-Dengine-switch`) look at it.
+    fn mostRows() usize {
+        if (!build_options.engine_switch) return c.Lease.most_rows;
+        const word = std.c.getenv("ZPQ_TILE_ROWS") orelse return c.Lease.most_rows;
+        const rows = std.fmt.parseInt(usize, std.mem.span(word), 10) catch 0;
+        if (rows == 0 or !std.math.isPowerOfTwo(rows) or rows > c.Lease.most_rows) @panic("ZPQ_TILE_ROWS is no power of two up to 16384");
+        return rows;
     }
 
     /// Free every step that no phase from `at` on reads or takes as an input.

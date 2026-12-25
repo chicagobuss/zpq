@@ -680,9 +680,10 @@ fn loadFile(arena: std.mem.Allocator, text: []const u8) !File {
 
 const engine_switch = "ZPQ_ENGINE";
 
-/// The switches that both engines read: the sizes of the processor's caches, and whether a copied file may share blocks.
-fn readByBoth(name: []const u8) bool {
-    return std.mem.startsWith(u8, name, "ZPQ_HW_") or std.mem.eql(u8, name, "ZPQ_SHARE_BLOCKS");
+/// The switches that need not mean the earlier engine. Both read the sizes of the processor's caches, and whether a
+/// copied file may share blocks. Only the new one reads after how many rows a tile ends.
+fn readByNew(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "ZPQ_HW_") or std.mem.eql(u8, name, "ZPQ_SHARE_BLOCKS") or std.mem.eql(u8, name, "ZPQ_TILE_ROWS");
 }
 
 fn namesEngine(files: []const File) bool {
@@ -796,7 +797,7 @@ fn forBoth(arena: std.mem.Allocator, force: ?Force) !?Force {
     var kept: Force = .{ .map = .empty };
     var it = (force orelse return null).map.iterator();
     while (it.next()) |e| {
-        if (readByBoth(e.key_ptr.*)) try kept.map.put(arena, e.key_ptr.*, e.value_ptr.*);
+        if (readByNew(e.key_ptr.*)) try kept.map.put(arena, e.key_ptr.*, e.value_ptr.*);
     }
     return if (kept.map.count() == 0) null else kept;
 }
@@ -1754,7 +1755,7 @@ fn runCli(
     for (forcing.cli_overrides) |entry| {
         const at = std.mem.indexOfScalar(u8, entry, '=').?;
         try env.put(entry[0..at], entry[at + 1 ..]);
-        if (!readByBoth(entry[0..at])) for_earlier = true;
+        if (!readByNew(entry[0..at])) for_earlier = true;
     }
     if (point.row_route == .old) try env.put("ZPQ_TOPN_GATHER", "0");
     // A switch for the whole run means the earlier engine if that alone reads it.

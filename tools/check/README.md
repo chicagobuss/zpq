@@ -63,8 +63,9 @@ traces, makes two cases of one when the file loads: `ID` runs without any of it,
 another, and `ID:today` runs as written with `ZPQ_ENGINE=today`. Both keep the switches that both engines read: the
 sizes of the processor's caches (`ZPQ_HW_L2_BYTES` and the like) and `ZPQ_SHARE_BLOCKS`. `--only` takes either name. A
 case whose own `force` names the engine stays one; the files write `ID:today` out where the two engines are expected to
-answer differently. `--force` for a whole run means the earlier engine, unless both read all it sets. All of this goes
-when that engine does.
+answer differently. `--force` for a whole run means the earlier engine if it sets anything that this one alone reads. All
+of this goes when that engine does. `ZPQ_TILE_ROWS`, a power of two up to 16384, is the most rows the new engine works on
+in one step; the stage `corpus-odd` sets 4. Only a zpq built with `-Dengine-switch` listens to it.
 
 For CLI cases with `--summary=json`, a point may add `took: ["path"]` to assert the route at that point, independent
 of the first point's oracle. A case's `took_alike: ["path"]` asserts that every point takes each path, or none

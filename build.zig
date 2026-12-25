@@ -877,7 +877,9 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArgs(&.{ "--duckdb", duckdb, "--python", python, "--work", b.pathJoin(&.{ check_work, c.name }) });
         if (oracle_cache) |path| r.addArgs(&.{ "--cache", path });
         if (c.fresh) r.addArg("--no-cache");
-        if (std.mem.eql(u8, c.name, "corpus-odd")) r.addArgs(&.{ "--force", "ZPQ_DECODE_BATCH_ROWS=97" });
+        // Four rows at a time instead of 16384: also a small file is read in many steps, which end inside its runs and
+        // its groups of eight packed values. What is answered or refused may not depend on that.
+        if (std.mem.eql(u8, c.name, "corpus-odd")) r.addArgs(&.{ "--force", "ZPQ_TILE_ROWS=4" });
         if (c.data) |d| r.addArgs(&.{ "--data", d });
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);

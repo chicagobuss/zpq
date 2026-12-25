@@ -386,7 +386,7 @@ Arrow has no UTC-adjusted flag for TIME, so a UTC-adjusted TIME exports its tick
 An unannotated `BYTE_ARRAY` (BLOB) stays unannotated through expressions (including CASE, `coalesce`, `least`, `greatest`,
 text functions, `||` and `string_agg`, so unannotated text files keep answering without writing invalid UTF-8); `CAST(b AS VARCHAR)`
 formats non-printable bytes and `"`, `'` and `\` as `\xHH`, and `decode(b)` checks UTF-8 and returns VARCHAR.
-In SQL, a BLOB doesn't cast to a number or compare with one: write `CAST(decode(b) AS INTEGER)`.
+In a SELECT, a BLOB doesn't cast to a number or compare with one: write `CAST(decode(b) AS INTEGER)`.
 A UUID (`FIXED_LEN_BYTE_ARRAY(16)` with the UUID annotation) stays a UUID through CASE, `coalesce`, `least`, `greatest`,
 `min`, `max`, `GROUP BY`, `DISTINCT`, `ORDER BY`, joins and windows; `CAST(u AS VARCHAR)` formats lowercase canonical
 `8-4-4-4-12` text, and text functions, `||`, `decode`, `string_agg`, `LIKE` and mixing UUID with another type are refused

@@ -640,6 +640,25 @@ test "fanout parity: worker refusals, quoted aliases, empty ranges and global or
     }
     const cli_answer = try zpq.engine.fanout.parse(scratch, cli_result.stdout);
     try std.testing.expect(try numeric(try get(cli_answer, "coordinator_peak_bytes")) > 0);
+    // The fixture's statistics say no row group holds the value. `--scan-all` doesn't believe them, in all three forms.
+    const false_bounds = "ci/fixtures/parquet/false_bounds.parquet";
+    const asked = try std.fmt.allocPrint(scratch, "{{\"inputs\":[\"{s}\"],\"aggregate\":\"sum(v) AS s\",\"filter\":\"x = 100001\"}}", .{false_bounds});
+    for ([_][]const []const u8{
+        &.{ "--sql", try std.fmt.allocPrint(scratch, "SELECT sum(v) AS s FROM '{s}' WHERE x = 100001", .{false_bounds}) },
+        &.{ "--input", false_bounds, "--aggregate", "sum(v) AS s", "--filter", "x = 100001" },
+        &.{ "--request", asked },
+    }) |form| for ([_]bool{ false, true }) |scan_all| {
+        var line: std.ArrayList([]const u8) = .empty;
+        try line.appendSlice(scratch, &.{ opts.cli_bin, "fanout", "--workers", "2" });
+        try line.appendSlice(scratch, form);
+        if (scan_all) try line.append(scratch, "--scan-all");
+        for (fixture.endpoints) |endpoint| try line.appendSlice(scratch, &.{ "--endpoint", try std.fmt.allocPrint(scratch, "http://{s}", .{endpoint.authority}) });
+        const answered = try std.process.run(scratch, io, .{ .argv = line.items });
+        try std.testing.expectEqualStrings("", if (answered.term == .exited and answered.term.exited == 0) "" else answered.stderr);
+        const said = try zpq.engine.fanout.parse(scratch, answered.stdout);
+        const sum = if (std.mem.eql(u8, form[0], "--sql")) try get((try get(said, "rows")).array.items[0], "s") else try get(try get(said, "agg"), "s");
+        if (scan_all) try std.testing.expectEqual(@as(f64, 20), try numeric(sum)) else try std.testing.expect(sum == .null);
+    };
     try argv.appendSlice(scratch, &.{ "--max-memory", "1" });
     const small = try std.process.run(scratch, io, .{ .argv = argv.items });
     try std.testing.expect(small.term == .exited and small.term.exited != 0);

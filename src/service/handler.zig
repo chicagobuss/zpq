@@ -446,13 +446,10 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         }
         qa.columnar_sink = if (columns) |taker| taker.today else null;
 
-        // An answer returned inline is built whole, beside the query. On Lambda it can be no larger than the 6 MB a
-        // response may be (a larger one was posted and refused, with no reason given). Elsewhere the floor of 1 GiB
-        // keeps every answer an embedding host took before (built three times over then, once now) under a budget
-        // set for the scan, not the answer.
-        const on_lambda = zpq.core.system.onLambda(env);
-        const default_cap = if (on_lambda) lambda_result_cap else @max(budget, default_result_floor);
-        const result_cap: ResultCap = .{ .bytes = if (columns != null) std.math.maxInt(usize) / 3 else req.max_result_bytes orelse default_cap, .lambda = on_lambda };
+        const result_cap: ResultCap = if (columns != null)
+            .{ .bytes = std.math.maxInt(usize) / 3, .lambda = false }
+        else
+            .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env));
         if (req.operation == .prepare_aggregate) {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
@@ -1116,6 +1113,15 @@ const default_result_floor = 1 << 30;
 const ResultCap = struct {
     bytes: usize,
     lambda: bool,
+
+    /// An answer returned inline is built whole, beside the query. On Lambda it can be no larger than the 6 MB a
+    /// response may be (a larger one was posted and refused, with no reason given), whatever the request asks for.
+    /// Elsewhere the floor of 1 GiB keeps every answer an embedding host took before (built three times over then, once
+    /// now) under a budget set for the scan, not the answer.
+    fn of(asked: ?usize, budget: usize, lambda: bool) ResultCap {
+        if (lambda) return .{ .bytes = @min(asked orelse lambda_result_cap, lambda_result_cap), .lambda = true };
+        return .{ .bytes = asked orelse @max(budget, default_result_floor), .lambda = false };
+    }
 
     /// What building an answer of `bytes` may hold: a growing buffer has slack past what it holds, and the old and
     /// the new one both while it moves, so a cap on what is held would refuse answers well under `bytes`.
@@ -2477,6 +2483,14 @@ test "regression: an inline answer past max_result_bytes fails as too large, bef
             try expectStringField(response, "reason", "ResultTooLarge");
         } else try std.testing.expect(std.mem.startsWith(u8, response, "{\"ok\":true"));
     }
+}
+
+test "a request can lower Lambda's limit on an answer and can't raise it" {
+    const limit = lambda_result_cap;
+    for ([_]struct { ?usize, bool, usize }{
+        .{ null, true, limit },    .{ 100, true, 100 },  .{ limit, true, limit },          .{ 100 << 20, true, limit },
+        .{ null, false, 1 << 30 }, .{ 100, false, 100 }, .{ 100 << 20, false, 100 << 20 },
+    }) |case| try std.testing.expectEqual(ResultCap{ .bytes = case[2], .lambda = case[1] }, ResultCap.of(case[0], 40 << 20, case[1]));
 }
 
 test "regression: max_result_bytes counts the answer once: one of exactly that many bytes is returned" {

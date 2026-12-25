@@ -40,8 +40,9 @@ and text bounds may be cut short. One by one:
 - **Row positions** come from the page index's OffsetIndex, for local files too: where the bounds of a filter column's
   page rule it out, the rows that the OffsetIndex gives for that page are left out of every column. On the way to the
   next row it needs, zpq passes that column's pages, and if one doesn't begin where the OffsetIndex says, it reads the
-  row group on from there without the index. Incorrect positions of pages that it needn't pass aren't noticed and can
-  leave out other rows; `--scan-all` uses no page index.
+  row group on from there without the index. It looks at every page it leaves out up to the last one that the bounds
+  keep. An OffsetIndex that gives one page the place of another isn't noticed and can leave out other rows; `--scan-all`
+  uses no page index.
 - **Pages in an object store** are left out by the page index, if that came along with the footer: a page isn't fetched
   if no row in it can match, whichever column it belongs to. So the row positions in a page index are believed, also for
   columns outside the filter. Each page that is fetched has to have the size and the number of rows that the index says,

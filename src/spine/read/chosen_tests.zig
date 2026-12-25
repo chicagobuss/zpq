@@ -483,9 +483,10 @@ test "spine read: an index that is false about pages nobody reads is believed, b
     try t.expectEqualStrings("{\"v\":600}\n", (try ask(a, &f, first, least, one)).text);
 }
 
-/// `false_rows.parquet` with what is right of `v`, and of `x` with page `at` beginning `by` rows later than it does.
-/// `short`: one byte of that page's size is missing too.
-pub fn withFilter(a: std.mem.Allocator, bytes: []const u8, at: usize, by: i64, short: bool) ![]u8 {
+/// `false_rows.parquet` with what is right of `v`, and of `x` with the pages from `at` on beginning
+/// `by` rows later than they do.
+/// `short`: one byte of page `at`'s size is missing too.
+pub fn withFilter(a: std.mem.Allocator, bytes: []const u8, at: usize, by: []const i64, short: bool) ![]u8 {
     var meta = try metadata.open(a, bytes);
     const base = bytes.len - 8 - (try metadata.footerOf(bytes)).len;
     var more: thrift.Writer = .init(a);
@@ -493,9 +494,11 @@ pub fn withFilter(a: std.mem.Allocator, bytes: []const u8, at: usize, by: i64, s
         var reader: thrift.Reader = .init(bytes[@intCast(chunk.offset_index_offset.?)..]);
         var index: schema.OffsetIndex = try .read(a, &reader);
         for (index.page_locations.items, 0..) |*page, i| page.first_row_index = @intCast(8192 * i);
-        const page = &index.page_locations.items[at];
-        if (column == 0) page.first_row_index += by;
-        if (column == 0) page.compressed_page_size -= @intFromBool(short);
+        const moved = index.page_locations.items[at..][0..by.len];
+        if (column == 0) for (moved, by) |*page, later| {
+            page.first_row_index += later;
+        };
+        if (column == 0) moved[0].compressed_page_size -= @intFromBool(short);
         const from = more.bytes().len;
         try index.write(&more);
         chunk.offset_index_offset = @intCast(base + from);
@@ -512,7 +515,7 @@ test "spine read: the index of the filter's column is compared with its pages al
     try f.serve(dir ++ "false_rows.parquet");
     defer f.deinit();
     for ([_]bool{ false, true }) |short| for ([_]i64{ 0, 1, -1 }) |by| for (1..4) |at| {
-        const bytes = try withFilter(a, f.bytes, at, by, short);
+        const bytes = try withFilter(a, f.bytes, at, &.{by}, short);
         try f.server.serveBytes("obj", bytes);
         f.transport.tail = try indexedTail(bytes);
         for ([_]usize{ at * 8192 - 1, at * 8192 }) |x| {

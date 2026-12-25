@@ -227,7 +227,7 @@ pub const Tiles = struct {
             if (wanted <= from) {
                 const passed = @min(g.to, t.out[0].to) - from;
                 for (t.columns) |*col| col.behind += passed;
-                if (!try t.indexHolds(g, plan, from, from + passed)) {
+                if (!try t.indexHolds(g, plan, from + passed)) {
                     t.drop();
                     t.contradicted = g.segment.n;
                     counts.add(.index_contradicted);
@@ -279,23 +279,23 @@ pub const Tiles = struct {
         return null;
     }
 
-    /// Whether the pages of the columns that rule out the rows from `from` to `to` begin where the page index says.
-    /// The readers are to pass over these rows, and have yet to do it. What they find on the way says it: only pages
-    /// that would be passed over anyway are looked at, so one that no wanted row follows is believed.
-    fn indexHolds(t: *Tiles, g: parquet.RowGroup, plan: C.ReadPlan, from: usize, to: usize) !bool {
+    /// Whether the pages of the columns that rule out rows begin where the page index says, up to row `to`. The readers
+    /// are to pass over these rows, and have yet to do it. What they find on the way says it. Each column is looked at
+    /// by itself, up to the last page that it keeps, wherever that is: it may really have rows that the index gives to
+    /// another part of the row group, or that another column rules out.
+    fn indexHolds(t: *Tiles, g: parquet.RowGroup, plan: C.ReadPlan, to: usize) !bool {
         for (t.told) |*one| {
             const col = t.readerOf(plan, one.column).?;
             const r = &col.reader.?;
             r.enter();
             while (true) {
                 const at = to - col.behind;
-                if (to == g.to and at != from) break;
                 var rest = one.rows;
                 while (rest.len > 0 and rest[0] < at) rest = rest[1..];
                 one.rows = rest;
                 if (r.betweenPages() != (rest.len > 0 and rest[0] == at)) return false;
                 while (rest.len > 0 and rest[0] == at) rest = rest[1..];
-                if (to == g.to or at == to) break;
+                if (at >= @min(to, one.last)) break;
                 // Whoever wants a row after a page that can't be passed over says what is the matter with it.
                 const rows = r.passPage(to - at) catch |err| if (err == error.OutOfMemory) return err else break;
                 col.behind -= rows orelse 0;

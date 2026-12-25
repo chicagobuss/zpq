@@ -12,8 +12,9 @@ const A = std.mem.Allocator;
 /// The rows from `from` up to `to`.
 pub const Range = struct { from: usize, to: usize };
 
-/// The first row of each page of a column that has ruled out rows, as its index says.
-pub const Begins = struct { column: C.ColumnId, rows: []const usize };
+/// The first row of each page of a column that has ruled out rows, as its index says. Behind `last` it doesn't matter
+/// which rows a page has: there the last page ends that may have a wanted one.
+pub const Begins = struct { column: C.ColumnId, rows: []const usize = &.{}, last: usize = 0 };
 
 /// Fewer rows than this in a row aren't worth an end of a tile.
 const least = 256;
@@ -37,9 +38,10 @@ pub fn ruledOut(
             if (asks(before) and before.column.id == id) break;
         } else {
             const before = out.items.len;
-            const rows = try ofColumn(brief, g, file, id, cuts, &out);
-            if (begins != null and out.items.len > before)
-                try asked.append(brief, .{ .column = id, .rows = try a.dupe(usize, rows) });
+            var own = try ofColumn(brief, g, file, id, cuts, &out);
+            if (begins == null or out.items.len == before) continue;
+            own.rows = try a.dupe(usize, own.rows);
+            try asked.append(brief, own);
         }
     }
     if (begins) |to| to.* = try a.dupe(Begins, asked.items);
@@ -79,7 +81,7 @@ pub fn rulesOut(a: A, g: parquet.RowGroup, file: parquet.Parts, id: C.ColumnId, 
     return out.items.len > 0;
 }
 
-/// Returns the first row of each page, or nothing if the index isn't asked.
+/// Returns nothing about the pages if the index isn't asked.
 fn ofColumn(
     a: A,
     g: parquet.RowGroup,
@@ -87,23 +89,24 @@ fn ofColumn(
     id: C.ColumnId,
     cuts: []const C.Cut,
     out: *std.ArrayList(Range),
-) ![]const usize {
-    if (id.index() >= g.rg.columns.items.len) return &.{};
+) !Begins {
+    var it: Begins = .{ .column = id };
+    if (id.index() >= g.rg.columns.items.len) return it;
     const chunk = g.rg.columns.items[id.index()];
-    const cm = chunk.meta_data orelse return &.{};
+    const cm = chunk.meta_data orelse return it;
     var own: std.ArrayList(C.Cut) = .empty;
     for (cuts) |cut| if (asks(cut) and cut.column.id == id) try own.append(a, cut);
-    if (g.segment.judge(own.items) == .every) return &.{};
+    if (g.segment.judge(own.items) == .every) return it;
 
     const values = try indexOf(schema.ColumnIndex, a, file, chunk.column_index_offset, chunk.column_index_length) orelse
-        return &.{};
+        return it;
     const rows = try indexOf(schema.OffsetIndex, a, file, chunk.offset_index_offset, chunk.offset_index_length) orelse
-        return &.{};
+        return it;
     const element = g.meta.storedSchema(cm.path_in_schema.items);
     const levels = g.meta.storedLevels(cm.path_in_schema.items);
-    if (levels.max_rep > 0) return &.{};
-    if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta.created_by)) return &.{};
-    if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return &.{};
+    if (levels.max_rep > 0) return it;
+    if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta.created_by)) return it;
+    if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return it;
 
     // Row groups of one page each, with nothing in them but this column.
     const all = try a.alloc(schema.ColumnChunk, id.index() + 1);
@@ -132,9 +135,10 @@ fn ofColumn(
             .nan_count = if (whole.nan_count == 0) 0 else if (values.nan_counts) |each| each.items[i] else null,
         };
         const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = g.meta, .rg = &page } };
-        if (small.judge(own.items) == .none) try out.append(a, .{ .from = from, .to = to });
+        if (small.judge(own.items) == .none) try out.append(a, .{ .from = from, .to = to }) else it.last = to;
     }
-    return begins;
+    it.rows = begins;
+    return it;
 }
 
 pub fn indexOf(comptime T: type, a: A, file: parquet.Parts, offset: ?i64, len: ?i32) !?T {

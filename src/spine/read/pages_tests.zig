@@ -4,6 +4,7 @@ const std = @import("std");
 const t = std.testing;
 const query = @import("../query.zig");
 const counts = @import("counts.zig");
+const split = @import("split.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
@@ -141,7 +142,7 @@ test "spine read: an index with pages that begin some rows before or after its o
     defer tmp.cleanup();
     // Of `x`, which counts up from 0 in pages of 8192 rows, one page begins `by` rows later than it does.
     for ([_]i64{ 0, 1, -1, 5, -5, 300, -300 }) |by| for (1..4) |at| {
-        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = try withFilter(a, bytes, at, by, false) });
+        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = try withFilter(a, bytes, at, &.{by}, false) });
         const file = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
         const page = at * 8192;
         const around: [2]usize = .{ page - 8, page + 8 };
@@ -164,6 +165,29 @@ test "spine read: an index with pages that begin some rows before or after its o
                 // Between two pages that are both read it does no harm, and nobody looks.
                 if (by == 0 or i < 2) try t.expectEqual(by != 0, counts.take(.index_contradicted) > 0);
             }
+        }
+    };
+    // One wanted page is all in another part of the row group by the index, or where the next column rules out rows.
+    const usual = split.tested;
+    defer split.tested = usual;
+    const moved = [_][2]i64{ .{ 8308, 7616 }, .{ -8184, -8576 } };
+    for ([_]?u64{ 1 << 10, null }) |least| for (moved, 1..) |by, at| {
+        split.tested = least;
+        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = try withFilter(a, bytes, at, &by, false) });
+        const file = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
+        const from = at * 8192;
+        for ([_]bool{ false, true }) |two| {
+            errdefer std.debug.print("page {d}, {?d}, two columns {}\n", .{ at, least, two });
+            const also = try std.fmt.allocPrint(a, " AND v BETWEEN {d} AND {d}", .{ 10 * from, 10 * from + 81910 });
+            const sql = try std.fmt.allocPrint(
+                a,
+                "SELECT count(*) AS n, min(v) AS a FROM '{s}' WHERE x BETWEEN {d} AND {d}{s}",
+                .{ file, from, from + 8191, if (two) also else "" },
+            );
+            const want = try std.fmt.allocPrint(a, "{{\"n\":8192,\"a\":{d}}}\n", .{10 * from});
+            _ = counts.take(.divided);
+            try t.expectEqualStrings(want, try answerWith(a, sql, 4));
+            try t.expectEqual(least != null, counts.take(.divided) > 0);
         }
     };
 }

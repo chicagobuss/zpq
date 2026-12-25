@@ -1,7 +1,13 @@
 # Bloom filters and dictionaries
 
-How zpq uses split-block Bloom filters (SBBF, parquet-format `BloomFilter.md`) and dictionary pages to skip row groups
-on equality, and how it writes filters. Code: `src/core/parquet/bloom.zig` (format, probe, builder),
+Statistics can't rule out a row group for `trace_id = '...'` if every row group has ids from the whole range. A Bloom
+filter can, and so can the dictionary of a column whose every page uses it. zpq reads both, and writes the filters:
+
+```bash
+zpq query events.parquet -o compacted.parquet --bloom-filter trace_id --bloom-filter user_id:0.001
+```
+
+The filters are split-block Bloom filters, as in parquet-format's `BloomFilter.md`. Code: `src/core/parquet/bloom.zig` (format, probe, builder),
 `src/spine/read/bloom.zig` (reading and probing on the 0.7.0 engine), `src/spine/output/parquet_filters.zig` (writing on
 the 0.7.0 engine), and `src/core/filter/membership.zig` / `src/core/filter/prune.zig` (0.6 engine path).
 
@@ -72,7 +78,6 @@ Automatic filters are initially sized from the dictionary entry count.
 `--no-bloom-filters` (JSON: `"bloom_filters_enabled": false`) disables automatic creation. Explicit
 `--bloom-filter COL[:FPP]` specifications still apply, including to columns without dictionary encoding. The opt out
 also applies to aggregate and limited Parquet output. BOOLEAN columns are not dictionary encoded.
-
 
 `--bloom-filter COL[:FPP]` (Lambda: `bloom_filters`) asks for a filter on an output column, at false-positive
 probability FPP (default 0.01). A filter is sized for every present value of the chunk being distinct, filled, then

@@ -169,14 +169,8 @@ Every output pointer given is cleared before anything else. On a non-OK status `
   `max_expression_depth`; default 1000), a whole number from 1; anything else, a string or 0 or a negative number, is
   `ZPQ_EINVAL`. It is the context's setting, never a request's: a request that names it is skipped like any unknown
   field. A deeper query answers `{"error":"engine","reason":"QueryTooDeep","message":...}` with its own depth and this
-  option's name. It lengthens only a constant chain on the value side of a `WHERE` or join `ON` comparison
-  (`WHERE id < 1 + 1 + ...`: 992 operators at the default, 991 in `ON`), which zpq folds to a literal. Nothing that
-  nests moves with it (parser/CTE/subquery nesting remains capped at 1000, `QueryTooDeep`), and every other computed
-  expression (in `SELECT`, `GROUP BY`, `ORDER BY`, `QUALIFY`, or non-constant expressions), `HAVING`, and
-  post-aggregate arithmetic remain capped at 33 levels (`ExpressionTooDeep` on 0.7.0, `FilterTooDeep`; `PostAggregateTooDeep` is 0.6-only);
-  SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per group level, up to 99 bound nodes). A
-  long chain's tree is drawn from the request's memory budget as it is parsed. See [capabilities.md](capabilities.md),
-  "Expression depth".
+  option's name. It matters only for a long chain of constants in a `WHERE` or `ON` comparison; the other limits stay as
+  they are. [capabilities.md](capabilities.md), "Expression depth", has them all.
 - `"preconnect"`: `true` opens connections to the S3 endpoint now, as the Lambda does during init, so the first
   queries find them ready: `ZPQ_S3_PRECONNECT` of them (default 4, at most 8), one thread each, after resolving the
   endpoint on the calling thread. Without S3 credentials in the environment it does nothing; failures are ignored

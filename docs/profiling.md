@@ -3,7 +3,8 @@
 `zpq query` can record where a query spends its time: a per-thread trace you open in Perfetto, and a summary that
 fits in a terminal. The Lambda returns the same summary in its response. Use them to find out which phase,
 column or request to work on next. A flamegraph shows which functions are hot; the profile shows which phase, row group
-and column chunk each thread was in at a given time, and how the threads overlapped.
+and column chunk each thread was in at a given time, and how the threads overlapped. For a flamegraph, use
+`just flamegraph <zpq args>`. `zpq` and `zpq-lambda` keep their frame pointers, so `perf record --call-graph=fp` works too.
 
 ```bash
 zpq query data.parquet --aggregate 'sum(x) AS s' --profile trace.json      # trace for ui.perfetto.dev

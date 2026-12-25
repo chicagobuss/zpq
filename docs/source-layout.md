@@ -26,7 +26,7 @@ src/
 tools/check/             Tiered verification runner (`run_tier.sh`) and SQL case suites
 tools/serverless/        Lambda lifecycle scripts (aws.sh) and structured-plan protocol spec
 tools/zpq-gen            Parquet fixture generator script
-docs/                    User guides, contracts, capability findings, measurements, design notes
+docs/                    User guides, contracts, capability findings, measurements
 vendor/
   boring_tls/            BoringSSL bindings (prebuilt archives for release CLI/Lambda; source builds for libzpq/test-core)
   liteparser/, lemon/    In-tree SQL parser and generator

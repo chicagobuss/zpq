@@ -63,5 +63,6 @@ No query scan, dictionary refinement, listing-derived schema inference or data-c
 
 ## Conformance check
 
-`zpq conform <file.parquet>` checks a single local Parquet file for footer and page conformance without printing row
-output. It exits 0 when the file passes, 1 when conformance fails, and 2 on bad arguments.
+`zpq conform <file.parquet>` reads the footer of one local file and decodes each column of its first row group. It prints
+one JSON object, in which `decode` has a `status` for every column. The exit code is 1 if the file or its footer can't be
+read and 2 for bad arguments. A column that can't be decoded doesn't change it, so look at `status`.

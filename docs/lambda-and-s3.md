@@ -192,7 +192,8 @@ role's). `S3_`-prefixed variables of the same names, plus `S3_ENDPOINT_URL`, tak
 stores such as R2 or RustFS (when `S3_ACCESS_KEY_ID` is unset, `AWS_REGION` takes precedence over `S3_REGION`). Google Cloud Storage works through its S3-compatible interface: use `s3://` URLs with
 `S3_ENDPOINT_URL=https://storage.googleapis.com`, `S3_REGION=auto` and an HMAC key in `S3_ACCESS_KEY_ID` and
 `S3_SECRET_ACCESS_KEY`. `S3_NO_SIGN_REQUEST=1` sends requests unsigned, for buckets that allow public reads; like
-signed requests, these need `AWS_REGION` or `S3_REGION`, and zpq reports a missing region as such.
+signed requests, these need `AWS_REGION` or `S3_REGION`, and zpq reports a missing region as such. The endpoint's host is
+a name or an IPv4 address in the usual form (`10.0.0.1`). IPv6 addresses aren't supported.
 
 Azure Blob Storage access: `AZURE_STORAGE_ACCESS_TOKEN` / `AZURE_ACCESS_TOKEN`, service principal (`AZURE_TENANT_ID`,
 `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, optional `AZURE_AUTHORITY_HOST`), Managed Identity (`IDENTITY_ENDPOINT`,

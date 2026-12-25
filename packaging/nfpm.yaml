@@ -229,17 +229,6 @@ contents:
     file_info:
       mode: 0644
     packager: rpm
-  - src: share/doc/zpq/byte_topk.md
-    dst: /usr/share/doc/zpq/byte_topk.md
-    file_info:
-      mode: 0644
-    packager: deb
-  - src: share/doc/zpq/byte_topk.md
-    dst: /usr/share/doc/zpq/byte_topk.md
-    type: doc
-    file_info:
-      mode: 0644
-    packager: rpm
   - src: LICENSE
     dst: /usr/share/doc/zpq/copyright
     file_info:

@@ -30,7 +30,7 @@ SHARED_FILES = {"LICENSE": ROOT / "LICENSE",
                    for n in ("getting-started.md", "capabilities.md", "cli-output-contract.md",
                              "statistics-trust.md", "local_io.md", "output-format.md", "csv.md",
                              "binary-output.md", "writer-statistics.md", "decode-errors.md",
-                             "hardware-execution.md", "execution_knobs.md", "byte_topk.md")}}
+                             "hardware-execution.md", "execution_knobs.md")}}
 # Each target's archives as (name suffix, -Dcpu). Linux x86_64 ships x86-64-v3 (AVX2), which the binary checks at
 # startup, and a baseline "-compat" archive for older CPUs; .deb and .rpm come from the unsuffixed archive.
 VARIANTS = {"x86_64-linux-musl": (("", "x86_64_v3"), ("-compat", "baseline"))}

@@ -1,14 +1,18 @@
-# Statistics: skipping is opt-out, answering is opt-in
+# What zpq believes, and how to turn it off
 
-What zpq skips on the word of a file's metadata, it skips by default, and `--scan-all` turns that off. An answer that
-rests on statistics alone, such as a `min` or a `sum`, needs `--trust-stats`.
+A Parquet file says things about itself: how many rows it has, and each column's smallest and greatest value and number of
+NULLs. The spec says these must be accurate, but some writers get them wrong. A `parquet-mr 1.8.2` file in the test corpus
+gives `2.00` as the `min` of a column that contains `1.00`.
 
-Parquet files carry per-column statistics (min / max / null counts). The spec says they must be accurate, but
-real-world writers ship inaccurate ones: a `parquet-mr 1.8.2` file in the test corpus records a `min` of `2.00` for a
-column that contains `1.00`. A reader that trusts those statistics returns an incorrect answer without an error.
+- **By default** zpq believes a file's metadata about what it can skip: statistics that don't contradict themselves, the
+  page index, Bloom filters and dictionaries. It doesn't answer `min`, `max` or `count(column)` from statistics, but reads
+  the values.
+- **`--scan-all`** turns all of that off, and zpq tests every row.
+- **`--trust-stats`** answers from statistics too, for files whose writer you know. It also takes a missing count of NaN
+  for zero, so `>` and `>=` can leave out rows with NaN.
 
-By default, `min / max / sum` decode their values instead of taking the answer from statistics. Filters can still
-prune data using corroborated statistics. The metadata shortcuts have separate trust boundaries:
+If a file's metadata is false in a way that zpq can't notice, the first can give an incorrect answer and the second
+can't. One by one:
 
 - **`count(*)`** is answered from the row group's `num_rows` (structural, not a statistic).
 - **A join's row-group skips** use corroborated footer statistics, on by default, on the same trust boundary as the
@@ -37,6 +41,8 @@ prune data using corroborated statistics. The metadata shortcuts have separate t
   or its row group is fetched whole. An index that is false only about pages left out isn't noticed, and pairs the values
   of its column with other rows. This is on by default and off with `--scan-all`, or with `scan_all` in a request to
   Lambda or libzpq, where it also holds for the workers of a fan-out.
+- **Dictionaries.** If every page of a column uses the dictionary, zpq skips the row group when no value in it can match.
+  `--scan-all` tests the rows instead.
 
 Floats compare in total order, as they sort: NaN equals NaN and lies above every number, so `x > 5` and `NOT (x < 5)`
 keep NaN rows. Float bounds leave NaN out, so a chunk whose max is below 5 can still hold rows passing `x > 5`. zpq

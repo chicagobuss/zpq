@@ -825,7 +825,7 @@ test "binder: If-Match accepts a weakened response ETag and detects a real repla
 test "windowed S3 join with joined columns does not read past rg.columns" {
     if (comptime test_skip.lacks(.posix)) return test_skip.skipNeeding(.posix, "POSIX environment fixture");
     if (comptime !@import("build_options").enable_sql) return error.SkipZigTest;
-    if (comptime !@import("io/s3_window.zig").supported) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "the S3 fetch window (epoll loop)");
     const sql_parser = @import("core/expr/sql_parser.zig");
     var fake: fake_s3.FakeS3 = undefined;
     try fake.start(std.testing.allocator);

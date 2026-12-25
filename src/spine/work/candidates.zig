@@ -165,9 +165,8 @@ const Candidates = struct {
             std.mem.sortUnstable(u64, sure, {}, std.sort.desc(u64));
             if (sure.len < wanted or sure[wanted - 1] <= missed) return .{ .not_proven = .proof };
         }
-        try all.finish(true);
-        try s.kept.count(s.lease.allocator);
-        try s.kept.number(s.lease.allocator, 0, 1);
+        try all.finish();
+        try s.kept.numberAll(s.lease.allocator);
         return .{ .sealed = .{ .groups = s.kept.table() } };
     }
 

@@ -385,6 +385,9 @@ const Group = struct {
         /// Now that each value of a group is there once, it goes to the group's totals.
         add,
         finish,
+        /// Each share sorts its groups by where in the input they begin, roughly.
+        deal,
+        /// And then they are numbered, all that begin in one piece of it at once.
         number,
     };
 
@@ -1391,7 +1394,7 @@ const Group = struct {
                         try s.takeShare(&shares[n], n, shares.len);
                         if (no_values) try s.finish(n);
                     }
-                    w.stage = if (no_values) .number else .share;
+                    w.stage = if (no_values) .deal else .share;
                 },
                 .share => {
                     for (w.pairs, s.pairs, 0..) |*own, *shared, which| {
@@ -1415,12 +1418,16 @@ const Group = struct {
                 },
                 .finish => {
                     while (s.next(.finish, shares.len)) |n| try s.finish(n);
+                    w.stage = .deal;
+                },
+                .deal => {
+                    w.freeOwn();
+                    if (s.plan.order != .appearance) return .done;
+                    while (s.next(.deal, shares.len)) |n| try s.parts.deal(a, n);
                     w.stage = .number;
                 },
                 .number => {
-                    w.freeOwn();
-                    if (s.plan.order != .appearance) return .done;
-                    while (s.next(.number, shares.len)) |n| try s.parts.number(a, n, shares.len);
+                    while (s.next(.number, s.parts.pieces())) |n| try s.parts.number(a, n);
                     return .done;
                 },
             }
@@ -1440,9 +1447,9 @@ const Group = struct {
 
     fn finish(s: *Group, share: usize) !void {
         const shares = s.parts.list;
-        try shares[share].finish(s.plan.order == .appearance);
+        try shares[share].finish();
         if (s.plan.order != .appearance) return;
-        if (s.finished.fetchAdd(1, .acq_rel) + 1 == shares.len) try s.parts.count(s.lease.allocator);
+        if (s.finished.fetchAdd(1, .acq_rel) + 1 == shares.len) try s.parts.cut(s.lease.allocator);
     }
 
     /// Whether the drain leaves the shares to who reads them: only if the reader takes them in any order, and if

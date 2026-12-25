@@ -28,61 +28,124 @@ pub const Parts = struct {
     schema: c.Schema,
     /// By number in the result.
     order: []Place = &.{},
+    /// Where the pieces of the input begin whose groups are numbered by themselves, but for the first one.
+    cuts: []c.Position = &.{},
     /// What the groups keep, and by `Layout.distinct` the values that DISTINCT calls have had, a group being named as in
     /// `Part.nameOf`. Only for `mergeable`.
     totals: []const c.Total = &.{},
     values: []const distinct.Shared = &.{},
 
-    /// Make room for the numbers, once every part is finished.
-    pub fn count(parts: *Parts, a: Allocator) !void {
+    /// About how many groups begin in a piece of the input: so few that they are sorted in a worker's own cache.
+    const piece_groups = 4 << 10;
+    const most_pieces = 4 << 10;
+    /// How many groups are asked where to cut, for each piece.
+    const asked = 16;
+
+    /// Once every part is finished: make room for the numbers, and cut the input into pieces in which about equally many
+    /// groups begin.
+    pub fn cut(parts: *Parts, a: Allocator) !void {
         var len: usize = 0;
-        for (parts.list) |part| len += part.sorted.len;
+        var most: *const Part = &parts.list[0];
+        for (parts.list) |*part| {
+            len += part.len();
+            if (part.len() > most.len()) most = part;
+        }
         parts.order = try a.alloc(Place, len);
+        const each: usize = if (most.layout.least) piece_groups / 4 else piece_groups;
+        const wanted = std.math.clamp(len / each, 1, most_pieces);
+        if (wanted == 1) return;
+        // Which groups are in which part is chance, so what cuts one part evenly does so with all of them.
+        const some = try a.alloc(c.Position, @min(most.len(), wanted * asked));
+        defer a.free(some);
+        for (some, 0..) |*at, i| at.* = most.positions.items[i * most.len() / some.len];
+        std.mem.sortUnstable(c.Position, some, {}, struct {
+            fn before(_: void, x: c.Position, y: c.Position) bool {
+                return x.before(y);
+            }
+        }.before);
+        parts.cuts = try a.alloc(c.Position, wanted - 1);
+        for (parts.cuts, 1..) |*at, i| at.* = some[i * some.len / wanted];
+    }
+
+    pub fn pieces(parts: *const Parts) usize {
+        return parts.cuts.len + 1;
+    }
+
+    /// How many of the cuts a group begins after, or at.
+    fn pieceOf(parts: *const Parts, at: c.Position) u32 {
+        const wide = wideOf(at);
+        var first: usize = 0;
+        var left = parts.cuts.len;
+        while (left > 0) {
+            const half = left - left / 2;
+            first += if (wideOf(parts.cuts[first + half - 1]) <= wide) half else 0;
+            left -= half;
+        }
+        return @intCast(first);
+    }
+
+    /// In one number, which is compared at once.
+    inline fn wideOf(at: c.Position) u128 {
+        return @as(u128, at.segment) << 64 | at.row;
+    }
+
+    /// Sort the groups of part `n` by the piece they begin in. All parts can be done side by side, and all have to be
+    /// before the first piece is numbered.
+    pub fn deal(parts: *Parts, a: Allocator, n: usize) !void {
+        const part = &parts.list[n];
+        part.first = try a.alloc(u32, parts.pieces() + 1);
+        part.sorted = try a.alloc(u32, part.len());
+        // As long as no piece is numbered there is room to write down each group's.
+        var from: usize = 0;
+        for (parts.list[0..n]) |*other| from += other.len();
+        const known = parts.order[from..][0..part.len()];
+        @memset(part.first, 0);
+        for (known, part.positions.items) |*to, at| {
+            to.part = parts.pieceOf(at);
+            part.first[to.part + 1] += 1;
+        }
+        // Each piece's beginning moves up to its end.
+        var before: u32 = 0;
+        for (part.first[1..]) |*own| {
+            const len = own.*;
+            own.* = before;
+            before += len;
+        }
+        for (known, 0..) |place, group| {
+            const to = &part.first[place.part + 1];
+            part.sorted[to.*] = @intCast(group);
+            to.* += 1;
+        }
     }
 
     /// Number the groups that begin in one piece of the input. All pieces can be done side by side.
-    pub fn number(parts: *Parts, a: Allocator, piece: usize, pieces: usize) !void {
-        const from = parts.cut(piece, pieces);
-        const to = parts.cut(piece + 1, pieces);
-        var at: usize = 0;
+    pub fn number(parts: *Parts, a: Allocator, piece: usize) !void {
+        var from: usize = 0;
         var len: usize = 0;
-        // The parts with groups in this piece, as a heap: none comes before the one that is half as far from the start.
-        const heap = try a.alloc(Next, parts.list.len);
-        defer a.free(heap);
+        for (parts.list) |*part| {
+            from += part.first[piece];
+            len += part.first[piece + 1] - part.first[piece];
+        }
+        const room = try a.alloc(Beginning, 2 * len);
+        defer a.free(room);
         var n: usize = 0;
         for (parts.list, 0..) |*part, i| {
-            const first = if (from) |position| part.startedBefore(position) else 0;
-            const end = if (to) |position| part.startedBefore(position) else part.sorted.len;
-            at += first;
-            len += end - first;
-            if (first == end) continue;
-            heap[n] = .{ .at = part.start(first), .part = @intCast(i), .group = @intCast(first), .end = @intCast(end) };
-            n += 1;
-        }
-        var i = n / 2;
-        while (i > 0) : (i -= 1) sink(heap[0..n], i - 1);
-        for (parts.order[at..][0..len]) |*place| {
-            const first = &heap[0];
-            const part = &parts.list[first.part];
-            place.* = .{ .part = first.part, .group = part.sorted[first.group] };
-            first.group += 1;
-            if (first.group < first.end) first.at = part.start(first.group) else {
-                n -= 1;
-                first.* = heap[n];
+            const own = part.sorted[part.first[piece]..part.first[piece + 1]];
+            for (own, 0..) |group, k| {
+                if (k + 16 < own.len) @prefetch(&part.positions.items[own[k + 16]], .{});
+                room[n] = .{ .at = part.positions.items[group], .place = .{ .part = @intCast(i), .group = group } };
+                n += 1;
             }
-            sink(heap[0..n], 0);
         }
+        const sorted = Beginning.sort(room[0..len], room[len..]);
+        for (parts.order[from..][0..len], sorted) |*place, own| place.* = own.place;
     }
 
-    /// Where a piece begins, null for the first one's beginning and the last one's end. Which groups are in which part
-    /// is chance, so what cuts one part evenly does so with all of them.
-    fn cut(parts: *const Parts, piece: usize, pieces: usize) ?c.Position {
-        if (piece == 0 or piece == pieces) return null;
-        var most: *const Part = &parts.list[0];
-        for (parts.list) |*part| if (part.sorted.len > most.sorted.len) {
-            most = part;
-        };
-        return if (most.sorted.len == 0) null else most.start(most.sorted.len * piece / pieces);
+    /// All of that for who has finished the parts alone.
+    pub fn numberAll(parts: *Parts, a: Allocator) !void {
+        try parts.cut(a);
+        for (0..parts.list.len) |n| try parts.deal(a, n);
+        for (0..parts.pieces()) |piece| try parts.number(a, piece);
     }
 
     /// Lend the numbered groups. The parts must stay where they are.
@@ -102,27 +165,56 @@ pub const Parts = struct {
         return @ptrCast(@alignCast(groups.state));
     }
 
-    const Next = struct { at: c.Position, part: u32, group: u32, end: u32 };
-
-    fn sink(heap: []Next, from: usize) void {
-        var i = from;
-        while (2 * i + 1 < heap.len) {
-            var first = 2 * i + 1;
-            if (first + 1 < heap.len and heap[first + 1].at.before(heap[first].at)) first += 1;
-            if (!heap[first].at.before(heap[i].at)) return;
-            std.mem.swap(Next, &heap[i], &heap[first]);
-            i = first;
-        }
-    }
-
     pub fn deinit(parts: *Parts, a: Allocator) void {
         for (parts.list) |*part| part.deinit();
         a.free(parts.list);
         a.free(parts.order);
+        a.free(parts.cuts);
     }
 };
 
 const Place = struct { part: u32, group: u32 };
+
+/// A group and where it begins, to sort by that.
+const Beginning = struct {
+    at: c.Position,
+    place: Place,
+
+    /// By the bits in which they differ, a byte at a time and the last one first. Groups that begin close to each other
+    /// differ in few. Returns which of the two has them in the end.
+    fn sort(all: []Beginning, other: []Beginning) []Beginning {
+        var from = all;
+        var to = other;
+        inline for (.{ "row", "segment" }) |word| {
+            var any: u64 = 0;
+            var every: u64 = std.math.maxInt(u64);
+            for (all) |*one| {
+                any |= @field(one.at, word);
+                every &= @field(one.at, word);
+            }
+            var left = any & ~every;
+            while (left != 0) {
+                const shift: u6 = @intCast(@ctz(left));
+                left &= ~(@as(u64, 0xff) << shift);
+                var ends: [256]u32 = @splat(0);
+                for (from) |*one| ends[@as(u8, @truncate(@field(one.at, word) >> shift))] += 1;
+                var before: u32 = 0;
+                for (&ends) |*end| {
+                    const len = end.*;
+                    end.* = before; // which moves to the end
+                    before += len;
+                }
+                for (from) |*one| {
+                    const end = &ends[@as(u8, @truncate(@field(one.at, word) >> shift))];
+                    to[end.*] = one.*;
+                    end.* += 1;
+                }
+                std.mem.swap([]Beginning, &from, &to);
+            }
+        }
+        return from;
+    }
+};
 
 /// After all there is.
 const nowhere: c.Position = .{ .segment = std.math.maxInt(u64), .row = std.math.maxInt(u64) };
@@ -132,24 +224,126 @@ fn gather(ctx: *const anyopaque, indices: []const usize, lease: c.Lease) anyerro
     const parts: *const Parts = @ptrCast(@alignCast(ctx));
     if (parts.list.len > 0 and parts.list[0].layout.purpose == .sent) return error.AnswersNotWorkedOut;
     const a = lease.allocator;
-    const columns = try a.alloc(c.Column, parts.schema.len);
-    for (columns, parts.schema, 0..) |*column, field, i| {
-        const cells: Cells = .{ .parts = parts, .indices = indices, .column = i };
-        column.* = try rows.columnFrom(a, field.lane(), indices.len, cells, false);
+    const places = try a.alloc(Place, indices.len);
+    for (places, indices) |*place, index| {
+        place.* = parts.order[index];
+        // They are all over the memory, so all had better be on their way before the first is needed.
+        parts.list[place.part].fetch(place.group);
     }
-    return .{ .columns = columns, .len = indices.len };
+    const spread: Spread = .{ .parts = parts.list, .places = places };
+    return .{ .columns = try columnsOf(parts.list[0].layout, spread, a, parts.schema, indices.len), .len = indices.len };
 }
 
-const Cells = struct {
-    parts: *const Parts,
-    indices: []const usize,
-    column: usize,
+/// The groups that the lanes of a tile are: some that follow each other in one part.
+const Together = struct {
+    part: *const Part,
+    from: usize,
 
-    pub fn at(cells: Cells, i: usize) ?rows.Value {
-        const place = cells.parts.order[cells.indices[i]];
-        return cells.parts.list[place.part].value(cells.column, place.group);
+    inline fn at(own: Together, i: usize) struct { *const Part, usize } {
+        return .{ own.part, own.from + i };
     }
 };
+
+/// Or any.
+const Spread = struct {
+    parts: []const Part,
+    places: []const Place,
+
+    inline fn at(own: Spread, i: usize) struct { *const Part, usize } {
+        const place = own.places[i];
+        return .{ &own.parts[place.part], place.group };
+    }
+};
+
+/// Groups as rows of the result: the keys, then the answers. Texts are lent as long as the groups are there.
+fn columnsOf(layout: *const Layout, groups: anytype, a: Allocator, schema: c.Schema, count: usize) ![]const c.Column {
+    const columns = try a.alloc(c.Column, schema.len);
+    for (columns, schema, 0..) |*column, field, i| {
+        if (i < layout.keys.len) {
+            column.* = try keyColumnOf(layout, groups, a, i, count);
+            continue;
+        }
+        const answer = layout.answers[i - layout.keys.len];
+        const whole = if (answer.as == .itself and answer.plus == 0) try totalColumnOf(layout, groups, a, answer.of, count) else null;
+        const Cells = struct {
+            of: @TypeOf(groups),
+            column: usize,
+
+            pub fn at(cells: @This(), lane: usize) ?rows.Value {
+                const part, const group = cells.of.at(lane);
+                return part.value(cells.column, group);
+            }
+        };
+        column.* = whole orelse try rows.columnFrom(a, field.lane(), count, Cells{ .of = groups, .column = i }, false);
+    }
+    return columns;
+}
+
+/// A lane for each value, and which of them have one.
+fn Filled(comptime lane: c.Lane) type {
+    return struct {
+        out: []rows.Of(lane),
+        valid: []u64 = &.{},
+
+        fn init(a: Allocator, count: usize) !@This() {
+            return .{ .out = try a.alloc(rows.Of(lane), count) };
+        }
+        fn absent(own: *@This(), a: Allocator, i: usize) !void {
+            if (own.valid.len == 0) {
+                own.valid = try a.alloc(u64, (own.out.len + 63) / 64);
+                @memset(own.valid, std.math.maxInt(u64));
+            }
+            own.valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+            own.out[i] = if (lane == .bytes) "" else std.mem.zeroes(rows.Of(lane));
+        }
+        fn column(own: @This()) c.Column {
+            return .{ .valid = own.valid, .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), own.out) };
+        }
+    };
+}
+
+fn keyColumnOf(layout: *const Layout, groups: anytype, a: Allocator, key: usize, count: usize) !c.Column {
+    const own = layout.keys[key];
+    switch (own.lane) {
+        inline else => |lane| {
+            var filled: Filled(lane) = try .init(a, count);
+            for (filled.out, 0..) |*to, i| {
+                const part, const group = groups.at(i);
+                to.* = part.keyIn(lane, part.field(own.in).in(group));
+            }
+            for (0..count) |i| {
+                const part, const group = groups.at(i);
+                if (part.isNull(key, group)) try filled.absent(a, i);
+            }
+            return filled.column();
+        },
+    }
+}
+
+/// Null for totals that say it only one by one.
+fn totalColumnOf(layout: *const Layout, groups: anytype, a: Allocator, which: usize, count: usize) !?c.Column {
+    switch (layout.totals[which].keep) {
+        inline else => |keep| {
+            if (comptime !totals_of.isPlain(keep)) return null;
+            const lane: c.Lane = comptime switch (keep) {
+                .count, .min_int, .max_int => .int,
+                .int, .wide, .min_wide, .max_wide => .wide,
+                .double, .min_double, .max_double => .double,
+                .min_bool, .max_bool => .boolean,
+                .min_bytes, .max_bytes => .bytes,
+                else => unreachable,
+            };
+            var filled: Filled(lane) = try .init(a, count);
+            for (filled.out, 0..) |*to, i| {
+                const part, const group = groups.at(i);
+                // `finish` has seen that every answer can be handed out, or that none can fail.
+                const x = part.total(keep, which, group).value() catch unreachable;
+                if (x) |there| to.* = @field(there, @tagName(lane)) else try filled.absent(a, i);
+            }
+            return filled.column();
+        },
+    }
+}
 
 /// Without remap, limit the extra copy during growth to about an eighth of a wide group of similar totals.
 const record_count = if (std.posix.MREMAP == void) 8 else 2;
@@ -503,8 +697,9 @@ pub const Part = struct {
     positions: std.ArrayList(c.Position) = .empty,
     /// The last of them. Rows that come after it begin no group that is there.
     latest: c.Position = .{ .segment = 0, .row = 0 },
-    /// The groups in order of first appearance, after `finish`.
+    /// The groups by the piece of the input they begin in, and where each piece's begin here: see `Parts.deal`.
     sorted: []u32 = &.{},
+    first: []u32 = &.{},
     /// Extra heap bytes held by variable-length totals (e.g. `text_list`), so `size()` triggers handover early.
     extra_bytes: usize = 0,
     /// Materialized `string_agg` outputs indexed by `joined_idx * part.len() + group`, built once in `finish`.
@@ -531,6 +726,7 @@ pub const Part = struct {
         part.texts.deinit(a);
         part.positions.deinit(a);
         a.free(part.sorted);
+        a.free(part.first);
         part.* = .init(a, part.layout);
     }
 
@@ -1236,71 +1432,16 @@ pub const Part = struct {
         part.n = group + 1;
     }
 
-    /// Some groups that follow each other, as rows of the result: the keys, then the answers. Texts are lent as long as
-    /// the groups are there.
+    /// Some groups that follow each other, as rows of the result.
     pub fn tile(part: *const Part, a: Allocator, schema: c.Schema, from: usize, count: usize) !c.Tile {
-        const keys = part.layout.keys;
-        const columns = try a.alloc(c.Column, schema.len);
-        for (columns, schema, 0..) |*column, field_, i| {
-            if (i < keys.len) {
-                column.* = try part.keyColumn(a, i, from, count);
-                continue;
-            }
-            const answer = part.layout.answers[i - keys.len];
-            const whole = if (answer.as == .itself and answer.plus == 0) try part.totalColumn(a, answer.of, from, count) else null;
-            column.* = whole orelse
-                try rows.columnFrom(a, field_.lane(), count, Column{ .part = part, .n = i, .from = from }, false);
-        }
+        const columns = try columnsOf(part.layout, Together{ .part = part, .from = from }, a, schema, count);
         const starts = if (part.layout.positions) part.positions.items[from..][0..count] else &.{};
         return .{ .columns = columns, .len = count, .positions = starts };
     }
 
-    const Column = struct {
-        part: *const Part,
-        n: usize,
-        from: usize,
-
-        pub fn at(column: Column, i: usize) ?rows.Value {
-            return column.part.value(column.n, column.from + i);
-        }
-    };
-
-    /// A lane for each value, and which of them have one.
-    fn Filled(comptime lane: c.Lane) type {
-        return struct {
-            out: []rows.Of(lane),
-            valid: []u64 = &.{},
-
-            fn init(a: Allocator, count: usize) !@This() {
-                return .{ .out = try a.alloc(rows.Of(lane), count) };
-            }
-            fn absent(own: *@This(), a: Allocator, i: usize) !void {
-                if (own.valid.len == 0) {
-                    own.valid = try a.alloc(u64, (own.out.len + 63) / 64);
-                    @memset(own.valid, std.math.maxInt(u64));
-                }
-                own.valid[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
-                own.out[i] = if (lane == .bytes) "" else std.mem.zeroes(rows.Of(lane));
-            }
-            fn column(own: @This()) c.Column {
-                return .{ .valid = own.valid, .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), own.out) };
-            }
-        };
-    }
-
+    /// One of the keys of some groups that follow each other.
     pub fn keyColumn(part: *const Part, a: Allocator, key: usize, from: usize, count: usize) !c.Column {
-        const own = part.layout.keys[key];
-        const cells = part.field(own.in);
-        switch (own.lane) {
-            inline else => |lane| {
-                var filled: Filled(lane) = try .init(a, count);
-                for (filled.out, from..) |*to, group| to.* = part.keyIn(lane, cells.in(group));
-                if (part.nulls.items.len > 0) for (0..count) |i| {
-                    if (part.isNull(key, from + i)) try filled.absent(a, i);
-                };
-                return filled.column();
-            },
-        }
+        return keyColumnOf(part.layout, Together{ .part = part, .from = from }, a, key, count);
     }
 
     inline fn keyIn(part: *const Part, comptime lane: c.Lane, cell: [*]const u64) rows.Of(lane) {
@@ -1312,30 +1453,6 @@ pub const Part = struct {
             .wide => @bitCast(@as(u128, cell[1]) << 64 | cell[0]),
             .bytes => text_word.text(cell[0]),
         };
-    }
-
-    /// Null for totals that say it only one by one.
-    fn totalColumn(part: *const Part, a: Allocator, which: usize, from: usize, count: usize) !?c.Column {
-        switch (part.layout.totals[which].keep) {
-            inline else => |keep| {
-                if (comptime !totals_of.isPlain(keep)) return null;
-                const lane: c.Lane = comptime switch (keep) {
-                    .count, .min_int, .max_int => .int,
-                    .int, .wide, .min_wide, .max_wide => .wide,
-                    .double, .min_double, .max_double => .double,
-                    .min_bool, .max_bool => .boolean,
-                    .min_bytes, .max_bytes => .bytes,
-                    else => unreachable,
-                };
-                var filled: Filled(lane) = try .init(a, count);
-                for (filled.out, 0..) |*to, i| {
-                    // `finish` has seen that every answer can be handed out, or that none can fail.
-                    const x = part.total(keep, which, from + i).value() catch unreachable;
-                    if (x) |there| to.* = @field(there, @tagName(lane)) else try filled.absent(a, i);
-                }
-                return filled.column();
-            },
-        }
     }
 
     /// What `group` has in a column of the result: the keys, then the answers. Text is lent as long as it is there.
@@ -1789,12 +1906,10 @@ pub const Part = struct {
         if (part.latest.before(at)) part.latest = at;
     }
 
-    /// No more rows or groups come. Fails if an answer can't be handed out (e.g. decimal SUM/AVG overflow). `in_order`:
-    /// whether they will be asked for by when they began.
-    pub fn finish(part: *Part, in_order: bool) !void {
+    /// No more rows or groups come. Fails if an answer can't be handed out (e.g. decimal SUM/AVG overflow).
+    pub fn finish(part: *Part) !void {
         part.dropSlots();
         if (part.layout.purpose != .sent) try part.workOut();
-        if (in_order) try part.sort();
     }
 
     /// The answers that take work, and whether all others can be handed out.
@@ -1900,35 +2015,6 @@ pub const Part = struct {
             for (0..part.len()) |group| _ = try part.answerValue(i, group);
         };
     }
-
-    fn sort(part: *Part) !void {
-        part.sorted = try part.a.alloc(u32, part.len());
-        for (part.sorted, 0..) |*group, i| group.* = @intCast(i);
-        std.mem.sortUnstable(u32, part.sorted, part.positions.items, earlier);
-    }
-
-    fn earlier(positions: []const c.Position, x: u32, y: u32) bool {
-        return positions[x].before(positions[y]);
-    }
-
-    /// Where the group that is number `n` after sorting began.
-    fn start(part: Part, n: usize) c.Position {
-        return part.positions.items[part.sorted[n]];
-    }
-
-    /// How many of its groups began before `at`.
-    fn startedBefore(part: *const Part, at: c.Position) usize {
-        return std.sort.partitionPoint(u32, part.sorted, StartsBefore{ .part = part, .at = at }, StartsBefore.is);
-    }
-
-    const StartsBefore = struct {
-        part: *const Part,
-        at: c.Position,
-
-        fn is(ctx: StartsBefore, group: u32) bool {
-            return ctx.part.positions.items[group].before(ctx.at);
-        }
-    };
 
     /// Make slots for so many groups and as many more, half of which stay empty. If memory is short they are for a
     /// quarter more, and few stay empty. After an error there are none until the next group tries again.

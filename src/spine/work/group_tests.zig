@@ -1225,7 +1225,7 @@ test "an answer is the same in a column of many groups as by itself, whatever it
             try part.total(.int, 0, group_).addAll(a, values);
             part.total(.count, 1, group_).n = values.len;
         }
-        try part.finish(false);
+        try part.finish();
         const tile = try part.tile(a, &result, 0, given.len);
         for (answers, tile.columns[1..], 1..) |answer, got, n| for (given, 0..) |values, i| {
             errdefer std.debug.print("{t} plus {d} of {any}\n", .{ answer.as, answer.plus, values });

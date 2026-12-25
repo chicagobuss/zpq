@@ -196,9 +196,8 @@ pub const Merged = struct {
 
     /// No more come. The answers are worked out now, and fail here if one can't be.
     pub fn finish(m: *Merged) !c.MergeableGroups {
-        try m.part[0].finish(true);
-        try m.parts.count(m.a);
-        try m.parts.number(m.a, 0, 1);
+        try m.part[0].finish();
+        try m.parts.numberAll(m.a);
         return m.parts.mergeable();
     }
 };

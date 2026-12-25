@@ -258,9 +258,8 @@ const First = struct {
         // The read may have ended before the source did.
         if (s.by == null and !s.enough()) return .{ .not_proven = .proof };
         s.letGo();
-        try s.found.list[0].finish(true);
-        try s.found.count(s.a);
-        try s.found.number(s.a, 0, 1);
+        try s.found.list[0].finish();
+        try s.found.numberAll(s.a);
         return .{ .sealed = .{ .groups = s.found.table() } };
     }
 

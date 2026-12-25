@@ -43,7 +43,7 @@ canonical error-probe context.
 Producer windows use the shared minimum per-worker L2 budget, counting views, integer/code/level lanes and
 record work. The global forced decode-window option takes precedence. Partition sizing starts with the count
 needed for worst-case group/slot scratch to fit L2, then bounds active producer buffers by
-`hw.l3BytesPerActiveWorker(workers)`. Each partition needs one 16-record block and three u32 metadata entries
+`hw.l3BytesPerActiveWorkerOrDefault(workers)`. Each partition needs one 16-record block and three u32 metadata entries
 per producer; the L3 share also leaves room for the decode window and cache headroom. A smaller count may put
 fold scratch in L3 instead of L2, but must still fit that L3 share. Unknown L3, ordinary unbounded decode windows
 or incompatible phase budgets retain the L2-based count. Skew can exceed these cost estimates without changing

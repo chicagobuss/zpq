@@ -4,15 +4,10 @@
 
 Use a same-host candidate/base mini-matrix for specifically requested integration checks.
 The default budget is 90 seconds; **both builds share a hard maximum of 120 seconds per host**.
-The coordinator reports within **15 minutes of the request**, measured or incomplete, including
-builds, setup, placement and collection. The per-host budget does not reset that turnaround clock.
 Pin both builds to the same configured CPUs and threads and interleave their samples. Drain owned
 builds at a natural boundary; record work on other cores as context. Do not wait indefinitely for
-a quiet machine. This implementation still defers on its configured strict busy-before gate;
-a deferred report needs a coordinator decision, not automatic polling or a longer campaign.
-A flagged cell gets only a requested short targeted check. No formal or quiet-window run starts
-before the release owner declares the release ready and obtains release approval. The full matrix
-runs once, after content and architecture checks settle; obtain approval before an estimate over an hour.
+a quiet machine. This implementation still defers on its configured strict busy-before gate.
+A flagged cell gets only a requested short targeted check.
 
 ~~~sh
 python -m bench quick --config /configured/fleet.json --host HOST \
@@ -157,8 +152,8 @@ temporary directories explicitly.
 
 ## Full scorecard
 
-The scorecard: zpq against DuckDB 2.0.1 and Polars 2.2.0 on ClickBench, the study matrix, PDS-H, read shapes, writes, votes
-and a join's top 20 (`suites.py`, 465 cases; the join's inputs come from `joins_data.py`), with the previous zpq build as a same-host control. Every answer is judged by
+The scorecard: zpq against DuckDB 2.0.1 and Polars 2.2.0 on ClickBench, the study matrix, PDS-H, read shapes, writes, votes,
+neighbours, expressions and a join's top 20 (`suites.py`, 503 cases across 9 suites; the join's inputs come from `joins_data.py`), with the previous zpq build as a same-host control. Every answer is judged by
 `zpq-check compare`, the comparer the correctness gates use, against DuckDB 2.0.1; only judged answers are timed.
 
 Create the pinned Polars environment (versions live in `bench/arch_polars.json` and `bench/arch_duckdb.json`):
@@ -304,7 +299,7 @@ lists legacy composite JSON files; their rival medians retain their source run, 
 stored. They do not replace an existing measured outcome or certify a missing measurement.
 
 The export directory contains `request.json`, `report.json`, complete `cells.jsonl`, audit `attempts.jsonl`,
-`tracker.json` (a document bundle) and `export.json` (file digests). The bundle has one request and report document,
+`bundle.json` (a document bundle) and `export.json` (file digests). The bundle has one request and report document,
 plus bounded per-lane JSONL documents. Publish it using the document store's existing client: compare existing content,
 create missing documents, and update changed ones with its normal version/lease checks. Retrying an identical export
 is a no-op; conflicting output refuses before any file is replaced. No export timestamp enters deterministic content.
@@ -317,5 +312,5 @@ in the report; export does not recertify a run under a newer method.
 The input planner accepts a `zpq-corpus-catalog/v1` with `objects` (`sha256`, `bytes`, `source_paths`) and
 `case_dependencies` (`case`, `objects`), plus a host inventory with `host` and `inputs` entries containing `files`
 (`path`, `bytes`). Shared objects are counted once. A matching local size means verification is required, not a trusted
-copy. Missing/wrong-size bytes are reported separately. This command neither hashes large datasets nor fetches or
+copy. Missing/incorrect-size bytes are reported separately. This command neither hashes large datasets nor fetches or
 releases them; preparation and verification must finish before timing/cache conditioning.

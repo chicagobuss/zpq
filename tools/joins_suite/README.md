@@ -32,13 +32,13 @@ joins-suite analyst (104) zpq 0.5.2 (c16bb54764b3): local 28 correct, 73 refused
 
 | class | meaning |
 |---|---|
-| **correct** | Equals DuckDB's answer. Rows are compared in order when the outer query has ORDER BY, and as multisets otherwise. Floats must agree to 1e-9 relative. zpq's DECIMAL `avg` is accepted at its own fixed scale (6 places, or the input's for DECIMAL(38,s)) when it is DuckDB's DOUBLE rounded there. |
+| **correct** | Equals DuckDB's answer. Rows are compared in order when the outer query has ORDER BY, and as multisets otherwise. Floats must agree to 1e-9 relative. zpq's DECIMAL `avg` is accepted at its own fixed scale (`s + min(38, p + 4) - p`) when it is DuckDB's DOUBLE rounded there. |
 | **refused, named** | zpq exits 1 or 2 with a message that names the missing feature. |
 | **refused, unnamed** | zpq exits 1 or 2, but the message names no feature: a bare error name such as `FileNotFound` or `UnsupportedFromClause`, "unknown column referenced in expression", "\`\` is an expression", or "column is ambiguous". The patterns are `common.UNNAMED`. |
 | **wrong** | zpq answers, and the answer differs from DuckDB's. This includes the same rows in another order under ORDER BY. |
 | **crash** | A signal, an exit code other than 0, 1 or 2, a panic or `error.X` in stderr, or a timeout. |
 
-The exit status is 1 when any case is wrong or crashes. With `--fail-unnamed`, an unnamed refusal also gives exit 1.
+The exit status is 1 when any case is incorrect (`wrong`) or crashes. With `--fail-unnamed`, an unnamed refusal also gives exit 1.
 
 **Data:**
 - Local runs download whatever tables are missing, and only the tables the chosen cases read. That's about 5 GB for all of them. Use `--data DIR` or `ZPQ_JOINS_DATA` to put the copy elsewhere, and `--fetch-only` to download without running anything.
@@ -57,7 +57,7 @@ The exit status is 1 when any case is wrong or crashes. With `--fail-unnamed`, a
 
 ## `differential.py`: randomized zpq vs DuckDB
 
-Each seed builds its own small tables with DuckDB, deterministically: one thread and `setseed`, with row-group sizes and key offsets chosen at random. It then generates `--queries` join queries over them and runs each one through DuckDB and through any `--zpq` binary. Outcomes use the suite's classes. A refusal is never a failure; a wrong answer or a crash is.
+Each seed builds its own small tables with DuckDB, deterministically: one thread and `setseed`, with row-group sizes and key offsets chosen at random. It then generates `--queries` join queries over them and runs each one through DuckDB and through any `--zpq` binary. Outcomes use the suite's classes. A refusal is never a failure; an incorrect answer or a crash is.
 
 ```sh
 python3 tools/joins_suite/differential.py --zpq zig-out/bin/zpq --seeds 1-12 --queries 40 [--shapes nullpay,strkey] [--json out.json] [-v]

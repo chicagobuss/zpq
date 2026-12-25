@@ -7,9 +7,13 @@ set is listed here. Nothing on this page changes an answer or a byte of a writte
 | --- | --- | --- |
 | `ZPQ_S3_IN_FLIGHT` | 64 outside Lambda, 8 on arm64 Lambda and 16 on x86_64 Lambda | Concurrent S3 or Azure read requests, 1 to 64. Without an override the planner may use fewer under a small budget |
 | `ZPQ_S3_WINDOW_KIB` | from the memory limit | Remote read-ahead window in KiB, at least 1. See below |
-| `ZPQ_S3_FOOTER_PROBE` | set by zpq | How many bytes of a file's end are asked for first, 8 to 16777216. A footer that is longer takes a second request |
+| `ZPQ_S3_FOOTER_PROBE` | `clamp(len / 1024, 64 KiB, 1 MiB)` (or 1 MiB if size unknown) | How many bytes of a file's end are asked for first, 8 to 16777216. A footer that is longer takes a second request |
+| `ZPQ_S3_PRECONNECT` | 4 | Warm S3 connections opened during init, up to 8 |
+| `ZPQ_AZURE_*` | see `lambda-and-s3.md` | Azure Blob timeout overrides |
+| `ZPQ_GZIP_STD` | off | Force the standard-library gzip decoder instead of libdeflate |
+| `ZPQ_ZSTD_SCALAR` | off | Force scalar zstd decoding |
+| `TMPDIR` | `/tmp` (or `/var/tmp` if tmpfs) | Directory for temporary Parquet staging files written for pipes |
 | `ZPQ_SHARE_BLOCKS` | on | `0`: a copied Parquet file doesn't share blocks with its source on file systems that can do that |
-| `ZPQ_HUGEPAGE` | decided by zpq | `on` or `off`: whether large tables ask Linux for huge pages |
 
 For an ordinary remote read, let M be the smaller of the plan's peak allowance and available memory.
 The default window is `max(1 MiB, M/4, min(M/2, 64 MiB))`. At 40 MiB that gives 20 MiB. At 512 MiB
@@ -20,5 +24,6 @@ the variable and the range. Timeouts of S3 and Azure: see the Lambda and S3 guid
 [Hardware-dependent execution](hardware-execution.md). The depth of expressions in the service and the Lambda:
 `ZPQ_MAX_EXPRESSION_DEPTH`, see [SQL support](capabilities.md).
 
-Earlier versions had variables that forced or turned off single paths, such as `ZPQ_DIRECT_HASH_FOLD`, `ZPQ_GROUP_PIPE`,
-`ZPQ_PARTAGG`, `ZPQ_ROWS_RUN` or `ZPQ_IO_PROFILE`. Those paths are gone from `src/spine/`, and the variables have no effect on it.
+Earlier versions had variables that forced or turned off single paths, such as `ZPQ_HUGEPAGE`, `ZPQ_DIRECT_HASH_FOLD`,
+`ZPQ_GROUP_PIPE`, `ZPQ_PARTAGG`, `ZPQ_ROWS_RUN` or `ZPQ_IO_PROFILE`. Those paths are gone from `src/spine/`, and the
+variables have no effect on it (`ZPQ_HUGEPAGE` applies only to the 0.6 engine path).

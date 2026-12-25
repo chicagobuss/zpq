@@ -1,6 +1,6 @@
 # zpq-check
 
-`zig build check -Doptimize=ReleaseSafe` installs `zig-out/bin/zpq-check`, the correctness runner. Every case runs
+`zig build check-runner -Doptimize=ReleaseSafe` installs `zig-out/bin/zpq-check`, the correctness runner. Every case runs
 the program `zpq`, so it tests what its users get; the DuckDB 2.0 CLI is the oracle; PyArrow is the strict reader of every file zpq writes
 (`readback.py`, which prints what it read and holds no comparison policy). `compare.zig` is the one comparison
 policy: NULLs, exact integers and DECIMALs, declared DOUBLE sums, NaN and infinity tokens, booleans, temporals, and
@@ -344,12 +344,15 @@ The gates are build.zig steps; CI and the justfile call them.
 | When | Command on the configured build host | Required coverage |
 |---|---|---|
 | Landing | `tools/release/land.sh integ/0.7.0` | Commit tier, TPC check, mini matrix on all available hosts with at least one ARM and two x86 |
-| Nightly | `tools/release/nightly.sh` from the user timer | Full tier on x86 and ARM, all non-ClickBench fleet cases, the three long fuzzers in parallel for three hours each |
-| Release | `tools/release/land.sh --release REF && tools/release/nightly.sh --release REF` | Run from the release commit. Require every eligible host, both full tiers and all three long fuzzers even on a previously checked SHA. The performance matrix stays separate. |
+| Nightly | `tools/release/nightly.sh` from the user timer | Full tier on x86 and ARM, all non-ClickBench fleet cases, the four long fuzzers in parallel for three hours each |
+| Release | `tools/release/land.sh --release REF && tools/release/nightly.sh --release REF` | Run from the release commit. Require every eligible host, both full tiers and all four long fuzzers even on a previously checked SHA. The performance matrix stays separate. |
 
-**Landing.** Start from a clean checkout. The command replaces the Forgejo scratch branch `land/0.7.0` with HEAD, starts the repository runner on demand, waits for a new Answers run at that branch and full SHA, then stops its runner. A skipped or absent run fails. Only after that job and the independent fleet check pass does it fast-forward `integ/0.7.0`. A change to either remote tip during checks stops the landing. Run `tools/release/land.sh --retry integ/0.7.0` to dispatch again at the retained scratch SHA and finish the landing. The fleet runs outside the job, so CI needs no fleet SSH access. Busy or offline hosts are named.
-
-Set `MIXED_FILES: 'on'` in `.github/workflows/answers.yml` with the column type fix and mixed-files stage. That adds a fresh-seed short draw between the commit tier's fixed seed 70 and the TPC check.
+**Landing.** Start from a clean checkout. The command pushes HEAD to a scratch branch, starts the repository runner on
+demand, waits for a new Answers run at that branch and full SHA, then stops its runner. A skipped or absent run fails.
+Only after that job and the independent fleet check pass does it fast-forward `integ/0.7.0`. A change to either remote tip
+during checks stops the landing. Run `tools/release/land.sh --retry integ/0.7.0` to dispatch again at the retained
+scratch SHA and finish the landing. The fleet runs outside the job, so CI needs no fleet SSH access. Busy or offline
+hosts are named.
 
 **Typed values.** `tools/check/typed_values.py` writes random Parquet files with a column of each type zpq reads except INT96, FLOAT16 and nested types: every integer width, DECIMALs of any precision and scale, and each TIME and TIMESTAMP unit. The layouts and writer choices vary too. It draws filters, groupings, sorts, arithmetic, casts, CASE, scalar functions and windows over them and compares the typed results with DuckDB's. The landing job runs `--short` (600 queries, about a minute) with the date as its seed. The nightly runs `--long` (2,000 queries, each also at eight threads with two execution routes forced). Joins and queries over several files are not drawn.
 
@@ -361,7 +364,7 @@ A refusal passes only if DuckDB refuses the query too or `ALLOWED` in the script
 
 A draw counts only if it left a report with the commit its zpq binary names, its own seed and at least one judged query. Without one, or if a suite finishes no draw, the job fails and names the suite and the reason. `zig-out/nightly/suites.txt` holds one line per suite with its draws, queries judged and commit. To try the job's command in a minute or two, set `NIGHTLY_SECONDS=1 NIGHTLY_QUERIES=100`: each suite then makes one small draw. Outside CI the expected commit is the checkout's HEAD.
 
-In Forgejo, open the x86 evidence artifact for the seeds and replay commands, plus one saved example per cause with its Parquet inputs and SQL in the draw's directory. The nightly log in Tracker links to the run and records skips.
+In CI, open the x86 evidence artifact for the seeds and replay commands, plus one saved example per cause with its Parquet inputs and SQL in the draw's directory. The nightly log records skips.
 
 The landing mini matrix runs the same 18 complete case files plus the direct fold’s widening cases and all-route DOUBLE check on every available host. The list in `fleet.sh` covers aggregates, numeric boundaries, joins, grouped and window queries, schema differences across files, and Parquet writes. A plain `tools/check/fleet.sh` or a release runs every non-ClickBench case file. Release coverage fails on any skipped host in the eligible inventory.
 
@@ -369,7 +372,7 @@ The fleet compares x86 hosts byte for byte. Between ARM and x86, FLOAT and DOUBL
 
 The host uses the release preflight config plus `~/.config/zpq/answers.conf` (override with `ZPQ_ANSWERS_CONFIG`). Set the shell variables `runner_dir`, `runner_cache`, `runner_volume` (the dedicated host cache mounted in the job), `build_slot`, `cpus` and `fleet_inventory` there. The `build_slot` executable takes a command and holds one of the configured host build locks for its lifetime. The inventory lists only eligible hosts. Register the runner once at repository scope with the Docker label `zpq-answers`. Keep capacity at one and restrict job containers to the build CPUs and 14 GiB without swap. Drop `DAC_OVERRIDE` and `DAC_READ_SEARCH` so read-only directory checks work as root. Supply Zig 0.17.1 and DuckDB 2.0.1 in the image under `/opt/zig` and `/opt/duckdb`, and mount a dedicated cache writable by the container user at `/root/.cache`. The runner directory has the same layout as a systemd preflight runner. Install uv on the host. The command keeps a private Python environment with the pinned requirements in the runner cache.
 
-For nightly setup, configure `night_dir` (a controller directory with a dedicated `src` checkout and Forgejo remote), `night_inventory`, `night_timing_locks` (a shell array), `night_arm`, `night_arm_dir`, `night_arm_build`, `night_arm_timing`, `tracker_url` and `tracker_actor` in the same file. Register repository labels `zpq-night-x86` and `zpq-night-arm` in the respective `runner` subdirectories. Give each a private `ci-cache`, the same pinned tools and container limits, and a read-only `/opt/clickbench` with working relative links. Mount the controller's `fleet-evidence` at `/opt/fleet` read-only on x86. Use `tools/release/nightly.sh --smoke REF` to verify both toolchains, fixture setup and artifact uploads without starting the full tiers.
+For nightly setup, configure `night_dir` (a controller directory with a dedicated `src` checkout and Git remote), `night_inventory`, `night_timing_locks` (a shell array), `night_arm`, `night_arm_dir`, `night_arm_build`, `night_arm_timing`, `tracker_url` and `tracker_actor` in the same file. Register repository labels `zpq-night-x86` and `zpq-night-arm` in the respective `runner` subdirectories. Give each a private `ci-cache`, the same pinned tools and container limits, and a read-only `/opt/clickbench` with working relative links. Mount the controller's `fleet-evidence` at `/opt/fleet` read-only on x86. Use `tools/release/nightly.sh --smoke REF` to verify both toolchains, fixture setup and artifact uploads without starting the full tiers.
 
 TPC data, results and binaries default to paths under `zig-out`. Set `ZPQ_TPC_DATA`, `ZPQ_TPC_OUT` and `ZPQ_TPC_PYTHON` to override inputs, output and the current interpreter. CLI arguments take precedence. To generate the scale 0.1 inputs and repeat the check with the tier's own binaries, run the following from the repository root. Omit `--generate` to use prepared inputs. Set `--duckdb` to override the pinned CLI path.
 
@@ -428,19 +431,19 @@ timing window (its `zpq-HOST-*` units, a bench or timing unit, a held inventory 
 `zig-out/receipts/fleet.json` keeps the placement, phase times and hashes.
 
 The release tier is the GitHub native matrix: each runner builds the CLI as it ships and runs `cases/release.json`
-through it, and on Linux the shipped Lambda through the fake runtime (`zig build integration-bin`).
+through it, and on Linux the shipped Lambda through the fake runtime (`zig build integration-bin -Dintegration-runtime=DIR`).
 
 ## Stage-rewrite fuzzer (`fuzz_r.py`)
 
 `fuzz_r.py` generates queries for the stage rewrites (windows over derived tables and `QUALIFY`, tagged `UNION ALL`
-prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each through one zpq binary with
-`ZPQ_STAGE_REWRITE=1` against `=0`, in six cells: ndjson, Arrow and Parquet at `-j 1` and `-j 16`. Arrow and Parquet
+prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each through one zpq binary (compare with
+`ZPQ_ENGINE=today` on a `-Dengine-switch=true` build to isolate the 0.6 engine), in six cells: ndjson, Arrow and Parquet at `-j 1` and `-j 16`. Arrow and Parquet
 answers are compared as a logical table plus schema, never as bytes; NDJSON compares typed values (`1` and `1.0`
 differ). The same binary on both sides isolates what the rewrites change and cannot see a bug both paths share. The
 full tier's `r-fuzz` stage runs it at a fixed seed, 20,000 queries (about 2 minutes); the release gate runs 500,000.
 
 ```
-python3 tools/check/fuzz_r.py --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r7|special|crash]
+python3 tools/check/fuzz_r.py --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r5|r6|r7|special|crash]
 ```
 
 It needs PyArrow and DuckDB (the Python modules). It builds its 14 fixtures with `fuzz_r_fixtures.py` (deterministic)

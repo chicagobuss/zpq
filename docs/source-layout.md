@@ -4,7 +4,7 @@ Where each part of the engine lives.
 
 ```
 src/
-  zpq.zig                Public surface — exports core.*, engine, frontend, fanout, io.*
+  zpq.zig                Public surface — exports core.*, spine, engine, frontend, fanout, io.*
   cli/                   zpq binary entry, argument parsing, help text, footer inspect
   lambda/                zpq-lambda binary entry (AWS Lambda bootstrap) and cold-start linker layout
   libzpq/                C ABI shared/static library and Arrow C Stream exporter
@@ -16,6 +16,7 @@ src/
   fanout.zig             Distributed Lambda fanout coordinator and partial-state merge
   frontend.zig           Shared CLI / in-process SQL path expansion and diagnostics
   wasm.zig               Browser WASI reactor entry point
+  wasm_spine.zig, wasm_heap.zig, wasm_lock.zig   Spine WASI reactor test harness, allocator, and lock
   profile.zig            Query profiling: per-thread spans, counters, trace export
   profile_summary.zig    Profile summary: phases, wall shares, top chunks
   output_publication.zig Atomic temp-file publication and fsync
@@ -24,10 +25,10 @@ src/
 
 tools/check/             Tiered verification runner (`run_tier.sh`) and SQL case suites
 tools/serverless/        Lambda lifecycle scripts (aws.sh) and structured-plan protocol spec
-tools/zpq-gen/           Parquet fixture generator
+tools/zpq-gen            Parquet fixture generator script
 docs/                    User guides, contracts, capability findings, measurements, design notes
 vendor/
-  boring_tls/            Vendored prebuilt-only BoringSSL bindings
+  boring_tls/            BoringSSL bindings (prebuilt archives for release CLI/Lambda; source builds for libzpq/test-core)
   liteparser/, lemon/    In-tree SQL parser and generator
   zstd/, snappy/, lz4/, libdeflate/, mimalloc/   Vendored C compression and allocator libraries
 ```

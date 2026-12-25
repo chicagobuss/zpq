@@ -3,8 +3,8 @@
 Quickstart for per-thread Perfetto traces and stderr summaries. The full guide is [profiling.md](profiling.md).
 
 `--profile` writes a per-thread trace of a query that opens in [Perfetto](https://ui.perfetto.dev), and `--profile-summary`
-prints the phase digest to stderr. Both can run alongside `--summary=json` and reuse the same monotonic clocks with zero
-per-tile cost when profiling is off.
+prints the phase digest to stderr. With `--summary=json`, use `--profile-summary=json` (plain text `--profile-summary` is
+refused alongside `--summary=json`); both reuse the same monotonic clocks with zero per-tile cost when profiling is off.
 
 ```bash
 zpq query data/lineitem.parquet --aggregate 'sum(l_extendedprice * l_discount) AS revenue' \
@@ -17,7 +17,8 @@ On the 0.7.0 spine engine (`meta.engine == "spine"`), traces and summaries recor
 `merge`, `finalize`, `phase_wait`, `encode`, `copy_rg`, `sink_write`, `footer_write`, process CPU/RSS, `cpu.ledger_peak`
 (maximum across all attempts, including failed retries), `cpu.ledger_limit` (when bounded), answering-attempt logical
 row-group pruning totals (`prune.row_groups`, `prune.skipped`, `prune.full_match`, `prune.dict_pruned`), and for S3 and
-Azure Blob requests `http_get` and `plan_ranges`.
+Azure Blob requests `http_get` and `plan_ranges`, and for remote writes `upload_create`, `upload_wait`,
+`upload_complete` and `http_put`.
 
 Fields the spine engine does not measure separately are omitted from both text and JSON (never reported as `0`): per-page
 `decompress`, per-`column_chunk` / `top_chunks`, local-reader `io` breakdowns, `zstd_plan`,

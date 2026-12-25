@@ -11,8 +11,8 @@ zpq query data.parquet --aggregate 'sum(x) AS s' --profile-summary         # sum
 zpq query data.parquet --aggregate 'sum(x) AS s' --profile-summary=json    # the same, as one JSON line
 ```
 
-Both flags work with every query shape (aggregate, GROUP BY, `--output` writes, `--format` printing, `--query`) and
-with local and S3 inputs. The query's normal output is unchanged: stdout still carries the answer, and the profile
+Both flags work with every SELECT and flag query shape (aggregate, GROUP BY, `--output` writes, `--format` printing, `--query`) and
+with local, S3 and Azure Blob inputs (`UPDATE` refuses `--profile` and `--profile-summary`). The query's normal output is unchanged: stdout still carries the answer, and the profile
 summary goes to stderr (with `--summary=json`, use `--profile-summary=json`, which writes a `profile` JSON line before
 the `summary` line).
 
@@ -26,7 +26,8 @@ counts that the new engine measures directly, reusing the same monotonic clock s
   process CPU/RSS, `cpu.ledger_peak` (maximum across every attempt, including failed ones before a retry),
   `cpu.ledger_limit` (when bounded), and answering-attempt logical row-group pruning totals (`prune.row_groups`,
   `prune.skipped`, `prune.full_match`, `prune.dict_pruned`), and for files in S3 and Azure Blob every
-  request but listings (`http_get`), how the ranges wanted from row groups that are fetched whole were planned as
+  request but listings (`http_get`), remote writes (`upload_create`, `upload_wait`, `upload_complete`, `http_put`), how
+  the ranges wanted from row groups that are fetched whole were planned as
   requests (`plan_ranges`), and the requests in flight. A HEAD counts as a GET. A query that ends early, as with a
   LIMIT, sends fewer than were planned, and row groups that are read page by page aren't part of that plan.
 - **Omitted (absent from text and JSON, never reported as `0`):** per-page `decompress`, per-`column_chunk` /
@@ -40,8 +41,9 @@ counts that the new engine measures directly, reusing the same monotonic clock s
 
 `--profile PATH` writes a [Chrome Trace Event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU)
 JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it with Perfetto's trace processor
-(`pip install perfetto`). Every thread that did work has its own track (`main`, `scan N`, `fetch N`, `encode N`,
-`writer`, `upload N`, `sampler`), and the spans on a track nest.
+(`pip install perfetto`). Every thread that did work has its own track (`main 0`, `writer 0`, `sampler 0`, `parse N`
+on the 0.7.0 spine engine; `main`, `scan N`, `fetch N`, `encode N`, `writer`, `upload N`, `sampler` on the 0.6 engine
+path), and the spans on a track nest.
 
 | Span | Phase | What it covers | Arguments |
 |------|-------|----------------|-----------|
@@ -52,7 +54,8 @@ JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it wit
 | `footer_fetch` | footer | One S3 object's footer fetch (one suffix, plus a remainder when the footer does not fit), on a fetch thread. | `file`, `cache` (0 cold, 1 cached and unchanged, 2 cached but stale) |
 | `footer_parse` | footer | Thrift-decoding one footer. | `file`, `bytes` |
 | `parse_query` | plan | Parsing the filter, aggregates and keys against the schema. Same timestamps as `wall_ms.parse`. | |
-| `plan` | plan | Building the scan's work list and sizing its workers. | `work_items`, `workers`, `row_groups` |
+| `plan` | plan | Building the scan's work list and sizing its workers. | 0.6: `work_items`, `workers`, `row_groups`; 0.7.0 spine omits extra args |
+| `phase_wait` | wait | Waiting for a preceding pipeline phase to complete (0.7.0 spine). | |
 | `plan_ranges` | plan | The S3 range plan: row-group pruning, coalescing, compact-buffer layout. | `ranges` (chunk ranges wanted), `merged` (after coalescing), `fetch_jobs` (requests, after splitting big ranges), `bytes`, `row_groups`, `row_groups_pruned` |
 | `fetch` | wait | The coordinator waiting for the range fetches. | `jobs`, `bytes` |
 | `http_get`, `http_put` | io | One request to S3 or Azure Blob, every retry included. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
@@ -61,17 +64,17 @@ JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it wit
 | `worker_release` | other | A worker freeing its decode arena and scratch after its last row group. | `worker` |
 | `row_group` | other | One row group (or, when aggregates are split across workers, one share of one). | `file`, `rg`, `decision` (`skip`, `full_match` or `filter`), `rows`, `reason` (the filter column whose statistics skipped it), `columns` (chunks decoded) |
 | `prune_pages` | prune | Loading page indexes and pruning pages with the filter. | `pages`, `pages_skipped` (of the decoded chunks) |
-| `decode` | decode | Decoding a row group's columns. Same timestamps as `worker_ms.decode`. | `file`, `rg`, `columns` |
+| `decode` | decode | Decoding a row group's columns. Same timestamps as `worker_ms.decode`. | 0.6: `file`, `rg`, `columns`; 0.7.0 spine omits per-file/column args |
 | `column_chunk` | decode | One column chunk, page pruning, decompression and decoding included. | `file`, `rg`, `col`, `column`, `types` (codec/encoding/physical type), `bytes_in` (compressed), `bytes_out` (uncompressed) |
 | `decompress` | decompress | One page's decompression, inside its `column_chunk`. | `types` (codec/page type/page encoding), `bytes_in`, `bytes_out` |
-| `filter` | filter | Evaluating the filter over a decoded row group. With `stats_fold`, the timestamps of `worker_ms.filter`. | `rows`, `selected` |
+| `filter` | filter | Evaluating the filter over a decoded row group. With `stats_fold`, the timestamps of `worker_ms.filter`. | 0.6: `rows`, `selected`; 0.7.0 spine omits extra args |
 | `stats_fold` | aggregate | Answering aggregates from statistics. | `answered` |
-| `aggregate` | aggregate | Folding selected rows into the accumulators or group table. The timestamps of `worker_ms.fold`. | `rows`, `calls` |
+| `aggregate` | aggregate | Folding selected rows into the accumulators or group table. The timestamps of `worker_ms.fold`. | 0.6: `rows`, `calls`; 0.7.0 spine omits extra args |
 | `merge`, `finalize` | merge | Merging per-worker results; building the answer. | |
 | `reencode` | wait | The write path's dispatcher waiting on its window of row groups. | `row_groups`, `workers`, `window` |
 | `encode_rg` | other | One output row group on an encode thread. | `file`, `rg`, `passthrough` (byte copy) |
 | `project` | project | Applying the selection and copying values into the output buffers. | `rows`, `columns` |
-| `encode`, `encode_chunk` | encode | Synchronous encoding (and compressing), and each column chunk. | `col`, `codec`, `bytes_in`, `bytes_out`, `values` |
+| `encode`, `encode_chunk` | encode | Synchronous encoding (and compressing), and each column chunk. | 0.6: `col`, `codec`, `bytes_in`, `bytes_out`, `values`; 0.7.0 spine records `encode` without chunk args |
 | `encode_work` | encode | An executor worker's active turn encoding a row group. | |
 | `encode_job` | wait | An instant at job completion carrying its elapsed time, including waits; this and synchronous `encode` reconcile with `worker_ms.encode`. | `elapsed_ns`, `columns`, `rows` |
 | `copy_rg` | write | A byte-copied row group. | `bytes` |
@@ -158,15 +161,18 @@ io     local mmap: 1 file(s), 166.7 MB mapped
 io     12 GET + 0 PUT, 45.1 MB; avg acquire 1.2 ms, ttfb 23.1 ms, body 40.2 ms
        9 reused / 3 new connections, 0 retries, 0 errors, peak 8 in flight
        coalescing: 48 chunk ranges -> 12 merged (4.0x) -> 12 requests
-prune  row groups: 49 total, 39 skipped, 0 full match, 10 filtered
-       pages: 0 of 0 skipped by page index; 0 aggregates from stats
-       skipped by statistics of: l_shipdate (39)
-scan   16 workers: user 75.1 ms, sys 29.9 ms, 13000 minor faults
-engine read 0.03 parse 0.12 decode 70.46 (wall 13.53) eval 0.01 ms
-       agg 5.88 encode 0.00 ms (the sources of the summary `wall_ms` and `worker_ms` fields)
+prune  row groups: 2 total, 0 skipped, 0 full match
+scan   2 workers: user 0.0 ms, sys 0.5 ms, 34 minor faults
+engine parse 0.56 decode 0.50 (wall 0.55) eval 0.00 ms
+       agg 0.04 encode 0.00 ms
 ```
 
-The first data wave of a query keeps at most 8 data-range requests in flight until the first data-range response header arrives, then at most 16. `ZPQ_S3_FIRST_WAVE` sets that first cap (default 8). 16 starts at the full cap, which is no slow start. The default avoids opening 16 fresh connections and TLS handshakes at once on a cold sandbox. Footer, metadata and Bloom requests are not part of that wave and do not open the gate. `peak` above is whatever was in flight, including after the gate has opened.
+On the 0.6 engine path, `engine` also prints `read` and a trailing parenthetical, and `prune` prints page-pruning
+and `skipped by statistics of` lines. Also on the 0.6 engine path only, the first data wave of a query keeps at most 8
+data-range requests in flight until the first data-range response header arrives, then at most 16 (`ZPQ_S3_FIRST_WAVE`
+sets that first cap, default 8; 16 starts at the full cap). On the 0.7.0 spine engine, `ZPQ_S3_FIRST_WAVE` has no
+effect; concurrent reads cap at `ZPQ_S3_IN_FLIGHT` (default 64 outside Lambda, 8 on arm64 Lambda, 16 on x86_64 Lambda).
+`peak` above is whatever was in flight.
 
 A zstd write adds the priority its pages were compressed with and, under `speed`, the form each took and how many
 failed their page checks (see `--compress-priority` in [capabilities.md](capabilities.md)):
@@ -179,12 +185,14 @@ zstd   priority speed (lambda 100): 0 pages raw, 35 literals only, 64 level 1, 1
 The `prune` lines cover scans: the write path records no row-group decisions, so a write's summary leaves them out (its
 JSON `prune` counts are zero).
 
-`engine` repeats the sums behind `--summary=json`'s `wall_ms` and `worker_ms` fields, in nanoseconds rather than whole milliseconds. They
-are taken from the very timestamps the engine uses, so they match exactly; `decode` is time summed over workers and
-`wall` the scan's elapsed time.
+`engine` prints the sums behind `--summary=json`'s `wall_ms` and `worker_ms` fields in **milliseconds** in text output
+and **nanoseconds** in `--profile-summary=json`. They are taken from the very timestamps the engine uses, so they match;
+`decode` is time summed over workers and `wall` the scan's elapsed time.
 
-`--profile-summary=json` prints the same as one JSON object (`total_ns`, `idle_ns`, `cpu`, `meta`, `phases`,
-`top_chunks`, `io`, `prune`, `workers`, `zstd` (zstd writes only), `engine`, all times in nanoseconds), for scripts that compare runs.
+`--profile-summary=json` prints the same as one JSON object (`total_ns`, `idle_ns`, `threads`, `events`, `dropped`,
+`event_cap`, `cpu`, `meta`, `phases`, `prune`, `engine`, plus `io` when remote requests ran, `workers` when scan
+workers ran, `cpu.ledger_peak`/`cpu.ledger_limit` when bounded, `zstd` on zstd writes only, and `top_chunks` on the
+0.6 engine path only; all times in nanoseconds), for scripts that compare runs.
 
 ## On Lambda
 
@@ -197,12 +205,13 @@ the query. The trace replaces what is at that address, so an input or `output_ur
 
 ## What a profile contains
 
-Treat a trace like the query that made it. It records every input's full path (`s3://bucket/key` or the local path) on
-each span that touches the file, every column name, the command line as typed (CLI) or the request body (Lambda, up to 4
-KB, including any filter literals), the zpq version and the machine's CPU count and memory. It reads no credentials and
-no row values, but anything written into a path or the query is recorded as given. The Lambda's `profile` summary
-carries the request cut to 512 bytes and the names of the columns it lists. Share or upload traces only where the paths,
-names and query may be seen, and point `profile_url` at a bucket with the same access controls as the data.
+Treat a trace like the query that made it. On the 0.7.0 spine engine, spans do not attach file paths or column names;
+the trace records the command line as typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens
+redacted), the zpq version, and the machine's CPU count and memory (the 0.6 engine path also attaches every input path
+and column name to spans). It reads no credentials and no row values, but anything written into a path or the query is
+recorded as given. The Lambda's `profile` summary carries the request cut to 512 bytes. Share or upload traces only
+where the paths, names and query may be seen, and point `profile_url` at a bucket with the same access controls as the
+data.
 
 ## What it costs
 
@@ -219,11 +228,10 @@ its file. The Lambda builds it in memory before uploading it, after the query ha
 at 1/16 of the budget (between 1 and 256 MiB); the events left out are counted. Nothing in profiling fails the query:
 a summary or upload that cannot be made is reported in the response instead.
 
-Measured 2026-10-06 on a 16-core Ryzen AI Max+ 395 (`taskset -c 0-15`, the `compare_oct2026` harness and
-fixtures, page cache warm, a shared and busy machine, so best-of-runs is the statistic), ReleaseFast, against the same
-tree without profiling:
+Measured 2026-10-06 on a 16-core Ryzen AI Max+ 395 (`taskset -c 0-15`, page cache warm, a shared and busy machine, so
+best-of-runs is the statistic), ReleaseFast, against the same tree without profiling:
 
-| | engine `total_ms`, all 14 scenarios | process wall, direct exec (B1, B2, LS2, LS4, LZ1) |
+| | engine `total_ms`, all 14 scenarios | process wall, direct exec (5 small queries) |
 |---|---|---|
 | Compiled in, off | within 1 ms resolution of the baseline everywhere (best-of ratios 0.90–1.05) | 0.98–1.01× |
 | On (`--profile FILE --profile-summary`) | within 1 ms of off (ratios 0.90–1.05) | +0.5–2.4 ms (1.03–1.12×) |
@@ -258,55 +266,44 @@ where s.depth <= 1 order by t.name, s.ts
 
 ## Walkthrough
 
-TPC-H Q6 over 6M rows of `lineitem` (49 row groups, snappy), the harness's LS2:
+A small aggregate query on `packaging/fixtures/tiny.parquet`:
 
 ```bash
-zpq query lineitem_snappy.parquet \
-  --aggregate 'count(*) AS n, sum(l_extendedprice * l_discount) AS revenue' \
-  --filter "l_shipdate >= '1994-01-01' AND l_shipdate < '1995-01-01' AND l_discount >= 0.05 AND l_discount <= 0.07 AND l_quantity < 24" \
-  --profile q6.json --profile-summary
+zpq query packaging/fixtures/tiny.parquet \
+  --aggregate 'count(*) AS n, sum(value) AS s' \
+  --profile trace.json --profile-summary
 ```
 
 ```
-zpq profile: 21.40 ms wall, 18 threads, 885 events
-  cpu user 171.6 ms, sys 37.8 ms (9.8 cores); 26544 minor faults
-  rss peak 253 MB (this run), 3 MB at start
-  0.4.0 fast x86_64-linux-gnu, 16 cpus, parallelism 16
+zpq profile: 2.49 ms wall, 2 threads, 34 events
+  cpu user 0.0 ms, sys 2.0 ms (0.8 cores); 203 minor faults
+  rss peak 8 MB (this run), 3 MB at start
+  memory ledger peak 0 MB of 4819 MB (--max-memory)
+  0.6.3 fast x86_64-linux-musl, 20 cpus, parallelism 20
 
 phase          wall ms   busy ms  share ms  alone ms    spans
-  open            0.01      0.01      0.01      0.01        2
-  footer          0.27      0.27      0.27      0.27        1
-  plan            0.04      0.04      0.04      0.04        2
-  prune           0.15      0.15      0.03      0.01       49
-  decompress     12.07     46.28      2.98      0.03      343
-  decode         13.56     72.73      5.11      0.65      245
-  filter         13.70     90.36      5.96      0.00       49
-  aggregate       7.02     10.68      0.72      0.00       98
-  merge           0.01      0.01      0.01      0.01        2
-  other           8.66     35.58      6.14      4.01       82
-  (idle)          0.14                0.14
+  plan            0.63      0.63      0.63      0.63        2
+  decode          0.50      0.50      0.50      0.50       11
+  filter          0.00      0.00      0.00      0.00        2
+  aggregate       0.03      0.03      0.03      0.03        4
+  write           0.00      0.00      0.00      0.00        1
+  merge           0.01      0.01      0.01      0.01        6
+  other           1.30      1.30      1.30      1.30        3
+  (idle)          0.00                0.00
 
-top column chunks by time (196 chunks, 118.96 ms in all)
-       ms  decomp   in MB  out MB    MB/s  codec/encoding     rg  column
-     3.21     77%    0.61    0.94     292  SNAPPY/PLAIN        8  l_extendedprice
-     3.15      1%    0.09    0.09      28  SNAPPY/DICT        10  l_quantity
-     ...
-prune  row groups: 49 total, 0 skipped, 0 full match, 49 filtered
-scan   16 workers: user 165.6 ms, sys 34.5 ms, 25296 minor faults
+prune  row groups: 2 total, 0 skipped, 0 full match
+scan   2 workers: user 0.0 ms, sys 0.5 ms, 34 minor faults
+engine parse 0.56 decode 0.50 (wall 0.55) eval 0.00 ms
+       agg 0.04 encode 0.00 ms
 ```
 
 Reading it top down:
 
-- 9.8 cores busy for 21 ms, and a fifth of the CPU in the kernel: 25k minor page faults in the workers.
-- `filter` is the largest busy phase (90 ms on the workers for 6M rows), ahead of decoding. No row group is pruned (the
-  dates are spread through every row group), so every row of all four columns is decoded and tested, though about 2%
-  survive.
-- The DECIMAL dictionary columns `l_quantity` and `l_discount` decode at under 40 MB/s with almost no decompression:
-  the time is the conversion to f64, not snappy. `l_extendedprice` is the opposite: three quarters snappy.
-- `other` holds 6 ms of the wall share and 4 ms that ran with nothing else. The trace shows where: workers start
-  over the first 2 ms of the scan (threads are spawned one after another), and after its last row group each worker
-  spends 0.1–5 ms in `worker_release` freeing its decode memory, the last of them ending 2.6 ms after the last row
-  group did.
+- `tiny.parquet` has 2 row groups, so the scan ran 2 workers (even with 20 CPUs available).
+- `other` holds 1.30 ms of the 2.49 ms wall time (thread setup and teardown dominate a tiny 3-row file), followed by
+  `plan` (0.63 ms) and `decode` (0.50 ms).
+- `engine` repeats the same `parse`, `decode` (summed and wall), `eval`, `agg`, and `encode` numbers in milliseconds
+  (matching `--profile-summary=json`'s nanosecond fields).
 
-The per-thread view in Perfetto shows the same thing directly: the staircase of `scan_worker` starts, row groups of
-the same size taking very different times on different threads, and the `worker_release` tails.
+On larger queries, open `trace.json` in Perfetto to see per-worker timelines, thread start-up gaps, and how phases
+overlap across workers.

@@ -6,8 +6,8 @@ A `GroupTable` keeps normalized key bytes and the minimum input position for eac
 one of two representations: the scalar `Accumulator` array, or a record of integer/count fields described by
 `expr/agg_state.zig`. Private partition runs keep the same record layout as their local and destination tables.
 
-The scalar union remains the interchange format for merging and finalization. Records own no pointers. Decimal,
-float, DISTINCT and string extrema retain the union representation, as do tuples beyond the record descriptor's
+The scalar union remains the interchange format for merging and finalization. Records own no pointers. Exact DECIMAL
+`SUM`/`AVG`/`MIN`/`MAX` are stored in compact records; float, DISTINCT and string extrema retain the union representation, as do tuples beyond the record descriptor's
 call limit. A lone SUM currently retains the union: its ranking merge's unpacking cost outweighed the scan savings.
 The planner's strategy and the canonical floating reduction order are unchanged.
 

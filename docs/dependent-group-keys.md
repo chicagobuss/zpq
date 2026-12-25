@@ -11,7 +11,7 @@ output types, and hidden ORDER BY columns. Computed integer outputs stay INT64,
 including when their base column is INT32 or BOOLEAN.
 
 The current proof accepts only integer `+`, `-`, and `*` trees over bare retained
-column keys and integer literals. Every intermediate is bounded using physical
+column keys (and join-build `col_ref` dependencies) and integer literals. Every intermediate is bounded using physical
 INT32/INT64/BOOLEAN ranges and the UINT32 annotation; no footer statistics are
 used. An interval that exceeds INT64 rejects the rewrite, even if later operations
 would cancel it. A potentially faulting tree, such as `k-1` for a full-range INT64

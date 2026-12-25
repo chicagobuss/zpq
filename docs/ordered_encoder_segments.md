@@ -1,3 +1,5 @@
+> Applies only to the 0.6 engine path retained for JSON `join` and legacy worker requests (`row_groups`, `plan`, and original aggregate worker operations); 0.7.0's `src/spine/output/parquet.zig` uses contiguous `plan.finish` and `Target.write`.
+
 # Ordered encoder page segments
 
 `encoder.Plan` decides a whole column chunk's dictionary, statistics and page boundaries before building pages.
@@ -7,7 +9,7 @@ chunk sizes, relative page offsets, page-index bounds and Bloom filter as the co
 `finish` uses that same metadata construction and joins the segments for callers that require a contiguous chunk.
 
 Segments borrow page buffers. The plan, its dictionary and every page arena must remain alive until placement
-returns. The Parquet sink keeps this storage in its charged batch (`src/spine/output/parquet.zig`) until `placeBuilt`
+returns. On the 0.6 engine path, the Parquet sink keeps this storage in its charged batch until `placeBuilt`
 writes the chunk in file order; only footer and page-index metadata survive a batch reset. Placement advances the output
 offset only after a successful chunk write. A sink error propagates immediately through the existing
 cancellation/publication path.

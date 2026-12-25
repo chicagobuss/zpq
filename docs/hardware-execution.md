@@ -32,12 +32,33 @@ execution budget zero, as does a Linux sysfs that lists caches without a
 `hw.default_l2_bytes_per_worker` (1 MiB on x86, x86_64 and aarch64; 256 KiB elsewhere), and
 `hw.lastLevelBytesPerActiveWorker(workers)` returns the effective last-level share per active worker.
 
+`hw.l1dBytesPerWorker()`, `hw.cacheLineBytes()`, `ZPQ_HW_L1D_BYTES`, and `ZPQ_HW_L3_BYTES` are used only by the 0.6
+engine path (`src/spine/` reads only `hw.l2BytesPerWorkerOrDefault()` and `ZPQ_HW_L2_BYTES`).
+
+Tests can set the thread-local `hw.test_cpu` fixture without affecting other
+threads. Process-wide environment overrides are read at discovery; sizes
+accept decimal bytes or uppercase `K` / `M` binary suffixes:
+
+| Setting | Meaning |
+| --- | --- |
+| `ZPQ_HW_L2_BYTES` | Replace discovered L2 sizes, in bytes |
+| `ZPQ_HW_L1D_BYTES` | Replace discovered L1 data sizes, in bytes (0.6 engine path only) |
+| `ZPQ_HW_L3_BYTES` | Replace discovered L3 sizes, in bytes (0.6 engine path only) |
+
+Which cores share a cache stays as discovered. Zero means unknown, so that a test can see what happens then, and an
+invalid value changes nothing. The size of a worker's share of L2 decides how many groups the worker keeps to itself
+before rows are put aside for a table that all workers fill. A cache size can change how the work is divided and how
+much memory it takes, but never a result, the order of rows, which error is reported, or a byte of a written file.
+
+### Plans read from the program (0.6 engine path)
+
+The sections below apply only to the 0.6 engine path retained for JSON `join` and legacy worker requests.
+
 `hw.l1dBytesPerWorker()` uses the same affinity minimum and sharing rule.
 `hw.cacheLineBytes()` returns the widest discovered L1 data-cache line in that
 snapshot, with Zig's target cache-line estimate when unknown. Integer COUNT
-owners reserve a worker-local exact preaggregation cache bounded by one
-sixteenth of the L2 share and an L1-scale allowance (the larger of half the L1
-share and one quarter of existing owner headroom). Unknown L1 uses one sixteenth of the L2 share. Capacity rounds
+owners reserve a worker-local exact preaggregation cache bounded by `@min(l2 / 16, @max(l1 / 2, 16 KiB))`.
+Unknown L1 uses one sixteenth of the L2 share. Capacity rounds
 down to whole cache lines and then a power of two of 16-byte entries; less
 than one line disables the cache. NULL uses the ordinary cache with a separate
 identity bit. Evictions retain the exact count and minimum source ordinal,
@@ -50,25 +71,6 @@ array remains reserved, with only discovered groups initialized.
 Each input source tries two cache-line-widths of probes per slot. If fewer
 than one record per slot was eliminated, the worker flushes exact partials
 and bypasses the cache until the next source; later skew can still benefit.
-
-Tests can set the thread-local `hw.test_cpu` fixture without affecting other
-threads. Process-wide environment overrides are read at discovery; sizes
-accept decimal bytes or uppercase `K` / `M` binary suffixes:
-
-| Setting | Meaning |
-| --- | --- |
-| `ZPQ_HW_L1D_BYTES` | Replace discovered L1 data sizes, in bytes |
-| `ZPQ_HW_L2_BYTES` | Replace discovered L2 sizes, in bytes |
-| `ZPQ_HW_L3_BYTES` | Replace discovered L3 sizes, in bytes |
-
-Which cores share a cache stays as discovered. Zero means unknown, so that a test can see what happens then, and an
-invalid value changes nothing. The size of a worker's share of L2 decides how many groups the worker keeps to itself
-before rows are put aside for a table that all workers fill. A cache size can change how the work is divided and how
-much memory it takes, but never a result, the order of rows, which error is reported, or a byte of a written file.
-
-### Plans read from the program (0.6 engine path)
-
-The sections below apply only to the 0.6 engine path retained for JSON `join` and legacy worker requests.
 
 `FloatPlan` (computed DOUBLE and checked INT32/INT64 arguments), `ExactPlan` (a computed DECIMAL argument) and the exact tiles
 (`src/core/expr/exact_tiles.zig`) share common subtrees across a query's aggregates. An argument tied to the query's

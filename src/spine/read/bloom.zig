@@ -83,6 +83,13 @@ pub const Pages = struct {
     }
 };
 
+/// Whether `ask` may read any of the file's filters.
+pub fn mayAsk(footer: *const Footer, cuts: []const C.Cut) bool {
+    return for (cuts) |cut| {
+        if (cut == .column and footer.kept.hasBloom(@intCast(cut.column.id.index()))) break true;
+    } else false;
+}
+
 /// Ask the filters of `footers`, one for each file and null for a CSV file. `from.source(n)` reads the files from the
 /// `n`th on. What is returned lives in `a`, and all that is taken from `brief` is given back. `room` is what the reader
 /// may take in all: with too little of it nothing is asked, and that is settled beforehand.

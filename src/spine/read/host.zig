@@ -87,4 +87,7 @@ pub const Fs = if (has_host) @import("../../local_fs.zig") else struct {
     pub fn mapFile(_: []const u8) anyerror!Mapped {
         return error.UnsupportedSource;
     }
+    pub fn pathStamp(_: []const u8) anyerror!Stamp {
+        return error.UnsupportedSource;
+    }
 };

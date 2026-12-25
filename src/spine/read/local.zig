@@ -90,24 +90,30 @@ fn askBloom(
 const Backing = union(enum) {
     mapped: fs.Mapped,
     bytes: []const u8,
+    /// Nothing of it is read, because its footer is known and leaves nothing to read. This is its length.
+    unopened: usize,
 
     fn slice(b: Backing) []const u8 {
         return switch (b) {
             .mapped => |m| m.bytes,
             .bytes => |s| s,
+            .unopened => &.{},
         };
+    }
+    fn len(b: Backing) usize {
+        return if (b == .unopened) b.unopened else b.slice().len;
     }
     fn intact(b: Backing, path: []const u8) !void {
         counts.add(.asked_if_intact);
         switch (b) {
             .mapped => |m| m.intact(path) catch return error.SourceChanged,
-            .bytes => {},
+            .bytes, .unopened => {},
         }
     }
     fn unmap(b: Backing) void {
         switch (b) {
             .mapped => |m| m.unmap(),
-            .bytes => {},
+            .bytes, .unopened => {},
         }
     }
 };
@@ -331,19 +337,19 @@ const Local = struct {
         // Looking ahead costs the next row groups' footer entries, so it takes a sign that they aren't in memory.
         const again = r.coming.begin(n);
         var cold = again;
-        if (p.csv == null and p.file.backing == .mapped) {
-            const file = p.file.backing.mapped;
+        if (p.csv == null and p.file.backing != .bytes) {
+            const file = mappedOf(p);
             // Whoever took the row group's first piece tells of all of it, but may not have known yet that rows stay.
             w.told = r.coming.stays.load(.monotonic) and !p.goesOn();
             w.asks = !nothing and !stays and r.coming.asksFirst(w.group.spans);
             if (w.asks) {
-                if (r.coming.now(file, w.group.spans, .asked, again)) cold = true;
+                if (r.coming.now(file.?, w.group.spans, .asked, again)) cold = true;
                 w.asks = cold;
                 if (cold) w.told = true; // the others are for `isLeft`
             }
             if (!nothing and !w.asks and !p.goesOn()) {
-                if (r.coming.now(file, w.group.spans, .deciding, again)) cold = true;
-                if (w.told and r.coming.now(file, w.group.spans, .others, again)) cold = true;
+                if (r.coming.now(file.?, w.group.spans, .deciding, again)) cold = true;
+                if (w.told and r.coming.now(file.?, w.group.spans, .others, again)) cold = true;
             }
             if (cold) r.tellAhead(w);
         } else w.told = true;
@@ -589,6 +595,24 @@ const Local = struct {
         r.pieces = pieces.items;
         r.groups_before = before.items;
     }
+    /// Open the files that something is left to read of. To open one costs more than all else there is to do for it, so
+    /// the others are only looked at: they have to be the same as before too.
+    fn openRest(r: *Local, source: C.Source) !void {
+        var n: usize = 0;
+        for (r.files, 0..) |*f, i| {
+            var left = false;
+            while (n < r.pieces.len and r.pieces[n].file == f) : (n += 1) left = left or !r.pieces[n].nothing;
+            if (f.backing != .unopened) continue;
+            errdefer r.lent.fail(0, .{ .file = i });
+            const seen = snapshot.version(source, i).?;
+            if (!left) if (fs.pathStamp(f.path)) |now| {
+                if (std.mem.eql(u8, seen, &version(now))) continue;
+            } else |_| {};
+            // `deinit` looks at `backing`, so it stays as it is until the file is open.
+            const mapped = try map(f.path, seen);
+            f.backing = .{ .mapped = mapped };
+        }
+    }
     fn mappedOf(p: *const Piece) ?fs.Mapped {
         return if (p.file.backing == .mapped) p.file.backing.mapped else null;
     }
@@ -598,14 +622,14 @@ const Local = struct {
     }
     /// What the footer says of a piece's row group, all of it in `a`.
     fn groupOf(r: *const Local, a: std.mem.Allocator, p: *const Piece) !P.RowGroup {
-        var g = try p.file.footer.group(a, p.at, p.n, p.file.backing.slice().len, r.plan);
+        var g = try p.file.footer.group(a, p.at, p.n, p.file.backing.len(), r.plan);
         g.segment.first = p.first;
         return g;
     }
     fn origin(r: *const Local, file: *const File) P.Origin {
         const at = (@intFromPtr(file) - @intFromPtr(r.files.ptr)) / @sizeOf(File);
         return switch (file.backing) {
-            .bytes => |bytes| .{ .file = at, .len = bytes.len },
+            .bytes, .unopened => .{ .file = at, .len = file.backing.len() },
             .mapped => |m| .{ .file = at, .len = m.bytes.len, .fd = m.fd, .stamp = .{
                 .dev = m.stamp.dev,
                 .ino = m.stamp.ino,
@@ -671,17 +695,28 @@ pub fn open(
     const paths = if (source.paths.len == 0) &[_][]const u8{source.name} else source.paths;
     const files = try a.alloc(File, paths.len);
     var total: usize = 0;
+    var brief: Arena = .init(lease.allocator);
+    defer brief.deinit();
     for (files, paths, 0..) |*f, path, i| {
+        _ = brief.reset(.retain_capacity);
         errdefer lent.fail(0, .{ .file = i });
         f.csv = null;
         f.path = path;
         const snap = snapshot.file(source, i);
+        const known = if (snap) |s| try footers.known(brief.allocator(), s, plan, cuts) else null;
         if (snap != null and snap.?.whole != null) {
             f.backing = .{ .bytes = snap.?.whole.? };
+        } else if (known != null and snapshot.version(source, i) != null and !bloom.mayAsk(&known.?, cuts)) {
+            f.backing = .{ .unopened = snap.?.len };
         } else {
             f.backing = .{ .mapped = try map(path, snapshot.version(source, i)) };
         }
         r.files = files[0 .. i + 1];
+        if (known) |footer| {
+            f.footer = footer;
+            total += footer.kept.groups.len;
+            continue;
+        }
         const bytes = f.backing.slice();
         const is_csv = if (snap) |s| s.csv != null else blk: {
             const fmt = if (ctx) |p| @as(*const host.Transport, @ptrCast(@alignCast(p))).input_format else .auto;
@@ -745,7 +780,7 @@ pub fn open(
                 if (cut == .positions and (Segment{ .n = i, .rows = rows, .first = first }).judge(&.{cut}) == .none) break true;
             } else false;
             // If an entry is damaged, that is an error here too.
-            const by_footer = if (none and kept.sound) null else f.footer.ahead(look, group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
+            const by_footer = if (none and kept.sound) null else f.footer.ahead(look, group_arena.allocator(), at, i, f.backing.len(), plan, cuts) catch |err| {
                 lent.fail(0, P.placeOf(err, path, at));
                 return err;
             };
@@ -764,6 +799,7 @@ pub fn open(
         }
     }
     r.pieces = r.pieces[0..end];
+    try r.openRest(source);
     if (by) |one| if (total > 0) {
         if (try best.visits(a, one, source.schema, looks)) |visits| {
             const pieces = try a.alloc(Piece, total);

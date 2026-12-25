@@ -242,6 +242,12 @@ fn markWanted(cuts: []const C.Cut, need: []bool, depth: usize) void {
     };
 }
 
+/// What learn.zig kept of a file's footer, if an open needs no more. What this takes from `brief` is of no use after it.
+pub fn known(brief: A, seen: @import("snapshot.zig").File, plan: C.ReadPlan, cuts: []const C.Cut) !?Footer {
+    const footer = seen.footer orelse return null;
+    return if (footer.has(try wanted(brief, plan, cuts, seen.meta.?))) footer else null;
+}
+
 /// What an open needs of a file's footer: what learn.zig kept, or else what is read from `bytes` now.
 pub fn forOpen(
     a: A,

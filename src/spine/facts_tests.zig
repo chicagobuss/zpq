@@ -88,3 +88,56 @@ test "facts: a query opens a file with a small footer to describe it and to read
         try t.expectEqual(files, counts.take(.files_opened));
     }
 }
+
+test "facts: to run, a query opens the files that its footers leave something of, and refuses any that changed" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const files = 20;
+    const write_file = @import("types_tests.zig").writeParquetFile;
+    var name: [16]u8 = undefined;
+    // File `i` has the ten numbers from `10 * i` on.
+    for (0..files) |i| {
+        var own: [10]i64 = undefined;
+        for (&own, 10 * i..) |*x, n| x.* = @intCast(n);
+        try write_file(a, tmp.dir, try std.fmt.bufPrint(&name, "{d:0>2}.parquet", .{i}), &.{
+            .{ .name = "x", .meaning = .{ .int = .{} } },
+        }, .{ .len = own.len, .columns = &.{.{ .data = .{ .int = &own } }} });
+    }
+    const glob = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(x) AS s FROM '{s}/*.parquet' WHERE x", .{folder});
+    for ([_]struct { []const u8, usize, []const u8 }{
+        .{ "BETWEEN 73 AND 75", 1, "{\"n\":3,\"s\":222}\n" },
+        .{ "IN (9, 10, 199)", 3, "{\"n\":3,\"s\":218}\n" },
+        .{ "> 199", 0, "{\"n\":0,\"s\":null}\n" },
+        .{ ">= 0", files, "{\"n\":200,\"s\":19900}\n" },
+    }) |case| for ([_]usize{ 1, 4 }) |workers| {
+        const where, const opened, const answer = case;
+        errdefer std.debug.print("x {s}, {d} workers\n", .{ where, workers });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, try std.mem.join(a, " ", &.{ glob, where }), .{ .workers = workers }, null, null);
+        defer q.deinit();
+        _ = counts.take(.files_opened);
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        _ = try q.run(t.allocator, sink.sink());
+        try t.expectEqual(opened, counts.take(.files_opened));
+        try t.expectEqualStrings(answer, out.written());
+    };
+    // One is another file now, or isn't there: the footer that ruled it out was not its own.
+    for ([_]bool{ true, false }) |there| {
+        var q: query.Query = undefined;
+        try plan(&q, try std.mem.join(a, " ", &.{ glob, "BETWEEN 73 AND 75" }), null);
+        defer q.deinit();
+        try tmp.dir.deleteFile(t.io, "03.parquet");
+        if (there) try write_file(a, tmp.dir, "03.parquet", &.{.{ .name = "x", .meaning = .{ .int = .{} } }}, .{
+            .len = 11,
+            .columns = &.{.{ .data = .{ .int = &@as([11]i64, @splat(74)) } }},
+        });
+        var out: std.Io.Writer.Discarding = .init(&.{});
+        var sink = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+        try t.expectError(error.SourceChanged, q.run(t.allocator, sink.sink()));
+    }
+}

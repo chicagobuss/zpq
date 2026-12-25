@@ -22,7 +22,7 @@ const Diag = @import("../core/diag.zig").Diag;
 
 const futex_io = std.Io.Threaded.global_single_threaded.io();
 
-fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
+pub fn writeParquetFile(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, fields: C.Schema, tile: C.Tile) !void {
     const ps = try parquet_out.ParquetSink.init(a, fields, null);
     defer ps.deinit();
     const s = ps.sink();

@@ -2158,8 +2158,9 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var file_bytes: ?[]u8 = null;
-    defer if (file_bytes) |fb| gpa.free(fb);
+    // Of a local file only the pages around the footer are touched, however large it is.
+    var mapped: ?local_fs.Mapped = null;
+    defer if (mapped) |m| m.unmap();
 
     const display_path = zpq.core.remote_url.stripQuery(path);
     var meta: schema.FileMetaData = undefined;
@@ -2173,13 +2174,14 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
             return error.SchemaFailed;
         };
     } else {
-        const bytes = local_fs.readFile(gpa, path) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
+        mapped = local_fs.mapFile(path) catch |err| {
+            // An empty file can't be mapped, and is too short like any other without a footer.
+            const why = if (err == error.EmptyFile) error.TooSmall else err;
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, why) });
             return error.SchemaFailed;
         };
-        file_bytes = bytes;
 
-        meta = metadata.open(arena, bytes) catch |err| {
+        meta = metadata.open(arena, mapped.?.bytes) catch |err| {
             diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             return error.SchemaFailed;
         };
@@ -3032,6 +3034,57 @@ fn makeCliKvParquet(a: std.mem.Allocator, key: i64, val: i64, pad_bytes: usize) 
     try out.appendSlice(a, &len_buf);
     try out.appendSlice(a, "PAR1");
     return out.items;
+}
+
+test "zpq schema says what is the matter with a local file, and doesn't read all of it for that" {
+    const t = std.testing;
+    const Said = struct {
+        var buf: [1024]u8 = undefined;
+        var len: usize = 0;
+        fn write(s: []const u8) void {
+            const n = @min(s.len, buf.len - len);
+            @memcpy(buf[len..][0..n], s[0..n]);
+            len += n;
+        }
+    };
+    const before = zpq.core.remote_url.test_stderr_sink;
+    const machine = machine_diagnostics;
+    zpq.core.remote_url.test_stderr_sink = Said.write;
+    machine_diagnostics = false;
+    defer {
+        zpq.core.remote_url.test_stderr_sink = before;
+        machine_diagnostics = machine;
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    const short = "the file is truncated or too short for Parquet; obtain a complete copy";
+    const other = "not a valid Parquet file; check the format or download a complete copy";
+    for ([_]struct { []const u8, ?u64, []const u8 }{
+        .{ "missing", null, "file not found; check the path and spelling" },
+        .{ "empty", 0, short },
+        .{ "tiny", 11, short },
+        .{ "zeros", 12, other },
+        .{ "large", 64 << 20, other },
+    }) |case| {
+        const name, const size, const why = case;
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        if (size) |bytes| {
+            const file = try tmp.dir.createFile(t.io, name, .{});
+            defer file.close(t.io);
+            try file.setLength(t.io, bytes);
+        }
+        var room: [64 << 10]u8 = undefined;
+        var few: std.heap.FixedBufferAllocator = .init(&room);
+        Said.len = 0;
+        try t.expectError(error.SchemaFailed, runSchemaChecked(few.allocator(), t.io, .empty, path));
+        const want = try std.fmt.allocPrint(a, "zpq schema: {s}: {s}\n", .{ path, why });
+        try t.expectEqualStrings(want, Said.buf[0..Said.len]);
+    }
 }
 
 test "CLI today's engine: same-blob snapshots and current version across JOIN and UNION ALL (small and >2 MiB)" {

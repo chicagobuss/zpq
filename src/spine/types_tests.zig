@@ -2025,6 +2025,95 @@ test "spine types: an equality of types that keys can't have is tested on each p
     try t.expectError(error.JoinKeyTypeMismatch, q.init(a, sql, .{ .workers = 1 }, null, null));
 }
 
+test "spine types: a UUID equals a BLOB with the same 16 bytes, and a BLOB of any other length equals none" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const one: []const u8 = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\xfe\xff";
+    const two: []const u8 = "\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
+    const fields = [_]C.Field{
+        .{ .name = "n", .meaning = C.Meaning.int64 },
+        .{ .name = "u", .meaning = .uuid, .nullable = true },
+        .{ .name = "blob", .meaning = C.Meaning.bytes, .nullable = true },
+        .{ .name = "fixed", .meaning = .{ .binary = .{ .fixed_len = 16 } } },
+        .{ .name = "s", .meaning = .text },
+    };
+    // Row by row: the same, another, one byte less, one more, none at all, and a NULL on each side.
+    const us = [_]C.Text{ one, one, one, one, one, "", two };
+    const blobs = [_]C.Text{ one, two, one[0..15], one ++ "\x00", "", one, "" };
+    const fixed = [_]C.Text{ one, two, one, two, one, one, two };
+    const u_there: u8 = 0b1011111;
+    const blob_there: u8 = 0b0111111;
+    // Many rows that repeat get a dictionary, a few don't.
+    for ([_]usize{ 1, 300 }) |times| {
+        const n = times * us.len;
+        const ids = try a.alloc(i64, n);
+        const cols = [_][]C.Text{ try a.alloc(C.Text, n), try a.alloc(C.Text, n), try a.alloc(C.Text, n), try a.alloc(C.Text, n) };
+        const u_valid = try a.alloc(u64, (n + 63) / 64);
+        const blob_valid = try a.alloc(u64, u_valid.len);
+        @memset(u_valid, 0);
+        @memset(blob_valid, 0);
+        for (ids, 0..) |*id, i| {
+            const at: u3 = @intCast(i % us.len);
+            id.* = @intCast(i);
+            for (cols, [_][]const C.Text{ &us, &blobs, &fixed, &@as([7]C.Text, @splat("00010203-0405-0607-0809-0a0b0c0dfeff")) }) |col, from| col[i] = from[at];
+            u_valid[i / 64] |= @as(u64, (u_there >> at) & 1) << @intCast(i % 64);
+            blob_valid[i / 64] |= @as(u64, (blob_there >> at) & 1) << @intCast(i % 64);
+        }
+        const name = if (times == 1) "few.parquet" else "many.parquet";
+        try writeParquetFile(a, tmp.dir, name, &fields, .{ .len = n, .columns = &.{
+            .{ .data = .{ .int = ids } },
+            .{ .valid = u_valid, .data = .{ .bytes = cols[0] } },
+            .{ .valid = blob_valid, .data = .{ .bytes = cols[1] } },
+            .{ .data = .{ .bytes = cols[2] } },
+            .{ .data = .{ .bytes = cols[3] } },
+        } });
+        const file = try std.fmt.allocPrint(a, "'{s}'", .{try tmp.dir.realPathFileAlloc(futex_io, name, a)});
+        // Of each seven rows, how many are left.
+        for ([_]struct { []const u8, usize }{
+            .{ "$f WHERE u = blob", 1 },
+            .{ "$f WHERE blob = u", 1 },
+            .{ "$f WHERE u <> blob", 4 },
+            .{ "$f WHERE NOT (u = blob)", 4 },
+            .{ "$f WHERE u = fixed", 4 },
+            .{ "$f WHERE fixed <> u", 2 },
+            .{ "$f WHERE u = blob OR blob IS NULL", 2 },
+            .{ "$f a JOIN $f b ON a.n = b.n AND a.u = b.blob", 1 },
+            .{ "$f a JOIN $f b ON a.n = b.n AND b.fixed = a.u", 4 },
+            .{ "$f a, $f b WHERE a.n = b.n AND a.u = b.blob", 1 },
+            .{ "$f a JOIN $f b ON a.n = b.n AND a.u <> b.blob", 4 },
+            .{ "$f a LEFT JOIN $f b ON a.n = b.n AND a.u = b.blob", 7 },
+            .{ "$f a WHERE NOT EXISTS (SELECT 1 FROM $f b WHERE a.n = b.n AND a.u = b.blob)", 6 },
+        }) |case| for ([_]usize{ 1, 4 }) |workers| {
+            errdefer std.debug.print("{s} in {s}\n", .{ case[0], name });
+            const from = try std.mem.replaceOwned(u8, a, case[0], "$f", file);
+            const got = try runJsonl(a, try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM {s}", .{from}), workers);
+            try t.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"c\":{d}}}\n", .{case[1] * times}), got);
+        };
+        // A text isn't its bytes, and bytes have no order that a UUID shares.
+        for ([_][]const u8{ "u = s", "u <> s", "u < blob", "blob >= u" }) |condition| {
+            errdefer std.debug.print("{s}\n", .{condition});
+            const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM {s} WHERE {s}", .{ file, condition });
+            try t.expectError(error.TypeMismatch, runJsonl(a, sql, 1));
+        }
+        // By itself it is no key, and the message says what is a condition.
+        var diag: Diag = .{};
+        var q: Query = undefined;
+        const alone = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM {s} a JOIN {s} b ON a.u = b.blob", .{ file, file });
+        try t.expectError(error.JoinKeyTypeMismatch, q.init(a, alone, .{ .workers = 1 }, null, &diag));
+        try t.expectEqualStrings("UUID = BLOB", diag.detail.type_mismatch.what.get());
+        try t.expectEqualStrings("in place of x = y, write NOT (x <> y)", diag.detail.type_mismatch.hint);
+    }
+    const few = try tmp.dir.realPathFileAlloc(futex_io, "few.parquet", a);
+    // `one` is a UUID in five rows and a BLOB in two.
+    const pairs = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}' a JOIN '{s}' b ON NOT (a.u <> b.blob)", .{ few, few });
+    try t.expectEqualStrings("{\"c\":11}\n", try runJsonl(a, pairs, 1));
+}
+
 fn inDir(a: std.mem.Allocator, dir: []const u8, sql: []const u8) ![]u8 {
     const first = try std.mem.replaceOwned(u8, a, sql, "$a", try std.fmt.allocPrint(a, "'{s}/a.parquet'", .{dir}));
     return std.mem.replaceOwned(u8, a, first, "$b", try std.fmt.allocPrint(a, "'{s}/b.parquet'", .{dir}));

@@ -206,9 +206,16 @@ fn bindExprCompareWith(arena: std.mem.Allocator, left: syntax.Expr, op: ast.Oper
             for (sides) |*side| side.* = expr_parser.timeInUnit(arena, side.*, target) catch |err| return intoError(err);
         }
     };
-    if (!expr_ast.Comparand.of(sides[0]).comparable(.of(sides[1])))
+    if (!areUuidBytes(op, sides) and !expr_ast.Comparand.of(sides[0]).comparable(.of(sides[1])))
         return expr_parser.noteCompare(diag, resolver.meta, op, sides[0], sides[1]);
     return .{ .expr = .{ .op = op, .left = &sides[0], .right = &sides[1] } };
+}
+
+/// Whether these are a UUID and a BLOB that are only asked to be equal. Some writers store the same 16 bytes without the
+/// type UUID. Bytes of any other length equal none.
+fn areUuidBytes(op: ast.Operator, sides: []const expr_ast.Expr) bool {
+    if (op != .Eq and op != .NotEq) return false;
+    return (sides[0].isUuid() and sides[1].isBinary()) or (sides[0].isBinary() and sides[1].isUuid());
 }
 
 /// How deep grouping parentheses may nest. Each level adds at most an OR and an AND node, and evaluation clones the

@@ -70,7 +70,7 @@ combination but FLOAT with DECIMAL (write `CAST(f AS DOUBLE)`), two texts or BLO
 values of one other type: BOOLEAN, DATE, TIME, TIMESTAMP or UUID.
 Other pairs are refused as `JoinKeyTypeMismatch` (exit 2), such as a number with a text or a DATE with a TIMESTAMP: cast one side.
 Some pairs can be compared but not looked up: TIMESTAMP with TIMESTAMP WITH TIME ZONE or INT96, TIMEs in two units, BOOLEAN with a
-number, and FLOAT with DECIMAL. Beside another equality, zpq compares them for each pair of rows that agrees in that one. Alone they
+number, FLOAT with DECIMAL, and UUID with a BLOB of its 16 bytes. Beside another equality, zpq compares them for each pair of rows that agrees in that one. Alone they
 are refused too, and the message says what to write instead.
 `INTERVAL` is no key (`JoinKeyType`, exit 2), and a LIST, MAP or STRUCT cannot be a join key.
 A whole struct can go through a join to Parquet output. For a nested field such as `a.st.x`, select

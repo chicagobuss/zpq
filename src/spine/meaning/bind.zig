@@ -1959,6 +1959,7 @@ const Binder = struct {
         else
             "in place of x = y, write x <= y AND x >= y";
         if (left == .float or right == .float) return "cast the FLOAT to DOUBLE";
+        if (left == .uuid or right == .uuid) return "in place of x = y, write NOT (x <> y)";
         // TIMESTAMP has microseconds, and one of nanoseconds with a zone has no CAST.
         for ([_]c.Meaning{ left, right }) |one| if (one == .timestamp and one.timestamp.unit == .nanos)
             return "in place of x = y, write x <= y AND x >= y";

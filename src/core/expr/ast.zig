@@ -860,7 +860,8 @@ pub const Comparand = enum {
     pub fn instead(a: Comparand, b: Comparand) []const u8 {
         if (a == .interval or b == .interval) return interval_hint;
         if (a == .uuid or b == .uuid)
-            return "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`)";
+            return "a UUID compares only with another UUID or a UUID string literal (`u = '00000000-0000-0000-0000-000000000000'`), " ++
+                "and for `=` and `<>` with a BLOB; with a text column, write `CAST(u AS VARCHAR) = s`";
         if (a.isTime() and b.isTime()) return if (a.isTimeOfDay() or b.isTimeOfDay())
             "a TIME compares only with another TIME or a time literal (`t > '12:00:00'`)"
         else

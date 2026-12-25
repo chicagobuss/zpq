@@ -467,6 +467,8 @@ fn checkExprCompare(diag: ?*Diag, op: filter_ast.Operator, l: BoundExpr, r: Boun
     if (lm == .null_only or rm == .null_only) return false;
     if (lm == .boolean and rm == .boolean) return false;
     if ((lm == .text and rm == .text) or (lm == .binary and rm == .binary) or (lm == .uuid and rm == .uuid)) return false;
+    // Only whether the bytes are the same. The parser has let nothing else through.
+    if (op == .Eq or op == .NotEq) if ((lm == .uuid and rm == .binary) or (lm == .binary and rm == .uuid)) return false;
     const l_num = lm == .int or lm == .float or lm == .decimal;
     const r_num = rm == .int or rm == .float or rm == .decimal;
     if (l_num and r_num) {

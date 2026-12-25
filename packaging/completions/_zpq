@@ -6,8 +6,8 @@ case $words[2] in
     _arguments '*:file:_files' \
       '-q[Run this SQL]:value:_files' \
       '--query[Run this SQL]:value:_files' \
-      '-c[Keep these columns, in this order]:value:_files' \
-      '--columns[Keep these columns, in this order]:value:_files' \
+      '-c[Keep only these columns]:value:_files' \
+      '--columns[Keep only these columns]:value:_files' \
       '-s[Compute columns\: "a * 2 AS b, upper(name) AS n"]:value:_files' \
       '--select[Compute columns\: "a * 2 AS b, upper(name) AS n"]:value:_files' \
       '-f[Keep the rows for which EXPR is true]:value:_files' \

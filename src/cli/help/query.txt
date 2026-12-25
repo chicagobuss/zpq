@@ -12,7 +12,8 @@ Rows go to stdout as NDJSON, one JSON object per line.
 What to ask:
   -q, --query SQL             Run this SQL. The next six options do the same
                               without SQL, so they don't go with it.
-  -c, --columns A,B           Keep these columns, in this order.
+  -c, --columns A,B           Keep only these columns. To put them in another
+                              order, use --select.
   -s, --select EXPRS          Compute columns: "a * 2 AS b, upper(name) AS n".
   -f, --filter EXPR           Keep the rows for which EXPR is true.
   -a, --aggregate EXPRS       Sum up rows: "count(*) AS n, sum(x) AS total".

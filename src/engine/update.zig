@@ -480,11 +480,13 @@ fn editChunk(
     };
     const elem_ptr = try a.create(schema.SchemaElement);
     elem_ptr.* = elem;
+    const bounds_ok = elem.boundOrder().hasOrder() and statistics.boundsReadable(rg, as.col, meta) and cm.writer_stats == .trust;
     const chunk: page_edit.Chunk = .{
         .elem = elem_ptr,
         .levels = meta.storedLevels(cm.path_in_schema.items),
         .codec = cm.codec,
         .type_length = if (elem.type_length) |t| @intCast(t) else 0,
+        .omit_bounds = !bounds_ok,
     };
     var dict: page_edit.Dictionary = .{ .page = if (pages.len > 0 and pages[0].header.type == .DICTIONARY_PAGE) pages[0] else null };
     const data_pages = if (dict.page != null) pages[1..] else pages;
@@ -708,9 +710,16 @@ fn entriesInPlace(
             const off = entry.off orelse continue;
             const raw = entry.raw orelse return null;
             const bytes = switch (entry.kind) {
-                .column_index => (try patchColumnIndex(a, raw, meta, rg, e)) orelse return null,
+                .column_index => blk: {
+                    if (sourceBytes(file, c.offset_index_offset, c.offset_index_length) == null) return null;
+                    break :blk (try patchColumnIndex(a, raw, meta, rg, e)) orelse return null;
+                },
                 .offset_index => try patchOffsetIndex(a, raw, e, layout),
-                .bloom => try insertIntoBloom(a, raw, e.assignment.value),
+                .bloom => blk: {
+                    const elem = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+                    if (!elem.element.supportsBloom()) return null;
+                    break :blk try insertIntoBloom(a, raw, e.assignment.value);
+                },
             };
             if (bytes.len != raw.len) return null;
             const start: u64 = @intCast(off);
@@ -765,6 +774,7 @@ fn placeIndexesAndFilters(
     for (0..cols) |ci| for (rgs, 0..) |rg, ri| {
         if (ci >= rg.columns.items.len) continue;
         const c = rg.columns.items[ci];
+        if (sourceBytes(file, c.offset_index_offset, c.offset_index_length) == null) continue;
         const raw = sourceBytes(file, c.column_index_offset, c.column_index_length) orelse continue;
         const bytes = if (editOf(edits, ri, ci)) |e| (try patchColumnIndex(a, raw, meta, &rg, e)) orelse continue else raw;
         placed.column_index[ri][ci] = .{ .offset = @intCast(out.pos()), .length = @intCast(bytes.len) };
@@ -782,7 +792,11 @@ fn placeIndexesAndFilters(
         if (ci >= rg.columns.items.len) continue;
         const cm = rg.columns.items[ci].meta_data orelse continue;
         const raw = bloomBytes(file, cm) orelse continue;
-        const bytes = if (editOf(edits, ri, ci)) |e| try insertIntoBloom(a, raw, e.assignment.value) else raw;
+        const bytes = if (editOf(edits, ri, ci)) |e| blk: {
+            const elem = meta.storedSchema(cm.path_in_schema.items) orelse continue;
+            if (!elem.element.supportsBloom()) continue;
+            break :blk try insertIntoBloom(a, raw, e.assignment.value);
+        } else raw;
         placed.bloom[ri][ci] = .{ .offset = @intCast(out.pos()), .length = @intCast(bytes.len) };
         try out.write(bytes);
     };
@@ -885,6 +899,11 @@ fn readI64s(a: std.mem.Allocator, raw: []const u8) ![]i64 {
 /// An edited chunk's ColumnIndex: its edited pages' entries from their new statistics, the boundary order kept only
 /// where it still holds, and the definition-level histograms moved by the edit.
 fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.FileMetaData, rg: *const schema.RowGroup, e: *const ChunkEdit) !?[]const u8 {
+    const c = rg.columns.items[e.col];
+    const cm = c.meta_data.?;
+    const elem = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+    if (c.offset_index_offset == null or c.offset_index_length == null) return null;
+    if (!elem.element.boundOrder().hasOrder() or !statistics.boundsReadable(rg, e.col, meta) or cm.writer_stats != .trust) return null;
     var r = thrift.Reader.init(raw);
     // An index whose entries are not one per page cannot be moved with the edit, and kept as it was it could prune the
     // new value away: the caller drops it.
@@ -893,18 +912,17 @@ fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.F
     if (ci.null_pages.items.len != n or ci.min_values.items.len != n or ci.max_values.items.len != n) return null;
     for (e.pages, 0..) |p, k| if (p) |ed| {
         const all_null = ed.nulls_after == ed.rows;
+        if (!all_null and (ed.stats.min_value == null or ed.stats.max_value == null)) return null;
         ci.null_pages.items[k] = all_null;
-        ci.min_values.items[k] = if (all_null) "" else ed.stats.min_value orelse "";
-        ci.max_values.items[k] = if (all_null) "" else ed.stats.max_value orelse "";
+        ci.min_values.items[k] = if (all_null) "" else ed.stats.min_value.?;
+        ci.max_values.items[k] = if (all_null) "" else ed.stats.max_value.?;
         if (ci.null_counts) |*nc| if (nc.items.len == n) {
             nc.items[k] = @intCast(ed.nulls_after);
         };
         if (ci.nan_counts) |*nc| if (nc.items.len == n) {
-            nc.items[k] = ed.stats.nan_count orelse 0;
+            if (ed.stats.nan_count) |v| nc.items[k] = v else ci.nan_counts = null;
         };
     };
-    const cm = rg.columns.items[e.col].meta_data.?;
-    const elem = meta.storedSchema(cm.path_in_schema.items);
     if (ci.boundary_order != .UNORDERED and !stillOrdered(&ci, cm.type, elem, ci.boundary_order == .ASCENDING))
         ci.boundary_order = .UNORDERED;
     var w = thrift.Writer.init(a);
@@ -1079,25 +1097,30 @@ fn patchColumnMeta(
     const cm = rg.columns.items[ci].meta_data.?;
     if (cm.statistics) |st| {
         const elem = meta.storedSchema(cm.path_in_schema.items);
+        const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and statistics.boundsReadable(rg, ci, meta) and cm.writer_stats == .trust else false;
         var w = thrift.Writer.init(a);
-        const new = chunkStats(st, cm.type, elem, e);
+        const new = chunkStats(st, cm.type, elem, e, bounds_ok);
         try new.write(&w);
         try b.putStruct(12, w.bytes());
     }
     if (patch.find(fields, 16)) |f| {
         if (try patchSizeStatistics(a, f.raw, e)) |s| try b.putStruct(16, s) else b.drop(16);
     }
+    // Geospatial statistics (bounding box, geometry types) are not recomputed for edited pages.
+    b.drop(17);
     return b.encode();
 }
 
 /// The chunk's statistics after its edits: the null count moved, the bounds widened to every edited page's, exactness
-/// cleared where a bound's value may have been edited away. The deprecated pair and the distinct count are dropped, as
-/// is a float's NaN count, which this writer does not recount.
+/// cleared where a bound's value may have been edited away, and any bound cleared when an edited page holds present
+/// non-NaN values without one (such as an uncuttable 64-byte string upper bound). The deprecated pair and the distinct
+/// count are dropped, as is a float's NaN count, which this writer does not recount.
 fn chunkStats(
     st: schema.Statistics,
     physical: schema.Type,
     elem: ?schema.StoredElement,
     e: *const ChunkEdit,
+    bounds_ok: bool,
 ) schema.Statistics {
     var out = st;
     out.min = null;
@@ -1105,22 +1128,37 @@ fn chunkStats(
     out.distinct_count = null;
     if (physical == .FLOAT or physical == .DOUBLE) out.nan_count = null;
     if (out.null_count) |nc| out.null_count = nc + e.null_delta;
+    if (!bounds_ok) {
+        out.stripBounds();
+        return out;
+    }
     var min_moved = false;
     var max_moved = false;
-    if (out.min_value != null and out.max_value != null) {
-        for (e.pages) |p| if (p) |ed| {
-            if (ed.stats.min_value) |m| if (statistics.boundsInverted(physical, elem, out.min_value.?, m)) {
+    for (e.pages) |p| if (p) |ed| {
+        const non_null_non_nan = ed.nulls_after + @as(u64, @intCast(ed.stats.nan_count orelse 0)) < ed.rows;
+        if (ed.stats.min_value) |m| {
+            if (out.min_value != null and statistics.boundsInverted(physical, elem, out.min_value.?, m)) {
                 out.min_value = m;
                 out.is_min_value_exact = ed.stats.is_min_value_exact;
                 min_moved = true;
-            };
-            if (ed.stats.max_value) |m| if (statistics.boundsInverted(physical, elem, m, out.max_value.?)) {
+            }
+        } else if (non_null_non_nan) {
+            out.min_value = null;
+            out.is_min_value_exact = null;
+            min_moved = true;
+        }
+        if (ed.stats.max_value) |m| {
+            if (out.max_value != null and statistics.boundsInverted(physical, elem, m, out.max_value.?)) {
                 out.max_value = m;
                 out.is_max_value_exact = ed.stats.is_max_value_exact;
                 max_moved = true;
-            };
-        };
-    }
+            }
+        } else if (non_null_non_nan) {
+            out.max_value = null;
+            out.is_max_value_exact = null;
+            max_moved = true;
+        }
+    };
     if (e.replaced_min and !min_moved and out.min_value != null) out.is_min_value_exact = false;
     if (e.replaced_max and !max_moved and out.max_value != null) out.is_max_value_exact = false;
     return out;
@@ -1454,4 +1492,217 @@ test "UPDATE keeps a replaced target when putting it back fails, and says where 
         _ = try metadata.open(a, result);
         try std.testing.expect(!std.mem.eql(u8, result, src_bytes));
     };
+}
+
+test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospatial_statistics, and foreign-ordered bounds" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    const encoder = @import("../core/writer/encoder.zig");
+    const page_index = @import("../core/writer/page_index.zig");
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const writeFixture = struct {
+        fn go(
+            aa: std.mem.Allocator,
+            path: []const u8,
+            col_elem: schema.SchemaElement,
+            col_vals: @import("../core/filter/eval.zig").Batch.Column,
+            col_order: i16,
+            geo_field17: bool,
+        ) !void {
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.appendSlice(aa, "PAR1");
+            const id_elem: schema.SchemaElement = .{
+                .type = .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = "id",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            const root_elem: schema.SchemaElement = .{
+                .type = null,
+                .type_length = null,
+                .repetition_type = null,
+                .name = "schema",
+                .num_children = 2,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
+            const id_enc = try encoder.encodeColumn(aa, .{
+                .values = .{ .i64 = .{ .values = &.{ 1, 2 } } },
+                .schema_elem = &id_elem,
+                .path_in_schema = &.{"id"},
+                .codec = .UNCOMPRESSED,
+                .distinct = true,
+                .dictionary_bloom = false,
+            });
+            const v_enc = try encoder.encodeColumn(aa, .{
+                .values = col_vals,
+                .schema_elem = &col_elem,
+                .path_in_schema = &.{col_elem.name},
+                .codec = .UNCOMPRESSED,
+                .distinct = true,
+                .dictionary_bloom = false,
+            });
+            const id_start: i64 = @intCast(buf.items.len);
+            try buf.appendSlice(aa, id_enc.bytes);
+            const v_start: i64 = @intCast(buf.items.len);
+            try buf.appendSlice(aa, v_enc.bytes);
+            var id_meta = id_enc.meta;
+            id_meta.data_page_offset += id_start;
+            var v_meta = v_enc.meta;
+            v_meta.data_page_offset += v_start;
+            var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+            try cols.append(aa, .{ .file_path = null, .file_offset = id_start, .meta_data = id_meta });
+            try cols.append(aa, .{ .file_path = null, .file_offset = v_start, .meta_data = v_meta });
+            try page_index.attach(aa, &cols.items[1], v_enc.pages, &col_elem);
+            if (cols.items[1].column_index_out.len > 0) {
+                cols.items[1].column_index_offset = @intCast(buf.items.len);
+                cols.items[1].column_index_length = @intCast(cols.items[1].column_index_out.len);
+                try buf.appendSlice(aa, cols.items[1].column_index_out);
+            }
+            if (cols.items[1].offset_index_out.len > 0) {
+                cols.items[1].offset_index_offset = @intCast(buf.items.len);
+                cols.items[1].offset_index_length = @intCast(cols.items[1].offset_index_out.len);
+                try buf.appendSlice(aa, cols.items[1].offset_index_out);
+            }
+            var rgs: std.ArrayList(schema.RowGroup) = .empty;
+            try rgs.append(aa, .{ .columns = cols, .total_byte_size = id_meta.total_uncompressed_size + v_meta.total_uncompressed_size, .num_rows = 2 });
+            var elems: std.ArrayList(schema.SchemaElement) = .empty;
+            try elems.appendSlice(aa, &.{ root_elem, id_elem, col_elem });
+            var orders: std.ArrayList(i16) = .empty;
+            try orders.appendSlice(aa, &.{ schema.COLUMN_ORDER_TYPE_DEFINED, col_order });
+            const fmd: schema.FileMetaData = .{
+                .version = 1,
+                .schema = elems,
+                .num_rows = 2,
+                .created_by = "zpq test",
+                .row_groups = rgs,
+                .column_orders = orders,
+            };
+            var tw = thrift.Writer.init(aa);
+            try fmd.write(&tw);
+            var footer_bytes = tw.bytes();
+            if (geo_field17) {
+                const ff = try patch.fieldsOf(aa, footer_bytes);
+                var fb = patch.Builder.init(aa);
+                try fb.keep(ff);
+                const rg_raw = (try patch.structElements(aa, patch.find(ff, 4).?.raw))[0];
+                const rgf = try patch.fieldsOf(aa, rg_raw);
+                var rgb = patch.Builder.init(aa);
+                try rgb.keep(rgf);
+                const col_raws = try patch.structElements(aa, patch.find(rgf, 1).?.raw);
+                const cf1 = try patch.fieldsOf(aa, col_raws[1]);
+                var c1b = patch.Builder.init(aa);
+                try c1b.keep(cf1);
+                const cm1f = try patch.fieldsOf(aa, patch.find(cf1, 3).?.raw);
+                var cm1b = patch.Builder.init(aa);
+                try cm1b.keep(cm1f);
+                try cm1b.putStruct(17, &.{0});
+                try c1b.putStruct(3, try cm1b.encode());
+                try rgb.putStructList(1, &.{ col_raws[0], try c1b.encode() });
+                try fb.putStructList(4, &.{try rgb.encode()});
+                footer_bytes = try fb.encode();
+            }
+            try buf.appendSlice(aa, footer_bytes);
+            var len_le: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_le, @intCast(footer_bytes.len), .little);
+            try buf.appendSlice(aa, &len_le);
+            try buf.appendSlice(aa, "PAR1");
+            const fd = try local_fs.createFile(path);
+            defer local_fs.close(fd);
+            try local_fs.writeAll(fd, buf.items);
+        }
+    }.go;
+
+    const str_elem: schema.SchemaElement = .{
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "b",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+        .logical_type = .{ .STRING = .{} },
+        .converted_type = .UTF8,
+    };
+    const dbl_elem: schema.SchemaElement = .{
+        .type = .DOUBLE,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "f",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const defs_present = [_]u32{ 1, 1 };
+
+    // 1. Uncuttable STRING (17 x U+10FFFF): max_value becomes null and ColumnIndex is dropped.
+    {
+        const src = try std.fmt.allocPrint(a, "{s}/u1.parquet", .{tmp.path});
+        const dst = try std.fmt.allocPrint(a, "{s}/u1_out.parquet", .{tmp.path});
+        try writeFixture(a, src, str_elem, .{ .string = .{ .values = &.{ "", "hello" }, .def_levels = &defs_present, .max_def = 1, .has_nulls = false } }, schema.COLUMN_ORDER_TYPE_DEFINED, false);
+        var max_utf8: [68]u8 = undefined;
+        for (0..17) |k| @memcpy(max_utf8[k * 4 ..][0..4], "\xf4\x8f\xbf\xbf");
+        const set_sql = try std.fmt.allocPrint(a, "b = '{s}'", .{max_utf8});
+        const sets = [_]Set{.{ .column = "b", .assignment = try filter_parser.parseSyntax(a, set_sql) }};
+        var problem: Problem = .{};
+        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &problem);
+        const got = try local_fs.readFile(a, dst);
+        var meta = try metadata.open(a, got);
+        defer meta.deinit(a);
+        const ch = meta.row_groups.items[0].columns.items[1];
+        try std.testing.expect(ch.column_index_offset == null);
+        const st = ch.meta_data.?.statistics.?;
+        try std.testing.expectEqualStrings("", st.min_value.?);
+        try std.testing.expect(st.max_value == null);
+    }
+
+    // 2. DOUBLE [5.0, NaN] updated SET f = NULL leaving [NULL, NaN]: ColumnIndex dropped (not "").
+    {
+        const src = try std.fmt.allocPrint(a, "{s}/u2.parquet", .{tmp.path});
+        const dst = try std.fmt.allocPrint(a, "{s}/u2_out.parquet", .{tmp.path});
+        try writeFixture(a, src, dbl_elem, .{ .f64 = .{ .values = &.{ 5.0, std.math.nan(f64) }, .def_levels = &defs_present, .max_def = 1, .has_nulls = false } }, schema.COLUMN_ORDER_TYPE_DEFINED, false);
+        const sets = [_]Set{.{ .column = "f", .assignment = null }};
+        var problem: Problem = .{};
+        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 1"), .sets = &sets }, &problem);
+        const got = try local_fs.readFile(a, dst);
+        var meta = try metadata.open(a, got);
+        defer meta.deinit(a);
+        try std.testing.expect(meta.row_groups.items[0].columns.items[1].column_index_offset == null);
+    }
+
+    // 3. Field 17 (geospatial_statistics) is dropped and foreign column_orders = 99 strips bounds + ColumnIndex.
+    {
+        const src = try std.fmt.allocPrint(a, "{s}/u3.parquet", .{tmp.path});
+        const dst = try std.fmt.allocPrint(a, "{s}/u3_out.parquet", .{tmp.path});
+        try writeFixture(a, src, str_elem, .{ .string = .{ .values = &.{ "a", "c" }, .def_levels = &defs_present, .max_def = 1, .has_nulls = false } }, 99, true);
+        const sets = [_]Set{.{ .column = "b", .assignment = try filter_parser.parseSyntax(a, "b = 'z'") }};
+        var problem: Problem = .{};
+        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &problem);
+        const got = try local_fs.readFile(a, dst);
+        var meta = try metadata.open(a, got);
+        defer meta.deinit(a);
+        const ch = meta.row_groups.items[0].columns.items[1];
+        try std.testing.expect(ch.column_index_offset == null);
+        const st = ch.meta_data.?.statistics.?;
+        try std.testing.expect(st.min_value == null and st.max_value == null);
+        const flen = std.mem.readInt(u32, got[got.len - 8 ..][0..4], .little);
+        const ff = try patch.fieldsOf(a, got[got.len - 8 - flen .. got.len - 8]);
+        const rg_raw = (try patch.structElements(a, patch.find(ff, 4).?.raw))[0];
+        const col_raws = try patch.structElements(a, patch.find(try patch.fieldsOf(a, rg_raw), 1).?.raw);
+        const cm1f = try patch.fieldsOf(a, patch.find(try patch.fieldsOf(a, col_raws[1]), 3).?.raw);
+        try std.testing.expect(patch.find(cm1f, 17) == null);
+    }
 }

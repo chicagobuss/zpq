@@ -62,6 +62,7 @@ pub const Chunk = struct {
     levels: schema.Levels,
     codec: schema.CompressionCodec,
     type_length: usize = 0,
+    omit_bounds: bool = false,
 };
 
 /// A page of the chunk as it lies in the file.
@@ -496,6 +497,7 @@ fn editTyped(
     if (T == []const u8) if (decimal_mod.kindFromSchema(chunk.elem)) |kind| {
         e.stats = decimalStats(page_values, defs, max_def, kind, @intCast(e.nulls_after));
     };
+    if (chunk.omit_bounds) e.stats.stripBounds();
 
     const encoded_values: []const u8 = if (coded) blk: {
         var present_codes: std.ArrayList(u32) = .empty;

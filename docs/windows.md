@@ -24,4 +24,11 @@ The x86-64 Windows build uses Windows certificate chain policy for HTTPS. UPDATE
 
 ## 0.7.0 on Windows
 
-You can't build 0.7.0 on Windows. The CLI cross-builds from Linux (`-Dtarget=x86_64-windows-gnu`), while `libzpq` and `zpq-lambda` are not built for Windows. Pilot CI runs only unit tests (`zpq-core-test.exe`, `zpq-cli-test.exe`) and `zpq.exe --version`; the oracle, corpus, OS, and `libzpq` suites are untested on Windows.
+You can't build 0.7.0 on Windows. 0.6.4 is the version to use. The CLI cross-builds from Linux, but
+that program is untested:
+
+```sh
+zig build cli -Dtarget=x86_64-windows-gnu -Doptimize=ReleaseFast -Dstrip=true
+```
+
+`libzpq` and `zpq-lambda` aren't built for Windows.

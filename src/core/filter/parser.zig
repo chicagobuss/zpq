@@ -2413,7 +2413,8 @@ fn bindStringIntCast(
     col.* = ep.bindSyntaxInWith(arena, .{ .column = metadata.unquoteIdent(col_name) }, resolver, rules, diag, Limits.groupLevel(depth) + 1) catch |e| return intoError(e);
     const sides = try arena.alloc(ea.Expr, 2);
     const lhs_args = try arena.dupe(*ea.Expr, &.{col});
-    sides[0] = ep.bindCall(arena, resolver.meta, .cast_i64, lhs_args) catch |e| return intoError(e);
+    sides[0] = ep.bindCall(arena, resolver.meta, .cast_i64, lhs_args) catch |e|
+        return intoError(ep.noteCall(e, diag, resolver.meta, "cast$bigint", .cast_i64, lhs_args));
     sides[1] = switch (rhs) {
         .int => |v| .{ .literal = .{ .i64 = v } },
         .text => |t| blk: {

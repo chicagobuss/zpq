@@ -678,6 +678,7 @@ pub const Unfit = struct {
     n: usize = 0,
     interval: bool = false,
     uuid: bool = false,
+    string: bool = false,
     /// Whether the query writes the first one, or a later one, as a text.
     first_text: bool = false,
     later_text: bool = false,
@@ -685,6 +686,7 @@ pub const Unfit = struct {
     pub fn add(a: *Unfit, is: Comparand, constant_text: bool) void {
         if (is == .interval) a.interval = true;
         if (is == .uuid) a.uuid = true;
+        if (is == .string) a.string = true;
         if (constant_text and a.n == 0) a.first_text = true;
         if (constant_text and a.n > 0) a.later_text = true;
         a.n += 1;
@@ -704,6 +706,11 @@ pub const Unfit = struct {
                 "the text is not a valid date or timestamp (YYYY-MM-DD [HH:MM:SS])"
             else
                 "only a DATE, a TIMESTAMP or a constant text casts to DATE or TIMESTAMP",
+            // A VARCHAR casts to these, so it's a BLOB.
+            .cast_i8, .cast_i16, .cast_i32, .cast_i64, .cast_double => if (a.string)
+                "the file doesn't mark these bytes as text: use CAST(decode(x) AS INTEGER)"
+            else
+                "",
             // The part comes first and the times after it; the other functions take the time first.
             .date_diff, .date_trunc, .date_part => if (a.later_text) untyped else "",
             .strftime, .epoch, .epoch_ms, .to_epoch_ms, .to_epoch_us, .to_epoch_ns, .date_name, .last_day => if (a.first_text) untyped else "",

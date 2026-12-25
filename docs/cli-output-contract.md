@@ -82,7 +82,8 @@ with 1 even where they show earlier: a value that overflows or can't be converte
 memory, and a `sum` past 64 bits under `-o` (`AggIntTooWide`). Missing, damaged or encrypted files and
 incompatible input schemas also give exit 1.
 Disk-full errors remain failures. Named local outputs use an exclusive sibling
-temporary file and atomic rename: failures remove the temporary and preserve the old target. Input/output aliases,
+temporary file and atomic rename: failures remove the temporary and preserve the old target. If zpq is killed, also by
+Ctrl-C, the old target stays, but so does the temporary, `NAME.PID.0.zpq-tmp`: delete it. Input/output aliases,
 including hard links, are rejected. This guarantees atomic visibility, not crash durability. S3 and Azure success follows
 PUT or multipart completion; network errors can leave completion ambiguous and do not promise POSIX rename semantics.
 Stdout and shell redirection cannot roll back: a failed NDJSON stream may end mid-record, JSON may lack its closing

@@ -82,11 +82,17 @@ three Mini cases whose answers differed within floating-point tolerance.
   for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the
   number. `s = '1'` is unchanged. In SQL, comparing a DATE, TIMESTAMP or TIME to a number, quoted or not, is refused
   with exit 2: write `d > DATE '2026-01-31'`, and `t > '12:00:00'` for a TIME. `--filter` and `--select` still compare
-  with the stored number. An empty integer UNION branch may
+  with the stored number. In SQL, comparing text to TRUE or FALSE is refused with exit 2 as well: write `s = 'true'`.
+  An empty integer UNION branch may
   need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
   comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
   casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
   Cast to TIMESTAMP before using `strftime`.
+- **Text that isn't marked as text.** Many Parquet files don't say that a column holds text, ClickBench's public files
+  among them. `zpq schema` shows such a column as `BYTE_ARRAY` without `STRING`, and errors call it a BLOB. In SQL,
+  a CAST or TRY_CAST of it to a number and a comparison with one (`n = 10`) are refused with exit 2; 0.6.4 answered.
+  Write `CAST(decode(n) AS INTEGER)`, or quote the number to compare as text: `n = '10'`. In a script that also runs on
+  0.6.4, write `CAST(CAST(n AS VARCHAR) AS INTEGER)`. `--filter` and `--select` still take `n = 10`.
 - **TIME columns.** `median`, `quantile_cont`, `stddev`, `variance` and arithmetic such as `t + 1` on a TIME are refused
   with exit 2. In SQL, so are `sum`, `avg`, `avg_state` and casts to a number. 0.6.4 used the stored integers, so the
   `avg` of a TIME in milliseconds came out as 2500 for 2.5 seconds. In `--aggregate`, `sum`, `avg` and `avg_state`
@@ -96,8 +102,8 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
   38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,
   averages, variances and standard deviations round only at the end. Results can differ substantially
-  for values that nearly cancel or have little spread around a large mean. FLOAT grouping keys
-  and extrema now print at FLOAT precision.
+  for values that nearly cancel or have little spread around a large mean. The sum or average of nothing
+  but `-0.0` is now `-0`, where 0.6.4 gave `0`. FLOAT grouping keys and extrema now print at FLOAT precision.
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
   CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
   names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.

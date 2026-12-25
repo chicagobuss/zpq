@@ -66,7 +66,8 @@ than once on both sides, joins may close a cycle, and `ON` takes any condition: 
 (`a.k = b.k + 1`), a comparison (`a.v < b.v`), or none (`ON TRUE`).
 
 An equality between the two sides is looked up in a hash table. Its two sides may be integers, DECIMALs, FLOAT or DOUBLE in any
-combination, two texts or BLOBs (compared by their bytes), or two values of one other type: BOOLEAN, DATE, TIME, TIMESTAMP or UUID.
+combination but FLOAT with DECIMAL (write `CAST(f AS DOUBLE)`), two texts or BLOBs (compared by their bytes), or two
+values of one other type: BOOLEAN, DATE, TIME, TIMESTAMP or UUID.
 Other pairs are refused as `JoinKeyTypeMismatch` (exit 2), such as a number with a text or a DATE with a TIMESTAMP: cast one side.
 `INTERVAL` is no key (`JoinKeyType`, exit 2), and a LIST, MAP or STRUCT cannot be a join key.
 A whole struct can go through a join to Parquet output. For a nested field such as `a.st.x`, select
@@ -385,6 +386,7 @@ Arrow has no UTC-adjusted flag for TIME, so a UTC-adjusted TIME exports its tick
 An unannotated `BYTE_ARRAY` (BLOB) stays unannotated through expressions (including CASE, `coalesce`, `least`, `greatest`,
 text functions, `||` and `string_agg`, so unannotated text files keep answering without writing invalid UTF-8); `CAST(b AS VARCHAR)`
 formats non-printable bytes and `"`, `'` and `\` as `\xHH`, and `decode(b)` checks UTF-8 and returns VARCHAR.
+In SQL, a BLOB doesn't cast to a number or compare with one: write `CAST(decode(b) AS INTEGER)`.
 A UUID (`FIXED_LEN_BYTE_ARRAY(16)` with the UUID annotation) stays a UUID through CASE, `coalesce`, `least`, `greatest`,
 `min`, `max`, `GROUP BY`, `DISTINCT`, `ORDER BY`, joins and windows; `CAST(u AS VARCHAR)` formats lowercase canonical
 `8-4-4-4-12` text, and text functions, `||`, `decode`, `string_agg`, `LIKE` and mixing UUID with another type are refused
@@ -671,6 +673,7 @@ keeping its mode, and refused if the file changed while it ran; `-o` writes it e
 
 - The literal is cast as a WHERE comparison casts it, and must be a value the column's type holds exactly; a FLOAT or DOUBLE column takes the nearest value (`SET x = 0.1`).
 - `WHERE` is required; to rewrite a whole column, write a `SELECT` with `-o`.
+- If the path is a symlink, the updated file takes the link's place, and the file behind the link keeps its old values.
 - Any number of rows may match; the cost grows with the pages they touch. A statement that changes no value writes
   nothing.
 - Refused, exit 2, naming the reason: repeated (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files, remote targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly, STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit

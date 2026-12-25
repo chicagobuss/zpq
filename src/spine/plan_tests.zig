@@ -385,6 +385,7 @@ test "bind: types that don't go together are named, the innermost first" {
         const schema: c.Schema = &.{
             .{ .name = "i", .meaning = c.Meaning.int32 },
             .{ .name = "s", .meaning = .text },
+            .{ .name = "b", .meaning = .{ .binary = .{} } },
             .{ .name = "u", .meaning = .uuid },
             .{ .name = "d", .meaning = .date },
             .{ .name = "tm", .meaning = .{ .time = .{ .unit = .micros, .utc = false } } },
@@ -410,6 +411,9 @@ test "bind: types that don't go together are named, the innermost first" {
         .{ "+(+'a')", "+'a'", "" },
         .{ "CAST(s AS DATE)", "CAST(VARCHAR AS DATE)", "only a DATE" },
         .{ "TRY_CAST(d AS BIGINT)", "TRY_CAST(DATE AS BIGINT)", "" },
+        .{ "CAST(b AS INTEGER)", "CAST(BLOB AS INTEGER)", "the file doesn't mark these bytes as text" },
+        .{ "TRY_CAST(b AS DOUBLE)", "TRY_CAST(BLOB AS DOUBLE)", "the file doesn't mark these bytes as text" },
+        .{ "CASE WHEN b = 10 THEN 1 END", "CAST(BLOB AS BIGINT)", "the file doesn't mark these bytes as text" },
         .{ "TRY_CAST(s AS DECIMAL(10, 2))", "TRY_CAST(VARCHAR AS DECIMAL)", "" },
         .{ "CAST('abc' AS DATE)", "CAST('abc' AS DATE)", "the text is not a valid date" },
         .{ "upper(lower(i))", "lower(INTEGER)", "" },

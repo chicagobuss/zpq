@@ -1385,6 +1385,8 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: ?*const schema
             if (args.len != 1) return error.WrongArity;
             const a = args[0];
             if (a.temporal() != null or a.isBoolean()) return error.TypeMismatch;
+            // The new engine binds without a file, and to it a BLOB is no text.
+            if (file == null and a.isBinary()) return error.TypeMismatch;
             return if (func == .cast_double) .f64 else .i64;
         },
         // A DATE or TIMESTAMP to the other (or itself), or a NULL literal to either.

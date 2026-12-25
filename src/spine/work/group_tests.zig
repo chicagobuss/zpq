@@ -1575,6 +1575,131 @@ test "FILTER: nullable predicate, all-filtered group preserved, masked arg eval 
     };
 }
 
+test "FILTER: calls with the same filter, with another one between them, or with none" {
+    const a = t.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const wide: c.Field = .{ .name = "sum", .meaning = c.Meaning.int128, .nullable = true };
+    const number: c.Field = .{ .name = "count", .meaning = c.Meaning.int64 };
+    const double: c.Field = .{ .name = "sum", .meaning = c.Meaning.float64, .nullable = true };
+    const key: c.Field = .{ .name = "k", .meaning = c.Meaning.int64 };
+    // Columns: 0 the key, 1 whole numbers with NULLs, 2 doubles, 3 and 4 the filters, of which one has NULLs.
+    const totals: []const c.Total = &.{
+        .{ .keep = .count },
+        .{ .keep = .count, .filter = .of(3) },
+        .{ .keep = .int, .arg = .of(1), .filter = .of(3) },
+        .{ .keep = .int, .arg = .of(1), .filter = .of(4) },
+        .{ .keep = .int, .arg = .of(1) },
+        .{ .keep = .count, .filter = .of(4) },
+        .{ .keep = .double, .arg = .of(2), .filter = .of(3) },
+        .{ .keep = .int, .arg = .of(1), .filter = .of(3) },
+    };
+    const fields: []const c.Field = &.{ key, number, number, wide, wide, wide, number, double, wide };
+    const answers = comptime blk: {
+        var all: [totals.len]c.Answer = undefined;
+        for (&all, 0..) |*answer, n| answer.* = .{ .of = n, .as = .itself };
+        break :blk all;
+    };
+    const Model = struct {
+        rows: i64 = 0,
+        counts: [2]i64 = @splat(0),
+        sums: [3]?i128 = @splat(null),
+        double: ?f64 = null,
+    };
+    const n = 5000;
+    const per_tile = 2100;
+    // No keys, one group, as many as a block is split into, too many for that, and more than a block has rows.
+    for ([_]usize{ 0, 1, 3, 8, 40, 3000 }) |different| for ([_]usize{ 1, 3, 1, 3 }, 0..) |workers, which| {
+        const all_kept = which >= 2;
+        _ = arena.reset(.retain_capacity);
+        const scratch = arena.allocator();
+        errdefer std.debug.print("{d} groups, {d} workers, all kept: {}\n", .{ different, workers, all_kept });
+        const step: c.Step = .{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = if (different == 0) fields[1..] else fields,
+            .op = .{ .group = .{
+                .keys = if (different == 0) &.{} else &.{.of(0)},
+                .totals = totals,
+                .answers = &answers,
+            } },
+        };
+        const st = try group.start(step, &.{}, .{ .allocator = a, .bytes = 1 << 24 }, workers, evaluator);
+        defer st.deinit(st.ctx);
+
+        var random: std.Random.DefaultPrng = .init(different * 7 + workers);
+        const some = random.random();
+        var model: std.AutoArrayHashMapUnmanaged(i64, Model) = .empty;
+        var from: usize = 0;
+        while (from < n) : (from += per_tile) {
+            const len = @min(per_tile, n - from);
+            const keys = try scratch.alloc(i64, len);
+            const ints = try scratch.alloc(i64, len);
+            const doubles = try scratch.alloc(f64, len);
+            const filters = [2][]bool{ try scratch.alloc(bool, len), try scratch.alloc(bool, len) };
+            const bits = [3][]u64{
+                try scratch.alloc(u64, wordCount(len)), // which rows are kept
+                try scratch.alloc(u64, wordCount(len)), // which whole numbers are there
+                try scratch.alloc(u64, wordCount(len)), // where the first filter is there
+            };
+            for (bits) |words| @memset(words, 0);
+            for (0..len) |i| {
+                keys[i] = if (different == 0) 0 else some.intRangeLessThan(i64, 0, @intCast(different));
+                ints[i] = some.intRangeAtMost(i64, -1000, 1000);
+                doubles[i] = @floatFromInt(some.intRangeAtMost(i32, -1000, 1000));
+                filters[0][i] = some.uintLessThan(u32, 100) < 45;
+                filters[1][i] = i % 300 < 40; // next to each other, and none in most blocks of 64
+                const kept = all_kept or some.uintLessThan(u32, 100) < 70;
+                const has_int = some.uintLessThan(u32, 100) < 90;
+                const has_filter = some.uintLessThan(u32, 100) < 95;
+                for ([_]bool{ kept, has_int, has_filter }, bits) |set, words| if (set) setBit(words, i);
+                if (!kept) continue;
+                const one = try model.getOrPut(scratch, keys[i]);
+                if (!one.found_existing) one.value_ptr.* = .{};
+                const own = one.value_ptr;
+                own.rows += 1;
+                const passes = [3]bool{ has_filter and filters[0][i], filters[1][i], true };
+                for (&own.counts, passes[0..2]) |*count, passed| count.* += @intFromBool(passed);
+                for (&own.sums, passes) |*sum, passed| if (passed and has_int) {
+                    sum.* = (sum.* orelse 0) + ints[i];
+                };
+                if (passes[0]) own.double = (own.double orelse 0) + doubles[i];
+            }
+            const w = st.worker(st.ctx, from / per_tile % workers);
+            _ = try w.tile(w.ctx, .{
+                .columns = &.{
+                    .{ .data = .{ .int = keys } },
+                    .{ .valid = bits[1], .data = .{ .int = ints } },
+                    .{ .data = .{ .double = doubles } },
+                    .{ .valid = bits[2], .data = .{ .boolean = filters[0] } },
+                    .{ .data = .{ .boolean = filters[1] } },
+                },
+                .len = len,
+                .keep = if (all_kept) &.{} else bits[0],
+                .segment = from / per_tile,
+            });
+        }
+        try drain(st, workers);
+        const table = (try st.seal(st.ctx)).sealed.groups;
+        try t.expectEqual(model.count(), table.len);
+        const indices = try scratch.alloc(usize, table.len);
+        for (indices, 0..) |*index, i| index.* = i;
+        const got = try table.gather(table.ctx, indices, .{ .allocator = scratch, .bytes = 1 << 24 });
+        const columns = if (different == 0) got.columns else got.columns[1..];
+        for (model.keys(), model.values(), 0..) |of_key, want, i| {
+            if (different > 0) try expectValue(.{ .int = of_key }, got.columns[0], i);
+            try expectValue(.{ .int = want.rows }, columns[0], i);
+            try expectValue(.{ .int = want.counts[0] }, columns[1], i);
+            try expectValue(if (want.sums[0]) |sum| .{ .wide = sum } else null, columns[2], i);
+            try expectValue(if (want.sums[1]) |sum| .{ .wide = sum } else null, columns[3], i);
+            try expectValue(if (want.sums[2]) |sum| .{ .wide = sum } else null, columns[4], i);
+            try expectValue(.{ .int = want.counts[1] }, columns[5], i);
+            try expectValue(if (want.double) |sum| .{ .double = sum } else null, columns[6], i);
+            try expectValue(if (want.sums[0]) |sum| .{ .wide = sum } else null, columns[7], i);
+        }
+    };
+}
+
 test "DISTINCT across all five lanes, shared sets, FILTER+DISTINCT, ungrouped handOver, and OOM" {
     const a = t.allocator;
     // Columns: 0=k(i64), 1=b(bool), 2=i(i64), 3=w(i128), 4=d(f64), 5=s(bytes), 6=pred(bool)

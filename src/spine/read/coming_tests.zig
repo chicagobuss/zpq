@@ -10,6 +10,7 @@ const metadata = @import("../../core/parquet/metadata.zig");
 const thrift = @import("../../core/thrift.zig");
 const fs = @import("host.zig").Fs;
 const kernel = @import("../../core/scan/read_ahead.zig");
+const test_skip = @import("../../test_skip.zig");
 
 fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]const u8 {
     var q: query.Query = undefined;
@@ -77,7 +78,7 @@ fn writeApart(io: std.Io, a: std.mem.Allocator, from: []const u8, dir: std.Io.Di
 }
 
 test "spine read: the kernel is told of chunks that aren't in memory, and of none that nobody may want" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -147,7 +148,7 @@ test "spine read: the kernel is told of chunks that aren't in memory, and of non
 }
 
 test "spine read: a dictionary that rules out a row group is all that is read of it" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -200,7 +201,7 @@ test "spine read: a dictionary that rules out a row group is all that is read of
 }
 
 test "spine read: what the kernel was told of is given back, whoever comes first" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     var c: Coming = try .init(arena.allocator(), 6, 2);
@@ -227,7 +228,7 @@ test "spine read: what the kernel was told of is given back, whoever comes first
 }
 
 test "spine read: parts of a file that nobody reads any more leave the mapping, and can still be read" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -279,7 +280,7 @@ test "spine read: parts of a file that nobody reads any more leave the mapping, 
 }
 
 test "spine read: the disk is asked for all page headers before the first of them is looked at" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -328,7 +329,7 @@ test "spine read: the disk is asked for all page headers before the first of the
 }
 
 test "spine read: the first rows that pass tell of the other chunks, but not in a large row group" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -372,7 +373,7 @@ test "spine read: the first rows that pass tell of the other chunks, but not in 
 }
 
 test "spine read: a look at a CSV file tells the kernel of long parts that aren't in memory, and finds the same" {
-    if (!Coming.works) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "madvise and mincore residency");
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

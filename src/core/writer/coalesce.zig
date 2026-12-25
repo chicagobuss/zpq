@@ -140,7 +140,7 @@ pub const Plan = struct {
             try col.dictionary.ensureTotalCapacity(a, byte_bound);
             var first_row: u64 = 0;
             var stats_complete = true;
-            var bounds_usable = elem.boundOrder().hasOrder();
+            var bounds_usable = elem.boundOrder().hasOrder() and !elem.boundOrder().isFloat();
             var filter_bits: ?[]u8 = null;
             var filters_complete = true;
             var has_filter = false;
@@ -354,7 +354,7 @@ pub const Plan = struct {
                 }
                 const st = pg.stats;
                 const pbounds = if (col.bounds_usable) (if (st) |s| s.typeOrderedBounds(col.elem) else null) else null;
-                try pages.append(a, .{ .offset = at - start, .size = std.math.cast(u32, out.pos() - at) orelse return error.TooLarge, .first_row = pg.first_row, .rows = pg.rows, .null_count = if (st) |s| s.null_count orelse -1 else -1, .min = if (pbounds) |b| b.min else null, .max = if (pbounds) |b| b.max else null });
+                try pages.append(a, .{ .offset = at - start, .size = std.math.cast(u32, out.pos() - at) orelse return error.TooLarge, .first_row = pg.first_row, .rows = pg.rows, .null_count = if (st) |s| s.null_count orelse -1 else -1, .nan_count = if (st) |s| s.nan_count else null, .min = if (pbounds) |b| b.min else null, .max = if (pbounds) |b| b.max else null });
                 try countEncoding(a, cm, h.type, encoding);
             }
             cm.total_compressed_size = @intCast(out.pos() - start);
@@ -556,7 +556,7 @@ fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.Colu
             id.* = map[id.*];
         }
     }
-    const width = enc.bitWidthFor(@intCast(entries -| 1));
+    const width = enc.dictIndexBitWidth(entries);
     const encoded = try rle.encode(a, ids, width);
     const codes = try std.mem.concat(a, u8, &.{ &.{width}, encoded });
     if (h.data_page_header != null) {
@@ -1142,4 +1142,87 @@ test "coalesce never promotes deprecated min/max whose order disagrees with type
     var out: streaming.SinkOut = .{ .sink = sink.sink() };
     const rg = try fplan.write(a, &out);
     try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
+}
+
+test "coalesce omits float ColumnIndex from page-header stats and keeps dict index bit width >= 1" {
+    const streaming = @import("streaming.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. FLOAT V1 page-header min_value = +0.0, max_value = 1.0 (no input ColumnIndex): emit no ColumnIndex.
+    {
+        const makeFloatSrc = struct {
+            fn go(aa: std.mem.Allocator) !Source {
+                var sink: streaming.MemorySink = .{ .arena = aa };
+                var out: streaming.SinkOut = .{ .sink = sink.sink() };
+                var body: [8]u8 = undefined;
+                std.mem.writeInt(u32, body[0..4], @bitCast(@as(f32, -0.0)), .little);
+                std.mem.writeInt(u32, body[4..8], @bitCast(@as(f32, 1.0)), .little);
+                var pmin: [4]u8 = undefined;
+                var pmax: [4]u8 = undefined;
+                std.mem.writeInt(u32, &pmin, @bitCast(@as(f32, 0.0)), .little);
+                std.mem.writeInt(u32, &pmax, @bitCast(@as(f32, 1.0)), .little);
+                var hw = thrift.Writer.init(aa);
+                hw.writeStructBegin();
+                try hw.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+                try hw.writeFieldI32(2, 8);
+                try hw.writeFieldI32(3, 8);
+                try hw.writeFieldBegin(.Struct, 5);
+                hw.writeStructBegin();
+                try hw.writeFieldI32(1, 2);
+                try hw.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+                try hw.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+                try hw.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+                try hw.writeFieldBegin(.Struct, 5);
+                try (schema.Statistics{ .min_value = &pmin, .max_value = &pmax, .null_count = 0 }).write(&hw);
+                try hw.writeStructEnd();
+                try hw.writeStructEnd();
+                try out.write(hw.bytes());
+                try out.write(&body);
+                const elem: schema.SchemaElement = .{ .type = .FLOAT, .type_length = null, .repetition_type = .REQUIRED, .name = "f", .num_children = null, .scale = null, .precision = null, .field_id = null };
+                var root = elem;
+                root.type = null;
+                root.name = "schema";
+                root.num_children = 1;
+                root.repetition_type = null;
+                const meta = try aa.create(schema.FileMetaData);
+                meta.* = .{ .version = 1, .schema = .empty, .row_groups = .empty, .num_rows = 2, .created_by = null };
+                try meta.schema.appendSlice(aa, &.{ root, elem });
+                var path: schema.StringList = .empty;
+                try path.append(aa, "f");
+                var encs: schema.EncodingList = .empty;
+                try encs.append(aa, .PLAIN);
+                var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = 2, .total_byte_size = @intCast(out.pos()) };
+                try rg.columns.append(aa, .{ .file_path = null, .file_offset = 0, .meta_data = .{ .type = .FLOAT, .codec = .UNCOMPRESSED, .num_values = 2, .encodings = encs, .path_in_schema = path, .data_page_offset = 0, .dictionary_page_offset = null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(out.pos()), .statistics = .{ .min_value = &pmin, .max_value = &pmax, .null_count = 0 } } });
+                try meta.row_groups.append(aa, rg);
+                return .{ .bytes = sink.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
+            }
+        }.go;
+        const s0 = try makeFloatSrc(a);
+        const s1 = try makeFloatSrc(a);
+        const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+        var sink: streaming.MemorySink = .{ .arena = a };
+        var out: streaming.SinkOut = .{ .sink = sink.sink() };
+        const rg = try plan.write(a, &out);
+        try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
+        try std.testing.expect(rg.columns.items[0].meta_data.?.statistics.?.min_value == null);
+    }
+
+    // 2. Duplicate dictionary [42, 42] + [42] collapses to 1 entry; remapped RLE bit width must be 1, not 0.
+    {
+        const s0 = try testSource(a, &.{ 42, 42 }, &.{ 0, 1 }, false, false);
+        const s1 = try testSource(a, &.{42}, &.{0}, false, false);
+        const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+        try std.testing.expectEqual(@as(usize, 1), plan.columns[0].entries.items.len);
+        var sink: streaming.MemorySink = .{ .arena = a };
+        var out: streaming.SinkOut = .{ .sink = sink.sink() };
+        const rg = try plan.write(a, &out);
+        const data_off: usize = @intCast(rg.columns.items[0].meta_data.?.data_page_offset);
+        var r = thrift.Reader.init(sink.buffer.items[data_off..]);
+        _ = try schema.PageHeader.read(&r);
+        try std.testing.expectEqual(@as(u8, 1), sink.buffer.items[data_off + r.pos]);
+        var reader = @import("../parquet/column.zig").ColumnChunkReader(i32).init(sink.buffer.items, .UNCOMPRESSED, .{ .max_def = 0, .max_rep = 0 }, a);
+        try std.testing.expectEqualSlices(i32, &.{ 42, 42, 42 }, (try reader.readAll(3)).values);
+    }
 }

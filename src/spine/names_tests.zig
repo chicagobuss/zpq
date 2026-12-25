@@ -131,6 +131,17 @@ test "names: letter case tells texts and columns inside an expression apart" {
             "SELECT max(CONCAT(s, 'a')) AS x, max(concat(s, 'A')) AS y FROM 'signed.csv'",
             "{\"x\":\"aa\",\"y\":\"aA\"}",
         },
+        // `abs(t.v)` is a key and `ABS(t.V)` isn't, so the names of the tables stay in the names of the columns.
+        .{
+            "SELECT ABS(t.V), count(*) FROM 'signed.csv' AS t JOIN 'one.csv' ON x = 1 GROUP BY abs(t.v), t.V " ++
+                "ORDER BY 1, 2 LIMIT 1",
+            "{\"ABS(t.V)\":1,\"count(*)\":1}",
+        },
+        .{
+            "SELECT ABS(t.v), count(*) FROM 'signed.csv' AS t JOIN 'one.csv' ON x = 1 GROUP BY abs(t.v), t.V " ++
+                "HAVING ABS(t.V) > 0 ORDER BY 1, 2 LIMIT 1",
+            "{\"ABS(t.v)\":2,\"count(*)\":1}",
+        },
         // Two subqueries over different columns stay two values.
         .{
             "SELECT (SELECT MAX(ABS(v)) FROM 'signed.csv') AS x, (SELECT max(abs(V)) FROM 'signed.csv') AS y, count(*) AS n " ++

@@ -35,4 +35,4 @@ Memory and trust:
       --max-memory SIZE       What zpq may hold here while it puts the parts
                               together. Default: 384 MiB.
       --scan-all              Have the workers test every row, whatever the
-                              files' statistics say can be skipped.
+                              files' metadata says can be skipped.

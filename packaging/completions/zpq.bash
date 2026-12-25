@@ -4,12 +4,13 @@ _zpq() {
   if [[ $COMP_CWORD == 1 ]]; then
     COMPREPLY=($(compgen -W 'query inspect schema conform fanout help --help --version' -- "$cur")); return
   fi
-  case "$prev" in
-    --format) COMPREPLY=($(compgen -W 'json ndjson csv arrow parquet' -- "$cur")); return ;;
-    --codec) COMPREPLY=($(compgen -W 'snappy zstd gzip lz4 lz4_raw uncompressed' -- "$cur")); return ;;
-    --parquet-version) COMPREPLY=($(compgen -W 'v1 v2' -- "$cur")); return ;;
-    --compress-priority) COMPREPLY=($(compgen -W 'size speed' -- "$cur")); return ;;
-    --input-format) COMPREPLY=($(compgen -W 'auto parquet csv' -- "$cur")); return ;;
+  case "${COMP_WORDS[1]} $prev" in
+    "inspect --format") COMPREPLY=($(compgen -W 'json' -- "$cur")); return ;;
+    *" --format") COMPREPLY=($(compgen -W 'json ndjson csv arrow parquet' -- "$cur")); return ;;
+    *" --codec") COMPREPLY=($(compgen -W 'snappy zstd gzip lz4 lz4_raw uncompressed' -- "$cur")); return ;;
+    *" --parquet-version") COMPREPLY=($(compgen -W 'v1 v2' -- "$cur")); return ;;
+    *" --compress-priority") COMPREPLY=($(compgen -W 'size speed' -- "$cur")); return ;;
+    *" --input-format") COMPREPLY=($(compgen -W 'auto parquet csv' -- "$cur")); return ;;
   esac
   case "${COMP_WORDS[1]}" in
     query) words='-q --query -c --columns -s --select -f --filter -a --aggregate -g --group-by --column-order --limit -o --output --format --no-fsync --codec --compress-priority --parquet-version --row-group-size --row-group-bytes --bloom-filter --no-bloom-filters --input-format --csv-delimiter --csv-header --csv-no-header --csv-null --csv-types --csv-strict -j --threads --max-memory --trust-stats --scan-all --max-expression-depth --explain --summary=json --profile --profile-summary --help' ;;

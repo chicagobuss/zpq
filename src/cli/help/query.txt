@@ -4,8 +4,9 @@ zpq query: filter, join, aggregate and rewrite Parquet and CSV files
   zpq query FILE... [options]
   zpq query --query "UPDATE 'FILE' SET col = value WHERE ..." [-o FILE]
 
-FILE is a path, a quoted glob such as 'day-*.parquet', or a URL that starts
-with s3://, az://, abfss:// or https://. CSV files have to be local.
+FILE is a path, a quoted glob such as 'day-*.parquet', or a URL: s3:// for S3,
+and az://, abfss:// or https:// for Azure Blob Storage. zpq doesn't download
+files from other https:// addresses. CSV files have to be local.
 Rows go to stdout as NDJSON, one JSON object per line.
 
 What to ask:
@@ -68,9 +69,9 @@ Speed, memory and trust:
                               the file's statistics. Faster, and only as correct
                               as the program that wrote them. If they don't
                               count NaN, > and >= can leave out rows with NaN.
-      --scan-all              Read every page, whatever the file's statistics
-                              say can be skipped. Slower. For files whose writer
-                              you don't trust.
+      --scan-all              Test every row, whatever the file's metadata says
+                              can be skipped. Slower. For files whose writer you
+                              don't trust.
       --max-expression-depth N
                               Roughly how many constants a chain like 1 + 1 +
                               ... may add up. Default: 1000.

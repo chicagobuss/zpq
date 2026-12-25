@@ -14,6 +14,7 @@ Output
   What went to stdout before an error can't be taken back, so check the exit
   code, in a pipe with `set -o pipefail`.
   --format parquet and arrow don't write to a terminal. jsonl means ndjson.
+  --codec lz4_raw is the same as lz4, and --profile-summary=text is the default.
   docs/output-format.md says how each type is printed.
 
 Aggregates

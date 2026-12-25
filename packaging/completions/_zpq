@@ -40,7 +40,7 @@ case $words[2] in
       '--threads[Use N threads]:value:_files' \
       '--max-memory[What a query may hold in memory, such as 500MB or 2GB]:value:_files' \
       '--trust-stats[Answer min, max, count(column) and some sums from the file'\''s statistics]' \
-      '--scan-all[Read every page, whatever the file'\''s statistics say can be skipped]' \
+      '--scan-all[Test every row, whatever the file'\''s metadata says can be skipped]' \
       '--max-expression-depth[Roughly how many constants a chain like 1 + 1 + ... may add up]:value:_files' \
       '--explain[Print the plan as JSON and don'\''t run the query]' \
       '--summary=json[At the end, print row counts and times as JSON on stderr]' \
@@ -48,7 +48,7 @@ case $words[2] in
       '--profile-summary[Print on stderr where the time went]' ;;
   inspect)
     _arguments '*:file:_files' \
-      '--format[Print one JSON object for all files]:value:(json ndjson csv arrow parquet)' \
+      '--format[Print one JSON object for all files]:value:(json)' \
       '--detail[Also read page headers, page indexes and Bloom filter headers, at most 8 MiB of them per file]' ;;
   schema)
     _arguments '*:file:_files' ;;
@@ -72,6 +72,6 @@ case $words[2] in
       '--endpoint[Call this address instead of AWS, for tests on your machine]:value:_files' \
       '--sign-endpoints[Sign the calls to --endpoint as AWS wants it]' \
       '--max-memory[What zpq may hold here while it puts the parts together]:value:_files' \
-      '--scan-all[Have the workers test every row, whatever the files'\'' statistics say can be skipped]' ;;
+      '--scan-all[Have the workers test every row, whatever the files'\'' metadata says can be skipped]' ;;
   help) _values command query inspect schema conform fanout ;;
 esac

@@ -30,6 +30,7 @@ const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
 const addBits = @import("keys.zig").addBits;
 const addShared = @import("keys.zig").addShared;
+const whole_words = @import("keys.zig").whole_words;
 const rows = @import("rows.zig");
 const block = @import("block.zig");
 const turns_of = @import("turns.zig");
@@ -253,7 +254,12 @@ pub const Bits = struct {
     left: usize,
     /// Whether the words are the shares'.
     shared: bool = false,
+    /// Whether at least half of the shared ones that it looked at last were there.
+    there: bool = false,
     by_group: ByGroup = .{},
+
+    /// So many of a block's bits say whether most of the next block's are there.
+    const looked_at = 32;
 
     pub fn deinit(bits: *Bits, a: Allocator) void {
         if (bits.shared) bits.by_group.list.deinit(a) else bits.by_group.deinit(a, bits.near);
@@ -292,15 +298,15 @@ pub const Bits = struct {
     }
 
     /// Take the values of these rows. Those that have no bit move to the front, and it returns how many there are.
-    pub fn take(bits: *const Bits, from: anytype, lanes: []u32, groups: []u32) usize {
+    pub fn take(bits: *Bits, from: anytype, lanes: []u32, groups: []u32) usize {
         return if (bits.shared) bits.takeAll(true, from, lanes, groups) else bits.takeAll(false, from, lanes, groups);
     }
 
-    fn takeAll(bits: *const Bits, comptime shared: bool, from: anytype, lanes: []u32, groups: []u32) usize {
+    fn takeAll(bits: *Bits, comptime shared: bool, from: anytype, lanes: []u32, groups: []u32) usize {
         var n: usize = 0;
         var known: usize = 0;
         var to: [rows.block]struct { word: *u64, bit: u64 } = undefined;
-        const crowded = shared and manyAlike(groups);
+        const look_first = shared and (bits.there or manyAlike(groups));
         for (0..lanes.len) |i| {
             const lane = lanes[i];
             const group = groups[i];
@@ -310,7 +316,7 @@ pub const Bits = struct {
                 if (shared) {
                     // A write that no other worker may come between waits for its line, and all after it do too. So all
                     // lines are asked for first.
-                    if (crowded) @prefetch(word, .{}) else @prefetch(word, .{ .rw = .write });
+                    if (look_first) @prefetch(word, .{}) else @prefetch(word, .{ .rw = .write });
                     to[known] = .{ .word = word, .bit = bit };
                     known += 1;
                 } else word.* |= bit;
@@ -320,13 +326,19 @@ pub const Bits = struct {
             groups[n] = group;
             n += 1;
         }
-        for (to[0..known]) |one| if (crowded) addBits(one.word, one.bit, false) else addShared(one.word, one.bit);
+        // `addBits` reads nothing first without whole words.
+        if (whole_words and shared and known >= looked_at) {
+            var there: usize = 0;
+            for (to[0..looked_at]) |one| there += @intFromBool(@atomicLoad(u64, one.word, .monotonic) & one.bit != 0);
+            bits.there = there * 2 >= looked_at;
+        }
+        for (to[0..known]) |one| if (look_first) addBits(one.word, one.bit, false) else addShared(one.word, one.bit);
         return n;
     }
 
     /// Whether one group has so many of these rows that all workers write to its few words, and then each waits for the
-    /// others. Most of its bits are there soon, so it pays to look first. For groups that are met evenly it doesn't: a
-    /// line that was only read has to be asked for again to write it.
+    /// others. Most of its bits are there soon, so it pays to look first. For groups that are met evenly it doesn't until
+    /// most of their bits are there (`Bits.there`): a line that was only read has to be asked for again to write it.
     fn manyAlike(groups: []const u32) bool {
         if (groups.len < 3) return false;
         // With the row before the last one too, since rows of two kinds can come in turns.

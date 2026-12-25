@@ -47,7 +47,10 @@ const Reader = struct {
                 _ = try r.query(node, with);
                 return .skip;
             },
-            lp.LP_FROM_TABLE => try r.table(std.mem.span(node.u.from_table.name)),
+            lp.LP_FROM_TABLE => {
+                const from = node.u.from_table;
+                if (from.single_quoted == 0) try r.table(std.mem.span(from.name)); // else it is always a file
+            },
             else => {},
         }
         return .children;

@@ -363,6 +363,10 @@ test "names: a table of a WITH that nobody reads isn't looked at" {
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT (SELECT max(nope) FROM u) AS n FROM 'two.csv'", "UnknownColumn" },
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT n FROM (WITH v AS (SELECT * FROM u) SELECT count(*) AS n FROM v) AS s", "UnknownColumn" },
         .{ "WITH u AS (SELECT nope FROM 'two.csv') SELECT a AS n FROM 'two.csv' UNION ALL SELECT nope AS n FROM u", "UnknownColumn" },
+        // A name in single quotes is always a file's.
+        .{ "WITH \"two.csv\" AS (SELECT * FROM 'missing.csv') SELECT count(*) AS n FROM 'two.csv'", "{\"n\":3}" },
+        .{ "WITH \"two.csv\" AS (SELECT * FROM 'missing.csv'), v AS (SELECT a FROM 'two.csv') SELECT sum(a) AS n FROM v", "{\"n\":6}" },
+        .{ "WITH \"two.csv\" AS (SELECT nope FROM 'two.csv') SELECT count(*) AS n FROM \"two.csv\"", "UnknownColumn" },
         // Two of one name are one too many, read or not.
         .{ "WITH u AS (SELECT a FROM 'two.csv'), U AS (SELECT id FROM 'two.csv') SELECT count(*) AS n FROM 'two.csv'", "CteDuplicate" },
     });

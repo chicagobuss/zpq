@@ -969,6 +969,29 @@ const Planner = struct {
             else => return,
         };
         if (plan.order == .any) p.nobodyAsks(from[0].read);
+        if (op == .group and plan.keys.len == 1) plan.but_null = p.leavesNull(op.group, slots);
+    }
+
+    /// Whether `group` makes nothing of a row where the first column of its reader's input is NULL.
+    fn leavesNull(p: *const Planner, group: c.GroupPlan, slots: ?[]const c.ProgramId) bool {
+        if (group.keys.len > 0) return false;
+        return for (group.totals) |total| {
+            var id = total.arg orelse break false;
+            if (total.filter != null or total.arg2 != null) break false;
+            if (slots) |list| {
+                const does = p.programs.of(id).does;
+                if (does != .column or does.column >= list.len) break false;
+                id = list[does.column];
+            }
+            const does = p.programs.of(id).does;
+            if (does != .column or does.column != 0) break false;
+            switch (total.keep) {
+                .count, .int, .wide, .double => {},
+                .min_int, .max_int, .min_wide, .max_wide, .min_double, .max_double => {},
+                .min_bool, .max_bool, .min_bytes, .max_bytes => {},
+                else => break false,
+            }
+        } else true;
     }
 
     /// Whether all of the `width` keys of some groups are among `by`, so that no two groups have the same values there.
@@ -992,8 +1015,11 @@ const Planner = struct {
         const made = for (p.phases.items) |one| {
             if (one.into == id) break one;
         } else return;
+        const plan = p.stepAt(id).op.group;
         for (made.arms) |arm_| {
             const below = p.stepAt(arm_.read);
+            if (below.op == .read and below.op.read.counts == .places and below.op.read.filter == null and
+                plan_check.canBeWhich(p.programs, plan)) below.op.read.counts = .which;
             if (below.op != .group or below.op.group.order != .told) continue;
             below.op.group.order = .any;
             p.nobodyAsks(arm_.read);

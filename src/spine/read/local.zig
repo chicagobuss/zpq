@@ -176,6 +176,8 @@ const Worker = struct {
     tiles: tiles.Tiles,
     /// Between segments, or through with one.
     idle: bool = true,
+    /// Whether what its rows can have has been handed out already, or can't be.
+    offered: bool = false,
     /// Its tiles so far, those with rows left, and whether the kernel knows of all chunks.
     seen: usize = 0,
     left: usize = 0,
@@ -309,6 +311,7 @@ const Local = struct {
             w.group.to = w.to;
         };
         w.len = 0;
+        w.offered = false;
         w.idle = false;
         w.seen = 0;
         w.left = 0;
@@ -372,6 +375,11 @@ const Local = struct {
         const w = &r.workers[id];
         w.scratch.clear();
         if (w.idle) return null;
+        if (fb.known) {
+            counts.add(.known_by_entry);
+            (tiles.Step{ .next = .passed, .rows = w.to }).count(r.lent, id);
+            w.from = w.to;
+        }
         const file = w.piece.file;
         const lent = w.len > 0;
         w.from += w.len;
@@ -390,6 +398,11 @@ const Local = struct {
         }
         // This is about what was lent before, and about what is read now. Where nothing is read, the last check will do.
         if (r.reads(w)) try file.backing.intact(file.path);
+        if (try r.valuesOf(w)) |values| {
+            // Then nothing else of the row group may be read, so this is about what has been read of it.
+            try file.backing.intact(file.path);
+            return .{ .values = values };
+        }
         const step = try r.countRows(w) orelse try r.decode(w);
         // That these rows aren't wanted has to be true of the file that was opened. Nobody may ask for more.
         // And what has been counted says so of all rows at once, so it is asked before anybody has it.
@@ -418,11 +431,23 @@ const Local = struct {
         if (p.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
         Coming.over(p.file.backing.mapped, w.group.spans);
     }
-    /// All rows of the segment as counts, if the plan asks for that and the segment is a whole row group.
+    /// Whether the plan asks for counts and the segment is a whole row group.
+    fn mayCount(r: *const Local, w: *const Worker) bool {
+        // The cuts of the plan ask no more than its filter does, and that is asked of every value.
+        if (r.cuts.len != r.plan.cuts.len or r.plan.filter == null and r.cuts.len > 0) return false;
+        return r.plan.counts != .none and !r.copies and w.piece.csv == null and w.piece.part == null and w.from == 0;
+    }
+    /// What the rows of the segment can have, once, if the plan asks which values there are.
+    fn valuesOf(r: *Local, w: *Worker) !?C.Values {
+        if (r.plan.counts != .which or w.offered or !r.mayCount(w)) return null;
+        w.offered = true;
+        const bytes = w.piece.file.backing.slice();
+        const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
+        return w.tiles.valuesOf(&w.scratch, w.group, all, r.plan);
+    }
+    /// All rows of the segment as counts.
     fn countRows(r: *Local, w: *Worker) !?tiles.Step {
-        // Those of the plan ask no more than its filter does, and that is asked of every value.
-        if (r.cuts.len != r.plan.cuts.len or r.plan.filter == null and r.cuts.len > 0) return null;
-        if (r.plan.counts == .none or r.copies or w.piece.csv != null or w.piece.part != null or w.from > 0) return null;
+        if (!r.mayCount(w)) return null;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan) orelse return null;

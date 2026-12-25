@@ -793,6 +793,8 @@ pub const GroupPlan = struct {
     /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
     /// counts all rows. Otherwise empty, and the step takes no `Counted`.
     counts: []const ?usize = &.{},
+    /// Nobody asks for the group whose only key is NULL, so it may be missing.
+    but_null: bool = false,
     /// What there is to read before any row is left out, if the files say so. For the coded loop, to tell early whether
     /// codes are worth it.
     size: ?struct { rows: u64, segments: u64 } = null,
@@ -1135,8 +1137,9 @@ pub const ReadPlan = struct {
     /// The keeper after this read takes a `Counted` for a whole row group in place of its rows, and gets the same from it.
     /// READ hands one out where it can count all columns by their dictionaries, and rows everywhere else. With a `filter`
     /// it counts only what that keeps, and the step that has the same one is passed by. `places`: it also says where each
-    /// value comes first. `plan_check.zig` has what else has to be true of such a read and its steps.
-    counts: enum { none, times, places } = .none,
+    /// value comes first. `which`: all that is asked is which values there are, so it first offers those that there can
+    /// be, and has no `filter`. `plan_check.zig` has what else has to be true of such a read and its steps.
+    counts: enum { none, times, places, which } = .none,
     window: Window = .{},
 
     /// Whether READ may make several segments of a large row group. Not where
@@ -1314,8 +1317,11 @@ pub const Offer = union(enum) { tile: Tile, frame: Frame };
 /// and none of them is wanted. These are at most a tile, or a whole segment
 /// that its dictionaries rule out. It returns instead of searching on, because
 /// only the driver knows whether the segment is still needed. No step hears of
-/// it. `counted`: a whole row group at once, only if `ReadPlan.counts` asks for that.
-pub const Next = union(enum) { offer: Offer, passed, counted: Counted };
+/// it. `counted`: a whole row group at once, only if `ReadPlan.counts` asks for that. `values`: before such a row group,
+/// if it asks for `which`. All of its rows have one of these, or NULL if it says so, but there may be some that no row
+/// has. `Feedback.known` answers that. They live as long as a tile.
+pub const Next = union(enum) { offer: Offer, passed, counted: Counted, values: Values };
+pub const Values = struct { of: Plain, or_null: bool };
 /// All rows of a row group, as how often each value comes. Nothing says which rows have it, nor what the other columns
 /// have there, so this is only for a step for which neither matters. It isn't an `Offer`: it goes from the reader to the
 /// keeper and can't be handed on. It lives as long as a tile.
@@ -1337,6 +1343,8 @@ pub const Counted = struct {
         absent: u64,
         /// The first row that has each of them, as in `Tile.first`, if `ReadPlan.counts` asks for that. Then none is NULL.
         first: []const u32 = &.{},
+        /// With `first`: the ones that some row has, by where the first of those is.
+        in_order: []const u32 = &.{},
     };
 
     /// Whether every column has just as many rows as there are.
@@ -1348,7 +1356,19 @@ pub const Counted = struct {
             if (entries != column.times.len) return error.BadCounts;
             if (column.first.len > 0 and (column.first.len != entries or column.absent > 0)) return error.BadCounts;
             var rows = column.absent;
-            for (column.times) |n| rows = try std.math.add(u64, rows, n);
+            var come: usize = 0;
+            for (column.times) |n| {
+                rows = try std.math.add(u64, rows, n);
+                come += @intFromBool(n > 0);
+            }
+            if (column.first.len > 0) {
+                // A filter takes some of them away later, and they stay in the list.
+                if (column.in_order.len < come) return error.BadCounts;
+                for (column.in_order, 0..) |code, i| {
+                    if (code >= entries) return error.BadCounts;
+                    if (i > 0 and column.first[column.in_order[i - 1]] >= column.first[code]) return error.BadCounts;
+                }
+            }
             if (rows != counted.rows) return error.BadCounts;
         }
     }
@@ -1501,6 +1521,8 @@ pub const Rest = struct { best: ?Column = null };
 pub const Feedback = struct {
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
+    /// After `Next.values`: the keeper has had all of them, so the row group needn't be read.
+    known: bool = false,
 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.
 /// The driver resolves plan.cuts before opening the reader. The resolved
@@ -1812,6 +1834,9 @@ pub const StepWorker = struct {
     tile: *const fn (*anyopaque, Tile) anyerror!Reply,
     /// Only for the first step after a read with `ReadPlan.counts`.
     counted: ?*const fn (*anyopaque, Counted) anyerror!Reply = null,
+    /// Whether rows with these values, whichever they are and however many, would change nothing. Only for the keeper
+    /// after a read that counts `which`.
+    knows: ?*const fn (*anyopaque, Values) anyerror!bool = null,
     /// Only a step that can use undecoded chunks takes one.
     frame: *const fn (*anyopaque, Frame) anyerror!Reply,
     /// Asked for as long as the last reply said more.

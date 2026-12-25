@@ -41,6 +41,8 @@ pub const What = enum {
     counted_by_entry,
     /// Footers that a thread had read before their turn.
     footer_read_early,
+    /// And those of which nothing but the dictionary was read, since the keeper had all that is in it.
+    known_by_entry,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

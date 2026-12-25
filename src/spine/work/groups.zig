@@ -781,6 +781,38 @@ pub const Part = struct {
         }
     }
 
+    /// Whether each of these rows has a group that is there. Unlike `lookUp`, this finds it wherever it is.
+    pub fn hasAll(part: *Part, keys: []const c.Column, some: rows.Lanes, hashes: []const u64) !bool {
+        if (part.slots.len == 0) return false;
+        var group_room: [rows.block]u32 = undefined;
+        var found_room: [rows.block]bool = undefined;
+        const found = found_room[0..hashes.len];
+        part.lookUp(keys, some, hashes, group_room[0..hashes.len], found);
+        for (some.each, hashes, found) |lane, hash, known| {
+            if (known) continue;
+            try part.makeRecords(1);
+            const row = part.write(keys, .of(&.{lane}), &.{hash});
+            const there = switch (part.mindsNulls(row)) {
+                inline else => |nulls| part.isThere(nulls, row),
+            };
+            if (!there) return false;
+        }
+        return true;
+    }
+
+    /// Whether the only one of `some` has a group.
+    fn isThere(part: *const Part, comptime nulls: bool, some: Written) bool {
+        const slots = part.index();
+        const before = @as(u32, @intCast(part.base)) -% 1;
+        const row = some.row(0);
+        var slot = slots.first(row[0]);
+        while (true) : (slot = slots.after(slot)) {
+            const entry = slots.slots[slot];
+            if (entry == 0) return false;
+            if (slots.like(entry, row[0]) and part.hasRow(nulls, some, 0, row, before +% slots.numberOf(entry))) return true;
+        }
+    }
+
     /// Take back what was `found` wherever the only key, which the hash says, is another in that group.
     fn compareHashes(
         part: *const Part,

@@ -416,6 +416,8 @@ const Group = struct {
         /// Whether that is so in the last rows, and how many the groups that are its own have got.
         close: bool = false,
         folded: usize = 0,
+        /// Of the rows that have come as counts, how many entries of dictionaries they had.
+        entries: struct { rows: usize = 0, of: usize = 0 } = .{},
         /// Of the rows since it has those, how many have come and how many had a group of its own. Null once it is no
         /// use to look there first.
         looked: ?struct { rows: usize = 0, found: usize = 0 } = .{},
@@ -586,24 +588,27 @@ const Group = struct {
             const s = w.shared;
             if (s.plan.keys.len != 1 or input.columns.len != 1) return error.UnexpectedCounts;
             const from = input.columns[0];
-            if (from.first.len != from.times.len or from.absent > 0) return error.UnexpectedCounts;
+            const places = from.first.len > 0;
+            // Without places nobody asks where a group begins, and NULL is a value like others.
+            if (!places and s.layout.positions) return error.UnexpectedCounts;
+            if (places and (from.first.len != from.times.len or from.absent > 0)) return error.UnexpectedCounts;
             w.scratch.clear();
             const a = w.scratch.allocator();
+            const listed = try a.alloc(u32, from.times.len);
             var n: usize = 0;
-            for (from.times) |times| n += @intFromBool(times > 0);
-            const all = try a.alloc(u32, n);
-            n = 0;
-            for (from.times, 0..) |times, code| if (times > 0) {
-                all[n] = @intCast(code);
-                n += 1;
-            };
             // Of values that are one key, such as 0 and -0, the group has the one that came first.
-            std.mem.sortUnstable(u32, all, from.first, struct {
-                fn before(first: []const u32, x: u32, y: u32) bool {
-                    return first[x] < first[y];
+            if (places) {
+                for (from.in_order) |code| {
+                    listed[n] = code;
+                    n += @intFromBool(from.times[code] > 0);
                 }
-            }.before);
-            var left: []const u32 = all;
+            } else for (from.times, 0..) |times, code| {
+                listed[n] = @intCast(code);
+                n += @intFromBool(times > 0);
+            }
+            w.entries.of += n;
+            w.entries.rows +|= std.math.lossyCast(usize, input.rows);
+            var left: []const u32 = listed[0..n];
             while (left.len > 0) {
                 const codes = left[0..@min(left.len, c.Lease.most_rows)];
                 left = left[codes.len..];
@@ -611,13 +616,55 @@ const Group = struct {
                 const positions = try a.alloc(c.Position, codes.len);
                 for (times, positions, codes) |*count, *at, code| {
                     count.* = from.times[code];
-                    at.* = .{ .segment = input.segment, .row = from.first[code] };
+                    at.* = .{ .segment = input.segment, .row = if (places) from.first[code] else 0 };
                 }
                 const key: c.Column = .{ .data = try per_entry.valuesOf(a, from.values, codes, &.{}) };
                 try w.takeTimes(&.{key}, times, .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions });
-                if (s.plan.few) |enough| if (w.madeTooMany(enough, s.sizes.own)) return false;
+                if (s.plan.few) |enough| if (w.madeTooMany(enough, w.mostByEntry())) return false;
+            }
+            if (from.absent > 0 and !s.plan.but_null) {
+                const key: c.Column = .{ .valid = &.{0}, .data = switch (from.values) {
+                    inline else => |values, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), try a.dupe(
+                        std.meta.Elem(@TypeOf(values)),
+                        &.{if (lane == .bytes) "" else std.mem.zeroes(std.meta.Elem(@TypeOf(values)))},
+                    )),
+                } };
+                try w.takeTimes(&.{key}, &.{from.absent}, .{ .columns = &.{}, .len = 1, .segment = input.segment });
             }
             return true;
+        }
+
+        /// How much its own groups may take if a dictionary's entries have brought them. If those stand for many rows
+        /// each, they are cheap even where no cache has room for the groups. See `Codes.pays`.
+        fn mostByEntry(w: *const Worker) usize {
+            const s = w.shared;
+            return if (w.entries.of < w.entries.rows / 4) s.lease.bytes / 8 / s.workers.len else s.sizes.own;
+        }
+
+        /// Whether its own groups have all of these.
+        pub fn knows(w: *Worker, values: c.Values) !bool {
+            const s = w.shared;
+            if (s.plan.keys.len != 1 or s.plan.totals.len > 0 or s.by != null) return error.UnexpectedCounts;
+            if (w.lends) return false;
+            w.scratch.clear();
+            const key: []const c.Column = &.{.{ .data = switch (values.of) {
+                inline else => |own, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), own),
+            } }};
+            const len = switch (values.of) {
+                inline else => |own| own.len,
+            };
+            var from: usize = 0;
+            var buffer: [rows.block]u32 = undefined;
+            var room: [rows.block]u64 = undefined;
+            while (rows.nextBlock(.{ .columns = key, .len = len }, &from, &buffer)) |lanes| {
+                const hashes = room[0..lanes.each.len];
+                rows.hash(.{ .columns = key }, lanes.indices(), .equal, hashes, null);
+                if (!try w.own.hasAll(key, lanes, hashes)) return false;
+            }
+            if (!values.or_null or s.plan.but_null) return true;
+            var none = key[0];
+            none.valid = &.{0};
+            return len > 0 and try w.own.hasAll(&.{none}, .of(&.{0}), &.{rows.hashOfNull()});
         }
 
         /// They never wait for their share, since what waits is one row each. So there is always a group of its own for
@@ -639,7 +686,7 @@ const Group = struct {
                 w.folded +|= groups.len;
             }
             // If they have to be few, whoever called this looks whether they are.
-            if (w.own.size() <= s.sizes.own or s.plan.few != null) return;
+            if (w.own.size() <= w.mostByEntry() or s.plan.few != null) return;
             if (s.sizes.lists) |plan| {
                 if (w.codes) |*codes| {
                     codes.settle(&w.own);
@@ -705,7 +752,7 @@ const Group = struct {
                 else
                     s.sizes.own;
                 if (s.plan.few) |enough| {
-                    if (w.madeTooMany(enough, @min(most, s.sizes.own))) return .{ .flow = .{ .not_proven = .proof } };
+                    if (w.madeTooMany(enough, if (by_codes) most else @min(most, s.sizes.own))) return .{ .flow = .{ .not_proven = .proof } };
                     continue;
                 }
                 if (w.own.size() <= most) continue;

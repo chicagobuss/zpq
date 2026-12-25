@@ -1124,20 +1124,23 @@ const Worker = struct {
         w.segments += 1;
         const n = arm.phase.before + segment;
         var stop = false;
+        var known = false;
         var probed_first = false;
         while (true) {
             const began = if (arm.timed) clock.monoNs() else 0;
-            const came = try arm.reader.nextTile(w.n, .{ .stop = stop }) orelse {
+            const came = try arm.reader.nextTile(w.n, .{ .stop = stop, .known = known }) orelse {
                 w.addDecode(began);
                 break;
             };
             w.addDecode(began);
+            known = false;
             switch (came) {
                 .offer => |offer| if (!arm.drops_all) {
                     try w.push(0, if (arm.reader.vtable.rest == null) stamp(offer, n) else offer);
                 },
                 .passed => {},
                 .counted => |counted| if (!arm.drops_all) try w.pushCounted(counted, n),
+                .values => |values| known = try w.knows(values),
             }
             if (!probed_first) {
                 probed_first = true;
@@ -1221,6 +1224,18 @@ const Worker = struct {
         const reply = take(state.ctx, stamped) catch |err| return w.failIn(to, err);
         w.addClock(to, began);
         try w.follow(to, reply);
+    }
+
+    /// Whether the keeper has had all of these values. Only a read whose plan counts `which` may ask that.
+    fn knows(w: *Worker, values: c.Values) !bool {
+        const plan = if (w.arm.read) |read| read.plan else return error.UnexpectedCounts;
+        if (plan.counts != .which) return error.UnexpectedCounts;
+        const i = w.states.len - 1;
+        const ask = w.states[i].knows orelse return error.UnexpectedCounts;
+        const began = if (w.arm.timed) clock.monoNs() else 0;
+        const answer = ask(w.states[i].ctx, values) catch |err| return w.failIn(i, err);
+        w.addClock(i, began);
+        return answer;
     }
 
     fn follow(w: *Worker, i: usize, first: c.Reply) anyerror!void {

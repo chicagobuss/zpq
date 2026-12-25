@@ -100,10 +100,13 @@ pub const Tiles = struct {
     matched: usize = 0,
     /// See `Step`.
     none: bool = false,
-    /// A dictionary was too large to count by it. The next row groups are likely to be the same, so nobody tries again.
-    many_entries: bool = false,
     /// Whom to tell that the dictionaries leave a row group, before any other page of it is read.
     left: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void } = null,
+    /// The rows of the largest row group that couldn't be counted, because its dictionary was too large or that was only
+    /// known late. It is likely the same in others that aren't larger, so those aren't tried.
+    not_counted: usize = 0,
+    /// The dictionaries of the row group to count are there, and `Values` of it have been handed out.
+    offered: bool = false,
 
     pub fn init(
         lease: C.Lease,
@@ -156,6 +159,7 @@ pub const Tiles = struct {
         t.cut = .{};
         t.out = &.{};
         t.none = false;
+        t.offered = false;
         t.group.clear();
         t.pages.trimAbove(t.group.most);
     }
@@ -250,16 +254,7 @@ pub const Tiles = struct {
         file: parquet.Parts,
         plan: C.ReadPlan,
     ) error{Canceled}!?C.Counted {
-        if (t.many_entries or g.from != 0 or plan.columns.len == 0) return null;
-        for (plan.columns) |slot| {
-            const own = slot.physical() orelse return null;
-            if (own.wants != .value) return null;
-            // The file may not have the column.
-            if (own.id.index() >= g.rg.columns.items.len) return null;
-            if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse return null))) return null;
-        }
-        // The rows say this in no time, and in their own way.
-        if (plan.filter != null and try t.noneIsWanted(scratch, g, .{ .parts = file }, plan)) return null;
+        if (!t.offered and !try t.mayCount(scratch, g, file, plan)) return null;
         const last = core_page.last_value;
         const counted = t.countThose(scratch, g, file, plan) catch |err| none: {
             if (err == error.Canceled) return error.Canceled;
@@ -273,20 +268,80 @@ pub const Tiles = struct {
         return counted;
     }
 
+    /// The values that the rows of this row group can have, for a plan that counts `which`. Null if `countRows` can't
+    /// count it either.
+    pub fn valuesOf(
+        t: *Tiles,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        file: parquet.Parts,
+        plan: C.ReadPlan,
+    ) error{Canceled}!?C.Values {
+        if (!try t.mayCount(scratch, g, file, plan)) return null;
+        const last = core_page.last_value;
+        const values = t.takeValues(scratch, g, file, plan) catch |err| none: {
+            if (err == error.Canceled) return error.Canceled;
+            break :none null;
+        };
+        if (values == null) {
+            core_page.last_value = last;
+            t.drop();
+            scratch.clear();
+        }
+        t.offered = values != null;
+        return values;
+    }
+
+    fn takeValues(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Values {
+        if (plan.columns.len != 1) return null;
+        if (!try t.takeDictionaries(scratch, g, file, plan)) return null;
+        const col = &t.columns[0];
+        return switch (col.reader.?.raw.*) {
+            inline else => |*own| .{
+                .of = try col.cast.entries(t.group.allocator(), own.dictionary.?) orelse return null,
+                .or_null = own.levels.max_def > 0,
+            },
+        };
+    }
+
+    fn mayCount(
+        t: *Tiles,
+        scratch: *Scratch,
+        g: parquet.RowGroup,
+        file: parquet.Parts,
+        plan: C.ReadPlan,
+    ) error{Canceled}!bool {
+        if (g.to <= t.not_counted or g.from != 0 or plan.columns.len == 0) return false;
+        for (plan.columns) |slot| {
+            const own = slot.physical() orelse return false;
+            if (own.wants != .value) return false;
+            // The file may not have the column.
+            if (own.id.index() >= g.rg.columns.items.len) return false;
+            if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse return false))) return false;
+        }
+        // The rows say this in no time, and in their own way.
+        return plan.filter == null or !try t.noneIsWanted(scratch, g, .{ .parts = file }, plan);
+    }
+
     fn noneIsWanted(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan) error{Canceled}!bool {
         return t.takesNone(scratch, g, file, plan, 0) catch |err| if (err == error.Canceled) error.Canceled else false;
     }
 
-    fn countThose(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Counted {
-        if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, plan.cuts)) return null;
+    /// Open the columns and take their dictionaries. False if one of them can't be counted by its own.
+    fn takeDictionaries(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !bool {
+        if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, plan.cuts)) return false;
         // The rows leave out the pages that the page index rules out, also if it says something false. A count has all pages.
-        if (t.out.len > 0) return null;
-        const a = t.group.allocator();
-        const columns = try a.alloc(C.Counted.Counts, t.columns.len);
+        if (t.out.len > 0) return false;
+        // Whoever makes a group of each looks them all up anyway. For anybody else there is little to gain with so many
+        // of them, and it could take more than the rows do.
+        const most = switch (plan.counts) {
+            .none, .times => g.to / 8,
+            .places, .which => g.to / 2,
+        };
         // All of them are asked first, since the pages of one are for nothing if another can't be counted.
         for (t.columns, plan.columns) |*col, slot| {
-            if (col.null_type) return null;
-            const r = if (col.reader) |*r| r else return null;
+            if (col.null_type) return false;
+            const r = if (col.reader) |*r| r else return false;
             r.enter();
             const sure = covers(&g.rg.columns.items[slot.column.id.index()].meta_data.?);
             // The cuts may have asked it already.
@@ -294,16 +349,22 @@ pub const Tiles = struct {
                 inline else => |*own| own.dictionary != null,
             };
             const taken = if (sure) loaded or try r.takeDictionary() else try r.takeDictionaryOfEveryPage();
-            if (!taken) return null;
+            if (!taken) return false;
             const entries = switch (r.raw.*) {
                 inline else => |*own| own.dictionary.?.len,
             };
-            // With so many of them there is little to gain, and it could take more than the rows do.
-            if (entries > @max(least_entries, g.to / 8)) {
-                t.many_entries = true;
-                return null;
+            if (entries > @max(least_entries, most)) {
+                t.not_counted = @max(t.not_counted, g.to);
+                return false;
             }
         }
+        return true;
+    }
+
+    fn countThose(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Counted {
+        if (!t.offered and !try t.takeDictionaries(scratch, g, file, plan)) return null;
+        const a = t.group.allocator();
+        const columns = try a.alloc(C.Counted.Counts, t.columns.len);
         const places = plan.counts == .places;
         for (columns, t.columns) |*to, *col| {
             const r = &col.reader.?;
@@ -312,8 +373,7 @@ pub const Tiles = struct {
                 inline else => |*own| {
                     if (@TypeOf(own.*).Value == C.Text) r.armBytePage(own);
                     const found = try own.readAllHistogram(g.to, places) orelse {
-                        // It is likely the same in the next one, and there it might be known just as late.
-                        if (places) t.many_entries = true;
+                        if (places) t.not_counted = @max(t.not_counted, g.to);
                         return null;
                     };
                     if (found != .hist) return null;
@@ -322,6 +382,7 @@ pub const Tiles = struct {
                         .times = found.hist.hist,
                         .absent = g.to - found.hist.num_present,
                         .first = if (places) found.hist.first orelse return null else &.{},
+                        .in_order = found.hist.in_order,
                     };
                 },
             }

@@ -941,6 +941,8 @@ pub fn ColumnChunkReader(comptime T: type) type {
             num_present: usize,
             /// With `track_first`: each entry's first leaf, or `no_leaf` for an entry no leaf holds.
             first: ?[]const u32 = null,
+            /// With `track_first`: the entries that some leaf holds, by where the first of those is.
+            in_order: []const u32 = &.{},
         };
 
         pub const no_leaf = std.math.maxInt(u32);
@@ -986,6 +988,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
             // ask discovers the topology, ~1 ms the scan's other workers wait out.
             var lanes: usize = 1;
             var first_leaf: ?[]u32 = null;
+            var in_order: []u32 = &.{};
             // Entries with no first leaf yet; once none is left, the rest of the chunk only counts.
             var unfound: usize = 0;
             var dict_ptr: ?[*]const T = null;
@@ -1020,6 +1023,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                         if (track_first) {
                             first_leaf = try self.arena.alloc(u32, d.len);
                             @memset(first_leaf.?, no_leaf);
+                            in_order = try self.arena.alloc(u32, d.len);
                             unfound = d.len;
                         }
                     }
@@ -1041,6 +1045,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                             if (run.value >= n_dict) return error.UnexpectedPage;
                             if (unfound > 0 and first_leaf.?[run.value] == no_leaf) {
                                 first_leaf.?[run.value] = @intCast(leaf);
+                                in_order[n_dict - unfound] = run.value;
                                 unfound -= 1;
                             }
                             hist[run.value * lanes] += run.count;
@@ -1058,6 +1063,7 @@ pub fn ColumnChunkReader(comptime T: type) type {
                         if (unfound > 0) for (buf[0..got], 0..) |k, j| {
                             if (first_leaf.?[k] == no_leaf) {
                                 first_leaf.?[k] = @intCast(leaf + j);
+                                in_order[n_dict - unfound] = k;
                                 unfound -= 1;
                             }
                         };
@@ -1082,7 +1088,14 @@ pub fn ColumnChunkReader(comptime T: type) type {
             hist = hist[0..n_dict];
             const dict = self.dictionary orelse return null;
             const owned: []const T = if (T == []const u8) dict else try self.arena.dupe(T, dict);
-            return .{ .hist = .{ .hist = hist, .dict = owned, .num_present = present_total, .first = first_leaf } };
+            const found = in_order[0..if (track_first) n_dict - unfound else 0];
+            return .{ .hist = .{
+                .hist = hist,
+                .dict = owned,
+                .num_present = present_total,
+                .first = first_leaf,
+                .in_order = found,
+            } };
         }
 
         /// Count `codes` into `hist`'s `lanes` interleaved tables, row j into lane j % lanes. True if a code is past

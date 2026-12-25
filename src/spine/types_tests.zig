@@ -4814,6 +4814,7 @@ test "spine types: scalar subquery cut skips row groups and tiles identically to
                     }
                 },
                 .passed => r.counter.passed += 1,
+                .values => {},
                 .counted => |counted| {
                     r.counter.offers += 1;
                     r.counter.rows_handed += @intCast(counted.rows);

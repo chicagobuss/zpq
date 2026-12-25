@@ -72,6 +72,23 @@ pub fn canCount(
     return true;
 }
 
+/// Whether the read counts in the way that this keeper takes.
+fn countsFor(programs: *const Programs, read_: c.ReadPlan, plan: c.GroupPlan) bool {
+    return switch (read_.counts) {
+        .none => true,
+        .times => plan.keys.len == 0,
+        .places => plan.keys.len == 1,
+        .which => read_.filter == null and canBeWhich(programs, plan),
+    };
+}
+
+/// Whether these groups are nothing but their key's values, and nobody asks where they begin. A DOUBLE has two zeros
+/// that are one key, and the group has the one that came first.
+pub fn canBeWhich(programs: *const Programs, plan: c.GroupPlan) bool {
+    return plan.keys.len == 1 and plan.totals.len == 0 and plan.order == .any and plan.few == null and
+        programs.of(plan.keys[0]).field.lane() != .double;
+}
+
 const Check = struct {
     attempt: *const c.Attempt,
     programs: *const Programs,
@@ -113,7 +130,7 @@ const Check = struct {
                         const into = v.attempt.steps[phase.into.index()].op;
                         if (into != .group or
                             !canCount(v.programs, source.op.read, v.attempt.steps, arm.steps, into.group) or
-                            (source.op.read.counts == .places) != (into.group.keys.len > 0)) return error.InvalidCounts;
+                            !countsFor(v.programs, source.op.read, into.group)) return error.InvalidCounts;
                         if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
                     }
                 } else {

@@ -67,7 +67,9 @@ pub inline fn hashed(comptime lane: c.Lane, x: rows.Of(lane), key: u64, text: u6
             const lower: u64 = @truncate(@as(u128, @bitCast(x)));
             return .{ .hash = mix(lower ^ mix(upper ^ key)), .rest = upper };
         },
-        .bytes => return .{ .hash = mix(text ^ key), .rest = x },
+        // If the group's only key is the same text, `text` is equal to `key`. So they aren't xored: that would be 0 for
+        // each such pair, and all of them in one place.
+        .bytes => return .{ .hash = rows.hashWith(key, text), .rest = x },
     };
     return .{ .hash = mix(word ^ key), .rest = {} };
 }
@@ -992,6 +994,40 @@ test "distinct: a value comes back from its hash" {
     try t.expectEqual(@as(u64, 0), @as(u64, @bitCast(zero)));
     const other_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_0001));
     try t.expectEqual(hashed(.double, std.math.nan(f64), 7, 0), hashed(.double, other_nan, 7, 0));
+}
+
+test "distinct: values that are the same as their group's key don't crowd one place of a set" {
+    const t = std.testing;
+    const a = t.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const n = 1000;
+    inline for (.{ .int, .wide, .double, .bytes }) |lane| {
+        var values: [n]rows.Of(lane) = undefined;
+        for (&values, 0..) |*x, i| x.* = switch (lane) {
+            .int, .wide => @intCast(i),
+            .double => @floatFromInt(i),
+            .bytes => try std.fmt.allocPrint(arena.allocator(), "{d}@example.com", .{i}),
+            else => comptime unreachable,
+        };
+        // The same function for a key and for a text among the values, as in a grouping.
+        const column: c.Column = .{ .data = @unionInit(@FieldType(c.Column, "data"), @tagName(lane), &values) };
+        var keys: [n]u64 = undefined;
+        rows.hash(.{ .columns = &.{column} }, .{ .range = .{ .start = 0, .len = n } }, .equal, &keys, null);
+        var set: Set = .{};
+        defer set.deinit(a);
+        for (values, keys, 0..) |x, key, group| {
+            const pair = hashed(lane, x, key, key);
+            try t.expectEqual(1, try set.add(lane, a, &.{pair.hash}, &.{@intCast(group)}, &.{pair.rest}));
+        }
+        try t.expectEqual(n, set.len);
+        // How many places a pair is from the one that its hash says. If all hashes were equal, one would be 999 away.
+        var farthest: usize = 0;
+        for (set.hashes[0..set.places], set.groups[0..set.places], 0..) |hash, group, at| {
+            if (group != Set.none) farthest = @max(farthest, at - set.home(hash));
+        }
+        try t.expect(farthest < 50);
+    }
 }
 
 /// A set's pairs have to stand in order, and at the end there have to be enough empty places.

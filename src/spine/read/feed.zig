@@ -394,9 +394,9 @@ pub const Feed = struct {
         f.mark = f.first;
     }
 
-    /// A tile begins with row `row`, and none before it is wanted any more. The page that has it is held then. Returns
-    /// where that ends if it is a plain one.
-    pub fn begin(f: *Feed, row: usize) !?usize {
+    /// A tile begins with row `row`, and none before it is wanted any more. The page that has it is held then, and
+    /// returned if it is a plain one.
+    pub fn begin(f: *Feed, row: usize) !?struct { page: Page, end: usize } {
         var at = f.first.at;
         while (true) {
             const p = try f.reach(at);
@@ -404,7 +404,7 @@ pub const Feed = struct {
             const end = f.first.row +| if (p) |one| one.rows else 0;
             if (p == null or end > row) {
                 f.mark = f.first;
-                return if (p != null and p.?.plain) end else null;
+                return if (p) |page| if (page.plain) .{ .page = page, .end = end } else null else null;
             }
             // `reach` has gone past a dictionary by itself.
             at = if (f.first.at != at) f.first.at else at + p.?.size;
@@ -498,7 +498,7 @@ test "spine read: a page is found wherever a read ended in its header" {
             .page = first,
         };
         defer f.deinit();
-        for (0..10) |row| try t.expectEqual(row - row % 5 + 5, try f.begin(row));
+        for (0..10) |row| try t.expectEqual(row - row % 5 + 5, (try f.begin(row)).?.end);
         try t.expectEqual(0, try f.open(3)); // back to the first
         try t.expectEqual(5, try f.open(9));
         try t.expectEqual(null, try f.begin(10));
@@ -511,7 +511,7 @@ test "spine read: a page is found wherever a read ended in its header" {
             .page = first,
         };
         defer cut.deinit();
-        try t.expectEqual(5, try cut.begin(0));
+        try t.expectEqual(5, (try cut.begin(0)).?.end);
         try t.expectEqual(null, try cut.begin(9));
     };
 }

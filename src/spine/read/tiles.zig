@@ -31,9 +31,10 @@ const A = std.mem.Allocator;
 
 /// Every multiple of this many rows ends a tile. Its values then stay in the cache from one step to the next.
 const grid = C.Lease.most_rows;
-/// A page of plain texts ends one too, if that has at least so many rows. The texts are then lent from the page, where
-/// a tile that goes on into the next page has to copy them.
+/// A page of plain texts ends one too, if that has at least so many rows, or so many bytes of the page. The texts are
+/// then lent from the page, where a tile that goes on into the next page has to copy them.
 const least = 4 << 10;
+const least_bytes = 256 << 10;
 /// A dictionary with no more entries than that is always worth counting by.
 const least_entries = 256;
 
@@ -547,7 +548,7 @@ pub const Tiles = struct {
             const start = t.cut.to;
             var to = start - start % grid + grid;
             for (t.columns) |*col| if (col.text) |*pages| {
-                to = @min(to, pages.after(start + least, to) orelse continue);
+                to = @min(to, pages.after(start, to) orelse continue);
             };
             t.cut = .{ .from = start, .to = to };
         }
@@ -558,8 +559,8 @@ pub const Tiles = struct {
             // The feed lets go of the pages before that one, so the reader has to be past them.
             try col.passPages();
             if (feed.err) |err| return err;
-            const page = try feed.begin(from) orelse continue;
-            if (col.texts and (page - from >= least or t.most < grid)) to = @min(to, page);
+            const last = try feed.begin(from) orelse continue;
+            if (col.texts and (t.most < grid or isEnough(last.page, last.end - from))) to = @min(to, last.end);
         };
         return to;
     }
@@ -1052,27 +1053,80 @@ test "spine read: a test that nearly every row passes is left to its step for so
     try t.expect(w.another());
 }
 
+/// Whether a tile whose last `rows` rows end with this page of texts is to end there.
+fn isEnough(page: Page, rows: usize) bool {
+    return rows >= least or @min(rows, page.rows) *| page.unpacked / @max(1, page.rows) >= least_bytes;
+}
+
 /// Goes from page to page of a column by their headers.
 const Pages = struct {
     rest: []const u8,
     /// The rows in all pages before `rest`.
     rows: usize = 0,
-    plain: bool = false,
+    /// The page before `rest`, if it is a plain one.
+    plain: ?Page = null,
 
-    /// The first end of a plain page between the two rows, if there is one. `row` is never less than the last time.
-    fn after(p: *Pages, row: usize, until: usize) ?usize {
-        while (p.rows < row or !p.plain) {
+    /// Where a tile from row `from` on is to end for this column, unless it ends at `until` or before. `from` is never
+    /// less than the last time.
+    fn after(p: *Pages, from: usize, until: usize) ?usize {
+        while (true) {
+            if (p.plain) |page| if (p.rows > from and isEnough(page, p.rows - from)) return p.rows;
             if (p.rows >= until) return null;
             // What is the matter with a page is said by who reads it.
             const one = Page.read(p.rest) catch return null;
             if (one.size > p.rest.len) return null;
             p.rest = p.rest[one.size..];
             p.rows +|= one.rows;
-            p.plain = one.plain;
+            p.plain = if (one.plain) one else null;
         }
-        return p.rows;
     }
 };
+
+test "spine read: a tile ends with a page of texts that has many rows, or many bytes for it" {
+    const t = std.testing;
+    const thrift = @import("../../core/thrift.zig");
+    const long = 1 << 20;
+    // Ten pages with so many rows and bytes each, the row a tile begins with, and where it ends.
+    for ([_]struct { rows: i32, bytes: i32, encoding: schema.Encoding = .PLAIN, from: usize, end: ?usize }{
+        .{ .rows = 700, .bytes = long, .from = 0, .end = 700 },
+        .{ .rows = 700, .bytes = long, .from = 700, .end = 1400 },
+        // What another column has left of the page is still a quarter of it, and then it isn't.
+        .{ .rows = 700, .bytes = long, .from = 525, .end = 700 },
+        .{ .rows = 700, .bytes = long, .from = 526, .end = 1400 },
+        // None of them has enough bytes to be worth a tile, so it takes the rows of several.
+        .{ .rows = 700, .bytes = least_bytes - 1, .from = 0, .end = 4200 },
+        .{ .rows = 100, .bytes = least_bytes - 1, .from = 0, .end = null },
+        .{ .rows = 5000, .bytes = 100, .from = 0, .end = 5000 },
+        .{ .rows = 5000, .bytes = 100, .from = 1000, .end = 10_000 },
+        .{ .rows = 700, .bytes = long, .encoding = .RLE_DICTIONARY, .from = 0, .end = null },
+        .{ .rows = 0, .bytes = long, .from = 0, .end = null },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var w: thrift.Writer = .init(t.allocator);
+        defer w.deinit();
+        for (0..10) |_| {
+            const h: schema.PageHeader = .{
+                .type = .DATA_PAGE,
+                .uncompressed_page_size = case.bytes,
+                .compressed_page_size = 0,
+                .crc = null,
+                .dictionary_page_header = null,
+                .data_page_header_v2 = null,
+                .data_page_header = .{
+                    .num_values = case.rows,
+                    .encoding = case.encoding,
+                    .definition_level_encoding = .RLE,
+                    .repetition_level_encoding = .RLE,
+                },
+            };
+            try h.write(&w);
+        }
+        var pages: Pages = .{ .rest = w.buffer.items };
+        try t.expectEqual(case.end, pages.after(case.from, grid));
+        // Asked again, it is the same.
+        try t.expectEqual(case.end, pages.after(case.from, grid));
+    }
+}
 
 /// Whether they are wanted or not: it takes less to say so for all.
 fn positions(a: A, first: i64, n: usize) !C.Column {

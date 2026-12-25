@@ -1468,7 +1468,9 @@ fn addBinaryModules(
 ) BinaryModules {
     const is_lambda = binary == .lambda;
     // The engine takes every query as a parsed statement, so the Lambda has the SQL parser too, whatever `-Dsql` says of
-    // the CLI. A larger program doesn't start later: only the parts that a start touches are read from the disk.
+    // the CLI. What a larger program costs a cold start isn't its size but the blocks of 128 KiB that its code is spread
+    // over, about 1 ms for each that is touched: src/lambda/layout.ld keeps those few, and has to be made again when the
+    // code of a first request moves (docs/lambda_capabilities.md).
     const enable_sql = is_lambda or sql;
     const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity, .engine_switch = engine_switch, .revision = revision });
 

@@ -179,12 +179,18 @@ parallel reads or prefetching. The CPU work of a cold start is a few millisecond
 invocation's extra Duration is one read per block touched. File size does not matter, only how many blocks the code
 that runs is spread over.
 
-So `zpq-lambda` is linked with each function in its own section and `src/lambda/layout.ld` puts the code a cold start
-runs first, in the order it first runs: start-up to the first `/next`, then a cold and a warm TPC-H Q1 over a local
-file, then over S3, then a statement with `ORDER BY`. That code is ~0.4 MB (local) and ~0.7 MB (S3) of a 9–12 MB .text, and laid out this way a cold
-start touches about a third of the blocks it did. `tools/lambda/layout.sh` regenerates the list (qemu-user runs both
-architectures' bootstraps against a stand-in for the runtime API); names the list no longer matches only cost locality,
-so regenerate it when start-up or the first request's code moves.
+So `zpq-lambda` is linked with each function in its own section, and `src/lambda/layout.ld` puts the code a cold start
+runs first, in the order it first runs: start-up to the first `/next` with its connection to S3, then a `count(*)` over
+S3, of a file of some size and of one that comes whole with its footer, then a plain sum of the two, TPC-H Q1, a
+statement with `ORDER BY`, and Q1 over a local file. Constants need no order: a first request reads next to none that
+start-up hasn't read.
+
+`tools/lambda/layout.sh` makes the list. It builds the program as it is shipped (stripped), has LLD write a map of it,
+and runs both architectures under qemu-user against a stand-in for the runtime API; the map says which function each
+address that ran belongs to. Names the list no longer matches cost locality, never correctness. But the cost is real:
+while 0.7.0 still had the list of older code, a cold `count(*)` ran code in 49 blocks on x86_64 and 47 on arm64, start-up
+included, and took 17 to 18 ms longer than with 0.6.4, which needs 36 and 32. With a list of its own it needs 22 and 18.
+So make the list again on the last code before each release.
 
 ## Reproducing
 

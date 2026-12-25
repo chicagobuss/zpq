@@ -30,59 +30,65 @@ pub const Share = struct {
 };
 
 /// What the rows of a key column have in common.
-pub const Bounds = struct {
-    lo: i64 = std.math.maxInt(i64),
-    hi: i64 = std.math.minInt(i64),
-    /// How many rows have a key.
-    rows: usize = 0,
-    nulls: bool = false,
-    /// No key is smaller than the one before it.
-    rising: bool = true,
+pub const Bounds = BoundsOf(i64);
 
-    pub fn of(keys: []const i64, valid: []const u64, from: usize, to: usize) Bounds {
-        var all: Bounds = .{};
-        if (from == to) return all;
-        if (valid.len == 0) {
-            var before = keys[from];
-            for (keys[from..to]) |key| {
+pub fn BoundsOf(comptime T: type) type {
+    return struct {
+        const Own = @This();
+
+        lo: T = std.math.maxInt(T),
+        hi: T = std.math.minInt(T),
+        /// How many rows have a key.
+        rows: usize = 0,
+        nulls: bool = false,
+        /// No key is smaller than the one before it.
+        rising: bool = true,
+
+        pub fn of(keys: []const T, valid: []const u64, from: usize, to: usize) Own {
+            var all: Own = .{};
+            if (from == to) return all;
+            if (valid.len == 0) {
+                var before = keys[from];
+                for (keys[from..to]) |key| {
+                    all.lo = @min(all.lo, key);
+                    all.hi = @max(all.hi, key);
+                    all.rising = all.rising and before <= key;
+                    before = key;
+                }
+                all.rows = to - from;
+                return all;
+            }
+            var before: T = std.math.minInt(T);
+            for (from..to) |row| if (R.valid(valid, row)) {
+                const key = keys[row];
                 all.lo = @min(all.lo, key);
                 all.hi = @max(all.hi, key);
                 all.rising = all.rising and before <= key;
                 before = key;
-            }
-            all.rows = to - from;
+                all.rows += 1;
+            } else {
+                all.nulls = true;
+            };
             return all;
         }
-        var before: i64 = std.math.minInt(i64);
-        for (from..to) |row| if (R.valid(valid, row)) {
-            const key = keys[row];
-            all.lo = @min(all.lo, key);
-            all.hi = @max(all.hi, key);
-            all.rising = all.rising and before <= key;
-            before = key;
-            all.rows += 1;
-        } else {
-            all.nulls = true;
-        };
-        return all;
-    }
 
-    /// Of the rows of `a` and those of `b` after them.
-    pub fn with(a: Bounds, b: Bounds) Bounds {
-        return .{
-            .lo = @min(a.lo, b.lo),
-            .hi = @max(a.hi, b.hi),
-            .rows = a.rows + b.rows,
-            .nulls = a.nulls or b.nulls,
-            .rising = a.rising and b.rising and (a.rows == 0 or b.rows == 0 or a.hi <= b.lo),
-        };
-    }
+        /// Of the rows of `a` and those of `b` after them.
+        pub fn with(a: Own, b: Own) Own {
+            return .{
+                .lo = @min(a.lo, b.lo),
+                .hi = @max(a.hi, b.hi),
+                .rows = a.rows + b.rows,
+                .nulls = a.nulls or b.nulls,
+                .rising = a.rising and b.rising and (a.rows == 0 or b.rows == 0 or a.hi <= b.lo),
+            };
+        }
 
-    /// Whether the rows lie in the order of their keys, with none in between that has no key.
-    pub fn inOrder(b: Bounds) bool {
-        return b.rising and !b.nulls;
-    }
-};
+        /// Whether the rows lie in the order of their keys, with none in between that has no key.
+        pub fn inOrder(b: Own) bool {
+            return b.rising and !b.nulls;
+        }
+    };
+}
 
 /// Exact inclusive bounds of one plain integer key column over non-NULL rows.
 pub const Range = struct {
@@ -206,7 +212,8 @@ pub const TupleBounds = struct {
     }
 };
 
-/// Lossless, order-preserving mixed-radix packing of 2..`max_cols` integer keys into one `u64`.
+/// Lossless, order-preserving mixed-radix packing of 2..`max_cols` integer keys into one `u64`, or of a single one that
+/// may not fit into 64 bits with a sign: UINT64, and DECIMAL from 19 digits on. Those rarely lie far apart.
 /// Ranges come from the build rows actually read; a constant column gets weight 0 but is still range-checked on probe.
 pub const Pack = struct {
     pub const max_cols = 8;
@@ -216,6 +223,8 @@ pub const Pack = struct {
     max: [max_cols]u64 = undefined,
     weight: [max_cols]u64 = undefined,
     last: u64,
+    /// The smallest key, if it is a single one.
+    wide: i128 = undefined,
 
     pub fn init(ranges: []const Range) ?Pack {
         if (ranges.len < 2 or ranges.len > max_cols) return null;
@@ -243,8 +252,31 @@ pub const Pack = struct {
         return p;
     }
 
+    /// Of a single key. Null if they lie too far apart.
+    pub fn ofWide(lo: i128, hi: i128) ?Pack {
+        std.debug.assert(lo <= hi);
+        const last = std.math.cast(u64, @as(u128, @bitCast(hi -% lo))) orelse return null;
+        return .{ .len = 1, .last = last, .wide = lo };
+    }
+
+    /// How far a single key is from the smallest. More than `last` if it lies outside of them.
+    inline fn above(p: *const Pack, key: i128) u128 {
+        return @bitCast(key -% p.wide);
+    }
+
+    /// How many rows the held columns have.
+    pub fn rowsOf(p: *const Pack, cols: []const C.Column) usize {
+        return if (p.len == 1) cols[0].data.wide.len else cols[0].data.int.len;
+    }
+
     pub fn fitsSigned(p: *const Pack) bool {
         return p.last <= std.math.maxInt(i64);
+    }
+
+    /// Of the packed keys, from those of the columns they are made of. Null if some don't fit.
+    pub fn bounds(p: *const Pack, all: anytype) ?Bounds {
+        if (!p.fitsSigned()) return null;
+        return .{ .lo = 0, .hi = @intCast(p.last), .rows = all.rows, .nulls = all.nulls, .rising = all.rising };
     }
 
     /// Packed key of a non-NULL plain build row.
@@ -254,6 +286,7 @@ pub const Pack = struct {
             const d1: u64 = @bitCast(cols[1].data.int[row] -% p.lo[1]);
             return d0 *% p.weight[0] +% d1 *% p.weight[1];
         }
+        if (p.len == 1) return @truncate(p.above(cols[0].data.wide[row]));
         var sum: u64 = 0;
         for (0..p.len) |ci| {
             const d: u64 = @bitCast(cols[ci].data.int[row] -% p.lo[ci]);
@@ -269,11 +302,19 @@ pub const Pack = struct {
     }
 
     pub inline fn fetchBuild(p: *const Pack, cols: []const C.Column, row: usize) void {
+        if (p.len == 1) return @prefetch(&cols[0].data.wide[row], .{});
         for (cols[0..p.len]) |col| @prefetch(&col.data.int[row], .{});
     }
 
     /// Pack contiguous plain build rows `[start .. start + n)`.
     pub fn packRange(p: *const Pack, cols: []const C.Column, start: usize, n: usize, out: []u64, whole: []bool) void {
+        if (p.len == 1) {
+            const valid = cols[0].valid;
+            for (out[0..n], cols[0].data.wide[start..][0..n]) |*to, key| to.* = @truncate(p.above(key));
+            if (valid.len == 0) return @memset(whole[0..n], true);
+            for (whole[0..n], start..) |*ok, row| ok.* = R.valid(valid, row);
+            return;
+        }
         const vals0 = cols[0].data.int[start..][0..n];
         const valid0 = cols[0].valid;
         const lo0 = p.lo[0];
@@ -312,8 +353,19 @@ pub const Pack = struct {
 
     /// Pack probe lanes (plain or dictionary). Sets `ok[i] = false` on any NULL or out-of-range value.
     pub fn packBlock(p: *const Pack, cols: []const C.Column, lanes: R.Lanes, out: []u64, ok: []bool) void {
+        if (p.len == 1) return p.packWide(cols[0], lanes, out, ok);
         packCol(true, cols[0], lanes, p.lo[0], p.max[0], p.weight[0], out, ok);
         for (1..p.len) |ci| packCol(false, cols[ci], lanes, p.lo[ci], p.max[ci], p.weight[ci], out, ok);
+    }
+
+    fn packWide(p: *const Pack, col: C.Column, lanes: R.Lanes, out: []u64, ok: []bool) void {
+        switch (Block(i128).of(col, lanes)) {
+            inline else => |some| for (out, ok, 0..) |*to, *good, i| {
+                const far: u128 = if (some.at(i)) |key| p.above(key) else std.math.maxInt(u128);
+                good.* = far <= p.last;
+                to.* = @truncate(far);
+            },
+        }
     }
 
     fn packCol(
@@ -455,7 +507,7 @@ pub const Set = struct {
 
     /// Adds the packed multi-column keys of a worker's share of the rows.
     pub fn addPackedShare(s: *const Set, pack: *const Pack, keys: []const C.Column, share: Share) void {
-        const from, const to = share.part(keys[0].data.int.len);
+        const from, const to = share.part(pack.rowsOf(keys));
         const mine, const alone = s.of(share);
         var vals: [R.block]u64 = undefined;
         var whole: [R.block]bool = undefined;
@@ -746,7 +798,7 @@ pub const Sorting = struct {
         const in_order = bounds.inOrder();
         return .init(allocator, .{
             .from = from,
-            .len = keys[0].data.int.len,
+            .len = pack.rowsOf(keys),
             .how = if (unique and in_order)
                 .nothing
             else if (unique)
@@ -1441,5 +1493,36 @@ test "keys: packed bits and sorting handle all four modes across worker counts" 
                 for (entry.value_ptr.items, found.first..) |row, place| try t.expectEqual(row, rows.at(place));
             }
         }
+    }
+}
+
+test "keys: a single key that may not fit into 64 bits with a sign is packed by how far it is from the smallest" {
+    const t = std.testing;
+    const least: i128 = -(std.math.pow(i128, 10, 38) - 1);
+    try t.expectEqual(null, Pack.ofWide(least, -least));
+    try t.expectEqual(null, Pack.ofWide(0, 1 << 64));
+    for ([_]i128{ 0, 1 << 63, -5, least, -least - std.math.maxInt(u64) }) |lo| {
+        const keys = [_]i128{ lo + 3, lo, lo + std.math.maxInt(u64), 0, lo + 3 };
+        const held: [1]C.Column = .{.{ .valid = &.{0b10111}, .data = .{ .wide = &keys } }};
+        const all: BoundsOf(i128) = .of(&keys, held[0].valid, 0, keys.len);
+        const pack = Pack.ofWide(all.lo, all.hi).?;
+        try t.expectEqual(std.math.maxInt(u64), pack.last);
+        try t.expectEqual(null, pack.bounds(all));
+        try t.expectEqual(keys.len, pack.rowsOf(&held));
+        var packed_keys: [5]u64 = undefined;
+        var there: [5]bool = undefined;
+        pack.packRange(&held, 0, keys.len, &packed_keys, &there);
+        try t.expectEqualSlices(bool, &.{ true, true, true, false, true }, &there);
+        for (packed_keys, 0..) |key, row| if (there[row]) try t.expectEqual(key, pack.atBuild(&held, row).?);
+        try t.expectEqual(null, pack.atBuild(&held, 3));
+        try t.expectEqual(3, packed_keys[0]);
+        // Just outside of them on both sides, as far away as a number can be, and one of them that is NULL.
+        const asked = [_]i128{ lo - 1, lo + (1 << 64), std.math.minInt(i128), std.math.maxInt(i128), lo + 7, lo + 7 };
+        const other: [1]C.Column = .{.{ .valid = &.{0b011111}, .data = .{ .wide = &asked } }};
+        var found: [6]u64 = undefined;
+        var inside: [6]bool = undefined;
+        pack.packBlock(&other, .of(&.{ 0, 1, 2, 3, 4, 5 }), &found, &inside);
+        try t.expectEqualSlices(bool, &.{ false, false, false, false, true, false }, &inside);
+        try t.expectEqual(7, found[4]);
     }
 }

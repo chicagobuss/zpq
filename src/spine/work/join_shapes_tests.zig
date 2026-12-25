@@ -20,6 +20,9 @@ const schema: c.Schema = &.{
     .{ .name = "far", .meaning = .int64, .nullable = true },
     .{ .name = "v", .meaning = .int64, .nullable = true },
     .{ .name = "row", .meaning = .int64 },
+    .{ .name = "big", .meaning = .uint64, .nullable = true },
+    .{ .name = "huge", .meaning = .uint64, .nullable = true },
+    .{ .name = "vast", .meaning = .{ .decimal = .{ .precision = 38, .scale = 0 } }, .nullable = true },
 };
 const name = 0;
 const size = 1;
@@ -27,6 +30,11 @@ const kind = 2;
 const far = 3;
 const v = 4;
 const number = 5;
+/// None of these fits into 64 bits with a sign: some lie close together on both sides of that limit, some nearly as far
+/// apart as a UINT64 can, and some farther.
+const big = 6;
+const huge = 7;
+const vast = 8;
 
 /// `v` of the one side is less than that of the other.
 const rest: c.ProgramId = .of(100);
@@ -54,7 +62,7 @@ fn isLess(a: ?rows.Value, b: ?rows.Value) ?bool {
 const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false, span: bool = false, few: bool = false };
 const plans = plans: {
     var out: []const Plan = &.{};
-    for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name }, &.{ kind, v }, &.{ kind, far } }) |keys| {
+    for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name }, &.{ kind, v }, &.{ kind, far }, &.{big}, &.{huge}, &.{vast} }) |keys| {
         for ([_]c.Join.Kind{ .inner, .left, .semi, .anti, .not_in }) |how| {
             out = out ++ [_]Plan{.{ .kind = how, .keys = keys }};
         }
@@ -100,7 +108,7 @@ fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
     const columns = try a.alloc(c.Column, schema.len);
     columns[name] = .{ .data = .{ .bytes = names } };
     columns[size] = .{ .data = .{ .double = sizes } };
-    for (columns[kind..], 0..) |*column, which_number| {
+    for (columns[kind..big], 0..) |*column, which_number| {
         const own = try a.alloc(i64, len);
         for (own, numbers) |*to, its| to.* = its[which_number];
         column.* = .{ .data = .{ .int = own } };
@@ -108,6 +116,15 @@ fn example(a: A, which: Example, most: usize, seed: u64) !c.Tile {
     if (which != .all_there and which != .empty) for (columns[0..bits.len], bits) |*column, *own| {
         column.valid = own;
     };
+    for (columns[big..], columns[kind..][0..3], 0..) |*column, like, which_number| {
+        const own = try a.alloc(i128, len);
+        for (own, numbers) |*to, its| to.* = switch (which_number) {
+            0 => @as(i128, its[0]) + (1 << 63),
+            1 => (@as(i128, its[0]) + 5) << 53,
+            else => @as(i128, its[0]) << 70,
+        };
+        column.* = .{ .valid = like.valid, .data = .{ .wide = own } };
+    }
     return .{ .len = len, .columns = columns };
 }
 
@@ -188,7 +205,7 @@ const Held = struct {
         const ids = comptime idsOf(keys);
         const step: c.Step = .{ .relation = .of(0), .inputs = &.{}, .schema = schema, .op = .{ .build = .{
             .keys = ids,
-            .holds = &.{ name, size, kind, far, v, number },
+            .holds = &.{ name, size, kind, far, v, number, big, huge, vast },
             .key_slots = slots,
         } } };
         const all = try join.startBuild(step, &.{}, own, workers, evaluator);
@@ -347,7 +364,7 @@ const Probe = struct {
     }
 };
 
-const key_sets = [_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name }, &.{ kind, v }, &.{ kind, far } };
+const key_sets = [_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name }, &.{ kind, v }, &.{ kind, far }, &.{big}, &.{huge}, &.{vast} };
 
 fn tableOf(tables: [key_sets.len]Products, keys: []const usize) Products {
     return for (key_sets, tables) |some, table| {
@@ -401,10 +418,11 @@ test "spine join: whatever way tiles say the side that asks, its rows find the s
             // Whole numbers (single or packed tuple) have to be close together to have a bit each.
             const packed_close = keys.len == 2 and keys[0] == kind and keys[1] == v;
             const packed_table = keys.len == 2 and keys[0] == kind and keys[1] == far;
-            const close = ((keys.len == 1 and keys[0] == kind) or packed_close) and build.len > 0;
+            const close = ((keys.len == 1 and (keys[0] == kind or keys[0] == big)) or packed_close) and build.len > 0;
             try t.expectEqual(close, index.keys.finder == .bits);
             try t.expectEqual(close, KeyIndex.of(table[1].keys).finder == .set);
-            if ((packed_close or packed_table) and build.len > 0) try t.expect(index.keys.pack != null);
+            const alone = keys.len == 1 and (keys[0] == big or keys[0] == huge);
+            if (build.len > 0) try t.expectEqual(packed_close or packed_table or alone, index.keys.pack != null);
         }
         defer for (steps) |step| step.deinit();
 

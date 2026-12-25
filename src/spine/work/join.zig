@@ -121,6 +121,8 @@ const BuildStore = struct {
         /// Of the rows it brought into one tile, if their only key is a whole number.
         bounds: K.Bounds = .{},
         tuple_bounds: K.TupleBounds = .{},
+        /// The same if it may not fit into 64 bits with a sign.
+        wide_bounds: K.BoundsOf(i128) = .{},
         eval_memory: Scratch,
         /// The first segment in which it couldn't work out a key.
         failed: ?struct { segment: u64, err: anyerror } = null,
@@ -233,6 +235,8 @@ const BuildStore = struct {
             s.workers[share.n].bounds = .of(key.data.int, key.valid, begin, end);
         } else if (s.allIntKeys()) {
             s.workers[share.n].tuple_bounds = .of(s.key_columns, begin, end);
+        } else if (s.wideKeys()) |key| {
+            s.workers[share.n].wide_bounds = .of(key.data.wide, key.valid, begin, end);
         }
     }
 
@@ -240,6 +244,12 @@ const BuildStore = struct {
     fn wholeKeys(s: *const BuildStore) ?C.Column {
         const keys = s.key_columns;
         return if (keys.len == 1 and keys[0].data == .int) keys[0] else null;
+    }
+
+    /// The same for one that may not fit into 64 bits with a sign.
+    fn wideKeys(s: *const BuildStore) ?C.Column {
+        const keys = s.key_columns;
+        return if (keys.len == 1 and keys[0].data == .wide) keys[0] else null;
     }
 
     fn allIntKeys(s: *const BuildStore) bool {
@@ -263,13 +273,16 @@ const BuildStore = struct {
                 bounds = .{ .rows = 0, .nulls = all.nulls };
             } else if (K.Pack.init(all.ranges[0..all.len])) |p| {
                 pack = p;
-                if (p.fitsSigned()) bounds = .{
-                    .lo = 0,
-                    .hi = @intCast(p.last),
-                    .rows = all.rows,
-                    .nulls = all.nulls,
-                    .rising = all.rising,
-                };
+                bounds = p.bounds(all);
+            }
+        } else if (s.wideKeys() != null) {
+            var all: K.BoundsOf(i128) = .{};
+            for (s.workers) |*w| all = all.with(w.wide_bounds);
+            if (all.rows == 0) {
+                bounds = .{ .rows = 0, .nulls = all.nulls };
+            } else if (K.Pack.ofWide(all.lo, all.hi)) |p| {
+                pack = p;
+                bounds = p.bounds(all);
             }
         }
         const keys = s.key_columns;
@@ -1905,6 +1918,50 @@ test "join: LEFT JOIN multi-match, NULLs, .more resume, consecutive ordinals, re
         for (0..4) |i| {
             try t.expectEqual(@as(u64, i), out.positions.items[i].row);
             try t.expect(out.value(2, i) == null and out.value(3, i) == null);
+        }
+    }
+}
+
+test "join: several workers find where wide keys lie, whoever has the smallest and the largest" {
+    const t = std.testing;
+    // So many that one worker doesn't do it alone. They fall, so the first has the largest and the last the smallest.
+    const n = BuildStore.few_rows + 4000;
+    const keys = try t.allocator.alloc(i128, n);
+    defer t.allocator.free(keys);
+    const valid = try t.allocator.alloc(u64, n / 64 + 1);
+    defer t.allocator.free(valid);
+    @memset(valid, std.math.maxInt(u64));
+    // Each comes twice, and the last row has none.
+    for (keys, 0..) |*key, row| key.* = (1 << 63) + 3000 - @as(i128, row / 2);
+    valid[(n - 1) / 64] &= ~(@as(u64, 1) << (n - 1) % 64);
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &.{.{ .name = "k", .meaning = .uint64, .nullable = true }},
+        .op = .{ .build = .{ .keys = &.{.of(0)}, .holds = &.{0}, .key_slots = &.{0} } },
+    };
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        const store = try startBuild(step, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, workers, TestEval.evaluator());
+        defer store.deinit(store.ctx);
+        const first = store.worker(store.ctx, 0);
+        _ = try first.tile(first.ctx, .{ .len = n, .columns = &.{.{ .valid = valid, .data = .{ .wide = keys } }} });
+        var again = true;
+        while (again) {
+            again = false;
+            for (0..workers) |w| {
+                const worker = store.worker(store.ctx, w);
+                again = try worker.drain(worker.ctx) == .again or again;
+            }
+        }
+        const index: *const JoinIndex = .of((try store.seal(store.ctx)).sealed.matches);
+        try t.expectEqual(n / 2, index.keys.different);
+        try t.expectEqual(n - 1, index.keys.with_key);
+        const bits = &index.keys.finder.bits;
+        for (0..n - 1) |row| {
+            const found = index.rows.of(bits.numberOf(@intCast(index.keys.pack.?.atBuild(index.keys.keys, row).?)));
+            // The very last key is only there once, as its second row has none.
+            try t.expectEqual(@as(usize, if (row == n - 2) 1 else 2), found.len);
+            try t.expectEqual(row, index.rows.at(found.first + row % 2));
         }
     }
 }

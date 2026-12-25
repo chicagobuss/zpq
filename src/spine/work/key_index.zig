@@ -65,7 +65,7 @@ pub const KeyIndex = struct {
             }
         }
         k.pack = pack;
-        k.outline = try .init(allocator, keys, if (keys.len == 1) bounds else null, workers);
+        k.outline = try .init(allocator, keys, if (pack == null) bounds else null, workers);
         errdefer if (k.outline) |*outline| outline.deinit(allocator);
         k.finder = .{ .table = try .init(allocator, keys, pack, rows, workers) };
         return k;

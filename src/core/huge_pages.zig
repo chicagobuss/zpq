@@ -830,7 +830,7 @@ test "a block advised for huge pages can still get longer" {
         try std.testing.expectEqual(1, longer[0]);
         try std.testing.expectEqual(2, longer[block.len - 1]);
     };
-    try std.testing.expectEqual(0, charged.used.load(.monotonic));
+    try std.testing.expectEqual(0, budget.used.load(.monotonic));
 }
 
 test "retired pairs return every charge and serve the next take on the same mapping" {

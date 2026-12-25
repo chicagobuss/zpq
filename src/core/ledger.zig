@@ -242,7 +242,7 @@ pub const Refusal = struct {
 
     pub const Request = struct {
         who: *const Charged,
-        /// What the budget held then, what `who` itself held, and what was asked for on top.
+        /// What the budget held then, what `who` itself held if it knows (`knows_own`), and what was asked for on top.
         held: usize,
         own: usize = 0,
         requested: usize,
@@ -269,7 +269,10 @@ pub const Refusal = struct {
 pub const Charged = struct {
     child: std.mem.Allocator,
     budget: *SharedBudget,
-    /// Live bytes allocated through `allocator()` (does not include `count()`).
+    /// Whether it keeps `used`. All who allocate through it write that one number then, for every block. Many workers who
+    /// take a small block per group would spend more time waiting for it than working, so it's for few, large blocks.
+    knows_own: bool = false,
+    /// Live bytes allocated through `allocator()` (does not include `count()`), or 0 if it doesn't keep them.
     used: std.atomic.Value(usize) = .init(0),
     refused: std.atomic.Value(bool) = .init(false),
     /// Where to note a refusal, for an owner who tells what memory ran out for. Several can share it.
@@ -322,6 +325,10 @@ pub const Charged = struct {
         return false;
     }
 
+    fn noteOwn(self: *Charged, before: usize, after: usize) void {
+        if (self.knows_own) _ = self.used.fetchAdd(after -% before, .monotonic);
+    }
+
     fn isMapped(self: *const Charged, len: usize) bool {
         return moves_pages and self.maps_large and len >= large;
     }
@@ -337,7 +344,7 @@ pub const Charged = struct {
             self.budget.release(len);
             return null;
         };
-        _ = self.used.fetchAdd(len, .monotonic);
+        self.noteOwn(0, len);
         return p;
     }
 
@@ -347,7 +354,7 @@ pub const Charged = struct {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (new_len > memory.len or self.isMapped(new_len) != self.isMapped(memory.len)) return false;
         if (!self.home(new_len).rawResize(memory, alignment.max(start), new_len, ret)) return false;
-        _ = self.used.fetchSub(memory.len - new_len, .monotonic);
+        self.noteOwn(memory.len, new_len);
         self.budget.release(memory.len - new_len);
         return true;
     }
@@ -365,11 +372,7 @@ pub const Charged = struct {
             self.budget.release(more);
             return null;
         };
-        if (new_len > memory.len) {
-            _ = self.used.fetchAdd(new_len - memory.len, .monotonic);
-        } else if (memory.len > new_len) {
-            _ = self.used.fetchSub(memory.len - new_len, .monotonic);
-        }
+        self.noteOwn(memory.len, new_len);
         self.budget.release(memory.len + more - new_len);
         return p;
     }
@@ -377,15 +380,41 @@ pub const Charged = struct {
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         self.home(memory.len).rawFree(memory, alignment.max(start), ret);
-        _ = self.used.fetchSub(memory.len, .monotonic);
+        self.noteOwn(memory.len, 0);
         self.budget.release(memory.len);
     }
 };
 
+test "Charged keeps what it holds itself only where that is asked for" {
+    for ([_]bool{ false, true }) |knows| {
+        var budget: SharedBudget = .{ .limit = 8 << 20 };
+        var note: Refusal = .{};
+        var c: Charged = .{ .child = std.testing.allocator, .budget = &budget, .refusal_note = &note, .maps_large = true, .knows_own = knows };
+        var other: Charged = .{ .child = std.testing.allocator, .budget = &budget };
+        const a = c.allocator();
+        const beside = try other.allocator().alloc(u8, 1000);
+        var list: std.ArrayList(u8) = .empty;
+        for ([_]usize{ 100, 5000, 1 << 20, 3 << 20, 2 << 20 }) |n| {
+            if (n > list.capacity) try list.ensureTotalCapacityPrecise(a, n) else list.shrinkAndFree(a, n);
+            list.items.len = @min(n, list.capacity);
+            // The budget counts in any case.
+            try std.testing.expectEqual(1000 + list.capacity, budget.used.load(.monotonic));
+            try std.testing.expectEqual(if (knows) list.capacity else 0, c.used.load(.monotonic));
+        }
+        try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 7 << 20));
+        try std.testing.expectEqual(if (knows) list.capacity else 0, note.last.?.own);
+        try std.testing.expectEqual(1000 + list.capacity, note.last.?.held);
+        list.deinit(a);
+        other.allocator().free(beside);
+        try std.testing.expectEqual(0, c.used.load(.monotonic));
+        try std.testing.expectEqual(0, budget.used.load(.monotonic));
+    }
+}
+
 test "Charged draws what it hands out, gives it back on free, and refuses past the budget" {
     var budget: SharedBudget = .{ .limit = 2000 };
     var note: Refusal = .{};
-    var c: Charged = .{ .child = std.testing.allocator, .budget = &budget, .refusal_note = &note };
+    var c: Charged = .{ .child = std.testing.allocator, .budget = &budget, .refusal_note = &note, .knows_own = true };
     const a = c.allocator();
     const x = try a.alloc(u8, 600);
     try std.testing.expectEqual(null, note.last);

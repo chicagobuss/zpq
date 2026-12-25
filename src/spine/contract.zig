@@ -491,7 +491,8 @@ pub const Stopped = struct {
     /// top of it.
     held: usize,
     requested: usize,
-    /// How much of `held` belonged to the borrower whose request was refused.
+    /// How much of `held` a reader held itself, if its request was refused. 0
+    /// for every other step: only readers keep count of what they hold.
     own: usize = 0,
     /// How many of its row groups the arm at hand was through with, if that was
     /// one worker's reading of files that say how many there are. All of them

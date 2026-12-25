@@ -283,6 +283,8 @@ const RunningAttempt = struct {
             .refusal_note = a.own.refusal_note,
             .maps_large = true,
         });
+        // A reader takes few blocks, and a page that has no room needs to be told apart from what else the reader holds.
+        for (a.borrowed, a.spec.steps) |*charged, step| charged.knows_own = step.op == .read;
         a.running = try a.arena.alloc(?c.RunningStep, a.spec.steps.len);
         @memset(a.running, null);
         a.products = try a.arena.alloc(?c.Product, a.spec.steps.len);

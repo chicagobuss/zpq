@@ -268,8 +268,8 @@ pub const Tiles = struct {
         return counted;
     }
 
-    /// The values that the rows of this row group can have, for a plan that counts `which`. Null if `countRows` can't
-    /// count it either.
+    /// What the rows of this row group can have, for a plan that asks `which` there are. Null if a column isn't all in a
+    /// dictionary, or if that is too much.
     pub fn valuesOf(
         t: *Tiles,
         scratch: *Scratch,
@@ -292,16 +292,66 @@ pub const Tiles = struct {
         return values;
     }
 
+    /// All that a row can have in one column with all that it can have in the others, NULL among them.
     fn takeValues(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) !?C.Values {
-        if (plan.columns.len != 1) return null;
         if (!try t.takeDictionaries(scratch, g, file, plan)) return null;
-        const col = &t.columns[0];
-        return switch (col.reader.?.raw.*) {
-            inline else => |*own| .{
-                .of = try col.cast.entries(t.group.allocator(), own.dictionary.?) orelse return null,
-                .or_null = own.levels.max_def > 0,
+        const a = t.group.allocator();
+        const own = try a.alloc(C.Plain, t.columns.len);
+        const each = try a.alloc(usize, t.columns.len);
+        var all: usize = 1;
+        for (t.columns, plan.columns, own, each) |*col, slot, *values, *n| switch (col.reader.?.raw.*) {
+            inline else => |*r| {
+                values.* = try col.cast.entries(a, r.dictionary.?) orelse return null;
+                n.* = r.dictionary.?.len;
+                if (plan.which == .all and r.levels.max_def > 0) {
+                    const said = g.rg.columns.items[slot.column.id.index()].meta_data.?.statistics;
+                    if (said != null and said.?.null_count == 0) col.without_null = true else n.* += 1;
+                }
+                all *|= n.*;
             },
         };
+        // To look up a pair costs more than to go on by the codes of a few rows.
+        if (all == 0 or own.len > 1 and all > g.to / 8) return null;
+        const columns = try a.alloc(C.Column, own.len);
+        var alike: usize = 1; // so many in a row have the same in this column
+        for (columns, own, each) |*column, values, n| {
+            defer alike *= n;
+            const entries = switch (values) {
+                inline else => |list| list.len,
+            };
+            if (own.len == 1 and n == entries) {
+                column.* = .{ .data = switch (values) {
+                    inline else => |list, lane| @unionInit(@FieldType(C.Column, "data"), @tagName(lane), list),
+                } };
+                continue;
+            }
+            const codes = try a.alloc(u32, all);
+            const valid = try a.alloc(u64, (all + 63) / 64);
+            @memset(valid, 0);
+            for (codes, 0..) |*code, i| {
+                code.* = @intCast(i / alike % n);
+                if (code.* < entries) valid[i / 64] |= @as(u64, 1) << @truncate(i);
+            }
+            column.* = .{ .valid = valid, .data = try per_entry.valuesOf(a, values, codes, valid) };
+        }
+        return .{ .len = all, .columns = columns };
+    }
+
+    /// Whether NULL is nowhere where it wasn't among the `Values`: the levels of the pages say so too. If not, nothing is left of what has been read, and the rows say what is
+    /// the matter, if anything is.
+    pub fn hasNoNull(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup) error{Canceled}!bool {
+        const none = for (t.columns) |*col| {
+            if (!col.without_null) continue;
+            const own = switch (col.reader.?.raw.*) {
+                inline else => |*r| r.hasNoNull(g.to),
+            };
+            if (!(own catch |err| if (err == error.Canceled) return error.Canceled else false)) break false;
+        } else true;
+        if (!none) {
+            t.drop();
+            scratch.clear();
+        }
+        return none;
     }
 
     fn mayCount(
@@ -335,8 +385,8 @@ pub const Tiles = struct {
         // Whoever makes a group of each looks them all up anyway. For anybody else there is little to gain with so many
         // of them, and it could take more than the rows do.
         const most = switch (plan.counts) {
-            .none, .times => g.to / 8,
-            .places, .which => g.to / 2,
+            .none, .times => if (plan.which == .none) g.to / 8 else g.to / 2,
+            .places => g.to / 2,
         };
         // All of them are asked first, since the pages of one are for nothing if another can't be counted.
         for (t.columns, plan.columns) |*col, slot| {
@@ -942,6 +992,9 @@ fn positions(a: A, first: i64, n: usize) !C.Column {
 }
 
 const Column = struct {
+    /// NULL wasn't among its `Values`, though it matters, because the footer says that there is none. Nobody has checked
+    /// that.
+    without_null: bool = false,
     /// Null if nobody will look at it.
     reader: ?SliceReader = null,
     /// If it isn't read but counted: the position of the row group's first row.

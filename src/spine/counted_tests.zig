@@ -534,6 +534,111 @@ test "counts by dictionary: a row group with nothing but known values needs only
     }
 }
 
+test "counts by dictionary: rows that are all known already, by what several columns can have together" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Every number with every text, NULL among both, and each pair with two others. Then the same without one pair, whose
+    // values come with others.
+    var all: std.ArrayList(Row) = .empty;
+    for ([_]?i64{ 1 << 40, null, 5 << 50, 3 << 45 }) |l| for ([_]?[]const u8{ "a", "one that is long enough ", null, "", "b" }) |s| {
+        for ([_]i64{ 1 << 30, 3 }) |i| try all.append(a, .{ .l = l, .s = s, .i = i });
+    };
+    const pairs = all.items;
+    const other: []const Row = &.{.{ .l = 9 << 41, .s = "a", .i = 3 }};
+    const more = try std.mem.concat(a, Row, &.{ pairs, other });
+    for ([_]struct { name: []const u8, groups: []const []const Row, known: usize }{
+        .{ .name = "same", .groups = &.{ pairs, pairs, pairs[6..], pairs }, .known = 3 },
+        // There is a row group with every value, but the first one with all pairs is the third.
+        .{ .name = "late", .groups = &.{ pairs[2..], pairs[2..], pairs, pairs[4..], pairs }, .known = 2 },
+        // The new value has come with one text only, so whether it has others can't be known without the rows.
+        .{ .name = "more", .groups = &.{ pairs, more, more, pairs }, .known = 1 },
+    }) |file| {
+        const from = try made(a, &tmp, file.name, file.groups, 40);
+        for ([_][]const u8{
+            "SELECT DISTINCT l, s FROM {f}",
+            "SELECT DISTINCT s, l FROM {f} ORDER BY l, s",
+            "SELECT s, i, l FROM {f} GROUP BY s, i, l",
+            "SELECT count(*) AS n FROM (SELECT DISTINCT s, l FROM {f})",
+        }) |form| {
+            const sql = try std.mem.replaceOwned(u8, a, form, "{f}", from);
+            errdefer std.debug.print("{s}\n", .{sql});
+            _ = try same(a, sql);
+            _ = marks.take(.known_by_entry);
+            _ = try ask(a, sql, .{ .workers = 1 });
+            try t.expectEqual(file.known, marks.take(.known_by_entry));
+        }
+        // These ask for more than which there are, or of other rows.
+        for ([_][]const u8{
+            "SELECT l, s, count(*) AS n FROM {f} GROUP BY l, s",
+            "SELECT DISTINCT l, s FROM {f} WHERE i = 3",
+            "SELECT DISTINCT l, d FROM {f}",
+            "SELECT DISTINCT l + 1 AS l, s FROM {f}",
+        }) |form| {
+            const sql = try std.mem.replaceOwned(u8, a, form, "{f}", from);
+            errdefer std.debug.print("{s}\n", .{sql});
+            _ = try same(a, sql);
+            _ = marks.take(.known_by_entry);
+            _ = try ask(a, sql, .{ .workers = 1 });
+            try t.expectEqual(0, marks.take(.known_by_entry));
+        }
+    }
+}
+
+test "counts by dictionary: that there is no NULL is only true if the rows say so" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sink = try parquet.ParquetSink.init(t.allocator, &.{.{ .name = "l", .meaning = .int64, .nullable = true }}, null);
+    defer sink.deinit();
+    const each = 6000;
+    sink.options.codec = .UNCOMPRESSED;
+    sink.options.cuts.rows = each;
+    const to = sink.sink();
+    for (0..3) |_| {
+        const values = try a.alloc(i64, each);
+        for (values, 0..) |*value, i| value.* = ([_]i64{ 1 << 40, 5 << 50, 3 << 45 })[i % 3];
+        try to.write(to.ctx, .{ .tile = .{ .len = each, .columns = &.{.{ .data = .{ .int = values } }} } });
+    }
+    try to.commit(to.ctx);
+    const true_one = try a.dupe(u8, sink.committed);
+    const false_one = try a.dupe(u8, sink.committed);
+    // The rows of the second row group become NULL, and its footer goes on to say that none is.
+    const cm = (try metadata.open(a, false_one)).row_groups.items[1].columns.items[0].meta_data.?;
+    try t.expectEqual(0, cm.statistics.?.null_count.?);
+    const levels = [_]u8{ 0xe0, 0x5d, 1 }; // 6000 rows that have a value
+    const at = std.mem.indexOfPos(u8, false_one, @intCast(cm.data_page_offset), &levels).? + levels.len - 1;
+    false_one[at] = 0;
+    for ([_]struct { name: []const u8, bytes: []const u8, nulls: bool }{
+        .{ .name = "true", .bytes = true_one, .nulls = false },
+        .{ .name = "false", .bytes = false_one, .nulls = true },
+    }) |file| {
+        try tmp.dir.writeFile(io, .{ .sub_path = file.name, .data = file.bytes });
+        const from = try std.fmt.allocPrint(a, "'{s}/{s}'", .{ try tmp.dir.realPathFileAlloc(io, ".", a), file.name });
+        for ([_]struct { []const u8, usize }{
+            // Here it is a value like others, so the second row group has to be read. If it matters where NULL begins, that
+            // one can't be counted, and then the next one isn't tried.
+            .{ "SELECT DISTINCT l FROM {f}", if (file.nulls) 0 else 2 },
+            .{ "SELECT DISTINCT l FROM {f} ORDER BY l", if (file.nulls) 1 else 2 },
+            .{ "SELECT count(DISTINCT l) AS n FROM {f}", 2 },
+        }) |case| {
+            const sql = try std.mem.replaceOwned(u8, a, case[0], "{f}", from);
+            errdefer std.debug.print("{s}\n", .{sql});
+            _ = try same(a, sql);
+            const got = try ask(a, sql, .{ .workers = 1 });
+            if (std.mem.indexOf(u8, sql, "count(") == null)
+                try t.expectEqual(file.nulls, std.mem.indexOf(u8, got.text, "null") != null);
+            _ = marks.take(.known_by_entry);
+            _ = try ask(a, sql, .{ .workers = 1 });
+            try t.expectEqual(case[1], marks.take(.known_by_entry));
+        }
+    }
+}
+
 test "counts by dictionary: a value that no row has isn't one, whether it is known or not" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

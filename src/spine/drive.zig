@@ -1140,7 +1140,7 @@ const Worker = struct {
                 },
                 .passed => {},
                 .counted => |counted| if (!arm.drops_all) try w.pushCounted(counted, n),
-                .values => |values| known = try w.knows(values),
+                .values => |values| known = try w.knows(values, n),
             }
             if (!probed_first) {
                 probed_first = true;
@@ -1226,14 +1226,16 @@ const Worker = struct {
         try w.follow(to, reply);
     }
 
-    /// Whether the keeper has had all of these values. Only a read whose plan counts `which` may ask that.
-    fn knows(w: *Worker, values: c.Values) !bool {
+    /// Whether rows like these would change nothing for the keeper. Only a read whose plan says `which` may ask that.
+    fn knows(w: *Worker, values: c.Values, segment: u64) !bool {
         const plan = if (w.arm.read) |read| read.plan else return error.UnexpectedCounts;
-        if (plan.counts != .which) return error.UnexpectedCounts;
+        if (plan.which == .none) return error.UnexpectedCounts;
         const i = w.states.len - 1;
         const ask = w.states[i].knows orelse return error.UnexpectedCounts;
         const began = if (w.arm.timed) clock.monoNs() else 0;
-        const answer = ask(w.states[i].ctx, values) catch |err| return w.failIn(i, err);
+        var stamped = values;
+        stamped.segment = segment;
+        const answer = ask(w.states[i].ctx, stamped) catch |err| return w.failIn(i, err);
         w.addClock(i, began);
         return answer;
     }

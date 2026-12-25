@@ -375,7 +375,7 @@ const Local = struct {
         const w = &r.workers[id];
         w.scratch.clear();
         if (w.idle) return null;
-        if (fb.known) {
+        if (fb.known and try isAsSaid(w)) {
             counts.add(.known_by_entry);
             (tiles.Step{ .next = .passed, .rows = w.to }).count(r.lent, id);
             w.from = w.to;
@@ -431,23 +431,29 @@ const Local = struct {
         if (p.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
         Coming.over(p.file.backing.mapped, w.group.spans);
     }
-    /// Whether the plan asks for counts and the segment is a whole row group.
+    /// Whether the segment is a whole row group, none of which is ruled out by more than the plan's filter.
     fn mayCount(r: *const Local, w: *const Worker) bool {
         // The cuts of the plan ask no more than its filter does, and that is asked of every value.
         if (r.cuts.len != r.plan.cuts.len or r.plan.filter == null and r.cuts.len > 0) return false;
-        return r.plan.counts != .none and !r.copies and w.piece.csv == null and w.piece.part == null and w.from == 0;
+        return !r.copies and w.piece.csv == null and w.piece.part == null and w.from == 0;
     }
     /// What the rows of the segment can have, once, if the plan asks which values there are.
     fn valuesOf(r: *Local, w: *Worker) !?C.Values {
-        if (r.plan.counts != .which or w.offered or !r.mayCount(w)) return null;
+        if (r.plan.which == .none or w.offered or !r.mayCount(w)) return null;
         w.offered = true;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         return w.tiles.valuesOf(&w.scratch, w.group, all, r.plan);
     }
+    /// Whether the rows have no more than what `valuesOf` has handed out.
+    fn isAsSaid(w: *Worker) !bool {
+        if (!try w.tiles.hasNoNull(&w.scratch, w.group)) return false;
+        try w.piece.file.backing.intact(w.piece.file.path);
+        return true;
+    }
     /// All rows of the segment as counts.
     fn countRows(r: *Local, w: *Worker) !?tiles.Step {
-        if (!r.mayCount(w)) return null;
+        if (r.plan.counts == .none or !r.mayCount(w)) return null;
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         const counted = try w.tiles.countRows(&w.scratch, w.group, all, r.plan) orelse return null;

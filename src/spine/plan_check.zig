@@ -76,17 +76,35 @@ pub fn canCount(
 fn countsFor(programs: *const Programs, read_: c.ReadPlan, plan: c.GroupPlan) bool {
     return switch (read_.counts) {
         .none => true,
-        .times => plan.keys.len == 0,
+        .times => plan.keys.len == 0 or read_.filter == null and needsNoPlaces(programs, plan),
         .places => plan.keys.len == 1,
-        .which => read_.filter == null and canBeWhich(programs, plan),
     };
 }
 
 /// Whether these groups are nothing but their key's values, and nobody asks where they begin. A DOUBLE has two zeros
 /// that are one key, and the group has the one that came first.
-pub fn canBeWhich(programs: *const Programs, plan: c.GroupPlan) bool {
+pub fn needsNoPlaces(programs: *const Programs, plan: c.GroupPlan) bool {
     return plan.keys.len == 1 and plan.totals.len == 0 and plan.order == .any and plan.few == null and
         programs.of(plan.keys[0]).field.lane() != .double;
+}
+
+/// Whether a keeper asks nothing of a read but which rows there are, each once: its groups are nothing but their keys, and
+/// those are the columns of the read as they are. Then a row group in which every row is like one that is there already
+/// changes nothing. A DOUBLE has two zeros that are one key, and which of them the group has is up to the rows.
+pub fn asksWhich(programs: *const Programs, read_: c.ReadPlan, steps: []const c.StepId, plan: c.GroupPlan) bool {
+    if (steps.len > 0 or read_.columns.len == 0 or read_.mode == .raw) return false;
+    if (read_.filter != null or read_.tests.len > 0 or read_.looked_up.len > 0 or read_.cuts.len > 0) return false;
+    if (read_.first_rows != null or read_.wanted != null or read_.best_first != null or read_.unread.len > 0) return false;
+    if (plan.purpose != .answers or plan.order == .kept or (plan.loop != .general and plan.loop != .coded)) return false;
+    if (plan.totals.len > 0 or plan.few != null or plan.enough != null or plan.only != null) return false;
+    for (plan.keys) |key| if (programs.of(key).does != .column or programs.of(key).field.lane() == .double) return false;
+    return for (read_.columns, 0..) |column, slot| {
+        const own = column.physical() orelse break false;
+        if (own.wants != .value) break false;
+        for (plan.keys) |key| {
+            if (programs.of(key).does.column == slot) break;
+        } else break false;
+    } else true;
 }
 
 const Check = struct {
@@ -132,6 +150,12 @@ const Check = struct {
                             !canCount(v.programs, source.op.read, v.attempt.steps, arm.steps, into.group) or
                             !countsFor(v.programs, source.op.read, into.group)) return error.InvalidCounts;
                         if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
+                    }
+                    if (source.op.read.which != .none) {
+                        const into = v.attempt.steps[phase.into.index()].op;
+                        if (into != .group or !asksWhich(v.programs, source.op.read, arm.steps, into.group)) return error.InvalidCounts;
+                        if (phase.arms.len != 1 or v.attempt.budget.fixed) return error.InvalidCounts;
+                        if (source.op.read.which == .but_null and source.op.read.columns.len != 1) return error.InvalidCounts;
                     }
                 } else {
                     // The arm's stream is itself a product. Its own inputs were needed when it was made.

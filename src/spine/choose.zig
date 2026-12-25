@@ -969,7 +969,13 @@ const Planner = struct {
             else => return,
         };
         if (plan.order == .any) p.nobodyAsks(from[0].read);
-        if (op == .group and plan.keys.len == 1) plan.but_null = p.leavesNull(op.group, slots);
+        if (op == .group and plan.keys.len == 1 and p.leavesNull(op.group, slots)) for (p.phases.items) |one| {
+            if (one.into != from[0].read) continue;
+            for (one.arms) |arm_| {
+                const below = p.stepAt(arm_.read);
+                if (below.op == .read and below.op.read.which == .all) below.op.read.which = .but_null;
+            }
+        };
     }
 
     /// Whether `group` makes nothing of a row where the first column of its reader's input is NULL.
@@ -1019,7 +1025,7 @@ const Planner = struct {
         for (made.arms) |arm_| {
             const below = p.stepAt(arm_.read);
             if (below.op == .read and below.op.read.counts == .places and below.op.read.filter == null and
-                plan_check.canBeWhich(p.programs, plan)) below.op.read.counts = .which;
+                plan_check.needsNoPlaces(p.programs, plan)) below.op.read.counts = .times;
             if (below.op != .group or below.op.group.order != .told) continue;
             below.op.group.order = .any;
             p.nobodyAsks(arm_.read);
@@ -1724,6 +1730,7 @@ const Planner = struct {
         if (plan_check.canCount(p.programs, read_.read, p.steps.items, from[0].steps.items, plan.*)) {
             read_.read.counts = if (plan.keys.len > 0) .places else .times;
         } else plan.counts = &.{};
+        if (plan_check.asksWhich(p.programs, read_.read, from[0].steps.items, plan.*)) read_.read.which = .all;
     }
 
     /// Have these read hand on codes wherever a file has some. Rows that are kept for several others are no read: they

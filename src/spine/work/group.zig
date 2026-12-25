@@ -418,6 +418,8 @@ const Group = struct {
         folded: usize = 0,
         /// Of the rows that have come as counts, how many entries of dictionaries they had.
         entries: struct { rows: usize = 0, of: usize = 0 } = .{},
+        /// The last segment that any of its rows is in. All of its groups begin there or before.
+        latest: u64 = 0,
         /// Of the rows since it has those, how many have come and how many had a group of its own. Null once it is no
         /// use to look there first.
         looked: ?struct { rows: usize = 0, found: usize = 0 } = .{},
@@ -434,6 +436,7 @@ const Group = struct {
         pub fn tile(w: *Worker, whole: c.Tile) !Reply {
             if (whole.len == 0) return .{};
             const s = w.shared;
+            w.latest = @max(w.latest, whole.segment);
             // A step before may hand on a tile in several pieces, each with the rows of the others left out.
             if (s.in_order) if (firstKeptLane(whole)) |first| {
                 std.debug.assert(whole.positions.len == 0);
@@ -570,6 +573,7 @@ const Group = struct {
         pub fn counted(w: *Worker, input: c.Counted) !Reply {
             const s = w.shared;
             if (s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
+            w.latest = @max(w.latest, input.segment);
             if (s.plan.keys.len > 0) {
                 if (s.plan.few != null) _ = s.seen.fetchAdd(std.math.lossyCast(usize, input.rows), .monotonic);
                 const few = try w.countedByKey(input);
@@ -622,7 +626,7 @@ const Group = struct {
                 try w.takeTimes(&.{key}, times, .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions });
                 if (s.plan.few) |enough| if (w.madeTooMany(enough, w.mostByEntry())) return false;
             }
-            if (from.absent > 0 and !s.plan.but_null) {
+            if (from.absent > 0) {
                 const key: c.Column = .{ .valid = &.{0}, .data = switch (from.values) {
                     inline else => |values, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), try a.dupe(
                         std.meta.Elem(@TypeOf(values)),
@@ -641,30 +645,27 @@ const Group = struct {
             return if (w.entries.of < w.entries.rows / 4) s.lease.bytes / 8 / s.workers.len else s.sizes.own;
         }
 
-        /// Whether its own groups have all of these.
+        /// Whether its own groups have all of these, and began before them if anybody asks where they begin.
         pub fn knows(w: *Worker, values: c.Values) !bool {
             const s = w.shared;
-            if (s.plan.keys.len != 1 or s.plan.totals.len > 0 or s.by != null) return error.UnexpectedCounts;
-            if (w.lends) return false;
+            if (s.plan.keys.len == 0 or s.plan.totals.len > 0 or s.by != null) return error.UnexpectedCounts;
+            if (w.lends or w.own.len() == 0 or s.plan.order != .any and values.segment <= w.latest) return false;
             w.scratch.clear();
-            const key: []const c.Column = &.{.{ .data = switch (values.of) {
-                inline else => |own, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), own),
-            } }};
-            const len = switch (values.of) {
-                inline else => |own| own.len,
-            };
+            const a = w.scratch.allocator();
+            const input: c.Tile = .{ .columns = values.columns, .len = values.len, .segment = values.segment };
+            const keys = try a.alloc(c.Column, s.plan.keys.len);
+            for (keys, s.plan.keys) |*key, program| key.* = try w.programs.eval(program, input, .{ .allocator = a, .bytes = s.lease.bytes });
+            // Groups that were found by their codes have none yet.
+            try w.own.needSlots();
             var from: usize = 0;
             var buffer: [rows.block]u32 = undefined;
             var room: [rows.block]u64 = undefined;
-            while (rows.nextBlock(.{ .columns = key, .len = len }, &from, &buffer)) |lanes| {
+            while (rows.nextBlock(input, &from, &buffer)) |lanes| {
                 const hashes = room[0..lanes.each.len];
-                rows.hash(.{ .columns = key }, lanes.indices(), .equal, hashes, null);
-                if (!try w.own.hasAll(key, lanes, hashes)) return false;
+                rows.hash(.{ .columns = keys }, lanes.indices(), .equal, hashes, null);
+                if (!try w.own.hasAll(keys, lanes, hashes)) return false;
             }
-            if (!values.or_null or s.plan.but_null) return true;
-            var none = key[0];
-            none.valid = &.{0};
-            return len > 0 and try w.own.hasAll(&.{none}, .of(&.{0}), &.{rows.hashOfNull()});
+            return true;
         }
 
         /// They never wait for their share, since what waits is one row each. So there is always a group of its own for

@@ -1098,6 +1098,29 @@ pub fn ColumnChunkReader(comptime T: type) type {
             } };
         }
 
+        /// Whether none of the chunk's rows is null. The levels of every page say so, and no value is looked at.
+        pub fn hasNoNull(self: *Self, num_leaves: usize) (Error || error{ShortDecode})!bool {
+            if (self.levels.max_def == 0) return true;
+            if (self.levels.max_rep > 0) return false;
+            self.options.fast_levels = true;
+            self.value_budget = num_leaves;
+            try self.holdScratch();
+            var seen: usize = 0;
+            while (seen < num_leaves) {
+                const left = if (self.hasActivePage()) self.current_page_num_values - self.current_def_pos else 0;
+                if (left == 0) {
+                    self.resetPageState();
+                    if (!try self.advancePage()) return error.ShortDecode;
+                    continue;
+                }
+                const some = @min(num_leaves - seen, left);
+                if (!self.current_def_all_present and self.hasDefLevels() and try self.countDefPresent(some) != some) return false;
+                seen += some;
+                self.current_def_pos += some;
+            }
+            return true;
+        }
+
         /// Count `codes` into `hist`'s `lanes` interleaved tables, row j into lane j % lanes. True if a code is past
         /// the dictionary (it is counted, clamped, and the caller fails the chunk).
         fn countCodes(comptime lanes: usize, hist: []u64, n_dict: usize, codes: []const u32) bool {

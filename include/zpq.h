@@ -20,8 +20,8 @@
  * zpq_close must be called once per context, and no call on the context may start once zpq_close has begun: it frees
  * the context. To close a context other threads may still be calling, call zpq_shutdown (new calls, and queries
  * waiting for their budget, get ZPQ_ECLOSED), wait until the host's own calls have returned, then call zpq_close.
- * zpq_run does its work on one of the context's own threads, with an 8 MiB stack, so the calling thread needs no
- * particular stack size. Signals: libzpq's sockets never raise SIGPIPE. While any context is open, SIGIO and SIGPIPE
+ * zpq_run runs on the calling thread when its stack has at least 4 MiB available on Linux or macOS, and otherwise
+ * on one of the context's own threads with an 8 MiB stack. Signals: libzpq's sockets never raise SIGPIPE. While any context is open, SIGIO and SIGPIPE
  * have a do-nothing handler unless the host installs its own; closing the last context restores what the host had.
  * While a query has a local input mapped, libzpq handles SIGBUS: a fault in its mapping (the file truncated under it)
  * fails that query, and any other goes to the handler installed before. When no input is mapped, as after the last
@@ -95,7 +95,9 @@ typedef enum zpq_status {
  *                     Default: as long as it takes.
  *   "max_expression_depth": how deep a SQL query's expressions may nest, as DuckDB counts them (its
  *                     max_expression_depth, default 1000): a whole number from 1. A deeper query's response is a
- *                     QueryTooDeep error. It lengthens chains only, and is the context's setting, not a request's.
+ *                     QueryTooDeep error. It lengthens only constant value chains in WHERE, HAVING, QUALIFY, and ON
+ *                     comparisons (nesting stays capped at 1000 and other computed expressions at 33), and is the
+ *                     context's setting, not a request's.
  *   "preconnect":     true to open connections to the S3 endpoint now (ZPQ_S3_PRECONNECT of them, default 4, at most
  *                     8), as the Lambda does during init. It resolves the endpoint on the calling thread and starts
  *                     one thread per connection; without S3 credentials in the environment it does nothing. Failures
@@ -142,7 +144,7 @@ int zpq_run(zpq_ctx *ctx, const char *request_json, size_t len, char **out_json,
 int zpq_run_arrow(zpq_ctx *ctx, const char *request_json, size_t len,
                   struct ArrowArrayStream *out_stream, char **out_error);
 
-/* Free a response or message from zpq_open or zpq_run. NULL is a no-op. Any thread. */
+/* Free a response or message from zpq_open, zpq_run, or zpq_run_arrow. NULL is a no-op. Any thread. */
 void zpq_free(char *json);
 
 /*

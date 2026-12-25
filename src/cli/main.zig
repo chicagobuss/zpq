@@ -220,7 +220,7 @@ fn runMain(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "schema")) {
         const path = iter.next() orelse {
-            diagnosticPrint("zpq schema: give one Parquet path or s3:// URL\n", .{});
+            diagnosticPrint("zpq schema: give one Parquet path or remote URL (s3://, az://, abfs://, https://)\n", .{});
             exitWith(2);
         };
         if (std.mem.eql(u8, path, "--help") or std.mem.eql(u8, path, "-h")) {

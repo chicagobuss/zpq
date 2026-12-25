@@ -706,7 +706,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         ),
         error.UnsupportedType => diagnosticPrint("zpq query: unsupported type in filter\n", .{}),
         error.BloomFilterUnsupportedColumn => diagnosticPrint(
-            "zpq query: --bloom-filter cannot apply to `{s}`: BOOLEAN, INT96, nested\n" ++
+            "zpq query: --bloom-filter cannot apply to `{s}`: BOOLEAN, INT96, repeated (LIST/MAP)\n" ++
                 "  and FIXED_LEN_BYTE_ARRAY DECIMAL columns take no Bloom filter\n",
             .{diag.column.get()},
         ),

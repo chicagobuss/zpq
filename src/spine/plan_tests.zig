@@ -57,6 +57,28 @@ const tables = [_]c.Source{
         .unpacked = &.{ 900_000, 200_000, 2_500_000, 3_100_000, 8_600_000, 2_000_001, 3_000_000, 4_000_000 },
         .dictionaries = &.{ 60_000, 4000, 1_200_000, 1_500_000, 2_400_000, 800_000, 1_000_000, null },
     } },
+    // A thousand people in each row group, and texts that few rows have.
+    .{ .name = "notes", .versions = &.{"1"}, .replayable = true, .schema = &.{
+        .{ .name = "person", .meaning = .int64 },
+        .{ .name = "tenth", .meaning = .text, .nullable = true },
+        .{ .name = "more", .meaning = .text, .nullable = true },
+        .{ .name = "long", .meaning = .text, .nullable = true },
+        .{ .name = "untold", .meaning = .text, .nullable = true },
+        .{ .name = "no_size", .meaning = .text, .nullable = true },
+    }, .facts = .{
+        .rows = 1_000_000,
+        .segments = 10,
+        .unpacked = &.{ 1_200_000, 320_000, 320_000, 320_000, 320_000, 320_000 },
+        .dictionaries = &.{ 40_000, 20_000, 20_000, 20_000, 20_000, 20_000 },
+        .about = known(&.{
+            .{},
+            .{ .nulls = 900_000, .texts = 32_000_000 },
+            .{ .nulls = 899_999, .texts = 2_000_000 },
+            .{ .nulls = 990_000, .texts = 32_000_001 },
+            .{ .texts = 2_000_000 },
+            .{ .nulls = 990_000 },
+        }),
+    } },
     // Half a byte of dictionary for each row, and one byte more.
     .{ .name = "coded", .versions = &.{"1"}, .replayable = true, .schema = &.{
         .{ .name = "name", .meaning = .text },
@@ -3177,12 +3199,16 @@ const Way = enum { quick, tried, usual, last };
 const Wait = c.GroupPlan.Wait;
 
 fn firstGroupingWith(a: std.mem.Allocator, sql: []const u8, way: Way, memory: ?usize) !c.GroupPlan {
+    return firstGroupingBy(a, sql, way, .{ .workers = 2, .memory = memory });
+}
+
+fn firstGroupingBy(a: std.mem.Allocator, sql: []const u8, way: Way, settings: choose.Settings) !c.GroupPlan {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     var programs: Programs = .{ .arena = a, .parse = parse };
     const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
     const bound = try joins.ordered(a, &programs, written);
-    const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .memory = memory });
+    const plan = try choose.choose(a, &bound, &programs, settings);
     // As many attempts as come before the usual way do so once more with the smallest sizes, and then that itself.
     const n = switch (way) {
         .quick => 0,
@@ -3360,6 +3386,18 @@ test "plan: the different values of each group are kept in sets first where the 
         .{ "SELECT region, count(DISTINCT visit) FILTER (WHERE person > 3) AS n FROM visits GROUP BY region", .sets },
         .{ "SELECT region, count(DISTINCT visit) AS n, count(DISTINCT address) AS m FROM visits GROUP BY region", .sets },
         .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY place", .groups },
+        // One of ten rows has a text, and all of these take as much as it would for the rows to wait. Then one more value, a
+        // byte more, or no word of NULLs or of how much the texts take.
+        .{ "SELECT person, count(DISTINCT tenth) AS n FROM notes GROUP BY person", .sets },
+        .{ "SELECT person, count(DISTINCT more) AS n FROM notes GROUP BY person", .groups },
+        .{ "SELECT person, count(DISTINCT long) AS n FROM notes GROUP BY person", .groups },
+        .{ "SELECT person, count(DISTINCT untold) AS n FROM notes GROUP BY person", .groups },
+        .{ "SELECT person, count(DISTINCT no_size) AS n FROM notes GROUP BY person", .groups },
+        // If something can take rows out before, nobody knows whether those that are left have a text.
+        .{ "SELECT person, count(DISTINCT t) AS n FROM (SELECT person, tenth AS t FROM notes) AS x GROUP BY person", .sets },
+        .{ "SELECT person, count(DISTINCT tenth) AS n FROM notes WHERE tenth IS NOT NULL GROUP BY person", .groups },
+        .{ "SELECT person, count(DISTINCT tenth) AS n FROM notes WHERE long = 'x' GROUP BY person", .groups },
+        .{ "SELECT n.person, count(DISTINCT n.tenth) AS m FROM notes n JOIN small ON k = n.person GROUP BY n.person", .groups },
         // Texts never have bits.
         .{ "SELECT place, count(DISTINCT address) AS n FROM visits GROUP BY place", .groups },
         .{ "SELECT plain, count(DISTINCT address) AS n, count(*) AS m FROM visits GROUP BY plain", .groups },
@@ -3374,6 +3412,10 @@ test "plan: the different values of each group are kept in sets first where the 
         const last = try firstGrouping(arena.allocator(), sql, .last);
         try t.expect(last.totals[0].distinct != null and last.values_wait == .no);
     }
+    // Nobody asks the footers how many values are NULL if nothing they say of the values may be used.
+    const mostly_null = "SELECT person, count(DISTINCT tenth) AS n FROM notes GROUP BY person";
+    const doubted = try firstGroupingBy(arena.allocator(), mostly_null, .usual, .{ .workers = 2, .scan_all = true });
+    try t.expectEqual(2, doubted.keys.len); // the value is one of them
     // To make the groups takes up to 32 bytes for each of the million rows, and three quarters of the memory are for that.
     const sql = "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region";
     for ([_]struct { usize, bool }{ .{ 42_666_667, false }, .{ 42_666_666, true } }) |case| {

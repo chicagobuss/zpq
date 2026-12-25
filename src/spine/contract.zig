@@ -189,6 +189,11 @@ pub const Facts = struct {
 };
 pub const ColumnFacts = struct {
     distinct_upper: ?u64 = null, // non-NULL values
+    /// Rows without a value, as the footers say. To choose a plan by, and no answer: that is `told`.
+    nulls: ?u64 = null,
+    /// Of a column of texts: how many bytes all of them have, one that comes several times counted each time. As for
+    /// `nulls`, no answer. Null if a footer doesn't say, and many don't.
+    texts: ?u64 = null,
     /// Of a column of whole numbers. The values may lie closer together.
     bounds: ?KeysPlan.Span = null,
     /// Null unless the source is trusted.

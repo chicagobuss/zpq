@@ -2190,7 +2190,7 @@ const Planner = struct {
         const cells = top.loop.cells;
         const under = p.relationAt(top.group).inputs[0];
         const value = cells.values.?.of;
-        if (p.setsPay(under, cells.keys, value)) return true;
+        if (try p.setsPay(under, cells.keys, value)) return true;
         if (try p.bitsPay(under, cells.keys, value)) |span| {
             var groups: u64 = 1;
             for (cells.keys) |key| groups *|= try p.different(under, key) orelse std.math.maxInt(u64);
@@ -2291,21 +2291,22 @@ const Planner = struct {
         return if (p.relationAt(relation.inputs[0]).does == .source) relation.inputs[0] else null;
     }
 
+    /// How many rows relation `id` has. Null if nobody knows, or if something can take rows out after the source.
+    fn allRowsOf(p: *const Planner, id: c.RelationId) ?u64 {
+        const relation = p.relationAt(id);
+        return switch (relation.does) {
+            .source => |source| (p.sourceAt(source.id).facts orelse return null).rows,
+            .rows => |rows| if (rows.filter == null) p.allRowsOf(relation.inputs[0]) else null,
+            else => null,
+        };
+    }
+
     /// Whether there can be room for what is written down of the rows that come to the groups. Only where that is
     /// certain to be too much is there none. If something can take rows out before, nobody knows how many come. A key in
     /// codes is written down once for all the rows that have it while a dictionary lasts, and no footer says how many
     /// those are. And with so few rows that it takes no time to find out, the memory doesn't change the plan.
     fn canWriteAll(p: *const Planner, group: c.RelationId) !bool {
-        var id = p.relationAt(group).inputs[0];
-        const rows = while (true) {
-            const relation = p.relationAt(id);
-            switch (relation.does) {
-                .source => |source| break (p.sourceAt(source.id).facts orelse return true).rows orelse return true,
-                .rows => |rows| if (rows.filter != null) return true,
-                else => return true,
-            }
-            id = relation.inputs[0];
-        };
+        const rows = p.allRowsOf(p.relationAt(group).inputs[0]) orelse return true;
         if (rows <= rows_at_once or rows <= @as(u64, p.peak) / @sizeOf(u64)) return true;
         const keys = p.relationAt(group).does.group.keys;
         var only: usize = 0;
@@ -2411,7 +2412,7 @@ const Planner = struct {
         const all = p.relationAt(below).does.group.keys;
         const own = all.len - 1;
         const under = p.relationAt(below).inputs[0];
-        if (!p.fixed and !p.setsPay(under, all[0..own], all[own])) {
+        if (!p.fixed and !try p.setsPay(under, all[0..own], all[own])) {
             if (!wait) return null;
             if (!counted and !try p.haveBits(under, all[0..own], all[own]) and
                 p.howApart(under, p.bytesApart(under, all[0..own], all[own])) == .no) return null;
@@ -2461,7 +2462,7 @@ const Planner = struct {
         const of = value orelse return null;
         const meaning = p.programs.of(of).field.meaning;
         if (meaning == .null_only or meaning == .interval) return null;
-        if (p.setsPay(under, grouping.keys, of) or try p.haveBits(under, grouping.keys, of)) return null;
+        if (try p.setsPay(under, grouping.keys, of) or try p.haveBits(under, grouping.keys, of)) return null;
         // What a group has of the other calls takes up to so much more.
         var each: u64 = 0;
         for (grouping.calls) |call| if (!call.distinct) {
@@ -2538,7 +2539,7 @@ const Planner = struct {
         var bytes: u64 = 0;
         var all_have_bits = true;
         for (grouping.calls) |call| {
-            if (!call.distinct or p.setsPay(under, grouping.keys, call.arg.?)) continue;
+            if (!call.distinct or try p.setsPay(under, grouping.keys, call.arg.?)) continue;
             if (try p.bitsPay(under, grouping.keys, call.arg.?) != null) continue;
             if (counted and !p.yields) return .always;
             bytes +|= p.bytesApart(under, grouping.keys, call.arg.?);
@@ -2594,8 +2595,8 @@ const Planner = struct {
     /// until all rows of its group are there. The rows aren't sorted by share for a set, so each one looks somewhere else
     /// among all values. That is less work only if there are few groups, and if most rows have a value that was there
     /// shortly before. The footers say neither, but how much room a column takes tells enough to choose between two ways
-    /// to the same answer.
-    fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) bool {
+    /// to the same answer. For texts it doesn't, but there it is less work too if nearly all of them are NULL.
+    fn setsPay(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !bool {
         var groups: u64 = 1;
         for (keys) |key| {
             const facts, const column = p.storedAs(under, key) orelse return false;
@@ -2607,9 +2608,18 @@ const Planner = struct {
         if (groups > most_with_sets) return false;
         const facts, const column = p.storedAs(under, value) orelse return false;
         if (column >= facts.unpacked.len) return false;
-        // A set would keep each text on its own. Groups have each of a dictionary's once.
-        const each = bytesEach(p.programs.of(value).field.meaning) orelse return false;
-        return (facts.unpacked[column] orelse return false) <= (facts.rows orelse return false) *| each / 2;
+        const bytes = facts.unpacked[column] orelse return false;
+        if (bytesEach(p.programs.of(value).field.meaning)) |each| return bytes <= (facts.rows orelse return false) *| each / 2;
+        // A row waits though its value is NULL, and a set never hears of it. But a filter or a join can leave just the rows
+        // that have one, and with a value in more than one of ten rows it can be less work to let them wait.
+        if (p.scan_all) return false; // see `bitsPay`
+        const all = p.allRowsOf(under) orelse return false;
+        const about = try facts.column(.of(column));
+        const present = all -| (about.nulls orelse return false);
+        if (present > all / 10) return false;
+        // A set keeps each text on its own, and rows that wait have each of a dictionary's once. Even if every row brought
+        // a new one, they should take no more than the rows would.
+        return (about.texts orelse return false) <= all *| (24 + 8 * keys.len);
     }
 
     /// Between which numbers `value` is, if few groups have so many different ones of them that a bit for each is likely

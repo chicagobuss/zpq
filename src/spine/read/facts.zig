@@ -5,6 +5,7 @@ const C = @import("../contract.zig");
 const counts = @import("counts.zig");
 const cuts_of = @import("cuts.zig");
 const Kept = @import("footer.zig").Kept;
+const both = @import("footer.zig").both;
 const snapshot = @import("snapshot.zig");
 const schema = @import("../../core/schema.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
@@ -201,6 +202,7 @@ const Told = struct {
 /// What all row groups together say about one column. None of them has to stay for the next one.
 pub const Sum = struct {
     nulls: ?u64 = 0,
+    texts: ?u64 = 0,
     bounds: Bounds = .none,
 
     pub fn add(s: *Sum, m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) !void {
@@ -210,6 +212,7 @@ pub const Sum = struct {
         s.nulls = if (s.nulls != null and missing != null) try std.math.add(u64, s.nulls.?, missing.?) else null;
         // A chunk of nothing but NULLs has no bounds, and takes nothing away from the others'.
         if (missing == @as(u64, @intCast(rg.num_rows))) return;
+        s.texts = both(s.texts, one.texts);
         s.bounds.widen(if (one.bounds) |bounds| switch (bounds) {
             .int => |b| .{ b.lower.?, b.upper.? },
             .wide => |b| .{ b.lower.?, b.upper.? },
@@ -221,6 +224,8 @@ pub const Sum = struct {
         const bounds: ?[2]i128 = if (s.bounds == .is) s.bounds.is else null;
         return .{
             .distinct_upper = distinct(lane, bounds, rows -| (s.nulls orelse 0)),
+            .nulls = s.nulls,
+            .texts = if (lane == .bytes) s.texts else null,
             .bounds = if (lane != .int or bounds == null) null else .{
                 .lo = @intCast(bounds.?[0]),
                 .hi = @intCast(bounds.?[1]),
@@ -230,7 +235,12 @@ pub const Sum = struct {
 };
 
 /// What a footer says about one column of one row group. Null for what it leaves open.
-pub const Chunk = struct { nulls: ?u64, nans: ?u64, bounds: ?C.Range };
+pub const Chunk = struct {
+    nulls: ?u64,
+    nans: ?u64,
+    bounds: ?C.Range,
+    texts: ?u64,
+};
 
 pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usize, field: C.Field) ?Chunk {
     if (id >= rg.columns.items.len) return null;
@@ -243,6 +253,7 @@ pub fn chunk(m: *const schema.FileMetaData, rg: *const schema.RowGroup, id: usiz
         .nulls = if (nulls) |n| std.math.cast(u64, n) else null,
         .nans = if (nans) |n| std.math.cast(u64, n) else null,
         .bounds = range(field.meaning, rg, id, m, st),
+        .texts = if (cm.type == .BYTE_ARRAY) cm.byte_array_bytes else null,
     };
 }
 

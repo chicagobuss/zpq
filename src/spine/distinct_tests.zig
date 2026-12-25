@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const limits = @import("limit_tests.zig");
+const withBytes = @import("read/learn_tests.zig").withBytes;
 const parquet = @import("output/parquet.zig");
 const shapes = @import("shapes.zig");
 const t = std.testing;
@@ -135,6 +136,92 @@ test "distinct: what a footer says of the values changes no answer, whether or n
                 }
             };
             try t.expect(refused < 3 * 2 * 7);
+        }
+    }
+}
+
+test "distinct: how many bytes a footer says all texts have changes no answer and lets nothing past the limit, whether or not it's true" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // One of twenty rows has a text, and there are thirty different ones. Long ones take more than the rows would to wait,
+    // and in sets, where each group has its own, several times as much as here.
+    for ([_]usize{ 10, 2000 }) |length| {
+        const rows = 4096;
+        const different = try a.alloc([]u8, 30);
+        for (different, 0..) |*text, i| {
+            text.* = try a.alloc(u8, length);
+            @memset(text.*, 'x');
+            _ = try std.fmt.bufPrint(text.*, "{d:0>4}", .{i});
+        }
+        const out = try parquet.ParquetSink.init(a, &.{
+            .{ .name = "v", .meaning = .text, .nullable = true },
+            .{ .name = "k", .meaning = .{ .int = .{} } },
+        }, null);
+        defer out.deinit();
+        out.options.cuts.rows = rows;
+        const sink = out.sink();
+        var prng: std.Random.DefaultPrng = .init(83);
+        const r = prng.random();
+        var had: [40][30]bool = @splat(@splat(false));
+        for (0..row_groups * rows / 1024) |_| {
+            var texts: [1024][]const u8 = @splat("");
+            var valid: [16]u64 = @splat(0);
+            var keys: [1024]i64 = undefined;
+            for (&texts, &keys, 0..) |*text, *key, i| {
+                const k = r.uintLessThan(usize, had.len);
+                key.* = @intCast(k);
+                if (r.uintLessThan(u8, 20) > 0) continue;
+                const v = r.uintLessThan(usize, different.len);
+                text.* = different[v];
+                valid[i / 64] |= @as(u64, 1) << @truncate(i);
+                had[k][v] = true;
+            }
+            try sink.write(sink.ctx, .{ .tile = .{ .len = 1024, .columns = &.{
+                .{ .data = .{ .bytes = &texts }, .valid = &valid },
+                .{ .data = .{ .int = &keys } },
+            } } });
+        }
+        try sink.commit(sink.ctx);
+        var want: std.Io.Writer.Allocating = .init(a);
+        for (had, 0..) |own, k| try want.writer.print("{{\"k\":{d},\"n\":{d}}}\n", .{ k, std.mem.countScalar(bool, &own, true) });
+
+        const about: i64 = @intCast(rows / 20 * length);
+        // Whether so many bytes let the values go to sets.
+        for ([_]struct { [row_groups]?i64, bool }{
+            .{ @splat(about), length == 10 },
+            .{ @splat(null), false },
+            .{ @splat(0), true },
+            .{ @splat(1), true },
+            .{ @splat(-1), false },
+            .{ @splat(std.math.minInt(i64)), false },
+            .{ @splat(std.math.maxInt(i64)), false }, // together more than there is a number for
+            .{ .{ 0, 0, 0, null, 0, 0 }, false },
+            .{ .{ 0, 0, 0, std.math.maxInt(i64), 0, 0 }, false },
+        }, 0..) |case, n| {
+            const sizes, const sets = case;
+            const name = try std.fmt.allocPrint(a, "{d}-{d}.parquet", .{ length, n });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = try withBytes(a, out.committed, &sizes) });
+            const sql = try std.fmt.allocPrint(a, "SELECT k, count(DISTINCT v) AS n FROM '{s}/{s}' GROUP BY k ORDER BY k", .{ tmp.path, name });
+            errdefer std.debug.print("texts of {d} bytes, {any}\n", .{ length, sizes });
+            for ([_]usize{ 1, 3, 8 }) |workers| for ([_]bool{ false, true }) |scan_all| {
+                errdefer std.debug.print("{d} workers, scan_all {}\n", .{ workers, scan_all });
+                shapes.forget();
+                try t.expectEqualStrings(want.written(), try limits.answer(a, sql, .{ .workers = workers, .all_workers = true, .scan_all = scan_all }));
+                // Values that go to sets don't wait.
+                try t.expectEqual(!sets or scan_all, shapes.rowsBy(.distinct_waited) > 0);
+                var memory: usize = 256 << 10;
+                while (memory < 32 << 20) : (memory *= 2) {
+                    errdefer std.debug.print("{d} bytes\n", .{memory});
+                    const ran = try limits.ranBy(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true, .scan_all = scan_all });
+                    try t.expect(ran.peak <= memory);
+                    if (ran.text) |text| try t.expectEqualStrings(want.written(), text) else |err| {
+                        try t.expectEqual(error.ExceededMemoryBudget, err);
+                    }
+                }
+            };
         }
     }
 }

@@ -150,10 +150,14 @@ pub fn alone(a: std.mem.Allocator, q: *const query.Query, n: usize, limit: usize
 }
 
 pub fn answer(a: std.mem.Allocator, sql: []const u8, settings: Settings) ![]const u8 {
+    return (try ranBy(a, sql, settings)).text;
+}
+
+pub fn ranBy(a: std.mem.Allocator, sql: []const u8, settings: Settings) !Ran {
     var q: query.Query = undefined;
     try q.init(t.allocator, sql, settings, null, null);
     defer q.deinit();
-    return whole(a, &q, &q.plan, q.keeps()).text;
+    return whole(a, &q, &q.plan, q.keeps());
 }
 
 /// A reader that makes it hard for the steps: its workers wait for each other, so that most of the time each of them

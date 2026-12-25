@@ -17,6 +17,8 @@ pub const What = enum {
     told_ahead,
     /// The bytes of those that the kernel was told of.
     bytes_told,
+    /// Page headers that the disk was asked for, to find out where to divide row groups.
+    header_told,
     /// How often a local file was opened.
     files_opened,
     /// How often a reader asked whether the local file that it reads is still the same.

@@ -6,7 +6,8 @@
 //! little next to the part's own bytes. It goes by the file and the plan, and never by how many workers there are.
 //!
 //! Only page headers are looked at. Where a chunk isn't in memory each of them would wait for the disk, before anybody
-//! has begun to read. So there it is the first page's alone, and the others are taken to be like it.
+//! has begun to read. So there it is the first page's alone, and the others are taken to be like it. Even those would
+//! be a wait for each chunk of the file, one after the other, so the disk is asked for all of them first.
 const std = @import("std");
 const C = @import("../contract.zig");
 const parquet = @import("parquet.zig");
@@ -65,6 +66,23 @@ pub fn isLarge(rows: usize) bool {
 /// The least work in a part, if the row groups of the read have `all`.
 pub fn least(all: u64) u64 {
     return @max(if (testing) tested.? else fewest, all / wanted);
+}
+
+/// Whether so much work is enough for two parts, whatever else there is to read.
+pub fn isWork(n: u64) bool {
+    return n >= 2 * least(0);
+}
+
+/// Ask the disk for the page headers of `g` that `starts` and `Some` look at, where a chunk isn't in memory: that of
+/// the dictionary, and that of the first page behind it.
+pub fn tell(g: parquet.RowGroup, mapped: Mapped, plan: C.ReadPlan) void {
+    for (0..plan.columns.len) |i| {
+        const span = (g.chunk(plan, i, mapped.bytes.len) catch return) orelse continue;
+        Coming.header(mapped, span.start);
+        const cm = g.rg.columns.items[plan.columns[i].physical().?.id.index()].meta_data.?;
+        const first = std.math.cast(usize, cm.data_page_offset) orelse continue;
+        if (first > span.start and first - span.start < span.len) Coming.header(mapped, first);
+    }
 }
 
 /// The rows that the parts of `g` begin with, without row 0. None if it is better read whole, or if a page header can't

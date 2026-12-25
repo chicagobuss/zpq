@@ -4,6 +4,7 @@ const t = std.testing;
 const query = @import("../query.zig");
 const counts = @import("counts.zig");
 const Coming = @import("coming.zig");
+const split = @import("split.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const thrift = @import("../../core/thrift.zig");
 const fs = @import("host.zig").Fs;
@@ -249,4 +250,53 @@ test "spine read: parts of a file that nobody reads any more leave the mapping, 
     const want = try answer(a, all, 1);
     try t.expect(counts.take(.dropped) > 0);
     try t.expectEqualStrings(want, try answer(a, all, 3));
+}
+
+test "spine read: the disk is asked for all page headers before the first of them is looked at" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Five row groups, large enough for somebody to look where to divide them. `k` has a dictionary and `v` has none.
+    const c = @import("../contract.zig");
+    const writes = @import("../query.zig").parquet;
+    const tile = c.Lease.most_rows;
+    const n = 4 * tile;
+    const keys = try a.alloc(i64, n);
+    const others = try a.alloc(i64, n);
+    const ps = try writes.ParquetSink.init(a, &.{ .{ .name = "k", .meaning = .int64 }, .{ .name = "v", .meaning = .int64 } }, null);
+    defer ps.deinit();
+    ps.options.cuts = .{ .rows = n };
+    const out = ps.sink();
+    var prng: std.Random.DefaultPrng = .init(5);
+    for (0..5) |_| {
+        for (keys, others) |*key, *other| {
+            key.* = @as(i64, prng.random().uintLessThan(u16, 900)) * 1_000_003;
+            other.* = prng.random().int(i64);
+        }
+        for (0..4) |i| try out.write(out.ctx, .{ .tile = .{ .len = tile, .columns = &.{
+            .{ .data = .{ .int = keys[i * tile ..][0..tile] } }, .{ .data = .{ .int = others[i * tile ..][0..tile] } },
+        } } });
+    }
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(io, .{ .sub_path = "near.parquet", .data = ps.committed });
+    try writeApart(io, a, try tmp.dir.realPathFileAlloc(io, "near.parquet", a), tmp.dir, "h.parquet", 8 << 20);
+    const path = try tmp.dir.realPathFileAlloc(io, "h.parquet", a);
+    if (!try leaveMemory(path)) return error.SkipZigTest;
+    const usual = split.tested;
+    defer split.tested = usual;
+    split.tested = 1 << 10;
+    const sql = try std.fmt.allocPrint(a, "SELECT sum(k) AS a, sum(v % 1000) AS b FROM '{s}'", .{path});
+    const want = try answer(a, sql, 3);
+    _ = counts.take(.header_told);
+    // In memory nobody is asked.
+    try t.expectEqualStrings(want, try answer(a, sql, 3));
+    try t.expectEqual(0, counts.take(.header_told));
+    try t.expect(try leaveMemory(path));
+    try t.expectEqualStrings(want, try answer(a, sql, 3));
+    // For each row group the dictionary of `k`, the first page behind it, and the first page of `v`.
+    try t.expectEqual(5 * 3, counts.take(.header_told));
 }

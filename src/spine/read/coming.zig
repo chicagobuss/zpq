@@ -154,6 +154,21 @@ pub fn now(c: *Coming, file: fs.Mapped, spans: []const parquet.Span, which: Whic
 
 pub const Which = enum { asked, deciding, others };
 
+/// A page header that somebody looks at before any chunk is read. The disk is asked for its page of the file alone:
+/// a page fault there would wait, and bring a lot of what is around it.
+pub fn header(file: fs.Mapped, at: usize) void {
+    if (!works) return;
+    const end = @min(at + longest_header, file.bytes.len);
+    if (here(file, at, end)) return;
+    const page = std.heap.pageSize();
+    const start = std.mem.alignBackward(usize, at, page);
+    kernel.willNeed(file.fd orelse -1, start, @intFromPtr(file.bytes.ptr) + start, end - start);
+    counts.add(.header_told);
+}
+
+/// Few page headers are longer. One that is costs a page fault.
+const longest_header = 256;
+
 /// Whether all of that is in memory, as far as anybody can tell.
 pub fn here(file: fs.Mapped, start: usize, stop: usize) bool {
     if (!works) return true;

@@ -459,28 +459,38 @@ const Local = struct {
         defer kept.deinit();
         const some = try kept.allocator().alloc(?split.Some, if (wanted == null) 0 else r.pieces.len);
         @memset(some, null);
-        const each = split.least(blk: {
-            var left: usize = 0;
-            var all: u64 = 0;
-            for (r.pieces, 0..) |*p, nth| {
-                if (p.csv != null) return;
-                if (p.nothing) continue;
-                left += 1;
-                if (left == split.enough) return;
-                if (!isLarge(p)) continue;
+        var groups: usize = 0;
+        for (r.pieces) |*p| {
+            if (p.csv != null) return;
+            groups += @intFromBool(!p.nothing);
+            if (groups == split.enough) return;
+        }
+        var all: u64 = 0;
+        for (r.pieces) |*p| {
+            if (p.nothing or !isLarge(p)) continue;
+            _ = group_arena.reset(.free_all);
+            const g = r.groupOf(group_arena.allocator(), p) catch |err|
+                return if (err == error.OutOfMemory) error.OutOfMemory;
+            const n = split.work(g, r.plan);
+            all +|= n;
+            // The headers are looked at one after the other. So the disk is asked for all of them before that.
+            if (split.isWork(n)) if (mappedOf(p)) |file| split.tell(g, file, r.plan);
+        }
+        if (wanted) |rows| {
+            all = 0;
+            for (r.pieces, some) |*p, *one| {
+                if (p.nothing or !isLarge(p)) continue;
                 _ = group_arena.reset(.free_all);
                 const g = r.groupOf(group_arena.allocator(), p) catch |err|
                     return if (err == error.OutOfMemory) error.OutOfMemory;
-                if (wanted) |rows| {
-                    const first = p.first orelse return;
-                    const own = segments.theirs(rows, first, g.segment.rows);
-                    some[nth] = try split.Some.of(kept.allocator(), g, p.file.backing.slice(), mappedOf(p), r.plan, own, first);
-                    if (some[nth]) |one| all +|= one.work();
-                } else all +|= split.work(g, r.plan);
+                const first = p.first orelse return;
+                const own = segments.theirs(rows, first, g.segment.rows);
+                one.* = try split.Some.of(kept.allocator(), g, p.file.backing.slice(), mappedOf(p), r.plan, own, first);
+                if (one.*) |found| all +|= found.work();
             }
-            if (all == 0) return;
-            break :blk all;
-        });
+        }
+        if (all == 0) return;
+        const each = split.least(all);
         var pieces: std.ArrayList(Piece) = .empty;
         var before: std.ArrayList(u64) = .empty;
         for (r.pieces, 0..) |*p, nth| {

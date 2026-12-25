@@ -436,65 +436,71 @@ pub fn ExtremeDouble(comptime is_max: bool) type {
     };
 }
 
-/// Bytewise MIN/MAX with its own growable buffer (never appended to `Part.text`, so an adversarial input
-/// order reuses capacity instead of leaking every replaced extreme).
+/// Bytewise MIN/MAX. Most texts are short, and a block of memory for each would take longer than all else that is done
+/// for a group, so one of up to `most_here` bytes stands in the record itself. A longer one has its own growable buffer
+/// (never appended to `Part.text`, so an adversarial input order reuses capacity instead of leaking every replaced
+/// extreme).
 pub fn ExtremeBytes(comptime is_max: bool) type {
-    return struct {
-        ptr: [*]u8 = undefined,
-        len: u64 = 0,
-        /// Bit 0 = has value; upper 63 bits = heap allocation capacity in bytes (0 when empty or "").
-        cap_flag: u64 = 0,
+    return extern struct {
+        kept: extern union {
+            here: extern struct { text: [most_here]u8 align(8) = @splat(0), state: u8 = 0 },
+            apart: extern struct { ptr: [*]u8 align(8), len: u64 align(8), room: [7]u8, state: u8 = is_apart },
+        } = .{ .here = .{} },
 
         const Self = @This();
         pub const Arg = c.Text;
+        const most_here = 23;
+        /// The state is 0 for no value, else one more than the length of a text that stands here, or this.
+        const is_apart = 255;
 
-        inline fn has(t: Self) bool {
-            return (t.cap_flag & 1) != 0;
+        inline fn has(t: *const Self) bool {
+            return t.kept.here.state != 0;
         }
-        inline fn cap(t: Self) usize {
-            return @intCast(t.cap_flag >> 1);
+        /// How many bytes its own buffer has. One without a buffer may also have borrowed its text.
+        inline fn room(t: *const Self) usize {
+            if (t.kept.here.state != is_apart) return 0;
+            return @intCast(std.mem.readInt(u56, &t.kept.apart.room, .little));
         }
-        inline fn slice(t: Self) c.Text {
-            return if (t.len == 0) "" else t.ptr[0..@intCast(t.len)];
+        /// Lent as long as `t` stays where it is and keeps its value.
+        inline fn slice(t: *const Self) c.Text {
+            if (t.kept.here.state == is_apart) return t.kept.apart.ptr[0..@intCast(t.kept.apart.len)];
+            return t.kept.here.text[0..t.kept.here.state -| 1];
         }
         inline fn beats(candidate: c.Text, current: c.Text) bool {
             return if (is_max) c.textBefore({}, current, candidate) else c.textBefore({}, candidate, current);
         }
 
         pub fn deinit(t: *Self, a: Allocator) void {
-            const n = t.cap();
-            if (n > 0) a.free(t.ptr[0..n]);
+            const own = t.room();
+            if (own > 0) a.free(t.kept.apart.ptr[0..own]);
             t.* = .{};
         }
 
         pub fn apart(t: *const Self) usize {
-            return t.cap();
+            return t.room();
         }
 
         fn set(t: *Self, a: Allocator, x: c.Text) !void {
-            if (x.len == 0) {
-                t.len = 0;
-                t.cap_flag |= 1;
+            const own = t.room();
+            if (own == 0 and x.len <= most_here) {
+                @memcpy(t.kept.here.text[0..x.len], x);
+                t.kept.here.state = @intCast(x.len + 1);
                 return;
             }
-            const cur_cap = t.cap();
-            if (x.len <= cur_cap) {
-                @memcpy(t.ptr[0..x.len], x);
-                t.len = x.len;
-                t.cap_flag |= 1;
+            if (x.len <= own) {
+                @memcpy(t.kept.apart.ptr[0..x.len], x);
+                t.kept.apart.len = x.len;
                 return;
             }
-            const new_cap = @max(x.len, cur_cap *| 2);
-            const buf = try a.alloc(u8, new_cap);
-            @memcpy(buf[0..x.len], x);
-            if (cur_cap > 0) a.free(t.ptr[0..cur_cap]);
-            t.ptr = buf.ptr;
-            t.len = x.len;
-            t.cap_flag = (@as(u64, new_cap) << 1) | 1;
+            const buffer = try a.alloc(u8, @max(x.len, own *| 2));
+            @memcpy(buffer[0..x.len], x);
+            if (own > 0) a.free(t.kept.apart.ptr[0..own]);
+            t.kept = .{ .apart = .{ .ptr = buffer.ptr, .len = x.len, .room = @splat(0) } };
+            std.mem.writeInt(u56, &t.kept.apart.room, @intCast(buffer.len), .little);
         }
 
         /// Whether it would say something else with this value too.
-        pub fn changedBy(t: Self, x: c.Text) bool {
+        pub fn changedBy(t: *const Self, x: c.Text) bool {
             return !t.has() or beats(x, t.slice());
         }
         pub fn add(t: *Self, a: Allocator, x: c.Text) !void {
@@ -523,7 +529,7 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
         /// One more than the length, or 0 for none.
         pub const sent_words = 1;
         pub fn sent(t: *const Self) [1]u64 {
-            return .{if (t.has()) t.len + 1 else 0};
+            return .{if (t.has()) t.slice().len + 1 else 0};
         }
         pub fn sendApart(t: *const Self, out: *wire.Out) !void {
             if (t.has()) try out.raw(t.slice());
@@ -531,10 +537,11 @@ pub fn ExtremeBytes(comptime is_max: bool) type {
         pub fn received(words: [1]u64, in: *wire.In) !Self {
             if (words[0] == 0) return .{};
             const text = try in.text(words[0] - 1);
-            return .{ .ptr = @constCast(text.ptr), .len = text.len, .cap_flag = 1 };
+            return .{ .kept = .{ .apart = .{ .ptr = @constCast(text.ptr), .len = text.len, .room = @splat(0) } } };
         }
 
-        pub fn value(t: Self) !?rows.Value {
+        /// Its text is lent like `slice`.
+        pub fn value(t: *const Self) !?rows.Value {
             return if (!t.has()) null else .{ .bytes = t.slice() };
         }
     };
@@ -1176,6 +1183,56 @@ test "totals: what was taken back was never there" {
             if (from == to) try t.expect(sameValue(if (keep == .count) .{ .int = 0 } else null, try moving.value(.itself)));
         }
     };
+}
+
+test "totals: the text of an extreme is whole wherever it stands, and a short one takes no memory" {
+    const t = std.testing;
+    inline for (.{ false, true }) |is_max| {
+        const Total = ExtremeBytes(is_max);
+        const most = Total.most_here;
+        var room: [2 * most + 2]u8 = undefined;
+        for (&room, 0..) |*byte, i| byte.* = @intCast(i);
+        // It moves from one of these to the other each time, as it does with the record of its group.
+        var kept: [2]Total = @splat(.{});
+        defer for (&kept) |*one| one.deinit(t.allocator);
+        var longest: usize = 0;
+        for ([_]usize{ 1, most, 5, most, most + 1, 2, most, most + 1, room.len, most }, 0..) |len, i| {
+            errdefer std.debug.print("{d} bytes, max: {}\n", .{ len, is_max });
+            const text = room[0..len];
+            text[0] = @intCast(if (is_max) 100 + i else 100 - i); // further out than all before it
+            longest = @max(longest, len);
+            const a = if (longest <= most) t.failing_allocator else t.allocator;
+            try kept[i % 2].add(a, text);
+            const total = &kept[1 - i % 2];
+            total.* = kept[i % 2];
+            kept[i % 2] = .{};
+            try t.expectEqualStrings(text, (try total.value()).?.bytes);
+            try t.expect(if (longest <= most) total.apart() == 0 else total.apart() >= longest);
+            try expectSent(Total, total);
+        }
+        var empty: Total = .{};
+        try t.expectEqual(null, try empty.value());
+        try empty.add(t.failing_allocator, "");
+        try t.expectEqualStrings("", (try empty.value()).?.bytes);
+        try expectSent(Total, &empty);
+    }
+}
+
+/// Sent to another program a text is the same, and who takes it from there has one of its own.
+fn expectSent(comptime Total: type, total: *const Total) !void {
+    const t = std.testing;
+    var out: wire.Out = .{ .a = t.allocator };
+    defer out.bytes.deinit(t.allocator);
+    try total.sendApart(&out);
+    var in: wire.In = .{ .left = out.bytes.items, .brief = t.failing_allocator, .share = 0 };
+    const lent: Total = try .received(total.sent(), &in);
+    try t.expectEqual(0, in.left.len);
+    try t.expectEqual(0, lent.apart());
+    var own: Total = .{};
+    defer own.deinit(t.allocator);
+    try own.merge(t.allocator, &lent);
+    @memset(out.bytes.items, 0xaa);
+    try t.expectEqualStrings((try total.value()).?.bytes, (try own.value()).?.bytes);
 }
 
 test "totals: of two values, the same one is further out as in an extreme" {

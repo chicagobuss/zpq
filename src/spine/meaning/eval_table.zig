@@ -4044,7 +4044,7 @@ noinline fn evalVectorRuleTile(
 
 /// Set those of `used` that some wanted row has as its code. The rows after that are left out once all are set. Nothing
 /// that is written is read again for the next row: with few entries that would make each row wait for the one before.
-fn markUsed(codes: []const u32, active: ?[]const u64, used: []bool) void {
+pub fn markUsed(codes: []const u32, active: ?[]const u64, used: []bool) void {
     @memset(used, false);
     for (0..wordCount(codes.len)) |w| {
         if (w > 0 and w % 16 == 0 and used.len <= 1024 and std.mem.indexOfScalar(u8, @ptrCast(used), 0) == null) return;

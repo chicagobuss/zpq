@@ -574,7 +574,10 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\  ATAN2(x, y) AS atan2_xy,
         \\  TRY_CAST(s AS INTEGER) AS try_s,
         \\  CAST(b AS VARCHAR) AS b_str,
-        \\  CASE WHEN x >= 0 THEN strlen(s) ELSE 0 END AS legacy_arm
+        \\  CASE WHEN x >= 0 THEN strlen(s) ELSE 0 END AS legacy_arm,
+        \\  LEAST(x, y, 10) AS least_i,
+        \\  GREATEST(w, x) AS greatest_w,
+        \\  COALESCE(s, 'fallback') AS coal_s
         \\FROM t
     , .{});
     const proj = bound.relations[1].does.rows.project.?;
@@ -675,6 +678,25 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
                                 (if (sv) |s| .{ .int = @intCast(s.bytes.len) } else null)
                             else
                                 .{ .int = 0 },
+                            17 => blk: {
+                                var best: i64 = 10;
+                                if (xv) |x| if (x.int < best) {
+                                    best = x.int;
+                                };
+                                if (yv) |y| if (y.int < best) {
+                                    best = y.int;
+                                };
+                                break :blk .{ .int = best };
+                            },
+                            18 => blk: {
+                                var best: ?i128 = null;
+                                if (wv) |w| best = w.wide;
+                                if (xv) |x| if (best == null or @as(i128, x.int) > best.?) {
+                                    best = x.int;
+                                };
+                                break :blk if (best) |b| .{ .wide = b } else null;
+                            },
+                            19 => if (sv) |s| s else .{ .bytes = "fallback" },
                             else => unreachable,
                         };
                         try t.expect(sameValue(want, rows.value(out_col, lane)));

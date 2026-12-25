@@ -371,6 +371,9 @@ pub const Chunk = struct {
                 } else if (pr.src.offset_index) |oi_bytes| {
                     const delta = @as(i64, @intCast(start)) - @as(i64, @intCast(origin));
                     dst.offset_index_out = (try fastpath.reserializeOffsetIndexShifted(kept, oi_bytes, delta)) orelse &.{};
+                    if (dst.offset_index_out.len == 0) dst.column_index_out = &.{};
+                } else {
+                    dst.column_index_out = &.{};
                 }
                 return dst;
             },
@@ -488,6 +491,7 @@ fn shiftPrepared(
     if (src_oi) |oi_bytes| {
         dst.offset_index_out = (try fastpath.reserializeOffsetIndexShifted(kept, oi_bytes, delta)) orelse &.{};
     }
+    if (dst.offset_index_out.len == 0) dst.column_index_out = &.{};
     return dst;
 }
 

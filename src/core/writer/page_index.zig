@@ -180,6 +180,10 @@ pub fn placeCarried(out: anytype, rgs: []schema.RowGroup) !void {
     for (0..cols) |ci| for (rgs) |*rg| {
         if (ci >= rg.columns.items.len) continue;
         const c = &rg.columns.items[ci];
+        if (c.offset_index_out.len == 0) {
+            c.column_index_out = &.{};
+            continue;
+        }
         if (c.column_index_out.len == 0) continue;
         c.column_index_offset = @intCast(out.pos());
         c.column_index_length = @intCast(c.column_index_out.len);
@@ -422,4 +426,22 @@ test "FLOAT16 page index orders numerically, records nan_counts, and unordered t
         const pg = [_]P{.{ .offset = 0, .size = 1, .first_row = 0, .rows = 1, .null_count = 0, .min = &twelve, .max = &twelve }};
         try testing.expect((try columnIndex(a, &pg, &u)) == null);
     }
+}
+
+test "placeCarried drops orphan ColumnIndex when OffsetIndex is absent" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+    try cols.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = null, .column_index_out = "ci", .offset_index_out = &.{} });
+    try cols.append(a, .{ .file_path = null, .file_offset = 0, .meta_data = null, .column_index_out = "ci", .offset_index_out = "oi" });
+    var rgs = [_]schema.RowGroup{.{ .columns = cols, .total_byte_size = 0, .num_rows = 1 }};
+    try placeCarried(&out, &rgs);
+    try testing.expect(rgs[0].columns.items[0].column_index_offset == null);
+    try testing.expect(rgs[0].columns.items[0].offset_index_offset == null);
+    try testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
+    try testing.expect(rgs[0].columns.items[1].column_index_offset != null);
+    try testing.expect(rgs[0].columns.items[1].offset_index_offset != null);
 }

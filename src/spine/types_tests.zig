@@ -8523,3 +8523,77 @@ test "spine: raw copy preserves foreign column_orders across projection and stri
     const got_mix = try runJsonl(a, try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s = 'B'", .{mix_abs}), 1);
     try t.expectEqualStrings("{\"s\":\"B\"}\n", got_mix);
 }
+
+test "spine: copy and policy rewrite drop orphan ColumnIndex when OffsetIndex is absent" {
+    const t = std.testing;
+    const thrift = @import("../core/thrift.zig");
+    const encoder = @import("../core/writer/encoder.zig");
+    const page_index = @import("../core/writer/page_index.zig");
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const makeOrphan = struct {
+        fn go(aa: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, created_by: []const u8) ![]u8 {
+            const root: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null };
+            const x_elem: schema.SchemaElement = .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null };
+            const y_elem: schema.SchemaElement = .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "y", .num_children = null, .scale = null, .precision = null, .field_id = null };
+            const xe = try encoder.encodeColumn(aa, .{ .values = .{ .i64 = .{ .values = &.{ 1, 2 } } }, .schema_elem = &x_elem, .path_in_schema = &.{"x"}, .codec = .UNCOMPRESSED, .distinct = true, .dictionary_bloom = false });
+            const ye = try encoder.encodeColumn(aa, .{ .values = .{ .i64 = .{ .values = &.{ 3, 4 } } }, .schema_elem = &y_elem, .path_in_schema = &.{"y"}, .codec = .UNCOMPRESSED, .distinct = true, .dictionary_bloom = false });
+            var buf: std.ArrayList(u8) = .empty;
+            try buf.appendSlice(aa, "PAR1");
+            const xo: i64 = @intCast(buf.items.len);
+            try buf.appendSlice(aa, xe.bytes);
+            const yo: i64 = @intCast(buf.items.len);
+            try buf.appendSlice(aa, ye.bytes);
+            var xm = xe.meta;
+            xm.data_page_offset += xo;
+            var ym = ye.meta;
+            ym.data_page_offset += yo;
+            var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+            try cols.appendSlice(aa, &.{
+                .{ .file_path = null, .file_offset = xo, .meta_data = xm },
+                .{ .file_path = null, .file_offset = yo, .meta_data = ym },
+            });
+            // Write ColumnIndex only, omitting OffsetIndex.
+            const ci = (try page_index.columnIndex(aa, xe.pages, &x_elem)).?;
+            var cw = thrift.Writer.init(aa);
+            try ci.write(&cw);
+            cols.items[0].column_index_offset = @intCast(buf.items.len);
+            cols.items[0].column_index_length = @intCast(cw.bytes().len);
+            try buf.appendSlice(aa, cw.bytes());
+            var rgs: std.ArrayList(schema.RowGroup) = .empty;
+            try rgs.append(aa, .{ .columns = cols, .total_byte_size = xm.total_uncompressed_size + ym.total_uncompressed_size, .num_rows = 2 });
+            var elems: std.ArrayList(schema.SchemaElement) = .empty;
+            try elems.appendSlice(aa, &.{ root, x_elem, y_elem });
+            var co: std.ArrayList(i16) = .empty;
+            try co.appendSlice(aa, &.{ schema.COLUMN_ORDER_TYPE_DEFINED, schema.COLUMN_ORDER_TYPE_DEFINED });
+            const fmd: schema.FileMetaData = .{ .version = 1, .schema = elems, .num_rows = 2, .created_by = created_by, .row_groups = rgs, .column_orders = co };
+            var fw = thrift.Writer.init(aa);
+            try fmd.write(&fw);
+            try buf.appendSlice(aa, fw.bytes());
+            var len_le: [4]u8 = undefined;
+            std.mem.writeInt(u32, &len_le, @intCast(fw.bytes().len), .little);
+            try buf.appendSlice(aa, &len_le);
+            try buf.appendSlice(aa, "PAR1");
+            try dir.writeFile(futex_io, .{ .sub_path = name, .data = buf.items });
+            return try dir.realPathFileAlloc(futex_io, name, aa);
+        }
+    }.go;
+
+    const p_trust = try makeOrphan(a, tmp.dir, "orphan_trust.parquet", "zpq test");
+    const p_old = try makeOrphan(a, tmp.dir, "orphan_old.parquet", "parquet-mr version 1.9.0 (build 1)");
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{p_trust}), // whole_run
+        try std.fmt.allocPrint(a, "SELECT x FROM '{s}'", .{p_trust}), // chunk_run
+        try std.fmt.allocPrint(a, "SELECT x FROM '{s}'", .{p_old}), // policy_rewrite
+    }) |sql| {
+        const out = try runParquet(a, sql, true, 1);
+        const meta = try metadata.open(a, out.bytes);
+        const ch = meta.row_groups.items[0].columns.items[0];
+        try t.expect(ch.column_index_offset == null);
+        try t.expect(ch.offset_index_offset == null);
+    }
+}

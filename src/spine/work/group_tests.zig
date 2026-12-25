@@ -1159,7 +1159,15 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
     defer arena.deinit();
     // The rows of a key stand together: first some keys with `most` rows each, and then the others in turn with as many as
     // `each` says. A group takes a few hundred bytes, so it isn't worth it only if most of them would be made again.
-    for ([_]struct { first: usize = 0, most: usize = 0, each: [2]usize, wanted: usize = 20, alone: bool = false, twice: bool }{
+    for ([_]struct {
+        first: usize = 0,
+        most: usize = 0,
+        each: [2]usize,
+        wanted: usize = 20,
+        alone: bool = false,
+        rows: u64 = all,
+        twice: bool,
+    }{
         .{ .each = .{ 1, 1 }, .twice = false },
         .{ .each = .{ 2, 2 }, .twice = false },
         .{ .each = .{ 7, 7 }, .twice = false },
@@ -1168,6 +1176,8 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
         .{ .first = 20, .most = 50, .each = .{ 7, 7 }, .twice = true },
         // Half of them can be left out.
         .{ .each = .{ 3, 2 }, .twice = true },
+        // But not if nearly all groups are there once it is asked.
+        .{ .each = .{ 3, 2 }, .rows = 1000, .twice = false },
         // Of those with a single row only the first ones are made.
         .{ .each = .{ 1, 1 }, .alone = true, .twice = true },
         .{ .each = .{ 2, 2 }, .alone = true, .twice = false },
@@ -1185,7 +1195,7 @@ test "rows aren't read twice if the counts can leave out too few of the groups" 
                 .totals = &.{.{ .keep = .count }},
                 .answers = &.{.{ .of = 0, .as = .itself }},
                 .few = .{ .rows = 0, .total = 0, .wanted = case.wanted, .alone = case.alone },
-                .size = .{ .rows = all, .segments = all / per_tile },
+                .size = .{ .rows = case.rows, .segments = 1 },
             } },
         }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
             .own = 128 << 10,
@@ -1229,7 +1239,7 @@ test "whether rows with codes are read twice goes by what they bring, and by all
     defer arena.deinit();
     const a = arena.allocator();
     // There are always more groups than the worker keeps to itself, and the first rows nearly all make one.
-    for ([_]struct { keys: usize, different: u32, brings: bool, twice: bool }{
+    for ([_]struct { keys: usize, different: u32, brings: bool, close: bool = false, twice: bool }{
         // To count a row by its code takes less than to read it again.
         .{ .keys = 1, .different = 6000, .brings = false, .twice = false },
         // A value goes to its group, wherever that is.
@@ -1239,6 +1249,9 @@ test "whether rows with codes are read twice goes by what they bring, and by all
         .{ .keys = 2, .different = 80, .brings = true, .twice = false },
         .{ .keys = 2, .different = 500, .brings = false, .twice = true },
         .{ .keys = 2, .different = 500, .brings = true, .twice = true },
+        // Each key has two rows, so none can be left out. The second is a tile later, when only its code is counted.
+        .{ .keys = 1, .different = all / 2 + per_tile, .brings = false, .close = true, .twice = false },
+        .{ .keys = 1, .different = all / 2 + per_tile, .brings = true, .close = true, .twice = false },
     }) |case| {
         errdefer std.debug.print("{any}\n", .{case});
         _ = arena.reset(.retain_capacity);
@@ -1255,14 +1268,14 @@ test "whether rows with codes are read twice goes by what they bring, and by all
                 .totals = totals[0..n],
                 .answers = answers[0..n],
                 .loop = .coded,
-                .few = .{ .rows = 0, .total = 0, .wanted = 1, .alone = false },
+                .few = .{ .rows = 0, .total = 0, .wanted = 1, .alone = case.close },
                 .size = .{ .rows = all, .segments = 1 },
             } },
         }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
-            .own = 128 << 10,
+            .own = if (case.close) 1 << 20 else 128 << 10,
             .lists = null,
             .waiting = 0,
-            .cache = 32 << 10,
+            .cache = if (case.close) 8 << 20 else 32 << 10,
         });
         defer st.deinit(st.ctx);
         const w = st.worker(st.ctx, 0);
@@ -1273,7 +1286,8 @@ test "whether rows with codes are read twice goes by what they bring, and by all
             var columns: [3]c.Column = undefined;
             for (columns[0..2]) |*key| {
                 const codes = try a.alloc(u32, per_tile);
-                for (codes) |*code| code.* = random.random().uintLessThan(u32, case.different);
+                for (codes, tile * per_tile..) |*code, i|
+                    code.* = if (case.close) @intCast(i - tile * per_tile / 2) else random.random().uintLessThan(u32, case.different);
                 key.* = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = codes, .id = 1 } } };
             }
             const brought = try a.alloc(i64, per_tile);

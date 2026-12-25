@@ -124,8 +124,9 @@ test "groups: how many there will be is seen from how fast they become more" {
 /// To read a row for the second time takes about as long as to make so many bytes of groups.
 const read_again = 12;
 
-/// Which groups say whether to read twice: those that the first rows have made, or all that a worker will have, as far as
-/// these tell. Rows that find their groups by codes are quick once the groups are there, so the first ones say too little.
+/// Which groups say whether to read twice: as many for each row as the first ones have made, or all that a worker will
+/// have, as far as these tell. Rows that find their groups by codes are quick once the groups are there, so the first ones
+/// say too little.
 const Judged = enum { first, all };
 
 /// When a worker first counts its waiting rows: that takes no time compared with what they were read in, and if all do it,
@@ -977,13 +978,14 @@ const Group = struct {
             const made = groups *| s.layout.mostBytes() +| w.own.texts.bytes;
             const before = w.doubled[0];
             const own = all / s.workers.len;
-            const has, const of = switch (judged) {
-                .first => .{ groups, read },
-                .all => .{ groupsIn(own, read, groups, before.read, before.made), own },
+            // Those that it has made already have cost what they did.
+            const coming: u64 = switch (judged) {
+                .first => std.math.lossyCast(u64, @as(u128, groups) * (own -| read) / @max(1, read)),
+                .all => groupsIn(own, read, groups, before.read, before.made) -| groups,
             };
             if (w.codes) |*codes| codes.settle(&w.own); // rows that are only counted
             const saved = @as(u128, made) * (groups - w.stay(few, read, all)) / @max(1, groups);
-            if (saved * has / @max(1, groups) > of *| read_again) return true;
+            if (saved *| coming / @max(1, groups) > @as(u128, own) * read_again) return true;
             const in_all = groupsIn(all, read, groups, before.read, before.made);
             return @as(u128, made) * in_all / @max(1, groups) > s.lease.bytes / 2;
         }

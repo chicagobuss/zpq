@@ -1228,8 +1228,8 @@ pub const Part = struct {
         }
         if (layout.positions) try part.positions.ensureTotalCapacityPrecise(part.a, groups);
         // Small pages come one at a time, as they are written. To ask for many at once takes less of the processor, but
-        // the system gives them under the lock that every block taken or given back needs too, and with 16 workers most
-        // of them stood there.
+        // the system gives them under the lock that every block taken or given back needs too, and with 16 workers up to
+        // half of them stood there.
         if (advise) for (part.blocks()) |block| huge_pages.adviseBlock(block);
     }
 

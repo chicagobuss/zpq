@@ -184,6 +184,8 @@ excluded from the totals above.
   A constant-false WHERE over dictionary groups produces no groups. Structured plans reject a
   binary `neg` operator.
   A FLOAT or DOUBLE `>` or `>=` filter could miss a damaged file whose footer overstated its rows.
+- A condition on two TIME columns of different units, such as `ms = us`, returned incorrect rows in 0.6.4, which
+  compared the stored integers. zpq now compares the times.
 - Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS
   caller threads with 4 MiB of free stack.
 

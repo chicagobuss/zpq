@@ -1685,12 +1685,18 @@ const Group = struct {
         lane_buf: *[rows.block]u32,
     ) ?struct { groups: ?[]const u32, lanes: rows.Lanes } {
         if (mask.len == 0) return .{ .groups = groups, .lanes = lanes };
+        // Which rows a filter leaves is hard to foresee, so each is written, and the next one goes over it if it was none.
         var n: usize = 0;
-        for (lanes.each, 0..) |lane, i| if (c.isSet(mask, lane)) {
+        if (groups) |gs| {
+            for (lanes.each, gs) |lane, group| {
+                lane_buf[n] = lane;
+                group_buf[n] = group;
+                n += @intFromBool(c.isSet(mask, lane));
+            }
+        } else for (lanes.each) |lane| {
             lane_buf[n] = lane;
-            if (groups) |gs| group_buf[n] = gs[i];
-            n += 1;
-        };
+            n += @intFromBool(c.isSet(mask, lane));
+        }
         if (n == 0) return null;
         return .{
             .groups = if (groups != null) group_buf[0..n] else null,

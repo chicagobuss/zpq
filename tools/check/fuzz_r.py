@@ -1756,6 +1756,28 @@ def eval_query(args_tuple) -> Dict[str, Any]:
     }
 
 
+# What the new engine refuses by name and DuckDB answers: the start of the error, and what the query has to have in it.
+REFUSED_BY_NAME = (
+    (r"refusal_2:sql: column \d+ of the set operation has different types on its two sides", r"\bUNION\b|\bINTERSECT\b|\bEXCEPT\b"),
+    (r"refusal_2:zpq query: the default of lag / lead does not fit the type of its column", r"\b(lag|lead)\("),
+    (r"refusal_2:zpq query: arithmetic and functions over a UINT64 column are not", r"\bu64_nn\b"),
+    (r"refusal_2:sql: a WINDOW clause is not supported", r"\bWINDOW\b"),
+    # DuckDB leaves out a column that nobody reads, and answers NULL where the divisor is 0.
+    (r"error_1:zpq query: division by zero", r"\bzero_denom\b"),
+    (r"error_1:zpq query: a SUM over integers exceeds INT64 \(AggIntTooWide\)", r"\bv_(huge|extreme)\b"),
+)
+# What zpq's parser takes and DuckDB's doesn't: an empty name, a name in brackets, QUALIFY as the name of a table.
+PARSED_BY_ZPQ_ONLY = re.compile(r'\bAS ""|\bAS \[\w+\]|\bQUALIFY\s*$', re.IGNORECASE)
+
+
+def known_difference(sql: str, r: RunResult) -> Optional[str]:
+    """The name of the accepted class if one of the two refuses what it is known to refuse, else None."""
+    if r.rc == 0:
+        return "parsed_by_zpq_only" if PARSED_BY_ZPQ_ONLY.search(sql) else None
+    known = any(re.match(said, r.err_class) and re.search(has, sql, re.IGNORECASE) for said, has in REFUSED_BY_NAME)
+    return "refused_by_name" if known else None
+
+
 def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table], skipped: bool) -> Tuple[str, str, str]:
     """One zpq cell against DuckDB's answer (`ref`, None when DuckDB has none). Returns (class, severity, detail):
 
@@ -1765,11 +1787,16 @@ def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table],
       zpq refuses, DuckDB answers              P2  refusal_vs_duckdb
       zpq answers: names and rows are judged as `judge_rows` does, with the same accepted classes
       the case_cols fixture (DuckDB folds case) is `oracle_skipped`, ACCEPTED, and counted
+      with `--engine spine`, what one of the two is known to refuse is ACCEPTED and counted (`known_difference`)
     """
     if crashed(r):
         return "crash", "P1", f"zpq crashed or timed out: {r.err_class}"
     if skipped:
         return "oracle_skipped", "ACCEPTED", "DuckDB folds case, so it cannot judge this fixture"
+    if ENGINE == "spine" and (r.rc == 0) == (ref is None):
+        known = known_difference(sql, r)
+        if known:
+            return known, "ACCEPTED", r.err_class
     if r.rc != 0:
         if ref is None:
             return "match", "OK", ""

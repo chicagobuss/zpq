@@ -728,6 +728,9 @@ test "counts by dictionary: a value that no row has isn't one, whether it is kno
 }
 
 test "counts by dictionary: more groups than a worker keeps apart, with any memory limit" {
+    // With 128 KiB for a worker, as on some laptops, the shares get them all and nothing is set aside.
+    defer hw.test_cpu = null;
+    hw.test_cpu = hw.test_x86_typical;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();

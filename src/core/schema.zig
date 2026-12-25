@@ -670,18 +670,6 @@ pub const SchemaElement = struct {
         };
     }
 
-    pub fn encodedColumnOrder(self: *const SchemaElement) i16 {
-        return switch (self.boundOrder()) {
-            .none => 0,
-            .decimal_bytes => if (self.type == .FIXED_LEN_BYTE_ARRAY and
-                (self.type_length orelse 0) >= 1 and (self.type_length orelse 0) <= 16)
-                COLUMN_ORDER_TYPE_DEFINED
-            else
-                0,
-            .boolean, .i32, .u32, .i64, .u64, .f16, .f32, .f64, .unsigned_bytes => COLUMN_ORDER_TYPE_DEFINED,
-        };
-    }
-
     /// Whether zpq writes or accepts a split-block Bloom filter for a column of this element.
     pub fn supportsBloom(self: *const SchemaElement) bool {
         return switch (self.boundOrder()) {
@@ -1794,30 +1782,32 @@ pub const ColumnOrdersTracker = struct {
     }
 
     pub fn noteEncoded(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype) !void {
+        _ = out_elems;
         try self.ensure(allocator, leaves.len);
-        for (leaves, self.entries) |leaf, *e| {
-            const elem = out_elems[leaf.element];
-            mergeEntry(e, .{ .kind = .declared, .member = elem.encodedColumnOrder() }, elem.boundOrder().hasOrder());
+        for (self.entries) |*e| {
+            mergeEntry(e, .{ .kind = .declared, .member = COLUMN_ORDER_TYPE_DEFINED });
         }
     }
 
     pub fn noteUndeclared(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype) !void {
+        _ = out_elems;
         try self.ensure(allocator, leaves.len);
-        for (leaves, self.entries) |leaf, *e| {
-            mergeEntry(e, .{ .kind = .undeclared, .saw_undeclared = true }, out_elems[leaf.element].boundOrder().hasOrder());
+        for (self.entries) |*e| {
+            mergeEntry(e, .{ .kind = .undeclared, .saw_undeclared = true });
         }
     }
 
     pub fn noteDeclared(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype, orders: []const i16) !void {
+        _ = out_elems;
         try self.ensure(allocator, leaves.len);
-        for (leaves, self.entries, 0..) |leaf, *e, j| {
-            const elem = out_elems[leaf.element];
+        for (self.entries, 0..) |*e, j| {
             const ord: i16 = if (j < orders.len) orders[j] else 0;
-            mergeEntry(e, .{ .kind = .declared, .member = ord }, elem.boundOrder().hasOrder());
+            // Thrift ColumnOrder is a union: member 0 is invalid (empty union), so strip bounds and emit TYPE_DEFINED.
+            mergeEntry(e, if (ord == 0) .{ .kind = .mixed } else .{ .kind = .declared, .member = ord });
         }
     }
 
-    fn mergeEntry(dst: *Entry, src: Entry, has_order: bool) void {
+    fn mergeEntry(dst: *Entry, src: Entry) void {
         switch (dst.kind) {
             .none => dst.* = src,
             .mixed => {},
@@ -1825,9 +1815,7 @@ pub const ColumnOrdersTracker = struct {
                 .none, .undeclared => {},
                 .mixed => dst.kind = .mixed,
                 .declared => {
-                    if (has_order and src.member != COLUMN_ORDER_TYPE_DEFINED) {
-                        dst.kind = .mixed;
-                    } else if (!has_order and src.member != 0 and src.member != COLUMN_ORDER_TYPE_DEFINED) {
+                    if (src.member != COLUMN_ORDER_TYPE_DEFINED) {
                         dst.kind = .mixed;
                     } else {
                         dst.kind = .declared;
@@ -1843,9 +1831,7 @@ pub const ColumnOrdersTracker = struct {
                     if (dst.member != src.member) dst.kind = .mixed;
                 },
                 .undeclared => {
-                    if (has_order and dst.member != COLUMN_ORDER_TYPE_DEFINED) {
-                        dst.kind = .mixed;
-                    } else if (!has_order and dst.member != 0 and dst.member != COLUMN_ORDER_TYPE_DEFINED) {
+                    if (dst.member != COLUMN_ORDER_TYPE_DEFINED) {
                         dst.kind = .mixed;
                     } else {
                         dst.saw_undeclared = true;
@@ -1857,10 +1843,10 @@ pub const ColumnOrdersTracker = struct {
 };
 
 /// Single gatekeeper before a Parquet file's page indexes and footer are written:
-/// - On mixed `ColumnOrder`s for a leaf across row groups, strips chunk bounds and `ColumnIndex` across every
-///   row group and emits `0` (empty union).
+/// - On mixed or invalid (`0`) `ColumnOrder`s for a leaf across row groups, strips chunk bounds and `ColumnIndex`
+///   across every row group and emits `COLUMN_ORDER_TYPE_DEFINED` (empty union `0` is invalid in Thrift).
 /// - Under `ZPQ_CREATED_BY` (`zpq_writer == true`), drops unmirrored foreign deprecated `min`/`max`, and strips
-///   bounds + `ColumnIndex` (emitting `0`) on leaves with no supported writer order.
+///   bounds + `ColumnIndex` (emitting `COLUMN_ORDER_TYPE_DEFINED`) on leaves with no supported writer order.
 /// - Clears `column_index_out` when `offset_index_out` is absent so no orphan `ColumnIndex` is written.
 /// - Returns `null` only when every row group was a foreign copy without `column_orders`.
 pub fn finalizeOutputClaims(
@@ -1885,12 +1871,10 @@ pub fn finalizeOutputClaims(
         try list.ensureTotalCapacityPrecise(allocator, leaves.len);
         for (leaves, tracker.entries) |leaf, e| {
             const has_order = out_elems[leaf.element].boundOrder().hasOrder();
-            const ord: i16 = if (e.kind == .mixed or (zpq_writer and !has_order))
-                0
-            else if (e.kind == .declared)
-                e.member
+            const ord: i16 = if (e.kind == .mixed or (zpq_writer and !has_order) or e.kind != .declared or e.member == 0)
+                COLUMN_ORDER_TYPE_DEFINED
             else
-                out_elems[leaf.element].encodedColumnOrder();
+                e.member;
             list.appendAssumeCapacity(ord);
         }
         out = list;
@@ -2225,7 +2209,7 @@ pub const FileMetaData = struct {
     }
 
     /// Column orders for `schema_items` given `copied_from` and whether any row group was encoded by zpq.
-    /// Leaves for which zpq writes no bounds emit 0 (empty union) when encoded, instead of TYPE_DEFINED_ORDER.
+    /// Never emits empty union `0`; callers omit bounds separately via `boundOrder().hasOrder()`.
     pub fn outputColumnOrdersForSchema(
         allocator: std.mem.Allocator,
         schema_items: []const SchemaElement,
@@ -2233,11 +2217,24 @@ pub const FileMetaData = struct {
         copied_from: []const *const FileMetaData,
         has_encoded: bool,
     ) !?std.ArrayList(i16) {
+        return outputColumnOrdersForSchemaWith(allocator, schema_items, kept, copied_from, has_encoded, has_encoded);
+    }
+
+    /// Same as `outputColumnOrdersForSchema`, letting a mixed copy+coalesce writer (`has_encoded = false`,
+    /// `strip_unordered = true`) emit `TYPE_DEFINED_ORDER` for unordered leaves whose bounds were stripped.
+    pub fn outputColumnOrdersForSchemaWith(
+        allocator: std.mem.Allocator,
+        schema_items: []const SchemaElement,
+        kept: ?[]const usize,
+        copied_from: []const *const FileMetaData,
+        has_encoded: bool,
+        strip_unordered: bool,
+    ) !?std.ArrayList(i16) {
         var out: std.ArrayList(i16) = .empty;
         errdefer out.deinit(allocator);
         if (copied_from.len == 0) {
             var it = LeafIterator.init(schema_items);
-            while (it.next()) |leaf| try out.append(allocator, leaf.element.encodedColumnOrder());
+            while (it.next()) |_| try out.append(allocator, COLUMN_ORDER_TYPE_DEFINED);
             return out;
         }
         var undeclared = false;
@@ -2246,22 +2243,8 @@ pub const FileMetaData = struct {
         var j: usize = 0;
         while (it.next()) |leaf| : (j += 1) {
             const src = if (kept) |k| k[j] else j;
-            const enc_order = leaf.element.encodedColumnOrder();
-            if (enc_order == 0) {
-                if (has_encoded) {
-                    try out.append(allocator, 0);
-                    continue;
-                }
-                var member: ?i16 = null;
-                for (copied_from) |m| {
-                    const co = (m.column_orders orelse continue).items;
-                    const declared: i16 = if (src < co.len) co[src] else 0;
-                    if (member != null and member.? != declared) return error.ColumnOrderMismatch;
-                    member = declared;
-                }
-                const order = member orelse 0;
-                if (undeclared and order != COLUMN_ORDER_TYPE_DEFINED and order != 0) return error.ColumnOrderMismatch;
-                try out.append(allocator, order);
+            if (strip_unordered and !leaf.element.boundOrder().hasOrder()) {
+                try out.append(allocator, COLUMN_ORDER_TYPE_DEFINED);
                 continue;
             }
             var member: ?i16 = null;
@@ -3125,7 +3108,7 @@ test "ALP and unknown encoding ids survive metadata and every page header" {
     }
 }
 
-test "boundOrder, encodedColumnOrder, supportsBloom, and outputColumnOrdersForSchema cover every type" {
+test "boundOrder, supportsBloom, and outputColumnOrdersForSchema cover every type" {
     const mk = struct {
         fn e(
             phys: ?Type,
@@ -3151,55 +3134,53 @@ test "boundOrder, encodedColumnOrder, supportsBloom, and outputColumnOrdersForSc
     const Case = struct {
         elem: SchemaElement,
         order: SchemaElement.BoundOrder,
-        col_order: i16,
         bloom: bool,
     };
     const td = COLUMN_ORDER_TYPE_DEFINED;
     const cases = [_]Case{
-        .{ .elem = mk(.BOOLEAN, null, null, null), .order = .boolean, .col_order = td, .bloom = false },
-        .{ .elem = mk(.BOOLEAN, null, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.INT32, null, null, null), .order = .i32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 8, .isSigned = true } }, .INT_8), .order = .i32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } }, .UINT_16), .order = .u32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } }, .UINT_32), .order = .u32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.INT32, null, .{ .DATE = .{} }, .DATE), .order = .i32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .i32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, .TIME_MILLIS), .order = .i32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.INT64, null, null, null), .order = .i64, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT64, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } }, .UINT_64), .order = .u64, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT64, null, .{ .DECIMAL = .{ .scale = 2, .precision = 18 } }, .DECIMAL), .order = .i64, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .TIMESTAMP_MICROS), .order = .i64, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } }, null), .order = .i64, .col_order = td, .bloom = true },
-        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.INT96, null, null, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FLOAT, null, null, null), .order = .f32, .col_order = td, .bloom = true },
-        .{ .elem = mk(.DOUBLE, null, null, null), .order = .f64, .col_order = td, .bloom = true },
-        .{ .elem = mk(.BYTE_ARRAY, null, null, null), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .STRING = .{} }, .UTF8), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .ENUM = .{} }, .ENUM), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .JSON = .{} }, .JSON), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .BSON = .{} }, .BSON), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .decimal_bytes, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.BOOLEAN, null, null, null), .order = .boolean, .bloom = false },
+        .{ .elem = mk(.BOOLEAN, null, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT32, null, null, null), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 8, .isSigned = true } }, .INT_8), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } }, .UINT_16), .order = .u32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } }, .UINT_32), .order = .u32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT32, null, .{ .DATE = .{} }, .DATE), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, .TIME_MILLIS), .order = .i32, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT64, null, null, null), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } }, .UINT_64), .order = .u64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .DECIMAL = .{ .scale = 2, .precision = 18 } }, .DECIMAL), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .TIMESTAMP_MICROS), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } }, null), .order = .i64, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT96, null, null, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FLOAT, null, null, null), .order = .f32, .bloom = true },
+        .{ .elem = mk(.DOUBLE, null, null, null), .order = .f64, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, null, null), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .STRING = .{} }, .UTF8), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .ENUM = .{} }, .ENUM), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .JSON = .{} }, .JSON), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .BSON = .{} }, .BSON), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .decimal_bytes, .bloom = false },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
         // Unknown LogicalType (GEOMETRY, GEOGRAPHY, VARIANT, future tag) overrides legacy UTF8.
-        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, .UTF8), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, null, null), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 0, null, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .UUID = .{} }, null), .order = .unsigned_bytes, .col_order = td, .bloom = true },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 8, .{ .UUID = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null), .order = .f16, .col_order = td, .bloom = true },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, .{ .FLOAT16 = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .col_order = td, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 20, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
-        .{ .elem = mk(.INT32, null, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, .UTF8), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, null, null), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 0, null, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .UUID = .{} }, null), .order = .unsigned_bytes, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 8, .{ .UUID = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null), .order = .f16, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, .{ .FLOAT16 = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 20, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL), .order = .none, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
+        .{ .elem = mk(.INT32, null, .{ .UNKNOWN = .{} }, null), .order = .none, .bloom = false },
     };
     for (cases) |c| {
         try std.testing.expectEqual(c.order, c.elem.boundOrder());
-        try std.testing.expectEqual(c.col_order, c.elem.encodedColumnOrder());
         try std.testing.expectEqual(c.bloom, c.elem.supportsBloom());
     }
 
@@ -3216,7 +3197,7 @@ test "boundOrder, encodedColumnOrder, supportsBloom, and outputColumnOrdersForSc
         mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL),
     };
     const encoded = (try FileMetaData.outputColumnOrdersForSchema(a, &schema_items, null, &.{}, true)).?;
-    try std.testing.expectEqualSlices(i16, &.{ td, td, 0, 0, 0, td }, encoded.items);
+    try std.testing.expectEqualSlices(i16, &.{ td, td, td, td, td, td }, encoded.items);
 
     const copy_schema = [_]SchemaElement{
         .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
@@ -3228,7 +3209,14 @@ test "boundOrder, encodedColumnOrder, supportsBloom, and outputColumnOrdersForSc
     const pure = (try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&src1}, false)).?;
     try std.testing.expectEqualSlices(i16, &.{ td, COLUMN_ORDER_INT96_TIMESTAMP }, pure.items);
     const mixed = (try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&src1}, true)).?;
-    try std.testing.expectEqualSlices(i16, &.{ td, 0 }, mixed.items);
+    try std.testing.expectEqualSlices(i16, &.{ td, td }, mixed.items);
+    var src99: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try src99.column_orders.?.appendSlice(a, &.{ 99, COLUMN_ORDER_INT96_TIMESTAMP });
+    const coal_mixed = (try FileMetaData.outputColumnOrdersForSchemaWith(a, &copy_schema, null, &.{&src99}, false, true)).?;
+    try std.testing.expectEqualSlices(i16, &.{ 99, td }, coal_mixed.items);
+    var empty_ord: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try empty_ord.column_orders.?.appendSlice(a, &.{ 0, td });
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&empty_ord}, false));
     var bad: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
     try bad.column_orders.?.appendSlice(a, &.{ 2, COLUMN_ORDER_INT96_TIMESTAMP });
     try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&bad}, true));
@@ -3286,19 +3274,67 @@ test "ColumnOrdersTracker and finalizeOutputClaims preserve foreign orders, stri
         try std.testing.expectEqualStrings("ci", rgs[0].columns.items[0].column_index_out);
     }
 
-    // Conflicting orders ([99, 1] + encoded [1, 0]) strip bounds + ColumnIndex and emit [0, 0].
+    // Conflicting orders ([99, 1] + encoded [1, 1]) strip bounds + ColumnIndex and emit [1, 1] (never empty union 0).
     {
         var tr: ColumnOrdersTracker = .{};
         try tr.noteDeclared(a, &elems, &leaves, &.{ 99, 1 });
         try tr.noteEncoded(a, &elems, &leaves);
         var rgs = [_]RowGroup{ try makeRg(a, true), try makeRg(a, true) };
         const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, true)).?;
-        try std.testing.expectEqualSlices(i16, &.{ 0, 0 }, co.items);
+        try std.testing.expectEqualSlices(i16, &.{ COLUMN_ORDER_TYPE_DEFINED, COLUMN_ORDER_TYPE_DEFINED }, co.items);
         for (rgs) |rg| for (rg.columns.items) |ch| {
             try std.testing.expect(ch.meta_data.?.statistics.?.min_value == null);
             try std.testing.expect(ch.meta_data.?.statistics.?.min == null);
             try std.testing.expectEqual(@as(usize, 0), ch.column_index_out.len);
         };
+    }
+
+    // Incoming empty union (0) is treated as mixed: strip bounds + ColumnIndex and emit TYPE_DEFINED_ORDER (1).
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteDeclared(a, &elems, &leaves, &.{ 0, COLUMN_ORDER_TYPE_DEFINED });
+        var rgs = [_]RowGroup{try makeRg(a, true)};
+        const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)).?;
+        try std.testing.expectEqualSlices(i16, &.{ COLUMN_ORDER_TYPE_DEFINED, COLUMN_ORDER_TYPE_DEFINED }, co.items);
+        try std.testing.expect(rgs[0].columns.items[0].meta_data.?.statistics.?.min_value == null);
+        try std.testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
+        try std.testing.expectEqualStrings("a", rgs[0].columns.items[1].meta_data.?.statistics.?.min_value.?);
+    }
+
+    // Coalesced BYTE_ARRAY DECIMAL keeps its bounds + ColumnIndex with TYPE_DEFINED_ORDER (1).
+    {
+        const dec_elems = [_]SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 1, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "d", .num_children = null, .scale = 2, .precision = 9, .field_id = null, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .converted_type = .DECIMAL },
+        };
+        const dec_leaves = [_]Leaf{.{ .element = 1 }};
+        var cols: std.ArrayList(ColumnChunk) = .empty;
+        try cols.append(a, .{
+            .file_path = null,
+            .file_offset = 0,
+            .column_index_out = "ci",
+            .offset_index_out = "oi",
+            .meta_data = .{
+                .type = .BYTE_ARRAY,
+                .encodings = .empty,
+                .path_in_schema = .empty,
+                .codec = .UNCOMPRESSED,
+                .num_values = 1,
+                .total_uncompressed_size = 1,
+                .total_compressed_size = 1,
+                .data_page_offset = 0,
+                .index_page_offset = null,
+                .dictionary_page_offset = null,
+                .statistics = .{ .min_value = "\x01", .max_value = "\x02" },
+            },
+        });
+        var rgs = [_]RowGroup{.{ .columns = cols, .total_byte_size = 1, .num_rows = 1 }};
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteEncoded(a, &dec_elems, &dec_leaves);
+        const co = (try finalizeOutputClaims(a, &dec_elems, &dec_leaves, &rgs, &tr, true)).?;
+        try std.testing.expectEqualSlices(i16, &.{COLUMN_ORDER_TYPE_DEFINED}, co.items);
+        try std.testing.expectEqualStrings("\x01", rgs[0].columns.items[0].meta_data.?.statistics.?.min_value.?);
+        try std.testing.expectEqualStrings("ci", rgs[0].columns.items[0].column_index_out);
     }
 
     // Pure undeclared copy returns null column_orders, still clears orphan ColumnIndex without OffsetIndex.

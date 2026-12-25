@@ -19,6 +19,7 @@
     {"id": "cli:conform:alp:inspect:detail", "fixture": "alp", "cli": ["inspect", "{path}", "--format", "json", "--detail"], "oracle": {"compare": "golden", "golden": "conform/alp-inspect-detail.json"}},
     {"id": "cli:conform:alp:plain-columns", "fixture": "alp", "cli": ["query", "{path}", "--columns", "float_plain,double_plain", "-o", "{out}"], "oracle": {"compare": "golden", "golden": "conform/alp-plain.parquet.json"}},
     {"id": "cli:conform:alp:plain-columns:readers", "fixture": "alp", "cli": ["query", "{path}", "--columns", "float_plain,double_plain", "-o", "{out}"], "oracle": {"compare": "readers_agree"}},
+    {"id": "cli:conform:null:rewrite:readers", "input": "ci/fixtures/parquet/mixed_null_type.parquet", "cli": ["query", "{path}", "--filter", "g >= 0", "-o", "{out}"], "oracle": {"compare": "readers_agree"}},
     {"id": "cli:conform:alp:float_alp_1024", "fixture": "alp", "cli": ["query", "{path}", "--columns", "float_alp_1024"], "refuse": {"error": "UnsupportedEncoding", "diag": "unsupported encoding ALP (id 10)", "no_output": true}},
     {"id": "cli:conform:alp:double_alp_4096", "fixture": "alp", "cli": ["query", "{path}", "--columns", "double_alp_4096"], "refuse": {"error": "UnsupportedEncoding", "diag": "unsupported encoding ALP (id 10)", "no_output": true}},
     {"id": "cli:conform:unknown:31:inspect", "fixture": "unknown_alp31", "cli": ["inspect", "{path}", "--detail", "--format", "json"], "oracle": {"compare": "golden", "golden": "conform/unknown-alp31.json"}},

@@ -1011,21 +1011,42 @@ const WriteRows = struct {
         // is an error instead of a debug assert.
         const footer_leaves = invariant.footerLeafCount(new_schema_items.items);
         const kept_map: ?[]const usize = if (!self.select_schema and self.kept_set != null) kept_in_order else null;
-        // Encoded column data makes the file zpq's (row groups copied beside it keep only bounds no writer quirk
-        // reads differently); a pure byte copy or recompression stays its source's.
-        if (self.need_encoder or self.has_coalesced) for (self.new_row_groups.items) |*rg| for (rg.columns.items) |*c| schema.dropForeignDeprecatedBounds(c);
+        // Encoded or coalesced column data makes the file zpq's (row groups copied beside it keep only bounds no writer
+        // quirk reads differently, and unordered leaves drop bounds + ColumnIndex); a pure byte copy or recompression
+        // stays its source's.
+        if (self.need_encoder or self.has_coalesced) {
+            for (self.new_row_groups.items) |*rg| {
+                var it = schema.LeafIterator.init(new_schema_items.items);
+                var j: usize = 0;
+                while (it.next()) |leaf| : (j += 1) {
+                    if (j >= rg.columns.items.len) continue;
+                    const c = &rg.columns.items[j];
+                    schema.dropForeignDeprecatedBounds(c);
+                    if (!leaf.element.boundOrder().hasOrder()) {
+                        if (c.meta_data) |*cm| {
+                            if (cm.statistics) |*st| st.stripBounds();
+                        }
+                        c.column_index_out = &.{};
+                    }
+                    if (c.offset_index_out.len == 0) {
+                        c.column_index_out = &.{};
+                    }
+                }
+            }
+        }
         const new_meta: schema.FileMetaData = .{
             .version = self.args.parquet_version.footer(),
             .schema = new_schema_items,
             .num_rows = self.rows_kept,
             .created_by = if (self.need_encoder or self.has_coalesced) schema.ZPQ_CREATED_BY else self.meta0.created_by,
             .row_groups = self.new_row_groups,
-            .column_orders = try schema.FileMetaData.outputColumnOrdersForSchema(
+            .column_orders = try schema.FileMetaData.outputColumnOrdersForSchemaWith(
                 self.arena,
                 new_schema_items.items,
                 kept_map,
                 self.copied_from.items,
                 self.need_encoder,
+                self.need_encoder or self.has_coalesced,
             ),
         };
 

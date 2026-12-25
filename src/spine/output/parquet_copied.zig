@@ -180,6 +180,7 @@ pub const Chunk = struct {
     /// Settled by `prepare` before the first byte of the row group is written.
     prepared: ?schema.ColumnChunk = null,
     policy: writer_statistics.Policy = .trust,
+    page_policy: writer_statistics.Policy = .trust,
     /// Explicit `--bloom-filter` FPP for this output leaf (null when not explicitly requested).
     bloom_fpp: ?f64 = null,
     /// What it takes until its row group is written.
@@ -211,10 +212,14 @@ pub const Chunk = struct {
         policy_rewrite: struct {
             src: SourceChunk,
             meta: *const schema.FileMetaData,
+            force_policy: ?writer_statistics.Policy = null,
+            page_policy: writer_statistics.Policy,
         },
         recompress: struct {
             src: SourceChunk,
             meta: *const schema.FileMetaData,
+            force_policy: ?writer_statistics.Policy = null,
+            page_policy: writer_statistics.Policy,
             to: schema.CompressionCodec,
             zstd: compression.ZstdPlan,
             scratch: Allocator,
@@ -233,10 +238,10 @@ pub const Chunk = struct {
     /// statistics policy settled, and footer entry cloned into `kept`.
     pub fn prepare(c: *Chunk, kept: Allocator) !void {
         switch (c.mode) {
-            .whole_run => |w| try c.prepareSingle(kept, w.src, w.meta, null, null),
-            .chunk_run => |ch| try c.prepareSingle(kept, ch.src, ch.meta, null, null),
-            .policy_rewrite => |pr| try c.prepareSingle(kept, pr.src, pr.meta, null, null),
-            .recompress => |rc| try c.prepareSingle(kept, rc.src, rc.meta, rc.to, if (rc.ready.len > 0) rc.bloom else null),
+            .whole_run => |w| try c.prepareSingle(kept, w.src, w.meta, null, .trust, null, null),
+            .chunk_run => |ch| try c.prepareSingle(kept, ch.src, ch.meta, null, .trust, null, null),
+            .policy_rewrite => |pr| try c.prepareSingle(kept, pr.src, pr.meta, pr.force_policy, pr.page_policy, null, null),
+            .recompress => |rc| try c.prepareSingle(kept, rc.src, rc.meta, rc.force_policy, rc.page_policy, rc.to, if (rc.ready.len > 0) rc.bloom else null),
             .coalesced => {},
         }
     }
@@ -246,6 +251,8 @@ pub const Chunk = struct {
         kept: Allocator,
         src: SourceChunk,
         meta: *const schema.FileMetaData,
+        force_policy: ?writer_statistics.Policy,
+        page_policy: writer_statistics.Policy,
         target_codec: ?schema.CompressionCodec,
         bloom_ready: ?[]const u8,
     ) !void {
@@ -256,7 +263,8 @@ pub const Chunk = struct {
                 return recompress.reportError(error.UnsupportedCodec, sm, to);
             }
         }
-        c.policy = fastpath.writerPolicy(src.col, meta);
+        c.policy = force_policy orelse fastpath.writerPolicy(src.col, meta);
+        c.page_policy = page_policy;
 
         // Clone the single ColumnChunk's Thrift metadata onto `kept` so no footer allocation fails mid-write.
         var one_list: [1]schema.ColumnChunk = .{src.col.*};
@@ -351,7 +359,7 @@ pub const Chunk = struct {
                 const start = out.pos();
                 const sm = pr.src.col.meta_data orelse return error.InvalidColumnOffsets;
                 var rel_src = fastpath.shiftChunk(pr.src.col, -@as(i64, @intCast(origin)));
-                rel_src.meta_data.?.writer_stats = c.policy;
+                rel_src.meta_data.?.writer_stats = c.page_policy;
                 const rewritten = try fastpath.copyPolicyChunk(kept, out, pr.src.bytes, &rel_src, false);
                 var dst = c.prepared.?;
                 dst.file_offset = rewritten.file_offset;
@@ -395,7 +403,7 @@ pub const Chunk = struct {
                     rc.zstd,
                     out,
                     limit,
-                    c.policy,
+                    c.page_policy,
                 ) catch |err| return recompress.reportError(err, sm, rc.to);
                 if (clock_on) {
                     const ended = clock.monoNs();
@@ -608,11 +616,16 @@ pub const Recoded = struct {
                 try validateChunkPages(src.bytes);
             } else {
                 if (!recompress.canDecompress(meta.codec)) return error.UnsupportedCodec;
+                const src_ord = leafColumnOrder(raw.meta, src.leaf);
+                const page_policy: writer_statistics.Policy = if (src_ord != null and src_ord.? != schema.COLUMN_ORDER_TYPE_DEFINED)
+                    .absent
+                else
+                    fastpath.writerPolicy(src.col, raw.meta);
                 try cut(ra, &runs, src.bytes, file.options.recoded_at_once, .{
                     .pages = undefined,
                     .at = undefined,
                     .codec = meta.codec,
-                    .policy = fastpath.writerPolicy(src.col, raw.meta),
+                    .policy = page_policy,
                     .limit = column_mod.inflateLimit(meta),
                     .moves = .init(a),
                 });
@@ -1055,10 +1068,13 @@ pub const Group = struct {
                 any_recompressed = true;
             };
             if (fastpath.writerPolicy(sc.col, raw.meta) != .trust) all_trusted = false;
+            if (leafColumnOrder(raw.meta, sc.leaf)) |ord| {
+                if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) all_trusted = false;
+            }
         }
 
         // Whole contiguous RG copy: single `copyRun` when all source columns are kept in order inside `Frame.bytes`,
-        // no codec changes, and every chunk has trusted statistics.
+        // no codec changes, and every chunk has trusted statistics and TYPE_DEFINED_ORDER.
         const can_whole_run = all_trusted and !any_recompressed and entry.frame.bytes.len > 0 and isWholeContiguous(raw, srcs);
         var whole_run: ?*WholeRun = null;
         if (can_whole_run) {
@@ -1080,11 +1096,19 @@ pub const Group = struct {
         for (0..n_cols) |i| {
             const sc = srcs[i];
             const sm = sc.col.meta_data.?;
-            const policy = fastpath.writerPolicy(sc.col, raw.meta);
+            const src_ord = leafColumnOrder(raw.meta, sc.leaf);
+            const ord_invalid = src_ord != null and src_ord.? == 0;
+            const ord_foreign = src_ord != null and src_ord.? != schema.COLUMN_ORDER_TYPE_DEFINED;
+            const base_policy = fastpath.writerPolicy(sc.col, raw.meta);
+            const force_policy: ?writer_statistics.Policy = if (ord_invalid) .absent else null;
+            const chunk_policy = force_policy orelse base_policy;
+            const page_policy: writer_statistics.Policy = if (ord_foreign) .absent else chunk_policy;
             const mode: Chunk.Mode = if (g.codec != null and sm.codec != g.codec.?)
                 .{ .recompress = .{
                     .src = sc,
                     .meta = raw.meta,
+                    .force_policy = force_policy,
+                    .page_policy = page_policy,
                     .to = g.codec.?,
                     .zstd = g.zstd,
                     .scratch = g.allocator,
@@ -1093,8 +1117,8 @@ pub const Group = struct {
                 } }
             else if (whole_run) |wr|
                 .{ .whole_run = .{ .run = wr, .src = sc, .meta = raw.meta } }
-            else if (policy != .trust)
-                .{ .policy_rewrite = .{ .src = sc, .meta = raw.meta } }
+            else if (chunk_policy != .trust or page_policy != .trust)
+                .{ .policy_rewrite = .{ .src = sc, .meta = raw.meta, .force_policy = force_policy, .page_policy = page_policy } }
             else
                 .{ .chunk_run = .{ .src = sc, .meta = raw.meta, .fd = fd, .stamp = raw.stamp } };
             out_chunks[i] = .{
@@ -1385,6 +1409,11 @@ fn isWholeContiguous(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) b
     if (srcs.len != raw.rg.columns.items.len) return false;
     for (srcs, 0..) |sc, i| if (sc.leaf != i) return false;
     return true;
+}
+
+fn leafColumnOrder(meta: *const schema.FileMetaData, leaf: usize) ?i16 {
+    const co = (meta.column_orders orelse return null).items;
+    return if (leaf < co.len) co[leaf] else 0;
 }
 
 fn frameColumnOrders(ea: Allocator, raw: *const frame.RawRowGroup, srcs: []const SourceChunk) !Emit.Orders {

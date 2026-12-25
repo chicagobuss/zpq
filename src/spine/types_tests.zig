@@ -8415,8 +8415,8 @@ test "spine: re-encoded unordered and raw-byte types emit truthful bounds, colum
     const a = arena_state.allocator();
 
     for ([_]struct { path: []const u8, expect_order: i16, expect_bounds: bool, expect_bloom_ok: bool }{
-        .{ .path = "ci/fixtures/parquet/format_interval.parquet", .expect_order = 0, .expect_bounds = false, .expect_bloom_ok = false },
-        .{ .path = "ci/fixtures/parquet/format_geometry.parquet", .expect_order = 0, .expect_bounds = false, .expect_bloom_ok = false },
+        .{ .path = "ci/fixtures/parquet/format_interval.parquet", .expect_order = schema.COLUMN_ORDER_TYPE_DEFINED, .expect_bounds = false, .expect_bloom_ok = false },
+        .{ .path = "ci/fixtures/parquet/format_geometry.parquet", .expect_order = schema.COLUMN_ORDER_TYPE_DEFINED, .expect_bounds = false, .expect_bloom_ok = false },
         .{ .path = "ci/fixtures/parquet/format_bson.parquet", .expect_order = schema.COLUMN_ORDER_TYPE_DEFINED, .expect_bounds = true, .expect_bloom_ok = true },
     }) |case| {
         const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}' LIMIT 2", .{case.path});
@@ -8456,21 +8456,67 @@ test "spine: raw copy preserves foreign column_orders across projection and stri
     defer tmp.cleanup();
 
     const writeWithOrders = struct {
-        fn go(aa: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, orders: []const i16, codec: schema.CompressionCodec, s_vals: []const []const u8, ids: []const i64, s_min: []const u8, s_max: []const u8) ![]u8 {
+        fn go(aa: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, orders: []const i16, codec: schema.CompressionCodec, s_vals: []const []const u8, ids: []const i64, s_min: []const u8, s_max: []const u8, with_page_stats: bool) ![]u8 {
             const root: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null };
             const s_elem: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 };
             const id_elem: schema.SchemaElement = .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null };
-            const s_enc = try encoder.encodeColumn(aa, .{ .values = .{ .string = .{ .values = s_vals } }, .schema_elem = &s_elem, .path_in_schema = &.{"s"}, .codec = codec, .distinct = true, .dictionary_bloom = false });
+            var s_bytes: []const u8 = undefined;
+            var sm: schema.ColumnMetaData = undefined;
+            if (with_page_stats) {
+                var body: std.ArrayList(u8) = .empty;
+                for (s_vals) |v| {
+                    var lb: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &lb, @intCast(v.len), .little);
+                    try body.appendSlice(aa, &lb);
+                    try body.appendSlice(aa, v);
+                }
+                var hw = thrift.Writer.init(aa);
+                hw.writeStructBegin();
+                try hw.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+                try hw.writeFieldI32(2, @intCast(body.items.len));
+                try hw.writeFieldI32(3, @intCast(body.items.len));
+                try hw.writeFieldBegin(.Struct, 5);
+                hw.writeStructBegin();
+                try hw.writeFieldI32(1, @intCast(s_vals.len));
+                try hw.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+                try hw.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+                try hw.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+                try hw.writeFieldBegin(.Struct, 5);
+                try (schema.Statistics{ .min_value = s_min, .max_value = s_max, .null_count = 0 }).write(&hw);
+                try hw.writeStructEnd();
+                try hw.writeStructEnd();
+                s_bytes = try std.mem.concat(aa, u8, &.{ hw.bytes(), body.items });
+                var path: schema.StringList = .empty;
+                try path.append(aa, "s");
+                var encs: schema.EncodingList = .empty;
+                try encs.append(aa, .PLAIN);
+                sm = .{
+                    .type = .BYTE_ARRAY,
+                    .encodings = encs,
+                    .path_in_schema = path,
+                    .codec = .UNCOMPRESSED,
+                    .num_values = @intCast(s_vals.len),
+                    .total_uncompressed_size = @intCast(s_bytes.len),
+                    .total_compressed_size = @intCast(s_bytes.len),
+                    .data_page_offset = 0,
+                    .index_page_offset = null,
+                    .dictionary_page_offset = null,
+                    .statistics = .{ .min_value = s_min, .max_value = s_max, .null_count = 0 },
+                };
+            } else {
+                const s_enc = try encoder.encodeColumn(aa, .{ .values = .{ .string = .{ .values = s_vals } }, .schema_elem = &s_elem, .path_in_schema = &.{"s"}, .codec = codec, .distinct = true, .dictionary_bloom = false });
+                s_bytes = s_enc.bytes;
+                sm = s_enc.meta;
+                sm.statistics = .{ .min_value = s_min, .max_value = s_max, .null_count = 0 };
+            }
             const id_enc = try encoder.encodeColumn(aa, .{ .values = .{ .i64 = .{ .values = ids } }, .schema_elem = &id_elem, .path_in_schema = &.{"id"}, .codec = codec, .distinct = true, .dictionary_bloom = false });
             var buf: std.ArrayList(u8) = .empty;
             try buf.appendSlice(aa, "PAR1");
             const s_off: i64 = @intCast(buf.items.len);
-            try buf.appendSlice(aa, s_enc.bytes);
+            try buf.appendSlice(aa, s_bytes);
             const id_off: i64 = @intCast(buf.items.len);
             try buf.appendSlice(aa, id_enc.bytes);
-            var sm = s_enc.meta;
             sm.data_page_offset += s_off;
-            sm.statistics = .{ .min_value = s_min, .max_value = s_max, .null_count = 0 };
             var im = id_enc.meta;
             im.data_page_offset += id_off;
             var cols: std.ArrayList(schema.ColumnChunk) = .empty;
@@ -8497,7 +8543,7 @@ test "spine: raw copy preserves foreign column_orders across projection and stri
         }
     }.go;
 
-    const p99 = try writeWithOrders(a, tmp.dir, "p99.parquet", &.{ 99, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c");
+    const p99 = try writeWithOrders(a, tmp.dir, "p99.parquet", &.{ 99, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c", true);
 
     // 1. Pure copy preserves [99, 1]; reordered projection re-encodes with [1, 1].
     const out_pure = try runParquet(a, try std.fmt.allocPrint(a, "SELECT s, id FROM '{s}'", .{p99}), true, 1);
@@ -8517,15 +8563,16 @@ test "spine: raw copy preserves foreign column_orders across projection and stri
     try tmp.dir.createDirPath(futex_io, "mix_co");
     var mix_dir = try tmp.dir.openDir(futex_io, "mix_co", .{});
     defer mix_dir.close(futex_io);
-    _ = try writeWithOrders(a, mix_dir, "0.parquet", &.{ 99, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c");
-    _ = try writeWithOrders(a, mix_dir, "1.parquet", &.{ 1, 1 }, .SNAPPY, &.{ "d", "e", "f" }, &.{ 4, 5, 6 }, "d", "f");
+    _ = try writeWithOrders(a, mix_dir, "0.parquet", &.{ 99, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c", true);
+    _ = try writeWithOrders(a, mix_dir, "1.parquet", &.{ 1, 1 }, .SNAPPY, &.{ "d", "e", "f" }, &.{ 4, 5, 6 }, "d", "f", false);
     const mix_dir_abs = try tmp.dir.realPathFileAlloc(futex_io, "mix_co", a);
 
-    // 2. Mixed raw-copied [99, 1] + [1, 1] strips s bounds and emits [0, 1] so WHERE s = 'B' still returns "B".
+    // 2. Mixed raw-copied [99, 1] + [1, 1] strips s bounds + page-header stats and emits [1, 1] (never empty union 0).
     const out_mix = try runParquet(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{mix_dir_abs}), true, 1);
+    try verifyWrittenClaims(a, out_mix.bytes);
     const meta_mix = try metadata.open(a, out_mix.bytes);
     try t.expectEqual(@as(usize, 2), out_mix.raw_rgs);
-    try t.expectEqualSlices(i16, &.{ 0, 1 }, meta_mix.column_orders.?.items);
+    try t.expectEqualSlices(i16, &.{ 1, 1 }, meta_mix.column_orders.?.items);
     for (meta_mix.row_groups.items) |rg| {
         if (rg.columns.items[0].meta_data.?.statistics) |st| {
             try t.expect(st.min_value == null and st.max_value == null);
@@ -8535,6 +8582,110 @@ test "spine: raw copy preserves foreign column_orders across projection and stri
     const mix_abs = try tmp.dir.realPathFileAlloc(futex_io, "mix.parquet", a);
     const got_mix = try runJsonl(a, try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s = 'B'", .{mix_abs}), 1);
     try t.expectEqualStrings("{\"s\":\"B\"}\n", got_mix);
+
+    // 3. Incoming empty union [0, 1] strips chunk bounds, ColumnIndex, and page-header stats and emits [1, 1].
+    const p0 = try writeWithOrders(a, tmp.dir, "p0.parquet", &.{ 0, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c", true);
+    const out_ord0 = try runParquet(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{p0}), true, 1);
+    try verifyWrittenClaims(a, out_ord0.bytes);
+    const meta_ord0 = try metadata.open(a, out_ord0.bytes);
+    try t.expectEqualSlices(i16, &.{ 1, 1 }, meta_ord0.column_orders.?.items);
+    try t.expect(meta_ord0.row_groups.items[0].columns.items[0].meta_data.?.statistics == null);
+    try tmp.dir.writeFile(futex_io, .{ .sub_path = "ord0.parquet", .data = out_ord0.bytes });
+    const ord0_abs = try tmp.dir.realPathFileAlloc(futex_io, "ord0.parquet", a);
+    try t.expectEqualStrings("{\"s\":\"B\"}\n", try runJsonl(a, try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s = 'B'", .{ord0_abs}), 1));
+
+    // 4. SELECT NULL FROM file emits non-empty column_orders [1].
+    const out_null = try runParquet(a, try std.fmt.allocPrint(a, "SELECT NULL AS n FROM '{s}'", .{p99}), true, 1);
+    const meta_null = try metadata.open(a, out_null.bytes);
+    try t.expectEqualSlices(i16, &.{schema.COLUMN_ORDER_TYPE_DEFINED}, meta_null.column_orders.?.items);
+
+    // 5. Coalesced BYTE_ARRAY DECIMAL(9, 2) emits column_orders [1] with readable bounds.
+    try tmp.dir.createDirPath(futex_io, "dec_ba");
+    var db_dir = try tmp.dir.openDir(futex_io, "dec_ba", .{});
+    defer db_dir.close(futex_io);
+    const d_root: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 1, .scale = null, .precision = null, .field_id = null };
+    const d_elem: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "d", .num_children = null, .scale = 2, .precision = 9, .field_id = null, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .converted_type = .DECIMAL };
+    for ([_]struct { name: []const u8, lo: []const u8, hi: []const u8 }{
+        .{ .name = "0.parquet", .lo = "\x01", .hi = "\x02" },
+        .{ .name = "1.parquet", .lo = "\x03", .hi = "\x04" },
+    }) |item| {
+        const vals = [_][]const u8{ item.lo, item.hi };
+        var body: std.ArrayList(u8) = .empty;
+        for (vals) |v| {
+            var lb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &lb, @intCast(v.len), .little);
+            try body.appendSlice(a, &lb);
+            try body.appendSlice(a, v);
+        }
+        var hw = thrift.Writer.init(a);
+        hw.writeStructBegin();
+        try hw.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+        try hw.writeFieldI32(2, @intCast(body.items.len));
+        try hw.writeFieldI32(3, @intCast(body.items.len));
+        try hw.writeFieldBegin(.Struct, 5);
+        hw.writeStructBegin();
+        try hw.writeFieldI32(1, 2);
+        try hw.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+        try hw.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+        try hw.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+        try hw.writeStructEnd();
+        try hw.writeStructEnd();
+        const chunk_bytes = try std.mem.concat(a, u8, &.{ hw.bytes(), body.items });
+        var buf: std.ArrayList(u8) = .empty;
+        try buf.appendSlice(a, "PAR1");
+        try buf.appendSlice(a, chunk_bytes);
+        var path: schema.StringList = .empty;
+        try path.append(a, "d");
+        var encs: schema.EncodingList = .empty;
+        try encs.append(a, .PLAIN);
+        var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+        try cols.append(a, .{
+            .file_path = null,
+            .file_offset = 4,
+            .meta_data = .{
+                .type = .BYTE_ARRAY,
+                .encodings = encs,
+                .path_in_schema = path,
+                .codec = .UNCOMPRESSED,
+                .num_values = 2,
+                .total_uncompressed_size = @intCast(chunk_bytes.len),
+                .total_compressed_size = @intCast(chunk_bytes.len),
+                .data_page_offset = 4,
+                .index_page_offset = null,
+                .dictionary_page_offset = null,
+                .statistics = .{ .min_value = item.lo, .max_value = item.hi, .null_count = 0 },
+            },
+        });
+        var rgs: std.ArrayList(schema.RowGroup) = .empty;
+        try rgs.append(a, .{ .columns = cols, .total_byte_size = @intCast(chunk_bytes.len), .num_rows = 2 });
+        var elems: std.ArrayList(schema.SchemaElement) = .empty;
+        try elems.appendSlice(a, &.{ d_root, d_elem });
+        var co: std.ArrayList(i16) = .empty;
+        try co.append(a, schema.COLUMN_ORDER_TYPE_DEFINED);
+        const fmd: schema.FileMetaData = .{ .version = 1, .schema = elems, .num_rows = 2, .created_by = "custom", .row_groups = rgs, .column_orders = co };
+        var fw = thrift.Writer.init(a);
+        try fmd.write(&fw);
+        try buf.appendSlice(a, fw.bytes());
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(fw.bytes().len), .little);
+        try buf.appendSlice(a, &len_le);
+        try buf.appendSlice(a, "PAR1");
+        try db_dir.writeFile(futex_io, .{ .sub_path = item.name, .data = buf.items });
+    }
+    const db_abs = try tmp.dir.realPathFileAlloc(futex_io, "dec_ba", a);
+    const out_db = try runParquet(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{db_abs}), true, 1);
+    try verifyWrittenClaims(a, out_db.bytes);
+    const meta_db = try metadata.open(a, out_db.bytes);
+    try t.expectEqualSlices(i16, &.{schema.COLUMN_ORDER_TYPE_DEFINED}, meta_db.column_orders.?.items);
+    try t.expect(@import("../core/parquet/statistics.zig").boundsReadable(&meta_db.row_groups.items[0], 0, &meta_db));
+    // canCopyMeta refuses raw-copying BYTE_ARRAY DECIMAL, so SELECT * re-encodes DECIMAL(9, 2) as INT32 LE.
+    try t.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, meta_db.row_groups.items[0].columns.items[0].meta_data.?.statistics.?.min_value.?);
+
+    // 6. Rewriting mixed_null_type.parquet emits column_orders [1, 1] (never empty union 0).
+    const out_mn = try runParquet(a, "SELECT * FROM 'ci/fixtures/parquet/mixed_null_type.parquet' WHERE g >= 0", true, 1);
+    try verifyWrittenClaims(a, out_mn.bytes);
+    const meta_mn = try metadata.open(a, out_mn.bytes);
+    try t.expectEqualSlices(i16, &.{ schema.COLUMN_ORDER_TYPE_DEFINED, schema.COLUMN_ORDER_TYPE_DEFINED }, meta_mn.column_orders.?.items);
 }
 
 test "spine: copy and policy rewrite drop orphan ColumnIndex when OffsetIndex is absent" {
@@ -8618,6 +8769,7 @@ test "spine: copy and policy rewrite drop orphan ColumnIndex when OffsetIndex is
 fn verifyWrittenClaims(a: std.mem.Allocator, bytes: []const u8) !void {
     const t = std.testing;
     const thrift = @import("../core/thrift.zig");
+    const thrift_patch = @import("../core/writer/thrift_patch.zig");
     const page_index = @import("../core/writer/page_index.zig");
     const statistics = @import("../core/parquet/statistics.zig");
     const bloom = @import("../core/parquet/bloom.zig");
@@ -8642,10 +8794,9 @@ fn verifyWrittenClaims(a: std.mem.Allocator, bytes: []const u8) !void {
 
     if (meta.column_orders) |co| {
         try t.expectEqual(leaves.items.len, co.items.len);
-        if (is_zpq) {
-            for (leaves.items, co.items) |lf, ord| {
-                if (!lf.element.boundOrder().hasOrder()) try t.expectEqual(@as(i16, 0), ord);
-            }
+        for (leaves.items, co.items) |lf, ord| {
+            try t.expect(ord != 0);
+            if (is_zpq and !lf.element.boundOrder().hasOrder()) try t.expectEqual(schema.COLUMN_ORDER_TYPE_DEFINED, ord);
         }
     }
 
@@ -8664,7 +8815,12 @@ fn verifyWrittenClaims(a: std.mem.Allocator, bytes: []const u8) !void {
                 try t.expect(ch.offset_index_length != null and ch.offset_index_length.? > 0);
             }
 
-            // Dictionary RLE bit width >= 1 for every data page with present values.
+            const chunk_has_bounds = if (cm.statistics) |cs|
+                cs.min_value != null or cs.max_value != null or cs.min != null or cs.max != null
+            else
+                false;
+
+            // Dictionary RLE bit width >= 1 for every data page with present values, and page-header statistics invariants.
             const range = fastpath_mod.chunkRange(&cm, bytes.len) orelse return error.InvalidColumnOffsets;
             const chunk_bytes = bytes[range.start..][0..range.len];
             {
@@ -8676,23 +8832,45 @@ fn verifyWrittenClaims(a: std.mem.Allocator, bytes: []const u8) !void {
                     const usz: usize = @intCast(h.uncompressed_page_size);
                     const payload = chunk_bytes[pos + pr.pos ..][0..csz];
                     if (h.type == .DATA_PAGE or h.type == .DATA_PAGE_V2) {
+                        const fields = try thrift_patch.fieldsOf(a, chunk_bytes[pos..][0..pr.pos]);
+                        if (thrift_patch.find(fields, if (h.type == .DATA_PAGE) 5 else 8)) |dh| {
+                            const inner = try thrift_patch.fieldsOf(a, dh.raw);
+                            if (thrift_patch.find(inner, if (h.type == .DATA_PAGE) 5 else 8)) |raw| {
+                                var sr = thrift.Reader.init(raw.raw);
+                                const pg_st = try schema.Statistics.read(&sr);
+                                if (!chunk_has_bounds) {
+                                    try t.expect(pg_st.min_value == null and pg_st.max_value == null and pg_st.min == null and pg_st.max == null);
+                                }
+                                if (is_zpq and !elem.deprecatedOrderIsTypeOrder()) {
+                                    if (pg_st.min) |mn| try t.expect(pg_st.min_value != null and std.mem.eql(u8, mn, pg_st.min_value.?));
+                                    if (pg_st.max) |mx| try t.expect(pg_st.max_value != null and std.mem.eql(u8, mx, pg_st.max_value.?));
+                                }
+                            }
+                        }
                         const enc = if (h.data_page_header) |d| d.encoding else h.data_page_header_v2.?.encoding;
                         if (enc == .RLE_DICTIONARY or enc == .PLAIN_DICTIONARY) {
-                            const values = if (h.data_page_header != null) blk: {
+                            const rle = @import("../core/parquet/encoding/hybrid_rle.zig");
+                            const enc_mod = @import("../core/writer/encoder.zig");
+                            var present: usize = 0;
+                            const values = if (h.data_page_header) |dh| blk: {
                                 const plain = try compression.decompress(a, payload, cm.codec, usz);
+                                present = @intCast(dh.num_values);
                                 var off: usize = 0;
                                 if (levels.max_def > 0) {
                                     const ll = std.mem.readInt(u32, plain[0..4], .little);
+                                    var d = rle.HybridRleDecoder.init(plain[4..][0..ll], enc_mod.bitWidthFor(@intCast(levels.max_def)));
+                                    present = try d.countPresentLevels(@intCast(levels.max_def), present);
                                     off = 4 + ll;
                                 }
                                 break :blk plain[off..];
                             } else blk: {
                                 const dh = h.data_page_header_v2.?;
                                 const ll: usize = @intCast(dh.definition_levels_byte_length);
-                                if (dh.num_nulls == dh.num_values) break :blk &[_]u8{};
+                                present = @intCast(dh.num_values - dh.num_nulls);
+                                if (present == 0) break :blk &[_]u8{};
                                 break :blk if (dh.is_compressed) try compression.decompress(a, payload[ll..], cm.codec, usz - ll) else payload[ll..];
                             };
-                            if (values.len > 0) {
+                            if (present > 0 and values.len > 0) {
                                 try t.expect(values[0] >= 1);
                             }
                         }

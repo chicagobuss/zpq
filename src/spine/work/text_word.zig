@@ -51,9 +51,9 @@ pub inline fn text(word: u64) Text {
     return @as([*]const u8, @ptrFromInt(at))[0..len];
 }
 
-/// Have it on its way to the cache before someone reads it.
+/// Have it on its way to the cache before someone reads it. The empty one is nowhere, and that does no harm.
 pub inline fn fetch(word: u64) void {
-    @prefetch(@as([*]const u8, @ptrFromInt(@as(usize, @intCast(word & (1 << address) - 1)))), .{});
+    @prefetch(@as([*]allowzero const u8, @ptrFromInt(@as(usize, @intCast(word & (1 << address) - 1)))), .{});
 }
 
 pub inline fn is(word: u64, some: Text) bool {
@@ -79,6 +79,7 @@ test "texts of all lengths are what they were, and only equal ones are the same"
         word.* = put(&texts, all[0..len]);
     }
     for (words, lengths, 0..) |word, len, i| {
+        fetch(word);
         try t.expectEqualSlices(u8, all[0..len], text(word));
         const column: Column = .{ .data = .{ .bytes = &.{ "", all[0..len] } } };
         try t.expect(same(word, lent(all[0..len], column, 1)));

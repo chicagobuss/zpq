@@ -384,9 +384,11 @@ test "spine errors: what a condition from outside leaves out can fail or not, bu
         // Nor is it passed over by a read that needs only the first rows.
         .{ "SELECT id FROM (SELECT id FROM {t} WHERE 1 // (id - 7998) < 9) s ORDER BY id LIMIT 1", .fails },
         .{ "SELECT id, count(*) AS n FROM (SELECT id FROM {t} WHERE 1 // (id - 7998) < 9) s GROUP BY id ORDER BY id LIMIT 1", .fails },
-        // What a LIMIT inside chooses from is all of the rows.
+        // What an ORDER BY with a LIMIT inside chooses from is all of the rows.
         .{ "SELECT id FROM (SELECT id FROM {t} ORDER BY 1 // (id - 4), id LIMIT 3) s WHERE id = {x}", .fails },
-        .{ "SELECT id FROM (SELECT id, 1 // (id - 4) AS z FROM {t} LIMIT 9) s WHERE id = {x}", .fails },
+        // Without an order it takes the first ones, and a row behind them can't fail. The id 4 is in row 1,001.
+        .{ "SELECT id FROM (SELECT id, 1 // (id - 4) AS z FROM {t} LIMIT 1001) s WHERE id = {x}", .fails },
+        .{ "SELECT id FROM (SELECT id, 1 // (id - 4) AS z FROM {t} LIMIT 9) s WHERE id = {x}", .answers },
         // A window without the column in its PARTITION BY needs all rows too.
         .{ "SELECT id FROM (SELECT id, sum(1 // (id - 4)) OVER () AS n FROM {t}) s WHERE id = {x}", .fails },
         // Values that are only worked out go by the rows that are left.

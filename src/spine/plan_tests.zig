@@ -2473,7 +2473,8 @@ test "plan: a read is told how many rows may be enough only if a LIMIT without a
         .{ "SELECT far.a FROM far JOIN dim ON far.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4 } } },
         .{ "SELECT a, count(*) AS n FROM far GROUP BY a LIMIT 4", &.{null} },
         .{ "SELECT a FROM far ORDER BY a LIMIT 4", &.{null} },
-        .{ "SELECT a FROM (SELECT a FROM far LIMIT 9) LIMIT 4", &.{null} },
+        // A LIMIT inside a subquery counts for its own read, whatever takes its rows.
+        .{ "SELECT a FROM (SELECT a FROM far LIMIT 9) LIMIT 4", &.{.{ .rows = 9 }} },
     }) |case| {
         const sql, const want = case;
         errdefer std.debug.print("in {s}\n", .{sql});

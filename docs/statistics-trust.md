@@ -11,11 +11,11 @@ prune data using corroborated statistics. The metadata shortcuts have separate t
 
 - **`count(*)`** is answered from the row group's `num_rows` (structural, not a statistic).
 - **A join's row-group skips** use corroborated footer statistics, on by default, on the same trust boundary as the
-  row-group pruning below. An inner or semi join on one integer or DATE key skips the probe row groups wholly outside the
-  keys the filtered dimension kept. The top-K cut (`... JOIN ... ORDER BY f.id LIMIT n`) reads only the probe row groups
-  whose bounds can still reach the n-th key. Internally consistent but false bounds can change the result, as for row-group pruning. `--scan-all`
-  turns both off.
-- **`IN` and `EXISTS`** on one integer or DATE key keep a bit for each value between the footer's bounds, if those are
+  row-group pruning below. An inner or semi join on one comparable key skips the probe row groups wholly outside the
+  keys the filtered dimension kept. The top-K cut (`ORDER BY col LIMIT n`, single-table or joined, on any sortable type)
+  reads only the row groups whose bounds can still reach the n-th key. Internally consistent but false bounds can change
+  the result, as for row-group pruning. `--scan-all` turns both off.
+- **`IN` and `EXISTS`** on one integer, DATE, TIME or TIMESTAMP key keep a bit for each value between the footer's bounds, if those are
   close enough together. A key outside them ends the query with an error that says so; `--scan-all` runs it without them.
 - **Row-group pruning** uses footer/page statistics that pass type/order and consistency checks. It goes both ways: a
   row group in which no row can match is skipped, and one in which every row must match is read without testing the
@@ -26,8 +26,8 @@ prune data using corroborated statistics. The metadata shortcuts have separate t
 Floats compare in total order, as they sort: NaN equals NaN and lies above every number, so `x > 5` and `NOT (x < 5)`
 keep NaN rows. Float bounds leave NaN out, so a chunk whose max is below 5 can still hold rows passing `x > 5`. zpq
 prunes such a chunk only when NaN is proven absent: by a `nan_count` of zero in the chunk's statistics or its page
-index (a file declaring IEEE_754_TOTAL_ORDER must write one), or by the NaN probe, which reads the float chunk alone and
-tests its values (its dictionary, when every page is coded) before any row group is planned. A missing count means NaN
+index (a file declaring IEEE_754_TOTAL_ORDER must write one), or by the NaN probe, which runs lazily during the scan on
+uncompressed local float chunks and tests the chunk's values (its dictionary, when every page is coded). A missing count means NaN
 may be present. Such a chunk is never taken to match as a whole either, so every value in it is tested. zpq writes `nan_count` for every float chunk it encodes; a chunk it byte-copies keeps its source's
 statistics, count or no count. The probe runs for uncompressed chunks of local files. For compressed chunks and for S3
 and Azure, the filter's column is read first, and the row group's other columns only if one of its rows passes.
@@ -44,7 +44,7 @@ where the column has the same value in every row that has one. Each has to be a 
 no `FILTER`, no `DISTINCT` and no expression inside. Every other total in the same query is worked out from the rows, and
 so is one of these if the footers leave anything open:
 
-- a bound or a null count is missing in one row group, a bound is marked as inexact, or the two contradict each other;
+- a bound is missing or marked as inexact, or contradicts the null count (a missing null count alone prevents `count(column)` and `sum`, while `min` and `max` can still answer from exact bounds);
 - the greatest value or the sum of a float column where the count of NaN is missing or isn't zero. `min` leaves NaN out;
 - a float whose answer would be zero, since bounds don't say whether it is `0.0` or `-0.0`;
 - a float sum that could round, so that the order of adding would show;

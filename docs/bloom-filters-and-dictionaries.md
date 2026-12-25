@@ -8,10 +8,11 @@ whose every data page is dictionary-encoded. zpq reads both, for the row groups 
 leave open, and skips a row group that neither could contain. Neither has false negatives, so a skipped row group never
 held a match; `--scan-all` turns both off along with statistics.
 
-On S3 the filters are fetched while the read is planned, in as few requests as a cost model over the connection pool
-finds fastest, as whole filters or as just the 32-byte blocks the literals select. When the first eight row groups'
-filters prune too few to pay for the rest, the rest are left unread. A warm Lambda keeps whole filters, keyed by the
-object's ETag, so repeated lookups read none.
+On S3 and Azure Blob Storage, the filters are fetched while the read is planned, in as few requests as a cost model over
+the connection pool finds fastest, as whole filters or as just the 32-byte blocks the literals select. When the first
+eight row groups' filters prune too few to pay for the rest, the rest are left unread. On the 0.6 engine path
+(top-level `row_groups`), a warm Lambda keeps whole filters keyed by the object's ETag; on the 0.7.0 default engine, a
+warm Lambda caches footers and tails only.
 
 Newly encoded, fully dictionary-encoded chunks receive a split-block Bloom filter automatically at FPP 0.01
 (`--no-bloom-filters` disables automatic creation). Explicit filters on any supported column (or with a custom FPP) are

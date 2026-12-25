@@ -2,8 +2,8 @@
 
 How zpq uses split-block Bloom filters (SBBF, parquet-format `BloomFilter.md`) and dictionary pages to skip row groups
 on equality, and how it writes filters. Code: `src/core/parquet/bloom.zig` (format, probe, builder),
-`src/core/filter/membership.zig` (what to probe and how to read it), `src/core/filter/prune.zig` (where the answer is
-used).
+`src/spine/read/bloom.zig` (reading and probing on the 0.7.0 engine), `src/spine/output/parquet_filters.zig` (writing on
+the 0.7.0 engine), and `src/core/filter/membership.zig` / `src/core/filter/prune.zig` (0.6 engine path).
 
 ## What prunes
 
@@ -13,9 +13,9 @@ chunk without one, against its dictionary. Either can only add a skip: a leaf st
 its literal everywhere, so neither is consulted for it. `IN` is an OR of `=` leaves and `NOT IN` an AND of `!=` leaves,
 so `pruneRowGroup` composes them with AND, OR and NOT as before; `!=`, ranges and `LIKE` never use membership.
 
-`membership.load` runs once per query before any row group is planned and records each literal proven absent on its
-chunk (`ColumnChunk.absent`). `pruneRowGroup` reads that record, so the S3 planner, the scan workers and the write path
-all reach the same decision from the same footer.
+On the 0.6 engine path, `membership.load` runs once per query before any row group is planned and records each literal
+proven absent on its chunk (`ColumnChunk.absent`). On the 0.7.0 engine (`src/spine/`), `read/bloom.zig` probes filters
+for open row groups during scanning before decoding other columns.
 
 ## Which literals are probed
 
@@ -84,10 +84,9 @@ bytes to 128 MiB, which every reader accepts.
 Filters are written together, one column's after another, with `bloom_filter_offset` and `bloom_filter_length` both
 set. Other writers go row group by row group, so an equality on one column finds its filters scattered among the
 others'; in a zpq-written file they are contiguous and a reader fetches them in one ranged read (split for
-parallelism). Up to 8 MiB of filters wait for each other and are written after the last row group. A file with more of
-them has several such places: whenever 8 MiB would be exceeded, the filters so far are written between two row groups,
-and an equality takes one read for each place. With `--max-memory` below 1 GiB, it is a 128th of the limit instead of
-8 MiB. Readers locate each filter through its own offset, so neither the order nor the place matters to them.
+parallelism). Buffered filters flush once they reach `cuts.bytes / 8` (capped at `max_memory / 128` under an explicit
+`--max-memory`): whenever that cap would be exceeded, the filters so far are written between two row groups, and an
+equality takes one read for each place. Readers locate each filter through its own offset, so neither the order nor the place matters to them.
 Memory, per requested column at 0.01: while a chunk is encoded its filter is first sized as if every present value
 were distinct, about 1.2 bytes per present value rounded up to a power of two (so up to 2.4, and at most 128 MiB), and
 folded once the chunk is filled. The folded filter takes 1.2 to 2.4 bytes per distinct value of the chunk. A copied
@@ -96,10 +95,8 @@ chunk's filter keeps its stored size, whatever probability it was written at. Ev
 
 A byte copy keeps each copied chunk's filter, whatever probability it was written at; a requested column whose source
 chunk has none is decoded to build one. A re-encoded row group gets automatic dictionary filters and any explicitly requested filters. Dropped columns
-lose theirs. Explicit specifications reject BOOLEAN, INT96, nested and FIXED_LEN_BYTE_ARRAY DECIMAL columns.
-Automatic generation also covers copied nested dictionaries and INT96 dictionaries; INT96 entries hash as their
-12 PLAIN bytes, without timestamp conversion. Noncanonical INT96 times of day decline automatic generation: a
-reader can normalize them to a different byte representation of the same instant. The encoder also writes
+lose theirs. Explicit `--bloom-filter` requires `-o`, Parquet output, a non-aggregate query without a limit, and rejects
+`BOOLEAN`, `INT96`, repeated (`LIST`/`MAP`), and `FIXED_LEN_BYTE_ARRAY` `DECIMAL` columns. The encoder also writes
 `encoding_stats`, so its dictionary-encoded chunks can be pruned on their dictionaries by any reader.
 
 ## Checking it

@@ -24,7 +24,8 @@ passes neither `p` nor `NOT p`. `ILIKE` takes a literal ASCII pattern and folds 
 (`'2024-01-01'`, `'2024-01-01 12:00:00.25'`, `'12:00:00'`) compared exactly: a literal finer than the column's unit is
 not rounded to it. In SQL a literal may be typed and a constant folded: `DATE '1998-09-02'`, `TIMESTAMP '1998-09-02
 10:00:00'`, `CAST('1998-09-02' AS date)`, `'1998-09-02'::DATE`, `CAST('0.055' AS DECIMAL(15,2))` (0.06: ties round away
-from zero, as in DuckDB), `DATE '1998-12-01' - INTERVAL '90' DAY` (DuckDB adds an interval to a DATE as a TIMESTAMP,
+from zero, as in DuckDB; works in `WHERE` predicates — in `SELECT`, use numeric `CAST(0.055 AS DECIMAL(15,2))`, since
+`CAST(VARCHAR AS DECIMAL)` is unsupported in expressions), `DATE '1998-12-01' - INTERVAL '90' DAY` (DuckDB adds an interval to a DATE as a TIMESTAMP,
 the months first with the day clamped to the month's length), `.06 - 0.01`, `24 + 1`. Leading-dot (`.5`, `1.`),
 exponent (`1e2`, `1e-2`), and digit-separator (`1_000`, `1_000.5`) numeric literals are accepted in SELECT, WHERE
 (including integer comparisons, `IN`, and `BETWEEN`), window `ORDER BY`, and `--select`/`--aggregate` fragments. A number with an exponent, or
@@ -33,7 +34,7 @@ compares with a DOUBLE as it is (`f = 1e-1` finds no FLOAT 0.1) and with any oth
 one DOUBLE in an `IN` list or a `BETWEEN` makes the whole of it DOUBLE. `--filter` rounds every number to FLOAT there.
 A typed literal compares with a column of its own kind: DATE and TIMESTAMP with DATE and TIMESTAMP columns (a TIMESTAMP against a DATE keeps its time of
 day, as DuckDB compares them as TIMESTAMPs), DECIMAL with a numeric column. Against any other column it is refused
-(`TypedLiteralColumn`), as is an INTERVAL anywhere but added to or subtracted from a DATE or TIMESTAMP literal, a
+(`TypedLiteralColumn`), as is an INTERVAL anywhere but added to or subtracted from a DATE or TIMESTAMP literal or column (except UTC-adjusted `TIMESTAMP_NS`), a
 fraction of a whole-number unit, a cast to another type, and `/` or `%` in a constant. Constants keep DuckDB's types and
 ranges, and what DuckDB refuses is refused by name, never wrapped, clamped or aborted on: an integer constant has the
 narrowest of INTEGER, BIGINT and HUGEINT that holds it after its sign (`-2147483648 - 1` overflows INTEGER), an INTERVAL
@@ -56,9 +57,7 @@ greatest, floor, ceil or CASE of FLOATs alone, compares as FLOAT; FLOAT arithmet
 since SQL rounds each of its steps to FLOAT and zpq computes in DOUBLE. A row where either side is NULL passes neither
 the comparison nor its NOT. A side is evaluated only over the rows earlier conjuncts kept, so `z > 0 AND b / z > 3`
 divides no zero. Row-group and page statistics prune `AND` conjuncts and `OR` disjunctions (`a < 10 OR a > 999`, `a NOT BETWEEN 10 AND 999`, `(a = 1 AND b = 11) OR (a = 1002 AND b = 52)`, `a < 2 OR a IS NULL`) whenever every branch constrains readable columns and no earlier expression step can fail on a row (`--scan-all` disables pruning and gives identical results and errors). Statistics still do not prune general two-expression comparisons such as `a - b < 10`. IN and BETWEEN also take a computed left side, as in
-`substring(phone, 1, 2) IN ('13', '31')`. A searched CASE or aggregate FILTER can compare an expression with a literal
-(`CASE WHEN a - b <= 30 THEN 1 END`). List members, range bounds, LIKE patterns and comparison values
-in CASE and FILTER still cannot reference other columns.
+`substring(phone, 1, 2) IN ('13', '31')`, and in SQL, `IN` list members, `BETWEEN` bounds, searched `CASE` conditions and aggregate `FILTER` clauses can compare columns and expressions. `LIKE` / `ILIKE` patterns, simple `CASE c WHEN v` values and `--filter` flags still require literals.
 
 **Joins** (`zpq query --query`): `INNER`, `LEFT [OUTER]`, `RIGHT [OUTER]` and `CROSS JOIN`, comma joins, `JOIN` and `LEFT JOIN ... USING`
 with one column or several, and nested joins such as `a LEFT JOIN (b JOIN c ON ...) ON ...`, over any number of tables. Any input can
@@ -74,7 +73,7 @@ A whole struct can go through a join to Parquet output. For a nested field such 
 `st.x AS x` inside a derived table first and join on `a.x`.
 
 Without `ORDER BY`, the rows come in the order of the largest eligible table ([Join order](output-format.md#join-order)), the same with any
-number of workers and any memory limit. Tables other than the one being scanned are held in memory, with only the rows that pass their own conditions and the
+number of workers and any memory limit (chains of more than 64 tables run in written order instead of largest-eligible-table order). Tables other than the one being scanned are held in memory, with only the rows that pass their own conditions and the
 columns that the query needs. A `LEFT JOIN` holds its right side, and a `RIGHT JOIN` its left.
 For totals or groups ordered by all their keys, zpq may hold the larger table when the footer proves
 a filter will shrink it enough. Check `--explain` for the choice. If they don't fit into
@@ -105,10 +104,10 @@ query of its own (a scan, an aggregate, a GROUP BY, a DISTINCT, `SELECT *`), gro
 and a parenthesized SELECT keeping its own. The result is named by the first SELECT. NULLs are equal in `UNION`, `INTERSECT` and
 `EXCEPT`, as are all NaNs and the two zeros (which one is printed is arbitrary, as in DuckDB). Set operations run directly inside the
 query engine without staging branches to a scratch Parquet directory (`UNION ALL` streams arms in order; `UNION`, `INTERSECT`, and
-`EXCEPT` deduplicate within `--max-memory`). The output may not be a file any branch reads (`BadArgs`, hard links and symlinks included).
+`EXCEPT` deduplicate within `--max-memory`). The output may not be a file any branch reads (`InputOutputSame`, exit 2; hard links and symlinks included).
 Branch column counts and types are checked from branch schemas at bind time (before any branch runs, including for empty branches): the
 two sides' column types must be equal, or a bare SQL `NULL` literal branch (which adopts the sibling branch's type; folded all-NULL
-calls such as `COALESCE(NULL, NULL)` keep their bound type), or integers of any width (`BIGINT`), or an integer with a `DOUBLE`
+calls such as `COALESCE(NULL, NULL)` keep their bound type), or signed integers of any width (`BIGINT`), or a signed integer with a `DOUBLE`
 (`DOUBLE`), and a column of any type that is non-null on one side and nullable on the other is widened to nullable. Any other type
 difference is `SetOperationTypes` (a `FLOAT` with a `DOUBLE`, `DECIMAL`s of different scales, a `DATE` with a `TIMESTAMP`, text with a
 number, unsigned integers of different widths; exit 2), and a different column count is `SetOperationColumns` (exit 2). Such a column
@@ -160,12 +159,11 @@ scalar subquery runs once inside the query engine as a typed value, before the q
 compares as a column of its type does (including `FLOAT`, `TIME`, `TIMESTAMP WITH TIME ZONE`, `TIMESTAMP_NS`, `UINT64`
 in expressions, `NaN`, infinities, and text containing NUL bytes; a FLOAT column against a DOUBLE value compares as
 DOUBLE, and an integer does not compare with a DATE). It sees the query's `WITH` tables. A correlated scalar subquery in
-a top-level `WHERE` comparison (`=`, `<>`, `<`, `<=`, `>`, `>=` over `sum`, `avg`, `min` or `max` with equality ties
-`inner.k = outer.k` to non-null-supplied outer tables, no `GROUP BY`/`HAVING`/`ORDER BY`/`DISTINCT`/`LIMIT`/window) is
-rewritten into a grouped `WITH` table joined on its correlation keys, so unmatched outer rows are provably dropped by the
-`WHERE` comparison; its returned aggregate follows grouped-query and join type rules (including `FLOAT` and `NaN`).
-Refused by name (`SubqueryNotSupported`): correlated scalar subqueries in `SELECT`, `HAVING`, `OR`, `NOT`, `IS NULL`,
-`COALESCE`, `CASE`, with `count`, with an inner `ORDER BY`, or over empty groups that are not provably false. A `SELECT`
+`WHERE` (equality ties `inner.k = outer.k` to non-null-supplied outer tables, no inner `GROUP BY`/`HAVING`/`ORDER BY`/`DISTINCT`/`LIMIT`/window) is
+lowered via a `LEFT JOIN` to a grouped table on its correlation keys, supporting `OR`, `NOT`, `IS NULL`, `COALESCE`,
+`CASE`, `count(*)` and empty groups (unmatched outer rows receive `NULL` or `0` for `count(*)`).
+Refused by name (`SubqueryNotSupported`): correlated scalar subqueries in `SELECT` or `HAVING`, with inner
+`GROUP BY`/`HAVING`/`ORDER BY`/`DISTINCT`/`LIMIT`/window, or with non-equality correlation. A `SELECT`
 item that holds a subquery needs an alias. `--explain` is available.
 
 **Expression depth.** A query's expressions may nest as deep as DuckDB 2.0's `max_expression_depth` allows, 1000 by default. The
@@ -230,9 +228,9 @@ refused as `SelectAliasRequired` until it is given an alias (`substring(x FROM .
 the select item that holds one is written once per column (the regular expression matches anywhere in the name, RE2 syntax, and
 is read against the top-level columns of the table's first file), with the column's name as the item's name
 (`max(COLUMNS('^l_.*date'))` is `max(l_shipdate) AS l_shipdate, ...`). One `COLUMNS` per item, in the SELECT list of a query over
-one local file or glob; a pattern that matches nothing is `ColumnsNoMatch`, an EXCLUDE of a column the table lacks
+local files, globs, joins, S3, Azure, CSV, CTEs or derived tables; a pattern that matches nothing is `ColumnsNoMatch`, an EXCLUDE of a column the table lacks
 `ColumnsExcludeMissing` (a trailing comma and quoted names are allowed), and a list of names, a lambda, `REPLACE` or `RENAME`,
-two in one item, one in WHERE or HAVING, or a join or S3 table is `ColumnsNotSupported`; an RE2 pattern zpq does not have
+two in one item, or one in WHERE or HAVING is `ColumnsNotSupported`; an RE2 pattern zpq does not have
 (`\pL`) is `UnsupportedRegex`. An alias on the item, quoted or not, is the name of every column it expands to, so on an item that expands to more than one column it makes output names that share one, which is refused (`DuplicateOutputColumn`: zpq's output columns have distinct names, in every query; DuckDB prints them all). A `COLUMNS(` in
 a comment is no call. A set operation or a grouping-set query expands each of its
 queries on its own.
@@ -249,7 +247,7 @@ FOLLOWING` written as a whole number or a decimal, or `INTERVAL ..` on a DATE or
 type the offset reaches (an integer, DECIMAL, DOUBLE, DATE or TIMESTAMP; an INTERVAL needs a DATE or TIMESTAMP, and a number is
 everything but a TIMESTAMP). The key and the offset add in the key's type, as DuckDB adds them: a TINYINT key with `1 FOLLOWING`
 at 127 is `WindowRangeOverflow`, `200 PRECEDING` on it adds in INTEGER, a decimal offset is rounded half away from zero to the
-scale the key's 38 digits leave, and a key that is NULL frames its own NULL peers (`WindowRangeKey` names an offset the key does not take, `WindowRangeOffset` a bound in the incorrect
+scale the key's 38 digits leave, and a key that is NULL frames its own NULL peers (`WindowRangeKey` names an offset the key does not take, `WindowNotSupported` or `BadInterval` a bound in the incorrect
 direction, `WindowRangeCast` a key or an offset needing more than 38 digits once both are at one scale). DuckDB's limits hold: a
 DECIMAL key's bound is checked against 38 digits, an integer key with a fractional offset is cast to `DECIMAL(38, scale)`
 first, a DATE's day delta stays within the days a DATE holds, and a DATE takes only an INTEGER offset (`3000000000 PRECEDING`
@@ -285,17 +283,14 @@ refused here; `first_value` / `last_value` / `nth_value` follow the frame (the d
 Refused by name: the window functions zpq does not have (`WindowNotSupported`), a RANGE offset the key does not take
 (`WindowRangeKey`), and an offset not written as a literal or written negatively (a column, `1e5`, `-1 PRECEDING`, each
 `WindowNotSupported`); GROUPS frames; `EXCLUDE`; a frame DuckDB's parser refuses; DISTINCT or FILTER on a window call;
-`IGNORE NULLS`; a named `WINDOW` clause; a window call in WHERE, GROUP BY or HAVING (use QUALIFY); a subquery in QUALIFY; QUALIFY
-with ROLLUP, CUBE or GROUPING SETS; a window item without an alias if its frame has an `INTERVAL` (`SelectAliasRequired`; any other is
-named after its text, as `row_number() OVER ()`); and a `lag` / `lead` default that is no literal, does not fit the column
+`IGNORE NULLS`; a named `WINDOW` clause; a window call in WHERE, GROUP BY or HAVING (use QUALIFY); a subquery in QUALIFY; and a `lag` / `lead` default that is no literal, does not fit the column
 (`WindowDefaultType`, exit 2), or is anything but NULL on a TIMESTAMP (`WindowTimestampDefault`, exit 2).
 
 **Project** by column name, nested-aware: `events` resolves to every `events.list.element.*` leaf.
 
 **Compute** new columns via `--select`: arithmetic on numerics with promotion (`i32 + f64 → f64`; FLOAT arithmetic in a SELECT, an aggregate argument or a GROUP BY
 key is computed and answered in DOUBLE, where DuckDB's is FLOAT, rounded at each step), string concat (`||`),
-`coalesce(a, b, ...)` over any expressions, `nullif(col, literal)` (NULL where the column equals the literal; a CASE, so
-a column and a literal) and `abs(x)` of an integer, DOUBLE or DECIMAL expression (the magnitude in the argument's type:
+`coalesce(a, b, ...)` over any expressions, `nullif(a, b)` (NULL where `a` equals `b`, over columns or expressions), `IF(cond, a, b)` (two-branch `CASE`), `CAST(x AS BOOLEAN)`, 1-arg `make_date(days)` (accepts `i8`/`i16`/`i32`/`u8`/`u16` columns or `i32`-range literals, not `BIGINT` columns), `epoch_ms(integer)`, 0-arg `count()`, `ucase`/`lcase`/`datepart`, `regexp_replace(s, pattern, replacement [, options])` (constant pattern, replacement and options), `EXISTS` with `GROUP BY`/`HAVING`, and `abs(x)` of an integer, DOUBLE or DECIMAL expression (the magnitude in the argument's type:
 the minimum of an integer column's SQL type, `abs(-2147483648)` of an INTEGER, is an overflow error, as DuckDB's),
 `CAST(x AS TINYINT | SMALLINT | INTEGER | BIGINT | DOUBLE | DECIMAL(p, s))` and `x::TYPE` of a number (a DECIMAL
 rounds half away from zero to an integer or to fewer places, a DOUBLE half to even to an integer and as `round(x * 10^s)`
@@ -360,7 +355,7 @@ a month between 01-31 and 02-01, a week the day count over 7 truncated, a TIMEST
 NULL for an infinite time; DuckDB keeps UTC-adjusted microseconds, nanoseconds and UTC-adjusted nanoseconds apart, so
 a pair of two of them is refused, and any UTC-adjusted nanosecond argument; `year` to `microsecond` plus `decade`, `century` and `millennium`, a constant) are the date
 functions beside them, as is `strftime(t, format)` of a DATE or TIMESTAMP (the format a constant of DuckDB's
-specifiers: `%Y %y %m %d %H %I %M %S %j` and their `%-` unpadded forms, `%f %g %n %p %a %A %b %B %h %w %u %U %W %V %G
+specifiers: `%Y %y %m %d %H %I %M %S %j` (`%-` unpadded forms on `%m %d %H %I %M %S %y %j` only; `%-Y` is refused), `%f %g %n %p %a %A %b %B %h %w %u %U %W %V %G
 %Z %z %c %x %X %T %%`; years print four digits from 0000 to 9999 and as many as they have beyond; infinite times print
 `infinity`; `%Z` is empty for a TIMESTAMP and `UTC` for one with a time zone, which is read in UTC; an empty or unknown
 format, such as `%e`, and a TIMESTAMP_NS argument from an INT64 column are refused). For INT96, `%n` prints all nine fractional digits and
@@ -418,7 +413,7 @@ DECIMAL (compared exactly), a DOUBLE with NaN greatest; a DECIMAL `arg`, a BOOLE
 `arg`, the `n` form and `DISTINCT` are refused), `string_agg(text [, sep])` (also `group_concat` and
 `listagg`: the non-NULL values in file, row-group and row order, joined by a constant separator, `,` by default; NULL
 over none; empty texts count. The order is the scan order, the same at every `-j`; DuckDB's own
-varies with its threads. A text argument only; the other types, a non-constant separator and `DISTINCT` are refused. The
+varies with its threads. Accepts text and binary/BLOB columns (refusing `uuid`/`interval`/`int96` and other types); a non-literal separator and `DISTINCT` are refused. The
 texts are held in memory, with four bytes each, against `--max-memory`), `median(x)` and `quantile_cont(x, q)` of an integer or DOUBLE
 (a DOUBLE; NULLs skipped, NULL over none; linear-time selection sharing work across multiple quantiles of one column, with
 NaN sorted last, `-0` before `+0`, and deterministic NaN bit preservation across x86-64 and aarch64; the position
@@ -427,8 +422,8 @@ every `-j`; the quantile is a constant from 0 to 1. A FLOAT (a column, or an exp
 BOOLEAN or text argument, a negative or non-constant quantile, and `DISTINCT` are refused by name. The values are held in
 memory, 8 bytes each, against `--max-memory`), `approx_count_distinct(col)` (DuckDB's HyperLogLog
 register for register, so the estimate is DuckDB's own and the same at every `-j`; a BIGINT, 0 over no values; a bare
-column of an integer, DECIMAL, DOUBLE/FLOAT, DATE, timestamp of any unit (a millisecond one hashes as the microsecond TIMESTAMP DuckDB reads it as), BOOLEAN or text type: an expression, a TIME,
-UUID or INTERVAL column and an INT96 timestamp are refused, as DuckDB hashes them at a width zpq does not read; each
+column of an integer, DECIMAL, DOUBLE/FLOAT, DATE, timestamp of any unit (including `INT96`; a millisecond one hashes as the microsecond TIMESTAMP DuckDB reads it as), BOOLEAN or text/BLOB type: an expression, a TIME,
+UUID, INTERVAL, `FLOAT16` or `null_only` column is refused; each
 group's sketch is 1 KB, held against `--max-memory`), conditional `agg(...) FILTER (WHERE ...)`, and
 `GROUP BY`. In SQL, GROUP BY keys may be expressions (bound by value, not spelling), SELECT positions or aliases (a
 column of the name wins, as in DuckDB); `HAVING` compares aggregates or keys with literals, or with one another,
@@ -489,7 +484,7 @@ avg_state sum over its count rounded once to the DECIMAL type (below).
 `-o out.parquet` writes the result as parquet: one row, or one row per group with the same columns and values as the
 JSON (avg_state as `<name>__sum` / `<name>__count`), with one difference: the Parquet column of an integer `sum` is an
 INT64, so a sum past the INT64 range (`sum` of BIGINT or UBIGINT values that add past 9223372036854775807) prints in
-JSON and CSV but fails under `-o`, `--format arrow`, and inside a CTE, with `AggIntTooWide` (exit 1); use
+JSON and CSV and stays `i128` inside CTEs, but fails under `-o` and `--format arrow` with `AggIntTooWide` (exit 1); use
 `SUM(CAST(x AS DECIMAL(38,0)))` for a wider typed result.
 An unfiltered `count(*)` over Parquet can use row-group metadata. For `min / max / sum`, zpq reads the values unless you
 opt into trusting file statistics — see [Statistics: trust is opt-in](statistics-trust.md). `--max-memory`
@@ -529,6 +524,8 @@ UPDATE refuses `--explain`.
 
 | Field | What it says |
 |---|---|
+| `ok` | `true` |
+| `explain` | `true` |
 | `engine` | `"spine"` |
 | `workers` | how many workers `-j` allows. A phase uses fewer if its input isn't worth them |
 | `max_memory` | the limit the query would run with, in bytes |
@@ -559,7 +556,7 @@ digits stops the query with an error rather than wrapping or rounding, but only 
 compare a DECIMAL column with a literal exactly, at the column's scale. Arithmetic over a NULL is NULL, for every type,
 as in SQL: `x * 2` is NULL where `x` is, aggregates skip it, and a NULL row raises no overflow or division by zero.
 
-**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (up to 65,536 rows per batch) to stdout or a local `-o` file over the same flat column types as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, and binary); repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and unsupported types refuse before writing. See [output-format.md](output-format.md).
+**Arrow IPC output** (`--format arrow`): streams query results as uncompressed Arrow IPC record batches (up to 65,536 rows or 1 MiB of values per batch) to stdout or a local `-o` file over the same flat column types as `libzpq`'s Arrow C stream (nullable integers, floats, `decimal128`, temporal types, UTF-8, and binary); repeated `LIST`/`MAP` leaves, `DECIMAL` precision above 38, and unsupported types refuse before writing. See [output-format.md](output-format.md).
 
 **Parquet version.** `--parquet-version v1|v2` chooses a value-encoding profile; v2 is the default.
 v2 writes a version 2 footer, V1 data pages, PLAIN dictionary pages and RLE_DICTIONARY dictionary data pages;
@@ -641,8 +638,8 @@ is at most 4,095 bytes per run and always fewer than the run's whole blocks; the
 copy: each input's row groups are copied whole, in input order, under one footer. The inputs' schemas must agree
 column for column (names, physical and logical types, repetition, nesting and DECIMAL scale and precision); inputs that
 differ only in integer width (such as `INT32` beside `INT64`) widen to `INT64` instead of refusing; the first
-that differs is refused, naming the file and the column where it parts from the first input's. Inputs that declare
-different column orders are re-encoded instead. File key-value metadata (an embedded Arrow schema among it) is
+that differs is refused, naming the file and the column where it parts from the first input's. When copied row groups declare
+different column orders, byte-copying continues and omits `column_orders` from the output footer. File key-value metadata (an embedded Arrow schema among it) is
 carried by no write but UPDATE, so it never decides a concatenation.
 
 **UPDATE.** `zpq query --query "UPDATE 'f.parquet' SET col = literal [, col = NULL ...] WHERE predicate"` sets the
@@ -668,12 +665,12 @@ keeping its mode, and refused if the file changed while it ran; `-o` writes it e
 - `WHERE` is required; to rewrite a whole column, write a `SELECT` with `-o`.
 - Any number of rows may match; the cost grows with the pages they touch. A statement that changes no value writes
   nothing.
-- Refused, exit 2, naming the reason: repeated (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files, S3
-  targets, a page zpq cannot rewrite exactly, STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
+- Refused, exit 2, naming the reason: repeated (LIST/MAP) columns, INT96 and FLOAT16 columns, encrypted files, remote targets (S3 or Azure), `-o -`, `SET required_col = NULL`, duplicate `SET` columns, a page zpq cannot rewrite exactly, STRUCT fields (a leaf under a group), a value outside an 8- or 16-bit
   integer type's range, a glob, a second UPDATE of the same file while one runs, and the options that shape a result: `--format`, `--limit`,
   `--explain`, `--codec`, `--bloom-filter` and the profile options (`--select`, `--filter` and `--aggregate` cannot
   join `--query` at all). The options an UPDATE uses are `-o`, `--fsync`/`--no-fsync`, `--max-memory` and
-  `--summary=json`; others, such as `-j`, are accepted. A file replaced, removed or rewritten while an UPDATE runs is refused (`InputChanged`), and
+  `--summary=json`; others, such as `-j`, are accepted.
+- A file replaced, removed or rewritten while an UPDATE runs exits 1 (`InputChanged`), and
   `--max-memory` bounds what it holds as it bounds a SELECT.
 - On ext4 and other filesystems that share no blocks, the copy is written in full: time and transient disk grow with
   the file. On btrfs or XFS with reflink they grow with the pages touched.

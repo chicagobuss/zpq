@@ -15,9 +15,10 @@ often is better written to Parquet once.
 
 ## Which inputs are CSV
 
-A file whose first and last four bytes are `PAR1` is Parquet, whatever its name. Any other local file is CSV when it
-is named `.csv`, `.tsv` or `.txt` (any case), or when `--input-format csv` is given; anything else is read as Parquet
-and refused as Parquet when it is not.
+Under the default `--input-format auto`, a file whose first and last four bytes are `PAR1` is Parquet, whatever its name,
+and any other local file named `.csv`, `.tsv` or `.txt` (any case) is CSV. `--input-format csv` reads any local file as
+CSV (even if it starts and ends with `PAR1`), and `--input-format parquet` forces Parquet. Otherwise the file is read as
+Parquet and refused when it is not.
 
 Several files, by a glob or by name, are read in order as one table. They need the same columns in the same order and
 compatible types for the values the query reads. Each file is typed separately. If `v` is BIGINT in one
@@ -29,7 +30,7 @@ and DECIMAL in another, `SELECT v` is refused, but `SELECT count(v)` can still c
 - RFC 4180: a field is quoted with `"`, and a quote inside a quoted field is doubled. A quote anywhere else, text after
   a closing quote, or a quote left open at the end of the file is refused. Backslash escapes are not read.
 - Records end in LF or CRLF (mixed is fine); quoted fields may contain both. A last record without a newline is read.
-  A blank line holds no record.
+  In multi-column CSVs, a blank line holds no record; in a one-column CSV, a blank line is read as `NULL`.
 - UTF-8; a leading BOM is skipped. UTF-16 and UTF-32 are refused.
 - The delimiter is the one of `,` tab `;` `|` that splits the first records into the most fields (`--csv-delimiter`
   overrides it). Every record must have as many fields as the first, or the file is refused.
@@ -57,8 +58,10 @@ reinterpreted:
 | BLOB | a column with bytes that are not UTF-8 |
 
 The types come from all values of the file, not from a sample, so they are the same whatever a query reads and at every `-j`.
-`--csv-strict` instead takes the types that the start of the file has and refuses a later value that does not fit, at its line.
-`--csv-types COL:TYPE,...` pins a column's type, refusing a value that does not fit it.
+`--csv-strict` instead takes the types from the first 4 MiB of the file and refuses a later value that does not fit, at its line.
+`--csv-types COL:TYPE,...` pins a column's type, refusing a value that does not fit it (timezone timestamps are spelled
+`TIMESTAMPTZ` and `TIMESTAMPTZ_NS`). `--summary=json` reports the inferred types of columns the query uses under
+`"csv":{"types":{...}}`.
 
 ## Filters, expressions and columns
 

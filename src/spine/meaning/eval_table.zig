@@ -781,6 +781,49 @@ fn wideNegKernel(is_u64: bool, x: i128) anyerror!i128 {
     return std.math.sub(i128, 0, x) catch error.IntegerOverflowSub;
 }
 
+/// A rule for one number that refuses only a few, all far from the usual ones. A loop that can end at any row takes the
+/// rows one at a time. So all are worked out before anybody asks, or 64 at a time if not all are wanted, and only if one
+/// of them must be refused does it matter which are wanted.
+fn RarelyRefused(comptime T: type, comptime Ctx: type, comptime of: fn (Ctx, T) callconv(.@"inline") Checked(T), comptime refusal: anyerror) type {
+    return struct {
+        fn kernel(ctx: Ctx, x: T) anyerror!T {
+            const y = of(ctx, x);
+            return if (y.refused < 0) refusal else y.val;
+        }
+
+        /// Works out `to`, the rows from `first` on. Whether one of them must be refused.
+        inline fn anyRefused(ctx: Ctx, from: anytype, first: usize, to: []T) bool {
+            var refused: T = 0;
+            for (to, first..) |*one, i| {
+                const y = of(ctx, from.at(i));
+                one.* = y.val;
+                refused |= y.refused;
+            }
+            return refused < 0;
+        }
+
+        pub fn run(ctx: Ctx, from: anytype, active: ?[]const u64, out: []T) anyerror!void {
+            if (active == null and !anyRefused(ctx, from, 0, out)) return;
+            for (0..wordCount(out.len)) |w| {
+                const to = out[w * 64 ..][0..@min(64, out.len - w * 64)];
+                const wanted = if (active) |mask| mask[w] & fullMask(to.len) else fullMask(to.len);
+                if (wanted == 0) {
+                    @memset(to, 0);
+                    continue;
+                }
+                if (!anyRefused(ctx, from, w * 64, to)) continue;
+                var bits = wanted;
+                while (bits != 0) : (bits &= bits - 1) _ = try kernel(ctx, from.at(w * 64 + @ctz(bits)));
+            }
+        }
+    };
+}
+
+/// An answer, and a number that is negative if there is none.
+fn Checked(comptime T: type) type {
+    return struct { val: T, refused: T };
+}
+
 fn bindDecNeg(comptime T: type) fn (Operand) ?BindResult(void) {
     return struct {
         fn f(a: Operand) ?BindResult(void) {

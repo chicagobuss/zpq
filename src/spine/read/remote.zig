@@ -36,9 +36,11 @@ const tiles = @import("tiles.zig");
 const coalescer = @import("../../io/coalescer.zig");
 const footers = @import("footer.zig");
 const bloom = @import("bloom.zig");
+const nans = @import("nans.zig");
 const counts = @import("counts.zig");
 const segments = @import("cuts.zig");
 const profile = @import("../../profile.zig");
+const testing = @import("builtin").is_test;
 const Arena = std.heap.ArenaAllocator;
 const A = std.mem.Allocator;
 
@@ -60,6 +62,9 @@ const Piece = struct {
     size: usize,
     /// If `spans` has only some pages of its chunks.
     chosen: ?*const chosen.Chosen = null,
+    /// If its bounds leave a row only where a column has a NaN. Then `spans` is that column alone, until somebody has
+    /// looked.
+    unsure: ?Unsure = null,
     /// Whether it goes out as it is stored. That is settled by the row group and the plan's cuts alone. If the window had
     /// a say in it, a file written with less memory would be another one.
     raw: bool,
@@ -95,6 +100,15 @@ const Piece = struct {
     err: ?anyerror = null,
     err_at: usize = std.math.maxInt(usize),
 };
+/// The column that decides, and all that the plan wants.
+const Unsure = struct { column: usize, all: []const parquet.Span };
+/// To spare fewer bytes than this isn't worth the request more that it takes if there is a NaN.
+const least_spared = 64 << 10;
+/// For the tests, whose files are small.
+pub threadlocal var least_spared_here: if (testing) usize else void = if (testing) least_spared else {};
+fn fewest() usize {
+    return if (testing) least_spared_here else least_spared;
+}
 /// For a piece's `bytes` or for one of its feeds.
 const Request = struct { piece: *Piece, load: ?*Load = null, from: usize, len: usize };
 /// As many row groups that come page by page share the window.
@@ -166,6 +180,8 @@ pub const Remote = struct {
     /// What the feeds have sent for and nobody has asked the store for yet, and how many pieces have feeds.
     loads: std.DoublyLinkedList = .{},
     fed: usize = 0,
+    /// How many pieces are `unsure`. The rest of any may still have to be asked for, behind `front`.
+    unsure: usize = 0,
     /// About how much memory the tiles of all pieces take that a worker is in.
     tiles: usize = 0,
 
@@ -291,6 +307,58 @@ pub const Remote = struct {
         const share = window.bytes / shares;
         return if (p.size <= share) null else share;
     }
+    fn settle(r: *Remote, p: *Piece) void {
+        if (p.unsure == null) return;
+        p.unsure = null;
+        r.unsure -= 1;
+        r.work.signal(io); // for the last one the pumps may have waited
+    }
+    /// What of a piece is due.
+    fn want(r: *Remote, p: *Piece, spans: []const parquet.Span) void {
+        p.spans = spans;
+        p.size = sizeOf(spans);
+        p.share = r.shareOf(p);
+        // Its pages come one at a time then, and all of them.
+        if (p.share != null) if (p.chosen) |some| {
+            p.chosen = null;
+            r.want(p, some.whole);
+        };
+    }
+    /// Send for `spans` in place of what a worker found in its piece. That doesn't wait for room in the window: what
+    /// was fetched ahead may have that, for the worker that would wait here. The query's memory still has to have it.
+    fn fetchAnew(r: *Remote, p: *Piece, spans: []const parquet.Span) void {
+        // It was `here`: nothing of it is under way, so `drop` lets go of it at once.
+        std.debug.assert(p.active == 0 and p.feeds == null);
+        r.drop(p);
+        r.want(p, spans);
+        r.take(p, p.share orelse p.size) catch |err| return r.fail(p, err);
+        r.begin(p);
+        r.front = @min(r.front, p - r.pieces.ptr);
+        r.changed();
+    }
+    /// The bounds of a piece leave none of its rows, unless a column has a NaN. That column is here: look for one. If
+    /// there is none, nobody wants the piece. Otherwise the rest is due.
+    fn decide(r: *Remote, w: *Worker, p: *Piece) !void {
+        const one = p.unsure.?;
+        p.state = .lent;
+        r.lock.unlock(io);
+        const free = r.hasNoNan(w, p, one.column);
+        r.lock.lockUncancelable(io);
+        p.state = .here;
+        if (try free) {
+            r.drop(p);
+            return counts.add(.ruled_out_by_nan);
+        }
+        counts.add(.column_undecided);
+        r.fetchAnew(p, one.all);
+    }
+    fn hasNoNan(r: *Remote, w: *Worker, p: *const Piece, id: usize) !bool {
+        if (w.group == null) {
+            _ = w.group_arena.reset(.free_all);
+            w.group = try r.parse(w.group_arena.allocator(), p);
+        }
+        return nans.absent(w.scratch.allocator(), w.group.?.segment, id, p.bytes);
+    }
     fn fail(r: *Remote, p: *Piece, err: anyerror) void {
         r.drop(p);
         p.err = err;
@@ -332,6 +400,7 @@ pub const Remote = struct {
     }
     /// Let go of all a piece holds. Nobody wants it any more.
     fn drop(r: *Remote, p: *Piece) void {
+        r.settle(p);
         r.changed();
         if (p.feeds) |f| for (f.columns) |*col| if (col.*) |*one| {
             for (one.coming.items) |load| r.unlist(load);
@@ -369,22 +438,12 @@ pub const Remote = struct {
             .state = .gone,
         };
     }
-    /// Its index and its pages contradict each other, so all of it is due. It doesn't wait for room in the window: what
-    /// was fetched ahead may have that, for the worker that would wait here. The query's memory still has to have it.
+    /// Its index and its pages contradict each other, so all of it is due.
     fn fetchWhole(r: *Remote, p: *Piece) void {
-        // It was `here`: nothing of it is under way, so `drop` lets go of it at once.
-        std.debug.assert(p.active == 0 and p.feeds == null);
         const all = p.chosen.?.whole;
         counts.add(.index_contradicted);
-        r.drop(p);
         p.chosen = null;
-        p.spans = all;
-        p.size = sizeOf(all);
-        p.share = r.shareOf(p);
-        r.take(p, p.share orelse p.size) catch |err| return r.fail(p, err);
-        r.begin(p);
-        r.front = @min(r.front, p - r.pieces.ptr);
-        r.changed();
+        r.fetchAnew(p, all);
     }
     /// The worker is through with its tile. A piece that has rows left stays.
     fn takeBack(r: *Remote, w: *Worker) void {
@@ -596,6 +655,23 @@ pub const Remote = struct {
         own.* = some;
         return own;
     }
+    const First = struct { column: usize, span: parquet.Span };
+    /// The column to fetch before all else that is wanted of row group `g`, which is `size` bytes. Null if its bounds
+    /// leave rows whatever is in it, or if it is hardly worth it. A row group without a NaN never takes a request more.
+    fn columnFirst(r: *const Remote, g: RowGroup, size: usize, len: usize) !?First {
+        if (r.plan.mode == .raw or g.passed != null or r.plan.first_rows != null) return null;
+        // With fixed sizes the memory that a query takes may not depend on the values.
+        if (r.plan.window.jobs == 0) return null;
+        const id = nans.deciding(g.segment, r.cuts) orelse return null;
+        for (r.plan.columns, 0..) |slot, i| {
+            if (!slot.reads(.of(@intCast(id)))) continue;
+            const span = try g.chunk(r.plan, i, len) orelse continue;
+            if (span.len == 0 or size -| span.len < fewest()) return null;
+            counts.add(.column_first);
+            return .{ .column = id, .span = span };
+        }
+        return null;
+    }
     /// Ask for the dictionaries of the pieces from the `first`th on, which nobody has sent for yet, and let go of those
     /// that they rule out. That only spares something: if it fails, whoever reads a piece says what is the matter.
     fn askDictionaries(r: *Remote, first: usize, workers: usize) void {
@@ -629,6 +705,7 @@ pub const Remote = struct {
             counts.add(.ruled_out_by_dictionary);
             p.by_dictionary = true;
             p.footer_says = .none;
+            r.settle(p);
             p.state = .gone;
             p.spans = &.{};
             p.size = 0;
@@ -707,7 +784,10 @@ pub const Remote = struct {
         if (fb.stop or w.from == p.rows) r.leave(w, p) else r.begin(p);
         while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
-            .here => if (r.lend(w, p) catch |err| again: {
+            .here => if (p.unsure != null) {
+                try r.decide(w, p);
+                w.scratch.clear();
+            } else if (r.lend(w, p) catch |err| again: {
                 if (err != error.IndexDisagrees) return err;
                 r.fetchWhole(p);
                 break :again null;
@@ -743,7 +823,7 @@ pub const Remote = struct {
             if (r.claim(null)) |q| {
                 r.work.signal(io);
                 r.send(q);
-            } else if (r.fed == 0 and (r.front == r.pieces.len or r.front > r.failed.n)) {
+            } else if (r.fed == 0 and (r.unsure == 0 and r.front == r.pieces.len or r.front > r.failed.n)) {
                 r.work.signal(io); // the next has nothing to do either
                 return;
             } else r.work.waitUncancelable(io, &r.lock);
@@ -767,6 +847,22 @@ fn sizeOf(spans: []const parquet.Span) usize {
     var n: usize = 0;
     for (spans) |span| n +|= span.len;
     return n;
+}
+
+/// The same bytes, with one span for those that touch: `join` never sees what a piece wants after its first column.
+fn touching(a: A, spans: []const parquet.Span) ![]const parquet.Span {
+    var all: std.ArrayList(parquet.Span) = try .initCapacity(a, spans.len);
+    for (spans) |span| {
+        if (all.items.len > 0) {
+            const last = &all.items[all.items.len - 1];
+            if (last.start + last.len == span.start) {
+                last.len += span.len;
+                continue;
+            }
+        }
+        all.appendAssumeCapacity(span);
+    }
+    return all.items;
 }
 
 /// Where in the file byte `at` of a piece comes from, and how much follows it there.
@@ -933,9 +1029,11 @@ pub fn open(
             const left = if (by_bloom) null else by_footer;
             const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
             const some = if (left) |g| r.choose(brief, g, &f.object, &looks_at_pages) else null;
-            const no_page = if (some) |one| one.nothing() else false;
+            const nothing = left == null or left.?.segment.rows == 0 or if (some) |one| one.nothing() else false;
             const all = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
-            const spans = if (some) |one| one.spans else all;
+            const wanted = if (some) |one| one.spans else all;
+            const first = if (nothing) null else try r.columnFirst(left.?, sizeOf(wanted), f.object.len);
+            const spans = if (first) |one| try a.dupe(parquet.Span, &.{one.span}) else wanted;
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
@@ -945,13 +1043,14 @@ pub fn open(
                 .spans = spans,
                 .size = sizeOf(spans),
                 .chosen = some,
+                .unsure = if (first) |one| .{ .column = one.column, .all = try touching(a, wanted) } else null,
                 .raw = raw,
                 .footer_says = if (left == null) .none else if (left.?.passed != null) .every else .some,
                 .by_bloom = by_bloom,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .least = if (left) |g| (if (plan.window.part > 0) try feed.leastRoom(g, plan) else 0) else 0,
-                .state = if (left == null or left.?.segment.rows == 0 or no_page) .gone else .waiting,
+                .state = if (nothing) .gone else .waiting,
             });
             if (plan.best_first) |by|
                 try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
@@ -966,20 +1065,20 @@ pub fn open(
         for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
         r.visits = visits;
     };
+    for (r.pieces) |p| r.unsure += @intFromBool(p.unsure != null);
     const promising_mark = if (r.visits) |visits| visits.promising else sufficient;
     if (promising_mark == null) r.askDictionaries(0, workers) else r.unasked = true;
     var soon: usize = 0;
     for (r.pieces) |p| r.largest = @max(r.largest, p.decoded);
     for (r.pieces, 0..) |*p, n| {
         p.soon = n < sufficient orelse 0;
-        if (p.state == .waiting) p.share = r.shareOf(p);
-        // Its pages come one at a time then, and all of them.
-        if (p.share != null) if (p.chosen) |some| {
-            p.chosen = null;
-            p.spans = some.whole;
-            p.size = sizeOf(p.spans);
-            p.share = r.shareOf(p);
-        };
+        if (p.state == .waiting) if (p.unsure) |one| {
+            // A column that is as large as that comes page by page, and with it all the others.
+            if (r.shareOf(p) != null) {
+                r.settle(p);
+                r.want(p, one.all);
+            }
+        } else r.want(p, p.spans);
         if (n < promising_mark orelse r.pieces.len) soon +|= p.size;
     }
     // A little that is wanted comes in smaller parts, so that all connections have a share in it.

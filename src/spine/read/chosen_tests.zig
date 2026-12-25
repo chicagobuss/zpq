@@ -10,6 +10,7 @@ const counts = @import("counts.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
+const remote = @import("remote.zig");
 const Fixture = @import("remote_tests.zig").Fixture;
 
 const dir = "ci/fixtures/parquet/";
@@ -810,4 +811,52 @@ test "spine read: faults that writers have put into an offset index change no an
         const in_part = counts.take(.fetched_in_part);
         try t.expectEqual(fault == .none or fault == .no_pages, in_part > 0);
     }
+}
+
+test "spine read: after a look for a NaN only the pages come that the index leaves, and they are compared with it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One row group with a NaN in row 450. No other `d` is above 103.
+    const path = dir ++ "nan_pages.parquet";
+    const Look = struct { ids: []const u8, first: bool };
+    const looks = [_]Look{
+        .{ .ids = "400 AND 1200", .first = true },
+        .{ .ids = "600 AND 1400", .first = true },
+        // One page of each. Without `d` that is hardly worth a request, though it would be for the whole row group.
+        .{ .ids = "450 AND 455", .first = false },
+    };
+    defer remote.least_spared_here = 64 << 10;
+    for (looks) |look| for ([_]bool{ false, true }) |false_index| {
+        errdefer std.debug.print("{s}, false index: {}\n", .{ look.ids, false_index });
+        const words = "SELECT count(*) AS n, sum(id) AS s FROM '{s}' WHERE id BETWEEN {s} AND d > 200";
+        const want = try answer(a, try std.fmt.allocPrint(a, words, .{ path, look.ids }), null, one);
+        const sql = try std.fmt.allocPrint(a, words, .{ url, look.ids });
+        var f: Fixture = undefined;
+        try serve(&f, path);
+        defer f.deinit();
+        if (false_index) try f.server.serveBytes("obj", try changed(a, f.bytes, 0, Bytes));
+        remote.least_spared_here = off;
+        const at_once = try ask(a, &f, sql, 1, one);
+        try t.expectEqualStrings(want, at_once.text);
+        remote.least_spared_here = 1000;
+        inline for (.{ counts.What.column_first, .column_undecided, .fetched_in_part, .index_contradicted }) |what|
+            _ = counts.take(what);
+        const got = try ask(a, &f, sql, 1, one);
+        try t.expectEqualStrings(want, got.text);
+        try t.expectEqual(@intFromBool(look.first), counts.take(.column_first));
+        try t.expectEqual(@intFromBool(look.first), counts.take(.column_undecided));
+        try t.expectEqual(1, counts.take(.fetched_in_part));
+        try t.expectEqual(@intFromBool(false_index), counts.take(.index_contradicted));
+        const meta = try metadata.open(a, f.bytes);
+        const column: u64 = @intCast(meta.row_groups.items[0].columns.items[1].meta_data.?.total_compressed_size);
+        try t.expectEqual(at_once.bytes + if (look.first) column else 0, got.bytes);
+        try t.expectEqual(at_once.gets + @intFromBool(look.first), got.gets);
+        // Too little room for all of it at once: page by page then.
+        var env: [5:null]?[*:0]const u8 = .{ f.env[0], f.env[1], f.env[2], f.env[3], "ZPQ_S3_WINDOW_KIB=1" };
+        f.transport.env = .{ .block = .{ .slice = &env } };
+        defer f.transport.env = .{ .block = .{ .slice = &f.env } };
+        inline for (.{ one, three }) |settings|
+            try t.expectEqualStrings(want, (try ask(a, &f, sql, 1, settings)).text);
+    };
 }

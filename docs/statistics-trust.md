@@ -42,10 +42,12 @@ Floats compare in total order, as they sort: NaN equals NaN and lies above every
 keep NaN rows. Float bounds leave NaN out, so a chunk whose max is below 5 can still hold rows passing `x > 5`. zpq
 prunes such a chunk only when NaN is proven absent: by a `nan_count` of zero in the chunk's statistics or its page
 index (a file declaring IEEE_754_TOTAL_ORDER must write one), or by the NaN probe, which runs lazily during the scan on
-uncompressed local float chunks and tests the chunk's values (its dictionary, when every page is coded). A missing count means NaN
-may be present. Such a chunk is never taken to match as a whole either, so every value in it is tested. zpq writes `nan_count` for every float chunk it encodes; a chunk it byte-copies keeps its source's
-statistics, count or no count. The probe runs for uncompressed chunks of local files. For compressed chunks and for S3
-and Azure, the filter's column is read first, and the row group's other columns only if one of its rows passes.
+the chunk's values (its dictionary, when every page is coded). A missing count means NaN may be present. Such a chunk is never taken to match as a whole either, so every value in it is tested. zpq writes `nan_count` for every float chunk it encodes; a chunk it byte-copies keeps its source's
+statistics, count or no count. In local files the probe reads uncompressed chunks only. For compressed ones the
+filter's column is read first, and the row group's other columns only if one of its rows passes. From S3 and Azure zpq
+fetches the filter's chunk first, whatever its codec, where that can spare at least 64 KiB of other columns. It fetches
+those only if the probe finds a NaN or can't read the chunk. That takes at least one more request, and the chunk comes
+twice.
 
 If you know your writer's statistics are accurate, `--trust-stats` answers totals over a whole table from the footers,
 without reading a data page:

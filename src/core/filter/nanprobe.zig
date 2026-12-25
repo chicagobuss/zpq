@@ -263,6 +263,24 @@ pub fn nanFree(
     return free catch |err| if (err == error.OutOfMemory) error.OutOfMemory else false;
 }
 
+/// The same by the chunk's own bytes, whatever its codec is.
+pub fn nanFreeIn(
+    a: std.mem.Allocator,
+    fm: *const schema.FileMetaData,
+    rg: *const schema.RowGroup,
+    ci: usize,
+    chunk: []const u8,
+) error{OutOfMemory}!bool {
+    var t = target(fm, rg, 0, 0, ci) orelse return false;
+    t.bytes = chunk;
+    const free = switch (t.physical) {
+        .FLOAT => chunkNanFree(f32, a, t),
+        .DOUBLE => chunkNanFree(f64, a, t),
+        else => false,
+    };
+    return free catch |err| if (err == error.OutOfMemory) error.OutOfMemory else false;
+}
+
 /// Whether the chunk `t.bytes` holds no NaN, read page by page until the first NaN. False also for anything the probe
 /// does not read: an encoding other than PLAIN and dictionary, levels it cannot step over, a short or ragged stream. And
 /// if the pages are those of more or fewer rows than there are: the rest may be NaN, even if the chunk ends with a page.

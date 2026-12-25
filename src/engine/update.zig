@@ -22,6 +22,7 @@ const filter_prune = @import("../core/filter/prune.zig");
 const membership = @import("../core/filter/membership.zig");
 const selection = @import("../core/filter/selection.zig");
 const consumer_column = @import("../core/consumer/column.zig");
+const fastpath = @import("../core/writer/fastpath.zig");
 const page_edit = @import("../core/writer/page_edit.zig");
 const patch = @import("../core/writer/thrift_patch.zig");
 const streaming = @import("../core/writer/streaming.zig");
@@ -480,7 +481,8 @@ fn editChunk(
     };
     const elem_ptr = try a.create(schema.SchemaElement);
     elem_ptr.* = elem;
-    const bounds_ok = elem.boundOrder().hasOrder() and statistics.boundsReadable(rg, as.col, meta) and cm.writer_stats == .trust;
+    const bounds_ok = elem.boundOrder().hasOrder() and statistics.boundsReadable(rg, as.col, meta) and
+        fastpath.writerPolicy(c, meta) == .trust;
     const chunk: page_edit.Chunk = .{
         .elem = elem_ptr,
         .levels = meta.storedLevels(cm.path_in_schema.items),
@@ -903,7 +905,8 @@ fn patchColumnIndex(a: std.mem.Allocator, raw: []const u8, meta: *const schema.F
     const cm = c.meta_data.?;
     const elem = meta.storedSchema(cm.path_in_schema.items) orelse return null;
     if (c.offset_index_offset == null or c.offset_index_length == null) return null;
-    if (!elem.element.boundOrder().hasOrder() or !statistics.boundsReadable(rg, e.col, meta) or cm.writer_stats != .trust) return null;
+    if (!elem.element.boundOrder().hasOrder() or !statistics.boundsReadable(rg, e.col, meta)) return null;
+    if (fastpath.writerPolicy(&c, meta) != .trust or !statistics.indexBoundsFit(raw, cm.type, elem)) return null;
     var r = thrift.Reader.init(raw);
     // An index whose entries are not one per page cannot be moved with the edit, and kept as it was it could prune the
     // new value away: the caller drops it.
@@ -1097,7 +1100,8 @@ fn patchColumnMeta(
     const cm = rg.columns.items[ci].meta_data.?;
     if (cm.statistics) |st| {
         const elem = meta.storedSchema(cm.path_in_schema.items);
-        const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and statistics.boundsReadable(rg, ci, meta) and cm.writer_stats == .trust else false;
+        const bounds_ok = if (elem) |el| el.element.boundOrder().hasOrder() and statistics.boundsReadable(rg, ci, meta) and
+            fastpath.writerPolicy(&rg.columns.items[ci], meta) == .trust else false;
         var w = thrift.Writer.init(a);
         const new = chunkStats(st, cm.type, elem, e, bounds_ok);
         try new.write(&w);
@@ -1287,7 +1291,7 @@ test "UPDATE rewrites only the pages it changes, keeps every other byte at its o
     try std.testing.expect(std.mem.indexOf(u8, refused.text(), "exactly") != null or std.mem.indexOf(u8, refused.text(), "holds") != null);
 }
 
-const fastpath_block = @import("../core/writer/fastpath.zig").share_block;
+const fastpath_block = fastpath.share_block;
 
 /// Tests only: runs after an UPDATE's result is synced and before it is renamed over its target, to change the target in
 /// that window.
@@ -1704,5 +1708,57 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
         const col_raws = try patch.structElements(a, patch.find(try patch.fieldsOf(a, rg_raw), 1).?.raw);
         const cm1f = try patch.fieldsOf(a, patch.find(try patch.fieldsOf(a, col_raws[1]), 3).?.raw);
         try std.testing.expect(patch.find(cm1f, 17) == null);
+    }
+
+    // 4. A bound with one byte more than a value has, in the footer or in the index: neither is widened by the edit, and
+    //    neither is written again.
+    for ([_]bool{ false, true }) |in_index| {
+        const src = try std.fmt.allocPrint(a, "{s}/u4-{}.parquet", .{ tmp.path, in_index });
+        const dst = try std.fmt.allocPrint(a, "{s}/u4-{}_out.parquet", .{ tmp.path, in_index });
+        const int_elem: schema.SchemaElement = .{
+            .type = .INT64,
+            .type_length = null,
+            .repetition_type = .OPTIONAL,
+            .name = "v",
+            .num_children = null,
+            .scale = null,
+            .precision = null,
+            .field_id = null,
+        };
+        try writeFixture(a, src, int_elem, .{ .i64 = .{ .values = &.{ 5, 6 }, .def_levels = &defs_present, .max_def = 1, .has_nulls = false } }, schema.COLUMN_ORDER_TYPE_DEFINED, false);
+        const was = try local_fs.readFile(a, src);
+        var said = try metadata.open(a, was);
+        const chunk = &said.row_groups.items[0].columns.items[1];
+        const long = "\x06\x00\x00\x00\x00\x00\x00\x00\x00";
+        const pages = was[0 .. was.len - 8 - std.mem.readInt(u32, was[was.len - 8 ..][0..4], .little)];
+        var index = thrift.Writer.init(a);
+        if (in_index) {
+            var r = thrift.Reader.init(was[@intCast(chunk.column_index_offset.?)..]);
+            var ci = try schema.ColumnIndex.read(a, &r);
+            ci.max_values.items[0] = long;
+            try ci.write(&index);
+            chunk.column_index_offset = @intCast(pages.len);
+            chunk.column_index_length = @intCast(index.bytes().len);
+        } else chunk.meta_data.?.statistics.?.max_value = long;
+        var footer = thrift.Writer.init(a);
+        try said.write(&footer);
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(footer.bytes().len), .little);
+        {
+            const fd = try local_fs.createFile(src);
+            defer local_fs.close(fd);
+            try local_fs.writeAll(fd, try std.mem.concat(a, u8, &.{ pages, index.bytes(), footer.bytes(), &len_le, "PAR1" }));
+        }
+        const sets = [_]Set{.{ .column = "v", .assignment = try filter_parser.parseSyntax(a, "v = 100") }};
+        var problem: Problem = .{};
+        _ = try run(gpa, io, .{ .target = src, .output = dst, .where = try filter_parser.parseSyntax(a, "id = 2"), .sets = &sets }, &problem);
+        const meta = try metadata.open(a, try local_fs.readFile(a, dst));
+        const ch = meta.row_groups.items[0].columns.items[1];
+        try std.testing.expect(ch.column_index_offset == null);
+        const st = ch.meta_data.?.statistics.?;
+        try std.testing.expectEqual(0, st.null_count);
+        if (in_index) {
+            try std.testing.expectEqualSlices(u8, "\x64\x00\x00\x00\x00\x00\x00\x00", st.max_value.?);
+        } else try std.testing.expect(st.min_value == null and st.max_value == null and st.min == null and st.max == null);
     }
 }

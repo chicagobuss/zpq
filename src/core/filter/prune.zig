@@ -912,6 +912,40 @@ fn le64(a: std.mem.Allocator, v: i64) ![]const u8 {
     return b;
 }
 
+test "a bound longer than the column's values rules out no row group and no page" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The first bytes of the longer ones are 1 to 2. The value 9 is there all the same.
+    const lo_32: [4]u8 = .{ 1, 0, 0, 0 };
+    const hi_32: [4]u8 = .{ 2, 0, 0, 0 };
+    const lo_64: [8]u8 = .{ 1, 0, 0, 0, 0, 0, 0, 0 };
+    const hi_64: [8]u8 = .{ 2, 0, 0, 0, 0, 0, 0, 0 };
+    const kinds = [_]struct { schema.Type, []const u8, []const u8 }{
+        .{ .INT32, &lo_32, &hi_32 },
+        .{ .INT64, &lo_64, &hi_64 },
+        .{ .FIXED_LEN_BYTE_ARRAY, "\x00\x00\x01", "\x00\x00\x02" },
+    };
+    const nine: ast.Filter = .{ .decimal = .{ .col_idx = 0, .op = .Eq, .value = 9 } };
+    for (kinds) |kind| for ([_][]const u8{ "", "\x00" }) |more| {
+        var elem = leafElem(kind[0]);
+        elem.type_length = if (kind[0] == .FIXED_LEN_BYTE_ARRAY) 3 else null;
+        elem.logical_type = .{ .DECIMAL = .{ .scale = 0, .precision = 6 } };
+        const lo = try std.mem.concat(a, u8, &.{ kind[1], more });
+        const hi = try std.mem.concat(a, u8, &.{ kind[2], more });
+        const want: Decision = if (more.len == 0) .skip else .unknown;
+        const chunk = try ProofFixture.init(a, elem, .{ .min_value = lo, .max_value = hi, .null_count = 0 });
+        try testing.expectEqual(want, chunk.decide(nine));
+        var ci: schema.ColumnIndex = .{};
+        try ci.null_pages.append(a, false);
+        try ci.min_values.append(a, lo);
+        try ci.max_values.append(a, hi);
+        const open = try ProofFixture.init(a, elem, .{});
+        for ([_]bool{ false, true }) |trusted|
+            try testing.expectEqual(want, prunePage(&open.rg, 0, nine, &.{ci}, &open.fm, trusted));
+    };
+}
+
 test "full-match proof: INT64 needs trusted min_value/max_value and zero nulls" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -998,7 +1032,9 @@ test "full-match proof: strings rely on max only when the writer marks it exact"
     dec.logical_type = .{ .DECIMAL = .{ .scale = 0, .precision = 9 } };
     const decimal = try ProofFixture.init(a, dec, .{ .min_value = "c", .max_value = "m", .null_count = 0 });
     try testing.expectEqual(Decision.keep, decimal.decide(ge));
-    const flba = try ProofFixture.init(a, leafElem(.FIXED_LEN_BYTE_ARRAY), .{
+    var one_byte = leafElem(.FIXED_LEN_BYTE_ARRAY);
+    one_byte.type_length = 1;
+    const flba = try ProofFixture.init(a, one_byte, .{
         .min_value = "c",
         .max_value = "m",
         .null_count = 0,

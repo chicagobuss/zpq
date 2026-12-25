@@ -13,7 +13,11 @@ gives `2.00` as the `min` of a column that contains `1.00`.
 
 zpq can't always notice that statistics, a page index or a Bloom filter are damaged or false. By default, and with
 `--trust-stats`, they can then leave out rows that belong in the answer, or let in rows that don't. `--scan-all` uses
-none of them: zpq reads the rows themselves and tests each one. One by one:
+none of them: zpq reads the rows themselves and tests each one.
+
+zpq does notice a bound that is longer or shorter than the column's values, such as 9 bytes for an INT64. It doesn't use
+such a chunk's statistics or such a page index, not even with `--trust-stats`, and a copy leaves them out. Only binary
+and text bounds may be cut short. One by one:
 
 - **`count(*)`** is answered from the row group's `num_rows` (structural, not a statistic).
 - **A join's row-group skips** use corroborated footer statistics, on by default, on the same trust boundary as the

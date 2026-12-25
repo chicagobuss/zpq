@@ -127,6 +127,9 @@ three Mini cases whose answers differed within floating-point tolerance.
   `UPDATE`, and a filter on such a file can then miss rows. Read them with `--scan-all`, and write them again from their
   original inputs with 0.7.0. If those are gone, `zpq query damaged.parquet --scan-all -o repaired.parquet` leaves the
   statistics out. [Which files, and more on the repair](docs/statistics-trust.md#files-written-by-060-to-064).
+- **Damaged statistics.** A bound that is longer or shorter than the column's values, such as 9 bytes for an INT64, is no
+  longer used or copied. 0.6.4 read its first bytes, so filters on DECIMAL columns could miss rows and `--trust-stats`
+  could give an incorrect `min` or `max`. No writer that we know of makes such files.
 - **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
   it leaves them out, and page indexes and copied Bloom filters too.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some

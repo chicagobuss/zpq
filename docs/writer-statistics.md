@@ -8,6 +8,13 @@ Copy and recompression paths remove affected footer, page-header and index
 statistics before an output can advertise another writer, including mixed inputs and a fully matching
 filter copied beside encoded data. Raw input metadata remains available for inspection.
 
+Whoever wrote a file, a bound has to be as long as a value of its column: 4 bytes for INT32 and FLOAT, 8 for INT64 and
+DOUBLE, and the column's length for a fixed-length DECIMAL or FLOAT16. Other fixed-length values order byte by byte,
+so their bounds may be shorter, but not longer or empty. A chunk with any other bound counts as one without
+statistics, even if that bound is one that zpq wouldn't read, and one such page drops its index as a whole. Copies
+leave both out, and with a chunk's statistics also those in its page headers. `UPDATE` does so for the chunks that it
+changes, and keeps the others as they are.
+
 The schema-less BYTE_ARRAY policy probe conservatively requests a leaf walk for old
 zpq files. That walk distinguishes DECIMAL from ordinary binary/string columns and
 sets chunk provenance before any codec worker rewrites page headers.

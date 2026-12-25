@@ -39,6 +39,7 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
+const statistics = @import("../parquet/statistics.zig");
 const writer_statistics = @import("../parquet/writer_statistics.zig");
 const thrift = @import("../thrift.zig");
 const bloom = @import("../parquet/bloom.zig");
@@ -347,10 +348,18 @@ fn offsetDelta(new_start: usize, src_start: usize) i64 {
     return @as(i64, @intCast(new_start)) - @as(i64, @intCast(src_start));
 }
 
+/// What a copy may hand on of a chunk's statistics: nothing beside a bound of a length that no value of the column has. zpq
+/// itself never reads such a one, but the next reader of the copy may take its first bytes for the bound.
 pub fn writerPolicy(src: *const schema.ColumnChunk, file_meta: ?*const schema.FileMetaData) writer_statistics.Policy {
     const cm = src.meta_data orelse return .trust;
+    const elem = storedElement(&cm, file_meta);
+    if (cm.statistics) |st| if (!statistics.chunkBoundsFit(st, cm.type, elem)) return .absent;
     const fm = file_meta orelse return cm.writer_stats;
-    return writer_statistics.policy(fm.created_by, cm.type, fm.storedSchema(cm.path_in_schema.items));
+    return writer_statistics.policy(fm.created_by, cm.type, elem);
+}
+
+fn storedElement(cm: *const schema.ColumnMetaData, file_meta: ?*const schema.FileMetaData) ?schema.StoredElement {
+    return (file_meta orelse return null).storedSchema(cm.path_in_schema.items);
 }
 
 /// Copy one chunk's payloads verbatim, removing only affected page-header statistics. Offsets and size totals
@@ -427,24 +436,25 @@ pub fn writerSafeChunk(
     const cm = chunk.meta_data orelse return chunk;
     const policy = writerPolicy(src, file_meta);
     chunk.meta_data.?.writer_stats = policy;
-    // Modern writers and signed types unaffected by any rule do no extra allocation or page-index walk.
-    if (policy == .trust) return chunk;
-    if (cm.statistics) |st| {
+    // Modern writers and signed types unaffected by any rule do no extra allocation.
+    if (policy != .trust) if (cm.statistics) |st| {
         const pair = if (st.min_value != null and st.max_value != null)
             [2]?[]const u8{ st.min_value, st.max_value }
         else
             [2]?[]const u8{ st.min, st.max };
         if (!policy.accepts(pair[0], pair[1]))
             chunk.meta_data.?.statistics = null;
-    }
+    };
     const usable_index = keep: {
         // Binary corruption rejects every possible extrema pair, without reading the index at all.
         if (policy == .absent) break :keep false;
         const bytes = if (src.column_index_out.len > 0) src.column_index_out else from_input: {
             const co = src.column_index_offset orelse return chunk;
             const cl = src.column_index_length orelse return chunk;
-            break :from_input sliceInBounds(input, co, cl) orelse break :keep false;
+            break :from_input sliceInBounds(input, co, cl) orelse break :keep policy == .trust;
         };
+        if (!statistics.indexBoundsFit(bytes, cm.type, storedElement(&cm, file_meta))) break :keep false;
+        if (policy == .trust) break :keep true;
         var r = thrift.Reader.init(bytes);
         var ci = schema.ColumnIndex.read(a, &r) catch break :keep false;
         defer ci.null_pages.deinit(a);
@@ -1252,6 +1262,35 @@ test "writer statistics: copied chunks cannot regain suppressed statistics under
         const safe = writerSafeChunk(fail.allocator(), bytes, src, &meta);
         try std.testing.expect(safe.meta_data.?.statistics != null);
         try std.testing.expect(safe.column_index_offset == null or safe.column_index_offset == src.column_index_offset);
+    }
+}
+
+test "writer statistics: a copy hands on no bound longer than the column's values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixtures = @import("../parquet/test_fixtures.zig");
+    const nine = "\x09\x00\x00\x00\x00\x00\x00\x00";
+    const long = nine ++ "\x00";
+    for ([_][2][]const u8{ .{ nine, nine }, .{ long, nine }, .{ nine, long }, .{ long, long } }) |said| {
+        var ci: schema.ColumnIndex = .{};
+        try ci.null_pages.append(a, false);
+        try ci.min_values.append(a, nine);
+        try ci.max_values.append(a, said[1]);
+        var index = thrift.Writer.init(a);
+        try ci.write(&index);
+        var file = try fixtures.StatsColumn.init(a, fixtures.statsLeaf(.INT64), .{ .min_value = nine, .max_value = said[0], .null_count = 0 });
+        const chunk = &file.rg.columns.items[0];
+        chunk.column_index_offset = 0;
+        chunk.column_index_length = @intCast(index.bytes().len);
+        const safe = writerSafeChunk(a, index.bytes(), chunk, &file.fm);
+        const kept = said[0].len == 8;
+        try std.testing.expectEqual(kept, safe.meta_data.?.statistics != null);
+        // An index may be damaged by itself. Beside damaged statistics none is kept.
+        try std.testing.expectEqual(kept and said[1].len == 8, safe.column_index_offset != null);
+        try std.testing.expectEqual(kept, writerPolicy(chunk, &file.fm) == .trust);
+        // The source keeps what it says.
+        try std.testing.expect(chunk.meta_data.?.statistics != null and chunk.column_index_offset != null);
     }
 }
 

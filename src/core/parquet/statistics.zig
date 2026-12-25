@@ -15,10 +15,11 @@ const writer_statistics = @import("writer_statistics.zig");
 pub const Bounds = struct { min: []const u8, max: []const u8 };
 
 /// How far statistics, which are untrusted input, are taken at their word. Claims no conforming writer can make (min
-/// above max in the column's order, a null count below zero or above the chunk's values, a flat chunk whose value
-/// count is not its row count) make them unusable whatever is asked. Claims that only contradict each other or go
-/// uncorroborated (an all-null count beside bounds, a zero count without the bounds a writer would have written) are
-/// used only when the user vouches for the file: `--trust-stats` trusts plausible statistics, never impossible ones.
+/// above max in the column's order, a bound longer or shorter than the column's values, a null count below zero or above
+/// the chunk's values, a flat chunk whose value count is not its row count) make them unusable whatever is asked. Claims
+/// that only contradict each other or go uncorroborated (an all-null count beside bounds, a zero count without the
+/// bounds a writer would have written) are used only when the user vouches for the file: `--trust-stats` trusts
+/// plausible statistics, never impossible ones.
 pub const Trust = enum { corroborated, plausible };
 
 /// What a chunk's statistics can be used for; a null field is unknown and its question is answered by decoding.
@@ -54,6 +55,7 @@ pub fn chunkStats(
         if (raw) |b| b.min else null,
         if (raw) |b| b.max else null,
     )) return .{};
+    if (!chunkBoundsFit(stats, cm.type, elem)) return .{};
     if (!valuesAddUp(rg, cm, file_meta)) return .{};
     const bounds = writtenBounds(rg, col_idx, file_meta);
     if (bounds) |b| if (boundsInverted(cm.type, elem, b.min, b.max)) return .{};
@@ -88,7 +90,66 @@ fn rawBounds(stats: schema.Statistics) ?Bounds {
     return null;
 }
 
-/// Writer policy for one page's complete statistics, including null/NaN counts. No bounds on an all-null page.
+/// Whether `bound` is as long as a value of the column. Every writer's is: a bound is the plain bytes of a value, and
+/// only bytes that order bytewise may be cut. The first bytes of a longer one are no bound at all.
+pub fn boundFits(physical: schema.Type, elem: ?schema.StoredElement, bound: []const u8) bool {
+    return switch (physical) {
+        .BOOLEAN => bound.len == 1,
+        .INT32, .FLOAT => bound.len == 4,
+        .INT64, .DOUBLE => bound.len == 8,
+        .INT96 => bound.len == 12,
+        .BYTE_ARRAY => true,
+        .FIXED_LEN_BYTE_ARRAY => {
+            // Without a schema nothing says how long they are.
+            const e = (elem orelse return true).element;
+            const width = e.type_length orelse return false;
+            return switch (e.boundOrder()) {
+                .decimal_bytes, .f16 => bound.len == width,
+                else => bound.len > 0 and bound.len <= width,
+            };
+        },
+    };
+}
+
+/// `boundFits` for each bound of a chunk, also for one that no reader would choose: a writer that got one of them wrong
+/// isn't believed about the others. Readers and copies both ask this.
+pub fn chunkBoundsFit(stats: schema.Statistics, physical: schema.Type, elem: ?schema.StoredElement) bool {
+    for ([_]?[]const u8{ stats.min_value, stats.max_value, stats.min, stats.max }) |bound|
+        if (bound) |bytes| if (!boundFits(physical, elem, bytes)) return false;
+    return true;
+}
+
+/// `boundFits` for every bound of a ColumnIndex that is still in its bytes: what a copy may hand on. Pages of nothing but
+/// NULLs have empty ones. Bytes that aren't a ColumnIndex have no bounds.
+pub fn indexBoundsFit(bytes: []const u8, physical: schema.Type, elem: ?schema.StoredElement) bool {
+    var r = thrift.Reader.init(bytes);
+    r.readStructBegin();
+    // A byte for each page, 1 if it has nothing but NULLs.
+    var nulls: []const u8 = "";
+    while (true) {
+        const field = r.readFieldBegin() catch return true;
+        if (field.type == .Stop) return true;
+        // Which pages have only NULLs, and each page's least and greatest value.
+        if (field.id < 1 or field.id > 3) {
+            r.skip(field.type) catch return true;
+            continue;
+        }
+        const header = r.readByte() catch return true;
+        const size = if (header >> 4 == 0xF) r.readVarInt(usize) catch return true else header >> 4;
+        if (field.id == 1) {
+            const from = r.pos;
+            for (0..size) |_| _ = r.readByte() catch return true;
+            nulls = bytes[from..][0..size];
+        } else for (0..size) |page| {
+            const bound = r.readString() catch return true;
+            if (bound.len == 0 and page < nulls.len and nulls[page] == 1) continue;
+            if (!boundFits(physical, elem, bound)) return false;
+        }
+    }
+}
+
+/// Writer policy for one page's complete statistics, including null/NaN counts, and whether its bounds are as long as
+/// they have to be. No bounds on an all-null page.
 pub fn pageWriterUsable(
     ci: *const schema.ColumnIndex,
     page: usize,
@@ -99,6 +160,8 @@ pub fn pageWriterUsable(
     if (page >= ci.null_pages.items.len or page >= ci.min_values.items.len or page >= ci.max_values.items.len)
         return false;
     const is_null = ci.null_pages.items[page];
+    if (!is_null) for ([_][]const u8{ ci.min_values.items[page], ci.max_values.items[page] }) |bound|
+        if (!boundFits(cm.type, elem, bound)) return false;
     return writer_statistics.usable(
         created_by,
         cm.type,
@@ -108,7 +171,8 @@ pub fn pageWriterUsable(
     );
 }
 
-/// Drop the entire index if a known writer defect affects any page, before a consumer can act on its flags/counts.
+/// Drop the entire index if a known writer defect or a bound of another length affects any page, before a consumer can act
+/// on its flags/counts.
 pub fn pageIndexWriterUsable(
     ci: *const schema.ColumnIndex,
     cm: schema.ColumnMetaData,
@@ -146,7 +210,8 @@ fn boundsExpected(
 }
 
 /// Whether `min` sorts above `max` in the column's type-defined order, which no writer's bounds can. Bounds this
-/// cannot read (a width the type does not have, a DECIMAL too wide, NaN) are not judged; every reader declines them.
+/// cannot read (a DECIMAL too wide, NaN) are not judged; every reader declines them. Nor are those of a length the type
+/// does not have, which `boundFits` refuses before.
 /// Without a schema element INT32/INT64 are taken as signed, so an unsigned chunk spanning 2^31 loses its bounds
 /// rather than being misread.
 pub fn boundsInverted(physical: schema.Type, elem: ?schema.StoredElement, min: []const u8, max: []const u8) bool {
@@ -557,6 +622,121 @@ fn le(comptime T: type, v: T) [@sizeOf(T)]u8 {
     var b: [@sizeOf(T)]u8 = undefined;
     std.mem.writeInt(@Int(.unsigned, @bitSizeOf(T)), &b, @bitCast(v), .little);
     return b;
+}
+
+/// One leaf of each kind of value, and how long its bounds may be.
+const Widths = struct {
+    leaf: schema.SchemaElement,
+    least: usize,
+    most: usize,
+
+    const longest = 40;
+    /// Every bound of these bytes is a value of any of them, and the least of them equals the greatest.
+    const bytes: [longest]u8 = @splat(1);
+
+    fn all(a: std.mem.Allocator) ![]const Widths {
+        var out: std.ArrayList(Widths) = .empty;
+        const fixed = [_]struct { schema.Type, usize }{ .{ .BOOLEAN, 1 }, .{ .INT32, 4 }, .{ .INT64, 8 }, .{ .FLOAT, 4 }, .{ .DOUBLE, 8 } };
+        for (fixed) |one| try out.append(a, .{ .leaf = leafForTest(one[0]), .least = one[1], .most = one[1] });
+        for ([_]schema.Type{ .INT32, .INT64, .FIXED_LEN_BYTE_ARRAY }) |physical| {
+            var decimal = leafForTest(physical);
+            decimal.logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } };
+            const width: usize = switch (physical) {
+                .INT32 => 4,
+                .INT64 => 8,
+                else => 5,
+            };
+            if (physical == .FIXED_LEN_BYTE_ARRAY) decimal.type_length = 5;
+            try out.append(a, .{ .leaf = decimal, .least = width, .most = width });
+        }
+        var half = leafForTest(.FIXED_LEN_BYTE_ARRAY);
+        half.type_length = 2;
+        half.logical_type = .{ .FLOAT16 = .{} };
+        try out.append(a, .{ .leaf = half, .least = 2, .most = 2 });
+        for ([_]schema.ConvertedType{ .UINT_32, .UINT_64, .DATE, .TIMESTAMP_MICROS }) |meaning| {
+            const wide = meaning == .UINT_64 or meaning == .TIMESTAMP_MICROS;
+            var number = leafForTest(if (wide) .INT64 else .INT32);
+            number.converted_type = meaning;
+            try out.append(a, .{ .leaf = number, .least = if (wide) 8 else 4, .most = if (wide) 8 else 4 });
+        }
+        // In bytewise order the first ones of a value are a bound, and a writer may stop there.
+        var raw = leafForTest(.FIXED_LEN_BYTE_ARRAY);
+        raw.type_length = 16;
+        try out.append(a, .{ .leaf = raw, .least = 1, .most = 16 });
+        var text = leafForTest(.BYTE_ARRAY);
+        text.logical_type = .{ .STRING = .{} };
+        try out.append(a, .{ .leaf = text, .least = 0, .most = longest });
+        return out.items;
+    }
+};
+
+test "chunkStats: a bound longer or shorter than the column's values makes them unusable, and every other stays" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (try Widths.all(a)) |c| for (0..Widths.longest + 1) |len| for ([_]Trust{ .corroborated, .plausible }) |trust| {
+        errdefer std.debug.print("{t}: {d} bytes, {t}\n", .{ c.leaf.type.?, len, trust });
+        const right = Widths.bytes[0..c.most];
+        const other = Widths.bytes[0..len];
+        const fits = len >= c.least and len <= c.most;
+        for ([_]schema.Statistics{
+            .{ .min_value = other, .max_value = right, .null_count = 0 },
+            .{ .min_value = right, .max_value = other, .null_count = 0 },
+            .{ .min_value = other, .max_value = other, .null_count = 0 },
+            .{ .min = other, .max = other, .null_count = 0 },
+        }) |said| {
+            const fx = try ColumnForTest.init(a, c.leaf, said);
+            const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
+            // The prefix of a value is no greatest one, whatever its length.
+            if (boundsInverted(c.leaf.type.?, .{ .element = c.leaf }, said.min_value orelse said.min.?, said.max_value orelse said.max.?)) continue;
+            try testing.expectEqual(fits, got.null_count != null);
+            if (said.min == null) try testing.expectEqual(fits, got.bounds != null);
+        }
+        // One alone, or one beside a pair that is read instead of it, says as much about its writer.
+        for ([_]schema.Statistics{
+            .{ .min_value = other, .min = right, .max = right, .null_count = 0 },
+            .{ .min_value = right, .max_value = right, .max = other, .null_count = 0 },
+            .{ .max_value = other, .null_count = 0 },
+        }, 0..) |said, i| {
+            const fx = try ColumnForTest.init(a, c.leaf, said);
+            const got = chunkStats(&fx.rg, 0, &fx.fm, trust);
+            // Without a pair a count of no NULLs is believed only if the user vouches for the file.
+            const believed = fits and (i < 2 or trust == .plausible);
+            try testing.expectEqual(believed, got.null_count != null);
+            if (!fits) try testing.expect(got.bounds == null);
+        }
+    };
+}
+
+test "page index: one bound longer or shorter than the column's values drops it whole, and no copy hands it on" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (try Widths.all(a)) |c| for (0..Widths.longest + 1) |len| for ([_]bool{ false, true }) |in_max| {
+        errdefer std.debug.print("{t}: {d} bytes\n", .{ c.leaf.type.?, len });
+        const right = Widths.bytes[0..c.most];
+        const other = Widths.bytes[0..len];
+        // A page of nothing but NULLs has empty ones, and says nothing against the others.
+        var ci: schema.ColumnIndex = .{};
+        try ci.null_pages.appendSlice(a, &.{ false, true, false });
+        try ci.min_values.appendSlice(a, &.{ right, "", if (in_max) right else other });
+        try ci.max_values.appendSlice(a, &.{ right, "", if (in_max) other else right });
+        const elem: schema.StoredElement = .{ .element = c.leaf };
+        const fx = try ColumnForTest.init(a, c.leaf, .{});
+        const cm = fx.rg.columns.items[0].meta_data.?;
+        const fits = len >= c.least and len <= c.most;
+        try testing.expectEqual(fits, pageIndexWriterUsable(&ci, cm, elem, null));
+        try testing.expect(pageWriterUsable(&ci, 0, cm, elem, null));
+        var out = thrift.Writer.init(a);
+        try ci.write(&out);
+        try testing.expectEqual(fits, indexBoundsFit(out.bytes(), c.leaf.type.?, elem));
+    };
+    // What can't be read has none.
+    try testing.expect(indexBoundsFit("", .INT32, null));
+    try testing.expect(indexBoundsFit(&.{ 0x29, 0xff, 0xff }, .INT32, null));
+    // Without a schema nothing says how long the values are. An INT32 needs none for that.
+    try testing.expect(boundFits(.FIXED_LEN_BYTE_ARRAY, null, "12345"));
+    try testing.expect(!boundFits(.INT32, null, "12345"));
 }
 
 test "chunkStats: impossible statistics are refused under any trust" {

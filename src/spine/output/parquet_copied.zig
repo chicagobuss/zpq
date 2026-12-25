@@ -25,6 +25,7 @@ const recompress = @import("../../core/writer/recompress.zig");
 const compression = @import("../../core/parquet/compression.zig");
 const column_mod = @import("../../core/parquet/column.zig");
 const bloom_mod = @import("../../core/parquet/bloom.zig");
+const statistics = @import("../../core/parquet/statistics.zig");
 const writer_statistics = @import("../../core/parquet/writer_statistics.zig");
 const Allocator = std.mem.Allocator;
 const clock = @import("../../clock.zig");
@@ -297,7 +298,8 @@ pub const Chunk = struct {
         // Pre-validate column_index against writer policy (propagating OutOfMemory!).
         if (!c.strip_carried_claims) {
             if (src.column_index) |ci_bytes| {
-                if (try columnIndexUsable(kept, ci_bytes, c.policy)) {
+                const stored = meta.storedSchema(sm.path_in_schema.items);
+                if (try columnIndexUsable(kept, ci_bytes, c.policy, sm.type, stored)) {
                     dst.column_index_out = (try fastpath.reserializeColumnIndex(kept, ci_bytes)) orelse &.{};
                 } else {
                     dst.column_index_out = &.{};
@@ -514,12 +516,15 @@ fn shiftPrepared(
     return dst;
 }
 
-fn columnIndexUsable(a: Allocator, bytes: []const u8, policy: writer_statistics.Policy) Allocator.Error!bool {
-    switch (policy) {
-        .trust => return true,
-        .absent => return false,
-        .equal_only => {},
-    }
+fn columnIndexUsable(
+    a: Allocator,
+    bytes: []const u8,
+    policy: writer_statistics.Policy,
+    physical: schema.Type,
+    elem: ?schema.StoredElement,
+) Allocator.Error!bool {
+    if (policy == .absent or !statistics.indexBoundsFit(bytes, physical, elem)) return false;
+    if (policy == .trust) return true;
     var r = thrift.Reader.init(bytes);
     var ci = schema.ColumnIndex.read(a, &r) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1861,6 +1866,67 @@ fn buildChunksFrame(
             .retain = retainWithSpan,
         },
     };
+}
+
+test "copied: bounds longer than the column's values aren't handed on, in the footer or in the page index" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file_bytes = metadata_mod.readFileSlice("ci/fixtures/parquet/writer_stats.parquet", a) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    // The INT64 column twice: once as each case has it, and once as it was.
+    const leaf = 3;
+    const long = "\x1e\x00\x00\x00\x00\x00\x00\x00\x00";
+    for ([_]struct { bool, bool }{ .{ false, false }, .{ true, false }, .{ false, true } }) |said| {
+        var meta = try metadata_mod.open(a, file_bytes);
+        meta.created_by = "another writer";
+        const source = meta.schema.items[1 + leaf];
+        const names = [_][]const u8{ "changed", "same" };
+        var out_schema: [2]C.Field = undefined;
+        var elements: [3]schema.SchemaElement = undefined;
+        elements[0] = .{ .name = "schema", .type = null, .type_length = null, .repetition_type = null, .num_children = 2, .scale = null, .precision = null, .field_id = null };
+        var leaves: [2]typed.Leaf = undefined;
+        for (&out_schema, elements[1..], &leaves, names, 0..) |*field, *element, *one, name, i| {
+            field.* = .{ .name = name, .meaning = C.Meaning.int64, .nullable = true };
+            element.* = source;
+            element.name = name;
+            one.* = .{ .slot = i, .element = i + 1, .path = names[i..][0..1], .nullable = true };
+        }
+        const built = try buildChunksFrame(a, file_bytes, &meta, 0, &.{ leaf, leaf }, null, 0, 0, null);
+        const chunks = try a.dupe(frame.RawRowGroup.Chunk, built.desc.chunks);
+        const columns = meta.row_groups.items[0].columns.items;
+        // The two have a chunk of the source each, so that one of them can say something else.
+        columns[0] = columns[leaf];
+        meta.schema.items[1] = source;
+        chunks[0].leaf = 0;
+        if (said[0]) columns[0].meta_data.?.statistics.?.max_value = long;
+        if (said[1]) {
+            var reader = thrift.Reader.init(chunks[0].column_index.?);
+            var index = try schema.ColumnIndex.read(a, &reader);
+            index.max_values.items[index.max_values.items.len - 1] = long;
+            var changed = thrift.Writer.init(a);
+            try index.write(&changed);
+            chunks[0].column_index = changed.bytes();
+        }
+        var desc = built.desc;
+        desc.chunks = chunks;
+        var offer = built.frame;
+        offer.metadata = &desc;
+        const ps = try parquet_sink.ParquetSink.init(t.allocator, &out_schema, .{ .elements = &elements, .leaves = &leaves });
+        defer ps.deinit();
+        ps.options.cuts.rows = 1;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = offer });
+        try s.commit(s.ctx);
+        const written = (try metadata_mod.open(a, ps.committed)).row_groups.items[0].columns.items;
+        try t.expectEqual(!said[0], written[0].meta_data.?.statistics != null);
+        try t.expectEqual(!said[0] and !said[1], written[0].column_index_offset != null);
+        try t.expect(written[1].meta_data.?.statistics != null and written[1].column_index_offset != null);
+    }
 }
 
 test "copied: old writer (parquet-cpp 1.2.9) OOM propagates instead of dropping page index" {

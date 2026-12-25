@@ -406,8 +406,8 @@ fn planStatFold(
     if (lane == .float) {
         const b = if (call.func == .max) bounds.max else bounds.min;
         const v: ?f64 = switch (cm.type) {
-            .FLOAT => if (b.len >= 4) @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, b[0..4], .little)))) else null,
-            .DOUBLE => if (b.len >= 8) @as(f64, @bitCast(std.mem.readInt(u64, b[0..8], .little))) else null,
+            .FLOAT => if (b.len == 4) @as(f64, @as(f32, @bitCast(std.mem.readInt(u32, b[0..4], .little)))) else null,
+            .DOUBLE => if (b.len == 8) @as(f64, @bitCast(std.mem.readInt(u64, b[0..8], .little))) else null,
             else => null,
         };
         if (v == null or v.? == 0) return null;
@@ -484,11 +484,11 @@ fn foldConstantSumStatBytes(
         .sum_i => |*s| {
             const v: i64 = switch (parquet_type) {
                 .INT32 => blk: {
-                    if (bytes.len < 4) return error.BadAggArg;
+                    if (bytes.len != 4) return error.BadAggArg;
                     break :blk @as(i64, std.mem.readInt(i32, bytes[0..4], .little));
                 },
                 .INT64 => blk: {
-                    if (bytes.len < 8) return error.BadAggArg;
+                    if (bytes.len != 8) return error.BadAggArg;
                     break :blk std.mem.readInt(i64, bytes[0..8], .little);
                 },
                 else => return error.UnsupportedAggType,
@@ -498,12 +498,12 @@ fn foldConstantSumStatBytes(
         .sum_f => |*s| {
             const v: f64 = switch (parquet_type) {
                 .FLOAT => blk: {
-                    if (bytes.len < 4) return error.BadAggArg;
+                    if (bytes.len != 4) return error.BadAggArg;
                     const u = std.mem.readInt(u32, bytes[0..4], .little);
                     break :blk @as(f64, @as(f32, @bitCast(u)));
                 },
                 .DOUBLE => blk: {
-                    if (bytes.len < 8) return error.BadAggArg;
+                    if (bytes.len != 8) return error.BadAggArg;
                     const u = std.mem.readInt(u64, bytes[0..8], .little);
                     break :blk @as(f64, @bitCast(u));
                 },
@@ -546,11 +546,11 @@ fn foldStatBytes(
         .min_i, .max_i => |*slot| {
             const v: i64 = switch (parquet_type) {
                 .INT32 => blk: {
-                    if (bytes.len < 4) return error.BadAggArg;
+                    if (bytes.len != 4) return error.BadAggArg;
                     break :blk @as(i64, std.mem.readInt(i32, bytes[0..4], .little));
                 },
                 .INT64 => blk: {
-                    if (bytes.len < 8) return error.BadAggArg;
+                    if (bytes.len != 8) return error.BadAggArg;
                     break :blk std.mem.readInt(i64, bytes[0..8], .little);
                 },
                 else => return error.UnsupportedAggType,
@@ -560,13 +560,13 @@ fn foldStatBytes(
         .min_f, .max_f => |*slot| {
             const v: f64 = switch (parquet_type) {
                 .FLOAT => blk: {
-                    if (bytes.len < 4) return error.BadAggArg;
+                    if (bytes.len != 4) return error.BadAggArg;
                     const u = std.mem.readInt(u32, bytes[0..4], .little);
                     const f: f32 = @bitCast(u);
                     break :blk @as(f64, f);
                 },
                 .DOUBLE => blk: {
-                    if (bytes.len < 8) return error.BadAggArg;
+                    if (bytes.len != 8) return error.BadAggArg;
                     const u = std.mem.readInt(u64, bytes[0..8], .little);
                     break :blk @as(f64, @bitCast(u));
                 },

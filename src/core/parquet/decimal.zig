@@ -186,42 +186,18 @@ pub const pow10_i128: [39]i128 = blk: {
     break :blk t;
 };
 
-/// A DECIMAL min/max statistic's exact unscaled value; the same bytes and the same refusals as `statToF64`.
+/// A DECIMAL min/max statistic's exact unscaled value, or null when the bytes cannot be one of `kind`'s values.
+/// Statistics hold a bare value in the physical representation: INT32/INT64 little-endian, FLBA and BYTE_ARRAY big-endian
+/// two's complement (a BYTE_ARRAY bound has no length prefix, unlike a data-page value). Whether the bounds may be read
+/// at all is the caller's decision.
 pub fn statToI128(bytes: []const u8, kind: Kind) ?i128 {
     if (kind.precision > 38) return null;
     return switch (kind.physical) {
-        .INT32 => if (bytes.len < 4) null else std.mem.readInt(i32, bytes[0..4], .little),
-        .INT64 => if (bytes.len < 8) null else std.mem.readInt(i64, bytes[0..8], .little),
+        .INT32 => if (bytes.len != 4) null else std.mem.readInt(i32, bytes[0..4], .little),
+        .INT64 => if (bytes.len != 8) null else std.mem.readInt(i64, bytes[0..8], .little),
         .FIXED_LEN_BYTE_ARRAY => if (kind.byte_width == 0 or kind.byte_width > MAX_FLBA_BYTE_WIDTH or
-            bytes.len < kind.byte_width) null else flbaToI128(bytes[0..kind.byte_width]),
+            bytes.len != kind.byte_width) null else flbaToI128(bytes),
         .BYTE_ARRAY => if (bytes.len == 0 or bytes.len > MAX_FLBA_BYTE_WIDTH) null else flbaToI128(bytes),
-        else => null,
-    };
-}
-
-/// A DECIMAL min/max statistic as f64, or null when the bytes cannot be one of `kind`'s values. Statistics hold a
-/// bare value in the physical representation: INT32/INT64 little-endian, FLBA and BYTE_ARRAY big-endian two's
-/// complement (a BYTE_ARRAY bound has no length prefix, unlike a data-page value). Whether the bounds may be read at
-/// all is the caller's decision.
-pub fn statToF64(bytes: []const u8, kind: Kind) ?f64 {
-    return switch (kind.physical) {
-        .INT32 => {
-            if (bytes.len < 4) return null;
-            return applyScaleInt(i32, std.mem.readInt(i32, bytes[0..4], .little), kind.scale);
-        },
-        .INT64 => {
-            if (bytes.len < 8) return null;
-            return applyScaleInt(i64, std.mem.readInt(i64, bytes[0..8], .little), kind.scale);
-        },
-        .FIXED_LEN_BYTE_ARRAY => {
-            if (kind.byte_width == 0 or kind.byte_width > MAX_FLBA_BYTE_WIDTH) return null;
-            if (bytes.len < kind.byte_width) return null;
-            return applyScaleI128(flbaToI128(bytes[0..kind.byte_width]), kind.scale);
-        },
-        .BYTE_ARRAY => {
-            if (bytes.len == 0 or bytes.len > MAX_FLBA_BYTE_WIDTH) return null;
-            return applyScaleI128(flbaToI128(bytes), kind.scale);
-        },
         else => null,
     };
 }
@@ -1061,56 +1037,49 @@ test "applyScaleInt converts known values" {
     try testing.expectEqual(@as(f64, 0.0), applyScaleInt(i64, 0, 18));
 }
 
-test "statToF64: INT32/INT64 backings apply scale (signed)" {
+test "statToI128: each physical type's own bytes, signed" {
     var b32: [4]u8 = undefined;
-    std.mem.writeInt(i32, &b32, 12345, .little);
     const k32 = Kind{ .scale = 2, .precision = 9, .physical = .INT32, .byte_width = 0 };
-    try testing.expectApproxEqAbs(@as(f64, 123.45), statToF64(&b32, k32).?, 1e-9);
-
-    std.mem.writeInt(i32, &b32, -6789, .little); // negative
-    try testing.expectApproxEqAbs(@as(f64, -67.89), statToF64(&b32, k32).?, 1e-9);
-
+    for ([_]i32{ 12345, -6789 }) |v| {
+        std.mem.writeInt(i32, &b32, v, .little);
+        try testing.expectEqual(v, statToI128(&b32, k32).?);
+    }
     var b64: [8]u8 = undefined;
-    std.mem.writeInt(i64, &b64, 100000, .little);
     const k64 = Kind{ .scale = 3, .precision = 18, .physical = .INT64, .byte_width = 0 };
-    try testing.expectApproxEqAbs(@as(f64, 100.0), statToF64(&b64, k64).?, 1e-9);
-}
+    std.mem.writeInt(i64, &b64, -100000, .little);
+    try testing.expectEqual(-100000, statToI128(&b64, k64).?);
 
-test "statToF64: FLBA backing sign-extends + scales" {
-    var be: [8]u8 = undefined;
-    const kpos = Kind{ .scale = 2, .precision = 20, .physical = .FIXED_LEN_BYTE_ARRAY, .byte_width = 8 };
-    std.mem.writeInt(i64, &be, 12345, .big);
-    try testing.expectApproxEqAbs(@as(f64, 123.45), statToF64(&be, kpos).?, 1e-9);
-    std.mem.writeInt(i64, &be, -12345, .big); // high byte 0xFF must sign-extend
-    try testing.expectApproxEqAbs(@as(f64, -123.45), statToF64(&be, kpos).?, 1e-9);
-
-    // narrow 2-byte FLBA, scale 0: -100 = 0xFF9C big-endian
-    var be2: [2]u8 = undefined;
-    std.mem.writeInt(i16, &be2, -100, .big);
+    const k8 = Kind{ .scale = 2, .precision = 18, .physical = .FIXED_LEN_BYTE_ARRAY, .byte_width = 8 };
+    for ([_]i64{ 12345, -12345 }) |v| {
+        std.mem.writeInt(i64, &b64, v, .big); // a high byte of 0xFF must sign-extend
+        try testing.expectEqual(v, statToI128(&b64, k8).?);
+    }
     const k2 = Kind{ .scale = 0, .precision = 4, .physical = .FIXED_LEN_BYTE_ARRAY, .byte_width = 2 };
-    try testing.expectApproxEqAbs(@as(f64, -100.0), statToF64(&be2, k2).?, 1e-9);
+    try testing.expectEqual(-100, statToI128(&.{ 0xff, 0x9c }, k2).?);
 
-    // BYTE_ARRAY: the bound is as wide as its value needs, with no length prefix.
+    // BYTE_ARRAY has the fewest bytes that hold each value.
     const kba = Kind{ .scale = 2, .precision = 9, .physical = .BYTE_ARRAY, .byte_width = 0 };
-    try testing.expectApproxEqAbs(@as(f64, -1.28), statToF64(&.{0x80}, kba).?, 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 123.45), statToF64(&.{ 0x30, 0x39 }, kba).?, 1e-9);
+    try testing.expectEqual(-128, statToI128(&.{0x80}, kba).?);
+    try testing.expectEqual(12345, statToI128(&.{ 0x30, 0x39 }, kba).?);
 }
 
-test "statToF64: malformed inputs return null (no UB)" {
-    const short = [_]u8{ 0x01, 0x02 }; // < 4 bytes for INT32
-    try testing.expect(statToF64(&short, .{ .scale = 0, .precision = 9, .physical = .INT32, .byte_width = 0 }) == null);
-
-    const some: [8]u8 = @splat(0);
-    // FLBA byte_width 0 → reject; byte_width 17 (> MAX_FLBA_BYTE_WIDTH) → reject
-    try testing.expect(statToF64(&some, .{ .scale = 0, .precision = 9, .physical = .FIXED_LEN_BYTE_ARRAY, .byte_width = 0 }) == null);
-    try testing.expect(statToF64(&some, .{ .scale = 0, .precision = 40, .physical = .FIXED_LEN_BYTE_ARRAY, .byte_width = 17 }) == null);
-    // BYTE_ARRAY: empty, or wider than i128.
-    const ba: Kind = .{ .scale = 0, .precision = 9, .physical = .BYTE_ARRAY, .byte_width = 0 };
-    try testing.expect(statToF64(&.{}, ba) == null);
-    const wide: [17]u8 = @splat(0);
-    try testing.expect(statToF64(&wide, ba) == null);
-    // A physical type no DECIMAL has.
-    try testing.expect(statToF64(&some, .{ .scale = 0, .precision = 9, .physical = .DOUBLE, .byte_width = 0 }) == null);
+test "statToI128: bytes of any other length are no value" {
+    const bytes: [40]u8 = @splat(1);
+    const cases = [_]struct { physical: schema.Type, width: usize = 0, precision: i32 = 9, lens: []const usize }{
+        .{ .physical = .INT32, .lens = &.{4} },
+        .{ .physical = .INT64, .lens = &.{8} },
+        .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 5, .lens = &.{5} },
+        .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 16, .precision = 38, .lens = &.{16} },
+        .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 0, .lens = &.{} },
+        .{ .physical = .FIXED_LEN_BYTE_ARRAY, .width = 17, .precision = 40, .lens = &.{} },
+        .{ .physical = .BYTE_ARRAY, .lens = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 } },
+        .{ .physical = .DOUBLE, .lens = &.{} },
+    };
+    for (cases) |c| for (0..bytes.len + 1) |len| {
+        const kind: Kind = .{ .scale = 0, .precision = @intCast(c.precision), .physical = c.physical, .byte_width = @intCast(c.width) };
+        const right = std.mem.indexOfScalar(usize, c.lens, len) != null;
+        try testing.expectEqual(right, statToI128(bytes[0..len], kind) != null);
+    };
 }
 
 test "kindFromSchema recognises Decimal columns" {

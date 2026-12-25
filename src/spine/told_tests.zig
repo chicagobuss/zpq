@@ -5,6 +5,7 @@ const c = @import("contract.zig");
 const query = @import("query.zig");
 const parquet = @import("output/parquet.zig");
 const schema = @import("../core/schema.zig");
+const thrift = @import("../core/thrift.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const tools = @import("read/footer_tools.zig");
 const t = std.testing;
@@ -326,7 +327,7 @@ fn longWide(st: *schema.Statistics) void {
     st.min_value = &(@as([16]u8, @splat(0)) ++ "\x01".*);
 }
 
-test "trusted footers: a bound of another size than a value isn't one" {
+test "trusted footers: a bound of another size than a value isn't one, and nothing beside it is believed" {
     var f: File = undefined;
     try f.init();
     defer f.deinit();
@@ -336,14 +337,117 @@ test "trusted footers: a bound of another size than a value isn't one" {
     try t.expectEqual(.INT32, schemas[1 + id("money")].type.?);
     for ([_]*const fn (*schema.Statistics) void{ longLeast, longGreatest }) |change| {
         try f.say(id("n"), 0, change);
-        try f.expect("SELECT min(n), max(n), count(n) FROM {f}", 2, 1);
+        try f.expect("SELECT min(n), max(n), count(n) FROM {f}", 3, 1);
         try f.say(id("money"), 0, change);
-        try f.expect("SELECT min(money), max(money), sum(money), count(money) FROM {f}", 3, 1);
+        try f.expect("SELECT min(money), max(money), sum(money), count(money) FROM {f}", 4, 1);
         try f.say(id("day"), 0, change);
         try f.expect("SELECT min(day), max(day) FROM {f}", 2, 1);
     }
     try f.say(id("much"), 0, longWide);
-    try f.expect("SELECT min(much), max(much), count(much) FROM {f}", 2, 1);
+    try f.expect("SELECT min(much), max(much), count(much) FROM {f}", 3, 1);
+}
+
+/// Bounds with one byte more than a value has, whose first bytes say 1.
+fn longOnes(st: *schema.Statistics) void {
+    st.min_value = "\x01\x00\x00\x00\x00\x00\x00\x00\x00";
+    st.max_value = st.min_value;
+}
+/// The same highest first.
+fn longWideOnes(st: *schema.Statistics) void {
+    st.min_value = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00";
+    st.max_value = st.min_value;
+}
+
+test "footers: a bound longer than a value rules nothing out, in filters, joins and orders" {
+    var f: File = undefined;
+    try f.init();
+    defer f.deinit();
+    const Case = struct { []const u8, []const u8 };
+    for ([_]Case{
+        .{ "n", "SELECT count(*), sum(n) FROM {f} WHERE n = 50" },
+        .{ "n", "SELECT count(*), sum(n) FROM {f} WHERE n > 900 AND n <= 1003" },
+        .{ "n", "SELECT count(*), sum(n) FROM {f} WHERE n IN (7, 70, 700, 2700)" },
+        .{ "n", "SELECT count(*) FROM {f} a JOIN {f} b ON a.n = b.n" },
+        .{ "n", "SELECT count(*) FROM {f} WHERE n IN (SELECT n FROM {f} WHERE n < 400)" },
+        .{ "n", "SELECT n FROM {f} ORDER BY n DESC LIMIT 3" },
+        .{ "n", "SELECT n FROM {f} WHERE n > 20 ORDER BY n LIMIT 3" },
+        .{ "n", "SELECT count(DISTINCT n), min(n), max(n) FROM {f}" },
+        .{ "by_group", "SELECT by_group, count(*) FROM {f} GROUP BY by_group ORDER BY by_group" },
+        .{ "money", "SELECT count(*) FROM {f} WHERE money = 12.34" },
+        .{ "money", "SELECT count(*) FROM {f} WHERE money > 1" },
+        .{ "much", "SELECT count(*) FROM {f} WHERE much > 5" },
+        .{ "much", "SELECT count(*) FROM {f} WHERE much = 40000000000000000000000000000000000" },
+        .{ "day", "SELECT count(*), max(day) FROM {f} WHERE day > DATE '1970-02-01'" },
+        .{ "at", "SELECT count(*), max(at) FROM {f} WHERE at > TIMESTAMP '1970-01-01 00:00:00.002'" },
+        .{ "small", "SELECT count(*), sum(small) FROM {f} WHERE small = 50" },
+        .{ "half", "SELECT count(*), sum(half) FROM {f} WHERE half = 1.5" },
+        .{ "x", "SELECT count(*), sum(x) FROM {f} WHERE x >= 100" },
+        .{ "yes", "SELECT count(*) FROM {f} WHERE yes" },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
+        const column = for (fields, 0..) |field, i| {
+            if (std.mem.eql(u8, field[0], case[0])) break i;
+        } else unreachable;
+        const change: *const fn (*schema.Statistics) void = if (column == id("much")) longWideOnes else longOnes;
+        try f.put(f.bytes);
+        const right = try f.run(case[1], .{ .workers = 2, .scan_all = true });
+        for ([_]?usize{ null, 0, 2 }) |group| {
+            try f.say(column, group, change);
+            for ([_]bool{ false, true }) |trusted| for ([_]usize{ 1, 3 }) |workers| {
+                const got = try f.run(case[1], .{ .workers = workers, .all_workers = true, .trust_stats = trusted });
+                try t.expectEqualStrings(right.said, got.said);
+            };
+        }
+    }
+}
+
+test "page indexes: a bound longer than a value rules no page out" {
+    var f: File = undefined;
+    try f.init();
+    defer f.deinit();
+    const a = f.arena.allocator();
+    for ([_]struct { []const u8, []const u8, []const u8, []const u8 }{
+        .{ "n", "SELECT count(*), sum(n), sum(x) FROM {f} WHERE n = 50", "\x01\x00\x00\x00\x00\x00\x00\x00", "\x00" },
+        .{ "n", "SELECT count(*) FROM {f} a JOIN {f} b ON a.n = b.n WHERE b.n > 20", "\x01\x00\x00\x00\x00\x00\x00\x00", "\x00" },
+        .{ "day", "SELECT count(*), max(day) FROM {f} WHERE day > DATE '1970-02-01'", "\x01\x00\x00\x00", "\x00" },
+        .{ "money", "SELECT count(*), sum(n) FROM {f} WHERE money > 1", "\x01\x00\x00\x00", "\x00" },
+        .{ "much", "SELECT count(*), sum(n) FROM {f} WHERE much > 5", "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01", "\x00" },
+        .{ "x", "SELECT count(*), sum(x) FROM {f} WHERE x < 0.5", "\x00\x00\x80\x3f", "\x00" },
+    }) |case| {
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], case[1] });
+        const column = for (fields, 0..) |field, i| {
+            if (std.mem.eql(u8, field[0], case[0])) break i;
+        } else unreachable;
+        try f.put(f.bytes);
+        const right = try f.run(case[1], .{ .workers = 2, .scan_all = true });
+        for ([_][]const u8{ "", case[3] }) |more_bytes| {
+            var meta = try metadata.open(a, f.bytes);
+            const end = f.bytes.len - 8 - std.mem.readInt(u32, f.bytes[f.bytes.len - 8 ..][0..4], .little);
+            var more: thrift.Writer = .init(a);
+            for (meta.row_groups.items) |*rg| {
+                const chunk = &rg.columns.items[column];
+                var reader: thrift.Reader = .init(f.bytes[@intCast(chunk.column_index_offset.?)..]);
+                var index = try schema.ColumnIndex.read(a, &reader);
+                const false_one = try std.mem.concat(a, u8, &.{ case[2], more_bytes });
+                for (index.min_values.items, index.max_values.items) |*min, *max| {
+                    min.* = false_one;
+                    max.* = false_one;
+                }
+                const from = more.bytes().len;
+                try index.write(&more);
+                chunk.column_index_offset = @intCast(end + from);
+                chunk.column_index_length = @intCast(more.bytes().len - from);
+                // The page index alone has to decide.
+                chunk.meta_data.?.statistics = null;
+            }
+            try f.put(try tools.refooted(a, f.bytes, more.bytes(), &meta));
+            for ([_]usize{ 1, 3 }) |workers| {
+                const got = try f.run(case[1], .{ .workers = workers, .all_workers = true });
+                // False ones as long as a value are believed, so this file's index is what decides.
+                try t.expectEqual(more_bytes.len > 0, std.mem.eql(u8, right.said, got.said));
+            }
+        }
+    }
 }
 
 test "trusted footers: a missing count of NaN is none when rows are ruled out" {

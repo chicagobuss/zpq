@@ -155,8 +155,7 @@ const Told = struct {
 
         var least: End = .unknown;
         var greatest: End = .unknown;
-        const sound = if (st.bounds) |b| isOneValue(&own, &cm, b.min) and isOneValue(&own, &cm, b.max) else false;
-        if (sound) if (range(field.meaning, rg, id, m, st)) |bounds| switch (bounds) {
+        if (range(field.meaning, rg, id, m, st)) |bounds| switch (bounds) {
             inline .int, .wide => |b| {
                 least = .{ .whole = b.lower.? };
                 greatest = .{ .whole = b.upper.? };
@@ -170,20 +169,6 @@ const Told = struct {
         };
         t.least = further(t.least, if (st.min_exact) least else .unknown, .lt);
         t.greatest = further(t.greatest, if (st.max_exact) greatest else .unknown, .gt);
-    }
-
-    /// Whether a bound has as many bytes as a value of the column. To rule rows out, the first ones of them would do.
-    fn isOneValue(m: *const schema.FileMetaData, cm: *const schema.ColumnMetaData, bound: []const u8) bool {
-        return switch (cm.type) {
-            .INT32, .FLOAT => bound.len == 4,
-            .INT64, .DOUBLE => bound.len == 8,
-            .FIXED_LEN_BYTE_ARRAY => {
-                const element = m.settledSchema(cm.path_in_schema.items) orelse return false;
-                return element.type_length != null and bound.len == element.type_length.?;
-            },
-            .BYTE_ARRAY => true,
-            .BOOLEAN, .INT96 => false,
-        };
     }
 
     /// The one of the two that is further out.
@@ -320,11 +305,11 @@ fn storedExactRange(cm: schema.ColumnMetaData, elem: schema.SchemaElement, b: st
         const s = cm.statistics orelse return null;
         if (s.min_value == null or s.max_value == null) return null;
         return switch (cm.type) {
-            .INT32 => if (b.min.len >= 4 and b.max.len >= 4) .{
+            .INT32 => if (b.min.len == 4 and b.max.len == 4) .{
                 std.mem.readInt(u32, b.min[0..4], .little),
                 std.mem.readInt(u32, b.max[0..4], .little),
             } else null,
-            .INT64 => if (b.min.len >= 8 and b.max.len >= 8) .{
+            .INT64 => if (b.min.len == 8 and b.max.len == 8) .{
                 std.mem.readInt(u64, b.min[0..8], .little),
                 std.mem.readInt(u64, b.max[0..8], .little),
             } else null,
@@ -333,11 +318,11 @@ fn storedExactRange(cm: schema.ColumnMetaData, elem: schema.SchemaElement, b: st
     }
     if (!stats.signedIntOrder(elem)) return null;
     return switch (cm.type) {
-        .INT32 => if (b.min.len >= 4 and b.max.len >= 4) .{
+        .INT32 => if (b.min.len == 4 and b.max.len == 4) .{
             std.mem.readInt(i32, b.min[0..4], .little),
             std.mem.readInt(i32, b.max[0..4], .little),
         } else null,
-        .INT64 => if (b.min.len >= 8 and b.max.len >= 8) .{
+        .INT64 => if (b.min.len == 8 and b.max.len == 8) .{
             std.mem.readInt(i64, b.min[0..8], .little),
             std.mem.readInt(i64, b.max[0..8], .little),
         } else null,

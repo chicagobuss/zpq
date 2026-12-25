@@ -18,33 +18,57 @@ pub const Remembering = struct {
     evaluator: C.Evaluator,
     /// Those that read only one slot.
     all: []One = &.{},
+    /// By program, up to the last one that was named: which of `all` it is, or `none`. A step can have thousands.
+    places: []u32 = &.{},
+    /// A column left out for each that a tile has. All programs ask with the same ones, or a table would take memory by
+    /// the square of its columns.
+    omitted: []C.Column = &.{},
 
-    const One = struct { program: C.ProgramId, at: usize, results: Results };
+    const One = struct { at: usize, results: Results };
+    const none = std.math.maxInt(u32);
 
     pub fn init(a: A, evaluator: C.Evaluator, programs: []const C.ProgramId, memory: usize, workers: usize) !Remembering {
+        var ids: usize = 0;
+        for (programs) |program| ids = @max(ids, program.index() + 1);
+        const places = try a.alloc(u32, ids);
+        errdefer a.free(places);
+        @memset(places, none);
         var all: std.ArrayList(One) = .empty;
         errdefer all.deinit(a);
-        for (programs, 0..) |program, i| {
-            if (std.mem.indexOfScalar(C.ProgramId, programs[0..i], program) != null) continue;
+        for (programs) |program| {
+            const place = &places[program.index()];
+            if (place.* != none) continue;
             const at = evaluator.onlySlot(program) orelse continue;
-            try all.append(a, .{ .program = program, .at = at, .results = undefined });
+            place.* = @intCast(all.items.len);
+            try all.append(a, .{ .at = at, .results = undefined });
         }
         for (all.items) |*one| one.results = .init(a, memory, all.items.len * workers);
-        return .{ .evaluator = evaluator, .all = try all.toOwnedSlice(a) };
+        return .{ .evaluator = evaluator, .all = try all.toOwnedSlice(a), .places = places };
     }
 
     /// No more tiles come, or none that this is of use for.
     pub fn deinit(r: *Remembering, a: A) void {
         for (r.all) |*one| one.results.deinit();
         a.free(r.all);
-        r.all = &.{};
+        a.free(r.places);
+        a.free(r.omitted);
+        r.* = .{ .evaluator = r.evaluator };
     }
 
     pub fn eval(r: *Remembering, program: C.ProgramId, tile: C.Tile, room: C.Lease) !C.Column {
-        for (r.all) |*one| if (one.program == program) {
-            if (try one.results.column(r.evaluator, program, room, tile, one.at)) |column| return column;
-            break;
-        };
+        const place = if (program.index() < r.places.len) r.places[program.index()] else none;
+        if (place != none) {
+            const one = &r.all[place];
+            if (r.omitted.len < tile.columns.len) {
+                const a = one.results.a;
+                const more = try a.alloc(C.Column, tile.columns.len);
+                a.free(r.omitted);
+                r.omitted = more;
+                @memset(more, .{ .data = .omitted });
+            }
+            const omitted = r.omitted[0..tile.columns.len];
+            if (try one.results.column(r.evaluator, program, room, tile, one.at, omitted)) |column| return column;
+        }
         return r.evaluator.eval(program, tile, room);
     }
 };
@@ -99,14 +123,23 @@ pub const Results = struct {
     }
 
     /// The result of `program`, which reads nothing but slot `at`, for the wanted rows of `tile`. Null if it has to be
-    /// asked for the rows themselves. `room` is for the tile.
-    pub fn column(s: *Results, evaluator: C.Evaluator, program: C.ProgramId, room: C.Lease, tile: C.Tile, at: usize) !?C.Column {
+    /// asked for the rows themselves. `room` is for the tile. `omitted`: as many columns as the tile has, all left out,
+    /// and so they are again afterwards.
+    pub fn column(
+        s: *Results,
+        evaluator: C.Evaluator,
+        program: C.ProgramId,
+        room: C.Lease,
+        tile: C.Tile,
+        at: usize,
+        omitted: []C.Column,
+    ) !?C.Column {
         const from = tile.columns[at];
         if (from.data != .dictionary) return null;
         const dictionary = from.data.dictionary;
         // One without a name would be new each time, also if the same tile is asked about twice, with another filter.
         if (dictionary.id == null) return null;
-        const ask: Ask = .{ .evaluator = evaluator, .program = program, .room = room, .tile = tile, .at = at };
+        const ask: Ask = .{ .evaluator = evaluator, .program = program, .room = room, .tile = tile, .at = at, .omitted = omitted };
         // Some entries may have been about to be asked for.
         errdefer s.known.whose = null;
         switch (try s.known.start(s.a, tile.segment, dictionary, s.most / (@sizeOf(State) + @sizeOf(C.Text)), .unasked)) {
@@ -171,7 +204,14 @@ pub const Results = struct {
         };
     }
 
-    const Ask = struct { evaluator: C.Evaluator, program: C.ProgramId, room: C.Lease, tile: C.Tile, at: usize };
+    const Ask = struct {
+        evaluator: C.Evaluator,
+        program: C.ProgramId,
+        room: C.Lease,
+        tile: C.Tile,
+        at: usize,
+        omitted: []C.Column,
+    };
 
     /// Ask for the entries that wanted rows have. False if that fails for one of them.
     fn learnWanted(s: *Results, ask: Ask) !bool {
@@ -215,14 +255,14 @@ pub const Results = struct {
         if (codes.len == 0) return true;
         const nulls = s.known.of.len - 1;
         const a = ask.room.allocator;
-        const columns = try a.alloc(C.Column, ask.tile.columns.len);
-        @memset(columns, .{ .data = .omitted });
         // NULL is asked for by itself.
         const valid: []const u64 = if (codes[0] == nulls) &.{0} else &.{};
         std.debug.assert(valid.len == 0 or codes.len == 1);
         const entries = ask.tile.columns[ask.at].data.dictionary.values;
-        columns[ask.at] = .{ .valid = valid, .data = try valuesOf(a, entries, codes, valid) };
-        const tile: C.Tile = .{ .columns = columns, .len = codes.len, .segment = ask.tile.segment };
+        const values = try valuesOf(a, entries, codes, valid);
+        ask.omitted[ask.at] = .{ .valid = valid, .data = values };
+        defer ask.omitted[ask.at] = .{ .data = .omitted };
+        const tile: C.Tile = .{ .columns = ask.omitted, .len = codes.len, .segment = ask.tile.segment };
         const got = ask.evaluator.eval(ask.program, tile, ask.room) catch |err| {
             for (codes) |code| s.known.of[code] = .unasked;
             return if (err == error.OutOfMemory or err == error.Canceled) err else false;
@@ -326,6 +366,7 @@ test "results by entry: each row has what the program makes of it, and only want
     defer arena.deinit();
     var rng: std.Random.DefaultPrng = .init(t.random_seed);
     const random = rng.random();
+    var omitted: [2]C.Column = @splat(.{ .data = .omitted });
     var seen: struct { left_to_rows: usize = 0, spared: usize = 0, named: usize = 0, unnamed: usize = 0 } = .{};
     for (0..400) |round| {
         _ = arena.reset(.retain_capacity);
@@ -379,7 +420,7 @@ test "results by entry: each row has what the program makes of it, and only want
                 any = true;
                 if (!nullable or C.isSet(valid, i)) fails = fails or values[code] == f.fails;
             };
-            const got = try s.column(evaluator, .of(0), room, tile, 1) orelse {
+            const got = try s.column(evaluator, .of(0), room, tile, 1, &omitted) orelse {
                 try t.expect(fails or !any);
                 seen.left_to_rows += 1;
                 continue;
@@ -403,7 +444,7 @@ test "results by entry: each row has what the program makes of it, and only want
                 if (names) |before| try t.expectEqualStrings(before, now);
                 names = now;
                 const asked = f.asked;
-                _ = try s.column(evaluator, .of(0), room, tile, 1);
+                _ = try s.column(evaluator, .of(0), room, tile, 1, &omitted);
                 try t.expectEqual(asked, f.asked);
             } else seen.unnamed += 1;
         }
@@ -428,9 +469,10 @@ test "results by entry: with too little memory for the results the rows are left
         } } } },
         .len = 4,
     };
+    var omitted: [2]C.Column = @splat(.{ .data = .omitted });
     var small: Results = .init(t.allocator, 8 * 3, 1);
     defer small.deinit();
-    try t.expectEqual(null, try small.column(evaluator, .of(0), room, tile, 1));
+    try t.expectEqual(null, try small.column(evaluator, .of(0), room, tile, 1, &omitted));
     try t.expectEqual(0, f.asked);
     // At every point where memory can run out, nothing is half known afterwards.
     var after: usize = 0;
@@ -440,11 +482,12 @@ test "results by entry: with too little memory for the results the rows are left
         defer s.deinit();
         var own: std.heap.ArenaAllocator = .init(short.allocator());
         defer own.deinit();
-        const first = s.column(evaluator, .of(0), .{ .allocator = own.allocator(), .bytes = 1 << 20 }, tile, 1);
+        const first = s.column(evaluator, .of(0), .{ .allocator = own.allocator(), .bytes = 1 << 20 }, tile, 1, &omitted);
         short.fail_index = std.math.maxInt(usize);
+        for (omitted) |one| try t.expect(one.data == .omitted and one.valid.len == 0);
         const got = first catch |err| again: {
             try t.expectEqual(error.OutOfMemory, err);
-            break :again try s.column(evaluator, .of(0), room, tile, 1);
+            break :again try s.column(evaluator, .of(0), room, tile, 1, &omitted);
         };
         const d = got.?.data.dictionary;
         for ([_]C.Text{ "0", "4", "4", "0" }, d.codes) |want, code| try t.expectEqualStrings(want, d.values.bytes[code]);
@@ -489,4 +532,50 @@ test "results by entry: two programs over one dictionary each remember their own
     }
     // The three entries and NULL, in two segments.
     try t.expectEqual([2]usize{ 8, 8 }, asked);
+}
+
+test "results by entry: a program for each column takes memory by the columns, not by their square" {
+    const t = std.testing;
+    const Next = struct {
+        fn evaluate(_: *const anyopaque, program: C.ProgramId, tile: C.Tile, lease: C.Lease) anyerror!C.Column {
+            // Of all columns only the program's own is there.
+            for (tile.columns, 0..) |one, i| try t.expectEqual(i == program.index(), one.data != .omitted);
+            const column = tile.columns[program.index()];
+            const out = try lease.allocator.alloc(i64, tile.len);
+            for (out, column.data.int, 0..) |*x, value, i| x.* = if (C.isSet(column.valid, i)) value + 1 else 0;
+            return .{ .data = .{ .int = out } };
+        }
+        fn onlySlot(_: *const anyopaque, program: C.ProgramId) ?usize {
+            return program.index();
+        }
+    };
+    var took: [2]usize = undefined;
+    for (&took, [_]usize{ 200, 400 }) |*bytes, n| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const columns = try arena.allocator().alloc(C.Column, n);
+        const programs = try arena.allocator().alloc(C.ProgramId, n);
+        for (columns, programs, 0..) |*column, *program, i| {
+            program.* = .of(n - 1 - i);
+            column.* = .{ .data = .{ .dictionary = .{
+                .values = .{ .int = &.{ 10, 20, 30 } },
+                .codes = &.{ 2, 0, 2, 1 },
+                .id = i,
+            } } };
+        }
+        var counted: t.FailingAllocator = .init(arena.allocator(), .{});
+        const a = counted.allocator();
+        var ctx: u8 = 0;
+        var r: Remembering = try .init(a, .{ .ctx = &ctx, .evaluate = Next.evaluate, .only_slot = Next.onlySlot }, programs, 1 << 30, 1);
+        defer r.deinit(a);
+        // The second time with fewer columns, as if some had been left out.
+        for ([_]usize{ n, n / 2 }) |width| for (programs) |program| if (program.index() < width) {
+            const got = try r.eval(program, .{ .columns = columns[0..width], .len = 4 }, .{ .allocator = a, .bytes = 1 << 30 });
+            for ([_]i64{ 31, 11, 31, 21 }, got.data.dictionary.codes) |want, code|
+                try t.expectEqual(want, got.data.dictionary.values.int[code]);
+        };
+        bytes.* = counted.allocated_bytes;
+    }
+    errdefer std.debug.print("{d} bytes, and {d} for twice the columns\n", .{ took[0], took[1] });
+    try t.expect(took[1] < took[0] * 5 / 2);
 }

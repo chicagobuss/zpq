@@ -25,12 +25,6 @@ const Shift = shifted.Shift;
 /// Where a column goes when columns that nobody uses are dropped, and whether only its presence is left.
 pub const Place = struct { slot: usize, presence: bool = false };
 
-fn sameMap(a: []const ?Place, b: []const ?Place) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| if (!std.meta.eql(x, y)) return false;
-    return true;
-}
-
 comptime {
     // Adding a field to any plan/call struct must update the shared program visitor below.
     std.debug.assert(@typeInfo(c.RowsPlan).@"struct".field_names.len == 3);
@@ -104,18 +98,23 @@ pub const Programs = struct {
         wants: Wants = .value,
     };
 
+    /// What `remap` has made. Only where a program's own slots go says what becomes of it, so nothing else of a map is
+    /// kept: a table can have thousands of columns, and a program for each.
     pub const RemapCache = struct {
         entries: std.ArrayList(Entry) = .empty,
+        /// By program, the last entry of it.
+        latest: std.AutoHashMapUnmanaged(c.ProgramId, usize) = .empty,
 
-        const Entry = struct {
-            old: c.ProgramId,
-            map: []const ?Place,
-            new: c.ProgramId,
-        };
+        /// `places`: where the slots go that the old one reads, in its order.
+        const Entry = struct { places: []const Place, new: c.ProgramId, before: ?usize };
 
-        fn lookup(cache: *const RemapCache, old: c.ProgramId, map: []const ?Place) ?c.ProgramId {
-            for (cache.entries.items) |e| {
-                if (e.old == old and sameMap(e.map, map)) return e.new;
+        fn lookup(cache: *const RemapCache, old: c.ProgramId, places: []const Place) ?c.ProgramId {
+            var next = cache.latest.get(old);
+            while (next) |n| : (next = cache.entries.items[n].before) {
+                const entry = cache.entries.items[n];
+                for (entry.places, places) |had, place| {
+                    if (!std.meta.eql(had, place)) break;
+                } else return entry.new;
             }
             return null;
         }
@@ -448,19 +447,20 @@ pub const Programs = struct {
 
     /// Return a `ProgramId` reading the remapped slots in `map`. One of which only the presence is left is a BOOLEAN from
     /// here on, and `id` asks no more of it. Leaves the original `Program` untouched and
-    /// reuses cached IDs when two operations share a program under an identical map.
+    /// reuses cached IDs when the slots that a program reads go to the same places again, whatever else a map says.
     pub fn remap(p: *Programs, cache: *RemapCache, id: c.ProgramId, map: []const ?Place) !c.ProgramId {
         const prog = p.of(id);
         const identity = for (prog.reads) |slot| {
             if (map[slot].?.slot != slot or map[slot].?.presence) break false;
         } else true;
         if (identity) return id;
-        if (cache.lookup(id, map)) |cached| return cached;
+        const places = try p.arena.alloc(Place, prog.reads.len);
+        for (places, prog.reads) |*place, slot| place.* = map[slot].?;
+        if (cache.lookup(id, places)) |cached| return cached;
 
         const reads = try p.arena.alloc(usize, prog.reads.len);
         const read_meanings = try p.arena.dupe(c.Meaning, prog.read_meanings);
-        for (prog.reads, reads, read_meanings) |slot, *dst, *meaning| {
-            const place = map[slot].?;
+        for (places, reads, read_meanings) |place, *dst, *meaning| {
             dst.* = place.slot;
             if (place.presence) meaning.* = .boolean;
         }
@@ -488,11 +488,13 @@ pub const Programs = struct {
             .scalar_meanings = prog.scalar_meanings,
             .passes_failed = prog.passes_failed,
         });
+        const latest = try cache.latest.getOrPut(p.arena, id);
         try cache.entries.append(p.arena, .{
-            .old = id,
-            .map = try p.arena.dupe(?Place, map),
+            .places = places,
             .new = new_id,
+            .before = if (latest.found_existing) latest.value_ptr.* else null,
         });
+        latest.value_ptr.* = cache.entries.items.len - 1;
         return new_id;
     }
 

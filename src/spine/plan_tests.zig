@@ -2814,6 +2814,39 @@ test "plan: what is wrong with one condition is said before that all of them tog
     _ = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
 }
 
+test "plan: the memory for a plan grows with the columns of the table, not with their square" {
+    const Wide = struct {
+        fn describe(ctx: ?*anyopaque, _: std.mem.Allocator, _: []const u8) anyerror!c.Source {
+            const fields: *const c.Schema = @ptrCast(@alignCast(ctx.?));
+            return .{ .name = "wide", .schema = fields.*, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+    var took: [2]usize = undefined;
+    for (&took, [_]usize{ 400, 800 }) |*bytes, n| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const fields = try a.alloc(c.Field, n + 1);
+        var sql: std.ArrayList(u8) = .empty;
+        // The first one isn't asked for, so all others move.
+        fields[0] = .{ .name = "id", .meaning = .int64 };
+        for (fields[1..], 0..) |*field, i| {
+            field.* = .{ .name = try std.fmt.allocPrint(a, "c{d}", .{i}), .meaning = .int64, .nullable = true };
+            try sql.print(a, "{s} (c{d} + 1) AS x{d}", .{ if (i == 0) "SELECT" else ",", i, i });
+        }
+        try sql.appendSlice(a, " FROM wide LIMIT 10");
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var counted: t.FailingAllocator = .init(a, .{});
+        var programs: Programs = .{ .arena = counted.allocator(), .parse = parse };
+        var schema: c.Schema = fields;
+        _ = try bind.bind(counted.allocator(), &programs, .{ .ctx = @ptrCast(&schema), .describe = Wide.describe }, sql.items, .{});
+        bytes.* = counted.allocated_bytes;
+    }
+    errdefer std.debug.print("{d} bytes, and {d} for twice the columns\n", .{ took[0], took[1] });
+    try t.expect(took[1] < took[0] * 5 / 2);
+}
+
 test "plan: Programs.remap rewrites expressions, IN/null_member, CASE WHEN, coerce, join residual, and memoizes" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -2845,6 +2878,17 @@ test "plan: Programs.remap rewrites expressions, IN/null_member, CASE WHEN, coer
     const r0 = try programs.remap(&cache, proj[0], &map1);
     const r0_again = try programs.remap(&cache, proj[0], &map2);
     try t.expectEqual(r0, r0_again);
+    // What becomes of a slot that it doesn't read makes no difference, and each place of its own has one program.
+    const map3 = [_]?Place{ .{ .slot = 2 }, null, .{ .slot = 7, .presence = true } };
+    const map4 = [_]?Place{ .{ .slot = 1 }, .{ .slot = 0 }, .{ .slot = 2 } };
+    const map5 = [_]?Place{ .{ .slot = 2, .presence = true }, .{ .slot = 0 }, .{ .slot = 1 } };
+    try t.expectEqual(r0, try programs.remap(&cache, proj[0], &map3));
+    const r4 = try programs.remap(&cache, proj[0], &map4);
+    const r5 = try programs.remap(&cache, proj[0], &map5);
+    try t.expect(r4 != r0 and r5 != r0 and r5 != r4);
+    try t.expectEqualSlices(usize, &.{1}, programs.of(r4).reads);
+    for ([_][]const ?Place{ &map1, &map4, &map5 }, [_]c.ProgramId{ r0, r4, r5 }) |map, want|
+        try t.expectEqual(want, try programs.remap(&cache, proj[0], map));
     const r_coerce = try programs.remap(&cache, coerce_id, &map1);
     const r_case = try programs.remap(&cache, proj[1], &map1);
     const r_cond = try programs.remap(&cache, cond_id, &map1);

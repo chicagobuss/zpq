@@ -7,8 +7,12 @@
 //! each time, every page of them would be a fault again. A block is only replaced by a larger one, so after a few tiles
 //! there is nothing left to ask for.
 const std = @import("std");
+const builtin = @import("builtin");
 const Alignment = std.mem.Alignment;
 const A = std.mem.Allocator;
+
+/// How many blocks a test has looked at to find one that fits.
+threadlocal var looked_at: usize = 0;
 
 pub const Scratch = struct {
     a: A,
@@ -20,6 +24,9 @@ pub const Scratch = struct {
     held: usize = 0,
     /// How many large blocks nobody has.
     idle: usize = 0,
+    /// The block after the last one that was taken. Most tiles ask for the same sizes in the same order, and with one for
+    /// each of many columns it would take long to look through all of them each time.
+    turn: usize = 0,
 
     const Block = struct { bytes: []u8, alignment: Alignment, lent: bool };
     /// A column of 512 integers. What is smaller is too small for the arena's extra to matter.
@@ -47,6 +54,7 @@ pub const Scratch = struct {
         if (kept > s.most) return s.release();
         for (s.large.items) |*b| b.lent = false;
         s.idle = s.large.items.len;
+        s.turn = 0;
         // The small pieces have what room the large blocks leave.
         _ = s.small.reset(.{ .retain_with_limit = s.most - kept -| heads });
     }
@@ -70,6 +78,12 @@ pub const Scratch = struct {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
         if (len < least) return s.small.allocator().rawAlloc(len, alignment, ret);
         if (s.idle > 0) {
+            // None can fit better than one of the same size.
+            if (s.turn < s.large.items.len) {
+                const b = &s.large.items[s.turn];
+                if (!b.lent and b.bytes.len == len and alignment.check(@intFromPtr(b.bytes.ptr))) return s.lend(s.turn);
+            }
+            if (builtin.is_test) looked_at += s.large.items.len;
             var fits: ?usize = null;
             var smallest: ?usize = null;
             for (s.large.items, 0..) |b, n| if (!b.lent) {
@@ -78,12 +92,7 @@ pub const Scratch = struct {
                 if (size < len or !alignment.check(@intFromPtr(b.bytes.ptr))) continue;
                 if (fits == null or size < s.large.items[fits.?].bytes.len) fits = n;
             };
-            if (fits) |n| {
-                const b = &s.large.items[n];
-                b.lent = true;
-                s.idle -= 1;
-                return b.bytes.ptr;
-            }
+            if (fits) |n| return s.lend(n);
             // The new one takes its place, so there are never more than some tile needed.
             s.drop(smallest.?);
         }
@@ -96,6 +105,13 @@ pub const Scratch = struct {
         s.large.appendAssumeCapacity(.{ .bytes = p[0..len], .alignment = alignment, .lent = true });
         s.held += len;
         return p;
+    }
+    fn lend(s: *Scratch, n: usize) [*]u8 {
+        const b = &s.large.items[n];
+        b.lent = true;
+        s.idle -= 1;
+        s.turn = n + 1;
+        return b.bytes.ptr;
     }
     /// The large block that `memory` is; null if it is a small one.
     fn find(s: *Scratch, memory: []u8) ?usize {
@@ -250,4 +266,26 @@ test "scratch memory asks for nothing more once it has had the largest tile" {
         if (round == 9) asked = under.alloc_index;
     }
     try t.expectEqual(asked, under.alloc_index);
+}
+
+test "scratch memory finds the blocks of a tile like the last one without looking for them" {
+    const t = std.testing;
+    var s: Scratch = .init(t.allocator, 1 << 30);
+    defer s.deinit();
+    const a = s.allocator();
+    var blocks: [300][]u8 = undefined;
+    looked_at = 0;
+    for (0..3) |_| {
+        // Three sizes in turns, as of columns with values, codes and bits.
+        for (&blocks, 0..) |*block, i| block.* = try a.alloc(u8, (5 + i % 3) << 10);
+        for (blocks, 0..) |block, i| @memset(block, @truncate(i));
+        for (blocks, 0..) |block, i| try t.expect(std.mem.allEqual(u8, block, @as(u8, @truncate(i))));
+        s.clear();
+    }
+    try t.expectEqual(0, looked_at);
+    // After one of another size it goes on from there.
+    _ = try a.alloc(u8, 6 << 10);
+    for (blocks[2..], 2..) |_, i| _ = try a.alloc(u8, (5 + i % 3) << 10);
+    try t.expectEqual(blocks.len, looked_at);
+    try t.expectEqual(blocks.len, s.large.items.len);
 }

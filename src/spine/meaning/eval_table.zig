@@ -3893,9 +3893,9 @@ fn ScalarDispatch(
                 const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
                 const sub_valid: ?[]u64 = if (out_valid) |m| m[w0 .. w0 + nw] else null;
                 if (sub_active != null) @memset(out[start..][0..n], zeroOf(Out));
-                gatherChunk(A0, lc, start, n, sub_active, lbuf[0..n]);
-                gatherChunk(A1, rc, start, n, sub_active, rbuf[0..n]);
-                try run_slice(ctx_bytes, SliceArg(A0).slice(lbuf[0..n]), SliceArg(A1).slice(rbuf[0..n]), {}, sub_active, out[start..][0..n], sub_valid, scratch, re_scratch);
+                const ls = chunkOf(A0, lc, start, sub_active, lbuf[0..n]);
+                const rs = chunkOf(A1, rc, start, sub_active, rbuf[0..n]);
+                try run_slice(ctx_bytes, SliceArg(A0).slice(ls), SliceArg(A1).slice(rs), {}, sub_active, out[start..][0..n], sub_valid, scratch, re_scratch);
                 start += n;
             }
         }
@@ -3928,18 +3928,9 @@ fn ScalarDispatch(
                 const sc0 = c0 orelse zeroOf(A0);
                 const sc1 = c1 orelse zeroOf(A1);
                 const sc2 = c2 orelse zeroOf(A2);
-                const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else blk: {
-                    gatherChunk(A0, args[0].column, start, n, sub_active, b0[0..n]);
-                    break :blk SliceArg(A0).slice(b0[0..n]);
-                };
-                const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else blk: {
-                    gatherChunk(A1, args[1].column, start, n, sub_active, b1[0..n]);
-                    break :blk SliceArg(A1).slice(b1[0..n]);
-                };
-                const s2 = if (c2 != null) SliceArg(A2).scalar(&sc2) else blk: {
-                    gatherChunk(A2, args[2].column, start, n, sub_active, b2[0..n]);
-                    break :blk SliceArg(A2).slice(b2[0..n]);
-                };
+                const s0 = if (c0 != null) SliceArg(A0).scalar(&sc0) else SliceArg(A0).slice(chunkOf(A0, args[0].column, start, sub_active, b0[0..n]));
+                const s1 = if (c1 != null) SliceArg(A1).scalar(&sc1) else SliceArg(A1).slice(chunkOf(A1, args[1].column, start, sub_active, b1[0..n]));
+                const s2 = if (c2 != null) SliceArg(A2).scalar(&sc2) else SliceArg(A2).slice(chunkOf(A2, args[2].column, start, sub_active, b2[0..n]));
                 try run_slice(ctx_bytes, s0, s1, s2, sub_active, out[start..][0..n], sub_valid, scratch, re_scratch);
                 start += n;
             }
@@ -4116,43 +4107,35 @@ fn runGathered2Vector(
         const w0 = start / 64;
         const nw = wordCount(n);
         const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
-        gatherChunk(Rule.A0, lc, start, n, sub_active, lbuf[0..n]);
-        gatherChunk(Rule.A1, rc, start, n, sub_active, rbuf[0..n]);
-        try Rule.vec.run(ctx, SliceSrc(Rule.A0){ .vals = lbuf[0..n] }, SliceSrc(Rule.A1){ .vals = rbuf[0..n] }, sub_active, out[start..][0..n]);
+        const ls: SliceSrc(Rule.A0) = .{ .vals = chunkOf(Rule.A0, lc, start, sub_active, lbuf[0..n]) };
+        const rs: SliceSrc(Rule.A1) = .{ .vals = chunkOf(Rule.A1, rc, start, sub_active, rbuf[0..n]) };
+        try Rule.vec.run(ctx, ls, rs, sub_active, out[start..][0..n]);
         start += n;
     }
 }
 
-fn gatherChunk(comptime T: type, col: c.Column, start: usize, n: usize, sub_active: ?[]const u64, dst: []T) void {
-    if (plainSlice(T, col.data)) |vs| {
-        @memcpy(dst, vs[start..][0..n]);
-        return;
-    }
-    const d = col.data.dictionary;
-    const vals = dictPlainSlice(T, d.values);
-    const codes = d.codes[start..][0..n];
-    if (sub_active == null) {
-        for (codes, dst) |cd, *o| o.* = vals[cd];
-        return;
-    }
-    const mask = sub_active.?;
-    for (0..wordCount(n)) |w| {
-        const base = w * 64;
-        const rem = @min(64, n - base);
-        const word = mask[w] & fullMask(rem);
-        if (word == 0) {
-            @memset(dst[base..][0..rem], zeroOf(T));
-        } else if (word == fullMask(rem)) {
-            for (codes[base..][0..rem], dst[base..][0..rem]) |cd, *o| o.* = vals[cd];
-        } else {
-            @memset(dst[base..][0..rem], zeroOf(T));
-            var bits = word;
-            while (bits != 0) : (bits &= bits - 1) {
-                const bi: u6 = @intCast(@ctz(bits));
-                dst[base + bi] = vals[codes[base + bi]];
-            }
+/// As many values as `room` has, from `start` on: the column's own if they stand side by side, or else in `room`. A lane
+/// that isn't active can have any value, and its code can be one that the dictionary doesn't have.
+fn chunkOf(comptime T: type, col: c.Column, start: usize, active: ?[]const u64, room: []T) []const T {
+    if (plainSlice(T, col.data)) |values| return values[start..][0..room.len];
+    const values = dictPlainSlice(T, col.data.dictionary.values);
+    const codes = col.data.dictionary.codes[start..][0..room.len];
+    const mask = active orelse {
+        for (codes, room) |code, *to| to.* = values[code];
+        return room;
+    };
+    for (0..wordCount(room.len)) |w| {
+        const of_word = room[w * 64 ..][0..@min(64, room.len - w * 64)];
+        var bits = mask[w] & fullMask(of_word.len);
+        // With most of them active it's quicker to look at all than to look for those.
+        if (@popCount(bits) >= 32) {
+            for (codes[w * 64 ..][0..of_word.len], of_word) |code, *to| to.* = values[if (code < values.len) code else 0];
+            continue;
         }
+        @memset(of_word, zeroOf(T));
+        while (bits != 0) : (bits &= bits - 1) of_word[@ctz(bits)] = values[codes[w * 64 + @ctz(bits)]];
     }
+    return room;
 }
 
 // ============================================================
@@ -4608,6 +4591,31 @@ test "eval_table: the entries that a block has are those of its wanted rows" {
         };
         markUsed(codes[0..n], active, used[0..entries]);
         try std.testing.expectEqualSlices(bool, want[0..entries], used[0..entries]);
+    };
+}
+
+test "eval_table: a coded column's values come as they are, whatever code a lane has that isn't active" {
+    var random_state: std.Random.DefaultPrng = .init(12);
+    const random = random_state.random();
+    const values = [_]i64{ 7, -1, 1 << 40 };
+    var codes: [300]u32 = undefined;
+    var mask: [wordCount(codes.len)]u64 = undefined;
+    var room: [codes.len]i64 = undefined;
+    // None of a word, a few, more than half, and all.
+    for ([_]u8{ 0, 20, 200, 255 }) |most| for ([_]usize{ 1, 64, 200, 236 }) |n| {
+        const start = 64;
+        for (mask[0..wordCount(n)], 0..) |*word, w| {
+            word.* = 0;
+            for (0..@min(64, n - w * 64)) |i| word.* |= @as(u64, @intFromBool(random.uintLessThan(u8, 255) < most)) << @intCast(i);
+        }
+        for (&codes, 0..) |*code, i| {
+            const wanted = i >= start and i - start < n and c.isSet(mask[0..wordCount(n)], i - start);
+            code.* = if (wanted) random.uintLessThan(u32, values.len) else std.math.maxInt(u32) - random.uintLessThan(u32, 2);
+        }
+        const coded: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = &values }, .codes = &codes } } };
+        const got = chunkOf(i64, coded, start, mask[0..wordCount(n)], room[0..n]);
+        for (got, codes[start..][0..n], 0..) |x, code, i|
+            if (c.isSet(mask[0..wordCount(n)], i)) try std.testing.expectEqual(values[code], x);
     };
 }
 

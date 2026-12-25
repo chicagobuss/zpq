@@ -571,6 +571,24 @@ def test_arrow_consumers(z):
             check(z._inflight == 0, f"a released stream ends the call: {z._inflight} in flight")
         r.close()
 
+        def read_once(_):
+            with z.arrow({"sql": sql}) as reader:
+                return reader.read_all().column("k").to_pylist()
+
+        with ThreadPoolExecutor(8) as ex:
+            got_all = list(ex.map(read_once, range(32)))
+        check(all(rows == [1, 2, 3] for rows in got_all), f"concurrent arrow calls {got_all[:2]}")
+
+        closed = zpq.Zpq(max_memory="64MB")
+        closed.close()
+        try:
+            closed.arrow({"sql": sql})
+            check(False, "arrow() on a closed Zpq succeeded")
+        except zpq.ZpqClosed:
+            pass
+        except BaseException as e:
+            check(False, f"arrow() on a closed Zpq raised {type(e).__name__}: {e}")
+
 
 def test_options_and_budget():
     for bad in ({"max_memory": "lots"}, {"budget_wait_ms": -1}):

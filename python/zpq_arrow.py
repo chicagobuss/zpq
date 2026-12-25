@@ -2,6 +2,11 @@
 import ctypes
 import json
 
+try:
+    from .zpq import ZpqClosed, _lib_lock
+except ImportError:
+    from zpq import ZpqClosed, _lib_lock
+
 
 class _Stream(ctypes.Structure):
     _fields_ = [(name, ctypes.c_void_p) for name in
@@ -79,12 +84,14 @@ def open_reader(owner, request):
     body = (request if isinstance(request, bytes) else
             request.encode() if isinstance(request, str) else json.dumps(request).encode())
     call = owner._lib.zpq_run_arrow
-    call.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
-                     ctypes.POINTER(_Stream), ctypes.POINTER(ctypes.c_void_p)]
-    call.restype = ctypes.c_int
+    with _lib_lock:
+        if call.argtypes is None:
+            call.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
+                             ctypes.POINTER(_Stream), ctypes.POINTER(ctypes.c_void_p)]
+            call.restype = ctypes.c_int
     with owner._cond:
         if owner._closing:
-            raise ValueError("Zpq is closed")
+            raise ZpqClosed("Zpq is closed")
         owner._inflight += 1
     stream = _Stream()
     err = ctypes.c_void_p()

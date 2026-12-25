@@ -15,7 +15,7 @@ int main(int argc, char **argv) {
             char request[4096];
             int len = snprintf(request, sizeof request,
                 "{\"inputs\":[\"%s\"],\"columns\":[\"id\"],\"max_memory\":\"64MB\"%s}",
-                argv[1], mode == 2 ? ",\"max_result_bytes\":262144" : "");
+                argv[1], mode == 2 ? ",\"max_result_bytes\":524288" : "");
             assert(len > 0 && (size_t)len < sizeof request);
             struct ArrowArrayStream stream = {0};
             assert(zpq_run_arrow(ctx, request, (size_t)len, &stream, &error) == ZPQ_OK);
@@ -34,7 +34,7 @@ int main(int argc, char **argv) {
             another.release(&another);
             struct ArrowArray first = {0};
             assert(stream.get_next(&stream, &first) == 0 && first.release);
-            assert(first.length == 32768);
+            assert(first.length == 65536);
             if (mode == 2) {
                 struct ArrowArray next = {0};
                 assert(stream.get_next(&stream, &next) != 0 && next.release == NULL);
@@ -48,7 +48,7 @@ int main(int argc, char **argv) {
             stream.release(&stream);
             zpq_close(ctx);
             const int64_t *values = moved.children[0]->buffers[1];
-            assert(values[0] == 0 && values[32767] == 32767);
+            assert(values[0] == 0 && values[65535] == 65535);
             assert(strcmp(schema.children[0]->name, "id") == 0);
             schema.release(&schema);
             moved.release(&moved);

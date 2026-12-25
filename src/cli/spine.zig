@@ -976,7 +976,11 @@ test "spine cli: scan_all disables read cuts and best_first, and --input-format 
         if (st.op == .read) {
             try std.testing.expectEqual(@as(usize, 0), st.op.read.cuts.len);
             try std.testing.expect(st.op.read.best_first == null);
-            try std.testing.expect(st.op.read.filter == null);
+            // The read may ask the filter, but of the rows: what the file says of them decides nothing.
+            if (st.op.read.filter) |filter| {
+                try std.testing.expect(filter.by_rows);
+                try std.testing.expect(!filter.implied);
+            }
         }
     }
 

@@ -19,6 +19,7 @@ const lists = @import("lists.zig");
 const Texts = @import("kept.zig").Texts;
 const text_word = @import("text_word.zig");
 const totals_of = @import("totals.zig");
+const huge_pages = @import("../../core/huge_pages.zig");
 const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
@@ -254,7 +255,7 @@ fn gather(ctx: *const anyopaque, indices: []const usize, lease: c.Lease) anyerro
     for (places, indices) |*place, index| {
         place.* = parts.order[index];
         // They are all over the memory, so all had better be on their way before the first is needed.
-        parts.list[place.part].fetch(place.group);
+        parts.list[place.part].fetchRecords(place.group);
     }
     const spread: Spread = .{ .parts = parts.list, .places = places };
     return .{ .columns = try columnsOf(parts.list[0].layout, spread, a, parts.schema, indices.len), .len = indices.len };
@@ -1160,6 +1161,25 @@ pub const Part = struct {
         if (all > part.most) try part.grow(all);
     }
 
+    /// About so many groups there will be in all. Their records then have their place at once, and need not move again and
+    /// again while they grow. That is in large pages if there are any: whoever reads groups in another order than they lie
+    /// here would otherwise look for the page of nearly every one.
+    pub fn expectRecords(part: *Part, groups: usize) !void {
+        const layout = part.layout;
+        if (layout.least or groups <= part.len()) return;
+        var bytes: usize = 0;
+        for (layout.words) |words| bytes += groups * words * @sizeOf(u64);
+        const advise = bytes >= 2 * huge_pages.huge_page_size and huge_pages.worthAdvising(bytes);
+        for (&part.records, layout.words) |*list, words| {
+            if (words == 0) continue;
+            try list.ensureTotalCapacityPrecise(part.a, groups * words);
+            if (advise) huge_pages.adviseBlock(std.mem.sliceAsBytes(list.allocatedSlice()));
+        }
+        if (!layout.positions) return;
+        try part.positions.ensureTotalCapacityPrecise(part.a, groups);
+        if (advise) huge_pages.adviseBlock(std.mem.sliceAsBytes(part.positions.allocatedSlice()));
+    }
+
     /// Rows will look for these groups by their keys.
     pub fn needSlots(part: *Part) !void {
         if (part.slots.len == 0 and part.len() > 0) try part.grow(part.len());
@@ -1917,6 +1937,10 @@ pub const Part = struct {
 
     fn fetch(part: *const Part, group: usize) void {
         if (part.layout.positions) @prefetch(&part.positions.items[group], .{});
+        part.fetchRecords(group);
+    }
+
+    fn fetchRecords(part: *const Part, group: usize) void {
         for (&part.records, part.layout.words) |*list, words| {
             if (words > 0) @prefetch(&list.items[group * words], .{});
         }

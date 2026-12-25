@@ -1514,8 +1514,16 @@ const Group = struct {
             if (each > 1) part.beginRange();
             for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));
             for (s.workers) |*from| try from.giveTo(part, range, all);
+            // Which groups are in which range is chance, so one says how many there are in all if it has some.
+            if (range == n * each and each > 1 and part.len() >= enough_groups) {
+                const groups = part.len() * each;
+                try part.expectRecords(groups + groups / 16);
+            }
         }
     }
+
+    /// With so many, another range has hardly ever a tenth more.
+    const enough_groups = 512;
 
     /// Into how many shares it leaves the groups: so many that the rows of one fit into a worker's own cache, and room
     /// for its groups with them.

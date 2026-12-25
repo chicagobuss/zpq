@@ -695,6 +695,39 @@ const Binder = struct {
         };
     }
 
+    /// Put the tables of a SELECT's own WITH before those of `b.with`. The caller sets that back.
+    fn readWith(b: *Binder, node: *Node) !void {
+        const with: *Node = node.u.select.with orelse return;
+        if (with.u.with.recursive != 0) {
+            Diag.refuse(b.programs.diag, "WITH RECURSIVE is not supported", .{});
+            return error.CteRecursive;
+        }
+        const ctes = list((try b.parts(with.u.with, &.{"ctes"})).ctes);
+        for (ctes, try withs.read(b.arena, node), 0..) |one, times, at| {
+            // MATERIALIZED asks for a way to run it and doesn't change the answer.
+            const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
+            const name = try b.unquoted(cte.name);
+            for (ctes[0..at]) |earlier| if (std.ascii.eqlIgnoreCase(try b.unquoted(earlier.u.cte.name), name)) {
+                Diag.refuse(b.programs.diag, "two CTEs of one WITH have the same name", .{});
+                return error.CteDuplicate;
+            };
+            if (times == 0) continue;
+            const named = try b.arena.create(With);
+            const saved_unnamed = b.unnamed_select;
+            b.unnamed_select = false;
+            defer b.unnamed_select = saved_unnamed;
+            const saved_root = b.is_root;
+            b.is_root = false;
+            defer b.is_root = saved_root;
+            // The name comes before its body, so that a CTE that reads itself is found out instead of a file opened.
+            named.* = .{ .name = name, .before = b.with };
+            b.with = named;
+            const table = try b.aliasColumns(try b.query(cte.select), cte.columns);
+            named.table = table;
+            if (times > 1) try b.shared.put(b.arena, table.relation, {});
+        }
+    }
+
     /// A WITH before several SELECTs is about all of them, and so are ORDER BY and LIMIT after them. The parser hangs
     /// the one on the first SELECT and the others on the last. So `a UNION ALL b ORDER BY k` is read as what it means,
     /// SELECT * FROM (a UNION ALL b) ORDER BY k. Null if there is nothing to move.
@@ -1001,10 +1034,6 @@ const Binder = struct {
             Diag.refuse(b.programs.diag, "DISTINCT ON is not supported yet", .{});
             return error.DistinctNotSupported;
         }
-        if (s.with != null and s.with.*.u.with.recursive != 0) {
-            Diag.refuse(b.programs.diag, "WITH RECURSIVE is not supported", .{});
-            return error.CteRecursive;
-        }
         if (s.where != null and try hasWindow(s.where))
             return b.refusedWindow("a window function in WHERE is not supported", .{});
         if (s.where != null and try b.anyAggregate(&.{s.where})) {
@@ -1017,30 +1046,7 @@ const Binder = struct {
             return b.refusedWindow("a window function in GROUP BY is not supported", .{});
         const outer = b.with;
         defer b.with = outer;
-        const ctes = if (s.with != null) list((try b.parts(s.with.*.u.with, &.{"ctes"})).ctes) else &.{};
-        for (ctes, if (s.with != null) try withs.read(b.arena, node) else &.{}, 0..) |one, times, at| {
-            // MATERIALIZED asks for a way to run it and doesn't change the answer.
-            const cte = try b.parts(one.u.cte, &.{ "name", "columns", "select", "materialized" });
-            const name = try b.unquoted(cte.name);
-            for (ctes[0..at]) |earlier| if (std.ascii.eqlIgnoreCase(try b.unquoted(earlier.u.cte.name), name)) {
-                Diag.refuse(b.programs.diag, "two CTEs of one WITH have the same name", .{});
-                return error.CteDuplicate;
-            };
-            if (times == 0) continue;
-            const named = try b.arena.create(With);
-            const saved_unnamed = b.unnamed_select;
-            b.unnamed_select = false;
-            defer b.unnamed_select = saved_unnamed;
-            const saved_root = b.is_root;
-            b.is_root = false;
-            defer b.is_root = saved_root;
-            // The name comes before its body, so that a CTE that reads itself is found out instead of a file opened.
-            named.* = .{ .name = name, .before = b.with };
-            b.with = named;
-            const table = try b.aliasColumns(try b.query(cte.select), cte.columns);
-            named.table = table;
-            if (times > 1) try b.shared.put(b.arena, table.relation, {});
-        }
+        try b.readWith(node);
 
         var where_conj: Nodes = .empty;
         if (s.where != null) try b.conjuncts(s.where, &where_conj);
@@ -2076,24 +2082,19 @@ const Binder = struct {
             const asked: *Node = inner.u.exists.select;
             if (asked.kind != lp.LP_STMT_SELECT) return b.unsupported("a set operation in EXISTS");
             // DISTINCT doesn't change whether there is a row.
-            const sub = try b.parts(asked.u.select, &.{ "result_columns", "from", "where", "distinct", "group_by", "having" });
+            const sub = try b.parts(asked.u.select, &.{ "with", "result_columns", "from", "where", "distinct", "group_by", "having", "order_by" });
+            const outer = b.with;
+            defer b.with = outer;
+            try b.readWith(asked);
             if (sub.group_by.count > 0 or sub.having != null) {
                 return b.existsGrouped(table, sub, negated);
             }
             var on: Nodes = .empty;
             const right = try b.fromAsked(sub, &on);
-            for (list(sub.result_columns)) |column| {
-                const expr: *Node = if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
-                switch (expr.kind) {
-                    lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT => {},
-                    lp.LP_EXPR_COLUMN_REF => {
-                        const pair = try std.mem.concat(b.arena, Name, &.{ table.columns, right.columns });
-                        const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
-                        if (try all.find(expr) == null) return all.unknown(expr);
-                    },
-                    // An aggregate function would make one row of none.
-                    else => return b.unsupported("an expression in the SELECT list of EXISTS"),
-                }
+            for (list(sub.result_columns)) |column| try b.idle(table, right, selected(column), "an expression in the SELECT list of EXISTS");
+            for (list(sub.order_by)) |term| {
+                const by: *Node = term.u.order_term.expr;
+                if (!try b.isAlias(by, list(sub.result_columns))) try b.idle(table, right, by, "an expression in the ORDER BY of EXISTS");
             }
             return (try b.join(if (negated) .anti else .semi, table, right, on.items, null, &.{})).relation;
         }
@@ -2124,11 +2125,50 @@ const Binder = struct {
         return b.filter(table.relation, node);
     }
 
+    fn selected(column: *Node) *Node {
+        return if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
+    }
+
+    fn isAlias(b: *Binder, node: *Node, columns: []const *Node) !bool {
+        if (node.kind != lp.LP_EXPR_COLUMN_REF or node.u.column_ref.table != null) return false;
+        const name = try b.unquoted(node.u.column_ref.column);
+        for (columns) |column| if (column.kind == lp.LP_RESULT_COLUMN) if (column.u.result_column.alias) |alias| {
+            if (std.ascii.eqlIgnoreCase(try b.unquoted(alias), name)) return true;
+        };
+        return false;
+    }
+
+    /// What EXISTS selects, and in which order, doesn't change whether there is a row. So `expr` has to mean something,
+    /// but nothing works it out. An aggregate function would make one row of none.
+    fn idle(b: *Binder, table: Table, right: Table, expr: *Node, what: []const u8) !void {
+        switch (expr.kind) {
+            lp.LP_EXPR_STAR, lp.LP_EXPR_LITERAL_INT, lp.LP_EXPR_LITERAL_FLOAT => return,
+            lp.LP_EXPR_LITERAL_STRING, lp.LP_EXPR_LITERAL_BLOB, lp.LP_EXPR_LITERAL_NULL, lp.LP_EXPR_LITERAL_BOOL => return,
+            else => {},
+        }
+        const pair = try std.mem.concat(b.arena, Name, &.{ table.columns, right.columns });
+        if (expr.kind == lp.LP_EXPR_COLUMN_REF) {
+            const all: Lookup = .{ .b = b, .names = pair, .items = &.{}, .inner = table.columns.len };
+            if (try all.find(expr) == null) return all.unknown(expr);
+            return;
+        }
+        if (try hasSubquery(expr) or try hasWindow(expr) or try b.anyAggregate(&.{expr})) return b.unsupported(what);
+        const node = try tree.clone(b.programs.parse, expr);
+        try b.resolveInner(node, pair, table.columns.len);
+        const fields = try std.mem.concat(b.arena, c.Field, &.{ b.schemaOf(table.relation), b.schemaOf(right.relation) });
+        _ = b.programs.valueWithScalars(fields, node, try b.slots(node), try b.scalarFields()) catch |err| {
+            // A condition can't be a value anywhere else yet.
+            _ = b.onRows(fields, node) catch return b.misplaced(err, node, fields);
+            Diag.set(b.programs.diag, "", .none);
+        };
+    }
+
     /// `EXISTS (SELECT ... FROM ... WHERE ... GROUP BY ... HAVING ...)`: group the inner relation first and semi/anti-join
     /// on the correlated conditions. When correlated (`on.len > 0`), `GROUP BY` must be non-empty (so an outer row with no
     /// inner rows produces zero groups, avoiding the count bug) and every inner column referenced by `on` must be a bare
     /// `GROUP BY` key (so every row of a group agrees on `on`).
     fn existsGrouped(b: *Binder, table: Table, sub: anytype, negated: bool) anyerror!c.RelationId {
+        if (sub.order_by.count > 0) return b.unsupported("ORDER BY");
         if (sub.where != null and try hasWindow(sub.where))
             return b.refusedWindow("a window function in WHERE is not supported", .{});
         if (sub.where != null and try b.anyAggregate(&.{sub.where})) {
@@ -2150,15 +2190,9 @@ const Binder = struct {
         var items: std.ArrayList(Item) = .empty;
         var star = false;
         for (list(sub.result_columns)) |column| {
-            const expr: *Node = if (column.kind == lp.LP_RESULT_COLUMN) column.u.result_column.expr else column;
-            switch (expr.kind) {
-                lp.LP_EXPR_STAR => star = true,
-                lp.LP_EXPR_LITERAL_INT => {},
-                lp.LP_EXPR_COLUMN_REF => {
-                    if (try all.find(expr) == null) return all.unknown(expr);
-                },
-                else => return b.unsupported("an expression in the SELECT list of EXISTS"),
-            }
+            const expr = selected(column);
+            if (expr.kind == lp.LP_EXPR_STAR) star = true;
+            try b.idle(table, raw_right, expr, "an expression in the SELECT list of EXISTS");
             try items.append(b.arena, .{ .node = expr, .name = "" });
         }
         // `GROUP BY 2` is the second column of the SELECT list, not the number.

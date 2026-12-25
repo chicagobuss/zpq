@@ -150,9 +150,7 @@ test "join order: a key that can fail doesn't decide it beside one that can't" {
     const a: Table = .{ .name = "a", .k = &.{ 1, 3, 3, 3, 3 }, .v = &.{ 1, 2, 2, 2, 2 } };
     const b: Table = .{ .name = "b", .k = &.{ 1, 1, 2 }, .v = &.{ 1, 2, 3 } };
     const small: Table = .{ .name = "c", .k = &.{ 1, 1 }, .v = &.{ 5, 7 } };
-    try expect(
-        &.{ a, b, small },
-        "SELECT b.v, c.v AS w FROM $a JOIN $b ON a.k = b.k JOIN $c ON c.k = b.k AND c.v % 2 = a.v % 2",
+    try expect(&.{ a, b, small }, "SELECT b.v, c.v AS w FROM $a JOIN $b ON a.k = b.k JOIN $c ON c.k = b.k AND c.v % 2 = a.v % 2",
         \\{"v":1,"w":5}
         \\{"v":1,"w":7}
         \\{"v":2,"w":5}
@@ -256,6 +254,75 @@ test "join: without an equality every row of the other table is a match" {
         }
         try expect(tables, case[0], want.items);
     }
+}
+
+test "join: what EXISTS selects and sorts by only has to mean something" {
+    const a: Table = .{ .name = "a", .k = &.{ 2, 1, 3 }, .v = &.{ 10, 20, 99 } };
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 2 }, .v = &.{ 5, 15, 25 } };
+    const tables: []const Table = &.{ a, b };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const two_is = "{\"v\":10}\n";
+    const two_is_not = "{\"v\":20}\n{\"v\":99}\n";
+    const forms = [_][2][]const u8{
+        .{ "SELECT v FROM $a WHERE EXISTS (SELECT {s} FROM $b WHERE b.k = a.k AND b.v > 5)", two_is },
+        .{ "SELECT v FROM $a WHERE NOT EXISTS (SELECT {s} FROM $b WHERE b.k = a.k AND b.v > 5)", two_is_not },
+        .{ "SELECT v FROM $a WHERE EXISTS (SELECT DISTINCT {s} FROM $b WHERE b.v > 99)", "" },
+        .{ "SELECT v FROM $a WHERE EXISTS (SELECT {s} FROM $b WHERE b.k = a.k GROUP BY b.k HAVING count(*) > 1)", two_is },
+        .{ "SELECT v FROM $a WHERE NOT EXISTS (SELECT b.k, {s} FROM $b WHERE b.k = a.k GROUP BY 1 HAVING count(*) > 1)", two_is_not },
+        .{ "SELECT v FROM $a WHERE EXISTS (SELECT 1 AS one FROM $b WHERE b.k = a.k AND b.v > 5 ORDER BY {s})", two_is },
+        .{ "SELECT v FROM $a WHERE NOT EXISTS (SELECT b.v FROM $b WHERE b.k = a.k AND b.v > 5 ORDER BY b.v DESC NULLS LAST, {s})", two_is_not },
+    };
+    for ([_][]const u8{
+        "1",           "NULL",                  "'x'",                  "''",
+        "true",        "false",                 "1.5",                  "1e2",
+        "-1",          "1 + 1",                 "b.v",                  "a.v",
+        "b.v + 1",     "abs(b.v - a.v)",        "NULL, 'x'",            "b.k, NULL, 1.5",
+        "(NULL)",      "DATE '2026-01-31'",     "CAST(b.v AS VARCHAR)", "CASE WHEN b.v > 5 THEN 'x' END",
+        "b.v IS NULL", "b.v > a.v AND b.k = 2",
+    }) |what| for (forms) |form| {
+        const sql = try std.mem.replaceOwned(u8, mem, form[0], "{s}", what);
+        errdefer std.debug.print("{s}\n", .{sql});
+        try expect(tables, sql, form[1]);
+    };
+    // So does a WITH in it, which hides one around it.
+    for ([_][]const u8{
+        "SELECT v FROM $a WHERE EXISTS (WITH x AS (SELECT k, v FROM $b) SELECT 1 FROM x WHERE x.k = a.k AND x.v > 5)",
+        "SELECT v FROM $a WHERE EXISTS (WITH x(q) AS (SELECT k FROM $b WHERE v > 5), y AS (SELECT q FROM x) SELECT NULL FROM y WHERE y.q = a.k ORDER BY 1)",
+        "WITH z AS (SELECT k, v FROM $b) SELECT v FROM $a WHERE EXISTS (WITH x AS (SELECT k FROM z WHERE v > 5) SELECT 1 FROM x WHERE x.k = a.k)",
+        "WITH x AS (SELECT k, v FROM $a) SELECT x.v FROM x WHERE EXISTS (WITH x AS (SELECT k, v FROM $b) SELECT 1 FROM x AS i WHERE i.k = x.k AND i.v > 5)",
+        "SELECT v FROM $a WHERE EXISTS (WITH x AS (SELECT k FROM $b) SELECT 1 FROM x WHERE x.k = a.k GROUP BY x.k HAVING count(*) > 1)",
+        "SELECT v FROM $a WHERE EXISTS (WITH x AS (SELECT w FROM $b) SELECT 1 FROM $b WHERE b.k = a.k AND b.v > 5)",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        try expect(tables, sql, two_is);
+    }
+    try expect(
+        tables,
+        "SELECT v FROM $a WHERE NOT EXISTS (WITH x AS (SELECT k FROM $b WHERE v > 5) SELECT 1 FROM x WHERE x.k = a.k) AND EXISTS (WITH x AS (SELECT 1 AS one FROM $b) SELECT 1 FROM x)",
+        two_is_not,
+    );
+    const loop = "SELECT v FROM $a WHERE EXISTS (WITH RECURSIVE x AS (SELECT k FROM $b) SELECT 1 FROM x WHERE x.k = a.k)";
+    try t.expectError(error.CteRecursive, expect(tables, loop, ""));
+
+    try expect(tables, "SELECT v FROM $a WHERE EXISTS (SELECT b.v AS w FROM $b WHERE b.k = a.k AND b.v > 5 ORDER BY w)", two_is);
+    try expect(tables, "SELECT v FROM $a WHERE EXISTS (SELECT * FROM $b WHERE b.k = a.k AND b.v > 5 ORDER BY 2)", two_is);
+
+    // Names that aren't there are errors. An aggregate function makes one row of none, so the answer would be another.
+    for ([_]struct { []const u8, anyerror }{
+        .{ "b.w", error.UnknownColumn },
+        .{ "b.w + 1", error.UnknownColumn },
+        .{ "abz(b.v)", error.UnknownFunction },
+        .{ "count(*)", error.UnsupportedQuery },
+        .{ "max(b.v) + 1", error.UnsupportedQuery },
+        .{ "row_number() OVER ()", error.UnsupportedQuery },
+        .{ "(SELECT max(v) FROM $a)", error.UnsupportedQuery },
+    }) |case| for (forms) |form| {
+        const sql = try std.mem.replaceOwned(u8, mem, form[0], "{s}", case[0]);
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectError(case[1], expect(tables, sql, ""));
+    };
 }
 
 test "join: without an equality there are many more rows than a tile holds" {

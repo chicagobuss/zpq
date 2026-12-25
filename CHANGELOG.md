@@ -12,7 +12,7 @@ There is no Windows build for 0.7.0. On Windows, stay on [0.6.4](https://github.
 
 ### How much faster?
 
-**preliminary, measured on a release candidate** (candidate 24 against the published 0.6.4 binary).
+**preliminary, measured on a release candidate** (measured against the published 0.6.4 binary).
 Seconds, summed over the matched queries. Each time is the median of eight paired rounds after warm-up
 in fresh processes on Linux x86-64. A ratio of 2× means the candidate took half as long.
 
@@ -43,15 +43,20 @@ three Mini cases whose answers differed within floating-point tolerance.
 - Join more than 64 tables, join repeated keys on both sides, and use cycles, expression keys and
   non-equality conditions. CTEs, windows and grouping sets run in memory. A scalar subquery can
   supply a value in a join condition. See [SQL support and limits](docs/capabilities.md).
-- Stream Arrow IPC to stdout or a local file with `--format arrow`. A batch ends with 65,536 rows or
-  1 MiB of values, so the stream has the same bytes for every `-j` and `--max-memory`. Read whole
+- Stream Arrow IPC to stdout or a local file with `--format arrow`. Buffers are 64-byte aligned. A batch ends with 65,536 rows or
+  1 MiB of values (batch cut boundaries can differ from 0.6.4), so the stream has the same bytes for every `-j` and `--max-memory`. Read whole
   Parquet structs or name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can
   work even when a column's values have incompatible types.
 - Use `sum`, `avg` and `avg_state` on BOOLEAN. Several quantiles of the same column share work.
   An OR filter can skip a group or page when every branch rules it out.
 - [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity
-  after throttling. **Upgrade coordinators and workers together.** Workers accept structured plans
-  v1 and v2. The original aggregate workers now use v2 partial results for exact DECIMAL averages.
+  after throttling. Lambda also accepts `sql` requests (0.6.4 did not). **Upgrade coordinators and workers together.**
+  Workers accept structured plans v1 and v2. The original aggregate workers now use v2 partial results for exact DECIMAL
+  averages, and a mismatch with a 0.6.4 worker fails with `UnsupportedPartialVersion` and an upgrade hint.
+  Worker refusals report `WorkerRefused: <Reason>`. In fan-out aggregates, `count(distinct ...)`, `stddev` and empty
+  files now work; integer counts and sums print as integers instead of `2000.0`; `--group-by "(g)"` names the key `g`;
+  an unknown `--order-by` without groups is refused (`UnknownOrderColumn`); and a duplicate key or an aggregate colliding
+  with a group key is refused (`DuplicateOutputColumn`).
   SQL fan-out has its own protocol. If workers share a remote
   path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
 
@@ -62,13 +67,16 @@ three Mini cases whose answers differed within floating-point tolerance.
   order you need. Give computed and window columns explicit aliases if you depend on their spelling.
   An exact match takes precedence when column names differ only by case.
 - **Errors.** Unsupported queries refused before execution exit 2, including incompatible join keys,
-  `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` and incompatible set operations. File and
-  execution errors can exit 1. An error can arrive before the header. `WITH … UPDATE` is refused
-  instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit around
-  164 levels. The binder limits computed expressions to 33 levels. Use a separate subquery to
-  project a nested field before referring to it in a join. EXISTS with LIMIT or under OR is refused.
-- **Types.** Boolean arithmetic such as `flag + 1` is refused. Quote an integer literal to compare
-  it as text to a VARCHAR. Use typed literals for dates and times. An empty integer UNION branch may
+  `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING`, incompatible set operations, `WindowDefaultType`,
+  `WindowTimestampDefault`, `BadS3Url` and `AmbiguousColumn`. File and execution errors can exit 1.
+  Error messages name the column (and include `"column"` in JSON responses). An error can arrive before the header.
+  `WITH … UPDATE` is refused instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit
+  around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
+  Use a separate subquery to project a nested field before referring to it in a join. `EXISTS` with `LIMIT` or under
+  `OR` is refused. `INTERVAL` in `WHERE` between two columns is refused without the old hint sentence.
+- **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted number converts the text
+  for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the
+  number. `s = '1'` is unchanged. Use typed literals for dates and times. An empty integer UNION branch may
   need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
   comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
   casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
@@ -86,15 +94,19 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Memory.** Try `--max-memory 40MB`. This working budget includes remote upload buffers and
   decoded structured plans. Large joins, groups or writes may need a higher limit. Leave room for
   the binary, thread stacks, mapped pages and allocator overhead. A small limit can slow uploads.
-- **Parquet.** Listing every column in file order can copy pages with their existing encodings and
-  filters, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
+- **Parquet.** Listing every column in file order (with SQL `SELECT` or `--select`) can copy pages with their existing
+  codec, encodings and missing page indexes, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
 - **Old zstd data.** Pages with zstd frames from before zstd 1.0 (2016) are refused. Their decoders have known
   out-of-bounds reads, so zpq no longer contains them.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream
-  refuses `profile_url`.
+  refuses `profile_url`. Oversized profiles are omitted with `"profile_omitted": true` instead of exceeding the response limit.
+  Six JSON error `reason` values changed: `NestedRowOutputNotSupported` to `UnsupportedColumn`, `AmbiguousJoinColumn` to
+  `AmbiguousColumn`, `AmbiguousOutputColumn` to `DuplicateOutputColumn`, `ColumnMustBeGrouped` to `UnknownColumn`,
+  `UnsupportedStatement` to `UnsupportedQuery`, and `AggregateMutexWithSelect` (`engine`) to `AggregateOutputUrlConflict`
+  (`bad_request`).
 - **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.
   Check [environment settings](docs/execution_knobs.md) for obsolete overrides. Build from source
   with Zig 0.17.1 or a later 0.17 release.

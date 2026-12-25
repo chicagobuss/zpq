@@ -519,6 +519,33 @@ test "last rows: where neither form has the memory to keep a table of WITH, the 
     try t.expectError(error.ExceededMemoryBudget, none);
 }
 
+test "a table of WITH on both sides of a join is read again without what only others look at" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "SELECT a.k AS p FROM x a JOIN x b ON a.k = b.k + 5",
+        "SELECT a.k AS p FROM x a LEFT JOIN x b ON a.k = b.k * 3 AND a.owes < b.owes",
+        "SELECT a.k AS p FROM x a WHERE EXISTS (SELECT 1 FROM x b WHERE b.k = a.k + 3 AND b.owes > a.owes)",
+        "SELECT a.k AS p FROM x a WHERE a.k NOT IN (SELECT owes FROM x)",
+    }) |joined| {
+        const form = try std.fmt.allocPrint(a, "WITH x AS (SELECT k, name, owes FROM {{people}} WHERE k < 9000) " ++
+            "{s} UNION ALL SELECT length(name) AS p FROM x", .{joined});
+        const sql = try files.sql(form);
+        const want = try run(a, sql, .{});
+        try t.expect(std.mem.count(u8, want.said, "\n") > 9000);
+        for ([_]usize{ 1, 3 }) |workers| for (0..4) |robbed| {
+            errdefer std.debug.print("{s}, {d} workers, {d} without memory\n", .{ joined, workers, robbed });
+            const got = try run(a, sql, .{ .workers = workers, .memory = 24 << 20, .robbed = robbed, .after = 0 });
+            try t.expectEqual(robbed, got.attempt);
+            try t.expectEqualStrings(want.said, got.said);
+        };
+    }
+}
+
 test "last rows: a row that has been found is found again, whatever its footer says" {
     var files: Files = undefined;
     try files.init();

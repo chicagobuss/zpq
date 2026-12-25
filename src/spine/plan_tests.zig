@@ -1714,6 +1714,54 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
     );
 }
 
+/// The plan of `sql` for three workers.
+fn planOf(arena: std.mem.Allocator, parse: *lp.arena_t, programs: *Programs, sql: []const u8, memory: usize) !c.Plan {
+    programs.* = .{ .arena = arena, .parse = parse };
+    const bound = try arena.create(c.Bound);
+    const written = try bind.bind(arena, programs, .{ .describe = describe }, sql, .{});
+    bound.* = try joins.ordered(arena, programs, written);
+    return choose.choose(arena, bound, programs, .{ .workers = 3, .memory = memory, .copies = true });
+}
+
+test "plan: whoever reads a table of WITH again leaves out the columns that only others look at" {
+    const x = "WITH x AS (SELECT a, b, d FROM t WHERE d > 0) ";
+    for ([_]struct { []const u8, []const []const usize }{
+        // By the order of the reads: the columns of `t` that aren't read there. It has a, b and d here.
+        .{ x ++ "SELECT a FROM x UNION ALL SELECT a FROM x WHERE b = 'x'", &.{ &.{1}, &.{} } },
+        .{ x ++ "SELECT p.a, length(p.b) AS l FROM x p JOIN (SELECT a, count(*) AS n FROM x GROUP BY a) q ON p.a = q.a", &.{ &.{1}, &.{} } },
+        // What only the rest of a join's condition asks for is looked at too.
+        .{
+            x ++ "SELECT p.a FROM x p JOIN (SELECT a, min(b) AS m FROM x GROUP BY a) q ON p.a = q.a AND p.b < q.m",
+            &.{ &.{}, &.{} },
+        },
+        .{ x ++ "SELECT count(*) AS n FROM x UNION ALL SELECT min(a) AS n FROM x WHERE b = 'x'", &.{ &.{ 0, 1 }, &.{} } },
+        .{ x ++ "SELECT a FROM (SELECT a, b FROM x) UNION ALL SELECT a FROM (SELECT * FROM x ORDER BY b, d LIMIT 3)", &.{ &.{1}, &.{} } },
+        // The filter is asked wherever the table is read. A value that is worked out for nobody needs its columns too.
+        .{ x ++ "SELECT a FROM (SELECT a, length(b) AS l FROM x) UNION ALL SELECT a FROM x WHERE a > 1", &.{ &.{}, &.{1} } },
+    }) |case| {
+        const sql, const left_out = case;
+        errdefer std.debug.print("{s}\n", .{sql});
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = undefined;
+        const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 20);
+        try t.expect(plan.attempts[plan.attempts.len - 1].reads_again);
+        for (plan.attempts) |attempt| {
+            var n: usize = 0;
+            for (attempt.steps) |step| if (step.op == .read) {
+                const read = step.op.read;
+                defer n += 1;
+                const want: []const usize = if (attempt.reads_again) left_out[n] else &.{};
+                try t.expectEqual(want.len, read.unread.len);
+                for (want, read.unread) |slot, column| try t.expect(read.columns[slot].reads(column));
+            };
+            try t.expectEqual(@as(usize, if (attempt.reads_again) 2 else 1), n);
+        }
+    }
+}
+
 test "plan: whoever reads a table of WITH again tells the read no more than where the table is kept" {
     // Else only one of the two would believe a wrong footer, and memory would decide between their answers.
     for ([_][]const u8{
@@ -1747,7 +1795,11 @@ test "plan: whoever reads a table of WITH again tells the read no more than wher
                 const source = bound.sources[step.op.read.source.index()];
                 if (!std.mem.eql(u8, source.name, "t")) continue;
                 n.* += 1;
-                if (i == 1) kept = step else if (i == 2) try t.expectEqualDeep(kept, step);
+                if (i == 1) kept = step;
+                if (i != 2) continue;
+                var again = step;
+                again.op.read.unread = &.{}; // that is about columns, which no footer decides
+                try t.expectEqualDeep(kept, again);
             };
         }
         try t.expectEqual(1, reads[1]);

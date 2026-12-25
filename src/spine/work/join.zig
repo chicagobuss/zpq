@@ -128,7 +128,8 @@ const BuildStore = struct {
             const store = w.store;
             if (t.columns.len != store.schema.len) return error.SchemaMismatch;
             for (t.columns, store.schema) |col, field| {
-                if (R.columnType(col) != field.lane()) return error.SchemaMismatch;
+                // One that nobody looks at may be left out. See `ReadPlan.unread`.
+                if (col.data != .omitted and R.columnType(col) != field.lane()) return error.SchemaMismatch;
             }
             if (!hasKept(t) or w.failed != null) return .{};
 

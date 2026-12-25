@@ -358,6 +358,8 @@ const Planner = struct {
     scalar_steps: []?c.StepId = &.{},
     steps: std.ArrayList(c.Step) = .empty,
     phases: std.ArrayList(c.Phase) = .empty,
+    /// The reads of the attempt at hand that belong to a relation in `again`.
+    read_again: std.ArrayList(c.StepId) = .empty,
 
     fn planned(p: *Planner, settings: Settings, quick: []const Way, spare: []const Way) !Planned {
         var all: Planned = .{};
@@ -425,6 +427,7 @@ const Planner = struct {
     fn attempt(p: *Planner) !c.Attempt {
         p.steps = .empty;
         p.phases = .empty;
+        p.read_again = .empty;
         p.sealed = try p.arena.alloc(?c.StepId, p.bound.relations.len);
         @memset(p.sealed, null);
         p.held = try p.arena.alloc(?c.StepId, p.bound.relations.len);
@@ -452,7 +455,7 @@ const Planner = struct {
 
         if (p.sends) {
             _ = try p.arms(p.root); // the last phase of these makes the groups
-            return p.attempted();
+            return try p.attempted();
         }
         const root = p.relationAt(p.root);
         var last: c.Step.Op = .{ .limit = .{} };
@@ -471,10 +474,13 @@ const Planner = struct {
         if (last.limit.limit) |most| p.mayStop(arms_, most +| last.limit.offset);
         _ = try p.phase(arms_, p.root, &.{}, last);
         p.keepOrder();
-        return p.attempted();
+        return try p.attempted();
     }
 
-    fn attempted(p: *const Planner) c.Attempt {
+    fn attempted(p: *Planner) !c.Attempt {
+        for (p.phases.items) |one| for (one.arms) |arm_| {
+            if (std.mem.indexOfScalar(c.StepId, p.read_again.items, arm_.read) != null) try p.leaveOut(arm_, one.into);
+        };
         return .{
             .borrowed_group = p.borrowed,
             .steps = p.steps.items,
@@ -516,7 +522,10 @@ const Planner = struct {
     fn sealIfShared(p: *Planner, id: c.RelationId, from: []Draft) ![]Draft {
         if (p.readers[id.index()] < 2) return from;
         if (p.again[id.index()]) {
-            for (from) |*one| one.again = true;
+            for (from) |*one| {
+                one.again = true;
+                try p.read_again.append(p.arena, one.read);
+            }
             return from;
         }
         const done = try p.phase(from, id, &.{}, .{ .sort = .{} });
@@ -2287,6 +2296,66 @@ const Planner = struct {
         return found;
     }
 
+    /// Whoever keeps a relation needs the columns that all its readers look at. One that reads it again for itself leaves
+    /// out those that only the others do.
+    fn leaveOut(p: *Planner, arm_: c.Arm, into: c.StepId) !void {
+        const plan = &p.stepAt(arm_.read).op.read;
+        const all = try p.arena.alloc(bool, p.stepAt(into).schema.len);
+        @memset(all, true);
+        var looks = all;
+        var at = arm_.steps.len + 1;
+        while (at > 0) : (at -= 1) {
+            const id = if (at > arm_.steps.len) into else arm_.steps[at - 1];
+            const width = if (at > 1) p.stepAt(arm_.steps[at - 2]).schema.len else plan.columns.len;
+            looks = try p.looksAt(p.stepAt(id).op, looks, width);
+        }
+        plan.unread = try p.unlooked(plan.columns, looks);
+    }
+
+    /// Which of the `width` columns that a step is given it looks at, if those that say so in `wanted` matter of what it
+    /// hands on. A column that it only passes on it doesn't look at itself.
+    fn looksAt(p: *const Planner, op: c.Step.Op, wanted: []const bool, width: usize) ![]bool {
+        const looks = try p.arena.alloc(bool, width);
+        @memset(looks, false);
+        const Look = struct {
+            programs: *const Programs,
+            looks: []bool,
+            pub fn call(ctx: @This(), id: c.ProgramId, _: Programs.ProgramUse) !void {
+                // Of a pair of rows, the columns after these are the held one's.
+                for (ctx.programs.of(id).reads) |slot| if (slot < ctx.looks.len) {
+                    ctx.looks[slot] = true;
+                };
+            }
+        };
+        const look: Look = .{ .programs = p.programs, .looks = looks };
+        switch (op) {
+            .rows => |rows| {
+                if (rows.filter) |filter| try look.call(filter, .{ .input = .first });
+                if (rows.project) |project| {
+                    for (project, wanted) |id, matters| {
+                        if (matters or p.programs.of(id).does != .column) try look.call(id, .{ .input = .first });
+                    }
+                } else for (looks, wanted) |*one, matters| {
+                    one.* = one.* or matters;
+                }
+            },
+            .probe => |probe| {
+                try Programs.forEachStepProgram(op, look);
+                // It asks for the type of each that it hands on, whether that matters there or not.
+                for (probe.out) |from| if (from == .this) {
+                    looks[from.this] = true;
+                };
+            },
+            .group, .keys, .cells => try Programs.forEachStepProgram(op, look),
+            .build => |build| {
+                try Programs.forEachStepProgram(op, look);
+                for (build.holds) |slot| looks[slot] = true;
+            },
+            .read, .regroup, .sort, .limit, .window, .scalar => @memset(looks, true),
+        }
+        return looks;
+    }
+
     /// The columns of a source that nobody looks at if all that is wanted of relation `id` are these keys. `except`
     /// those that are to be read all the same.
     fn unread(
@@ -2319,6 +2388,11 @@ const Planner = struct {
             const own = slot.physical() orelse continue;
             if (std.mem.indexOfScalar(c.ColumnId, except, own.id) != null) look.* = true;
         }
+        return p.unlooked(columns, looks);
+    }
+
+    /// The columns that no slot in `looks` is of. Several slots can be of one column.
+    fn unlooked(p: *const Planner, columns: []const c.ReadSlot, looks: []const bool) ![]const c.ColumnId {
         var none: std.ArrayList(c.ColumnId) = .empty;
         for (columns) |slot| {
             const own = slot.physical() orelse continue;

@@ -1224,12 +1224,10 @@ pub const Part = struct {
             try list.ensureTotalCapacityPrecise(part.a, groups * words);
         }
         if (layout.positions) try part.positions.ensureTotalCapacityPrecise(part.a, groups);
-        if (bytes < 1 << 20) return;
-        for (part.blocks()) |block| {
-            if (advise) huge_pages.adviseBlock(block);
-            // Those that are there already have their pages, and so will all the others.
-            huge_pages.fill(block);
-        }
+        // Small pages come one at a time, as they are written. To ask for many at once takes less of the processor, but
+        // the system gives them under the lock that every block taken or given back needs too, and with 16 workers most
+        // of them stood there.
+        if (advise) for (part.blocks()) |block| huge_pages.adviseBlock(block);
     }
 
     /// Where its groups lie, but for what each has apart.

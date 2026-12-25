@@ -164,8 +164,6 @@ pub const Lists = struct {
     wants_large: ?bool = null,
     /// What the last slab still has room for.
     left: []u8 = &.{},
-    /// So much of that has its pages.
-    ready: usize = 0,
     /// Chunks that had rows once, each with the address of the next.
     spare: usize = 0,
     /// Texts that are too long for a chunk, and those of dictionaries, which many rows have in common.
@@ -525,17 +523,9 @@ pub const Lists = struct {
             return at;
         }
         if (l.left.len == 0) l.left = try l.newSlab();
-        if (l.ready == 0) l.makeReady();
         const at = @intFromPtr(l.left.ptr);
         l.left = l.left[l.chunk..];
-        l.ready -= l.chunk;
         return at;
-    }
-
-    /// Have the next pages of what is left before rows go there. Not all of them, since no more rows may come.
-    fn makeReady(l: *Lists) void {
-        l.ready = @min(l.left.len, huge_pages.huge_page_size);
-        if (l.left.len >= huge_pages.fill_step) huge_pages.fill(l.left[0..l.ready]);
     }
 
     /// As much as there is already, so that few rows take little.

@@ -70,6 +70,30 @@ pub const Connections = struct {
     /// Wait until the client has closed `fd` or `stopping` is set. Nothing is read, so a client that is still sending
     /// stays blocked.
     pub fn hold(fd: posix.fd_t, stopping: *const std.atomic.Value(bool)) void {
+        if (@import("builtin").os.tag == .macos) {
+            // A peer's FIN needn't produce POLLHUP while our write half is open. Watch EOF even with
+            // unread data. CLEAR keeps those same bytes from waking us again on every wait.
+            const queue = std.c.kqueue();
+            if (queue < 0) @panic("cannot watch the stand-in store's connection");
+            defer _ = std.c.close(queue);
+            const watch = [_]std.c.Kevent{.{
+                .ident = @intCast(fd),
+                .filter = std.c.EVFILT.READ,
+                .flags = std.c.EV.ADD | std.c.EV.CLEAR,
+                .fflags = 0,
+                .data = 0,
+                .udata = 0,
+            }};
+            var event: [1]std.c.Kevent = undefined;
+            var changes: []const std.c.Kevent = &watch;
+            while (!stopping.load(.acquire)) {
+                const n = std.Io.Kqueue.kevent(queue, changes, &event, &.{ .sec = 0, .nsec = 5 * std.time.ns_per_ms }) catch
+                    @panic("cannot wait for the stand-in store's connection");
+                if (n != 0 and event[0].flags & std.c.EV.EOF != 0) return;
+                changes = &.{};
+            }
+            return;
+        }
         // Without RDHUP Linux says nothing of a client that has read everything and closes. `std` doesn't have it there.
         const closed = if (@hasDecl(posix.POLL, "RDHUP"))
             posix.POLL.RDHUP

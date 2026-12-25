@@ -189,6 +189,7 @@ fn planFrom(
     var later: std.ArrayList(Way) = .empty; // quick only where the usual one has too little memory
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
     var counts = false;
+    var splits = false;
     if (!p.scan_all and !p.sends) {
         const cells = try p.topCells();
         const values = if (cells) |top| top.loop.cells.values != null else false;
@@ -196,6 +197,8 @@ fn planFrom(
             p.readsQuickly(top.group) and !(values and try p.valuesFit(top, settings.memory orelse std.math.maxInt(usize)))
         else
             false;
+        splits = quickly and !values and try p.canSplit(cells.?.group);
+        p.yields = splits;
         const twice = quickly and !values and try p.canWriteAll(cells.?.group);
         const asks_footers = bound.on_pairs == null;
         if (if (asks_footers) try p.topCounts() else null) |top| {
@@ -207,7 +210,9 @@ fn planFrom(
             try spare.append(arena, quick.items[0]);
         }
         if (counts or quick.items.len == 0) if (cells) |top| {
-            if (quickly and !values) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .few } });
+            // If the groups may be few, making them says so, and that they are the answer. But with the values of
+            // count(DISTINCT x) in sets that takes long, and to count the rows of each key doesn't.
+            if (quickly and !values and !splits) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .few } });
             if (twice and p.writesInRoom(top.group)) try quick.append(arena, .{ .root = bound.root, .top = top });
             // Cells take the least memory, but tell too little apart if hardly any key has more rows than others. How many
             // there are must not depend on the limit, so whoever has no room for the first ones tries again with fewer.
@@ -261,7 +266,8 @@ fn planFrom(
         const len = if (i < usually) usually else ways.len;
         const last = ways[len - 1];
         if (way.top != null or way.tries or way.root != last.root) {
-            const target = if (one.budget.fixed or !way.inCells()) next else if (i < usual_at) usual_at else first_fixed;
+            // If the counts of all keys leave too many of them, cells do so too, and the usual way makes groups of the values.
+            const target = if (one.budget.fixed or !way.inCells() and !(splits and i < usual_at)) next else if (i < usual_at) usual_at else first_fixed;
             const same_rows = (way.top != null or way.tries) and !way.asksFooters() and !ways[target].asksFooters();
             try edges.append(arena, .{ .reason = .proof, .target = target, .same_rows = same_rows });
         }
@@ -487,6 +493,9 @@ const Planner = struct {
     /// `Way.tries`, and whether there is such an attempt, since there are such values.
     tries: bool = false,
     tried: bool = false,
+    /// Whether an attempt that counts the rows of each key first gives way to the usual one if a few of the groups that are
+    /// left have most of the rows.
+    yields: bool = false,
     /// What the attempt at hand answers.
     root: c.RelationId,
     /// The subqueries that stand for a value in it.
@@ -2458,6 +2467,14 @@ const Planner = struct {
         return .{ .keys = try std.mem.concat(p.arena, c.ProgramId, &.{ grouping.keys, &.{of} }), .calls = calls.items };
     }
 
+    /// Whether `byValues` finds something to do for the groups `id`.
+    fn canSplit(p: *Planner, id: c.RelationId) !bool {
+        p.splits = true;
+        defer p.splits = false;
+        const relation = p.relationAt(id);
+        return try p.byValues(id, relation.inputs[0], relation.does.group) != null;
+    }
+
     /// The groups of `id`, made of those that `byValues` says, which have the columns `fields`.
     fn ofFiner(p: *Planner, id: c.RelationId, fields: c.Schema) !c.GroupPlan {
         const grouping = p.relationAt(id).does.group;
@@ -2516,12 +2533,13 @@ const Planner = struct {
         for (grouping.calls) |call| {
             if (!call.distinct or p.setsPay(under, grouping.keys, call.arg.?)) continue;
             if (try p.bitsPay(under, grouping.keys, call.arg.?) != null) continue;
-            if (counted) return .always;
+            if (counted and !p.yields) return .always;
             bytes +|= p.bytesApart(under, grouping.keys, call.arg.?);
             // A row doesn't wait only if each of its values has a bit.
             all_have_bits = all_have_bits and try p.haveBits(under, grouping.keys, call.arg.?);
         }
         if (bytes == 0) return .no;
+        if (counted) return if (hasRoomApart(bytes, p.peak)) .unless_uneven else .always;
         if (all_have_bits) return .always;
         if (p.tries and p.canTry(under)) p.tried = true;
         return p.howApart(under, bytes);

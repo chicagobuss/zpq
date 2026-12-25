@@ -198,6 +198,8 @@ test "distinct: rows that don't wait after all give the same answer in the same 
             "SELECT many, count(DISTINCT v) AS d, sum(DISTINCT v) AS s, min(DISTINCT v) AS m FROM '{s}' GROUP BY many LIMIT 900",
             "SELECT many, count(DISTINCT v) AS d FROM '{s}' GROUP BY many ORDER BY d DESC LIMIT 7",
             "SELECT many, count(DISTINCT v) AS d, count(*) AS n FROM '{s}' GROUP BY many",
+            // The rows of each key are counted first, and only those of the largest wait.
+            "SELECT many, count(DISTINCT v) AS d, count(*) AS n FROM '{s}' GROUP BY many ORDER BY n DESC LIMIT 7",
             "SELECT many + few AS k, count(DISTINCT v) AS d FROM '{s}' GROUP BY k",
             "SELECT many, few, count(DISTINCT v) FILTER (WHERE few > 1) AS d, count(DISTINCT v + few) AS e FROM '{s}' WHERE v > 0 GROUP BY many, few",
             "SELECT few, count(DISTINCT v - few) AS d, avg(DISTINCT v - few) AS e FROM '{s}' GROUP BY few",

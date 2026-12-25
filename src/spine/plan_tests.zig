@@ -3719,6 +3719,53 @@ test "plan: rows are written down only if there can be room for all of them" {
     }
 }
 
+test "plan: groups aren't made to see whether they are few if the values of count(DISTINCT x) can be groups too" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { []const u8, bool }{
+        .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY place ORDER BY m DESC LIMIT 10", true },
+        .{ "SELECT place, count(DISTINCT address) AS n, count(*) AS m, sum(person) AS s FROM visits GROUP BY place ORDER BY m DESC, place LIMIT 10", true },
+        // Nothing is told apart here, or an average can't be put together, or there are values of two kinds.
+        .{ "SELECT place, count(*) AS m FROM visits GROUP BY place ORDER BY m DESC LIMIT 10", false },
+        .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m, avg(person) AS s FROM visits GROUP BY place ORDER BY m DESC LIMIT 10", false },
+        .{ "SELECT place, count(DISTINCT visit) AS n, count(DISTINCT address) AS o, count(*) AS m FROM visits GROUP BY place ORDER BY m DESC LIMIT 10", false },
+    }) |case| for ([_]?usize{ null, 1 << 30, 1 << 20 }) |memory| {
+        const sql, const splits = case;
+        errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = a, .parse = parse };
+        const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
+        const bound = try joins.ordered(a, &programs, written);
+        const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .memory = memory });
+        const Of = struct {
+            fn cells(one: c.Attempt) bool {
+                return for (one.steps) |step| {
+                    if (step.op == .cells) break true;
+                } else false;
+            }
+            fn group(one: c.Attempt) c.GroupPlan {
+                return for (one.steps) |step| {
+                    if (step.op == .group) break step.op.group;
+                } else unreachable;
+            }
+        };
+        const first = plan.attempts[0];
+        try t.expectEqual(!splits, Of.group(first).few != null);
+        try t.expectEqual(splits, Of.cells(first));
+        if (!splits) continue;
+        // If the counts leave too many keys, nobody counts once more.
+        const next = for (first.edges) |edge| {
+            if (edge.reason == .proof) break plan.attempts[edge.target];
+        } else unreachable;
+        try t.expect(!Of.cells(next) and !next.budget.fixed);
+        // Nor does one worker get most of the rows that are left, if there is room for the other way.
+        try t.expectEqual(if (memory == 1 << 20) Wait.always else .unless_uneven, Of.group(first).values_wait);
+        if (memory != 1 << 20) try t.expectEqual(2, Of.group(next).keys.len);
+    };
+}
+
 test "plan: rows are counted once more in fewer cells only if these have no room for all that they can need" {
     for ([_]struct { ?u64, []const usize }{
         .{ 0, &.{64 << 10} },

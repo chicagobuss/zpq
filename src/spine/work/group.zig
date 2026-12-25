@@ -1931,8 +1931,9 @@ const Group = struct {
             for (w.weights) |*waiting| weighed += waiting.load(.monotonic);
         }
         if (which == .in_common and (counted < 2 or weighed < 4 * least_weighed)) return false;
-        // After a filter there can be so few that one worker is through with them before all have read the file again.
-        const all = @max(weighed, read / 3);
+        // After a filter there can be so few that one worker is through with them before all have read the file again. If
+        // the groups to make are known, the other way would even make all of them.
+        const all = @max(weighed, if (s.cells != null) read else read / 3);
         const cached = s.sizes.cache / 32; // about what `Seen` takes for a value
         const now = if (which == .all) cached else cached *| read / @max(rows_in_all, read);
         const most = @max(now, all / lists * 4);

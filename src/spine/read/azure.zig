@@ -180,6 +180,21 @@ pub const Object = struct {
         return o.get(a, .{ .span = .{ .start = head.len - take, .len = take } }, head.version, span_into);
     }
 
+    /// One address as given, without expanding `*`.
+    pub fn literal(a: A, path: []const u8) !store.Address {
+        const pat_path = switch (remote_url.classifyAzureOpenQuery(path)) {
+            .sas => |sp| sp.path,
+            .params => |sp| sp.path,
+            .literal => |p| p,
+            .damaged_sas => return error.DamagedAzureSas,
+        };
+        _ = try s3.Url.parse(path);
+        return .{
+            .public = try a.dupe(u8, remote_url.stripQuery(pat_path)),
+            .open = try a.dupe(u8, path),
+        };
+    }
+
     /// Match the CLI's single star in the last part of the name, returning an `Address` per blob whose `public` face
     /// is secret-free and whose `open` face carries the full URL (including any inline SAS or snapshot/version query).
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const store.Address {
@@ -190,12 +205,8 @@ pub const Object = struct {
             .damaged_sas => return error.DamagedAzureSas,
         };
         const star = std.mem.indexOfScalar(u8, pat_path, '*') orelse {
-            _ = try s3.Url.parse(path);
             const one = try a.alloc(store.Address, 1);
-            one[0] = .{
-                .public = try a.dupe(u8, remote_url.stripQuery(pat_path)),
-                .open = try a.dupe(u8, path),
-            };
+            one[0] = try literal(a, path);
             return one;
         };
         if (has_params) return error.BadS3Url;

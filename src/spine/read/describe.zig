@@ -73,7 +73,7 @@ pub const Use = struct {
 };
 
 /// A part of a file.
-pub const Piece = struct { path: []const u8, span: Snapshot.Span = .{}, version: ?[]const u8 = null };
+pub const Piece = C.Piece;
 
 /// Bind a caller-owned in-memory Parquet or CSV file to the same `Snapshot` and `local.zig` reader path.
 pub fn describeMemory(arena: A, brief: A, entries: []const MemoryFile, name: []const u8, use: Use) !C.Source {
@@ -176,11 +176,11 @@ pub fn describeMany(
         // The folder may have many files that don't match, and their names are of no use after this.
         var listing: std.heap.ArenaAllocator = .init(brief);
         defer listing.deinit();
-        // As a pattern, the name of a file that has a star in it may stand for others too.
-        const starred = use.pieces.len > 0 and std.mem.indexOfScalar(u8, inp, '*') != null;
+        // A name that comes with its piece is that of one file, whatever is in it.
+        const literal = use.pieces.len > 0;
         if (store.isRemote(inp)) {
-            const expanded: []const store.Address = if (starred)
-                &.{.{ .public = store.publicName(inp), .open = inp }}
+            const expanded: []const store.Address = if (literal)
+                &.{try store.literal(listing.allocator(), inp)}
             else
                 try store.expand(cloud.?, listing.allocator(), inp);
             if (expanded.len == 0) return error.NoFiles;
@@ -190,7 +190,7 @@ pub fn describeMany(
                 try all_paths.append(arena, addr.public);
             }
         } else {
-            const expanded: []const []const u8 = if (starred)
+            const expanded: []const []const u8 = if (literal)
                 &.{inp}
             else
                 try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null);

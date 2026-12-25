@@ -1031,6 +1031,10 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
             diagnosticPrint("zpq query: input file path {s} too long\n", .{zpq.core.remote_url.stripQuery(in)})
         else
             diagnosticPrint("zpq query: input file path too long\n", .{}),
+        error.RowGroupOutOfRange => if (cleanInput(diag)) |in|
+            diagnosticPrint("zpq query: row group range is past the end of {s}\n", .{in})
+        else
+            diagnosticPrint("zpq query: row group range is past the end of the input\n", .{}),
         else => return false,
     }
     return true;

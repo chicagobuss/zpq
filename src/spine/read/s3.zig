@@ -105,12 +105,17 @@ pub const Object = struct {
         return try o.get(a, .{ .last = n }, null, null);
     }
 
+    /// One address as given, without expanding `*`.
+    pub fn literal(a: A, path: []const u8) !store.Address {
+        const own = try a.dupe(u8, path);
+        return .{ .public = own, .open = own };
+    }
+
     /// Match the CLI's single star in the last part of the name.
     pub fn expand(t: *store.Transport, a: A, path: []const u8) ![]const store.Address {
         const star = std.mem.indexOfScalar(u8, path, '*') orelse {
             const one = try a.alloc(store.Address, 1);
-            const own = try a.dupe(u8, path);
-            one[0] = .{ .public = own, .open = own };
+            one[0] = try literal(a, path);
             return one;
         };
         const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return error.BadArgs;

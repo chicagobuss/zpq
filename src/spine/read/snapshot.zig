@@ -59,22 +59,7 @@ pub const Snapshot = struct {
     }
 };
 
-/// From `start` up to `end` of `of` parts of a file that have about as many row groups. Whoever has the next part begins
-/// where this one ends.
-pub const Span = struct {
-    start: u32 = 0,
-    end: u32 = 1,
-    of: u32 = 1,
-
-    /// Of `n` row groups, the first and the one behind the last.
-    pub fn among(span: Span, n: usize) [2]usize {
-        const many: u64 = n;
-        return .{ @intCast(span.start * many / span.of), @intCast(span.end * many / span.of) };
-    }
-    pub fn sound(span: Span) bool {
-        return span.start <= span.end and span.end <= span.of and span.of > 0;
-    }
-};
+pub const Span = C.Piece.Span;
 
 /// `meta` is null for CSV, which has no footer. It holds the schema alone, settled with those of the other files. What
 /// a query needs of the row groups is in `footer`, once learn.zig knows which columns that is. `csv` is there for CSV

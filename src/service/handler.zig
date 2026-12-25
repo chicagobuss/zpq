@@ -659,14 +659,16 @@ fn runSpine(
             return result_cap.admit(allocator, answer);
         }
         const grouped = req.aggregate != null or req.group_by != null;
+        const pieces = try flagPieces(allocator, req);
+        defer if (pieces) |p| allocator.free(p);
         const answer = if (grouped and options.bloom_filters.len > 0)
             error.BloomFilterNeedsRows
         else if (columns) |taker|
-            answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flagsOf(req) }, taker.spine)
+            answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flagsOf(req, pieces) }, taker.spine)
         else if (req.sql) |text|
             answers.sql(setting, capped.allocator(), text)
         else if (options.output) |path|
-            answers.write(setting, allocator, flagsOf(req), .{
+            answers.write(setting, allocator, flagsOf(req, pieces), .{
                 .path = path,
                 .codec = options.codec,
                 .limit = options.max_memory_explicit,
@@ -680,7 +682,7 @@ fn runSpine(
                 .max_result_bytes = result_cap.bytes,
             })
         else
-            answers.aggregate(setting, capped.allocator(), flagsOf(req));
+            answers.aggregate(setting, capped.allocator(), flagsOf(req, pieces));
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
@@ -783,8 +785,18 @@ fn withTypes(setting: @import("answer.zig").Setting, part: *const request.Part, 
     return std.fmt.allocPrint(setting.gpa, "{s},\"schema\":\"{b64}\"}}", .{ response[0 .. response.len - 1], types });
 }
 
+/// One `spine.Piece` per input when a request specifies `row_groups`; null entries keep their whole file.
+fn flagPieces(allocator: std.mem.Allocator, req: *const request.Request) !?[]const ?zpq.spine.Piece {
+    const ranges = req.row_groups orelse return null;
+    const out = try allocator.alloc(?zpq.spine.Piece, ranges.len);
+    for (out, req.inputs, ranges) |*dst, path, maybe| {
+        dst.* = if (maybe) |r| .{ .path = path, .span = .{ .start = r.start, .end = r.end, .of = r.of } } else null;
+    }
+    return out;
+}
+
 /// A request without SQL, in the words of the command line's flags.
-fn flagsOf(req: *const request.Request) zpq.spine.FlagQuery {
+fn flagsOf(req: *const request.Request, pieces: ?[]const ?zpq.spine.Piece) zpq.spine.FlagQuery {
     return .{
         .inputs = req.inputs,
         .names = req.columns,
@@ -792,6 +804,7 @@ fn flagsOf(req: *const request.Request) zpq.spine.FlagQuery {
         .filter = req.filter,
         .group_by = req.group_by,
         .aggregate = req.aggregate,
+        .pieces = pieces,
         // Only groups have an order to give. Without them earlier releases passed over it, so requests may still have it.
         .column_order = if (req.group_by != null) req.column_order else null,
     };
@@ -856,7 +869,7 @@ fn engineFor(
         defer captured.end();
         var diag: Diag = .{};
         const statement: zpq.route.Statement = .{
-            .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req) },
+            .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req, null) },
             .admit = spineAdmission(pool, env, budget),
         };
         const choice = zpq.route.choose(allocator, asked, gapsOf(req), statement, &diag) catch |err| {
@@ -890,10 +903,7 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
     // What a coordinator sends is one thing with whatever comes along with it.
     if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) return .initOne(.legacy_worker);
-    return .init(.{
-        // Fan-out too, by somebody who splits a query themselves.
-        .legacy_worker = req.row_groups != null,
-    });
+    return .empty;
 }
 
 /// How many workers the new engine gets: as many as the request says, or else what the computer has.

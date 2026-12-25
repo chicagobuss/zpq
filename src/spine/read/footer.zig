@@ -23,7 +23,7 @@ pub fn invalid(diag: ?*Diag, path: []const u8, err: anyerror) anyerror {
     Diag.keepInput(diag, path, err);
     return switch (err) {
         // The first is about memory, and the others about what no reader here can do with a good file.
-        error.OutOfMemory, error.EncryptedFile, error.ExternalColumnChunk, error.InvalidDecimalType => err,
+        error.OutOfMemory, error.EncryptedFile, error.ExternalColumnChunk, error.InvalidDecimalType, error.RowGroupOutOfRange => err,
         else => error.NotParquet,
     };
 }
@@ -378,6 +378,7 @@ pub const Kept = struct {
             reader.pos = at;
             try pass.list(&reader);
         }
+        if (pass.out_of_range or (!pass.saw_list and pass.span.among(0) == null)) return error.RowGroupOutOfRange;
         return .{
             .groups = pass.groups.items,
             .columns = try a.dupe(u32, columns),
@@ -504,12 +505,17 @@ const Pass = struct {
     leaves: ?metadata.LeafPaths = null,
     groups: std.ArrayList(Group) = .empty,
     rows: i64 = 0,
+    saw_list: bool = false,
+    out_of_range: bool = false,
 
     fn list(p: *Pass, reader: *thrift.Reader) !void {
+        p.saw_list = true;
         const count = schema.FileMetaData.rowGroupCount(reader) catch |err| return damaged(err);
         // Each takes a byte at least.
         if (count > reader.remaining()) return error.BadMetadata;
-        const first, const end = p.span.among(count);
+        const range = p.span.among(count);
+        if (range == null) p.out_of_range = true;
+        const first, const end = range orelse .{ 0, 0 };
         try p.groups.ensureTotalCapacityPrecise(p.a, p.groups.items.len + (end - first));
         for (0..count) |at| {
             // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
@@ -862,4 +868,70 @@ test "spine read: a footer cut short anywhere is refused, and gives back all it 
         const want = if (metadata.openFooter(a, footer[0..n])) |_| return error.TestUnexpectedResult else |err| err;
         try t.expectError(want, Kept.read(a, t.allocator, footer[0..n], 1 << 40, &.{0}, .{}));
     }
+}
+
+test "spine read: Span supports whole row-group ranges and rejects out-of-range footers" {
+    try t.expect((Span{ .start = 0, .end = 0, .of = null }).sound());
+    try t.expect((Span{ .start = 2, .end = 5, .of = null }).sound());
+    try t.expect(!(Span{ .start = 3, .end = 2, .of = null }).sound());
+    try t.expect(!(Span{ .start = 0, .end = 2, .of = 1 }).sound());
+    try t.expect(!(Span{ .start = 0, .end = 0, .of = 0 }).sound());
+    try t.expectEqual([2]usize{ 2, 5 }, (Span{ .start = 2, .end = 5, .of = null }).among(8).?);
+    try t.expectEqual([2]usize{ 8, 8 }, (Span{ .start = 8, .end = 8, .of = null }).among(8).?);
+    try t.expectEqual(null, (Span{ .start = 0, .end = 9, .of = null }).among(8));
+    try t.expectEqual(null, (Span{ .start = 9, .end = 9, .of = null }).among(8));
+    try t.expectEqual([2]usize{ 0, 0 }, (Span{ .start = 0, .end = 0, .of = null }).among(0).?);
+    try t.expectEqual(null, (Span{ .start = 0, .end = 1, .of = null }).among(0));
+    try t.expectEqual([2]usize{ 0, 0 }, (Span{ .start = 0, .end = 1, .of = 1 }).among(0).?);
+    try t.expectEqual([2]usize{ 2, 6 }, (Span{ .start = 1, .end = 3, .of = 4 }).among(8).?);
+
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/full_match.parquet");
+    const good = try metadata.openFooter(a, try footerOf(bytes));
+
+    // A 0-row-group footer, encoded both with an empty row_groups list and with field 4 omitted entirely.
+    var empty_meta = good;
+    empty_meta.row_groups = .empty;
+    empty_meta.num_rows = 0;
+    var empty_tw: thrift.Writer = .init(a);
+    try empty_meta.write(&empty_tw);
+    const empty_list_footer = try a.dupe(u8, empty_tw.bytes());
+
+    var omitted_tw: thrift.Writer = .init(a);
+    omitted_tw.writeStructBegin();
+    try omitted_tw.writeFieldI32(1, empty_meta.version);
+    try omitted_tw.writeFieldListBegin(2, .Struct, empty_meta.schema.items.len);
+    for (empty_meta.schema.items) |*se| try se.write(&omitted_tw);
+    try omitted_tw.writeFieldI64(3, 0);
+    try omitted_tw.writeStructEnd();
+    const omitted_footer = try a.dupe(u8, omitted_tw.bytes());
+
+    for ([_][]const u8{ empty_list_footer, omitted_footer }) |footer| {
+        const whole = try Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 0, .of = null });
+        try t.expectEqual(@as(usize, 0), whole.groups.len);
+        const frac = try Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 1, .of = 1 });
+        try t.expectEqual(@as(usize, 0), frac.groups.len);
+        try t.expectError(error.RowGroupOutOfRange, Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 0, .end = 1, .of = null }));
+        try t.expectError(error.RowGroupOutOfRange, Kept.read(a, t.allocator, footer, 1 << 40, &.{0}, .{ .start = 1, .end = 1, .of = null }));
+    }
+
+    // `invalid` preserves RowGroupOutOfRange instead of rewriting it to NotParquet, and records the input path.
+    var diag: Diag = .{};
+    try t.expectEqual(error.RowGroupOutOfRange, invalid(&diag, "f.parquet", error.RowGroupOutOfRange));
+    try t.expectEqualStrings("f.parquet", diag.input.?);
+    try t.expectEqual(error.RowGroupOutOfRange, diag.cause.?);
+
+    // Footer damage is still reported even when the requested span is past the end.
+    var bad_meta = good;
+    const bad_groups = try a.dupe(schema.RowGroup, good.row_groups.items);
+    bad_meta.row_groups = .fromOwnedSlice(bad_groups);
+    const bad_chunks = try a.dupe(schema.ColumnChunk, bad_groups[bad_groups.len - 1].columns.items);
+    bad_groups[bad_groups.len - 1].columns = .fromOwnedSlice(bad_chunks);
+    bad_chunks[bad_chunks.len - 1].meta_data.?.total_compressed_size = -1;
+    var bad_tw: thrift.Writer = .init(a);
+    try bad_meta.write(&bad_tw);
+    const want_bad = if (metadata.openFooter(a, bad_tw.bytes())) |_| return error.TestUnexpectedResult else |err| err;
+    try t.expectError(want_bad, Kept.read(a, t.allocator, bad_tw.bytes(), 1 << 40, &.{0}, .{ .start = 0, .end = 99, .of = null }));
 }

@@ -220,6 +220,7 @@ pub const Query = struct {
             .sql => |sql| .{ .sql = sql },
             .flags => |given| text: {
                 files.inputs = given.inputs;
+                files.pieces = given.pieces;
                 break :text .{ .flags = given };
             },
             .memory => |m| text: {
@@ -402,6 +403,8 @@ pub const Query = struct {
         diag: ?*Diag,
         /// Command-line flags name several files for the one table there is. Null if a table's name is its file.
         inputs: ?[]const []const u8 = null,
+        /// Per input, parallel to `inputs`: restrict that literal file to a row-group span and optional version.
+        pieces: ?[]const ?read.Piece = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
         /// One table is only a part of what its name says.
@@ -432,6 +435,14 @@ pub const Query = struct {
             };
             var use = files.use;
             var names: []const []const u8 = files.inputs orelse &.{name};
+            if (files.pieces) |given| {
+                if (given.len != names.len) return error.RowGroupOutOfRange;
+                const own = try arena.alloc(read.Piece, given.len);
+                for (own, names, given) |*dst, path, maybe| {
+                    dst.* = maybe orelse .{ .path = path };
+                }
+                use.pieces = own;
+            }
             if (files.split) |split| if (split.question.split) |own_name| if (std.mem.eql(u8, name, own_name)) {
                 const own = try arena.alloc([]const u8, split.files.len);
                 for (own, split.files) |*path, file| path.* = file.path;
@@ -1556,4 +1567,110 @@ test "fanout reads the upper levels of ROLLUP, distinct and joins from merged gr
         try g.finish(try m.finish(), &result.writer);
         try t.expectEqualStrings(expected.written(), result.written());
     }
+}
+
+test "FlagQuery.pieces keeps duplicate inputs, checks versions, and rejects out-of-range spans" {
+    const t = std.testing;
+    const path = "ci/fixtures/parquet/full_match.parquet";
+    const runCount = struct {
+        fn call(a: std.mem.Allocator, q_in: FlagQuery, diag: ?*Diag) !struct { rows: i64, summary: c.Summary } {
+            var q: Query = undefined;
+            try q.initSource(a, .{ .flags = q_in }, null, .{}, null, diag);
+            defer q.deinit();
+            var out = std.Io.Writer.Allocating.init(a);
+            defer out.deinit();
+            var sink = jsonl.Sink.initShape(q.schema(), q.shape(), &out.writer, diag);
+            const run = try q.runInto(a, sink.sink(), false);
+            const obj = (try std.json.parseFromSlice(std.json.Value, a, out.written(), .{})).value.object;
+            return .{ .rows = obj.get("c").?.integer, .summary = run.summary };
+        }
+    }.call;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Same file twice with different spans (disjoint and overlapping): both occurrences count.
+    const disjoint = try runCount(a, .{
+        .inputs = &.{ path, path },
+        .aggregate = "count(*) AS c",
+        .pieces = &.{
+            .{ .path = path, .span = .{ .start = 0, .end = 2, .of = null } },
+            .{ .path = path, .span = .{ .start = 5, .end = 8, .of = null } },
+        },
+    }, null);
+    try t.expectEqual(@as(i64, 1000), disjoint.rows);
+    try t.expectEqual(@as(u64, 2), disjoint.summary.files_in);
+    try t.expectEqual(@as(u64, 5), disjoint.summary.row_groups_in);
+    try t.expectEqual(@as(u64, 1000), disjoint.summary.rows_in);
+
+    const overlap = try runCount(a, .{
+        .inputs = &.{ path, path },
+        .aggregate = "count(*) AS c",
+        .pieces = &.{
+            .{ .path = path, .span = .{ .start = 0, .end = 3, .of = null } },
+            null,
+        },
+    }, null);
+    try t.expectEqual(@as(i64, 2200), overlap.rows);
+    try t.expectEqual(@as(u64, 11), overlap.summary.row_groups_in);
+
+    // Matching version succeeds; mismatched version fails with SourceChanged naming the file.
+    const src = try read.describeMany(null, a, t.allocator, null, &.{path}, .{}, null);
+    const matching = try runCount(a, .{
+        .inputs = &.{path},
+        .aggregate = "count(*) AS c",
+        .pieces = &.{.{ .path = path, .span = .{ .start = 0, .end = 2, .of = null }, .version = src.versions[0] }},
+    }, null);
+    try t.expectEqual(@as(i64, 400), matching.rows);
+
+    var diag: Diag = .{};
+    var bad_ver_q: Query = undefined;
+    try t.expectError(error.SourceChanged, bad_ver_q.initSource(t.allocator, .{ .flags = .{
+        .inputs = &.{path},
+        .aggregate = "count(*) AS c",
+        .pieces = &.{.{ .path = path, .span = .{ .start = 0, .end = 2, .of = null }, .version = "wrong" }},
+    } }, null, .{}, null, &diag));
+    try t.expectEqualStrings(path, diag.input.?);
+
+    // Length mismatch is rejected before opening any file.
+    var mismatch_q: Query = undefined;
+    try t.expectError(error.RowGroupOutOfRange, mismatch_q.initSource(t.allocator, .{ .flags = .{
+        .inputs = &.{ path, path },
+        .aggregate = "count(*) AS c",
+        .pieces = &.{.{ .path = path, .span = .{ .start = 0, .end = 1, .of = null } }},
+    } }, null, .{}, null, null));
+
+    // A 0-row-group Parquet file accepts [0, 0] and [0, 1, 1], and refuses [0, 1] naming the file.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const empty_path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "empty.parquet" });
+    {
+        var writer_q: Query = undefined;
+        try writer_q.init(t.allocator, "SELECT n FROM '" ++ path ++ "' WHERE n < -1", .{}, null, null);
+        defer writer_q.deinit();
+        var file = try std.Io.Dir.cwd().createFile(t.io, empty_path, .{});
+        defer file.close(t.io);
+        var target: output_file.Target = .{ .fd = file.handle, .seekable = true };
+        var sink = parquet.ParquetSink.initTarget(writer_q.schema(), writer_q.parquetLayout(), target.target());
+        defer sink.deinit();
+        _ = try writer_q.run(t.allocator, sink.sink());
+    }
+    try t.expectEqual(@as(i64, 0), (try runCount(a, .{
+        .inputs = &.{empty_path},
+        .aggregate = "count(*) AS c",
+        .pieces = &.{.{ .path = empty_path, .span = .{ .start = 0, .end = 0, .of = null } }},
+    }, null)).rows);
+    try t.expectEqual(@as(i64, 0), (try runCount(a, .{
+        .inputs = &.{empty_path},
+        .aggregate = "count(*) AS c",
+        .pieces = &.{.{ .path = empty_path, .span = .{ .start = 0, .end = 1, .of = 1 } }},
+    }, null)).rows);
+    var empty_diag: Diag = .{};
+    var empty_bad: Query = undefined;
+    try t.expectError(error.RowGroupOutOfRange, empty_bad.initSource(t.allocator, .{ .flags = .{
+        .inputs = &.{empty_path},
+        .aggregate = "count(*) AS c",
+        .pieces = &.{.{ .path = empty_path, .span = .{ .start = 0, .end = 1, .of = null } }},
+    } }, null, .{}, null, &empty_diag));
+    try t.expectEqualStrings(empty_path, empty_diag.input.?);
 }

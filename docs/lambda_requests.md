@@ -3,7 +3,7 @@
 `zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
 the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests, and `sql` works the same in both.
 
-The `prepare_partial` and `partial` operations use the new engine. Requests with top-level `row_groups` or `plan`
+The `prepare_partial` and `partial` operations and top-level `row_groups` use the new engine. Requests with `plan`
 and the original aggregate worker operations still use the engine of zpq 0.6.
 
 | Field | Type | Meaning |

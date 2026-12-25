@@ -50,4 +50,8 @@ pub const Object = struct {
     pub fn expand(_: *store.Transport, _: A, _: []const u8) ![]const store.Address {
         return error.UnknownStore;
     }
+
+    pub fn literal(_: A, _: []const u8) !store.Address {
+        return error.UnknownStore;
+    }
 };

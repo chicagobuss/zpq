@@ -1357,6 +1357,265 @@ test "service reports helpful Azure and gs:// error messages with typed address 
     }
 }
 
+/// Columnar sink matching `today`'s `engine.ColumnarSink` for row-group parity checks.
+const TodayTaken = struct {
+    arena: std.mem.Allocator,
+    names: []const u8 = "",
+    rows: usize = 0,
+
+    fn sink(self: *TodayTaken) zpq.engine.ColumnarSink {
+        return .{ .ctx = self, .schema_fn = onSchema, .batch_fn = onBatch };
+    }
+
+    fn onSchema(ctx: *anyopaque, cols: []const zpq.core.expr.agg.OutputCol) anyerror!void {
+        const self: *TodayTaken = @ptrCast(@alignCast(ctx));
+        var names: std.ArrayList([]const u8) = .empty;
+        for (cols) |col| try names.append(self.arena, try self.arena.dupe(u8, col.name));
+        self.names = try std.mem.join(self.arena, " ", names.items);
+    }
+
+    fn onBatch(ctx: *anyopaque, _: []const zpq.core.expr.agg.OutputCol, lo: usize, hi: usize) anyerror!void {
+        const self: *TodayTaken = @ptrCast(@alignCast(ctx));
+        self.rows += hi - lo;
+    }
+};
+
+test "row_groups routes to the new engine with parity across aggregates, writes, Arrow, duplicates, and S3" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const full = "ci/fixtures/parquet/full_match.parquet";
+    const full_in = "{\"inputs\":[\"" ++ full ++ "\"],";
+    const dup_in = "{\"inputs\":[\"" ++ full ++ "\",\"" ++ full ++ "\"],";
+    const agg = "\"aggregate\":\"count(*) AS c, count(n) AS cn, sum(n) AS sn, min(n) AS mn, max(n) AS xn\"";
+
+    // Default engine (no ZPQ_ENGINE) now serves top-level row_groups on spine.
+    {
+        const resp = try service.handle(t.io, a, .empty, full_in ++ "\"row_groups\":[[0,2]]," ++ agg ++ ",\"profile\":true}", &pool, null);
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{ .parse_numbers = false })).object;
+        try t.expect(obj.get("ok").?.bool);
+        try t.expectEqualStrings("spine", obj.get("profile").?.object.get("meta").?.object.get("engine").?.string);
+    }
+
+    // Scalar and grouped aggregate parity (values and counters) at 1 and 3 workers, plus union of slices == whole file.
+    for ([_][]const u8{
+        full_in ++ "\"row_groups\":[[0,8]]," ++ agg ++ "}",
+        full_in ++ "\"row_groups\":[[0,3]]," ++ agg ++ "}",
+        full_in ++ "\"row_groups\":[[3,7]]," ++ agg ++ ",\"parallelism\":3}",
+        full_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}",
+        full_in ++ "\"row_groups\":[[8,8]]," ++ agg ++ "}",
+        full_in ++ "\"row_groups\":[[1,3,4]]," ++ agg ++ ",\"filter\":\"n > 100\"}",
+        full_in ++ "\"row_groups\":[[0,4]]," ++ agg ++ ",\"trust_stats\":true}",
+        full_in ++ "\"row_groups\":[[0,4]]," ++ agg ++ ",\"scan_all\":true,\"filter\":\"n > 100\"}",
+        full_in ++ "\"row_groups\":null," ++ agg ++ "}",
+        full_in ++ "\"row_groups\":[null]," ++ agg ++ "}",
+        full_in ++ "\"row_groups\":[[0,3]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c, sum(n) AS sn\"}",
+        full_in ++ "\"row_groups\":[[3,3]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c, sum(n) AS sn\"}",
+        dup_in ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}",
+        dup_in ++ "\"row_groups\":[[0,3],[2,5]]," ++ agg ++ ",\"parallelism\":3}",
+        dup_in ++ "\"row_groups\":[null,[0,1]]," ++ agg ++ "}",
+    }) |body| {
+        errdefer std.debug.print("agg body: {s}\n", .{body});
+        const old = try said(a, &pool, "ZPQ_ENGINE=today", body);
+        const new = try said(a, &pool, "ZPQ_ENGINE=spine", body);
+        for ([_][]const u8{
+            "ok",           "files_in",      "rows_in",           "rows_scanned",
+            "rows_matched", "row_groups_in", "row_groups_pruned", "bytes_in",
+        }) |field| try t.expectEqualStrings(try json(a, old.get(field)), try json(a, new.get(field)));
+        for ([_]std.json.ObjectMap{ old, new }) |one| if (one.get("agg")) |rows| if (rows == .array)
+            std.mem.sort(std.json.Value, rows.array.items, a, byText);
+        try t.expectEqualStrings(try json(a, old.get("agg")), try json(a, new.get("agg")));
+    }
+
+    // Union of disjoint slices (whole-group and fractional) equals the whole file.
+    const whole_agg = (try said(a, &pool, "ZPQ_ENGINE=spine", full_in ++ agg ++ "}")).get("agg").?.object;
+    for ([_][]const []const u8{
+        &.{ "[0,2]", "[2,5]", "[5,8]" },
+        &.{ "[0,1,3]", "[1,2,3]", "[2,3,3]" },
+    }) |slices| {
+        var total_c: i64 = 0;
+        var total_cn: i64 = 0;
+        var total_sn: i64 = 0;
+        for (slices) |slice| {
+            const body = try std.fmt.allocPrint(a, "{s}\"row_groups\":[{s}],{s}}}", .{ full_in, slice, agg });
+            const got = (try said(a, &pool, "ZPQ_ENGINE=spine", body)).get("agg").?.object;
+            total_c += try std.fmt.parseInt(i64, got.get("c").?.number_string, 10);
+            total_cn += try std.fmt.parseInt(i64, got.get("cn").?.number_string, 10);
+            if (got.get("sn").? == .number_string) total_sn += try std.fmt.parseInt(i64, got.get("sn").?.number_string, 10);
+        }
+        try t.expectEqual(try std.fmt.parseInt(i64, whole_agg.get("c").?.number_string, 10), total_c);
+        try t.expectEqual(try std.fmt.parseInt(i64, whole_agg.get("cn").?.number_string, 10), total_cn);
+        try t.expectEqual(try std.fmt.parseInt(i64, whole_agg.get("sn").?.number_string, 10), total_sn);
+    }
+
+    // Write parity (plain copy, filtered, columns, select, empty slice, duplicate input) and union of written slices.
+    for ([_][]const u8{
+        "\"row_groups\":[[0,3]]",
+        "\"row_groups\":[[1,4]],\"filter\":\"n > 100\"",
+        "\"row_groups\":[[2,6]],\"columns\":[\"n\",\"b\"]",
+        "\"row_groups\":[[0,2]],\"select\":\"n, n + 1 AS m\"",
+        "\"row_groups\":[[3,3]]",
+        "\"row_groups\":[[0,2],[6,8]]",
+    }, 0..) |spec, idx| {
+        const prefix = if (idx == 5) dup_in else full_in;
+        var rows: [2][]u8 = undefined;
+        var replies: [2]std.json.ObjectMap = undefined;
+        for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }, &rows, &replies, 0..) |eng, *row_out, *rep, ei| {
+            const out_path = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "rg-{d}-{d}.parquet", .{ idx, ei }) });
+            const body = try std.fmt.allocPrint(a, "{s}{s},\"output_url\":\"{s}\"}}", .{ prefix, spec, out_path });
+            rep.* = try said(a, &pool, eng, body);
+            row_out.* = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT * FROM '{s}'\"}}", .{out_path}));
+        }
+        errdefer std.debug.print("write spec: {s}\n", .{spec});
+        for ([_][]const u8{
+            "ok",           "files_in",      "rows_in",
+            "rows_matched", "row_groups_in", "bytes_in",
+        }) |field| try t.expectEqualStrings(try json(a, replies[0].get(field)), try json(a, replies[1].get(field)));
+        try t.expect(replies[1].contains("row_groups_kept"));
+        const scanned = try std.fmt.parseInt(u64, replies[1].get("rows_scanned").?.number_string, 10);
+        const matched = try std.fmt.parseInt(u64, replies[1].get("rows_matched").?.number_string, 10);
+        const total = try std.fmt.parseInt(u64, replies[1].get("rows_in").?.number_string, 10);
+        try t.expect(matched <= scanned and scanned <= total);
+        try t.expectEqualStrings(rows[0], rows[1]);
+    }
+
+    // Written union check: concatenate [0,2], [2,5], [5,8] row counts via a 0-RG output file test too.
+    const empty_out = try std.fs.path.join(a, &.{ dir, "rg-empty.parquet" });
+    _ = try said(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{s}\"row_groups\":[[3,3]],\"output_url\":\"{s}\"}}", .{ full_in, empty_out }));
+    var slice_paths: [3][]const u8 = undefined;
+    for ([_][]const u8{ "[0,2]", "[2,5]", "[5,8]" }, &slice_paths, 0..) |slice, *sp, i| {
+        sp.* = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "rg-part-{d}.parquet", .{i}) });
+        const body = try std.fmt.allocPrint(a, "{s}\"row_groups\":[{s}],\"output_url\":\"{s}\"}}", .{ full_in, slice, sp.* });
+        _ = try said(a, &pool, "ZPQ_ENGINE=spine", body);
+    }
+    const union_sql = try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT count(*) AS c, sum(n) AS sn FROM '{s}/rg-part-*.parquet'\"}}", .{dir});
+    const union_got = (try std.json.parseFromSliceLeaky(std.json.Value, a, try ask(a, &pool, "ZPQ_ENGINE=spine", union_sql), .{ .parse_numbers = false })).object;
+    const union_row = (try std.json.parseFromSliceLeaky(std.json.Value, a, union_got.get("ndjson").?.string, .{ .parse_numbers = false })).object;
+    try t.expectEqualStrings(whole_agg.get("c").?.number_string, union_row.get("c").?.number_string);
+    try t.expectEqualStrings(whole_agg.get("sn").?.number_string, union_row.get("sn").?.number_string);
+
+    // Arrow columnar parity (row scan, grouped aggregate, empty slice) and union of slices == whole file.
+    for ([_][]const u8{
+        full_in ++ "\"row_groups\":[[0,3]],\"columns\":[\"n\",\"b\"],\"filter\":\"n > 100\"}",
+        full_in ++ "\"row_groups\":[[1,4]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c\"}",
+        full_in ++ "\"row_groups\":[[3,3]],\"columns\":[\"n\"]}",
+        dup_in ++ "\"row_groups\":[[0,2],[5,8]],\"columns\":[\"n\"]}",
+    }) |body| {
+        errdefer std.debug.print("arrow body: {s}\n", .{body});
+        var old_taken: TodayTaken = .{ .arena = a };
+        var new_taken: Taken = .{ .arena = a };
+        const old_env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=today"};
+        const new_env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &old_env } }, body, &pool, null, null, .{ .today = old_taken.sink(), .spine = undefined }));
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &new_env } }, body, &pool, null, null, new_taken.columns()));
+        try t.expectEqual(old_taken.rows, new_taken.rows);
+        try t.expectEqualStrings(old_taken.names, new_taken.names);
+    }
+    var arrow_union: usize = 0;
+    for ([_][]const u8{ "[0,2]", "[2,5]", "[5,8]" }) |slice| {
+        var taken: Taken = .{ .arena = a };
+        const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
+        const body = try std.fmt.allocPrint(a, "{s}\"row_groups\":[{s}],\"columns\":[\"n\"]}}", .{ full_in, slice });
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, body, &pool, null, null, taken.columns()));
+        arrow_union += taken.rows;
+    }
+    try t.expectEqual(@as(usize, 1600), arrow_union);
+
+    // Out-of-range row_groups (including 0-RG file and second input) report RowGroupOutOfRange naming input.
+    for ([_]struct { body: []const u8, input: []const u8 }{
+        .{ .body = full_in ++ "\"row_groups\":[[6,9]]," ++ agg ++ "}", .input = full },
+        .{ .body = full_in ++ "\"row_groups\":[[9,9]]," ++ agg ++ "}", .input = full },
+        .{ .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"row_groups\":[[0,1]],{s}}}", .{ empty_out, agg }), .input = empty_out },
+        .{ .body = dup_in ++ "\"row_groups\":[[0,2],[0,9]]," ++ agg ++ "}", .input = full },
+    }) |case| {
+        const old = try said(a, &pool, "ZPQ_ENGINE=today", case.body);
+        const new = try said(a, &pool, "ZPQ_ENGINE=spine", case.body);
+        try t.expectEqualStrings(old.get("reason").?.string, new.get("reason").?.string);
+        try t.expectEqualStrings("RowGroupOutOfRange", new.get("reason").?.string);
+        try t.expectEqualStrings(case.input, new.get("input").?.string);
+    }
+
+    // Local glob beside row_groups is opened literally (not expanded), matching 0.6.4.
+    const local_glob = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}/rg-part-*.parquet\"],\"row_groups\":[[0,1]],{s}}}", .{ dir, agg });
+    const old_glob = try said(a, &pool, "ZPQ_ENGINE=today", local_glob);
+    const new_glob = try said(a, &pool, "ZPQ_ENGINE=spine", local_glob);
+    try t.expectEqualStrings(old_glob.get("reason").?.string, new_glob.get("reason").?.string);
+    try t.expectEqualStrings("OpenFailed", new_glob.get("reason").?.string);
+
+    // S3 parity: slice, duplicate URL with different ranges, out-of-range, output_url, and literal pattern.
+    var s3_srv: zpq.io.fake_s3.FakeS3 = undefined;
+    try s3_srv.start(t.allocator);
+    defer s3_srv.deinit();
+    const full_bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, full, a, .unlimited);
+    try s3_srv.serveBytes("full.parquet", full_bytes);
+    const ep = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{s3_srv.port}, 0);
+    const s3_url = "s3://bkt/full.parquet";
+    const s3_in = "{\"inputs\":[\"" ++ s3_url ++ "\"],";
+    const s3_dup = "{\"inputs\":[\"" ++ s3_url ++ "\",\"" ++ s3_url ++ "\"],";
+    const s3_cases = [_][]const u8{
+        s3_in ++ "\"row_groups\":[[0,3]]," ++ agg ++ "}",
+        s3_dup ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}",
+        s3_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}",
+        s3_in ++ "\"row_groups\":[[0,2]],\"output_url\":\"s3://bkt/out.parquet\"}",
+        s3_in ++ "\"row_groups\":[[6,9]]," ++ agg ++ "}",
+        "{\"inputs\":[\"s3://bkt/f*.parquet\"],\"row_groups\":[[0,1]]," ++ agg ++ "}",
+    };
+    for (s3_cases) |body| {
+        errdefer std.debug.print("s3 body: {s}\n", .{body});
+        const old_env = [_:null]?[*:0]const u8{ "ZPQ_ENGINE=today", "AWS_ACCESS_KEY_ID=fake", "AWS_SECRET_ACCESS_KEY=sk", "AWS_REGION=us-east-1", ep };
+        const new_env = [_:null]?[*:0]const u8{ "ZPQ_ENGINE=spine", "AWS_ACCESS_KEY_ID=fake", "AWS_SECRET_ACCESS_KEY=sk", "AWS_REGION=us-east-1", ep };
+        const old_raw = try service.handle(t.io, a, .{ .block = .{ .slice = &old_env } }, body, &pool, null);
+        const new_raw = try service.handle(t.io, a, .{ .block = .{ .slice = &new_env } }, body, &pool, null);
+        const old = (try std.json.parseFromSliceLeaky(std.json.Value, a, old_raw, .{ .parse_numbers = false })).object;
+        const new = (try std.json.parseFromSliceLeaky(std.json.Value, a, new_raw, .{ .parse_numbers = false })).object;
+        const is_s3_write = std.mem.indexOf(u8, body, "\"output_url\"") != null;
+        for ([_][]const u8{ "ok", "reason", "files_in", "rows_in", "rows_matched", "row_groups_in" }) |field|
+            try t.expectEqualStrings(try json(a, old.get(field)), try json(a, new.get(field)));
+        if (old.get("input") != null) {
+            try t.expectEqualStrings(try json(a, old.get("input")), try json(a, new.get("input")));
+        } else if (new.get("reason") != null) {
+            try t.expectEqualStrings("s3://bkt/f*.parquet", new.get("input").?.string);
+        }
+        if (!is_s3_write) {
+            try t.expectEqualStrings(try json(a, old.get("bytes_in")), try json(a, new.get("bytes_in")));
+            try t.expectEqualStrings(try json(a, old.get("rows_scanned")), try json(a, new.get("rows_scanned")));
+        } else {
+            try t.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{full_bytes.len}), new.get("bytes_in").?.number_string);
+        }
+        if (old.get("agg") != null) try t.expectEqualStrings(try json(a, old.get("agg")), try json(a, new.get("agg")));
+    }
+
+    // S3 Piece.version mismatch returns SourceChanged naming the S3 URL.
+    {
+        const s3_env = [_:null]?[*:0]const u8{
+            "AWS_ACCESS_KEY_ID=fake",
+            "AWS_SECRET_ACCESS_KEY=sk",
+            "AWS_REGION=us-east-1",
+            ep,
+        };
+        var tr: spine.Transport = .{
+            .gpa = t.allocator,
+            .io = t.io,
+            .env = .{ .block = .{ .slice = &s3_env } },
+            .known = pool.metaCache(),
+        };
+        defer tr.deinit();
+        var diag: zpq.core.diag.Diag = .{};
+        var q: spine.Query = undefined;
+        try t.expectError(error.SourceChanged, q.initSource(t.allocator, .{ .flags = .{
+            .inputs = &.{s3_url},
+            .aggregate = "count(*) AS c",
+            .pieces = &.{.{ .path = s3_url, .span = .{ .start = 0, .end = 2, .of = null }, .version = "\"wrong-etag\"" }},
+        } }, null, .{}, &tr, &diag));
+        try t.expectEqualStrings(s3_url, diag.input.?);
+    }
+}
+
 test "a request with column_order but no groups is answered as if it had none" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

@@ -42,6 +42,35 @@ pub const Lane = types.Lane;
 pub const Meaning = types.Meaning;
 pub const Field = types.Field;
 pub const Schema = types.Schema;
+
+/// A part of a file.
+pub const Piece = struct {
+    path: []const u8,
+    span: Span = .{},
+    version: ?[]const u8 = null,
+
+    /// From `start` up to `end` of `of` parts of a file that have about as many row groups, or (when `of` is null) row
+    /// groups `start` up to `end` themselves. Whoever has the next part begins where this one ends.
+    pub const Span = struct {
+        start: u32 = 0,
+        end: u32 = 1,
+        of: ?u32 = 1,
+
+        /// Of `n` row groups, the first and the one behind the last; null when the span does not fit `n`.
+        pub fn among(span: Span, n: usize) ?[2]usize {
+            if (span.start > span.end) return null;
+            const of = span.of orelse return if (span.end <= n) .{ span.start, span.end } else null;
+            if (of == 0 or span.end > of) return null;
+            const many: u64 = n;
+            return .{ @intCast(@as(u64, span.start) * many / of), @intCast(@as(u64, span.end) * many / of) };
+        }
+        pub fn sound(span: Span) bool {
+            const of = span.of orelse return span.start <= span.end;
+            return span.start <= span.end and span.end <= of and of > 0;
+        }
+    };
+};
+
 pub const Source = struct {
     name: []const u8,
     paths: []const []const u8 = &.{}, // empty means the single path in name

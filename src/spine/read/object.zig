@@ -241,6 +241,12 @@ pub fn expand(t: *Transport, a: A, path: []const u8) ![]const Address {
     return error.UnknownStore;
 }
 
+/// One remote address as given, without expanding `*`.
+pub fn literal(a: A, path: []const u8) !Address {
+    inline for (stores) |store| if (store.owns(path)) return store.literal(a, path);
+    return error.UnknownStore;
+}
+
 pub const Range = union(enum) { last: usize, span: struct { start: usize, len: usize } };
 /// Part of an object. All of it borrows from the request's allocator, or `bytes` from the buffer it was given.
 pub const Part = struct {

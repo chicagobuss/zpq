@@ -1319,8 +1319,7 @@ test "lambda profiles an S3 query: requests, coalescing and footer fetches land 
     defer killChild(&child);
 
     const plain = "{\"inputs\":[\"s3://bkt/f0.parquet\",\"s3://bkt/f1.parquet\"]," ++ S3_AGG ++ ",\"profile\":true";
-    // With `row_groups` a request is part of a fan-out, which has another engine. Both say the same about S3.
-    // Cold, then warm: the second revalidates its cached footers.
+    // Cold, then warm: the second revalidates its cached footers, with or without `row_groups`.
     for ([_][]const u8{ plain ++ "}", plain ++ ",\"row_groups\":[null,null]}" }) |body| for (0..2) |_| {
         const resp = try invoke(&server, a, body);
         defer a.free(resp);

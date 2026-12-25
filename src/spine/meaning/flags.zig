@@ -12,6 +12,7 @@ const expr_parser = @import("../../core/expr/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const filter_parser = @import("../../core/filter/parser.zig");
 const syntax = @import("../../core/expr/syntax.zig");
+const Piece = @import("../contract.zig").Piece;
 const tree = @import("tree.zig");
 
 const Node = tree.Node;
@@ -33,6 +34,8 @@ pub const FlagQuery = struct {
     names_by_text: bool = false,
     /// Instead of `aggregate`, `group_by` and `filter`: the same, but parsed before.
     parsed: ?Parsed = null,
+    /// Per input, parallel to `inputs`: read only that piece of the file; null (or a null entry) reads the whole file.
+    pieces: ?[]const ?Piece = null,
 
     pub const Parsed = struct {
         calls: []const syntax.Aggregate,

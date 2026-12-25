@@ -190,9 +190,15 @@ pub fn presenceOf(node: *const Node) ?*Node {
     return if (column.kind == lp.LP_EXPR_COLUMN_REF) column else null;
 }
 
-/// `node` as SQL. Two expressions over the same slots mean the same if their texts are equal.
+/// `node` as SQL, each name as it was written.
 pub fn text(memory: Memory, node: *Node) ![]const u8 {
     return std.mem.span(lp.lp_ast_to_sql(node, memory) orelse return error.OutOfMemory);
+}
+
+/// `node` as SQL to compare it by. Two expressions over the same slots mean the same if these texts are equal: `ABS(x)`
+/// is `abs(x)`, and a CAST to BIGINT is one to bigint. Letter case still tells texts and the names of columns apart.
+pub fn sense(memory: Memory, node: *Node) ![]const u8 {
+    return std.mem.span(lp.lp_ast_to_sql_one_case(node, memory) orelse return error.OutOfMemory);
 }
 
 /// `node` as SQL for a person to read, its slots called by the names in `fields` (and `scalars` for scalar slots).

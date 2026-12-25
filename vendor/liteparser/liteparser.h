@@ -859,6 +859,12 @@ int lp_expr_depth(LpNode *root, long *depth);
 char *lp_ast_to_sql(LpNode *root, arena_t *arena);
 
 /*
+** The same text for comparing expressions: the names of functions, types and units of time, which SQL reads in any
+** letter case, are in small letters. Every other name and every literal is printed as it was written.
+*/
+char *lp_ast_to_sql_one_case(LpNode *root, arena_t *arena);
+
+/*
 ** Return the string name for a node kind (e.g., "STMT_SELECT").
 */
 const char *lp_node_kind_name(LpNodeKind kind);

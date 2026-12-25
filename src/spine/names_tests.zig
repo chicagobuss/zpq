@@ -1,6 +1,6 @@
 //! What a name in a query means. The exact spelling comes first. If nothing has it, the one thing does that differs in
 //! letter case only, and two such things are ambiguous. An answer calls a column what its file or subquery calls it, and
-//! an alias as it is written.
+//! an alias as it is written. The names of functions and types mean the same in any letter case.
 const std = @import("std");
 const t = std.testing;
 const query = @import("query.zig");
@@ -17,6 +17,7 @@ const files = [_]query.MemoryFile{
     .{ .name = "amount.csv", .bytes = "id,Amount,g\n1,5,1\n2,20,1\n3,8,2\n4,7,2\n" },
     .{ .name = "one.csv", .bytes = "x\n1\n" },
     .{ .name = "multi.csv", .bytes = "x\n1\n1\n" },
+    .{ .name = "signed.csv", .bytes = "v,V,s\n-2,1,a\n2,3,A\n5,-3,\n" },
 };
 
 fn answered(a: std.mem.Allocator, source: query.Query.Source) ![]const u8 {
@@ -64,6 +65,78 @@ test "names: letter case doesn't count where nothing has the exact spelling" {
         .{ "SELECT XY FROM 'cases.csv'", "AmbiguousColumn" },
         .{ "SELECT * FROM 'cases.csv' ORDER BY xy", "AmbiguousColumn" },
         .{ "SELECT nope FROM 'two.csv'", "UnknownColumn" },
+    });
+}
+
+test "names: an expression is the same in any letter case of its functions and types" {
+    try expectAll(&.{
+        .{
+            "SELECT ABS(v), count(*) FROM 'signed.csv' GROUP BY abs(v) ORDER BY Abs(v)",
+            "{\"ABS(v)\":2,\"count(*)\":2}\n{\"ABS(v)\":5,\"count(*)\":1}",
+        },
+        // Each column is called as it was written, also where two are the same.
+        .{
+            "SELECT ABS(v), abs(v) + 1, count(*) AS n FROM 'signed.csv' GROUP BY abs(v) LIMIT 1",
+            "{\"ABS(v)\":2,\"abs(v) + 1\":3,\"n\":2}",
+        },
+        .{
+            "SELECT DISTINCT ABS(v), abs(v) AS b FROM 'signed.csv' ORDER BY Abs(v) DESC LIMIT 1",
+            "{\"ABS(v)\":5,\"b\":5}",
+        },
+        .{ "SELECT count(*) AS n FROM 'signed.csv' GROUP BY ABS(v) HAVING abs(v) = 2", "{\"n\":2}" },
+        .{
+            "SELECT CAST(v AS BIGINT) AS k, sum(V) AS n FROM 'signed.csv' GROUP BY cast(v AS bigint) ORDER BY 1 LIMIT 1",
+            "{\"k\":-2,\"n\":1}",
+        },
+        .{
+            "SELECT TRY_CAST(s AS Integer) AS k, count(*) AS n FROM 'signed.csv' GROUP BY try_cast(s AS INTEGER)",
+            "{\"k\":null,\"n\":3}",
+        },
+        .{ "SELECT DISTINCT v::DOUBLE AS k FROM 'signed.csv' ORDER BY v::double LIMIT 1", "{\"k\":-2}" },
+        .{
+            "SELECT ABS(v) AS k, GROUPING(abs(v)) AS g FROM 'signed.csv' GROUP BY ROLLUP (Abs(v)) ORDER BY g DESC LIMIT 1",
+            "{\"k\":null,\"g\":1}",
+        },
+        .{
+            "SELECT ABS(v) AS k, sum(count(*)) OVER (ORDER BY abs(v)) AS n FROM 'signed.csv' GROUP BY Abs(v) ORDER BY k",
+            "{\"k\":2,\"n\":2}\n{\"k\":5,\"n\":3}",
+        },
+        .{
+            "SELECT d + INTERVAL 1 DAY AS k FROM 'days.csv' GROUP BY d + interval 1 day ORDER BY 1 LIMIT 1",
+            "{\"k\":1704240000000000}",
+        },
+        // In a join such a key leaves the names of the tables out of the names of the columns, as any other key does.
+        .{
+            "SELECT ABS(t.v), count(*) FROM 'signed.csv' AS t JOIN 'one.csv' ON x = 1 GROUP BY abs(t.v) ORDER BY 1 LIMIT 1",
+            "{\"ABS(v)\":2,\"count(*)\":2}",
+        },
+        .{
+            "SELECT ABS(t.v), sum(t.V) FROM 'signed.csv' AS t JOIN 'one.csv' ON x = 1 GROUP BY abs(t.v) HAVING Abs(t.v) = 2",
+            "{\"ABS(v)\":2,\"sum(V)\":4}",
+        },
+    });
+}
+
+test "names: letter case tells texts and columns inside an expression apart" {
+    try expectAll(&.{
+        .{ "SELECT ABS(V) AS k, count(*) AS n FROM 'signed.csv' GROUP BY abs(v)", "ColumnMustBeGrouped" },
+        .{ "SELECT ABS(\"V\") AS k FROM 'signed.csv' GROUP BY abs(\"v\")", "ColumnMustBeGrouped" },
+        .{
+            "SELECT ABS(v) AS x, abs(V) AS y FROM 'signed.csv' GROUP BY abs(v), ABS(V) ORDER BY 1, 2 LIMIT 1",
+            "{\"x\":2,\"y\":1}",
+        },
+        .{ "SELECT COALESCE(s, 'x') AS k FROM 'signed.csv' GROUP BY coalesce(s, 'X')", "ColumnMustBeGrouped" },
+        .{ "SELECT DISTINCT UPPER(s || 'a') AS k FROM 'signed.csv' ORDER BY upper(s || 'A')", "ColumnMustBeGrouped" },
+        .{
+            "SELECT max(CONCAT(s, 'a')) AS x, max(concat(s, 'A')) AS y FROM 'signed.csv'",
+            "{\"x\":\"aa\",\"y\":\"aA\"}",
+        },
+        // Two subqueries over different columns stay two values.
+        .{
+            "SELECT (SELECT MAX(ABS(v)) FROM 'signed.csv') AS x, (SELECT max(abs(V)) FROM 'signed.csv') AS y, count(*) AS n " ++
+                "FROM 'one.csv' GROUP BY (SELECT MAX(ABS(v)) FROM 'signed.csv'), (SELECT max(abs(V)) FROM 'signed.csv')",
+            "{\"x\":5,\"y\":3,\"n\":1}",
+        },
     });
 }
 

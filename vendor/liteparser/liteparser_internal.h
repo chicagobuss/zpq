@@ -25,10 +25,11 @@ typedef struct {
     size_t  len;
     size_t  cap;
     int failed;
+    int one_case;    /* print what SQL reads in any letter case in small letters */
 } LpBuf;
 
 static inline void lp_buf_init(LpBuf *b) {
-    b->data = NULL; b->len = 0; b->cap = 0; b->failed = 0;
+    b->data = NULL; b->len = 0; b->cap = 0; b->failed = 0; b->one_case = 0;
 }
 
 static inline void lp_buf_ensure(LpBuf *b, size_t extra) {

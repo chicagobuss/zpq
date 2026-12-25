@@ -59,13 +59,13 @@ pub fn names(s: Select, items: []const Select.Item) !Names {
     const short = try s.arena.alloc([]const u8, items.len);
     const long = try s.arena.alloc([]const u8, items.len);
     for (items, short, long) |item, *less, *all| {
-        all.* = try written(s, item.node, .tables);
-        less.* = try written(s, item.node, .no_tables);
+        all.* = try tree.text(s.memory, try plain(s, item.node, .tables));
+        less.* = try tree.text(s.memory, try plain(s, item.node, .no_tables));
     }
     var keyed = s.keys.len > 0;
     var computed = false;
-    for (items, parts, short, 0..) |item, part, text, at| {
-        const key = if (s.all_keys) part.column and !part.aggregate and !part.window else try isKey(s, item, at, text);
+    for (items, parts, 0..) |item, part, at| {
+        const key = if (s.all_keys) part.column and !part.aggregate and !part.window else try isKey(s, item, at);
         keyed = keyed or key;
         const known = key or if (rows) !part.isConstant() else item.node.kind == lp.LP_EXPR_COLUMN_REF or
             isCall(item.node, "grouping") or (part.aggregate and try isArithmetic(item.node));
@@ -154,12 +154,12 @@ fn isArithmetic(root: *Node) !bool {
 }
 
 /// Whether a key is the item at `at`, by its place, its alias or its expression.
-fn isKey(s: Select, item: Select.Item, at: usize, text: []const u8) !bool {
+fn isKey(s: Select, item: Select.Item, at: usize) !bool {
     for (s.keys) |key| {
         if (key.kind == lp.LP_EXPR_LITERAL_INT) {
             const place = std.fmt.parseInt(usize, std.mem.span(key.u.literal.value), 10) catch continue;
             if (place == at + 1) return true;
-        } else if (std.mem.eql(u8, try written(s, key, .no_tables), text)) {
+        } else if (try alike(s, key, item.node)) {
             return true;
         } else if (item.alias) |alias| {
             if (key.kind == lp.LP_EXPR_COLUMN_REF and key.u.column_ref.table == null and
@@ -188,8 +188,7 @@ fn computes(s: Select, having: *Node) !bool {
             }
             const parts: Parts = try .of(node);
             if (parts.isConstant() or (!parts.column and try isArithmetic(node))) return .skip;
-            const text = try written(l.s, node, .no_tables);
-            for (l.s.keys) |key| if (std.mem.eql(u8, try written(l.s, key, .no_tables), text)) return .skip;
+            for (l.s.keys) |key| if (try alike(l.s, key, node)) return .skip;
             l.found = true;
             return .stop;
         }
@@ -199,9 +198,15 @@ fn computes(s: Select, having: *Node) !bool {
     return look.found;
 }
 
-/// The text of `node`, without the frame that the parser gives every window that was written without one, and if asked
-/// without the names of the tables. A name in front of the dot that is a group of the file's columns stays.
-fn written(s: Select, node: *const Node, with: enum { tables, no_tables }) ![]const u8 {
+/// Whether two expressions mean the same, whichever of them names its tables.
+fn alike(s: Select, x: *const Node, y: *const Node) !bool {
+    const one = try tree.sense(s.memory, try plain(s, x, .no_tables));
+    return std.mem.eql(u8, one, try tree.sense(s.memory, try plain(s, y, .no_tables)));
+}
+
+/// `node` without the frame that the parser gives every window that was written without one, and if asked without the
+/// names of the tables. A name in front of the dot that is a group of the file's columns stays.
+fn plain(s: Select, node: *const Node, with: enum { tables, no_tables }) !*Node {
     const Drop = struct {
         columns: ?[]const bind.Name,
         pub fn enter(d: *@This(), one: *Node) !Walk {
@@ -230,5 +235,5 @@ fn written(s: Select, node: *const Node, with: enum { tables, no_tables }) ![]co
     const copy = try tree.clone(s.memory, node);
     var drop: Drop = .{ .columns = if (with == .no_tables) s.columns else null };
     try walk(copy, &drop);
-    return tree.text(s.memory, copy);
+    return copy;
 }

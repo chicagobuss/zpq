@@ -87,6 +87,15 @@ static void sql_ident_q(LpBuf *out, const char *s, int force) {
     lp_buf_putc(out, '"');
 }
 
+/* The name of a function, a type or a unit of time. */
+static void sql_word(LpBuf *out, const char *s) {
+    if (!out->one_case) {
+        lp_buf_puts(out, s);
+        return;
+    }
+    for (; s && *s; s++) lp_buf_putc(out, *s >= 'A' && *s <= 'Z' ? (char)(*s - 'A' + 'a') : *s);
+}
+
 /* schema.name */
 static void sql_schema_name(LpBuf *out, const char *schema, const char *name) {
     if (schema) {
@@ -399,7 +408,7 @@ static void sql_expr_one(LpNode *node, LpBuf *out, ExprPlace at) {
             break;
 
         case LP_EXPR_FUNCTION: {
-            lp_buf_puts(out, node->u.function.name);
+            sql_word(out, node->u.function.name);
             if (node->u.function.is_ctime_kw) break;
             lp_buf_putc(out, '(');
             if (node->u.function.distinct) lp_buf_puts(out, "DISTINCT ");
@@ -431,7 +440,7 @@ static void sql_expr_one(LpNode *node, LpBuf *out, ExprPlace at) {
             lp_buf_puts(out, node->u.cast.is_try ? "TRY_CAST(" : "CAST(");
             sql_expr(node->u.cast.expr, out, 0);
             lp_buf_puts(out, " AS ");
-            lp_buf_puts(out, node->u.cast.type_name);
+            sql_word(out, node->u.cast.type_name);
             lp_buf_putc(out, ')');
             break;
 
@@ -446,7 +455,7 @@ static void sql_expr_one(LpNode *node, LpBuf *out, ExprPlace at) {
             if (!literal) lp_buf_putc(out, ')');
             if (node->u.interval.unit) {
                 lp_buf_putc(out, ' ');
-                lp_buf_puts(out, node->u.interval.unit);
+                sql_word(out, node->u.interval.unit);
             }
             break;
         }
@@ -1664,10 +1673,19 @@ static void sql_node(LpNode *node, LpBuf *out) {
 /*  Public API                                                         */
 /* ================================================================== */
 
-char *lp_ast_to_sql(LpNode *root, arena_t *arena) {
+static char *sql_text(LpNode *root, arena_t *arena, int one_case) {
     if (!root) return NULL;
     LpBuf buf;
     lp_buf_init(&buf);
+    buf.one_case = one_case;
     sql_node(root, &buf);
     return lp_buf_finish(&buf, arena);
+}
+
+char *lp_ast_to_sql(LpNode *root, arena_t *arena) {
+    return sql_text(root, arena, 0);
+}
+
+char *lp_ast_to_sql_one_case(LpNode *root, arena_t *arena) {
+    return sql_text(root, arena, 1);
 }

@@ -3680,7 +3680,7 @@ const Binder = struct {
                 item.given = true;
             } else if (try hasSubquery(node)) {
                 if (!b.unnamed_select) return error.SelectAliasRequired;
-                item.name = try b.textOf(node);
+                item.name = try tree.text(b.programs.parse, node);
             } else if (node.kind == lp.LP_EXPR_COLUMN_REF) {
                 const slot = try known.find(node);
                 if (slot) |found| if (input.columns[found].nameless) |path| return b.hasNoName(path);
@@ -3701,7 +3701,7 @@ const Binder = struct {
                     error.Unnameable => unnamed: {
                         if (names.texts) |texts| break :unnamed texts[at];
                         item.unnamed = !b.unnamed_select;
-                        break :unnamed try b.textOf(node);
+                        break :unnamed try tree.text(b.programs.parse, node);
                     },
                     else => return err,
                 };
@@ -4393,8 +4393,9 @@ const Binder = struct {
         return .skip;
     }
 
+    /// What tells `node` from other expressions. No column is called by it.
     fn textOf(b: *Binder, node: *Node) ![]const u8 {
-        return tree.text(b.programs.parse, node);
+        return tree.sense(b.programs.parse, node);
     }
 
     fn listText(b: *Binder, nodes: []const *Node) ![]const u8 {

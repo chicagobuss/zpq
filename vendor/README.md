@@ -18,6 +18,8 @@ diffed against upstream here.
   from upstream's: `lp_parser_stack_limit` returns `LP_PARSER_STACK_LIMIT` (`liteparser.h`) where upstream has 1000.
   ON or USING after the first table is a syntax error, as in SQLite; upstream drops the condition.
   Edit the `.y`, never `parse.c`.
+- `lp_ast_to_sql_one_case` is zpq's own: the text of `lp_ast_to_sql` with the names of functions, types and units of
+  time in small letters. The binder tells by it whether two expressions are the same.
 - `lp_tokenize.c`: a `/* comment */` may hold others and has to end, as in PostgreSQL. Upstream follows SQLite, which
   ends at the first `*/` and lets the end of the text close a comment.
 - `zpq/guard_alloc.c` is zpq's own, and `arena.c` is compiled as it stands. `-Dparser-guard` (off by default; Linux and

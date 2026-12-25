@@ -2209,7 +2209,7 @@ fn widenTimestampNsKernel(factor: i128, v: i64) i128 {
     return @as(i128, v) * factor;
 }
 
-fn bindWidenTimeRule(a: Operand, extra: CallExtra) ?BindResult(i64) {
+fn bindWidenTimeRule(a: Operand, extra: CallExtra) ?BindResult(WidenTimeCtx) {
     const target = switch (extra) {
         .time_unit => |u| u,
         else => return null,
@@ -2234,12 +2234,21 @@ fn bindWidenTimeRule(a: Operand, extra: CallExtra) ?BindResult(i64) {
             else => return null,
         },
     };
-    return .{ .meaning = .{ .time = .{ .unit = target, .utc = cl.utc } }, .ctx = factor };
+    return .{ .meaning = .{ .time = .{ .unit = target, .utc = cl.utc } }, .ctx = .{
+        .factor = factor,
+        .least = @divTrunc(std.math.minInt(i64), factor),
+        .most = @divTrunc(std.math.maxInt(i64), factor),
+    } };
 }
 
-fn widenTimeKernel(factor: i64, v: i64) i64 {
-    return v * factor;
-}
+const WidenTimeCtx = struct { factor: i64, least: i64, most: i64 };
+
+/// A comparison that meets the refusal compares the times as they were (`eval_arith.evalFarTimes`).
+const WidenTime = RarelyRefused(i64, WidenTimeCtx, struct {
+    inline fn of(ctx: WidenTimeCtx, v: i64) Checked(i64) {
+        return .{ .val = v *% ctx.factor, .refused = if (v < ctx.least or v > ctx.most) -1 else 0 };
+    }
+}.of, error.IntegerOverflowMul);
 
 const CastTextI64Ctx = struct {
     kind: enum { int, dec, date, ts, time },
@@ -2917,7 +2926,7 @@ pub const rules = blk: {
             rule(.temporal, .cast_temporal, bindCastTemporalI64, castTemporalI64Kernel, .{ .scalar_only = .division }, null),
             rule(.temporal, .cast_temporal, bindCastTemporalInt96, castTemporalInt96Kernel, .{ .scalar_only = .wide_128 }, null),
             rule(.temporal, .{ .func = .widen_timestamp_ns }, bindWidenTimestampNs, widenTimestampNsKernel, .{ .scalar_only = .wide_128 }, null),
-            rule(.temporal, .widen_time, bindWidenTimeRule, widenTimeKernel, .{ .scalar_only = .no_vec_mul64 }, null),
+            rule(.temporal, .widen_time, bindWidenTimeRule, WidenTime.kernel, .{ .vector = vec_width }, WidenTime),
 
             rule(.boolean, .{ .func = .cast_bool }, bindCastBool, castBoolKernel, .{ .scalar_only = .division }, null),
 
@@ -3398,6 +3407,10 @@ pub fn bindCastTemporal(a0: Operand, to_date: bool, lenient: bool) ?BoundRule {
 
 pub fn bindWidenTime(a0: Operand, target: c.Meaning.TimeUnit) ?BoundRule {
     return bindRuleArity(.widen_time, 1, .{ a0, undefined, undefined }, .{ .time_unit = target });
+}
+
+pub fn isWidenTime(bound: BoundRule) bool {
+    return bind_entries[bound.rule_idx].op.eql(.widen_time);
 }
 
 pub fn bindToEpoch(a0: Operand, unit: calendar.EpochUnit) ?BoundRule {

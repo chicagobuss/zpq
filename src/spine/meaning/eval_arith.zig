@@ -2016,6 +2016,56 @@ fn cmpVecLoop(comptime op: filter_ast.Operator, comptime T: type, lhs: anytype, 
     }
 }
 
+/// Drop the rows where either side is NULL. False if none can be left.
+fn keepBothValid(lv: Val, rv: Val, mask: []u64) bool {
+    if (lv == .null_const or rv == .null_const) {
+        @memset(mask, 0);
+        return false;
+    }
+    for ([_]Val{ lv, rv }) |side| {
+        const valid = if (side == .column) side.column.valid else &.{};
+        if (valid.len > 0) for (mask, valid[0..mask.len]) |*m, v| {
+            m.* &= v;
+        };
+    }
+    return true;
+}
+
+/// Times of two units are compared in the finer one. A file can hold any number as a time, also one too far from a day
+/// to be told in that unit (`err`). Then both are taken as they were: as decimals of a second they all have room.
+fn evalFarTimes(
+    err: anyerror,
+    a: std.mem.Allocator,
+    x: bound_expr.BoundFilter.ExprCompare,
+    reads: []const usize,
+    read_meanings: []const c.Meaning,
+    tile: c.Tile,
+    mask: []u64,
+) anyerror!void {
+    const l_told, const r_told = .{ widenedFrom(x.left), widenedFrom(x.right) };
+    if (err != error.IntegerOverflowMul or (l_told == null and r_told == null)) return err;
+    const lv = try evalBoundVal(a, (l_told orelse x.left).*, reads, read_meanings, tile, mask);
+    const rv = try evalBoundVal(a, (r_told orelse x.right).*, reads, read_meanings, tile, mask);
+    if (!keepBothValid(lv, rv, mask)) return;
+    // A side that wasn't widened, perhaps a plain number, is in the unit that the other one was widened to.
+    const finer = (if (l_told != null) x.left else x.right).meaning();
+    const l_scale = secondDigits(if (l_told) |e| e.meaning() else finer);
+    const r_scale = secondDigits(if (r_told) |e| e.meaning() else finer);
+    cmpScaledDecVals(x.op, lv, l_scale, rv, r_scale, tile.len, mask);
+}
+
+fn widenedFrom(e: *const bound_expr.BoundExpr) ?*const bound_expr.BoundExpr {
+    return if (e.* == .call and eval_table.isWidenTime(e.call.bound)) e.call.args[0] else null;
+}
+
+fn secondDigits(time: c.Meaning) u8 {
+    return switch (time.time.unit) {
+        .millis => 3,
+        .micros => 6,
+        .nanos => 9,
+    };
+}
+
 /// Evaluate `x` (`left op right`) directly on `tile`, clearing non-matching bits in `mask`.
 /// Only rows active in `mask` are evaluated, so dropped rows never fault.
 pub fn evalExprCompare(
@@ -2027,20 +2077,11 @@ pub fn evalExprCompare(
     mask: []u64,
 ) anyerror!void {
     if (!eval_table.hasAnyKept(mask, tile.len)) return;
-    const lv = try evalBoundVal(a, x.left.*, reads, read_meanings, tile, mask);
-    const rv = try evalBoundVal(a, x.right.*, reads, read_meanings, tile, mask);
-    if (lv == .null_const or rv == .null_const) {
-        @memset(mask, 0);
-        return;
-    }
-    const v1 = if (lv == .column) lv.column.valid else &.{};
-    const v2 = if (rv == .column) rv.column.valid else &.{};
-    if (v1.len > 0) for (mask, v1[0..mask.len]) |*m, v| {
-        m.* &= v;
-    };
-    if (v2.len > 0) for (mask, v2[0..mask.len]) |*m, v| {
-        m.* &= v;
-    };
+    const lv = evalBoundVal(a, x.left.*, reads, read_meanings, tile, mask) catch |err|
+        return evalFarTimes(err, a, x, reads, read_meanings, tile, mask);
+    const rv = evalBoundVal(a, x.right.*, reads, read_meanings, tile, mask) catch |err|
+        return evalFarTimes(err, a, x, reads, read_meanings, tile, mask);
+    if (!keepBothValid(lv, rv, mask)) return;
 
     const lm = x.left.meaning();
     const rm = x.right.meaning();

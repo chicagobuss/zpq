@@ -1287,6 +1287,101 @@ test "spine types: DATE, TIME, and TIMESTAMP order, cuts, expressions, GROUP BY,
     }
 }
 
+test "spine types: a TIME far outside a day compares by its value with a TIME in another unit" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const least = std.math.minInt(i64);
+    const most = std.math.maxInt(i64);
+    const last: i64 = @divTrunc(most, 1000); // The last microsecond that nanoseconds have room for.
+    const usual = [_][3]i64{ .{ 1, 1_000, 1_000_000 }, .{ 2, 1_999, 2_000_001 }, .{ 86_399_999, 86_399_999_999, 86_399_999_999_999 } };
+    const far = [_][3]i64{
+        .{ 0, most, most },
+        .{ 0, least, least },
+        .{ 0, most, least },
+        .{ 0, least, most },
+        .{ 0, last, last * 1000 },
+        .{ 0, -last, -last * 1000 },
+        .{ 0, last + 1, (last + 1) *% 1000 },
+        .{ 0, -last - 1, (-last - 1) *% 1000 },
+        .{ std.math.maxInt(i32), last + 1, most },
+        .{ std.math.minInt(i32), -last - 1, least },
+    };
+    // The far ones follow more than 64 usual rows and one that is NULL.
+    const len = 150;
+    const from = 100;
+    var ids: [len]i64 = undefined;
+    var ms: [len]i64 = undefined;
+    var us: [len]i64 = undefined;
+    var ns: [len]i64 = undefined;
+    for (0..len) |i| {
+        const row = if (i >= from and i < from + far.len) far[i - from] else usual[i % usual.len];
+        ids[i] = @intCast(i);
+        ms[i], us[i], ns[i] = row;
+    }
+    const gone = from - 1;
+    us[gone] = most;
+    var valid: [3]u64 = @splat(~@as(u64, 0));
+    valid[gone / 64] &= ~(@as(u64, 1) << gone % 64);
+    valid[2] = (1 << len - 128) - 1;
+
+    const fields = [_]C.Field{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "ms", .meaning = .{ .time = .{ .unit = .millis, .utc = false } } },
+        .{ .name = "us", .meaning = .{ .time = .{ .unit = .micros, .utc = false } }, .nullable = true },
+        .{ .name = "ns", .meaning = .{ .time = .{ .unit = .nanos, .utc = false } } },
+    };
+    try writeParquetFile(a, tmp.dir, "times.parquet", &fields, .{ .len = len, .columns = &.{
+        .{ .data = .{ .int = &ids } },
+        .{ .data = .{ .int = &ms } },
+        .{ .valid = &valid, .data = .{ .int = &us } },
+        .{ .data = .{ .int = &ns } },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "times.parquet", a);
+
+    const Side = struct { name: []const u8, vals: *const [len]i64, factor: i128 };
+    const sides = [_]Side{
+        .{ .name = "ms", .vals = &ms, .factor = 1_000_000 },
+        .{ .name = "us", .vals = &us, .factor = 1_000 },
+        .{ .name = "ns", .vals = &ns, .factor = 1 },
+    };
+    for (sides) |l| for (sides) |r| for ([_][]const u8{ "=", "<>", "<", "<=", ">", ">=" }) |op| {
+        // Once with all rows, once with the usual ones alone.
+        for ([_][]const u8{ "", " AND id < 100" }, [_]usize{ len, from }) |also, end| {
+            var want: std.ArrayList(u8) = .empty;
+            for (0..end) |i| {
+                const nullable = std.mem.eql(u8, l.name, "us") or std.mem.eql(u8, r.name, "us");
+                if (nullable and i == gone) continue;
+                const order = std.math.order(l.vals[i] * l.factor, r.vals[i] * r.factor);
+                const holds = switch (order) {
+                    .eq => std.mem.indexOfScalar(u8, op, '=') != null,
+                    .lt => op[0] == '<',
+                    .gt => op[op.len - 1] == '>' or op[0] == '>',
+                };
+                if (holds) try want.print(a, "{{\"id\":{d}}}\n", .{i});
+            }
+            const sql = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE {s} {s} {s}{s}", .{ path, l.name, op, r.name, also });
+            errdefer std.debug.print("{s}\n", .{sql});
+            try t.expectEqualStrings(want.items, try runJsonl(a, sql, 1));
+        }
+    };
+
+    // Also where the values come from elsewhere: a text that needs nanoseconds, groups, a CASE.
+    for ([_][2][]const u8{
+        .{ "SELECT count(*) AS n FROM '{s}' WHERE id >= 100 AND id < 110 AND us > '00:00:00.0000005'", "{\"n\":5}\n" },
+        .{ "SELECT count(*) AS n FROM (SELECT id FROM '{s}' GROUP BY id HAVING max(us) > min(ns)) q WHERE id >= 100 AND id < 110", "{\"n\":4}\n" },
+        .{ "SELECT sum(CASE WHEN us > ns THEN 1 ELSE 0 END) AS n FROM '{s}' WHERE id >= 100 AND id < 110", "{\"n\":4}\n" },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "{s}", path);
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectEqualStrings(case[1], try runJsonl(a, sql, 1));
+    }
+}
+
 test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
     const t = std.testing;
     const a = t.allocator;

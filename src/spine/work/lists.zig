@@ -677,6 +677,9 @@ pub const Some = struct {
     /// Whether their last word is the rest of their position.
     far: bool,
 
+    /// See `Part.findEach`.
+    pub const stay = true;
+
     pub inline fn row(some: Some, i: usize) [*]const u64 {
         return some.first + i * some.words;
     }

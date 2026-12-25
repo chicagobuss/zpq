@@ -1075,7 +1075,7 @@ pub const Part = struct {
         while (true) : (slot = slots.after(slot)) {
             const entry = slots.slots[slot];
             if (entry == 0) return false;
-            if (slots.like(entry, row[0]) and part.hasRow(nulls, some, 0, row, before +% slots.numberOf(entry))) return true;
+            if (slots.like(entry, row[0]) and part.hasRow(nulls, false, some, 0, row, before +% slots.numberOf(entry))) return true;
         }
     }
 
@@ -1142,6 +1142,9 @@ pub const Part = struct {
         keys: []const c.Column,
         lanes: []const u32,
         absent: bool,
+
+        /// Whether all rows are still there once a group has been made.
+        const stay = false;
 
         inline fn row(some: Written, i: usize) [*]const u64 {
             return some.first + i * some.words;
@@ -1326,7 +1329,6 @@ pub const Part = struct {
             var room: [rows.block]u32 = undefined;
             const groups = room[0..some.len];
             try part.makeRoom(some.len);
-            part.fetchTexts(some);
             try part.findRows(some, groups);
             if (form.position) |at| for (groups, 0..) |group, i| {
                 part.hasRowAt(group, some.position(i, at));
@@ -1343,15 +1345,6 @@ pub const Part = struct {
                 },
             };
         }
-    }
-
-    /// The rows of a share lie side by side, but their texts are where each worker had room for them. A group that is new
-    /// has its first row's, so by the time another row asks for it that is in the cache too.
-    fn fetchTexts(part: *const Part, some: lists.Some) void {
-        if (part.layout.hashed) return;
-        for (part.layout.keys) |key| if (key.lane == .bytes and !key.follows) {
-            for (0..some.len) |i| text_word.fetch(some.row(i)[key.in.at]);
-        };
     }
 
     const EveryRow = struct {
@@ -1396,6 +1389,8 @@ pub const Part = struct {
             of: *const Part,
             which: Which,
             absent: bool,
+
+            const stay = true;
 
             inline fn row(some: @This(), i: usize) [*]const u64 {
                 some.which.ahead(some.of, i);
@@ -1457,35 +1452,66 @@ pub const Part = struct {
         return some.absent or part.nulls.items.len > 0;
     }
 
-    /// `nulls`: `mindsNulls`.
+    /// `nulls`: `mindsNulls`. To compare texts is to wait for two places in memory. So where the rows `stay`, that is done
+    /// once all of them have a group that has everything but the text, and both texts are on their way. It is hardly ever
+    /// the wrong one: their hashes are the same. If it is, the row looks for its own, and may make it after those of later
+    /// rows.
     fn findEach(part: *Part, comptime nulls: bool, some: anytype, groups: []u32) !void {
+        const by_text = @TypeOf(some).stay and groups.len > 1 and part.hasTexts();
+        switch (by_text) {
+            inline else => |later| for (groups, 0..) |*group, i| {
+                const row = some.row(i);
+                // Rows with the same key often come one after another, and then they do here too.
+                group.* = if (i > 0 and part.hasRow(nulls, later, some, i, row, groups[i - 1]))
+                    groups[i - 1]
+                else
+                    try part.findRow(nulls, later, some, i, row);
+            },
+        }
+        if (by_text) for (groups, 0..) |*group, i| {
+            const row = some.row(i);
+            if (!part.hasTextsOf(row, group.*)) group.* = try part.findRow(nulls, false, some, i, row);
+        };
+    }
+
+    /// Whether a text says more of a group than its hash.
+    fn hasTexts(part: *const Part) bool {
+        if (part.layout.hashed) return false;
+        return for (part.layout.keys) |key| {
+            if (key.lane == .bytes and !key.follows) break true;
+        } else false;
+    }
+
+    /// The group of one row, or a new one. `later`: see `hasRow`.
+    inline fn findRow(
+        part: *Part,
+        comptime nulls: bool,
+        comptime later: bool,
+        some: anytype,
+        i: usize,
+        row: [*]const u64,
+    ) !u32 {
         const slots = part.index();
         const before = @as(u32, @intCast(part.base)) -% 1;
-        for (groups, 0..) |*group, i| {
-            const row = some.row(i);
-            // Rows with the same key often come one after another, and then they do here too.
-            if (i > 0 and part.hasRow(nulls, some, i, row, groups[i - 1])) {
-                group.* = groups[i - 1];
-                continue;
+        var slot = slots.first(row[0]);
+        while (true) : (slot = slots.after(slot)) {
+            const entry = slots.slots[slot];
+            if (entry == 0) {
+                try part.addRow(nulls, some, i, row);
+                slots.slots[slot] = slots.entryOf(row[0], @intCast(part.n - part.base));
+                return @intCast(part.n - 1);
             }
-            var slot = slots.first(row[0]);
-            group.* = while (true) : (slot = slots.after(slot)) {
-                const entry = slots.slots[slot];
-                if (entry == 0) {
-                    try part.addRow(nulls, some, i, row);
-                    slots.slots[slot] = slots.entryOf(row[0], @intCast(part.n - part.base));
-                    break @intCast(part.n - 1);
-                }
-                const known = before +% slots.numberOf(entry);
-                if (slots.like(entry, row[0]) and part.hasRow(nulls, some, i, row, known)) break known;
-            };
+            const known = before +% slots.numberOf(entry);
+            if (slots.like(entry, row[0]) and part.hasRow(nulls, later, some, i, row, known)) return known;
         }
     }
 
-    /// Whether `group` is that of number `i` of `some`, which begins with `row`.
+    /// Whether `group` is that of number `i` of `some`, which begins with `row`. `later`: `hasTextsOf` has yet to say
+    /// it of their texts, so of those only the lengths are compared, and they are fetched.
     inline fn hasRow(
         part: *const Part,
         comptime nulls: bool,
+        comptime later: bool,
         some: anytype,
         i: usize,
         row: [*]const u64,
@@ -1503,9 +1529,18 @@ pub const Part = struct {
             const same = switch (key.lane) {
                 .boolean, .int, .double => mine[0] == theirs[0],
                 .wide => mine[0] == theirs[0] and mine[1] == theirs[1],
-                .bytes => text_word.same(mine[0], theirs[0]),
+                .bytes => if (later) text_word.fetchBoth(mine[0], theirs[0]) else text_word.same(mine[0], theirs[0]),
             };
             if (!same) return false;
+        }
+        return true;
+    }
+
+    /// Whether `group` has the texts of the row that begins with `row`.
+    inline fn hasTextsOf(part: *const Part, row: [*]const u64, group: u32) bool {
+        const own = part.records[0].items.ptr + group * part.layout.words[0];
+        for (part.layout.keys) |key| {
+            if (key.lane == .bytes and !key.follows and !text_word.same(own[key.in.at], row[key.in.at])) return false;
         }
         return true;
     }
@@ -2328,6 +2363,52 @@ fn expectGrowth(least: bool) !void {
     try t.expectEqual(keys.len, part.len());
     try t.expect(refused > 5);
     try t.expect(if (least) part.slots.len < 2 * keys.len else part.slots.len > 2 * keys.len);
+}
+
+test "groups: texts of one length and one hash are told apart, wherever the first row of each stands in a block" {
+    const t = std.testing;
+    const layout: Layout = try .init(t.allocator, &.{
+        .{ .name = "n", .meaning = .int64, .nullable = true },
+        .{ .name = "s", .meaning = .text, .nullable = true },
+    }, &.{}, &.{}, false);
+    defer layout.deinit(t.allocator);
+    // So few hashes that most rows first meet a group with another text. The number is in the text's end alone.
+    const names = 40;
+    var texts: [names][20]u8 = undefined;
+    for (&texts, 0..) |*text, i| _ = std.fmt.bufPrint(text, "a long name, no. {d:0>3}", .{i}) catch unreachable;
+    var prng: std.Random.DefaultPrng = .init(5);
+    const random = prng.random();
+    const n = 2 * rows.block + 100;
+    var other: Part = .init(t.allocator, &layout);
+    defer other.deinit();
+    var one: Part = .init(t.allocator, &layout);
+    defer one.deinit();
+    var of: [n]u32 = undefined;
+    // Every row is a group of its own in `other`.
+    for (&of) |*own| {
+        const which = random.uintLessThan(u32, 2 * names);
+        own.* = which;
+        const number: [1]i64 = .{which / names};
+        const text: [1]c.Text = .{&texts[which % names]};
+        const keys = [_]c.Column{ .{ .data = .{ .int = &number } }, .{ .data = .{ .bytes = &text } } };
+        const input: c.Tile = .{ .len = 1, .columns = &keys };
+        try other.addNew(&keys, input, &.{0}, &.{which % 3});
+    }
+    try t.expectEqual(n, other.len());
+    var from: usize = 0;
+    var here: [n]u32 = undefined;
+    while (from < n) : (from += rows.block) {
+        const some = here[from..@min(n, from + rows.block)];
+        try one.findSome(&other, Part.Range{ .first = from }, some);
+    }
+    try t.expectEqual(2 * names, one.len());
+    var name: [2 * names]?u32 = @splat(null);
+    for (here, of) |group, which| {
+        const own = &name[which];
+        if (own.* == null) own.* = group;
+        try t.expectEqual(own.*.?, group);
+    }
+    for (name, 0..) |group, i| for (name[0..i]) |before| try t.expect(group.? != before.?);
 }
 
 test "groups: which keys are NULL is said for each group alone, however many keys there are" {

@@ -57,6 +57,16 @@ pub inline fn fetch(word: u64) void {
     @prefetch(@as([*]allowzero const u8, @ptrFromInt(@as(usize, @intCast(word & (1 << address) - 1)))), .{});
 }
 
+/// Whether two texts are as long, and if so, have both on their way.
+pub inline fn fetchBoth(a: u64, b: u64) bool {
+    if (a >> address != b >> address) return false;
+    if (a != b) {
+        fetch(a);
+        fetch(b);
+    }
+    return true;
+}
+
 pub inline fn is(word: u64, some: Text) bool {
     return word >> address == @min(some.len, long) and bytes.keyEql(text(word), some);
 }

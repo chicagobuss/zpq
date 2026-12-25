@@ -9,6 +9,7 @@
 //! A line can lie in several parts, and each is answered by one worker. It reads the others' rows where a frame reaches
 //! into them. Where a frame has all rows of a part, it takes what these come to, which was worked out before.
 const std = @import("std");
+const builtin = @import("builtin");
 const C = @import("../contract.zig");
 const heads = @import("heads.zig");
 const cmp = @import("../../core/cmp.zig");
@@ -17,6 +18,32 @@ const rows = @import("rows.zig");
 const shapes = @import("../shapes.zig");
 const totals = @import("totals.zig");
 const Allocator = std.mem.Allocator;
+
+var test_extreme_steps: if (builtin.is_test) std.atomic.Value(u64) else void =
+    if (builtin.is_test) .init(0) else {};
+
+const StepCounter = if (builtin.is_test) struct {
+    n: u64 = 0,
+
+    inline fn add(own: *@This(), delta: u64) void {
+        own.n += delta;
+    }
+    inline fn flush(own: *@This()) void {
+        if (own.n > 0) _ = test_extreme_steps.fetchAdd(own.n, .monotonic);
+        own.n = 0;
+    }
+} else struct {
+    inline fn add(_: *@This(), _: u64) void {}
+    inline fn flush(_: *@This()) void {}
+};
+
+pub fn resetTestExtremeSteps() void {
+    if (comptime builtin.is_test) test_extreme_steps.store(0, .monotonic);
+}
+
+pub fn testExtremeSteps() u64 {
+    return if (comptime builtin.is_test) test_extreme_steps.load(.monotonic) else 0;
+}
 
 pub const Call = struct {
     what: @FieldType(C.WindowCall, "what"),
@@ -620,15 +647,20 @@ fn Extreme(comptime keep: totals.Keep) type {
         fn between(line: *const Line, column: usize, which: usize, lo: u64, hi: u64) ?T {
             var best: ?T = null;
             if (lo == hi) return best;
+            var steps: StepCounter = .{};
+            defer steps.flush();
             for (line.parts[line.partOf(lo)..]) |*part| {
                 if (part.before >= hi) break;
+                if (part.order.len == 0) continue;
                 const from: usize = @intCast(@max(lo, part.before) - part.before);
                 const to: usize = @intCast(@min(hi - part.before, part.order.len));
                 if (to - from == part.order.len and part.own.len > 0) if (part.own[which]) |own| {
                     shapes.mark(.window_part_taken, to - from);
+                    steps.add(1);
                     best = of(best, if (own.extreme) |x| @field(x, @tagName(lane)) else null);
                     continue;
                 };
+                steps.add(to - from);
                 const cells = part.of.cells(lane, column);
                 for (part.order[from..to]) |row| best = of(best, valueOf(lane, cells, row));
             }
@@ -637,10 +669,65 @@ fn Extreme(comptime keep: totals.Keep) type {
     };
 }
 
-/// Least and greatest values. An extreme can't let go of a value. But frames that follow one another have a place in
-/// common, so each is made of two: the rows before that place, found from there back, and the ones after it. Once a
-/// frame begins behind it, or goes back, there is a new one. So here too a row is looked at twice, and once more for
-/// each time that a frame which has it goes back.
+/// Extend `current` with rows `[from, to)`. Never advances `cursor` using `partOf(to)`, because a boundary `to`
+/// belongs to the next part which may not be in `valuesRead` and may already be freed.
+fn extendRange(
+    comptime E: type,
+    line: *const Line,
+    column: usize,
+    which: usize,
+    cursor: *Cursor(E.lane),
+    current: ?E.T,
+    from: u64,
+    to: u64,
+) ?E.T {
+    std.debug.assert(from < to);
+    if (from < cursor.part.before or to > cursor.part.before + cursor.part.order.len) {
+        const p = line.partOf(from);
+        const target = &line.parts[p];
+        if (to > target.before + target.order.len) return E.of(current, E.between(line, column, which, from, to));
+        if (to - from == target.order.len and target.own.len > 0) if (target.own[which]) |own| {
+            shapes.mark(.window_part_taken, @intCast(to - from));
+            var steps: StepCounter = .{};
+            steps.add(1);
+            steps.flush();
+            return E.of(current, if (own.extreme) |x| @field(x, @tagName(E.lane)) else null);
+        };
+        shapes.mark(.window_other_part, 1);
+        cursor.* = .of(line, column, p);
+    } else if (to - from == cursor.part.order.len and cursor.part.own.len > 0) if (cursor.part.own[which]) |own| {
+        shapes.mark(.window_part_taken, @intCast(to - from));
+        var steps: StepCounter = .{};
+        steps.add(1);
+        steps.flush();
+        return E.of(current, if (own.extreme) |x| @field(x, @tagName(E.lane)) else null);
+    };
+    var best = current;
+    const start: usize = @intCast(from - cursor.part.before);
+    const end: usize = @intCast(to - cursor.part.before);
+    var steps: StepCounter = .{};
+    defer steps.flush();
+    steps.add(end - start);
+    for (cursor.part.order[start..end]) |row| best = E.of(best, valueOf(E.lane, cursor.cells, row));
+    return best;
+}
+
+/// A split point inside `[lo, hi)` that never partially slices a freed intermediate cut part.
+fn chooseMiddle(line: *const Line, lo: u64, hi: u64) u64 {
+    std.debug.assert(lo < hi);
+    const mid = lo + (hi - lo) / 2;
+    if (line.parts.len <= 1) return mid;
+    const p_lo = line.partOf(lo);
+    const p_hi = line.partOf(hi - 1);
+    const p_mid = line.partOf(mid);
+    if (p_mid == p_lo or p_mid == p_hi) return mid;
+    return line.parts[p_mid].before;
+}
+
+/// Least and greatest values. An extreme can't let go of a value. For monotone bounds, frames that follow one another
+/// share a split point, so each combines a backward suffix and a forward prefix; a new split starts once a frame
+/// begins past it. Non-monotone bounds (such as monthly intervals on timestamps) sort their queries instead so
+/// month-end rollbacks never rescan whole prefixes, suffixes, or wide frames.
 fn find(
     comptime E: type,
     comptime by_rows: bool,
@@ -651,6 +738,13 @@ fn find(
     at: usize,
     to: *const kept.Rows,
 ) !void {
+    const monotone = by_rows or
+        (call.to[0] == null or call.to[0].?.rises) and (call.to[1] == null or call.to[1].?.rises);
+    if (!monotone) {
+        if (call.frame.start == .edge) return findFromEdge(E, true, a, call, which, line, at, to);
+        if (call.frame.end == .edge) return findFromEdge(E, false, a, call, which, line, at, to);
+        return findBoundedNonMonotone(E, a, call, which, line, at, to);
+    }
     const part = &line.parts[at];
     const column = call.arg.?;
     const Before = struct { lo: u64, best: ?E.T };
@@ -659,6 +753,8 @@ fn find(
     var frames: Frames = .of(call, which, line, at);
     var going: Cursor(E.lane) = .of(line, column, at);
     var coming = going;
+    var steps: StepCounter = .{};
+    defer steps.flush();
     while (true) {
         var ahead = frames;
         const first = ahead.next(by_rows) orelse break;
@@ -679,6 +775,7 @@ fn find(
             k -= 1;
             while (lo > list[k].lo) {
                 lo -= 1;
+                steps.add(1);
                 best = E.of(best, going.value(lo));
             }
             list[k].best = best;
@@ -687,8 +784,173 @@ fn find(
         best = null;
         for (list[0..n]) |before| {
             const one = frames.next(by_rows).?;
-            while (hi < one.hi) : (hi += 1) best = E.of(best, coming.value(hi));
+            while (hi < one.hi) : (hi += 1) {
+                steps.add(1);
+                best = E.of(best, coming.value(hi));
+            }
             put(E.lane, to, which, part.order[one.from..one.to], E.of(before.best, best));
+        }
+    }
+}
+
+/// Non-monotone frames anchored at either end of the line: sort queries by their moving bound and sweep once.
+fn findFromEdge(
+    comptime E: type,
+    comptime from_start: bool,
+    a: Allocator,
+    call: *const Call,
+    which: usize,
+    line: *const Line,
+    at: usize,
+    to: *const kept.Rows,
+) !void {
+    const part = &line.parts[at];
+    const column = call.arg.?;
+    const Query = struct {
+        bound: u64,
+        from: u32,
+        to: u32,
+
+        fn asc(_: void, x: @This(), y: @This()) bool {
+            return x.bound < y.bound;
+        }
+        fn desc(_: void, x: @This(), y: @This()) bool {
+            return x.bound > y.bound;
+        }
+    };
+    const queries = try a.alloc(Query, part.order.len);
+    defer a.free(queries);
+    var frames: Frames = .of(call, which, line, at);
+    var n: usize = 0;
+    var asc_ok = true;
+    var desc_ok = true;
+    while (frames.next(false)) |one| {
+        const bound = if (from_start) one.hi else one.lo;
+        if (n > 0) {
+            const prev = queries[n - 1].bound;
+            if (bound < prev) asc_ok = false;
+            if (bound > prev) desc_ok = false;
+        }
+        queries[n] = .{ .bound = bound, .from = @intCast(one.from), .to = @intCast(one.to) };
+        n += 1;
+    }
+    const items = queries[0..n];
+    if (from_start) {
+        if (!asc_ok) std.mem.sortUnstable(Query, items, {}, Query.asc);
+    } else if (asc_ok and !desc_ok) {
+        std.mem.reverse(Query, items);
+    } else if (!desc_ok) {
+        std.mem.sortUnstable(Query, items, {}, Query.desc);
+    }
+    var cursor: Cursor(E.lane) = .of(line, column, at);
+    var cur = items[0].bound;
+    var best = if (from_start)
+        E.between(line, column, which, 0, cur)
+    else
+        E.between(line, column, which, cur, line.len);
+    for (items) |q| {
+        if (from_start) {
+            if (q.bound > cur) {
+                best = extendRange(E, line, column, which, &cursor, best, cur, q.bound);
+                cur = q.bound;
+            }
+        } else {
+            if (q.bound < cur) {
+                best = extendRange(E, line, column, which, &cursor, best, q.bound, cur);
+                cur = q.bound;
+            }
+        }
+        put(E.lane, to, which, part.order[q.from..q.to], best);
+    }
+}
+
+/// Non-monotone frames bounded on both ends: group overlapping frames around a split point, then sweep both halves.
+fn findBoundedNonMonotone(
+    comptime E: type,
+    a: Allocator,
+    call: *const Call,
+    which: usize,
+    line: *const Line,
+    at: usize,
+    to: *const kept.Rows,
+) !void {
+    const part = &line.parts[at];
+    const column = call.arg.?;
+    const Entry = struct {
+        lo: u64,
+        hi: u64,
+        from: u32,
+        to: u32,
+        left: ?E.T,
+
+        fn loDesc(_: void, x: @This(), y: @This()) bool {
+            return x.lo > y.lo;
+        }
+        fn hiAsc(_: void, x: @This(), y: @This()) bool {
+            return x.hi < y.hi;
+        }
+    };
+    const entries = try a.alloc(Entry, part.order.len);
+    defer a.free(entries);
+    var frames: Frames = .of(call, which, line, at);
+    var going: Cursor(E.lane) = .of(line, column, at);
+    var coming = going;
+    var pending: ?Frames.One = null;
+    while (true) {
+        const first = pending orelse frames.next(false) orelse break;
+        pending = null;
+        if (first.lo == first.hi) {
+            put(E.lane, to, which, part.order[first.from..first.to], null);
+            continue;
+        }
+        if (first.from > 0) shapes.mark(.window_new_middle, 1);
+        const middle = chooseMiddle(line, first.lo, first.hi);
+        entries[0] = .{
+            .lo = first.lo,
+            .hi = first.hi,
+            .from = @intCast(first.from),
+            .to = @intCast(first.to),
+            .left = null,
+        };
+        var n: usize = 1;
+        while (frames.next(false)) |one| {
+            if (one.lo == one.hi) {
+                put(E.lane, to, which, part.order[one.from..one.to], null);
+                continue;
+            }
+            if (one.lo > middle or one.hi < middle) {
+                pending = one;
+                break;
+            }
+            entries[n] = .{
+                .lo = one.lo,
+                .hi = one.hi,
+                .from = @intCast(one.from),
+                .to = @intCast(one.to),
+                .left = null,
+            };
+            n += 1;
+        }
+        const batch = entries[0..n];
+        std.mem.sortUnstable(Entry, batch, {}, Entry.loDesc);
+        var cur_lo = middle;
+        var best: ?E.T = null;
+        for (batch) |*e| {
+            if (e.lo < cur_lo) {
+                best = extendRange(E, line, column, which, &going, best, e.lo, cur_lo);
+                cur_lo = e.lo;
+            }
+            e.left = best;
+        }
+        std.mem.sortUnstable(Entry, batch, {}, Entry.hiAsc);
+        var cur_hi = middle;
+        best = null;
+        for (batch) |e| {
+            if (e.hi > cur_hi) {
+                best = extendRange(E, line, column, which, &coming, best, cur_hi, e.hi);
+                cur_hi = e.hi;
+            }
+            put(E.lane, to, which, part.order[e.from..e.to], E.of(e.left, best));
         }
     }
 }

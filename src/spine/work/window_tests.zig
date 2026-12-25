@@ -2,6 +2,7 @@
 //! are small here, so that a few rows are many: shares are cut, and pieces cut again.
 const std = @import("std");
 const c = @import("../contract.zig");
+const frames_mod = @import("frames.zig");
 const groups_mod = @import("groups.zig");
 const rows = @import("rows.zig");
 const run = @import("run_tests.zig");
@@ -966,4 +967,118 @@ fn checkDistinctPartitionsProbes(sizes: window.Sizes, n: usize, max_probes_per_r
 test "spine window: many partitions spread across slots without clustering" {
     try checkDistinctPartitionsProbes(.{}, 16_384, 8, false);
     try checkDistinctPartitionsProbes(.{ .shares = 4, .most_rows = 256, .piece_rows = 128 }, 4_096, 16, true);
+}
+
+const monthly_schema = [_]c.Field{
+    .{ .name = "ts", .meaning = .int64 },
+    .{ .name = "v_int", .meaning = .int64, .nullable = true },
+    .{ .name = "v_f64", .meaning = .float64, .nullable = true },
+    .{ .name = "v_text", .meaning = .text, .nullable = true },
+};
+
+fn buildMonthlyTile(a: A, n: usize) !c.Tile {
+    const ts = try a.alloc(i64, n);
+    const ints_ = try a.alloc(i64, n);
+    const floats = try a.alloc(f64, n);
+    const texts = try a.alloc(c.Text, n);
+    const valid = try a.alloc(u64, (n + 63) / 64);
+    @memset(valid, 0);
+    const specials = [_]f64{ 0.0, -0.0, 1.5, -2.5, std.math.nan(f64), -std.math.nan(f64), 100.0 };
+    for (0..n) |i| {
+        ts[i] = @intCast(i);
+        ints_[i] = @as(i64, @intCast((i * 37) % 101)) - 50;
+        floats[i] = if (i % 13 == 0) specials[i % specials.len] else @floatFromInt(ints_[i]);
+        texts[i] = try std.fmt.allocPrint(a, "v{d:0>3}", .{@as(usize, @intCast((i * 29) % 97))});
+        if (i % 11 != 0) valid[i / 64] |= @as(u64, 1) << @truncate(i);
+    }
+    const cols = try a.dupe(c.Column, &.{
+        .{ .data = .{ .int = ts } },
+        .{ .valid = valid, .data = .{ .int = ints_ } },
+        .{ .valid = valid, .data = .{ .double = floats } },
+        .{ .valid = valid, .data = .{ .bytes = texts } },
+    });
+    return .{ .len = n, .columns = cols };
+}
+
+fn measureMonthlyExtreme(
+    sizes: window.Sizes,
+    n: usize,
+    workers: usize,
+    call: c.WindowCall,
+    expect_cut: bool,
+) !u64 {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try buildMonthlyTile(a, n);
+    const one: Window = try .of(a, &monthly_schema, .{
+        .partition = &.{},
+        .order = &.{asc(0)},
+        .calls = &.{call},
+    });
+    const want = try added(a, plain, one.plan);
+    shapes.forget();
+    frames_mod.resetTestExtremeSteps();
+    const running: Running = try .start(t.allocator, sizes, one, workers);
+    defer running.deinit();
+    const chunk = 128;
+    var at: usize = 0;
+    var seg: u64 = 0;
+    while (at < n) : (at += chunk) {
+        const count = @min(chunk, n - at);
+        const keep = try a.alloc(u64, (n + 63) / 64);
+        @memset(keep, 0);
+        for (at..at + count) |row| keep[row / 64] |= @as(u64, 1) << @truncate(row);
+        var tile = plain;
+        tile.keep = keep;
+        tile.segment = seg;
+        try running.give(seg % workers, tile);
+        seg += 1;
+    }
+    try expectAll(t.allocator, try running.seal(false), one, plain, want);
+    if (expect_cut) try t.expect(shapes.rowsBy(.window_cut) > 0);
+    try t.expect(shapes.rowsBy(.window_gone_back) > 0);
+    return frames_mod.testExtremeSteps();
+}
+
+test "spine window: non-monotone extreme frames grow linearly in N, uncut and cut" {
+    const Case = struct { call: c.WindowCall, n: usize, cut: window.Sizes };
+    const cut_large: window.Sizes = .{ .shares = 4, .most_rows = 256, .piece_rows = 128, .most_pieces = 8 };
+    const cut_small: window.Sizes = .{ .shares = 4, .most_rows = 64, .piece_rows = 32, .most_pieces = 8 };
+    const cases = [_]Case{
+        .{ .call = over(.min, 1, .{ .end = back(0, 40) }), .n = 1024, .cut = cut_large },
+        .{ .call = over(.max, 2, .{ .end = back(0, 40) }), .n = 1024, .cut = cut_large },
+        .{ .call = over(.min, 3, .{ .end = back(0, 40) }), .n = 1024, .cut = cut_large },
+        .{ .call = over(.min, 1, .{ .start = back(0, -40), .end = .edge }), .n = 1024, .cut = cut_large },
+        .{ .call = over(.max, 2, .{ .start = back(0, -40), .end = .edge }), .n = 1024, .cut = cut_large },
+        .{ .call = over(.min, 1, .{ .start = back(0, -499), .end = back(0, 40) }), .n = 256, .cut = cut_small },
+        .{ .call = over(.max, 2, .{ .start = back(0, -499), .end = back(0, 40) }), .n = 256, .cut = cut_small },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |is_cut| {
+        const sizes: window.Sizes = if (is_cut) case.cut else .{};
+        const workers: usize = if (is_cut) 3 else 2;
+        const steps_n = try measureMonthlyExtreme(sizes, case.n, workers, case.call, is_cut);
+        const steps_2n = try measureMonthlyExtreme(sizes, case.n * 2, workers, case.call, is_cut);
+        try t.expect(steps_n > 0 and steps_2n > 0);
+        try t.expect(steps_2n * 10 <= steps_n * 25);
+        try t.expect(steps_2n <= 12 * (case.n * 2));
+    };
+}
+
+test "spine window: non-monotone extreme frames clean up on OOM" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plain = try buildMonthlyTile(a, 150);
+    const asked: Asked = .{
+        .partition = &.{},
+        .order = &.{asc(0)},
+        .calls = &.{
+            over(.min, 1, .{ .end = back(0, 40) }),
+            over(.max, 2, .{ .start = back(0, -40), .end = .edge }),
+            over(.min, 3, .{ .start = back(0, -499), .end = back(0, 40) }),
+        },
+    };
+    const one: Window = try .of(a, &monthly_schema, asked);
+    try t.checkAllAllocationFailures(t.allocator, runWithout, .{ one, plain, try added(a, plain, one.plan) });
 }

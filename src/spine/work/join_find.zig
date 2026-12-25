@@ -138,8 +138,6 @@ pub const Finder = struct {
         f.find(.numbers, lanes, hits);
     }
 
-    /// Without a branch on what is found, since nobody can foresee that. So the processor is far ahead of itself all the
-    /// time, and memory needn't be asked for beforehand.
     fn byPackedBit(
         f: *const Finder,
         pack: *const K.Pack,
@@ -177,6 +175,8 @@ pub const Finder = struct {
         }
     }
 
+    /// Without a branch on what is found, since nobody can foresee that. So the processor is far ahead of itself all the
+    /// time, and memory needn't be asked for beforehand.
     fn byBit(f: *const Finder, set: *const K.Set, lanes: rows.Lanes, hits: *Hits) void {
         mark(.join_by_number, lanes.each.len);
         var n: usize = 0;

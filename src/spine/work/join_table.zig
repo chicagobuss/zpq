@@ -262,4 +262,27 @@ test "join index: packed multi-key bits and all-NULL build keep key_set exact" {
     try t.expect(nindex.keys.finder == .nothing);
     try t.expect(nindex.keys.key_set == .none);
     try t.expect(nindex.keys.hasNull());
+
+    // Unheld single-key span index (`keys.len == 0`, `pack == null`, matching `join_span.zig`) publishes membership.
+    var span_set: K.Set = try .init(t.allocator, 1, 5);
+    span_set.clear(.{ .n = 0, .of = 1 });
+    const odd_vals = [_]i64{ 1, 3, 5 };
+    _ = span_set.add(struct {
+        vals: []const i64,
+        pub fn at(self: @This(), i: usize) ?i64 {
+            return self.vals[i];
+        }
+    }{ .vals = &odd_vals }, odd_vals.len, true);
+    var span_index: KeyIndex = .{
+        .allocator = t.allocator,
+        .wants = .keys,
+        .rows = odd_vals.len,
+        .bounds = .{ .rows = odd_vals.len },
+        .finder = .{ .set = span_set },
+    };
+    defer span_index.deinit();
+    try span_index.finish(&.{});
+    try t.expect(span_index.key_set == .membership);
+    try t.expect(span_index.key_set.membership.mayContain(3, 3));
+    try t.expect(!span_index.key_set.membership.mayContain(2, 2));
 }

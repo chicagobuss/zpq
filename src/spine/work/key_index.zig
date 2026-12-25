@@ -128,12 +128,16 @@ pub const KeyIndex = struct {
         k.with_key = k.bounds.rows;
         switch (k.finder) {
             .nothing => {},
-            .set => |*set| if (k.keys.len == 1) {
+            .set => |*set| if (k.pack == null) {
+                std.debug.assert(k.keys.len <= 1);
                 k.key_set = .{ .membership = set.membership() };
             },
             .bits => |*bits| {
                 k.different = bits.len;
-                if (k.keys.len == 1) k.key_set = .{ .membership = bits.membership() };
+                if (k.pack == null) {
+                    std.debug.assert(k.keys.len <= 1);
+                    k.key_set = .{ .membership = bits.membership() };
+                }
             },
             .table => |*table| {
                 k.with_key = table.rowsWithKey();

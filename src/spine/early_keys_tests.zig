@@ -144,6 +144,32 @@ test "spine read: a dictionary without any of a join's keys rules its row group 
     }
 }
 
+test "spine read: a footer without any of a join's keys rules its row group out" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // In row group 1 every `k` is <= 98, so the footer rules it out for build keys in (500, 600).
+    const sql = "SELECT id, k FROM '" ++ file ++
+        "' WHERE k IN (SELECT id FROM '" ++ file ++ "' WHERE id > 500 AND id < 600) ORDER BY id";
+    var want: std.Io.Writer.Allocating = .init(a);
+    for (0..rows) |id| if (kOf(id)) |k| if (k > 500 and k < 600) {
+        try want.writer.print("{{\"id\":{d},\"k\":{d}}}\n", .{ id, k });
+    };
+    for ([_]usize{ 1, 4 }) |workers| {
+        _ = counts.take(.ruled_out_by_dictionary);
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, null, null);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
+        const got = (try q.runInto(t.allocator, sink.sink(), true)).summary;
+        try t.expectEqualStrings(want.written(), out.written());
+        try t.expectEqual(@as(usize, 0), counts.take(.ruled_out_by_dictionary));
+        try t.expectEqual(@as(u64, 0), got.dict_pruned);
+        try t.expectEqual(@as(u64, 2), got.row_groups_pruned);
+    }
+}
+
 test "spine read: each arm of a UNION ALL asks with its own lookup" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

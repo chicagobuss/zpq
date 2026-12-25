@@ -27,7 +27,7 @@ pub const Outline = struct {
             const most = std.math.ceilPowerOfTwoAssert(u64, @max(fewest, 2 * @as(u64, all.rows)));
             return .{ .keys = keys[0], .of = .{ .numbers = try .initCoarse(allocator, all.lo, all.hi, most) } };
         }
-        if (keys.len != 1 or keys[0].data != .bytes) return null;
+        if (keys[0].data != .bytes) return null;
         const ends = try allocator.alloc(Ends, workers);
         @memset(ends, .{});
         return .{ .keys = keys[0], .of = .{ .texts = ends } };

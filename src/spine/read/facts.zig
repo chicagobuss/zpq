@@ -4,6 +4,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const counts = @import("counts.zig");
 const cuts_of = @import("cuts.zig");
+const Kept = @import("footer.zig").Kept;
 const snapshot = @import("snapshot.zig");
 const schema = @import("../../core/schema.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
@@ -57,13 +58,18 @@ pub const About = struct {
         defer arena.deinit();
         var sum: Sum = .{};
         var told: Told = .{};
-        for (s.files) |f| for (0..f.footer.?.kept.groups.len) |n| {
-            // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
-            _ = arena.reset(.free_all);
-            const rg = try f.footer.?.kept.group(arena.allocator(), f.footer.?.meta, n, &.{id});
-            try sum.add(f.footer.?.meta, &rg, id, s.source.schema[id]);
-            if (s.source.trusted) try told.add(f.footer.?.meta, &rg, id, s.source.schema[id]);
-        };
+        for (s.files) |f| {
+            const footer = f.footer.?;
+            const table = try Kept.table(s.brief, footer.meta);
+            defer s.brief.free(table);
+            for (0..footer.kept.groups.len) |n| {
+                // To keep its blocks it would make one of them, and nobody would hear that the limit had no room for that.
+                _ = arena.reset(.free_all);
+                const rg = try footer.kept.groupIn(table, arena.allocator(), footer.meta, n, &.{id});
+                try sum.add(footer.meta, &rg, id, s.source.schema[id]);
+                if (s.source.trusted) try told.add(footer.meta, &rg, id, s.source.schema[id]);
+            }
+        }
         var out = sum.finish(s.source.schema[id].lane(), s.rows);
         if (s.source.trusted) out.told = .{ .nulls = told.nulls, .least = told.least, .greatest = told.greatest };
         return out;
@@ -95,16 +101,20 @@ pub const About = struct {
         var arena: std.heap.ArenaAllocator = .init(s.brief);
         defer arena.deinit();
         var out: C.Facts.Left = .{ .least = 0, .most = 0 };
-        for (s.files) |f| for (0..f.footer.?.kept.groups.len) |at| {
-            _ = arena.reset(.free_all);
-            const meta = f.footer.?.meta;
-            const rg = try f.footer.?.kept.group(arena.allocator(), meta, at, columns);
-            const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
-            const segment: cuts_of.Segment = .{ .n = at, .rows = rows, .footer = .{ .meta = meta, .rg = &rg } };
-            const verdict = segment.judge(cuts);
-            if (verdict != .none) out.most +|= rows;
-            if (verdict == .every) out.least +|= rows;
-        };
+        for (s.files) |f| {
+            const footer = f.footer.?;
+            const table = try Kept.table(s.brief, footer.meta);
+            defer s.brief.free(table);
+            for (0..footer.kept.groups.len) |at| {
+                _ = arena.reset(.free_all);
+                const rg = try footer.kept.groupIn(table, arena.allocator(), footer.meta, at, columns);
+                const rows = std.math.cast(usize, rg.num_rows) orelse return error.BadMetadata;
+                const segment: cuts_of.Segment = .{ .n = at, .rows = rows, .footer = .{ .meta = footer.meta, .rg = &rg } };
+                const verdict = segment.judge(cuts);
+                if (verdict != .none) out.most +|= rows;
+                if (verdict == .every) out.least +|= rows;
+            }
+        }
         return out;
     }
 };

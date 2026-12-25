@@ -185,7 +185,7 @@ pub fn ask(
                     if (!has) continue;
                     // Only those that their statistics leave.
                     _ = judged.reset(.retain_capacity);
-                    const segment = f.judged(judged.allocator(), at, at, null, cuts) catch |err| switch (err) {
+                    const segment = f.judged(judged.allocator(), at, at, cuts) catch |err| switch (err) {
                         error.OutOfMemory => return err,
                         else => continue,
                     };

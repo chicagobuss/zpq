@@ -667,6 +667,8 @@ pub fn open(
             }
             continue;
         }
+        const look = try f.footer.lookAhead(lease.allocator, plan, cuts);
+        defer look.deinit(lease.allocator);
         for (0..f.footer.kept.groups.len) |at| {
             // Whoever reads it parses it. What is wrong with any that is read is said before the first row.
             _ = group_arena.reset(.free_all);
@@ -680,7 +682,7 @@ pub fn open(
                 if (cut == .positions and (Segment{ .n = i, .rows = rows, .first = first }).judge(&.{cut}) == .none) break true;
             } else false;
             // If an entry is damaged, that is an error here too.
-            const by_footer = if (none and kept.sound) null else f.footer.ahead(group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
+            const by_footer = if (none and kept.sound) null else f.footer.ahead(look, group_arena.allocator(), at, i, f.backing.slice().len, plan, cuts) catch |err| {
                 lent.fail(0, P.placeOf(err, path, at));
                 return err;
             };

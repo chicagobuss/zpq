@@ -150,7 +150,7 @@ pub const Footer = struct {
         cuts: []const C.Cut,
     ) !?P.RowGroup {
         if (cuts.len > 0) {
-            const some = try f.judged(a, at, n, null, cuts);
+            const some = try f.judged(a, at, n, cuts);
             if (some.judge(cuts) == .none) return null;
         }
         return try f.group(a, at, n, len, plan);
@@ -158,9 +158,10 @@ pub const Footer = struct {
 
     /// For whoever parses the row group once more when its turn comes: null if the cuts leave none of its rows, or else
     /// what the footer says of the cut columns and of `plan.best_first`. If an entry that the plan needs is
-    /// damaged, this is an error, whichever row group it is in.
+    /// damaged, this is an error, whichever row group it is in. `look` is `lookAhead` of the same plan and cuts.
     pub fn ahead(
         f: *const Footer,
+        look: Look,
         a: A,
         at: usize,
         n: usize,
@@ -173,22 +174,51 @@ pub const Footer = struct {
             const g = try f.groupLeft(a, at, n, len, plan, cuts) orelse return null;
             return g.segment;
         }
-        const also: ?u32 = if (plan.best_first) |by| @intCast(by.column.index()) else null;
-        if (also == null and cuts.len == 0) return .{ .n = n, .rows = try kept.count() };
-        const some = try f.judged(a, at, n, also, cuts);
+        if (look.table.len == 0) return .{ .n = n, .rows = try kept.count() };
+        const some = try look.at(a, at, n);
         return if (some.judge(cuts) == .none) null else some;
     }
 
-    /// Row group `at` with no more entries than it takes to judge it by `cuts`, and to look at column `also`.
-    pub fn judged(f: *const Footer, a: A, at: usize, n: usize, also: ?u32, cuts: []const C.Cut) !Segment {
-        var on: std.ArrayList(u32) = .empty;
-        for (f.kept.columns) |id| {
-            if (also == id or cutMentions(cuts, id, 0)) try on.append(a, id);
-        }
-        const rg = try a.create(schema.RowGroup);
-        rg.* = try f.kept.group(a, f.meta, at, on.items);
-        return .{ .n = n, .rows = try f.kept.groups[at].count(), .footer = .{ .meta = f.meta, .rg = rg } };
+    pub fn lookAhead(f: *const Footer, a: A, plan: C.ReadPlan, cuts: []const C.Cut) !Look {
+        return .init(a, f, if (plan.best_first) |by| @intCast(by.column.index()) else null, cuts);
     }
+
+    /// Row group `at` with no more entries than it takes to judge it by `cuts`.
+    pub fn judged(f: *const Footer, a: A, at: usize, n: usize, cuts: []const C.Cut) !Segment {
+        return (try Look.init(a, f, null, cuts)).at(a, at, n);
+    }
+
+    /// The same few entries of one row group after another: those that `cuts` and the column `also` ask for. No table if
+    /// nobody asks.
+    pub const Look = struct {
+        footer: *const Footer,
+        columns: []const u32,
+        table: []schema.ColumnChunk,
+
+        pub fn init(a: A, f: *const Footer, also: ?u32, cuts: []const C.Cut) !Look {
+            var on: std.ArrayList(u32) = .empty;
+            defer on.deinit(a);
+            for (f.kept.columns) |id| {
+                if (also == id or cutMentions(cuts, id, 0)) try on.append(a, id);
+            }
+            const columns = try on.toOwnedSlice(a);
+            errdefer a.free(columns);
+            return .{ .footer = f, .columns = columns, .table = if (also == null and cuts.len == 0) &.{} else try Kept.table(a, f.meta) };
+        }
+
+        pub fn deinit(l: Look, a: A) void {
+            a.free(l.columns);
+            a.free(l.table);
+        }
+
+        /// It lives in `a`, and only until the next one.
+        pub fn at(l: Look, a: A, group_at: usize, n: usize) !Segment {
+            const f = l.footer;
+            const rg = try a.create(schema.RowGroup);
+            rg.* = try f.kept.groupIn(l.table, a, f.meta, group_at, l.columns);
+            return .{ .n = n, .rows = try f.kept.groups[group_at].count(), .footer = .{ .meta = f.meta, .rg = rg } };
+        }
+    };
 };
 
 fn cutMentions(cuts: []const C.Cut, id: u32, depth: usize) bool {
@@ -388,10 +418,28 @@ pub const Kept = struct {
     /// The others have no `meta_data`. `meta` is the file's schema with its index, settled or not. All of it comes from
     /// `a`, or borrows from what is kept.
     pub fn group(k: Kept, a: A, meta: *const schema.FileMetaData, n: usize, columns: []const u32) !schema.RowGroup {
+        return k.groupIn(try table(a, meta), a, meta, n, columns);
+    }
+
+    /// A row group's entries, none of them there yet. Of a file with many columns, making this takes far longer than
+    /// parsing a few entries. So who looks at the same ones in one row group after the other makes one for all of them.
+    pub fn table(a: A, meta: *const schema.FileMetaData) ![]schema.ColumnChunk {
+        const all = try a.alloc(schema.ColumnChunk, meta.asStored().leaf_index.?.leaves.items.len);
+        @memset(all, .{ .file_path = null, .file_offset = 0, .meta_data = null });
+        return all;
+    }
+
+    /// The same as `group`, with the entries in `all`, a `table` that has had no others than these `columns`.
+    pub fn groupIn(
+        k: Kept,
+        all: []schema.ColumnChunk,
+        a: A,
+        meta: *const schema.FileMetaData,
+        n: usize,
+        columns: []const u32,
+    ) !schema.RowGroup {
         const kept = k.groups[n];
         const own = meta.asStored();
-        const all = try a.alloc(schema.ColumnChunk, own.leaf_index.?.leaves.items.len);
-        @memset(all, .{ .file_path = null, .file_offset = 0, .meta_data = null });
         var left = columns;
         for (k.columns, 0..) |id, i| {
             if (left.len == 0) break;

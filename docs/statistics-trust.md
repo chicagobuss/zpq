@@ -83,3 +83,34 @@ from the row counts).
 
 `--fast-levels` is still accepted and changes nothing: whether a page has NULLs is always read from its levels, never from
 statistics.
+
+## Files written by 0.6.0 to 0.6.4
+
+zpq 0.6.0 to 0.6.4 can write incorrect statistics into a Parquet file. The values are right, but zpq and other readers use
+the statistics to decide what to skip, so a filter on such a file can miss rows. It can happen when zpq does one of these:
+
+- **It joins small row groups into larger ones,** as it does when it writes many small files into one, and the originals
+  have one of these:
+  - text beyond ASCII and other binary values, unsigned integers or fixed-length DECIMAL, with statistics that have only
+    the old `min` and `max`, not `min_value` and `max_value`
+  - FLOAT or DOUBLE with statistics in the page headers
+  - INTERVAL or GEOMETRY
+- **It changes a file with `UPDATE`,** and the file has long strings, geospatial columns, or pages of floats that are all
+  NULL or NaN.
+
+`zpq inspect` names the program that wrote a file, as in `created_by: zpq version 0.6.4`. A file changed by `UPDATE` still
+names the program that wrote it first.
+
+Read such a file with `--scan-all`. To repair it, write it again from its original inputs with 0.7.0. If you don't have them
+any more, let 0.7.0 leave the statistics out:
+
+```sh
+zpq query damaged.parquet --scan-all -o repaired.parquet
+```
+
+The new file has no statistics, page index or Bloom filters for the columns that zpq copied, so readers can't skip anything
+by them. For correct statistics, add `--parquet-version v1` to this command. zpq then encodes the values again where it
+can. Files with nested columns, INT96 timestamps or FLOAT16 it still copies, without their statistics.
+
+Any plain copy can keep the statistics of the original file, also those in the page headers. If they are incorrect, they
+stay so. With `--scan-all` the copy leaves them out.

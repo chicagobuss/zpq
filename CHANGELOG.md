@@ -9,7 +9,7 @@ ask for the top twenty customers, zpq can wait until it knows which twenty befor
 The CLI, libzpq, WebAssembly and Lambda use the new engine. Lambda requests with a top-level
 `row_groups` or `plan` and the original aggregate worker operations still use the previous engine.
 There is no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows, but Parquet files that it writes can
-carry incorrect statistics. [Which files, and what to do](docs/windows.md#files-that-064-writes).
+carry incorrect statistics. [Which files, and what to do](docs/statistics-trust.md#files-written-by-060-to-064).
 
 ### How much faster?
 
@@ -103,18 +103,12 @@ three Mini cases whose answers differed within floating-point tolerance.
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
 - **Old zstd data.** Pages with zstd frames from before zstd 1.0 (2016) are refused. Their decoders have known
   out-of-bounds reads, so zpq no longer contains them.
-- **Parquet statistics from 0.6.4.** Files written by 0.6.4 can carry incorrect bounds, page indexes, or
-  0-bit dictionary pages—especially after joining small row groups with deprecated `min`/`max` on non-ASCII
-  text, unsigned integers, or fixed-length `DECIMAL` (for example from Impala, `parquet-mr` 1.10+, or no
-  `created_by`), joining float page headers, `INTERVAL`/`GEOMETRY`, or single-value dictionaries, or running
-  `UPDATE` on long strings, all-NULL/NaN float pages, or geospatial columns. Query affected files with
-  `--scan-all` to read every row, and rewrite them from their original source inputs with 0.7.0 to repair
-  them; copying or joining an already damaged 0.6.4 file without `--scan-all` carries its incorrect bounds
-  forward. If the original inputs are gone, `zpq query damaged.parquet --scan-all -o repaired.parquet`
-  drops all carried statistics, page headers' statistics, page indexes, and carried Bloom filters from copied
-  columns (including nested, `FLOAT16`, `INT96`, and copy-only columns), so the new file has no bounds for
-  copied columns. To get fresh bounds on flat files, run
-  `zpq query damaged.parquet --parquet-version v1 -o repaired.parquet`.
+- **Parquet files from 0.6.0 to 0.6.4.** They can carry incorrect statistics if zpq joined small row groups or ran
+  `UPDATE`, and a filter on such a file can then miss rows. Read them with `--scan-all`, and write them again from their
+  original inputs with 0.7.0. If those are gone, `zpq query damaged.parquet --scan-all -o repaired.parquet` leaves the
+  statistics out. [Which files, and more on the repair](docs/statistics-trust.md#files-written-by-060-to-064).
+- **Copies.** A plain copy can keep the statistics of the original file, also those in the page headers. With `--scan-all`
+  it leaves them out, and page indexes and copied Bloom filters too.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
   `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.

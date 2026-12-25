@@ -1735,6 +1735,26 @@ test "fanout refuses a different program before reading any input" {
     }
 }
 
+test "fanout over one table passes over the fields that workers do, and refuses those that ask for something else" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    var client = fixture.client();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const start = "{\"inputs\":[\"" ++ grouped ++ "\"],\"aggregate\":\"count(*) AS n\"";
+    const plain = try coordinate(scratch, &client, try zpq.engine.fanout.parse(scratch, start ++ "}"), .{ .workers = 2 });
+    const more = try zpq.engine.fanout.parse(scratch, start ++
+        \\,"operation":"query","ordered":true,"profile":false,"workers":3,"no_such_field":[1],"row_groups":null,"columns":null,"output_url":null}
+    );
+    try std.testing.expect(same(try get(plain, "agg"), try get(try coordinate(scratch, &client, more, .{ .workers = 2 }), "agg")));
+    for ([_][]const u8{ "\"row_groups\":[[0,1]]", "\"columns\":[\"id\"]", "\"select\":\"id\"", "\"column_order\":\"n\"", "\"output_url\":\"s3://bkt/out\"", "\"source_snapshots\":{}", "\"alignment\":{}" }) |field| {
+        const req = try zpq.engine.fanout.parse(scratch, try std.mem.concat(scratch, u8, &.{ start, ",", field, "}" }));
+        try std.testing.expectError(error.UnsupportedFanoutQuery, coordinate(scratch, &client, req, .{ .workers = 2 }));
+    }
+}
+
 test "fanout says why a worker cannot split the query" {
     var fixture: Fixture = undefined;
     try fixture.start();

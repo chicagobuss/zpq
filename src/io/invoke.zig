@@ -152,7 +152,7 @@ pub const Pool = struct {
             }) catch @errorName(err);
         };
         if ((err == error.CannotSplit or err == error.WorkerRefused or err == error.AnswerTooLarge or
-            err == error.ExceededMemoryBudget) and self.worker_reason.len > 0)
+            err == error.ExceededMemoryBudget or err == error.UnsupportedFanoutQuery) and self.worker_reason.len > 0)
             return std.fmt.bufPrint(buffer, "{s}: {s}", .{ @errorName(err), self.worker_reason.get() }) catch @errorName(err);
         var total: u64 = 0;
         for (self.snapshotRetries()) |n| total += n;

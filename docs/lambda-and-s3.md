@@ -151,9 +151,13 @@ The same `zpq-lambda` binary coordinates events containing `"operation":"fanout"
 {"operation":"fanout","function":"zpq-worker:7","request":{"inputs":["s3://bucket/data.parquet"],"aggregate":"count(*) AS n"}}
 ```
 
-Events also accept `workers`, `endpoints`, `sign_endpoints`, `region`, `counts` (or `row_group_counts`), `concurrency`, `order_by` and `limit`. The CLI accepts a complete
-worker request as `--request JSON`. `zig build test-fanout -Doptimize=ReleaseSafe` exercises real worker processes
-behind localhost Runtime and Invoke APIs and compares answers with whole-query execution and DuckDB 2.0.
+Events also accept `workers`, `endpoints`, `sign_endpoints`, `region`, `counts` (or `row_group_counts`),
+`concurrency`, `order_by` and `limit`. The CLI accepts a complete worker request as `--request JSON`. For one table,
+`row_groups`, `columns`, `select`, `column_order`, `output_url`, `source_snapshots` and `alignment` in it are refused
+(`UnsupportedFanoutQuery`). Other fields that a fan-out has no use for are ignored, `order_by` and `limit` too: those
+belong beside `request`.
+`zig build test-fanout -Doptimize=ReleaseSafe` exercises real worker processes behind localhost Runtime and Invoke
+APIs and compares answers with whole-query execution and DuckDB 2.0.
 
 Each response reports planning, scatter, decoding and merge time, transport connection counts and wait time, and
 per-worker issue offsets, Invoke time and request/response bytes. Worker statistics contain execution metadata;

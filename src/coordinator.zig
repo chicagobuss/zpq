@@ -18,6 +18,7 @@ pub const Options = struct {
     program: []const u8 = @import("zpq.zig").program,
 };
 
+/// What a fan-out over one table reads of a worker's request. As a worker does, it passes over any other field.
 const Request = struct {
     inputs: ?[]const []const u8 = null,
     sql: ?[]const u8 = null,
@@ -31,6 +32,16 @@ const Request = struct {
     cache: ?bool = null,
     trust_stats: ?bool = null,
     scan_all: ?bool = null,
+    /// Every worker writes its own trace there, so one of them remains.
+    profile_url: ?V = null,
+    /// These ask for another answer than the workers give together, or pin what is read, so only `null` is taken.
+    source_snapshots: ?V = null,
+    alignment: ?V = null,
+    row_groups: ?V = null,
+    columns: ?V = null,
+    select: ?V = null,
+    column_order: ?V = null,
+    output_url: ?V = null,
 };
 
 const Message = struct {
@@ -48,6 +59,7 @@ const Message = struct {
     cache: ?bool,
     trust_stats: ?bool,
     scan_all: ?bool,
+    profile_url: ?V,
     split: ?struct {
         name: []const u8,
         files: []const []const u8,
@@ -402,7 +414,13 @@ pub const Report = struct {
 pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, opts: Options) !Report {
     if (opts.workers == 0 or opts.concurrency == 0 or opts.concurrency > 256) return error.NoWorkersOrInputs;
     if ((opts.workers orelse 0) > std.math.maxInt(u32)) return error.InvalidCounts;
-    const req = try std.json.parseFromValueLeaky(Request, a, request, .{});
+    const req = try std.json.parseFromValueLeaky(Request, a, request, .{ .ignore_unknown_fields = true });
+    inline for (.{
+        "source_snapshots", "alignment", "row_groups", "columns", "select", "column_order", "output_url",
+    }) |name| if (@field(req, name) != null) {
+        client.pool.worker_reason.set("it can't have " ++ name);
+        return error.UnsupportedFanoutQuery;
+    };
     const orders = try shares.orderKeys(a, opts.order_by);
     var msg: Message = .{
         .operation = .partial,
@@ -414,6 +432,7 @@ pub fn run(a: A, charged: *ledger.Charged, client: *invoke.Client, request: V, o
         .cache = req.cache,
         .trust_stats = req.trust_stats,
         .scan_all = req.scan_all,
+        .profile_url = req.profile_url,
         .split = null,
         .limit = if (orders.len == 0) opts.limit else null,
     };
@@ -487,6 +506,7 @@ fn round(
     const parts = if (prepare) parts: {
         var prep = msg;
         prep.operation = .prepare_partial;
+        prep.profile_url = null;
         if (msg.sql != null) prep.split = null;
         const trans = client.transport();
         const response = try trans.invoke(trans.ctx, tmp, 0, try prep.bytes(tmp));

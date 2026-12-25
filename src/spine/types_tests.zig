@@ -8498,20 +8498,33 @@ test "spine: raw copy preserves foreign column_orders across projection and stri
     }.go;
 
     const p99 = try writeWithOrders(a, tmp.dir, "p99.parquet", &.{ 99, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c");
-    const p1 = try writeWithOrders(a, tmp.dir, "p1.parquet", &.{ 1, 1 }, .SNAPPY, &.{ "d", "e", "f" }, &.{ 4, 5, 6 }, "d", "f");
 
-    // 1. Pure copy preserves [99, 1] and reordered projection preserves [1, 99].
-    const out_pure = try runParquet(a, try std.fmt.allocPrint(a, "SELECT id, s FROM '{s}'", .{p99}), true, 1);
+    // 1. Pure copy preserves [99, 1]; reordered projection re-encodes with [1, 1].
+    const out_pure = try runParquet(a, try std.fmt.allocPrint(a, "SELECT s, id FROM '{s}'", .{p99}), true, 1);
     const meta_pure = try metadata.open(a, out_pure.bytes);
-    try t.expectEqualSlices(i16, &.{ 1, 99 }, meta_pure.column_orders.?.items);
+    try t.expectEqual(@as(usize, 1), out_pure.raw_rgs);
+    try t.expectEqualSlices(i16, &.{ 99, 1 }, meta_pure.column_orders.?.items);
     try tmp.dir.writeFile(futex_io, .{ .sub_path = "pure.parquet", .data = out_pure.bytes });
     const pure_abs = try tmp.dir.realPathFileAlloc(futex_io, "pure.parquet", a);
     const got_pure = try runJsonl(a, try std.fmt.allocPrint(a, "SELECT s FROM '{s}' WHERE s = 'B'", .{pure_abs}), 1);
     try t.expectEqualStrings("{\"s\":\"B\"}\n", got_pure);
 
-    // 2. Mixed [99, 1] + [1, 1] strips s bounds and emits [0, 1] so WHERE s = 'B' still returns "B".
-    const out_mix = try runParquet(a, try std.fmt.allocPrint(a, "SELECT s, id FROM '{s}' UNION ALL SELECT s, id FROM '{s}'", .{ p99, p1 }), true, 1);
+    const out_reord = try runParquet(a, try std.fmt.allocPrint(a, "SELECT id, s FROM '{s}'", .{p99}), true, 1);
+    const meta_reord = try metadata.open(a, out_reord.bytes);
+    try t.expectEqual(@as(usize, 1), out_reord.tile_rgs);
+    try t.expectEqualSlices(i16, &.{ 1, 1 }, meta_reord.column_orders.?.items);
+
+    try tmp.dir.createDirPath(futex_io, "mix_co");
+    var mix_dir = try tmp.dir.openDir(futex_io, "mix_co", .{});
+    defer mix_dir.close(futex_io);
+    _ = try writeWithOrders(a, mix_dir, "0.parquet", &.{ 99, 1 }, .UNCOMPRESSED, &.{ "a", "B", "c" }, &.{ 1, 2, 3 }, "a", "c");
+    _ = try writeWithOrders(a, mix_dir, "1.parquet", &.{ 1, 1 }, .SNAPPY, &.{ "d", "e", "f" }, &.{ 4, 5, 6 }, "d", "f");
+    const mix_dir_abs = try tmp.dir.realPathFileAlloc(futex_io, "mix_co", a);
+
+    // 2. Mixed raw-copied [99, 1] + [1, 1] strips s bounds and emits [0, 1] so WHERE s = 'B' still returns "B".
+    const out_mix = try runParquet(a, try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{mix_dir_abs}), true, 1);
     const meta_mix = try metadata.open(a, out_mix.bytes);
+    try t.expectEqual(@as(usize, 2), out_mix.raw_rgs);
     try t.expectEqualSlices(i16, &.{ 0, 1 }, meta_mix.column_orders.?.items);
     for (meta_mix.row_groups.items) |rg| {
         if (rg.columns.items[0].meta_data.?.statistics) |st| {
@@ -8587,14 +8600,18 @@ test "spine: copy and policy rewrite drop orphan ColumnIndex when OffsetIndex is
     const p_old = try makeOrphan(a, tmp.dir, "orphan_old.parquet", "parquet-mr version 1.9.0 (build 1)");
     for ([_][]const u8{
         try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{p_trust}), // whole_run
-        try std.fmt.allocPrint(a, "SELECT x FROM '{s}'", .{p_trust}), // chunk_run
-        try std.fmt.allocPrint(a, "SELECT x FROM '{s}'", .{p_old}), // policy_rewrite
+        try std.fmt.allocPrint(a, "SELECT * FROM '{s}'", .{p_old}), // policy_rewrite
+        try std.fmt.allocPrint(a, "SELECT x FROM '{s}'", .{p_trust}), // re-encoded subset: paired CI+OI
     }) |sql| {
         const out = try runParquet(a, sql, true, 1);
         const meta = try metadata.open(a, out.bytes);
         const ch = meta.row_groups.items[0].columns.items[0];
-        try t.expect(ch.column_index_offset == null);
-        try t.expect(ch.offset_index_offset == null);
+        if (out.raw_rgs > 0) {
+            try t.expect(ch.column_index_offset == null);
+            try t.expect(ch.offset_index_offset == null);
+        } else {
+            try t.expect((ch.column_index_offset == null) or (ch.offset_index_offset != null));
+        }
     }
 }
 

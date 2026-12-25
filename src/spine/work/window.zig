@@ -796,6 +796,16 @@ pub const WindowStore = struct {
 
             const of = try a.alloc(u32, all.len);
             var found: groups.Part = .init(a, &sends.layout.?);
+            const bits: u6 = @intCast(std.math.log2_int(usize, s.shares.len));
+            var skip = bits;
+            if (share.from != null or share.to != null) {
+                const low_mask = @as(u64, std.math.maxInt(u64)) >> bits;
+                const lo = if (share.from) |from| from.hash else share.to.?.hash & ~low_mask;
+                const hi = if (share.to) |to| to.hash else share.from.?.hash | low_mask;
+                const span = hi -| lo;
+                if (span > 0) skip = @max(skip, @as(u6, @intCast(@clz(span))));
+            }
+            found.skip = skip;
             defer found.deinit();
             var buffer: [rows.block]u32 = undefined;
             var hashes: [rows.block]u64 = undefined;

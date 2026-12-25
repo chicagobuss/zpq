@@ -8,6 +8,7 @@
 //! A result can be in several parts, but it is numbered as a whole: the group whose first row comes first is number 0.
 //! So neither the answer's order nor what an ORDER BY does with ties depends on how many workers there were.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const c = @import("../contract.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
@@ -782,6 +783,30 @@ pub const Part = struct {
     /// By the same, the values that some groups had as bits before their other rows came. None if there are no such.
     bits: []distinct.ByGroup = &.{},
 
+    /// Slot probes counted across `lookUp` and `findRow` in tests only.
+    pub var test_probes: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
+
+    pub fn resetTestProbes() void {
+        if (comptime builtin.is_test) test_probes.store(0, .monotonic);
+    }
+
+    pub fn testProbes() u64 {
+        return if (comptime builtin.is_test) test_probes.load(.monotonic) else 0;
+    }
+
+    const ProbeCounter = if (builtin.is_test) struct {
+        n: u64 = 0,
+        inline fn add(self: *@This()) void {
+            self.n += 1;
+        }
+        inline fn flush(self: *const @This()) void {
+            _ = Part.test_probes.fetchAdd(self.n, .monotonic);
+        }
+    } else struct {
+        inline fn add(_: *@This()) void {}
+        inline fn flush(_: *const @This()) void {}
+    };
+
     pub fn init(a: Allocator, layout: *const Layout) Part {
         return .{ .a = a, .layout = layout };
     }
@@ -1044,18 +1069,22 @@ pub const Part = struct {
             const before = @as(u32, @intCast(part.base)) -% 1;
             const records = part.records[0].items.ptr;
             const words = part.layout.words[0];
+            var probes: ProbeCounter = .{};
             for (hashes, groups, found) |hash, *group, *known| {
                 var slot = slots.first(hash);
                 var entry = slots.slots[slot];
+                probes.add();
                 while (entry != 0 and !slots.like(entry, hash)) {
                     slot = slots.after(slot);
                     entry = slots.slots[slot];
+                    probes.add();
                 }
                 known.* = entry != 0;
                 group.* = if (entry != 0) before +% slots.numberOf(entry) else 0;
                 // By the time that all have their slot, the first ones have their record.
                 @prefetch(records + group.* * words, .{});
             }
+            probes.flush();
             if (part.layout.hashed) {
                 part.compareHashes(keys[0].valid, lanes, hashes, groups, found);
             } else for (part.layout.keys, keys, 0..) |key, column, i| if (!key.follows) switch (key.lane) {
@@ -1642,7 +1671,10 @@ pub const Part = struct {
         const slots = part.index();
         const before = @as(u32, @intCast(part.base)) -% 1;
         var slot = slots.first(row[0]);
+        var probes: ProbeCounter = .{};
+        defer probes.flush();
         while (true) : (slot = slots.after(slot)) {
+            probes.add();
             const entry = slots.slots[slot];
             if (entry == 0) {
                 try part.addRow(nulls, some, i, row);

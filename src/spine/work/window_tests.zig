@@ -2,6 +2,7 @@
 //! are small here, so that a few rows are many: shares are cut, and pieces cut again.
 const std = @import("std");
 const c = @import("../contract.zig");
+const groups_mod = @import("groups.zig");
 const rows = @import("rows.zig");
 const run = @import("run_tests.zig");
 const shapes = @import("../shapes.zig");
@@ -913,4 +914,56 @@ test "spine window: without memory it fails, and gives back all it had" {
         const one: Window = try .of(a, &example_schema, asked);
         try t.checkAllAllocationFailures(t.allocator, runWithout, .{ one, plain, try added(a, plain, one.plan) });
     }
+}
+
+fn checkDistinctPartitionsProbes(sizes: window.Sizes, n: usize, max_probes_per_row: u64, expect_cut: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const keys = try a.alloc(i64, n);
+    const vals = try a.alloc(i64, n);
+    const want_vals = try a.alloc(?rows.Value, n);
+    for (0..n) |i| {
+        keys[i] = @intCast(i);
+        vals[i] = @intCast(n - i);
+        want_vals[i] = .{ .int = 1 };
+    }
+    const cols = [_]c.Column{ .{ .data = .{ .int = keys } }, .{ .data = .{ .int = vals } } };
+    const plain: c.Tile = .{ .len = n, .columns = &cols };
+    const one: Window = try .of(a, &.{
+        .{ .name = "k", .meaning = .int64 },
+        .{ .name = "v", .meaning = .int64 },
+    }, .{
+        .partition = &.{.of(0)},
+        .order = &.{asc(1)},
+        .calls = &.{.{ .what = .row_number }},
+    });
+    const want = [_][]const ?rows.Value{want_vals};
+
+    shapes.forget();
+    groups_mod.Part.resetTestProbes();
+    const running: Running = try .start(t.allocator, sizes, one, 2);
+    defer running.deinit();
+    const chunk = 256;
+    var at: usize = 0;
+    var seg: u64 = 0;
+    while (at < n) : (at += chunk) {
+        const count = @min(chunk, n - at);
+        const seg_cols = [_]c.Column{
+            .{ .data = .{ .int = keys[at..][0..count] } },
+            .{ .data = .{ .int = vals[at..][0..count] } },
+        };
+        try running.give(seg % 2, .{ .columns = &seg_cols, .len = count, .segment = seg });
+        seg += 1;
+    }
+    try expectAll(t.allocator, try running.seal(false), one, plain, &want);
+    if (expect_cut) try t.expect(shapes.rowsBy(.window_cut) > 0);
+    const probes = groups_mod.Part.testProbes();
+    try t.expect(probes > 0);
+    try t.expect(probes < max_probes_per_row * @as(u64, @intCast(n)));
+}
+
+test "spine window: many partitions spread across slots without clustering" {
+    try checkDistinctPartitionsProbes(.{}, 16_384, 8, false);
+    try checkDistinctPartitionsProbes(.{ .shares = 4, .most_rows = 256, .piece_rows = 128 }, 4_096, 16, true);
 }

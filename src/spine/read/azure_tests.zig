@@ -350,7 +350,8 @@ test "spine azure: empty projection, cuts, best_first, coalescing, and filter-on
     const meta = try @import("footer_tools.zig").whole(a, "ci/fixtures/parquet/bloom_keys.parquet");
     const Case = struct { columns: []const C.ReadSlot, jobs: usize, gets: u32, gaps: bool = false };
     for ([_]Case{
-        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 16 },
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1000, .gets = 16 },
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 8, .gaps = true },
         .{ .columns = &.{ .of(0), .of(1) }, .jobs = 16, .gets = 8 },
         .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1, .gets = 8, .gaps = true },
         .{ .columns = &.{ .of(2), .of(0) }, .jobs = 1, .gets = 10, .gaps = true },

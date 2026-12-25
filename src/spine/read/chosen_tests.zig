@@ -23,6 +23,8 @@ const Asked = struct { text: []const u8, gets: u32, bytes: u64 };
 fn ask(a: std.mem.Allocator, f: *Fixture, sql: []const u8, least: usize, settings: anytype) !Asked {
     chosen.least_here = least;
     defer chosen.least_here = 64 << 10;
+    remote.gap_here = 0; // or the pages between are read along, small as they are
+    defer remote.gap_here = null;
     const gets, const bytes = .{ f.server.gets, f.server.get_bytes };
     const text = try answer(a, sql, &f.transport, settings);
     return .{ .text = text, .gets = f.server.gets - gets - 1, .bytes = f.server.get_bytes - bytes - f.transport.tail };
@@ -285,6 +287,8 @@ test "spine read: with too little memory for a whole row group a false index is 
         const whole = try answer(a, sql, &f.transport, settings);
         chosen.least_here = 1;
         defer chosen.least_here = 64 << 10;
+        remote.gap_here = 0;
+        defer remote.gap_here = null;
         const got = try answer(a, sql, &f.transport, settings);
         if (std.mem.eql(u8, want, got)) answered += 1 else {
             const known = std.mem.eql(u8, got, "ExceededMemoryBudget") or std.mem.eql(u8, got, "OutOfMemory");
@@ -312,6 +316,8 @@ test "spine read: a row group that has to be fetched whole doesn't wait for thos
     const a = arena.allocator();
     chosen.least_here = 1;
     defer chosen.least_here = 64 << 10;
+    remote.gap_here = 0;
+    defer remote.gap_here = null;
     var f: Fixture = undefined;
     try serve(&f, dir ++ "filtered_records_indexed.parquet");
     defer f.deinit();
@@ -320,7 +326,7 @@ test "spine read: a row group that has to be fetched whole doesn't wait for thos
     const some: C.KeySet = .{ .range = .{ .int = .{ .lower = 700, .upper = 720 } } };
     const cuts = [_]C.Cut{.{ .column = .{ .id = .of(2), .set = some, .keep_null = false } }};
     // What was chosen of all 16 row groups, 116,182 bytes, fits together. Without one of them, 7,261 bytes, there is
-    // still no room for the same one whole, 12,260 bytes. With so many requests at once no gap is read along.
+    // still no room for the same one whole, 12,260 bytes.
     const p: C.ReadPlan = .{
         .source = .of(0),
         .columns = &.{ .of(0), .of(2) },
@@ -358,6 +364,8 @@ test "spine read: an object that is replaced before its pages are asked for is r
     defer f.deinit();
     chosen.least_here = 1;
     defer chosen.least_here = 64 << 10;
+    remote.gap_here = 0;
+    defer remote.gap_here = null;
     for ([_]bool{ false, true }) |replaced| {
         var q: query.Query = undefined;
         const sql = "SELECT sum(f) AS s, max(b) AS b FROM '" ++ url ++ "' WHERE f = 700";
@@ -379,6 +387,8 @@ test "spine read: a choice of pages that runs out of memory at any point says so
     const a = arena.allocator();
     chosen.least_here = 1;
     defer chosen.least_here = 64 << 10;
+    remote.gap_here = 0;
+    defer remote.gap_here = null;
     const some: C.KeySet = .{ .range = .{ .int = .{ .lower = 700, .upper = 720 } } };
     const cuts = [_]C.Cut{.{ .column = .{ .id = .of(0), .set = some, .keep_null = false } }};
     for ([_]bool{ false, true }) |contradicts| {
@@ -523,6 +533,8 @@ test "spine read: the index of the filter's column is compared with its pages al
 fn chosenOf(a: std.mem.Allocator, f: *Fixture, slots: []const C.ReadSlot, by: u32, bytes: usize) ![]?chosen.Chosen {
     chosen.least_here = 1;
     defer chosen.least_here = 64 << 10;
+    remote.gap_here = 0;
+    defer remote.gap_here = null;
     var src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
     // So that it doesn't refuse a repeated column, which only a copy of the whole row group takes so far.
     src.unsupported = &.{};
@@ -628,6 +640,8 @@ test "spine read: a row group without a page to fetch is counted as a local file
     defer f.deinit();
     chosen.least_here = 1;
     defer chosen.least_here = 64 << 10;
+    remote.gap_here = 0;
+    defer remote.gap_here = null;
     // Each condition alone leaves a page, and no row group has a dictionary.
     const words = "SELECT count(*) AS n, sum(x) AS s FROM '{s}' WHERE x = 10000 AND v < 10";
     var seen: [2]C.Summary = undefined;

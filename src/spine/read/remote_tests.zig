@@ -722,12 +722,15 @@ test "spine read: only wanted chunks are fetched, and a gap between them only to
     const meta = try @import("footer_tools.zig").whole(a, "ci/fixtures/parquet/bloom_keys.parquet");
     const Case = struct { columns: []const C.ReadSlot, jobs: usize, gets: usize, gaps: bool = false };
     for ([_]Case{
-        // The first and the last column: two requests for each row group.
-        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 16 },
+        // The first and the last column of each row group. What lies between is read along if that takes less time than
+        // a request of its own costs, and the more are under way, the less one costs. How many it takes has no say.
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1, .gets = 8, .gaps = true },
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 16, .gets = 8, .gaps = true },
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 500, .gets = 8, .gaps = true }, // 4000 bytes
+        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1000, .gets = 16 }, // 2000 bytes
         // Neighbours come together.
         .{ .columns = &.{ .of(0), .of(1) }, .jobs = 16, .gets = 8 },
-        // With more requests than go out at once, what lies between is read along.
-        .{ .columns = &.{ .of(3), .of(0) }, .jobs = 1, .gets = 8, .gaps = true },
+        .{ .columns = &.{ .of(0), .of(1) }, .jobs = 1000, .gets = 8 },
         // But not everywhere if that came to more than what is wanted.
         .{ .columns = &.{ .of(2), .of(0) }, .jobs = 1, .gets = 10, .gaps = true },
     }) |case| {

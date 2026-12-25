@@ -62,6 +62,16 @@ pub fn s3CoalesceGap(rtt_ns: u64, bytes_per_s: u64) u64 {
     return @min(s3_gap_max, gap);
 }
 
+/// What the link moves while a request waits for its first byte, 25 ms of 80 MB/s, as long as nobody has measured either.
+const round_trip_bytes: u64 = 2_000_000;
+
+/// The longest gap that is worth reading along while `in_flight` requests are under way all the time. One request less
+/// then spares the query that part of a round trip, since the others wait beside it. But the bytes of the gap take
+/// their time on the link that all of them share.
+pub fn gapWorthARequest(in_flight: usize) u64 {
+    return round_trip_bytes / @max(1, in_flight);
+}
+
 /// One range in a dispatch. `object` is the file: a merge never crosses it. `group` is the row group that will hold
 /// the bytes. `gap_cap` is that object's latency limit.
 pub const Piece = struct {
@@ -371,6 +381,15 @@ test "coalescer: large gap" {
     defer allocator.free(res);
 
     try std.testing.expectEqual(@as(usize, 2), res.len);
+}
+
+test "a gap is worth reading along if it takes no longer than its share of a round trip" {
+    // At 80 MB/s: 0.39 ms, a 64th of 25 ms, and 3.1 ms, an eighth.
+    try std.testing.expectEqual(31_250, gapWorthARequest(64));
+    try std.testing.expectEqual(250_000, gapWorthARequest(8));
+    // Nobody waits beside a single one.
+    try std.testing.expectEqual(2_000_000, gapWorthARequest(1));
+    try std.testing.expectEqual(2_000_000, gapWorthARequest(0));
 }
 
 test "s3 coalesce gap is 1 MiB until latency is measured, then bandwidth times that latency" {

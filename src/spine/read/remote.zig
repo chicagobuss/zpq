@@ -109,6 +109,8 @@ pub threadlocal var least_spared_here: if (testing) usize else void = if (testin
 fn fewest() usize {
     return if (testing) least_spared_here else least_spared;
 }
+/// For the tests, whose files are so small that every gap would be read along.
+pub threadlocal var gap_here: if (testing) ?u64 else void = if (testing) null else {};
 /// For a piece's `bytes` or for one of its feeds.
 const Request = struct { piece: *Piece, load: ?*Load = null, from: usize, len: usize };
 /// As many row groups that come page by page share the window.
@@ -886,6 +888,8 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     const window = r.plan.window;
     var chunks: std.ArrayList(coalescer.Piece) = .empty;
     var wanted: u64 = 0;
+    const usual = coalescer.gapWorthARequest(window.jobs);
+    const gap = if (testing) gap_here orelse usual else usual;
     for (r.pieces, 0..) |p, i| {
         if (p.state != .waiting or p.share != null) continue; // each column asks for its own pages
         wanted +|= p.size;
@@ -894,11 +898,13 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
             .group = std.math.cast(u32, i) orelse return error.BadMetadata,
             .start = span.start,
             .end = span.start + span.len,
-            .gap_cap = coalescer.s3_gap_default,
+            .gap_cap = gap,
         });
     }
     const Joined = coalescer.PlannedSpan;
-    const spans = try coalescer.coalesceDispatch(a, chunks.items, window.jobs, wanted *| 2, window.bytes);
+    // Each gap is judged by itself. How many ranges are left has no say: these are all of the query's, and they go out
+    // as others come back, not in waves. What is read along takes room in the window, so it is never more than half.
+    const spans = try coalescer.coalesceDispatch(a, chunks.items, 1, wanted *| 2, window.bytes);
     const sorted = try a.dupe(Joined, spans);
     std.mem.sort(Joined, sorted, {}, struct {
         fn before(_: void, x: Joined, y: Joined) bool {

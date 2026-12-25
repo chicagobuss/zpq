@@ -1166,6 +1166,8 @@ fn execute(q: Query, sql: ?engine.sql_open.Bound) anyerror!void {
     var inputs_list: std.ArrayList([]const u8) = .empty;
     var mem_input_tbl: ?*engine.mem_stage.MemTable = null;
     if (sql) |b| {
+        // Without the parser nobody binds a query, and what it parses to has no fields.
+        if (comptime !build_options.enable_sql) return error.SqlNotCompiledIn;
         filter = b.pq.filter_str;
         select = b.pq.select_str;
         aggregate = b.pq.aggregate_str;

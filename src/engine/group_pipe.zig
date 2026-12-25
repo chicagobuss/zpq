@@ -6,6 +6,7 @@
 //! not take the groups, or anything goes wrong in it, the stage's answer is written as it always was and the query that
 //! reads it reports its own errors.
 const std = @import("std");
+const build_options = @import("build_options");
 const schema = @import("../core/schema.zig");
 const agg_plan = @import("../core/agg_plan.zig");
 const consumer = @import("../core/consumer.zig");
@@ -35,7 +36,7 @@ pub const Pipe = struct {
     /// The table the query reads, and the query.
     stage: []const u8,
     sql: []const u8,
-    admit: sql_parser.Admit,
+    admit: if (build_options.enable_sql) sql_parser.Admit else void,
     /// What lasts until the answer is read: the bound query, and the answer's state.
     arena: std.heap.ArenaAllocator,
     limit: ?usize = null,
@@ -233,6 +234,8 @@ const Reader = struct {
         cols: []const GroupColType,
         n_inner_keys: usize,
     ) !?Reader {
+        // Without the SQL parser there is no such query, and nobody makes a pipe.
+        if (comptime !build_options.enable_sql) return null;
         var pq = try sql_parser.parseSqlPlanWith(a, p.sql, p.admit);
         const query = pq.syntax orelse return null;
         if (query.join != null or !query.aggregate) return null;

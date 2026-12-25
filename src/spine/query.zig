@@ -770,7 +770,13 @@ pub const Query = struct {
                 .doing = if (at.step) |id| explain.doing(last.steps[id.index()].op) else "",
                 .row_groups = if (at.through) |through| .{ .done = through.segments, .of = through.of } else null,
                 .whole = if (at.step) |id| q.takesWhole(last.steps[id.index()].op) else false,
-                .page = if (state.failed) |failed| q.tooLarge(failed.source, failed.at, last.budget.peak) else null,
+                .page = if (state.failed) |failed| blk: {
+                    const other = if (at.step) |sid| switch (last.steps[sid.index()].op) {
+                        .read => |r| if (r.source == failed.source) at.held -| at.own else at.held,
+                        else => at.held,
+                    } else at.held;
+                    break :blk q.tooLarge(failed.source, failed.at, last.budget.peak, other);
+                } else null,
             } }) else if (state.failed) |failed| q.locate(allocator, err, failed.source, failed.at);
             if (err == error.SubqueryRows) Diag.refuse(q.programs.diag, "a subquery used as a value gives more than one row", .{});
             return err;
@@ -810,14 +816,14 @@ pub const Query = struct {
     }
 
     /// The page that there was no room for, if a page of each column doesn't fit into the limit even by itself. If it
-    /// does, it's something else that takes the memory.
-    fn tooLarge(q: *const Query, id: c.SourceId, at: c.Place, limit: usize) ?MemoryStop.Page {
+    /// does, it's something else that takes the memory. `other`: what everything other than the refused reader held.
+    fn tooLarge(q: *const Query, id: c.SourceId, at: c.Place, limit: usize, other: usize) ?MemoryStop.Page {
         const room = at.room orelse return null;
         if (room.all <= limit) return null;
         return .{
             .column = .of(q.bound.sources[id.index()].schema[at.column.?.index()].name),
             .size = room.page,
-            .enough = limit +| room.all,
+            .enough = other +| room.all +| room.all / 4,
         };
     }
 

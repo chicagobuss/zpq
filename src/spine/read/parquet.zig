@@ -269,6 +269,11 @@ pub const RowGroup = struct {
         return std.math.lossyCast(usize, cm.total_uncompressed_size);
     }
 
+    fn dictionaryUnpackedOf(g: RowGroup, id: usize) usize {
+        const stored = g.dictionaryOf(id) orelse return 0;
+        return std.math.lossyCast(usize, @as(u128, stored) * g.unpackedOf(id) / @max(1, g.storedOf(id)));
+    }
+
     /// About how much a worker holds of it at a time: a tile of at most `rows` rows, a page of each column, and its
     /// dictionary as it is stored, unpacked and as values. If the footer doesn't say how many pages a column has, it
     /// may be a single one: some writers make no more.
@@ -470,7 +475,10 @@ pub fn placeIn(
     if (beside == .stored) if (beside.stored.refused) |one| {
         place.column = .of(one.column);
         page = one.page;
-        own = if (one.dictionary) page *| (g.pageCount(one.column) orelse 1) else g.storedOf(one.column);
+        own = if (one.dictionary)
+            page *| (g.pageCount(one.column) orelse 1)
+        else
+            g.storedOf(one.column) -| (g.dictionaryOf(one.column) orelse 0);
     };
     if (page == 0) {
         page = consumer.refusedPage() orelse return place;
@@ -479,21 +487,34 @@ pub fn placeIn(
         place.column = .of(site.column);
         place.page = site.page;
         const dictionary = site.page == 0 and g.dictionaryOf(site.column) != null;
-        own = if (dictionary) page *| (g.pageCount(site.column) orelse 1) else g.unpackedOf(site.column);
+        own = if (dictionary)
+            page *| (g.pageCount(site.column) orelse 1)
+        else
+            g.unpackedOf(site.column) -| g.dictionaryUnpackedOf(site.column);
     }
     // One that did have room may be what took it.
     if (beside == .stored) if (beside.stored.largest) |one| if (one.page > page) {
         place.column = .of(one.column);
         place.page = null;
         page = one.page;
-        own = g.unpackedOf(one.column);
+        own = if (one.dictionary)
+            page *| (g.pageCount(one.column) orelse 1)
+        else
+            g.unpackedOf(one.column) -| g.dictionaryUnpackedOf(one.column);
     };
     // Whoever wrote the file has cut all columns alike, as far as anybody can tell without reading them. A dictionary
     // says nothing about that.
     const each = std.math.lossyCast(usize, @as(u128, all) * page / @max(page, own));
+    // Decoded dictionaries stay live across the row group alongside the data pages (matching `RowGroup.held`).
+    var dictionaries: usize = 0;
+    for (plan.columns, 0..) |slot, i| {
+        const id = (slot.physical() orelse continue).id.index();
+        if (id >= g.rg.columns.items.len or (g.reads(plan, i) catch null) != i) continue;
+        dictionaries +|= 2 *| g.dictionaryUnpackedOf(id);
+    }
     // The texts of a tile that takes several pages are copied.
     const tile: usize = @intCast(@as(u128, g.decoded(plan)) * @min(rows, g.segment.rows) / @max(1, g.segment.rows));
-    place.room = .{ .page = page, .all = @max(page, each) +| tile };
+    place.room = .{ .page = page, .all = @max(page, each) +| dictionaries +| tile };
     return place;
 }
 

@@ -453,11 +453,92 @@ test "spine limits: a page that doesn't fit is named, with a limit that has room
             const page = diag.detail.memory.page orelse return error.NoPage;
             try t.expectEqualStrings(column, page.column.get());
             try t.expectEqual(4, page.size / mb);
-            // A page of each, and copies of the texts in both columns.
-            try t.expectEqual(limit + 8 + 8 * rows, page.enough / mb);
+            // A page of each, and copies of the texts in both columns, plus 25% headroom.
+            try t.expectEqual((8 + 8 * rows) * 5 / 4, page.enough / mb);
             settings.memory = page.enough;
             try t.expectEqualStrings(want, try answer(a, sql, settings));
         };
+    }
+}
+
+test "spine limits: page hint does not double-count reader pages and suffices for Parquet output" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    const mb = 1 << 20;
+    const rows: usize = 18_000;
+    const extra_cols: usize = 12;
+    const ids = try a.alloc(i64, rows);
+    const ks = try a.alloc(c.Text, rows);
+    for (0..rows) |i| {
+        ids[i] = @intCast(i);
+        ks[i] = try std.fmt.allocPrint(a, "cat_{d:02}", .{i % 20});
+    }
+    const fields_in = try a.alloc(c.Field, 2 + extra_cols);
+    const cols_in = try a.alloc(c.Column, 2 + extra_cols);
+    fields_in[0] = .{ .name = "id", .meaning = .{ .int = .{} } };
+    fields_in[1] = .{ .name = "k", .meaning = .text };
+    cols_in[0] = .{ .data = .{ .int = ids } };
+    cols_in[1] = .{ .data = .{ .bytes = ks } };
+    const tail = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    for (0..extra_cols) |ci| {
+        const vals = try a.alloc(c.Text, rows);
+        for (0..rows) |i| vals[i] = try std.fmt.allocPrint(a, "c{d:02}_{d:06}_{s}", .{ ci, i, tail });
+        fields_in[2 + ci] = .{ .name = try std.fmt.allocPrint(a, "c{d}", .{ci}), .meaning = .text };
+        cols_in[2 + ci] = .{ .data = .{ .bytes = vals } };
+    }
+    const writer = try parquet.ParquetSink.init(a, fields_in, null);
+    defer writer.deinit();
+    writer.options.codec = .SNAPPY;
+    const w_sink = writer.sink();
+    // Each column fits in one data page (matching huge_rg_snappy.parquet); multi-page / giant single-row PLAIN texts
+    // into ParquetSink are left for after 0.7.0.
+    try w_sink.write(w_sink.ctx, .{ .tile = .{ .len = rows, .columns = cols_in } });
+    try w_sink.commit(w_sink.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "single_pages.parquet", .data = writer.committed });
+    const path = try std.fs.path.join(a, &.{ tmp.path, "single_pages.parquet" });
+    const sql = try std.fmt.allocPrint(a, "SELECT * FROM '{s}' WHERE k = 'cat_00'", .{path});
+
+    var want_bytes: []const u8 = undefined;
+    {
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = 1 << 30, .copies = true }, null, null);
+        defer q.deinit();
+        const out = try parquet.ParquetSink.init(a, q.schema(), null);
+        defer out.deinit();
+        _ = try q.run(t.allocator, out.sink());
+        want_bytes = try a.dupe(u8, out.committed);
+    }
+
+    var hints: [3]usize = undefined;
+    var min_hint: usize = none;
+    var max_hint: usize = 0;
+    for ([_]usize{ 3, 6, 9 }, &hints) |limit, *hint| {
+        var diag: Diag = .{};
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = limit * mb, .copies = true }, null, &diag);
+        defer q.deinit();
+        const out = try parquet.ParquetSink.init(a, q.schema(), null);
+        defer out.deinit();
+        try t.expectError(error.ExceededMemoryBudget, q.run(t.allocator, out.sink()));
+        const page = diag.detail.memory.page orelse return error.NoPage;
+        hint.* = page.enough;
+        min_hint = @min(min_hint, page.enough);
+        max_hint = @max(max_hint, page.enough);
+    }
+    // The old `limit + room.all` formula grows by 6 MiB between the 3 MiB and 9 MiB limits.
+    try t.expect(max_hint - min_hint <= mb);
+
+    {
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1, .memory = hints[0], .copies = true }, null, null);
+        defer q.deinit();
+        const out = try parquet.ParquetSink.init(a, q.schema(), null);
+        defer out.deinit();
+        _ = try q.run(t.allocator, out.sink());
+        try t.expectEqualSlices(u8, want_bytes, out.committed);
     }
 }
 

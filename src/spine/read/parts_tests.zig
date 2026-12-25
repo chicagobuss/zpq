@@ -324,8 +324,8 @@ test "spine read: a page from afar that doesn't fit is named, with a limit that 
                 const page = diag.detail.memory.page orelse return error.NoPage;
                 try t.expectEqualStrings(column, page.column.get());
                 try t.expect(page.size >= 4 * mb and page.size < 9 * mb);
-                // Two pages as they are stored, both unpacked, and copies of the texts.
-                const least = limit + 24 + 16 * rows;
+                // Two pages as they are stored, both unpacked, and copies of the texts, plus 25% headroom.
+                const least = (24 + 16 * rows) * 5 / 4;
                 try t.expect(page.enough >= least * mb and page.enough < (least + 2) * mb);
                 try t.expectEqualStrings(
                     row ++ row ++ row,

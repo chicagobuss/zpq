@@ -270,6 +270,7 @@ const RunningAttempt = struct {
             } else null,
             .held = last.held,
             .requested = last.requested,
+            .own = last.own,
             .through = a.through,
         };
     }

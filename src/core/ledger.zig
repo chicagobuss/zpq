@@ -242,8 +242,9 @@ pub const Refusal = struct {
 
     pub const Request = struct {
         who: *const Charged,
-        /// What the budget held then, and what was asked for on top.
+        /// What the budget held then, what `who` itself held, and what was asked for on top.
         held: usize,
+        own: usize = 0,
         requested: usize,
     };
 
@@ -251,9 +252,10 @@ pub const Refusal = struct {
         self.lock.lockUncancelable(blocking.io);
         defer self.lock.unlock(blocking.io);
         const held = who.budget.used.load(.monotonic);
+        const own = who.used.load(.monotonic);
         // Once something was counted past the limit, every request is refused, and that something is the reason.
         if (self.last != null and held > who.budget.limit) return;
-        self.last = .{ .who = who, .held = held, .requested = requested };
+        self.last = .{ .who = who, .held = held, .own = own, .requested = requested };
     }
 };
 
@@ -267,6 +269,8 @@ pub const Refusal = struct {
 pub const Charged = struct {
     child: std.mem.Allocator,
     budget: *SharedBudget,
+    /// Live bytes allocated through `allocator()` (does not include `count()`).
+    used: std.atomic.Value(usize) = .init(0),
     refused: std.atomic.Value(bool) = .init(false),
     /// Where to note a refusal, for an owner who tells what memory ran out for. Several can share it.
     refusal_note: ?*Refusal = null,
@@ -329,10 +333,12 @@ pub const Charged = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (!self.take(len)) return null;
-        return self.home(len).rawAlloc(len, alignment.max(start), ret) orelse {
+        const p = self.home(len).rawAlloc(len, alignment.max(start), ret) orelse {
             self.budget.release(len);
             return null;
         };
+        _ = self.used.fetchAdd(len, .monotonic);
+        return p;
     }
 
     /// Never grows a block, although the heap may have room behind it: that depends on what the heap did before, and an
@@ -341,6 +347,7 @@ pub const Charged = struct {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         if (new_len > memory.len or self.isMapped(new_len) != self.isMapped(memory.len)) return false;
         if (!self.home(new_len).rawResize(memory, alignment.max(start), new_len, ret)) return false;
+        _ = self.used.fetchSub(memory.len - new_len, .monotonic);
         self.budget.release(memory.len - new_len);
         return true;
     }
@@ -358,6 +365,11 @@ pub const Charged = struct {
             self.budget.release(more);
             return null;
         };
+        if (new_len > memory.len) {
+            _ = self.used.fetchAdd(new_len - memory.len, .monotonic);
+        } else if (memory.len > new_len) {
+            _ = self.used.fetchSub(memory.len - new_len, .monotonic);
+        }
         self.budget.release(memory.len + more - new_len);
         return p;
     }
@@ -365,6 +377,7 @@ pub const Charged = struct {
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
         const self: *Charged = @ptrCast(@alignCast(ctx));
         self.home(memory.len).rawFree(memory, alignment.max(start), ret);
+        _ = self.used.fetchSub(memory.len, .monotonic);
         self.budget.release(memory.len);
     }
 };
@@ -381,6 +394,7 @@ test "Charged draws what it hands out, gives it back on free, and refuses past t
     try std.testing.expect(c.refused.load(.monotonic));
     try std.testing.expectEqual(&c, note.last.?.who);
     try std.testing.expectEqual(600, note.last.?.held);
+    try std.testing.expectEqual(600, note.last.?.own);
     try std.testing.expectEqual(1500, note.last.?.requested);
     try std.testing.expectEqual(error.ExceededMemoryBudget, c.refusal(error.OutOfMemory));
     try std.testing.expectEqual(error.Overflow, c.refusal(error.Overflow));
@@ -401,6 +415,7 @@ test "Charged draws what it hands out, gives it back on free, and refuses past t
     try std.testing.expectEqual(600 + list.capacity, budget.used.load(.monotonic));
     list.deinit(a);
     a.free(x);
+    try std.testing.expectEqual(@as(usize, 0), c.used.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
 

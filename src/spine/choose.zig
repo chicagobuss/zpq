@@ -24,6 +24,9 @@ pub const Settings = struct {
     /// But only where values can't be written as they are in the file: `--parquet-version v1` asks for encodings that
     /// a copy needn't have.
     encodes: bool = false,
+    /// True when the writer may recompress chunks or build Bloom filters in parallel. Defaults to true so callers
+    /// that configure the sink after planning keep multi-worker `Recoded`; the CLI sets this when neither runs.
+    recompresses: bool = true,
     /// The columns were asked for as those of the file, with `--columns`. So a copy may have only some of them.
     some_columns: bool = false,
     /// Start every worker, however little there is to do.
@@ -115,6 +118,7 @@ fn planFrom(
         .programs = programs,
         .copies = settings.copies,
         .encodes = settings.encodes,
+        .recompresses = settings.recompresses,
         .some_columns = settings.some_columns,
         .scan_all = settings.scan_all,
         .workers = @max(1, settings.workers),
@@ -372,6 +376,7 @@ const Planner = struct {
     programs: *Programs,
     copies: bool,
     encodes: bool,
+    recompresses: bool,
     some_columns: bool,
     scan_all: bool,
     workers: usize,
@@ -1158,6 +1163,20 @@ const Planner = struct {
     /// another. What the footers don't say limits nothing. `helped`: a worker without a segment has something to do too.
     fn worth(p: *const Planner, from: []const Draft, helped: bool) usize {
         if (p.all_workers) return std.math.maxInt(usize);
+        // Unfiltered same-codec raw copy needs no decoding, recompression, or Bloom building, and Remote's HTTP pumps
+        // (`fromAfar` -> `window.jobs`) run independently of `phase.workers`. Keeping one worker preserves remote fetch
+        // concurrency while avoiding out-of-order staging through `parquet_keeper` on local and remote copies alike.
+        if (!p.recompresses and !p.encodes and from.len == 1) if (p.stepAt(from[0].read).op == .read) {
+            const plan = p.stepAt(from[0].read).op.read;
+            const source = p.sourceAt(plan.source);
+            const filterless = for (from[0].steps.items) |sid| {
+                const op = p.stepAt(sid).op;
+                if (op != .rows or op.rows.filter != null) break false;
+            } else true;
+            if (filterless and plan.mode == .raw and plan.filter == null and plan.cuts.len == 0 and source.copies_all) {
+                return 1;
+            }
+        };
         var most: usize = 1;
         for (from) |one| {
             const plan = switch (p.stepAt(one.read).op) {

@@ -95,6 +95,7 @@ pub fn run(
         .memory_found = options.memory == null,
         .copies = options.format == .parquet,
         .encodes = options.parquet_version == .v1,
+        .recompresses = options.codec != null or options.bloom_filters.len > 0,
         .scan_all = options.scan_all,
         .trust_stats = options.trust_stats,
         .admit = options.admit,

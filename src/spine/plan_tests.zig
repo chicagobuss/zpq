@@ -545,6 +545,45 @@ test "plan: row groups are copied undecoded only if the cuts are the whole filte
     );
 }
 
+test "plan: unfiltered same-codec raw copy stays on one worker" {
+    const Local = struct {
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, name: []const u8) !c.Source {
+            const facts = sized(1 << 20, 40, 9 << 20);
+            if (std.mem.eql(u8, name, "copy_local"))
+                return .{ .name = name, .schema = dim, .versions = &.{"1"}, .replayable = true, .copies_all = true, .facts = facts };
+            if (std.mem.eql(u8, name, "copy_remote"))
+                return .{ .name = name, .schema = dim, .versions = &.{"1"}, .replayable = true, .copies_all = true, .remote = true, .facts = facts };
+            if (std.mem.eql(u8, name, "no_copy"))
+                return .{ .name = name, .schema = dim, .versions = &.{"1"}, .replayable = true, .copies_all = false, .facts = facts };
+            return error.NoFiles;
+        }
+        fn workersFor(sql: []const u8, settings: choose.Settings) !usize {
+            var arena: std.heap.ArenaAllocator = .init(t.allocator);
+            defer arena.deinit();
+            const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+            defer lp.arena_destroy(parse);
+            var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+            const written = try bind.bind(arena.allocator(), &programs, .{ .describe = desc }, sql, .{});
+            const bound = try joins.ordered(arena.allocator(), &programs, written);
+            const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
+            return plan.attempts[0].phases[0].workers;
+        }
+    };
+    const base: choose.Settings = .{ .workers = 8, .copies = true, .recompresses = false };
+    try t.expectEqual(@as(usize, 1), try Local.workersFor("SELECT * FROM copy_local", base));
+    try t.expectEqual(@as(usize, 1), try Local.workersFor("SELECT k, rate AS r FROM copy_local", .{
+        .workers = 8,
+        .copies = true,
+        .recompresses = false,
+        .some_columns = true,
+    }));
+    try t.expect((try Local.workersFor("SELECT * FROM copy_local", .{ .workers = 8, .copies = true, .recompresses = true })) > 1);
+    try t.expect((try Local.workersFor("SELECT * FROM copy_local", .{ .workers = 8, .copies = true, .recompresses = false, .encodes = true })) > 1);
+    try t.expect((try Local.workersFor("SELECT * FROM copy_local WHERE k = 5", base)) > 1);
+    try t.expect((try Local.workersFor("SELECT * FROM no_copy", base)) > 1);
+    try t.expectEqual(@as(usize, 1), try Local.workersFor("SELECT * FROM copy_remote", base));
+}
+
 test "plan: a join hands its keys to the read of the other side, and one worker is the way out" {
     try expect(
         "SELECT name, sum(a) AS s FROM t JOIN dim ON t.a = dim.k WHERE rate > 1.0 AND d < 3.0 GROUP BY name",

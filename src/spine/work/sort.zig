@@ -8,6 +8,7 @@
 //! Where the read goes best first, a point comes after which nothing better can follow, and the rest need not be read.
 //! What a footer promises need not be true, so where that point is must not depend on which worker was quick. Hence
 //! each segment's rows stay by themselves until all segments before it are in, and only those before it have a say.
+const builtin = @import("builtin");
 const std = @import("std");
 const C = @import("../contract.zig");
 const shapes = @import("../shapes.zig");
@@ -36,6 +37,8 @@ const Held = struct {
     keys: ?rows.RowSet = null,
     /// The first `cap` rows are the best of all so far, in order. Whatever comes after the last of them can go.
     best: bool = false,
+    /// Bumped each time `keepBest` compacts this set, so workers know when the settled floor changed.
+    gen: u32 = 0,
 
     fn init(s: *const SortStore) !Held {
         return .{ .rows = try .initSchema(s.allocator, s.schema) };
@@ -89,6 +92,8 @@ const Held = struct {
             if (kept.keys) |*keys| try keys.appendFrom(h.keySource(), ref.row);
         }
         kept.best = kept.rows.len == cap;
+        const next_gen = h.gen +% 1;
+        kept.gen = if (next_gen == 0) 1 else next_gen;
         h.deinit();
         h.* = kept;
     }
@@ -690,6 +695,10 @@ pub const SortStore = struct {
     /// rows twice.
     enough: bool = false,
     broken: bool = false,
+    /// Latest `first.gen` visible to workers so out-of-order workers can pick up a settled floor on their next tile.
+    cutoff_gen: std.atomic.Value(u32) = .init(0),
+    /// Rows offered from settled visits into `first`, counted in tests only.
+    test_settled_rows: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     const Visit = struct { held: Held, rest: C.Rest };
 
@@ -697,6 +706,32 @@ pub const SortStore = struct {
         shared: *SortStore,
         held: Held,
         scratch: Scratch,
+        /// Settled `cap`-th best key and position from `shared.first` as of `floor_gen`, used until `held.best` fills.
+        floor_keys: ?rows.RowSet = null,
+        floor_pos: C.Position = .{ .segment = 0, .row = 0 },
+        floor_gen: u32 = 0,
+
+        fn dropFloor(w: *Worker) void {
+            if (w.floor_keys) |*keys| keys.deinit();
+            w.floor_keys = null;
+            w.floor_gen = 0;
+        }
+
+        fn refreshFloor(w: *Worker) void {
+            const s = w.shared;
+            const cap = s.cap;
+            if (cap == 0 or !s.first.best or s.first.gen == w.floor_gen) return;
+            const first_keys = &(s.first.keys orelse return);
+            var next_keys = rows.RowSet.initLike(s.allocator, first_keys) catch return;
+            next_keys.appendFrom(.{ .set = first_keys }, cap - 1) catch {
+                next_keys.deinit();
+                return;
+            };
+            w.dropFloor();
+            w.floor_keys = next_keys;
+            w.floor_pos = s.first.rows.positions.items[cap - 1];
+            w.floor_gen = s.first.gen;
+        }
 
         pub fn tile(w: *Worker, input: C.Tile) !Reply {
             const s = w.shared;
@@ -717,6 +752,12 @@ pub const SortStore = struct {
                 };
                 if (!held.best and held.rows.len >= cap) try held.keepBest(s);
                 return .{};
+            }
+
+            if (!held.best and w.floor_gen != s.cutoff_gen.load(.acquire)) {
+                s.lock.lockUncancelable(futex_io);
+                defer s.lock.unlock(futex_io);
+                if (!s.enough and !s.broken) w.refreshFloor();
             }
 
             var chunk_start: usize = 0;
@@ -767,6 +808,21 @@ pub const SortStore = struct {
                         keys,
                         &held.keys.?,
                         cap - 1,
+                        chunk_start,
+                        chunk_len,
+                        chunk_keep[0..words],
+                        strict_pos,
+                        win[0..words],
+                    );
+                } else if (w.floor_keys) |*floor| {
+                    shapes.mark(.sort_topk_bulk, chunk_len);
+                    const chunk_first_pos: C.Position = .{ .segment = input.segment, .row = input.first + chunk_start };
+                    const strict_pos = input.positions.len == 0 and w.floor_pos.before(chunk_first_pos);
+                    filterChunk(
+                        s.plan.keys,
+                        keys,
+                        floor,
+                        0,
                         chunk_start,
                         chunk_len,
                         chunk_keep[0..words],
@@ -839,42 +895,58 @@ pub const SortStore = struct {
 
         pub fn endSegment(w: *Worker, segment: u64, rest: ?C.Rest) !Reply {
             const s = w.shared;
-            const visit: Visit = .{ .held = w.held, .rest = rest orelse return .{} };
+            const r = rest orelse return .{};
             s.lock.lockUncancelable(futex_io);
             defer s.lock.unlock(futex_io);
             if (s.enough or s.broken) return .{};
             const n: usize = @intCast(segment - s.next);
             while (s.waiting.items.len <= n) try s.waiting.append(s.allocator, null);
-            const fresh: Held = try .init(s);
-            s.waiting.items[n] = visit;
-            w.held = fresh;
+            if (w.held.rows.len == 0) {
+                s.waiting.items[n] = .{ .held = .{ .rows = .{ .allocator = s.allocator, .cols = &.{} } }, .rest = r };
+            } else {
+                const fresh: Held = try .init(s);
+                s.waiting.items[n] = .{ .held = w.held, .rest = r };
+                w.held = fresh;
+            }
             // A visit that found no room to wait here fails alone. Those before it may still be enough.
             errdefer s.broken = true;
-            return .{ .enough = try s.settle() };
+            const enough = try s.settle();
+            if (enough == null) w.refreshFloor();
+            return .{ .enough = enough };
         }
     };
 
     /// Put together what is in without a gap. The answer is the last visit that matters, once that is certain.
     fn settle(s: *SortStore) !?u64 {
+        defer if (s.first.best and !s.enough) s.cutoff_gen.store(s.first.gen, .release);
         const cap = s.cap;
         while (s.waiting.items.len > 0) {
             const visit = if (s.waiting.items[0]) |*visit| visit else return null;
             const first = &s.first;
             const more = &visit.held;
+            if (comptime builtin.is_test) s.test_settled_rows += more.rows.len;
             if (first.keys == null) if (more.keys) |*keys| {
                 first.keys = try .initLike(s.allocator, keys);
             };
             for (0..more.rows.len) |r|
                 try first.offer(s, .{ .set = &more.rows }, more.keySource(), r, more.rows.positions.items[r]);
-            if (first.rows.len > cap or (first.rows.len == cap and !first.best)) try first.keepBest(s);
+            if (cap > 0 and !first.best and first.rows.len >= cap) try first.keepBest(s);
             const best = visit.rest.best;
             visit.held.deinit();
             _ = s.waiting.orderedRemove(0);
             s.next += 1;
             // A row that is equal in the first key could still come first by another key, or by its place in the file.
-            if (best) |column| if (first.best) {
-                const last = first.keys.?.value(0, cap - 1);
-                if (orderBy(s.plan.keys[0], last, rows.value(column, 0)) != .lt) continue;
+            if (best) |column| if (cap > 0 and first.best and s.plan.keys.len > 0) {
+                const b = rows.value(column, 0);
+                if (orderBy(s.plan.keys[0], first.keys.?.value(0, cap - 1), b) != .lt) {
+                    if (first.rows.len <= cap) continue;
+                    const extra = first.rows.len - cap;
+                    // At most `extra` uncompacted rows can beat `b`; `cap` total rows can beat `b` only if
+                    // `first[cap - extra - 1] < b` (or `extra >= cap`, possible when `cap < min_slack`).
+                    if (extra < cap and orderBy(s.plan.keys[0], first.keys.?.value(0, cap - extra - 1), b) != .lt) continue;
+                    try first.keepBest(s);
+                    if (orderBy(s.plan.keys[0], first.keys.?.value(0, cap - 1), b) != .lt) continue;
+                }
                 s.enough = true;
                 s.freeWaiting();
                 return s.next - 1;
@@ -911,6 +983,7 @@ pub const SortStore = struct {
         // The keys have done their work, and the tiles need the room.
         for (s.workers) |*w| {
             dropKeys(&w.held);
+            w.dropFloor();
             w.scratch.release();
         }
         dropKeys(&s.first);
@@ -949,6 +1022,7 @@ pub const SortStore = struct {
         const a = s.allocator;
         for (s.workers) |*w| {
             w.held.deinit();
+            w.dropFloor();
             w.scratch.deinit();
         }
         s.freeWaiting();
@@ -1522,4 +1596,207 @@ test "sort: only a row that is kept can be too far on to have a position" {
         .first = std.math.maxInt(u64) - 1,
         .keep = &keep2,
     }));
+}
+
+fn runFloorWorkload(a: Allocator, workers: usize, segs: usize, per_seg: usize, cap: usize, seed: u64, best_first: bool, out_ids: []i64) !struct { gen: u32, settled: usize } {
+    const schema = [_]C.Field{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+        .{ .name = "id", .meaning = .{ .int = .{} } },
+    };
+    const keys = [_]C.SortKey{
+        .{ .expr = .of(0), .direction = .desc, .nulls = .last },
+        .{ .expr = .of(1), .direction = .asc, .nulls = .first },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .sort = .{ .keys = &keys, .limit = cap } },
+    };
+    const tags = [_]C.Text{ "alpha", "beta", "gamma", "delta", "eps", "zeta", "eta", "theta", "iota", "kappa" };
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const ta = arena.allocator();
+
+    const seg_k = try ta.alloc([]i64, segs);
+    const seg_kv = try ta.alloc([]u64, segs);
+    const seg_t = try ta.alloc([]C.Text, segs);
+    const seg_tv = try ta.alloc([]u64, segs);
+    const seg_id = try ta.alloc([]i64, segs);
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const rng = prng.random();
+    const words = (per_seg + 63) / 64;
+    for (0..segs) |si| {
+        seg_k[si] = try ta.alloc(i64, per_seg);
+        seg_kv[si] = try ta.alloc(u64, words);
+        seg_t[si] = try ta.alloc(C.Text, per_seg);
+        seg_tv[si] = try ta.alloc(u64, words);
+        seg_id[si] = try ta.alloc(i64, per_seg);
+        @memset(seg_kv[si], std.math.maxInt(u64));
+        @memset(seg_tv[si], std.math.maxInt(u64));
+        for (0..per_seg) |ri| {
+            seg_k[si][ri] = rng.intRangeAtMost(i64, 0, 100_000);
+            if (rng.uintLessThan(u8, 25) == 0) seg_kv[si][ri >> 6] &= ~(@as(u64, 1) << @truncate(ri));
+            seg_t[si][ri] = tags[rng.uintLessThan(usize, tags.len)];
+            if (rng.uintLessThan(u8, 20) == 0) seg_tv[si][ri >> 6] &= ~(@as(u64, 1) << @truncate(ri));
+            seg_id[si][ri] = @intCast(si * per_seg + ri);
+        }
+    }
+
+    const order_idx = try ta.alloc(usize, segs);
+    for (order_idx, 0..) |*slot, i| slot.* = i;
+    var at: usize = 0;
+    while (at < segs) : (at += workers) {
+        const end = @min(at + workers, segs);
+        rng.shuffle(usize, order_idx[at..end]);
+    }
+
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
+    defer st.deinit(st.ctx);
+    const store: *SortStore = @ptrCast(@alignCast(st.ctx));
+    for (order_idx) |si| {
+        const w = st.worker(st.ctx, si % workers);
+        const cols = [_]C.Column{
+            .{ .valid = seg_kv[si], .data = .{ .int = seg_k[si] } },
+            .{ .valid = seg_tv[si], .data = .{ .bytes = seg_t[si] } },
+            .{ .data = .{ .int = seg_id[si] } },
+        };
+        _ = try w.tile(w.ctx, .{ .columns = &cols, .len = per_seg, .segment = si, .first = 0 });
+        if (best_first) _ = try w.endSegment(w.ctx, si, .{ .best = null });
+    }
+    const gen = store.first.gen;
+    const settled = store.test_settled_rows;
+    const tiles = (try st.seal(st.ctx)).sealed.rows.tiles;
+    var n: usize = 0;
+    for (tiles) |tile| {
+        @memcpy(out_ids[n..][0..tile.len], tile.columns[2].data.int);
+        n += tile.len;
+    }
+    try std.testing.expectEqual(out_ids.len, n);
+    return .{ .gen = gen, .settled = settled };
+}
+
+test "sort: worker floor and lazy settle stay bounded with exact multi-worker parity" {
+    const cap = 1_000;
+    const segs = 60;
+    const per_seg = 2_000;
+    const ref = try std.testing.allocator.alloc(i64, cap);
+    defer std.testing.allocator.free(ref);
+    const want = try std.testing.allocator.alloc(i64, cap);
+    defer std.testing.allocator.free(want);
+    const got = try std.testing.allocator.alloc(i64, cap);
+    defer std.testing.allocator.free(got);
+
+    _ = try runFloorWorkload(std.testing.allocator, 1, segs, per_seg, cap, 17, false, ref);
+    const single = try runFloorWorkload(std.testing.allocator, 1, segs, per_seg, cap, 17, true, want);
+    try std.testing.expectEqualSlices(i64, ref, want);
+    try std.testing.expect(single.gen <= 12);
+    try std.testing.expect(single.settled < 10_000);
+    for ([_]usize{ 3, 8 }) |workers| {
+        const stats = try runFloorWorkload(std.testing.allocator, workers, segs, per_seg, cap, 17, true, got);
+        try std.testing.expectEqualSlices(i64, want, got);
+        try std.testing.expect(stats.gen <= 12);
+        try std.testing.expect(stats.settled < 20_000);
+    }
+}
+
+fn runTieAndFooterScenario(a: Allocator, workers: usize, lying: bool, explicit_pos: bool, end_order: []const usize, cap: usize, out_ids: []i64) !?u64 {
+    const schema = [_]C.Field{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "tag", .meaning = .text, .nullable = true },
+        .{ .name = "id", .meaning = .{ .int = .{} } },
+    };
+    const keys = [_]C.SortKey{
+        .{ .expr = .of(0), .direction = .asc, .nulls = .last },
+        .{ .expr = .of(1), .direction = .asc, .nulls = .last },
+    };
+    const step: C.Step = .{
+        .relation = .of(0),
+        .inputs = &.{},
+        .schema = &schema,
+        .op = .{ .sort = .{ .keys = &keys, .limit = cap } },
+    };
+    const Seg = struct { place: u64, ks: []const i64, kv: []const u64, ts: []const C.Text, rest: ?i64 };
+    const segs = [_]Seg{
+        .{ .place = 5, .ks = &.{ 5, 2, 2, 7, 2, 9 }, .kv = &.{0b111111}, .ts = &.{ "b", "a", "a", "a", "b", "a" }, .rest = if (lying) 6 else 1 },
+        .{ .place = 4, .ks = &.{ 2, 2, 4, 2, 8, 2 }, .kv = &.{0b111111}, .ts = &.{ "a", "b", "a", "a", "a", "a" }, .rest = if (lying) 6 else 1 },
+        .{ .place = 3, .ks = &.{ 3, 2, 1, 2, 2, 1 }, .kv = &.{0b110111}, .ts = &.{ "a", "a", "c", "a", "a", "z" }, .rest = if (lying) 6 else 1 },
+        .{ .place = 2, .ks = &.{ 2, 2, 2, 6, 1, 2 }, .kv = &.{0b111111}, .ts = &.{ "a", "a", "b", "a", "a", "a" }, .rest = if (lying) 6 else 2 },
+        .{ .place = 1, .ks = &.{ 2, 2, 2, 2, 5, 4 }, .kv = &.{0b111111}, .ts = &.{ "b", "a", "a", "a", "a", "a" }, .rest = if (lying) 6 else 2 },
+        .{ .place = 0, .ks = &.{ 2, 2, 2, 2, 2, 3 }, .kv = &.{0b111111}, .ts = &.{ "a", "a", "b", "a", "a", "a" }, .rest = null },
+    };
+    var id_bufs: [segs.len][6]i64 = undefined;
+    var pos_bufs: [segs.len][6]C.Position = undefined;
+    for (segs, 0..) |seg, si| for (0..seg.ks.len) |ri| {
+        id_bufs[si][ri] = @intCast(seg.place * 10 + ri);
+        pos_bufs[si][ri] = .{ .segment = if (si % 2 == 0) seg.place else 10 + seg.place, .row = ri };
+    };
+    const st = try start(step, &.{}, .{ .allocator = a, .bytes = 1 << 20 }, workers, col_eval);
+    defer st.deinit(st.ctx);
+    var enough: ?u64 = null;
+    for (end_order) |si| {
+        const seg = &segs[si];
+        const w = st.worker(st.ctx, si % workers);
+        const cols = [_]C.Column{
+            .{ .valid = seg.kv, .data = .{ .int = seg.ks } },
+            .{ .data = .{ .bytes = seg.ts } },
+            .{ .data = .{ .int = &id_bufs[si] } },
+        };
+        const tile: C.Tile = .{
+            .columns = &cols,
+            .len = seg.ks.len,
+            .segment = if (explicit_pos) 0 else seg.place,
+            .first = 0,
+            .positions = if (explicit_pos) &pos_bufs[si] else &.{},
+        };
+        _ = try w.tile(w.ctx, tile);
+        const best: ?C.Column = if (seg.rest) |*rv| .{ .data = .{ .int = rv[0..1] } } else null;
+        const reply = try w.endSegment(w.ctx, si, .{ .best = best });
+        if (reply.enough) |last| {
+            try std.testing.expectEqual(null, enough);
+            enough = last;
+        }
+    }
+    const tiles = (try st.seal(st.ctx)).sealed.rows.tiles;
+    var n: usize = 0;
+    for (tiles) |tile| {
+        @memcpy(out_ids[n..][0..tile.len], tile.columns[2].data.int);
+        n += tile.len;
+    }
+    try std.testing.expectEqual(out_ids.len, n);
+    return enough;
+}
+
+test "sort: worker floor preserves ties, reverse physical segments, explicit positions, and footers" {
+    const orders = [_][6]usize{
+        .{ 0, 1, 2, 3, 4, 5 },
+        .{ 5, 4, 3, 2, 1, 0 },
+        .{ 2, 0, 4, 1, 5, 3 },
+        .{ 1, 3, 0, 5, 2, 4 },
+    };
+    for ([_]usize{ 2, 4, 6 }) |cap| {
+        const want = try std.testing.allocator.alloc(i64, cap);
+        defer std.testing.allocator.free(want);
+        const got = try std.testing.allocator.alloc(i64, cap);
+        defer std.testing.allocator.free(got);
+        for ([_]bool{ false, true }) |lying| for ([_]bool{ false, true }) |explicit_pos| {
+            const want_enough = try runTieAndFooterScenario(std.testing.allocator, 1, lying, explicit_pos, &orders[0], cap, want);
+            for (orders) |ord| for ([_]usize{ 1, 3, 8 }) |workers| {
+                const got_enough = try runTieAndFooterScenario(std.testing.allocator, workers, lying, explicit_pos, &ord, cap, got);
+                try std.testing.expectEqualSlices(i64, want, got);
+                try std.testing.expectEqual(want_enough, got_enough);
+            };
+        };
+    }
+}
+
+fn runFloorOom(a: Allocator) !void {
+    const ord = [_]usize{ 0, 2, 1, 4, 3, 5 };
+    var out: [2]i64 = undefined;
+    _ = try runTieAndFooterScenario(a, 2, false, false, &ord, 2, &out);
+}
+
+test "sort: worker floor and lazy settle leak nothing under allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, runFloorOom, .{});
 }

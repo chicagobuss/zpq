@@ -67,7 +67,9 @@ export PATH="$PWD/zpq/bin:$PATH"
 The release has `.deb` and `.rpm` packages as well: `sudo apt install ./zpq_0.7.0_amd64.deb` or
 `sudo dnf install ./zpq-0.7.0-1.x86_64.rpm`, and the same for arm64.
 
-zpq 0.7.0 doesn't run on Windows yet. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) does.
+There's no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows, but Parquet files that
+it writes can carry incorrect statistics if it joins small row groups or runs `UPDATE`.
+[Which files, and what to do](docs/windows.md#files-that-064-writes).
 
 To build it yourself you need Zig 0.17.1 or a later 0.17 release, and nothing else. The first build downloads BoringSSL and
 checks it against a pinned checksum.

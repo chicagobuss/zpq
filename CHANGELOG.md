@@ -8,7 +8,8 @@ ask for the top twenty customers, zpq can wait until it knows which twenty befor
 
 The CLI, libzpq, WebAssembly and Lambda use the new engine. Lambda requests with a top-level
 `row_groups` or `plan` and the original aggregate worker operations still use the previous engine.
-There is no Windows build for 0.7.0. On Windows, stay on [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4).
+There is no Windows build of 0.7.0. [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) runs on Windows, but Parquet files that it writes can
+carry incorrect statistics. [Which files, and what to do](docs/windows.md#files-that-064-writes).
 
 ### How much faster?
 

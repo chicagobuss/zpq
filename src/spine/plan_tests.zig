@@ -595,7 +595,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\4: 3, 2 -> inner join on a = k
         \\5: 4 -> group by name: sum(a)
         \\6: 5 -> select name, sum(a)
-        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
+        \\attempt 0: 3 workers, 1 MiB in all, then attempt 1 if memory runs out
         \\  phase 0
         \\    from [0] dim (k, name, rate), rate > 1; the filter asks no more than this
         \\    [1] where rate > 1.0 select k, name
@@ -609,7 +609,7 @@ test "plan: a join hands its keys to the read of the other side, and one worker 
         \\    from [6] what it holds
         \\    [7] select name, sum(a)
         \\    =>    [8] in input order
-        \\attempt 1: as attempt 0 with the smallest sizes, 1 worker, 1MiB in all
+        \\attempt 1: as attempt 0 with the smallest sizes, 1 worker, 1 MiB in all
         \\
         ,
     );
@@ -978,7 +978,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 0
         \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
         \\    [3] where a > 1 select b
-        \\    =>    [4] about how many rows there are of each b, in at most 64MiB
+        \\    =>    [4] about how many rows there are of each b, in at most 64 MiB
         \\  phase 1
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1 select b
@@ -994,7 +994,7 @@ test "plan: the largest counts of a text column are looked for by dictionary cod
         \\  phase 0
         \\    from [2] t (a, b) as codes, a > 1; the filter asks no more than this
         \\    [3] where a > 1 select b
-        \\    =>    [4] about how many rows there are of each b, in at most 16MiB
+        \\    =>    [4] about how many rows there are of each b, in at most 16 MiB
         \\  phase 1
         \\    from [0] t (a, b), a > 1; the filter asks no more than this
         \\    [1] where a > 1 select b
@@ -1724,7 +1724,7 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\3: 1 -> select a
         \\4: 2, 3 -> union all
         \\5: 4 -> select a
-        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out, or attempt 2 if nothing may be read again
+        \\attempt 0: 3 workers, 1 MiB in all, then attempt 1 if memory runs out, or attempt 2 if nothing may be read again
         \\  phase 0
         \\    from [0] t (a)
         \\    [1] select a
@@ -1737,7 +1737,7 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\    [4] select a
         \\    [6] select a
         \\    =>    [7] in input order
-        \\attempt 1: reads again what it can, 3 workers, 1MiB in all, then attempt 2 if memory runs out
+        \\attempt 1: reads again what it can, 3 workers, 1 MiB in all, then attempt 2 if memory runs out
         \\  phase 0
         \\    from [0] t (a)
         \\    [1] select a
@@ -1748,8 +1748,8 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\    [5] select a
         \\    [7] select a
         \\    =>    [8] in input order
-        \\attempt 2: as attempt 0 with the smallest sizes, 1 worker, 1MiB in all, then attempt 3 if memory runs out
-        \\attempt 3: as attempt 1 with the smallest sizes, 1 worker, 1MiB in all
+        \\attempt 2: as attempt 0 with the smallest sizes, 1 worker, 1 MiB in all, then attempt 3 if memory runs out
+        \\attempt 3: as attempt 1 with the smallest sizes, 1 worker, 1 MiB in all
         \\
     );
 }
@@ -3412,7 +3412,7 @@ test "plan: the look at the keys says which of them can fail" {
     defer lp.arena_destroy(parse);
     const sql = "SELECT a, a - 1 AS b, count(*) AS n FROM t GROUP BY a, a - 1 ORDER BY n DESC LIMIT 5";
     const said = try explained(arena.allocator(), parse, sql, .{ .workers = 2 });
-    try t.expect(std.mem.indexOf(u8, said, "about how many rows there are of each a, in at most 64MiB, unless a row fails in a - 1\n") != null);
+    try t.expect(std.mem.indexOf(u8, said, "about how many rows there are of each a, in at most 64 MiB, unless a row fails in a - 1\n") != null);
 }
 
 test "plan: rows are written down only if there can be room for all of them" {

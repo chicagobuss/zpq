@@ -21,6 +21,32 @@ pub fn doing(op: c.Step.Op) []const u8 {
     };
 }
 
+/// A number of bytes for people: 5.85 GiB, 1.5 KiB, 64 MiB.
+const Size = struct {
+    bytes: u64,
+
+    pub fn format(size: Size, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB" };
+        var n: f64 = @floatFromInt(size.bytes);
+        var unit: usize = 0;
+        while (n >= 1024) : (unit += 1) n /= 1024;
+        var buffer: [16]u8 = undefined;
+        const digits = std.fmt.bufPrint(&buffer, "{d:.2}", .{n}) catch unreachable;
+        try out.print("{s} {s}", .{ std.mem.trimEnd(u8, std.mem.trimEnd(u8, digits, "0"), "."), units[unit] });
+    }
+};
+
+test "Size: two decimals at most, and none that are zero" {
+    for ([_]struct { u64, []const u8 }{
+        .{ 0, "0 B" },               .{ 700, "700 B" },                   .{ 1024, "1 KiB" },
+        .{ 1536, "1.5 KiB" },        .{ 100 << 20, "100 MiB" },           .{ 6283519584, "5.85 GiB" },
+        .{ (1 << 20) + 1, "1 MiB" }, .{ std.math.maxInt(u64), "16 EiB" },
+    }) |case| {
+        var buffer: [32]u8 = undefined;
+        try std.testing.expectEqualStrings(case[1], try std.fmt.bufPrint(&buffer, "{f}", .{Size{ .bytes = case[0] }}));
+    }
+}
+
 pub const Explain = struct {
     out: *std.Io.Writer,
     programs: *const Programs,
@@ -101,7 +127,10 @@ pub const Explain = struct {
                 try e.out.writeAll("reads again what it can, ");
             }
             try e.out.print("{d} worker{s}, ", .{ attempt.workers, if (attempt.workers == 1) "" else "s" });
-            if (attempt.budget.peak == std.math.maxInt(usize)) try e.out.writeAll("no memory limit") else try e.out.print("{Bi} in all", .{attempt.budget.peak});
+            if (attempt.budget.peak == std.math.maxInt(usize))
+                try e.out.writeAll("no memory limit")
+            else
+                try e.out.print("{f} in all", .{Size{ .bytes = attempt.budget.peak }});
             for (attempt.edges, 0..) |edge, i| {
                 const second = i > 0 and attempt.edges[i - 1].reason == edge.reason;
                 try e.out.print(", {s} attempt {d} if {s}", .{ if (second) "or" else "then", edge.target, switch (edge.reason) {
@@ -136,7 +165,7 @@ pub const Explain = struct {
                 try e.step(p, attempt, phase.into, false);
             }
         }
-        if (e.held) |held| try e.out.print("{Bi} of memory hold the meaning, these plans and the footers of the files\n", .{held});
+        if (e.held) |held| try e.out.print("{f} of memory hold the meaning, these plans and the footers of the files\n", .{Size{ .bytes = held }});
     }
 
     /// The attempt that this one repeats with fixed sizes. All that do so stand after the others, in the same order.
@@ -251,7 +280,7 @@ pub const Explain = struct {
                         .written => "how many rows there are of each ",
                     });
                     try e.list(plan.keys);
-                    if (plan.how == .in_cells) try e.out.print(", in at most {Bi}", .{plan.how.in_cells});
+                    if (plan.how == .in_cells) try e.out.print(", in at most {f}", .{Size{ .bytes = plan.how.in_cells }});
                     if (plan.can_fail.len > 0) {
                         try e.out.writeAll(", unless a row fails in ");
                         try e.list(plan.can_fail);

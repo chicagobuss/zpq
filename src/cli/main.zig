@@ -217,6 +217,12 @@ fn isSql(text: []const u8) bool {
         (std.ascii.startsWithIgnoreCase(text, "select ") or std.ascii.startsWithIgnoreCase(text, "with "));
 }
 
+/// A file may be called "with data from 2024.parquet".
+fn exists(io: std.Io, path: []const u8) bool {
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
+}
+
 fn printHelp(page: help.Page) !void {
     var ws: StdoutWriter = .{};
     try ws.writeAll(help.text(page));
@@ -378,7 +384,7 @@ const QueryOptions = struct {
         });
     }
 
-    fn parse(self: *QueryOptions, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !bool {
+    fn parse(self: *QueryOptions, gpa: std.mem.Allocator, io: std.Io, iter: *std.process.Args.Iterator) !bool {
         while (iter.next()) |tok| {
             if (help.asked(tok)) {
                 try printHelp(.query);
@@ -621,11 +627,11 @@ const QueryOptions = struct {
                     diagnosticPrint("zpq query: invalid --profile-summary format: {s} (supported: text, json)\n", .{v});
                     return error.BadArgs;
                 };
+            } else if ((isSql(tok) and !exists(io, tok)) or std.mem.eql(u8, tok, "--sql") or std.mem.startsWith(u8, tok, "--sql=")) {
+                diagnosticPrint("zpq query: SQL goes after --query, or -q\n", .{});
+                return error.BadArgs;
             } else if (std.mem.startsWith(u8, tok, "-")) {
                 diagnosticPrint("zpq query: unrecognized option: {s}; see `zpq query --help`\n", .{tok});
-                return error.BadArgs;
-            } else if (isSql(tok)) {
-                diagnosticPrint("zpq query: SQL goes after --query, or -q\n", .{});
                 return error.BadArgs;
             } else {
                 try self.inputs_raw.append(gpa, tok);
@@ -889,7 +895,7 @@ fn runQuery(
     const gpa = zpq.core.memory.processAllocator(init.gpa);
     var options: QueryOptions = .{};
     defer options.deinit(gpa);
-    if (!try options.parse(gpa, iter)) return;
+    if (!try options.parse(gpa, init.io, iter)) return;
     var pool: QueryPool = .{ .gpa = gpa, .io = init.io };
     defer pool.deinit();
     var registry: engine.PoolRegistry = .{ .ctx = &pool, .ensure_for_bucket = QueryPool.ensure };

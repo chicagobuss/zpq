@@ -152,6 +152,18 @@
       }
     },
     {
+      "id": "f5m:sql-after-sql",
+      "cli": [
+        "query",
+        "--sql",
+        "SELECT count(*) FROM '{path}'"
+      ],
+      "refuse": {
+        "error": "exit 2",
+        "diag": "SQL goes after --query"
+      }
+    },
+    {
       "id": "f5m:sql-without-command",
       "cli": [
         "SELECT count(*) FROM '{path}'"

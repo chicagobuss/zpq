@@ -1307,7 +1307,7 @@ test "releaseLeft drops a left mapping's pages from the resident set and leaves 
 }
 
 test "a process has room for many open files before it starts a thread" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "/proc/self/status");
     const before = try posix.getrlimit(.NOFILE);
     defer posix.setrlimit(.NOFILE, before) catch {};
     raiseOpenFileLimit();
@@ -1317,7 +1317,7 @@ test "a process has room for many open files before it starts a thread" {
     // The number was given back: the next file gets the lowest one that is free.
     try std.testing.expect(fd < handles_ahead / 2);
     const status = buf[0..try posix.read(fd, &buf)];
-    const at = std.mem.indexOf(u8, status, "FDSize:") orelse return error.SkipZigTest;
+    const at = std.mem.indexOf(u8, status, "FDSize:") orelse return error.TestUnexpectedResult;
     var words = std.mem.tokenizeAny(u8, status[at + "FDSize:".len ..], " \t\n");
     const room = try std.fmt.parseInt(usize, words.next().?, 10);
     try std.testing.expect(room >= @min(handles_ahead, (try posix.getrlimit(.NOFILE)).cur));

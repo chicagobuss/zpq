@@ -118,7 +118,7 @@ test "a stand-in store serves more connections than it has room for at once" {
 }
 
 test "a stand-in store that says nothing notices that its client is done" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (comptime @import("../test_skip.zig").lacks(.linux)) return @import("../test_skip.zig").skipNeeding(.linux, "POLLRDHUP");
     const Silent = struct {
         stopping: std.atomic.Value(bool) = .init(false),
         over: std.atomic.Value(bool) = .init(false),

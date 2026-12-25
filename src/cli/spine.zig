@@ -684,7 +684,7 @@ test "spine cli: Parquet for a pipe is made aside, by several workers, and witho
 }
 
 test "spine cli: nothing is put aside in a file system that lives in memory" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (comptime zpq.test_skip.lacks(.linux)) return zpq.test_skip.skipNeeding(.linux, "tmpfs at /dev/shm");
     const io = std.testing.io;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -2461,7 +2461,7 @@ test "spine cli: copied chunks produce identical bytes across -j1/-j2/-j8, shari
 }
 
 test "spine cli: zero-byte range transfer with changed source returns InputChanged" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (comptime zpq.test_skip.lacks(.linux)) return zpq.test_skip.skipNeeding(.linux, "copy_file_range");
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;

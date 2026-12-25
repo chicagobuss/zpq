@@ -1207,9 +1207,11 @@ fn vecDec(
             var from: usize = 0;
             while (from < out.len) : (from += gather_chunk) {
                 const n = @min(gather_chunk, out.len - from);
-                if (areMany(active, from, n) and areSmall(ctx, lhs, rhs, from, n)) {
+                const small: Small = if (areMany(active, from, n)) howSmall(ctx, lhs, rhs, from, n) else .no;
+                if (small != .no) {
                     shapes.mark(.eval_decimal_small, n);
-                    quick(ctx, lhs, rhs, from, out[from..][0..n]);
+                    if (small == .very) shapes.mark(.eval_decimal_half, n);
+                    quick(ctx, lhs, rhs, small, from, out[from..][0..n]);
                 } else for (from / 64..(from + n + 63) / 64) |w| {
                     const base = w * 64;
                     const rem = @min(64, out.len - base);
@@ -1230,19 +1232,35 @@ fn vecDec(
             return wanted >= n / 8;
         }
 
-        fn areSmall(ctx: Ctx, lhs: anytype, rhs: anytype, from: usize, n: usize) bool {
-            const l = mostOf(L, lhs, from, n) orelse return false;
-            const r = mostOf(R, rhs, from, n) orelse return false;
-            if (op == .mul) return l < ctx.l_bound and r < ctx.r_bound and l * r < ctx.bound;
-            const x = std.math.mul(u128, l, @intCast(ctx.l_factor)) catch return false;
-            const y = std.math.mul(u128, r, @intCast(ctx.r_factor)) catch return false;
+        /// Whether no row of a block can be too large, and whether both factors of each have 32 bits at most.
+        const Small = enum { no, yes, very };
+
+        fn howSmall(ctx: Ctx, lhs: anytype, rhs: anytype, from: usize, n: usize) Small {
+            const l = mostOf(L, lhs, from, n) orelse return .no;
+            const r = mostOf(R, rhs, from, n) orelse return .no;
+            if (op == .mul) {
+                if (l >= ctx.l_bound or r >= ctx.r_bound or l * r >= ctx.bound) return .no;
+                return if (l <= 1 << 31 and r <= 1 << 31) .very else .yes;
+            }
+            const x = std.math.mul(u128, l, @intCast(ctx.l_factor)) catch return .no;
+            const y = std.math.mul(u128, r, @intCast(ctx.r_factor)) catch return .no;
             // So the two together are below 2^63, and each of them and of the factors is too.
-            if (x >= 1 << 62 or y >= 1 << 62) return false;
-            return x < ctx.l_bound and y < ctx.r_bound and x + y < ctx.bound;
+            if (x >= 1 << 62 or y >= 1 << 62) return .no;
+            return if (x < ctx.l_bound and y < ctx.r_bound and x + y < ctx.bound) .yes else .no;
         }
 
-        fn quick(ctx: Ctx, lhs: anytype, rhs: anytype, from: usize, out: []Out) void {
+        fn quick(ctx: Ctx, lhs: anytype, rhs: anytype, small: Small, all_from: usize, all: []Out) void {
+            var from = all_from;
+            var out = all;
             if (op == .mul) {
+                // One instruction makes four products of such factors, and none makes even two of larger ones.
+                if (small == .very) while (out.len >= 8) {
+                    const x: @Vector(8, i32) = @truncate(lowHalves(L, lhs, from));
+                    const y: @Vector(8, i32) = @truncate(lowHalves(R, rhs, from));
+                    putWide(Out, out[0..8], @as(@Vector(8, i64), x) * @as(@Vector(8, i64), y));
+                    from += 8;
+                    out = out[8..];
+                };
                 for (out, from..) |*to, i| {
                     const x: i64 = @truncate(lhs.at(i));
                     const y: i64 = @truncate(rhs.at(i));
@@ -1263,6 +1281,34 @@ fn vecDec(
     };
 }
 
+/// The lower 64 bits of eight rows from `at` on.
+inline fn lowHalves(comptime T: type, from: anytype, at: usize) @Vector(8, i64) {
+    if (@TypeOf(from) == ConstSrc(T)) return @splat(@truncate(from.val));
+    if (T == i64) return from.vals[at..][0..8].*;
+    return halves(from.vals[at..][0..8], 0);
+}
+
+/// The lower (0) or the upper (1) 64 bits of eight wide numbers. Taken as whole numbers, each would go through two
+/// registers of its own.
+inline fn halves(from: *const [8]i128, comptime half: comptime_int) @Vector(8, i64) {
+    const words: @Vector(16, i64) = @bitCast(from.*);
+    const at = comptime at: {
+        const first = if (builtin.cpu.arch.endian() == .little) half else 1 - half;
+        break :at @Vector(8, i32){ 0, 2, 4, 6, 8, 10, 12, 14 } + @as(@Vector(8, i32), @splat(first));
+    };
+    return @shuffle(i64, words, undefined, at);
+}
+
+inline fn putWide(comptime T: type, to: *[8]T, from: @Vector(8, i64)) void {
+    if (T == i64) {
+        to.* = from;
+        return;
+    }
+    const signs = from >> @as(@Vector(8, u6), @splat(63));
+    const pairs = if (builtin.cpu.arch.endian() == .little) .{ from, signs } else .{ signs, from };
+    to.* = @bitCast(std.simd.interlace(pairs));
+}
+
 /// A power of two that no number of these rows is further from zero than. Null if one doesn't fit in 64 bits.
 fn mostOf(comptime T: type, from: anytype, first: usize, n: usize) ?u128 {
     const Some = @Vector(8, i64);
@@ -1277,10 +1323,9 @@ fn mostOf(comptime T: type, from: anytype, first: usize, n: usize) ?u128 {
         var above: Some = @splat(0);
         var i: usize = 0;
         while (i + 8 <= n) : (i += 8) {
-            const some: @Vector(8, T) = values[i..][0..8].*;
-            const x: Some = @truncate(some);
+            const x: Some = if (T == i128) halves(values[i..][0..8], 0) else values[i..][0..8].*;
             all |= x ^ (x >> sign);
-            if (T == i128) above |= @as(Some, @truncate(some >> @splat(64))) ^ (x >> sign);
+            if (T == i128) above |= halves(values[i..][0..8], 1) ^ (x >> sign);
         }
         bits = @bitCast(@reduce(.Or, all));
         if (@reduce(.Or, above) != 0) return null;
@@ -4501,6 +4546,7 @@ test "eval_table: decimals say the same a block at a time as one by one, and fai
     defer arena.deinit();
     const most = 2500;
     const small = shapes.rowsBy(.eval_decimal_small);
+    const half = shapes.rowsBy(.eval_decimal_half);
     inline for (dec_sigs) |sig| inline for (.{ ast.Op.add, .sub, .mul }) |op| {
         const L, const R, const Out = sig;
         const Ctx = if (op == .mul) DecMulCtx else DecAddCtx;
@@ -4536,6 +4582,13 @@ test "eval_table: decimals say the same a block at a time as one by one, and fai
                 if (random.boolean()) l[far] = if (random.boolean()) std.math.minInt(L) else std.math.maxInt(L);
                 if (random.boolean()) r[far] = if (random.boolean()) std.math.minInt(R) else std.math.maxInt(R);
             }
+            // The last ones that have 32 bits, and the first that don't.
+            if (round >= 6 and round % 2 == 0 and far < n) {
+                const edge = ([_]i64{ -(1 << 31), (1 << 31) - 1, 1 << 31, -(1 << 31) - 1 })[random.uintLessThan(usize, 4)];
+                for (l) |*x| x.* = @rem(x.*, 1 << 20);
+                for (r) |*x| x.* = @rem(x.*, 1 << 20);
+                if (random.boolean()) l[far] = edge else r[far] = edge;
+            }
             const mask = try a.alloc(u64, wordCount(n));
             for (mask, 0..) |*word, w| {
                 word.* = random.int(u64) & fullMask(@min(64, n - w * 64));
@@ -4555,6 +4608,7 @@ test "eval_table: decimals say the same a block at a time as one by one, and fai
         };
     };
     try t.expect(shapes.rowsBy(.eval_decimal_small) > small);
+    try t.expect(shapes.rowsBy(.eval_decimal_half) > half);
 }
 
 fn sameByBlock(comptime Blocks: type, comptime kernel: anytype, ctx: anytype, l: anytype, r: anytype, active: ?[]const u64, out: anytype) !void {

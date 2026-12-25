@@ -493,6 +493,23 @@ fn bindSyntaxAtWith(arena: std.mem.Allocator, node: syntax.Expr, resolver: Resol
         },
         .call => |c| blk: {
             if (std.mem.eql(u8, c.name, "interval$")) return error.IntervalNotSupported;
+            if (asciiEqIgnoreCase(c.name, "concat")) {
+                if (c.args.len == 0) return error.WrongArity;
+                var joined: ?ast.Expr = null;
+                for (c.args) |arg| {
+                    const pair = try arena.alloc(*ast.Expr, 2);
+                    pair[0] = try arena.create(ast.Expr);
+                    pair[0].* = try bindSyntaxAtWith(arena, arg.*, resolver, rules, diag, depth + 1);
+                    pair[1] = try arena.create(ast.Expr);
+                    pair[1].* = .{ .literal = .{ .str = "" } };
+                    const part = try bindNamedCall(arena, file, diag, "coalesce", .coalesce, pair);
+                    joined = if (joined) |left|
+                        try bindBinop(arena, file, diag, .concat, left, part)
+                    else
+                        part;
+                }
+                break :blk joined.?;
+            }
             const func = resolveFunc(c.name) orelse {
                 if (diag != null) for (c.args) |arg| {
                     const e = bindSyntaxAtWith(arena, arg.*, resolver, rules, null, depth + 1) catch continue;

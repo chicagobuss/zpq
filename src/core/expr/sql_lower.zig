@@ -337,25 +337,15 @@ pub const Lower = struct {
     }
 
     /// `concat(a, b, ...)` joins its arguments and reads a NULL as the empty text (unlike `||`, where it makes the result
-    /// NULL): `coalesce(a, '') || coalesce(b, '') || ...`. DuckDB turns any argument into text; here they must be text.
+    /// NULL). Keep it as a `concat` call so the spine binder maps it straight to `concat_ws('', ...)` (one buffered
+    /// loop without per-arg `coalesce`), while the legacy binder expands it with `coalesce(arg, '') || ...`.
     fn concatCall(self: *Lower, f: anytype, depth: u32) Error!syntax.Expr {
         if (f.args.count == 0) return error.WrongArity;
-        var joined: ?*const syntax.Expr = null;
-        for (0..@intCast(f.args.count)) |i| {
-            const args = try self.arena.alloc(*const syntax.Expr, 2);
-            args[0] = try self.ptr(f.args.items[i] orelse return error.SqlParseError, depth + 1);
-            const empty = try self.arena.create(syntax.Expr);
-            empty.* = .{ .string = "" };
-            args[1] = empty;
-            const part = try self.arena.create(syntax.Expr);
-            part.* = .{ .call = .{ .name = "coalesce", .args = args } };
-            if (joined) |left| {
-                const both = try self.arena.create(syntax.Expr);
-                both.* = .{ .binary = .{ .op = .concat, .left = left, .right = part } };
-                joined = both;
-            } else joined = part;
+        const args = try self.arena.alloc(*const syntax.Expr, @intCast(f.args.count));
+        for (args, 0..) |*out, i| {
+            out.* = try self.ptr(f.args.items[i] orelse return error.SqlParseError, depth + 1);
         }
-        return joined.?.*;
+        return .{ .call = .{ .name = "concat", .args = args } };
     }
 
     /// What a cast to a number or a DATE is called to the binder, and a DECIMAL's precision and scale.

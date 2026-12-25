@@ -577,7 +577,10 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
         \\  CASE WHEN x >= 0 THEN strlen(s) ELSE 0 END AS legacy_arm,
         \\  LEAST(x, y, 10) AS least_i,
         \\  GREATEST(w, x) AS greatest_w,
-        \\  COALESCE(s, 'fallback') AS coal_s
+        \\  COALESCE(s, 'fallback') AS coal_s,
+        \\  CONCAT(s, '-', 'end') AS cat_lit,
+        \\  CONCAT_WS(':', s, 'mid', 'end') AS cat_ws,
+        \\  s || '-x' AS pipe_cat
         \\FROM t
     , .{});
     const proj = bound.relations[1].does.rows.project.?;
@@ -697,6 +700,19 @@ test "eval_shapes: BoundExpr CASE, COALESCE, LEAST/GREATEST, unary neg, booleans
                                 break :blk if (best) |b| .{ .wide = b } else null;
                             },
                             19 => if (sv) |s| s else .{ .bytes = "fallback" },
+                            20 => .{ .bytes = try std.fmt.allocPrint(
+                                eval_arena.allocator(),
+                                "{s}-end",
+                                .{if (sv) |s| s.bytes else ""},
+                            ) },
+                            21 => .{ .bytes = if (sv) |s|
+                                try std.fmt.allocPrint(eval_arena.allocator(), "{s}:mid:end", .{s.bytes})
+                            else
+                                "mid:end" },
+                            22 => if (sv) |s|
+                                .{ .bytes = try std.fmt.allocPrint(eval_arena.allocator(), "{s}-x", .{s.bytes}) }
+                            else
+                                null,
                             else => unreachable,
                         };
                         try t.expect(sameValue(want, rows.value(out_col, lane)));

@@ -21,6 +21,7 @@ const Val = eval_table.Val;
 const SliceSrc = eval_table.SliceSrc;
 const ConstSrc = eval_table.ConstSrc;
 const stack_mask_words: usize = 256;
+const concat_chunk_rows: usize = 1024;
 const stack_dict_max: usize = 4096;
 
 // ============================================================
@@ -106,7 +107,7 @@ fn evalBoundVal(
         .case_ => |cs| return evalCase(a, cs, reads, read_meanings, tile, keep),
         .coalesce => |co| return evalCoalesce(a, co, reads, read_meanings, tile, keep),
         .least_greatest => |lg| return evalLeastGreatest(a, lg, reads, read_meanings, tile, keep),
-        .concat_ws => |cw| return .{ .column = try evalConcatWs(a, cw, reads, read_meanings, tile, keep) },
+        .concat_ws => |cw| return evalConcatWs(a, cw, reads, read_meanings, tile, keep),
         .eval_and_null => |en| {
             if (!eval_table.hasAnyKept(keep, tile.len)) return .null_const;
             for (en.children) |child| {
@@ -1410,58 +1411,401 @@ fn orderScalarRow(lane: c.Lane, a: ScalarRow, b: ScalarRow) std.math.Order {
     };
 }
 
-fn evalConcatWs(
+const TextSrc = union(enum) {
+    constant: c.Text,
+    plain: struct { vals: []const c.Text, valid: []const u64 },
+    dict: struct { dvals: []const c.Text, codes: []const u32, valid: []const u64 },
+};
+
+noinline fn evalConcatWs(
     a: std.mem.Allocator,
     cw: bound_expr.BoundExpr.ConcatWs,
     reads: []const usize,
     read_meanings: []const c.Meaning,
     tile: c.Tile,
     keep: []const u64,
-) anyerror!c.Column {
-    const out = try a.alloc(c.Text, tile.len);
-    @memset(out, "");
-    if (!eval_table.hasAnyKept(keep, tile.len)) {
-        return .{ .valid = &.{}, .data = .{ .bytes = out } };
-    }
-    const vals = try a.alloc(Val, cw.args.len);
-    for (cw.args, vals) |arg, *dst| {
-        dst.* = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep);
-    }
-    var bytes: std.ArrayList(u8) = .empty;
-    const ranges = try a.alloc([2]usize, tile.len);
-    @memset(ranges, .{ 0, 0 });
+) anyerror!Val {
+    if (!eval_table.hasAnyKept(keep, tile.len)) return .{ .bytes_const = "" };
     const words = wordCount(tile.len);
-    for (0..words) |w| {
-        const base = w * 64;
-        const rem = @min(64, tile.len - base);
-        var bits = fullMask(rem);
-        if (keep.len > 0) bits &= keep[w];
-        while (bits != 0) : (bits &= bits - 1) {
-            const row = base + @ctz(bits);
-            const start = bytes.items.len;
-            var first = true;
-            for (vals) |v| {
-                const s: ?c.Text = switch (v) {
-                    .null_const => null,
-                    .bytes_const => |t| t,
-                    .column => |col| if (col.valid.len > 0 and !c.isSet(col.valid, row)) null else switch (col.data) {
-                        .bytes => |sl| sl[row],
-                        .dictionary => |d| d.values.bytes[d.codes[row]],
-                        else => return error.TypeMismatch,
-                    },
+    var stack_srcs: [16]TextSrc = undefined;
+    const srcs: []TextSrc = if (cw.args.len <= stack_srcs.len)
+        stack_srcs[0..cw.args.len]
+    else
+        try a.alloc(TextSrc, cw.args.len);
+    var n_live: usize = 0;
+    var n_cols: usize = 0;
+    var only_col_slot: usize = 0;
+    var only_col_val: Val = .null_const;
+
+    // Strict evaluation: every argument runs on `keep` so a faulting later arg still raises.
+    for (cw.args) |arg| {
+        const v = try evalBoundVal(a, arg.*, reads, read_meanings, tile, keep);
+        switch (v) {
+            .null_const => continue,
+            .bytes_const => |t| {
+                srcs[n_live] = .{ .constant = t };
+                n_live += 1;
+            },
+            .column => |col| {
+                only_col_slot = n_live;
+                only_col_val = v;
+                n_cols += 1;
+                srcs[n_live] = switch (col.data) {
+                    .bytes => |sl| .{ .plain = .{ .vals = sl[0..tile.len], .valid = col.valid } },
+                    .dictionary => |d| .{ .dict = .{
+                        .dvals = d.values.bytes,
+                        .codes = d.codes[0..tile.len],
+                        .valid = col.valid,
+                    } },
+                    .omitted => return error.ColumnNotRead,
                     else => return error.TypeMismatch,
                 };
-                if (s) |txt| {
-                    if (!first) try bytes.appendSlice(a, cw.sep);
-                    try bytes.appendSlice(a, txt);
-                    first = false;
-                }
-            }
-            ranges[row] = .{ start, bytes.items.len };
+                n_live += 1;
+            },
+            else => return error.TypeMismatch,
         }
     }
-    for (ranges, out) |rg, *dst| dst.* = bytes.items[rg[0]..rg[1]];
-    return .{ .valid = &.{}, .data = .{ .bytes = out } };
+    const live = srcs[0..n_live];
+    if (n_live == 0) return .{ .bytes_const = "" };
+
+    const sep = cw.sep;
+    if (n_cols == 0) {
+        var total: usize = 0;
+        for (live, 0..) |src, i| {
+            if (i > 0) total += sep.len;
+            total += src.constant.len;
+        }
+        const buf: []u8 = if (total > 0) try a.alloc(u8, total) else &.{};
+        var pos: usize = 0;
+        for (live, 0..) |src, i| {
+            if (i > 0 and sep.len > 0) {
+                @memcpy(buf[pos..][0..sep.len], sep);
+                pos += sep.len;
+            }
+            const t = src.constant;
+            if (t.len > 0) {
+                @memcpy(buf[pos..][0..t.len], t);
+                pos += t.len;
+            }
+        }
+        return .{ .bytes_const = buf };
+    }
+
+    if (n_live == 1 and only_col_val.column.valid.len == 0) return only_col_val;
+
+    var stack_act: [stack_mask_words]u64 = undefined;
+    const active: ?[]u64 = if (keep.len > 0) blk: {
+        const m = if (words <= stack_act.len) stack_act[0..words] else try a.alloc(u64, words);
+        initMask(m, keep, tile.len);
+        break :blk m;
+    } else null;
+
+    // Single non-null dictionary column + constants: join each used dictionary entry once into one buffer.
+    if (n_cols == 1 and live[only_col_slot] == .dict and live[only_col_slot].dict.valid.len == 0) {
+        const d = live[only_col_slot].dict;
+        const kept_rows = eval_table.countActive(active, tile.len);
+        if (d.dvals.len > 0 and d.dvals.len <= kept_rows) {
+            var stack_seen: [stack_dict_max]bool = undefined;
+            const seen: []bool = if (d.dvals.len <= stack_seen.len)
+                stack_seen[0..d.dvals.len]
+            else
+                try a.alloc(bool, d.dvals.len);
+            eval_table.markUsed(d.codes, active, seen);
+            var total: usize = 0;
+            var const_len: usize = 0;
+            for (live, 0..) |src, i| {
+                if (i == only_col_slot) continue;
+                const_len += src.constant.len;
+            }
+            const sep_total = (live.len - 1) * sep.len;
+            for (d.dvals, seen) |dv, is_used| {
+                if (!is_used) continue;
+                total += dv.len + const_len + sep_total;
+            }
+            const buf: []u8 = if (total > 0) try a.alloc(u8, total) else &.{};
+            const out_d = try a.alloc(c.Text, d.dvals.len);
+            @memset(out_d, "");
+            var pos: usize = 0;
+            for (d.dvals, out_d, seen) |dv, *dst, is_used| {
+                if (!is_used) continue;
+                const start = pos;
+                for (live, 0..) |src, i| {
+                    if (i > 0 and sep.len > 0) {
+                        @memcpy(buf[pos..][0..sep.len], sep);
+                        pos += sep.len;
+                    }
+                    const txt = if (i == only_col_slot) dv else src.constant;
+                    if (txt.len > 0) {
+                        @memcpy(buf[pos..][0..txt.len], txt);
+                        pos += txt.len;
+                    }
+                }
+                dst.* = buf[start..pos];
+            }
+            return .{ .column = .{
+                .valid = &.{},
+                .data = .{ .dictionary = .{ .values = .{ .bytes = out_d }, .codes = d.codes } },
+            } };
+        }
+    }
+
+    const out = try a.alloc(c.Text, tile.len);
+    @memset(out, "");
+
+    const ChunkPart = union(enum) {
+        constant: c.Text,
+        slice: []const c.Text,
+    };
+    var stack_parts: [16]ChunkPart = undefined;
+    const parts: []ChunkPart = if (live.len <= stack_parts.len)
+        stack_parts[0..live.len]
+    else
+        try a.alloc(ChunkPart, live.len);
+    var stack_bufs: [16][]c.Text = undefined;
+    const scratch_bufs: [][]c.Text = if (live.len <= stack_bufs.len)
+        stack_bufs[0..live.len]
+    else
+        try a.alloc([]c.Text, live.len);
+    var stack_vwords: [16]u64 = undefined;
+    const vwords: []u64 = if (live.len <= stack_vwords.len)
+        stack_vwords[0..live.len]
+    else
+        try a.alloc(u64, live.len);
+    const chunk_cap: usize = @min(concat_chunk_rows, tile.len);
+    var const_len_sum: usize = 0;
+    var all_non_null = true;
+    for (live, scratch_bufs, parts) |src, *sbuf, *part| {
+        switch (src) {
+            .constant => |t| {
+                sbuf.* = &.{};
+                part.* = .{ .constant = t };
+                const_len_sum += t.len;
+            },
+            .plain => |p| {
+                if (p.valid.len > 0) all_non_null = false;
+                if (sep.len == 0 and p.valid.len > 0) {
+                    sbuf.* = try a.alloc(c.Text, chunk_cap);
+                    part.* = .{ .slice = sbuf.* };
+                } else {
+                    sbuf.* = &.{};
+                    part.* = .{ .slice = p.vals[0..chunk_cap] };
+                }
+            },
+            .dict => |d| {
+                if (d.valid.len > 0) all_non_null = false;
+                sbuf.* = try a.alloc(c.Text, chunk_cap);
+                part.* = .{ .slice = sbuf.* };
+            },
+        }
+    }
+    if (sep.len > 0 and all_non_null) const_len_sum += (live.len - 1) * sep.len;
+
+    var start: usize = 0;
+    while (start < tile.len) {
+        const n: usize = @min(concat_chunk_rows, tile.len - start);
+        const w0 = start / 64;
+        const nw = wordCount(n);
+        const sub_active: ?[]const u64 = if (active) |m| m[w0 .. w0 + nw] else null;
+        if (sub_active) |m| if (!anySet(m)) {
+            start += n;
+            continue;
+        };
+
+        for (live, scratch_bufs, parts) |src, sbuf, *part| {
+            switch (src) {
+                .constant => {},
+                .plain => |p| {
+                    if (sep.len == 0 and p.valid.len > 0) {
+                        const dst = sbuf[0..n];
+                        @memcpy(dst, p.vals[start..][0..n]);
+                        for (0..nw) |w| {
+                            const base = w * 64;
+                            const rem: usize = @min(64, n - base);
+                            const vword = p.valid[w0 + w];
+                            var miss = fullMask(rem) & ~vword;
+                            if (sub_active) |m| miss &= m[w];
+                            while (miss != 0) : (miss &= miss - 1) {
+                                dst[base + @ctz(miss)] = "";
+                            }
+                        }
+                        part.* = .{ .slice = dst };
+                    } else {
+                        part.* = .{ .slice = p.vals[start..][0..n] };
+                    }
+                },
+                .dict => |d| {
+                    const dst = sbuf[0..n];
+                    const codes = d.codes[start..][0..n];
+                    if (d.dvals.len == 0) {
+                        @memset(dst, "");
+                    } else if (sub_active == null and d.valid.len == 0) {
+                        for (codes, dst) |cd, *o| o.* = d.dvals[cd];
+                    } else {
+                        @memset(dst, "");
+                        for (0..nw) |w| {
+                            const base = w * 64;
+                            const rem: usize = @min(64, n - base);
+                            var bits = fullMask(rem);
+                            if (sub_active) |m| bits &= m[w];
+                            if (d.valid.len > 0) bits &= d.valid[w0 + w];
+                            while (bits != 0) : (bits &= bits - 1) {
+                                const bi: u6 = @intCast(@ctz(bits));
+                                dst[base + bi] = d.dvals[codes[base + bi]];
+                            }
+                        }
+                    }
+                    part.* = .{ .slice = dst };
+                },
+            }
+        }
+
+        const out_chunk = out[start..][0..n];
+        if (sep.len == 0 or all_non_null) {
+            var chunk_bytes: usize = 0;
+            if (sub_active) |m| {
+                for (0..nw) |w| {
+                    const base = w * 64;
+                    const rem: usize = @min(64, n - base);
+                    var bits = m[w] & fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const i = base + @ctz(bits);
+                        var row_len = const_len_sum;
+                        for (parts) |part| switch (part) {
+                            .constant => {},
+                            .slice => |sl| row_len += sl[i].len,
+                        };
+                        chunk_bytes += row_len;
+                    }
+                }
+                const buf: []u8 = if (chunk_bytes > 0) try a.alloc(u8, chunk_bytes) else &.{};
+                var pos: usize = 0;
+                for (0..nw) |w| {
+                    const base = w * 64;
+                    const rem: usize = @min(64, n - base);
+                    var bits = m[w] & fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const i = base + @ctz(bits);
+                        const row_start = pos;
+                        for (parts, 0..) |part, pi| {
+                            if (sep.len > 0 and pi > 0) {
+                                @memcpy(buf[pos..][0..sep.len], sep);
+                                pos += sep.len;
+                            }
+                            const txt = switch (part) {
+                                .constant => |t| t,
+                                .slice => |sl| sl[i],
+                            };
+                            if (txt.len > 0) {
+                                @memcpy(buf[pos..][0..txt.len], txt);
+                                pos += txt.len;
+                            }
+                        }
+                        out_chunk[i] = buf[row_start..pos];
+                    }
+                }
+            } else {
+                chunk_bytes = const_len_sum * n;
+                for (parts) |part| switch (part) {
+                    .constant => {},
+                    .slice => |sl| {
+                        for (sl) |txt| chunk_bytes += txt.len;
+                    },
+                };
+                const buf: []u8 = if (chunk_bytes > 0) try a.alloc(u8, chunk_bytes) else &.{};
+                var pos: usize = 0;
+                for (out_chunk, 0..) |*dst, i| {
+                    const row_start = pos;
+                    for (parts, 0..) |part, pi| {
+                        if (sep.len > 0 and pi > 0) {
+                            @memcpy(buf[pos..][0..sep.len], sep);
+                            pos += sep.len;
+                        }
+                        const txt = switch (part) {
+                            .constant => |t| t,
+                            .slice => |sl| sl[i],
+                        };
+                        if (txt.len > 0) {
+                            @memcpy(buf[pos..][0..txt.len], txt);
+                            pos += txt.len;
+                        }
+                    }
+                    dst.* = buf[row_start..pos];
+                }
+            }
+        } else {
+            var chunk_buf: std.ArrayList(u8) = .empty;
+            try chunk_buf.ensureTotalCapacity(a, n * 32);
+            var ranges: [concat_chunk_rows][2]usize = undefined;
+            for (0..nw) |w| {
+                const base = w * 64;
+                const rem: usize = @min(64, n - base);
+                for (live, vwords) |src, *vw| {
+                    vw.* = switch (src) {
+                        .constant => ~@as(u64, 0),
+                        .plain => |p| if (p.valid.len > 0) p.valid[w0 + w] else ~@as(u64, 0),
+                        .dict => |d| if (d.valid.len > 0) d.valid[w0 + w] else ~@as(u64, 0),
+                    };
+                }
+                if (sub_active) |m| {
+                    var bits = m[w] & fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const bi: u6 = @intCast(@ctz(bits));
+                        const i = base + bi;
+                        const bit = @as(u64, 1) << bi;
+                        const row_start = chunk_buf.items.len;
+                        var first = true;
+                        for (parts, vwords) |part, vw| {
+                            if ((vw & bit) == 0) continue;
+                            if (!first) try chunk_buf.appendSlice(a, sep);
+                            const txt = switch (part) {
+                                .constant => |t| t,
+                                .slice => |sl| sl[i],
+                            };
+                            if (txt.len > 0) try chunk_buf.appendSlice(a, txt);
+                            first = false;
+                        }
+                        ranges[i] = .{ row_start, chunk_buf.items.len };
+                    }
+                } else {
+                    for (0..rem) |bi| {
+                        const i = base + bi;
+                        const bit = @as(u64, 1) << @intCast(bi);
+                        const row_start = chunk_buf.items.len;
+                        var first = true;
+                        for (parts, vwords) |part, vw| {
+                            if ((vw & bit) == 0) continue;
+                            if (!first) try chunk_buf.appendSlice(a, sep);
+                            const txt = switch (part) {
+                                .constant => |t| t,
+                                .slice => |sl| sl[i],
+                            };
+                            if (txt.len > 0) try chunk_buf.appendSlice(a, txt);
+                            first = false;
+                        }
+                        ranges[i] = .{ row_start, chunk_buf.items.len };
+                    }
+                }
+            }
+            if (sub_active) |m| {
+                for (0..nw) |w| {
+                    const base = w * 64;
+                    const rem: usize = @min(64, n - base);
+                    var bits = m[w] & fullMask(rem);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const i = base + @ctz(bits);
+                        out_chunk[i] = chunk_buf.items[ranges[i][0]..ranges[i][1]];
+                    }
+                }
+            } else {
+                for (out_chunk, ranges[0..n]) |*dst, r| {
+                    dst.* = chunk_buf.items[r[0]..r[1]];
+                }
+            }
+        }
+        start += n;
+    }
+
+    return .{ .column = .{ .valid = &.{}, .data = .{ .bytes = out } } };
 }
 
 fn emptyColumn(lane: c.Lane) c.Column {
@@ -2883,4 +3227,179 @@ test "eval_arith: all-NULL, constants, and single-branch CASE short-circuit sema
     const got_c1 = try evaluateBound(a, case_one, c.Meaning.int64, &reads, &meanings, tile);
     try testing.expectEqualSlices(i64, &vals, got_c1.data.int);
     try testing.expectEqual(@as(usize, 0), got_c1.valid.len);
+}
+
+test "eval_arith: CONCAT_WS bulk-vs-scalar oracle, single-dict fast path, all-NULL, and strict faults" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0xCA7C_07A7);
+    const rng = prng.random();
+
+    const lengths = [_]usize{ 0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1023, 1024, 1025 };
+    const s_dict = [_]c.Text{ "", "a", "alpha", "longest", undefined };
+    const reads = [_]usize{ 0, 1, 2 };
+    const meanings = [_]c.Meaning{ .text, .text, .text };
+    const cs0: bound_expr.BoundExpr = .{ .col = .{ .local = 0, .meaning = .text } };
+    const cs1: bound_expr.BoundExpr = .{ .col = .{ .local = 1, .meaning = .text } };
+    const c_empty: bound_expr.BoundExpr = .{ .col = .{ .local = 2, .meaning = .text } };
+    const lit_null: bound_expr.BoundExpr = .{ .literal = .{ .meaning = .null_only, .val = .null_const } };
+    const lit_dash: bound_expr.BoundExpr = .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = "-" } } };
+    const lit_0: bound_expr.BoundExpr = .{ .literal = .{ .meaning = c.Meaning.int64, .val = .{ .int_const = 0 } } };
+    const lit_1: bound_expr.BoundExpr = .{ .literal = .{ .meaning = c.Meaning.int64, .val = .{ .int_const = 1 } } };
+    const div0: bound_expr.BoundExpr = .{ .call = .{
+        .bound = eval_table.bindBinOp(.intdiv, lit_1.operand(), lit_0.operand()).?,
+        .args = &.{ &lit_1, &lit_0 },
+        .depth = 2,
+    } };
+
+    const exprs = [_]bound_expr.BoundExpr{
+        .{ .concat_ws = .{ .meaning = .text, .sep = "", .args = &.{ &cs0, &lit_dash, &cs1 }, .depth = 2 } },
+        .{ .concat_ws = .{ .meaning = .text, .sep = "|", .args = &.{ &cs0, &cs1, &lit_dash }, .depth = 2 } },
+        .{ .concat_ws = .{
+            .meaning = .text,
+            .sep = ":",
+            .args = &.{ &cs0, &lit_null, &c_empty, &cs1, &lit_dash },
+            .depth = 2,
+        } },
+        .{ .concat_ws = .{ .meaning = .text, .sep = "", .args = &.{ &cs0, &lit_dash }, .depth = 2 } },
+        .{ .concat_ws = .{ .meaning = .text, .sep = "", .args = &.{ &lit_null, &lit_null }, .depth = 2 } },
+    };
+
+    for (lengths) |n| {
+        const words = wordCount(n);
+        const keep = try a.alloc(u64, words);
+        const v0 = try a.alloc(u64, words);
+        const v1 = try a.alloc(u64, words);
+        const v_empty = try a.alloc(u64, words);
+        @memset(v_empty, 0);
+        for (0..words) |w| {
+            const full = fullMask(@min(64, n - w * 64));
+            keep[w] = rng.int(u64) & full;
+            v0[w] = rng.int(u64) & full;
+            v1[w] = rng.int(u64) & full;
+        }
+        const s_codes = try a.alloc(u32, n);
+        const s_codes_nn = try a.alloc(u32, n);
+        const empty_codes = try a.alloc(u32, n);
+        const s_plain = try a.alloc(c.Text, n);
+        const s_plain_nn = try a.alloc(c.Text, n);
+        @memset(empty_codes, 99);
+        for (0..n) |i| {
+            const active = c.isSet(keep, i);
+            s_codes[i] = if (active and c.isSet(v0, i)) rng.uintLessThan(u32, 4) else 4;
+            s_codes_nn[i] = if (active) rng.uintLessThan(u32, 4) else 4;
+            s_plain[i] = if (active and c.isSet(v1, i)) s_dict[rng.uintLessThan(u32, 4)] else undefined;
+            s_plain_nn[i] = if (active) s_dict[rng.uintLessThan(u32, 4)] else undefined;
+        }
+        const probe = try a.alloc(u64, words);
+        @memset(probe, 0);
+
+        for ([_]bool{ true, false }) |nullable| {
+            const tile: c.Tile = .{
+                .len = n,
+                .keep = keep,
+                .columns = &.{
+                    .{
+                        .valid = if (nullable) v0 else &.{},
+                        .data = .{ .dictionary = .{
+                            .values = .{ .bytes = &s_dict },
+                            .codes = if (nullable) s_codes else s_codes_nn,
+                        } },
+                    },
+                    .{
+                        .valid = if (nullable) v1 else &.{},
+                        .data = .{ .bytes = if (nullable) s_plain else s_plain_nn },
+                    },
+                    .{
+                        .valid = v_empty,
+                        .data = .{ .dictionary = .{ .values = .{ .bytes = &.{} }, .codes = empty_codes } },
+                    },
+                },
+            };
+            for (exprs) |e| {
+                const got = try evaluateBound(a, e, .text, &reads, &meanings, tile);
+                for (0..n) |row| {
+                    if (!c.isSet(keep, row)) continue;
+                    probe[row / 64] = @as(u64, 1) << @intCast(row % 64);
+                    try expectSameScalarVal(
+                        try evalScalarBound(a, e, &reads, &meanings, tile, row, probe),
+                        got,
+                        row,
+                    );
+                    probe[row / 64] = 0;
+                }
+            }
+        }
+    }
+
+    // Strict concat_ws still raises on a later faulting argument.
+    var dummy = [_]c.Text{"ok"};
+    const f_tile: c.Tile = .{ .len = 1, .columns = &.{.{ .data = .{ .bytes = &dummy } }} };
+    const lit_s: bound_expr.BoundExpr = .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = "ok" } } };
+    const cat_fault: bound_expr.BoundExpr = .{ .concat_ws = .{
+        .meaning = .text,
+        .sep = "",
+        .args = &.{ &lit_s, &div0 },
+        .depth = 2,
+    } };
+    try testing.expectError(error.DivisionByZero, evaluateBound(a, cat_fault, .text, &.{0}, &.{.text}, f_tile));
+}
+
+test "eval_arith: nullable CONCAT_WS over >=64 rows does not narrow chunk length arithmetic" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // n = 128 triggers the u11 overflow on n * 32 when chunk length n is narrowed by @min(1024, ...).
+    const n: usize = 128;
+    const words = wordCount(n);
+    const valid = try a.alloc(u64, words);
+    const keep_mask = try a.alloc(u64, words);
+    const plain = try a.alloc(c.Text, n);
+    const codes = try a.alloc(u32, n);
+    const dict_vals = [_]c.Text{ "alpha", "beta", "gamma", "" };
+    for (0..words) |w| {
+        valid[w] = 0x5555_5555_5555_5555;
+        keep_mask[w] = 0xF0F0_F0F0_F0F0_F0F0;
+    }
+    for (0..n) |i| {
+        plain[i] = if (c.isSet(valid, i)) dict_vals[i % dict_vals.len] else undefined;
+        codes[i] = if (c.isSet(valid, i)) @intCast(i % dict_vals.len) else 99;
+    }
+
+    const col0: bound_expr.BoundExpr = .{ .col = .{ .local = 0, .meaning = .text } };
+    const lit_end: bound_expr.BoundExpr = .{ .literal = .{ .meaning = .text, .val = .{ .bytes_const = "end" } } };
+    const expr: bound_expr.BoundExpr = .{ .concat_ws = .{
+        .meaning = .text,
+        .sep = ":",
+        .args = &.{ &col0, &lit_end },
+        .depth = 2,
+    } };
+    const reads = [_]usize{0};
+    const meanings = [_]c.Meaning{.text};
+    const probe = try a.alloc(u64, words);
+    @memset(probe, 0);
+
+    const cols = [_]c.Column{
+        .{ .valid = valid, .data = .{ .bytes = plain } },
+        .{ .valid = valid, .data = .{ .dictionary = .{ .values = .{ .bytes = &dict_vals }, .codes = codes } } },
+    };
+    const keeps = [_][]const u64{ &.{}, keep_mask };
+    for (cols) |col| {
+        for (keeps) |keep| {
+            const tile: c.Tile = .{ .len = n, .keep = keep, .columns = &.{col} };
+            const got = try evaluateBound(a, expr, .text, &reads, &meanings, tile);
+            for (0..n) |row| {
+                if (keep.len > 0 and !c.isSet(keep, row)) continue;
+                probe[row / 64] = @as(u64, 1) << @intCast(row % 64);
+                try expectSameScalarVal(
+                    try evalScalarBound(a, expr, &reads, &meanings, tile, row, probe),
+                    got,
+                    row,
+                );
+                probe[row / 64] = 0;
+            }
+        }
+    }
 }

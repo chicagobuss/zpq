@@ -1332,6 +1332,9 @@ noinline fn bindCall(ctx: BindCtx, call: @FieldType(syntax.Expr, "call"), depth:
     if (ast.StrTest.parse(call.name)) |st| {
         return bindStrTest(ctx, st, call.args, depth);
     }
+    if (std.ascii.eqlIgnoreCase(call.name, "concat")) {
+        return bindConcat(ctx, call.args, depth);
+    }
     if (std.ascii.eqlIgnoreCase(call.name, "concat_ws")) {
         return bindConcatWs(ctx, call.args, depth);
     }
@@ -1853,6 +1856,33 @@ fn bindStrTest(ctx: BindCtx, st: ast.StrTest, raw_args: []const *const syntax.Ex
         return wrapCall1Arena(ctx.arena, bound, a0, h);
     }
     return error.TypeMismatch;
+}
+
+fn bindConcat(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {
+    if (raw_args.len == 0) return error.WrongArity;
+    const args = try ctx.arena.alloc(*const BoundExpr, raw_args.len);
+    var deepest: u32 = 1;
+    var any_blob = false;
+    for (raw_args, args) |raw, *dst| {
+        const b = try bindNode(ctx, raw.*, depth + 1);
+        try rejectU64(b.meaning());
+        // `concat` accepts NULL literals and Parquet NULL-type columns (yielding ""), unlike `concat_ws`.
+        if (!isTextOrBlobMeaning(b.meaning()) and b.meaning() != .null_only) {
+            return error.TypeMismatch;
+        }
+        if (b.meaning() == .binary) any_blob = true;
+        deepest = @max(deepest, b.depth());
+        const ptr = try ctx.arena.create(BoundExpr);
+        ptr.* = b;
+        dst.* = ptr;
+    }
+    const h = try ctx.checkHeight(deepest);
+    return .{ .concat_ws = .{
+        .meaning = if (any_blob) .{ .binary = .{} } else .text,
+        .sep = "",
+        .args = args,
+        .depth = h,
+    } };
 }
 
 fn bindConcatWs(ctx: BindCtx, raw_args: []const *const syntax.Expr, depth: u32) anyerror!BoundExpr {

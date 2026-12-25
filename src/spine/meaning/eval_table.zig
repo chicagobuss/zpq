@@ -562,6 +562,9 @@ pub fn rule(
             re_scratch: *regex.Scratch,
         ) anyerror!void {
             const ctx: Ctx = if (Ctx == void) {} else if (@sizeOf(Ctx) == 0) .{} else std.mem.bytesToValue(Ctx, ctx_bytes[0..@sizeOf(Ctx)]);
+            if (comptime op_val.eql(.{ .bin = .concat })) {
+                return runConcatSlice(s0, s1, active, out, scratch);
+            }
             if (active == null) {
                 if (comptime arity_val == 1) {
                     if (s0.idx_mask != 0) {
@@ -2938,6 +2941,81 @@ fn isTextOrBlob(m: c.Meaning) bool {
 
 fn textOutMeaning(m: c.Meaning) c.Meaning {
     return if (m == .binary) .{ .binary = .{} } else .text;
+}
+
+/// Two-pass single-buffer runner for `||`: avoids one arena allocation per row while preserving zero-copy borrows
+/// when either operand is empty.
+fn runConcatSlice(
+    s0: SliceArg(c.Text),
+    s1: SliceArg(c.Text),
+    active: ?[]const u64,
+    out: []c.Text,
+    scratch: std.mem.Allocator,
+) anyerror!void {
+    if (out.len == 0) return;
+    var total_bytes: usize = 0;
+    if (active) |mask| {
+        const words = wordCount(out.len);
+        for (0..words) |w| {
+            const base = w * 64;
+            const rem = @min(64, out.len - base);
+            var bits = mask[w] & fullMask(rem);
+            while (bits != 0) : (bits &= bits - 1) {
+                const i = base + @ctz(bits);
+                const a = s0.at(i);
+                const b = s1.at(i);
+                if (a.len > 0 and b.len > 0) total_bytes += a.len + b.len;
+            }
+        }
+        const buf: []u8 = if (total_bytes > 0) try scratch.alloc(u8, total_bytes) else &.{};
+        var pos: usize = 0;
+        for (0..words) |w| {
+            const base = w * 64;
+            const rem = @min(64, out.len - base);
+            var bits = mask[w] & fullMask(rem);
+            while (bits != 0) : (bits &= bits - 1) {
+                const i = base + @ctz(bits);
+                const a = s0.at(i);
+                const b = s1.at(i);
+                if (a.len == 0) {
+                    out[i] = b;
+                } else if (b.len == 0) {
+                    out[i] = a;
+                } else {
+                    const start = pos;
+                    @memcpy(buf[pos..][0..a.len], a);
+                    pos += a.len;
+                    @memcpy(buf[pos..][0..b.len], b);
+                    pos += b.len;
+                    out[i] = buf[start..pos];
+                }
+            }
+        }
+        return;
+    }
+    for (0..out.len) |i| {
+        const a = s0.at(i);
+        const b = s1.at(i);
+        if (a.len > 0 and b.len > 0) total_bytes += a.len + b.len;
+    }
+    const buf: []u8 = if (total_bytes > 0) try scratch.alloc(u8, total_bytes) else &.{};
+    var pos: usize = 0;
+    for (0..out.len) |i| {
+        const a = s0.at(i);
+        const b = s1.at(i);
+        if (a.len == 0) {
+            out[i] = b;
+        } else if (b.len == 0) {
+            out[i] = a;
+        } else {
+            const start = pos;
+            @memcpy(buf[pos..][0..a.len], a);
+            pos += a.len;
+            @memcpy(buf[pos..][0..b.len], b);
+            pos += b.len;
+            out[i] = buf[start..pos];
+        }
+    }
 }
 
 fn bindConcat(l: Operand, r: Operand) ?BindResult(void) {

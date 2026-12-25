@@ -120,7 +120,8 @@ pub fn unfitSigned(d: *Diag, sign: []const u8, x: Unfit) void {
 
 /// `name` as the parser calls it, so also a CAST's.
 pub fn unfitCall(d: *Diag, name: []const u8, args: []const Unfit) void {
-    const func = syntax.resolveFunc(name) orelse return;
+    const func = syntax.resolveFunc(name) orelse
+        if (std.ascii.eqlIgnoreCase(name, "concat")) ast.Func.concat_ws else return;
     var what: diag_mod.Text = .{};
     var unfit: ast.Unfit = .{};
     const target = func.castTarget();

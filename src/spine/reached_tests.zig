@@ -467,14 +467,16 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 500,
         } },
+        // 100,000 strictly descending rows in one row group: every 1,024-row chunk beats the top-3 cutoff and enters
+        // `sort_topk_choose`, independent of worker order or any settled floor.
         .sort_topk_choose => .{ .by = .{
-            .sql = "SELECT t FROM " ++ F ++ "census_topk.parquet' ORDER BY t LIMIT 3",
+            .sql = "SELECT k FROM " ++ F ++ "topn_descending.parquet' ORDER BY k LIMIT 3",
             .answer =
-            \\{"t":28533}
-            \\{"t":40711}
-            \\{"t":48735}
+            \\{"k":0}
+            \\{"k":1}
+            \\{"k":2}
             ,
-            .rows = 2000,
+            .rows = 90_000,
         } },
         // A block of the 2,048 rows in a row group goes by before there are keys to compare with.
         .sort_topk_dict => .{ .by = .{

@@ -383,10 +383,24 @@ fn runWriteOver(
         const all = try arena.alloc(*const schema.FileMetaData, metas.len);
         for (metas, all) |*m, *p| p.* = m;
         const kept_map: ?[]const usize = if (kept_set != null) kept_in_order.items else null;
-        _ = schema.FileMetaData.outputColumnOrdersForSchema(arena, meta0.schema.items, kept_map, all, false) catch |err| switch (err) {
-            error.ColumnOrderMismatch => need_encoder = true,
-            else => return err,
-        };
+        const check_schema: ?[]const schema.SchemaElement = if (kept_map) |km| blk: {
+            const elems = try arena.alloc(schema.SchemaElement, km.len + 1);
+            elems[0] = meta0.schema.items[0];
+            elems[0].num_children = @intCast(km.len);
+            for (km, elems[1..]) |src_ci, *dst| {
+                dst.* = metadata.leafSchemaElement(meta0, src_ci) orelse break :blk null;
+                dst.num_children = null;
+            }
+            break :blk elems;
+        } else meta0.schema.items;
+        if (check_schema) |cs| {
+            _ = schema.FileMetaData.outputColumnOrdersForSchema(arena, cs, kept_map, all, false) catch |err| switch (err) {
+                error.ColumnOrderMismatch => need_encoder = true,
+                else => return err,
+            };
+        } else {
+            need_encoder = true;
+        }
     }
 
     // Re-encoding a nested (repeated) column would drop its rep-levels — the

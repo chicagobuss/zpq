@@ -374,6 +374,47 @@ test "groups of rows that waited are the same as of rows that didn't, in every o
     }
 }
 
+test "all rows wait if the input says that they fit, and if that isn't so the answer is the same" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const Said = struct { rows: ?u64, most: usize, wait: bool, give: bool };
+    for ([_]Input{
+        .{ .keys = &.{0}, .different = 1 << 30 },
+        .{ .keys = &.{ 1, 3 }, .different = 1 << 30, .nulls = true, .filtered = true },
+    }) |input| for ([_]Said{
+        .{ .rows = Input.len, .most = 64 << 20, .wait = true, .give = false },
+        // There is no room for all of them.
+        .{ .rows = Input.len, .most = 32 << 10, .wait = false, .give = true },
+        .{ .rows = std.math.maxInt(u64), .most = 64 << 20, .wait = false, .give = true },
+        .{ .rows = null, .most = 64 << 20, .wait = false, .give = true },
+        // Far more come than the file says.
+        .{ .rows = Input.len / 50, .most = 64 << 10, .wait = true, .give = true },
+    }) |said| for ([_]usize{ 1, 3 }) |workers| for ([_]c.GroupPlan.Order{ .appearance, .told, .any }) |order| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        errdefer std.debug.print("{any}, {d} workers, {t}\n", .{ said, workers, order });
+        const whole = try input.tile(a);
+        var step = try stepOf(a, input, order, totals.len);
+        if (said.rows) |n| step.op.group.size = .{ .rows = n, .segments = 1 };
+        shapes.forget();
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
+        const running = try group.startWith(step, &.{}, lease, workers, evaluator, .{
+            .own = 16 << 10,
+            .lists = .{ .shares = 32, .chunk = 1 << 10 },
+            .waiting = 24 << 10,
+            .all = .{ .waiting = said.most, .as_groups = 1 << 30 },
+            .cache = 1 << 20,
+            .look = 512,
+        });
+        defer running.deinit(running.ctx);
+        const outcome = try feed(running, a, whole, workers, zero);
+        try compare(a, outcome.sealed, input, whole, &try .of(a, input, whole), totals.len, order, zero);
+        try t.expectEqual(said.wait, shapes.rowsBy(.group_all_wait) > 0);
+        try t.expectEqual(said.give, shapes.rowsBy(.group_gives_rows) > 0);
+        try t.expectEqual(order != .appearance and !said.give, shapes.rowsBy(.group_share_read) > 0);
+    };
+}
+
 test "a worker's groups go beyond its cache only if the rows so far say that they will be few enough" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

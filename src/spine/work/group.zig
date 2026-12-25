@@ -847,6 +847,7 @@ const Group = struct {
             if (s.begun_shares.load(.monotonic)) return true;
             const all = w.all_wait orelse known: {
                 w.all_wait = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
+                if (w.all_wait.?) mark(.group_all_wait, own.rows);
                 break :known w.all_wait.?;
             };
             return !all or bytes > s.sizes.all.waiting or as_groups > s.sizes.all.as_groups;

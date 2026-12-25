@@ -19,6 +19,7 @@ const lists = @import("lists.zig");
 const Texts = @import("kept.zig").Texts;
 const text_word = @import("text_word.zig");
 const totals_of = @import("totals.zig");
+const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
 pub const Parts = struct {
@@ -54,6 +55,7 @@ pub const Parts = struct {
         const each: usize = if (most.layout.least) piece_groups / 4 else piece_groups;
         const wanted = std.math.clamp(len / each, 1, most_pieces);
         if (wanted == 1) return;
+        mark(.group_in_pieces, len);
         // Which groups are in which part is chance, so what cuts one part evenly does so with all of them.
         const some = try a.alloc(c.Position, @min(most.len(), wanted * asked));
         defer a.free(some);
@@ -2077,6 +2079,71 @@ test "groups: no group of any share is called what stands for none" {
         if (shares > 1) try t.expectEqual(none - 1, try Part.nameOf(shares - 2, shares, last));
         try t.expectError(error.TooManyGroups, Part.nameOf(0, shares, if (shares > 1) last + 1 else none));
     }
+}
+
+test "groups: they are numbered by where they begin, however many there are and wherever that is" {
+    const t = std.testing;
+    const schema = [_]c.Field{
+        .{ .name = "", .nullable = true, .meaning = .int64 },
+        .{ .name = "", .nullable = false, .meaning = .int64 },
+    };
+    var prng: std.Random.DefaultPrng = .init(26);
+    const rng = prng.random();
+    for ([_]usize{ 0, 1, 300, 9_000, 50_000 }) |count| for ([_]usize{ 1, 8 }) |shares| for ([_]bool{ false, true }) |least| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{d} groups in {d} parts\n", .{ count, shares });
+        var layout: Layout = try .init(a, schema[0..1], &.{.{ .keep = .count }}, &.{}, false);
+        layout.least = least;
+        var parts: Parts = .{ .schema = &schema, .list = try t.allocator.alloc(Part, shares) };
+        defer parts.deinit(t.allocator);
+        for (parts.list) |*part| part.* = .init(t.allocator, &layout);
+        // Some begin next to each other, and others as far from there as can be.
+        const starts = [_]c.Position{
+            .{ .segment = 0, .row = 0 },
+            .{ .segment = 0, .row = (1 << 32) - 7 },
+            .{ .segment = 1 << 24, .row = 1 << 20 },
+            .{ .segment = std.math.maxInt(u64), .row = std.math.maxInt(u64) - count },
+        };
+        const all = try a.alloc(struct { at: c.Position, key: ?i64 }, count);
+        for (all, 0..) |*own, i| {
+            const start = starts[rng.uintLessThan(usize, starts.len)];
+            // A NULL can only be there once.
+            own.* = .{ .at = .{ .segment = start.segment, .row = start.row + i }, .key = if (i == count / 2) null else @intCast(i) };
+        }
+        rng.shuffle(@TypeOf(all[0]), all);
+        for (all) |own| {
+            const key: c.Column = .{ .data = .{ .int = &.{own.key orelse 0} }, .valid = if (own.key == null) &.{0} else &.{} };
+            var hash: [1]u64 = undefined;
+            rows.hash(.{ .columns = &.{key} }, rows.Lanes.of(&.{0}).indices(), .equal, &hash, null);
+            const part = &parts.list[Part.shareOf(hash[0], shares)];
+            const group = try part.findOne(&.{key}, 0, hash[0], own.at);
+            part.total(.count, 0, group).n = own.at.row ^ own.at.segment;
+        }
+        for (parts.list) |*part| try part.finish();
+        try parts.numberAll(t.allocator);
+        try t.expectEqual(count >= @as(usize, if (least) 2_048 else 8_192), parts.pieces() > 1);
+        std.mem.sortUnstable(@TypeOf(all[0]), all, {}, struct {
+            fn before(_: void, x: @TypeOf(all[0]), y: @TypeOf(all[0])) bool {
+                return x.at.before(y.at);
+            }
+        }.before);
+        const table = parts.table();
+        try t.expectEqual(count, table.len);
+        var from: usize = 0;
+        while (from < count) : (from += 1000) {
+            const some = all[from..@min(count, from + 1000)];
+            const indices = try a.alloc(usize, some.len);
+            for (indices, from..) |*index, i| index.* = i;
+            const tile = try table.gather(table.ctx, indices, .{ .allocator = a, .bytes = 0 });
+            for (some, 0..) |own, i| {
+                try t.expectEqual(own.key == null, rows.value(tile.columns[0], i) == null);
+                if (own.key) |key| try t.expectEqual(key, tile.columns[0].data.int[i]);
+                try t.expectEqual(@as(i64, @bitCast(own.at.row ^ own.at.segment)), tile.columns[1].data.int[i]);
+            }
+        }
+    };
 }
 
 test "groups: a table grows in the room of its old slots and what there are more, and goes on after an error" {

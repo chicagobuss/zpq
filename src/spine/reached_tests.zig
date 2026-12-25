@@ -195,7 +195,31 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 10_000,
             .workers = 8,
+            .tries = 10,
+            .memory = 24 << 20,
+        } },
+        // They would be more than wait otherwise, but there is room for all.
+        .group_all_wait => .{ .by = .{
+            .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
+                "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
+            .answer =
+            \\{"low":0,"high":0.6000000000000001}
+            \\{"low":0,"high":0.6000000000000001}
+            ,
+            .rows = 5000,
+            .workers = 8,
+            .tries = 10,
             .memory = 32 << 20,
+        } },
+        .group_in_pieces => .{ .by = .{
+            .sql = "SELECT k, count(*) AS n FROM " ++ F ++ "ordered_budget.parquet' GROUP BY k",
+            .written = "SELECT right(k, 5) AS k, n FROM $ LIMIT 2 OFFSET 30000",
+            .answer =
+            \\{"k":"28719","n":4}
+            \\{"k":"30428","n":4}
+            ,
+            .rows = 40_001,
+            .workers = 3,
         } },
         // Half of the rows have the same key. Leave room to grow the lists without remap.
         .group_found_own => .{ .by = .{

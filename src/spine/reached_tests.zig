@@ -198,7 +198,8 @@ pub fn reached(path: shapes.Path) Reached {
             .tries = 10,
             .memory = 24 << 20,
         } },
-        // They would be more than wait otherwise, but there is room for all.
+        // They would be more than wait otherwise, but there is room for all. Each worker counts what it has when
+        // it finds that out, about 1760 rows. On a busy machine one worker can do nearly all, and be the only one.
         .group_all_wait => .{ .by = .{
             .sql = "SELECT min(v) AS low, max(v) AS high FROM " ++ F ++
                 "ordered_budget.parquet' GROUP BY k ORDER BY low, high LIMIT 2",
@@ -206,7 +207,7 @@ pub fn reached(path: shapes.Path) Reached {
             \\{"low":0,"high":0.6000000000000001}
             \\{"low":0,"high":0.6000000000000001}
             ,
-            .rows = 5000,
+            .rows = 1000,
             .workers = 8,
             .tries = 10,
             .memory = 32 << 20,

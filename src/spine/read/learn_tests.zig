@@ -296,6 +296,14 @@ test "spine read: a small footer is read once, and for a large one the file has 
     }
 }
 
+/// One thread reads no footer early. Of several, one that gets more than its share of the files runs out of room and leaves
+/// the rest to be read in their turn, so how many are early goes by chance. The first file always finds an empty room.
+fn expectEarly(workers: usize, most: usize) !void {
+    const early = counts.take(.footer_read_early);
+    if (workers == 1) return t.expectEqual(0, early);
+    try t.expect(early > 0 and early <= most);
+}
+
 test "spine read: with several threads for the footers of many files all is as with one, also what is wrong first" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -345,12 +353,12 @@ test "spine read: with several threads for the footers of many files all is as w
                 }));
                 try t.expectEqualStrings(place, diag.input.?);
                 try t.expectEqual(0, budget.used.load(.monotonic));
-                // Those before the first one that is damaged.
-                try t.expectEqual(@as(usize, if (workers == 1) 0 else 7), counts.take(.footer_read_early));
+                // Of those before the first one that is damaged.
+                try expectEarly(workers, 7);
                 continue;
             };
             try t.expect(state == .good);
-            try t.expectEqual(@as(usize, if (workers == 1) 0 else 20), counts.take(.footer_read_early));
+            try expectEarly(workers, 20);
             try t.expectEqual(0, budget.used.load(.monotonic));
             if (want) |one| {
                 try t.expectEqual(one.facts.?.rows, known.facts.?.rows);

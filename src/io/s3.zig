@@ -2063,7 +2063,7 @@ pub fn transportFailure(op: diag_mod.S3Failure.Op, bucket: []const u8, key: []co
 
 pub fn transportFailureFor(op: diag_mod.S3Failure.Op, provider: Provider, bucket: []const u8, key: []const u8, err: anyerror) S3Failure {
     const before_send = switch (err) {
-        error.DnsFailed, error.ConnectFailed, error.ConnectTimeout, error.HandshakeFailed, error.HandshakeTimeout, error.CertificateRejected, error.SocketFailed, error.NonCanonicalIpEndpoint, error.Ipv6EndpointUnsupported => true,
+        error.NoCredentials, error.DnsFailed, error.ConnectFailed, error.ConnectTimeout, error.HandshakeFailed, error.HandshakeTimeout, error.CertificateRejected, error.SocketFailed, error.NonCanonicalIpEndpoint, error.Ipv6EndpointUnsupported => true,
         else => false,
     };
     return .{

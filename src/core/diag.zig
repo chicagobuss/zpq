@@ -353,11 +353,27 @@ pub const S3Failure = struct {
     /// One line: `GET s3://bucket/key: 404 NoSuchKey: The specified key does not exist.`; for a failure before the
     /// answer, `GET s3://bucket/key: failed while connecting (3 attempts): ConnectTimeout`.
     pub fn format(self: S3Failure, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        if (self.err) |e| if (e == error.NoCredentials) {
+            if (self.provider == .azure) {
+                try w.writeAll("Azure credentials are missing");
+                if (self.bucket.len > 0) {
+                    try w.print(" for az://{s}", .{self.bucket.get()});
+                    if (self.key.len > 0) try w.print("/{s}", .{remote_url.stripQuery(self.key.get())});
+                }
+                try w.writeAll(";\n  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
+                    "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
+                    "  AZURE_STORAGE_ANONYMOUS=1 for a public container)");
+            } else {
+                try w.writeAll("S3 credentials are missing; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY,\n" ++
+                    "  or S3_NO_SIGN_REQUEST=1 for a public bucket");
+            }
+            return;
+        };
         try w.writeAll(self.op.name());
         if (self.bucket.len > 0) {
             const prefix = if (self.provider == .azure) "az://" else "s3://";
             try w.print(" {s}{s}", .{ prefix, self.bucket.get() });
-            if (self.key.len > 0) try w.print("/{s}", .{self.key.get()});
+            if (self.key.len > 0) try w.print("/{s}", .{remote_url.stripQuery(self.key.get())});
         }
         try w.writeAll(": ");
         switch (self.phase) {
@@ -384,4 +400,26 @@ pub const S3Failure = struct {
 pub fn setS3Failure(diag: ?*Diag, failure: S3Failure) void {
     const d = diag orelse return;
     if (d.detail == .none) d.detail = .{ .s3_request = failure };
+}
+
+test "S3Failure.format never reports NoCredentials as failed after the request was sent and strips SAS" {
+    var f: S3Failure = .{
+        .op = .HeadObject,
+        .phase = .request,
+        .provider = .azure,
+        .bucket = .of("c"),
+        .key = .of("file.parquet?sv=2022-11-02&sig=SECRET_KEY_123"),
+        .err = error.NoCredentials,
+    };
+    var buf: [512]u8 = undefined;
+    const az_msg = try std.fmt.bufPrint(&buf, "{f}", .{f});
+    try std.testing.expect(std.mem.indexOf(u8, az_msg, "Azure credentials are missing for az://c/file.parquet;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, az_msg, "AZURE_STORAGE_KEY") != null);
+    try std.testing.expect(std.mem.indexOf(u8, az_msg, "failed after the request was sent") == null);
+    try std.testing.expect(std.mem.indexOf(u8, az_msg, "SECRET_KEY_123") == null);
+
+    f.provider = .s3;
+    const s3_msg = try std.fmt.bufPrint(&buf, "{f}", .{f});
+    try std.testing.expect(std.mem.indexOf(u8, s3_msg, "S3 credentials are missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, s3_msg, "failed after the request was sent") == null);
 }

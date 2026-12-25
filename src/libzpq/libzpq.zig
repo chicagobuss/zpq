@@ -1013,3 +1013,45 @@ test "a request runs on the caller's thread with 4 MiB of stack left, and on one
     try testing.expect(std.mem.indexOf(u8, answers[0], "{\\\"n\\\":900}") != null);
     for (answers[1..taken]) |a| try testing.expectEqualStrings(answers[0], a);
 }
+
+test "libzpq reports the same Azure and gs:// error messages as the CLI and service" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var ctx: ?*Ctx = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_open("{\"max_memory\": \"128MB\"}", &ctx, null));
+    defer zpq_close(ctx);
+
+    // Clear Azure account vars for the duration of this test so az:// fails deterministically.
+    const az_vars = [_][*:0]const u8{
+        "AZURE_STORAGE_ACCOUNT",
+        "AZURE_STORAGE_ACCOUNT_NAME",
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "AZURE_STORAGE_ENDPOINT",
+    };
+    var saved: [az_vars.len]?[:0]u8 = @splat(null);
+    defer for (az_vars, saved) |name, val| {
+        if (val) |v| {
+            _ = setenv(name, v.ptr, 1);
+            testing.allocator.free(v);
+        } else _ = unsetenv(name);
+    };
+    for (az_vars, 0..) |name, i| {
+        if (c.getenv(name)) |v| saved[i] = try testing.allocator.dupeSentinel(u8, std.mem.span(v), 0);
+        _ = unsetenv(name);
+    }
+
+    const az_req = "{\"inputs\":[\"az://my-container/file.parquet\"],\"aggregate\":\"count(*)\"}";
+    var out: ?[*:0]u8 = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, az_req.ptr, az_req.len, &out, null));
+    defer zpq_free(out);
+    const az_resp = std.mem.span(out.?);
+    try testing.expect(std.mem.indexOf(u8, az_resp, "invalid Azure URL 'az://my-container/file.parquet'") != null);
+    try testing.expect(std.mem.indexOf(u8, az_resp, "AZURE_STORAGE_ACCOUNT") != null);
+
+    const gs_req = "{\"inputs\":[\"gs://my-bucket/file.parquet\"],\"aggregate\":\"count(*)\"}";
+    var out_gs: ?[*:0]u8 = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, gs_req.ptr, gs_req.len, &out_gs, null));
+    defer zpq_free(out_gs);
+    const gs_resp = std.mem.span(out_gs.?);
+    try testing.expect(std.mem.indexOf(u8, gs_resp, "gs:// URLs are not supported directly (gs://my-bucket/file.parquet)") != null);
+    try testing.expect(std.mem.indexOf(u8, gs_resp, "S3_ENDPOINT_URL=https://storage.googleapis.com") != null);
+}

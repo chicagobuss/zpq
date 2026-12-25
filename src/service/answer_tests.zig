@@ -1265,3 +1265,91 @@ test "scan_all strips carried Parquet metadata claims on service write requests"
         try t.expect(std.mem.indexOf(u8, got, "{\\\"n\\\":1}") != null);
     }
 }
+
+test "service reports helpful Azure and gs:// error messages with typed address and SAS redacted" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const empty_env: std.process.Environ = .empty;
+    const local = "ci/fixtures/parquet/nullable_mix.parquet";
+    const secret = "SERVICE_SAS_SECRET_42";
+
+    // 1. Missing Azure account on az:// (aggregate, SQL, output_url, and SAS-bearing URL).
+    for ([_]struct { body: []const u8, reason: []const u8, addr: []const u8 }{
+        .{ .body = "{\"inputs\":[\"az://my-container/file.parquet\"],\"aggregate\":\"count(*)\"}", .reason = "BadS3Url", .addr = "az://my-container/file.parquet" },
+        .{ .body = "{\"sql\":\"SELECT * FROM 'az://my-container/file.parquet'\"}", .reason = "BadS3Url", .addr = "az://my-container/file.parquet" },
+        .{ .body = "{\"inputs\":[\"" ++ local ++ "\"],\"output_url\":\"az://my-container/out.parquet\"}", .reason = "BadOutputUrl", .addr = "az://my-container/out.parquet" },
+        .{ .body = "{\"inputs\":[\"az://my-container/file.parquet?sv=2022-11-02&sig=" ++ secret ++ "\"],\"aggregate\":\"count(*)\"}", .reason = "BadS3Url", .addr = "az://my-container/file.parquet" },
+    }) |case| {
+        const resp = try service.handle(t.io, a, empty_env, case.body, &pool, null);
+        errdefer std.debug.print("az bad url resp: {s}\n", .{resp});
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{})).object;
+        try t.expectEqualStrings(case.reason, obj.get("reason").?.string);
+        const msg = obj.get("message").?.string;
+        try t.expect(std.mem.indexOf(u8, msg, "invalid Azure URL '") != null);
+        try t.expect(std.mem.indexOf(u8, msg, case.addr) != null);
+        try t.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCOUNT") != null);
+        try t.expect(std.mem.indexOf(u8, resp, secret) == null);
+    }
+
+    // 2. Missing Azure credentials on abfss:// via loopback FakeAzure + unreachable loopback IMDS (no live network).
+    {
+        var fake: zpq.io.fake_azure.FakeAzure = undefined;
+        try fake.start(a);
+        defer fake.deinit();
+        fake.path_prefix = "/acct";
+        const endpoint = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}/acct", .{fake.port}, 0);
+        const imds_down: [:0]const u8 = "AZURE_IMDS_ENDPOINT=http://127.0.0.1:1/imds";
+        const lines = [_:null]?[*:0]const u8{ endpoint, imds_down };
+        const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+        const resp = try service.handle(t.io, a, env, "{\"inputs\":[\"abfss://c@acct.dfs.core.windows.net/file.parquet\"],\"aggregate\":\"count(*)\"}", &pool, null);
+        errdefer std.debug.print("abfss no creds resp: {s}\n", .{resp});
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{})).object;
+        try t.expectEqualStrings("NoCredentials", obj.get("reason").?.string);
+        try t.expect(obj.get("s3") == null);
+        const msg = obj.get("message").?.string;
+        try t.expect(std.mem.indexOf(u8, msg, "Azure credentials are missing for abfss://c@acct.dfs.core.windows.net/file.parquet;") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_KEY") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ANONYMOUS=1") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "failed after the request was sent") == null);
+        try t.expect(std.mem.indexOf(u8, msg, "az://c/file.parquet") == null);
+    }
+
+    // 3. Azure DnsFailed on a nonexistent RFC 2606 .invalid endpoint (no live account).
+    {
+        const lines = [_:null]?[*:0]const u8{
+            "AZURE_STORAGE_ACCOUNT=nonexistent",
+            "AZURE_STORAGE_ENDPOINT=http://nonexistent.invalid",
+            "AZURE_STORAGE_ANONYMOUS=1",
+        };
+        const env: std.process.Environ = .{ .block = .{ .slice = &lines } };
+        const resp = try service.handle(t.io, a, env, "{\"inputs\":[\"az://my-container/file.parquet\"],\"aggregate\":\"count(*)\"}", &pool, null);
+        errdefer std.debug.print("az dns resp: {s}\n", .{resp});
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{})).object;
+        try t.expectEqualStrings("DnsFailed", obj.get("reason").?.string);
+        const msg = obj.get("message").?.string;
+        try t.expect(std.mem.indexOf(u8, msg, "could not resolve the Azure storage host for az://my-container/file.parquet (DnsFailed)") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCOUNT") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ENDPOINT") != null);
+    }
+
+    // 4. gs:// URLs (aggregate, SQL, glob, and output_url).
+    for ([_]struct { body: []const u8, addr: []const u8 }{
+        .{ .body = "{\"inputs\":[\"gs://my-bucket/file.parquet\"],\"aggregate\":\"count(*)\"}", .addr = "gs://my-bucket/file.parquet" },
+        .{ .body = "{\"sql\":\"SELECT * FROM 'gs://my-bucket/file.parquet'\"}", .addr = "gs://my-bucket/file.parquet" },
+        .{ .body = "{\"inputs\":[\"gs://my-bucket/*.parquet\"],\"aggregate\":\"count(*)\"}", .addr = "gs://my-bucket/*.parquet" },
+        .{ .body = "{\"inputs\":[\"" ++ local ++ "\"],\"output_url\":\"gs://my-bucket/out.parquet\"}", .addr = "gs://my-bucket/out.parquet" },
+    }) |case| {
+        const resp = try service.handle(t.io, a, empty_env, case.body, &pool, null);
+        errdefer std.debug.print("gs resp: {s}\n", .{resp});
+        const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{})).object;
+        const msg = obj.get("message").?.string;
+        try t.expect(std.mem.indexOf(u8, msg, "gs:// URLs are not supported directly (") != null);
+        try t.expect(std.mem.indexOf(u8, msg, case.addr) != null);
+        try t.expect(std.mem.indexOf(u8, msg, "S3_ENDPOINT_URL=https://storage.googleapis.com") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "S3_REGION=auto") != null);
+        try t.expect(std.mem.indexOf(u8, msg, "S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY") != null);
+    }
+}

@@ -129,8 +129,10 @@ pub const Object = struct {
             .method = method,
             .range = range,
             .into = into,
-        }, Send.send) catch |err|
+        }, Send.send) catch |err| {
+            if (err == error.NoCredentials) return err;
             return o.transport.refused(o.name, err, s3.transportFailureFor(op, .azure, o.url.bucket, o.url.key, err));
+        };
     }
 
     fn headProperties(o: Object, a: A, expected: ?[]const u8) !HeadInfo {
@@ -312,7 +314,7 @@ fn listBlobsViaPool(
     while (true) {
         const opts: s3.RequestOpts = .{ .idempotent = true, .method = .GET };
         const resp = s3.requestViaPool(io, pool, arena, criteria, opts, req, List.send) catch |err| {
-            failure.* = s3.transportFailureFor(.ListObjectsV2, .azure, container, prefix, err);
+            if (err != error.NoCredentials) failure.* = s3.transportFailureFor(.ListObjectsV2, .azure, container, prefix, err);
             return err;
         };
         if (resp.status != 200) {

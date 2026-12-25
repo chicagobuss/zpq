@@ -3215,6 +3215,73 @@ test "ProfileOut checkCollisions rejects literal, ./, absent -o, and resolved gl
     }
 }
 
+test "CLI exit codes and --summary=json match S3 equivalents for Azure and gs:// errors" {
+    const t = std.testing;
+    // Exit codes stay identical to S3's equivalent cases.
+    try t.expectEqual(@as(u8, 2), queryExitCode(error.BadS3Url, false));
+    try t.expectEqual(@as(u8, 2), queryExitCode(error.BadOutputUrl, false));
+    try t.expectEqual(@as(u8, 1), queryExitCode(error.NoCredentials, false));
+    try t.expectEqual(@as(u8, 1), queryExitCode(error.DnsFailed, false));
+    try t.expectEqual(@as(u8, 1), queryExitCode(error.OpenFailed, false));
+
+    const saved_machine = machine_diagnostics;
+    const saved_fn = zpq.frontend.diagnostic_fn;
+    machine_diagnostics = true;
+    zpq.frontend.diagnostic_fn = captureSqlDiagnostic;
+    defer {
+        machine_diagnostics = saved_machine;
+        zpq.frontend.diagnostic_fn = saved_fn;
+    }
+
+    const secret = "CLI_SAS_SECRET_777";
+    const cases = [_]struct {
+        err: anyerror,
+        input: []const u8,
+        cause: ?anyerror = null,
+        need: []const u8,
+        forbid: []const u8,
+    }{
+        .{
+            .err = error.BadS3Url,
+            .input = "az://my-container/file.parquet?sv=2022-11-02&sig=" ++ secret,
+            .need = "invalid Azure URL 'az://my-container/file.parquet'",
+            .forbid = secret,
+        },
+        .{
+            .err = error.NoCredentials,
+            .input = "abfss://c@acct.dfs.core.windows.net/file.parquet?sv=2022-11-02&sig=" ++ secret,
+            .need = "Azure credentials are missing for abfss://c@acct.dfs.core.windows.net/file.parquet;",
+            .forbid = secret,
+        },
+        .{
+            .err = error.DnsFailed,
+            .input = "az://my-container/file.parquet",
+            .need = "could not resolve the Azure storage host for az://my-container/file.parquet (DnsFailed)",
+            .forbid = "failed after the request was sent",
+        },
+        .{
+            .err = error.OpenFailed,
+            .input = "gs://my-bucket/file.parquet",
+            .cause = error.FileNotFound,
+            .need = "S3_ENDPOINT_URL=https://storage.googleapis.com",
+            .forbid = "FileNotFound",
+        },
+    };
+    for (cases) |case| {
+        diagnostic_len = 0;
+        var diag: Diag = .{};
+        Diag.setInput(&diag, case.input, case.cause);
+        zpq.frontend.queryError(case.err, &diag);
+        var buf: std.Io.Writer.Allocating = .init(t.allocator);
+        defer buf.deinit();
+        try emitErrorTo(&buf.writer, case.err);
+        const json = buf.written();
+        try t.expect(std.mem.indexOf(u8, json, case.need) != null);
+        try t.expect(std.mem.indexOf(u8, json, case.forbid) == null);
+        try t.expect(std.mem.indexOf(u8, json, "zpq query:") == null);
+    }
+}
+
 test {
     // The test-bearing files under this root, listed by build.zig (tests.gen.zig).
     _ = @import("tests.gen.zig");

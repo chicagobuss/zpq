@@ -287,6 +287,11 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         return prepared.finish();
     }
 
+    if (zpq.core.remote_url.isGsUrl(to.path)) {
+        Diag.keepInput(setting.diag, to.path, error.FileNotFound);
+        return error.BadOutputUrl;
+    }
+
     var own: zpq.output_publication.OutputPublication = .{};
     const publication = to.staged orelse &own;
     publication.fsync = to.fsync;

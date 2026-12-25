@@ -570,6 +570,10 @@ fn textTo(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, fd: zpq
 
 /// The file is there in full or not at all.
 fn toFile(gpa: std.mem.Allocator, io: std.Io, q: *const spine.Query, options: Options, how: spine.parquet.Options, diag: *zpq.core.diag.Diag) !Ran {
+    if (zpq.core.remote_url.isGsUrl(options.output.?)) {
+        zpq.core.diag.Diag.keepInput(diag, options.output.?, error.FileNotFound);
+        return error.BadOutputUrl;
+    }
     var inputs = try spine.output_file.inputPaths(gpa, q.bound.sources);
     defer inputs.deinit(gpa);
     var publication: zpq.output_publication.OutputPublication = .{ .fsync = options.fsync };

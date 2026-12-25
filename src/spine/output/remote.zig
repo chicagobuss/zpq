@@ -97,21 +97,25 @@ pub const Target = struct {
         const a = self.arena.?.allocator();
 
         const parsed = s3.Url.parse(url) catch |err| {
-            if (err == error.DamagedAzureSas) {
-                Diag.setInput(opts.diag, url, error.DamagedAzureSas);
-                return error.DamagedAzureSas;
-            }
+            Diag.keepInput(opts.diag, url, err);
+            if (err == error.DamagedAzureSas) return error.DamagedAzureSas;
             return error.BadOutputUrl;
         };
         const out_url = try parsed.decode(a);
         // Snapshot/version query parameters name historical read targets, never writable destinations.
-        if (out_url.query.len > 0) return error.BadOutputUrl;
+        if (out_url.query.len > 0) {
+            Diag.keepInput(opts.diag, url, error.BadOutputUrl);
+            return error.BadOutputUrl;
+        }
 
-        var creds = s3.Credentials.fromEnvForUrl(a, env, out_url) catch |err| switch (err) {
-            error.NoRegion => return error.NoRegion,
-            error.BadS3Url => return error.BadOutputUrl,
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.NoCredentials,
+        var creds = s3.Credentials.fromEnvForUrl(a, env, out_url) catch |err| {
+            Diag.keepInput(opts.diag, url, err);
+            return switch (err) {
+                error.NoRegion => error.NoRegion,
+                error.BadS3Url => error.BadOutputUrl,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.NoCredentials,
+            };
         };
         if (!creds.isAzure() and system.onLambda(env)) creds.path_style = true;
 

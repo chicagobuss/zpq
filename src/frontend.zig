@@ -314,6 +314,18 @@ pub fn noSqlMatches(table_name: []const u8) void {
 pub fn queryError(err: anyerror, diag: *const Diag) void {
     if (diag.detail == .decode and zpq.core.consumer.isDecodeError(err)) return decodeError(err, diag);
     if (csvError(err, diag)) return;
+    const s3_err: ?anyerror = if (diag.detail == .s3_request) diag.detail.s3_request.err else null;
+    if (err == error.NoCredentials or s3_err == @as(?anyerror, error.NoCredentials)) {
+        if (isAzureDiag(diag))
+            printAzureNoCredentials(diag)
+        else
+            diagnosticPrint("zpq query: {s}\n", .{failureMessage(error.NoCredentials)});
+        return;
+    }
+    if ((err == error.DnsFailed or s3_err == @as(?anyerror, error.DnsFailed)) and isAzureDiag(diag)) {
+        printAzureDnsFailed(diag);
+        return;
+    }
     if (diag.detail == .s3_request) {
         const failure = diag.detail.s3_request;
         diagnosticPrint("zpq query: {f}\n", .{failure});
@@ -349,10 +361,12 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: a predicate comparison over an expression is not supported; compare a column with a literal\n",
             .{},
         ),
-        error.FileNotFound => diagnosticPrint(
-            "zpq query: Parquet input {s} was not found; check its path or glob pattern\n",
-            .{diag.input orelse "file"},
-        ),
+        error.FileNotFound => if (cleanInput(diag)) |in| {
+            if (zpq.core.remote_url.isGsUrl(in))
+                printGsUnsupported(in)
+            else
+                diagnosticPrint("zpq query: Parquet input {s} was not found; check its path or glob pattern\n", .{in});
+        } else diagnosticPrint("zpq query: Parquet input file was not found; check its path or glob pattern\n", .{}),
         error.UnsupportedFromClause => diagnosticPrint(
             "zpq query: this FROM clause is not supported; joins require supported table and join forms\n",
             .{},
@@ -729,10 +743,12 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         error.BadArgs, error.NoMatches, error.SqlNotCompiledIn, error.RollbackFailed, error.QueryTooDeep => {},
         error.BadSetting => {}, // `Diag.detail` says which
         error.NoInputs => diagnosticPrint("zpq query: no input files specified\n", .{}),
-        error.NoFiles => if (diag.input) |pattern|
-            diagnosticPrint("zpq query: no files matched: {s}\n", .{zpq.core.remote_url.stripQuery(pattern)})
-        else
-            diagnosticPrint("zpq query: no input files specified\n", .{}),
+        error.NoFiles => if (cleanInput(diag)) |pattern| {
+            if (zpq.core.remote_url.isGsUrl(pattern))
+                printGsUnsupported(pattern)
+            else
+                diagnosticPrint("zpq query: no files matched: {s}\n", .{pattern});
+        } else diagnosticPrint("zpq query: no input files specified\n", .{}),
         error.InputOutputSame => diagnosticPrint("zpq query: input and output must be different files\n", .{}),
         error.OutputNotRegular => diagnosticPrint("zpq query: output must be a regular file\n", .{}),
         error.Unsigned64OutOfRange => diagnosticPrint(
@@ -880,8 +896,29 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         ),
         error.FooterSchemaChunkMismatch => diagnosticPrint("zpq query: footer schema chunk mismatch\n", .{}),
         error.CrossBucketNotSupported => diagnosticPrint("zpq query: cross-bucket queries are not supported\n", .{}),
-        error.BadInputUrl => diagnosticPrint("zpq query: invalid input S3 URL\n", .{}),
-        error.BadOutputUrl => diagnosticPrint("zpq query: invalid output S3 URL\n", .{}),
+        error.BadS3Url => if (cleanInput(diag)) |in| {
+            if (zpq.core.remote_url.isAzureUrl(in)) {
+                printAzureInvalidUrl(in);
+            } else if (zpq.core.remote_url.isGsUrl(in)) {
+                printGsUnsupported(in);
+            } else return false;
+        } else return false,
+        error.BadInputUrl => if (cleanInput(diag)) |in| {
+            if (zpq.core.remote_url.isAzureUrl(in))
+                printAzureInvalidUrl(in)
+            else if (zpq.core.remote_url.isGsUrl(in))
+                printGsUnsupported(in)
+            else
+                diagnosticPrint("zpq query: invalid input S3 URL\n", .{});
+        } else diagnosticPrint("zpq query: invalid input S3 URL\n", .{}),
+        error.BadOutputUrl => if (cleanInput(diag)) |in| {
+            if (zpq.core.remote_url.isAzureUrl(in))
+                printAzureInvalidUrl(in)
+            else if (zpq.core.remote_url.isGsUrl(in))
+                printGsUnsupported(in)
+            else
+                diagnosticPrint("zpq query: invalid output S3 URL\n", .{});
+        } else diagnosticPrint("zpq query: invalid output S3 URL\n", .{}),
         error.DamagedAzureSas => if (diag.input) |in| diagnosticPrint(
             "zpq query: damaged Azure SAS query on {s} (the signature looks incomplete or contains unencoded characters)\n",
             .{zpq.core.remote_url.stripQuery(in)},
@@ -923,10 +960,12 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
                 "use SUM(CAST(x AS DECIMAL(38,0))) for a wider result.\n",
             .{},
         ),
-        error.OpenFailed => if (diag.input) |in|
-            diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ zpq.core.remote_url.stripQuery(in), causeName(diag) })
-        else
-            diagnosticPrint("zpq query: failed to open input file\n", .{}),
+        error.OpenFailed => if (cleanInput(diag)) |in| {
+            if (zpq.core.remote_url.isGsUrl(in))
+                printGsUnsupported(in)
+            else
+                diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) });
+        } else diagnosticPrint("zpq query: failed to open input file\n", .{}),
         error.EmptyFile => if (diag.input) |in|
             diagnosticPrint("zpq query: input file {s} is empty\n", .{zpq.core.remote_url.stripQuery(in)})
         else
@@ -1143,6 +1182,208 @@ fn printDetail(diag: *const Diag) void {
         .csv => {},
         // `decodeError` prints it whole, for a decode error; any other error's message stands alone.
         .decode => {},
+    }
+}
+
+fn cleanInput(diag: *const Diag) ?[]const u8 {
+    const in = diag.input orelse return null;
+    return zpq.core.remote_url.stripQuery(in);
+}
+
+fn isAzureDiag(diag: *const Diag) bool {
+    if (diag.input) |in| if (zpq.core.remote_url.isAzureUrl(in)) return true;
+    return diag.detail == .s3_request and diag.detail.s3_request.provider == .azure;
+}
+
+fn printAzureInvalidUrl(in: []const u8) void {
+    diagnosticPrint(
+        "zpq query: invalid Azure URL '{s}';\n" ++
+            "  an Azure URL needs an account, a container, and a blob; set\n" ++
+            "  AZURE_STORAGE_ACCOUNT or write\n" ++
+            "  abfss://<container>@<account>.dfs.core.windows.net/<blob>\n",
+        .{zpq.core.remote_url.stripQuery(in)},
+    );
+}
+
+fn printAzureNoCredentials(diag: *const Diag) void {
+    if (cleanInput(diag)) |in| {
+        diagnosticPrint(
+            "zpq query: Azure credentials are missing for {s};\n" ++
+                "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
+                "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
+                "  AZURE_STORAGE_ANONYMOUS=1 for a public container)\n",
+            .{in},
+        );
+        return;
+    }
+    if (diag.detail == .s3_request) {
+        const f = diag.detail.s3_request;
+        if (f.bucket.len > 0) {
+            if (f.key.len > 0) {
+                diagnosticPrint(
+                    "zpq query: Azure credentials are missing for az://{s}/{s};\n" ++
+                        "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
+                        "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
+                        "  AZURE_STORAGE_ANONYMOUS=1 for a public container)\n",
+                    .{ f.bucket.get(), zpq.core.remote_url.stripQuery(f.key.get()) },
+                );
+            } else {
+                diagnosticPrint(
+                    "zpq query: Azure credentials are missing for az://{s};\n" ++
+                        "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
+                        "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
+                        "  AZURE_STORAGE_ANONYMOUS=1 for a public container)\n",
+                    .{f.bucket.get()},
+                );
+            }
+            return;
+        }
+    }
+    diagnosticPrint(
+        "zpq query: Azure credentials are missing;\n" ++
+            "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN, AZURE_STORAGE_ACCESS_TOKEN,\n" ++
+            "  or AZURE_STORAGE_CONNECTION_STRING (or pass a ?sas query on the URL, or set\n" ++
+            "  AZURE_STORAGE_ANONYMOUS=1 for a public container)\n",
+        .{},
+    );
+}
+
+fn printAzureDnsFailed(diag: *const Diag) void {
+    if (cleanInput(diag)) |in| {
+        diagnosticPrint(
+            "zpq query: could not resolve the Azure storage host for {s} (DnsFailed);\n" ++
+                "  check AZURE_STORAGE_ACCOUNT (or the account in the URL) and AZURE_STORAGE_ENDPOINT\n",
+            .{in},
+        );
+    } else {
+        diagnosticPrint(
+            "zpq query: could not resolve the Azure storage host (DnsFailed);\n" ++
+                "  check AZURE_STORAGE_ACCOUNT (or the account in the URL) and AZURE_STORAGE_ENDPOINT\n",
+            .{},
+        );
+    }
+}
+
+fn printGsUnsupported(in: []const u8) void {
+    diagnosticPrint(
+        "zpq query: gs:// URLs are not supported directly ({s}); read Google Cloud Storage\n" ++
+            "  through its S3-compatible endpoint using s3://<bucket>/<key> with\n" ++
+            "  S3_ENDPOINT_URL=https://storage.googleapis.com, S3_REGION=auto, and HMAC\n" ++
+            "  keys in S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY\n",
+        .{zpq.core.remote_url.stripQuery(in)},
+    );
+}
+
+test "frontend: Azure and gs:// first-impression error messages name what to set, keep typed URL, and strip SAS" {
+    const Capture = struct {
+        var bytes: [4096]u8 = undefined;
+        var len: usize = 0;
+        fn write(message: []const u8) void {
+            const n = @min(message.len, bytes.len - len);
+            @memcpy(bytes[len..][0..n], message[0..n]);
+            len += n;
+        }
+        fn run(err: anyerror, diag: *const Diag) []const u8 {
+            len = 0;
+            queryError(err, diag);
+            return bytes[0..len];
+        }
+    };
+    const saved = diagnostic_fn;
+    diagnostic_fn = Capture.write;
+    defer diagnostic_fn = saved;
+
+    const secret = "TOPSECRET_SAS_MARKER_999";
+
+    // 1. Missing Azure account (BadS3Url / BadOutputUrl) for az://, azure://, abfss://, and SAS-bearing URLs.
+    for ([_][]const u8{
+        "az://my-container/file.parquet",
+        "azure://my-container/file.parquet",
+        "abfs://my-container/file.parquet",
+        "abfss://my-container/file.parquet",
+    }) |url| {
+        var d: Diag = .{};
+        d.input = url;
+        const msg = Capture.run(error.BadS3Url, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "invalid Azure URL '") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, url) != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCOUNT") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "abfss://<container>@<account>.dfs.core.windows.net/<blob>") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "BadS3Url") == null);
+    }
+    {
+        var d: Diag = .{};
+        d.input = "az://my-container/file.parquet?sv=2022-11-02&sig=" ++ secret;
+        const msg = Capture.run(error.BadOutputUrl, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "invalid Azure URL 'az://my-container/file.parquet'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, secret) == null);
+    }
+
+    // 2. Missing Azure credentials (both plain and with a legacy .s3_request carrying .phase = .request).
+    {
+        var d: Diag = .{};
+        d.input = "abfss://c@acct.dfs.core.windows.net/file.parquet";
+        d.detail = .{ .s3_request = .{
+            .op = .HeadObject,
+            .phase = .request,
+            .provider = .azure,
+            .bucket = .of("c"),
+            .key = .of("file.parquet"),
+            .err = error.NoCredentials,
+        } };
+        const msg = Capture.run(error.NoCredentials, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "Azure credentials are missing for abfss://c@acct.dfs.core.windows.net/file.parquet;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_KEY") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_SAS_TOKEN") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCESS_TOKEN") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_CONNECTION_STRING") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ANONYMOUS=1") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "failed after the request was sent") == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "az://c/file.parquet") == null);
+    }
+    {
+        var d: Diag = .{};
+        d.input = "https://acct.blob.core.windows.net/c/file.parquet?sv=2022-11-02&sig=" ++ secret;
+        const msg = Capture.run(error.NoCredentials, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "Azure credentials are missing for https://acct.blob.core.windows.net/c/file.parquet;") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, secret) == null);
+    }
+
+    // 3. Azure DnsFailed: keeps typed URL, explains what to check, strips SAS.
+    {
+        var d: Diag = .{};
+        d.input = "az://my-container/file.parquet";
+        d.detail = .{ .s3_request = .{
+            .op = .HeadObject,
+            .phase = .connect,
+            .provider = .azure,
+            .bucket = .of("my-container"),
+            .key = .of("file.parquet"),
+            .err = error.DnsFailed,
+        } };
+        const msg = Capture.run(error.DnsFailed, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "could not resolve the Azure storage host for az://my-container/file.parquet (DnsFailed)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ACCOUNT") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "AZURE_STORAGE_ENDPOINT") != null);
+    }
+    {
+        var d: Diag = .{};
+        d.input = "abfss://c@nonexistent.dfs.core.windows.net/file.parquet?sv=2022-11-02&sig=" ++ secret;
+        const msg = Capture.run(error.DnsFailed, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "abfss://c@nonexistent.dfs.core.windows.net/file.parquet") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, secret) == null);
+    }
+
+    // 4. gs:// URLs: explains S3-compatible endpoint on OpenFailed, FileNotFound, NoFiles, and BadOutputUrl.
+    for ([_]anyerror{ error.OpenFailed, error.FileNotFound, error.NoFiles, error.BadOutputUrl }) |err| {
+        var d: Diag = .{};
+        d.input = "gs://my-bucket/file.parquet";
+        d.cause = error.FileNotFound;
+        const msg = Capture.run(err, &d);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "gs:// URLs are not supported directly (gs://my-bucket/file.parquet)") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "S3_ENDPOINT_URL=https://storage.googleapis.com") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "S3_REGION=auto") != null);
+        try std.testing.expect(std.mem.indexOf(u8, msg, "S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY") != null);
     }
 }
 

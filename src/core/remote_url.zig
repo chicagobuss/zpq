@@ -14,6 +14,11 @@ pub fn isS3Url(path: []const u8) bool {
     return std.mem.startsWith(u8, path, "s3://");
 }
 
+/// Whether `path` uses the `gs://` scheme (Google Cloud Storage).
+pub fn isGsUrl(path: []const u8) bool {
+    return std.mem.startsWith(u8, path, "gs://");
+}
+
 /// Whether `path` addresses Azure Blob Storage:
 ///   - `az://<container>/<blob>`
 ///   - `az://<container>@<account>.blob.core.<suffix>/<blob>`

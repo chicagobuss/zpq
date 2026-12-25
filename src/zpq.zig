@@ -1,8 +1,8 @@
 //! zpq — pure sans-IO core surface.
 //!
-//! Anything I/O-related lives behind the io.* namespace and must satisfy
-//! io.strategy.assertIsIOStrategy. Anything in core.* is pure logic and
-//! must remain free of allocations beyond what callers pass in.
+//! Anything I/O-related lives behind the io.* namespace.
+//! Anything in core.* is pure logic and must remain free
+//! of allocations beyond what callers pass in.
 
 pub const fanout = @import("fanout.zig");
 /// Version and revision. Another program may mean something else by the same query.
@@ -38,7 +38,6 @@ pub const core = struct {
         pub const selection = @import("core/filter/selection.zig");
         pub const eval = @import("core/filter/eval.zig");
         pub const in_set = @import("core/filter/in_set.zig");
-        pub const partition = @import("core/filter/partition.zig");
     };
     pub const expr = struct {
         pub const syntax = @import("core/expr/syntax.zig");
@@ -46,7 +45,6 @@ pub const core = struct {
         pub const ast = @import("core/expr/ast.zig");
         pub const program = @import("core/expr/program.zig");
         pub const program_check = @import("core/expr/program_check.zig");
-        pub const vec = @import("core/expr/vec.zig");
         pub const parser = @import("core/expr/parser.zig");
         pub const eval = @import("core/expr/eval.zig");
         pub const agg = @import("core/expr/agg.zig");
@@ -145,7 +143,6 @@ pub const cpu_level = @import("cpu_level.zig");
 pub const test_skip = @import("test_skip.zig");
 
 pub const io = struct {
-    pub const strategy = @import("io/strategy.zig");
     pub const loop = @import("io/loop.zig");
     pub const tls = @import("io/tls.zig");
     pub const sigv4 = @import("io/sigv4.zig");

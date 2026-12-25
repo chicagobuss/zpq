@@ -27,7 +27,6 @@ test {
     _ = @import("owner_records.zig");
     _ = @import("owner_fold.zig");
     _ = @import("owner_packed.zig");
-    _ = @import("owner_pairs.zig");
     _ = @import("owner_sink.zig");
     _ = @import("owner_result.zig");
     _ = @import("owner_cost.zig");

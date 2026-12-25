@@ -55,7 +55,6 @@ const filter_parser = zpq.core.filter.parser;
 const filter_prune = zpq.core.filter.prune;
 const filter_selection = zpq.core.filter.selection;
 const filter_eval = zpq.core.filter.eval;
-const partition = zpq.core.filter.partition;
 const schema_tree = zpq.core.parquet.schema_tree;
 
 pub const std_options: std.Options = .{ .logFn = zpq.core.remote_url.logFn, .signal_stack_size = zpq.core.spawn.signal_stack_size };

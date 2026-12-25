@@ -16,7 +16,6 @@ const now = @import("../clock.zig").monoNs;
 pub const Lane = @import("owner_lanes.zig").Lane;
 pub const PackedLayout = @import("owner_lanes.zig").Layout;
 pub const Packed = @import("owner_packed.zig").Owner;
-pub const Pairs = @import("owner_pairs.zig").Owner;
 pub const SelectedOwner = @import("owner_sink.zig").Packed;
 
 const none = std.math.maxInt(u32);

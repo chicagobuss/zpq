@@ -833,12 +833,24 @@ fn bindDecNeg(comptime T: type) fn (Operand) ?BindResult(void) {
     }.f;
 }
 
-fn decNegKernel(comptime T: type) fn (void, T) T {
-    return struct {
-        fn f(_: void, x: T) T {
-            return -x;
+/// A file can hold any bits, whatever its type says, and the smallest number of a lane has no negative. Only that one is
+/// refused. To refuse all numbers with more digits than the type has made `sum(-x)` 4 to 8 % slower.
+fn DecNeg(comptime T: type) type {
+    return RarelyRefused(T, void, struct {
+        inline fn of(_: void, x: T) Checked(T) {
+            const y = 0 -% x;
+            return .{ .val = y, .refused = x & y };
         }
-    }.f;
+    }.of, error.DecimalOverflow);
+}
+
+fn DecAbs(comptime T: type) type {
+    return RarelyRefused(T, void, struct {
+        inline fn of(_: void, x: T) Checked(T) {
+            const size = if (x < 0) 0 -% x else x;
+            return .{ .val = size, .refused = size };
+        }
+    }.of, error.DecimalOverflow);
 }
 
 const DoubleNegFamily = struct {
@@ -882,8 +894,11 @@ const DecNegFamily = struct {
     pub fn bind(comptime _: OpId, comptime T: type, comptime _: type) fn (Operand) ?BindResult(void) {
         return bindDecNeg(T);
     }
-    pub fn kernel(comptime _: OpId, comptime T: type, comptime _: type) fn (void, T) T {
-        return decNegKernel(T);
+    pub fn kernel(comptime _: OpId, comptime T: type, comptime _: type) fn (void, T) anyerror!T {
+        return DecNeg(T).kernel;
+    }
+    pub fn vec(comptime _: OpId, comptime T: type, comptime _: type) type {
+        return DecNeg(T);
     }
 };
 
@@ -1418,6 +1433,8 @@ fn decMod(comptime L: type, comptime R: type, comptime Out: type) fn (DecAddCtx,
             const rb = std.math.mul(i128, @as(i128, b), ctx.r_factor) catch return error.DecimalOverflow;
             if (@abs(rb) >= ctx.r_bound) return error.DecimalOverflow;
             if (rb == 0) return error.DivisionByZero;
+            // The smallest number divided by -1 has no quotient, but it has a remainder.
+            if (rb == -1) return 0;
             const rem = @rem(la, rb);
             return @intCast(rem);
         }
@@ -1566,14 +1583,6 @@ fn bindAbsDec(comptime T: type) fn (Operand) ?BindResult(void) {
     }.f;
 }
 
-fn absDecKernel(comptime T: type) fn (void, T) T {
-    return struct {
-        fn f(_: void, x: T) T {
-            return @intCast(@abs(x));
-        }
-    }.f;
-}
-
 const DecRoundCtx = struct {
     scale: u8,
     out_precision: u8,
@@ -1628,7 +1637,9 @@ fn floorDecKernel(comptime T: type) fn (DecRoundCtx, T) anyerror!T {
 fn ceilDecKernel(comptime T: type) fn (DecRoundCtx, T) anyerror!T {
     return struct {
         fn f(ctx: DecRoundCtx, x: T) anyerror!T {
-            const r = -@divFloor(-@as(i128, x), ast.pow10(ctx.scale));
+            const by = ast.pow10(ctx.scale);
+            const whole = @divTrunc(@as(i128, x), by);
+            const r = whole + @intFromBool(whole * by < x);
             if (@abs(r) >= @as(u128, @intCast(ast.pow10(ctx.out_precision)))) return error.DecimalOverflow;
             return @intCast(r);
         }
@@ -2817,7 +2828,7 @@ pub const rules = blk: {
         family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ f64, f64 }}, DoubleNegFamily, .{ .vector = vec_width }),
         family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i64, i64 }}, IntNegFamily, .{ .vector = vec_width }),
         family(&.{.{ .unary = .neg }}, &[_]Sig1{.{ i128, i128 }}, WideNegFamily, .{ .scalar_only = .wide_128 }),
-        family(&.{.{ .unary = .neg }}, &[_]Sig1{ .{ i64, i64 }, .{ i128, i128 } }, DecNegFamily, .{ .scalar_only = .wide_128 }),
+        family(&.{.{ .unary = .neg }}, &[_]Sig1{ .{ i64, i64 }, .{ i128, i128 } }, DecNegFamily, .{ .vector = vec_width }),
 
         // Binary integer (`.int, .int -> .int`): checked SIMD for `+ -`, explicit `.scalar_only` for `* // %`
         family(&.{ .{ .bin = .add }, .{ .bin = .sub } }, &[_]Sig2{.{ i64, i64, i64 }}, IntFamily, .{ .vector = vec_width }),
@@ -2845,8 +2856,8 @@ pub const rules = blk: {
             rule(.int, .{ .func = .abs }, bindAbsInt, absIntKernel, .{ .scalar_only = .division }, null),
             rule(.wide, .{ .func = .abs }, bindAbsWide, absWideKernel, .{ .scalar_only = .wide_128 }, null),
             rule(.double, .{ .func = .abs }, bindAbsFloat, absFloatKernel, .{ .scalar_only = .division }, null),
-            rule(.decimal, .{ .func = .abs }, bindAbsDec(i64), absDecKernel(i64), .{ .scalar_only = .wide_128 }, null),
-            rule(.decimal, .{ .func = .abs }, bindAbsDec(i128), absDecKernel(i128), .{ .scalar_only = .wide_128 }, null),
+            rule(.decimal, .{ .func = .abs }, bindAbsDec(i64), DecAbs(i64).kernel, .{ .vector = vec_width }, DecAbs(i64)),
+            rule(.decimal, .{ .func = .abs }, bindAbsDec(i128), DecAbs(i128).kernel, .{ .vector = vec_width }, DecAbs(i128)),
 
             rule(.double, .{ .func = .floor }, bindFloorCeilFloat, floorFloatKernel, .{ .scalar_only = .division }, null),
             rule(.double, .{ .func = .floor }, bindFloorCeilInt(i64), floorCeilIntKernel(i64), .{ .scalar_only = .division }, null),

@@ -410,6 +410,101 @@ test "spine types: wide DECIMAL(38,0) 192-bit SUM recovery, overflow, narrow DEC
     );
 }
 
+test "spine types: a DECIMAL that a file holds but its type doesn't allow is refused or answered, never wrapped" {
+    const t = std.testing;
+    const encoder = @import("../core/writer/encoder.zig");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const n38: *const [38]u8 = &@splat('9');
+    const n32 = n38[0..32];
+    const z38: *const [38]u8 = &@splat('0');
+    const z32 = z38[0..32];
+    // Row by row: usual, the largest and the smallest that the type allows, the first beyond each, the lane's smallest.
+    // The writer refuses a wide one that its type doesn't allow. So those are handed over as 16 bytes, without bounds.
+    const File = struct {
+        const nines = @as(i64, @intCast(dec_sum.pow10(18))) - 1;
+        const nines_wide = dec_sum.pow10(38) - 1;
+        const narrow = [_]i64{ -125, nines, -nines, nines + 1, -nines - 1, std.math.minInt(i64) };
+        const wide = [_]i128{ -125, nines_wide, -nines_wide, nines_wide + 1, -nines_wide - 1, std.math.minInt(i128) };
+
+        fn decimalOf(name: []const u8, precision: i32, scale: i32) schema.SchemaElement {
+            return .{ .type = if (precision > 18) .FIXED_LEN_BYTE_ARRAY else .INT64, .type_length = if (precision > 18) 16 else null, .repetition_type = .REQUIRED, .name = name, .num_children = null, .converted_type = .DECIMAL, .logical_type = .{ .DECIMAL = .{ .scale = scale, .precision = precision } }, .scale = scale, .precision = precision, .field_id = null };
+        }
+
+        const elems = [_]schema.SchemaElement{
+            .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 5, .scale = null, .precision = null, .field_id = null },
+            .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            decimalOf("d18", 18, 2),
+            decimalOf("d38", 38, 0),
+            decimalOf("d38s6", 38, 6),
+            decimalOf("less_one", 38, 0),
+        };
+
+        fn chunk(aa: std.mem.Allocator, _: usize, n: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+            const path = try aa.dupe([]const u8, &.{elem.name});
+            const ints = try aa.alloc(i64, n);
+            const bytes = try aa.alloc([]const u8, n);
+            for (ints, bytes, 0..) |*int, *one, i| {
+                int.* = if (ci == 0) @intCast(i % few) else narrow[i % few];
+                const big = std.mem.nativeToBig(i128, if (ci == 4) -1 else wide[i % few]);
+                one.* = try aa.dupe(u8, std.mem.asBytes(&big));
+            }
+            var made = if (ci < 2)
+                try encoder.encodeColumn(aa, .{ .values = .{ .i64 = .{ .values = ints } }, .schema_elem = elem, .path_in_schema = path, .dictionary_bloom = false })
+            else
+                try encoder.encodeColumn(aa, .{ .values = .{ .string = .{ .values = bytes } }, .schema_elem = elem, .path_in_schema = path, .dictionary_bloom = false });
+            made.meta.statistics = null;
+            return made;
+        }
+
+        const few = narrow.len;
+    };
+    const few = File.few;
+    // In many rows that repeat a column can have a dictionary.
+    for ([_][]const u8{ "few.parquet", "many.parquet" }, [_]usize{ few, 700 * few }) |name, n| {
+        try writeCustomParquet(a, tmp.dir, name, &File.elems, 1, n, File.chunk);
+        const path = try tmp.dir.realPathFileAlloc(futex_io, name, a);
+
+        const refused = error.DecimalOverflow;
+        const Want = anyerror![]const u8;
+        for ([_]struct { []const u8, [few]Want }{
+            .{ "-d18", .{ "1.25", "-9999999999999999.99", "9999999999999999.99", "-10000000000000000.00", "10000000000000000.00", refused } },
+            .{ "-d38", .{ "125", "-" ++ n38, n38, "-1" ++ z38, "1" ++ z38, refused } },
+            .{ "abs(d18)", .{ "1.25", "9999999999999999.99", "9999999999999999.99", "10000000000000000.00", "10000000000000000.00", refused } },
+            .{ "abs(d38)", .{ "125", n38, n38, "1" ++ z38, "1" ++ z38, refused } },
+            .{ "ceil(d18)", .{ "-1", "10000000000000000", "-9999999999999999", "10000000000000000", "-10000000000000000", "-92233720368547758" } },
+            .{ "ceil(d38s6)", .{ "0", "1" ++ z32, "-" ++ n32, "1" ++ z32, "-1" ++ z32, "-170141183460469231731687303715884" } },
+            .{ "ceil(d38)", .{ "-125", n38, "-" ++ n38, refused, refused, refused } },
+            .{ "d38 % less_one", .{ "0", "0", "0", "0", "0", "0" } },
+            // What stays in a lane beneath a NULL isn't a value.
+            .{ "-nullif(d18, d18)", @splat("null") },
+            .{ "abs(nullif(d38, d38))", @splat("null") },
+        }) |case| {
+            const what, const wants = case;
+            for (wants, 0..) |want, id| {
+                errdefer std.debug.print("{s} of row {d} in {s}\n", .{ what, id, name });
+                const sql = try std.fmt.allocPrint(a, "SELECT DISTINCT {s} AS x FROM '{s}' WHERE id = {d}", .{ what, path, id });
+                const text = want catch |err| {
+                    try t.expectError(err, runJsonl(a, sql, 1));
+                    continue;
+                };
+                try t.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"x\":{s}}}\n", .{text}), try runJsonl(a, sql, 1));
+            }
+        }
+
+        // Rows that nobody asks for aren't in the way.
+        for ([_][]const u8{ "-d18", "abs(d18)", "-d38", "abs(d38)" }) |what| {
+            const sql = try std.fmt.allocPrint(a, "SELECT max(CASE WHEN id = 0 THEN {s} END) AS x FROM '{s}'", .{ what, path });
+            const want = if (std.mem.endsWith(u8, std.mem.trimEnd(u8, what, ")"), "d18")) "{\"x\":1.25}\n" else "{\"x\":125}\n";
+            try t.expectEqualStrings(want, try runJsonl(a, sql, 1));
+        }
+    }
+}
+
 test "spine types: wide BIGINT sum answers in JSONL and refuses AggIntTooWide in Parquet" {
     const t = std.testing;
     const a = t.allocator;

@@ -68,11 +68,9 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
             options.get("zpq.lib"),
             options.get("zpq.context.max_memory")
         );
-        String taskMaxMem = options.getOrDefault("zpq.task.max_memory", "1GB");
-        boolean cache = Boolean.parseBoolean(options.getOrDefault("zpq.cache", "true"));
 
         if (hasPushedAggregation) {
-            String req = buildStructuredAggRequest(taskMaxMem, cache, zpqGroupBy, zpqAggregate);
+            String req = buildStructuredAggRequest(zpqGroupBy, zpqAggregate);
             String resp = nativeCtx.runJson(req);
             List<InternalRow> rows = ZpqJson.parseAggregateRows(resp, readSchema, numGroups, numAggs);
             this.rowIterator = rows.iterator();
@@ -80,7 +78,7 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
         }
 
         if (readSchema.isEmpty()) {
-            String req = buildStructuredAggRequest(taskMaxMem, cache, null, "count(*) AS _a0");
+            String req = buildStructuredAggRequest(null, "count(*) AS _a0");
             String resp = nativeCtx.runJson(req);
             Map<String, Object> env = ZpqJson.parseObject(resp);
             if (env.containsKey("error")) {
@@ -97,18 +95,27 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
 
         String rowMode = options.getOrDefault("rowMode", "ndjson");
         if ("parquet".equalsIgnoreCase(rowMode)) {
-            List<InternalRow> rows = runParquetOutputUrlScan(nativeCtx, taskMaxMem, cache);
+            List<InternalRow> rows = runParquetOutputUrlScan(nativeCtx);
             this.rowIterator = rows.iterator();
             return;
         }
 
-        String req = buildSqlScanRequest(taskMaxMem, cache);
+        String req = buildSqlScanRequest();
         String resp = nativeCtx.runJson(req);
         List<InternalRow> rows = ZpqJson.parseSqlNdjsonRows(resp, readSchema);
         this.rowIterator = rows.iterator();
     }
 
-    private String buildStructuredAggRequest(String taskMaxMem, boolean cache, String groupBy, String aggregate) {
+    /** What every request to libzpq takes from the options of {@code spark.read}. */
+    static void appendTaskOptions(Map<String, String> options, int parallelism, StringBuilder sb) {
+        sb.append(",\"parallelism\":").append(Math.max(1, parallelism));
+        sb.append(",\"max_memory\":");
+        ZpqJson.appendQuoted(options.getOrDefault("zpq.task.max_memory", "1GB"), sb);
+        sb.append(",\"cache\":").append(Boolean.parseBoolean(options.getOrDefault("zpq.cache", "true")));
+        sb.append(",\"scan_all\":").append(Boolean.parseBoolean(options.getOrDefault("zpq.scan_all", "false")));
+    }
+
+    private String buildStructuredAggRequest(String groupBy, String aggregate) {
         StringBuilder sb = new StringBuilder(256);
         sb.append("{\"inputs\":[");
         ZpqJson.appendQuoted(part.filePath(), sb);
@@ -116,10 +123,7 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
         if (part.startRg() >= 0 && part.endRg() >= 0) {
             sb.append(",\"row_groups\":[[").append(part.startRg()).append(",").append(part.endRg()).append("]]");
         }
-        sb.append(",\"parallelism\":").append(Math.max(1, part.parallelism()));
-        sb.append(",\"max_memory\":");
-        ZpqJson.appendQuoted(taskMaxMem, sb);
-        sb.append(",\"cache\":").append(cache ? "true" : "false");
+        appendTaskOptions(options, part.parallelism(), sb);
         if (zpqFilter != null && !zpqFilter.isEmpty()) {
             sb.append(",\"filter\":");
             ZpqJson.appendQuoted(zpqFilter, sb);
@@ -136,16 +140,13 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
         return sb.toString();
     }
 
-    private String buildSqlScanRequest(String taskMaxMem, boolean cache) {
+    private String buildSqlScanRequest() {
         String sql = rowScanSql(part.filePath(), zpqFilter);
 
         StringBuilder req = new StringBuilder(sql.length() + 128);
         req.append("{\"sql\":");
         ZpqJson.appendQuoted(sql, req);
-        req.append(",\"parallelism\":").append(Math.max(1, part.parallelism()));
-        req.append(",\"max_memory\":");
-        ZpqJson.appendQuoted(taskMaxMem, req);
-        req.append(",\"cache\":").append(cache ? "true" : "false");
+        appendTaskOptions(options, part.parallelism(), req);
         req.append("}");
         return req.toString();
     }
@@ -169,7 +170,7 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
         return delimiter + text.replace(delimiter, delimiter + delimiter) + delimiter;
     }
 
-    private List<InternalRow> runParquetOutputUrlScan(ZpqNative nativeCtx, String taskMaxMem, boolean cache) {
+    private List<InternalRow> runParquetOutputUrlScan(ZpqNative nativeCtx) {
         String tmpDir = System.getProperty("java.io.tmpdir");
         Path tmpFile = Path.of(tmpDir, "zpq-split-" + UUID.randomUUID() + ".parquet");
         try {
@@ -195,10 +196,7 @@ public final class ZpqPartitionReader implements PartitionReader<InternalRow> {
             ZpqJson.appendQuoted(tmpFile.toAbsolutePath().toString(), sb);
             sb.append(",\"output_codec\":\"uncompressed\"");
             sb.append(",\"fsync\":false");
-            sb.append(",\"parallelism\":").append(Math.max(1, part.parallelism()));
-            sb.append(",\"max_memory\":");
-            ZpqJson.appendQuoted(taskMaxMem, sb);
-            sb.append(",\"cache\":").append(cache ? "true" : "false");
+            appendTaskOptions(options, part.parallelism(), sb);
             sb.append("}");
 
             String resp = nativeCtx.runJson(sb.toString());

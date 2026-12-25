@@ -10,6 +10,7 @@ A `libzpq`-backed Apache Spark DataSource V2 (`org.apache.spark.sql.connector.ca
 - **`ZpqNative` (One `zpq_ctx` per executor JVM)**
   - Lazily opens a process-wide `zpq_ctx` singleton via `zpq_open` using `java.lang.foreign.Linker.nativeLinker()` and registers a JVM shutdown hook that performs the two-phase `zpq_shutdown` + `zpq_close` sequence once in-flight calls drain.
   - Because `libzpq` reserves the full context memory ceiling when a request omits `"max_memory"`, each Spark task passes `"max_memory": "1GB"` (configurable via `.option("zpq.task.max_memory", ...)`) against a `"16GB"` context ceiling (`.option("zpq.context.max_memory", ...)`), allowing all 16 `local[16]` Spark tasks to execute concurrently on one shared `zpq_ctx`.
+  - `.option("zpq.scan_all", true)` ignores the files' statistics, Bloom filters and dictionaries and tests every row, like `zpq query --scan-all`. Use it for files whose statistics you don't trust. It is off by default.
 - **`ZpqScanBuilder` & `ZpqFilterTranslator` (Pushdown)**
   - `SupportsPushDownRequiredColumns`: prunes unreferenced columns before building the `libzpq` request.
   - `SupportsPushDownFilters`: translates Spark `Filter` trees (`EqualTo`, `EqualNullSafe`, `<`, `<=`, `>`, `>=`, `In`, `IsNull`, `IsNotNull`, `StringStartsWith`, `StringEndsWith`, `StringContains`, `And`, `Or`, `Not`) into `libzpq` filter syntax.
@@ -72,7 +73,8 @@ The script also generates a small Parquet fixture with PyArrow and runs 12 quoti
 Parquet staging and Arrow readers. They cover embedded quotes, backslashes, semicolons, spaces and Unicode in
 column names and paths, reordered projections, pushed/residual filters, nulls and empty results. Set
 `ZPQ_SPARK_PYTHON` to a Python interpreter with PyArrow installed. The two NDJSON SQL requests quote identifiers
-and path literals separately before JSON encoding; zpq treats backslashes as literal bytes.
+and path literals separately before JSON encoding; zpq treats backslashes as literal bytes. The last six checks read a
+file whose statistics are false, with and without `zpq.scan_all`.
 
 ## Benchmark Suite
 

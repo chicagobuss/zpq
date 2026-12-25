@@ -98,6 +98,7 @@ passed those checks. A worker can send up to 6 MiB including the JSON envelope. 
 up to four reply bodies at a time. Decoding, the merged groups and the rest of the query share
 three quarters of the Lambda function's memory, or 384 MiB for a 512 MiB function. The CLI uses
 384 MiB by default. Set `zpq fanout --max-memory SIZE` to change the CLI coordinator's allowance.
+`--scan-all` tells the workers to ignore the files' statistics and test every row, as it does for `zpq query`.
 The `max_memory` inside `request` applies to each worker. The original coordinator used for
 JSON joins keeps its fixed 512 MiB limit.
 

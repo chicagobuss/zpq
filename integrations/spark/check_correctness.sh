@@ -33,4 +33,5 @@ QUOTING_PATH="$("${ZPQ_SPARK_PYTHON:-python3}" "$SCRIPT_DIR/src/test/prepare_quo
   "$JAR_PATH" \
   "$CLICKBENCH_DIR" \
   "$DECDATE_DIR" \
-  "$QUOTING_PATH"
+  "$QUOTING_PATH" \
+  "$REPO_ROOT/ci/fixtures/parquet/false_bounds.parquet"

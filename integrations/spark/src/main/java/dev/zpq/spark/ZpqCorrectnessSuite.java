@@ -188,6 +188,7 @@ public final class ZpqCorrectnessSuite {
             System.out.println("================================================================================");
 
             if (args.length > 2) runQuotingRegressions(spark, args[2]);
+            if (args.length > 3) runScanAll(spark, args[3]);
 
             if (failed > 0) {
                 System.exit(1);
@@ -229,6 +230,23 @@ public final class ZpqCorrectnessSuite {
         try (var files = Files.list(staging)) {
             if (files.findAny().isPresent()) throw new AssertionError("staged Parquet files were not removed");
         }
+    }
+
+    /** The file's statistics say that no row group holds x = 100001; one row does, with v = 20. */
+    private static void runScanAll(SparkSession spark, String path) {
+        for (String mode : List.of("ndjson", "parquet", "arrow")) {
+            for (boolean scanAll : new boolean[] {false, true}) {
+                Dataset<Row> found = spark.read().format("zpq").option("rowMode", mode).option("zpq.scan_all", scanAll).load(path)
+                    .filter(col("x").equalTo(100001));
+                long want = scanAll ? 1 : 0;
+                long rows = found.select("v").collectAsList().size();
+                long counted = found.count();
+                if (rows != want || counted != want) {
+                    throw new AssertionError(mode + ", zpq.scan_all=" + scanAll + ": " + rows + " rows and a count of " + counted + ", not " + want);
+                }
+            }
+        }
+        System.out.println("Scan-all: 6/6 passed, 0 failed");
     }
 
     private static void assertQuotingRows(String id, Dataset<Row> expected, Dataset<Row> actual, int rowCount) {

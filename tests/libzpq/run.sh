@@ -43,6 +43,13 @@ ${CC:-gcc} -O1 -g -fsanitize=address -fno-omit-frame-pointer -o "$out/test_abi_a
   -Izig-out/include -L"$lib" -lzpq -lpthread -Wl,-rpath,"$lib"
 ASAN_OPTIONS=detect_leaks=$leaks:abort_on_error=1:use_sigaltstack=0 "$out/test_abi_asan" $((LOOP / 10)) "$CYCLES"
 ZPQ_LIB="$so" "$PY" tests/libzpq/test_python.py
+# Arrow batches in Python, then who frees what in C, over the file that the Python check wrote.
+ZPQ_LIB="$so" PYTHONPATH=python "$PY" python/check_arrow.py --out "$out/arrow"
+$ZIG cc -O1 -g -o "$out/test_arrow" src/libzpq/test_arrow.c -Izig-out/include -L"$lib" -lzpq -Wl,-rpath,"$lib"
+"$out/test_arrow" "$out/arrow/all_types.parquet"
+${CC:-gcc} -O1 -g -fsanitize=address -fno-omit-frame-pointer -o "$out/test_arrow_asan" src/libzpq/test_arrow.c \
+  -Izig-out/include -L"$lib" -lzpq -Wl,-rpath,"$lib"
+ASAN_OPTIONS=detect_leaks=$leaks:abort_on_error=1:use_sigaltstack=0 "$out/test_arrow_asan" "$out/arrow/all_types.parquet"
 ZPQ_LIB="$so" "$PY" tests/libzpq/write_publication.py
 ZPQ_LIB="$so" "$PY" tests/libzpq/finalize_failure.py
 # Opening and closing libzpq leaves a host's SIGPIPE disposition as it was, and a closed peer kills nothing.

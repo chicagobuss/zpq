@@ -1467,7 +1467,9 @@ const Group = struct {
                     w.stage = .number;
                 },
                 .number => {
-                    while (s.next(.number, s.parts.pieces)) |n| try s.parts.number(a, n);
+                    var sorting: groups_of.Parts.Sorting = .empty;
+                    defer sorting.deinit(a);
+                    while (s.next(.number, s.parts.pieces)) |n| try s.parts.number(a, &sorting, n);
                     return .done;
                 },
             }

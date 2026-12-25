@@ -145,16 +145,23 @@ pub const Parts = struct {
         }
     }
 
+    /// Where one worker sorts. Pieces are about as long as each other, so the next one mostly fits where the last one
+    /// was. Taken anew for each, every page of it would be a fault again.
+    pub const Sorting = std.ArrayList(Beginning);
+
     /// Number the groups that begin in one piece of the input. All pieces can be done side by side.
-    pub fn number(parts: *Parts, a: Allocator, piece: usize) !void {
+    pub fn number(parts: *Parts, a: Allocator, sorting: *Sorting, piece: usize) !void {
         var from: usize = 0;
         var len: usize = 0;
         for (parts.list) |*part| {
             from += part.first[piece];
             len += part.first[piece + 1] - part.first[piece];
         }
-        const room = try a.alloc(Beginning, 2 * len);
-        defer a.free(room);
+        if (sorting.capacity < 2 * len) {
+            sorting.clearAndFree(a);
+            try sorting.ensureTotalCapacityPrecise(a, 2 * len);
+        }
+        const room = sorting.allocatedSlice();
         var n: usize = 0;
         for (parts.list, 0..) |*part, i| {
             const own = part.sorted[part.first[piece]..part.first[piece + 1]];
@@ -164,7 +171,7 @@ pub const Parts = struct {
                 n += 1;
             }
         }
-        const sorted = Beginning.sort(room[0..len], room[len..]);
+        const sorted = Beginning.sort(room[0..len], room[len..][0..len]);
         for (parts.order[from..][0..len], sorted) |*place, own| place.* = own.place;
     }
 
@@ -172,7 +179,9 @@ pub const Parts = struct {
     pub fn numberAll(parts: *Parts, a: Allocator) !void {
         try parts.cut(a);
         for (0..parts.list.len) |n| try parts.deal(a, n);
-        for (0..parts.pieces) |piece| try parts.number(a, piece);
+        var sorting: Sorting = .empty;
+        defer sorting.deinit(a);
+        for (0..parts.pieces) |piece| try parts.number(a, &sorting, piece);
     }
 
     /// Lend the numbered groups. The parts must stay where they are.

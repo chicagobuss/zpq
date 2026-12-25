@@ -18,7 +18,8 @@ const passing = "spine/passing.zig";
 const per_entry = "spine/per_entry.zig";
 const rules = [_]Rule{
     .{ &.{contract}, &.{"core/types.zig"} },
-    .{ &.{ "spine/stage.zig", "spine/stored.zig", passing, per_entry }, &.{contract} },
+    .{ &.{ "spine/stage.zig", passing, per_entry }, &.{contract} },
+    .{ &.{"spine/stored.zig"}, &.{ contract, "core/scratch.zig" } },
     .{ &.{shapes}, &.{ contract, "spine/work/rows.zig" } },
     // CLI flag fragment parsing still uses `core/expr/parser.zig` prefix parsers directly.
     .{

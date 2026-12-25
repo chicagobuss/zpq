@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const c = @import("contract.zig");
+const Scratch = @import("../core/scratch.zig").Scratch;
 
 /// Groups are gathered this many at a time, whatever the lease says. Each gathering is a segment, so workers can share
 /// them.
@@ -94,7 +95,7 @@ pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
     const s = try lease.allocator.create(Stored);
     errdefer lease.allocator.destroy(s);
     s.* = .{ .product = product, .lease = lease, .at = try lease.allocator.alloc(Place, workers) };
-    @memset(s.at, .{ .scratch = .init(lease.allocator) });
+    @memset(s.at, .{ .scratch = .of(lease.allocator, lease.bytes, workers) });
     return .{ .ctx = s, .vtable = &.{
         .segment = segment,
         .nextTile = nextTile,
@@ -103,7 +104,7 @@ pub fn open(product: c.Product, lease: c.Lease, workers: usize) !c.Reader {
     } };
 }
 
-const Place = struct { segment: ?usize = null, scratch: std.heap.ArenaAllocator };
+const Place = struct { segment: ?usize = null, scratch: Scratch };
 
 const Stored = struct {
     product: c.Product,
@@ -140,9 +141,7 @@ fn nextTile(ctx: *anyopaque, worker: usize, feedback: c.Feedback) !?c.Next {
 }
 
 fn gatherSegment(groups: c.GroupTable, n: usize, at: *Place, lease: c.Lease) !c.Tile {
-    // Nothing is kept from one tile to the next: whether there is memory to keep depends on the limit, and what the last
-    // attempts need must not.
-    _ = at.scratch.reset(.free_all);
+    at.scratch.clear();
     const from = n * groups_per_segment;
     const len = @min(groups_per_segment, groups.len - from);
     return gather(groups, from, len, .{ .allocator = at.scratch.allocator(), .bytes = lease.bytes });

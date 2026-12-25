@@ -298,7 +298,9 @@ cut from the work list alone (`plan.blockCount`, `plan.blockStart`).
 printed and typed answers (floating-point raw bits and validity, read back by PyArrow and DuckDB) equal across worker
 counts, encodings and disabled families; the routes the summary reports; competing faults across files, row groups,
 calls and subtrees; and budgets and the terminal refusal. Each comparator has a self-test that it rejects a missing
-route, a one-bit change, and a later error. The stage owns `wide-*` and `fault-*` in its workdir and deletes earlier
+route, a one-bit change, and a later error. It asks the new engine first (`--engine spine`: no routes to compare or
+disable, the rest alike), then the earlier one, which still groups for the original worker protocol and for row-group
+ranges. The stage owns `wide-*` and `fault-*` in its workdir and deletes earlier
 copies before generating.
 
 ## Author test loop
@@ -336,7 +338,7 @@ The gates are build.zig steps; CI and the justfile call them.
 |---|---|---|
 | edit | `zig build check -Dtier=edit [-Dtest-filter=X]` | core unit tests (ReleaseSafe) |
 | commit | `zig build check -Dtier=commit` | fixtures, core unit tests, the runner's self-test and the nightly wrapper's (`tools/check/test_nightly_fuzz.py`), the bench's rules, `grammar` (the committed `parse.c` and `parse.h` are what `lp_parse.y` makes: `tools/grammar.sh check`), `release-checks` (the packaging checks release.yml and Verify run that need no build or network: `tools/generate_cli_docs.py --check`, which includes the manual's pin (the page's digest; the gzip digest depends on the zlib build and is checked only when packaging), `tools/package_release.py --check-docs`, which includes the CHANGELOG section a release publishes, and `tools/check/test_runner_paths.py`), `cross-macos` (the CLI, the runner and the core tests type-checked for the shipped Macs, nothing run: `zig build cross-macos`), `wasm-compile` (the serial and threaded browser reactors type-checked for wasm32-wasi, where `usize` is 32 bits: `zig build wasm-compile`), every commit-tier case file against the cached oracle, `keyed-k0` (grouped-answer comparisons, below), `mixed-files` (one table as a glob of files that disagree, `tools/check/mixed_files.py --short --seed 70`) |
-| full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the R fuzzer at a fixed seed, `mixed-files` at `--long` (every type pair, each grouping route forced, a new seed unless one is passed), ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
+| full | `zig build check -Dtier=full [-Dshard=NAME]` | fixtures, every unit-test binary in Debug, Lambda integration, the self-tests (and `release-checks`), every case uncached, the corpus, decode errors and hardware parity, the query fuzzer against DuckDB at a fixed seed, `mixed-files` at `--long` (every type pair, each grouping route forced, a new seed unless one is passed), ClickBench, path parity, OS contracts, `cross-macos`, `wasm-compile`, libzpq |
 | fleet | `tools/check/fleet.sh [--full]` | each push's architecture check over the fleet; with `--full`, also the full tier's shards (tools/check/shards.json) |
 
 ### Landing, nightly and release checks
@@ -405,7 +407,9 @@ Each stage runs through `zpq-check stage` under its timeout (a hang fails the st
 leaves `zig-out/receipts/NAME.log` and `NAME.json`: the SHA and whether the tree was clean, the host, compiler and
 oracle, the case files' tree hash, the fixtures, and the counts its runner printed. `zpq-check verdict` passes a tier
 only when every stage has a receipt for HEAD from a clean tree, its log still hashes as recorded, it ran something,
-failed nothing and skipped nothing it may not. A unit test that cannot run on a platform says so with
+failed nothing and skipped nothing it may not. A stage that tests only the earlier engine prints
+`ONLY THE EARLIER ENGINE: ` and what it tests; its line and the verdict say so beside the pass (`path-parity` and
+`stage-rewrites`). A unit test that cannot run on a platform says so with
 `if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "epoll")` (`src/test_skip.zig`): it is taken
 only where the target lacks the need, and the runner's log line carries it. The receipt keeps each skip's need and
 the host's OS, and the verdict excuses a skip only where that host does not meet the need (a Linux host never excuses
@@ -433,17 +437,19 @@ timing window (its `zpq-HOST-*` units, a bench or timing unit, a held inventory 
 The release tier is the GitHub native matrix: each runner builds the CLI as it ships and runs `cases/release.json`
 through it, and on Linux the shipped Lambda through the fake runtime (`zig build integration-bin -Dintegration-runtime=DIR`).
 
-## Stage-rewrite fuzzer (`fuzz_r.py`)
+## Query fuzzer (`fuzz_r.py`)
 
-`fuzz_r.py` generates queries for the stage rewrites (windows over derived tables and `QUALIFY`, tagged `UNION ALL`
-prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each through one zpq binary (compare with
-`ZPQ_ENGINE=today` on a `-Dengine-switch=true` build to isolate the 0.6 engine), in six cells: ndjson, Arrow and Parquet at `-j 1` and `-j 16`. Arrow and Parquet
-answers are compared as a logical table plus schema, never as bytes; NDJSON compares typed values (`1` and `1.0`
-differ). The same binary on both sides isolates what the rewrites change and cannot see a bug both paths share. The
-full tier's `r-fuzz` stage runs it at a fixed seed, 20,000 queries (about 2 minutes); the release gate runs 500,000.
+`fuzz_r.py` generates queries over several stages (windows over derived tables and `QUALIFY`, tagged `UNION ALL`
+prefixes, `NTILE` counts, `COUNT(DISTINCT)` folds, odd literals) and runs each in six cells: ndjson, Arrow and Parquet
+at `-j 1` and `-j 16`. Arrow and Parquet answers are compared as a logical table plus schema, never as bytes; NDJSON
+compares typed values (`1` and `1.0` differ). With `--oracle duckdb --engine spine` the new engine's answers are held to
+DuckDB's, and the written queries of `stage_rewrites.py` come first. The full tier's `r-fuzz` stage runs that at a fixed
+seed, 20,000 queries (about 2 minutes), the nightly at a new seed each time, and the release gate 500,000. Without the
+two options it compares the earlier engine with itself, `ZPQ_STAGE_REWRITE=1` against `=0`, which isolates what the
+rewrites change and can't see a bug both paths share.
 
 ```
-python3 tools/check/fuzz_r.py --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r5|r6|r7|special|crash]
+python3 tools/check/fuzz_r.py --oracle duckdb --engine spine --zpq zig-out/bin/zpq --out DIR [--queries N] [--seed S] [--rule r1|r1q|r2|r3|r4|r5|r6|r7|special|crash]
 ```
 
 It needs PyArrow and DuckDB (the Python modules). It builds its 14 fixtures with `fuzz_r_fixtures.py` (deterministic)

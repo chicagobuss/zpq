@@ -717,15 +717,16 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArtifactArg(fast.cli);
     };
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "keyed-k0", "plain", 900)) |r| {
-        r.addArgs(&.{ "--", python, "tools/check/keyed_k0.py", "--workdir" });
+        // The new engine, then the earlier one, which still groups for the original worker protocol and row-group ranges.
+        r.addArgs(&.{ "--", "sh", "-ec", "\"$@\" --engine spine; \"$@\" --engine today", "keyed-k0", python, "tools/check/keyed_k0.py", "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "keyed-k0" }));
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
     };
-    // The plain-row ORDER BY routes: a legacy answer is never a refusal and every answer is its bytes; the one change of
-    // outcome allowed is a memory refusal answered at the identical budget (ROWS-070 section 9).
+    // Plain rows in order: at every budget the rows of a stable sort or a refusal for memory, and never a refusal where
+    // the earlier engine answers. Without `--engine` the script compares the earlier engine's own routes.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "rows-switch", "plain", 600)) |r| {
-        r.addArgs(&.{ "--", python, "tools/check/rows_switch.py", "--workdir" });
+        r.addArgs(&.{ "--", python, "tools/check/rows_switch.py", "--engine", "spine", "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "rows-switch" }));
         r.addArg("--binary");
         r.addArtifactArg(fast.cli);
@@ -762,10 +763,10 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);
     };
-    // The stage rewrites are on by default: a fixed seed of the R fuzzer holds them to `ZPQ_STAGE_REWRITE=0` in six
-    // output cells (about 2 minutes). The release gate runs the same fuzzer at 500,000 queries.
+    // Queries over several stages (windows, derived tables, set operations): a fixed seed of the fuzzer holds the new
+    // engine to DuckDB in six output cells (about 2 minutes). The release gate runs it at 500,000 queries.
     if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "r-fuzz", "plain", 600)) |r| {
-        r.addArgs(&.{ "--", python, "tools/check/fuzz_r.py", "--check-pages", "--queries", "20000", "--seed", "70", "--out" });
+        r.addArgs(&.{ "--", python, "tools/check/fuzz_r.py", "--oracle", "duckdb", "--engine", "spine", "--check-pages", "--queries", "20000", "--seed", "70", "--out" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "r-fuzz" }));
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);

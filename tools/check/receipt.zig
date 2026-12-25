@@ -20,7 +20,12 @@ pub const Counts = struct {
     skips: []const Skip = &.{},
     /// Cases that passed against pinned rows rather than an oracle's answer (`PINNED` lines), named in the verdict.
     pinned: []const []const u8 = &.{},
+    /// What a stage says that tests only the earlier engine (`earlier_only`): its pass says nothing about the new one.
+    earlier: []const u8 = "",
 };
+
+/// The start of the line such a stage prints. The rest says what it tests.
+pub const earlier_only = "ONLY THE EARLIER ENGINE: ";
 
 /// A unit test that skipped. `need` is the host capability its own `test_skip.skipNeeding` named, as the runner's
 /// line printed it; null when the test skipped without naming one, which no host excuses.
@@ -87,9 +92,11 @@ pub fn parseCounts(arena: Allocator, kind: Kind, log: []const u8, rc: u8) !Count
     var c: Counts = .{};
     var skips: std.ArrayList(Skip) = .empty;
     var pinned: std.ArrayList([]const u8) = .empty;
+    var earlier: []const u8 = "";
     var lines = std.mem.splitScalar(u8, log, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \r");
+        if (std.mem.startsWith(u8, line, earlier_only)) earlier = line[earlier_only.len..];
         switch (kind) {
             .units => {
                 if (test_skip.parseLine(line)) |named| {
@@ -135,6 +142,7 @@ pub fn parseCounts(arena: Allocator, kind: Kind, log: []const u8, rc: u8) !Count
     if (kind == .plain) c = .{ .total = 1, .passed = @intFromBool(rc == 0), .failed = @intFromBool(rc != 0) };
     c.skips = skips.items;
     c.pinned = pinned.items;
+    c.earlier = earlier;
     return c;
 }
 
@@ -150,8 +158,13 @@ pub fn judge(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, sh
 }
 
 /// `why` as `judge`; `note` names a pass's hardware and platform skips, which a tier reports apart from its passes;
-/// `pinned` the cases it checked against pinned rows, which ran and are no skips.
-pub const Assessment = struct { why: ?[]const u8 = null, note: ?[]const u8 = null, pinned: ?[]const u8 = null };
+/// `pinned` the cases it checked against pinned rows, which ran and are no skips; `earlier` as `Counts.earlier`.
+pub const Assessment = struct {
+    why: ?[]const u8 = null,
+    note: ?[]const u8 = null,
+    pinned: ?[]const u8 = null,
+    earlier: ?[]const u8 = null,
+};
 
 pub fn assess(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, sha: []const u8) !Assessment {
     const path = try std.fmt.allocPrint(arena, "{s}/{s}.json", .{ dir, name });
@@ -200,7 +213,8 @@ pub fn assess(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, s
         unmet.insert(named);
     }
     const pinned = if (c.pinned.len == 0) null else try std.mem.join(arena, ", ", c.pinned);
-    if (by_hardware == 0 and by_os == 0) return .{ .pinned = pinned };
+    const earlier = if (c.earlier.len == 0) null else c.earlier;
+    if (by_hardware == 0 and by_os == 0) return .{ .pinned = pinned, .earlier = earlier };
     var note: std.ArrayList(u8) = .empty;
     if (by_hardware != 0) {
         try note.print(arena, "{d} skipped on {s}, which lacks", .{ by_hardware, r.header.host });
@@ -213,7 +227,7 @@ pub fn assess(arena: Allocator, io: std.Io, dir: []const u8, name: []const u8, s
         var it = unmet.iterator();
         while (it.next()) |n| try note.print(arena, " {t}", .{n});
     }
-    return .{ .note = note.items, .pinned = pinned };
+    return .{ .note = note.items, .pinned = pinned, .earlier = earlier };
 }
 
 /// `zpq-check verdict --dir DIR --expect a,b,c [--sha SHA]`: every expected stage judged; exit 1 on any failure.
@@ -231,6 +245,7 @@ pub fn verdictMain(arena: Allocator, io: std.Io, args: []const []const u8) !u8 {
     const want = sha orelse (try gitHead(arena, io)) orelse return error.NoSha;
     var failed: usize = 0;
     var noted: usize = 0;
+    var earlier: usize = 0;
     var n: usize = 0;
     var it = std.mem.tokenizeScalar(u8, expect orelse return error.BadArgs, ',');
     while (it.next()) |name| : (n += 1) {
@@ -243,10 +258,15 @@ pub fn verdictMain(arena: Allocator, io: std.Io, args: []const []const u8) !u8 {
             std.debug.print("PASS {s} (skips: {s})\n", .{ name, note });
         } else std.debug.print("PASS {s}\n", .{name});
         if (v.why == null) if (v.pinned) |cases| std.debug.print("     {s} pinned: {s}\n", .{ name, cases });
+        if (v.why == null) if (v.earlier) |what| {
+            earlier += 1;
+            std.debug.print("     {s} tests only the earlier engine: {s}\n", .{ name, what });
+        };
     }
     const hw = if (noted == 0) "" else try std.fmt.allocPrint(arena, ", {d} with named skips", .{noted});
+    const only = if (earlier == 0) "" else try std.fmt.allocPrint(arena, ", {d} of only the earlier engine", .{earlier});
     const result = if (failed == 0 and n != 0) "pass" else "fail";
-    std.debug.print("verdict: {s} ({d} stages, {d} failed{s}) for {s}\n", .{ result, n, failed, hw, want });
+    std.debug.print("verdict: {s} ({d} stages, {d} failed{s}{s}) for {s}\n", .{ result, n, failed, hw, only, want });
     return if (failed == 0 and n != 0) 0 else 1;
 }
 
@@ -334,7 +354,10 @@ pub fn stageMain(arena: Allocator, io: std.Io, gpa: Allocator, args: []const []c
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = json_path, .data = try std.json.Stringify.valueAlloc(arena, receipt, .{ .whitespace = .indent_2 }) });
     const v = try assess(arena, io, out_dir, stage_name, receipt.header.sha);
     const verdict = v.why;
-    std.debug.print("{s}: {s} ({d:.0}s; {s})\n", .{ stage_name, if (verdict == null) "pass" else "FAIL", seconds, verdict orelse v.note orelse "ok" });
+    std.debug.print("{s}: {s} ({d:.0}s; {s}{s})\n", .{
+        stage_name,                        if (verdict == null) "pass" else "FAIL",                    seconds,
+        verdict orelse v.note orelse "ok", if (v.earlier == null) "" else "; only the earlier engine",
+    });
     if (verdict != null) {
         std.debug.print("{s}\n", .{log[log.len -| 3000..]});
         // The failing test is wherever the runner printed it, often far above the log's tail.
@@ -527,6 +550,10 @@ test "a receipt passes only as evidence of a clean, complete, skip-free run of t
         try writeReceipt(io, a, dir, r, "All 3 tests passed.\n");
         try testing.expect(try judge(a, io, dir, "s", sha) != null);
     }
+    var old = good;
+    old.counts.earlier = "its switches";
+    try writeReceipt(io, a, dir, old, "All 3 tests passed.\n");
+    try testing.expectEqualStrings("its switches", (try assess(a, io, dir, "s", sha)).earlier.?);
     // A skip passes only by the need its own test named, and only where the receipt's host lacks it.
     const epoll: Skip = .{ .name = "io.epoll.test.ready", .need = .linux, .what = "epoll" };
     var mac = good;
@@ -683,6 +710,11 @@ test "counts come from each runner's own summary, and a log without one ran noth
     try testing.expectEqual(@as(u64, 5), pinned.passed);
     try testing.expectEqual(@as(u64, 0), pinned.skipped);
     try testing.expectEqualStrings("f:x", pinned.pinned[0]);
+    try testing.expectEqualStrings("", pinned.earlier);
+    // A stage that says it tests only the earlier engine still passes, and is named.
+    const earlier = try parseCounts(a, .plain, "x: 3 checks passed\n" ++ earlier_only ++ "its switches\n", 0);
+    try testing.expectEqual(@as(u64, 1), earlier.passed);
+    try testing.expectEqualStrings("its switches", earlier.earlier);
     const contracts = try parseCounts(a, .contracts, "contracts: 13 passed, 3 skipped by named need, 0 failed\n", 0);
     try testing.expectEqual(@as(u64, 13), contracts.total);
     try testing.expectEqual(@as(u64, 0), (try parseCounts(a, .cases, "zpq-check: crashed\n", 134)).total);

@@ -3628,6 +3628,7 @@ def main():
         out_p.write_text(json.dumps(payload, indent=2) + "\n")
 
     print(f"stage-rewrites: {checks - len(failures)}/{checks} checks passed")
+    print("ONLY THE EARLIER ENGINE: its stage rewrites (r-fuzz asks the new engine the same queries)")
     for f in failures:
         print(f"stage-rewrites: FAIL {f}", file=sys.stderr)
     return 1 if failures else 0

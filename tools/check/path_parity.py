@@ -489,6 +489,7 @@ def run(args):
     }
     (args.out / "summary.json").write_text(json.dumps(counts, indent=2) + "\n")
     print("PATH_PARITY_SUMMARY " + json.dumps(counts), flush=True)
+    print("ONLY THE EARLIER ENGINE: the switches between its ways to run a query, which the new engine doesn't have")
 
 
 def run_self_tests():

@@ -24,7 +24,7 @@ def command(name, seed, draw):
     if name != "fuzz_r":
         cmd += ["--long", "--duckdb", "/opt/duckdb/duckdb", "--check", "zig-out/bin/zpq-check", "--workdir", str(draw)]
     else:
-        cmd += ["--workers", "4", "--oracle", "diff", "--out", str(draw)]
+        cmd += ["--workers", "4", "--oracle", "duckdb", "--engine", "spine", "--out", str(draw)]
     if queries := os.environ.get("NIGHTLY_QUERIES"):
         cmd += ["--queries", queries]
     return cmd

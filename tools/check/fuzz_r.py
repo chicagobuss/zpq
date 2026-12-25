@@ -44,6 +44,12 @@ checked against DuckDB's answer to the query spelled that way, and must match it
 (`avg_decimal_type`) and a NaN sorts above every number in min / max (`nan_min_max`). A harness exception is counted, not a finding, and fails the
 run with exit 2.
 
+`--engine spine` asks the new engine, which has no stage rewrites to switch, so each cell runs once. Before the random
+queries come the written ones of `stage_rewrites.py`. Three more classes are accepted, each by a reason in the query and
+the message that goes with it: a refusal the documentation names (`refused_by_name`), a spelling DuckDB doesn't parse
+(`parsed_by_zpq_only`), and an error DuckDB raises over rows the query never reads (`fails_in_duckdb_only`). A fourth,
+`duckdb_optimizer`, is a QUALIFY query whose rows are those of DuckDB without its optimizer.
+
 Usage: fuzz_r.py --zpq BIN --out DIR [--queries N] [--seed S] [--rule RULE] [--fixtures DIR] [--oracle diff|duckdb]
 Needs PyArrow and DuckDB (the Python modules; `--oracle duckdb` needs duckdb 2.0.1).
 """

@@ -1112,6 +1112,7 @@ test "whether rows are read twice goes by how much they add to the groups, texts
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     // Keys that come so many times each, of so many bytes. If more is added for each row, it takes less to begin again.
+    // Only the first one comes more often, so all others can be left out then.
     for ([_]struct { times: usize, length: usize, twice: bool }{
         .{ .times = 1, .length = 7, .twice = true },
         .{ .times = 16, .length = 7, .twice = false },
@@ -1125,7 +1126,7 @@ test "whether rows are read twice goes by how much they add to the groups, texts
                 .keys = &.{.of(0)},
                 .totals = &.{.{ .keep = .count }},
                 .answers = &.{.{ .of = 0, .as = .itself }},
-                .few = 0,
+                .few = .{ .rows = 0, .total = 0, .wanted = 1, .alone = false },
             } },
         }, &.{}, .{ .allocator = t.allocator, .bytes = 32 << 20 }, 1, evaluator);
         defer st.deinit(st.ctx);
@@ -1136,7 +1137,7 @@ test "whether rows are read twice goes by how much they add to the groups, texts
             for (texts, n * per_tile..) |*text, i| {
                 const all = try arena.allocator().alloc(u8, case.length);
                 @memset(all, 'x');
-                _ = try std.fmt.bufPrint(all, "{d:0>7}", .{i / case.times});
+                _ = try std.fmt.bufPrint(all, "{d:0>7}", .{(i -| 2 * case.times) / case.times});
                 text.* = all;
             }
             const reply = try w.tile(w.ctx, .{
@@ -1147,6 +1148,76 @@ test "whether rows are read twice goes by how much they add to the groups, texts
             if (reply.flow == .not_proven) break true;
         } else false;
         errdefer std.debug.print("{d} times {d} bytes\n", .{ case.times, case.length });
+        try t.expectEqual(case.twice, twice);
+    }
+}
+
+test "rows aren't read twice if the counts can leave out too few of the groups" {
+    const per_tile = 1000;
+    const all = 1000 * per_tile;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    // The rows of a key stand together: first some keys with `most` rows each, and then the others in turn with as many as
+    // `each` says. A group takes a few hundred bytes, so it isn't worth it only if most of them would be made again.
+    for ([_]struct { first: usize = 0, most: usize = 0, each: [2]usize, wanted: usize = 20, alone: bool = false, twice: bool }{
+        .{ .each = .{ 1, 1 }, .twice = false },
+        .{ .each = .{ 2, 2 }, .twice = false },
+        .{ .each = .{ 7, 7 }, .twice = false },
+        // Fewer keys than are wanted come more often, so the last one wanted is like all others.
+        .{ .first = 19, .most = 50, .each = .{ 7, 7 }, .twice = false },
+        .{ .first = 20, .most = 50, .each = .{ 7, 7 }, .twice = true },
+        // Half of them can be left out.
+        .{ .each = .{ 3, 2 }, .twice = true },
+        // Of those with a single row only the first ones are made.
+        .{ .each = .{ 1, 1 }, .alone = true, .twice = true },
+        .{ .each = .{ 2, 2 }, .alone = true, .twice = false },
+        // One key that comes twice stands for many in all rows, but not for so many.
+        .{ .first = 1, .most = 2, .each = .{ 1, 1 }, .twice = true },
+        .{ .first = 1, .most = 2, .each = .{ 1, 1 }, .wanted = all, .twice = false },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        const st = try group.startWith(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = &.{ .{ .name = "k", .meaning = .text }, .{ .name = "n", .meaning = c.Meaning.int64 } },
+            .op = .{ .group = .{
+                .keys = &.{.of(0)},
+                .totals = &.{.{ .keep = .count }},
+                .answers = &.{.{ .of = 0, .as = .itself }},
+                .few = .{ .rows = 0, .total = 0, .wanted = case.wanted, .alone = case.alone },
+                .size = .{ .rows = all, .segments = all / per_tile },
+            } },
+        }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
+            .own = 128 << 10,
+            .lists = null,
+            .waiting = 0,
+            .cache = 32 << 10,
+        });
+        defer st.deinit(st.ctx);
+        const w = st.worker(st.ctx, 0);
+        var key: usize = 0;
+        var left: usize = if (case.first > 0) case.most else case.each[0];
+        const twice = for (0..20) |n| {
+            _ = arena.reset(.retain_capacity);
+            const texts = try arena.allocator().alloc(c.Text, per_tile);
+            for (texts) |*text| {
+                if (left == 0) {
+                    key += 1;
+                    left = if (key < case.first) case.most else case.each[key % 2];
+                }
+                left -= 1;
+                const long = try arena.allocator().alloc(u8, 300);
+                @memset(long, 'x');
+                _ = try std.fmt.bufPrint(long, "{d:0>7}", .{key});
+                text.* = long;
+            }
+            const reply = try w.tile(w.ctx, .{
+                .segment = n,
+                .len = per_tile,
+                .columns = &.{.{ .data = .{ .bytes = texts } }},
+            });
+            if (reply.flow == .not_proven) break true;
+        } else false;
         try t.expectEqual(case.twice, twice);
     }
 }
@@ -1184,7 +1255,7 @@ test "whether rows with codes are read twice goes by what they bring, and by all
                 .totals = totals[0..n],
                 .answers = answers[0..n],
                 .loop = .coded,
-                .few = 0,
+                .few = .{ .rows = 0, .total = 0, .wanted = 1, .alone = false },
                 .size = .{ .rows = all, .segments = 1 },
             } },
         }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{

@@ -3581,8 +3581,15 @@ test "plan: rows are counted before they are grouped only where nobody can tell"
             const after = plan.attempts.len - 1 - i;
             const look: ?c.CellsPlan.How = if (case[1] and after < looks.len) looks[looks.len - 1 - after] else null;
             try t.expectEqual(look, if (counted) |one| one.how else null);
-            for (attempt.steps) |step| if (step.op == .group)
-                try t.expectEqual(case[1] and quickly and i == 0, step.op.group.few != null);
+            for (attempt.steps) |step| if (step.op == .group) {
+                const few = step.op.group.few;
+                try t.expectEqual(case[1] and quickly and i == 0, few != null);
+                // What it goes by is what the look goes by.
+                if (few) |tries| for (plan.attempts) |other| for (other.steps) |later| if (later.op == .group) if (later.op.group.only) |only| {
+                    try t.expectEqual(only.wanted, tries.wanted);
+                    try t.expectEqual(only.total, tries.total);
+                };
+            };
             const only = for (attempt.steps) |step| {
                 if (step.op == .group and step.op.group.only != null) break step;
             } else null;

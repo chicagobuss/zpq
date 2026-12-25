@@ -966,14 +966,14 @@ const Group = struct {
         /// Their texts count too, since they are made for nothing if it begins again. `read`: how many rows made these.
         fn shouldReadTwice(w: *Worker, most: usize, read: u64, judged: Judged) bool {
             const s = w.shared;
-            const enough = s.plan.few orelse return false;
+            const few = s.plan.few orelse return false;
             if (w.goes_on) return false;
             const groups: u64 = w.own.len();
             if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = read, .made = groups } };
             if (w.own.size() + w.own.texts.bytes <= most) return false;
             w.goes_on = true;
             const all = if (s.plan.size) |size| size.rows else std.math.maxInt(u64);
-            if (all <= enough) return false;
+            if (all <= few.rows) return false;
             const made = groups *| s.layout.mostBytes() +| w.own.texts.bytes;
             const before = w.doubled[0];
             const own = all / s.workers.len;
@@ -981,9 +981,30 @@ const Group = struct {
                 .first => .{ groups, read },
                 .all => .{ groupsIn(own, read, groups, before.read, before.made), own },
             };
-            if (@as(u128, made) * has / @max(1, groups) > of *| read_again) return true;
+            if (w.codes) |*codes| codes.settle(&w.own); // rows that are only counted
+            const saved = @as(u128, made) * (groups - w.stay(few, read, all)) / @max(1, groups);
+            if (saved * has / @max(1, groups) > of *| read_again) return true;
             const in_all = groupsIn(all, read, groups, before.read, before.made);
             return @as(u128, made) * in_all / @max(1, groups) > s.lease.bytes / 2;
+        }
+
+        /// How many of its own groups would be made again if the rows are read twice, as far as `read` of `all` rows can
+        /// say. Those are all that have as many rows as the last one wanted, so if most have the same number, reading twice
+        /// leaves out next to nothing.
+        fn stay(w: *const Worker, few: c.GroupPlan.Few, read: u64, all: u64) usize {
+            const groups = w.own.len();
+            var have: [256]usize = @splat(0); // how many of them have so many rows, and at the end so many or more
+            for (0..groups) |group| have[@min(w.own.total(.count, few.total, group).n, have.len - 1)] += 1;
+            var n: usize = 0;
+            var rows_each = have.len;
+            while (rows_each > 2) {
+                rows_each -= 1;
+                n += have[rows_each];
+                if (n >= few.wanted) return n;
+            }
+            // Fewer than are wanted have a second row. At this rate there may be enough in the end, and if not, every group
+            // with a single row is one of the largest.
+            return if (few.alone or @as(u128, n) * all / @max(1, read) >= few.wanted) n else groups;
         }
 
         /// Whether its own groups will become more than it may have, if the keys keep coming at random. Of n rows with

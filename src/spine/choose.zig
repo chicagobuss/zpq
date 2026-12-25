@@ -212,7 +212,7 @@ fn planFrom(
         if (counts or quick.items.len == 0) if (cells) |top| {
             // If the groups may be few, making them says so, and that they are the answer. But with the values of
             // count(DISTINCT x) in sets that takes long, and to count the rows of each key doesn't.
-            if (quickly and !values and !splits) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .few } });
+            if (quickly and !values and !splits) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .{ .few = top.loop.cells } } });
             if (twice and p.writesInRoom(top.group)) try quick.append(arena, .{ .root = bound.root, .top = top });
             // Cells take the least memory, but tell too little apart if hardly any key has more rows than others. How many
             // there are must not depend on the limit, so whoever has no room for the first ones tries again with fewer.
@@ -364,22 +364,24 @@ const Top = struct {
     group: c.RelationId,
     key: ?usize = 0,
     loop: union(enum) {
-        /// No look, but all groups, unless it takes less to read twice.
-        few,
+        /// No look, but all groups, unless it takes less to read twice, with this look.
+        few: Cells,
         candidates: usize,
         first: c.GroupPlan.First,
         /// The look is at all keys, and says which rows can be of one of so many largest groups. `call` counts those,
         /// and `alone` says that among groups with the same number the first are wanted. If it counts the different
         /// `values` of something instead, there are at most so many (`CellsPlan.values`).
-        cells: struct {
-            keys: []const c.ProgramId,
-            wanted: usize,
-            call: usize,
-            alone: bool,
-            how: c.CellsPlan.How,
-            values: ?struct { of: c.ProgramId, most: u64 },
-        },
+        cells: Cells,
     },
+
+    const Cells = struct {
+        keys: []const c.ProgramId,
+        wanted: usize,
+        call: usize,
+        alone: bool,
+        how: c.CellsPlan.How,
+        values: ?struct { of: c.ProgramId, most: u64 },
+    };
 };
 
 /// A column as it stands in a source, which `relation` reads.
@@ -925,11 +927,11 @@ const Planner = struct {
             .finish_group => |f| {
                 const from = vals.pop().?;
                 const cells = if (f.top) |one| if (one.loop == .cells) one.loop.cells else null else null;
-                const only_few = if (f.top) |one| one.loop == .few else false;
+                const at_first = if (f.top) |one| if (one.loop == .few) one.loop.few else null else null;
                 var inputs: std.ArrayList(c.StepId) = .empty;
                 if (cells != null)
                     try inputs.append(p.arena, try p.firstLook(f.top.?))
-                else if (f.top != null and !only_few)
+                else if (f.top != null and at_first == null)
                     try p.onlyTop(f.top.?, from);
                 const fewer = try p.enoughFor(p.relationAt(f.over).inputs[0], f.grouping.keys, from);
                 const by = if (fewer) |found| some: {
@@ -948,7 +950,12 @@ const Planner = struct {
                 const under = p.relationAt(f.over).inputs[0];
                 var plan = try grouped(p.arena, p.programs, f.grouping, p.relationAt(under).schema, if (coded) .coded else .general);
                 plan.purpose = if (p.sends and f.id == p.root) .sent else if (p.regroups(f.id)) .regroup else .answers;
-                if (only_few) plan.few = if (p.all_workers) 0 else rows_at_once;
+                if (at_first) |asked_for| plan.few = .{
+                    .rows = if (p.all_workers) 0 else rows_at_once,
+                    .total = plan.answers[asked_for.call].of,
+                    .wanted = asked_for.wanted,
+                    .alone = asked_for.alone,
+                };
                 for (plan.keys) |key| p.askForCodes(from, under, key);
                 for (plan.totals) |total| for ([_]?c.ProgramId{ total.filter, total.arg, total.arg2 }) |program| {
                     if (program) |one| p.askForCodes(from, under, one);

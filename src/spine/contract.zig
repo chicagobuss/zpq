@@ -803,9 +803,9 @@ pub const GroupPlan = struct {
     order: Order = .appearance,
     /// Leave out rows that belong to none of the largest groups. Only for the general loop.
     only: ?Only = null,
-    /// There is another way that reads all rows twice, but makes only few of the groups. Where more rows than this are to
-    /// be read, report a failed proof once a worker has more groups than it keeps to itself, if that way takes less.
-    few: ?u64 = null,
+    /// There is another way that reads all rows twice, but makes only few of the groups. Report a failed proof once a
+    /// worker has more groups than it keeps to itself, if that way takes less.
+    few: ?Few = null,
     /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
     /// counts all rows. Otherwise empty, and the step takes no `Counted`.
     counts: []const ?usize = &.{},
@@ -846,6 +846,17 @@ pub const GroupPlan = struct {
             /// it leaves out, it has had enough others.
             by_position,
         };
+    };
+    /// What says whether the other way takes less. It makes all groups that have as many rows as the last one wanted.
+    pub const Few = struct {
+        /// It isn't worth it unless more rows than this are to be read.
+        rows: u64,
+        /// Which of `GroupPlan.totals` counts all rows of a group.
+        total: u32,
+        /// LIMIT and OFFSET together: so many of the largest groups.
+        wanted: usize,
+        /// Of groups with the same number of rows the first are wanted. Then of those with a single row it makes few.
+        alone: bool,
     };
     pub const Wait = enum {
         no,

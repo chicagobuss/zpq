@@ -113,12 +113,6 @@ pub const Builder = struct {
         try self.put(.{ .id = id, .type = t, .raw = w.bytes() });
     }
 
-    pub fn putBinary(self: *Builder, id: i16, v: []const u8) !void {
-        var w = thrift.Writer.init(self.arena);
-        try w.writeString(v);
-        try self.put(.{ .id = id, .type = .Binary, .raw = w.bytes() });
-    }
-
     /// A struct field from its encoding, STOP byte included.
     pub fn putStruct(self: *Builder, id: i16, encoded: []const u8) !void {
         try self.put(.{ .id = id, .type = .Struct, .raw = encoded });

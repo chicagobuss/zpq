@@ -73,13 +73,6 @@ pub const CompressError = error{
     OutputTooSmall,
 };
 
-/// Maximum output size for snappy compression.
-/// Snappy can expand data slightly in worst case.
-pub fn maxCompressedLen(src_len: usize) usize {
-    // Snappy format: varint length + worst case 1 byte overhead per 6 bytes
-    return 5 + src_len + src_len / 6 + 1;
-}
-
 /// Encode a varint (used for uncompressed length preamble).
 /// Returns number of bytes written.
 fn encodeVarint(dest: []u8, value: u64) usize {
@@ -201,7 +194,7 @@ fn hash4(data: *const [4]u8) u32 {
 }
 
 /// Compress data using Snappy format.
-/// dest must be at least maxCompressedLen(src.len) bytes.
+/// `dest` has room for `c_snappy.maxCompressedLength(src.len)` bytes.
 /// Returns the number of bytes written.
 pub fn compress(src: []const u8, dest: []u8) CompressError!usize {
     if (src.len == 0) {

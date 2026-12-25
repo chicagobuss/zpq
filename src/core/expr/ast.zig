@@ -1233,10 +1233,6 @@ pub const Expr = union(enum) {
         };
     }
 
-    pub fn isBlob(self: Expr) bool {
-        return self.bytesKind() == .blob;
-    }
-
     pub fn isBinary(self: Expr) bool {
         return self.bytesKind() == .blob or self.bytesKind() == .fixed;
     }

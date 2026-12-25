@@ -3494,12 +3494,6 @@ fn oneNode(lp: *c.arena_t, node: *c.LpNode) ?c.LpNodeList {
     return .{ .items = items, .count = 1, .capacity = 1 };
 }
 
-const InnerSource = struct {
-    schema: BoundSchema,
-    is_join: bool,
-    max_rows: ?i64,
-};
-
 pub fn addMetaCols(arena: std.mem.Allocator, cols: *std.ArrayList(BoundCol), meta: TableMeta, qual: ?[]const u8) !void {
     for (meta.cols) |cm| {
         try cols.append(arena, .{
@@ -3513,54 +3507,6 @@ pub fn addMetaCols(arena: std.mem.Allocator, cols: *std.ArrayList(BoundCol), met
             .qualifier = qual,
         });
     }
-}
-
-fn bindInnerSource(
-    arena: std.mem.Allocator,
-    sel_node: *const c.LpNode,
-    forbidden_cte: ?[]const u8,
-    rel_id: RelationId,
-    provider: SchemaProvider,
-    guard: stack_guard.Guard,
-) ?InnerSource {
-    if (sel_node.kind != c.LP_STMT_SELECT or sel_node.u.select.with != null) return null;
-    const from: *c.LpNode = sel_node.u.select.from orelse return null;
-    if (from.kind == c.LP_FROM_TABLE) {
-        const src = bindBaseSource(arena, sel_node, forbidden_cte, rel_id, provider) orelse return null;
-        return .{ .schema = src.schema, .is_join = false, .max_rows = src.meta.num_rows };
-    }
-    if (from.kind != c.LP_JOIN_CLAUSE) return null;
-    var nodes: std.ArrayList(*c.LpNode) = .empty;
-    var ons: std.ArrayList(*c.LpNode) = .empty;
-    var nulls: std.ArrayList(sql_join.NullSide) = .empty;
-    sql_join.flattenFrom(from, &nodes, &ons, &nulls, null, arena) catch return null;
-    if (nulls.items.len != 0 or nodes.items.len < 2) return null;
-    var cols: std.ArrayList(BoundCol) = .empty;
-    var quals: std.ArrayList([]const u8) = .empty;
-    var max_rows: ?i64 = 1;
-    for (nodes.items) |node| {
-        if (node.kind != c.LP_FROM_TABLE or node.u.from_table.schema != null or
-            node.u.from_table.func_args.count != 0) return null;
-        const raw_path = spanOrEmpty(node.u.from_table.name);
-        if (raw_path.len == 0) return null;
-        if (forbidden_cte) |cname| if (std.ascii.eqlIgnoreCase(raw_path, cname)) return null;
-        const meta = provider.get(arena, raw_path) orelse return null;
-        const al: ?[]const u8 = if (node.u.from_table.alias != null) spanOrEmpty(node.u.from_table.alias) else null;
-        const qual = tableQualifierFromPath(raw_path, al);
-        for (quals.items) |prev| if (std.ascii.eqlIgnoreCase(prev, qual)) return null;
-        quals.append(arena, qual) catch return null;
-        addMetaCols(arena, &cols, meta, qual) catch return null;
-        max_rows = if (max_rows) |m|
-            (if (meta.num_rows >= 0) std.math.mul(i64, m, meta.num_rows) catch null else null)
-        else
-            null;
-    }
-    const schema: BoundSchema = .{ .rel_id = rel_id, .qualifier = null, .cols = cols.items };
-    for (ons.items) |on_n| {
-        const ob = bindExpr(arena, on_n, schema, guard) catch return null;
-        if (boundContainsWindow(ob) or boundExprMayFault(ob, false)) return null;
-    }
-    return .{ .schema = schema, .is_join = true, .max_rows = max_rows };
 }
 
 pub fn countCteRefsInTree(arena: std.mem.Allocator, root: *c.LpNode, cte_name: []const u8) ?usize {

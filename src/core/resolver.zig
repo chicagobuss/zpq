@@ -45,7 +45,6 @@ pub const Resolver = struct {
     ctx: *const anyopaque,
     resolve_fn: *const fn (ctx: *const anyopaque, ref: ColumnRef, diag: ?*Diag) anyerror!ResolvedColumn,
     label_fn: *const fn (ctx: *const anyopaque, arena: std.mem.Allocator, slot: SlotId) LabelError![]const u8,
-    field_fn: ?*const fn (ctx: *const anyopaque, slot: SlotId) anyerror!types.Field = null,
     slot_count: usize,
     /// Optional Parquet metadata when backed by a Parquet file (null for `SchemaResolver`).
     meta: ?*const schema.FileMetaData = null,
@@ -60,18 +59,6 @@ pub const Resolver = struct {
 
     pub fn label(self: Resolver, arena: std.mem.Allocator, slot: SlotId) LabelError![]const u8 {
         return self.label_fn(self.ctx, arena, slot);
-    }
-
-    /// Fallible field lookup by slot index (format-neutral across `SchemaResolver` and `SingleTableResolver`).
-    pub fn fieldAt(self: Resolver, slot: SlotId) anyerror!types.Field {
-        if (self.field_fn) |f| return f(self.ctx, slot);
-        const file = self.meta orelse return error.UnknownColumn;
-        const elem = metadata.leafSchemaElement(file, slot) orelse return error.UnknownColumn;
-        const m = parquet_meaning.meaningOf(&elem) orelse return error.UnsupportedColumnType;
-        var walk: schema.LeafIterator = undefined;
-        const leaf = file.leafAt(slot, &walk);
-        const nullable = if (leaf) |l| l.max_def > 0 else elem.repetition_type != .REQUIRED;
-        return .{ .name = elem.name, .meaning = m, .nullable = nullable };
     }
 };
 
@@ -88,7 +75,6 @@ pub const SingleTableResolver = struct {
             .ctx = self,
             .resolve_fn = resolveImpl,
             .label_fn = labelImpl,
-            .field_fn = fieldImpl,
             .slot_count = metadata.leafCount(self.meta),
             .meta = self.meta,
         };
@@ -122,16 +108,6 @@ pub const SingleTableResolver = struct {
         };
     }
 
-    fn fieldImpl(ctx: *const anyopaque, slot: SlotId) anyerror!types.Field {
-        const self: *const SingleTableResolver = @ptrCast(@alignCast(ctx));
-        const elem = metadata.leafSchemaElement(self.meta, slot) orelse return error.UnknownColumn;
-        const m = parquet_meaning.meaningOf(&elem) orelse return error.UnsupportedColumnType;
-        var walk: schema.LeafIterator = undefined;
-        const leaf = self.meta.leafAt(slot, &walk);
-        const nullable = if (leaf) |l| l.max_def > 0 else elem.repetition_type != .REQUIRED;
-        return .{ .name = elem.name, .meaning = m, .nullable = nullable };
-    }
-
     fn labelImpl(ctx: *const anyopaque, arena: std.mem.Allocator, slot: SlotId) LabelError![]const u8 {
         const self: *const SingleTableResolver = @ptrCast(@alignCast(ctx));
         return (try metadata.leafLabel(arena, self.meta, slot)) orelse
@@ -160,7 +136,6 @@ pub const SchemaResolver = struct {
             .ctx = self,
             .resolve_fn = resolveImpl,
             .label_fn = labelImpl,
-            .field_fn = fieldImpl,
             .slot_count = if (self.reads) |rs| rs.len else self.fields.len,
             .meta = null,
         };
@@ -217,16 +192,6 @@ pub const SchemaResolver = struct {
             .nullable = f.nullable,
             .repeated = false,
         };
-    }
-
-    fn fieldImpl(ctx: *const anyopaque, slot: SlotId) anyerror!types.Field {
-        const self: *const SchemaResolver = @ptrCast(@alignCast(ctx));
-        const schema_slot = if (self.reads) |rs| blk: {
-            if (slot >= rs.len) return error.UnknownColumn;
-            break :blk rs[slot];
-        } else slot;
-        if (schema_slot >= self.fields.len) return error.UnknownColumn;
-        return self.fields[schema_slot];
     }
 
     fn labelImpl(ctx: *const anyopaque, _: std.mem.Allocator, slot: SlotId) LabelError![]const u8 {

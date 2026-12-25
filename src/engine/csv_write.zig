@@ -340,19 +340,6 @@ fn decode(
     };
 }
 
-fn fieldCount(failure: *Failure, bytes: []const u8, record: usize, want: usize, got: usize) Error {
-    // The column is the first field missing, or the first past the header's.
-    failure.* = .{
-        .kind = .field_count,
-        .offset = record,
-        .column = @min(want, got),
-        .expected_fields = want,
-        .got_fields = got,
-    };
-    failure.line = 1 + csv_scan.countNewlines(bytes[0..record]);
-    return error.CsvFieldCount;
-}
-
 /// A non-NULL value's type alone; `ascii`: its chunk has no byte past 0x7f, so it is UTF-8 unchecked.
 fn classifyText(s: []const u8, ascii: bool) Type {
     return csv_types.classify(s, ascii or std.unicode.utf8ValidateSlice(s));

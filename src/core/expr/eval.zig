@@ -208,14 +208,6 @@ pub const FloatPlan = struct {
         return op == .add or op == .sub or op == .mul or op == .intdiv or op == .mod;
     }
 
-    fn isLiteralNode(node: Node) bool {
-        return switch (node.src) {
-            .lit_f64, .lit_i64 => true,
-            .tree => |e| e.* == .literal,
-            else => false,
-        };
-    }
-
     fn markUse(self: *FloatPlan, lane: Lane, li: usize, ri: usize) void {
         if (lane == .f64) {
             self.nodes.items[li].used_f64 = true;

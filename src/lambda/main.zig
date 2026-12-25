@@ -32,7 +32,6 @@ const service = @import("service");
 // Lambda's per-file fetch+scan helper; distinct from the core
 // multi-file orchestrator at `core.scan` which does the SHARED
 // agg pipeline both the CLI and Lambda call into.
-const scan = @import("scan.zig");
 const Diag = zpq.core.diag.Diag;
 const engine = zpq.engine;
 

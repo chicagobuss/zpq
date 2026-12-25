@@ -793,11 +793,6 @@ pub fn parseSqlQuery(allocator: std.mem.Allocator, sql: []const u8) !ParsedQuery
     return parseSql(false, allocator, sql, .{});
 }
 
-/// `parseSqlQuery` with the text admitted by `admit`: the browser build's entry, which knows its request's budget.
-pub fn parseSqlQueryWith(allocator: std.mem.Allocator, sql: []const u8, admit: Admit) !ParsedQuery {
-    return parseSql(false, allocator, sql, admit);
-}
-
 /// Production SQL carries owned syntax to the schema binder; legacy fragment strings remain a compatibility API.
 /// What the frontend asks of the files a join names: their footers, read however the caller reads files.
 pub const Schemas = struct {

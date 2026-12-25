@@ -1104,3 +1104,164 @@ test "with an endpoint of one's own, no other Azure address of a file is written
         }
     };
 }
+
+test "scan_all strips carried Parquet metadata claims on service write requests" {
+    const schema = zpq.core.schema;
+    const thrift = zpq.core.thrift;
+    const page_index = zpq.core.writer.page_index;
+    const bloom = zpq.core.parquet.bloom;
+    const fastpath = zpq.core.writer.fastpath;
+    const encoder = zpq.core.writer.encoder;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+
+    // Build an out2a-style UTF8 file with deprecated signed min/max, page-header stats, CI/OI, and carried Bloom.
+    const vals = [_][]const u8{ "a", "\xc3\xa9" };
+    var body: std.ArrayList(u8) = .empty;
+    for (vals) |v| {
+        var lb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &lb, @intCast(v.len), .little);
+        try body.appendSlice(a, &lb);
+        try body.appendSlice(a, v);
+    }
+    const bad_st: schema.Statistics = .{ .min = "\xc3\xa9", .max = "a", .null_count = 0, .distinct_count = 2 };
+    var hw = thrift.Writer.init(a);
+    hw.writeStructBegin();
+    try hw.writeFieldI32(1, @backingInt(schema.PageType.DATA_PAGE));
+    try hw.writeFieldI32(2, @intCast(body.items.len));
+    try hw.writeFieldI32(3, @intCast(body.items.len));
+    try hw.writeFieldBegin(.Struct, 5);
+    hw.writeStructBegin();
+    try hw.writeFieldI32(1, 2);
+    try hw.writeFieldI32(2, @backingInt(schema.Encoding.PLAIN));
+    try hw.writeFieldI32(3, @backingInt(schema.Encoding.RLE));
+    try hw.writeFieldI32(4, @backingInt(schema.Encoding.RLE));
+    try hw.writeFieldBegin(.Struct, 5);
+    try bad_st.write(&hw);
+    try hw.writeStructEnd();
+    try hw.writeStructEnd();
+    const page = try std.mem.concat(a, u8, &.{ hw.bytes(), body.items });
+
+    const root: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 1, .scale = null, .precision = null, .field_id = null };
+    const s_elem: schema.SchemaElement = .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 };
+    const pgs = [_]encoder.PageInfo{.{ .offset = 0, .size = @intCast(page.len), .first_row = 0, .rows = 2, .null_count = 0, .min = "a", .max = "a" }};
+    var ci_w = thrift.Writer.init(a);
+    try (try page_index.columnIndex(a, &pgs, &s_elem)).?.write(&ci_w);
+    var oi_w = thrift.Writer.init(a);
+    try (try page_index.offsetIndex(a, &pgs, 4)).write(&oi_w);
+    var bf_b = try bloom.Builder.init(a, 2, 0.01);
+    defer bf_b.deinit(a);
+    bf_b.insert(bloom.hashBytes("a"));
+    bf_b.insert(bloom.hashBytes("\xc3\xa9"));
+    const bf_bytes = try bf_b.serialize(a);
+
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "PAR1");
+    try buf.appendSlice(a, page);
+    const ci_off: i64 = @intCast(buf.items.len);
+    try buf.appendSlice(a, ci_w.bytes());
+    const oi_off: i64 = @intCast(buf.items.len);
+    try buf.appendSlice(a, oi_w.bytes());
+    const bf_off: i64 = @intCast(buf.items.len);
+    try buf.appendSlice(a, bf_bytes);
+    var path_list: schema.StringList = .empty;
+    try path_list.append(a, "s");
+    var encs: schema.EncodingList = .empty;
+    try encs.append(a, .PLAIN);
+    var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+    try cols.append(a, .{
+        .file_path = null,
+        .file_offset = 4,
+        .column_index_offset = ci_off,
+        .column_index_length = @intCast(ci_w.bytes().len),
+        .offset_index_offset = oi_off,
+        .offset_index_length = @intCast(oi_w.bytes().len),
+        .meta_data = .{
+            .type = .BYTE_ARRAY,
+            .encodings = encs,
+            .path_in_schema = path_list,
+            .codec = .UNCOMPRESSED,
+            .num_values = 2,
+            .total_uncompressed_size = @intCast(page.len),
+            .total_compressed_size = @intCast(page.len),
+            .data_page_offset = 4,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
+            .statistics = bad_st,
+            .bloom_filter_offset = bf_off,
+            .bloom_filter_length = @intCast(bf_bytes.len),
+        },
+    });
+    var rgs: std.ArrayList(schema.RowGroup) = .empty;
+    try rgs.append(a, .{ .columns = cols, .total_byte_size = @intCast(page.len), .num_rows = 2 });
+    var elems: std.ArrayList(schema.SchemaElement) = .empty;
+    try elems.appendSlice(a, &.{ root, s_elem });
+    var co: std.ArrayList(i16) = .empty;
+    try co.append(a, schema.COLUMN_ORDER_TYPE_DEFINED);
+    const fmd: schema.FileMetaData = .{ .version = 1, .schema = elems, .num_rows = 2, .created_by = "parquet-cpp-arrow version 26.0.0", .row_groups = rgs, .column_orders = co };
+    var fw = thrift.Writer.init(a);
+    try fmd.write(&fw);
+    try buf.appendSlice(a, fw.bytes());
+    var len_le: [4]u8 = undefined;
+    std.mem.writeInt(u32, &len_le, @intCast(fw.bytes().len), .little);
+    try buf.appendSlice(a, &len_le);
+    try buf.appendSlice(a, "PAR1");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "damaged.parquet", .data = buf.items });
+    const in_path = try std.fmt.allocPrint(a, "{s}/damaged.parquet", .{dir});
+
+    for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }, 0..) |engine, idx| {
+        const out_name = try std.fmt.allocPrint(a, "repaired_{d}.parquet", .{idx});
+        const out_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, out_name });
+        const req = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"scan_all\":true,\"output_url\":\"{s}\"}}", .{ in_path, out_path });
+        const resp = try said(a, &pool, engine, req);
+        try t.expect(resp.get("ok").?.bool);
+        const out_bytes = try tmp.dir.readFileAlloc(t.io, out_name, a, .unlimited);
+        var meta = try zpq.core.parquet.metadata.open(a, out_bytes);
+        defer meta.deinit(a);
+        if (meta.column_orders) |orders| for (orders.items) |ord| try t.expect(ord != 0);
+        const ch = meta.row_groups.items[0].columns.items[0];
+        const cm = ch.meta_data.?;
+        try t.expect(cm.statistics == null);
+        try t.expect(ch.column_index_offset == null);
+        try t.expect(cm.bloom_filter_offset == null);
+        const range = fastpath.chunkRange(&cm, out_bytes.len).?;
+        const cb = out_bytes[range.start..][0..range.len];
+        var pos: usize = 0;
+        while (pos < cb.len) {
+            var pr = thrift.Reader.init(cb[pos..]);
+            const h = try schema.PageHeader.read(&pr);
+            const csz: usize = @intCast(h.compressed_page_size);
+            if (h.type == .DATA_PAGE or h.type == .DATA_PAGE_V2) {
+                const want_id: i16 = if (h.type == .DATA_PAGE) 5 else 8;
+                var hr = thrift.Reader.init(cb[pos..][0..pr.pos]);
+                hr.readStructBegin();
+                while (true) {
+                    const fld = try hr.readFieldBegin();
+                    if (fld.type == .Stop) break;
+                    if (fld.id == want_id and fld.type == .Struct) {
+                        const saved = hr.last_field_id;
+                        hr.last_field_id = 0;
+                        hr.readStructBegin();
+                        while (true) {
+                            const inner = try hr.readFieldBegin();
+                            if (inner.type == .Stop) break;
+                            try t.expect(inner.id != want_id);
+                            try hr.skip(inner.type);
+                        }
+                        hr.last_field_id = saved;
+                    } else try hr.skip(fld.type);
+                }
+            }
+            pos += pr.pos + csz;
+        }
+        const check_sql = try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT count(*) AS n FROM '{s}' WHERE s = 'é'\"}}", .{out_path});
+        const got = try ask(a, &pool, engine, check_sql);
+        try t.expect(std.mem.indexOf(u8, got, "{\\\"n\\\":1}") != null);
+    }
+}

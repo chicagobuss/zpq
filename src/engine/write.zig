@@ -567,6 +567,7 @@ const WriteRows = struct {
             .fpp = self.blooms.leaves,
             .meta = s.meta,
             .scratch = self.ctx.gpa,
+            .strip_carried_claims = self.args.scan_all,
         });
         if (written.rg) |rg| {
             try self.new_row_groups.append(self.arena, rg);
@@ -582,7 +583,7 @@ const WriteRows = struct {
             while (used > 1) : (used -= 1) {
                 // Keep a bounded working set across groups instead of faulting and unmapping every dictionary map.
                 defer _ = scratch.reset(.{ .retain_with_limit = self.args.max_memory / 4 });
-                const candidate = fastpath.coalesce.Plan.init(scratch.allocator(), sources[at..][0..used], kept, .{ .filter_fpp = self.blooms.leaves }) catch |err|
+                const candidate = fastpath.coalesce.Plan.init(scratch.allocator(), sources[at..][0..used], kept, .{ .filter_fpp = self.blooms.leaves, .strip_carried_claims = self.args.scan_all }) catch |err|
                     switch (err) {
                         error.OutOfMemory => blk: {
                             _ = scratch.reset(.free_all);
@@ -606,7 +607,7 @@ const WriteRows = struct {
     }
 
     fn stageSource(self: *WriteRows, a: std.mem.Allocator, parent: std.mem.Allocator, sources: *std.ArrayList(fastpath.coalesce.Source), source: fastpath.coalesce.Source, own: bool) !void {
-        var held = try consumer.prepareCoalesceSource(a, parent, source, self.blooms.leaves);
+        var held = try consumer.prepareCoalesceSource(a, parent, source, self.blooms.leaves, self.args.scan_all);
         if (own) held = try held.ownProjected(a, self.kept_opt);
         try sources.append(a, held);
     }
@@ -774,6 +775,7 @@ const WriteRows = struct {
                     .zstd = self.zstd,
                     .bloom_leaves = self.blooms.leaves,
                     .dictionary_bloom = self.args.bloom_filters_enabled,
+                    .strip_carried_claims = self.args.scan_all,
                     .slots = slots,
                     .window = &window_sem,
                     .completions = &completions_sem,
@@ -977,12 +979,6 @@ const WriteRows = struct {
         t_footer: i64,
     ) !void {
         const footer_span = profile.Span.begin(self.prof);
-        {
-            var so: streaming.SinkOut = .{ .sink = self.sink, .offset = @intCast(self.out_offset) };
-            try self.page_indexes.write(self.arena, &so, self.new_row_groups.items);
-            try fastpath.placeFilters(&so, self.new_row_groups.items);
-            self.out_offset = so.offset;
-        }
         var new_schema_items = self.meta0.schema;
         if (self.select_schema) {
             // Build a flat schema for --select. Each output_spec produces
@@ -1011,10 +1007,11 @@ const WriteRows = struct {
         // is an error instead of a debug assert.
         const footer_leaves = invariant.footerLeafCount(new_schema_items.items);
         const kept_map: ?[]const usize = if (!self.select_schema and self.kept_set != null) kept_in_order else null;
-        // Encoded or coalesced column data makes the file zpq's (row groups copied beside it keep only bounds no writer
-        // quirk reads differently, and unordered leaves drop bounds + ColumnIndex); a pure byte copy or recompression
-        // stays its source's.
-        if (self.need_encoder or self.has_coalesced) {
+        // Encoded, coalesced, or --scan-all output makes the file zpq's (row groups copied beside it keep only bounds
+        // no writer quirk reads differently, and unordered leaves drop bounds + ColumnIndex before page indexes are
+        // written); a pure byte copy or recompression stays its source's.
+        const strip_claims = self.need_encoder or self.has_coalesced or self.args.scan_all;
+        if (strip_claims) {
             for (self.new_row_groups.items) |*rg| {
                 var it = schema.LeafIterator.init(new_schema_items.items);
                 var j: usize = 0;
@@ -1034,11 +1031,17 @@ const WriteRows = struct {
                 }
             }
         }
+        {
+            var so: streaming.SinkOut = .{ .sink = self.sink, .offset = @intCast(self.out_offset) };
+            try self.page_indexes.write(self.arena, &so, self.new_row_groups.items);
+            try fastpath.placeFilters(&so, self.new_row_groups.items);
+            self.out_offset = so.offset;
+        }
         const new_meta: schema.FileMetaData = .{
             .version = self.args.parquet_version.footer(),
             .schema = new_schema_items,
             .num_rows = self.rows_kept,
-            .created_by = if (self.need_encoder or self.has_coalesced) schema.ZPQ_CREATED_BY else self.meta0.created_by,
+            .created_by = if (strip_claims) schema.ZPQ_CREATED_BY else self.meta0.created_by,
             .row_groups = self.new_row_groups,
             .column_orders = try schema.FileMetaData.outputColumnOrdersForSchemaWith(
                 self.arena,
@@ -1046,7 +1049,7 @@ const WriteRows = struct {
                 kept_map,
                 self.copied_from.items,
                 self.need_encoder,
-                self.need_encoder or self.has_coalesced,
+                strip_claims,
             ),
         };
 

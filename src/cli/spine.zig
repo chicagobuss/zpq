@@ -179,6 +179,7 @@ pub fn run(
         }, options.memory),
         .dictionary_bloom = options.bloom_filters_enabled,
         .bloom_fpp = bloom_fpp,
+        .strip_carried_claims = options.scan_all,
     };
     const ran = try if (to_stdout)
         toStdout(gpa, io, &q, options, how, diag)

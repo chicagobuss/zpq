@@ -244,6 +244,7 @@ pub fn write(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery
         }, to.limit),
         .dictionary_bloom = to.dictionary_blooms,
         .bloom_fpp = blooms,
+        .strip_carried_claims = setting.scan_all,
     };
 
     var inputs = try spine.output_file.inputPaths(setting.gpa, q.bound.sources);

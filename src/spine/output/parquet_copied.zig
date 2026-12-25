@@ -183,6 +183,8 @@ pub const Chunk = struct {
     page_policy: writer_statistics.Policy = .trust,
     /// Explicit `--bloom-filter` FPP for this output leaf (null when not explicitly requested).
     bloom_fpp: ?f64 = null,
+    /// True when `--scan-all` / `scan_all` requires stripping all carried source claims.
+    strip_carried_claims: bool = false,
     /// What it takes until its row group is written.
     emit: Allocator,
     /// Scratch allocator for decoding a copied chunk when building an explicit Bloom filter.
@@ -263,8 +265,8 @@ pub const Chunk = struct {
                 return recompress.reportError(error.UnsupportedCodec, sm, to);
             }
         }
-        c.policy = force_policy orelse fastpath.writerPolicy(src.col, meta);
-        c.page_policy = page_policy;
+        c.policy = if (c.strip_carried_claims) .absent else (force_policy orelse fastpath.writerPolicy(src.col, meta));
+        c.page_policy = if (c.strip_carried_claims) .absent else page_policy;
 
         // Clone the single ColumnChunk's Thrift metadata onto `kept` so no footer allocation fails mid-write.
         var one_list: [1]schema.ColumnChunk = .{src.col.*};
@@ -277,7 +279,9 @@ pub const Chunk = struct {
         var dst = cloned_rg.columns.items[0];
         if (dst.meta_data) |*dm| {
             dm.writer_stats = c.policy;
-            if (c.policy != .trust) {
+            if (c.strip_carried_claims) {
+                dm.statistics = null;
+            } else if (c.policy != .trust) {
                 if (dm.statistics) |st| {
                     const pair = if (st.min_value != null and st.max_value != null)
                         [2]?[]const u8{ st.min_value, st.max_value }
@@ -292,9 +296,13 @@ pub const Chunk = struct {
         }
 
         // Pre-validate column_index against writer policy (propagating OutOfMemory!).
-        if (src.column_index) |ci_bytes| {
-            if (try columnIndexUsable(kept, ci_bytes, c.policy)) {
-                dst.column_index_out = (try fastpath.reserializeColumnIndex(kept, ci_bytes)) orelse &.{};
+        if (!c.strip_carried_claims) {
+            if (src.column_index) |ci_bytes| {
+                if (try columnIndexUsable(kept, ci_bytes, c.policy)) {
+                    dst.column_index_out = (try fastpath.reserializeColumnIndex(kept, ci_bytes)) orelse &.{};
+                } else {
+                    dst.column_index_out = &.{};
+                }
             } else {
                 dst.column_index_out = &.{};
             }
@@ -302,7 +310,8 @@ pub const Chunk = struct {
             dst.column_index_out = &.{};
         }
         dst.offset_index_out = &.{};
-        if (validCarriedBloom(src.bloom)) |b| {
+        const carried_bloom = if (c.strip_carried_claims) null else validCarriedBloom(src.bloom);
+        if (carried_bloom) |b| {
             dst.bloom_out = b;
             c.bloom_built = false;
         } else if (c.bloom_fpp) |fpp| {
@@ -373,7 +382,7 @@ pub const Chunk = struct {
                 }
                 // Stripping stats can only shorten headers: equal compressed size means page offsets did not shift.
                 const layout_changed = rewritten.meta_data.?.total_compressed_size != sm.total_compressed_size;
-                if (layout_changed) {
+                if (layout_changed or c.strip_carried_claims) {
                     dst.column_index_out = &.{};
                     dst.offset_index_out = &.{};
                 } else if (pr.src.offset_index) |oi_bytes| {
@@ -433,7 +442,10 @@ pub const Chunk = struct {
                 }
                 // Remap OffsetIndex page locations to their post-recompression offsets; drop both indexes if any
                 // location fails to land on a page start.
-                if (rc.src.offset_index) |oi_bytes| {
+                if (c.strip_carried_claims) {
+                    dst.column_index_out = &.{};
+                    dst.offset_index_out = &.{};
+                } else if (rc.src.offset_index) |oi_bytes| {
                     if (try remapOffsetIndex(kept, re_arena.allocator(), oi_bytes, src_base, new_start, re.pages)) |remapped| {
                         dst.offset_index_out = remapped;
                     } else {
@@ -572,6 +584,8 @@ pub const Recoded = struct {
     chunks: [][]Run,
     /// For each chunk with runs, the Bloom filter that somebody asked for and the source doesn't have.
     blooms: [][]const u8 = &.{},
+    /// True when `--scan-all` / `scan_all` requires stripping all carried source claims.
+    strip_carried_claims: bool = false,
 
     /// Some pages of a chunk, one after another.
     pub const Run = struct {
@@ -604,7 +618,16 @@ pub const Recoded = struct {
         } else return null;
 
         const r = try a.create(Recoded);
-        r.* = .{ .a = a, .arena = .init(a), .whole = f, .to = to, .zstd = file.options.zstd, .runs = &.{}, .chunks = &.{} };
+        r.* = .{
+            .a = a,
+            .arena = .init(a),
+            .whole = f,
+            .to = to,
+            .zstd = file.options.zstd,
+            .runs = &.{},
+            .chunks = &.{},
+            .strip_carried_claims = file.options.strip_carried_claims,
+        };
         errdefer r.deinit();
         const ra = r.arena.allocator();
         var runs: std.ArrayList(Run) = .empty;
@@ -616,11 +639,13 @@ pub const Recoded = struct {
                 try validateChunkPages(src.bytes);
             } else {
                 if (!recompress.canDecompress(meta.codec)) return error.UnsupportedCodec;
-                const src_ord = leafColumnOrder(raw.meta, src.leaf);
-                const page_policy: writer_statistics.Policy = if (src_ord != null and src_ord.? != schema.COLUMN_ORDER_TYPE_DEFINED)
-                    .absent
-                else
-                    fastpath.writerPolicy(src.col, raw.meta);
+                const page_policy = chunkPagePolicy(
+                    file.elements[file.leaves[i].element],
+                    raw.meta,
+                    src,
+                    file.options.strip_carried_claims,
+                    true,
+                );
                 try cut(ra, &runs, src.bytes, file.options.recoded_at_once, .{
                     .pages = undefined,
                     .at = undefined,
@@ -711,7 +736,7 @@ pub const Recoded = struct {
             bloom.* = "";
             const fpp = (if (i < asked.len) asked[i] else null) orelse continue;
             const src = try resolveSourceChunk(r.whole, raw, i);
-            if (runs.len == 0 or validCarriedBloom(src.bloom) != null) continue;
+            if (runs.len == 0 or (!r.strip_carried_claims and validCarriedBloom(src.bloom) != null)) continue;
             bloom.* = (try buildCopiedChunkBloom(a, r.a, src, raw.meta, fpp)) orelse "";
         }
         const chunks = try a.alloc(frame.RawRowGroup.Chunk, r.chunks.len);
@@ -721,9 +746,9 @@ pub const Recoded = struct {
                 .leaf = src.leaf,
                 .origin = src.origin,
                 .bytes = if (runs.len > 0) "" else src.bytes,
-                .column_index = src.column_index,
-                .offset_index = src.offset_index,
-                .bloom = src.bloom,
+                .column_index = if (r.strip_carried_claims) null else src.column_index,
+                .offset_index = if (r.strip_carried_claims) null else src.offset_index,
+                .bloom = if (r.strip_carried_claims) null else src.bloom,
             };
         }
         var light = raw.*;
@@ -809,6 +834,7 @@ pub const Group = struct {
     cuts: typed.Cuts,
     coalesce: bool,
     bloom_fpp: []const ?f64,
+    strip_carried_claims: bool,
     fds: *FdCache,
     stats: *ByteCopyStats,
     chunks_recompressed: *usize,
@@ -848,6 +874,7 @@ pub const Group = struct {
         cuts: typed.Cuts,
         coalesce: bool,
         bloom_fpp: []const ?f64,
+        strip_carried_claims: bool,
         fds: *FdCache,
         stats: *ByteCopyStats,
         chunks_recompressed: *usize,
@@ -863,6 +890,7 @@ pub const Group = struct {
             .cuts = cuts,
             .coalesce = coalesce,
             .bloom_fpp = bloom_fpp,
+            .strip_carried_claims = strip_carried_claims,
             .fds = fds,
             .stats = stats,
             .chunks_recompressed = chunks_recompressed,
@@ -1061,13 +1089,17 @@ pub const Group = struct {
         for (0..n_cols) |i| srcs[i] = try resolveSourceChunk(entry.frame, raw, i);
 
         var any_recompressed = false;
-        var all_trusted = true;
         for (srcs) |sc| {
             const sm = sc.col.meta_data orelse return error.InvalidColumnOffsets;
             if (g.codec) |to| if (sm.codec != to) {
                 any_recompressed = true;
             };
+        }
+        var all_trusted = !g.strip_carried_claims;
+        for (srcs, 0..) |sc, i| {
+            const out_elem = g.elements[g.leaves[i].element];
             if (fastpath.writerPolicy(sc.col, raw.meta) != .trust) all_trusted = false;
+            if (chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed) != .trust) all_trusted = false;
             if (leafColumnOrder(raw.meta, sc.leaf)) |ord| {
                 if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) all_trusted = false;
             }
@@ -1096,13 +1128,13 @@ pub const Group = struct {
         for (0..n_cols) |i| {
             const sc = srcs[i];
             const sm = sc.col.meta_data.?;
+            const out_elem = g.elements[g.leaves[i].element];
             const src_ord = leafColumnOrder(raw.meta, sc.leaf);
             const ord_invalid = src_ord != null and src_ord.? == 0;
-            const ord_foreign = src_ord != null and src_ord.? != schema.COLUMN_ORDER_TYPE_DEFINED;
             const base_policy = fastpath.writerPolicy(sc.col, raw.meta);
-            const force_policy: ?writer_statistics.Policy = if (ord_invalid) .absent else null;
+            const force_policy: ?writer_statistics.Policy = if (g.strip_carried_claims or ord_invalid) .absent else null;
             const chunk_policy = force_policy orelse base_policy;
-            const page_policy: writer_statistics.Policy = if (ord_foreign) .absent else chunk_policy;
+            const page_policy = chunkPagePolicy(out_elem, raw.meta, sc, g.strip_carried_claims, any_recompressed);
             const mode: Chunk.Mode = if (g.codec != null and sm.codec != g.codec.?)
                 .{ .recompress = .{
                     .src = sc,
@@ -1125,6 +1157,7 @@ pub const Group = struct {
                 .leaf = g.leaves[i],
                 .mode = mode,
                 .bloom_fpp = if (i < g.bloom_fpp.len) g.bloom_fpp[i] else null,
+                .strip_carried_claims = g.strip_carried_claims,
                 .emit = ea,
                 .scratch_alloc = g.allocator,
                 .stats = g.stats,
@@ -1138,8 +1171,8 @@ pub const Group = struct {
         return .{
             .rows = entry.rows,
             .chunks = out_chunks,
-            .orders = try frameColumnOrders(ea, raw, srcs),
-            .writer = if (!any_recompressed) .{ .source = raw.meta.created_by } else .zpq,
+            .orders = if (g.strip_carried_claims) .encoded else try frameColumnOrders(ea, raw, srcs),
+            .writer = if (!any_recompressed and !g.strip_carried_claims) .{ .source = raw.meta.created_by } else .zpq,
         };
     }
 
@@ -1156,7 +1189,7 @@ pub const Group = struct {
             const fd = g.fds.lookup(entry.raw);
             dst_fd.* = fd;
             dst_stamp.* = entry.raw.stamp;
-            dst_src.* = try buildCoalesceSource(ea, g.allocator, entry.frame, entry.raw, n_cols, g.bloom_fpp, fd);
+            dst_src.* = try buildCoalesceSource(ea, g.allocator, entry.frame, entry.raw, n_cols, g.bloom_fpp, g.strip_carried_claims, fd);
         }
 
         var used = rem.len;
@@ -1165,7 +1198,7 @@ pub const Group = struct {
             // the first trial reuses the bounded retained capacity from `Group.next`.
             if (used < rem.len) _ = g.plan_arena.reset(.free_all);
             // Propagate OutOfMemory directly so available memory never changes row-group boundaries.
-            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], kept_indices, .{ .filter_fpp = g.bloom_fpp })) |plan| {
+            if (try fastpath.coalesce.Plan.init(g.plan_arena.allocator(), sources[0..used], kept_indices, .{ .filter_fpp = g.bloom_fpp, .strip_carried_claims = g.strip_carried_claims })) |plan| {
                 const run = try ea.create(CoalesceRun);
                 run.* = .{
                     .plan = plan,
@@ -1211,6 +1244,66 @@ pub const Group = struct {
 /// Borrows `f.bytes` directly (zero copy, preserving original file offsets and `fd` for kernel range copies)
 /// whenever all kept chunks lie within `f.bytes`, and falls back to packing into a contiguous slice only for
 /// non-contiguous projected chunks.
+/// Zero-allocation, fail-closed scan for any data-page header carrying min/max bounds.
+/// Empty or null-count-only `Statistics` structs return `false` so pure copies keep zero-copy `whole_run`.
+fn chunkHasPageBounds(bytes: []const u8) bool {
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        var pr = thrift.Reader.init(bytes[pos..]);
+        const h = schema.PageHeader.read(&pr) catch return true;
+        if (h.compressed_page_size < 0) return true;
+        const csz: usize = @intCast(h.compressed_page_size);
+        if (csz > bytes.len - pos - pr.pos) return true;
+        if (h.type == .DATA_PAGE or h.type == .DATA_PAGE_V2) {
+            const want_id: i16 = if (h.type == .DATA_PAGE) 5 else 8;
+            var hr = thrift.Reader.init(bytes[pos..][0..pr.pos]);
+            hr.readStructBegin();
+            while (true) {
+                const fld = hr.readFieldBegin() catch return true;
+                if (fld.type == .Stop) break;
+                if (fld.id == want_id and fld.type == .Struct) {
+                    const saved = hr.last_field_id;
+                    hr.last_field_id = 0;
+                    hr.readStructBegin();
+                    while (true) {
+                        const inner = hr.readFieldBegin() catch return true;
+                        if (inner.type == .Stop) break;
+                        if (inner.id == want_id and inner.type == .Struct) {
+                            const st = schema.Statistics.read(&hr) catch return true;
+                            if (st.min != null or st.max != null or st.min_value != null or st.max_value != null) return true;
+                        } else {
+                            hr.skip(inner.type) catch return true;
+                        }
+                    }
+                    hr.last_field_id = saved;
+                } else {
+                    hr.skip(fld.type) catch return true;
+                }
+            }
+        }
+        pos += pr.pos + csz;
+    }
+    return false;
+}
+
+fn chunkPagePolicy(
+    out_elem: schema.SchemaElement,
+    raw_meta: *const schema.FileMetaData,
+    sc: SourceChunk,
+    strip_carried_claims: bool,
+    recompressing: bool,
+) writer_statistics.Policy {
+    if (strip_carried_claims) return .absent;
+    if (leafColumnOrder(raw_meta, sc.leaf)) |ord| {
+        if (ord != schema.COLUMN_ORDER_TYPE_DEFINED) return .absent;
+    }
+    if (!out_elem.boundOrder().hasOrder()) {
+        if (recompressing or chunkHasPageBounds(sc.bytes)) return .absent;
+    }
+    if (recompressing and !out_elem.deprecatedOrderIsTypeOrder()) return .absent;
+    return fastpath.writerPolicy(sc.col, raw_meta);
+}
+
 fn buildCoalesceSource(
     a: Allocator,
     scratch: Allocator,
@@ -1218,6 +1311,7 @@ fn buildCoalesceSource(
     raw: *const frame.RawRowGroup,
     n_cols: usize,
     bloom_fpp: []const ?f64,
+    strip_carried_claims: bool,
     fd: ?std.posix.fd_t,
 ) !fastpath.coalesce.Source {
     const srcs = try a.alloc(SourceChunk, n_cols);
@@ -1256,13 +1350,15 @@ fn buildCoalesceSource(
         const delta = -@as(i64, @intCast(raw.byte_origin));
         for (srcs, 0..) |sc, i| {
             var col = fastpath.shiftChunk(sc.col, delta);
-            col.bloom_out = if (validCarriedBloom(sc.bloom)) |b|
+            col.bloom_out = if (strip_carried_claims)
+                &.{}
+            else if (validCarriedBloom(sc.bloom)) |b|
                 b
             else if (i < bloom_fpp.len and bloom_fpp[i] != null)
                 (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[i].?)) orelse &.{}
             else
                 &.{};
-            col.column_index_out = sc.column_index orelse &.{};
+            col.column_index_out = if (strip_carried_claims) &.{} else (sc.column_index orelse &.{});
             col.column_index_offset = null;
             col.column_index_length = null;
             col.offset_index_out = &.{};
@@ -1286,13 +1382,15 @@ fn buildCoalesceSource(
         const origin_usize = std.math.cast(usize, sc.origin);
         const delta = -@as(i64, @intCast(sc.origin));
         var col = fastpath.shiftChunk(sc.col, delta);
-        col.bloom_out = if (validCarriedBloom(sc.bloom)) |b|
+        col.bloom_out = if (strip_carried_claims)
+            &.{}
+        else if (validCarriedBloom(sc.bloom)) |b|
             b
         else if (bloom_fpp.len > 0 and bloom_fpp[0] != null)
             (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[0].?)) orelse &.{}
         else
             &.{};
-        col.column_index_out = sc.column_index orelse &.{};
+        col.column_index_out = if (strip_carried_claims) &.{} else (sc.column_index orelse &.{});
         col.column_index_offset = null;
         col.column_index_length = null;
         col.offset_index_out = &.{};
@@ -1316,14 +1414,16 @@ fn buildCoalesceSource(
         @memcpy(buf[pos..][0..sc.bytes.len], sc.bytes);
         const delta = @as(i64, @intCast(pos)) - @as(i64, @intCast(sc.origin));
         var col = fastpath.shiftChunk(sc.col, delta);
-        if (validCarriedBloom(sc.bloom)) |b| {
+        if (strip_carried_claims) {
+            col.bloom_out = &.{};
+        } else if (validCarriedBloom(sc.bloom)) |b| {
             col.bloom_out = b;
         } else if (i < bloom_fpp.len and bloom_fpp[i] != null) {
             col.bloom_out = (try buildCopiedChunkBloom(a, scratch, sc, raw.meta, bloom_fpp[i].?)) orelse &.{};
         } else {
             col.bloom_out = &.{};
         }
-        col.column_index_out = sc.column_index orelse &.{};
+        col.column_index_out = if (strip_carried_claims) &.{} else (sc.column_index orelse &.{});
         col.column_index_offset = null;
         col.column_index_length = null;
         col.offset_index_out = &.{};

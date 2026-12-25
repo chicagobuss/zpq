@@ -105,10 +105,12 @@ three Mini cases whose answers differed within floating-point tolerance.
   `created_by`), joining float page headers, `INTERVAL`/`GEOMETRY`, or single-value dictionaries, or running
   `UPDATE` on long strings, all-NULL/NaN float pages, or geospatial columns. Query affected files with
   `--scan-all` to read every row, and rewrite them from their original source inputs with 0.7.0 to repair
-  them; copying or joining an already damaged 0.6.4 file carries its incorrect bounds forward. If the
-  original inputs are gone, `zpq query damaged.parquet --parquet-version v1 -o repaired.parquet` re-encodes
-  flat files with fresh bounds (files with nested, `FLOAT16`, `INT96`, or copy-only columns still copy their
-  chunks).
+  them; copying or joining an already damaged 0.6.4 file without `--scan-all` carries its incorrect bounds
+  forward. If the original inputs are gone, `zpq query damaged.parquet --scan-all -o repaired.parquet`
+  drops all carried statistics, page headers' statistics, page indexes, and carried Bloom filters from copied
+  columns (including nested, `FLOAT16`, `INT96`, and copy-only columns), so the new file has no bounds for
+  copied columns. To get fresh bounds on flat files, run
+  `zpq query damaged.parquet --parquet-version v1 -o repaired.parquet`.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream

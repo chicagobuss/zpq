@@ -1839,6 +1839,7 @@ pub const RecompressCtx = struct {
     /// Bloom filter probability per leaf (`--bloom-filter`), for copied chunks that carry none.
     bloom_leaves: []const ?f64 = &.{},
     dictionary_bloom: bool = true,
+    strip_carried_claims: bool = false,
     slots: []RecompressSlot,
     window: *std.Io.Semaphore,
     /// The window's permit size and count (`jobUnits`).
@@ -1884,7 +1885,7 @@ fn recompressProducer(w: *RecompressCtx, i: usize) void {
     if (job.arrive()) |_| {
         // Output that could pass this producer's share (a codec that expands, as to UNCOMPRESSED) is not gathered
         // here: the writer recompresses it page by page straight into the sink in its turn.
-        if (recompressedSize(job.rg, w.kept, w.codec) > w.share) {
+        if (w.strip_carried_claims or recompressedSize(job.rg, w.kept, w.codec) > w.share) {
             slot.deferred = true;
         } else if (consumer.recompressRowGroup(
             slot.arena.allocator(),
@@ -1953,6 +1954,7 @@ fn recompressWriter(w: *RecompressCtx) void {
                     .meta = job.meta,
                     .scratch = w.gpa,
                     .dictionary_bloom = w.dictionary_bloom,
+                    .strip_carried_claims = w.strip_carried_claims,
                 },
             )) |out| {
                 if (out.rg) |rg| w.new_row_groups.append(w.arena, rg) catch |e| {

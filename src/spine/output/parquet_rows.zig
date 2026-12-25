@@ -90,6 +90,9 @@ pub const Options = struct {
     dictionary_bloom: bool = true,
     /// Explicit `--bloom-filter COL[:FPP]` probabilities by output leaf index (null where none requested).
     bloom_fpp: []const ?f64 = &.{},
+    /// Drop all carried source metadata claims (statistics, page-header statistics, page indexes,
+    /// and carried Bloom filters) from copied, recompressed, and coalesced chunks (`--scan-all`).
+    strip_carried_claims: bool = false,
 };
 
 /// What is settled of a file before its first row, for everybody who makes a part of it.

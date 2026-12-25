@@ -29,15 +29,26 @@ const core_memory = @import("../memory.zig");
 
 /// Explicit Bloom requests use the established builder before a source gate is released. The coalescer can union
 /// compatible filters or rebuild a complete dictionary's filter without decoding value pages again.
-pub fn prepareCoalesceSource(a: std.mem.Allocator, scratch: std.mem.Allocator, source: fastpath.coalesce.Source, fpp: []const ?f64) !fastpath.coalesce.Source {
-    if (fpp.len == 0) return source;
+pub fn prepareCoalesceSource(
+    a: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    source: fastpath.coalesce.Source,
+    fpp: []const ?f64,
+    strip_carried_claims: bool,
+) !fastpath.coalesce.Source {
+    if (fpp.len == 0 and !strip_carried_claims) return source;
     var result = source;
     const rg = try a.create(schema.RowGroup);
     rg.* = source.rg.*;
     rg.columns = .empty;
     for (source.rg.columns.items, 0..) |*chunk, ci| {
-        var copied = try fastpath.rebaseChunk(a, source.bytes, chunk, 0);
-        try requestedFilter(a, &copied, source.rg, ci, .{ .bytes = source.bytes, .byte_origin = 0 }, .{ .fpp = fpp, .meta = source.meta, .scratch = scratch, .dictionary_bloom = false }, ci);
+        var copied = if (strip_carried_claims)
+            fastpath.shiftChunk(chunk, 0)
+        else
+            try fastpath.rebaseChunk(a, source.bytes, chunk, 0);
+        if (!strip_carried_claims) {
+            try requestedFilter(a, &copied, source.rg, ci, .{ .bytes = source.bytes, .byte_origin = 0 }, .{ .fpp = fpp, .meta = source.meta, .scratch = scratch, .dictionary_bloom = false }, ci);
+        }
         try rg.columns.append(a, copied);
     }
     result.rg = rg;
@@ -74,10 +85,13 @@ pub fn copyRG(
     bloom_write: BloomWrite,
 ) !RGOut {
     invariant.assert(src.byte_origin == 0);
-    // Changed codecs or untrusted page-header statistics can change chunk sizes.
+    // Changed codecs, untrusted page-header statistics, or --scan-all can change chunk sizes/headers.
     var all_kept: ?[]bool = null;
     if (kept_set == null) {
-        for (rg.columns.items) |*chunk| {
+        if (bloom_write.strip_carried_claims) {
+            all_kept = try out_arena.alloc(bool, rg.columns.items.len);
+            @memset(all_kept.?, true);
+        } else for (rg.columns.items) |*chunk| {
             const m = chunk.meta_data orelse return error.InvalidColumnOffsets;
             const changes_codec = if (recompress) |rc| m.codec != rc.codec else false;
             if (!changes_codec and fastpath.writerPolicy(chunk, bloom_write.meta) == .trust) continue;
@@ -87,6 +101,7 @@ pub fn copyRG(
         }
     }
     const kept_eff: ?[]const bool = kept_set orelse all_kept;
+    const emit_idx = emit_page_index and !bloom_write.strip_carried_claims;
 
     var out: streaming.SinkOut = .{ .sink = sink, .offset = @intCast(out_offset.*) };
     defer out_offset.* = out.offset;
@@ -99,7 +114,20 @@ pub fn copyRG(
         for (kept, 0..) |b, ci| {
             if (!b) continue;
             if (ci >= rg.columns.items.len) return error.BadColumnIndex;
-            const safe = fastpath.writerSafeChunk(out_arena, src.bytes, &rg.columns.items[ci], bloom_write.meta);
+            var safe = fastpath.writerSafeChunk(out_arena, src.bytes, &rg.columns.items[ci], bloom_write.meta);
+            if (bloom_write.strip_carried_claims) {
+                if (safe.meta_data) |*sm| {
+                    sm.writer_stats = .absent;
+                    sm.statistics = null;
+                }
+                safe.column_index_offset = null;
+                safe.column_index_length = null;
+                safe.column_index_out = &.{};
+                safe.offset_index_offset = null;
+                safe.offset_index_length = null;
+                safe.offset_index_out = &.{};
+                safe.bloom_out = &.{};
+            }
             const src_chunk = &safe;
             const m = src_chunk.meta_data orelse return error.InvalidColumnOffsets;
             const range = fastpath.chunkRange(&m, std.math.maxInt(usize)) orelse return error.InvalidColumnOffsets;
@@ -114,10 +142,11 @@ pub fn copyRG(
                     range.start,
                     &out,
                     timings,
-                    emit_page_index,
+                    emit_idx,
                     if (rc.done) |d| d[ci] else null,
                     out_arena,
                 );
+                if (bloom_write.strip_carried_claims) written.bloom_out = &.{};
                 try requestedFilter(out_arena, &written, rg, ci, src, bloom_write, new_cols.items.len);
                 try new_cols.append(out_arena, written);
                 rg_total += written.meta_data.?.total_uncompressed_size;
@@ -125,7 +154,8 @@ pub fn copyRG(
             };
             if (m.writer_stats != .trust) {
                 var timed: TimedCopyOut = .{ .out = &out, .timings = timings };
-                var copied = try fastpath.copyPolicyChunk(out_arena, &timed, src.bytes, src_chunk, emit_page_index);
+                var copied = try fastpath.copyPolicyChunk(out_arena, &timed, src.bytes, src_chunk, emit_idx);
+                if (bloom_write.strip_carried_claims) copied.bloom_out = &.{};
                 try requestedFilter(out_arena, &copied, rg, ci, src, bloom_write, new_cols.items.len);
                 try new_cols.append(out_arena, copied);
                 rg_total += copied.meta_data.?.total_uncompressed_size;
@@ -134,7 +164,7 @@ pub fn copyRG(
             const at = try timedRun(&out, src, range.start, slice, timings);
             const delta = offsetDelta(at, range.start);
             // Carry the page index forward, written right after this chunk's data.
-            var copied = try carryChunk(out_arena, src, src_chunk, delta, emit_page_index);
+            var copied = try carryChunk(out_arena, src, src_chunk, delta, emit_idx);
             try requestedFilter(out_arena, &copied, rg, ci, src, bloom_write, new_cols.items.len);
             try new_cols.append(out_arena, copied);
             rg_total += m.total_uncompressed_size;
@@ -470,6 +500,8 @@ pub const BloomWrite = struct {
     scratch: ?std.mem.Allocator = null,
     /// `copyRG` builds the filters there, off the copy thread, instead of on `scratch`.
     jobs: ?*FilterJobs = null,
+    /// Drop all carried source metadata claims (`--scan-all`).
+    strip_carried_claims: bool = false,
 
     pub fn at(self: BloomWrite, i: usize) ?f64 {
         return if (i < self.fpp.len) self.fpp[i] else null;

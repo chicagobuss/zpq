@@ -539,6 +539,7 @@ pub const ParquetSink = struct {
                 self.options.cuts,
                 if (self.layout) |l| l.coalesce else true,
                 self.options.bloom_fpp,
+                self.options.strip_carried_claims,
                 fds,
                 &self.byte_copy,
                 &self.chunks_recompressed,

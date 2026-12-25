@@ -63,6 +63,7 @@ pub const Source = struct {
 pub const Options = struct {
     dictionary_limit: ?usize = null,
     filter_fpp: []const ?f64 = &.{},
+    strip_carried_claims: bool = false,
 };
 const Page = struct {
     source: usize,
@@ -93,6 +94,7 @@ pub const Plan = struct {
     sources: []const Source,
     columns: []Column,
     rows: u64,
+    strip_carried_claims: bool = false,
     /// Null ends a run early; all admission precedes output. Callers retain whole-group copy for a single source.
     pub fn init(a: std.mem.Allocator, sources: []const Source, kept: ?[]const usize, opts: Options) !?Plan {
         if (sources.len < 2) return null;
@@ -142,10 +144,10 @@ pub const Plan = struct {
             try col.entries.ensureTotalCapacity(a, entry_bound);
             try col.dictionary.ensureTotalCapacity(a, byte_bound);
             var first_row: u64 = 0;
-            var stats_complete = true;
-            var bounds_usable = elem.boundOrder().hasOrder() and !elem.boundOrder().isFloat();
+            var stats_complete = !opts.strip_carried_claims;
+            var bounds_usable = !opts.strip_carried_claims and elem.boundOrder().hasOrder() and !elem.boundOrder().isFloat();
             var filter_bits: ?[]u8 = null;
-            var filters_complete = true;
+            var filters_complete = !opts.strip_carried_claims;
             var has_filter = false;
             for (sources, 0..) |s, si| {
                 const chunk = &s.rg.columns.items[ci];
@@ -161,29 +163,38 @@ pub const Plan = struct {
                 if (s.meta.widened(cm.path_in_schema.items)) |w| if (w.converts()) {
                     bounds_usable = false;
                 };
-                if (cm.statistics) |st| {
-                    if (si == 0) {
-                        col.statistics = normalizeStats(st, elem);
-                    } else if (col.statistics) |*acc| mergeStats(acc, st, &elem);
-                } else stats_complete = false;
-                const chunk_has_type_bounds = if (cm.statistics) |cs| cs.typeOrderedBounds(elem) != null else false;
-                const filter = if (chunk.bloom_out.len > 0) chunk.bloom_out else fast.carriedFilter(s.bytes, chunk);
-                if (bloom.bitset(filter)) |bits| {
-                    has_filter = true;
-                    if (filter_bits) |dst| {
-                        if (dst.len == bits.len) {
-                            for (dst, bits) |*d, b| d.* |= b;
-                        } else filters_complete = false;
-                    } else filter_bits = try a.dupe(u8, bits);
-                } else filters_complete = false;
+                if (!opts.strip_carried_claims) {
+                    if (cm.statistics) |st| {
+                        if (si == 0) {
+                            col.statistics = normalizeStats(st, elem);
+                        } else if (col.statistics) |*acc| mergeStats(acc, st, &elem);
+                    } else stats_complete = false;
+                }
+                const chunk_has_type_bounds = if (!opts.strip_carried_claims)
+                    (if (cm.statistics) |cs| cs.typeOrderedBounds(elem) != null else false)
+                else
+                    false;
+                if (!opts.strip_carried_claims) {
+                    const filter = if (chunk.bloom_out.len > 0) chunk.bloom_out else fast.carriedFilter(s.bytes, chunk);
+                    if (bloom.bitset(filter)) |bits| {
+                        has_filter = true;
+                        if (filter_bits) |dst| {
+                            if (dst.len == bits.len) {
+                                for (dst, bits) |*d, b| d.* |= b;
+                            } else filters_complete = false;
+                        } else filter_bits = try a.dupe(u8, bits);
+                    } else filters_complete = false;
+                }
                 var ix: ?schema.ColumnIndex = null;
-                const raw_ix = if (chunk.column_index_out.len > 0) chunk.column_index_out else indexed(s.bytes, chunk.column_index_offset, chunk.column_index_length) orelse &.{};
-                if (raw_ix.len > 0) {
-                    var ir = thrift.Reader.init(raw_ix);
-                    ix = schema.ColumnIndex.read(a, &ir) catch |err| switch (err) {
-                        error.OutOfMemory => return error.OutOfMemory,
-                        else => null,
-                    };
+                if (!opts.strip_carried_claims) {
+                    const raw_ix = if (chunk.column_index_out.len > 0) chunk.column_index_out else indexed(s.bytes, chunk.column_index_offset, chunk.column_index_length) orelse &.{};
+                    if (raw_ix.len > 0) {
+                        var ir = thrift.Reader.init(raw_ix);
+                        ix = schema.ColumnIndex.read(a, &ir) catch |err| switch (err) {
+                            error.OutOfMemory => return error.OutOfMemory,
+                            else => null,
+                        };
+                    }
                 }
                 const range = fast.chunkRange(&cm, s.bytes.len) orelse return error.InvalidColumnOffsets;
                 var pos = range.start;
@@ -259,7 +270,7 @@ pub const Plan = struct {
                         if (ix) |x| if (pi < x.null_pages.items.len and pi < x.min_values.items.len and pi < x.max_values.items.len) {
                             st = .{ .min_value = if (x.null_pages.items[pi]) null else x.min_values.items[pi], .max_value = if (x.null_pages.items[pi]) null else x.max_values.items[pi], .null_count = if (x.null_counts) |nc| if (pi < nc.items.len) nc.items[pi] else null else if (x.null_pages.items[pi]) @intCast(count) else null, .nan_count = if (x.nan_counts) |nc| if (pi < nc.items.len) nc.items[pi] else null else null };
                         };
-                        const drop_hdr_stats = if (raw_st) |rs| !chunk_has_type_bounds or hasUnmirroredDeprecated(rs, elem) else false;
+                        const drop_hdr_stats = if (raw_st) |rs| opts.strip_carried_claims or !chunk_has_type_bounds or hasUnmirroredDeprecated(rs, elem) else false;
                         try col.pages.append(a, .{
                             .source = si,
                             .offset = pos,
@@ -302,7 +313,7 @@ pub const Plan = struct {
                 };
             }
         }
-        return .{ .sources = sources, .columns = columns, .rows = rows };
+        return .{ .sources = sources, .columns = columns, .rows = rows, .strip_carried_claims = opts.strip_carried_claims };
     }
     pub fn write(p: Plan, a: std.mem.Allocator, out: anytype) !schema.RowGroup {
         var columns: std.ArrayList(schema.ColumnChunk) = .empty;
@@ -390,7 +401,7 @@ pub const Plan = struct {
             }
             cm.total_compressed_size = @intCast(out.pos() - start);
             const ord = col.elem.boundOrder();
-            try index.attachWithOptions(a, &chunk, pages.items, &col.elem, .{
+            if (!p.strip_carried_claims) try index.attachWithOptions(a, &chunk, pages.items, &col.elem, .{
                 .unordered = ord.isFloat(),
                 .omit_bounds = !col.bounds_usable or !ord.hasOrder(),
             });
@@ -858,7 +869,7 @@ test "review: a staged fallback copies its serialized column index onto output o
     const s = try testSource(a, null, &.{42}, false, false);
     const bound = [_]u8{ 42, 0, 0, 0 };
     try index.attach(pending.allocator(), &s.rg.columns.items[0], &.{.{ .offset = 0, .size = @intCast(s.bytes.len), .first_row = 0, .rows = 1, .null_count = 0, .min = &bound, .max = &bound }}, &s.meta.schema.items[1]);
-    const held = try @import("../consumer/copy.zig").prepareCoalesceSource(pending.allocator(), a, s, &.{0.01});
+    const held = try @import("../consumer/copy.zig").prepareCoalesceSource(pending.allocator(), a, s, &.{0.01}, false);
     const expected = try a.dupe(u8, held.rg.columns.items[0].column_index_out);
     const streaming = @import("streaming.zig");
     var sink: streaming.MemorySink = .{ .arena = a };

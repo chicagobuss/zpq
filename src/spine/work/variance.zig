@@ -5,10 +5,10 @@
 //! nearest-even double (with exact single-rounded square root for `stddev_*`). Because addition and multiplication are
 //! commutative and associative, every worker split and merge order produces identical bits.
 //!
-//! Inputs sharing the anchor's binary64 exponent stay in a 56-byte inline `fast` state using shifted integer offsets
-//! `d1 = sum(m_i - m_0)` and `d2 = sum((m_i - m_0)^2)`. Any input with another exponent (or overflowing the inline
-//! range) widens lazily to a lease-owned `Wide` superaccumulator spanning the full binary64 range (`2^-1074 .. 2^1023`,
-//! with `S2` in units of `2^-2148`).
+//! Both sums are fixed-point numbers. The 56-byte state counts in units of the lowest bit that the smallest value so
+//! far can have, which leaves room for values about `2^43` apart in magnitude. What doesn't fit goes on in a
+//! lease-owned `Wide` superaccumulator, which spans the full binary64 range (`2^-1074 .. 2^1023`, with `S2` in units of
+//! `2^-2148`).
 
 const std = @import("std");
 const wire = @import("wire.zig");
@@ -37,18 +37,10 @@ pub const Wide = struct {
         addS2(&w.s2, sq, 2 * d.shift);
     }
 
-    fn addFast(w: *Wide, n: u64, anchor: f64, d1: i128, d2: u128) void {
-        const da = decompose(anchor);
-        std.debug.assert(da.frac != 0);
-        const fa: i256 = if (da.negative) -@as(i256, da.frac) else @as(i256, da.frac);
-        const m1: i256 = @as(i256, n) * fa + @as(i256, d1);
-        if (m1 != 0) addS1(&w.s1, @as(u128, @intCast(@abs(m1))), da.shift, m1 < 0);
-        const fa_sq: u256 = @as(u256, da.frac) * @as(u256, da.frac);
-        const n_fa_sq: i256 = @intCast(@as(u256, n) * fa_sq);
-        const m2_signed: i256 = n_fa_sq + 2 * fa * @as(i256, d1) + @as(i256, @intCast(d2));
-        std.debug.assert(m2_signed >= 0);
-        const m2: u256 = @intCast(m2_signed);
-        if (m2 != 0) addS2(&w.s2, m2, 2 * da.shift);
+    /// Add sums in units of `2^(base - 1074)` and of its square.
+    fn addSums(w: *Wide, s1: i128, s2: u192, base: usize) void {
+        addS1(&w.s1, @abs(s1), base, s1 < 0);
+        addS2(&w.s2, s2, 2 * base);
     }
 
     fn mergeWide(w: *Wide, more: *const Wide) void {
@@ -118,105 +110,37 @@ pub const Wide = struct {
 
 pub const Accumulator = struct {
     n: u64 = 0,
-    d1: i128 align(8) = 0,
-    d2: u128 align(8) = 0,
-    /// Anchor binary64 bits when `.fast`, or `*Wide` pointer when `.wide`.
-    payload: u64 = 0,
-    tag: Tag = .empty,
+    /// In units of `2^(base - 1074)`.
+    s1: i128 align(8) = 0,
+    /// In units of the square of that, the lowest word first. Zero as long as all values are. If `form` is `.wide`, the
+    /// first word says where that is.
+    s2: [3]u64 = @splat(0),
+    base: u32 = 0,
+    form: Form = .fixed,
 
-    const Tag = enum(u64) {
-        empty,
-        zero_only,
-        fast,
-        wide,
-        nonfinite,
-    };
-
-    /// Keep `fast` deltas well inside `i256` / `u256` for `addFast` and `answer` (Cauchy-Schwarz: `d1^2 <= n * d2`).
-    const max_fast_n: u64 = (@as(u64, 1) << 60);
-    const max_fast_d1: i128 = (@as(i128, 1) << 94);
-    const max_fast_d2: u128 = (@as(u128, 1) << 120);
+    const Form = enum(u32) { fixed, wide, nonfinite };
 
     comptime {
-        std.debug.assert(@alignOf(Accumulator) <= @alignOf(u64) and @sizeOf(Accumulator) % @sizeOf(u64) == 0);
+        std.debug.assert(@alignOf(Accumulator) <= @alignOf(u64) and @sizeOf(Accumulator) == 56);
     }
 
     pub fn deinit(acc: *Accumulator, a: Allocator) void {
-        if (acc.tag == .wide) a.destroy(acc.widePtr());
+        if (acc.form == .wide) a.destroy(acc.widePtr());
         acc.* = .{};
     }
 
     pub fn extraBytes(acc: *const Accumulator) usize {
-        return if (acc.tag == .wide) @sizeOf(Wide) else 0;
+        return if (acc.form == .wide) @sizeOf(Wide) else 0;
     }
 
     pub fn add(acc: *Accumulator, a: Allocator, x: f64) !void {
-        if (!std.math.isFinite(x)) {
-            if (acc.tag == .wide) a.destroy(acc.widePtr());
-            acc.n += 1;
-            acc.d1 = 0;
-            acc.d2 = 0;
-            acc.payload = 0;
-            acc.tag = .nonfinite;
-            return;
+        if (!std.math.isFinite(x)) return acc.addNonfinite(a, 1);
+        const d = decompose(x);
+        const s1: i128 = if (d.negative) -@as(i128, d.frac) else d.frac;
+        if (acc.form != .fixed or !acc.addSums(s1, @as(u128, d.frac) * d.frac, @intCast(d.shift))) {
+            if (try acc.widened(a)) |wide| wide.add(x);
         }
-        switch (acc.tag) {
-            .nonfinite => {
-                acc.n += 1;
-            },
-            .empty => {
-                acc.n = 1;
-                if (x == 0) {
-                    acc.tag = .zero_only;
-                } else {
-                    acc.payload = @bitCast(x);
-                    acc.d1 = 0;
-                    acc.d2 = 0;
-                    acc.tag = .fast;
-                }
-            },
-            .zero_only => {
-                if (x == 0) {
-                    acc.n += 1;
-                    return;
-                }
-                const dx = decompose(x);
-                const fa: i128 = if (dx.negative) -@as(i128, dx.frac) else @as(i128, dx.frac);
-                const next_n = acc.n + 1;
-                const neg_fa = -fa;
-                const d1_opt = std.math.mul(i128, @as(i128, acc.n), neg_fa) catch null;
-                const sq_u128: u128 = @as(u128, dx.frac) * @as(u128, dx.frac);
-                const d2_opt = std.math.mul(u128, @as(u128, acc.n), sq_u128) catch null;
-                if (next_n <= max_fast_n and d1_opt != null and d2_opt != null and
-                    @abs(d1_opt.?) <= max_fast_d1 and d2_opt.? <= max_fast_d2)
-                {
-                    acc.n = next_n;
-                    acc.payload = @bitCast(x);
-                    acc.d1 = d1_opt.?;
-                    acc.d2 = d2_opt.?;
-                    acc.tag = .fast;
-                    return;
-                }
-                const wide = try a.create(Wide);
-                wide.* = .{};
-                wide.add(x);
-                acc.n = next_n;
-                acc.d1 = 0;
-                acc.d2 = 0;
-                acc.payload = @intFromPtr(wide);
-                acc.tag = .wide;
-            },
-            .fast => {
-                if (acc.tryAddFast(x)) return;
-                try acc.widen(a);
-                acc.n += 1;
-                acc.widePtr().add(x);
-            },
-            .wide => {
-                acc.n += 1;
-                acc.widePtr().add(x);
-            },
-        }
+        acc.n += 1;
     }
 
     pub fn addAll(acc: *Accumulator, a: Allocator, values: []const f64) !void {
@@ -224,106 +148,45 @@ pub const Accumulator = struct {
     }
 
     pub fn merge(acc: *Accumulator, a: Allocator, more: *const Accumulator) !void {
-        if (more.n == 0) return;
-        if (more.tag == .nonfinite or acc.tag == .nonfinite) {
-            if (acc.tag == .wide) a.destroy(acc.widePtr());
-            acc.n += more.n;
-            acc.d1 = 0;
-            acc.d2 = 0;
-            acc.payload = 0;
-            acc.tag = .nonfinite;
-            return;
+        if (more.form == .nonfinite) return acc.addNonfinite(a, more.n);
+        const both_fixed = acc.form == .fixed and more.form == .fixed;
+        if (!both_fixed or !acc.addSums(more.s1, more.squares(), more.base)) {
+            if (try acc.widened(a)) |wide| switch (more.form) {
+                .wide => wide.mergeWide(more.widePtr()),
+                else => wide.addSums(more.s1, more.squares(), more.base),
+            };
         }
-        if (acc.n == 0) {
-            if (more.tag == .wide) {
-                const wide = try a.create(Wide);
-                wide.* = more.widePtr().*;
-                acc.* = .{ .n = more.n, .payload = @intFromPtr(wide), .tag = .wide };
-            } else {
-                acc.* = more.*;
-            }
-            return;
-        }
-        if (more.tag == .zero_only) {
-            if (acc.tag == .zero_only or acc.tag == .wide) {
-                acc.n += more.n;
-                return;
-            }
-            // `.fast` with `more.n` zeros: shift `d1` and `d2` by `-anchor` per zero.
-            const anchor: f64 = @bitCast(acc.payload);
-            const da = decompose(anchor);
-            const fa: i128 = if (da.negative) -@as(i128, da.frac) else @as(i128, da.frac);
-            const next_n = std.math.add(u64, acc.n, more.n) catch return acc.mergeViaWide(a, more);
-            const add_d1 = std.math.mul(i128, @as(i128, more.n), -fa) catch return acc.mergeViaWide(a, more);
-            const next_d1 = std.math.add(i128, acc.d1, add_d1) catch return acc.mergeViaWide(a, more);
-            const sq: u128 = @as(u128, da.frac) * @as(u128, da.frac);
-            const add_d2 = std.math.mul(u128, @as(u128, more.n), sq) catch return acc.mergeViaWide(a, more);
-            const next_d2 = std.math.add(u128, acc.d2, add_d2) catch return acc.mergeViaWide(a, more);
-            if (next_n <= max_fast_n and @abs(next_d1) <= max_fast_d1 and next_d2 <= max_fast_d2) {
-                acc.n = next_n;
-                acc.d1 = next_d1;
-                acc.d2 = next_d2;
-                return;
-            }
-            return acc.mergeViaWide(a, more);
-        }
-        if (acc.tag == .fast and more.tag == .fast) {
-            const a_anchor: f64 = @bitCast(acc.payload);
-            const m_anchor: f64 = @bitCast(more.payload);
-            const da = decompose(a_anchor);
-            const dm = decompose(m_anchor);
-            if (da.shift == dm.shift) {
-                const fa: i128 = if (da.negative) -@as(i128, da.frac) else @as(i128, da.frac);
-                const fm: i128 = if (dm.negative) -@as(i128, dm.frac) else @as(i128, dm.frac);
-                const delta: i128 = fm - fa;
-                const next_n = std.math.add(u64, acc.n, more.n) catch return acc.mergeViaWide(a, more);
-                const shift_d1 = std.math.mul(i128, @as(i128, more.n), delta) catch return acc.mergeViaWide(a, more);
-                const mid_d1 = std.math.add(i128, more.d1, shift_d1) catch return acc.mergeViaWide(a, more);
-                const next_d1 = std.math.add(i128, acc.d1, mid_d1) catch return acc.mergeViaWide(a, more);
-                const two_d_d1 = std.math.mul(i128, 2 * delta, more.d1) catch return acc.mergeViaWide(a, more);
-                const delta_abs: u128 = @intCast(@abs(delta));
-                const delta_sq = std.math.mul(u128, delta_abs, delta_abs) catch return acc.mergeViaWide(a, more);
-                const n_delta_sq = std.math.mul(u128, @as(u128, more.n), delta_sq) catch return acc.mergeViaWide(a, more);
-                const term2: i256 = @as(i256, @intCast(more.d2)) + @as(i256, two_d_d1) + @as(i256, @intCast(n_delta_sq));
-                if (term2 >= 0 and term2 <= max_fast_d2) {
-                    const next_d2 = std.math.add(u128, acc.d2, @as(u128, @intCast(term2))) catch return acc.mergeViaWide(a, more);
-                    if (next_n <= max_fast_n and @abs(next_d1) <= max_fast_d1 and next_d2 <= max_fast_d2) {
-                        acc.n = next_n;
-                        acc.d1 = next_d1;
-                        acc.d2 = next_d2;
-                        return;
-                    }
-                }
-            }
-        }
-        return acc.mergeViaWide(a, more);
+        acc.n += more.n;
     }
 
     pub const sent_words = 7;
     /// All of it. If it is in a `Wide`, that follows after the block.
     pub fn sent(acc: *const Accumulator) [sent_words]u64 {
-        const d1 = wire.zigzag(i128, acc.d1);
-        const payload = if (acc.tag == .wide) 0 else acc.payload;
-        return .{ acc.n, @truncate(d1), @truncate(d1 >> 64), @truncate(acc.d2), @truncate(acc.d2 >> 64), payload, @backingInt(acc.tag) };
+        const s1 = wire.zigzag(i128, acc.s1);
+        const s2: [3]u64 = if (acc.form == .wide) @splat(0) else acc.s2;
+        const last = @as(u64, @backingInt(acc.form)) << 32 | acc.base;
+        return .{ acc.n, @truncate(s1), @truncate(s1 >> 64), s2[0], s2[1], s2[2], last };
     }
     pub fn sendApart(acc: *const Accumulator, out: *wire.Out) !void {
-        if (acc.tag != .wide) return;
+        if (acc.form != .wide) return;
         for (acc.widePtr().s1) |word| try out.word(word);
         for (acc.widePtr().s2) |word| try out.word(word);
     }
     pub fn received(words: [sent_words]u64, in: *wire.In) !Accumulator {
         var acc: Accumulator = .{
             .n = words[0],
-            .d1 = wire.unzigzag(i128, @as(u128, words[2]) << 64 | words[1]),
-            .d2 = @as(u128, words[4]) << 64 | words[3],
-            .payload = words[5],
-            .tag = std.enums.fromInt(Tag, words[6]) orelse return error.DamagedGroups,
+            .s1 = wire.unzigzag(i128, @as(u128, words[2]) << 64 | words[1]),
+            .s2 = words[3..6].*,
+            .base = @truncate(words[6]),
+            .form = std.enums.fromInt(Form, words[6] >> 32) orelse return error.DamagedGroups,
         };
-        if (acc.tag != .wide) return acc;
+        // No values have such sums.
+        if (acc.base > decompose(std.math.floatMax(f64)).shift or acc.numerator() == null) return error.DamagedGroups;
+        if (acc.form != .wide) return acc;
         const wide = try in.brief.create(Wide);
         for (&wide.s1) |*word| word.* = try in.word();
         for (&wide.s2) |*word| word.* = try in.word();
-        acc.payload = @intFromPtr(wide);
+        acc.s2[0] = @intFromPtr(wide);
         return acc;
     }
 
@@ -331,98 +194,78 @@ pub const Accumulator = struct {
         if (acc.n == 0) return null;
         const is_sample = kind == .var_samp or kind == .stddev_samp;
         if (acc.n == 1) return if (is_sample) null else 0.0;
-        if (acc.tag == .nonfinite) return std.math.nan(f64);
-        if (acc.tag == .zero_only) return 0.0;
+        if (acc.form == .nonfinite) return std.math.nan(f64);
         const is_sqrt = kind == .stddev_samp or kind == .stddev_pop;
         const n128: u128 = acc.n;
         const denom: u128 = if (is_sample) n128 * (n128 - 1) else n128 * n128;
-        if (acc.tag == .fast) {
-            const anchor: f64 = @bitCast(acc.payload);
-            const da = decompose(anchor);
-            const n_d2: u256 = @as(u256, acc.n) * @as(u256, acc.d2);
-            const d1_abs: u256 = @intCast(@abs(acc.d1));
-            const d1_sq: u256 = d1_abs * d1_abs;
-            std.debug.assert(n_d2 >= d1_sq);
-            const num_u256: u256 = n_d2 - d1_sq;
-            const words = [4]u64{
-                @truncate(num_u256),
-                @truncate(num_u256 >> 64),
-                @truncate(num_u256 >> 128),
-                @truncate(num_u256 >> 192),
-            };
-            const exp2: i32 = 2 * (@as(i32, @intCast(da.shift)) - 1074);
-            return finalizeWords(&words, exp2, denom, is_sqrt);
+        if (acc.form == .wide) {
+            const num = acc.widePtr().exactNumerator(acc.n);
+            return finalizeWords(&num, -2148, denom, is_sqrt);
         }
-        const num = acc.widePtr().exactNumerator(acc.n);
-        return finalizeWords(&num, -2148, denom, is_sqrt);
+        const num = acc.numerator().?;
+        const words = [4]u64{ @truncate(num), @truncate(num >> 64), @truncate(num >> 128), @truncate(num >> 192) };
+        return finalizeWords(&words, 2 * (@as(i32, @intCast(acc.base)) - 1074), denom, is_sqrt);
     }
 
-    fn tryAddFast(acc: *Accumulator, x: f64) bool {
-        if (acc.n >= max_fast_n) return false;
-        const anchor: f64 = @bitCast(acc.payload);
-        const da = decompose(anchor);
-        const fa: i128 = if (da.negative) -@as(i128, da.frac) else @as(i128, da.frac);
-        const dx: i128 = if (x == 0) -fa else blk: {
-            const xv = decompose(x);
-            if (xv.shift != da.shift) return false;
-            const fx: i128 = if (xv.negative) -@as(i128, xv.frac) else @as(i128, xv.frac);
-            break :blk fx - fa;
-        };
-        const dx_abs: u128 = @intCast(@abs(dx));
-        const dx_sq: u128 = dx_abs * dx_abs;
-        const next_d1 = std.math.add(i128, acc.d1, dx) catch return false;
-        const next_d2 = std.math.add(u128, acc.d2, dx_sq) catch return false;
-        if (@abs(next_d1) > max_fast_d1 or next_d2 > max_fast_d2) return false;
-        acc.n += 1;
-        acc.d1 = next_d1;
-        acc.d2 = next_d2;
+    /// Exact `n * S2 - S1^2` in units of `2^(2 * (base - 1074))`, which is negative for no values there are.
+    fn numerator(acc: *const Accumulator) ?u256 {
+        const s1: u256 = @abs(acc.s1);
+        return std.math.sub(u256, @as(u256, acc.n) * acc.squares(), s1 * s1) catch null;
+    }
+
+    fn squares(acc: *const Accumulator) u192 {
+        return @as(u192, acc.s2[2]) << 128 | @as(u192, acc.s2[1]) << 64 | acc.s2[0];
+    }
+
+    /// Add sums in units of `2^(base - 1074)` and of its square, or change nothing if there is no room.
+    inline fn addSums(acc: *Accumulator, s1: i128, s2: u192, base: u32) bool {
+        if (s2 == 0) return true;
+        const own = acc.squares();
+        const own_base = if (own == 0) base else acc.base;
+        const least = @min(own_base, base);
+        const own_s1, const own_s2 = inUnits(acc.s1, own, own_base - least) orelse return false;
+        const its_s1, const its_s2 = inUnits(s1, s2, base - least) orelse return false;
+        const all_s1, const past_s1 = @addWithOverflow(own_s1, its_s1);
+        const all_s2, const past_s2 = @addWithOverflow(own_s2, its_s2);
+        if (past_s1 | past_s2 != 0) return false;
+        acc.s1 = all_s1;
+        acc.s2 = .{ @truncate(all_s2), @truncate(all_s2 >> 64), @truncate(all_s2 >> 128) };
+        acc.base = least;
         return true;
     }
 
-    fn widen(acc: *Accumulator, a: Allocator) !void {
-        if (acc.tag == .wide) return;
-        const wide = try a.create(Wide);
-        wide.* = .{};
-        if (acc.tag == .fast) {
-            wide.addFast(acc.n, @bitCast(acc.payload), acc.d1, acc.d2);
-        }
-        acc.d1 = 0;
-        acc.d2 = 0;
-        acc.payload = @intFromPtr(wide);
-        acc.tag = .wide;
+    /// Sums in units that are smaller by `2^down`, or null if there is no room.
+    inline fn inUnits(s1: i128, s2: u192, down: u32) ?struct { i128, u192 } {
+        if (down == 0) return .{ s1, s2 };
+        if (@clz(s2) < 2 * down) return null;
+        const more, const past = @shlWithOverflow(s1, @as(u7, @intCast(down)));
+        return if (past != 0) null else .{ more, s2 << @intCast(2 * down) };
     }
 
-    fn mergeViaWide(acc: *Accumulator, a: Allocator, more: *const Accumulator) !void {
-        // Allocate and populate before mutating `acc` so OOM leaves both `acc` and `more` unchanged.
-        if (acc.tag == .wide) {
-            const dst = acc.widePtr();
-            switch (more.tag) {
-                .empty, .zero_only => {},
-                .fast => dst.addFast(more.n, @bitCast(more.payload), more.d1, more.d2),
-                .wide => dst.mergeWide(more.widePtr()),
-                .nonfinite => unreachable,
-            }
-            acc.n += more.n;
-            return;
+    /// Where the sums are from now on, or null if they don't matter any more.
+    fn widened(acc: *Accumulator, a: Allocator) !?*Wide {
+        switch (acc.form) {
+            .nonfinite => return null,
+            .wide => {},
+            .fixed => {
+                const wide = try a.create(Wide);
+                wide.* = .{};
+                wide.addSums(acc.s1, acc.squares(), acc.base);
+                acc.* = .{ .n = acc.n, .s2 = .{ @intFromPtr(wide), 0, 0 }, .form = .wide };
+            },
         }
-        const wide = try a.create(Wide);
-        wide.* = .{};
-        if (acc.tag == .fast) wide.addFast(acc.n, @bitCast(acc.payload), acc.d1, acc.d2);
-        switch (more.tag) {
-            .empty, .zero_only => {},
-            .fast => wide.addFast(more.n, @bitCast(more.payload), more.d1, more.d2),
-            .wide => wide.mergeWide(more.widePtr()),
-            .nonfinite => unreachable,
-        }
-        acc.n += more.n;
-        acc.d1 = 0;
-        acc.d2 = 0;
-        acc.payload = @intFromPtr(wide);
-        acc.tag = .wide;
+        return acc.widePtr();
+    }
+
+    /// Values of which one or more aren't finite. They decide the result alone.
+    fn addNonfinite(acc: *Accumulator, a: Allocator, n: u64) void {
+        const all = acc.n + n;
+        acc.deinit(a);
+        acc.* = .{ .n = all, .form = .nonfinite };
     }
 
     inline fn widePtr(acc: *const Accumulator) *Wide {
-        return @ptrFromInt(@as(usize, @intCast(acc.payload)));
+        return @ptrFromInt(@as(usize, @intCast(acc.s2[0])));
     }
 };
 
@@ -474,7 +317,7 @@ fn addS1(words: *[34]u64, mag: u128, shift: usize, negative: bool) void {
 fn addS2(words: *[67]u64, mag: u256, shift: usize) void {
     const at = shift / 64;
     const bit_shift: u8 = @intCast(shift % 64);
-    // `mag` is at most ~182 bits (from `addFast`) and `bit_shift` is even in 0..62, so shifted value is < 2^244.
+    // `mag` has at most 192 bits (from `addSums`) and `bit_shift` is even in 0..62, so shifted value is < 2^254.
     const shifted: u256 = mag << bit_shift;
     const add_words = [4]u64{
         @truncate(shifted),
@@ -798,13 +641,89 @@ test "variance: fast+widen+3-way-merge matches Wide-only bits across randomized 
     }
 }
 
+test "variance: values of ordinary magnitudes take no memory, and wherever the room ends the result is the same" {
+    const t = std.testing;
+    const a = t.allocator;
+    const largest = 2 - 0x1p-52; // all bits set
+    // Whether the squares of two values have room together.
+    for ([_]struct { bool, [2]f64 }{
+        .{ true, .{ 0.01, 1e9 } },
+        .{ true, .{ largest, largest * 0x1p43 } },
+        .{ true, .{ -largest * 0x1p-1022, 0x1p-979 } },
+        .{ true, .{ 0x1p-1074, largest * 0x1p-979 } },
+        .{ true, .{ largest * 0x1p1023, -0x1p980 } },
+        .{ false, .{ 1, 0x1p44 } },
+        .{ false, .{ 0x1p-1074, 0x1p-978 } },
+        .{ false, .{ largest * 0x1p1023, 0x1p979 } },
+    }) |case| for ([_]bool{ false, true }) |turned| {
+        const fits, const values = case;
+        const x = values[@intFromBool(turned)];
+        const y = values[@intFromBool(!turned)];
+        errdefer std.debug.print("{x} and {x}\n", .{ x, y });
+        var one: Accumulator = .{};
+        defer one.deinit(a);
+        var other: Accumulator = .{};
+        defer other.deinit(a);
+        const room = if (fits) t.failing_allocator else a;
+        try one.addAll(room, &.{ 0, x, y });
+        try other.addAll(room, &.{ y, -0.0 });
+        try t.expectEqual(fits, one.extraBytes() == 0);
+        inline for (std.enums.values(Kind)) |kind| {
+            try t.expectEqual(runWideOnly(&.{ 0, x, y }, kind), one.answer(kind));
+        }
+        // Two of the larger square may be too much, and a second one of the smaller never is.
+        try one.merge(a, &other);
+        inline for (std.enums.values(Kind)) |kind| {
+            try t.expectEqual(runWideOnly(&.{ 0, x, y, y, 0 }, kind), one.answer(kind));
+        }
+    };
+
+    // Twice as many each time, until the sums don't fit any more.
+    var prng: std.Random.DefaultPrng = .init(9);
+    const r = prng.random();
+    for ([_]u6{ 0, 10, 20, 33, 43 }) |apart| {
+        var some: Accumulator = .{};
+        defer some.deinit(a);
+        var wide: Accumulator = .{};
+        defer wide.deinit(a);
+        _ = try wide.widened(a);
+        for (0..64) |i| {
+            const up = if (i == 0) 0 else if (i == 1) apart else r.uintAtMost(u6, apart);
+            const size = (1 + r.float(f64)) * @as(f64, @floatFromInt(@as(u64, 1) << up));
+            const x = if (r.boolean()) size else -size;
+            try some.add(a, x);
+            try wide.add(a, x);
+        }
+        while (some.n < 1 << 62) {
+            // What the one says of itself is what another program gets.
+            var out: wire.Out = .{ .a = a };
+            defer out.bytes.deinit(a);
+            try some.sendApart(&out);
+            var arena: std.heap.ArenaAllocator = .init(a);
+            defer arena.deinit();
+            var in: wire.In = .{ .left = out.bytes.items, .brief = arena.allocator(), .share = 0 };
+            const same: Accumulator = try .received(some.sent(), &in);
+            try some.merge(a, &same);
+            const half = wide.widePtr().*;
+            wide.widePtr().mergeWide(&half);
+            wide.n *= 2;
+            inline for (std.enums.values(Kind)) |kind| try t.expectEqual(wide.answer(kind), some.answer(kind));
+        }
+        try t.expectEqual(apart > 12, some.extraBytes() > 0);
+    }
+    var nowhere: wire.In = .{ .left = &.{}, .brief = t.failing_allocator, .share = 0 };
+    for ([_][7]u64{ .{ 1, 6, 0, 8, 0, 0, 0 }, .{ 2, 0, 0, 1, 0, 0, 2046 }, .{ 2, 0, 0, 1, 0, 0, 3 << 32 } }) |words| {
+        try t.expectError(error.DamagedGroups, Accumulator.received(words, &nowhere));
+    }
+}
+
 test "variance: OOM during widen add and merge preserves state and const donor" {
     const Case = struct {
         fn run(a: Allocator) !void {
             var dst: Accumulator = .{};
             defer dst.deinit(a);
             try dst.add(a, 1e10);
-            try dst.add(a, 1.0); // widens dst
+            try dst.add(a, 1e-10); // widens dst
 
             var donor: Accumulator = .{};
             defer donor.deinit(a);
@@ -812,18 +731,20 @@ test "variance: OOM during widen add and merge preserves state and const donor" 
             try donor.add(a, 2.0); // widens donor
 
             try dst.merge(a, &donor);
-            try std.testing.expectEqual(@as(?f64, runWideOnly(&.{ 1e10, 1.0, 1e200, 2.0 }, .var_pop)), dst.answer(.var_pop));
+            const all = [_]f64{ 1e10, 1e-10, 1e200, 2.0 };
+            try std.testing.expectEqual(runWideOnly(&all, .var_pop), dst.answer(.var_pop));
             try std.testing.expectEqual(@as(?f64, runWideOnly(&.{ 1e200, 2.0 }, .var_pop)), donor.answer(.var_pop));
 
-            // Also widen via merging two fast states with different exponents.
+            // Also widen by merging two that are too far apart.
             var f1: Accumulator = .{};
             defer f1.deinit(a);
             var f2: Accumulator = .{};
             defer f2.deinit(a);
             try f1.add(a, 4.0);
-            try f2.add(a, 16.0);
+            try f2.add(a, 0x1p60);
             try f1.merge(a, &f2);
-            try std.testing.expectEqual(@as(?f64, 36.0), f1.answer(.var_pop));
+            try std.testing.expectEqual(runWideOnly(&.{ 4.0, 0x1p60 }, .var_pop), f1.answer(.var_pop));
+            try std.testing.expect(f1.extraBytes() > 0);
             try std.testing.expectEqual(@as(?f64, 0.0), f2.answer(.var_pop));
         }
     };

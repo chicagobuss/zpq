@@ -84,7 +84,7 @@ const rules = [_]Rule{
     // Steps see tiles. What a Parquet page or a file is, they can't even name.
     .{
         &.{ "spine/work.zig", "spine/work/" },
-        &.{ contract, shapes, passing, per_entry, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/scratch.zig" },
+        &.{ contract, shapes, passing, per_entry, "spine/stage.zig", "spine/work/", "core/bytes.zig", "core/cmp.zig", "core/dec_sum.zig", "core/expr/aggregate/quantile.zig", "core/hw.zig", "core/huge_pages.zig", "core/scratch.zig" },
     },
     // The one place that writes to a file here. How row groups are laid out it takes from the Parquet writer.
     .{

@@ -16,6 +16,7 @@ const Texts = @import("kept.zig").Texts;
 const text_word = @import("text_word.zig");
 const Layout = @import("groups.zig").Layout;
 const Part = @import("groups.zig").Part;
+const huge_pages = @import("../../core/huge_pages.zig");
 const Allocator = std.mem.Allocator;
 
 /// What a row has, in this order. All that isn't there is zero, and a row says what that is only once a worker has met
@@ -151,6 +152,13 @@ pub const Lists = struct {
     /// What rows say from here on, beyond what all do.
     more: Form.More = .nothing,
     slabs: std.ArrayList([]align(largest) u8) = .empty,
+    /// Those that take whole large pages.
+    large: std.ArrayList([]align(huge_pages.huge_page_size) u8) = .empty,
+    /// The most bytes to ask for at once, and how many come in all, as far as anybody knows.
+    slab: usize,
+    coming: u64,
+    /// Whether to ask the system for large pages. Null until there is enough for one.
+    wants_large: ?bool = null,
     /// What the last slab still has room for.
     left: []u8 = &.{},
     /// Chunks that had rows once, each with the address of the next.
@@ -167,8 +175,10 @@ pub const Lists = struct {
     /// No chunk is larger. The system hands out memory in pieces of this size.
     pub const largest = 4 << 10;
     pub const smallest = 512;
-    /// Larger ones are only better for the system, and with less there would be very many.
-    const slab = 1 << 20;
+    /// The least that a full slab has. With smaller ones there would be very many.
+    const least_slab = 1 << 20;
+    /// Larger ones are no better for the system.
+    const most_slab = 4 * huge_pages.huge_page_size;
 
     const Header = extern struct {
         /// The address of the one with the rows before, or zero.
@@ -192,7 +202,13 @@ pub const Lists = struct {
         room: usize = 0,
     };
 
-    pub const Plan = struct { shares: usize, chunk: usize };
+    pub const Plan = struct {
+        shares: usize,
+        chunk: usize,
+        slab: usize = least_slab,
+        /// How many bytes all workers' rows take, if that is known before they come.
+        coming: u64 = 0,
+    };
 
     /// Into how many shares to sort rows, if one worker's lists may take `bytes`: as many as have a few chunks each.
     /// Null if that is too little for it to be worth anything, or if a chunk would have too few rows.
@@ -205,7 +221,9 @@ pub const Lists = struct {
         if (small > largest or bytes / small / chunks < least) return null;
         const shares = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / (chunks * largest / 2)), least, most);
         const chunk = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / (chunks * shares)), small, largest);
-        return .{ .shares = shares, .chunk = chunk };
+        // No more than a quarter may be empty.
+        const slab = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / 4), least_slab, most_slab);
+        return .{ .shares = shares, .chunk = chunk, .slab = slab };
     }
 
     pub fn init(a: Allocator, form: *const Form, plan: Plan, columns: usize) !Lists {
@@ -221,6 +239,8 @@ pub const Lists = struct {
             .ends = ends,
             .shift = @intCast(@as(u7, 64) - std.math.log2_int(usize, plan.shares)),
             .chunk = plan.chunk,
+            .slab = plan.slab,
+            .coming = plan.coming,
             .seen = seen,
         };
     }
@@ -228,6 +248,8 @@ pub const Lists = struct {
     pub fn deinit(l: *Lists) void {
         for (l.slabs.items) |some| l.a.free(some);
         l.slabs.deinit(l.a);
+        for (l.large.items) |some| l.a.free(some);
+        l.large.deinit(l.a);
         l.texts.deinit(l.a);
         for (l.seen) |*seen| seen.at.deinit(l.a);
         l.a.free(l.seen);
@@ -456,17 +478,34 @@ pub const Lists = struct {
             l.spare = header(at).before;
             return at;
         }
-        if (l.left.len == 0) {
-            try l.slabs.ensureUnusedCapacity(l.a, 1);
-            // As much as there is already, so that few rows take little.
-            const bytes = std.math.clamp(l.chunks * l.chunk, 16 * largest, slab);
-            const new = try l.a.alignedAlloc(u8, .fromByteUnits(largest), std.mem.alignForward(usize, bytes, largest));
-            l.slabs.appendAssumeCapacity(new);
-            l.left = new;
-        }
+        if (l.left.len == 0) l.left = try l.newSlab();
         const at = @intFromPtr(l.left.ptr);
         l.left = l.left[l.chunk..];
         return at;
+    }
+
+    /// As much as there is already, so that few rows take little.
+    fn newSlab(l: *Lists) ![]u8 {
+        const bytes = std.math.clamp(l.chunks * l.chunk, 16 * largest, l.slab);
+        const page = huge_pages.huge_page_size;
+        // Otherwise every 4 KiB of the rows cost a fault, which takes longer than to write them. And since the next row
+        // goes to any of the lists, the processor would look up where a page is more often than it knows.
+        if (bytes >= page and l.wantsLarge()) {
+            try l.large.ensureUnusedCapacity(l.a, 1);
+            const new = try l.a.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignBackward(usize, bytes, page));
+            huge_pages.adviseBlock(new);
+            l.large.appendAssumeCapacity(new);
+            return new;
+        }
+        try l.slabs.ensureUnusedCapacity(l.a, 1);
+        const new = try l.a.alignedAlloc(u8, .fromByteUnits(largest), std.mem.alignForward(usize, bytes, largest));
+        l.slabs.appendAssumeCapacity(new);
+        return new;
+    }
+
+    fn wantsLarge(l: *Lists) bool {
+        if (l.wants_large == null) l.wants_large = huge_pages.worthAdvising(l.coming);
+        return l.wants_large.?;
     }
 
     fn header(at: usize) *Header {
@@ -644,4 +683,47 @@ fn Values(comptime T: type, comptime absent: bool) type {
             };
         }
     };
+}
+
+test "lists: rows are all there with large pages and without" {
+    const t = std.testing;
+    const n = 3 * huge_pages.huge_page_size / @sizeOf(u64);
+    for ([_]bool{ false, true }) |large| {
+        const plan = Lists.planned(&.hashes, 64 << 20, 64, 64).?;
+        try t.expect(plan.slab > 2 * huge_pages.huge_page_size);
+        var l: Lists = try .init(t.allocator, &.hashes, plan, 0);
+        defer l.deinit();
+        l.wants_large = large;
+        // The second time in the memory of the first.
+        for (0..2) |_| {
+            var random: std.Random.DefaultPrng = .init(70);
+            var room: [rows.block]u64 = undefined;
+            var sums: [64]u64 = @splat(0);
+            var from: usize = 0;
+            while (from < n) : (from += room.len) {
+                for (&room) |*hash| {
+                    hash.* = random.random().int(u64);
+                    sums[hash.* >> 58] +%= hash.* *% hash.*;
+                }
+                try l.addHashes(&room);
+            }
+            try t.expectEqual(large, l.large.items.len > 0);
+            const slabs = l.slabs.items.len + l.large.items.len;
+            var had: usize = 0;
+            for (sums, 0..) |sum, share| {
+                var got: u64 = 0;
+                var walk = l.of(share);
+                while (walk.next()) |some| for (0..some.len) |i| {
+                    const hash = some.row(i)[0];
+                    try t.expectEqual(share, hash >> 58);
+                    got +%= hash *% hash;
+                    had += 1;
+                };
+                try t.expectEqual(sum, got);
+            }
+            try t.expectEqual(n, had);
+            l.clear();
+            try t.expectEqual(slabs, l.slabs.items.len + l.large.items.len);
+        }
+    }
 }

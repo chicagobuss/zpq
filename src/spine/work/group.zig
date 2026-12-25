@@ -245,6 +245,11 @@ fn startFrom(
     if (waits) s.form = try .init(a, &s.layout, plan.totals);
     const cache = @max(least_cache, hw.l2BytesPerWorkerOrDefault());
     s.sizes = sizes orelse .of(s.form, lease.bytes, workers, s.parts.list.len, cache);
+    if (s.sizes.lists) |*lists| {
+        const rows_coming = if (plan.size) |size| size.rows else std.math.maxInt(u64);
+        const most = @max(s.sizes.waiting, s.sizes.all.waiting) * workers;
+        lists.coming = @min(rows_coming *| s.form.?.words.get(.nothing) *| @sizeOf(u64), most);
+    }
     // The groups of several workers, or those of lists, are made in another order than their first rows came.
     std.debug.assert(plan.order != .kept or workers == 1 and s.sizes.lists == null);
     if (workers > 1) {

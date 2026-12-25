@@ -1217,9 +1217,12 @@ test "fanout aligned joins: boundaries, both sides split, oversized source, smal
             var automatic = req;
             automatic.object = try req.object.clone(scratch);
             _ = automatic.object.swapRemove("join_strategy");
+            // Its preparation gets this too, but only the workers write something there.
+            try automatic.object.put(scratch, "profile_url", .{ .string = "s3://test/trace.json" });
             const auto_out = try zpq.engine.fanout.run(scratch, a, client.transport(), automatic, .{ .workers = 3 });
             try std.testing.expectEqualStrings("aligned", (try get(auto_out, "protocol")).string);
             try std.testing.expect(same(try get(auto_out, "agg"), expected));
+            try std.testing.expectEqual((try get(auto_out, "worker_stats")).array.items.len, store.written.load(.monotonic));
             var star = req;
             star.object = try req.object.clone(scratch);
             var joined = try get(req, "join");

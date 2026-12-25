@@ -879,9 +879,9 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
     if (req.profile_url != null) {
         if (!zpq.profile.enabled) return .{ .reason = "ProfileNotCompiledIn", .field = "profile_url" };
         if (columns) return .{ .reason = "ArrowProfileUrlConflict", .field = "profile_url" };
-        const profiled = req.operation.isPart() or req.operation.isPartial() or
-            req.operation == .query and (folds or req.sql != null or req.output_url != null);
-        if (!profiled) return .{ .reason = "NothingToProfile", .field = "profile_url" };
+        // The coordinator of joins sends its whole request along with `prepare_aggregate`, which uploads nothing.
+        if (req.operation == .query and !folds and req.sql == null and req.output_url == null)
+            return .{ .reason = "NothingToProfile", .field = "profile_url" };
     }
     return null;
 }

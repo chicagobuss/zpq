@@ -978,11 +978,12 @@ test "a request writes the file that it names, or is refused and leaves that alo
         "}",
     });
 
-    // Whether each answers as it stands, and which of the two files it writes.
-    const Kind = struct { []const u8, struct { answers: bool = true, rows: bool = false, trace: bool = false } };
+    // Whether each answers as it stands, and which of the two files it writes. `over`: it answers with a `profile_url` too,
+    // but writes nothing there.
+    const Kind = struct { []const u8, struct { answers: bool = true, rows: bool = false, trace: bool = false, over: bool = false } };
     const marker = "what was there before";
     for ([_]Kind{
-        .{ "{\"operation\":\"capabilities\"", .{} },
+        .{ "{\"operation\":\"capabilities\"", .{ .over = true } },
         .{ "{" ++ in, .{ .rows = true } },
         .{ "{" ++ in ++ ",\"select\":\"id\",\"filter\":\"id > 2\"", .{ .rows = true } },
         .{ "{" ++ in ++ ",\"row_groups\":[[0,1]]", .{ .rows = true } },
@@ -994,9 +995,9 @@ test "a request writes the file that it names, or is refused and leaves that alo
         .{ "{" ++ in ++ "," ++ count ++ ",\"row_groups\":[[0,1]]", .{ .trace = true } },
         .{ "{" ++ in ++ ",\"plan_version\":1,\"plan\":{\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":{\"column\":\"id\"},\"where\":null,\"alias\":\"_a0\",\"default_name\":null}]}", .{ .trace = true } },
         .{ "{" ++ in ++ ",\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"col\",\"id\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"alias\":\"_a0\"}]}", .{ .trace = true } },
-        .{ prepare ++ ",\"plan_version\":1", .{} },
-        .{ prepare ++ ",\"plan_version\":2", .{} },
-        .{ prepare ++ ",\"plan_version\":1,\"workers\":1," ++ join, .{} },
+        .{ prepare ++ ",\"plan_version\":1", .{ .over = true } },
+        .{ prepare ++ ",\"plan_version\":2", .{ .over = true } },
+        .{ prepare ++ ",\"plan_version\":1,\"workers\":1," ++ join, .{ .over = true } },
         .{ "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ "," ++ count ++ "}", .{ .trace = true } },
         .{ "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ ",\"row_groups\":[[0,1]]," ++ count ++ "," ++ join ++ "}", .{ .trace = true } },
         .{ aligned, .{ .trace = true } },
@@ -1016,16 +1017,18 @@ test "a request writes the file that it names, or is refused and leaves that alo
             try r.server.serveBytes("there.parquet", marker);
             const before = try a.dupe(u8, r.server.object("there.parquet").?.etag);
             const body = try std.fmt.allocPrint(a, "{s},\"{s}\":\"{s}\"{s}}}", .{ kind[0], target[0], target[1], small });
+            const over = kind[1].over and target[0][0] == 'p';
             var taken: Taken = .{ .arena = a };
             const got = try service.handleWithColumns(t.io, a, released, body, &r.pool, oldest, null, if (columns) taken.columns() else null);
             errdefer std.debug.print("{s}\n{s}\n", .{ body, got });
             const answered = !std.mem.startsWith(u8, got, "{\"error\"");
-            if (columns) try t.expect(!answered) else if (small.len == 0) try t.expectEqual(target[2], answered);
+            if (columns) try t.expect(!answered) else if (small.len == 0) try t.expectEqual(target[2] or over, answered);
+            const wrote = answered and !over;
             const after = r.server.object("there.parquet").?;
             const kept = try tmp.dir.readFileAlloc(t.io, "there.parquet", a, .unlimited);
             const is_local = target[1].ptr == local.ptr;
-            try t.expectEqual(!(answered and is_local), std.mem.eql(u8, marker, kept));
-            try t.expectEqual(!(answered and !is_local), std.mem.eql(u8, before, after.etag));
+            try t.expectEqual(!(wrote and is_local), std.mem.eql(u8, marker, kept));
+            try t.expectEqual(!(wrote and !is_local), std.mem.eql(u8, before, after.etag));
         };
     }
 }

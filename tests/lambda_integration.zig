@@ -230,6 +230,8 @@ pub const FakeS3 = struct {
     conns: usize = 0,
     requests: std.atomic.Value(u32) = .init(0),
     idle_closes: std.atomic.Value(u32) = .init(0),
+    /// How many objects were written. What was in them isn't kept.
+    written: std.atomic.Value(u32) = .init(0),
 
     pub fn start(self: *FakeS3, object: []const u8, idle_close_ms: i32) !void {
         return self.startPair(object, null, idle_close_ms);
@@ -290,6 +292,18 @@ pub const FakeS3 = struct {
         var len: usize = 0;
         while (true) {
             if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n")) |head_end| {
+                if (std.mem.startsWith(u8, buf[0..head_end], "PUT ")) {
+                    var left = contentLength(buf[0..head_end]) -| (len - head_end - 4);
+                    while (left > 0) {
+                        const r = sys.read(fd, &buf, @min(left, buf.len));
+                        if (posix.errno(r) != .SUCCESS or r == 0) return;
+                        left -= @intCast(r);
+                    }
+                    _ = self.written.fetchAdd(1, .monotonic);
+                    writeAllFd(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") catch return;
+                    len = 0;
+                    continue;
+                }
                 self.respond(fd, buf[0..head_end]) catch return;
                 const used = head_end + 4;
                 std.mem.copyForwards(u8, buf[0 .. len - used], buf[used..len]);
@@ -312,6 +326,16 @@ pub const FakeS3 = struct {
             if (posix.errno(r) != .SUCCESS or r == 0) return;
             len += @intCast(r);
         }
+    }
+
+    fn contentLength(head: []const u8) usize {
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        while (lines.next()) |line| {
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "content-length"))
+                return std.fmt.parseInt(usize, std.mem.trim(u8, line[colon + 1 ..], " "), 10) catch 0;
+        }
+        return 0;
     }
 
     fn respond(self: *FakeS3, fd: posix.fd_t, head: []const u8) !void {

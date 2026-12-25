@@ -69,7 +69,7 @@ pub const Cut = struct {
 /// One worker's part of a question.
 pub const Part = struct {
     question: Question,
-    /// What the split table is made of here. The names may have globs.
+    /// What the split table is made of here. Only with `only_cut` may a name be a pattern.
     files: []const read.Piece,
     /// Whoever only wants to know what there is to split stops at the cut.
     only_cut: bool = false,

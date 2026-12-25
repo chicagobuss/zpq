@@ -639,6 +639,24 @@ test "partial: a worker reads the version of a file that it is told to, or nothi
     try t.expectError(error.SourceChanged, table.answeredBy(question, &.{pinned}, .{ .workers = 1 }));
 }
 
+test "partial: a star in the name of a file that a pattern has found is only a star" {
+    var f: Table = undefined;
+    try f.init("u");
+    defer f.deinit();
+    // Read as a pattern, the first name stands for both. Their contents are the same, so in a store their versions are too.
+    for ([_][]const u8{ "a*.parq", "ab.parq" }) |name| try f.write(name, "SELECT u FROM 'ci/fixtures/parquet/census_topk.parquet'");
+    const pattern = try std.mem.replaceOwned(u8, f.arena.allocator(), f.side, "side.parq", "a*.parq");
+    const sql = "SELECT count(*) AS n, sum(u) AS total FROM $";
+    const question = asked(try f.over(sql, "t"));
+    var q: Query = undefined;
+    try q.initCut(t.allocator, question, &.{pattern}, .{}, null, null);
+    defer q.deinit();
+    const found = q.bound.sources[q.cut.?.split.index()].paths;
+    try t.expectEqual(2, found.len);
+    const answers = try f.answeredBy(question, &.{ &.{.{ .path = found[0] }}, &.{.{ .path = found[1] }} }, .{});
+    try t.expectEqualStrings(try f.aloneOver(pattern, sql), try f.merged(question, answers, &.{ 0, 1 }));
+}
+
 test "partial: groups to be sent can only be handed over, and nobody reads their answers" {
     const Taking = struct {
         err: ?anyerror = null,

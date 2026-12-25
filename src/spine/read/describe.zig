@@ -47,7 +47,7 @@ pub const Use = struct {
     /// What the bytes of a CSV file are mapped from.
     csv_file: ?Fs.Mapped = null,
     /// For whoever has only a part of a table. By name that is asked for: which part of the file is meant, and in which
-    /// version. All of any if there are none.
+    /// version. All of any if there are none. With them each name is that of a file somebody has found, not a pattern.
     pieces: []const Piece = &.{},
     /// And what `withoutRows` said of the whole table, whose types these files have to be read as.
     settled: ?[]const u8 = null,
@@ -176,8 +176,13 @@ pub fn describeMany(
         // The folder may have many files that don't match, and their names are of no use after this.
         var listing: std.heap.ArenaAllocator = .init(brief);
         defer listing.deinit();
+        // As a pattern, the name of a file that has a star in it may stand for others too.
+        const starred = use.pieces.len > 0 and std.mem.indexOfScalar(u8, inp, '*') != null;
         if (store.isRemote(inp)) {
-            const expanded = try store.expand(cloud.?, listing.allocator(), inp);
+            const expanded: []const store.Address = if (starred)
+                &.{.{ .public = store.publicName(inp), .open = inp }}
+            else
+                try store.expand(cloud.?, listing.allocator(), inp);
             if (expanded.len == 0) return error.NoFiles;
             for (expanded) |found| {
                 const addr = try found.dupe(arena);
@@ -185,7 +190,10 @@ pub fn describeMany(
                 try all_paths.append(arena, addr.public);
             }
         } else {
-            const expanded = try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null);
+            const expanded: []const []const u8 = if (starred)
+                &.{inp}
+            else
+                try @import("../../frontend.zig").expandGlob(listing.allocator(), io, inp, .empty, null);
             if (expanded.len == 0) return error.NoFiles;
             for (expanded) |path| {
                 if (any_remote and isCsv(path, &.{}, input_format)) return error.CsvRemoteInput;

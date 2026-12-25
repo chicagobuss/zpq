@@ -436,7 +436,8 @@ pub const Query = struct {
                 const own = try arena.alloc([]const u8, split.files.len);
                 for (own, split.files) |*path, file| path.* = file.path;
                 names = own;
-                use.pieces = split.files;
+                // Whoever only wants to know what there is to split may name patterns.
+                if (!split.only_cut) use.pieces = split.files;
                 use.settled = split.question.settled;
             };
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name, files.use);

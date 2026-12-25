@@ -502,14 +502,23 @@ pub fn adviseBlock(block: []u8) void {
 /// MADV_POPULATE_WRITE, since Linux 5.14. The standard library has no name for it.
 const populate_write = 23;
 
-/// Have all pages of a block that is about to be written from one end to the other. Asked for at once they take little
-/// more than half the time that a fault for each does. A system that can't do that leaves it to the faults.
+/// Have all pages of a block that is about to be written from one end to the other. Asked for many at once they take
+/// little more than half the time that a fault for each does. A system that can't do that leaves it to the faults.
+///
+/// While it gives them, nobody in the process can map or unmap anything, and once somebody waits to, no other thread
+/// gets pages either. So it is asked for a few at a time.
 pub fn fill(block: []u8) void {
     if (builtin.target.os.tag != .linux) return;
-    const lo = std.mem.alignForward(usize, @intFromPtr(block.ptr), std.heap.pageSize());
+    var lo = std.mem.alignForward(usize, @intFromPtr(block.ptr), std.heap.pageSize());
     const hi = std.mem.alignBackward(usize, @intFromPtr(block.ptr) + block.len, std.heap.pageSize());
-    if (hi > lo) _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, populate_write);
+    while (lo < hi) : (lo += fill_step) {
+        const some = @min(hi - lo, fill_step);
+        if (std.os.linux.errno(std.os.linux.madvise(@ptrFromInt(lo), some, populate_write)) != .SUCCESS) return;
+    }
 }
+
+/// So much `fill` asks for at once.
+pub const fill_step = 512 << 10;
 
 /// Gives back the pages of blocks that are about to be freed. `munmap` zaps a block's pages under the address space's
 /// write lock, so workers' blocks unmapped one after another on one thread cost 40 ms for 16 x 32 MB. MADV_DONTNEED over

@@ -164,6 +164,8 @@ pub const Lists = struct {
     wants_large: ?bool = null,
     /// What the last slab still has room for.
     left: []u8 = &.{},
+    /// So much of that has its pages.
+    ready: usize = 0,
     /// Chunks that had rows once, each with the address of the next.
     spare: usize = 0,
     /// Texts that are too long for a chunk, and those of dictionaries, which many rows have in common.
@@ -182,7 +184,7 @@ pub const Lists = struct {
     /// The least that a full slab has. With smaller ones there would be very many.
     const least_slab = 1 << 20;
     /// Larger ones are no better for the system.
-    const most_slab = 4 * huge_pages.huge_page_size;
+    const most_slab = 32 * huge_pages.huge_page_size;
 
     const Header = extern struct {
         /// The address of the one with the rows before, or zero.
@@ -223,9 +225,18 @@ pub const Lists = struct {
         if (small > largest or bytes / small / chunks < least) return null;
         const shares = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / (chunks * largest / 2)), least, most);
         const chunk = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / (chunks * shares)), small, largest);
-        // No more than a quarter may be empty.
-        const slab = std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / 4), least_slab, most_slab);
-        return .{ .shares = shares, .chunk = chunk, .slab = slab };
+        return .{ .shares = shares, .chunk = chunk, .slab = slabFor(bytes) };
+    }
+
+    /// The largest slab, if the rows may take `bytes`. No more than a quarter may be empty.
+    fn slabFor(bytes: usize) usize {
+        return std.math.clamp(std.math.floorPowerOfTwo(usize, bytes / 4), least_slab, most_slab);
+    }
+
+    /// The rows may take so much now. Then there are fewer slabs: to get one, or to give it back, a thread has to wait
+    /// until no other one is getting memory.
+    pub fn mayTake(l: *Lists, bytes: usize) void {
+        l.slab = @max(l.slab, slabFor(bytes));
     }
 
     pub fn init(a: Allocator, form: *const Form, plan: Plan, columns: usize) !Lists {
@@ -514,9 +525,17 @@ pub const Lists = struct {
             return at;
         }
         if (l.left.len == 0) l.left = try l.newSlab();
+        if (l.ready == 0) l.makeReady();
         const at = @intFromPtr(l.left.ptr);
         l.left = l.left[l.chunk..];
+        l.ready -= l.chunk;
         return at;
+    }
+
+    /// Have the next pages of what is left before rows go there. Not all of them, since no more rows may come.
+    fn makeReady(l: *Lists) void {
+        l.ready = @min(l.left.len, huge_pages.huge_page_size);
+        if (l.left.len >= huge_pages.fill_step) huge_pages.fill(l.left[0..l.ready]);
     }
 
     /// As much as there is already, so that few rows take little.
@@ -529,14 +548,11 @@ pub const Lists = struct {
             try l.large.ensureUnusedCapacity(l.a, 1);
             const new = try l.a.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignBackward(usize, bytes, page));
             huge_pages.adviseBlock(new);
-            huge_pages.fill(new);
             l.large.appendAssumeCapacity(new);
             return new;
         }
         try l.slabs.ensureUnusedCapacity(l.a, 1);
         const new = try l.a.alignedAlloc(u8, .fromByteUnits(largest), std.mem.alignForward(usize, bytes, largest));
-        // By now the rows have filled as much, so they are likely to need this too.
-        if (bytes >= least_slab) huge_pages.fill(new);
         l.slabs.appendAssumeCapacity(new);
         return new;
     }
@@ -641,9 +657,7 @@ pub const Lists = struct {
         try l.texts.makeRoom(l.a, bytes, false);
         if (blocks.items.len == before) return;
         const new = blocks.items[before];
-        if (new.len < least_slab) return;
         if (new.len >= 2 * huge_pages.huge_page_size and l.wantsLarge()) huge_pages.adviseBlock(new);
-        huge_pages.fill(new);
     }
 
     /// Whether to keep the texts of this column by their codes: only if the dictionary has a name, by which the next tile

@@ -853,7 +853,10 @@ const Group = struct {
             if (s.begun_shares.load(.monotonic)) return true;
             const all = w.all_wait orelse known: {
                 w.all_wait = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
-                if (w.all_wait.?) mark(.group_all_wait, own.rows);
+                if (w.all_wait.?) {
+                    mark(.group_all_wait, own.rows);
+                    own.mayTake(s.sizes.all.waiting);
+                }
                 break :known w.all_wait.?;
             };
             return !all or bytes > s.sizes.all.waiting or as_groups > s.sizes.all.as_groups;
@@ -1518,6 +1521,14 @@ const Group = struct {
         const all = s.workers[0].shares.?.first.len - 1;
         const each = all / shares;
         part.skip = @intCast(std.math.log2_int(usize, all));
+        // The first range has no more groups than rows, and about as many of those as any other.
+        if (each > 1) {
+            var waiting: usize = 0;
+            for (s.workers) |*from| if (from.waiting) |*lists| {
+                waiting += lists.rows;
+            };
+            try part.expectRecords(waiting / all);
+        }
         for (n * each..(n + 1) * each) |range| {
             if (each > 1) part.beginRange();
             for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));

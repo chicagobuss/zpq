@@ -128,13 +128,13 @@ fn Some(comptime T: type) type {
 
         pub fn present(some: @This(), buffer: *[rows.block]T) []const T {
             if (some.valid.len == 0) {
-                for (buffer[0..some.lanes.len], some.lanes) |*to, lane| to.* = some.of_lanes[lane];
+                for (buffer[0..some.lanes.len], some.lanes) |*to, lane| rows.move(T, to, &some.of_lanes[lane]);
                 return buffer[0..some.lanes.len];
             }
             // Which rows have a value is hard to foresee, so each writes one, and the next one goes over it if it was none.
             var n: usize = 0;
             for (some.lanes) |lane| {
-                buffer[n] = some.of_lanes[lane];
+                rows.move(T, &buffer[n], &some.of_lanes[lane]);
                 n += @intFromBool(c.isSet(some.valid, lane));
             }
             return buffer[0..n];
@@ -162,9 +162,14 @@ fn Decoded(comptime T: type, comptime Of: type) type {
         }
 
         pub fn present(d: @This(), buffer: *[rows.block]T) []const T {
+            if (Of == Some(u32) and d.codes.valid.len == 0) {
+                const n = d.codes.lanes.len;
+                for (buffer[0..n], d.codes.lanes) |*to, lane| rows.move(T, to, &d.values[d.codes.of_lanes[lane]]);
+                return buffer[0..n];
+            }
             var room: [rows.block]u32 = undefined;
             const codes = d.codes.present(&room);
-            for (buffer[0..codes.len], codes) |*to, code| to.* = d.values[code];
+            for (buffer[0..codes.len], codes) |*to, code| rows.move(T, to, &d.values[code]);
             return buffer[0..codes.len];
         }
     };

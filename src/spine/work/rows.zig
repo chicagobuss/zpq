@@ -745,6 +745,29 @@ pub fn part(alloc: Allocator, input: C.Tile, from: usize, n: usize) !C.Tile {
     return some;
 }
 
+/// For each set of eight where its members are, side by side.
+const members: [256]@Vector(8, u8) = table: {
+    @setEvalBranchQuota(10_000);
+    var all: [256]@Vector(8, u8) = @splat(@splat(0));
+    for (&all, 0..) |*of_set, set| {
+        var each: [8]u8 = @splat(0);
+        var n: usize = 0;
+        for (0..8) |i| if (set >> i & 1 == 1) {
+            each[n] = i;
+            n += 1;
+        };
+        of_set.* = each;
+    }
+    break :table all;
+};
+
+/// Put the members of a set of eight, of which the first would be `first`, into `list` from `n` on. Returns where the
+/// next one goes. It always writes eight, so that nothing has to be foreseen.
+pub inline fn listSet(list: []u32, n: usize, set: u8, first: u32) usize {
+    list[n..][0..8].* = @as(@Vector(8, u32), members[set]) + @as(@Vector(8, u32), @splat(first));
+    return n + @popCount(set);
+}
+
 /// The next kept rows of a tile from `from` on, at most a block of them.
 pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
     var n: usize = 0;
@@ -757,6 +780,11 @@ pub fn nextBlock(input: C.Tile, from: *usize, buffer: []u32) ?Lanes {
         const word = from.* / 64;
         const over: u6 = @truncate(from.*);
         var left = input.keep[word] >> over << over;
+        if (n + 64 <= buffer.len and @popCount(left) >= 16) {
+            for (std.mem.asBytes(&std.mem.nativeToLittle(u64, left)), 0..) |set, i|
+                n = listSet(buffer, n, set, @intCast(word * 64 + i * 8));
+            left = 0;
+        }
         while (left != 0 and n < buffer.len) : (left &= left - 1) {
             buffer[n] = @intCast(word * 64 + @ctz(left));
             n += 1;
@@ -790,8 +818,18 @@ pub fn pick(alloc: Allocator, column: C.Column, lanes: []const u32) !C.Column {
 
 fn pickEach(comptime T: type, alloc: Allocator, from: []const T, lanes: []const u32) ![]const T {
     const out = try alloc.alloc(T, lanes.len);
-    for (out, lanes) |*to, lane| to.* = from[lane];
+    for (out, lanes) |*to, lane| move(T, to, &from[lane]);
     return out;
+}
+
+/// A value of 16 bytes in one piece. The compiler would rather take two registers for an `i128` or a text.
+pub inline fn move(comptime T: type, to: *T, from: *const T) void {
+    if (@sizeOf(T) != 16) {
+        to.* = from.*;
+        return;
+    }
+    const Whole = @Vector(2, u64);
+    @as(*align(@alignOf(T)) Whole, @ptrCast(to)).* = @as(*align(@alignOf(T)) const Whole, @ptrCast(from)).*;
 }
 
 /// The values of these lanes side by side, each as itself and a NULL as zero or no text. They are the column's own where

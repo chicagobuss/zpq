@@ -491,17 +491,19 @@ pub const Object = struct {
     /// Fill `into` with the bytes from `start` on. What the request itself needs beyond its usual size comes from `a`.
     pub fn fetch(obj: Object, a: A, start: usize, into: []u8) ![]const u8 {
         if (into.len == 0 or start >= obj.len or into.len > obj.len - start) return error.BadRange;
-        if (obj.kept) |kept| if (kept.endings.copy(kept.ending, start, into)) return into;
+        // What came with the footer needn't come again.
+        const due = into[0..if (obj.kept) |kept| kept.endings.copyEnd(kept.ending, start, into) else into.len];
+        if (due.len == 0) return into;
         // The headers may arrive with 16 KB of the body behind them or alone. A request that was sent must not fail for
         // want of that little memory: it would have to be sent again.
         var usual: [64 << 10]u8 = undefined;
         var request: std.heap.BufferFirstAllocator = .init(&usual, a);
-        const range: Range = .{ .span = .{ .start = start, .len = into.len } };
+        const range: Range = .{ .span = .{ .start = start, .len = due.len } };
         const part = switch (obj.store) {
-            inline else => |o| try o.get(request.allocator(), range, obj.version, into),
+            inline else => |o| try o.get(request.allocator(), range, obj.version, due),
         };
         if (part.total != obj.len) return error.SourceChanged;
-        if (part.start != start or part.bytes.len != into.len) return error.BadResponse;
-        return part.bytes;
+        if (part.start != start or part.bytes.len != due.len) return error.BadResponse;
+        return into;
     }
 };

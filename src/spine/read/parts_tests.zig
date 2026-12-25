@@ -168,6 +168,27 @@ test "spine read: no more is on its way than the window has room for, however lo
     }
 }
 
+test "spine read: what came with the footer doesn't come again, also if a part begins before it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.serve(texts);
+    defer f.deinit();
+    const near = try read.describe(null, a, t.allocator, null, texts);
+    const want = try Dump.all(a, null, near, try everything(a, near, .{}));
+    for ([_]usize{ 8, 100_000, 300_000, 1 << 20 }) |tail| for ([_]usize{ 64 << 20, 60_000 }) |bytes| {
+        errdefer std.debug.print("{d} bytes at the end, {d} in the window\n", .{ tail, bytes });
+        f.transport.tail = tail;
+        const before = f.server.get_bytes;
+        const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+        const p = try everything(a, src, .{ .bytes = bytes, .segments = 20, .jobs = 4, .part = 200_000 });
+        const got = try Dump.all(a, &f.transport, src, p);
+        try t.expectEqualStrings(want.text.items, got.text.items);
+        try t.expect(f.server.get_bytes - before <= f.bytes.len);
+    };
+}
+
 test "spine read: row groups that all have room in the window come whole, however much memory there is beside it" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

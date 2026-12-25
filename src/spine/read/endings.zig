@@ -135,6 +135,18 @@ pub const Endings = struct {
         return true;
     }
 
+    /// Fill the end of `into`, the file's bytes from `start` on, with what is here of them. Returns how many before
+    /// that are missing.
+    pub fn copyEnd(s: *Endings, e: *const Ending, start: usize, into: []u8) usize {
+        s.lock.lockUncancelable(io);
+        defer s.lock.unlock(io);
+        const end = start + into.len;
+        if (end <= e.start or end - e.start > e.bytes.len) return into.len;
+        const missing = e.start -| start;
+        @memcpy(into[missing..], e.bytes[start + missing - e.start .. end - e.start]);
+        return missing;
+    }
+
     /// Whether `copy` would find these bytes now. It may not any more when it is asked.
     pub fn reaches(s: *Endings, e: *const Ending, start: usize, len: usize) bool {
         s.lock.lockUncancelable(io);
@@ -221,4 +233,25 @@ test "the ends of files: footers push out other bytes, and a budget gets all of 
     try t.expectEqual(75, budget.drawExact(75));
     try t.expectEqual(0, s.held);
     budget.release(800);
+}
+
+test "the ends of files: a range that begins before one gets the rest from it" {
+    const t = std.testing;
+    var budget: ledger.SharedBudget = .{ .limit = 800 };
+    var text: [60]u8 = undefined;
+    for (&text, 0..) |*b, i| b.* = @intCast(i);
+    var into: [10]u8 = undefined;
+    // The last 15 bytes are here, from 45 on.
+    var late: Endings.Ending = .{};
+    var other: Endings = .init(t.allocator, &budget, Endings.usual);
+    defer other.deinit();
+    other.keep(&late, text[45..], 45, 50);
+    for ([_]usize{ 30, 35, 36, 44, 45, 50, 51 }, [_]usize{ 10, 10, 9, 1, 0, 0, 10 }) |start, missing| {
+        @memset(&into, 255);
+        try t.expectEqual(missing, other.copyEnd(&late, start, &into));
+        for (into, start..) |byte, at| try t.expectEqual(if (at < start + missing) 255 else text[at], byte);
+    }
+    // Once they are gone, all is missing.
+    other.remove(&late);
+    try t.expectEqual(10, other.copyEnd(&late, 50, &into));
 }

@@ -963,16 +963,29 @@ fn statmPages(i: usize) !usize {
 
 /// Raise the process's soft limit on open files to its hard limit: each mapped input holds a descriptor while it is
 /// queried (`Mapped.fd`), and a glob of local files would otherwise run short past the soft limit (256 on macOS,
-/// often 1024 elsewhere). For the CLI and the Lambda, whose processes they are; libzpq leaves its host's limits alone.
+/// often 1024 elsewhere). For the CLI and the Lambda, whose processes they are, before they start a thread; libzpq
+/// leaves its host's limits alone.
 pub fn raiseOpenFileLimit() void {
     if (builtin.os.tag == .windows) return;
     if (posix.rlimit_resource == void) return;
     var lim = posix.getrlimit(.NOFILE) catch return;
     // macOS refuses a soft limit past OPEN_MAX, whatever the hard limit says.
     const most = if (builtin.target.os.tag.isDarwin()) @min(lim.max, 10240) else lim.max;
-    if (lim.cur >= most) return;
-    lim.cur = most;
-    posix.setrlimit(.NOFILE, lim) catch {};
+    if (lim.cur < most) {
+        lim.cur = most;
+        posix.setrlimit(.NOFILE, lim) catch {};
+    }
+    if (builtin.os.tag == .linux) enlargeHandleTable(@min(lim.cur, handles_ahead));
+}
+
+/// Linux keeps the open files of a process in a table that it doubles at 64, 128, 256 ... of them. With several threads
+/// each time waits for all processors, 10 to 20 ms, and before the first thread this many take 2 us and 32 KB.
+const handles_ahead = 4096;
+
+/// Have room for `n` open files: a number as high as that is given out once. If it can't be, the table grows later.
+fn enlargeHandleTable(n: posix.rlim_t) void {
+    const fd = posix.system.fcntl(posix.STDIN_FILENO, posix.F.DUPFD_CLOEXEC, @as(c_int, @intCast(n -| 1)));
+    if (posix.errno(fd) == .SUCCESS) close(@intCast(fd));
 }
 
 /// Whether `fd`, just opened, shows the process past half its soft limit on descriptors: an open takes the lowest
@@ -1291,6 +1304,23 @@ test "releaseLeft drops a left mapping's pages from the resident set and leaves 
     const after = try statmPages(1);
     try testing.expect(before - after >= (40 << 20) / std.heap.pageSize() * 9 / 10);
     try testing.expectEqualSlices(u8, data, m.bytes);
+}
+
+test "a process has room for many open files before it starts a thread" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const before = try posix.getrlimit(.NOFILE);
+    defer posix.setrlimit(.NOFILE, before) catch {};
+    raiseOpenFileLimit();
+    var buf: [4096]u8 = undefined;
+    const fd = try openRead("/proc/self/status");
+    defer close(fd);
+    // The number was given back: the next file gets the lowest one that is free.
+    try std.testing.expect(fd < handles_ahead / 2);
+    const status = buf[0..try posix.read(fd, &buf)];
+    const at = std.mem.indexOf(u8, status, "FDSize:") orelse return error.SkipZigTest;
+    var words = std.mem.tokenizeAny(u8, status[at + "FDSize:".len ..], " \t\n");
+    const room = try std.fmt.parseInt(usize, words.next().?, 10);
+    try std.testing.expect(room >= @min(handles_ahead, (try posix.getrlimit(.NOFILE)).cur));
 }
 
 test "mapFile rejects an empty file" {

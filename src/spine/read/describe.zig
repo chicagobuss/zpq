@@ -12,6 +12,7 @@ const csv = @import("../../engine/csv_write.zig");
 const csv_reader = @import("csv.zig");
 const csv_types = @import("../../core/csv/types.zig");
 const store = @import("object.zig");
+const Fs = @import("host.zig").Fs;
 const Ahead = @import("ahead.zig").Ahead;
 const Endings = @import("endings.zig").Endings;
 const Snapshot = @import("snapshot.zig");
@@ -43,6 +44,8 @@ pub const Use = struct {
     all_workers: bool = false,
     /// Somebody has set a limit for the query's memory.
     limited: bool = false,
+    /// What the bytes of a CSV file are mapped from.
+    csv_file: ?Fs.Mapped = null,
     /// For whoever has only a part of a table. By name that is asked for: which part of the file is meant, and in which
     /// version. All of any if there are none.
     pieces: []const Piece = &.{},
@@ -251,7 +254,9 @@ pub fn describeMany(
         kept.* = .{ .len = file.bytes.len, .span = pieces.items[i].span };
         if (isCsv(path, file.bytes, input_format)) {
             footers = false;
-            own.* = try describeCsvBytes(arena, brief, file.bytes, csv_opts, use, kept, diag);
+            var its_use = use;
+            its_use.csv_file = file;
+            own.* = try describeCsvBytes(arena, brief, file.bytes, csv_opts, its_use, kept, diag);
         } else {
             const bytes = metadata.footerOf(file.bytes) catch |err| return footer.invalid(diag, path, err);
             meta.* = footer.schemaOf(arena, bytes, like) catch |err| return footer.invalid(diag, path, err);
@@ -585,6 +590,7 @@ fn csvFieldsOf(
         .columns = head.texts.len,
         .asked = asked,
         .early = head.start + csv_opts.sample_bytes,
+        .file = use.csv_file,
         .workers = if (use.all_workers) use.workers else @min(use.workers, C.workersFor(null, bytes.len)),
     });
     const p = try csv.planOf(a, bytes, head, found.types, found.early, csv_opts, failure);

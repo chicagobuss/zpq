@@ -6,7 +6,10 @@ const C = @import("../contract.zig");
 const scan = @import("../../core/csv/scan.zig");
 const types = @import("../../core/csv/types.zig");
 const spawn = @import("../../core/spawn.zig");
+const fs = @import("host.zig").Fs;
+const Coming = @import("coming.zig");
 const trues = @import("parquet.zig").trues;
+const Span = @import("parquet.zig").Span;
 const lanesKept = @import("cuts.zig").lanesKept;
 const Failure = @import("../../engine/csv_write.zig").Failure;
 const CsvConfig = @import("snapshot.zig").CsvConfig;
@@ -207,6 +210,8 @@ pub const Look = struct {
     /// Before this place all columns are looked at.
     early: usize = 0,
     workers: usize = 1,
+    /// The file that the bytes are mapped from, to tell the kernel what is looked at next.
+    file: ?fs.Mapped = null,
     /// About how much one worker takes at a time. Only tests say it.
     part: ?usize = null,
 };
@@ -220,6 +225,7 @@ pub fn survey(a: A, brief: A, bytes: []const u8, look_: Look) !Survey {
     var arena: std.heap.ArenaAllocator = .init(brief);
     defer arena.deinit();
     const own = arena.allocator();
+    const most = @max(1, @min(look_.workers, count));
     var shared: Surveyor.Shared = .{
         .bytes = bytes,
         .look = look_,
@@ -228,10 +234,11 @@ pub fn survey(a: A, brief: A, bytes: []const u8, look_: Look) !Survey {
         .quotes = try own.alloc(std.atomic.Value(u8), count),
         .parts = try own.alloc(Part, count),
         .failures = try own.alloc(?anyerror, count),
+        .coming = if (look_.file == null) .{} else try .init(own, count, most),
     };
     for (shared.quotes) |*one| one.* = .init(Surveyor.unknown);
     @memset(shared.failures, null);
-    const workers = try own.alloc(Surveyor, @max(1, @min(look_.workers, count)));
+    const workers = try own.alloc(Surveyor, most);
     for (workers) |*w| w.* = .{
         .shared = &shared,
         .early = try .init(own, look_, null),
@@ -315,8 +322,22 @@ const Surveyor = struct {
         quotes: []std.atomic.Value(u8),
         parts: []Part,
         failures: []?anyerror,
+        coming: Coming,
         next: std.atomic.Value(usize) = .init(0),
 
+        /// Part `i` is looked at now. If the disk has to bring it, the kernel should know of the next ones too.
+        fn tell(s: *Shared, i: usize) void {
+            const file = s.look.file orelse return;
+            if (!s.coming.pays(file, s.size)) return;
+            const again = s.coming.begin(i);
+            if (!s.coming.now(file, &.{s.spanOf(i)}, .deciding, again) and !again) return;
+            const ahead = s.coming.look() orelse return;
+            defer ahead.done();
+            while (ahead.segment()) |next| if (!ahead.tell(file, &.{s.spanOf(next)})) return;
+        }
+        fn spanOf(s: *const Shared, i: usize) Span {
+            return .{ .start = s.bound(i), .len = s.bound(i + 1) - s.bound(i) };
+        }
         fn bound(s: *const Shared, i: usize) usize {
             return @min(s.bytes.len, s.look.from + i * s.size);
         }
@@ -360,6 +381,7 @@ const Surveyor = struct {
         while (true) {
             const i = s.next.fetchAdd(1, .monotonic);
             if (i >= s.parts.len) return;
+            s.tell(i);
             if (i != follows) {
                 while (at < i) : (at += 1) inside ^= s.odd(at);
                 start = s.after(s.bound(i), inside);

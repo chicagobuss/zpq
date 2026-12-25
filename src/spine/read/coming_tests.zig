@@ -4,6 +4,7 @@ const t = std.testing;
 const query = @import("../query.zig");
 const counts = @import("counts.zig");
 const Coming = @import("coming.zig");
+const csv = @import("csv.zig");
 const split = @import("split.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const thrift = @import("../../core/thrift.zig");
@@ -262,6 +263,19 @@ test "spine read: parts of a file that nobody reads any more leave the mapping, 
     const want = try answer(a, all, 1);
     try t.expect(counts.take(.dropped) > 0);
     try t.expectEqualStrings(want, try answer(a, all, 3));
+
+    // And with the parts of a CSV file.
+    var text: std.Io.Writer.Allocating = .init(a);
+    try text.writer.writeAll("x,y\n");
+    for (0..40_000) |i| try text.writer.print("{d},a{d}\n", .{ i, i % 1000 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.csv", .data = text.written() });
+    const path = try tmp.dir.realPathFileAlloc(io, "x.csv", a);
+    for ([_]usize{ 1, 3 }) |workers| {
+        _ = counts.take(.dropped);
+        const sums = try std.fmt.allocPrint(a, "SELECT sum(x) AS s, max(y) AS y FROM '{s}'", .{path});
+        try t.expect(std.mem.indexOf(u8, try answer(a, sums, workers), "799980000") != null);
+        try t.expect(counts.take(.dropped) > 1);
+    }
 }
 
 test "spine read: the disk is asked for all page headers before the first of them is looked at" {
@@ -355,4 +369,56 @@ test "spine read: the first rows that pass tell of the other chunks, but not in 
         errdefer std.debug.print("{d} tiles\n", .{tiles});
         try t.expectEqual(chunks, counts.take(.told_ahead));
     }
+}
+
+test "spine read: a look at a CSV file tells the kernel of long parts that aren't in memory, and finds the same" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var text: std.Io.Writer.Allocating = .init(a);
+    // Quotes too, so that somebody counts them in the parts of others.
+    for (0..300_000) |i| try text.writer.print("{d},\"a\n,{d}\",{d}.25\n", .{ i, i % 7, i % 1000 });
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.csv", .data = text.written() });
+    const path = try tmp.dir.realPathFileAlloc(io, "x.csv", a);
+    const block = block: {
+        const file = try fs.mapFile(path);
+        defer file.unmap();
+        var c: Coming = .{};
+        var len: usize = 1;
+        while (!c.pays(file, len)) len *= 2;
+        try t.expect(!c.pays(file, len / 2));
+        break :block len / 2;
+    };
+    var look: csv.Look = .{ .from = 0, .columns = 3 };
+    const want = try csv.survey(a, t.allocator, text.written(), look);
+    try t.expectEqual(300_000, rowsOf(want));
+    for ([_]usize{ 1, 3 }) |workers| for ([_]bool{ true, false }) |long| {
+        look.part = if (long) block + 1 else block;
+        look.workers = workers;
+        look.file = null;
+        const same = try csv.survey(a, t.allocator, text.written(), look);
+        try t.expectEqual(300_000, rowsOf(same));
+        const left = try leaveMemory(path);
+        const file = try fs.mapFile(path);
+        defer file.unmap();
+        look.file = file;
+        _ = counts.take(.told_ahead);
+        try t.expectEqualDeep(same, try csv.survey(a, t.allocator, file.bytes, look));
+        if (left and long) try t.expect(counts.take(.told_ahead) > 0);
+        if (!long) try t.expectEqual(0, counts.take(.told_ahead));
+        // Now it is in memory, and there is nothing to tell.
+        _ = counts.take(.told_ahead);
+        try t.expectEqualDeep(same, try csv.survey(a, t.allocator, file.bytes, look));
+        try t.expectEqual(0, counts.take(.told_ahead));
+    };
+}
+
+fn rowsOf(found: csv.Survey) usize {
+    var rows: usize = 0;
+    for (found.parts) |part| rows += part.rows;
+    return rows;
 }

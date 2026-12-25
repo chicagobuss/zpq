@@ -124,6 +124,15 @@ pub const Look = struct {
     }
 };
 
+/// Whether to tell of parts of this length in a file of which everything is read. Where a page is missing the kernel
+/// reads on by itself, so a part that isn't longer than that comes at once. What it is told of comes as single pages,
+/// which take longer to map and to unmap.
+pub fn pays(c: *Coming, file: fs.Mapped, len: usize) bool {
+    if (!works) return false;
+    const block, _ = c.limits(file);
+    return len > block;
+}
+
 /// Whether a dictionary has to say first that the others are wanted.
 pub fn asksFirst(c: *const Coming, spans: []const parquet.Span) bool {
     if (c.leaves.load(.monotonic)) return false;

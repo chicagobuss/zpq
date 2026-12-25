@@ -433,7 +433,9 @@ const Local = struct {
     fn giveBack(r: *Local, w: *Worker) void {
         const p = w.piece;
         // What is copied as it is may still have to be written.
-        if (p.csv != null or p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
+        if (p.file.backing != .mapped or w.segment.rows == 0 or r.plan.mode == .raw) return;
+        if (p.csv) |part|
+            return Coming.over(p.file.backing.mapped, &.{.{ .start = part.start, .len = part.end - part.start }});
         if (p.part) |part| if (part.open.fetchSub(1, .acq_rel) != 1) return;
         Coming.over(p.file.backing.mapped, w.group.spans);
     }

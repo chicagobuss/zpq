@@ -6,6 +6,7 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const R = @import("rows.zig");
+const Block = @import("block.zig").Block;
 const Table = @import("key_table.zig").Table;
 const Wants = @import("key_index.zig").KeyIndex.Wants;
 const Allocator = std.mem.Allocator;
@@ -83,6 +84,276 @@ pub const Bounds = struct {
     }
 };
 
+/// Exact inclusive bounds of one plain integer key column over non-NULL rows.
+pub const Range = struct {
+    lo: i64 = std.math.maxInt(i64),
+    hi: i64 = std.math.minInt(i64),
+
+    pub fn with(a: Range, b: Range) Range {
+        return .{ .lo = @min(a.lo, b.lo), .hi = @max(a.hi, b.hi) };
+    }
+};
+
+/// Exact bounds of 2..`Pack.max_cols` plain integer keys over rows where every key is non-NULL.
+pub const TupleBounds = struct {
+    len: usize = 0,
+    ranges: [Pack.max_cols]Range = @splat(.{}),
+    first: [Pack.max_cols]i64 = undefined,
+    last: [Pack.max_cols]i64 = undefined,
+    rows: usize = 0,
+    nulls: bool = false,
+    /// No tuple is lexicographically smaller than the one before it, with no row missing a key in between.
+    rising: bool = true,
+
+    pub fn of(keys: []const C.Column, from: usize, to: usize) TupleBounds {
+        var all: TupleBounds = .{ .len = keys.len };
+        if (from == to) return all;
+        const any_valid = for (keys) |k| {
+            if (k.valid.len > 0) break true;
+        } else false;
+        if (!any_valid) {
+            for (keys, 0..) |k, ci| {
+                const vals = k.data.int;
+                var lo = vals[from];
+                var hi = vals[from];
+                for (vals[from + 1 .. to]) |v| {
+                    lo = @min(lo, v);
+                    hi = @max(hi, v);
+                }
+                all.ranges[ci] = .{ .lo = lo, .hi = hi };
+                all.first[ci] = vals[from];
+                all.last[ci] = vals[to - 1];
+            }
+            all.rows = to - from;
+            var row = from + 1;
+            outer: while (row < to) : (row += 1) {
+                for (keys) |k| {
+                    const prev = k.data.int[row - 1];
+                    const cur = k.data.int[row];
+                    if (prev < cur) break;
+                    if (prev > cur) {
+                        all.rising = false;
+                        break :outer;
+                    }
+                }
+            }
+            return all;
+        }
+        outer: for (from..to) |row| {
+            for (keys) |k| if (!R.valid(k.valid, row)) {
+                all.nulls = true;
+                continue :outer;
+            };
+            if (all.rows == 0) {
+                for (keys, 0..) |k, ci| {
+                    const v = k.data.int[row];
+                    all.ranges[ci] = .{ .lo = v, .hi = v };
+                    all.first[ci] = v;
+                    all.last[ci] = v;
+                }
+            } else {
+                if (all.rising) {
+                    for (keys, 0..) |k, ci| {
+                        const prev = all.last[ci];
+                        const cur = k.data.int[row];
+                        if (prev < cur) break;
+                        if (prev > cur) {
+                            all.rising = false;
+                            break;
+                        }
+                    }
+                }
+                for (keys, 0..) |k, ci| {
+                    const v = k.data.int[row];
+                    all.ranges[ci].lo = @min(all.ranges[ci].lo, v);
+                    all.ranges[ci].hi = @max(all.ranges[ci].hi, v);
+                    all.last[ci] = v;
+                }
+            }
+            all.rows += 1;
+        }
+        return all;
+    }
+
+    pub fn with(a: TupleBounds, b: TupleBounds) TupleBounds {
+        if (a.rows == 0) {
+            var out = b;
+            out.len = @max(a.len, b.len);
+            out.nulls = a.nulls or b.nulls;
+            return out;
+        }
+        if (b.rows == 0) {
+            var out = a;
+            out.len = @max(a.len, b.len);
+            out.nulls = a.nulls or b.nulls;
+            return out;
+        }
+        var out = a;
+        for (0..a.len) |ci| out.ranges[ci] = a.ranges[ci].with(b.ranges[ci]);
+        out.last = b.last;
+        out.rows = a.rows + b.rows;
+        out.nulls = a.nulls or b.nulls;
+        out.rising = a.rising and b.rising and lexLe(a.last[0..a.len], b.first[0..a.len]);
+        return out;
+    }
+
+    fn lexLe(a: []const i64, b: []const i64) bool {
+        for (a, b) |x, y| {
+            if (x < y) return true;
+            if (x > y) return false;
+        }
+        return true;
+    }
+};
+
+/// Lossless, order-preserving mixed-radix packing of 2..`max_cols` integer keys into one `u64`.
+/// Ranges come from the build rows actually read; a constant column gets weight 0 but is still range-checked on probe.
+pub const Pack = struct {
+    pub const max_cols = 8;
+
+    len: usize,
+    lo: [max_cols]i64 = undefined,
+    max: [max_cols]u64 = undefined,
+    weight: [max_cols]u64 = undefined,
+    last: u64,
+
+    pub fn init(ranges: []const Range) ?Pack {
+        if (ranges.len < 2 or ranges.len > max_cols) return null;
+        var p: Pack = .{ .len = ranges.len, .last = 0 };
+        var total: u128 = 1;
+        var i = ranges.len;
+        while (i > 0) {
+            i -= 1;
+            const r = ranges[i];
+            std.debug.assert(r.lo <= r.hi);
+            const max_i: u64 = @bitCast(r.hi -% r.lo);
+            p.lo[i] = r.lo;
+            p.max[i] = max_i;
+            if (max_i == 0) {
+                p.weight[i] = 0;
+                continue;
+            }
+            const span_i: u128 = @as(u128, max_i) + 1;
+            const next = std.math.mul(u128, total, span_i) catch return null;
+            if (next > (@as(u128, 1) << 64)) return null;
+            p.weight[i] = @intCast(total);
+            total = next;
+        }
+        p.last = @intCast(total - 1);
+        return p;
+    }
+
+    pub fn fitsSigned(p: *const Pack) bool {
+        return p.last <= std.math.maxInt(i64);
+    }
+
+    /// Packed key of a non-NULL plain build row.
+    pub inline fn atPlain(p: *const Pack, cols: []const C.Column, row: usize) u64 {
+        if (p.len == 2) {
+            const d0: u64 = @bitCast(cols[0].data.int[row] -% p.lo[0]);
+            const d1: u64 = @bitCast(cols[1].data.int[row] -% p.lo[1]);
+            return d0 *% p.weight[0] +% d1 *% p.weight[1];
+        }
+        var sum: u64 = 0;
+        for (0..p.len) |ci| {
+            const d: u64 = @bitCast(cols[ci].data.int[row] -% p.lo[ci]);
+            sum +%= d *% p.weight[ci];
+        }
+        return sum;
+    }
+
+    /// Packed key of a plain build row, or null if any key column is NULL.
+    pub inline fn atBuild(p: *const Pack, cols: []const C.Column, row: usize) ?u64 {
+        for (cols[0..p.len]) |col| if (!R.valid(col.valid, row)) return null;
+        return p.atPlain(cols, row);
+    }
+
+    pub inline fn fetchBuild(p: *const Pack, cols: []const C.Column, row: usize) void {
+        for (cols[0..p.len]) |col| @prefetch(&col.data.int[row], .{});
+    }
+
+    /// Pack contiguous plain build rows `[start .. start + n)`.
+    pub fn packRange(p: *const Pack, cols: []const C.Column, start: usize, n: usize, out: []u64, whole: []bool) void {
+        const vals0 = cols[0].data.int[start..][0..n];
+        const valid0 = cols[0].valid;
+        const lo0 = p.lo[0];
+        const w0 = p.weight[0];
+        if (valid0.len == 0) {
+            @memset(whole[0..n], true);
+            if (w0 == 0) {
+                @memset(out[0..n], 0);
+            } else if (w0 == 1) {
+                for (out[0..n], vals0) |*to, v| to.* = @bitCast(v -% lo0);
+            } else {
+                for (out[0..n], vals0) |*to, v| to.* = @as(u64, @bitCast(v -% lo0)) *% w0;
+            }
+        } else {
+            for (out[0..n], whole[0..n], vals0, start..) |*to, *ok, v, row| {
+                ok.* = R.valid(valid0, row);
+                to.* = @as(u64, @bitCast(v -% lo0)) *% w0;
+            }
+        }
+        for (1..p.len) |ci| {
+            const vals = cols[ci].data.int[start..][0..n];
+            const valid = cols[ci].valid;
+            const lo = p.lo[ci];
+            const w = p.weight[ci];
+            if (valid.len > 0) for (whole[0..n], start..) |*ok, row| {
+                ok.* = ok.* and R.valid(valid, row);
+            };
+            if (w == 0) continue;
+            if (w == 1) {
+                for (out[0..n], vals) |*to, v| to.* +%= @bitCast(v -% lo);
+            } else {
+                for (out[0..n], vals) |*to, v| to.* +%= @as(u64, @bitCast(v -% lo)) *% w;
+            }
+        }
+    }
+
+    /// Pack probe lanes (plain or dictionary). Sets `ok[i] = false` on any NULL or out-of-range value.
+    pub fn packBlock(p: *const Pack, cols: []const C.Column, lanes: R.Lanes, out: []u64, ok: []bool) void {
+        packCol(true, cols[0], lanes, p.lo[0], p.max[0], p.weight[0], out, ok);
+        for (1..p.len) |ci| packCol(false, cols[ci], lanes, p.lo[ci], p.max[ci], p.weight[ci], out, ok);
+    }
+
+    fn packCol(
+        comptime first: bool,
+        col: C.Column,
+        lanes: R.Lanes,
+        lo: i64,
+        max: u64,
+        w: u64,
+        out: []u64,
+        ok: []bool,
+    ) void {
+        switch (Block(i64).of(col, lanes)) {
+            .plain => |all| for (all.each, out, ok) |v, *to, *good| {
+                const d: u64 = @bitCast(v -% lo);
+                const in_range = d <= max;
+                good.* = if (first) in_range else (@intFromBool(good.*) & @intFromBool(in_range)) != 0;
+                to.* = if (first) d *% w else to.* +% d *% w;
+            },
+            .coded => |dec| for (dec.codes.each, out, ok) |code, *to, *good| {
+                const d: u64 = @bitCast(dec.values[code] -% lo);
+                const in_range = d <= max;
+                good.* = if (first) in_range else (@intFromBool(good.*) & @intFromBool(in_range)) != 0;
+                to.* = if (first) d *% w else to.* +% d *% w;
+            },
+            inline .some_plain, .some_coded => |some| for (out, ok, 0..) |*to, *good, i| {
+                if (some.at(i)) |v| {
+                    const d: u64 = @bitCast(v -% lo);
+                    const in_range = d <= max;
+                    good.* = if (first) in_range else (@intFromBool(good.*) & @intFromBool(in_range)) != 0;
+                    to.* = if (first) d *% w else to.* +% d *% w;
+                } else {
+                    good.* = false;
+                    if (first) to.* = 0;
+                }
+            },
+        }
+    }
+};
+
 /// One bit for each value from the smallest to the largest key, or for each `1 << shift` of them.
 pub const Set = struct {
     lo: i64,
@@ -138,6 +409,27 @@ pub const Set = struct {
         const from, const to = share.part(keys.data.int.len);
         const held: Held = .{ .keys = keys.data.int[from..], .valid = keys.valid, .from = from };
         _ = s.add(held, to - from, share.of == 1) orelse unreachable; // the bounds are those of all these keys
+    }
+
+    /// Adds the packed multi-column keys of a worker's share of the rows.
+    pub fn addPackedShare(s: *const Set, pack: *const Pack, keys: []const C.Column, share: Share) void {
+        const from, const to = share.part(keys[0].data.int.len);
+        var vals: [R.block]u64 = undefined;
+        var whole: [R.block]bool = undefined;
+        var start = from;
+        while (start < to) : (start += R.block) {
+            const n = @min(R.block, to - start);
+            pack.packRange(keys, start, n, vals[0..n], whole[0..n]);
+            const HeldPacked = struct {
+                vals: []const u64,
+                whole: []const bool,
+
+                inline fn at(h: @This(), i: usize) ?i64 {
+                    return if (h.whole[i]) @intCast(h.vals[i]) else null;
+                }
+            };
+            _ = s.add(HeldPacked{ .vals = vals[0..n], .whole = whole[0..n] }, n, share.of == 1) orelse unreachable;
+        }
     }
 
     const Held = struct {
@@ -333,6 +625,20 @@ const From = union(enum) {
             b.bits.fetch(b.keys[row]);
         }
     },
+    packed_bits: struct {
+        bits: *const Bits,
+        keys: []const C.Column,
+        pack: Pack,
+
+        inline fn numberOf(b: @This(), row: usize) u32 {
+            const pk = b.pack.atBuild(b.keys, row) orelse return none;
+            return b.bits.numberOf(@intCast(pk));
+        }
+        inline fn fetch(b: @This(), row: usize) void {
+            const pk = b.pack.atBuild(b.keys, row) orelse return;
+            b.bits.fetch(@intCast(pk));
+        }
+    },
     table: *const Table,
 };
 
@@ -365,6 +671,32 @@ pub const Sorting = struct {
             .from = from,
             .len = keys.data.int.len,
             .how = if (unique and in_order) .nothing else if (unique) .one_each else if (in_order) .in_order else .parts,
+        }, bits.len, bounds.rows, workers, rows);
+    }
+
+    pub fn byPackedBits(
+        allocator: Allocator,
+        bits: *const Bits,
+        keys: []const C.Column,
+        pack: Pack,
+        bounds: Bounds,
+        workers: usize,
+        rows: *Rows,
+    ) !Sorting {
+        const from: From = .{ .packed_bits = .{ .bits = bits, .keys = keys, .pack = pack } };
+        const unique = bits.len == bounds.rows;
+        const in_order = bounds.inOrder();
+        return .init(allocator, .{
+            .from = from,
+            .len = keys[0].data.int.len,
+            .how = if (unique and in_order)
+                .nothing
+            else if (unique)
+                .one_each
+            else if (in_order)
+                .in_order
+            else
+                .parts,
         }, bits.len, bounds.rows, workers, rows);
     }
 
@@ -439,13 +771,21 @@ pub const Sorting = struct {
 
     /// The first row of each key says where its rows begin.
     fn inOrder(s: *const Sorting, share: Share, rows: *const Rows) void {
-        const keys = s.from.bits.keys;
         const from, const to = share.part(s.len);
         var number: ?u32 = null;
-        for (from..to) |row| {
-            if (row > 0 and keys[row] == keys[row - 1]) continue;
-            number = if (number) |before| before + 1 else s.from.bits.bits.numberOf(keys[row]);
-            rows.first[number.?] = @intCast(row);
+        switch (s.from) {
+            .bits => |b| for (from..to) |row| {
+                if (row > 0 and b.keys[row] == b.keys[row - 1]) continue;
+                number = if (number) |before| before + 1 else b.bits.numberOf(b.keys[row]);
+                rows.first[number.?] = @intCast(row);
+            },
+            .packed_bits => |b| for (from..to) |row| {
+                const key = b.pack.atPlain(b.keys, row);
+                if (row > 0 and key == b.pack.atPlain(b.keys, row - 1)) continue;
+                number = if (number) |before| before + 1 else b.bits.numberOf(@intCast(key));
+                rows.first[number.?] = @intCast(row);
+            },
+            .table => unreachable,
         }
     }
 
@@ -657,4 +997,326 @@ test "keys: workers that set bits in the same words lose none" {
     for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Set.addShare, .{ &bits.set, C.Column{ .data = .{ .int = keys } }, Share{ .n = n, .of = 4 } });
     for (threads) |thread| thread.join();
     for (bits.set.words) |word| try t.expectEqual(std.math.maxInt(u64), word);
+}
+
+test "keys: pack and tuple bounds handle edge ranges, constants, overflow, aliasing and dicts" {
+    const t = std.testing;
+    const min_i64 = std.math.minInt(i64);
+    const max_i64 = std.math.maxInt(i64);
+    const min_i32 = std.math.minInt(i32);
+    const max_i32 = std.math.maxInt(i32);
+
+    // Rejects < 2 or > max_cols.
+    try t.expectEqual(null, Pack.init(&.{.{ .lo = 0, .hi = 1 }}));
+    var too_many: [Pack.max_cols + 1]Range = @splat(.{ .lo = 0, .hi = 0 });
+    try t.expectEqual(null, Pack.init(&too_many));
+
+    // Full i32 x i32 product is exactly 2^64 (`last == maxInt(u64)`), does not fit signed.
+    const full32 = Pack.init(&.{
+        .{ .lo = min_i32, .hi = max_i32 },
+        .{ .lo = min_i32, .hi = max_i32 },
+    }).?;
+    try t.expectEqual(std.math.maxInt(u64), full32.last);
+    try t.expect(!full32.fitsSigned());
+
+    // Overflow beyond 2^64 returns null: both exact 2^64 + 1 (274177 * 67280421310721) and wider tuples.
+    const fermat_a: i64 = 274_177;
+    const fermat_b: i64 = 67_280_421_310_721;
+    comptime std.debug.assert(@as(u128, fermat_a) * @as(u128, fermat_b) == (@as(u128, 1) << 64) + 1);
+    try t.expectEqual(null, Pack.init(&.{
+        .{ .lo = 0, .hi = fermat_a - 1 },
+        .{ .lo = 0, .hi = fermat_b - 1 },
+    }));
+    const just_under = Pack.init(&.{
+        .{ .lo = 0, .hi = fermat_a - 1 },
+        .{ .lo = 0, .hi = fermat_b - 2 },
+    }).?;
+    try t.expect(!just_under.fitsSigned());
+    try t.expectEqual(null, Pack.init(&.{
+        .{ .lo = min_i32, .hi = max_i32 },
+        .{ .lo = min_i32, .hi = max_i32 },
+        .{ .lo = 0, .hi = 1 },
+    }));
+
+    // Constant column paired with full-range i64 packs losslessly with weight 0.
+    const with_const = Pack.init(&.{
+        .{ .lo = 42, .hi = 42 },
+        .{ .lo = min_i64, .hi = max_i64 },
+    }).?;
+    try t.expectEqual(@as(u64, 0), with_const.weight[0]);
+    try t.expectEqual(@as(u64, 1), with_const.weight[1]);
+    try t.expectEqual(std.math.maxInt(u64), with_const.last);
+    try t.expect(!with_const.fitsSigned());
+    var out_c: [3]u64 = undefined;
+    var ok_c: [3]bool = undefined;
+    with_const.packBlock(
+        &.{
+            .{ .data = .{ .int = &.{ 42, 41, 42 } } },
+            .{ .data = .{ .int = &.{ min_i64, min_i64, max_i64 } } },
+        },
+        .of(&.{ 0, 1, 2 }),
+        &out_c,
+        &ok_c,
+    );
+    try t.expectEqualSlices(bool, &.{ true, false, true }, &ok_c);
+    try t.expectEqual(@as(u64, 0), out_c[0]);
+    try t.expectEqual(std.math.maxInt(u64), out_c[2]);
+
+    // 3-column packing and anti-aliasing check: (0, 10) must not alias (1, 0).
+    const p2 = Pack.init(&.{ .{ .lo = -5, .hi = 4 }, .{ .lo = 0, .hi = 9 } }).?;
+    try t.expect(p2.fitsSigned());
+    try t.expectEqual(@as(u64, 99), p2.last);
+    var out2: [5]u64 = undefined;
+    var ok2: [5]bool = undefined;
+    p2.packBlock(
+        &.{
+            .{ .valid = &.{0b11011}, .data = .{ .int = &.{ -5, -5, 999, -4, -4 } } },
+            .{
+                .valid = &.{0b01111},
+                .data = .{ .dictionary = .{
+                    .values = .{ .int = &.{ 0, 10, max_i64 } },
+                    .codes = &.{ 0, 1, 0, 0, 99 },
+                } },
+            },
+        },
+        .of(&.{ 0, 1, 2, 3, 4 }),
+        &out2,
+        &ok2,
+    );
+    try t.expectEqualSlices(bool, &.{ true, false, false, true, false }, &ok2);
+    try t.expectEqual(@as(u64, 0), out2[0]);
+    try t.expectEqual(@as(u64, 10), out2[3]);
+
+    // Probes one below lo and one above hi never wrap into a neighbour's packed key, including at BIGINT limits.
+    const edge_b0 = [_]i64{ 10, 10, 11, 11, 12 };
+    const edge_b1 = [_]i64{ 0, 9, 0, 9, 5 };
+    const edge_cols = [_]C.Column{ .{ .data = .{ .int = &edge_b0 } }, .{ .data = .{ .int = &edge_b1 } } };
+    const edge_tb: TupleBounds = .of(&edge_cols, 0, edge_b0.len);
+    const edge_pack = Pack.init(edge_tb.ranges[0..edge_tb.len]).?;
+    var edge_out: [6]u64 = undefined;
+    var edge_ok: [6]bool = undefined;
+    edge_pack.packBlock(
+        &.{
+            .{ .data = .{ .int = &.{ 9, 13, 10, 11, 10, 11 } } },
+            .{ .data = .{ .int = &.{ 5, 5, 10, -1, 0, 9 } } },
+        },
+        .of(&.{ 0, 1, 2, 3, 4, 5 }),
+        &edge_out,
+        &edge_ok,
+    );
+    try t.expectEqualSlices(bool, &.{ false, false, false, false, true, true }, &edge_ok);
+    try t.expectEqual(@as(u64, 0), edge_out[4]);
+    try t.expectEqual(@as(u64, 19), edge_out[5]);
+
+    const near_min = Pack.init(&.{
+        .{ .lo = min_i64, .hi = min_i64 + 5 },
+        .{ .lo = min_i64, .hi = min_i64 + 3 },
+    }).?;
+    var nm_out: [3]u64 = undefined;
+    var nm_ok: [3]bool = undefined;
+    near_min.packBlock(
+        &.{
+            .{ .data = .{ .int = &.{ min_i64, min_i64 + 6, max_i64 } } },
+            .{ .data = .{ .int = &.{ min_i64, min_i64, min_i64 } } },
+        },
+        .of(&.{ 0, 1, 2 }),
+        &nm_out,
+        &nm_ok,
+    );
+    try t.expectEqualSlices(bool, &.{ true, false, false }, &nm_ok);
+    try t.expectEqual(@as(u64, 0), nm_out[0]);
+
+    const near_max = Pack.init(&.{
+        .{ .lo = max_i64 - 5, .hi = max_i64 },
+        .{ .lo = max_i64 - 3, .hi = max_i64 },
+    }).?;
+    var nx_out: [3]u64 = undefined;
+    var nx_ok: [3]bool = undefined;
+    near_max.packBlock(
+        &.{
+            .{ .data = .{ .int = &.{ max_i64, max_i64 - 6, min_i64 } } },
+            .{ .data = .{ .int = &.{ max_i64, max_i64, max_i64 } } },
+        },
+        .of(&.{ 0, 1, 2 }),
+        &nx_out,
+        &nx_ok,
+    );
+    try t.expectEqualSlices(bool, &.{ true, false, false }, &nx_ok);
+    try t.expectEqual(near_max.last, nx_out[0]);
+
+    // TupleBounds merges empty + NULL-only shares preserving `nulls` and `len`.
+    const c0: C.Column = .{ .valid = &.{0b101}, .data = .{ .int = &.{ 10, min_i64, 20 } } };
+    const c1: C.Column = .{ .valid = &.{0b111}, .data = .{ .int = &.{ 5, max_i64, 1 } } };
+    const b_left: TupleBounds = .of(&.{ c0, c1 }, 0, 2);
+    const b_right: TupleBounds = .of(&.{ c0, c1 }, 2, 3);
+    const merged = b_left.with(b_right);
+    try t.expectEqual(@as(usize, 2), merged.rows);
+    try t.expect(merged.nulls);
+    try t.expect(merged.rising);
+    try t.expectEqual(@as(i64, 10), merged.ranges[0].lo);
+    try t.expectEqual(@as(i64, 20), merged.ranges[0].hi);
+    try t.expectEqual(@as(i64, 1), merged.ranges[1].lo);
+    try t.expectEqual(@as(i64, 5), merged.ranges[1].hi);
+    const null_only: TupleBounds = .of(&.{ c0, c1 }, 1, 2);
+    try t.expectEqual(@as(usize, 0), null_only.rows);
+    try t.expect(null_only.nulls);
+    const with_null_only = null_only.with(.of(&.{ c0, c1 }, 0, 1));
+    try t.expectEqual(@as(usize, 1), with_null_only.rows);
+    try t.expect(with_null_only.nulls);
+    try t.expectEqual(@as(usize, 2), with_null_only.len);
+
+    // 3-column pack preserves exact round-trip for every combination.
+    const p3 = Pack.init(&.{ .{ .lo = -2, .hi = 2 }, .{ .lo = 10, .hi = 13 }, .{ .lo = 0, .hi = 2 } }).?;
+    var seen: [60]bool = @splat(false);
+    var x: i64 = -2;
+    while (x <= 2) : (x += 1) {
+        var y: i64 = 10;
+        while (y <= 13) : (y += 1) {
+            var z: i64 = 0;
+            while (z <= 2) : (z += 1) {
+                const pk = p3.atPlain(&.{
+                    .{ .data = .{ .int = &.{x} } },
+                    .{ .data = .{ .int = &.{y} } },
+                    .{ .data = .{ .int = &.{z} } },
+                }, 0);
+                try t.expect(pk <= p3.last);
+                try t.expect(!seen[@intCast(pk)]);
+                seen[@intCast(pk)] = true;
+            }
+        }
+    }
+}
+
+test "keys: packed bits and sorting handle all four modes across worker counts" {
+    const t = std.testing;
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var random: std.Random.DefaultPrng = .init(19);
+    const Shape = struct {
+        rows: usize,
+        k0_span: usize,
+        k1_span: usize,
+        sorted: bool = false,
+        once: bool = false,
+        nulls: bool = false,
+    };
+    for ([_]Shape{
+        .{ .rows = 100, .k0_span = 10, .k1_span = 10, .once = true, .sorted = true },
+        .{ .rows = 100, .k0_span = 10, .k1_span = 10, .once = true },
+        .{ .rows = 200, .k0_span = 5, .k1_span = 4, .sorted = true },
+        .{ .rows = 300, .k0_span = 6, .k1_span = 5, .nulls = true },
+        .{ .rows = 4000, .k0_span = 60, .k1_span = 50, .nulls = true },
+    }) |shape| {
+        _ = arena_state.reset(.retain_capacity);
+        const k0 = try arena.alloc(i64, shape.rows);
+        const k1 = try arena.alloc(i64, shape.rows);
+        if (shape.once) {
+            for (k0, k1, 0..) |*a, *b, i| {
+                a.* = @intCast(i / shape.k1_span);
+                b.* = @intCast(i % shape.k1_span);
+            }
+            if (!shape.sorted) {
+                const idx = try arena.alloc(usize, shape.rows);
+                for (idx, 0..) |*p, i| p.* = i;
+                random.random().shuffle(usize, idx);
+                const s0 = try arena.dupe(i64, k0);
+                const s1 = try arena.dupe(i64, k1);
+                for (idx, 0..) |from, i| {
+                    k0[i] = s0[from];
+                    k1[i] = s1[from];
+                }
+            }
+        } else {
+            for (k0, k1) |*a, *b| {
+                a.* = @intCast(random.random().uintLessThan(usize, shape.k0_span));
+                b.* = @intCast(random.random().uintLessThan(usize, shape.k1_span));
+            }
+            if (shape.sorted) {
+                const pairs = try arena.alloc([2]i64, shape.rows);
+                for (pairs, k0, k1) |*p, a, b| p.* = .{ a, b };
+                std.mem.sort([2]i64, pairs, {}, struct {
+                    fn lt(_: void, x: [2]i64, y: [2]i64) bool {
+                        return if (x[0] != y[0]) x[0] < y[0] else x[1] < y[1];
+                    }
+                }.lt);
+                for (pairs, k0, k1) |p, *a, *b| {
+                    a.* = p[0];
+                    b.* = p[1];
+                }
+            }
+        }
+        const v0 = try arena.alloc(u64, if (shape.nulls) shape.rows / 64 + 1 else 0);
+        const v1 = try arena.alloc(u64, if (shape.nulls) shape.rows / 64 + 1 else 0);
+        if (shape.nulls) {
+            random.random().bytes(std.mem.sliceAsBytes(v0));
+            random.random().bytes(std.mem.sliceAsBytes(v1));
+            v0[0] |= 1;
+            v1[0] |= 1;
+        }
+        const cols = [_]C.Column{
+            .{ .valid = v0, .data = .{ .int = k0 } },
+            .{ .valid = v1, .data = .{ .int = k1 } },
+        };
+        for ([_]usize{ 1, 3, 8, 32 }) |workers| {
+            var tb: TupleBounds = .{};
+            for (0..workers) |n| {
+                const from, const to = (Share{ .n = n, .of = workers }).part(shape.rows);
+                tb = tb.with(.of(&cols, from, to));
+            }
+            const pack = Pack.init(tb.ranges[0..tb.len]).?;
+            const bounds: Bounds = .{
+                .lo = 0,
+                .hi = @intCast(pack.last),
+                .rows = tb.rows,
+                .nulls = tb.nulls,
+                .rising = tb.rising,
+            };
+            var bits: Bits = try .init(t.allocator, bounds, workers);
+            defer bits.deinit(t.allocator);
+            for (0..4) |round| for (0..workers) |n| {
+                const share: Share = .{ .n = n, .of = workers };
+                switch (round) {
+                    0 => bits.set.clear(share),
+                    1 => bits.set.addPackedShare(&pack, &cols, share),
+                    2 => bits.count(share),
+                    else => bits.number(share),
+                }
+            };
+            bits.len = bits.total();
+            var rows: Rows = .{};
+            defer rows.deinit(t.allocator);
+            var sorting: Sorting = try .byPackedBits(t.allocator, &bits, &cols, pack, bounds, workers, &rows);
+            defer sorting.deinit(t.allocator);
+            const expected_how: @TypeOf(sorting.how) = if (shape.once and shape.sorted)
+                .nothing
+            else if (shape.once)
+                .one_each
+            else if (shape.sorted and !shape.nulls)
+                .in_order
+            else
+                .parts;
+            try t.expectEqual(expected_how, sorting.how);
+            var at: usize = 0;
+            var again = true;
+            while (again) : (at += 1) {
+                again = false;
+                for (0..workers) |n| again = sorting.round(at, .{ .n = n, .of = workers }, &rows) or again;
+            }
+            var want: std.AutoHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+            for (0..shape.rows) |row| if (pack.atBuild(&cols, row)) |pk| {
+                const entry = try want.getOrPutValue(arena, pk, .empty);
+                try entry.value_ptr.append(arena, @intCast(row));
+            };
+            try t.expectEqual(want.count(), bits.len);
+            var it = want.iterator();
+            while (it.next()) |entry| {
+                const key: i64 = @intCast(entry.key_ptr.*);
+                try t.expect(bits.set.has(key));
+                const found = rows.of(bits.numberOf(key));
+                try t.expectEqual(entry.value_ptr.items.len, found.len);
+                for (entry.value_ptr.items, found.first..) |row, place| try t.expectEqual(row, rows.at(place));
+            }
+        }
+    }
 }

@@ -104,11 +104,18 @@ pub const Finder = struct {
             .nothing => hits.len = 0,
             .set => |*set| {
                 std.debug.assert(wants == .keys);
-                f.byBit(set, lanes, hits);
+                if (f.index.pack) |*pack|
+                    f.byPackedBit(pack, set, null, lanes, hits)
+                else
+                    f.byBit(set, lanes, hits);
             },
             .bits => |*bits| {
-                f.byBit(&bits.set, lanes, hits);
-                if (wants == .numbers and hits.len > 0) f.numbersOf(bits, hits);
+                if (f.index.pack) |*pack| {
+                    f.byPackedBit(pack, &bits.set, if (wants == .numbers) bits else null, lanes, hits);
+                } else {
+                    f.byBit(&bits.set, lanes, hits);
+                    if (wants == .numbers and hits.len > 0) f.numbersOf(bits, hits);
+                }
             },
             .table => |*table| {
                 const numbers = hits.numbers[0..lanes.each.len];
@@ -133,6 +140,43 @@ pub const Finder = struct {
 
     /// Without a branch on what is found, since nobody can foresee that. So the processor is far ahead of itself all the
     /// time, and memory needn't be asked for beforehand.
+    fn byPackedBit(
+        f: *const Finder,
+        pack: *const K.Pack,
+        set: *const K.Set,
+        bits: ?*const K.Bits,
+        lanes: rows.Lanes,
+        hits: *Hits,
+    ) void {
+        mark(.join_by_number, lanes.each.len);
+        const n = lanes.each.len;
+        var packed_keys: [rows.block]u64 = undefined;
+        var ok: [rows.block]bool = undefined;
+        pack.packBlock(f.keys, lanes, packed_keys[0..n], ok[0..n]);
+        if (bits) |b| {
+            var hit_keys: [rows.block]i64 = undefined;
+            var hit: usize = 0;
+            for (lanes.each, packed_keys[0..n], ok[0..n]) |lane, raw, good| {
+                const key: i64 = if (good) @intCast(raw) else 0;
+                hits.lanes[hit] = lane;
+                hit_keys[hit] = key;
+                hit += @intFromBool(good and set.has(key));
+            }
+            hits.len = hit;
+            for (hits.numbers[0..hit], hit_keys[0..hit]) |*number, key| {
+                number.* = b.numberOf(key);
+            }
+        } else {
+            var hit: usize = 0;
+            for (lanes.each, packed_keys[0..n], ok[0..n]) |lane, raw, good| {
+                const key: i64 = if (good) @intCast(raw) else 0;
+                hits.lanes[hit] = lane;
+                hit += @intFromBool(good and set.has(key));
+            }
+            hits.len = hit;
+        }
+    }
+
     fn byBit(f: *const Finder, set: *const K.Set, lanes: rows.Lanes, hits: *Hits) void {
         mark(.join_by_number, lanes.each.len);
         var n: usize = 0;

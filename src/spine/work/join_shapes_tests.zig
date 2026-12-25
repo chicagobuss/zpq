@@ -54,7 +54,7 @@ fn isLess(a: ?rows.Value, b: ?rows.Value) ?bool {
 const Plan = struct { kind: c.Join.Kind, keys: []const usize, rest: bool = false, span: bool = false, few: bool = false };
 const plans = plans: {
     var out: []const Plan = &.{};
-    for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } }) |keys| {
+    for ([_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name }, &.{ kind, v }, &.{ kind, far } }) |keys| {
         for ([_]c.Join.Kind{ .inner, .left, .semi, .anti, .not_in }) |how| {
             out = out ++ [_]Plan{.{ .kind = how, .keys = keys }};
         }
@@ -347,7 +347,7 @@ const Probe = struct {
     }
 };
 
-const key_sets = [_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name } };
+const key_sets = [_][]const usize{ &.{name}, &.{kind}, &.{far}, &.{ size, name }, &.{ kind, v }, &.{ kind, far } };
 
 fn tableOf(tables: [key_sets.len]Products, keys: []const usize) Products {
     return for (key_sets, tables) |some, table| {
@@ -398,10 +398,13 @@ test "spine join: whatever way tiles say the side that asks, its rows find the s
             // A row that can find only one other goes on in its tile, and any other in a tile of pairs.
             const index: *const JoinIndex = .of(table[0].matches);
             try t.expectEqual(other == .one_each or other == .scattered or other == .empty, index.alone());
-            // Whole numbers have to be close together to have a bit each.
-            const close = keys.len == 1 and keys[0] == kind and build.len > 0;
+            // Whole numbers (single or packed tuple) have to be close together to have a bit each.
+            const packed_close = keys.len == 2 and keys[0] == kind and keys[1] == v;
+            const packed_table = keys.len == 2 and keys[0] == kind and keys[1] == far;
+            const close = ((keys.len == 1 and keys[0] == kind) or packed_close) and build.len > 0;
             try t.expectEqual(close, index.keys.finder == .bits);
             try t.expectEqual(close, KeyIndex.of(table[1].keys).finder == .set);
+            if ((packed_close or packed_table) and build.len > 0) try t.expect(index.keys.pack != null);
         }
         defer for (steps) |step| step.deinit();
 

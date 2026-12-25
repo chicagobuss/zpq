@@ -120,6 +120,7 @@ const BuildStore = struct {
         drains: usize = 0,
         /// Of the rows it brought into one tile, if their only key is a whole number.
         bounds: K.Bounds = .{},
+        tuple_bounds: K.TupleBounds = .{},
         eval_memory: Scratch,
         /// The first segment in which it couldn't work out a key.
         failed: ?struct { segment: u64, err: anyerror } = null,
@@ -228,7 +229,11 @@ const BuildStore = struct {
     fn copy(s: *BuildStore, share: K.Share) void {
         s.held.copy(share);
         const begin, const end = share.part(s.held.len);
-        if (s.wholeKeys()) |key| s.workers[share.n].bounds = .of(key.data.int, key.valid, begin, end);
+        if (s.wholeKeys()) |key| {
+            s.workers[share.n].bounds = .of(key.data.int, key.valid, begin, end);
+        } else if (s.allIntKeys()) {
+            s.workers[share.n].tuple_bounds = .of(s.key_columns, begin, end);
+        }
     }
 
     /// The key's column, if there is only one and it is a whole number.
@@ -237,20 +242,54 @@ const BuildStore = struct {
         return if (keys.len == 1 and keys[0].data == .int) keys[0] else null;
     }
 
+    fn allIntKeys(s: *const BuildStore) bool {
+        const keys = s.key_columns;
+        if (keys.len < 2 or keys.len > K.Pack.max_cols) return false;
+        for (keys) |key| if (key.data != .int) return false;
+        return true;
+    }
+
     fn makeIndex(s: *BuildStore) !void {
-        var all: K.Bounds = .{};
-        for (s.workers) |*w| all = all.with(w.bounds);
-        const bounds = if (s.wholeKeys() != null) all else null;
+        var bounds: ?K.Bounds = null;
+        var pack: ?K.Pack = null;
+        if (s.wholeKeys() != null) {
+            var all: K.Bounds = .{};
+            for (s.workers) |*w| all = all.with(w.bounds);
+            bounds = all;
+        } else if (s.allIntKeys()) {
+            var all: K.TupleBounds = .{};
+            for (s.workers) |*w| all = all.with(w.tuple_bounds);
+            if (all.rows == 0) {
+                bounds = .{ .rows = 0, .nulls = all.nulls };
+            } else if (K.Pack.init(all.ranges[0..all.len])) |p| {
+                pack = p;
+                if (p.fitsSigned()) bounds = .{
+                    .lo = 0,
+                    .hi = @intCast(p.last),
+                    .rows = all.rows,
+                    .nulls = all.nulls,
+                    .rising = all.rising,
+                };
+            }
+        }
         const keys = s.key_columns;
         // Each is made before `index` says that it is there. With `try` inside of the union it would say so first, and
         // `deinit` would release what memory had run out for.
         switch (s.wants) {
             .keys => {
-                const index: KeyIndex = try .init(s.alloc, keys, s.held.len, bounds, .keys, s.workers.len);
+                const index: KeyIndex = try .init(s.alloc, keys, s.held.len, bounds, pack, .keys, s.workers.len);
                 s.index = .{ .keys = index };
             },
             .numbers => {
-                const index: *JoinIndex = try .create(s.alloc, s.schema, s.payload_tile, keys, bounds, s.workers.len);
+                const index: *JoinIndex = try .create(
+                    s.alloc,
+                    s.schema,
+                    s.payload_tile,
+                    keys,
+                    bounds,
+                    pack,
+                    s.workers.len,
+                );
                 s.index = .{ .matches = index };
             },
         }
@@ -2457,4 +2496,212 @@ test "join: held columns go on in the key's codes once those are worth it, and n
 
 fn tileName(tile: C.Tile) u64 {
     return tile.columns[0].data.dictionary.id.?;
+}
+
+test "join: packed two-int edges (1 row, 0 rows, all-NULL, BIGINT bounds, NOT IN with NULLs)" {
+    const t = std.testing;
+    const eval = TestEval.evaluator();
+    var bl: BudgetLease = .{ .backing = t.allocator, .limit = 1 << 20 };
+    const s: C.Schema = &.{
+        .{ .name = "k0", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "k1", .meaning = .{ .int = .{} }, .nullable = true },
+    };
+    const buildTwo = struct {
+        fn run(b: *BudgetLease, schema: C.Schema, ev: C.Evaluator, tile: C.Tile) !struct { C.RunningStep, C.Matches } {
+            const bs = try startBuild(.{
+                .relation = .of(0),
+                .inputs = &.{},
+                .schema = schema,
+                .op = .{ .build = .{ .keys = &.{ .of(0), .of(1) }, .holds = &.{ 0, 1 }, .key_slots = &.{ 0, 1 } } },
+            }, &.{}, b.lease(), 1, ev);
+            errdefer bs.deinit(bs.ctx);
+            if (tile.len > 0) _ = try bs.worker(bs.ctx, 0).tile(bs.worker(bs.ctx, 0).ctx, tile);
+            return .{ bs, (try bs.seal(bs.ctx)).sealed.matches };
+        }
+    }.run;
+    const probeMask = struct {
+        fn run(
+            b: *BudgetLease,
+            schema: C.Schema,
+            ev: C.Evaluator,
+            jt: C.Matches,
+            kind: C.Join.Kind,
+            probe: C.Tile,
+        ) !usize {
+            const out_cols: usize = if (kind == .inner or kind == .left) 4 else 2;
+            const out_both = [4]C.Field{ schema[0], schema[1], schema[0], schema[1] };
+            const out_s: C.Schema = out_both[0..out_cols];
+            const ps = try startProbe(.{
+                .relation = .of(1),
+                .inputs = &.{.of(0)},
+                .schema = out_s,
+                .op = if (out_cols == 4)
+                    probeOf(2, 2, kind, &.{ .of(0), .of(1) }, null)
+                else
+                    probeOf(2, 0, kind, &.{ .of(0), .of(1) }, null),
+            }, &.{.{ .matches = jt }}, b.lease(), 1, ev);
+            defer ps.deinit(ps.ctx);
+            var out = try R.RowSet.initSchema(t.allocator, out_s);
+            defer out.deinit();
+            try driveWorkerTile(ps.worker(ps.ctx, 0), probe, &out);
+            return out.len;
+        }
+    }.run;
+
+    const p0 = [_]i64{ 42, 42, 42, 41, 43, 999, 42 };
+    const p1 = [_]i64{ -7, -8, -6, -7, -7, -7, 999 };
+    const pv0 = [_]u64{0b1011111};
+    const pv1 = [_]u64{0b0111111};
+    const one_probe: C.Tile = .{
+        .len = p0.len,
+        .columns = &.{
+            .{ .valid = &pv0, .data = .{ .int = &p0 } },
+            .{ .valid = &pv1, .data = .{ .int = &p1 } },
+        },
+    };
+
+    // 1-row build `[(42, -7)]`: packed `.bits` with zero weights; only row 0 matches.
+    const one_step, const one_build = try buildTwo(&bl, s, eval, .{
+        .len = 1,
+        .columns = &.{
+            .{ .data = .{ .int = &.{42} } },
+            .{ .data = .{ .int = &.{-7} } },
+        },
+    });
+    defer one_step.deinit(one_step.ctx);
+    const one_idx: *const JoinIndex = .of(one_build);
+    try t.expect(one_idx.keys.finder == .bits);
+    try t.expect(one_idx.keys.pack != null);
+    try t.expectEqual(@as(usize, 1), try probeMask(&bl, s, eval, one_build, .inner, one_probe));
+    try t.expectEqual(@as(usize, 7), try probeMask(&bl, s, eval, one_build, .left, one_probe));
+    try t.expectEqual(@as(usize, 1), try probeMask(&bl, s, eval, one_build, .semi, one_probe));
+    try t.expectEqual(@as(usize, 6), try probeMask(&bl, s, eval, one_build, .anti, one_probe));
+    try t.expectEqual(@as(usize, 4), try probeMask(&bl, s, eval, one_build, .not_in, one_probe));
+
+    // 0-row build: INNER/SEMI drop all, LEFT/ANTI/NOT IN keep all (including NULLs).
+    const empty_step, const empty_build = try buildTwo(&bl, s, eval, .{
+        .len = 0,
+        .columns = &.{ .{ .data = .{ .int = &.{} } }, .{ .data = .{ .int = &.{} } } },
+    });
+    defer empty_step.deinit(empty_step.ctx);
+    try t.expectEqual(@as(usize, 0), try probeMask(&bl, s, eval, empty_build, .inner, one_probe));
+    try t.expectEqual(@as(usize, 7), try probeMask(&bl, s, eval, empty_build, .left, one_probe));
+    try t.expectEqual(@as(usize, 0), try probeMask(&bl, s, eval, empty_build, .semi, one_probe));
+    try t.expectEqual(@as(usize, 7), try probeMask(&bl, s, eval, empty_build, .anti, one_probe));
+    try t.expectEqual(@as(usize, 7), try probeMask(&bl, s, eval, empty_build, .not_in, one_probe));
+
+    // All-NULL in one key column (tested for both col 0 and col 1).
+    const zero_bits = [_]u64{0};
+    for ([_]usize{ 0, 1 }) |null_col| {
+        const cols = [_]C.Column{
+            .{ .valid = if (null_col == 0) &zero_bits else &.{}, .data = .{ .int = &.{ 1, 2 } } },
+            .{ .valid = if (null_col == 1) &zero_bits else &.{}, .data = .{ .int = &.{ 10, 20 } } },
+        };
+        const nstep, const nb = try buildTwo(&bl, s, eval, .{ .len = 2, .columns = &cols });
+        defer nstep.deinit(nstep.ctx);
+        const nidx: *const JoinIndex = .of(nb);
+        try t.expect(nidx.keys.finder == .nothing);
+        try t.expect(nidx.keys.key_set == .none);
+        try t.expect(nidx.keys.hasNull());
+        try t.expectEqual(@as(usize, 0), try probeMask(&bl, s, eval, nb, .inner, one_probe));
+        try t.expectEqual(@as(usize, 7), try probeMask(&bl, s, eval, nb, .left, one_probe));
+        try t.expectEqual(@as(usize, 0), try probeMask(&bl, s, eval, nb, .semi, one_probe));
+        try t.expectEqual(@as(usize, 7), try probeMask(&bl, s, eval, nb, .anti, one_probe));
+        try t.expectEqual(@as(usize, 6), try probeMask(&bl, s, eval, nb, .not_in, one_probe));
+    }
+
+    // NOT IN with NULLs on either side: build with a NULL row and build without NULLs.
+    const ni_p0 = [_]i64{ 1, 2, 3, 1, 3, 99, 99, 99, 1 };
+    const ni_p1 = [_]i64{ 10, 99, 99, 88, 88, 10, 99, 88, 20 };
+    const ni_pv0 = [_]u64{0b1_0001_1111};
+    const ni_pv1 = [_]u64{0b1_0110_0111};
+    const ni_probe: C.Tile = .{
+        .len = ni_p0.len,
+        .columns = &.{
+            .{ .valid = &ni_pv0, .data = .{ .int = &ni_p0 } },
+            .{ .valid = &ni_pv1, .data = .{ .int = &ni_p1 } },
+        },
+    };
+    const ni_with_null_step, const ni_with_null = try buildTwo(&bl, s, eval, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2 } } },
+            .{ .valid = &.{0b01}, .data = .{ .int = &.{ 10, 999 } } },
+        },
+    });
+    defer ni_with_null_step.deinit(ni_with_null_step.ctx);
+    const ni_no_null_step, const ni_no_null = try buildTwo(&bl, s, eval, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2 } } },
+            .{ .data = .{ .int = &.{ 10, 20 } } },
+        },
+    });
+    defer ni_no_null_step.deinit(ni_no_null_step.ctx);
+    for ([_]struct { jt: C.Matches, want: []const usize }{
+        // Build `[(1, 10), (2, NULL)]`: keep (3, 99), (3, NULL), (1, 20).
+        .{ .jt = ni_with_null, .want = &.{ 2, 4, 8 } },
+        // Build `[(1, 10), (2, 20)]`: keep (2, 99), (3, 99), (3, NULL), (NULL, 99), (1, 20).
+        .{ .jt = ni_no_null, .want = &.{ 1, 2, 4, 6, 8 } },
+    }) |case| {
+        const idx: *const JoinIndex = .of(case.jt);
+        try t.expect(idx.keys.finder == .bits);
+        try t.expect(idx.keys.pack != null);
+        const ps = try startProbe(.{
+            .relation = .of(1),
+            .inputs = &.{.of(0)},
+            .schema = s,
+            .op = probeOf(2, 0, .not_in, &.{ .of(0), .of(1) }, null),
+        }, &.{.{ .matches = case.jt }}, bl.lease(), 1, eval);
+        defer ps.deinit(ps.ctx);
+        var out = try R.RowSet.initSchema(t.allocator, s);
+        defer out.deinit();
+        try driveWorkerTile(ps.worker(ps.ctx, 0), ni_probe, &out);
+        try t.expectEqual(case.want.len, out.len);
+        for (case.want, 0..) |src_row, out_row| {
+            try t.expectEqual(@as(u64, src_row), out.positions.items[out_row].row);
+        }
+    }
+
+    // Smallest and largest BIGINT as keys: packed Table (2^64 * 1) and unpacked Table (overflow).
+    const min_i64 = std.math.minInt(i64);
+    const max_i64 = std.math.maxInt(i64);
+    const ext_probe: C.Tile = .{
+        .len = 4,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ min_i64, max_i64, min_i64, max_i64 } } },
+            .{ .data = .{ .int = &.{ 7, 7, 8, 6 } } },
+        },
+    };
+    const pe_step, const packed_ext = try buildTwo(&bl, s, eval, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ min_i64, max_i64 } } },
+            .{ .data = .{ .int = &.{ 7, 7 } } },
+        },
+    });
+    defer pe_step.deinit(pe_step.ctx);
+    const pe_idx: *const JoinIndex = .of(packed_ext);
+    try t.expect(pe_idx.keys.finder == .table);
+    try t.expectEqual(std.math.maxInt(u64), pe_idx.keys.pack.?.last);
+    try t.expectEqual(@as(usize, 2), try probeMask(&bl, s, eval, packed_ext, .inner, ext_probe));
+
+    const ue_step, const unpacked_ext = try buildTwo(&bl, s, eval, .{
+        .len = 2,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ min_i64, max_i64 } } },
+            .{ .data = .{ .int = &.{ min_i64, max_i64 } } },
+        },
+    });
+    defer ue_step.deinit(ue_step.ctx);
+    const ue_idx: *const JoinIndex = .of(unpacked_ext);
+    try t.expect(ue_idx.keys.finder == .table);
+    try t.expectEqual(null, ue_idx.keys.pack);
+    try t.expectEqual(@as(usize, 2), try probeMask(&bl, s, eval, unpacked_ext, .inner, .{
+        .len = 3,
+        .columns = &.{
+            .{ .data = .{ .int = &.{ min_i64, max_i64, min_i64 } } },
+            .{ .data = .{ .int = &.{ min_i64, max_i64, max_i64 } } },
+        },
+    }));
 }

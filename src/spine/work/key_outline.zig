@@ -22,6 +22,7 @@ pub const Outline = struct {
 
     /// Null if a reader can't be told anything about such keys. `bounds` are there if they are whole numbers.
     pub fn init(allocator: Allocator, keys: []const C.Column, bounds: ?K.Bounds, workers: usize) !?Outline {
+        if (keys.len != 1) return null;
         if (bounds) |all| {
             const most = std.math.ceilPowerOfTwoAssert(u64, @max(fewest, 2 * @as(u64, all.rows)));
             return .{ .keys = keys[0], .of = .{ .numbers = try .initCoarse(allocator, all.lo, all.hi, most) } };
@@ -151,7 +152,7 @@ test "key outline: few keys are listed, and of many no reader leaves one out" {
         }) |keys| {
             const whole = keys.data == .int;
             const workers = if (K.whole_words) 3 else 1;
-            var table: Table = try .init(a, &.{keys}, len, workers);
+            var table: Table = try .init(a, &.{keys}, null, len, workers);
             var outline = (try Outline.init(a, &.{keys}, if (whole) .of(numbers, valid, 0, len) else null, workers)).?;
             for (0..5) |round| for (0..workers) |n| {
                 const share: K.Share = .{ .n = n, .of = workers };

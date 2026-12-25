@@ -25,20 +25,30 @@ pub const KeyIndex = struct {
         table: Table,
     } = .nothing,
     bounds: K.Bounds = .{},
+    pack: ?K.Pack = null,
     outline: ?Outline = null,
     key_set: C.KeySet = .all,
     wants: Wants,
 
     pub const Wants = enum { keys, numbers };
 
-    /// `bounds` are those of the only key, if it is a plain column of whole numbers.
-    pub fn init(allocator: Allocator, keys: []const C.Column, rows: usize, bounds: ?K.Bounds, wants: Wants, workers: usize) !KeyIndex {
+    /// `bounds` are those of the only key, if it is a plain column of whole numbers, or of `pack` if it fits signed.
+    pub fn init(
+        allocator: Allocator,
+        keys: []const C.Column,
+        rows: usize,
+        bounds: ?K.Bounds,
+        pack: ?K.Pack,
+        wants: Wants,
+        workers: usize,
+    ) !KeyIndex {
         var k: KeyIndex = .{ .allocator = allocator, .keys = keys, .rows = rows, .wants = wants };
         if (rows == 0) return k;
         if (bounds) |all| {
             k.bounds = all;
             if (all.rows == 0) return k;
             if (K.Set.suits(all, wants, Table.bytesFor(rows))) {
+                k.pack = pack;
                 k.finder = switch (wants) {
                     .keys => .{ .set = try .init(allocator, all.lo, all.hi) },
                     .numbers => .{ .bits = try .init(allocator, all, workers) },
@@ -46,9 +56,10 @@ pub const KeyIndex = struct {
                 return k;
             }
         }
-        k.outline = try .init(allocator, keys, bounds, workers);
+        k.pack = pack;
+        k.outline = try .init(allocator, keys, if (keys.len == 1) bounds else null, workers);
         errdefer if (k.outline) |*outline| outline.deinit(allocator);
-        k.finder = .{ .table = try .init(allocator, keys, rows, workers) };
+        k.finder = .{ .table = try .init(allocator, keys, pack, rows, workers) };
         return k;
     }
 
@@ -71,13 +82,16 @@ pub const KeyIndex = struct {
             .set => |*set| switch (round) {
                 0 => set.clear(share),
                 else => {
-                    set.addShare(k.keys[0], share);
+                    if (k.pack) |*pack| set.addPackedShare(pack, k.keys, share) else set.addShare(k.keys[0], share);
                     return false;
                 },
             },
             .bits => |*bits| switch (round) {
                 0 => bits.set.clear(share),
-                1 => bits.set.addShare(k.keys[0], share),
+                1 => if (k.pack) |*pack|
+                    bits.set.addPackedShare(pack, k.keys, share)
+                else
+                    bits.set.addShare(k.keys[0], share),
                 2 => bits.count(share),
                 else => {
                     bits.number(share);
@@ -114,10 +128,12 @@ pub const KeyIndex = struct {
         k.with_key = k.bounds.rows;
         switch (k.finder) {
             .nothing => {},
-            .set => |*set| k.key_set = .{ .membership = set.membership() },
+            .set => |*set| if (k.keys.len == 1) {
+                k.key_set = .{ .membership = set.membership() };
+            },
             .bits => |*bits| {
                 k.different = bits.len;
-                k.key_set = .{ .membership = bits.membership() };
+                if (k.keys.len == 1) k.key_set = .{ .membership = bits.membership() };
             },
             .table => |*table| {
                 k.with_key = table.rowsWithKey();

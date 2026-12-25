@@ -26,8 +26,16 @@ pub const JoinIndex = struct {
     sorting: ?K.Sorting = null,
     workers: usize,
 
-    /// `bounds` are those of the only key, if it is a plain column of whole numbers.
-    pub fn create(alloc: Allocator, schema: C.Schema, payload_tile: C.Tile, keys: []const C.Column, bounds: ?K.Bounds, workers: usize) !*JoinIndex {
+    /// `bounds` are those of the only key, if it is a plain column of whole numbers, or of `pack` if it fits signed.
+    pub fn create(
+        alloc: Allocator,
+        schema: C.Schema,
+        payload_tile: C.Tile,
+        keys: []const C.Column,
+        bounds: ?K.Bounds,
+        pack: ?K.Pack,
+        workers: usize,
+    ) !*JoinIndex {
         const row_count = payload_tile.len;
         if (row_count >= K.none) return error.TooManyBuildRows;
         const idx = try alloc.create(JoinIndex);
@@ -38,7 +46,7 @@ pub const JoinIndex = struct {
             .row_count = row_count,
             .payload_tile = payload_tile,
             .tile_storage = .{payload_tile},
-            .keys = try .init(alloc, keys, row_count, bounds, .numbers, workers),
+            .keys = try .init(alloc, keys, row_count, bounds, pack, .numbers, workers),
             .workers = workers,
         };
         return idx;
@@ -52,7 +60,18 @@ pub const JoinIndex = struct {
         if (share.n == 0) {
             const sorting: K.Sorting = switch (self.keys.finder) {
                 .nothing, .set => unreachable, // neither takes so many rounds
-                .bits => |*bits| try .byBits(self.allocator, bits, self.keys.keys[0], self.keys.bounds, self.workers, &self.rows),
+                .bits => |*bits| if (self.keys.pack) |pack|
+                    try .byPackedBits(
+                        self.allocator,
+                        bits,
+                        self.keys.keys,
+                        pack,
+                        self.keys.bounds,
+                        self.workers,
+                        &self.rows,
+                    )
+                else
+                    try .byBits(self.allocator, bits, self.keys.keys[0], self.keys.bounds, self.workers, &self.rows),
                 .table => |*found| try .byTable(self.allocator, found, self.workers, &self.rows),
             };
             self.sorting = sorting;
@@ -108,7 +127,7 @@ fn madeForTest(schema: C.Schema, keys: *const [1]C.Column, rows: usize, workers:
     const tile: C.Tile = .{ .columns = keys, .len = rows };
     const key = keys[0];
     const bounds: ?K.Bounds = if (key.data == .int) .of(key.data.int, key.valid, 0, rows) else null;
-    const index: *JoinIndex = try .create(std.testing.allocator, schema, tile, keys, bounds, workers);
+    const index: *JoinIndex = try .create(std.testing.allocator, schema, tile, keys, bounds, null, workers);
     errdefer index.deinit();
     var again = true;
     var round: usize = 0;
@@ -196,4 +215,51 @@ test "join index: bits if they are small or no larger than a table, by all rows 
             }
         };
     }
+}
+
+test "join index: packed multi-key bits and all-NULL build keep key_set exact" {
+    const t = std.testing;
+    const schema: C.Schema = &.{
+        .{ .name = "k0", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "k1", .meaning = .{ .int = .{} }, .nullable = true },
+    };
+    const k0 = [_]i64{ 0, 1, 2, 0 };
+    const k1 = [_]i64{ 5, 6, 7, 8 };
+    const cols = [_]C.Column{
+        .{ .data = .{ .int = &k0 } },
+        .{ .data = .{ .int = &k1 } },
+    };
+    const tb: K.TupleBounds = .of(&cols, 0, k0.len);
+    const pack = K.Pack.init(tb.ranges[0..tb.len]).?;
+    const bounds: K.Bounds = .{
+        .lo = 0,
+        .hi = @intCast(pack.last),
+        .rows = tb.rows,
+        .nulls = tb.nulls,
+        .rising = tb.rising,
+    };
+    const tile: C.Tile = .{ .columns = &cols, .len = k0.len };
+    const index: *JoinIndex = try .create(t.allocator, schema, tile, &cols, bounds, pack, 1);
+    defer index.deinit();
+    var round: usize = 0;
+    while (try index.fill(round, .{ .n = 0, .of = 1 })) round += 1;
+    try index.finish();
+    try t.expect(index.keys.finder == .bits);
+    try t.expect(index.keys.key_set == .all);
+
+    const null_cols = [_]C.Column{
+        .{ .valid = &.{0}, .data = .{ .int = &k0 } },
+        .{ .data = .{ .int = &k1 } },
+    };
+    const ntb: K.TupleBounds = .of(&null_cols, 0, k0.len);
+    const nbounds: K.Bounds = .{ .rows = 0, .nulls = ntb.nulls };
+    const ntile: C.Tile = .{ .columns = &null_cols, .len = k0.len };
+    const nindex: *JoinIndex = try .create(t.allocator, schema, ntile, &null_cols, nbounds, null, 1);
+    defer nindex.deinit();
+    var nround: usize = 0;
+    while (try nindex.fill(nround, .{ .n = 0, .of = 1 })) nround += 1;
+    try nindex.finish();
+    try t.expect(nindex.keys.finder == .nothing);
+    try t.expect(nindex.keys.key_set == .none);
+    try t.expect(nindex.keys.hasNull());
 }

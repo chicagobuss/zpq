@@ -313,13 +313,14 @@ def run(args):
             evidence_kind = case_evidence.get(case_id, knob["evidence"])
             alternate = "alternate" if "alternate" in knob else "off"
             modes = [("default", None), (alternate, knob[alternate])]
+            held = knob.get("with", {})  # set in both runs, where another route would otherwise take the case first
             folders = {}
             for mode, value in modes:
                 assert time.monotonic() - started < 900, "path-parity stage exceeded 15 minutes"
                 work = args.out / f"{knob['name']}-{index}-{mode}"
                 spec = case_specs.get(case_id)
                 if spec and spec.get("cli") and not spec.get("sql"):
-                    run_env = dict(env)
+                    run_env = {**env, **held}
                     if value is not None:
                         run_env[knob["name"]] = value
                     run_cli_case(args.zpq, con, spec, cases[case_id], work, run_env)
@@ -328,6 +329,8 @@ def run(args):
                            "--python", os.sys.executable, "--work", str(work), "--parity-case", case_id]
                     if args.zpq:
                         cmd.extend(["--zpq", str(args.zpq)])
+                    for other, setting in held.items():
+                        cmd.extend(["--force", f"{other}={setting}"])
                     if value is not None:
                         cmd.extend(["--force", f"{knob['name']}={value}"])
                     with (args.out / f"{work.name}.log").open("w") as log:

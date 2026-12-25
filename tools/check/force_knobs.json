@@ -196,7 +196,11 @@
     ],
     "evidence": "partitioned",
     "alternate": "1",
-    "pair_kind": "enable_partitioned"
+    "pair_kind": "enable_partitioned",
+    "with": {
+      "ZPQ_DIRECT_HASH_FOLD": "0"
+    },
+    "note": "the direct hash fold takes this case before either way is asked, so both runs go without it"
   },
   {
     "name": "ZPQ_ORDERED_PARTS",

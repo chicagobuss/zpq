@@ -193,6 +193,7 @@ const Plan = struct {
     }
 
     fn decode(arena: std.mem.Allocator, value: std.json.Value) !Plan {
+        try checkDepth(value, 0);
         if (value != .object) return error.InvalidPlan;
         var plan: Plan = .{ .query = undefined, .settled = null };
         var own = value;
@@ -204,7 +205,6 @@ const Plan = struct {
             plan.settled = bytes;
             own = value.object.get("query") orelse return error.InvalidPlan;
         }
-        try checkDepth(own, 0);
         plan.query = std.json.parseFromValueLeaky(syntax.Query, arena, own, .{}) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidPlan;
         const query = &plan.query;

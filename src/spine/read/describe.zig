@@ -323,7 +323,7 @@ fn finishDescribe(
         .remote = remote,
     };
     // Parquet files may each store a column their own way. A CSV file has only the types we inferred.
-    if (footers) try settle(transport, arena, file_arena, source, metas, settled, diag);
+    if (footers) snapshot.apart = try settle(transport, arena, file_arena, source, metas, settled, diag);
     for (metas, files, columns, 0..) |*meta, *kept, *own, i| if (kept.meta != null) {
         const same = i > 0 and files[i - 1].meta != null and meta.schema.items.ptr == metas[i - 1].schema.items.ptr;
         own.* = if (same) columns[i - 1] else try parquetColumns(arena, meta);
@@ -371,7 +371,7 @@ fn isRepeated(meta: *const schema.FileMetaData, id: usize) bool {
 
 /// Give every column the one type its files settle on. That can depend on more than their schemas: a UINT64 beside
 /// another integer type becomes a BIGINT if the row groups' bounds show that all of its values fit. Only then, and only
-/// for such columns, are the row groups looked at here.
+/// for such columns, are the row groups looked at here. Says whether the files' own types differed.
 fn settle(
     transport: ?*anyopaque,
     arena: A,
@@ -381,13 +381,21 @@ fn settle(
     /// `Use.settled`
     given: ?[]const u8,
     diag: ?*Diag,
-) !void {
+) !bool {
     const first = &metas[0];
     const to: ?schema.FileMetaData = if (given) |bytes| try footer.schemaOf(arena, try metadata.footerOf(bytes), null) else null;
     if (to == null) for (metas[1..]) |*m| {
         if (m.schema.items.ptr != first.schema.items.ptr) break;
-    } else return;
-    for (metas[1..]) |*m| if (m.schema.items.len != first.schema.items.len) return;
+    } else return false;
+    // That is refused later, by the name of a column.
+    for (metas[1..]) |*m| if (m.schema.items.len != first.schema.items.len) return false;
+    const apart = for (metas[1..]) |*m| {
+        if (for (first.schema.items, m.schema.items) |*a, b| {
+            var own = b;
+            own.repetition_type = a.repetition_type; // whether a value can be NULL is no type
+            if (!metadata.sameDeclaration(a, &own)) break true;
+        } else false) break true;
+    } else false;
     if (to) |*whole| if (whole.schema.items.len != first.schema.items.len) return error.SourceChanged;
     _ = brief_arena.reset(.free_all);
     const brief = brief_arena.allocator();
@@ -417,6 +425,7 @@ fn settle(
         m.created_by = null;
         m.column_orders = null;
     }
+    return apart;
 }
 
 /// A file's columns by id: for Parquet its leaves, which is how row groups count them.

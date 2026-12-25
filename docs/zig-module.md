@@ -47,7 +47,7 @@ _ = try query.runInto(gpa, lines.sink(), false);
 ## What else is in it
 
 `core` has the parts below a query (schema, Thrift, codecs, filters, the Parquet writer), and `io` has S3, SigV4, TLS and
-the local reader. `zpq fanout` and `zpq-lambda` use `spine` by default in 0.7.0; `engine` remains only for legacy
-worker operations, requests with `plan`, and `UPDATE`.
+the local reader. `zpq fanout` and `zpq-lambda` use `spine` by default in 0.7.0; `engine` remains only for
+requests with `join`, and for `UPDATE`.
 
 None of this is a stable interface yet: names and signatures can change with every release. [libzpq](libzpq.md) is stable.

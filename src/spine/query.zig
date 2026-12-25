@@ -18,7 +18,7 @@ const Programs = @import("meaning/programs.zig").Programs;
 const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const read = @import("read.zig");
-const snapshot = @import("read/snapshot.zig");
+pub const snapshot = @import("read/snapshot.zig");
 const work = @import("work.zig");
 const explain = @import("explain.zig");
 const profile = @import("../profile.zig");
@@ -221,6 +221,7 @@ pub const Query = struct {
             .flags => |given| text: {
                 files.inputs = given.inputs;
                 files.pieces = given.pieces;
+                files.use.settled = given.settled;
                 break :text .{ .flags = given };
             },
             .memory => |m| text: {

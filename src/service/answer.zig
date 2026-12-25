@@ -8,6 +8,7 @@ const engine = zpq.engine;
 const Diag = zpq.core.diag.Diag;
 const Response = @import("quoting.zig").Response;
 const handler = @import("handler.zig");
+const worker = @import("worker.zig");
 const nowNs = zpq.clock.monoNs;
 
 /// What a request needs to run, whatever it asks for.
@@ -32,12 +33,12 @@ pub const Setting = struct {
 };
 
 /// One query on its way to an answer.
-const Running = struct {
+pub const Running = struct {
     transport: spine.Transport,
     q: spine.Query,
 
     /// `file`: the version of the Parquet file that the answer goes to, or null if it goes elsewhere.
-    fn init(r: *Running, setting: Setting, asked: spine.Query.Source, file: ?zpq.core.schema.ParquetVersion) !void {
+    pub fn init(r: *Running, setting: Setting, asked: spine.Query.Source, file: ?zpq.core.schema.ParquetVersion) !void {
         r.transport = .{
             .gpa = setting.gpa,
             .io = setting.io,
@@ -70,7 +71,7 @@ const Running = struct {
         return r.q.runIntoProfiled(setting.gpa, sink, timed, setting.profiler);
     }
 
-    fn deinit(r: *Running) void {
+    pub fn deinit(r: *Running) void {
         r.q.deinit();
         r.transport.deinit();
     }
@@ -113,19 +114,22 @@ pub fn sql(setting: Setting, memory: std.mem.Allocator, text: []const u8) ![]u8 
 
 /// The answer to an aggregate, built in `memory`, and what it took:
 /// `{"ok":true,"agg":{"n":1},"files_in":1,...}`, where `"agg"` is an array of rows if there are groups. It comes first
-/// because it is written while the query runs, and the numbers are known when that is over.
-pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery) ![]u8 {
+/// because it is written while the query runs, and the numbers are known when that is over. `part`: what else a coordinator
+/// of zpq 0.6 wants to know, if it asks.
+pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQuery, part: ?*const worker.Asked) ![]u8 {
     const started = nowNs();
     if (setting.pool.per_call_stats) setting.pool.resetStats();
     var running: Running = undefined;
     try running.init(setting, .{ .flags = asked }, null);
     defer running.deinit();
     const q = &running.q;
+    if (part) |it| try it.check(q, setting.diag);
     var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
     const w = &out.writer;
     w.writeAll(before_rows) catch |err| return noRoom(err);
-    const state = (if (asked.group_by == null) rows: {
+    const grouped = if (asked.parsed) |parsed| parsed.keys != null else asked.group_by != null;
+    const state = (if (!grouped) rows: {
         var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
         break :rows running.run(setting, sink.sink(), true);
@@ -140,6 +144,7 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     writeDecimalNames(w, q) catch |err| return noRoom(err);
     writeCounts(w, s) catch |err| return noRoom(err);
     w.print(",\"row_groups_pruned\":{d},\"row_groups_full_match\":{d},\"cols_stat_pruned\":0", .{ s.row_groups_pruned, s.row_groups_full_match }) catch |err| return noRoom(err);
+    if (part) |it| it.write(q.arena.allocator(), w, q) catch |err| return noRoom(q.charged.refusal(err));
     writeTimes(w, s, started, "") catch |err| return noRoom(err);
     writeReading(w, s, setting.pool) catch |err| return noRoom(err);
     return out.toOwnedSlice();

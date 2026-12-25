@@ -64,8 +64,8 @@ test "what the new engine can't do of a request is refused by name" {
     defer pool.deinit();
     const to_file = "{\"inputs\":[\"a.parquet\"],\"aggregate\":\"count(*)\",\"output_url\":\"b.parquet\"}";
     try t.expectEqualStrings("{\"error\":\"bad_request\",\"reason\":\"AggregateOutputUrlConflict\",\"field\":\"output_url\"}", try service.handle(t.io, a, .empty, to_file, &pool, null));
-    const part = "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"a\"],\"aggregate\":\"count(*) AS n\"}}";
-    try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "for a part of an aggregate can't") != null);
+    const part = "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{\"inputs\":[\"a\"],\"row_groups\":[[0,1]],\"aggregate\":\"count(*) AS n\",\"join\":{}}}";
+    try t.expect(std.mem.indexOf(u8, try ask(a, &pool, "ZPQ_ENGINE=spine", part), "with a join as JSON can't") != null);
     const unknown = try ask(a, &pool, "ZPQ_ENGINE=other", "{\"sql\":\"SELECT id FROM " ++ f ++ "\"}");
     try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownEngine\"}", unknown);
 }
@@ -994,9 +994,7 @@ test "a request writes the file that it names, or is refused and leaves that alo
         .{ "{" ++ in ++ "," ++ count ++ ",\"group_by\":\"id\"", .{ .trace = true } },
         .{ "{" ++ in ++ "," ++ count ++ ",\"row_groups\":[[0,1]]", .{ .trace = true } },
         .{ "{" ++ in ++ ",\"plan_version\":1,\"plan\":{\"aggregate\":true,\"calls\":[{\"func\":\"sum\",\"arg\":{\"column\":\"id\"},\"where\":null,\"alias\":\"_a0\",\"default_name\":null}]}", .{ .trace = true } },
-        .{ "{" ++ in ++ ",\"plan_version\":2,\"plan\":{\"aggregate\":true,\"nodes\":[[\"col\",\"id\"]],\"calls\":[{\"func\":\"sum\",\"arg\":0,\"alias\":\"_a0\"}]}", .{ .trace = true } },
         .{ prepare ++ ",\"plan_version\":1", .{ .over = true } },
-        .{ prepare ++ ",\"plan_version\":2", .{ .over = true } },
         .{ prepare ++ ",\"plan_version\":1,\"workers\":1," ++ join, .{ .over = true } },
         .{ "{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ "," ++ count ++ "}", .{ .trace = true } },
         .{ "{\"operation\":\"partial_join_aggregate\",\"plan_version\":1,\"partial\":{" ++ in ++ ",\"row_groups\":[[0,1]]," ++ count ++ "," ++ join ++ "}", .{ .trace = true } },

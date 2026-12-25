@@ -3,8 +3,8 @@
 `zpq-lambda` takes one JSON object per invocation (`src/service/request.zig`). It maps onto the same query options as
 the CLI flags of the same name. [libzpq](libzpq.md) takes the same requests, and `sql` works the same in both.
 
-The `prepare_partial` and `partial` operations and top-level `row_groups` use the new engine. Requests with `plan`
-and the original aggregate worker operations still use the engine of zpq 0.6.
+A coordinator of zpq 0.6 and its workers understand each other's requests: `prepare_aggregate`, `plan` and
+`partial_aggregate` take and answer what they did in 0.6. Only requests with `join` still use the engine of zpq 0.6.
 
 | Field | Type | Meaning |
 |-------|------|---------|
@@ -28,8 +28,7 @@ and the original aggregate worker operations still use the engine of zpq 0.6.
 | `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, bounding decoded row groups, tables, sorts, upload buffers, and decoded structured plans (a plan exceeding the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). On 0.7.0, the remote read-ahead window is `max(1 MiB, max(M/4, min(M/2, 64 MiB)))` (window plus tiles capped at 3/4 of M). Defaults to three quarters of the function's memory (with warm cache capped at `min(256 MiB, available / 16)`). |
 | `max_result_bytes` | positive integer | Cap on an inline JSON or Arrow response size (in `libzpq`, defaults to `max(max_memory, 1 GiB)`; see [libzpq.md](libzpq.md)). |
 | `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`. |
-| `plan_version`, `plan` | integer (`1` or `2`), object | Structured aggregate plan sent by a coordinator after `prepare_aggregate`; version 2 encodes expressions and predicates as a flat node list (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
-| `column_types` | array of `{"column":0,"element":"..."}` | With `plan` only: the types the preparation settled on for the columns, by leaf index, that the query's files store as unlike types, each as a Parquet `SchemaElement` in base64. A worker reads its own files' columns as these and answers `"column_types_settled":true`. |
+| `plan_version`, `plan` | integer (`1`), object | The plan that `prepare_aggregate` answered, sent to each worker by a coordinator of zpq 0.6 (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
 | `profile_url` | string | Also upload the full profile trace to this S3 or Azure Blob URL, as `--profile`. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request for neither rows nor groups can't have it (`NothingToProfile`). `prepare_aggregate` and `capabilities` pass over it. |
 | `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on remote output. |
@@ -84,14 +83,13 @@ parsing. The answer is the aggregate response plus:
 
 | Field | Meaning |
 |-------|---------|
-| `partial_version` | `2`. Version 1 had no `avg_decimal`: a coordinator reads only version 2 and refuses any other (`UnsupportedPartialVersion`), so no partial of another version is merged as if it carried the types. |
-| `schema_fingerprint` | 32 hex digits: the first 16 bytes of SHA-256 over the inputs' schema as the aggregate's schema check compares inputs (element count, nesting, names in lower case, DECIMAL scale), and over the types of the columns whose values the answer holds, whole numbers of any width alike. Two workers' fingerprints are equal when one worker reading both their inputs would accept them together. |
+| `partial_version` | `1`, as in zpq 0.6. |
+| `schema_fingerprint` | 32 hex digits: the first 16 bytes of SHA-256 over the inputs' schema as the aggregate's schema check compares inputs (element count, nesting, names in lower case, DECIMAL scale), and over the kinds of value of the `group_by` keys, whole numbers of any width alike. Two workers' fingerprints are equal when one worker reading both their inputs would accept them together. |
 | `plan_digest` | 32 hex digits: the first 16 bytes of SHA-256 over the plan's JSON. |
 | `aggregates`, `groups` | As in the `prepare_aggregate` response: each aggregate's merge function and output name, and the group output names. |
-| `avg_decimal` | The DECIMAL type each AVG over a DECIMAL reads, by answer name (`{"_a0":{"precision":18,"scale":2}}`), `{}` with none. The coordinator finalizes the merged exact sum and count at `DECIMAL(q, s + q - p)`, `q = min(38, p + 4)`, rounded once half away from zero, and answers it as a JSON number with every digit; an AVG of anything else is a double. Workers whose types differ are refused (`MergeMismatch`). |
 
-`{"operation":"capabilities"}` answers `structured_plan_versions: [1, 2]`, `prepare_aggregate_version: 1`,
-`partial_aggregate_version: 2`, `partial_join_aggregate_version`, `replicated_join_max_bytes`, `aligned_join_version`,
+`{"operation":"capabilities"}` answers `structured_plan_versions: [1]`, `prepare_aggregate_version: 1`,
+`partial_aggregate_version: 1`, `partial_join_aggregate_version`, `replicated_join_max_bytes`, `aligned_join_version`,
 and `part_version`. The coordinator protocol is in `tools/serverless/PLAN-V1.md`.
 
 ## Responses

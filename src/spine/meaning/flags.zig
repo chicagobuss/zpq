@@ -36,6 +36,8 @@ pub const FlagQuery = struct {
     parsed: ?Parsed = null,
     /// Per input, parallel to `inputs`: read only that piece of the file; null (or a null entry) reads the whole file.
     pieces: ?[]const ?Piece = null,
+    /// See `partial.Question.settled`.
+    settled: ?[]const u8 = null,
 
     pub const Parsed = struct {
         calls: []const syntax.Aggregate,

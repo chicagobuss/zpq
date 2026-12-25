@@ -36,7 +36,7 @@ pub const Gap = enum {
     pub fn name(gap: Gap) []const u8 {
         return switch (gap) {
             .fanout_json_join => "A JSON join in a fanout request",
-            .legacy_worker => "A request with a plan, or for a part of an aggregate",
+            .legacy_worker => "A request with a join as JSON",
             .stage_timestamps => "The option stage-timestamps",
             .parquet_output => "Parquet output",
         };
@@ -52,8 +52,8 @@ const Exceptions = struct {
     forms: []const forms.Form = &.{},
 };
 
-/// These are all of them: nothing else gets to today's engine by another way. They cover JSON joins and the original
-/// worker protocol. Any other name here has to be an exception that somebody decided on.
+/// These are all of them: nothing else gets to today's engine by another way. They are the joins that a request has as
+/// JSON, for a fan-out and for one worker. Any other name here has to be an exception that somebody decided on.
 const kept: Exceptions = .{ .gaps = .initMany(&.{ .fanout_json_join, .legacy_worker }) };
 
 comptime {

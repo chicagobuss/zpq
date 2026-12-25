@@ -41,6 +41,8 @@ pub const Snapshot = struct {
     /// How many threads may read footers in `learn`. One if somebody has set a limit for the query's memory: what is
     /// read early leaves the arena with other blocks, and near a limit a query has to need the same as with one thread.
     workers: usize = 1,
+    /// Whether they store some column as different types. All of them are read as one that holds the values of each.
+    apart: bool = false,
 
     /// The rows and row groups of all files. A CSV file has rows alone.
     pub fn counts(snap: *const Snapshot) struct { rows: u64, groups: u64 } {

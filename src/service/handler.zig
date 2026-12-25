@@ -5,6 +5,7 @@ const std = @import("std");
 const zpq = @import("zpq");
 const nowMonoNs = zpq.clock.monoNs;
 const request = @import("request.zig");
+const worker = @import("worker.zig");
 const JsonQuoting = @import("quoting.zig").JsonQuoting;
 const Diag = zpq.core.diag.Diag;
 const engine = zpq.engine;
@@ -243,9 +244,9 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         if (misplaced(&req, columns != null)) |it| return rejectResponse(allocator, "bad_request", it.reason, "field", it.field);
         if (req.operation == .capabilities)
             return std.json.Stringify.valueAlloc(allocator, .{
-                .structured_plan_versions = request.plan_versions,
+                .structured_plan_versions = [_]u32{request.plan_version},
                 .prepare_aggregate_version = request.plan_version,
-                .partial_aggregate_version = request.partial_version,
+                .partial_aggregate_version = 1,
                 .partial_join_aggregate_version = request.partial_version,
                 .replicated_join_max_bytes = @as(usize, 64 << 20),
                 .aligned_join_version = 1,
@@ -346,7 +347,9 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         var profiler: ?*zpq.profile.Profiler = null;
         defer if (profiler) |p| p.destroy();
         // Whoever takes columns gets the rows by another way, and there is no answer to put a profile into.
-        if (req.profile and zpq.profile.enabled and columns == null) {
+        // Nor does a preparation: its answer is for a coordinator, which sends its workers the same `profile_url`.
+        const profiled = req.operation != .prepare_aggregate;
+        if (req.profile and profiled and zpq.profile.enabled and columns == null) {
             var meta = zpq.profile.Meta.discover(env);
             var query_buf: [MAX_PROFILE_QUERY]u8 = undefined;
             meta.query = zpq.profile.utf8Prefix(zpq.core.remote_url.redactQueriesBuf(&query_buf, trimmed), MAX_PROFILE_QUERY);
@@ -371,10 +374,15 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
         var plan_storage: TypedStorage = undefined;
         plan_storage.init(allocator, &plan_ledger);
         defer plan_storage.deinit();
-        const decoded_plan: ?engine.fanout_plan.Query = if (req.plan) |value|
-            engine.fanout_plan.decode(plan_storage.allocator(), value, req.plan_version) catch |err| {
-                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_storage.charged, err);
-                return rejectResponse(allocator, "bad_json", if (err == error.PlanTooDeep) "PlanTooDeep" else "BadFieldType", "field", "plan");
+        // What only a coordinator of zpq 0.6 asks for. `asked_diag` has the file that an error in it is about.
+        var asked_diag: Diag = .{};
+        const asked: ?worker.Asked = if (req.join == null and (req.plan != null or req.operation.isPartial()))
+            worker.Asked.of(plan_storage.allocator(), &req, &asked_diag) catch |err| switch (err) {
+                error.InvalidPlan => return rejectResponse(allocator, "bad_json", "BadFieldType", "field", "plan"),
+                error.PlanTooDeep => return rejectResponse(allocator, "bad_json", "PlanTooDeep", "field", "plan"),
+                error.BadSnapshots => return rejectResponse(allocator, "bad_json", "BadFieldType", "field", "source_snapshots"),
+                error.InputChanged => return engineError(allocator, err, &asked_diag),
+                else => return budgetRefusal(allocator, &plan_storage.charged, err),
             }
         else
             null;
@@ -385,23 +393,10 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }
         else
             null;
-        const settled_types = if (req.column_types) |value|
-            engine.fanout_plan.decodeColumnTypes(plan_storage.allocator(), value) catch |err| {
-                if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_storage.charged, err);
-                return rejectResponse(allocator, "bad_json", "BadFieldType", "field", "column_types");
-            }
-        else
-            &.{};
-        const decoded_plan_source: @FieldType(engine.QueryArgs, "plan_source") = if (decoded_plan) |*plan|
-            engine.meaning_plan.decodedPlanSource(plan_storage.allocator(), plan, .{}) catch |err|
-                return budgetRefusal(allocator, &plan_storage.charged, err)
-        else
-            null;
         const query_memory = engineShare(after_profiler, 0, plan_ledger.used.load(.monotonic)) orelse
             return engineError(allocator, error.ExceededMemoryBudget, &Diag{});
         var qa: engine.QueryArgs = .{
             .inputs = req.inputs,
-            .plan_source = decoded_plan_source,
             .parallelism = req.parallelism,
             .filter = req.filter,
             .output = req.output_url,
@@ -422,10 +417,9 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .bloom_filters_enabled = req.bloom_filters_enabled,
             .row_groups = req.row_groups,
             .source_snapshots = if (planned_sources != null) &planned_sources.? else null,
-            .column_types = settled_types,
         };
         qa.profiler = profiler;
-        var trace: ?TraceTarget = if (req.profile_url) |url| .{ .url = url } else null;
+        var trace: ?TraceTarget = if (profiled) if (req.profile_url) |url| .{ .url = url } else null else null;
         // What a request writes can be none of the files that it names, however they are spelled. The new engine compares
         // again, its output too, once it knows the files behind a text or a pattern.
         if (req.output_url != null or trace != null) {
@@ -433,7 +427,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             names.init(allocator, &plan_ledger);
             defer names.deinit();
             if (trace) |*to| {
-                const files = filesNamed(names.allocator(), &req, if (decoded_plan) |*plan| plan else null) catch |err|
+                const files = filesNamed(names.allocator(), &req) catch |err|
                     return budgetRefusal(allocator, &names.charged, err);
                 to.keepOff(names.allocator(), env, files) catch |err|
                     return if (err == error.ProfileUrlConflict) refusedTrace(allocator, err) else budgetRefusal(allocator, &names.charged, err);
@@ -450,19 +444,10 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             .{ .bytes = std.math.maxInt(usize) / 3, .lambda = false }
         else
             .of(req.max_result_bytes, budget, zpq.core.system.onLambda(env));
-        if (req.operation == .prepare_aggregate) {
+        if (runs_on == .today and req.operation == .prepare_aggregate) {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            // A plan the version asked for cannot carry is refused before a glob is expanded or a footer read. The parse it
-            // needs is held against the budget and freed at once.
-            if (req.join == null) if (req.aggregate) |text| {
-                var gate_storage: TypedStorage = undefined;
-                gate_storage.init(allocator, &plan_ledger);
-                defer gate_storage.deinit();
-                engine.fanout_plan.refuseUnwritable(gate_storage.allocator(), text, req.group_by, req.filter, req.plan_version) catch |err|
-                    return budgetRefusal(allocator, &gate_storage.charged, err);
-            };
             var diag: Diag = .{};
             var inputs: std.ArrayList([]const u8) = .empty;
             for (qa.inputs) |pattern| {
@@ -480,18 +465,11 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 .meta_cache = pool.metaCache(),
                 .worker_io = pool.worker_io,
             };
-            const join = if (req.join) |value|
-                engine.fanout_plan.decodeJoin(arena, value) catch |err| return engineError(allocator, err, &diag)
-            else
-                null;
-            if (join) |j| {
-                return engine.fanout_plan.prepareAligned(ctx, qa, .{ .aggregate = req.aggregate, .group_by = req.group_by, .filter = req.filter }, j, req.workers, result_cap.bytes) catch |err|
-                    return engineError(allocator, err, &diag);
-            }
-            return engine.fanout_plan.prepare(ctx, qa, .{ .aggregate = req.aggregate, .group_by = req.group_by, .filter = req.filter }, result_cap.bytes, req.plan_version) catch |err|
+            const join = engine.fanout_plan.decodeJoin(arena, req.join.?) catch |err| return engineError(allocator, err, &diag);
+            return engine.fanout_plan.prepareAligned(ctx, qa, .{ .aggregate = req.aggregate, .group_by = req.group_by, .filter = req.filter }, join, req.workers, result_cap.bytes) catch |err|
                 return engineError(allocator, err, &diag);
         }
-        if (req.operation.isPartial()) {
+        if (runs_on == .today and req.operation.isPartial()) {
             // Aligned partials use coordinator pins; named partials report their own versions.
             // The partial's storage is the request's: the same arena, so what it obtains is charged once and the share below
             // is the post-profiler budget less everything the ledger then holds, snapshots included.
@@ -502,9 +480,9 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             return attachProfile(io, allocator, env, pool, prof, trace, budget, result_cap, response);
         }
         // A request that asks for nothing is the same to both engines: it ends at the bottom.
-        if (runs_on == .spine and runs) {
+        if (runs_on == .spine and (runs or req.operation == .prepare_aggregate)) {
             const whole = zpq.profile.Span.begin(zpq.profile.threadOf(profiler, .main));
-            const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged, if (trace) |*to| to else null);
+            const response = try runSpine(io, allocator, env, pool, qa, &req, result_cap, columns, staged, if (trace) |*to| to else null, if (asked) |*it| it else null);
             whole.end(.query, zpq.profile.args(.{}));
             const p = profiler orelse return response;
             return attachProfile(io, allocator, env, pool, p, trace, budget, result_cap, response);
@@ -627,6 +605,7 @@ fn runSpine(
     columns: ?Columns,
     staged: ?*zpq.output_publication.OutputPublication,
     trace: ?*TraceTarget,
+    asked: ?*const worker.Asked,
 ) ![]u8 {
     if (comptime !has_spine) unreachable else {
         const answers = @import("answer.zig");
@@ -658,17 +637,24 @@ fn runSpine(
             };
             return result_cap.admit(allocator, answer);
         }
-        const grouped = req.aggregate != null or req.group_by != null;
+        if (req.operation == .prepare_aggregate) {
+            var arena: std.heap.ArenaAllocator = .init(allocator);
+            defer arena.deinit();
+            return worker.prepare(setting, allocator, arena.allocator(), req, result_cap.bytes) catch |err|
+                if (err == error.OutOfMemory) err else engineError(allocator, worker.nameOf(err, &diag), &diag);
+        }
         const pieces = try flagPieces(allocator, req);
         defer if (pieces) |p| allocator.free(p);
+        const flags = if (asked) |it| it.flags else flagsOf(req, pieces);
+        const grouped = asked != null or req.aggregate != null or req.group_by != null;
         const answer = if (grouped and options.bloom_filters.len > 0)
             error.BloomFilterNeedsRows
         else if (columns) |taker|
-            answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flagsOf(req, pieces) }, taker.spine)
+            answers.arrow(setting, capped.allocator(), if (req.sql) |text| .{ .sql = text } else .{ .flags = flags }, taker.spine)
         else if (req.sql) |text|
             answers.sql(setting, capped.allocator(), text)
         else if (options.output) |path|
-            answers.write(setting, allocator, flagsOf(req, pieces), .{
+            answers.write(setting, allocator, flags, .{
                 .path = path,
                 .codec = options.codec,
                 .limit = options.max_memory_explicit,
@@ -682,12 +668,12 @@ fn runSpine(
                 .max_result_bytes = result_cap.bytes,
             })
         else
-            answers.aggregate(setting, capped.allocator(), flagsOf(req, pieces));
+            answers.aggregate(setting, capped.allocator(), flags, asked);
         return result_cap.admit(allocator, answer catch |err| {
             if (capped.hit or err == error.ResultTooLarge) return resultTooLarge(allocator, result_cap);
             if (err == error.OutOfMemory) return err;
             if (err == error.ProfileUrlConflict) return refusedTrace(allocator, err);
-            return explained(allocator, err, &diag);
+            return if (asked != null) engineError(allocator, worker.nameOf(err, &diag), &diag) else explained(allocator, err, &diag);
         });
     }
 }
@@ -711,13 +697,12 @@ fn refusedTrace(allocator: std.mem.Allocator, err: anyerror) ![]u8 {
 }
 
 /// The files that a request names beside an SQL text: its inputs, a pattern as it stands, its joins' tables and its output.
-fn filesNamed(arena: std.mem.Allocator, req: *const request.Request, plan: ?*const engine.fanout_plan.Query) ![]const []const u8 {
+fn filesNamed(arena: std.mem.Allocator, req: *const request.Request) ![]const []const u8 {
     var files: std.ArrayList([]const u8) = .empty;
     try files.appendSlice(arena, req.inputs);
     if (req.part) |part| for (part.files) |file| try files.append(arena, file.path);
     if (req.output_url) |output| try files.append(arena, output);
-    const joined = if (plan) |p| p.join else if (req.join) |value| try engine.fanout_plan.decodeJoin(arena, value) else null;
-    if (joined) |join| try addTables(arena, &files, join);
+    if (req.join) |value| try addTables(arena, &files, try engine.fanout_plan.decodeJoin(arena, value));
     return files.items;
 }
 
@@ -789,9 +774,7 @@ fn withTypes(setting: @import("answer.zig").Setting, part: *const request.Part, 
 fn flagPieces(allocator: std.mem.Allocator, req: *const request.Request) !?[]const ?zpq.spine.Piece {
     const ranges = req.row_groups orelse return null;
     const out = try allocator.alloc(?zpq.spine.Piece, ranges.len);
-    for (out, req.inputs, ranges) |*dst, path, maybe| {
-        dst.* = if (maybe) |r| .{ .path = path, .span = .{ .start = r.start, .end = r.end, .of = r.of } } else null;
-    }
+    for (out, req.inputs, ranges) |*piece, path, range| piece.* = request.pieceOf(path, range);
     return out;
 }
 
@@ -858,8 +841,8 @@ fn engineFor(
     budget: usize,
 ) !union(enum) { engine: zpq.route.Engine, refused: []u8 } {
     const asked = zpq.route.forTests(env) catch |err| return .{ .refused = try engineError(allocator, err, &.{}) };
-    if (req.part != null) {
-        // A partial group request is specific to the new engine.
+    if (req.part != null or req.join == null and (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial())) {
+        // A part of a query that others share: only the new engine knows those.
         return if (has_spine and asked != .today) .{ .engine = .spine } else .{ .refused = try engineError(allocator, error.UnsupportedQuery, &.{}) };
     }
     if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
@@ -901,9 +884,8 @@ fn misplaced(req: *const request.Request, columns: bool) ?struct { reason: []con
 
 /// What a request asks for beside its query that not every engine can do.
 fn gapsOf(req: *const request.Request) zpq.route.Gaps {
-    // What a coordinator sends is one thing with whatever comes along with it.
-    if (req.plan != null or req.operation == .prepare_aggregate or req.operation.isPartial()) return .initOne(.legacy_worker);
-    return .empty;
+    // A join as JSON: what the first engine still does.
+    return .init(.{ .legacy_worker = req.join != null });
 }
 
 /// How many workers the new engine gets: as many as the request says, or else what the computer has.
@@ -1649,270 +1631,6 @@ test "an aligned partial's allocation errors that are not the budget's stay the 
         }
     }
     try std.testing.expect(survived > 0);
-}
-
-/// An allocator that counts what is live of what it handed out: the actual backing of whatever is built on it.
-const LiveBytes = struct {
-    child: std.mem.Allocator,
-    live: usize = 0,
-
-    fn allocator(self: *LiveBytes) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        const self: *LiveBytes = @ptrCast(@alignCast(ctx));
-        const p = self.child.rawAlloc(len, alignment, ret) orelse return null;
-        self.live += len;
-        return p;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
-        const self: *LiveBytes = @ptrCast(@alignCast(ctx));
-        if (!self.child.rawResize(memory, alignment, new_len, ret)) return false;
-        self.live = self.live - memory.len + new_len;
-        return true;
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
-        const self: *LiveBytes = @ptrCast(@alignCast(ctx));
-        const p = self.child.rawRemap(memory, alignment, new_len, ret) orelse return null;
-        self.live = self.live - memory.len + new_len;
-        return p;
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-        const self: *LiveBytes = @ptrCast(@alignCast(ctx));
-        self.live -= memory.len;
-        self.child.rawFree(memory, alignment, ret);
-    }
-};
-
-/// An allocator that adds up what it is asked for: the logical size of what is built on it.
-const Requested = struct {
-    child: std.mem.Allocator,
-    bytes: usize = 0,
-
-    fn allocator(self: *Requested) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
-        const self: *Requested = @ptrCast(@alignCast(ctx));
-        const p = self.child.rawAlloc(len, alignment, ret) orelse return null;
-        self.bytes += len;
-        return p;
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
-        const self: *Requested = @ptrCast(@alignCast(ctx));
-        return self.child.rawResize(memory, alignment, new_len, ret);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
-        const self: *Requested = @ptrCast(@alignCast(ctx));
-        return self.child.rawRemap(memory, alignment, new_len, ret);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
-        const self: *Requested = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment, ret);
-    }
-};
-
-const wire_fixture = "ci/fixtures/parquet/full_match.parquet";
-
-/// A version 2 plan of `conjuncts` comparisons under one AND, counting rows: a big, shallow list. `tail` is another node
-/// after the AND.
-fn wideFilterText(a: std.mem.Allocator, conjuncts: usize, tail: []const u8) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    const w = &out.writer;
-    try w.writeAll("{\"aggregate\":true,\"nodes\":[");
-    for (0..conjuncts) |_| try w.writeAll("[\"cmp\",\"n\",false,\"Gt\",\"0\"],");
-    try w.writeAll("[\"and\",[");
-    for (0..conjuncts) |i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", i });
-    try w.print("]]{s}],\"calls\":[{{\"func\":\"count\",\"alias\":\"a\"}}],\"filter\":{d}}}", .{ tail, conjuncts });
-    return out.toOwnedSlice();
-}
-
-/// The live backing bytes of decoding `plan` (version 2) into typed storage with no limit, up to its end or its first fault.
-fn planBacking(a: std.mem.Allocator, plan: []const u8) !usize {
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, plan, .{});
-    defer parsed.deinit();
-    var live: LiveBytes = .{ .child = a };
-    var ledger: zpq.core.memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
-    var storage: TypedStorage = undefined;
-    storage.init(live.allocator(), &ledger);
-    defer storage.deinit();
-    _ = engine.fanout_plan.decode(storage.allocator(), parsed.value, 2) catch {};
-    return live.live;
-}
-
-test "typed storage is charged for the backing blocks it obtains, unused capacity included, and gives them back" {
-    const a = std.testing.allocator;
-    const plan = try wideFilterText(a, 3000, "");
-    defer a.free(plan);
-    const wrong = try wideFilterText(a, 3000, ",[\"bogus\"]");
-    defer a.free(wrong);
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, plan, .{});
-    defer parsed.deinit();
-    var parsed_wrong = try std.json.parseFromSlice(std.json.Value, a, wrong, .{});
-    defer parsed_wrong.deinit();
-
-    // With room to spare: the ledger holds exactly what is live, which is more than the decoder asked for.
-    var live: LiveBytes = .{ .child = a };
-    var ledger: zpq.core.memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
-    var storage: TypedStorage = undefined;
-    storage.init(live.allocator(), &ledger);
-    var requested: Requested = .{ .child = storage.allocator() };
-    _ = try engine.fanout_plan.decode(requested.allocator(), parsed.value, 2);
-    const backing = live.live;
-    try std.testing.expect(requested.bytes >= 3002 * @sizeOf(zpq.core.expr.syntax.Expr));
-    try std.testing.expect(backing > requested.bytes);
-    try std.testing.expectEqual(backing, ledger.used.load(.monotonic));
-    // The engine's allowance is the budget less what is live, whatever the decoder asked for.
-    try std.testing.expectEqual(@as(?usize, 4096), engineShare(backing + 4096, 0, live.live));
-    try std.testing.expectEqual(@as(?usize, null), engineShare(backing, 0, live.live));
-    // Destroyed: every block is given back, to the allocator and to the ledger.
-    storage.deinit();
-    try std.testing.expectEqual(@as(usize, 0), live.live);
-    try std.testing.expectEqual(@as(usize, 0), ledger.used.load(.monotonic));
-
-    // One byte short of the backing: refused as the budget's, and nothing is left held. A budget between what was asked
-    // for and what the arena obtains is where the arena used to take more than it was charged.
-    var tight_ledger: zpq.core.memory.SharedBudget = .{ .limit = backing - 1 };
-    var tight_live: LiveBytes = .{ .child = a };
-    var tight: TypedStorage = undefined;
-    tight.init(tight_live.allocator(), &tight_ledger);
-    try std.testing.expectError(error.OutOfMemory, engine.fanout_plan.decode(tight.allocator(), parsed.value, 2));
-    try std.testing.expect(tight.charged.refused.load(.monotonic));
-    try std.testing.expect(tight_live.live <= backing - 1);
-    try std.testing.expectEqual(tight_live.live, tight_ledger.used.load(.monotonic));
-    const refusal = try budgetRefusal(a, &tight.charged, error.OutOfMemory);
-    defer a.free(refusal);
-    try std.testing.expect(std.mem.indexOf(u8, refusal, "\"reason\":\"ExceededMemoryBudget\"") != null);
-    tight.deinit();
-    try std.testing.expectEqual(@as(usize, 0), tight_live.live);
-    try std.testing.expectEqual(@as(usize, 0), tight_ledger.used.load(.monotonic));
-
-    // Exactly the backing: it fits, and the ledger holds it all.
-    var exact_ledger: zpq.core.memory.SharedBudget = .{ .limit = backing };
-    var exact_live: LiveBytes = .{ .child = a };
-    var exact: TypedStorage = undefined;
-    exact.init(exact_live.allocator(), &exact_ledger);
-    _ = try engine.fanout_plan.decode(exact.allocator(), parsed.value, 2);
-    try std.testing.expectEqual(backing, exact_ledger.used.load(.monotonic));
-    try std.testing.expectEqual(exact_live.live, exact_ledger.used.load(.monotonic));
-    exact.deinit();
-    try std.testing.expectEqual(@as(usize, 0), exact_ledger.used.load(.monotonic));
-
-    // A fault in the plan after the blocks were obtained: they are held while it is found, and given back on the way out.
-    var bad_live: LiveBytes = .{ .child = a };
-    var bad_ledger: zpq.core.memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
-    var bad: TypedStorage = undefined;
-    bad.init(bad_live.allocator(), &bad_ledger);
-    try std.testing.expectError(error.InvalidBoundPlan, engine.fanout_plan.decode(bad.allocator(), parsed_wrong.value, 2));
-    try std.testing.expect(bad_live.live > 0);
-    try std.testing.expectEqual(bad_live.live, bad_ledger.used.load(.monotonic));
-    bad.deinit();
-    try std.testing.expectEqual(@as(usize, 0), bad_live.live);
-    try std.testing.expectEqual(@as(usize, 0), bad_ledger.used.load(.monotonic));
-}
-
-/// Workers do their part of an aggregate with today's engine: the new one refuses it.
-const workers_env: std.process.Environ = if (zpq.test_skip.lacks(.posix)) .empty else s3.testEnviron(&.{"ZPQ_ENGINE=today"});
-
-test "a plan whose backing is one byte over the declared budget is refused by the budget, before its fault is found" {
-    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    const a = std.testing.allocator;
-    var pool: PersistentPool = .sized(256 << 20);
-    defer pool.deinit();
-    // A plan that is wrong in its last node: while the budget holds its blocks the answer is the plan's own wire error, and
-    // one byte short it is the budget's, since the blocks are asked for before the node is reached.
-    const wrong = try wideFilterText(a, 3000, ",[\"bogus\"]");
-    defer a.free(wrong);
-    const backing = try planBacking(a, wrong);
-    try std.testing.expect(backing > 3000 * @sizeOf(zpq.core.expr.syntax.Predicate));
-    const at = struct {
-        fn ask(alloc: std.mem.Allocator, p: *PersistentPool, plan: []const u8, max_memory: usize) ![]u8 {
-            const body = try std.fmt.allocPrint(alloc, "{{\"inputs\":[\"{s}\"],\"plan_version\":2,\"max_memory\":{d},\"plan\":{s}}}", .{ wire_fixture, max_memory, plan });
-            defer alloc.free(body);
-            return handle(std.testing.io, alloc, workers_env, body, p, null);
-        }
-    }.ask;
-    const exact = try at(a, &pool, wrong, backing);
-    defer a.free(exact);
-    try std.testing.expectEqualStrings("{\"error\":\"bad_json\",\"reason\":\"BadFieldType\",\"field\":\"plan\"}", exact);
-    const short = try at(a, &pool, wrong, backing - 1);
-    defer a.free(short);
-    try std.testing.expect(std.mem.indexOf(u8, short, "\"reason\":\"ExceededMemoryBudget\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, short, "BadFieldType") == null);
-}
-
-/// An unaligned partial of one input with an explicit source-snapshot map of `entries` entries.
-fn snapshotBody(a: std.mem.Allocator, entries: usize, max_memory: usize) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    const w = &out.writer;
-    try w.print("{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"max_memory\":{d},\"partial\":{{\"inputs\":[\"{s}\"],\"row_groups\":[[0,1,1]],\"aggregate\":\"count(*) AS n\",\"source_snapshots\":{{", .{ max_memory, wire_fixture });
-    for (0..entries) |i| try w.print("{s}\"k{d}\":{{\"etag\":\"e{d}\",\"size\":{d}}}", .{ if (i == 0) "" else ",", i, i, i });
-    try w.writeAll("}}}");
-    return out.toOwnedSlice();
-}
-
-test "an unaligned partial with source snapshots pays for them once: its share is the budget less what the ledger holds" {
-    if (comptime zpq.test_skip.lacks(.posix)) return zpq.test_skip.skipNeeding(.posix, "POSIX environment fixture");
-    const a = std.testing.allocator;
-    const entries = 60_000;
-    // What the ledger holds once the snapshots, the fragments and the digest are in it, and what the snapshots alone are
-    // (more than the 2 MiB the engine is given below, so taking them out twice leaves it nothing).
-    const measure_body = try snapshotBody(a, entries, 1 << 40);
-    defer a.free(measure_body);
-    var measure: Setup = undefined;
-    try measure.init(a, measure_body, std.math.maxInt(usize));
-    defer measure.deinit();
-    _ = try engine.fanout_plan.decodeSnapshots(measure.storage.allocator(), measure.request.source_snapshots.?);
-    const snapshots = measure.ledger.used.load(.monotonic);
-    _ = try measure.run(1 << 40);
-    const total = measure.ledger.used.load(.monotonic);
-    // The map is the bulk of it, and the rest fits in the capacity its block left over.
-    try std.testing.expect(snapshots > 3 << 20 and total >= snapshots);
-
-    // The share is derived once: the budget less everything held. One byte above the total fits with a share of 1; the
-    // total itself leaves the engine nothing and is refused by the budget's name.
-    for ([_]struct { budget: usize, share: ?usize }{
-        .{ .budget = total + 1, .share = 1 },
-        .{ .budget = total + (2 << 20), .share = 2 << 20 },
-        .{ .budget = total, .share = null },
-    }) |c| {
-        var one: Setup = undefined;
-        try one.init(a, measure_body, c.budget);
-        defer one.deinit();
-        _ = try engine.fanout_plan.decodeSnapshots(one.storage.allocator(), one.request.source_snapshots.?);
-        if (c.share) |share| {
-            try std.testing.expectEqual(share, (try one.run(c.budget)).args.max_memory);
-        } else {
-            const refused = one.run(c.budget);
-            // The ledger refuses the blocks when the budget is below them, and the share is refused when it is at them:
-            // either way the budget's own name, never an engine run on nothing.
-            if (refused) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err == error.ExceededMemoryBudget or err == error.OutOfMemory);
-        }
-    }
-
-    // Through the handler: a budget with 2 MiB over the total runs the partial. Its snapshots, decoded first, had been taken
-    // out of the engine's allowance a second time, and a request that fits was refused.
-    var pool: PersistentPool = .sized(256 << 20);
-    defer pool.deinit();
-    const fits = try snapshotBody(a, entries, total + (2 << 20));
-    defer a.free(fits);
-    const answer = try handle(std.testing.io, a, workers_env, fits, &pool, null);
-    defer a.free(answer);
-    try std.testing.expect(std.mem.indexOf(u8, answer, "\"error\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, answer, "\"plan_digest\"") != null);
-    const edge = try snapshotBody(a, entries, total);
-    defer a.free(edge);
-    const refused = try handle(std.testing.io, a, workers_env, edge, &pool, null);
-    defer a.free(refused);
-    try std.testing.expect(std.mem.indexOf(u8, refused, "\"reason\":\"ExceededMemoryBudget\"") != null);
 }
 
 /// A refusal from an allocator that draws on a query's budget: its out-of-memory is the budget's, named, and any other

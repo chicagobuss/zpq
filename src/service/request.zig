@@ -6,16 +6,10 @@
 const std = @import("std");
 const RowGroupRange = @import("zpq").engine.RowGroupRange;
 
-/// The version of every envelope that carries no structured plan (a partial aggregate's text fragments, an aligned
-/// preparation), and of a nested-JSON plan.
+/// The version of all that a coordinator of 0.6 sends: a plan as the nested JSON of `syntax.Query`, a preparation, a
+/// partial aggregate.
 pub const plan_version = 1;
-/// The structured plan versions a worker reads and writes: 1, the nested JSON of `syntax.Query`, and 2, the flat list
-/// of nodes (`engine/plan_flat.zig`). `capabilities` advertises them; a coordinator sends the highest all workers have.
-pub const plan_versions = [_]u32{ 1, 2 };
-/// `partial_aggregate`: the worker prepares the aggregate itself and answers its partial with what the coordinator
-/// merges by and checks (`handler.zig`); its inputs and query ride in the `partial` object. Version 2 adds
-/// `avg_decimal`, the DECIMAL type each AVG's input has, which a DECIMAL mean is finalized at; a coordinator takes
-/// only this version, so no partial of another is read as if it carried that type.
+/// Of the joins that the first engine still answers.
 pub const partial_version = 2;
 pub const Operation = enum {
     query,
@@ -152,6 +146,12 @@ pub const Part = struct {
     }
 };
 
+/// The piece of a file that a range of `row_groups` names, or null for all of it.
+pub fn pieceOf(path: []const u8, range: ?RowGroupRange) ?@import("zpq").spine.Piece {
+    const it = range orelse return null;
+    return .{ .path = path, .span = .{ .start = it.start, .end = it.end, .of = it.of } };
+}
+
 pub const Error = error{
     /// A known field holds the wrong JSON type; `Request.parse` names it.
     BadFieldType,
@@ -201,7 +201,6 @@ const Wire = struct {
     join: ?std.json.Value = null,
     alignment: ?std.json.Value = null,
     source_snapshots: ?std.json.Value = null,
-    column_types: ?std.json.Value = null,
     workers: ?std.json.Value = null,
     partial_version: ?std.json.Value = null,
     program: ?std.json.Value = null,
@@ -218,13 +217,10 @@ const partial_fields = .{ "inputs", "s3_url", "row_groups", "aggregate", "group_
 
 pub const Request = struct {
     operation: Operation = .query,
-    /// `plan_version`: how `plan` is encoded, or the version a `prepare_aggregate` answers its plan in.
-    plan_version: u32 = plan_version,
     plan: ?std.json.Value = null,
     join: ?std.json.Value = null,
     alignment: ?std.json.Value = null,
     source_snapshots: ?std.json.Value = null,
-    column_types: ?std.json.Value = null,
     workers: usize = 0,
     parsed: std.json.Parsed(Wire),
     sql: ?[]const u8 = null,
@@ -293,15 +289,7 @@ pub const Request = struct {
         const has_plan = if (parsed.value.plan) |v| v != .null else false;
         const version = if (parsed.value.plan_version) |v| (if (v == .null) null else v) else null;
         if (version) |v| {
-            // Version 2 names a plan's encoding, so only a request that holds a plan or asks for one has it.
-            // An aligned preparation (one that carries a `join`) answers footer selections and no plan, so it has no encoding
-            // to name: it is version 1, and asking for 2 is refused, not run as something else.
-            const joined = if (parsed.value.join) |j| j != .null else false;
-            const structured = (req.operation == .prepare_aggregate and !joined) or (req.operation == .query and has_plan);
-            if (v != .integer) return error.UnsupportedPlanVersion;
-            if (v.integer == 2 and structured) {
-                req.plan_version = 2;
-            } else if (v.integer != plan_version) return error.UnsupportedPlanVersion;
+            if (v != .integer or v.integer != plan_version) return error.UnsupportedPlanVersion;
         } else if (req.operation == .prepare_aggregate or req.operation.isPartial() or has_plan)
             return error.UnsupportedPlanVersion;
         if (parsed.value.plan) |v| if (v != .null) {
@@ -407,11 +395,6 @@ pub const Request = struct {
             if (v != .object) return q.bad("source_snapshots");
             if (!(req.operation.isPartial() or has_plan) or req.alignment != null) return error.ConflictingPlanFields;
             req.source_snapshots = v;
-        };
-        if (parsed.value.column_types) |v| if (v != .null) {
-            if (v != .array) return f.bad("column_types");
-            if (!has_plan) return error.ConflictingPlanFields;
-            req.column_types = v;
         };
         if (req.operation == .prepare_aggregate and req.join != null) {
             const w = parsed.value.workers orelse return f.bad("workers");
@@ -888,28 +871,19 @@ test "syntax: worker negotiation and plan version fail closed" {
     try std.testing.expectEqual(@as(usize, 0), capabilities.inputs.len);
     try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan_version\":3,\"plan\":{}}", &field));
     try std.testing.expectError(error.UnsupportedPlanVersion, Request.parse(a, "{\"inputs\":[\"x\"],\"plan\":{}}", &field));
-    // Versions 1 and 2 name how a plan is encoded, so 2 needs a plan (or a preparation that answers one); nothing else
-    // is a version, whatever it is spelled as.
-    for ([_]struct { body: []const u8, version: u32 }{
-        .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":1,\"plan\":{}}", .version = 1 },
-        .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":2,\"plan\":{}}", .version = 2 },
-        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}", .version = 2 },
-        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}", .version = 1 },
-        .{ .body = "{\"inputs\":[\"x\"],\"plan_version\":1,\"aggregate\":\"count(*)\"}", .version = 1 },
-        // An aligned preparation (it carries a join) is version 1; a null join is none.
-        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}", .version = 1 },
-        .{ .body = "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":null}", .version = 2 },
-    }) |t| {
-        var r = try Request.parse(a, t.body, &field);
-        defer r.deinit();
-        try std.testing.expectEqual(t.version, r.plan_version);
+    for ([_][]const u8{
+        "{\"inputs\":[\"x\"],\"plan_version\":1,\"plan\":{}}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\"}",
+        "{\"inputs\":[\"x\"],\"plan_version\":1,\"aggregate\":\"count(*)\"}",
+        "{\"operation\":\"prepare_aggregate\",\"plan_version\":1,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}",
+    }) |body| {
+        var r = try Request.parse(a, body, &field);
+        r.deinit();
     }
     for ([_][]const u8{
         "{\"inputs\":[\"x\"],\"plan_version\":2,\"aggregate\":\"count(*)\"}",
         "{\"inputs\":[\"x\"],\"plan_version\":2}",
-        // Version 2 names a plan's encoding, which an aligned preparation (it answers footer selections) has none of.
         "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{},\"workers\":2}",
-        "{\"operation\":\"prepare_aggregate\",\"plan_version\":2,\"inputs\":[\"x\"],\"aggregate\":\"count(*)\",\"join\":{\"kind\":\"inner\"},\"workers\":1}",
         "{\"inputs\":[\"x\"],\"plan_version\":0,\"plan\":{}}",
         "{\"inputs\":[\"x\"],\"plan_version\":-1,\"plan\":{}}",
         "{\"inputs\":[\"x\"],\"plan_version\":2.0,\"plan\":{}}",

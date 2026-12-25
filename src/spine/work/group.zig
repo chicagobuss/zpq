@@ -1643,12 +1643,52 @@ const Group = struct {
             },
             .had => return,
         };
-        const each = groups orelse return s.foldValues(part, .only, lanes, values);
+        // Several calls often have the same filter, and then they have its bits in common. Its rows are taken first, while
+        // all of them still stand side by side, and only those that it leaves are split.
+        var f_lanes: [rows.block]u32 = undefined;
+        var f_groups: [rows.block]u32 = undefined;
         var room: Split = undefined;
-        const few = room.of(each, lanes) orelse return s.foldValues(part, .{ .each = each }, lanes, values);
-        mark(.group_split, each.len);
-        for (0..few.len) |i| if (few.lanes(i)) |theirs|
-            try s.foldValues(part, .{ .one = few.first + i }, theirs, values);
+        const count = values.args.len;
+        var from: usize = 0;
+        var end: usize = 0;
+        while (from < count) : (from = end) {
+            end = from + 1;
+            if (!s.folds(values, groups != null, from)) continue;
+            const mask = maskOf(values, from);
+            while (end < count and isSame(mask, maskOf(values, end))) end += 1;
+            const left: Left = if (mask.len == 0)
+                .{ .groups = groups, .lanes = lanes }
+            else
+                applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
+            const each = left.groups orelse {
+                try s.foldValues(part, .only, left.lanes, values, from, end);
+                continue;
+            };
+            const few = room.of(each, left.lanes) orelse {
+                try s.foldValues(part, .{ .each = each }, left.lanes, values, from, end);
+                continue;
+            };
+            mark(.group_split, each.len);
+            for (0..few.len) |i| if (few.lanes(i)) |theirs|
+                try s.foldValues(part, .{ .one = few.first + i }, theirs, values, from, end);
+        }
+    }
+
+    const Values = @FieldType(Brought, "values");
+
+    fn maskOf(values: Values, which: usize) []const u64 {
+        return if (values.keeps.len > 0) values.keeps[which] else &.{};
+    }
+
+    fn isSame(a: []const u64, b: []const u64) bool {
+        return a.len == b.len and (a.len == 0 or a.ptr == b.ptr);
+    }
+
+    /// Whether these rows still have to be added to this total.
+    fn folds(s: *const Group, values: Values, grouped: bool, which: usize) bool {
+        if (s.layout.isDistinct(which)) return false;
+        if (!grouped and s.plan.totals[which].keep == .count) return false; // `tileUngrouped` has counted them
+        return values.settled.len == 0 or !values.settled[which];
     }
 
     /// Where rows go.
@@ -1659,34 +1699,51 @@ const Group = struct {
         each: []const u32,
     };
 
-    fn foldValues(s: *const Group, part: *Part, to: To, lanes: rows.Lanes, values: @FieldType(Brought, "values")) !void {
-        var f_lanes: [rows.block]u32 = undefined;
-        var f_groups: [rows.block]u32 = undefined;
-        for (values.args, 0..) |arg, which| {
-            if (s.layout.isDistinct(which)) continue;
-            if (to == .only and s.plan.totals[which].keep == .count) continue;
-            if (values.settled.len > 0 and values.settled[which]) continue;
-            const mask = if (values.keeps.len > 0) values.keeps[which] else &.{};
-            const eff = applyMask(mask, if (to == .each) to.each else null, lanes, &f_groups, &f_lanes) orelse continue;
+    fn foldValues(
+        s: *const Group,
+        part: *Part,
+        to: To,
+        lanes: rows.Lanes,
+        values: Values,
+        from: usize,
+        end: usize,
+    ) !void {
+        for (from..end) |which| {
+            if (!s.folds(values, to != .only, which)) continue;
+            const arg = values.args[which];
             const arg2 = if (values.args2.len > 0) values.args2[which] else null;
             switch (to) {
-                .each => try part.fold(which, eff.groups.?, eff.lanes, arg, arg2, values.base),
-                .only => try part.foldInto(which, 0, eff.lanes, arg, arg2, values.base),
-                .one => |group| try part.foldInto(which, group, eff.lanes, arg, arg2, values.base),
+                .each => |groups| try part.fold(which, groups, lanes, arg, arg2, values.base),
+                .only => try part.foldInto(which, 0, lanes, arg, arg2, values.base),
+                .one => |group| try part.foldInto(which, group, lanes, arg, arg2, values.base),
             }
         }
     }
 
+    /// Rows that a call takes, and the group of each if there are several.
+    const Left = struct { groups: ?[]const u32, lanes: rows.Lanes };
+
+    /// Null if the filter leaves none.
     fn applyMask(
         mask: []const u64,
         groups: ?[]const u32,
         lanes: rows.Lanes,
         group_buf: *[rows.block]u32,
         lane_buf: *[rows.block]u32,
-    ) ?struct { groups: ?[]const u32, lanes: rows.Lanes } {
-        if (mask.len == 0) return .{ .groups = groups, .lanes = lanes };
-        // Which rows a filter leaves is hard to foresee, so each is written, and the next one goes over it if it was none.
+    ) ?Left {
         var n: usize = 0;
+        if (lanes.run) {
+            // Then the bits stand side by side too, and those that aren't set take no time.
+            var from: usize = lanes.each[0];
+            const all: c.Tile = .{ .columns = &.{}, .len = from + lanes.each.len, .keep = mask };
+            const left = rows.nextBlock(all, &from, lane_buf) orelse return null;
+            n = left.each.len;
+            if (groups) |gs| for (group_buf[0..n], left.each) |*group, lane| {
+                group.* = gs[lane - lanes.each[0]];
+            };
+            return .{ .groups = if (groups != null) group_buf[0..n] else null, .lanes = left };
+        }
+        // Which rows a filter leaves is hard to foresee, so each is written, and the next one goes over it if it was none.
         if (groups) |gs| {
             for (lanes.each, gs) |lane, group| {
                 lane_buf[n] = lane;

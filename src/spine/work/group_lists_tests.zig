@@ -357,6 +357,7 @@ test "groups of rows that waited are the same as of rows that didn't, in every o
                     .waiting = waiting,
                     .cache = 1 << 20,
                     .look = 512,
+                    .asides_together = workers == 3,
                 });
                 defer running.deinit(running.ctx);
                 const outcome = try feed(running, a, whole, workers, zero);
@@ -551,6 +552,7 @@ test "running out of memory while rows wait, or while shares are read, loses not
                 .waiting = waiting,
                 .cache = 1 << 20,
                 .look = 64,
+                .asides_together = waiting == 1 << 30,
             });
             defer running.deinit(running.ctx);
             const outcome = try feed(running, scratch, from, 2, zero);

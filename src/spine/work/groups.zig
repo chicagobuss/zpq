@@ -690,6 +690,8 @@ pub const Shares = struct {
 /// Groups that no row looks for any more, share by share.
 pub const Aside = struct {
     part: Part,
+    /// Whose memory the records and all other lists are in. What is a group's alone, and the texts, came with them.
+    room: Allocator,
     /// By share, its first group, and at the end how many there are.
     first: []u32,
     /// How many bytes their totals have that aren't in the records.
@@ -709,8 +711,17 @@ pub const Aside = struct {
     }
 
     pub fn deinit(aside: *Aside) void {
-        aside.part.a.free(aside.first);
-        aside.part.deinit();
+        aside.part.freeTotals();
+        aside.part.texts.deinit(aside.part.a);
+        freeLists(&aside.part, aside.room);
+        aside.room.free(aside.first);
+        aside.* = undefined;
+    }
+
+    fn freeLists(part: *Part, room: Allocator) void {
+        for (&part.records) |*list| list.deinit(room);
+        part.nulls.deinit(room);
+        part.positions.deinit(room);
     }
 };
 
@@ -795,16 +806,15 @@ pub const Part = struct {
         part.n = 0;
     }
 
-    /// Move all groups out, sorted by which of the `shares` they belong to. Others can then come into the memory of
-    /// these, which is likely still in a cache. They may take about `room` bytes, so slots that would fill most of that
-    /// go too: they are from when there was more, and would have to be emptied again for hardly any groups.
-    pub fn setAside(part: *Part, shares: usize, room: usize) !Aside {
-        const a = part.a;
+    /// Move all groups out into memory of `a`, sorted by which of the `shares` they belong to. Others can then come into
+    /// the memory of these, which is likely still in a cache. They may take about `room` bytes, so slots that would fill
+    /// most of that go too: they are from when there was more, and would have to be emptied again for hardly any groups.
+    pub fn setAside(part: *Part, a: Allocator, shares: usize, room: usize) !Aside {
         const layout = part.layout;
         const first = try a.alloc(u32, shares + 1);
         errdefer a.free(first);
-        var out: Part = .init(a, layout);
-        errdefer out.deinit(); // it has no group until nothing can fail any more
+        var out: Part = .init(part.a, layout);
+        errdefer Aside.freeLists(&out, a); // it has no group until nothing can fail any more
         const all = part.len();
         const any_null = part.nulls.items.len > 0;
         // Others don't come to them, so they take no more than they need.
@@ -839,7 +849,7 @@ pub const Part = struct {
         std.mem.swap(Texts, &out.texts, &part.texts);
         if (part.slots.len * @sizeOf(u32) > room / 4 * 3) part.dropSlots();
         part.forget();
-        return .{ .part = out, .first = first, .apart = out.apart() };
+        return .{ .part = out, .room = a, .first = first, .apart = out.apart() };
     }
 
     fn freeTotals(part: *Part) void {

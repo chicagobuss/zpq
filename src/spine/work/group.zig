@@ -86,6 +86,10 @@ pub const Sizes = struct {
     /// What a worker's own cache holds, asked for once: a test that has another size can only say so to this thread.
     cache: usize,
     look: usize = enough_rows,
+    /// Whether a worker has one growing block for all groups that it sets aside. There can be hundreds of batches, and
+    /// while one gets its memory by itself, no other worker gets any. But a block takes half as much again as it needs,
+    /// which isn't there if memory is short.
+    asides_together: bool = false,
 
     const Most = struct { waiting: usize, as_groups: usize };
 
@@ -102,6 +106,7 @@ pub const Sizes = struct {
             .own = @min(most_apart, memory / 8) / workers,
             .waiting = waiting,
             .cache = cache,
+            .asides_together = waiting >= 1 << 20,
             .as_groups = memory / 4 / workers,
             .all = .{ .waiting = memory / 4 / workers, .as_groups = memory / 2 / workers },
             .lists = if (form) |*one| Lists.planned(one, waiting, @max(64, shares), @max(most, shares)) else null,
@@ -213,6 +218,7 @@ fn startFrom(
         .n = n,
         .scratch = .of(a, lease.bytes, workers),
         .own = .init(a, &s.layout),
+        .asides_room = .init(a),
         .programs = .{ .evaluator = evaluator },
         .stage = if (finer == null) .sort else .regroup,
     };
@@ -430,6 +436,8 @@ const Group = struct {
         /// Its earlier groups, if rows with the same keys stand close together: then these got no more, and the next
         /// ones have the cache to themselves.
         asides: std.ArrayList(groups_of.Aside) = .empty,
+        /// Where they are, if `Sizes.asides_together`.
+        asides_room: std.heap.ArenaAllocator,
         /// What those take, and would take as groups that rows look for.
         aside: struct { bytes: usize = 0, as_groups: usize = 0 } = .{},
         /// Whether that is so in the last rows, and how many the groups that are its own have got.
@@ -834,7 +842,8 @@ const Group = struct {
             const s = w.shared;
             mark(.group_sets_aside, w.own.len());
             try w.asides.ensureUnusedCapacity(s.lease.allocator, 1);
-            const aside = try w.own.setAside(s.sizes.lists.?.shares, s.sizes.closeBy());
+            const room = if (s.sizes.asides_together) w.asides_room.allocator() else s.lease.allocator;
+            const aside = try w.own.setAside(room, s.sizes.lists.?.shares, s.sizes.closeBy());
             w.asides.appendAssumeCapacity(aside);
             w.aside.bytes += aside.size();
             w.aside.as_groups +|= aside.asGroups();
@@ -1076,9 +1085,18 @@ const Group = struct {
                 }
             }
             w.waiting.?.clear();
-            for (w.asides.items) |*aside| aside.deinit();
-            w.asides.clearRetainingCapacity();
+            w.freeAsides();
             w.aside = .{};
+        }
+
+        /// How many groups what waits for share `n` of `shares` here can make: those it set aside are known, and of its
+        /// rows each share has about as many.
+        fn mostFor(w: *const Worker, n: usize, shares: usize) usize {
+            const lists = if (w.waiting) |*some| some else return 0;
+            const each = lists.ends.len / shares;
+            var most = lists.rows / shares;
+            for (w.asides.items) |*aside| most += aside.first[(n + 1) * each] - aside.first[n * each];
+            return most;
         }
 
         /// Add what waits for share `n` of `shares` here. There are as many lists, or more.
@@ -1086,11 +1104,7 @@ const Group = struct {
             const lists = if (w.waiting) |*some| some else return;
             const form = &w.shared.form.?;
             const each = lists.ends.len / shares;
-            if (each > 1) {
-                var most = lists.rows / shares;
-                for (w.asides.items) |*aside| most += aside.first[(n + 1) * each] - aside.first[n * each];
-                try part.expect(most);
-            }
+            if (each > 1) try part.expect(w.mostFor(n, shares));
             for (w.asides.items) |*aside|
                 try part.takeRange(&aside.part, aside.first[n * each], aside.first[(n + 1) * each]);
             for (n * each..(n + 1) * each) |list| {
@@ -1338,9 +1352,15 @@ const Group = struct {
             try part.takeAll(&w.own, groups, names);
         }
 
+        fn freeAsides(w: *Worker) void {
+            for (w.asides.items) |*aside| aside.deinit();
+            w.asides.clearRetainingCapacity();
+            _ = w.asides_room.reset(.free_all);
+        }
+
         /// It has nothing any more that a share could need.
         fn freeOwn(w: *Worker) void {
-            for (w.asides.items) |*aside| aside.deinit();
+            w.freeAsides();
             w.asides.clearAndFree(w.shared.lease.allocator);
             if (w.waiting) |*lists| lists.deinit();
             w.waiting = null;
@@ -1521,16 +1541,15 @@ const Group = struct {
         const all = s.workers[0].shares.?.first.len - 1;
         const each = all / shares;
         part.skip = @intCast(std.math.log2_int(usize, all));
-        // The first range has no more groups than rows, and about as many of those as any other.
-        if (each > 1) {
-            var waiting: usize = 0;
-            for (s.workers) |*from| if (from.waiting) |*lists| {
-                waiting += lists.rows;
-            };
-            try part.expectRecords(waiting / all);
-        }
         for (n * each..(n + 1) * each) |range| {
             if (each > 1) part.beginRange();
+            // Room for the first range at once. While memory grows step by step, no other worker gets any.
+            if (range == n * each and each > 1) {
+                var most: usize = 0;
+                for (s.workers) |*from| most += from.mostFor(range, all);
+                try part.expect(most);
+                try part.expectRecords(most);
+            }
             for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));
             for (s.workers) |*from| try from.giveTo(part, range, all);
             // Which groups are in which range is chance, so one says how many there are in all if it has some.

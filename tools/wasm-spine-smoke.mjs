@@ -226,6 +226,8 @@ const fixtureNames = [
   'decimal_exact',
   'count_certificate_dict',
   'count_certificate_plain',
+  'format_repeated',
+  'float16_rows',
 ];
 const fixtures = {};
 for (const name of fixtureNames) {
@@ -364,6 +366,14 @@ async function runMode(modeName, wasmPath, threaded, workerCount) {
       assert.equal(res.body.ok, true);
       assert.equal(res.body.text, expected.get(q.label), `${modeName}/${q.label} mismatch vs native`);
       console.log(`PASS [${modeName}, workers=${w}]: ${q.label} (${res.body.text.trim().split('\n').length} rows)`);
+    }
+
+    // Types that only a copied chunk can keep: a repeated column that is no LIST, and FLOAT16.
+    for (const name of ['format_repeated', 'float16_rows']) {
+      const copy = runWasmQuery(rt, { sql: `SELECT * FROM '${name}'`, files: [{ name, bytes: fixtures[name].bytes }], format: 'parquet' });
+      assert.equal(copy.rc, 0, `${modeName}/copy ${name} failed: ${JSON.stringify(copy.body)}`);
+      assert.ok(copy.body.bytes > 0);
+      console.log(`PASS [${modeName}]: copy ${name} (${copy.body.bytes} bytes)`);
     }
 
     // Memory limit refusal: tight budget over 2.5 MiB wide-filter sort must refuse cleanly.

@@ -86,6 +86,7 @@ pub fn run(memory: std.mem.Allocator, room: *zpq.core.memory.SharedBudget, reque
         .workers = req.workers,
         .all_workers = req.workers > 1,
         .memory = req.max_memory,
+        .copies = std.mem.eql(u8, req.format, "parquet"),
     }, &diag);
     defer q.deinit();
 

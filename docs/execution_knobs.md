@@ -24,6 +24,7 @@ the variable and the range. Timeouts of S3 and Azure: see the Lambda and S3 guid
 [Hardware-dependent execution](hardware-execution.md). The depth of expressions in the service and the Lambda:
 `ZPQ_MAX_EXPRESSION_DEPTH`, see [SQL support](capabilities.md).
 
-Earlier versions had variables that forced or turned off single paths, such as `ZPQ_HUGEPAGE`, `ZPQ_DIRECT_HASH_FOLD`,
+Earlier versions had variables that forced or turned off single paths, such as `ZPQ_DIRECT_HASH_FOLD`,
 `ZPQ_GROUP_PIPE`, `ZPQ_PARTAGG`, `ZPQ_ROWS_RUN` or `ZPQ_IO_PROFILE`. Those paths are gone from `src/spine/`, and the
-variables have no effect on it (`ZPQ_HUGEPAGE` applies only to the 0.6 engine path).
+variables have no effect on it. `ZPQ_HUGEPAGE=on` or `off` still overrides when zpq asks Linux for large memory pages.
+It's there for experiments and isn't a setting to rely on.

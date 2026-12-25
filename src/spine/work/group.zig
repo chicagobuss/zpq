@@ -1461,7 +1461,7 @@ const Group = struct {
                     w.stage = .number;
                 },
                 .number => {
-                    while (s.next(.number, s.parts.pieces())) |n| try s.parts.number(a, n);
+                    while (s.next(.number, s.parts.pieces)) |n| try s.parts.number(a, n);
                     return .done;
                 },
             }

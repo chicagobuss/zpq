@@ -29,8 +29,9 @@ pub const Parts = struct {
     schema: c.Schema,
     /// By number in the result.
     order: []Place = &.{},
-    /// Where the pieces of the input begin whose groups are numbered by themselves, but for the first one.
-    cuts: []c.Position = &.{},
+    /// The input in pieces whose groups are numbered by themselves.
+    pieces: usize = 1,
+    grid: Grid = .{},
     /// What the groups keep, and by `Layout.distinct` the values that DISTINCT calls have had, a group being named as in
     /// `Part.nameOf`. Only for `mergeable`.
     totals: []const c.Total = &.{},
@@ -65,37 +66,60 @@ pub const Parts = struct {
                 return x.before(y);
             }
         }.before);
-        parts.cuts = try a.alloc(c.Position, wanted - 1);
-        for (parts.cuts, 1..) |*at, i| at.* = some[i * some.len / wanted];
+        parts.grid = try .init(a, some);
+        var last: usize = 0;
+        for (some, 0..) |at, i| if (i > 0 and i * wanted / some.len != (i - 1) * wanted / some.len) {
+            // A cell is one piece's, so several cuts in one are one.
+            const cell = parts.grid.cellOf(at);
+            if (cell == last) continue;
+            @memset(parts.grid.piece[last..cell], @intCast(parts.pieces - 1));
+            parts.pieces += 1;
+            last = cell;
+        };
+        @memset(parts.grid.piece[last..], @intCast(parts.pieces - 1));
     }
 
-    pub fn pieces(parts: *const Parts) usize {
-        return parts.cuts.len + 1;
-    }
+    /// The input from the first to the last of some positions in cells that are equally long, each with the piece it is
+    /// in. To ask for a cell takes a few steps, where to look for the piece itself would take a dozen, each of which
+    /// waits for the one before.
+    const Grid = struct {
+        piece: []u16 = &.{},
+        segment: u64 = 0,
+        /// As many in every segment, and those that come after them are in the segment's last cell.
+        rows: u64 = 0,
+        shift: u7 = 0,
 
-    /// How many of the cuts a group begins after, or at.
-    fn pieceOf(parts: *const Parts, at: c.Position) u32 {
-        const wide = wideOf(at);
-        var first: usize = 0;
-        var left = parts.cuts.len;
-        while (left > 0) {
-            const half = left - left / 2;
-            first += if (wideOf(parts.cuts[first + half - 1]) <= wide) half else 0;
-            left -= half;
+        const cells = 1 << 16;
+
+        comptime {
+            std.debug.assert(most_pieces <= std.math.maxInt(u16));
         }
-        return @intCast(first);
-    }
 
-    /// In one number, which is compared at once.
-    inline fn wideOf(at: c.Position) u128 {
-        return @as(u128, at.segment) << 64 | at.row;
-    }
+        fn init(a: Allocator, sorted: []const c.Position) !Grid {
+            var grid: Grid = .{ .segment = sorted[0].segment };
+            for (sorted) |at| grid.rows = @max(grid.rows, at.row);
+            const len = 128 - @clz(grid.place(sorted[sorted.len - 1]));
+            grid.shift = @intCast(len -| std.math.log2_int(usize, cells));
+            grid.piece = try a.alloc(u16, cells);
+            return grid;
+        }
+
+        /// As far from the beginning as its segment and its row say. What comes later is never closer.
+        inline fn place(grid: *const Grid, at: c.Position) u128 {
+            const row = if (at.segment < grid.segment) 0 else @min(at.row, grid.rows);
+            return @as(u128, at.segment -| grid.segment) * grid.rows + row;
+        }
+
+        inline fn cellOf(grid: *const Grid, at: c.Position) usize {
+            return @intCast(@min(grid.place(at) >> grid.shift, cells - 1));
+        }
+    };
 
     /// Sort the groups of part `n` by the piece they begin in. All parts can be done side by side, and all have to be
     /// before the first piece is numbered.
     pub fn deal(parts: *Parts, a: Allocator, n: usize) !void {
         const part = &parts.list[n];
-        part.first = try a.alloc(u32, parts.pieces() + 1);
+        part.first = try a.alloc(u32, parts.pieces + 1);
         part.sorted = try a.alloc(u32, part.len());
         // As long as no piece is numbered there is room to write down each group's.
         var from: usize = 0;
@@ -103,7 +127,7 @@ pub const Parts = struct {
         const known = parts.order[from..][0..part.len()];
         @memset(part.first, 0);
         for (known, part.positions.items) |*to, at| {
-            to.part = parts.pieceOf(at);
+            to.part = if (parts.pieces > 1) parts.grid.piece[parts.grid.cellOf(at)] else 0;
             part.first[to.part + 1] += 1;
         }
         // Each piece's beginning moves up to its end.
@@ -147,7 +171,7 @@ pub const Parts = struct {
     pub fn numberAll(parts: *Parts, a: Allocator) !void {
         try parts.cut(a);
         for (0..parts.list.len) |n| try parts.deal(a, n);
-        for (0..parts.pieces()) |piece| try parts.number(a, piece);
+        for (0..parts.pieces) |piece| try parts.number(a, piece);
     }
 
     /// Lend the numbered groups. The parts must stay where they are.
@@ -171,7 +195,7 @@ pub const Parts = struct {
         for (parts.list) |*part| part.deinit();
         a.free(parts.list);
         a.free(parts.order);
-        a.free(parts.cuts);
+        a.free(parts.grid.piece);
     }
 };
 
@@ -2101,17 +2125,17 @@ test "groups: they are numbered by where they begin, however many there are and 
     };
     var prng: std.Random.DefaultPrng = .init(26);
     const rng = prng.random();
-    for ([_]usize{ 0, 1, 300, 9_000, 50_000 }) |count| for ([_]usize{ 1, 8 }) |shares| for ([_]bool{ false, true }) |least| {
+    for ([_]usize{ 0, 1, 300, 9_000, 50_000 }) |count| for ([_]usize{ 1, 8 }) |shares| for ([_]bool{ false, true }) |least| for ([_]bool{ false, true }) |far| {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        errdefer std.debug.print("{d} groups in {d} parts\n", .{ count, shares });
+        errdefer std.debug.print("{d} groups in {d} parts, least {}, far {}\n", .{ count, shares, least, far });
         var layout: Layout = try .init(a, schema[0..1], &.{.{ .keep = .count }}, &.{}, false);
         layout.least = least;
         var parts: Parts = .{ .schema = &schema, .list = try t.allocator.alloc(Part, shares) };
         defer parts.deinit(t.allocator);
         for (parts.list) |*part| part.* = .init(t.allocator, &layout);
-        // Some begin next to each other, and others as far from there as can be.
+        // In a few segments one after the other, or some next to each other and others as far from there as can be.
         const starts = [_]c.Position{
             .{ .segment = 0, .row = 0 },
             .{ .segment = 0, .row = (1 << 32) - 7 },
@@ -2121,8 +2145,12 @@ test "groups: they are numbered by where they begin, however many there are and 
         const all = try a.alloc(struct { at: c.Position, key: ?i64 }, count);
         for (all, 0..) |*own, i| {
             const start = starts[rng.uintLessThan(usize, starts.len)];
+            const at: c.Position = if (far)
+                .{ .segment = start.segment, .row = start.row + i }
+            else
+                .{ .segment = 5 + i * 3 / count, .row = 1_000 + i % (count / 3 + 1) * 40 };
             // A NULL can only be there once.
-            own.* = .{ .at = .{ .segment = start.segment, .row = start.row + i }, .key = if (i == count / 2) null else @intCast(i) };
+            own.* = .{ .at = at, .key = if (i == count / 2) null else @intCast(i) };
         }
         rng.shuffle(@TypeOf(all[0]), all);
         for (all) |own| {
@@ -2135,7 +2163,16 @@ test "groups: they are numbered by where they begin, however many there are and 
         }
         for (parts.list) |*part| try part.finish();
         try parts.numberAll(t.allocator);
-        try t.expectEqual(count >= @as(usize, if (least) 2_048 else 8_192), parts.pieces() > 1);
+        // Far from each other nearly all are in one cell, and that is one piece's.
+        const wanted = count / @as(usize, if (least) Parts.piece_groups / 4 else Parts.piece_groups);
+        if (far) try t.expect(parts.pieces <= @max(1, wanted)) else {
+            try t.expectEqual(@max(1, wanted), parts.pieces);
+            for (0..parts.pieces) |piece| {
+                var own: usize = 0;
+                for (parts.list) |*part| own += part.first[piece + 1] - part.first[piece];
+                try t.expect(own <= count / parts.pieces * 2);
+            }
+        }
         std.mem.sortUnstable(@TypeOf(all[0]), all, {}, struct {
             fn before(_: void, x: @TypeOf(all[0]), y: @TypeOf(all[0])) bool {
                 return x.at.before(y.at);
@@ -2237,6 +2274,36 @@ test "groups: which keys are NULL is said for each group alone, however many key
         for (said, 0..) |bits, group| {
             for (bits[0..layout.null_words], 0..) |want, word| try t.expectEqual(want, part.nullsOf(group, word));
             for (0..keys) |key| try t.expectEqual(c.isSet(&bits, key), part.isNull(key, group));
+        }
+    }
+}
+
+test "groups: what begins later is never in an earlier cell, also if it is before or after all that the grid was made from" {
+    const t = std.testing;
+    var prng: std.Random.DefaultPrng = .init(27);
+    const rng = prng.random();
+    const most = std.math.maxInt(u64);
+    for (0..60) |round| {
+        const from: u64 = if (round % 3 == 0) 0 else if (round % 3 == 1) 1_000 else most - 40;
+        const segments: u64 = if (round % 4 == 0) 1 else 40;
+        const len: u64 = if (round % 5 == 0) most else @as(u64, 1) << rng.uintAtMost(u6, 40);
+        var all: [2_000]c.Position = undefined;
+        for (&all) |*at| at.* = .{ .segment = from + rng.uintLessThan(u64, segments), .row = rng.uintAtMost(u64, len) };
+        // The last rows of a segment and the first ones of the next.
+        for (all[0..100], 0..) |*at, i| at.* = .{ .segment = from + rng.uintLessThan(u64, segments), .row = if (i % 2 == 0) len else 0 };
+        std.mem.sortUnstable(c.Position, &all, {}, struct {
+            fn before(_: void, x: c.Position, y: c.Position) bool {
+                return x.before(y);
+            }
+        }.before);
+        const first = rng.uintLessThan(usize, 900);
+        const grid: Parts.Grid = try .init(t.allocator, all[first..][0 .. 1 + rng.uintLessThan(usize, 1_000)]);
+        defer t.allocator.free(grid.piece);
+        var last: usize = 0;
+        for (all) |at| {
+            const cell = grid.cellOf(at);
+            try t.expect(cell >= last and cell < grid.piece.len);
+            last = cell;
         }
     }
 }

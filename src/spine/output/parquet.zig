@@ -89,8 +89,9 @@ pub const BloomStats = struct {
 };
 
 /// Resolve `--bloom-filter` column names against the settled Parquet `layout`, refusing unknown columns
-/// (`error.UnknownColumn`) and unsupported column types (`BOOLEAN`, `INT96`, repeated/nested, FLBA `DECIMAL`)
-/// with `error.BloomFilterUnsupportedColumn`. Each of `specs` has a `column` and its `fpp`.
+/// (`error.UnknownColumn`) and unsupported column types (`BOOLEAN`, `INT96`, `INTERVAL`, `DECIMAL` on bytes,
+/// unknown/extension logical types, and repeated/nested columns) with `error.BloomFilterUnsupportedColumn`.
+/// Each of `specs` has a `column` and its `fpp`.
 pub fn resolveBlooms(
     arena: Allocator,
     out_schema: C.Schema,
@@ -117,9 +118,8 @@ pub fn resolveBlooms(
         };
         const leaf = layout.leaves[idx];
         const elem = layout.elements[leaf.element];
-        const flba_decimal = elem.type == .FIXED_LEN_BYTE_ARRAY and decimal.kindFromSchema(&elem) != null;
         const is_int96 = elem.type == .INT96 or (leaf.slot < out_schema.len and out_schema[leaf.slot].meaning == .int96);
-        if (elem.type == .BOOLEAN or is_int96 or leaf.repeated or flba_decimal) {
+        if (!elem.supportsBloom() or is_int96 or leaf.repeated) {
             Diag.setColumn(diag, spec.column);
             return error.BloomFilterUnsupportedColumn;
         }
@@ -755,7 +755,7 @@ pub const ParquetSink = struct {
                 },
                 .row_groups = self.row_groups,
                 .column_orders = if (self.type_ordered)
-                    try schema.FileMetaData.outputColumnOrders(footer_buf_arena.allocator(), self.leaves.len, null, &.{})
+                    try schema.FileMetaData.outputColumnOrdersForSchema(footer_buf_arena.allocator(), out_elems, null, &.{}, true)
                 else
                     null,
             };

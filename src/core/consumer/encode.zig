@@ -1109,7 +1109,7 @@ fn aggregateFooter(
         .num_rows = num_rows,
         .created_by = schema.ZPQ_CREATED_BY,
         .row_groups = new_row_groups,
-        .column_orders = try schema.FileMetaData.outputColumnOrders(arena, output_cols.len, null, &.{}),
+        .column_orders = try schema.FileMetaData.outputColumnOrdersForSchema(arena, new_schema.items, null, &.{}, true),
     };
 
     var w: thrift.Writer = .init(arena);

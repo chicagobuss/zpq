@@ -1343,7 +1343,9 @@ fn buildCopiedChunkBloom(
         },
         else => return null,
     };
-    const built = try encoder.bloomFilter(sa, col, cm.type, fpp) orelse return null;
+    const stored = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+    if (!stored.element.supportsBloom()) return null;
+    const built = try encoder.bloomFilter(sa, col, &stored.element, fpp) orelse return null;
     return try out_alloc.dupe(u8, built);
 }
 
@@ -1385,7 +1387,14 @@ fn isWholeContiguous(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) b
 fn frameIsTypeOrdered(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) bool {
     const orders = if (raw.meta.column_orders) |co| co.items else return false;
     for (srcs) |sc| {
-        if (sc.leaf >= orders.len or orders[sc.leaf] != schema.COLUMN_ORDER_TYPE_DEFINED) return false;
+        if (sc.leaf >= orders.len) return false;
+        const cm = raw.rg.columns.items[sc.leaf].meta_data orelse return false;
+        const stored = raw.meta.storedSchema(cm.path_in_schema.items) orelse return false;
+        if (stored.element.boundOrder().hasOrder()) {
+            if (orders[sc.leaf] != schema.COLUMN_ORDER_TYPE_DEFINED) return false;
+        } else {
+            if (orders[sc.leaf] != 0 and orders[sc.leaf] != schema.COLUMN_ORDER_TYPE_DEFINED) return false;
+        }
     }
     return true;
 }

@@ -99,8 +99,7 @@ fn resolveBlooms(
                 var walk: schema.LeafIterator = undefined;
                 const leaf = meta0.leafAt(ci, &walk) orelse return error.UnknownColumn;
                 const elem = leaf.element.*;
-                const flba_decimal = elem.type == .FIXED_LEN_BYTE_ARRAY and decimal_mod.kindFromSchema(&elem) != null;
-                if (elem.type == .BOOLEAN or elem.type == .INT96 or leaf.max_rep > 0 or flba_decimal) {
+                if (!elem.supportsBloom() or leaf.max_rep > 0) {
                     Diag.setColumn(args.diag, spec.column);
                     return error.BloomFilterUnsupportedColumn;
                 }
@@ -384,8 +383,7 @@ fn runWriteOver(
         const all = try arena.alloc(*const schema.FileMetaData, metas.len);
         for (metas, all) |*m, *p| p.* = m;
         const kept_map: ?[]const usize = if (kept_set != null) kept_in_order.items else null;
-        const n_out = if (kept_map) |k| k.len else invariant.footerLeafCount(meta0.schema.items);
-        _ = schema.FileMetaData.outputColumnOrders(arena, n_out, kept_map, all) catch |err| switch (err) {
+        _ = schema.FileMetaData.outputColumnOrdersForSchema(arena, meta0.schema.items, kept_map, all, false) catch |err| switch (err) {
             error.ColumnOrderMismatch => need_encoder = true,
             else => return err,
         };
@@ -1008,7 +1006,13 @@ const WriteRows = struct {
             .num_rows = self.rows_kept,
             .created_by = if (self.need_encoder or self.has_coalesced) schema.ZPQ_CREATED_BY else self.meta0.created_by,
             .row_groups = self.new_row_groups,
-            .column_orders = try schema.FileMetaData.outputColumnOrders(self.arena, footer_leaves, kept_map, self.copied_from.items),
+            .column_orders = try schema.FileMetaData.outputColumnOrdersForSchema(
+                self.arena,
+                new_schema_items.items,
+                kept_map,
+                self.copied_from.items,
+                self.need_encoder,
+            ),
         };
 
         for (self.new_row_groups.items) |rg_chk| {

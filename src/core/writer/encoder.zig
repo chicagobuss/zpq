@@ -323,13 +323,9 @@ pub const Plan = struct {
                 else
                     &.{};
                 if (self.kind == .values) {
-                    if (sub == .string) {
-                        if (hasNoBounds(sub, self.in.schema_elem)) {
-                            page_stats = .{ .null_count = countNulls(def_levels, self.max_def, @intCast(rows)) };
-                        } else {
-                            bounds = bytesBounds(sub.string.values, def_levels, self.max_def);
-                            if (bounds) |b| page_stats = bytesStats(arena, b, boundCut(self.in.schema_elem.*));
-                        }
+                    if (sub == .string and self.in.schema_elem.boundOrder() == .unsigned_bytes) {
+                        bounds = bytesBounds(sub.string.values, def_levels, self.max_def);
+                        if (bounds) |b| page_stats = bytesStats(arena, b, boundCut(self.in.schema_elem.*));
                     } else page_stats = computeStats(arena, sub, def_levels, self.max_def, self.in.schema_elem);
                 }
                 if (rep_prefix.len + def_prefix.len == 0) break :blk values_bytes;
@@ -474,24 +470,26 @@ pub const Plan = struct {
             .pages = infos,
         };
         if (self.in.bloom_fpp) |fpp| {
-            out.bloom = try bloomFilter(arena, self.in.values, out.meta.type, fpp) orelse &.{};
+            out.bloom = try bloomFilter(arena, self.in.values, self.in.schema_elem, fpp) orelse &.{};
         } else if (self.in.dictionary_bloom and self.kind == .dict) {
-            out.bloom = try bloomFilter(arena, self.kind.dict.entries, out.meta.type, 0.01) orelse &.{};
+            out.bloom = try bloomFilter(arena, self.kind.dict.entries, self.in.schema_elem, 0.01) orelse &.{};
         }
         return out;
     }
 };
 
 /// The split-block Bloom filter (header and bitset) of a column's present values at false-positive probability
-/// `fpp`, hashed as the PLAIN bytes `physical` stores them as. Sized as if every present value were distinct, then
+/// `fpp`, hashed as the PLAIN bytes `elem` stores them as. Sized as if every present value were distinct, then
 /// folded down to what the values actually set: the size their distinct count calls for. Null for a lane that is not
-/// `physical`'s stored form, and for BOOLEAN, which no reader filters.
+/// `elem`'s stored form, or for any element `elem.supportsBloom()` refuses.
 pub fn bloomFilter(
     arena: std.mem.Allocator,
     col: filter_eval.Batch.Column,
-    physical: schema.Type,
+    elem: *const schema.SchemaElement,
     fpp: f64,
 ) Error!?[]u8 {
+    if (!elem.supportsBloom()) return null;
+    const physical = elem.type orelse return null;
     const stored: schema.Type = switch (col) {
         .i32 => .INT32,
         .i64 => .INT64,
@@ -557,10 +555,10 @@ fn mergePageStats(arena: std.mem.Allocator, in: ColumnInput, pages: []const Buil
         nan_count += st.nan_count orelse 0;
     };
     if (!any) return null;
-    if (hasNoBounds(in.values, in.schema_elem)) return .{ .null_count = null_count };
-    const unsigned = schema.isUnsignedInt(in.schema_elem.*);
-    return switch (in.values) {
-        .string => {
+    return switch (in.schema_elem.boundOrder()) {
+        .none, .decimal_bytes => .{ .null_count = null_count },
+        .unsigned_bytes => {
+            if (in.values != .string) return .{ .null_count = null_count };
             var b: BytesBounds = .{ .lo = null, .hi = null, .null_count = null_count };
             for (pages) |pg| if (pg.bounds) |pb| if (pb.lo) |lo| {
                 if (b.lo == null or std.mem.lessThan(u8, lo, b.lo.?)) b.lo = lo;
@@ -568,18 +566,14 @@ fn mergePageStats(arena: std.mem.Allocator, in: ColumnInput, pages: []const Buil
             };
             return bytesStats(arena, b, boundCut(in.schema_elem.*));
         },
-        .i32 => if (unsigned)
-            mergeTyped(arena, u32, pages, null_count, true)
-        else
-            mergeTyped(arena, i32, pages, null_count, false),
-        .i64 => if (unsigned)
-            mergeTyped(arena, u64, pages, null_count, true)
-        else
-            mergeTyped(arena, i64, pages, null_count, false),
-        .f32 => mergeFloat(arena, f32, pages, null_count, nan_count),
-        .f64 => mergeFloat(arena, f64, pages, null_count, nan_count),
-        .boolean => mergeTyped(arena, u8, pages, null_count, false),
-        .i128 => unreachable,
+        .i32 => if (in.values == .i32) mergeTyped(arena, i32, pages, null_count, false) else .{ .null_count = null_count },
+        .u32 => if (in.values == .i32) mergeTyped(arena, u32, pages, null_count, true) else .{ .null_count = null_count },
+        .i64 => if (in.values == .i64) mergeTyped(arena, i64, pages, null_count, false) else .{ .null_count = null_count },
+        .u64 => if (in.values == .i64) mergeTyped(arena, u64, pages, null_count, true) else .{ .null_count = null_count },
+        .f16 => if (in.values == .string) mergeFloat(arena, f16, pages, null_count, nan_count) else .{ .null_count = null_count },
+        .f32 => if (in.values == .f32) mergeFloat(arena, f32, pages, null_count, nan_count) else .{ .null_count = null_count },
+        .f64 => if (in.values == .f64) mergeFloat(arena, f64, pages, null_count, nan_count) else .{ .null_count = null_count },
+        .boolean => if (in.values == .boolean) mergeTyped(arena, u8, pages, null_count, false) else .{ .null_count = null_count },
     };
 }
 
@@ -616,7 +610,7 @@ fn mergeTyped(
     };
 }
 
-/// Float bounds merged as `statsTypedFloat` writes them.
+/// Float bounds merged as `statsTypedFloat` / `statsFloat16` write them.
 fn mergeFloat(
     arena: std.mem.Allocator,
     comptime T: type,
@@ -625,11 +619,14 @@ fn mergeFloat(
     nan_count: i64,
 ) ?schema.Statistics {
     const Bits = @Int(.unsigned, @bitSizeOf(T));
+    const legacy = T != f16;
     var lo: ?T = null;
     var hi: ?T = null;
     for (pages) |pg| if (pg.stats) |st| if (st.min_value) |mn| {
+        const mx = st.max_value orelse return .{ .null_count = null_count, .nan_count = nan_count };
+        if (mn.len != @sizeOf(T) or mx.len != @sizeOf(T)) return .{ .null_count = null_count, .nan_count = nan_count };
         const a: T = @bitCast(std.mem.readInt(Bits, mn[0..@sizeOf(T)], .little));
-        const z: T = @bitCast(std.mem.readInt(Bits, st.max_value.?[0..@sizeOf(T)], .little));
+        const z: T = @bitCast(std.mem.readInt(Bits, mx[0..@sizeOf(T)], .little));
         if (lo == null or a < lo.?) lo = a;
         if (hi == null or z > hi.?) hi = z;
     };
@@ -639,8 +636,8 @@ fn mergeFloat(
     std.mem.writeInt(Bits, min_buf[0..@sizeOf(T)], @bitCast(if (lo.? == 0) @as(T, -0.0) else lo.?), .little);
     std.mem.writeInt(Bits, max_buf[0..@sizeOf(T)], @bitCast(if (hi.? == 0) @as(T, 0.0) else hi.?), .little);
     return .{
-        .min = min_buf,
-        .max = max_buf,
+        .min = if (legacy) min_buf else null,
+        .max = if (legacy) max_buf else null,
         .min_value = min_buf,
         .max_value = max_buf,
         .is_min_value_exact = true,
@@ -981,7 +978,10 @@ fn entryStats(
     indices: []const u32,
     elem: *const schema.SchemaElement,
 ) Error!?schema.Statistics {
-    if (indices.len == 0) return .{ .null_count = 0 };
+    if (indices.len == 0) return .{
+        .null_count = 0,
+        .nan_count = if (elem.boundOrder().isFloat()) 0 else null,
+    };
     switch (entries) {
         inline else => |e, tag| {
             const T = @typeInfo(@TypeOf(e.values)).pointer.child;
@@ -1040,6 +1040,7 @@ pub fn encodeDecimalFlba(
 
 fn planDecimalFlba(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
     const schema_elem = in.schema_elem;
+    if (schema_elem.type != .FIXED_LEN_BYTE_ARRAY or schema_elem.boundOrder() != .decimal_bytes) return error.UnsupportedType;
     const col = in.values.i128;
     const bw: usize = if (schema_elem.type_length) |tl| @intCast(tl) else return error.UnsupportedType;
     if (bw == 0 or bw > 16) return error.UnsupportedType;
@@ -1559,6 +1560,7 @@ fn planDictionary(
         // Over the entries it counted NaN entries; the chunk's count is of rows.
         if (st.nan_count) |entries| st.nan_count = if (entries == 0) 0 else switch (dict) {
             inline .f32, .f64 => |d| nanRows(d.values, indices),
+            .string => |d| nanRowsFloat16(d.values, indices),
             else => unreachable,
         };
     }
@@ -2280,12 +2282,76 @@ fn nanRows(entries: anytype, indices: []const u32) i64 {
     return n;
 }
 
-/// Whether the column goes without a smallest and a largest value, since they can't be told here.
-fn hasNoBounds(c: filter_eval.Batch.Column, elem: *const schema.SchemaElement) bool {
-    // Raw byte lanes do not use unsigned byte order for DECIMAL. Exact numeric lanes retain their bounds.
-    if (c == .string and decimal_mod.kindFromSchema(elem) != null) return true;
-    // Shapes have no order, and that of an annotation newer than zpq isn't known.
-    return elem.logical_type != null and elem.logical_type.? == .UNKNOWN and !elem.isNullType();
+/// Rows whose FLOAT16 dictionary entry is NaN.
+fn nanRowsFloat16(entries: []const []const u8, indices: []const u32) i64 {
+    var n: i64 = 0;
+    for (indices) |k| if (readFloat16(entries[k])) |v| {
+        n += @intFromBool(std.math.isNan(v));
+    };
+    return n;
+}
+
+fn readFloat16(bytes: []const u8) ?f16 {
+    if (bytes.len != 2) return null;
+    return @bitCast(std.mem.readInt(u16, bytes[0..2], .little));
+}
+
+fn unsignedStats(
+    arena: std.mem.Allocator,
+    comptime T: type,
+    values: []const T,
+    def_levels: ?[]const u32,
+    max_def: u32,
+) ?schema.Statistics {
+    var stats = statsTyped(arena, T, values, def_levels, max_def) orelse return null;
+    stats.min = null;
+    stats.max = null;
+    return stats;
+}
+
+/// FLOAT16 (FLBA(2) little-endian IEEE half) bounds in numeric order, with NaN excluded and `nan_count` set.
+/// Deprecated `min`/`max` stay unset because FLBA's legacy order is not IEEE float order.
+fn statsFloat16(
+    arena: std.mem.Allocator,
+    values: []const []const u8,
+    def_levels: ?[]const u32,
+    max_def: u32,
+) ?schema.Statistics {
+    if (values.len == 0) return null;
+    var lo: f16 = std.math.inf(f16);
+    var hi: f16 = -std.math.inf(f16);
+    var any = false;
+    var null_count: i64 = 0;
+    var nan_count: i64 = 0;
+    for (values, 0..) |raw, i| {
+        if (!isPresent(def_levels, max_def, i)) {
+            null_count += 1;
+            continue;
+        }
+        const v = readFloat16(raw) orelse return .{ .null_count = countNulls(def_levels, max_def, @intCast(values.len)) };
+        if (std.math.isNan(v)) {
+            nan_count += 1;
+            continue;
+        }
+        any = true;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    if (!any) return .{ .null_count = null_count, .nan_count = nan_count };
+    if (lo == 0) lo = -0.0;
+    if (hi == 0) hi = 0.0;
+    const min_buf = arena.alloc(u8, 2) catch return null;
+    const max_buf = arena.alloc(u8, 2) catch return null;
+    std.mem.writeInt(u16, min_buf[0..2], @bitCast(lo), .little);
+    std.mem.writeInt(u16, max_buf[0..2], @bitCast(hi), .little);
+    return .{
+        .min_value = min_buf,
+        .max_value = max_buf,
+        .is_min_value_exact = true,
+        .is_max_value_exact = true,
+        .null_count = null_count,
+        .nan_count = nan_count,
+    };
 }
 
 pub fn computeStats(
@@ -2295,34 +2361,20 @@ pub fn computeStats(
     max_def: u32,
     elem: *const schema.SchemaElement,
 ) ?schema.Statistics {
-    if (hasNoBounds(c, elem))
-        return .{ .null_count = countNulls(def_levels, max_def, @intCast(valueCount(c))) };
-    // An unsigned column's bounds are ordered unsigned. The deprecated min/max pair is signed-ordered by definition,
-    // so it is left unset rather than written in the wrong order.
-    if (schema.isUnsignedInt(elem.*)) {
-        const lane_fits = switch (c) {
-            .i32 => elem.type == .INT32,
-            .i64 => elem.type == .INT64,
-            else => false,
-        };
-        if (!lane_fits) return null;
-        var stats = switch (c) {
-            .i32 => |x| statsTyped(arena, u32, @ptrCast(x.values), def_levels, max_def),
-            .i64 => |x| statsTyped(arena, u64, @ptrCast(x.values), def_levels, max_def),
-            else => unreachable,
-        } orelse return null;
-        stats.min = null;
-        stats.max = null;
-        return stats;
-    }
-    return switch (c) {
-        .i32 => |x| statsTyped(arena, i32, x.values, def_levels, max_def),
-        .i64 => |x| statsTyped(arena, i64, x.values, def_levels, max_def),
-        .f32 => |x| statsTypedFloat(arena, f32, x.values, def_levels, max_def),
-        .f64 => |x| statsTypedFloat(arena, f64, x.values, def_levels, max_def),
-        .string => |x| statsBytes(arena, x.values, def_levels, max_def, boundCut(elem.*)),
-        .boolean => |x| statsBool(arena, x.values, def_levels, max_def),
-        .i128 => unreachable,
+    const count = valueCount(c);
+    if (count == 0) return null;
+    const no_bounds: schema.Statistics = .{ .null_count = countNulls(def_levels, max_def, @intCast(count)) };
+    return switch (elem.boundOrder()) {
+        .none, .decimal_bytes => no_bounds,
+        .i32 => if (c == .i32) statsTyped(arena, i32, c.i32.values, def_levels, max_def) else no_bounds,
+        .u32 => if (c == .i32) unsignedStats(arena, u32, @ptrCast(c.i32.values), def_levels, max_def) else no_bounds,
+        .i64 => if (c == .i64) statsTyped(arena, i64, c.i64.values, def_levels, max_def) else no_bounds,
+        .u64 => if (c == .i64) unsignedStats(arena, u64, @ptrCast(c.i64.values), def_levels, max_def) else no_bounds,
+        .f16 => if (c == .string) statsFloat16(arena, c.string.values, def_levels, max_def) else no_bounds,
+        .f32 => if (c == .f32) statsTypedFloat(arena, f32, c.f32.values, def_levels, max_def) else no_bounds,
+        .f64 => if (c == .f64) statsTypedFloat(arena, f64, c.f64.values, def_levels, max_def) else no_bounds,
+        .unsigned_bytes => if (c == .string) statsBytes(arena, c.string.values, def_levels, max_def, boundCut(elem.*)) else no_bounds,
+        .boolean => if (c == .boolean) statsBool(arena, c.boolean.values, def_levels, max_def) else no_bounds,
     };
 }
 
@@ -4321,15 +4373,25 @@ test "dictionary Bloom defaults use the entries and an explicit probability wins
     const explicit = try encodeColumn(a, opts);
     try testing.expect(explicit.bloom.len > enc.bloom.len);
     const entries: filter_eval.Batch.Column = .{ .i64 = .{ .values = values[0..100] } };
-    const expected = (try bloomFilter(a, entries, .INT64, 0.01)).?;
+    const expected = (try bloomFilter(a, entries, &elem, 0.01)).?;
     try testing.expectEqualSlices(u8, expected, enc.bloom);
 }
 
 test "dictionary Bloom construction releases every failed allocation" {
     try testing.checkAllAllocationFailures(testing.allocator, struct {
         fn run(a: std.mem.Allocator) !void {
+            const elem: schema.SchemaElement = .{
+                .type = .INT64,
+                .type_length = null,
+                .repetition_type = .REQUIRED,
+                .name = "k",
+                .num_children = null,
+                .scale = null,
+                .precision = null,
+                .field_id = null,
+            };
             const entries: filter_eval.Batch.Column = .{ .i64 = .{ .values = &.{ 1, 4, 9 } } };
-            const bytes = (try bloomFilter(a, entries, .INT64, 0.01)).?;
+            const bytes = (try bloomFilter(a, entries, &elem, 0.01)).?;
             defer a.free(bytes);
         }
     }.run, .{});
@@ -4645,5 +4707,206 @@ test "a chunk's statistics merged from its pages are the ones a scan of the whol
         try testing.expect(enc.pages.len > 10);
         const defs_of = sourceDefLevels(c.col);
         try expectSameStats(computeStats(a, c.col, defs_of, sourceMaxDef(c.col), &c.elem), enc.meta.statistics);
+    }
+}
+
+test "bounds, nan_count, and bloom follow Parquet spec order across PLAIN, multi-page, and dictionary chunks" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const mk = struct {
+        fn elem(phys: schema.Type, len: ?i32, lt: ?schema.LogicalType, ct: ?schema.ConvertedType) schema.SchemaElement {
+            const is_dec = (if (lt) |l| l == .DECIMAL else false) or (ct == .DECIMAL);
+            return .{
+                .type = phys,
+                .type_length = len,
+                .repetition_type = .OPTIONAL,
+                .name = "v",
+                .num_children = null,
+                .scale = if (is_dec) 2 else null,
+                .precision = if (is_dec) 9 else null,
+                .field_id = null,
+                .logical_type = lt,
+                .converted_type = ct,
+            };
+        }
+        fn f16Bytes(alloc: std.mem.Allocator, v: f16) ![]const u8 {
+            const b = try alloc.alloc(u8, 2);
+            std.mem.writeInt(u16, b[0..2], @bitCast(v), .little);
+            return b;
+        }
+    };
+
+    // 1. FLOAT16: Lead's exact values (raw bytes disagree with numeric order), negatives, signed zeros, NaNs.
+    const f16_elem = mk.elem(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null);
+    {
+        const samples = [_]f16{
+            1.0009765625,
+            2.0,
+            4.00390625,
+            -3.5,
+            0.0,
+            -0.0,
+            std.math.nan(f16),
+        };
+        const n = 96;
+        const vals = try a.alloc([]const u8, n);
+        const defs = try a.alloc(u32, n);
+        var expected_nans: i64 = 0;
+        var expected_nulls: i64 = 0;
+        for (vals, defs, 0..) |*v, *d, i| {
+            if (i % 16 == 0) {
+                d.* = 0;
+                v.* = try mk.f16Bytes(a, 0.0);
+                expected_nulls += 1;
+            } else {
+                d.* = 1;
+                const x = samples[i % samples.len];
+                v.* = try mk.f16Bytes(a, x);
+                if (std.math.isNan(x)) expected_nans += 1;
+            }
+        }
+        for ([_]bool{ true, false }) |distinct| {
+            var in: ColumnInput = .{
+                .values = .{ .string = .{ .values = vals, .def_levels = defs, .max_def = 1, .has_nulls = true } },
+                .schema_elem = &f16_elem,
+                .path_in_schema = &.{"v"},
+                .codec = .UNCOMPRESSED,
+                .distinct = distinct,
+                .dictionary_bloom = true,
+                .page_rows = 24,
+            };
+            if (distinct) in.bloom_fpp = 0.01;
+            const enc = try encodeColumn(a, in);
+            const st = enc.meta.statistics.?;
+            try testing.expect(st.min == null and st.max == null);
+            try testing.expectEqual(@as(?i64, expected_nulls), st.null_count);
+            try testing.expectEqual(@as(?i64, expected_nans), st.nan_count);
+            try testing.expectEqual(@as(f16, -3.5), readFloat16(st.min_value.?).?);
+            try testing.expectEqual(@as(f16, 4.00390625), readFloat16(st.max_value.?).?);
+            try testing.expect(enc.bloom.len > 0);
+            var page_nans: i64 = 0;
+            for (enc.pages) |pg| {
+                page_nans += pg.nan_count.?;
+                try testing.expect(!std.math.isNan(readFloat16(pg.min.?).?));
+                try testing.expect(!std.math.isNan(readFloat16(pg.max.?).?));
+                try testing.expect(readFloat16(pg.min.?).? <= readFloat16(pg.max.?).?);
+            }
+            try testing.expectEqual(expected_nans, page_nans);
+        }
+
+        // Exact reproduction values [1.0009765625, 2.0, 4.00390625] -> min 0x3c01, max 0x4401.
+        const small = [_][]const u8{
+            try mk.f16Bytes(a, 1.0009765625),
+            try mk.f16Bytes(a, 2.0),
+            try mk.f16Bytes(a, 4.00390625),
+        };
+        const small_enc = try encodeColumn(a, .{
+            .values = .{ .string = .{ .values = &small } },
+            .schema_elem = &f16_elem,
+            .path_in_schema = &.{"v"},
+            .codec = .UNCOMPRESSED,
+            .dictionary_bloom = false,
+        });
+        const sst = small_enc.meta.statistics.?;
+        try testing.expectEqualSlices(u8, &.{ 0x01, 0x3c }, sst.min_value.?);
+        try testing.expectEqualSlices(u8, &.{ 0x01, 0x44 }, sst.max_value.?);
+        try testing.expectEqual(@as(?i64, 0), sst.nan_count);
+
+        // Signed zeros normalize to min = -0.0, max = +0.0.
+        const zeros = [_][]const u8{ try mk.f16Bytes(a, 0.0), try mk.f16Bytes(a, -0.0) };
+        const zst = computeStats(a, .{ .string = .{ .values = &zeros } }, null, 0, &f16_elem).?;
+        try testing.expectEqual(@as(u16, 0x8000), std.mem.readInt(u16, zst.min_value.?[0..2], .little));
+        try testing.expectEqual(@as(u16, 0x0000), std.mem.readInt(u16, zst.max_value.?[0..2], .little));
+
+        // All-NaN page keeps null_count and nan_count with no bounds.
+        const all_nan = [_][]const u8{ try mk.f16Bytes(a, std.math.nan(f16)), try mk.f16Bytes(a, std.math.nan(f16)) };
+        const nst = computeStats(a, .{ .string = .{ .values = &all_nan } }, null, 0, &f16_elem).?;
+        try testing.expect(nst.min_value == null and nst.max_value == null);
+        try testing.expectEqual(@as(?i64, 2), nst.nan_count);
+    }
+
+    // 2. Unordered and raw-byte DECIMAL types emit no bounds and no Bloom filter (even when requested).
+    const no_bounds_cases = [_]struct { elem: schema.SchemaElement, width: usize }{
+        .{ .elem = mk.elem(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL), .width = 12 },
+        .{ .elem = mk.elem(.INT96, null, null, null), .width = 12 },
+        .{ .elem = mk.elem(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null), .width = 4 },
+        .{ .elem = mk.elem(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, .UTF8), .width = 4 },
+        .{ .elem = mk.elem(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .width = 4 },
+        .{ .elem = mk.elem(.FIXED_LEN_BYTE_ARRAY, 12, .{ .UNKNOWN = .{} }, null), .width = 12 },
+    };
+    for (no_bounds_cases) |case| {
+        const vals = try a.alloc([]const u8, 80);
+        for (vals, 0..) |*v, i| {
+            const b = try a.alloc(u8, case.width);
+            @memset(b, @truncate(i));
+            v.* = b;
+        }
+        for ([_]bool{ true, false }) |distinct| {
+            const enc = try encodeColumn(a, .{
+                .values = .{ .string = .{ .values = vals } },
+                .schema_elem = &case.elem,
+                .path_in_schema = &.{"v"},
+                .codec = .UNCOMPRESSED,
+                .distinct = distinct,
+                .dictionary_bloom = true,
+                .bloom_fpp = if (distinct) 0.01 else null,
+                .page_rows = 25,
+            });
+            const st = enc.meta.statistics.?;
+            try testing.expect(st.min == null and st.max == null);
+            try testing.expect(st.min_value == null and st.max_value == null);
+            try testing.expectEqual(@as(usize, 0), enc.bloom.len);
+            for (enc.pages) |pg| try testing.expect(pg.min == null and pg.max == null);
+        }
+    }
+
+    // 3. Unsigned byte-ordered types (UUID, ENUM, JSON, BSON) emit unsigned bounds and Bloom filters.
+    const lo_uuid: [16]u8 = @splat(0x00);
+    const hi_uuid: [16]u8 = @splat(0xff);
+    const byte_cases = [_]struct { elem: schema.SchemaElement, lo: []const u8, hi: []const u8 }{
+        .{ .elem = mk.elem(.FIXED_LEN_BYTE_ARRAY, 16, .{ .UUID = .{} }, null), .lo = &lo_uuid, .hi = &hi_uuid },
+        .{ .elem = mk.elem(.BYTE_ARRAY, null, .{ .ENUM = .{} }, .ENUM), .lo = "alpha", .hi = "\xc3\xa9" },
+        .{ .elem = mk.elem(.BYTE_ARRAY, null, .{ .JSON = .{} }, .JSON), .lo = "{}", .hi = "\xff" },
+        .{ .elem = mk.elem(.BYTE_ARRAY, null, .{ .BSON = .{} }, .BSON), .lo = "\x05\x00\x00\x00\x00", .hi = "\xff\x00\x00\x00\x00" },
+    };
+    for (byte_cases) |case| {
+        const vals = try a.alloc([]const u8, 80);
+        for (vals, 0..) |*v, i| v.* = if (i % 2 == 0) case.lo else case.hi;
+        for ([_]bool{ true, false }) |distinct| {
+            const enc = try encodeColumn(a, .{
+                .values = .{ .string = .{ .values = vals } },
+                .schema_elem = &case.elem,
+                .path_in_schema = &.{"v"},
+                .codec = .UNCOMPRESSED,
+                .distinct = distinct,
+                .dictionary_bloom = true,
+                .bloom_fpp = if (distinct) 0.01 else null,
+                .page_rows = 25,
+            });
+            const st = enc.meta.statistics.?;
+            try testing.expect(st.min == null and st.max == null);
+            try testing.expectEqualSlices(u8, case.lo, st.min_value.?);
+            try testing.expectEqualSlices(u8, case.hi, st.max_value.?);
+            try testing.expect(enc.bloom.len > 0);
+        }
+    }
+
+    // 4. All-null dictionary page on FLOAT16 still carries nan_count = 0 so ColumnIndex keeps nan_counts.
+    {
+        const vals = try a.alloc([]const u8, 80);
+        const defs = try a.alloc(u32, 80);
+        for (vals, defs, 0..) |*v, *d, i| {
+            if (i < 40) {
+                d.* = 0;
+                v.* = try mk.f16Bytes(a, 0.0);
+            } else {
+                d.* = 1;
+                v.* = try mk.f16Bytes(a, @floatFromInt(i % 2));
+            }
+        }
+        const st = (try entryStats(a, .{ .string = .{ .values = vals[0..2] } }, &.{}, &f16_elem)).?;
+        try testing.expectEqual(@as(?i64, 0), st.null_count);
+        try testing.expectEqual(@as(?i64, 0), st.nan_count);
     }
 }

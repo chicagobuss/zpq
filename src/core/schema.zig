@@ -495,6 +495,180 @@ pub const SchemaElement = struct {
         return a.scale != (kind(to) orelse return true).scale;
     }
 
+    /// The statistics order zpq computes for a column of this element, or `.none` when zpq writes no bounds.
+    /// Switches exhaustively over `Type`, `LogicalType`, and `ConvertedType` so a newly added type starts with
+    /// no bounds until its order is explicitly added here.
+    pub const BoundOrder = enum {
+        none,
+        boolean,
+        i32,
+        u32,
+        i64,
+        u64,
+        f16,
+        f32,
+        f64,
+        unsigned_bytes,
+        decimal_bytes,
+
+        pub fn hasOrder(self: BoundOrder) bool {
+            return self != .none;
+        }
+
+        pub fn isFloat(self: BoundOrder) bool {
+            return self == .f16 or self == .f32 or self == .f64;
+        }
+    };
+
+    pub fn boundOrder(self: *const SchemaElement) BoundOrder {
+        const phys = self.type orelse return .none;
+        // INTERVAL has no LogicalType equivalent and has undefined sort order in the Parquet spec.
+        if (self.converted_type == .INTERVAL) return .none;
+        return switch (phys) {
+            .BOOLEAN => if (self.logical_type == null and self.converted_type == null) .boolean else .none,
+            .FLOAT => if (self.logical_type == null and self.converted_type == null) .f32 else .none,
+            .DOUBLE => if (self.logical_type == null and self.converted_type == null) .f64 else .none,
+            .INT96 => .none,
+            .INT32 => if (self.logical_type) |lt| switch (lt) {
+                .INTEGER => |it| if (it.bitWidth == 8 or it.bitWidth == 16 or it.bitWidth == 32)
+                    (if (it.isSigned) .i32 else .u32)
+                else
+                    .none,
+                .DATE, .DECIMAL => .i32,
+                .TIME => |tm| if (tm.unit == .MILLIS) .i32 else .none,
+                .STRING, .MAP, .LIST, .ENUM, .TIMESTAMP, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
+            } else if (self.converted_type) |ct| switch (ct) {
+                .INT_8, .INT_16, .INT_32, .DATE, .TIME_MILLIS, .DECIMAL => .i32,
+                .UINT_8, .UINT_16, .UINT_32 => .u32,
+                .UTF8,
+                .MAP,
+                .MAP_KEY_VALUE,
+                .LIST,
+                .ENUM,
+                .TIME_MICROS,
+                .TIMESTAMP_MILLIS,
+                .TIMESTAMP_MICROS,
+                .UINT_64,
+                .INT_64,
+                .JSON,
+                .BSON,
+                .INTERVAL,
+                => .none,
+            } else .i32,
+            .INT64 => if (self.logical_type) |lt| switch (lt) {
+                .INTEGER => |it| if (it.bitWidth == 64)
+                    (if (it.isSigned) .i64 else .u64)
+                else
+                    .none,
+                .DECIMAL, .TIMESTAMP => .i64,
+                .TIME => |tm| if (tm.unit == .MICROS or tm.unit == .NANOS) .i64 else .none,
+                .STRING, .MAP, .LIST, .ENUM, .DATE, .UNKNOWN, .JSON, .BSON, .UUID, .FLOAT16 => .none,
+            } else if (self.converted_type) |ct| switch (ct) {
+                .INT_64, .TIME_MICROS, .TIMESTAMP_MILLIS, .TIMESTAMP_MICROS, .DECIMAL => .i64,
+                .UINT_64 => .u64,
+                .UTF8,
+                .MAP,
+                .MAP_KEY_VALUE,
+                .LIST,
+                .ENUM,
+                .DATE,
+                .TIME_MILLIS,
+                .UINT_8,
+                .UINT_16,
+                .UINT_32,
+                .INT_8,
+                .INT_16,
+                .INT_32,
+                .JSON,
+                .BSON,
+                .INTERVAL,
+                => .none,
+            } else .i64,
+            .BYTE_ARRAY => if (self.logical_type) |lt| switch (lt) {
+                .STRING, .ENUM, .JSON, .BSON => .unsigned_bytes,
+                .DECIMAL => .decimal_bytes,
+                .MAP, .LIST, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .UUID, .FLOAT16 => .none,
+            } else if (self.converted_type) |ct| switch (ct) {
+                .UTF8, .ENUM, .JSON, .BSON => .unsigned_bytes,
+                .DECIMAL => .decimal_bytes,
+                .MAP,
+                .MAP_KEY_VALUE,
+                .LIST,
+                .DATE,
+                .TIME_MILLIS,
+                .TIME_MICROS,
+                .TIMESTAMP_MILLIS,
+                .TIMESTAMP_MICROS,
+                .UINT_8,
+                .UINT_16,
+                .UINT_32,
+                .UINT_64,
+                .INT_8,
+                .INT_16,
+                .INT_32,
+                .INT_64,
+                .INTERVAL,
+                => .none,
+            } else .unsigned_bytes,
+            .FIXED_LEN_BYTE_ARRAY => blk: {
+                const len = self.type_length orelse break :blk .none;
+                if (len <= 0) break :blk .none;
+                break :blk if (self.logical_type) |lt| switch (lt) {
+                    .UUID => if (len == 16) .unsigned_bytes else .none,
+                    .FLOAT16 => if (len == 2) .f16 else .none,
+                    .DECIMAL => .decimal_bytes,
+                    .STRING, .MAP, .LIST, .ENUM, .DATE, .TIME, .TIMESTAMP, .INTEGER, .UNKNOWN, .JSON, .BSON => .none,
+                } else if (self.converted_type) |ct| switch (ct) {
+                    .DECIMAL => .decimal_bytes,
+                    .UTF8,
+                    .MAP,
+                    .MAP_KEY_VALUE,
+                    .LIST,
+                    .ENUM,
+                    .DATE,
+                    .TIME_MILLIS,
+                    .TIME_MICROS,
+                    .TIMESTAMP_MILLIS,
+                    .TIMESTAMP_MICROS,
+                    .UINT_8,
+                    .UINT_16,
+                    .UINT_32,
+                    .UINT_64,
+                    .INT_8,
+                    .INT_16,
+                    .INT_32,
+                    .INT_64,
+                    .JSON,
+                    .BSON,
+                    .INTERVAL,
+                    => .none,
+                } else .unsigned_bytes;
+            },
+        };
+    }
+
+    /// The `ColumnOrder` union member zpq declares for a column it encodes itself: 0 (empty union) when zpq
+    /// writes no bounds for this element.
+    pub fn encodedColumnOrder(self: *const SchemaElement) i16 {
+        return switch (self.boundOrder()) {
+            .none => 0,
+            .decimal_bytes => if (self.type == .FIXED_LEN_BYTE_ARRAY and
+                (self.type_length orelse 0) >= 1 and (self.type_length orelse 0) <= 16)
+                COLUMN_ORDER_TYPE_DEFINED
+            else
+                0,
+            .boolean, .i32, .u32, .i64, .u64, .f16, .f32, .f64, .unsigned_bytes => COLUMN_ORDER_TYPE_DEFINED,
+        };
+    }
+
+    /// Whether zpq writes or accepts a split-block Bloom filter for a column of this element.
+    pub fn supportsBloom(self: *const SchemaElement) bool {
+        return switch (self.boundOrder()) {
+            .none, .boolean, .decimal_bytes => false,
+            .i32, .u32, .i64, .u64, .f16, .f32, .f64, .unsigned_bytes => true,
+        };
+    }
+
     /// The union arm `logical_type_raw` holds, when it holds one.
     pub fn rawLogicalType(self: *const SchemaElement) ?RawLogicalType {
         if (self.logical_type_raw.len == 0) return null;
@@ -1862,6 +2036,64 @@ pub const FileMetaData = struct {
         return out;
     }
 
+    /// Column orders for `schema_items` given `copied_from` and whether any row group was encoded by zpq.
+    /// Leaves for which zpq writes no bounds emit 0 (empty union) when encoded, instead of TYPE_DEFINED_ORDER.
+    pub fn outputColumnOrdersForSchema(
+        allocator: std.mem.Allocator,
+        schema_items: []const SchemaElement,
+        kept: ?[]const usize,
+        copied_from: []const *const FileMetaData,
+        has_encoded: bool,
+    ) !?std.ArrayList(i16) {
+        var out: std.ArrayList(i16) = .empty;
+        errdefer out.deinit(allocator);
+        if (copied_from.len == 0) {
+            var it = LeafIterator.init(schema_items);
+            while (it.next()) |leaf| try out.append(allocator, leaf.element.encodedColumnOrder());
+            return out;
+        }
+        var undeclared = false;
+        for (copied_from) |m| undeclared = undeclared or m.column_orders == null;
+        var it = LeafIterator.init(schema_items);
+        var j: usize = 0;
+        while (it.next()) |leaf| : (j += 1) {
+            const src = if (kept) |k| k[j] else j;
+            const enc_order = leaf.element.encodedColumnOrder();
+            if (enc_order == 0) {
+                if (has_encoded) {
+                    try out.append(allocator, 0);
+                    continue;
+                }
+                var member: ?i16 = null;
+                for (copied_from) |m| {
+                    const co = (m.column_orders orelse continue).items;
+                    const declared: i16 = if (src < co.len) co[src] else 0;
+                    if (member != null and member.? != declared) return error.ColumnOrderMismatch;
+                    member = declared;
+                }
+                const order = member orelse 0;
+                if (undeclared and order != COLUMN_ORDER_TYPE_DEFINED and order != 0) return error.ColumnOrderMismatch;
+                try out.append(allocator, order);
+                continue;
+            }
+            var member: ?i16 = null;
+            for (copied_from) |m| {
+                const co = (m.column_orders orelse continue).items;
+                const declared: i16 = if (src < co.len) co[src] else 0;
+                if (declared == 0 or (member != null and member.? != declared)) return error.ColumnOrderMismatch;
+                member = declared;
+            }
+            const order = member orelse COLUMN_ORDER_TYPE_DEFINED;
+            if ((has_encoded or undeclared) and order != COLUMN_ORDER_TYPE_DEFINED) return error.ColumnOrderMismatch;
+            try out.append(allocator, order);
+        }
+        if (undeclared) {
+            out.deinit(allocator);
+            return null;
+        }
+        return out;
+    }
+
     /// Whether this file's bounds for the given leaves are in TYPE_DEFINED_ORDER, or undeclared (read as such), so its
     /// row groups can be byte-copied into an output whose re-encoded row groups declare that order.
     pub fn keptLeavesTypeDefined(self: *const FileMetaData, kept: []const bool) bool {
@@ -2694,4 +2926,115 @@ test "ALP and unknown encoding ids survive metadata and every page header" {
         var r2 = thrift.Reader.init(v2.bytes());
         try std.testing.expectEqual(encoding, (try DataPageHeaderV2.read(&r2)).encoding);
     }
+}
+
+test "boundOrder, encodedColumnOrder, supportsBloom, and outputColumnOrdersForSchema cover every type" {
+    const mk = struct {
+        fn e(
+            phys: ?Type,
+            len: ?i32,
+            lt: ?LogicalType,
+            ct: ?ConvertedType,
+        ) SchemaElement {
+            const is_dec = (if (lt) |l| l == .DECIMAL else false) or (ct == .DECIMAL);
+            return .{
+                .type = phys,
+                .type_length = len,
+                .repetition_type = .OPTIONAL,
+                .name = "c",
+                .num_children = null,
+                .scale = if (is_dec) 2 else null,
+                .precision = if (is_dec) 9 else null,
+                .field_id = null,
+                .logical_type = lt,
+                .converted_type = ct,
+            };
+        }
+    }.e;
+    const Case = struct {
+        elem: SchemaElement,
+        order: SchemaElement.BoundOrder,
+        col_order: i16,
+        bloom: bool,
+    };
+    const td = COLUMN_ORDER_TYPE_DEFINED;
+    const cases = [_]Case{
+        .{ .elem = mk(.BOOLEAN, null, null, null), .order = .boolean, .col_order = td, .bloom = false },
+        .{ .elem = mk(.BOOLEAN, null, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.INT32, null, null, null), .order = .i32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 8, .isSigned = true } }, .INT_8), .order = .i32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 16, .isSigned = false } }, .UINT_16), .order = .u32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } }, .UINT_32), .order = .u32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = true } }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.INT32, null, .{ .DATE = .{} }, .DATE), .order = .i32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .i32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, .TIME_MILLIS), .order = .i32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT32, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.INT64, null, null, null), .order = .i64, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .INTEGER = .{ .bitWidth = 64, .isSigned = false } }, .UINT_64), .order = .u64, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .DECIMAL = .{ .scale = 2, .precision = 18 } }, .DECIMAL), .order = .i64, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIMESTAMP = .{ .isAdjustedToUTC = true, .unit = .{ .MICROS = .{} } } }, .TIMESTAMP_MICROS), .order = .i64, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = false, .unit = .{ .NANOS = .{} } } }, null), .order = .i64, .col_order = td, .bloom = true },
+        .{ .elem = mk(.INT64, null, .{ .TIME = .{ .isAdjustedToUTC = true, .unit = .{ .MILLIS = .{} } } }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.INT96, null, null, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FLOAT, null, null, null), .order = .f32, .col_order = td, .bloom = true },
+        .{ .elem = mk(.DOUBLE, null, null, null), .order = .f64, .col_order = td, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, null, null), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .STRING = .{} }, .UTF8), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .ENUM = .{} }, .ENUM), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .JSON = .{} }, .JSON), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .BSON = .{} }, .BSON), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL), .order = .decimal_bytes, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        // Unknown LogicalType (GEOMETRY, GEOGRAPHY, VARIANT, future tag) overrides legacy UTF8.
+        .{ .elem = mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, .UTF8), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, null, null), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 0, null, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .UUID = .{} }, null), .order = .unsigned_bytes, .col_order = td, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 8, .{ .UUID = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null), .order = .f16, .col_order = td, .bloom = true },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 4, .{ .FLOAT16 = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .col_order = td, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 20, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL), .order = .decimal_bytes, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.FIXED_LEN_BYTE_ARRAY, 12, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+        .{ .elem = mk(.INT32, null, .{ .UNKNOWN = .{} }, null), .order = .none, .col_order = 0, .bloom = false },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.order, c.elem.boundOrder());
+        try std.testing.expectEqual(c.col_order, c.elem.encodedColumnOrder());
+        try std.testing.expectEqual(c.bloom, c.elem.supportsBloom());
+    }
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const schema_items = [_]SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 6, .scale = null, .precision = null, .field_id = null },
+        mk(.INT32, null, null, null),
+        mk(.FIXED_LEN_BYTE_ARRAY, 2, .{ .FLOAT16 = .{} }, null),
+        mk(.FIXED_LEN_BYTE_ARRAY, 12, null, .INTERVAL),
+        mk(.BYTE_ARRAY, null, .{ .UNKNOWN = .{} }, null),
+        mk(.BYTE_ARRAY, null, .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .DECIMAL),
+        mk(.FIXED_LEN_BYTE_ARRAY, 16, .{ .DECIMAL = .{ .scale = 2, .precision = 38 } }, .DECIMAL),
+    };
+    const encoded = (try FileMetaData.outputColumnOrdersForSchema(a, &schema_items, null, &.{}, true)).?;
+    try std.testing.expectEqualSlices(i16, &.{ td, td, 0, 0, 0, td }, encoded.items);
+
+    const copy_schema = [_]SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        mk(.INT32, null, null, null),
+        mk(.INT96, null, null, null),
+    };
+    var src1: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try src1.column_orders.?.appendSlice(a, &.{ td, COLUMN_ORDER_INT96_TIMESTAMP });
+    const pure = (try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&src1}, false)).?;
+    try std.testing.expectEqualSlices(i16, &.{ td, COLUMN_ORDER_INT96_TIMESTAMP }, pure.items);
+    const mixed = (try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&src1}, true)).?;
+    try std.testing.expectEqualSlices(i16, &.{ td, 0 }, mixed.items);
+    var bad: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = .empty };
+    try bad.column_orders.?.appendSlice(a, &.{ 2, COLUMN_ORDER_INT96_TIMESTAMP });
+    try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&bad}, true));
+    var blank: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = null };
+    try std.testing.expect((try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&blank}, false)) == null);
 }

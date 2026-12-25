@@ -767,7 +767,7 @@ const ParquetPrint = struct {
             .num_rows = @intCast(rows),
             .row_groups = self.rgs,
             .created_by = schema.ZPQ_CREATED_BY,
-            .column_orders = try schema.FileMetaData.outputColumnOrders(self.arena, invariant.footerLeafCount(self.schema_items.items), null, &.{}),
+            .column_orders = try schema.FileMetaData.outputColumnOrdersForSchema(self.arena, self.schema_items.items, null, &.{}, true),
         };
         var writer: thrift.Writer = .init(self.arena);
         defer writer.deinit();

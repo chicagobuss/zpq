@@ -247,7 +247,8 @@ fn buildFilter(
         ) },
         else => return null,
     };
-    return encoder.bloomFilter(a, col, cm.type, fpp);
+    const stored = meta.storedSchema(cm.path_in_schema.items) orelse return null;
+    return encoder.bloomFilter(a, col, &stored.element, fpp);
 }
 
 /// The Bloom filters a serial byte copy builds off its copy thread: one job per chunk, on `io`, while the copy goes on

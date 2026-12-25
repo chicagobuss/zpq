@@ -8305,3 +8305,142 @@ test "types: every error of an evaluation is one of a row, or one of the engine 
     }
     try std.testing.expectEqual(others.len, n);
 }
+
+test "spine: multi-file FLOAT16 re-encode preserves numeric bounds and filter rows" {
+    const t = std.testing;
+    const encoder = @import("../core/writer/encoder.zig");
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(futex_io, "in");
+    var in_dir = try tmp.dir.openDir(futex_io, "in", .{});
+    defer in_dir.close(futex_io);
+    const f16_elem: schema.SchemaElement = .{
+        .type = .FIXED_LEN_BYTE_ARRAY,
+        .type_length = 2,
+        .repetition_type = .OPTIONAL,
+        .name = "h",
+        .num_children = null,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+        .logical_type = .{ .FLOAT16 = .{} },
+    };
+    const root2: schema.SchemaElement = .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = null,
+        .name = "schema",
+        .num_children = 2,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const encF16 = struct {
+        fn bytes(alloc: std.mem.Allocator, v: f16) ![]const u8 {
+            const b = try alloc.alloc(u8, 2);
+            std.mem.writeInt(u16, b[0..2], @bitCast(v), .little);
+            return b;
+        }
+    }.bytes;
+
+    const s0 = [_]schema.SchemaElement{
+        root2,
+        .{ .type = .INT32, .type_length = null, .repetition_type = .OPTIONAL, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null },
+        f16_elem,
+    };
+    try writeCustomParquet(a, in_dir, "0.parquet", &s0, 1, 3, struct {
+        fn go(aa: std.mem.Allocator, _: usize, _: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+            const path = try aa.alloc([]const u8, 1);
+            path[0] = elem.name;
+            return if (ci == 0)
+                encoder.encodeColumn(aa, .{ .values = .{ .i32 = .{ .values = &.{ 0, 1, 2 } } }, .schema_elem = elem, .path_in_schema = path, .dictionary_bloom = false })
+            else
+                encoder.encodeColumn(aa, .{
+                    .values = .{ .string = .{ .values = &.{ try encF16(aa, 1.0009765625), try encF16(aa, 2.0), try encF16(aa, 4.00390625) } } },
+                    .schema_elem = elem,
+                    .path_in_schema = path,
+                    .dictionary_bloom = false,
+                });
+        }
+    }.go);
+
+    const s1 = [_]schema.SchemaElement{
+        root2,
+        .{ .type = .INT64, .type_length = null, .repetition_type = .OPTIONAL, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null },
+        f16_elem,
+    };
+    try writeCustomParquet(a, in_dir, "1.parquet", &s1, 1, 2, struct {
+        fn go(aa: std.mem.Allocator, _: usize, _: usize, ci: usize, elem: *const schema.SchemaElement) !encoder.EncodedColumn {
+            const path = try aa.alloc([]const u8, 1);
+            path[0] = elem.name;
+            return if (ci == 0)
+                encoder.encodeColumn(aa, .{ .values = .{ .i64 = .{ .values = &.{ 5, 6 } } }, .schema_elem = elem, .path_in_schema = path, .dictionary_bloom = false })
+            else
+                encoder.encodeColumn(aa, .{
+                    .values = .{ .string = .{ .values = &.{ try encF16(aa, 5.5), try encF16(aa, 6.5) } } },
+                    .schema_elem = elem,
+                    .path_in_schema = path,
+                    .dictionary_bloom = false,
+                });
+        }
+    }.go);
+
+    const dir_abs = try tmp.dir.realPathFileAlloc(futex_io, "in", a);
+    const sql_write = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/*.parquet'", .{dir_abs});
+    const out = try runParquet(a, sql_write, true, 1);
+    const meta = try metadata.open(a, out.bytes);
+    try t.expectEqualSlices(i16, &.{ schema.COLUMN_ORDER_TYPE_DEFINED, schema.COLUMN_ORDER_TYPE_DEFINED }, meta.column_orders.?.items);
+    const h_chunk = meta.row_groups.items[0].columns.items[1];
+    const h_st = h_chunk.meta_data.?.statistics.?;
+    try t.expect(h_st.min == null and h_st.max == null);
+    try t.expectEqualSlices(u8, &.{ 0x01, 0x3c }, h_st.min_value.?);
+    try t.expectEqualSlices(u8, &.{ 0x01, 0x44 }, h_st.max_value.?);
+    try t.expectEqual(@as(?i64, 0), h_st.nan_count);
+    try t.expect(h_chunk.column_index_offset != null);
+
+    try tmp.dir.writeFile(futex_io, .{ .sub_path = "out.parquet", .data = out.bytes });
+    const out_abs = try tmp.dir.realPathFileAlloc(futex_io, "out.parquet", a);
+    const sql_read = try std.fmt.allocPrint(a, "SELECT id, h FROM '{s}' WHERE h < 1.5", .{out_abs});
+    const pruned = try runJsonl(a, sql_read, 1);
+    try t.expectEqualStrings("{\"id\":0,\"h\":1.0009765625}\n", pruned);
+}
+
+test "spine: re-encoded unordered and raw-byte types emit truthful bounds, column_orders, and Bloom refusals" {
+    const t = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    for ([_]struct { path: []const u8, expect_order: i16, expect_bounds: bool, expect_bloom_ok: bool }{
+        .{ .path = "ci/fixtures/parquet/format_interval.parquet", .expect_order = 0, .expect_bounds = false, .expect_bloom_ok = false },
+        .{ .path = "ci/fixtures/parquet/format_geometry.parquet", .expect_order = 0, .expect_bounds = false, .expect_bloom_ok = false },
+        .{ .path = "ci/fixtures/parquet/format_bson.parquet", .expect_order = schema.COLUMN_ORDER_TYPE_DEFINED, .expect_bounds = true, .expect_bloom_ok = true },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT v FROM '{s}' LIMIT 2", .{case.path});
+        const out = try runParquet(a, sql, true, 1);
+        const meta = try metadata.open(a, out.bytes);
+        try t.expectEqualSlices(i16, &.{case.expect_order}, meta.column_orders.?.items);
+        const chunk = meta.row_groups.items[0].columns.items[0];
+        if (chunk.meta_data.?.statistics) |st| {
+            try t.expectEqual(case.expect_bounds, st.min_value != null and st.max_value != null);
+            try t.expect(st.min == null and st.max == null);
+        } else {
+            try t.expect(!case.expect_bounds);
+        }
+        try t.expectEqual(case.expect_bounds, chunk.column_index_offset != null);
+
+        var q: Query = undefined;
+        try q.init(a, sql, .{ .copies = true }, null, null);
+        defer q.deinit();
+        const Spec = struct { column: []const u8, fpp: f64 = 0.01 };
+        const res = parquet_out.resolveBlooms(a, q.schema(), q.parquetLayout(), &[_]Spec{.{ .column = "v" }}, null);
+        if (case.expect_bloom_ok) {
+            _ = try res;
+        } else {
+            try t.expectError(error.BloomFilterUnsupportedColumn, res);
+        }
+    }
+}

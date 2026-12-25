@@ -1644,7 +1644,7 @@ fn writeOnce(
         .num_rows = @intCast(w.rows_kept),
         .created_by = schema.ZPQ_CREATED_BY,
         .row_groups = new_row_groups,
-        .column_orders = try schema.FileMetaData.outputColumnOrders(arena, nout, null, &.{}),
+        .column_orders = try schema.FileMetaData.outputColumnOrdersForSchema(arena, items.items, null, &.{}, true),
     };
     var tw: thrift.Writer = .init(arena);
     try meta.write(&tw);

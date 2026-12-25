@@ -257,7 +257,8 @@ pub const Plan = struct {
             if (!stats_complete) col.statistics = null;
             if (col.statistics) |*st| {
                 st.distinct_count = null;
-                if (elem.type == .INT96 or elem.type == .FLOAT or elem.type == .DOUBLE) {
+                const ord = elem.boundOrder();
+                if (!ord.hasOrder() or ord.isFloat()) {
                     st.min = null;
                     st.max = null;
                     st.min_value = null;
@@ -268,14 +269,14 @@ pub const Plan = struct {
                 var header: [bloom.max_header_bytes]u8 = undefined;
                 col.filter = try std.mem.concat(a, u8, &.{ bloom.writeHeader(@intCast(filter_bits.?.len), &header), filter_bits.? });
             } else if (ci < opts.filter_fpp.len) {
-                if (opts.filter_fpp[ci]) |fpp| {
+                if (opts.filter_fpp[ci]) |fpp| if (elem.supportsBloom()) {
                     if (col.has_dictionary and col.all_dictionary) {
                         var b = try bloom.Builder.init(a, col.entries.items.len, fpp);
                         defer b.deinit(a);
                         for (col.entries.items) |entry| b.insert(bloom.hashBytes(if (cm0.type == .BYTE_ARRAY) entry[4..] else entry));
                         col.filter = try b.serialize(a);
                     } else col.filter = try rebuildFilter(a, sources, ci, fpp);
-                }
+                };
             }
         }
         return .{ .sources = sources, .columns = columns, .rows = rows };
@@ -350,9 +351,10 @@ pub const Plan = struct {
                 try countEncoding(a, cm, h.type, encoding);
             }
             cm.total_compressed_size = @intCast(out.pos() - start);
+            const ord = col.elem.boundOrder();
             try index.attachWithOptions(a, &chunk, pages.items, &col.elem, .{
-                .unordered = col.elem.type == .FLOAT or col.elem.type == .DOUBLE,
-                .omit_bounds = col.elem.type == .INT96,
+                .unordered = ord.isFloat(),
+                .omit_bounds = !ord.hasOrder(),
             });
             try columns.append(a, chunk);
         }
@@ -469,7 +471,8 @@ fn countEncoding(a: std.mem.Allocator, cm: *schema.ColumnMetaData, t: schema.Pag
 fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema.SchemaElement) void {
     acc.null_count = if (acc.null_count != null and s.null_count != null) acc.null_count.? + s.null_count.? else null;
     acc.nan_count = if (acc.nan_count != null and s.nan_count != null) acc.nan_count.? + s.nan_count.? else null;
-    const omit_bounds = elem.type == .FLOAT or elem.type == .DOUBLE or elem.type == .INT96;
+    const ord = elem.boundOrder();
+    const omit_bounds = !ord.hasOrder() or ord.isFloat();
     const lo = if (omit_bounds) null else acc.min_value orelse acc.min;
     const hi = if (omit_bounds) null else acc.max_value orelse acc.max;
     const slo = s.min_value orelse s.min;

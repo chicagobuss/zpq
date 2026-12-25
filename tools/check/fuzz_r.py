@@ -347,19 +347,25 @@ DUCK_SECONDS = 60
 DUCKDB_VERSION = "2.0.1"  # the oracle `--oracle duckdb` is pinned to
 
 
-def duck_table(sql: str) -> Optional[pa.Table]:
-    """The query's answer from DuckDB, or None when DuckDB refuses it or runs out of time."""
-    con = getattr(_duck, "con", None)
+def duck_table(sql: str, optimize: bool = True) -> Optional[pa.Table]:
+    """The query's answer from DuckDB, or None when DuckDB refuses it or runs out of time (`_duck.said` has why)."""
+    name = "con" if optimize else "plain_con"
+    con = getattr(_duck, name, None)
     if con is None:
-        con = _duck.con = duckdb.connect()
+        con = duckdb.connect()
+        setattr(_duck, name, con)
         con.execute("SET threads=1")
         con.execute("SET memory_limit='1GB'")
+        if not optimize:
+            con.execute("PRAGMA disable_optimizer")
+    _duck.said = ""
     timer = threading.Timer(DUCK_SECONDS, con.interrupt)
     timer.start()
     try:
         res = con.execute(sql)
         return res.to_arrow_table()
-    except Exception:
+    except Exception as e:
+        _duck.said = str(e)
         return None
     finally:
         timer.cancel()
@@ -734,6 +740,8 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
                                   over the mean sees
       ACCEPTED nan_min_max        min / max as the first value in order, only where DuckDB's two answers differ in a
                                   NaN: its own min / max over a NaN changes with the plan
+      ACCEPTED duckdb_optimizer   zpq's rows are those of DuckDB without its optimizer: 2.0.1 loses rows of a NaN
+                                  partition when it pushes a QUALIFY condition down
     """
     verdict = judge_once(sql, fmt, stdout, ref, drift, settled)
     if not settled or verdict[1] != "P0" or ref is None:
@@ -751,6 +759,9 @@ def judge_rows(sql: str, fmt: str, stdout: bytes, ref: Optional[pa.Table], drift
         found = judge_once(other, fmt, stdout, answer, drift, settled, strict=True)[0]
         if found in ("match", "header_naming_by_design", "unordered_limit"):
             return cls, "ACCEPTED", f"matches DuckDB's answer to the same query as zpq reads it ({found})"
+    plain = duck_table(sql, optimize=False) if re.search(r"\bQUALIFY\b", sql, re.I) else None
+    if plain is not None and judge_once(sql, fmt, stdout, plain, drift, settled, strict=True)[0] == "match":
+        return "duckdb_optimizer", "ACCEPTED", "matches DuckDB without its optimizer"
     return verdict
 
 
@@ -1763,11 +1774,12 @@ REFUSED_BY_NAME = (
     (r"refusal_2:zpq query: the default of lag / lead does not fit the type of its column", r"\b(lag|lead)\("),
     (r"refusal_2:zpq query: arithmetic and functions over a UINT64 column are not", r"\bu64_nn\b"),
     (r"refusal_2:sql: a WINDOW clause is not supported", r"\bWINDOW\b"),
-    # DuckDB leaves out a column that nobody reads, and answers NULL where the divisor is 0.
+    # A value that DuckDB doesn't work out, since nobody reads it or another condition is false.
     (r"error_1:zpq query: division by zero", r"\bzero_denom\b|% 0\b"),
     (r"error_1:zpq query: a DECIMAL value needs more digits than its type holds", r"\* 9{20}"),
-    (r"error_1:zpq query: a SUM over integers exceeds INT64 \(AggIntTooWide\)", r"\bv_(huge|extreme)\b|\bhuge_i64\b|/big\.parquet"),
+    (r"error_1:zpq query: a SUM over integers exceeds INT64 \(AggIntTooWide\)", r"\bv_(huge|extreme)\b|\bhuge_i64\b|\bu64_nn\b|/big\.parquet"),
     (r"refusal_2:sql: a frame on ntile is not supported", r"\bntile\("),
+    (r"refusal_2:sql: the number of buckets of ntile is out of range", r"\bNTILE\(99999999999999\)"),
     # Two columns of a derived table whose names differ in case only.
     (r"refusal_2:zpq query: output column `\w+` is defined more than once", r"\bv AS tag\b|\bk, K\b"),
 )
@@ -1775,15 +1787,26 @@ REFUSED_BY_NAME = (
 PARSED_BY_ZPQ_ONLY = re.compile(r'\bAS ""|\bAS \[\w+\]|\bQUALIFY\s*$', re.IGNORECASE)
 
 
-def known_difference(sql: str, r: RunResult) -> Optional[str]:
+# The other way round: a value that zpq doesn't work out, and DuckDB fails on. What DuckDB says, and what the query has.
+FAILS_IN_DUCKDB = (
+    (r"Invalid Input Error: Division by zero", r"\bzero_denom\b|% 0\b"),
+    (r"Conversion Error: Could not convert string", r"\bs_nn = 1\b"),
+)
+
+
+def known_difference(sql: str, r: RunResult, duck_said: str) -> Optional[str]:
     """The name of the accepted class if one of the two refuses what it is known to refuse, else None."""
     if r.rc == 0:
-        return "parsed_by_zpq_only" if PARSED_BY_ZPQ_ONLY.search(sql) else None
+        if PARSED_BY_ZPQ_ONLY.search(sql):
+            return "parsed_by_zpq_only"
+        fails = any(re.match(said, duck_said) and re.search(has, sql, re.IGNORECASE) for said, has in FAILS_IN_DUCKDB)
+        return "fails_in_duckdb_only" if fails else None
     known = any(re.match(said, r.err_class) and re.search(has, sql, re.IGNORECASE) for said, has in REFUSED_BY_NAME)
     return "refused_by_name" if known else None
 
 
-def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table], skipped: bool) -> Tuple[str, str, str]:
+def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table], skipped: bool,
+                      duck_said: str) -> Tuple[str, str, str]:
     """One zpq cell against DuckDB's answer (`ref`, None when DuckDB has none). Returns (class, severity, detail):
 
       zpq crashed or timed out                 P1  crash
@@ -1799,7 +1822,7 @@ def compare_to_duckdb(sql: str, fmt: str, r: RunResult, ref: Optional[pa.Table],
     if skipped:
         return "oracle_skipped", "ACCEPTED", "DuckDB folds case, so it cannot judge this fixture"
     if ENGINE == "spine" and (r.rc == 0) == (ref is None):
-        known = known_difference(sql, r)
+        known = known_difference(sql, r, duck_said)
         if known:
             return known, "ACCEPTED", r.err_class
     if r.rc != 0:
@@ -1820,13 +1843,14 @@ def eval_query_duckdb(args_tuple) -> Dict[str, Any]:
     idx, tag, sql, zpq_bin, timeout_s = args_tuple
     skipped = "/case_cols.parquet" in sql  # `CASE_FILE`, or the written queries' own file of that kind
     ref = None if skipped else duck_table(sql)
+    duck_said = "" if skipped else _duck.said
     cells, thread_mismatch, first = [], None, None
     for mode in ("new engine",) if ENGINE == "spine" else ("on", "off") if REWRITE == "both" else (REWRITE,):
         runs = {}
         for fmt, threads in CELLS:
             r = runs[(fmt, threads)] = run_zpq(zpq_bin, sql, fmt, threads, rewrite_on=None if ENGINE == "spine" else mode == "on", timeout_s=timeout_s)
             first = first or (r if mode == "on" else None)
-            cls, sev, detail = compare_to_duckdb(sql, fmt, r, ref, skipped)
+            cls, sev, detail = compare_to_duckdb(sql, fmt, r, ref, skipped, duck_said)
             cells.append({"mode": mode, "fmt": fmt, "threads": threads, "cls": cls, "sev": sev, "detail": detail,
                           "rc_on": r.rc, "rc_off": None, "err_on": r.err_class, "err_off": None})
         for fmt in ("ndjson", "arrow", "parquet"):
@@ -1990,6 +2014,17 @@ def self_test() -> None:
     assert not named_by_design(["sum"], ["sum(x) + min(y)"]) and not named_by_design(["sum"], ["sum(x) + sum(y)"])
     assert named_by_design(["COUNT(*)"], ["count_star()"], "SELECT COUNT(*) FROM t")
     assert not named_by_design(["COUNT(*)"], ["count_star()"], "SELECT count(*) FROM t")
+    # Only the refusal that is known, in a query that has the reason for it, is accepted.
+    def known(sql: str, rc: int, said: str, duck_said: str = "") -> Optional[str]:
+        return known_difference(sql, RunResult(rc, b"", "", "", said), duck_said)
+
+    named = "refusal_2:sql: a WINDOW clause is not supported"
+    assert known("SELECT 1 WINDOW w AS ()", 2, named) == "refused_by_name"
+    assert known("SELECT 1", 2, named) is None
+    assert known("SELECT 1 WINDOW w AS ()", 1, "error_1:zpq query: division by zero") is None
+    assert known("SELECT a % 0", 0, "ok", "Invalid Input Error: Division by zero in it") == "fails_in_duckdb_only"
+    assert known("SELECT a % 0", 0, "ok", "Binder Error: no such column") is None
+    assert known("SELECT a", 0, "ok", "Invalid Input Error: Division by zero in it") is None
     # What the generators make deterministic: a window that depends on ties orders by `id` too, and one that does not
     # does not.
     global ORACLE

@@ -1521,6 +1521,11 @@ pub fn Quantile(comptime lane: c.Lane) type {
         const Self = @This();
         pub const Arg = rows.Of(lane);
 
+        /// From so many values on, a megabyte of them, a list lies in pages of its own (`Charged.maps_large`). Where
+        /// these can move without a copy it needs no second list to grow, and does so in small steps.
+        const large = (1 << 20) / @sizeOf(f64);
+        const moves_pages = std.posix.MREMAP != void;
+
         comptime {
             std.debug.assert(@alignOf(Self) <= @alignOf(u64) and @sizeOf(Self) == 3 * @sizeOf(u64));
         }
@@ -1544,6 +1549,13 @@ pub fn Quantile(comptime lane: c.Lane) type {
             const old_cap: usize = @intCast(t.cap);
             const need = try std.math.add(usize, cur_len, more);
             if (need <= old_cap) return;
+            if (moves_pages and old_cap >= large) {
+                if (a.remap(t.ptr[0..old_cap], @max(need, old_cap + old_cap / 4))) |grown| {
+                    t.ptr = grown.ptr;
+                    t.cap = grown.len;
+                    return;
+                }
+            }
             const new_cap = @max(need, @max(@as(usize, 8), old_cap *| 2));
             const mem = try a.alloc(f64, new_cap);
             if (cur_len > 0) @memcpy(mem[0..cur_len], t.ptr[0..cur_len]);

@@ -368,6 +368,27 @@ test "spine limits: a fixed attempt needs the same at every limit, and succeeds 
     }
 }
 
+test "spine limits: a median holds its values once, with some room to grow" {
+    if (comptime std.posix.MREMAP == void)
+        return @import("../test_skip.zig").skipNeeding(.linux, "mremap page growth");
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFile(a, tmp.dir);
+    const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+    // 9.2 MiB of values. If the list doubled, and the old one were still there meanwhile, it would take 24.
+    const times = 100;
+    const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, median(a.id) AS m FROM '{s}' a " ++
+        "CROSS JOIN (SELECT id FROM '{s}' LIMIT {d}) b", .{ path, path, times });
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        errdefer std.debug.print("{d} workers\n", .{workers});
+        const text = try answer(a, sql, .{ .workers = workers, .memory = 18 << 20, .all_workers = true });
+        try t.expectEqualStrings("{\"n\":1200000,\"m\":5999.5}\n", text);
+    }
+}
+
 test "spine limits: a refusal says what the query was doing, and after how many row groups" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

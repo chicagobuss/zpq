@@ -1110,6 +1110,9 @@ pub const ReadPlan = struct {
         /// take no evaluation where an entire chunk passes them. READ may then
         /// omit the filter-only columns, or forward a raw frame.
         implied: bool,
+        /// Top-level AND parts of `program`, in original order, when splitting
+        /// yields at least one single-column part; empty otherwise.
+        parts: []const FilterPart = &.{},
     } = null,
     /// Probes of this arm that ask a join's other side only for keys, and those are columns of this read, in the order
     /// they come in. READ may ask in their place, after its filter and with the lookup that it is lent for each, and
@@ -1142,6 +1145,13 @@ pub const ReadPlan = struct {
     /// whether its only column is NULL anywhere. See `plan_check.asksWhich`.
     which: enum { none, all, but_null } = .none,
     window: Window = .{},
+
+    /// Top-level AND part of `ReadPlan.filter.program`, preserving original order.
+    pub const FilterPart = struct {
+        program: ProgramId,
+        /// Slot in `ReadPlan.columns` if this part reads no other column, else null.
+        only: ?usize = null,
+    };
 
     /// Whether READ may make several segments of a large row group. Not where
     /// one is copied as it is, where the footers' bounds of whole row groups

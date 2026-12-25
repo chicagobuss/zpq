@@ -84,12 +84,13 @@ pub const Tiles = struct {
     most: usize,
     /// The same, but halved after a tile that can't be read, and doubled again after each one that can.
     rows: usize,
-    /// What evaluates the plan's filter, and the bytes it may take.
+    /// What evaluates the plan's filter, the worker count, and the bytes it may take.
     evaluator: C.Evaluator,
+    workers: usize,
     bytes: usize,
-    /// What the filter says of a dictionary, and the slot that has it if the filter reads no other.
-    answers: by_entry.Answers,
-    filtered: ?usize = null,
+    /// Per filter part: what the filter says of a dictionary, and its slot if that part reads no other.
+    answers: []by_entry.Answers = &.{},
+    filtered: []?usize = &.{},
     /// What to ask with for each of the plan's tests. Without them those are left to their steps.
     lookups: []const C.Lookup = &.{},
     /// Of each test, what it has been good for, and those that are made in this row group.
@@ -130,16 +131,22 @@ pub const Tiles = struct {
             .most = most,
             .rows = most,
             .evaluator = evaluator,
+            .workers = workers,
             .bytes = lease.bytes,
-            .answers = .init(a, lease.bytes, workers),
         };
+    }
+
+    fn freeAnswers(t: *Tiles) void {
+        for (t.answers) |*one| one.deinit();
+        t.a.free(t.answers);
+        t.answers = &.{};
     }
 
     pub fn deinit(t: *Tiles) void {
         t.close();
         t.pages.deinit();
         t.group.deinit();
-        t.answers.deinit();
+        t.freeAnswers();
         t.a.free(t.worth);
     }
 
@@ -161,6 +168,7 @@ pub const Tiles = struct {
     fn drop(t: *Tiles) void {
         for (t.columns) |*col| if (col.reader) |*r| r.deinit();
         t.columns = &.{};
+        t.filtered = &.{};
         t.tests = &.{};
         t.at = null;
         t.cut = .{};
@@ -174,7 +182,7 @@ pub const Tiles = struct {
     /// `close`, and give back what was kept for the next row group.
     pub fn release(t: *Tiles) void {
         t.close();
-        t.answers.deinit();
+        t.freeAnswers();
         t.pages.deinit();
         t.pages = .init(t.a);
         t.group.release();
@@ -481,17 +489,17 @@ pub const Tiles = struct {
         return .{ .rows = kept_rows, .columns = columns, .passed_filter = filter.program };
     }
 
-    /// Whether the filter takes nothing that the dictionary of its only column has, and that is all there is.
+    /// Whether the filter takes nothing that the dictionary of its first single-column part has, and that is all there is.
     fn takesNone(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !bool {
         if (g.passed != null) return false;
-        const i = onlySlot(plan) orelse return false;
+        const prog, const i = firstFilterPart(plan) orelse return false;
         const slot = plan.columns[i];
         if (!covers(&(g.rg.columns.items[slot.column.id.index()].meta_data orelse return false))) return false;
         defer scratch.clear();
         errdefer t.drop();
         // If the error counts, it is about the place where it was, and not about the dictionary.
         const site = parquet.failedAt();
-        const none = t.noEntryPasses(scratch.allocator(), g, file, plan, from, i) catch |err| switch (err) {
+        const none = t.noEntryPasses(scratch.allocator(), g, file, plan, from, prog, i) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => return err,
             else => false,
         };
@@ -499,9 +507,10 @@ pub const Tiles = struct {
         return none;
     }
 
-    fn noEntryPasses(t: *Tiles, a: A, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize, i: usize) !bool {
+    fn noEntryPasses(t: *Tiles, a: A, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize, prog: C.ProgramId, i: usize) !bool {
         defer t.drop();
         try t.begin(g, file, plan, from);
+        if (t.answers.len == 0) return false;
         const col = &t.columns[i];
         if (col.wants != .value or col.null_type) return false;
         const r = if (col.reader) |*r| r else return false;
@@ -511,7 +520,7 @@ pub const Tiles = struct {
             inline else => |*own| try col.cast.of(a, own.dictionary.?, &.{}),
         };
         const room: C.Lease = .{ .allocator = a, .bytes = t.bytes };
-        return t.answers.noneOf(t.evaluator, plan.filter.?.program, room, entries, plan.columns.len, i);
+        return t.answers[0].noneOf(t.evaluator, prog, room, entries, plan.columns.len, i);
     }
 
     /// Where the tile that has row `from` ends.
@@ -562,33 +571,51 @@ pub const Tiles = struct {
         var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
         if (any and out.passed_filter == null) if (plan.filter) |filter| {
             const room: C.Lease = .{ .allocator = a, .bytes = t.bytes };
-            const keep = try a.alloc(u64, (n + 63) / 64);
-            const coded = if (t.filtered) |i| if (cols[i].data == .dictionary) i else null else null;
-            const known = if (coded) |i| try t.answers.rows(t.evaluator, filter.program, room, out, i, keep) else null;
-            any = known orelse try passing(keep, try t.evaluator.eval(filter.program, out, room), out);
-            if (coded) |i| if (any) {
+            const n_parts = if (filter.parts.len > 0) filter.parts.len else 1;
+            const words = (n + 63) / 64;
+            // Ping-pong so `keep` never aliases `out.keep` while a part reads `tile.keep`.
+            const bufs = [2][]u64{
+                try a.alloc(u64, words),
+                if (n_parts > 1) try a.alloc(u64, words) else &.{},
+            };
+            var cur: usize = 0;
+            for (0..n_parts) |p| {
+                const prog = if (filter.parts.len > 0) filter.parts[p].program else filter.program;
+                const keep = bufs[cur];
+                const coded = if (t.filtered[p]) |i| if (cols[i].data == .dictionary) i else null else null;
+                const known = if (coded) |i| try t.answers[p].rows(t.evaluator, prog, room, out, i, keep) else null;
+                any = known orelse try passing(keep, try t.evaluator.eval(prog, out, room), out);
+                out.keep = keep;
+                cur ^= 1;
+                if (!any) {
+                    if (p == 0) if (coded) |i| if (known != null and from + n < g.segment.rows and
+                        covers(&g.rg.columns.items[plan.columns[i].column.id.index()].meta_data.?) and
+                        try t.answers[0].none(t.evaluator, prog, room, out, i))
+                    {
+                        const rest = try chunk.alloc(page_index.Range, 1);
+                        rest[0] = .{ .from = from + n, .to = g.segment.rows };
+                        t.out = rest;
+                        t.none = true;
+                        counts.add(.ruled_out_by_filter);
+                    };
+                    break;
+                }
+            }
+            if (any) for (t.filtered) |slot_opt| {
+                const i = slot_opt orelse continue;
+                if (cols[i].data != .dictionary) continue;
                 // Whoever wants its values gets them as they would have come without the filter.
                 const mine = plan.mode != .codes and !t.columns[i].texts and !t.isAsked(plan, plan.columns[i].column.id) and
                     !judging.forFilterOnly(plan, plan.columns[i].column.id);
                 if (mine) {
-                    const some = try a.dupe(u64, keep);
+                    const some = try a.dupe(u64, out.keep);
                     if (cols[i].valid.len > 0) for (some, cols[i].valid[0..some.len]) |*word, valid| {
                         word.* &= valid;
                     };
                     const own = cols[i].data.dictionary;
                     cols[i].data = try per_entry.valuesOf(a, own.values, own.codes[0..n], some);
                 }
-            } else if (known != null and from + n < g.segment.rows and
-                covers(&g.rg.columns.items[plan.columns[i].column.id.index()].meta_data.?) and
-                try t.answers.none(t.evaluator, filter.program, room, out, i))
-            {
-                const rest = try chunk.alloc(page_index.Range, 1);
-                rest[0] = .{ .from = from + n, .to = g.segment.rows };
-                t.out = rest;
-                t.none = true;
-                counts.add(.ruled_out_by_filter);
             };
-            out.keep = keep;
             out.passed_filter = filter.program;
         };
         t.matched = if (out.passed_filter == null) 0 else kept(out.keep, n);
@@ -767,11 +794,26 @@ pub const Tiles = struct {
         var tests: std.ArrayList(usize) = try .initCapacity(a, t.worth.len);
         for (t.worth, 0..) |*one, i| if (one.another()) tests.appendAssumeCapacity(i);
         t.tests = tests.items;
-        t.filtered = if (g.passed == null) onlySlot(plan) else null;
-        if (t.filtered) |i| {
-            const cm = &(g.rg.columns.items[plan.columns[i].column.id.index()].meta_data orelse return error.BadMetadata);
-            if (almostAsManyEntries(cm)) t.filtered = null;
-        }
+        if (g.passed == null) if (plan.filter) |filter| {
+            const n_parts = if (filter.parts.len > 0) filter.parts.len else 1;
+            const filtered = try a.alloc(?usize, n_parts);
+            @memset(filtered, null);
+            var possible_coded: usize = 0;
+            for (0..n_parts) |p| {
+                const slot_opt = if (filter.parts.len > 0) partSlot(plan, filter.parts[p]) else onlySlot(plan);
+                const i = slot_opt orelse continue;
+                possible_coded += 1;
+                const cm = &(g.rg.columns.items[plan.columns[i].column.id.index()].meta_data orelse return error.BadMetadata);
+                if (!almostAsManyEntries(cm)) filtered[p] = i;
+            }
+            t.filtered = filtered;
+            if (possible_coded > 0 and t.answers.len != n_parts) {
+                t.freeAnswers();
+                const answers = try t.a.alloc(by_entry.Answers, n_parts);
+                for (answers) |*one| one.* = .init(t.a, t.bytes, t.workers * possible_coded);
+                t.answers = answers;
+            }
+        };
         for (columns, plan.columns) |*col, slot| {
             const own = slot.physical() orelse {
                 col.first = g.segment.first orelse return error.UnsupportedColumn;
@@ -798,6 +840,22 @@ pub const Tiles = struct {
         if (std.mem.indexOfScalar(C.ColumnId, plan.looked_up, id) != null) return true;
         for (t.tests) |i| if (std.mem.indexOfScalar(C.ColumnId, plan.tests[i].columns, id) != null) return true;
         return false;
+    }
+
+    fn partSlot(plan: C.ReadPlan, part: C.ReadPlan.FilterPart) ?usize {
+        const i = part.only orelse return null;
+        if (i >= plan.columns.len) return null;
+        const own = plan.columns[i].physical() orelse return null;
+        return if (own.wants == .value) i else null;
+    }
+
+    fn firstFilterPart(plan: C.ReadPlan) ?struct { C.ProgramId, usize } {
+        const filter = plan.filter orelse return null;
+        if (filter.parts.len > 0) {
+            const i = partSlot(plan, filter.parts[0]) orelse return null;
+            return .{ filter.parts[0].program, i };
+        }
+        return .{ filter.program, onlySlot(plan) orelse return null };
     }
 
     /// The slot with the value of the one column that the filter reads, if it reads nothing else of that column either.
@@ -878,7 +936,7 @@ pub const Tiles = struct {
             }
             // Texts stay codes wherever the file has a dictionary, so a join or a later GROUP BY can use them.
             // The filter and a test ask once for an entry of a dictionary, however many rows have it.
-            const codes = plan.mode == .codes or t.filtered == i or
+            const codes = plan.mode == .codes or std.mem.indexOfScalar(?usize, t.filtered, i) != null or
                 slot.wants == .value and (col.texts or t.isAsked(plan, id));
             var first: usize = 0;
             const src: RGSrc = switch (file) {

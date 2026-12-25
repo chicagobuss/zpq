@@ -257,7 +257,10 @@ pub const Programs = struct {
     /// One exhaustive list of every `ProgramId` held by a physical step operation (no `else`).
     pub fn forEachStepProgram(op: c.Step.Op, cb: anytype) anyerror!void {
         switch (op) {
-            .read => |r| if (r.filter) |rf| try cb.call(rf.program, .{ .input = .first }),
+            .read => |r| if (r.filter) |rf| {
+                try cb.call(rf.program, .{ .input = .first });
+                for (rf.parts) |part| try cb.call(part.program, .{ .input = .first });
+            },
             .rows => |rows| _ = try forEachRows(.visit, {}, rows, cb),
             .group => |g| {
                 _ = try forEachIds(.visit, {}, g.keys, .first, cb);
@@ -519,6 +522,147 @@ pub const Programs = struct {
             .column, .scalar => null,
             .value, .coerce, .condition => if (program.reads.len == 1) program.reads[0] else null,
         };
+    }
+
+    const ColUse = union(enum) {
+        none,
+        one: usize,
+        many,
+
+        fn add(u: *ColUse, local: usize, real_n: usize) void {
+            if (local >= real_n) return;
+            switch (u.*) {
+                .none => u.* = .{ .one = local },
+                .one => |prev| if (prev != local) {
+                    u.* = .many;
+                },
+                .many => {},
+            }
+        }
+    };
+
+    fn collectExprCols(expr: bound_expr.BoundExpr, real_n: usize, use: *ColUse) void {
+        switch (expr) {
+            .literal => {},
+            .col => |col| use.add(col.local, real_n),
+            .call => |cl| for (cl.args) |arg| collectExprCols(arg.*, real_n, use),
+            .case_ => |cs| {
+                for (cs.whens) |w| {
+                    collectFilterCols(w.cond, real_n, use);
+                    if (w.then) |th| collectExprCols(th.*, real_n, use);
+                }
+                if (cs.else_) |el| collectExprCols(el.*, real_n, use);
+            },
+            .coalesce => |co| for (co.args) |arg| collectExprCols(arg.*, real_n, use),
+            .least_greatest => |lg| for (lg.args) |arg| collectExprCols(arg.*, real_n, use),
+            .concat_ws => |cw| for (cw.args) |arg| collectExprCols(arg.*, real_n, use),
+            .eval_and_null => |en| for (en.children) |arg| collectExprCols(arg.*, real_n, use),
+        }
+    }
+
+    fn collectFilterCols(filter: bound_expr.BoundFilter, real_n: usize, use: *ColUse) void {
+        switch (filter) {
+            .int32 => |l| use.add(l.col_idx, real_n),
+            .int64 => |l| use.add(l.col_idx, real_n),
+            .uint64 => |l| use.add(l.col_idx, real_n),
+            .float => |l| use.add(l.col_idx, real_n),
+            .double => |l| use.add(l.col_idx, real_n),
+            .decimal => |l| use.add(l.col_idx, real_n),
+            .string => |l| use.add(l.col_idx, real_n),
+            .boolean => |l| use.add(l.col_idx, real_n),
+            .null_check => |l| use.add(l.col_idx, real_n),
+            .like => |l| use.add(l.col_idx, real_n),
+            .and_filter, .or_filter => |comp| {
+                if (comp.in_set) |set| use.add(set.col_idx, real_n);
+                for (comp.children) |child| collectFilterCols(child, real_n, use);
+            },
+            .expr => |ec| {
+                collectExprCols(ec.left.*, real_n, use);
+                collectExprCols(ec.right.*, real_n, use);
+            },
+            .expr_like => |m| collectExprCols(m.expr.*, real_n, use),
+            .expr_in => |e| collectExprCols(e.expr.*, real_n, use),
+            .expr_null_check => |m| collectExprCols(m.expr.*, real_n, use),
+        }
+    }
+
+    fn flattenAnd(
+        a: std.mem.Allocator,
+        filter: bound_expr.BoundFilter,
+        out: *std.ArrayList(bound_expr.BoundFilter),
+    ) !void {
+        if (filter == .and_filter) {
+            const comp = filter.and_filter;
+            if (comp.in_set == null and !comp.null_member) {
+                for (comp.children) |child| try flattenAnd(a, child, out);
+                return;
+            }
+        }
+        try out.append(a, filter);
+    }
+
+    /// Split a top-level AND condition in original order into consecutive single-column and multi-column parts so
+    /// the reader can evaluate each single-column part once per dictionary entry via `by_entry.Answers`.
+    /// Part programs keep `reads`/`scalars` unchanged so no AST indices are rewritten.
+    pub fn splitFilter(p: *Programs, id: c.ProgramId) ![]const c.ReadPlan.FilterPart {
+        const program = p.of(id);
+        if (program.passes_failed or program.does != .condition) return &.{};
+        if (program.does.condition != .and_filter) return &.{};
+        const top = program.does.condition.and_filter;
+        if (top.in_set != null or top.null_member or top.children.len < 2) return &.{};
+
+        var flat: std.ArrayList(bound_expr.BoundFilter) = .empty;
+        for (top.children) |child| try flattenAnd(p.arena, child, &flat);
+        if (flat.items.len < 2) return &.{};
+
+        const onlys = try p.arena.alloc(?usize, flat.items.len);
+        for (flat.items, onlys) |child, *dst| {
+            var use: ColUse = .none;
+            collectFilterCols(child, program.reads.len, &use);
+            dst.* = switch (use) {
+                .one => |local| if (local < program.wants.len and program.wants[local] != .value)
+                    null
+                else
+                    program.reads[local],
+                .none, .many => null,
+            };
+        }
+
+        var num_groups: usize = 1;
+        var any_single = onlys[0] != null;
+        for (onlys[1..], 1..) |o, i| {
+            if (o != onlys[i - 1]) num_groups += 1;
+            if (o != null) any_single = true;
+        }
+        if (num_groups < 2 or !any_single) return &.{};
+
+        const parts = try p.arena.alloc(c.ReadPlan.FilterPart, num_groups);
+        var start: usize = 0;
+        var g: usize = 0;
+        while (start < flat.items.len) : (g += 1) {
+            const group_only = onlys[start];
+            var end = start + 1;
+            while (end < flat.items.len and onlys[end] == group_only) end += 1;
+            const slice = flat.items[start..end];
+            const cond: bound_expr.BoundFilter = if (slice.len == 1)
+                slice[0]
+            else
+                .{ .and_filter = .{ .children = try p.arena.dupe(bound_expr.BoundFilter, slice) } };
+            const part_id = try p.add(.{
+                .does = .{ .condition = cond },
+                .field = program.field,
+                .reads = program.reads,
+                .read_meanings = program.read_meanings,
+                .never_null = program.never_null,
+                .wants = program.wants,
+                .scalars = program.scalars,
+                .scalar_meanings = program.scalar_meanings,
+                .passes_failed = false,
+            });
+            parts[g] = .{ .program = part_id, .only = group_only };
+            start = end;
+        }
+        return parts;
     }
 
     /// Null unless it is a column of whole numbers, as it is or with a constant added or taken away.

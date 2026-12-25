@@ -1358,6 +1358,7 @@ const Planner = struct {
             if (!wanted) try only.append(p.arena, column.*);
         }
         const filter_scalars = p.programs.of(rows.filter.?).scalars;
+        const parts = try p.programs.splitFilter(rows.filter.?);
         for (from) |one| {
             const target = p.stepAt(one.read);
             for (filter_scalars) |sid| {
@@ -1371,6 +1372,7 @@ const Planner = struct {
                 .reads = reads,
                 .only = only.items,
                 .implied = implied,
+                .parts = parts,
             };
         }
     }

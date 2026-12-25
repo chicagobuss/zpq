@@ -919,3 +919,206 @@ test "spine read: a query that is cancelled once isn't asked again with fewer ro
         try t.expectEqual(0, f.fails);
     }
 }
+
+test "spine read: top-level AND single-column parts evaluate once per dictionary entry and preserve exact semantics" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ParquetSink = @import("../output/parquet.zig").ParquetSink;
+    const n: usize = 3000; // multiple tiles when rows = 64 or 256, 2 RGs
+    const rg_rows: usize = 1500;
+    const col_a = try a.alloc(i64, n);
+    const col_b = try a.alloc(i64, n);
+    const col_f = try a.alloc(f64, n);
+    const valid_a = try a.alloc(u64, (n + 63) / 64);
+    const valid_b = try a.alloc(u64, (n + 63) / 64);
+    const valid_f = try a.alloc(u64, (n + 63) / 64);
+    @memset(valid_a, ~@as(u64, 0));
+    @memset(valid_b, ~@as(u64, 0));
+    @memset(valid_f, ~@as(u64, 0));
+    for (0..n) |i| {
+        const rg = i / rg_rows;
+        col_a[i] = if (rg == 0) @intCast(i % 10) else @intCast(100 + (i % 10));
+        col_b[i] = @intCast((i * 7) % 12);
+        col_f[i] = switch (i % 6) {
+            0 => -0.0,
+            1 => 0.0,
+            2 => std.math.nan(f64),
+            else => @floatFromInt(i % 6),
+        };
+        if (i % 13 == 0) valid_a[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+        if (i % 17 == 0) valid_b[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+        if (i % 19 == 0) valid_f[i / 64] &= ~(@as(u64, 1) << @intCast(i % 64));
+    }
+    const sink: *ParquetSink = try .init(t.allocator, &.{
+        .{ .name = "a", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "b", .meaning = C.Meaning.int32, .nullable = true },
+        .{ .name = "f", .meaning = C.Meaning.float64, .nullable = true },
+    }, null);
+    defer sink.deinit();
+    sink.options.codec = .UNCOMPRESSED;
+    const s = sink.sink();
+    for (0..2) |rg| {
+        const off = rg * rg_rows;
+        const w = (rg_rows + 63) / 64;
+        const va = try a.alloc(u64, w);
+        const vb = try a.alloc(u64, w);
+        const vf = try a.alloc(u64, w);
+        @memset(va, 0);
+        @memset(vb, 0);
+        @memset(vf, 0);
+        for (0..rg_rows) |j| {
+            if (C.isSet(valid_a, off + j)) va[j / 64] |= @as(u64, 1) << @intCast(j % 64);
+            if (C.isSet(valid_b, off + j)) vb[j / 64] |= @as(u64, 1) << @intCast(j % 64);
+            if (C.isSet(valid_f, off + j)) vf[j / 64] |= @as(u64, 1) << @intCast(j % 64);
+        }
+        try s.write(s.ctx, .{ .tile = .{ .len = rg_rows, .columns = &.{
+            .{ .valid = va, .data = .{ .int = col_a[off..][0..rg_rows] } },
+            .{ .valid = vb, .data = .{ .int = col_b[off..][0..rg_rows] } },
+            .{ .valid = vf, .data = .{ .double = col_f[off..][0..rg_rows] } },
+        } } });
+    }
+    try s.commit(s.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "multi_in.parquet", .data = sink.committed });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "multi_in.parquet", a);
+
+    // Queries spanning integer IN, NOT IN, NULL in list, out-of-range literals, NaN/-0.0, consecutive and
+    // non-consecutive same-column conjuncts, mixed single/multi-col AND, projected/agg filter cols, and CASE.
+    const wheres = [_][]const u8{
+        "a IN (2, 3, 5, 102, 103) AND b IN (1, 3, 5, 7)",
+        "a NOT IN (2, 3, 5) AND b IN (1, 3, 5, 7)",
+        "a IN (2, 3, NULL) AND b IN (1, 3, 5)",
+        "a NOT IN (2, 3, NULL) AND b IN (1, 3, 5)",
+        "a IN (2, 3, 9999999999999) AND b IN (1, 3, 9999999999999)",
+        "a >= 2 AND a <= 7 AND b IN (1, 3, 5)",
+        "a >= 2 AND b IN (1, 3, 5) AND a <= 7",
+        "a IN (2, 3, 5, 102) AND a + b > 5 AND b IN (1, 3, 5, 7)",
+        "f IN (0.0, 3.0) AND b IN (1, 3, 5)",
+        "CASE WHEN a < 5 THEN 1 ELSE 0 END = 1 AND b IN (1, 3, 5)",
+    };
+    for (wheres) |where| {
+        for ([_][]const u8{ "SELECT count(*) AS c", "SELECT count(*) AS c, sum(b) AS sb" }) |sel| {
+            const sql = try std.fmt.allocPrint(a, "{s} FROM '{s}' WHERE {s}", .{ sel, path, where });
+            errdefer std.debug.print("{s}\n", .{sql});
+            const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
+            for ([_]usize{ 1, 8 }) |workers| {
+                try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = workers, .all_workers = true }));
+            }
+        }
+    }
+
+    // Verify dictionary caching: across 2 RGs, `a IN (...) AND b IN (...)` asks each RG's dictionary once (not per tile).
+    const cached_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}' WHERE a IN (2, 3, 5, 102) AND b IN (1, 3, 5, 7)", .{path});
+    _ = counts.take(.entries_asked);
+    _ = try answer(a, cached_sql, .{ .workers = 1 });
+    const asked = counts.take(.entries_asked);
+    // 2 RGs * 2 columns = 4 learnAll calls (at most +1 per column for NULL).
+    try t.expect(asked >= 4 and asked <= 8);
+
+    // Mid-chunk PLAIN fallback + multi-col AND on dictionary_fallback.parquet.
+    for ([_][]const u8{
+        "k IN (2, 4, 5002) AND id > 10",
+        "k NOT IN (2, 4) AND id > 10",
+        "k IN (2, 4, NULL) AND id > 10",
+    }) |where| {
+        const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS c, sum(id) AS s FROM 'ci/fixtures/parquet/dictionary_fallback.parquet' WHERE {s}", .{where});
+        errdefer std.debug.print("{s}\n", .{sql});
+        const want = try answer(a, sql, .{ .workers = 1, .scan_all = true });
+        try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = 1 }));
+        try t.expectEqualStrings(want, try answer(a, sql, .{ .workers = 8, .all_workers = true }));
+    }
+
+    // RG dict pruning on part 0 of a multi-column AND.
+    const prune_sql = "SELECT count(*) AS c FROM 'ci/fixtures/parquet/dictionary_fallback.parquet' WHERE k = 51 AND id > 0";
+    const want_prune = try answer(a, prune_sql, .{ .workers = 1, .scan_all = true });
+    _ = counts.take(.ruled_out_by_dictionary);
+    try t.expectEqualStrings(want_prune, try answer(a, prune_sql, .{ .workers = 1 }));
+    try t.expectEqual(1, counts.take(.ruled_out_by_dictionary));
+
+    // Fallible second conjunct: failing only on rejected rows succeeds; failing on surviving rows errors.
+    const safe_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}' WHERE a = 2 AND 100 // (b - b) > 0", .{path});
+    try t.expectEqualStrings("DivisionByZero", try answer(a, safe_sql, .{ .workers = 1 }));
+    const skipped_sql = try std.fmt.allocPrint(a, "SELECT count(*) AS c FROM '{s}' WHERE a = 999 AND 100 // (b - b) > 0", .{path});
+    try t.expectEqualStrings("{\"c\":0}\n", try answer(a, skipped_sql, .{ .workers = 1 }));
+    // Two fallible conjuncts: row 7 fails part 1 while row 9 fails part 0 -> part 1's error wins (earlier row).
+    const order_sql = try std.fmt.allocPrint(
+        a,
+        "SELECT count(*) AS c FROM '{s}' WHERE 100 // (CASE WHEN a = 9 THEN 0 ELSE 1 END) > 0 AND 100 // (CASE WHEN b = 1 THEN 0 ELSE 1 END) > 0",
+        .{path},
+    );
+    const want_err = try answer(a, order_sql, .{ .workers = 1, .scan_all = true });
+    try t.expectEqualStrings(want_err, try answer(a, order_sql, .{ .workers = 1 }));
+
+    // Direct ReadPlan.filter.parts classification checks (catches misclassified multi-col conjuncts that fall back).
+    const planParts = struct {
+        fn of(alloc: A, p: []const u8, where: []const u8) ![]const C.ReadPlan.FilterPart {
+            const sql = try std.fmt.allocPrint(alloc, "SELECT count(*) AS c FROM '{s}' WHERE {s}", .{ p, where });
+            var q: query.Query = undefined;
+            try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
+            defer q.deinit();
+            for (q.plan.attempts[0].steps) |step| if (step.op == .read) {
+                return try alloc.dupe(C.ReadPlan.FilterPart, step.op.read.filter.?.parts);
+            };
+            return error.NoReadStep;
+        }
+    }.of;
+    {
+        // ast.join stably ranks AND children by cost, so `a + b > 5` (.expr) moves after the two IN lists (.string).
+        const p_mixed = try planParts(a, path, "a IN (2, 3) AND a + b > 5 AND b IN (1, 3)");
+        try t.expectEqual(@as(usize, 3), p_mixed.len);
+        try t.expect(p_mixed[0].only != null and p_mixed[1].only != null and p_mixed[2].only == null);
+        try t.expect(p_mixed[0].only != p_mixed[1].only);
+
+        const p_merged = try planParts(a, path, "a >= 2 AND a <= 7 AND b IN (1, 3)");
+        try t.expectEqual(@as(usize, 2), p_merged.len);
+        try t.expect(p_merged[0].only != null and p_merged[1].only != null);
+
+        // Same cost class keeps original order, so non-consecutive parts on `a` stay separate.
+        const p_ordered = try planParts(a, path, "a IN (2, 3) AND b IN (1, 3) AND a IN (2, 4)");
+        try t.expectEqual(@as(usize, 3), p_ordered.len);
+        try t.expectEqual(p_ordered[0].only, p_ordered[2].only);
+        try t.expect(p_ordered[1].only != p_ordered[0].only);
+
+        const p_pres = try planParts(a, path, "a IS NOT NULL AND b IN (1, 3)");
+        try t.expectEqual(@as(usize, 2), p_pres.len);
+        try t.expect(p_pres[0].only == null and p_pres[1].only != null);
+
+        const p_multi = try planParts(a, path, "a + b > 5 AND a - b < 3");
+        try t.expectEqual(@as(usize, 0), p_multi.len);
+    }
+
+    // Small-tile (rows = 64) lazy string-dictionary check: forces by_entry's `again` pass on part 1 so `keep`/`out.keep`
+    // aliasing cannot hide behind `learnAll`.
+    {
+        const lazy_sql = "SELECT count(*) AS c FROM 'ci/fixtures/parquet/census_dictionary_review.parquet' WHERE u < 30000000000 AND s LIKE '%7'";
+        const want_lazy = try answer(a, lazy_sql, .{ .workers = 1, .scan_all = true });
+        var q: query.Query = undefined;
+        try q.init(t.allocator, lazy_sql, .{ .workers = 1 }, null, null);
+        defer q.deinit();
+        const read_plan = for (q.plan.attempts[0].steps) |step| {
+            if (step.op == .read) break step.op.read;
+        } else return error.NoReadStep;
+        try t.expectEqual(@as(usize, 2), read_plan.filter.?.parts.len);
+        try t.expect(read_plan.filter.?.parts[0].only != null and read_plan.filter.?.parts[1].only != null);
+        const file: File = try .open(a, "census_dictionary_review.parquet");
+        var tiles: Tiles = .init(.{ .allocator = t.allocator, .bytes = 64 << 20, .rows = 64 }, 1, q.programs.evaluator());
+        defer tiles.deinit();
+        var scratch: Scratch = .of(t.allocator, 64 << 20, 1);
+        defer scratch.deinit();
+        var matched: usize = 0;
+        for (0..file.meta.row_groups.items.len) |rg| {
+            const g = try file.group(a, read_plan, rg);
+            var row: usize = 0;
+            while (row < g.segment.rows) {
+                scratch.clear();
+                const step = try tiles.offer(&scratch, g, file.parts(), read_plan, row, &.{});
+                matched += step.matched;
+                row += step.rows;
+            }
+        }
+        try t.expectEqualStrings(want_lazy, try std.fmt.allocPrint(a, "{{\"c\":{d}}}\n", .{matched}));
+    }
+}

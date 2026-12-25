@@ -375,7 +375,7 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 12_000,
         } },
         .eval_tile_dict_subtree, .eval_tile_dict_single_code => .{ .by = .{
-            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE k = 'mu' AND x > -1e300 GROUP BY k",
+            .sql = "SELECT k, sum(i) AS s FROM " ++ F ++ "group_order.parquet' WHERE k = 'mu' OR (i < 0 AND i > 0) GROUP BY k",
             .answer =
             \\{"k":"mu","s":643367}
             ,
@@ -383,7 +383,7 @@ pub fn reached(path: shapes.Path) Reached {
         } },
         .eval_tile_dict_sparse => .{ .by = .{
             .sql = "SELECT s, sum(u) AS n FROM " ++ F ++
-                "census_dictionary_review.parquet' WHERE u < 30000000000 AND s LIKE '%7' GROUP BY s ORDER BY n, s LIMIT 2",
+                "census_dictionary_review.parquet' WHERE u < 30000000000 AND (s LIKE '%7' OR (u < 0 AND u > 0)) GROUP BY s ORDER BY n, s LIMIT 2",
             .answer =
             \\{"s":"key-000000209948877","n":209948877}
             \\{"s":"key-000003371228187","n":3371228187}

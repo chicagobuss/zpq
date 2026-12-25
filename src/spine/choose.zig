@@ -139,8 +139,9 @@ fn planFrom(
     }
     // The quick way if there is one, then the usual one. Then the same again with fixed sizes, where whether there is
     // enough memory depends on nothing but the query and its files. Then those once more, but what they keep and can
-    // read again isn't kept. All of these can be reached from any of those before them, so a query that can be answered
-    // at some limit can be at every higher one.
+    // read again isn't kept. The usual way does that with free sizes too, before any are fixed: right after it has kept
+    // all, or instead of that if the footers say that there is no room for it. All of these can be reached from any of
+    // those before them, so a query that can be answered at some limit can be at every higher one.
     //
     // If the quick way looks for the first keys, too little memory leads from it to the same with fixed sizes and no
     // further. It stops reading where the footers say that nothing better can follow, and with a wrong footer the usual
@@ -235,7 +236,13 @@ fn planFrom(
         const same = for (next..len) |other| {
             if (planned.attempts.items[other].budget.fixed and way.leadsTo(ways[other], last)) break other;
         } else len;
-        if (counts and next < same) try edges.append(arena, .{ .reason = .capacity, .target = next });
+        // What this one had no room to keep, all workers read again. Where nobody may do that, fixed sizes come next, so
+        // there is an edge for that too.
+        const again = next < len and !one.reads_again and planned.attempts.items[next].reads_again and
+            !planned.attempts.items[next].budget.fixed and std.meta.eql(way, ways[next]);
+        if (again) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
+        const other_way = next + @intFromBool(again);
+        if (counts and other_way < same) try edges.append(arena, .{ .reason = .capacity, .target = other_way });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         if (usually < ways.len and i < usually) {
             const goes_on = !way.asksFooters() and same_trust;
@@ -267,7 +274,8 @@ const Planned = struct {
         const on_pairs = all.attempts.items[all.usually];
         return for (all.ways.items[0..all.usually], all.attempts.items[0..all.usually]) |way, one| {
             // Those that look for some groups first read more, and what they hand out goes by the same.
-            if (way.top == null and !one.budget.fixed and !try trust.same(p.arena, p.programs, one, on_pairs)) break false;
+            // And those that read again tell the reads no more than the one that keeps the same.
+            if (way.top == null and !one.budget.fixed and !one.reads_again and !try trust.same(p.arena, p.programs, one, on_pairs)) break false;
         } else true;
     }
 };
@@ -379,7 +387,8 @@ const Planner = struct {
     }
 
     /// An attempt for each of the ways, the last of which is the usual one: as quick as it can be, and with fixed sizes
-    /// if there can be too little memory. Then the usual one once more that reads again, if there is anything to.
+    /// if there can be too little memory. Each time the usual one comes once more that reads again, if there is anything
+    /// to: with free sizes before the fixed ones, and at the very end.
     fn appendWays(
         p: *Planner,
         settings: Settings,
@@ -399,13 +408,24 @@ const Planner = struct {
                 p.fixed = true;
             }
             if (sizes == .again and !p.readAgain()) break;
-            for (if (sizes == .free) quick else spare) |way| {
+            for (if (sizes == .free) quick else spare, 1..) |way, n| {
                 if (sizes == .again and way.root != spare[spare.len - 1].root) continue;
                 p.top = way.top;
                 p.root = way.root;
                 p.count();
+                const both = sizes == .free and n == quick.len and settings.memory != null and p.readAgain();
+                // Two forms are compared by what they do without reading again. So then there has to be one like that.
+                const at_once = both and p.bound.on_pairs == null and p.isTooLarge();
+                if (both and !at_once) {
+                    const again = try p.arena.dupe(bool, p.again);
+                    @memset(p.again, false);
+                    try ways.append(p.arena, way);
+                    try attempts.append(p.arena, try p.attempt());
+                    @memcpy(p.again, again);
+                }
                 try ways.append(p.arena, way);
                 try attempts.append(p.arena, try p.attempt());
+                if (both) @memset(p.again, false);
             }
         }
     }
@@ -767,6 +787,25 @@ const Planner = struct {
         return left < most_again;
     }
 
+    /// Whether what would be read again surely has no room beside all else if it is kept. The footers say how large it is,
+    /// which decides only what is tried first. A filter may leave little of it, so then nobody knows.
+    fn isTooLarge(p: *const Planner) bool {
+        var bytes: u64 = 0;
+        for (p.again, 0..) |again, i| if (again) {
+            var at: c.RelationId = .of(i);
+            const source = while (true) switch (p.relationAt(at).does) {
+                .rows => |rows| {
+                    if (rows.filter != null) return false;
+                    at = p.relationAt(at).inputs[0];
+                },
+                .source => |source| break source,
+                else => unreachable, // see `staysTheSame`
+            };
+            bytes +|= p.bytesOf(source.id, source.columns) orelse return false;
+        };
+        return bytes > p.peak / 2;
+    }
+
     /// Whether relation `id` is only picked from a source, one row at a time, and the source can't change in between.
     /// Then it has the same rows in the same order each time, and nothing has to be held to read it again. Nothing in
     /// it may fail for a row either, not even the read: whoever keeps it meets that row, and a LIMIT may end before.
@@ -1073,21 +1112,27 @@ const Planner = struct {
                 else => continue,
             };
             if (plan.first_rows != null) continue; // so few rows aren't worth a second worker
-            const source = p.sourceAt(plan.source);
-            const facts: c.Facts = source.facts orelse .{};
-            var known: u64 = 0;
-            const bytes: ?u64 = for (plan.columns) |slot| {
-                const own = slot.physical() orelse continue;
-                if (own.wants == .group) continue; // read along with a column below it
-                const id = own.id.index();
-                const unpacked = if (id < facts.unpacked.len) facts.unpacked[id] else null;
-                const lane: c.Lane = if (own.wants == .value) source.schema[id].lane() else .boolean;
-                known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
-            } else known;
+            const facts: c.Facts = p.sourceAt(plan.source).facts orelse .{};
+            const bytes = p.bytesOf(plan.source, plan.columns);
             const segments = if (plan.divides()) facts.pieces orelse facts.segments else facts.segments;
             most = @max(most, c.workersFor(if (helped) null else segments, bytes));
         }
         return most;
+    }
+
+    /// About how much these columns of a source take once they are decoded. Null if its footers don't say.
+    fn bytesOf(p: *const Planner, id: c.SourceId, columns: []const c.ReadSlot) ?u64 {
+        const source = p.sourceAt(id);
+        const facts: c.Facts = source.facts orelse .{};
+        var known: u64 = 0;
+        return for (columns) |slot| {
+            const own = slot.physical() orelse continue;
+            if (own.wants == .group) continue; // read along with a column below it
+            const column = own.id.index();
+            const unpacked = if (column < facts.unpacked.len) facts.unpacked[column] else null;
+            const lane: c.Lane = if (own.wants == .value) source.schema[column].lane() else .boolean;
+            known +|= @max(unpacked orelse break null, (facts.rows orelse 0) *| lane.width());
+        } else known;
     }
 
     /// How many rows and segments these read from files, or null if one doesn't say.

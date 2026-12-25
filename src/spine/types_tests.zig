@@ -734,7 +734,7 @@ test "spine types: whether a table of WITH is kept doesn't decide if a value wit
             }, &transport, null);
             defer q.deinit();
             attempts = q.plan.attempts.len;
-            try t.expectEqual(@as(usize, if (again) 3 else 2), attempts);
+            try t.expectEqual(@as(usize, if (again) 4 else 2), attempts);
             try t.expectEqual(again, q.plan.attempts[attempts - 1].reads_again);
             // This one alone.
             const one = try a.dupe(C.Attempt, q.plan.attempts[n..][0..1]);

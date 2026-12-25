@@ -96,13 +96,21 @@ pub const Explain = struct {
             const like = repeats(p, n);
             try e.out.print("attempt {d}: ", .{n});
             if (like) |other| try e.out.print("as attempt {d} with the smallest sizes, ", .{other});
-            if (attempt.reads_again) try e.out.writeAll("with the smallest sizes, reads again what it can, ");
+            if (like == null and attempt.reads_again) {
+                if (attempt.budget.fixed) try e.out.writeAll("with the smallest sizes, ");
+                try e.out.writeAll("reads again what it can, ");
+            }
             try e.out.print("{d} worker{s}, ", .{ attempt.workers, if (attempt.workers == 1) "" else "s" });
             if (attempt.budget.peak == std.math.maxInt(usize)) try e.out.writeAll("no memory limit") else try e.out.print("{Bi} in all", .{attempt.budget.peak});
             for (attempt.edges, 0..) |edge, i| {
                 const second = i > 0 and attempt.edges[i - 1].reason == edge.reason;
                 try e.out.print(", {s} attempt {d} if {s}", .{ if (second) "or" else "then", edge.target, switch (edge.reason) {
-                    .capacity => if (second) "rows are out by then" else "memory runs out",
+                    .capacity => if (!second)
+                        "memory runs out"
+                    else if (p.attempts[attempt.edges[i - 1].target].reads_again)
+                        "nothing may be read again"
+                    else
+                        "rows are out by then",
                     .proof => "the quick way turns out not to be allowed",
                     .fault => "something can't be worked out for some row",
                 } });
@@ -132,11 +140,11 @@ pub const Explain = struct {
     }
 
     /// The attempt that this one repeats with fixed sizes. All that do so stand after the others, in the same order.
-    /// Null also for one that goes about it in another way, which takes less memory.
     fn repeats(p: c.Plan, n: usize) ?usize {
-        if (!p.attempts[n].budget.fixed or p.attempts[n].reads_again) return null;
+        if (!p.attempts[n].budget.fixed) return null;
         for (p.attempts[0..n], 0..) |one, i| {
-            if (!one.budget.fixed and one.on_pairs == p.attempts[n].on_pairs and alike(one, p.attempts[n])) return i;
+            if (one.budget.fixed or one.reads_again != p.attempts[n].reads_again) continue;
+            if (one.on_pairs == p.attempts[n].on_pairs and alike(one, p.attempts[n])) return i;
         }
         return null;
     }

@@ -184,8 +184,8 @@ fn run(a: std.mem.Allocator, sql: []const u8, how: How) !Ran {
         .twice = if (has_both) readsOf(q.plan.attempts[0]) - readsOf(q.plan.attempts[1]) else null,
         .attempt = attempt,
         .held = q.held.used.load(.monotonic),
-        // One that reads a table of WITH again comes after both forms and is the usual one.
-        .quick = has_both and attempt % 2 == 0 and !q.plan.attempts[attempt].reads_again,
+        // The quick form is the first with free sizes, and the first with fixed ones.
+        .quick = has_both and (attempt == 0 or q.plan.attempts[attempt].budget.fixed and !q.plan.attempts[attempt - 1].budget.fixed),
         .trusted = try trusted(a, q.plan.attempts[0]),
     };
 }
@@ -508,11 +508,11 @@ test "last rows: where neither form has the memory to keep a table of WITH, the 
     const want = try run(a, sql, .{ .usual = true });
     try t.expectEqual(40, std.mem.count(u8, want.said, "\n"));
     try t.expectEqual(1, (try run(a, sql, .{})).twice);
-    for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 2, 3, 4 }, 0..) |attempt, robbed| {
+    for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 3, 4, 5 }, 0..) |attempt, robbed| {
         errdefer std.debug.print("{d} workers, {d} without memory\n", .{ workers, robbed });
         const got = try run(a, sql, .{ .workers = workers, .memory = 24 << 20, .robbed = robbed, .after = 0 });
         try t.expectEqual(attempt, got.attempt);
-        try t.expectEqual(attempt < 3, got.quick);
+        try t.expectEqual(attempt < 4, got.quick);
         try t.expectEqualStrings(want.said, got.said);
     };
     const none = run(a, sql, .{ .memory = 24 << 20, .robbed = 5, .after = 0 });

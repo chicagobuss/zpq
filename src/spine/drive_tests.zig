@@ -1467,8 +1467,9 @@ fn answer(disk: *Disk, out: *Out, version: *const [1][]const u8, sql: []const u8
         only[0] = plan.attempts[i];
         only[0].edges = &.{};
         plan.attempts = &only;
-        try std.testing.expectEqual(i > 0, only[0].budget.fixed);
-        try std.testing.expectEqual(i > 1, only[0].reads_again);
+        // Each comes with free sizes, and then again with fixed ones.
+        try std.testing.expectEqual(i >= attempts / 2, only[0].budget.fixed);
+        try std.testing.expectEqual(attempts == 4 and i % 2 == 1, only[0].reads_again);
     }
     var r: c.Run = .{ .plan = &plan };
     const host: drive.Host = .{
@@ -1584,7 +1585,7 @@ test "each attempt by itself has the same answer, whether it keeps a table of WI
         },
     }) |case| for (each_worker_count) |workers| for ([_][1][]const u8{ .{"1"}, .{""} }) |version| {
         const again = if (version[0].len > 0) case.reads else null;
-        const attempts: usize = if (again == null) 2 else 3;
+        const attempts: usize = if (again == null) 2 else 4;
         for (0..attempts) |n| {
             errdefer std.debug.print("{s}, version '{s}', {d} workers, {d}\n", .{ case.sql, version[0], workers, n });
             var disk: Disk = .{ .files = &.{numbers} };
@@ -1594,7 +1595,7 @@ test "each attempt by itself has the same answer, whether it keeps a table of WI
             if (case.want) |rows| {
                 try std.testing.expectEqual(attempts, try ran);
                 try std.testing.expectEqualSlices(i64, rows, out.rows.items);
-                const reads = if (n == 2) again.? else 1;
+                const reads = if (attempts == 4 and n % 2 == 1) again.? else 1;
                 try std.testing.expectEqual(reads, disk.opened.load(.monotonic));
             } else |err| try std.testing.expectError(err, ran);
         }

@@ -1685,7 +1685,7 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\3: 1 -> select a
         \\4: 2, 3 -> union all
         \\5: 4 -> select a
-        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out
+        \\attempt 0: 3 workers, 1MiB in all, then attempt 1 if memory runs out, or attempt 2 if nothing may be read again
         \\  phase 0
         \\    from [0] t (a)
         \\    [1] select a
@@ -1698,8 +1698,7 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\    [4] select a
         \\    [6] select a
         \\    =>    [7] in input order
-        \\attempt 1: as attempt 0 with the smallest sizes, 1 worker, 1MiB in all, then attempt 2 if memory runs out
-        \\attempt 2: with the smallest sizes, reads again what it can, 1 worker, 1MiB in all
+        \\attempt 1: reads again what it can, 3 workers, 1MiB in all, then attempt 2 if memory runs out
         \\  phase 0
         \\    from [0] t (a)
         \\    [1] select a
@@ -1710,6 +1709,8 @@ test "plan: WITH, ORDER BY and LIMIT around UNION ALL are about all of it" {
         \\    [5] select a
         \\    [7] select a
         \\    =>    [8] in input order
+        \\attempt 2: as attempt 0 with the smallest sizes, 1 worker, 1MiB in all, then attempt 3 if memory runs out
+        \\attempt 3: as attempt 1 with the smallest sizes, 1 worker, 1MiB in all
         \\
     );
 }
@@ -1721,6 +1722,78 @@ fn planOf(arena: std.mem.Allocator, parse: *lp.arena_t, programs: *Programs, sql
     const written = try bind.bind(arena, programs, .{ .describe = describe }, sql, .{});
     bound.* = try joins.ordered(arena, programs, written);
     return choose.choose(arena, bound, programs, .{ .workers = 3, .memory = memory, .copies = true });
+}
+
+test "plan: a table of WITH is kept first unless the footers say that it is too large" {
+    const twice = " SELECT o_custkey FROM x UNION ALL SELECT o_custkey FROM x";
+    const all = "WITH x AS (SELECT o_custkey FROM orders)" ++ twice;
+    const size = 1_500_000 * @sizeOf(i64);
+    for ([_]struct { []const u8, usize, []const bool }{
+        .{ all, 2 * size, &.{ false, true, false, true } },
+        .{ all, 2 * size - 2, &.{ true, false, true } },
+        // Nobody knows how many rows this leaves.
+        .{ "WITH x AS (SELECT o_custkey FROM orders WHERE o_orderkey > 9)" ++ twice, 1 << 20, &.{ false, true, false, true } },
+        // There is nothing to read again if only one reads it, or if it is worked out.
+        .{ "WITH x AS (SELECT o_custkey FROM orders) SELECT o_custkey FROM x", 1 << 20, &.{ false, false } },
+        .{ "WITH x AS (SELECT DISTINCT o_custkey FROM orders)" ++ twice, 1 << 20, &.{ false, false } },
+    }) |case| {
+        const sql, const memory, const again = case;
+        errdefer std.debug.print("{s}, {d}\n", .{ sql, memory });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = undefined;
+        const plan = try planOf(arena.allocator(), parse, &programs, sql, memory);
+        try t.expectEqual(again.len, plan.attempts.len);
+        const last = again.len - 1;
+        for (plan.attempts, again, 0..) |attempt, reads_again, i| {
+            try t.expectEqual(reads_again, attempt.reads_again);
+            const fixed = i > 0 and !(i == 1 and again.len == 4);
+            try t.expectEqual(fixed, attempt.budget.fixed);
+            try t.expectEqual(@as(usize, if (fixed) 1 else 3), attempt.workers);
+            // Whoever may not read again still has somewhere to go, and all of them have the same rows.
+            var goes_on = i == last;
+            for (attempt.edges) |edge| {
+                try t.expect(edge.reason == .capacity and edge.same_rows);
+                if (!plan.attempts[edge.target].reads_again or i == last - 1) goes_on = true;
+            }
+            try t.expect(goes_on);
+        }
+    }
+}
+
+test "plan: whoever may not read a table of WITH again goes on with the quick way in fixed sizes" {
+    const sql = "WITH x AS (SELECT a FROM t) SELECT b, count(*) AS n FROM t " ++
+        "WHERE a > (SELECT min(a) AS m FROM x) AND a < (SELECT max(a) AS m FROM x) GROUP BY b ORDER BY n DESC LIMIT 5";
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = undefined;
+    const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 30);
+    // The first is the quick way, and the second keeps the table.
+    try t.expect(plan.attempts[2].reads_again and !plan.attempts[2].budget.fixed);
+    try t.expect(plan.attempts[3].budget.fixed);
+    try t.expectEqualDeep(@as([]const c.Edge, &.{
+        .{ .reason = .capacity, .target = 2, .same_rows = true },
+        .{ .reason = .capacity, .target = 3 },
+        .{ .reason = .capacity, .target = 4, .same_rows = true },
+    }), plan.attempts[1].edges);
+}
+
+test "plan: a table of WITH is kept first, however large, if a key of a join can fail" {
+    const sql = "WITH x AS (SELECT o_custkey FROM orders) SELECT o_custkey FROM x UNION ALL SELECT o_custkey FROM x " ++
+        "UNION ALL SELECT p_partkey FROM part JOIN supplier ON p_partkey = s_suppkey AND CAST(p_name AS INT) = s_nationkey";
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    var programs: Programs = undefined;
+    const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 20);
+    try t.expect(plan.bound.on_pairs != null);
+    try t.expect(!plan.attempts[0].reads_again and !plan.attempts[0].on_pairs);
+    try t.expect(plan.attempts[1].reads_again and !plan.attempts[1].budget.fixed);
 }
 
 test "plan: whoever reads a table of WITH again leaves out the columns that only others look at" {
@@ -1786,24 +1859,25 @@ test "plan: whoever reads a table of WITH again tells the read no more than wher
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const settings: choose.Settings = .{ .workers = 3, .memory = 1 << 20, .copies = true };
         const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
-        try t.expectEqual(3, plan.attempts.len);
-        var reads: [3]usize = @splat(0);
+        try t.expectEqual(4, plan.attempts.len);
+        var reads: [4]usize = @splat(0);
         var kept: c.Step = undefined;
         for (plan.attempts, &reads, 0..) |attempt, *n, i| {
-            try t.expectEqual(i == 2, attempt.reads_again);
+            try t.expectEqual(i % 2 == 1, attempt.reads_again);
             for (attempt.steps) |step| if (step.op == .read) {
                 const source = bound.sources[step.op.read.source.index()];
                 if (!std.mem.eql(u8, source.name, "t")) continue;
                 n.* += 1;
-                if (i == 1) kept = step;
-                if (i != 2) continue;
+                if (!attempt.reads_again) {
+                    kept = step;
+                    continue;
+                }
                 var again = step;
                 again.op.read.unread = &.{}; // that is about columns, which no footer decides
                 try t.expectEqualDeep(kept, again);
             };
         }
-        try t.expectEqual(1, reads[1]);
-        try t.expect(reads[2] > 1);
+        for (reads, 0..) |n, i| try t.expect(if (i % 2 == 1) n > 1 else n == 1);
     }
 }
 

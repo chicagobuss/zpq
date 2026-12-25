@@ -792,7 +792,8 @@ fn flagsOf(req: *const request.Request) zpq.spine.FlagQuery {
         .filter = req.filter,
         .group_by = req.group_by,
         .aggregate = req.aggregate,
-        .column_order = req.column_order,
+        // Only groups have an order to give. Without them earlier releases passed over it, so requests may still have it.
+        .column_order = if (req.group_by != null) req.column_order else null,
     };
 }
 

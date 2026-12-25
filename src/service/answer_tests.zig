@@ -1353,3 +1353,24 @@ test "service reports helpful Azure and gs:// error messages with typed address 
         try t.expect(std.mem.indexOf(u8, msg, "S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY") != null);
     }
 }
+
+test "a request with column_order but no groups is answered as if it had none" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    const in = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"column_order\":\"b,id\",";
+    for ([_][]const u8{
+        in ++ "\"aggregate\":\"count(*) AS n, sum(id) AS s\"}",
+        try std.mem.concat(a, u8, &.{ in ++ "\"columns\":[\"id\",\"b\"],\"output_url\":\"", folder, "/out.parquet\"}" }),
+    }) |body| {
+        const env = [_:null]?[*:0]const u8{};
+        const text = try service.handle(t.io, a, .{ .block = .{ .slice = &env } }, body, &pool, null);
+        errdefer std.debug.print("{s}\n{s}\n", .{ body, text });
+        try t.expectStringStartsWith(text, "{\"ok\":true");
+    }
+}

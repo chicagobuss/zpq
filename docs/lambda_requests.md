@@ -16,7 +16,7 @@ and the original aggregate worker operations still use the engine of zpq 0.6.
 | `select` | string | As `--select`. |
 | `aggregate` | string | As `--aggregate`. |
 | `group_by` | string | As `--group-by`. |
-| `column_order` | string | As `--column-order`. |
+| `column_order` | string | As `--column-order`. Without `group_by` it changes nothing. |
 | `output_url` | string | Write the rows here, as `-o`. Not with `aggregate`, `group_by` or `plan`: `bad_request`/`AggregateOutputUrlConflict`. |
 | `output_codec` | string | `snappy`, `zstd`, `gzip`, `lz4`/`lz4_raw` or `uncompressed`, in upper or lower case; anything else is `bad_json`/`BadOutputCodec`. Absent: as `-o` without `--codec`. |
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |

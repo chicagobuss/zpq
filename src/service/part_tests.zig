@@ -42,7 +42,7 @@ test "the parts of a query that workers answer make its answer" {
     var w: Worker = .init();
     defer w.deinit();
     const a = w.arena.allocator();
-    const flags: spine.FlagQuery = .{ .inputs = &.{"t"}, .aggregate = "count(*) as n,sum(u) as a", .filter = "u > 300000000000", .group_by = "u % 3 as k" };
+    const flags: spine.FlagQuery = .{ .inputs = &.{"t"}, .aggregate = "count(*) as n,sum(u) as a", .filter = "u > 300000000000", .group_by = "u % 3 as k", .names_by_text = true };
     const sql = "SELECT u % 3 AS k, count(*) AS n, sum(u) AS a FROM t WHERE u > 300000000000 GROUP BY 1";
     for ([_]struct { []const u8, partial.Text }{
         .{ "\"sql\":\"" ++ sql ++ "\"", .{ .sql = sql } },

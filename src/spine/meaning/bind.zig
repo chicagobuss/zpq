@@ -1549,10 +1549,16 @@ const Binder = struct {
 
         const Candidate = struct { node: *Node, where_idx: ?usize, used: bool = false };
         var cands: std.ArrayList(Candidate) = .empty;
-        const visible = try b.arena.alloc(Name, all_cols.len);
+        // See `join`.
+        var after: std.ArrayList(struct { node: *Node, visible: []const Name }) = .empty;
         for (all.on.items) |cond| {
+            const visible = try b.arena.alloc(Name, all_cols.len);
             for (visible, all_cols, slot_factor) |*name, column, factor| {
                 name.* = if (cond.first <= factor and factor < cond.end) column else .{ .column = "", .there = true };
+            }
+            if (inTable(cond.node) != null) {
+                try after.append(b.arena, .{ .node = cond.node, .visible = visible });
+                continue;
             }
             try b.resolve(cond.node, visible, &.{});
             try cands.append(b.arena, .{ .node = cond.node, .where_idx = null });
@@ -1584,6 +1590,9 @@ const Binder = struct {
                 try step_on.append(b.arena, cand.node);
             }
             current = try b.join(.inner, current, factors[step_i], step_on.items, null, &.{});
+        }
+        for (after.items) |one| {
+            current.relation = try b.whereOne(.{ .relation = current.relation, .columns = one.visible }, one.node);
         }
         return current;
     }
@@ -1738,6 +1747,9 @@ const Binder = struct {
     /// `on` may read both sides. An equality of one side with the other is a key. A condition on one side alone
     /// filters that side first, unless it is the side whose rows stay without a match. The rest is tested on each pair,
     /// also an equality of types that keys can't have. But a join of nothing else is refused: it would test all pairs.
+    ///
+    /// `x IN (SELECT ...)` is a join itself. For an inner join it comes after this one, as if it stood in WHERE. Else it
+    /// restricts the side that `x` is of before this join, and only where that is the same.
     fn join(
         b: *Binder,
         kind: c.Join.Kind,
@@ -1746,7 +1758,7 @@ const Binder = struct {
         on: []const *Node,
         last: ?*Node,
         right_hidden: []const usize,
-    ) !Table {
+    ) anyerror!Table {
         var l = left.relation;
         var r = right_.relation;
         const width = left.columns.len;
@@ -1759,7 +1771,29 @@ const Binder = struct {
         // Each condition on both sides, and which of the keys it is.
         var both: std.ArrayList(struct { *Node, ?usize }) = .empty;
         var no_keys: ?[2]c.Field = null;
+        var after: Nodes = .empty;
         for (on) |node| {
+            if (inTable(node)) |in| {
+                if (kind == .inner) {
+                    try after.append(b.arena, node);
+                    continue;
+                }
+                const x = try tree.clone(b.programs.parse, in.expr);
+                if (kind == .left) try b.resolve(x, pair, &.{}) else try b.resolveInner(x, pair, width);
+                const side = try b.sideOf(x, width);
+                if (side == .right) {
+                    r = try b.whereOne(.{ .relation = r, .columns = right_.columns }, node);
+                } else if (side == .left and kind == .semi) {
+                    l = try b.whereOne(.{ .relation = l, .columns = left.columns }, node);
+                } else {
+                    Diag.refuse(b.programs.diag, "{s}", .{if (kind == .left)
+                        "in the ON of a LEFT or RIGHT JOIN, x IN (SELECT ...) needs an x of the table that may have no match"
+                    else
+                        "in the WHERE of EXISTS, x IN (SELECT ...) needs an x of the subquery's own tables"});
+                    return error.SubqueryNotSupported;
+                }
+                continue;
+            }
             // A subquery's own columns hide the ones of the query around it.
             if (kind == .inner or kind == .left) try b.resolve(node, pair, &.{}) else try b.resolveInner(node, pair, width);
             switch (try b.sideOf(node, width)) {
@@ -1808,7 +1842,7 @@ const Binder = struct {
             for (pair[width..]) |*name| name.optional = true;
         }
         const keeps_right = kind == .inner or kind == .left;
-        return .{
+        var joined: Table = .{
             .relation = try b.add(&.{ l, r }, if (keeps_right) fields else fields[0..width], .{ .join = .{
                 .kind = kind,
                 .left_keys = left_keys.items,
@@ -1818,6 +1852,8 @@ const Binder = struct {
             } }),
             .columns = if (keeps_right) pair else left.columns,
         };
+        for (after.items) |node| joined.relation = try b.whereOne(joined, node);
+        return joined;
     }
 
     /// See `Join.on_pairs`. `conditions` are all those of the join on both sides, each with the key that it is, and
@@ -1972,7 +2008,13 @@ const Binder = struct {
     /// An EXISTS or IN (SELECT ...), or NOT with one. It is a join, so it has to be a condition by itself.
     fn asksTable(node: *Node) bool {
         const inner: *Node = tree.negatedBy(node) orelse node;
-        return inner.kind == lp.LP_EXPR_EXISTS or (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null);
+        return inner.kind == lp.LP_EXPR_EXISTS or inTable(node) != null;
+    }
+
+    /// `x IN (SELECT ...)`, or NOT with one.
+    fn inTable(node: *Node) ?@FieldType(@FieldType(Node, "u"), "in") {
+        const inner: *Node = tree.negatedBy(node) orelse node;
+        return if (inner.kind == lp.LP_EXPR_IN and inner.u.in.select != null) inner.u.in else null;
     }
 
     /// The parts of a condition in a WHERE, if one of them asks another table. `NOT (EXISTS (...) OR x)` is two conditions.
@@ -2258,7 +2300,10 @@ const Binder = struct {
                 }
             };
             var check_outer: CheckOuter = .{ .all = all, .width = table.columns.len };
-            try walk(cond, &check_outer);
+            const in = inTable(cond);
+            const reads: *Node = if (in) |one| one.expr else cond;
+            try walk(reads, &check_outer);
+            if (check_outer.reads_outer and in != null) return b.unsupported("IN about the outer query in an EXISTS with GROUP BY");
             if (check_outer.reads_outer) {
                 try on.append(b.arena, cond);
             } else {
@@ -3886,7 +3931,7 @@ const Binder = struct {
                 lp.LP_EXPR_EXISTS => return l.b.unsupported("a subquery in an expression"),
                 lp.LP_EXPR_IN => {
                     if (node.u.in.select == null) return .children;
-                    Diag.refuse(l.b.programs.diag, "IN (SELECT ...) is only supported in WHERE, by itself or joined to other conditions by AND", .{});
+                    Diag.refuse(l.b.programs.diag, "IN (SELECT ...) is only supported in WHERE and ON, by itself or joined to other conditions by AND", .{});
                     return error.SubqueryNotSupported;
                 },
                 lp.LP_EXPR_FUNCTION => {

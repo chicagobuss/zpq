@@ -88,7 +88,7 @@ Subqueries in `WHERE` become joins too, by themselves or joined to other conditi
 
 | | |
 |---|---|
-| `x [NOT] IN (SELECT ...)` | Any query with one column, also with `GROUP BY`, `UNION`, joins, or `ORDER BY` and `LIMIT`. NULLs count as in SQL |
+| `x [NOT] IN (SELECT ...)` | Any query with one column, also with `GROUP BY`, `UNION`, joins, or `ORDER BY` and `LIMIT`. NULLs count as in SQL. Also in the `ON` of a join. In a `LEFT` or `RIGHT JOIN`, `x` has to be of the table that may have no match |
 | `x IN (SELECT ... WHERE b.k = a.k)` | Correlated, by equalities and other conditions |
 | `[NOT] EXISTS (SELECT ...)` | Correlated to one or several outer tables, by equalities and other conditions, or not at all |
 | `x > (SELECT avg(v) ...)` | One value, also correlated |
@@ -98,7 +98,7 @@ with one of the other table. If the join has other equalities, only pairs that a
 sizes of the tables decide which pairs that is, never the number of workers, the memory limit or the output.
 
 Not supported, and refused by name before execution: `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING` (all `UnsupportedJoin`,
-exit 2), `LATERAL` (`LateralNotSupported`, exit 2), a correlated `NOT IN`, `IN` and `EXISTS` outside of `WHERE` or under `OR`, `EXISTS`
+exit 2), `LATERAL` (`LateralNotSupported`, exit 2), a correlated `NOT IN`, `IN` outside of `WHERE` and `ON`, `EXISTS` outside of `WHERE`, both under `OR`, `EXISTS`
 with `LIMIT`, and a correlated value in the SELECT list (`SubqueryNotSupported` or `UnsupportedQuery`, exit 2). `SEMI JOIN`, `ANTI JOIN`,
 `ASOF JOIN`, `= ANY` and `< ALL` are syntax errors here.
 

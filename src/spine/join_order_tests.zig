@@ -325,6 +325,63 @@ test "join: what EXISTS selects and sorts by only has to mean something" {
     };
 }
 
+test "join: IN (SELECT ...) in ON and in EXISTS restricts the table that it is about" {
+    const a: Table = .{ .name = "a", .k = &.{ 2, 1, 3 }, .v = &.{ 10, 20, 99 } };
+    const b: Table = .{ .name = "b", .k = &.{ 1, 2, 2 }, .v = &.{ 5, 15, 25 } };
+    const of_c: Table = .{ .name = "c", .k = &.{ 2, 9 }, .v = &.{ 1, 1 } };
+    const tables: []const Table = &.{ a, b, of_c };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const mem = arena.allocator();
+    const pairs = "SELECT a.v AS k, b.v FROM $a ";
+    const rows = "SELECT k, v FROM $a WHERE ";
+    for ([_][3][]const u8{
+        // In an inner join it means what it means in WHERE, whichever table it is about.
+        .{ pairs, "JOIN $b ON a.k = b.k AND b.k IN (SELECT k FROM $c)", "10:15 10:25 " },
+        .{ pairs, "JOIN $b ON a.k IN (SELECT k FROM $c) AND a.k = b.k", "10:15 10:25 " },
+        .{ pairs, "JOIN $b ON a.k = b.k AND b.k NOT IN (SELECT k FROM $c)", "20:5 " },
+        .{ pairs, "JOIN $b ON a.k = b.k AND NOT (a.k IN (SELECT k FROM $c))", "20:5 " },
+        .{ pairs, "JOIN $b ON a.k = b.k AND b.k NOT IN (SELECT nullif(k, 9) FROM $c)", "" },
+        .{ pairs, "JOIN $b ON a.k = b.k AND a.k + b.k IN (SELECT k + 2 FROM $c)", "10:15 10:25 " },
+        .{ pairs, "JOIN $b ON a.k = b.k AND b.v IN (SELECT c.v + 14 FROM $c WHERE c.k = a.k)", "10:15 " },
+        .{ pairs, "JOIN ($b JOIN $c ON b.k = c.k AND b.v IN (SELECT v + 14 FROM $c)) ON a.k = b.k", "10:15 " },
+        // Before an outer join, so that a row without a match stays.
+        .{ pairs, "LEFT JOIN $b ON a.k = b.k AND b.k IN (SELECT k FROM $c)", "10:15 10:25 20:null 99:null " },
+        .{ pairs, "LEFT JOIN $b ON a.k = b.k AND b.k NOT IN (SELECT k FROM $c)", "10:null 20:5 99:null " },
+        .{ pairs, "LEFT JOIN $b ON a.k = b.k AND b.k NOT IN (SELECT nullif(k, 9) FROM $c)", "10:null 20:null 99:null " },
+        .{ pairs, "LEFT JOIN $b ON a.k = b.k AND b.v IN (SELECT c.v + 14 FROM $c WHERE c.k = b.k)", "10:15 20:null 99:null " },
+        .{ pairs, "RIGHT JOIN $b ON a.k = b.k AND a.k IN (SELECT k FROM $c)", "10:15 10:25 null:5 " },
+        .{ rows, "EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND b.k IN (SELECT k FROM $c))", "2:10 " },
+        .{ rows, "EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND b.k NOT IN (SELECT k FROM $c))", "1:20 " },
+        .{ rows, "NOT EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND b.k IN (SELECT k FROM $c))", "1:20 3:99 " },
+        .{ rows, "NOT EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND b.k NOT IN (SELECT nullif(k, 9) FROM $c))", "1:20 2:10 3:99 " },
+        .{ rows, "EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND a.k IN (SELECT k FROM $c))", "2:10 " },
+        .{ rows, "EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND b.k IN (SELECT k FROM $c) GROUP BY b.k HAVING count(*) > 1)", "2:10 " },
+    }) |case| {
+        const sql = try std.mem.concat(mem, u8, &.{ case[0], case[1], " ORDER BY 1, 2" });
+        errdefer std.debug.print("{s}\n", .{sql});
+        var want: std.ArrayList(u8) = .empty;
+        var each = std.mem.tokenizeScalar(u8, case[2], ' ');
+        while (each.next()) |row| {
+            const k, const v = std.mem.cutScalar(u8, row, ':').?;
+            try want.print(mem, "{{\"k\":{s},\"v\":{s}}}\n", .{ k, v });
+        }
+        try expect(tables, sql, want.items);
+    }
+    // About the table whose rows all stay, or about the query around NOT EXISTS, it would drop rows that belong there.
+    for ([_][2][]const u8{
+        .{ pairs, "LEFT JOIN $b ON a.k = b.k AND a.k IN (SELECT k FROM $c)" },
+        .{ pairs, "RIGHT JOIN $b ON a.k = b.k AND b.k IN (SELECT k FROM $c)" },
+        .{ pairs, "LEFT JOIN $b ON a.k = b.k AND a.k + b.k IN (SELECT k FROM $c)" },
+        .{ pairs, "JOIN $b ON a.k = b.k AND (b.k IN (SELECT k FROM $c) OR b.v = 5)" },
+        .{ rows, "NOT EXISTS (SELECT 1 FROM $b WHERE b.k = a.k AND a.k IN (SELECT k FROM $c))" },
+    }) |case| {
+        const sql = try std.mem.concat(mem, u8, &case);
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectError(error.SubqueryNotSupported, expect(tables, sql, ""));
+    }
+}
+
 test "join: without an equality there are many more rows than a tile holds" {
     var keys: [3000]i64 = undefined;
     for (&keys, 1..) |*key, i| key.* = @intCast(i);

@@ -269,6 +269,26 @@ test "keys that follow from others: the groups are the same as by all keys" {
     }
 }
 
+test "keys that follow from others: a query that reads no rows goes by all keys, and ends without groups" {
+    var files: Files = undefined;
+    try files.init();
+    defer files.deinit();
+    const a = files.arena.allocator();
+    for ([_][]const u8{
+        "SELECT r.id, p.name, count(*) AS n FROM (SELECT * FROM {rows} LIMIT 0) r LEFT JOIN {people} p ON r.id = p.k GROUP BY r.id, p.name",
+        "SELECT r.id, p.name, count(*) AS n FROM (SELECT * FROM {rows} LIMIT 0) r JOIN {people} p ON r.id = p.k GROUP BY r.id, p.name",
+        "SELECT p.k, p.name, w.name AS place, count(*) AS n FROM (SELECT * FROM {rows} LIMIT 0) r JOIN {people} p ON r.id = p.k JOIN {places} w ON p.place = w.k GROUP BY p.k, p.name, w.name",
+        "SELECT p.name, p.k, count(*) AS n FROM (SELECT * FROM {rows} LIMIT 0) r JOIN {people} p ON r.id = p.k GROUP BY GROUPING SETS ((p.name, p.k), (p.k))",
+        "SELECT DISTINCT r.id, p.name FROM (SELECT * FROM {rows} LIMIT 0) r CROSS JOIN (SELECT k, name FROM {people} INTERSECT SELECT k, name FROM {twice}) p",
+        "WITH e AS (SELECT r.id, p.name, count(*) AS n FROM (SELECT * FROM {rows} LIMIT 0) r LEFT JOIN {people} p ON r.id = p.k GROUP BY r.id, p.name) SELECT x.id, y.n FROM e x JOIN e y ON x.id = y.id",
+    }) |form| for ([_]usize{ 1, 8 }) |workers| {
+        errdefer std.debug.print("{d} workers, {s}\n", .{ workers, form });
+        const got = try run(a, try files.sql(form), workers, null, false);
+        try t.expectEqualStrings("", got.said);
+        try t.expectEqual(null, got.keys);
+    };
+}
+
 test "keys that follow from others: a long way costs no more than its length" {
     var files: Files = undefined;
     try files.init();

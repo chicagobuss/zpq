@@ -1456,6 +1456,7 @@ const Planner = struct {
     /// there while the groups are made, so all rows come straight from those joins.
     fn enoughFor(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, from: []const Draft) !?c.GroupPlan.Enough {
         const found = try enough.of(p.arena, p.bound, p.programs, under, keys) orelse return null;
+        if (from.len == 0) return null; // LIMIT 0: no row, so no table that one goes through
         const once = try p.arena.alloc(c.Sealed(c.Matches), found.once.len);
         for (once, found.once) |*table, join| for (from, 0..) |one, i| {
             const held = for (one.steps.items) |sid| {

@@ -42,8 +42,9 @@ pub const Host = struct {
 /// Run a plan to its one answer or its one error. An attempt that fails for a reason the plan foresaw is followed by
 /// another, which starts from the first row. If rows are out already that nobody can take back, that one writes only
 /// what comes after them. For this the plan has to promise the same rows, and every source has to be the same as
-/// before, which only a known version tells. Incorrect data is never a reason to try again. A row that a join can't
-/// work out a key for is one if the plan says so: there is a form then that asks for the key only if it is compared.
+/// before, which only a known version tells, or a sink that compares the rows. Incorrect data is never a reason to try
+/// again. A row that a join can't work out a key for is one if the plan says so: there is a form then that asks for the
+/// key only if it is compared.
 ///
 /// An attempt that runs out of memory isn't helped along: whether that is enough would depend on how its workers happen
 /// to run. What each plan ends with is, which needs the same every time.
@@ -51,6 +52,7 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
     if (profile.enabled and host.profiler != null) r.timed = true;
     try checkEnd(r.plan, sink);
     r.attempt = whereToBegin(r.plan, sink);
+    var rows_out = false;
     while (true) {
         const spec = &r.plan.attempts[r.attempt];
         r.in_join = false;
@@ -86,7 +88,9 @@ pub fn run(host: Host, r: *c.Run, sink: c.Sink) !void {
                 error.NotProven => .proof,
                 else => if (r.in_join and r.plan.bound.evaluator.row_error(err)) .fault else return err,
             };
-            r.attempt = next(r, spec, sink, reason, r.written > 0) orelse return err;
+            rows_out = rows_out or r.written > 0;
+            r.attempt = next(r, spec, sink, reason, rows_out) orelse return err;
+            if (sink.mode == .rechecked) r.written = 0;
             // What the heap still keeps of this attempt is in nobody's budget, and the next one would come on top.
             if (r.plan.attempts[r.attempt].budget.peak != std.math.maxInt(usize)) memory.trimHeap();
         }
@@ -125,7 +129,7 @@ fn whereToBegin(plan: *const c.Plan, sink: c.Sink) usize {
 /// Whether one attempt can take over from another even if rows are out already.
 fn canGoOn(plan: *const c.Plan, sink: c.Sink) bool {
     return switch (sink.mode) {
-        .staged => true,
+        .staged, .rechecked => true,
         .resumable => pinned(plan.bound.sources),
         .irreversible => false,
     };
@@ -140,7 +144,8 @@ fn fillInputs(r: *c.Run) void {
     }
 }
 
-fn pinned(sources: []const c.Source) bool {
+/// Whether every source is known to be the same whenever it is read.
+pub fn pinned(sources: []const c.Source) bool {
     return for (sources) |source| {
         if (!source.canReplayPinned()) break false;
     } else true;
@@ -152,7 +157,7 @@ fn next(r: *const c.Run, spec: *const c.Attempt, sink: c.Sink, reason: c.Reason,
         // If this could only follow as long as no rows are out, a query might be answered at a limit and not at a
         // higher one, where memory lasts until the first rows.
         if (r.plan.attempts[edge.target].reads_again and !canGoOn(r.plan, sink)) continue;
-        if (!rows_out or edge.same_rows and pinned(r.plan.bound.sources)) return edge.target;
+        if (!rows_out or edge.same_rows and (sink.mode == .rechecked or pinned(r.plan.bound.sources))) return edge.target;
     };
     return null;
 }
@@ -786,6 +791,11 @@ const RunningAttempt = struct {
             try a.sink.write(a.sink.ctx, new);
             a.query.written += kept(new);
             return;
+        }
+        if (a.sink.mode == .rechecked) {
+            // Part of them may be out even if this fails, and the sink knows how much.
+            a.query.written += kept(new);
+            return a.sink.write(a.sink.ctx, new);
         }
         a.query.torn = a.sink.mode != .staged;
         try a.sink.write(a.sink.ctx, new);

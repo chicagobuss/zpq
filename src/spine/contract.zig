@@ -368,7 +368,7 @@ pub const Run = struct {
     plan: *const Plan,
     attempt: usize = 0,
     /// Rows of the answer that are out and can't be taken back. The next
-    /// attempt leaves out as many from its front.
+    /// attempt leaves out as many from its front, unless its sink does so.
     written: u64 = 0,
     /// The sink failed inside a row or between two, so nothing can follow.
     torn: bool = false,
@@ -1883,6 +1883,9 @@ pub const OutputKeeper = struct {
 /// - `staged`: can abort and restart from 0 (e.g. a seekable temp file truncated at next `begin`, or memory buffer).
 /// - `resumable`: row-resumable text stream (JSONL/JSON/CSV); a retry skips `Run.written` rows if the plan guarantees
 ///   the same rows and sources are pinned. Any mid-write or commit failure is terminal.
+/// - `rechecked`: the same stream where nobody knows whether the sources are still the same. The sink gets all rows
+///   again. It writes only those that aren't out, and compares the others with what is: `output/recheck.zig`. So here
+///   too the plan has to guarantee the same rows.
 /// - `irreversible`: non-seekable binary stream (e.g. Parquet to stdout); retry closes at the first possible external
 ///   byte (including the header on 0 rows), and frames are never replayed.
 pub const Sink = struct {
@@ -1914,7 +1917,7 @@ pub const Sink = struct {
     commit: *const fn (*anyopaque) anyerror!void,
     abort: *const fn (*anyopaque) void,
 
-    pub const Mode = enum { staged, resumable, irreversible };
+    pub const Mode = enum { staged, resumable, rechecked, irreversible };
 };
 
 test "a step can evaluate a bound projection without knowing its representation" {

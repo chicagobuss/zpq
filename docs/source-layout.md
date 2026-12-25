@@ -67,7 +67,8 @@ of them. Who may import whom is in `tools/check/import_order.zig`, and every bui
 - **A plan names its ways out beforehand.** Each attempt says which one follows if its memory runs out, or if something
   that it relied on turns out not to hold, such as what a footer says. The next attempt starts from the first row. If rows
   are out already that nobody can take back, it writes only those after them. That is allowed only if the plan promises
-  the same rows again and every input is still at the same version.
+  the same rows again and every input is still at the same version. Where an input has no exact version, the sink gets
+  all rows again and compares those that are out (`output/recheck.zig`).
 - **Later attempts need less.** The first runs at full speed, and the last ones with one worker and the smallest pieces,
   so what they need is the same every time. If the last one doesn't fit either, the query is refused with the step that
   asked for more.

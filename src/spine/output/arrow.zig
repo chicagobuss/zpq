@@ -5,6 +5,7 @@ const std = @import("std");
 const C = @import("../contract.zig");
 const frames = @import("frames.zig");
 const flat_names = @import("flat_names.zig");
+const Recheck = @import("recheck.zig").Recheck;
 const dec_sum = @import("../../core/dec_sum.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
@@ -29,6 +30,15 @@ pub const Batch = struct {
         /// Two, or three for texts.
         count: usize,
     };
+
+    /// The same rows are always the same batches with the same buffers.
+    fn addTo(batch: Batch, hash: anytype) void {
+        hash.update(std.mem.asBytes(&batch.rows));
+        for (batch.columns) |part| for (part.buffers[0..part.count]) |buffer| {
+            hash.update(std.mem.asBytes(&buffer.len));
+            hash.update(buffer);
+        };
+    }
 };
 
 /// How Arrow writes this type in a few letters.
@@ -673,18 +683,22 @@ pub const Sink = struct {
     begun: bool = false,
     /// How many rows are out. Null if a batch may be out in part.
     given: ?u64 = 0,
+    /// For sources that nobody can tell from others: see `.rechecked` in the contract. It counts rows.
+    recheck: ?Recheck = null,
 
     pub fn init(columns: Columns, out: Out, diag: ?*Diag) Sink {
         return .{ .columns = columns, .out = out, .diag = diag, .rows = .init(.failing, columns) };
     }
 
     pub fn sink(s: *Sink) C.Sink {
-        return .{ .ctx = s, .begin = begin, .encode = encode, .write = write, .resumeAt = resumeAt, .commit = commit, .abort = abort };
+        const mode: C.Sink.Mode = if (s.recheck != null) .rechecked else .resumable;
+        return .{ .ctx = s, .mode = mode, .begin = begin, .encode = encode, .write = write, .resumeAt = resumeAt, .commit = commit, .abort = abort };
     }
 
     fn begin(ctx: *anyopaque, lease: C.Lease) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         s.rows = .init(lease.allocator, s.columns);
+        if (s.recheck) |*r| r.begin();
     }
 
     fn write(ctx: *anyopaque, offer: C.Offer) anyerror!void {
@@ -732,11 +746,19 @@ pub const Sink = struct {
     }
 
     fn give(s: *Sink, batch: Batch) !void {
+        if (s.recheck) |*r| if (r.left() > 0) {
+            batch.addTo(&r.again);
+            return r.repeated(batch.rows);
+        };
         const before = s.given.?;
         s.given = null;
         try s.start();
         try s.out.batch(s.out.ctx, batch);
         s.given = before + batch.rows;
+        if (s.recheck) |*r| {
+            batch.addTo(&r.sent);
+            r.wrote(batch.rows);
+        }
     }
 
     fn start(s: *Sink) !void {
@@ -748,6 +770,7 @@ pub const Sink = struct {
     fn commit(ctx: *anyopaque) anyerror!void {
         const s: *Sink = @ptrCast(@alignCast(ctx));
         try s.handOn();
+        if (s.recheck) |*r| try r.end();
         try s.start();
         abort(ctx);
     }

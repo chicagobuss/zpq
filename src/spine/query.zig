@@ -41,6 +41,7 @@ pub const output_file = @import("output/file.zig");
 pub const output_remote = @import("output/remote.zig");
 pub const flat_names = @import("output/flat_names.zig");
 pub const Restart = @import("output/text.zig").Restart;
+pub const recheck = @import("output/recheck.zig");
 
 test {
     _ = json;
@@ -708,6 +709,12 @@ pub const Query = struct {
             .limit => {},
             else => break true,
         } else false;
+    }
+
+    /// Whether its files are known to be the same whenever they are read. If not, a sink that can't take rows back had
+    /// better compare them (`.rechecked`): otherwise only the slowest attempt can be relied on.
+    pub fn isPinned(q: *const Query) bool {
+        return drive.pinned(q.bound.sources);
     }
 
     /// Run it, and say which of the plan's attempts gave the answer.

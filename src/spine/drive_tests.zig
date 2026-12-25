@@ -25,7 +25,7 @@ const sources = [_]c.Source{
     .{ .name = "a", .schema = schema, .versions = &.{"1"}, .replayable = true },
     .{ .name = "b", .schema = schema, .versions = &.{"1"}, .replayable = true },
 };
-const unpinned = [_]c.Source{ sources[0], .{ .name = "b", .schema = schema, .versions = &.{""}, .replayable = true } };
+pub const unpinned = [_]c.Source{ sources[0], .{ .name = "b", .schema = schema, .versions = &.{""}, .replayable = true } };
 const bound: c.Bound = .{ .sources = &sources, .relations = &.{}, .evaluator = evaluator, .root = .of(0) };
 
 /// Steps the plans below pick from. `rows` hands every row on `times` over, `sort` hands rows out in order up to a
@@ -424,14 +424,22 @@ const Out = struct {
     staged: bool = true,
     /// Nothing that was written can be followed by another attempt.
     irreversible: bool = false,
+    /// It gets all rows again and compares them with those that are out.
+    rechecked: bool = false,
+    /// So many of them have come again.
+    made: usize = 0,
     writes: usize = none, // how many succeed
     failure: anyerror = error.NoSpaceLeft,
     again: bool = false, // only one write fails
     commits: usize = 0,
 
     fn sink(out: *Out) c.Sink {
-        const mode: c.Sink.Mode = if (out.irreversible) .irreversible else if (out.staged) .staged else .resumable;
-        return .{ .ctx = out, .mode = mode, .write = write, .commit = commit, .abort = abort };
+        const mode: c.Sink.Mode = if (out.irreversible) .irreversible else if (out.rechecked) .rechecked else if (out.staged) .staged else .resumable;
+        return .{ .ctx = out, .mode = mode, .begin = begin, .write = write, .commit = commit, .abort = abort };
+    }
+    fn begin(ctx: *anyopaque, _: c.Lease) anyerror!void {
+        const out: *Out = @ptrCast(@alignCast(ctx));
+        out.made = 0;
     }
     fn write(ctx: *anyopaque, offer: c.Offer) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
@@ -441,16 +449,21 @@ const Out = struct {
         }
         if (out.writes != none) out.writes -= 1;
         for (offer.tile.columns[0].data.int, 0..) |row, lane| {
-            if (c.isSet(offer.tile.keep, lane)) try out.rows.append(std.testing.allocator, row);
+            if (!c.isSet(offer.tile.keep, lane)) continue;
+            defer out.made += 1;
+            if (out.rechecked and out.made < out.rows.items.len) {
+                if (out.rows.items[out.made] != row) return error.SourceChanged;
+            } else try out.rows.append(std.testing.allocator, row);
         }
     }
     fn commit(ctx: *anyopaque) anyerror!void {
         const out: *Out = @ptrCast(@alignCast(ctx));
+        if (out.rechecked and out.made < out.rows.items.len) return error.SourceChanged;
         out.commits += 1;
     }
     fn abort(ctx: *anyopaque) void {
         const out: *Out = @ptrCast(@alignCast(ctx));
-        if (out.staged) out.rows.clearRetainingCapacity();
+        if (out.staged and !out.rechecked) out.rows.clearRetainingCapacity();
     }
 };
 
@@ -1168,6 +1181,59 @@ test "rows that are out stay out, and the next attempt writes only what comes af
     };
 }
 
+test "a sink that compares the rows that come again needs no known version, but the plan's promise" {
+    const all: []const i64 = &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const same = [_][1]c.Edge{
+        .{.{ .reason = .capacity, .target = 1, .same_rows = true }},
+        .{.{ .reason = .capacity, .target = 2, .same_rows = true }},
+    };
+    const other = [_]c.Edge{.{ .reason = .capacity, .target = 1 }};
+    const later: Shape = &.{.{ .arms = &.{.{ .read = .of(2), .steps = &.{} }}, .into = .of(4) }};
+    for (each_worker_count) |workers| for (0..all.len) |first| {
+        // The second attempt may end before it comes to a row that is new.
+        for (0..all.len) |second| {
+            const attempts = [_]c.Attempt{
+                attemptOf(in_order, workers, &same[0]), attemptOf(in_order, workers, &same[1]), attemptOf(in_order, 1, &.{}),
+            };
+            var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sources = &unpinned, .runs_out_after = &.{ first, second } };
+            bench.out.rechecked = true;
+            try often(&bench, &attempts, all);
+            try std.testing.expectEqual(3, bench.last_steps);
+        }
+        var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .sources = &unpinned, .runs_out_after = &.{first} };
+        bench.out.rechecked = true;
+        // If the plan doesn't promise the same rows, others would look like another file.
+        const loose = [_]c.Attempt{ attemptOf(in_order, workers, &other), attemptOf(in_order, 1, &.{}) };
+        try often(&bench, &loose, if (first == 0) all else error.OutOfMemory);
+        // Rows stay out when an attempt between them ends before it has any.
+        bench = .{ .disk = .{ .files = &.{numbers} }, .sources = &unpinned, .runs_out_after = &.{ first, 0 } };
+        bench.out.rechecked = true;
+        const then_loose = [_]c.Attempt{
+            attemptOf(in_order, workers, &same[0]),
+            attemptOf(in_order, workers, &.{.{ .reason = .capacity, .target = 2 }}),
+            attemptOf(in_order, 1, &.{}),
+        };
+        try often(&bench, &then_loose, if (first == 0) all else error.OutOfMemory);
+        // Nor may they if a write fails: part of its rows may be out, and only the sink knows how much.
+        for ([_][]const c.Attempt{ &loose, &.{ attemptOf(in_order, workers, &same[0]), loose[1] } }, [_]bool{ false, true }) |two, goes_on| {
+            bench = .{ .disk = .{ .files = &.{numbers} }, .sources = &unpinned };
+            bench.out = .{ .rechecked = true, .writes = 0, .again = true, .failure = error.OutOfMemory };
+            defer bench.out.rows.deinit(std.testing.allocator);
+            const ran = bench.run(two);
+            if (goes_on) try ran else try std.testing.expectError(error.OutOfMemory, ran);
+            try std.testing.expectEqualSlices(i64, if (goes_on) all else &.{}, bench.out.rows.items);
+        }
+        // If it does, a file with others is another one, and so is one with fewer. One that has more came later.
+        for ([_]File{ &.{&.{rowsOf(&.{ 1, 2, 3, 0, 5 })}}, &.{&.{rowsOf(&.{ 1, 2, 3 })}}, numbers ++ .{&.{rowsOf(&.{13})}} }, [_][]const i64{ &.{ 1, 2, 3, 0, 5 }, &.{ 1, 2, 3 }, all ++ .{13} }) |now, rows| {
+            bench = .{ .disk = .{ .files = &.{ numbers, now } }, .sources = &unpinned, .runs_out_after = &.{first} };
+            bench.out.rechecked = true;
+            const changed = [_]c.Attempt{ attemptOf(in_order, workers, &same[0]), attemptOf(later, 1, &.{}) };
+            const equal = std.mem.startsWith(i64, rows, all[0..first]);
+            try often(&bench, &changed, if (equal) rows else error.SourceChanged);
+        }
+    };
+}
+
 test "a sink that holds rows back says how many are out, and the next attempt goes on after them" {
     const Holds = struct {
         rows: std.ArrayList(i64) = .empty,
@@ -1294,6 +1360,9 @@ test "whether an answer fits the limit doesn't depend on which segment was read 
         // None ever can: there is no way back, or nobody knows that the source is the same. Then only the last is run.
         .{ .out = .{ .irreversible = true }, .ahead = false, .ahead_before = false },
         .{ .out = .{ .staged = false }, .sources = &unpinned, .ahead = false, .ahead_before = false },
+        // Unless the sink compares what comes again.
+        .{ .out = .{ .rechecked = true }, .sources = &unpinned, .ahead = true },
+        .{ .out = .{ .rechecked = true }, .sources = &unpinned, .same_rows = false, .ahead = false },
         // Without a limit nothing can run out.
         .{ .out = .{ .irreversible = true }, .limit = none, .holds = none, .ahead = true },
     }) |case| for ([_]usize{ 2, 3, 8 }) |workers| for ([_]usize{ 1, 2 }) |slow| {
@@ -1543,6 +1612,7 @@ test "an attempt that reads again follows another only where rows that are out a
     for ([_]Case{
         .{ .out = .{ .staged = true }, .sources = &unpinned, .all_three = true },
         .{ .out = .{ .staged = false }, .all_three = true },
+        .{ .out = .{ .rechecked = true }, .sources = &unpinned, .all_three = true },
         // Else it would depend on whether memory runs out before the first rows, which comes earlier at a lower limit.
         .{ .out = .{ .staged = false }, .sources = &unpinned, .all_three = false },
         .{ .out = .{ .irreversible = true }, .all_three = false },

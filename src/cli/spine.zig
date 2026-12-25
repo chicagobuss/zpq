@@ -353,20 +353,19 @@ const FdWriter = struct {
 
 fn runTextToWriter(gpa: std.mem.Allocator, q: *const spine.Query, format: Format, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag, timed: bool, profiler: ?*zpq.profile.Profiler) !spine.contract.Run {
     return switch (format) {
-        .jsonl => blk: {
-            var out = spine.jsonl.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
-        },
-        .json => blk: {
-            var out = spine.json.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
-        },
-        .csv => blk: {
-            var out = spine.csv.Sink.initShape(q.schema(), q.shape(), writer, diag);
-            break :blk try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
-        },
+        .jsonl => runText(spine.jsonl.Sink, gpa, q, writer, diag, timed, profiler),
+        .json => runText(spine.json.Sink, gpa, q, writer, diag, timed, profiler),
+        .csv => runText(spine.csv.Sink, gpa, q, writer, diag, timed, profiler),
         .parquet, .arrow => unreachable, // these don't go through a text writer
     };
+}
+
+fn runText(comptime Sink: type, gpa: std.mem.Allocator, q: *const spine.Query, writer: *std.Io.Writer, diag: *zpq.core.diag.Diag, timed: bool, profiler: ?*zpq.profile.Profiler) !spine.contract.Run {
+    var out = Sink.initShape(q.schema(), q.shape(), writer, diag);
+    var buffer: [4096]u8 = undefined;
+    var rechecked: spine.recheck.Writer = .init(writer, &buffer);
+    if (!q.isPinned()) out.rechecked = &rechecked;
+    return q.runIntoProfiled(gpa, out.sink(), timed, profiler);
 }
 
 /// An Arrow stream. If the query fails when part of it is out already, whoever reads it is told that it is broken off.
@@ -382,6 +381,7 @@ fn arrowTo(gpa: std.mem.Allocator, q: *const spine.Query, fd: zpq.local_fs.fd_t,
     };
     errdefer stream.abort();
     var out: spine.arrow.Sink = .init(try .of(arena.allocator(), q.schema(), q.shape(), diag), stream.batches(), diag);
+    if (!q.isPinned()) out.recheck = .{};
     var state = try q.runIntoProfiled(gpa, out.sink(), timed, profiler);
     try stream.finish();
     state.summary.sink_ns += stream.sink_ns;

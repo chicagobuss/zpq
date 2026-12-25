@@ -176,9 +176,10 @@ For S3 and Azure Blob Storage, zpq checks the version of each remote file as it 
 change during the query, it fails with `SourceChanged`. The
 version is the store's ETag, strong or weak, quoted or not. For a store that sends none it is the file's length together
 with its `Last-Modified`. With a weak ETag or none a change between two reads may go unnoticed, for example if the new
-file has the same length and was written within the same second. So a query over such files never starts again after its
-first rows are out, never reads them twice to answer `ORDER BY ... LIMIT` faster, and later queries read their footers
-anew. This is apart from the aligned joins above, which need a strong ETag for each source.
+file has the same length and was written within the same second. So such files are never read twice to answer
+`ORDER BY ... LIMIT` faster, and later queries read their footers anew. If memory runs out when the first rows are out,
+the query makes its answer again from the start and compares what is out with it. If that isn't the same, it fails with
+`SourceChanged`. This is apart from the aligned joins above, which need a strong ETag for each source.
 
 For SQL and aggregate fan-out with multiple workers, each remote path read more than once needs a strong ETag.
 This includes a file split across workers and a small table read by every worker. If the store supplies only a weak

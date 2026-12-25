@@ -141,6 +141,9 @@ fn run(sql: []const u8, how: How) !Ran {
     var out: std.Io.Writer.Allocating = .init(t.allocator);
     errdefer out.deinit();
     var text = query.jsonl.Sink.init(q.schema(), &out.writer, null);
+    var buffer: [64]u8 = undefined;
+    var rechecked: query.recheck.Writer = .init(&out.writer, &buffer);
+    if (how.mode == .rechecked) text.rechecked = &rechecked;
     var sink = text.sink();
     var staged: Staged = .{ .out = &out, .inner = sink };
     if (how.mode == .staged) sink = staged.sink() else sink.mode = how.mode;
@@ -176,7 +179,7 @@ const Staged = struct {
     }
 };
 
-const sinks = [_]c.Sink.Mode{ .resumable, .staged, .irreversible };
+const sinks = [_]c.Sink.Mode{ .resumable, .rechecked, .staged, .irreversible };
 
 /// The join that most of these are about, and the condition by itself.
 const joined = " FROM $a JOIN $b ON a.id = b.id AND int(a.s AS INT) = b.x ";

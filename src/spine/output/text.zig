@@ -12,13 +12,15 @@
 const std = @import("std");
 const C = @import("../contract.zig");
 const frames = @import("frames.zig");
+const recheck = @import("recheck.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const Allocator = std.mem.Allocator;
 
 /// Takes back all that was written, where that can be done: in a buffer, or a file nobody has seen yet.
 pub const Restart = struct { ctx: *anyopaque, run: *const fn (*anyopaque) anyerror!void };
 
-/// Writes to any `std.Io.Writer`. A second attempt goes on where the first ended, or from the first row with `restart`.
+/// Writes to any `std.Io.Writer`. A second attempt goes on where the first ended, or from the first row with `restart`
+/// or `rechecked`.
 pub fn Sink(comptime Format: type) type {
     return struct {
         schema: C.Schema,
@@ -26,6 +28,8 @@ pub fn Sink(comptime Format: type) type {
         writer: *std.Io.Writer,
         diag: ?*Diag,
         restart: ?Restart = null,
+        /// It writes to `writer`. For sources that nobody can tell from others: see `.rechecked` in the contract.
+        rechecked: ?*recheck.Writer = null,
         opened: bool = false,
         /// Whether a row is out, as part of a tile or of a frame.
         begun: bool = false,
@@ -43,8 +47,8 @@ pub fn Sink(comptime Format: type) type {
         pub fn sink(s: *Self) C.Sink {
             return .{
                 .ctx = s,
-                .mode = if (s.restart == null) .resumable else .staged,
-                .begin = if (s.restart == null) null else begin,
+                .mode = if (s.restart != null) .staged else if (s.rechecked != null) .rechecked else .resumable,
+                .begin = if (s.restart != null or s.rechecked != null) begin else null,
                 .encode = encode,
                 .write = write,
                 .commit = commit,
@@ -54,14 +58,36 @@ pub fn Sink(comptime Format: type) type {
 
         fn begin(ctx: *anyopaque, _: C.Lease) anyerror!void {
             const s: *Self = @ptrCast(@alignCast(ctx));
-            try s.restart.?.run(s.restart.?.ctx);
+            if (s.restart) |restart| try restart.run(restart.ctx) else s.rechecked.?.begin();
             s.opened = false;
             s.begun = false;
         }
 
+        fn to(s: *const Self) *std.Io.Writer {
+            return if (s.rechecked) |one| &one.interface else s.writer;
+        }
+
+        fn why(s: *const Self, err: anyerror) anyerror {
+            const changed = if (s.rechecked) |one| one.changed else false;
+            return if (changed) error.SourceChanged else err;
+        }
+
         fn write(ctx: *anyopaque, offer: C.Offer) anyerror!void {
             const s: *Self = @ptrCast(@alignCast(ctx));
-            const w = s.writer;
+            s.put(offer) catch |err| {
+                // The rows before the one that failed go out, as they do without `rechecked`.
+                if (err != error.WriteFailed) s.handOn() catch |other| return s.why(other);
+                return s.why(err);
+            };
+            s.handOn() catch |err| return s.why(err);
+        }
+
+        fn handOn(s: *Self) !void {
+            if (s.rechecked) |one| try one.interface.flush();
+        }
+
+        fn put(s: *Self, offer: C.Offer) !void {
+            const w = s.to();
             switch (offer) {
                 .tile => |tile| {
                     if (tile.columns.len != s.schema.len) return error.SchemaMismatch;
@@ -85,15 +111,19 @@ pub fn Sink(comptime Format: type) type {
         fn open(s: *Self) !void {
             if (s.opened) return;
             if (@hasDecl(Format, "check")) try Format.check(s.shape, s.diag);
-            try Format.open(s.writer, s.schema, s.shape);
+            try Format.open(s.to(), s.schema, s.shape);
             s.opened = true;
         }
 
         fn commit(ctx: *anyopaque) anyerror!void {
             const s: *Self = @ptrCast(@alignCast(ctx));
+            s.finish() catch |err| return s.why(err);
+        }
+
+        fn finish(s: *Self) !void {
             try s.open();
-            try Format.close(s.writer);
-            try s.writer.flush();
+            try Format.close(s.to());
+            if (s.rechecked) |one| try one.finish() else try s.writer.flush();
         }
 
         fn abort(_: *anyopaque) void {}

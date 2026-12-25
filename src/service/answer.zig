@@ -86,6 +86,7 @@ pub fn arrow(setting: Setting, memory: std.mem.Allocator, asked: spine.Query.Sou
     defer names.deinit();
     const columns: spine.arrow.Columns = try .of(names.allocator(), q.schema(), q.shape(), setting.diag);
     var sink: spine.arrow.Sink = .init(columns, out, setting.diag);
+    if (!q.isPinned()) sink.recheck = .{};
     _ = try running.run(setting, sink.sink(), false);
     return memory.dupe(u8, "{}");
 }

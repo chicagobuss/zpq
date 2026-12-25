@@ -3,6 +3,7 @@
 const std = @import("std");
 const c = @import("contract.zig");
 const text = @import("output/text.zig");
+const recheck = @import("output/recheck.zig");
 const Diag = @import("../core/diag.zig").Diag;
 const drive_tests = @import("drive_tests.zig");
 const Bench = drive_tests.Bench;
@@ -66,8 +67,14 @@ test "spine text: it is the same whether the workers or the sink write the rows"
     const t = std.testing;
     const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = true }};
     const text_of = struct {
-        fn run(bench: *Bench, workers: usize, peak: usize, diag: *Diag, out: *std.Io.Writer.Allocating) !void {
+        fn run(bench: *Bench, workers: usize, peak: usize, rechecks: bool, diag: *Diag, out: *std.Io.Writer.Allocating) !void {
             var sink: text.Sink(List) = .init(schema, &out.writer, diag);
+            var buffer: [100]u8 = undefined;
+            var rechecked: recheck.Writer = .init(&out.writer, &buffer);
+            if (rechecks) {
+                sink.rechecked = &rechecked;
+                bench.sources = &drive_tests.unpinned;
+            }
             bench.sink = sink.sink();
             var attempts = [_]c.Attempt{ attemptOf(handed_out, workers, edges), attemptOf(handed_out, 1, &.{}) };
             for (&attempts) |*attempt| attempt.budget.peak = peak;
@@ -82,10 +89,10 @@ test "spine text: it is the same whether the workers or the sink write the rows"
         var alone: Bench = .{ .disk = .{ .files = &.{numbers} } };
         var said: Diag = .{};
         const ends: anyerror!void = if (unwritable == null) {} else error.Unwritable;
-        try t.expectEqual(ends, text_of(&alone, 1, 1 << 20, &said, &want));
+        try t.expectEqual(ends, text_of(&alone, 1, 1 << 20, false, &said, &want));
 
         // A segment that comes late, workers that go one after another from some point on, and frames of any size.
-        for ([_]usize{ 2, 3, 8 }) |workers| for (0..numbers.len + 1) |slow| for ([_]usize{ 1, 2, none }) |room| {
+        for ([_]usize{ 2, 3, 8 }) |workers| for (0..numbers.len + 1) |slow| for ([_]usize{ 1, 2, none }) |room| for ([_]bool{ false, true }) |rechecks| {
             for ([_]usize{ 64 << 10, 1 << 20 }) |peak| for (0..10) |_| {
                 var bench: Bench = .{ .disk = .{
                     .files = &.{numbers},
@@ -95,7 +102,7 @@ test "spine text: it is the same whether the workers or the sink write the rows"
                 var got: std.Io.Writer.Allocating = .init(t.allocator);
                 defer got.deinit();
                 var diag: Diag = .{};
-                try t.expectEqual(ends, text_of(&bench, workers, peak, &diag, &got));
+                try t.expectEqual(ends, text_of(&bench, workers, peak, rechecks, &diag, &got));
                 try t.expectEqualStrings(want.written(), got.written());
                 try t.expectEqualDeep(said.detail, diag.detail);
                 // Where the workers hold more tiles than there is room for, the second attempt writes the missing rows.
@@ -104,18 +111,69 @@ test "spine text: it is the same whether the workers or the sink write the rows"
             };
         };
         // Any allocation can fail. Then the next attempt goes on behind the last frame.
-        for ([_]usize{ 2, 3 }) |workers| for (0..10_000) |target| {
+        for ([_]usize{ 2, 3 }) |workers| for ([_]bool{ false, true }) |rechecks| for (0..10_000) |target| {
             var memory: FailsOnce = .{ .target = target };
             var bench: Bench = .{ .disk = .{ .files = &.{numbers} }, .allocator = memory.allocator() };
             var got: std.Io.Writer.Allocating = .init(t.allocator);
             defer got.deinit();
             var diag: Diag = .{};
-            try t.expectEqual(ends, text_of(&bench, workers, 1 << 20, &diag, &got));
+            try t.expectEqual(ends, text_of(&bench, workers, 1 << 20, rechecks, &diag, &got));
             try t.expectEqualStrings(want.written(), got.written());
             try t.expectEqualDeep(said.detail, diag.detail);
             if (memory.asked.load(.monotonic) <= target) break;
         } else return error.TestUnexpectedResult;
     }
+}
+
+test "spine text: an answer that begins in another way than what is out is of another file" {
+    const t = std.testing;
+    const tile = struct {
+        fn of(ns: []const i64) c.Offer {
+            return .{ .tile = .{ .len = ns.len, .columns = &.{.{ .data = .{ .int = ns } }} } };
+        }
+    }.of;
+    // It is noticed at a row, or at the end if there are too few.
+    for ([_][]const i64{ &.{ 3, 5, 6 }, &.{3} }) |again| {
+        var out: std.Io.Writer.Allocating = .init(t.allocator);
+        defer out.deinit();
+        var buffer: [100]u8 = undefined;
+        var rechecked: recheck.Writer = .init(&out.writer, &buffer);
+        var in_text: text.Sink(List) = .init(schema, &out.writer, null);
+        in_text.rechecked = &rechecked;
+        const sink = in_text.sink();
+        const lease: c.Lease = .{ .allocator = t.allocator, .bytes = none };
+        try sink.begin.?(sink.ctx, lease);
+        try sink.write(sink.ctx, tile(&.{ 3, 4 }));
+        const before = out.written().len;
+        try sink.begin.?(sink.ctx, lease);
+        if (again.len > 1) {
+            try t.expectError(error.SourceChanged, sink.write(sink.ctx, tile(again)));
+        } else {
+            try sink.write(sink.ctx, tile(again));
+            try t.expectError(error.SourceChanged, sink.commit(sink.ctx));
+        }
+        try t.expectEqual(before, out.written().len);
+    }
+}
+
+test "spine text: where only a part could be written, nothing follows" {
+    const t = std.testing;
+    const edges: []const c.Edge = &.{.{ .reason = .capacity, .target = 1, .same_rows = true }};
+    for ([_]usize{ 1, 3 }) |workers| for ([_]usize{ 0, 1, 150 }) |fits| {
+        var room: [150]u8 = undefined;
+        var out: std.Io.Writer = .fixed(room[0..fits]);
+        var buffer: [100]u8 = undefined;
+        var rechecked: recheck.Writer = .init(&out, &buffer);
+        var sink: text.Sink(List) = .init(schema, &out, null);
+        sink.rechecked = &rechecked;
+        var bench: Bench = .{
+            .disk = .{ .files = &.{numbers} },
+            .sources = &drive_tests.unpinned,
+            .sink = sink.sink(),
+        };
+        try t.expectError(error.WriteFailed, bench.run(&.{ attemptOf(handed_out, workers, edges), attemptOf(handed_out, 1, &.{}) }));
+        try t.expectEqual(1, bench.disk.opened.load(.monotonic));
+    };
 }
 
 test "spine text: rows wait in it, and one that can't be written goes on as it came" {

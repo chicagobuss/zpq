@@ -558,6 +558,69 @@ test "arrow: a sink whose memory ran out says how many rows are out, and drops t
     try t.expect(in_batches > 0);
 }
 
+test "arrow: batches that are out aren't given again, and others in their place are of another file" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var prng: std.Random.DefaultPrng = .init(24);
+    const plain = try anything(arena.allocator(), prng.random(), 20_000, true);
+    // The same but for one value in the first batch, and in the last.
+    var others: [2]c.Tile = undefined;
+    for (&others, [_]usize{ 5, 19_999 }) |*other, lane| {
+        const columns = try arena.allocator().dupe(c.Column, plain.columns);
+        const column = for (columns) |*column| {
+            if (column.data == .int) break column;
+        } else return error.TestUnexpectedResult;
+        const values = try arena.allocator().dupe(i64, column.data.int);
+        const valid = try arena.allocator().dupe(u64, column.valid);
+        values[lane] = if (c.isSet(valid, lane) and values[lane] == 1) 0 else 1;
+        valid[lane / 64] |= @as(u64, 1) << @intCast(lane % 64);
+        column.* = .{ .data = .{ .int = values }, .valid = valid };
+        other.* = plain;
+        other.columns = columns;
+    }
+    var want: Written = .{};
+    defer want.bytes.deinit(t.allocator);
+    var once: arrow.Sink = .init(.all(&everything), want.out(), null);
+    const whole = once.sink();
+    try whole.begin.?(whole.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+    try whole.write(whole.ctx, .{ .tile = plain });
+    try whole.commit(whole.ctx);
+    const Case = struct { again: c.Tile, rows: usize = 20_000, fails: bool = false };
+    for ([_]Case{
+        .{ .again = plain },
+        .{ .again = others[0], .fails = true },
+        .{ .again = others[1] }, // that one wasn't out
+        .{ .again = plain, .rows = 100, .fails = true },
+    }, 0..) |case, n| {
+        errdefer std.debug.print("case {d}\n", .{n});
+        var got: Written = .{};
+        defer got.bytes.deinit(t.allocator);
+        var sink: arrow.Sink = .init(.all(&everything), got.out(), null);
+        sink.recheck = .{};
+        const s = sink.sink();
+        try t.expectEqual(.rechecked, s.mode);
+        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = c.Lease.least_bytes });
+        try s.write(s.ctx, .{ .tile = plain });
+        const out = s.resumeAt.?(s.ctx).?;
+        try t.expect(out > 0 and out < plain.len);
+        s.abort(s.ctx);
+        // The next attempt has more memory, and its rows come in other pieces.
+        try s.begin.?(s.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+        var again = case.again;
+        again.len = case.rows;
+        const ran = inPieces(t.allocator, s, again, &.{ 1024, 1, 63, 64, 65, 700 });
+        if (case.fails) {
+            if (ran) |_| try t.expectError(error.SourceChanged, s.commit(s.ctx)) else |err| try t.expectEqual(error.SourceChanged, err);
+            s.abort(s.ctx);
+            continue;
+        }
+        try ran;
+        try s.commit(s.ctx);
+        try t.expectEqual(want.batches, got.batches);
+        try t.expectEqual(n == 0, std.mem.eql(u8, want.bytes.items, got.bytes.items));
+    }
+}
+
 test "arrow: nothing follows a batch that may be out in part" {
     const Breaks = struct {
         fn schema(_: *anyopaque, _: c.Schema) anyerror!void {}

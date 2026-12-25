@@ -13,24 +13,32 @@ carry incorrect statistics. [Which files, and what to do](docs/statistics-trust.
 
 ### How much faster?
 
-**preliminary, measured on a release candidate** (measured against the published 0.6.4 binary).
-Seconds, summed over the matched queries. Each time is the median of eight paired rounds after warm-up
-in fresh processes on Linux x86-64. A ratio of 2× means the candidate took half as long.
+With 16 workers and warm inputs, 0.7.0 was faster on 361 of 464 cases, including
+39 of 43 ClickBench queries. The geometric mean of the per-query time ratios
+(0.7.0 ÷ 0.6.4) was 0.729 overall and 0.598 on ClickBench.
 
-| Suite | Matched | Workers | Candidate | 0.6.4 | 0.6.4 ÷ Candidate |
-|---|---:|---:|---:|---:|---:|
-| ClickBench | 43/43 | 8 | 10.473 | 14.357 | 1.37× |
-| ClickBench | 43/43 | 1 | 61.411 | 84.281 | 1.37× |
-| TPC-H, 10 GB | 12/22 | 8 | 1.747 | 3.777 | 2.16× |
-| TPC-H, 10 GB | 12/22 | 1 | 9.043 | 13.732 | 1.52× |
-| Mini | 12/15 | 8 | 0.131 | 0.157 | 1.20× |
-| Mini | 12/15 | 1 | 0.224 | 0.278 | 1.24× |
-| Writes | 5/5 | 8 | 0.159 | 2.385 | 15.00× |
-| Writes | 5/5 | 1 | 0.555 | 2.588 | 4.66× |
+The table sums wall times in seconds, so long queries count for more. A speedup of 2×
+means 0.7.0 took half as long. Ratios use the unrounded times.
 
-Mini mixes scans, aggregations and Parquet rewrites. Writes covers copying, combining, changing
-compression, filtering and sorting. The totals exclude ten TPC-H queries that 0.6.4 refused and
-three Mini cases whose answers differed within floating-point tolerance.
+| Suite | Faster on 0.7.0 | 0.7.0 | 0.6.4 | Speedup |
+|---|---:|---:|---:|---:|
+| ClickBench | 39/43 | 8.456 | 12.920 | 1.53× |
+| Study | 305/390 | 27.682 | 37.413 | 1.35× |
+| Local reads | 4/14 | 0.206 | 0.204 | 0.99× |
+| PDS-H | 7/8 | 0.804 | 1.011 | 1.26× |
+| Votes | 1/1 | 0.065 | 0.070 | 1.09× |
+| All reads | 356/456 | 37.212 | 51.618 | 1.39× |
+| Disk writes | 5/8 | 0.626 | 0.666 | 1.06× |
+
+Study runs 15 query shapes across 26 datasets. PDS-H runs Q1 and Q6 on four versions of the
+lineitem table. The eight disk writes are separate from the read totals.
+
+Each query ran in a fresh process after warm-up. Wall time includes startup and excludes answer
+checking. The input was in the page cache (for ClickBench, the pages needed by the query).
+The comparison uses saved 0.6.4 medians from three runs on the same machine on 13 December.
+For 0.7.0 we ran 79 previously slow or borderline cases three times. The rest ran once, with two
+more runs if the first took over 5% and over 2 ms longer than 0.6.4. We used the median of the
+available runs for each query.
 
 ### What's new
 
@@ -102,7 +110,11 @@ three Mini cases whose answers differed within floating-point tolerance.
   the query).
 - **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
   38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,
-  averages, variances and standard deviations round only at the end. Results can differ substantially
+  averages, variances and standard deviations round only at the end.
+  Variances and standard deviations for many groups take less memory than in 0.6.4 all the same: 154 MiB
+  instead of 482 for a million groups over 4 million rows. Only groups whose values lie more than about
+  2^43 apart can take more.
+  Results can differ substantially
   for values that nearly cancel or have little spread around a large mean. The sum or average of nothing
   but `-0.0` is now `-0`, where 0.6.4 gave `0`. FLOAT grouping keys and extrema now print at FLOAT precision.
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
@@ -135,8 +147,9 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
   `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.
-- **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream
-  refuses `profile_url`. Oversized profiles are omitted with `"profile_omitted": true` instead of exceeding the response limit.
+- **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that returns an Arrow stream,
+  or asks for neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with
+  `"profile_omitted": true` instead of exceeding the response limit.
   Six JSON error `reason` values changed: `NestedRowOutputNotSupported` to `UnsupportedColumn`, `AmbiguousJoinColumn` to
   `AmbiguousColumn`, `AmbiguousOutputColumn` to `DuplicateOutputColumn`, `ColumnMustBeGrouped` to `UnknownColumn`,
   `UnsupportedStatement` to `UnsupportedQuery`, and `AggregateMutexWithSelect` (`engine`) to `AggregateOutputUrlConflict`
@@ -147,26 +160,62 @@ three Mini cases whose answers differed within floating-point tolerance.
 
 ### Where queries took longer
 
-**preliminary, measured on a release candidate**. These settings were over 10% and 5 ms slower
-than 0.6.4 in the confirmed slowdown list. Each cell gives candidate / 0.6.4 median milliseconds.
-ClickBench starts at query 0. A dash means the setting isn't on this list. The Mini case is
-excluded from the totals above.
+Of the 103 cases that took longer than in 0.6.4, 42 were slower by more than 10% and more than 5 ms.
+The table gives wall times in milliseconds, largest relative slowdown first. ClickBench starts
+at query 0. Study names identify the dataset and query shape in [the benchmark suite](bench/suites.py).
 
-| Query | 1 worker | 8 workers |
+| Query | 0.7.0 | 0.6.4 |
 |---|---:|---:|
-| ClickBench 6 | 23.35 / 6.48 | — |
-| ClickBench 7 | 35.57 / 11.02 | — |
-| ClickBench 4 | 1708.09 / 920.39 | 336.96 / 174.05 |
-| ClickBench 2 | 163.34 / 85.65 | 31.36 / 18.98 |
-| Mini pdsh.q1 | 13.43 / 7.84 | — |
-| ClickBench 8 | 2006.90 / 1338.87 | 364.67 / 217.46 |
-| ClickBench 29 | 129.10 / 82.34 | 26.03 / 18.08 |
-| ClickBench 39 | — | 62.82 / 51.94 |
-| ClickBench 9 | — | 426.99 / 334.75 |
-| TPC-H, 10 GB Q06 | — | 61.52 / 53.90 |
+| Study `i32_100k/q02_topc_w30` | 54.29 | 29.51 |
+| Study `carduniq/q09_grp_cd` | 263.83 | 152.64 |
+| Study `card100k/q02_topc_w30` | 52.67 | 30.61 |
+| Study `compzipf/q01_topc` | 113.11 | 68.59 |
+| Study `lstr100k/q07_cd_x` | 16.26 | 10.23 |
+| Study `comp100k/q01_topc` | 35.54 | 22.93 |
+| Study `lstr1m/q07_cd_x` | 15.71 | 10.24 |
+| Study `sorted10m/q01_topc` | 78.51 | 52.62 |
+| Study `comp100k/q06_grp_full` | 99.92 | 67.42 |
+| ClickBench 8 | 317.08 | 216.52 |
+| Study `card10m/q09_grp_cd` | 222.15 | 157.76 |
+| Study `files50_100k/q01_topc` | 43.83 | 31.66 |
+| Study `sstr100k/q02_topc_w30` | 88.58 | 64.19 |
+| Study `files50_100k/q02_topc_w30` | 50.40 | 37.22 |
+| Study `rg64k_10m/q09_grp_cd` | 221.55 | 163.94 |
+| Study `sorted10m/q09_grp_cd` | 192.85 | 144.47 |
+| Study `sstr10m/q02_topc_w30` | 89.09 | 66.94 |
+| Study `nulls100k/q09_grp_cd` | 255.11 | 191.72 |
+| Study `plainsstr100k/q07_cd_x` | 45.94 | 35.57 |
+| Study `comp100k/q14_topsum` | 73.50 | 57.06 |
+| Study `nulls100k/q02_topc_w30` | 55.35 | 43.26 |
+| Study `sorted10m/q02_topc_w30` | 46.02 | 36.00 |
+| Study `plainsstr100k/q02_topc_w30` | 82.81 | 65.25 |
+| Study `sstr10m/q14_topsum` | 239.09 | 188.81 |
+| Study `plain100k/q07_cd_x` | 45.45 | 36.66 |
+| Study `sorted10m/q08_cd_k` | 70.21 | 57.48 |
+| Study `i32_100k/q09_grp_cd` | 169.15 | 140.28 |
+| Study `card100k/q09_grp_cd` | 168.12 | 142.85 |
+| Study `plainsstr100k/q03_topc_w1` | 38.28 | 32.75 |
+| Study `sstr10m/q03_topc_w1` | 37.74 | 32.29 |
+| Study `card1k/q09_grp_cd` | 38.39 | 32.91 |
+| Study `files50_100k/q09_grp_cd` | 169.22 | 146.36 |
+| Study `compzipf/q06_grp_full` | 154.89 | 135.11 |
+| Study `plain100k/q09_grp_cd` | 153.85 | 134.54 |
+| Study `compzipf/q14_topsum` | 118.64 | 104.42 |
+| ClickBench 22 | 500.76 | 441.38 |
+| Study `compzipf/q02_topc_w30` | 66.35 | 58.70 |
+| Study `nullszipf/q14_topsum` | 109.24 | 96.69 |
+| Study `sstr100k/q14_topsum` | 210.09 | 186.25 |
+| PDS-H `ours-snappy-sf10/1` | 88.36 | 78.45 |
+| Study `carduniq/q14_topsum` | 158.70 | 142.94 |
+| Study `heavy/q14_topsum` | 140.85 | 127.40 |
 
 ### Fixed
 
+- A moving `sum` or `avg` over a frame of months, such as
+  `RANGE BETWEEN INTERVAL 1 MONTH PRECEDING AND CURRENT ROW`, could be incorrect in 0.6.4 when the rows
+  are ordered by a TIMESTAMP with times of day. Rows on days that the month at the other end of the
+  frame doesn't have were affected: on 29, 30 and 31 March such a frame starts on 28 February again.
+  `count`, `min` and `max` were correct.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

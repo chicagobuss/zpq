@@ -1683,6 +1683,41 @@ test "fanout SQL joins replicate the small table for inner, left, semi and anti"
     }
 }
 
+test "fanout SQL makes groups of different values from what the shares sent, for one table and for joins" {
+    var fixture: Fixture = undefined;
+    try fixture.start();
+    defer fixture.stop();
+    const one = " FROM '" ++ grouped ++ "' f ";
+    const dim = "(SELECT DISTINCT n FROM '" ++ full ++ "') d ON f.i = d.n ";
+    for ([_][]const u8{ one, one ++ "JOIN " ++ dim, one ++ "LEFT JOIN " ++ dim }, 0..) |from, i| {
+        for ([_][2][]const u8{
+            .{ "SELECT f.k, count(DISTINCT f.i) AS n", "GROUP BY f.k ORDER BY f.k" },
+            .{ "SELECT f.i, count(DISTINCT f.k) AS n", "GROUP BY f.i ORDER BY n DESC, f.i LIMIT 3" },
+            .{ "SELECT f.i, sum(DISTINCT f.i) AS s, avg(DISTINCT f.i) AS m", "GROUP BY f.i ORDER BY f.i" },
+            .{ "SELECT f.k, f.i, count(DISTINCT f.i) AS n", "GROUP BY f.k, f.i ORDER BY f.k, f.i" },
+            .{ "SELECT f.k, min(f.i) AS lo, max(f.k) AS hi", "GROUP BY f.k ORDER BY f.k" },
+            .{ "SELECT f.k, count(*) AS n", "GROUP BY f.k ORDER BY count(*) DESC, f.k LIMIT 2" },
+        }) |sql| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const text = try std.mem.concat(scratch, u8, &.{ sql[0], from, sql[1] });
+            try compareSql(scratch, &fixture, text, &.{ 1, 8 }, if (i == 0) null else 24);
+        }
+    }
+    // The key or the value comes from the other table, or there are two of those.
+    const more = "JOIN (SELECT DISTINCT n AS m FROM '" ++ full ++ "') e ON f.i = e.m ";
+    for ([_][]const u8{
+        "SELECT d.n, count(DISTINCT f.k) AS c" ++ one ++ "JOIN " ++ dim ++ "GROUP BY d.n ORDER BY d.n",
+        "SELECT f.k, count(DISTINCT d.n) AS c, sum(DISTINCT d.n) AS s" ++ one ++ "JOIN " ++ dim ++ "GROUP BY f.k ORDER BY f.k",
+        "SELECT f.k, count(DISTINCT f.i) AS c" ++ one ++ "JOIN " ++ dim ++ more ++ "GROUP BY f.k ORDER BY f.k",
+    }) |sql| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        try compareSql(arena.allocator(), &fixture, sql, &.{ 1, 8 }, 24);
+    }
+}
+
 test "fanout refuses a different program before reading any input" {
     var fixture: Fixture = undefined;
     try fixture.start();

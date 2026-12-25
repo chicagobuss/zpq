@@ -2080,6 +2080,8 @@ const Planner = struct {
     /// calls wouldn't come to the same.
     fn atOnce(p: *const Planner, id: c.RelationId) !?struct { c.RelationId, c.Grouping } {
         const below = p.valuesBelow(id) orelse return null;
+        // The workers have made these already, and what they made them of can't be read here.
+        if (p.borrowed == below) return null;
         if (!p.fixed and !p.setsPay(below)) return null;
         const grouping = p.relationAt(id).does.group;
         const all = p.relationAt(below).does.group.keys;

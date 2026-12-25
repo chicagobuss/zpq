@@ -6318,6 +6318,31 @@ test "plan: OR cuts build Cut.any, keep single-column KeySet where possible, gua
     }
 }
 
+test "fanout: groups of the workers' groups are made from those, not from the tables below" {
+    for ([_][]const u8{
+        "SELECT a, count(DISTINCT b) AS n FROM t GROUP BY a",
+        "SELECT t.a, count(DISTINCT t.b) AS n FROM t JOIN far ON t.a = far.a GROUP BY t.a",
+        "SELECT t.b, sum(DISTINCT t.a) AS n FROM t LEFT JOIN far ON t.a = far.a GROUP BY t.b ORDER BY n DESC LIMIT 1",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        const ledger = @import("../core/ledger.zig");
+        var budget: ledger.SharedBudget = .{ .limit = 16 << 20 };
+        var charged: ledger.Charged = .{ .child = t.allocator, .budget = &budget };
+        defer std.debug.assert(budget.used.load(.monotonic) == 0);
+        var gathered: @import("query.zig").Gather = undefined;
+        try gathered.init(&charged, .{ .text = .{ .sql = sql }, .split = "t", .program = "test" }, .{ .describe = describe }, &.{}, null);
+        defer gathered.deinit();
+        const attempt = gathered.plan.attempts[0];
+        try t.expectEqual(gathered.cut.group, attempt.borrowed_group.?);
+        var groups: usize = 0;
+        for (attempt.steps) |s| {
+            try t.expect(s.op != .read);
+            groups += @intFromBool(s.op == .group);
+        }
+        try t.expectEqual(2, groups);
+    }
+}
+
 test "fanout borrowed groups run HAVING, windows, order and LIMIT without reading scalar inputs" {
     const drive = @import("drive.zig");
     const json = @import("output/json.zig");

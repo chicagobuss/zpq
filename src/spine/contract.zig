@@ -741,6 +741,8 @@ pub const Answer = struct {
     } = .itself,
 };
 pub const GroupPlan = struct {
+    /// The most keys that `Loop.coded` goes by. Whether they have few enough values together only the rows can tell.
+    pub const most_coded = 4;
     pub const Loop = union(enum) {
         general,
         coded,

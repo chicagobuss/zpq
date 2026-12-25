@@ -16,7 +16,7 @@ const mark = @import("../shapes.zig").mark;
 const Allocator = std.mem.Allocator;
 
 /// The most keys a grid is made for.
-pub const most_keys = 4;
+pub const most_keys = c.GroupPlan.most_coded;
 /// How many places each row pays for that has come, in all of the worker's grids together. A place costs a cycle or two
 /// to make, and what a row saves if its pair is known is a hundred times that.
 const places_a_row = 16;

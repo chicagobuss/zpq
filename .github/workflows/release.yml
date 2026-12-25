@@ -117,6 +117,15 @@ jobs:
           PACKAGES: ${{ endsWith(matrix.target, '-linux-musl') && '--packages' || '' }}
         run: python3 tools/package_release.py --targets ${{ matrix.target }} --out dist --tag "$TAG" $PACKAGES
 
+      - name: Check thread-local alignment in both linked Mac binaries
+        if: endsWith(matrix.target, '-macos')
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          zig build libzpq-shared -Dtarget="$(python3 tools/package_release.py --zig-target "$TARGET")" \
+            -Dcpu=baseline -Doptimize=ReleaseFast -Dstrip=true -j1
+          python3 tools/check/macho_tls.py "dist/$TARGET/bin/zpq" zig-out/lib/libzpq.dylib
+
       # x86_64 Linux ships two archives: x86-64-v3 (the default, checked at startup) and -compat (baseline CPU).
       - name: Run the compat archive's binary
         if: matrix.target == 'x86_64-linux-musl'

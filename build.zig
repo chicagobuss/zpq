@@ -124,7 +124,9 @@ pub fn build(b: *std.Build) void {
     // A shared library carrying everything it links, and a static archive of zpq's own objects (a static link adds
     // the codec and BoringSSL archives; see docs/libzpq.md). Opt-in: `zig build libzpq`.
     const libzpq_step = b.step("libzpq", "Build libzpq (shared and static) and install include/zpq.h");
-    libzpq_step.dependOn(&b.addInstallArtifact(a.libzpq_shared, .{}).step);
+    const shared = b.addInstallArtifact(a.libzpq_shared, .{});
+    b.step("libzpq-shared", "Install the shared library alone").dependOn(&shared.step);
+    libzpq_step.dependOn(&shared.step);
     libzpq_step.dependOn(&b.addInstallArtifact(a.libzpq_static, .{}).step);
     libzpq_step.dependOn(&b.addInstallFile(b.path("include/zpq.h"), "include/zpq.h").step);
 
@@ -781,6 +783,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     // release publishes, and the runner's spawn paths. Failing here, a release's last step can't be the first to fail.
     if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "release-checks", "plain", 300)) |r| {
         r.addArgs(&.{ "--", "sh", "-ec", "\"$1\" tools/generate_cli_docs.py --check; \"$1\" tools/package_release.py --check-docs; " ++
+            "\"$1\" tools/check/test_macho_tls.py; " ++
             "\"$1\" tools/check/test_runner_paths.py \"$2\"", "release-checks", python });
         r.addArtifactArg(runner);
     };
@@ -1384,6 +1387,7 @@ fn addCoreModule(
         b.addModule(name, module_options)
     else
         b.createModule(module_options);
+    if (target.result.os.tag == .macos) zpq_mod.addCSourceFile(.{ .file = b.path("src/macos_tls.c") });
     if (target.result.os.tag == .windows) zpq_mod.linkSystemLibrary("ws2_32", .{});
     zpq_mod.linkLibrary(deps.zstd);
     zpq_mod.linkLibrary(deps.libdeflate);

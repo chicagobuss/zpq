@@ -371,9 +371,9 @@ DuckDB 2.0.1 is not: `year(t)` of a TIMESTAMP_NS within 500 ns below a year's st
 raises an error.
 A TIME in CASE, `coalesce`, `least` and `greatest` stays a TIME; milliseconds beside microseconds give microseconds,
 and nanoseconds (DuckDB's TIME_NS) mix with neither, as in DuckDB. Comparisons, `IN` and `BETWEEN` between TIMEs of
-different units widen to the finer unit (milliseconds to microseconds, or either to nanoseconds). Arithmetic, `sum` and
-a cast to anything but VARCHAR are refused, as in DuckDB; so are the date parts, `epoch`, `avg` and `median` of a TIME,
-which DuckDB answers. To calculate with a TIME `t`, take its seconds from the text:
+different units widen to the finer unit (milliseconds to microseconds, or either to nanoseconds). In SQL, arithmetic,
+`sum` and a cast to anything but VARCHAR are refused, as in DuckDB; so are the date parts, `epoch`, `avg` and `median` of
+a TIME, which DuckDB answers. To calculate with a TIME `t`, take its seconds from the text:
 
 ```sql
 SELECT avg(CAST(substr(s, 1, 2) AS INTEGER) * 3600 + CAST(substr(s, 4, 2) AS INTEGER) * 60

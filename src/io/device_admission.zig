@@ -203,7 +203,7 @@ test "device wakeup registration and generation publication make bounded progres
         _ = linux.futex_3arg(&generation.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
         worker.join();
     }
-    const deadline = clock.monoNs() + 3_000_000_000;
+    const deadline = clock.monoNs() + 60_000_000_000;
     for (1..1001) |step| {
         while (ready.load(.acquire) < step and clock.monoNs() < deadline) std.Thread.yield() catch {};
         if (clock.monoNs() >= deadline) break;

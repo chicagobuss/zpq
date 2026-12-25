@@ -1880,12 +1880,30 @@ const Binder = struct {
         Diag.set(b.programs.diag, left.name, .none);
         _ = b.programs.condition(&.{ left, right }, try b.slotsEqual(0, 1), &.{ 0, 1 }) catch |err|
             return if (err == error.TypeMismatch) error.JoinKeyTypeMismatch else err;
-        var what: diag_mod.Text = .of(left.meaning.name());
-        what.append(" = ");
-        what.append(right.meaning.name());
-        const hint = "a condition can compare them, but not the keys of a join";
-        Diag.set(b.programs.diag, left.name, .{ .type_mismatch = .{ .what = what, .hint = hint } });
+        var what: diag_mod.Text = .{};
+        for ([_]c.Meaning{ left.meaning, right.meaning }, 0..) |meaning, i| {
+            if (i > 0) what.append(" = ");
+            why.appendType(&what, meaning);
+            // SQL has no name of its own for this one.
+            if (meaning == .time and meaning.time.unit == .millis) what.append(" (milliseconds)");
+        }
+        Diag.set(b.programs.diag, left.name, .{ .type_mismatch = .{ .what = what, .hint = asKeys(left.meaning, right.meaning) } });
         return error.JoinKeyTypeMismatch;
+    }
+
+    /// What to write if a condition can compare two types, but the keys of a join can't have them.
+    fn asKeys(left: c.Meaning, right: c.Meaning) []const u8 {
+        for ([_]c.Meaning{ left, right }) |one| if (one == .boolean)
+            return "for the BOOLEAN, write CASE WHEN x THEN 1 WHEN NOT x THEN 0 END";
+        if (left == .time and right == .time) return if (left.time.utc == right.time.utc)
+            "cast both sides to VARCHAR"
+        else
+            "in place of x = y, write x <= y AND x >= y";
+        if (left == .float or right == .float) return "cast the FLOAT to DOUBLE";
+        // TIMESTAMP has microseconds, and one of nanoseconds with a zone has no CAST.
+        for ([_]c.Meaning{ left, right }) |one| if (one == .timestamp and one.timestamp.unit == .nanos)
+            return "in place of x = y, write x <= y AND x >= y";
+        return "cast both sides to TIMESTAMP";
     }
 
     /// `a = b` where one reads the left side only and the other the right side only, in that order.

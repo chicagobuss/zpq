@@ -1776,7 +1776,7 @@ test "spine types: keys of two types are equal where a condition says so, and ot
             .sql = "SELECT count(*) AS c FROM $a a JOIN $b b ON a.flag = b.n",
             .column = "flag",
             .what = "BOOLEAN = BIGINT",
-            .hint = "a condition can compare them, but not the keys of a join",
+            .hint = "for the BOOLEAN, write CASE WHEN x THEN 1 WHEN NOT x THEN 0 END",
         },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.sql});
@@ -1838,6 +1838,167 @@ test "spine types: a correlated subquery's rows are grouped as its equality comp
 }
 
 /// `sql` with `$a` and `$b` as the files of that name in `dir`.
+/// Two tables whose columns `=` compares in a condition, though keys can't have their types. Of the rows with the same
+/// `n`, each of these equalities holds for 1 and 3 but not for 2.
+const no_keys = struct {
+    const equalities = [_]struct { is: []const u8, column: []const u8, what: []const u8, hint: []const u8, instead: []const u8 }{
+        .{
+            .is = "a.ts = b.tz",
+            .column = "ts",
+            .what = "TIMESTAMP = TIMESTAMP WITH TIME ZONE",
+            .hint = "cast both sides to TIMESTAMP",
+            .instead = "CAST(a.ts AS TIMESTAMP) = CAST(b.tz AS TIMESTAMP)",
+        },
+        .{
+            .is = "b.us = a.ms",
+            .column = "ms",
+            .what = "TIME (milliseconds) = TIME",
+            .hint = "cast both sides to VARCHAR",
+            .instead = "CAST(a.ms AS VARCHAR) = CAST(b.us AS VARCHAR)",
+        },
+        .{
+            .is = "a.here = b.zoned",
+            .column = "here",
+            .what = "TIME = TIME WITH TIME ZONE",
+            .hint = "in place of x = y, write x <= y AND x >= y",
+            .instead = "a.here <= b.zoned AND a.here >= b.zoned",
+        },
+        .{
+            .is = "a.flag = b.num",
+            .column = "flag",
+            .what = "BOOLEAN = BIGINT",
+            .hint = "for the BOOLEAN, write CASE WHEN x THEN 1 WHEN NOT x THEN 0 END",
+            .instead = "CASE WHEN a.flag THEN 1 WHEN NOT a.flag THEN 0 END = b.num",
+        },
+        .{
+            .is = "a.f = b.d",
+            .column = "f",
+            .what = "FLOAT = DECIMAL(9,2)",
+            .hint = "cast the FLOAT to DOUBLE",
+            .instead = "CAST(a.f AS DOUBLE) = b.d",
+        },
+        .{
+            .is = "a.half = b.d",
+            .column = "half",
+            .what = "FLOAT = DECIMAL(9,2)",
+            .hint = "cast the FLOAT to DOUBLE",
+            .instead = "CAST(a.half AS DOUBLE) = b.d",
+        },
+        .{
+            .is = "a.nano = b.nano_tz",
+            .column = "nano",
+            .what = "TIMESTAMP_NS = TIMESTAMP_NS WITH TIME ZONE",
+            .hint = "in place of x = y, write x <= y AND x >= y",
+            .instead = "a.nano <= b.nano_tz AND a.nano >= b.nano_tz",
+        },
+        .{
+            .is = "a.ms = b.ns",
+            .column = "ms",
+            .what = "TIME (milliseconds) = TIME_NS",
+            .hint = "cast both sides to VARCHAR",
+            .instead = "CAST(a.ms AS VARCHAR) = CAST(b.ns AS VARCHAR)",
+        },
+    };
+
+    /// An INT96 column and the same times as TIMESTAMPs. zpq reads that type but doesn't write it.
+    const old_times = "SELECT count(*) AS n FROM 'ci/fixtures/parquet/mixed_int96.parquet' a JOIN " ++
+        "(SELECT g, CAST(h AS TIMESTAMP) AS at FROM 'ci/fixtures/parquet/mixed_int96.parquet') b ";
+
+    fn write(a: std.mem.Allocator, dir: std.Io.Dir) ![]const u8 {
+        const micros: C.Meaning = .{ .time = .{ .unit = .micros, .utc = false } };
+        try writeParquetFile(a, dir, "a.parquet", &.{
+            .{ .name = "n", .meaning = C.Meaning.int64 },
+            .{ .name = "ts", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } }, .nullable = true },
+            .{ .name = "ms", .meaning = .{ .time = .{ .unit = .millis, .utc = false } } },
+            .{ .name = "here", .meaning = micros },
+            .{ .name = "flag", .meaning = .boolean, .nullable = true },
+            .{ .name = "f", .meaning = C.Meaning.float32 },
+            .{ .name = "half", .meaning = C.Meaning.float16 },
+            .{ .name = "nano", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = false } } },
+        }, .{ .len = 4, .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2, 3, 4 } } },
+            .{ .valid = &.{0b0111}, .data = .{ .int = &.{ 100, 200, 300, 0 } } },
+            .{ .data = .{ .int = &.{ 1, 2, 3, 4 } } },
+            .{ .data = .{ .int = &.{ 10, 20, 30, 40 } } },
+            .{ .valid = &.{0b0111}, .data = .{ .boolean = &.{ true, false, true, false } } },
+            .{ .data = .{ .double = &.{ 0.5, 1.25, 2.5, 3 } } },
+            .{ .data = .{ .double = &.{ 0.5, 1.25, 2.5, 3 } } },
+            .{ .data = .{ .int = &.{ 1000, 2000, 3000, 4000 } } },
+        } });
+        try writeParquetFile(a, dir, "b.parquet", &.{
+            .{ .name = "n", .meaning = C.Meaning.int64 },
+            .{ .name = "tz", .meaning = .{ .timestamp = .{ .unit = .micros, .utc = true } } },
+            .{ .name = "us", .meaning = micros },
+            .{ .name = "zoned", .meaning = .{ .time = .{ .unit = .micros, .utc = true } } },
+            .{ .name = "num", .meaning = C.Meaning.int64 },
+            .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 9, .scale = 2 } } },
+            .{ .name = "nano_tz", .meaning = .{ .timestamp = .{ .unit = .nanos, .utc = true } } },
+            .{ .name = "ns", .meaning = .{ .time = .{ .unit = .nanos, .utc = false } } },
+        }, .{ .len = 4, .columns = &.{
+            .{ .data = .{ .int = &.{ 1, 2, 3, 5 } } },
+            .{ .data = .{ .int = &.{ 100, 999, 300, 500 } } },
+            .{ .data = .{ .int = &.{ 1000, 2001, 3000, 5000 } } },
+            .{ .data = .{ .int = &.{ 10, 21, 30, 50 } } },
+            .{ .data = .{ .int = &.{ 1, 1, 1, 0 } } },
+            .{ .data = .{ .int = &.{ 50, 126, 250, 0 } } },
+            .{ .data = .{ .int = &.{ 1000, 9000, 3000, 5000 } } },
+            .{ .data = .{ .int = &.{ 1_000_000, 2_000_001, 3_000_000, 5_000_000 } } },
+        } });
+        return dir.realPathFileAlloc(futex_io, ".", a);
+    }
+
+    fn expectPairs(a: std.mem.Allocator, dir: []const u8, sql: []const u8, want: []const u8) !void {
+        errdefer std.debug.print("{s}\n", .{sql});
+        for ([_]usize{ 1, 4 }) |workers| {
+            const got = try runJsonl(a, try inDir(a, dir, sql), workers);
+            var pairs: std.ArrayList(u8) = .empty;
+            var lines = std.mem.tokenizeScalar(u8, got, '\n');
+            while (lines.next()) |line| {
+                const row = try std.json.parseFromSliceLeaky(struct { n: ?i64, m: ?i64 }, a, line, .{});
+                try pairs.print(a, "{?d}:{?d} ", .{ row.n, row.m });
+            }
+            try std.testing.expectEqualStrings(want, pairs.items);
+        }
+    }
+};
+
+test "spine types: keys of types that only a condition compares are refused with their whole names, and what to write instead works" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try no_keys.write(a, tmp.dir);
+
+    for (no_keys.equalities) |one| {
+        for ([_][]const u8{
+            "SELECT a.n FROM $a a JOIN $b b ON {s}",
+            "SELECT a.n FROM $a a, $b b WHERE {s}",
+            "SELECT a.n FROM $a a WHERE EXISTS (SELECT 1 FROM $b b WHERE {s})",
+        }) |form| {
+            const sql = try std.mem.replaceOwned(u8, a, form, "{s}", one.is);
+            errdefer std.debug.print("{s}\n", .{sql});
+            var diag: Diag = .{};
+            var q: Query = undefined;
+            try t.expectError(error.JoinKeyTypeMismatch, q.init(a, try inDir(a, dir, sql), .{ .workers = 1 }, null, &diag));
+            try t.expectEqualStrings(one.column, diag.column.get());
+            try t.expectEqualStrings(one.what, diag.detail.type_mismatch.what.get());
+            try t.expectEqualStrings(one.hint, diag.detail.type_mismatch.hint);
+        }
+        const sql = try std.fmt.allocPrint(a, "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON {s} WHERE a.n = b.n ORDER BY 1", .{one.instead});
+        try no_keys.expectPairs(a, dir, sql, "1:1 3:3 ");
+    }
+
+    var diag: Diag = .{};
+    var q: Query = undefined;
+    try t.expectError(error.JoinKeyTypeMismatch, q.init(a, no_keys.old_times ++ "ON a.h = b.at", .{ .workers = 1 }, null, &diag));
+    try t.expectEqualStrings("INT96 = TIMESTAMP", diag.detail.type_mismatch.what.get());
+    try t.expectEqualStrings("cast both sides to TIMESTAMP", diag.detail.type_mismatch.hint);
+    // One time is there in two rows, another in one.
+    try t.expectEqualStrings("{\"n\":5}\n", try runJsonl(a, no_keys.old_times ++ "ON CAST(a.h AS TIMESTAMP) = CAST(b.at AS TIMESTAMP)", 1));
+}
+
 fn inDir(a: std.mem.Allocator, dir: []const u8, sql: []const u8) ![]u8 {
     const first = try std.mem.replaceOwned(u8, a, sql, "$a", try std.fmt.allocPrint(a, "'{s}/a.parquet'", .{dir}));
     return std.mem.replaceOwned(u8, a, first, "$b", try std.fmt.allocPrint(a, "'{s}/b.parquet'", .{dir}));

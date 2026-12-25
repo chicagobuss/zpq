@@ -307,7 +307,7 @@ pub const Lists = struct {
             while (at != 0) : (at = header(at).before) {
                 const own = header(at);
                 const words = l.form.words.get(own.more);
-                const len = if (own.rows > 0) own.rows else (end - at - @sizeOf(Header)) / @sizeOf(u64) / words;
+                const len = l.rowsIn(at, end);
                 const first: [*]const u64 = @ptrFromInt(at + @sizeOf(Header));
                 if (n + len > room.len) break;
                 for (room[n..][0..len], 0..) |*hash, i| hash.* = first[i * words];
@@ -329,6 +329,23 @@ pub const Lists = struct {
     pub fn valuesInSets(l: *const Lists, layout: *const Layout) usize {
         const a_value = 3 * @sizeOf(u64); // a hash, a group, what the hash doesn't say, and some empty places
         return l.rows *| (layout.distinct.len * a_value);
+    }
+
+    /// How many rows wait in each list, beside those that were `before` there.
+    pub fn countInto(l: *const Lists, before: []const usize, all: []std.atomic.Value(usize)) void {
+        for (l.ends, before, all) |end, n, *to| {
+            var len = n;
+            var at = if (end == 0) 0 else (end - 1) & ~(l.chunk - 1);
+            while (at != 0) : (at = header(at).before) len += l.rowsIn(at, end);
+            to.store(len, .monotonic);
+        }
+    }
+
+    /// Only the last chunk of a list, which rows still come to, doesn't say how many it has. They go to its `end`.
+    fn rowsIn(l: *const Lists, at: usize, end: usize) usize {
+        const own = header(at);
+        if (own.rows > 0) return own.rows;
+        return (end - at - @sizeOf(Header)) / @sizeOf(u64) / l.form.words.get(own.more);
     }
 
     /// The rows have gone into groups that have their own texts. The memory is kept for the next ones.

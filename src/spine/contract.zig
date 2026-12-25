@@ -809,7 +809,7 @@ pub const GroupPlan = struct {
     /// Whether the values of DISTINCT calls had better wait with their rows until all of a group are there. Otherwise
     /// each goes to a set at once. That is quicker only for few groups, if most rows have a value that was there shortly
     /// before.
-    values_wait: bool = false,
+    values_wait: Wait = .no,
     /// By total, or empty: between which numbers the values of its DISTINCT call are, if few groups and few numbers make it
     /// worth a bit for each value of a group. Another value may come all the same.
     values_within: []const ?KeysPlan.Span = &.{},
@@ -843,6 +843,13 @@ pub const GroupPlan = struct {
             /// it leaves out, it has had enough others.
             by_position,
         };
+    };
+    pub const Wait = enum {
+        no,
+        /// There is another way in which they don't, and all workers tell those of one group apart. All rows of a group wait
+        /// for the same worker. So report a failed proof once it is seen that one worker would have too much to do.
+        unless_uneven,
+        always,
     };
     pub const Purpose = enum {
         answers,

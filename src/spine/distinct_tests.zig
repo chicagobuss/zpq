@@ -159,3 +159,66 @@ test "distinct: close values that a bit each has room for are answered under a l
         try t.expectEqualStrings(want, try limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true }));
     }
 }
+
+/// Rows of which half have the same key, or none has many, or all of one key stand side by side.
+const Spread = enum { half_in_one, even, sorted };
+
+fn spreadRows(a: std.mem.Allocator, spread: Spread) ![]Row {
+    var prng: std.Random.DefaultPrng = .init(78);
+    const r = prng.random();
+    const all = try a.alloc(Row, row_groups * per_group);
+    for (all, 0..) |*row, i| row.* = .{
+        .few = r.intRangeLessThan(i64, 0, 5),
+        .many = switch (spread) {
+            .half_in_one => if (r.boolean()) 7 else r.intRangeLessThan(i64, 0, 2000),
+            .even => r.intRangeLessThan(i64, 0, 2000),
+            .sorted => @intCast(i / 700),
+        },
+        // Far apart, so that nothing has bits, and many come again.
+        .v = r.intRangeLessThan(i64, 0, 3000) * 1_000_000_007,
+    };
+    return all;
+}
+
+test "distinct: rows that don't wait after all give the same answer in the same order, whenever that is" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    defer shapes.gives_up_after = null;
+    var prng: std.Random.DefaultPrng = .init(79);
+    var by: std.EnumArray(enum { waited, gave_up }, usize) = .initFill(0);
+    for (std.enums.values(Spread)) |spread| {
+        const name = try std.fmt.allocPrint(a, "{t}.parquet", .{spread});
+        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = try writeFile(a, try spreadRows(a, spread)) });
+        const path = try std.fs.path.join(a, &.{ tmp.path, name });
+        for ([_][]const u8{
+            "SELECT many, count(DISTINCT v) AS d FROM '{s}' GROUP BY many",
+            "SELECT many, count(DISTINCT v) AS d, sum(DISTINCT v) AS s, min(DISTINCT v) AS m FROM '{s}' GROUP BY many LIMIT 900",
+            "SELECT many, count(DISTINCT v) AS d FROM '{s}' GROUP BY many ORDER BY d DESC LIMIT 7",
+            "SELECT many, count(DISTINCT v) AS d, count(*) AS n FROM '{s}' GROUP BY many",
+            "SELECT many + few AS k, count(DISTINCT v) AS d FROM '{s}' GROUP BY k",
+            "SELECT many, few, count(DISTINCT v) FILTER (WHERE few > 1) AS d, count(DISTINCT v + few) AS e FROM '{s}' WHERE v > 0 GROUP BY many, few",
+            "SELECT few, count(DISTINCT v - few) AS d, avg(DISTINCT v - few) AS e FROM '{s}' GROUP BY few",
+            "SELECT many, d FROM (SELECT many, count(DISTINCT v) AS d FROM '{s}' GROUP BY many) AS x " ++
+                "UNION ALL SELECT few, d FROM (SELECT few, count(DISTINCT v) AS d FROM '{s}' GROUP BY few) AS y",
+        }) |asked| {
+            const sql = try std.mem.replaceOwned(u8, a, asked, "{s}", path);
+            errdefer std.debug.print("{s}\n", .{sql});
+            shapes.gives_up_after = null;
+            const want = try limits.answer(a, sql, .{ .workers = 1, .scan_all = true });
+            for ([_]?usize{ null, 0, 1, prng.random().uintLessThan(usize, 12), std.math.maxInt(usize) }) |after| {
+                for ([_]?usize{ null, 24 << 20, 3 << 20 }) |memory| for ([_]usize{ 2, 5 }) |workers| {
+                    errdefer std.debug.print("after {?d} blocks, {?d} bytes, {d} workers\n", .{ after, memory, workers });
+                    shapes.gives_up_after = after;
+                    shapes.forget();
+                    const got = try limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+                    try t.expectEqualStrings(want, got);
+                    by.getPtr(if (shapes.rowsBy(.distinct_waited) > 0) .waited else .gave_up).* += 1;
+                };
+            }
+        }
+    }
+    try t.expect(by.get(.waited) > 20 and by.get(.gave_up) > 100);
+}

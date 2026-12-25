@@ -30,7 +30,8 @@ const group_coded = @import("group_coded.zig");
 const Codes = group_coded.Codes;
 const cells_of = @import("cells.zig");
 const Part = groups_of.Part;
-const mark = @import("../shapes.zig").mark;
+const shapes = @import("../shapes.zig");
+const mark = shapes.mark;
 const Settled = @import("settled.zig").Settled;
 const passing = @import("../passing.zig").passing;
 const stage = @import("../stage.zig");
@@ -126,6 +127,10 @@ const read_again = 12;
 /// Which groups say whether to read twice: those that the first rows have made, or all that a worker will have, as far as
 /// these tell. Rows that find their groups by codes are quick once the groups are there, so the first ones say too little.
 const Judged = enum { first, all };
+
+/// When a worker first counts its waiting rows: that takes no time compared with what they were read in, and if all do it,
+/// they are enough to say how the others will be.
+const least_weighed = 4 << 10;
 
 /// How much one worker keeps to itself.
 pub const Sizes = struct {
@@ -310,7 +315,7 @@ fn startFrom(
     }
     // In a list there is room for a call's one argument, but not for totals or values that groups have already had.
     const any_distinct = s.layout.distinct.len > 0;
-    const values_may = plan.values_wait and plan.purpose == .answers and plan.order != .kept;
+    const values_may = plan.values_wait != .no and plan.purpose == .answers and plan.order != .kept;
     const waits = finer == null and plan.keys.len > 0 and (!any_distinct or values_may) and for (plan.totals) |total| {
         if (!totals_of.isPlain(total.keep)) break false;
     } else true;
@@ -325,6 +330,12 @@ fn startFrom(
         const most = @max(s.sizes.waiting, s.sizes.all.waiting) * workers;
         lists.coming = @min(rows_coming *| s.form.?.words.get(.nothing) *| @sizeOf(u64), most);
     }
+    if (s.values_wait and plan.values_wait == .unless_uneven and workers > 1) for (s.workers) |*w| {
+        w.weights = try a.alloc(std.atomic.Value(usize), s.sizes.lists.?.shares);
+        @memset(w.weights, .init(0));
+        w.given = try a.alloc(usize, w.weights.len);
+        @memset(w.given, 0);
+    };
     // The groups of several workers, or those of lists, are made in another order than their first rows came.
     std.debug.assert(plan.order != .kept or workers == 1 and s.sizes.lists == null);
     if (workers > 1) {
@@ -460,6 +471,8 @@ const Group = struct {
     bits_room: distinct.Room = .{},
     /// Whether any worker has added to the shares before the drain.
     begun_shares: std.atomic.Value(bool) = .init(false),
+    /// With `shapes.givesUpAfter`: how many blocks of rows have waited.
+    blocks_waited: std.atomic.Value(usize) = .init(0),
     /// What a reader takes that doesn't mind the order.
     pieces: []shares_of.Source.Piece = &.{},
     /// Of each stage of the drain: how many of its pieces some worker has begun with.
@@ -519,6 +532,15 @@ const Group = struct {
         /// last two of those.
         doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
         all_wait: ?bool = null,
+        /// With `GroupPlan.Wait.unless_uneven`, by list: how many rows have come to it, as of when it last counted them for
+        /// all to see. It does that once it has had `weighs_at` of them, and before it gives any away. Otherwise empty.
+        weights: []std.atomic.Value(usize) = &.{},
+        weighs_at: u64 = least_weighed,
+        /// How many of them it has given away.
+        given: []usize = &.{},
+        /// How many it had read by then.
+        weighed: std.atomic.Value(usize) = .init(0),
+        weighed_all: bool = false,
         /// How many of its waiting rows have another key, as of when there were `sampled` of them.
         sample: Lists.Sample = .{},
         sampled: usize = 0,
@@ -1177,8 +1199,15 @@ const Group = struct {
                         const lanes: rows.Lanes = .of(lane_room[done..n]);
                         const hashes = hash_room[done..n];
                         done += try lists.add(texts, input, lanes, hashes, &s.layout, keys, values.args, values.keeps);
-                        if (w.tooMany()) try w.giveRows();
+                        if (w.tooMany()) {
+                            if (w.weights.len > 0 and w.isUneven()) return unproven;
+                            try w.giveRows();
+                        }
                     }
+                    if (w.had >= w.weighs_at or shapes.givesUpAfter() != null) if (w.weights.len > 0) {
+                        w.weighs_at = 2 * w.had;
+                        if (w.isUneven()) return unproven;
+                    };
                 }
                 if (w.looked != null or s.values_wait or !w.repeats()) continue;
                 // Its groups had rows enough as long as they were new, and now hardly get any. So it is the rows close
@@ -1189,6 +1218,24 @@ const Group = struct {
                 return w.addOwn(false, keys, by, brought, input, from);
             }
             return .{};
+        }
+
+        const unproven: Reply = .{ .flow = .{ .not_proven = .proof } };
+
+        /// Whether the values had better not wait, by the rows so far.
+        fn isUneven(w: *Worker) bool {
+            const s = w.shared;
+            w.weigh();
+            if (shapes.givesUpAfter()) |after| return s.blocks_waited.fetchAdd(1, .monotonic) >= after;
+            const size = s.plan.size orelse return false;
+            // Once some have been given away, much of the work is done, and to begin again only pays early.
+            if (s.begun_shares.load(.monotonic) and w.read *| s.workers.len > size.rows / 2) return false;
+            return s.isUneven(.in_common, size.rows);
+        }
+
+        fn weigh(w: *Worker) void {
+            if (w.waiting) |*lists| lists.countInto(w.given, w.weights);
+            w.weighed.store(std.math.lossyCast(usize, w.read), .monotonic);
         }
 
         /// Values wait for all others of their group, and one with very many rows would be work for one worker alone. So
@@ -1303,6 +1350,7 @@ const Group = struct {
                     try w.giveTo(&s.parts.list[share], share, s.locks.len, ToSets{ .worker = w, .share = share });
                 }
             }
+            for (w.given, w.weights) |*given, *all| given.* = all.load(.monotonic); // see `wait`
             w.waiting.?.clear();
             w.freeAsides();
             w.aside = .{};
@@ -1684,6 +1732,10 @@ const Group = struct {
 
         fn free(w: *Worker) void {
             w.freePairs();
+            w.shared.lease.allocator.free(w.weights);
+            w.weights = &.{};
+            w.shared.lease.allocator.free(w.given);
+            w.given = &.{};
             w.names.clearAndFree(w.shared.lease.allocator);
             w.scratch.release();
             w.programs.deinit(w.shared.lease.allocator);
@@ -1751,6 +1803,15 @@ const Group = struct {
                     w.stage = .sort;
                 },
                 .sort => {
+                    // Once some have been given away, no worker is left alone with the values of the others.
+                    if (w.weights.len > 0 and !s.begun_shares.load(.monotonic)) {
+                        if (!w.weighed_all) {
+                            w.weigh();
+                            w.weighed_all = true;
+                            return .again;
+                        }
+                        if (shapes.givesUpAfter() != null or s.isUneven(.all, 0)) return .{ .not_proven = .proof };
+                    }
                     w.scratch.release();
                     w.programs.deinit(a);
                     w.freeMarks();
@@ -1852,6 +1913,61 @@ const Group = struct {
         return for (s.layout.answers) |answer| {
             if (s.layout.canFail(answer)) break false;
         } else true;
+    }
+
+    /// Whether the waiting rows are too much for the workers of their shares: if one share has much more than each worker
+    /// would get, or if most rows are in ranges with far more than the others, whose values are too many for a worker's own
+    /// cache. `.all` of them, or those so far that workers have `.in_common`, of a file with `rows`.
+    fn isUneven(s: *const Group, which: enum { all, in_common }, rows_in_all: u64) bool {
+        const lists = s.workers[0].weights.len;
+        const each = lists / s.parts.list.len;
+        var weighed: u64 = 0;
+        var read: u64 = 0;
+        var counted: u64 = 0;
+        for (s.workers) |*w| {
+            const n = w.weighed.load(.monotonic);
+            read += n;
+            counted += @intFromBool(n > 0);
+            for (w.weights) |*waiting| weighed += waiting.load(.monotonic);
+        }
+        if (which == .in_common and (counted < 2 or weighed < 4 * least_weighed)) return false;
+        // After a filter there can be so few that one worker is through with them before all have read the file again.
+        const all = @max(weighed, read / 3);
+        const cached = s.sizes.cache / 32; // about what `Seen` takes for a value
+        const now = if (which == .all) cached else cached *| read / @max(rows_in_all, read);
+        const most = @max(now, all / lists * 4);
+        var beyond: u64 = 0;
+        for (0..s.parts.list.len) |share| {
+            var own: u64 = 0;
+            for (share * each..(share + 1) * each) |list| {
+                const n = if (which == .all) s.weightOf(list).all else s.weightOf(list).inCommon(counted);
+                own += n;
+                if (n > most) beyond += n;
+            }
+            if (own *| s.workers.len / 3 > all / 2 or beyond > all / 2) return true;
+        }
+        return false;
+    }
+
+    /// The rows that the workers have counted in one list.
+    const Weight = struct {
+        all: u64 = 0,
+        most: u64 = 0,
+
+        /// Without what only one of the `workers` has: in a sorted file each has rows of other groups for a while, and that
+        /// says nothing about the rows to come.
+        fn inCommon(n: Weight, workers: u64) u64 {
+            return (n.all - n.most) *| workers / (workers - 1);
+        }
+    };
+
+    fn weightOf(s: *const Group, list: usize) Weight {
+        var n: Weight = .{};
+        for (s.workers) |*w| {
+            const own = w.weights[list].load(.monotonic);
+            n = .{ .all = n.all + own, .most = @max(n.most, own) };
+        }
+        return n;
     }
 
     /// Whether every value of the DISTINCT calls still waits with its row when the drain begins.

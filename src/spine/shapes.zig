@@ -472,6 +472,14 @@ pub inline fn mark(path: Path, count: usize) void {
     if (builtin.is_test) _ = taken[@backingInt(path)].fetchAdd(count, .monotonic);
 }
 
+/// After so many blocks of rows that wait with their DISTINCT values, `GroupPlan.Wait.unless_uneven` gives way to the
+/// other one, or when the rows end if there are fewer, whatever they say. For tests only, and null outside of them.
+pub inline fn givesUpAfter() ?usize {
+    return if (builtin.is_test) gives_up_after else null;
+}
+
+pub var gives_up_after: ?usize = null;
+
 /// Count from zero. Each attempt at a query does it, so what is left belongs to the one that gave the answer.
 pub inline fn forget() void {
     if (builtin.is_test) for (&taken) |*count| count.store(0, .monotonic);

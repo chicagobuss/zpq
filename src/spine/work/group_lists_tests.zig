@@ -411,7 +411,7 @@ fn distinctStep(a: A, input: Input, order: c.GroupPlan.Order, values_wait: bool)
     var step = try stepOf(a, input, order, totals.len);
     @memcpy(@constCast(step.schema[input.keys.len..]), distinct_answers);
     step.op.group.totals = distinct_totals;
-    step.op.group.values_wait = values_wait;
+    step.op.group.values_wait = if (values_wait) .always else .no;
     return step;
 }
 

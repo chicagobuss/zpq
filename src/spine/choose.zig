@@ -228,7 +228,12 @@ fn planFrom(
             try spare.append(arena, quick.items[0]);
         };
     }
-    const usual_at = quick.items.len;
+    // Where the DISTINCT values of a group can wait for each other, that is the least work, unless few groups have most of
+    // the rows. Only the rows say that. So it comes first where they can be read twice for little, and before it takes
+    // long it gives way to the usual one, in which all workers tell the values of one group apart. It has the same rows
+    // in the same order. Nothing leads to it, so no query tries it again.
+    if (quick.items.len == 0 and !p.sends and bound.on_pairs == null and p.allReadQuickly())
+        try quick.append(arena, .{ .root = bound.root, .tries = true });
     try quick.append(arena, usual);
     try quick.appendSlice(arena, later.items);
     try spare.append(arena, usual);
@@ -243,6 +248,9 @@ fn planFrom(
     }
     const ways = planned.ways.items;
     const usually = planned.usually;
+    const usual_at = for (ways, 0..) |way, i| {
+        if (std.meta.eql(way, usual)) break i;
+    } else 0;
     const first_fixed = for (planned.attempts.items, 0..) |one, i| {
         if (one.budget.fixed) break i;
     } else ways.len;
@@ -251,9 +259,9 @@ fn planFrom(
         const next = i + 1;
         const len = if (i < usually) usually else ways.len;
         const last = ways[len - 1];
-        if (way.top != null or way.root != last.root) {
+        if (way.top != null or way.tries or way.root != last.root) {
             const target = if (one.budget.fixed or !way.inCells()) next else if (i < usual_at) usual_at else first_fixed;
-            const same_rows = way.top != null and !way.asksFooters() and !ways[target].asksFooters();
+            const same_rows = (way.top != null or way.tries) and !way.asksFooters() and !ways[target].asksFooters();
             try edges.append(arena, .{ .reason = .proof, .target = target, .same_rows = same_rows });
         }
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where
@@ -267,7 +275,8 @@ fn planFrom(
             !planned.attempts.items[next].budget.fixed and std.meta.eql(way, ways[next]);
         if (again) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
         const other_way = next + @intFromBool(again);
-        if (counts and other_way < same) try edges.append(arena, .{ .reason = .capacity, .target = other_way });
+        if ((counts or way.tries) and other_way < same)
+            try edges.append(arena, .{ .reason = .capacity, .target = other_way, .same_rows = way.tries });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
         if (usually < ways.len and i < usually) {
             const goes_on = !way.asksFooters() and same_trust;
@@ -309,6 +318,8 @@ const Planned = struct {
 const Way = struct {
     root: c.RelationId,
     top: ?Top = null,
+    /// Whether DISTINCT values wait even if that may be too much for one worker. In the usual way after it they don't.
+    tries: bool = false,
 
     /// Whether `other` can go on after rows that are out, whatever a footer says, and has a chance where this one ran
     /// out of memory.
@@ -460,6 +471,9 @@ const Planner = struct {
     fixed_bits: bool = false,
     far: Settings.Far = .{},
     top: ?Top = null,
+    /// `Way.tries`, and whether there is such an attempt, since there are such values.
+    tries: bool = false,
+    tried: bool = false,
     /// What the attempt at hand answers.
     root: c.RelationId,
     /// The subqueries that stand for a value in it.
@@ -511,6 +525,7 @@ const Planner = struct {
     ) !void {
         p.workers = @max(1, settings.workers);
         p.fixed = false;
+        p.tried = false;
         @memset(p.again, false);
         const once = p.workers == 1 and settings.memory == null;
         for ([_]enum { free, fixed, again }{ .free, .fixed, .again }) |sizes| {
@@ -524,7 +539,15 @@ const Planner = struct {
                 if (sizes == .again and way.root != spare[spare.len - 1].root) continue;
                 p.top = way.top;
                 p.root = way.root;
+                p.tries = way.tries;
                 p.count();
+                if (way.tries) {
+                    const one = try p.attempt();
+                    if (!p.tried) continue;
+                    try ways.append(p.arena, way);
+                    try attempts.append(p.arena, one);
+                    continue;
+                }
                 const usual = way.top == null and way.root == spare[spare.len - 1].root;
                 const both = sizes == .free and usual and settings.memory != null and p.readAgain();
                 // Two forms are compared by what they do without reading again. So then there has to be one like that.
@@ -872,12 +895,13 @@ const Planner = struct {
                     if (program) |one| p.askForCodes(from, under, one);
                 };
                 plan.size = p.sizeOf(from);
-                plan.values_wait = !p.fixed and try p.valuesWait(under, f.grouping, cells != null);
+                if (!p.fixed) plan.values_wait = try p.valuesWait(under, f.grouping, cells != null);
                 if (!p.fixed or p.fixed_bits) for (plan.totals, 0..) |total, n| {
                     if (total.distinct != .int) continue;
                     // With fixed sizes for either reason, so that every attempt that has bits has one like it there.
-                    const span = (if (plan.values_wait) null else try p.bitsPay(under, plan.keys, total.arg.?)) orelse
-                        (if (plan.values_wait or p.fixed) try p.bitsPay(under, null, total.arg.?) else null) orelse continue;
+                    const wait = plan.values_wait != .no;
+                    const span = (if (wait) null else try p.bitsPay(under, plan.keys, total.arg.?)) orelse
+                        (if (wait or p.fixed) try p.bitsPay(under, null, total.arg.?) else null) orelse continue;
                     if (plan.values_within.len == 0) {
                         const all = try p.arena.alloc(?c.KeysPlan.Span, plan.totals.len);
                         @memset(all, null);
@@ -2132,6 +2156,14 @@ const Planner = struct {
         return !source.remote and facts.rows != null;
     }
 
+    /// The same for all that the query reads.
+    fn allReadQuickly(p: *const Planner) bool {
+        return for (p.bound.sources) |source| {
+            const facts = source.facts orelse break false;
+            if (source.remote or !source.replayable or facts.rows == null) break false;
+        } else true;
+    }
+
     /// `GROUP BY ... LIMIT n` over one source, or the same with `ORDER BY key, ...`. The first n groups have no more
     /// than n different values of any one key, and those are the first n that there are, by value or as they appear. So
     /// the key has to be a column of the source, by which a read can leave rows out.
@@ -2307,8 +2339,8 @@ const Planner = struct {
         const under = p.relationAt(below).inputs[0];
         if (!p.fixed and !p.setsPay(under, all[0..own], all[own])) {
             if (!wait) return null;
-            if (!counted and !try p.haveBits(under, all[0..own], all[own]) and hasRoomApart(p.bytesApart(under, all[0..own], all[own]), p.peak))
-                return null;
+            if (!counted and !try p.haveBits(under, all[0..own], all[own]) and
+                p.howApart(under, p.bytesApart(under, all[0..own], all[own])) == .no) return null;
         }
         const grouping = p.relationAt(id).does.group;
         const n = grouping.keys.len;
@@ -2332,18 +2364,37 @@ const Planner = struct {
 
     /// Whether the rows of a group wait for each other until all of its DISTINCT values are there. If the rows were `counted`
     /// to leave most groups out, there may be too little memory for anything else.
-    fn valuesWait(p: *const Planner, under: c.RelationId, grouping: c.Grouping, counted: bool) !bool {
+    fn valuesWait(p: *Planner, under: c.RelationId, grouping: c.Grouping, counted: bool) !c.GroupPlan.Wait {
         var bytes: u64 = 0;
         var all_have_bits = true;
         for (grouping.calls) |call| {
             if (!call.distinct or p.setsPay(under, grouping.keys, call.arg.?)) continue;
             if (try p.bitsPay(under, grouping.keys, call.arg.?) != null) continue;
-            if (counted) return true;
+            if (counted) return .always;
             bytes +|= p.bytesApart(under, grouping.keys, call.arg.?);
             // A row doesn't wait only if each of its values has a bit.
             all_have_bits = all_have_bits and try p.haveBits(under, grouping.keys, call.arg.?);
         }
-        return bytes > 0 and (all_have_bits or !hasRoomApart(bytes, p.peak));
+        if (bytes == 0) return .no;
+        if (all_have_bits) return .always;
+        if (p.tries and p.canTry(under)) p.tried = true;
+        return p.howApart(under, bytes);
+    }
+
+    /// Whether values of relation `under` that have no bits wait, if it takes so many `bytes` that they don't. If they do so
+    /// in an attempt of their own, that and the one after it are the same at every limit: a plan that held more at a
+    /// larger one could leave too little for the query. The limit only says whether the first may give way to the other.
+    fn howApart(p: *const Planner, under: c.RelationId, bytes: u64) c.GroupPlan.Wait {
+        const has_room = hasRoomApart(bytes, p.peak);
+        if (!p.canTry(under) or !p.tries and !p.tried) return if (has_room) .no else .always;
+        if (!p.tries) return .no;
+        return if (has_room) .unless_uneven else .always;
+    }
+
+    /// Whether to let the values wait first could be worth it though they needn't. If more than a read had to be done again,
+    /// that could take longer than all that can be won.
+    fn canTry(p: *const Planner, under: c.RelationId) bool {
+        return p.phases.items.len == 0 and p.sourceBelow(under) != null;
     }
 
     /// All rows of a group wait for the same worker. If one group has more than a worker's share of all rows of relation

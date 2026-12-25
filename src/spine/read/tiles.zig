@@ -386,12 +386,8 @@ pub const Tiles = struct {
         if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, plan.cuts)) return false;
         // The rows leave out the pages that the page index rules out, also if it says something false. A count has all pages.
         if (t.out.len > 0) return false;
-        // Whoever makes a group of each looks them all up anyway. For anybody else there is little to gain with so many
-        // of them, and it could take more than the rows do.
-        const most = switch (plan.counts) {
-            .none, .times => if (plan.which == .none) g.to / 8 else g.to / 2,
-            .places => g.to / 2,
-        };
+        // To look up so many takes more than the rows do, unless that may save the rows of later row groups too.
+        const most = if (plan.which == .none) g.to / 8 else g.to / 2;
         // All of them are asked first, since the pages of one are for nothing if another can't be counted.
         for (t.columns, plan.columns) |*col, slot| {
             if (col.null_type) return false;

@@ -61,7 +61,7 @@ pub const Parts = struct {
         // Which groups are in which part is chance, so what cuts one part evenly does so with all of them.
         const some = try a.alloc(c.Position, @min(most.len(), wanted * asked));
         defer a.free(some);
-        for (some, 0..) |*at, i| at.* = most.positions.items[i * most.len() / some.len];
+        for (some, 0..) |*at, i| at.* = most.positions.items[@intCast(beginningOf(i, some.len, most.len()))];
         std.mem.sortUnstable(c.Position, some, {}, struct {
             fn before(_: void, x: c.Position, y: c.Position) bool {
                 return x.before(y);
@@ -69,15 +69,22 @@ pub const Parts = struct {
         }.before);
         parts.grid = try .init(a, some);
         var last: usize = 0;
-        for (some, 0..) |at, i| if (i > 0 and i * wanted / some.len != (i - 1) * wanted / some.len) {
+        for (some, 0..) |at, i| {
+            if (i == 0 or beginningOf(i, some.len, wanted) == beginningOf(i - 1, some.len, wanted)) continue;
             // A cell is one piece's, so several cuts in one are one.
             const cell = parts.grid.cellOf(at);
             if (cell == last) continue;
             @memset(parts.grid.piece[last..cell], @intCast(parts.pieces - 1));
             parts.pieces += 1;
             last = cell;
-        };
+        }
         @memset(parts.grid.piece[last..], @intCast(parts.pieces - 1));
+    }
+
+    /// Where part `i` of `n` equal ones begins in `len`. With a million groups the product is already more than a
+    /// length can say in a browser, where it has 32 bits.
+    fn beginningOf(i: u64, n: u64, len: u64) u64 {
+        return i * len / n;
     }
 
     /// The input from the first to the last of some positions in cells that are equally long, each with the piece it is
@@ -210,6 +217,11 @@ pub const Parts = struct {
         huge_pages.giveBack(Part, parts.list);
         for (parts.list) |*part| part.deinit();
         a.free(parts.list);
+        parts.freeNumbers(a);
+    }
+
+    /// What `cut` has taken. For who has the parts themselves elsewhere.
+    pub fn freeNumbers(parts: *Parts, a: Allocator) void {
         a.free(parts.order);
         a.free(parts.grid.piece);
     }
@@ -1197,11 +1209,15 @@ pub const Part = struct {
     /// here would otherwise look for the page of nearly every one. `parts`: so many will ask for as much. There have to be
     /// enough large pages for all of them: for the first one that gets none, the system moves others' memory to make some,
     /// and meanwhile no worker gets any at all.
-    pub fn expectRecords(part: *Part, groups: usize, parts: usize) !void {
+    ///
+    /// How many come is a guess, and no query may fail by that. So nothing is taken for them if all that ask would have
+    /// more than a quarter of `room`, which is what they may take together. Then the records grow with the groups.
+    pub fn expectRecords(part: *Part, groups: usize, parts: usize, room: usize) !void {
         const layout = part.layout;
         if (layout.least or groups <= part.len()) return;
-        var bytes: usize = 0;
-        for (layout.words) |words| bytes += groups * words * @sizeOf(u64);
+        var bytes: usize = if (layout.positions) groups *| @sizeOf(c.Position) else 0;
+        for (layout.words) |words| bytes +|= groups *| words *| @sizeOf(u64);
+        if (bytes *| parts > room / 4) return;
         const advise = bytes >= 2 * huge_pages.huge_page_size and huge_pages.worthAdvising(bytes * parts);
         for (&part.records, layout.words) |*list, words| {
             if (words == 0) continue;
@@ -2343,6 +2359,40 @@ test "groups: which keys are NULL is said for each group alone, however many key
             for (bits[0..layout.null_words], 0..) |want, word| try t.expectEqual(want, part.nullsOf(group, word));
             for (0..keys) |key| try t.expectEqual(c.isSet(&bits, key), part.isNull(key, group));
         }
+    }
+}
+
+test "numbering: where a part of so many groups begins, though the product needs more than 32 bits" {
+    const t = std.testing;
+    const most = std.math.maxInt(u32);
+    try t.expectEqual(0, Parts.beginningOf(0, 1 << 16, most));
+    try t.expectEqual(most - (1 << 16), Parts.beginningOf((1 << 16) - 1, 1 << 16, most));
+    // As many as are asked where to cut two million groups.
+    try t.expectEqual((1 << 21) - 256, Parts.beginningOf((1 << 13) - 1, 1 << 13, 1 << 21));
+}
+
+test "records: a guess gets its room only if all that ask can have it" {
+    const t = std.testing;
+    const key: c.Field = .{ .name = "k", .meaning = .int64, .nullable = false };
+    var layout: Layout = try .init(t.allocator, &.{key}, &.{.{ .keep = .count }}, &.{}, false);
+    defer layout.deinit(t.allocator);
+    const room = 64 << 20;
+    const Case = struct { groups: usize, parts: usize, taken: bool };
+    for ([_]Case{
+        .{ .groups = 10_000, .parts = 8, .taken = true },
+        .{ .groups = 10_000, .parts = 1 << 10, .taken = false },
+        .{ .groups = 10_000_000, .parts = 1, .taken = false },
+        // Its bytes, and those of all together, are more than a length can say.
+        .{ .groups = std.math.maxInt(usize) / 2, .parts = 8, .taken = false },
+        .{ .groups = std.math.maxInt(usize) / 64, .parts = 1 << 10, .taken = false },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        var part: Part = .init(t.allocator, &layout);
+        defer part.deinit();
+        try part.expectRecords(case.groups, case.parts, room);
+        var bytes: usize = 0;
+        for (part.blocks()) |block| bytes += block.len;
+        if (case.taken) try t.expect(bytes >= case.groups * @sizeOf(u64)) else try t.expectEqual(0, bytes);
     }
 }
 

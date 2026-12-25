@@ -416,6 +416,61 @@ test "all rows wait if the input says that they fit, and if that isn't so the an
     };
 }
 
+/// Notes the most bytes that were asked for at once.
+const Largest = struct {
+    of: A,
+    bytes: usize = 0,
+
+    fn allocator(own: *Largest) A {
+        return .{ .ptr = own, .vtable = &.{ .alloc = alloc, .resize = A.noResize, .remap = A.noRemap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const own: *Largest = @ptrCast(@alignCast(ctx));
+        own.bytes = @max(own.bytes, len);
+        return own.of.rawAlloc(len, alignment, ret);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const own: *Largest = @ptrCast(@alignCast(ctx));
+        own.of.rawFree(memory, alignment, ret);
+    }
+};
+
+test "all groups in a share's first range: no room is taken for as many in each of the others" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lists = 32;
+    const input: Input = .{ .keys = &.{0}, .different = 1 << 30 };
+    const whole = try input.tile(a);
+    // Keys whose hashes all belong to the first list.
+    var next: i64 = 0;
+    for (@constCast(whole.columns[0].data.int)) |*key| while (true) {
+        next += 1;
+        key.* = next;
+        var hash: [1]u64 = undefined;
+        const one: c.Column = .{ .data = .{ .int = key[0..1] } };
+        rows.hash(.{ .columns = &.{one} }, rows.Lanes.of(&.{0}).indices(), .equal, &hash, null);
+        if (@clz(hash[0]) >= std.math.log2_int(usize, lists)) break;
+    };
+    const step = try stepOf(a, input, .appearance, totals.len);
+    var largest: Largest = .{ .of = t.allocator };
+    const lease: c.Lease = .{ .allocator = largest.allocator(), .bytes = 1 << 30 };
+    const running = try group.startWith(step, &.{}, lease, 1, evaluator, .{
+        .own = 16 << 10,
+        .lists = .{ .shares = lists, .chunk = 1 << 10 },
+        .waiting = 1 << 30,
+        .cache = 1 << 20,
+        .look = 512,
+    });
+    defer running.deinit(running.ctx);
+    const outcome = try feed(running, a, whole, 1, zero);
+    try compare(a, outcome.sealed, input, whole, &try .of(a, input, whole), totals.len, .appearance, zero);
+    // A record takes fewer than 40 words, and there are no more groups than rows.
+    try t.expect(largest.bytes < Input.len * 40 * @sizeOf(u64));
+}
+
 test "a worker's groups go beyond its cache only if the rows so far say that they will be few enough" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

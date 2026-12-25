@@ -1545,19 +1545,30 @@ const Group = struct {
             if (each > 1) part.beginRange();
             // Room for the first range at once. While memory grows step by step, no other worker gets any.
             if (range == n * each and each > 1) {
-                var most: usize = 0;
-                for (s.workers) |*from| most += from.mostFor(range, all);
+                const most = s.mostFor(range, all);
                 try part.expect(most);
-                try part.expectRecords(most, shares);
+                try part.expectRecords(most, shares, s.lease.bytes);
             }
             for (s.workers) |*from| try from.takeTo(part, n, from.shares.?.of(range));
             for (s.workers) |*from| try from.giveTo(part, range, all);
             // Which groups are in which range is chance, so one says how many there are in all if it has some.
             if (range == n * each and each > 1 and part.len() >= enough_groups) {
-                const groups = part.len() * each;
-                try part.expectRecords(groups + groups / 16, shares);
+                // If it was not chance, then there are no more than what waits can make.
+                const groups = part.len() *| each;
+                try part.expectRecords(@min(groups +| groups / 16, s.mostFor(n, shares)), shares, s.lease.bytes);
             }
         }
+    }
+
+    /// How many groups all that the workers have for share `n` of `shares` can make.
+    fn mostFor(s: *const Group, n: usize, shares: usize) usize {
+        var most: usize = 0;
+        for (s.workers) |*from| {
+            const own = from.shares.?.first;
+            const each = (own.len - 1) / shares;
+            most += own[(n + 1) * each] - own[n * each] + from.mostFor(n, shares);
+        }
+        return most;
     }
 
     /// With so many, another range has hardly ever a tenth more.

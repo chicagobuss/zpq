@@ -120,7 +120,7 @@ pub const Merged = struct {
 
     pub fn deinit(m: *Merged) void {
         m.part[0].deinit();
-        m.a.free(m.parts.order);
+        m.parts.freeNumbers(m.a);
         m.layout.deinit(m.a);
         m.brief.deinit();
     }
@@ -201,3 +201,40 @@ pub const Merged = struct {
         return m.parts.mergeable();
     }
 };
+
+test "so many groups that they are numbered in pieces have the order of their rows, and all memory goes back" {
+    const t = std.testing;
+    const groups = 3 * 4096;
+    // Every request in `finish` fails once, and in the end none does.
+    var fails: usize = 0;
+    while (true) : (fails += 1) {
+        var limited: t.FailingAllocator = .init(t.allocator, .{});
+        var m: Merged = undefined;
+        try m.init(limited.allocator(), &.{.{ .name = "k", .meaning = .int64, .nullable = false }}, 1, &.{}, &.{});
+        defer m.deinit();
+        for (0..groups) |i| {
+            const key: c.Column = .{ .data = .{ .int = &.{@intCast(i)} } };
+            var hash: [1]u64 = undefined;
+            rows.hash(.{ .columns = &.{key} }, rows.Lanes.of(&.{0}).indices(), .equal, &hash, null);
+            // The last one that comes is the first in the input.
+            _ = try m.part[0].findOne(&.{key}, 0, hash[0], .{ .segment = 0, .row = groups - 1 - i });
+        }
+        limited.fail_index = limited.alloc_index + fails;
+        const merged = m.finish() catch |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try t.expect(m.parts.pieces > 1);
+        try t.expectEqual(groups, merged.view.len);
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const some = [_]usize{ 0, 1, groups / 2, groups - 1 };
+        const tile = try merged.view.gather(merged.view.ctx, &some, .{ .allocator = arena.allocator(), .bytes = 0 });
+        for (some, tile.columns[0].data.int[0..some.len]) |i, key| {
+            try t.expectEqual(@as(i64, @intCast(groups - 1 - i)), key);
+        }
+        break;
+    }
+    // The order, the grid, and what is sorted in each part and each piece.
+    try t.expect(fails >= 4);
+}

@@ -257,7 +257,10 @@ fn startFrom(
         // Another loop would look up a key's group before it asks for its cell.
         std.debug.assert(plan.loop == .general);
         std.debug.assert((plan.enough == null) == (s.by == null)); // the look before went by these keys too
-        std.debug.assert(std.meta.eql(plan.totals[only.total], .{ .keep = .count })); // all rows, each once
+        const total = plan.totals[only.total];
+        std.debug.assert(total.keep == .count);
+        // All rows, each once. Or some values, and then a group with two rows may have only one of them.
+        std.debug.assert(if (total.distinct == null) total.arg == null and total.filter == null else only.ties == .open);
         std.debug.assert(only.ties == .open or plan.order != .any);
         s.cells = try only.cells.from(step, products);
         s.singles = only.ties == .by_position and s.cells.?.least == 2;
@@ -2310,7 +2313,8 @@ const Group = struct {
         return .{ .sealed = .{ .shares = .{ .ctx = s, .len = len, .segments = s.source().segments(), .open = open } } };
     }
 
-    /// Whether as many groups as are wanted have so many rows. A key that was left out has fewer than any of these.
+    /// Whether as many groups as are wanted have so many rows, or different values. A key that was left out has fewer
+    /// rows than that, and so fewer than any of these of either.
     fn enoughHave(s: *const Group, least: u64) bool {
         const only = s.plan.only.?;
         var n: usize = 0;

@@ -39,11 +39,17 @@ pub const Size = struct {
     /// For at most so many rows, or null if nobody knows, in so many bytes at most. With eight cells for a row, hardly one key of nine shares its
     /// cell even if each row has its own, and then the cells take a small part of what the groups would. If the keys
     /// have ten rows each, groups take as much as these cells, so nobody needs any that count much further than that.
-    /// That is another matter once there can't be so many cells.
-    pub fn of(most_rows: ?u64, most_bytes: usize) Size {
+    /// That is another matter once there can't be so many cells. And if it is `values` that are wanted, up to so many in a
+    /// group, each row takes memory of its own later on, however many a group has. So then a full cell must have at least
+    /// as many rows as could matter.
+    pub fn of(most_rows: ?u64, values: ?u64, most_bytes: usize) Size {
         const n = most_rows orelse std.math.maxInt(u64);
         const most_bits = @as(u64, most_bytes) * 8;
-        const log2_width: u3 = if (n <= most_bits / 4 / 4) 2 else 3;
+        const log2_width: u3 = if (values) |all| switch (@min(n, all)) {
+            0...15 => 2,
+            16...255 => 3,
+            else => 4,
+        } else if (n <= most_bits / 4 / 4) 2 else 3;
         const most = std.math.log2_int(u64, most_bits >> log2_width);
         return .{
             .log2 = @min(most, @max(10, @as(u7, std.math.log2_int(u64, @max(1, n))) + 4)),
@@ -70,7 +76,7 @@ pub fn start(
 ) !c.RunningStep {
     return switch (step.op.cells.how) {
         .written => @import("cells_written.zig").start(step, products, lease, workers, evaluator),
-        .in_cells => |most| startWith(step, lease, workers, evaluator, .of(step.op.cells.rows, most)),
+        .in_cells => |most| startWith(step, lease, workers, evaluator, .of(step.op.cells.rows, step.op.cells.values, most)),
     };
 }
 
@@ -82,6 +88,8 @@ pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Eval
     errdefer s.deinit();
     s.words = try a.alloc(u64, (size.len() << size.log2_width) / 64);
     @memset(s.words, 0);
+    s.by_part = try a.alloc(usize, if (size.log2_width > 3) 1 << 16 else 1 << 8);
+    @memset(s.by_part, 0);
     // Each region has at least as many cells as a word has bits.
     s.regions = @min(most_regions, s.words.len >> size.log2_width);
     if (workers > 1) {
@@ -139,8 +147,8 @@ const Counting = struct {
     workers: []Worker = &.{},
     /// Of how many regions somebody has begun to look at the cells, and then to make bits of them.
     begun: [2]std.atomic.Value(usize) = @splat(.init(0)),
-    /// How many bytes of the cells have each value.
-    by_byte: [256]std.atomic.Value(usize) = @splat(.init(0)),
+    /// How many bytes of the cells have each value, or how many cells if one has more than a byte.
+    by_part: []usize = &.{},
 
     pub const Worker = struct {
         shared: *Counting,
@@ -213,28 +221,19 @@ const Counting = struct {
                     return .again;
                 },
                 .look => {
-                    // Most cells have the same few numbers. In one list each would wait for the one before it.
-                    var lists: [4][256]usize = @splat(@splat(0));
-                    while (s.next(0)) |region| for (s.wordsOf(region)) |word| {
-                        inline for (0..8) |i| lists[i % 4][@as(u8, @truncate(word >> 8 * i))] += 1;
-                    };
-                    for (&s.by_byte, 0..) |*all, byte| {
-                        var n: usize = 0;
-                        for (&lists) |*list| n += list[byte];
-                        if (n > 0) _ = all.fetchAdd(n, .monotonic);
-                    }
+                    if (s.size.log2_width > 3) try w.lookAt(u16, 1) else try w.lookAt(u8, 4);
                     w.round = .mark;
                     return .again;
                 },
                 .mark => {
                     const least = s.leastRows() orelse return .done; // `seal` says so
                     const width = s.size.log2_width;
-                    const each: u6 = @as(u6, 8) >> width; // cells in a byte
+                    const each: u6 = @as(u6, 8) >> width; // cells in a byte, or none if one takes more
                     var enough_in: [256]u8 = undefined;
-                    for (&enough_in, 0..) |*bits, byte| {
+                    if (each > 0) for (&enough_in, 0..) |*bits, byte| {
                         bits.* = 0;
                         for (0..each) |i| bits.* |= @as(u8, @intFromBool(s.countIn(byte, i) >= least)) << @intCast(i);
-                    }
+                    };
                     while (s.next(1)) |region| {
                         // A bit is never behind what it says of its cell, so the bits take the place of the cells.
                         const words = s.wordsOf(region);
@@ -242,7 +241,10 @@ const Counting = struct {
                             var bits: u64 = 0;
                             for (0..@as(usize, 1) << width) |k| {
                                 const word = words[(n << width) + k];
-                                inline for (0..8) |i|
+                                if (each == 0) {
+                                    inline for (0..4) |i|
+                                        bits |= @as(u64, @intFromBool(@as(u16, @truncate(word >> 16 * i)) >= least)) << @intCast(4 * k + i);
+                                } else inline for (0..8) |i|
                                     bits |= @as(u64, enough_in[@as(u8, @truncate(word >> 8 * i))]) << @intCast((8 * k + i) * each);
                             }
                             words[n] = bits;
@@ -250,6 +252,24 @@ const Counting = struct {
                     }
                     return .done;
                 },
+            }
+        }
+
+        /// How often each number is there. Most cells have the same few, and in one list each of a word would wait for the
+        /// one before it, so bytes have `lists`.
+        fn lookAt(w: *Worker, comptime Each: type, comptime lists: usize) !void {
+            const s = w.shared;
+            const a = s.lease.allocator;
+            const own = try a.create([lists][1 << @bitSizeOf(Each)]usize);
+            defer a.destroy(own);
+            own.* = @splat(@splat(0));
+            while (s.next(0)) |region| for (s.wordsOf(region)) |word| {
+                inline for (0..64 / @bitSizeOf(Each)) |i| own[i % lists][@as(Each, @truncate(word >> @bitSizeOf(Each) * i))] += 1;
+            };
+            for (s.by_part, 0..) |*all, each| {
+                var n: usize = 0;
+                for (own) |*list| n += list[each];
+                if (n > 0) _ = @atomicRmw(usize, all, .Add, n, .monotonic);
             }
         }
     };
@@ -284,11 +304,15 @@ const Counting = struct {
 
     fn leastRows(s: *const Counting) ?u64 {
         // By how many rows a cell has: how many cells there are.
-        var by_count: [256]u64 = @splat(0);
-        for (&s.by_byte, 0..) |*n, byte| for (0..@as(usize, 8) >> s.size.log2_width) |i| {
-            by_count[@intCast(s.countIn(byte, i))] += n.load(.monotonic);
+        var room: [256]usize = @splat(0);
+        const by_count = if (s.size.log2_width > 3) s.by_part else blk: {
+            for (s.by_part, 0..) |n, byte| for (0..@as(usize, 8) >> s.size.log2_width) |i| {
+                room[@intCast(s.countIn(byte, i))] += n;
+            };
+            break :blk room[0..@intCast(s.size.full() + 1)];
         };
-        return leastFor(by_count[0..@intCast(s.size.full() + 1)], s.plan.wanted);
+        const least = leastFor(by_count, s.plan.wanted) orelse return null;
+        return if (least > s.plan.values orelse least) null else least;
     }
 
     pub fn seal(s: *Counting) !c.Outcome {
@@ -306,6 +330,7 @@ const Counting = struct {
         const a = s.lease.allocator;
         s.workers = freeFrom(a, s.workers, s.workers.len);
         a.free(s.locks);
+        a.free(s.by_part);
         a.free(s.words);
         a.destroy(s);
     }
@@ -319,12 +344,12 @@ const Counting = struct {
 /// them few keys share one, so about as few of the groups are left. The smaller the number, the sooner enough groups
 /// have so many rows. But over many millions of keys one of eight is still a lot. So if some cells have far more rows
 /// than others, only those are left, and still many more than are wanted.
-fn leastFor(by_count: []const u64, wanted: usize) ?u64 {
+fn leastFor(by_count: []const usize, wanted: usize) ?u64 {
     var used: u64 = 0;
     var all_rows: u64 = 0;
     for (by_count[1..], 1..) |cells, n| {
         used += cells;
-        all_rows += cells * n;
+        all_rows += @as(u64, cells) * n;
     }
     const enough = @max(enough_left, @as(u64, wanted) *| enough_each);
     const all_cells = used + by_count[0];
@@ -574,7 +599,7 @@ test "the smallest number that leaves few enough cells" {
 
 test "of very many cells only those with far more rows than the others are left" {
     const t = std.testing;
-    var cells: [256]u64 = @splat(0);
+    var cells: [256]usize = @splat(0);
     cells[0] = 1 << 23;
     cells[1] = 1 << 23;
     // A cell has a row on average, or somewhat less than two with those here. So far more is 16.
@@ -623,7 +648,7 @@ test "there are enough cells for the rows, and never too many" {
     const t = std.testing;
     for ([_]usize{ 64 << 20, 16 << 20, 4 << 10 }) |bytes| {
         for ([_]?u64{ 0, 1, 1000, 4_000_000, 1 << 24, (1 << 24) + 1, 1 << 25, (1 << 25) + 1, 1 << 40, null }) |n| {
-            const size: Size = .of(n, bytes);
+            const size: Size = .of(n, null, bytes);
             const its = (size.len() << size.log2_width) / 8;
             try t.expect(its <= bytes and its >= 8);
             const most = n orelse continue;
@@ -631,8 +656,15 @@ test "there are enough cells for the rows, and never too many" {
             // Eight bytes for each row are enough, so whoever has room for these needs no other size.
             try t.expect(its <= @max(512, 8 *| most));
         }
-        try t.expectEqual(15, Size.of(bytes / 2, bytes).full());
-        try t.expectEqual(255, Size.of(bytes / 2 + 1, bytes).full());
-        try t.expectEqual(255, Size.of(null, bytes).full());
+        try t.expectEqual(15, Size.of(bytes / 2, null, bytes).full());
+        try t.expectEqual(255, Size.of(bytes / 2 + 1, null, bytes).full());
+        try t.expectEqual(255, Size.of(null, null, bytes).full());
+        // If values are wanted, a full cell has as many rows as any group can have of them, or as there are.
+        for ([_]?u64{ 200, 254, 255, 1 << 40, null }) |n| for ([_]u64{ 0, 200, 254, 255, 1000, std.math.maxInt(u64) }) |values| {
+            const size: Size = .of(n, values, bytes);
+            try t.expect((size.len() << size.log2_width) / 8 <= bytes);
+            const matter = @min(values, n orelse values);
+            try t.expectEqual(@as(u64, if (matter > 255) 65535 else if (matter > 15) 255 else 15), size.full());
+        };
     }
 }

@@ -168,6 +168,11 @@ fn planFrom(
     // that only after the usual way. If the cells tell too little apart, the others with cells aren't tried by all
     // workers: they come again with fixed sizes.
     //
+    // The most different values are found in the same way, since no group has more of them than rows. But what makes all
+    // of these groups is slow only where neither the rows nor what says which values have been there fits into the memory.
+    // So there the cells come first, and otherwise only after it. No other way to count is any use: rows that are left
+    // have to wait with their values, so many of them have to go.
+    //
     // If a key of a join can fail on a row, there is also the form in which only pairs of rows are tested with it. It
     // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
     // the others lead to it then. Whether memory has run out before that is a matter of who was first, so the last of
@@ -181,8 +186,12 @@ fn planFrom(
     var counts = false;
     if (!p.scan_all and !p.sends) {
         const cells = try p.topCells();
-        const quickly = if (cells) |top| p.readsQuickly(top.group) else false;
-        const twice = quickly and try p.canWriteAll(cells.?.group);
+        const values = if (cells) |top| top.loop.cells.values != null else false;
+        const quickly = if (cells) |top|
+            p.readsQuickly(top.group) and !(values and try p.valuesFit(top, settings.memory orelse std.math.maxInt(usize)))
+        else
+            false;
+        const twice = quickly and !values and try p.canWriteAll(cells.?.group);
         const asks_footers = bound.on_pairs == null;
         if (if (asks_footers) try p.topCounts() else null) |top| {
             if (!quickly and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
@@ -193,14 +202,14 @@ fn planFrom(
             try spare.append(arena, quick.items[0]);
         }
         if (counts or quick.items.len == 0) if (cells) |top| {
-            if (quickly) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .few } });
+            if (quickly and !values) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .few } });
             if (twice and p.writesInRoom(top.group)) try quick.append(arena, .{ .root = bound.root, .top = top });
             // Cells take the least memory, but tell too little apart if hardly any key has more rows than others. How many
             // there are must not depend on the limit, so whoever has no room for the first ones tries again with fewer.
             // That is also where a failed proof leads, though fewer hardly prove more: what these can answer at a small
             // limit has to be answered at a larger one too, where there was room for the first.
             for (settings.cells, 0..) |most, n| {
-                if (n > 0 and p.cellsAreFew(top.group, most)) break;
+                if (n > 0 and p.cellsAreFew(top, most)) break;
                 var shared = top;
                 shared.loop.cells.how = .{ .in_cells = most };
                 if (settings.memory != null) try (if (quickly) &quick else &later).append(arena, .{ .root = bound.root, .top = shared });
@@ -329,8 +338,16 @@ const Top = struct {
         candidates: usize,
         first: c.GroupPlan.First,
         /// The look is at all keys, and says which rows can be of one of so many largest groups. `call` counts those,
-        /// and `alone` says that among groups with the same number the first are wanted.
-        cells: struct { wanted: usize, call: usize, alone: bool, how: c.CellsPlan.How },
+        /// and `alone` says that among groups with the same number the first are wanted. If it counts the different
+        /// `values` of something instead, there are at most so many (`CellsPlan.values`).
+        cells: struct {
+            keys: []const c.ProgramId,
+            wanted: usize,
+            call: usize,
+            alone: bool,
+            how: c.CellsPlan.How,
+            values: ?struct { of: c.ProgramId, most: u64 },
+        },
     },
 };
 
@@ -1914,7 +1931,8 @@ const Planner = struct {
     }
 
     /// `SELECT ..., count(*) ... GROUP BY ... ORDER BY count(*) DESC, ... LIMIT n` over one source, whatever else is
-    /// asked of the groups. If nearly every row makes a group, that takes far less memory than to have them all.
+    /// asked of the groups. If nearly every row makes a group, that takes far less memory than to have them all. Or the
+    /// same with `count(DISTINCT x)`, which is never more than `count(*)`.
     fn topCells(p: *const Planner) !?Top {
         for (p.bound.relations, p.readers) |relation, readers| {
             if (readers == 0 or relation.does != .sort) continue;
@@ -1922,12 +1940,11 @@ const Planner = struct {
             const wanted = (sort.limit orelse continue) +| sort.offset;
             if (sort.limit == 0 or sort.keys.len == 0 or sort.keys[0].direction != .desc) continue;
             const found = p.groupsBelow(relation) orelse continue;
-            if (found.id != found.wanted) continue;
-            const group = p.relationAt(found.id).does.group;
+            const group = if (found.id == found.wanted) p.relationAt(found.id).does.group else (try p.atOnce(found.wanted) orelse continue)[1];
             const slot = found.slot.?;
             if (group.keys.len == 0 or slot < group.keys.len) continue;
             const call = group.calls[slot - group.keys.len];
-            if (call.kind != .count or call.arg != null or call.filter != null or call.distinct) continue;
+            if (call.kind != .count or !call.distinct and (call.arg != null or call.filter != null)) continue;
             // Groups that can't be among the largest aren't made, so nobody would hear of it if a total of one failed.
             // The look before works out each row's keys, and says which row is the first to fail.
             if (p.programs.callsCanFail(group.calls)) continue;
@@ -1939,14 +1956,42 @@ const Planner = struct {
             for (group.keys) |key| most *|= try p.different(from, key) orelse std.math.maxInt(u64);
             // With so few groups, making all of them takes less.
             if (most <= wanted *| 4) continue;
+            const values = if (call.distinct) try p.different(from, call.arg.?) orelse std.math.maxInt(u64) else null;
+            // Where groups have more rows on average than there are values, how many rows one has says nothing.
+            if (values) |all| if ((p.rowsBelow(found.id) orelse 0) / @max(1, most) > all) continue;
             return .{ .group = found.id, .loop = .{ .cells = .{
+                .keys = group.keys,
                 .wanted = wanted,
                 .call = slot - group.keys.len,
-                .alone = sort.keys.len == 1,
+                .alone = sort.keys.len == 1 and values == null,
                 .how = .written,
+                .values = if (values) |all| .{ .of = call.arg.?, .most = all } else null,
             } } };
         }
         return null;
+    }
+
+    /// Whether the rows of these groups can wait in so much memory until each group has all of its values, or whatever
+    /// else says which of them have been there: a few bits, or sets that stay small.
+    fn valuesFit(p: *const Planner, top: Top, memory: usize) !bool {
+        const cells = top.loop.cells;
+        const under = p.relationAt(top.group).inputs[0];
+        const value = cells.values.?.of;
+        if (p.setsPay(under, cells.keys, value)) return true;
+        if (try p.bitsPay(under, cells.keys, value)) |span| {
+            var groups: u64 = 1;
+            for (cells.keys) |key| groups *|= try p.different(under, key) orelse std.math.maxInt(u64);
+            const last = @as(u64, @bitCast(span.hi)) -% @as(u64, @bitCast(span.lo));
+            if (groups *| (last / 8 + 1) <= memory / 4) return true;
+        }
+        // Each with its hash, its keys and the value.
+        var words: u64 = 1 + wordsOf(p, value);
+        for (cells.keys) |key| words += wordsOf(p, key);
+        return (p.rowsBelow(top.group) orelse return true) *| words *| @sizeOf(u64) <= memory / 2;
+    }
+
+    fn wordsOf(p: *const Planner, value: c.ProgramId) u64 {
+        return if (p.programs.of(value).field.lane() == .wide) 2 else 1;
     }
 
     /// No more rows than this come to a group over one source, if its files say how many they have. Both how many cells
@@ -1957,8 +2002,9 @@ const Planner = struct {
     }
 
     /// Whether so many bytes have room for all the cells that the rows of a group can need.
-    fn cellsAreFew(p: *const Planner, group: c.RelationId, bytes: usize) bool {
-        return (p.rowsBelow(group) orelse return false) *| 8 <= bytes;
+    fn cellsAreFew(p: *const Planner, top: Top, bytes: usize) bool {
+        // Those that count further take four times as much for each row.
+        return (p.rowsBelow(top.group) orelse return false) *| @as(u64, if (top.loop.cells.values == null) 8 else 32) <= bytes;
     }
 
     /// Whether it costs little to read the rows of a group twice. From elsewhere they'd have to come twice, and a file
@@ -2361,7 +2407,9 @@ const Planner = struct {
         const group = p.relationAt(top.group);
         const input = group.inputs[0];
         const grouping = group.does.group;
-        const keys = if (top.key != null and top.loop != .cells)
+        const keys = if (top.loop == .cells)
+            top.loop.cells.keys
+        else if (top.key != null)
             try p.arena.dupe(c.ProgramId, grouping.keys[top.key.?..][0..1])
         else
             grouping.keys;
@@ -2396,6 +2444,7 @@ const Planner = struct {
                     .rows = p.rowsBelow(top.group),
                     .how = asked.how,
                     .wanted = asked.wanted,
+                    .values = if (asked.values) |some| some.most else null,
                 } });
             },
             .few => unreachable, // there is none

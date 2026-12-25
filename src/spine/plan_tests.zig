@@ -6612,3 +6612,76 @@ test "fanout borrowed groups run HAVING, windows, order and LIMIT without readin
         try t.expectEqualStrings(want, out.written());
     }
 }
+
+test "plan: rows are counted for the most different values where neither they nor the values fit, unless that can't tell" {
+    const Of = struct {
+        rows: u64,
+        /// At most so many different ones.
+        k: ?u64 = null,
+        v: ?u64 = null,
+        /// The values are between zero and one less than that, and each row group has a dictionary of all keys.
+        near: bool = false,
+
+        fn describe_(ctx: ?*anyopaque, a: std.mem.Allocator, _: []const u8) !c.Source {
+            const of: *const @This() = @ptrCast(@alignCast(ctx.?));
+            var source = keyed("some", 1, &.{ .{ "k", .int64, null }, .{ "v", .int64, null } });
+            const own = try a.alloc(c.ColumnFacts, 2);
+            own[0] = .{ .distinct_upper = of.k };
+            own[1] = .{ .distinct_upper = of.v };
+            if (of.near) own[1].bounds = .{ .lo = 0, .hi = @intCast(of.v.? - 1) };
+            source.facts.?.rows = of.rows;
+            source.facts.?.unpacked = try a.dupe(?u64, &.{ of.rows * 8, of.rows * 8 });
+            if (of.near) source.facts.?.dictionaries = try a.dupe(?u64, &.{ of.k.? * 8, null });
+            source.facts.?.about = known(own);
+            return source;
+        }
+    };
+    const rows = 1_500_000;
+    const fits = 2 * rows * 3 * @sizeOf(u64); // a row's hash, key and value, in half of the memory
+    const First = enum { cells, all, only_all };
+    for ([_]struct { Of, ?usize, First }{
+        .{ .{ .rows = rows }, fits - 1, .cells },
+        .{ .{ .rows = rows }, fits, .all },
+        .{ .{ .rows = rows }, null, .all },
+        // Each group has more rows than there are values, on average at least.
+        .{ .{ .rows = rows, .k = 1000, .v = 1500 }, fits - 1, .cells },
+        .{ .{ .rows = rows, .k = 1000, .v = 1499 }, fits - 1, .only_all },
+        // Bits for all values of all groups take 12,500 bytes for each of these.
+        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000, .near = true }, 4 * 12_500_000, .all },
+        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000, .near = true }, 4 * 12_500_000 - 1, .cells },
+        .{ .{ .rows = 30_000_000, .k = 1000, .v = 100_000 }, 4 * 12_500_000, .cells },
+    }) |case| for ([_][]const u8{
+        "SELECT k, count(DISTINCT v) AS d FROM some GROUP BY k ORDER BY d DESC LIMIT 10",
+        "SELECT k, count(DISTINCT v) AS d, count(*) AS n FROM some GROUP BY k ORDER BY d DESC, k LIMIT 10",
+    }) |sql| {
+        var of, const memory, const first = case;
+        errdefer std.debug.print("{any}, {?d}, {s}\n", .{ of, memory, sql });
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = .{ .arena = arena.allocator(), .parse = parse };
+        const written = try bind.bind(arena.allocator(), &programs, .{ .ctx = &of, .describe = Of.describe_ }, sql, .{});
+        const bound = try joins.ordered(arena.allocator(), &programs, written);
+        const plan = try choose.choose(arena.allocator(), &bound, &programs, .{ .workers = 2, .memory = memory });
+        var counts: usize = 0;
+        for (plan.attempts, 0..) |attempt, i| for (attempt.steps) |step| switch (step.op) {
+            .cells => |cells| {
+                counts += 1;
+                try t.expect(i > 0 or first == .cells);
+                try t.expectEqual(1, cells.keys.len); // not the value, by which the rows may be grouped first
+                try t.expectEqual(of.v orelse std.math.maxInt(u64), cells.values.?);
+                try t.expect(cells.how == .in_cells and cells.must_repeat);
+            },
+            .group => |group| {
+                try t.expectEqual(null, group.few);
+                if (i == 0) try t.expectEqual(first == .cells, group.only != null);
+                const only = group.only orelse continue;
+                try t.expectEqual(c.Total{ .keep = .count, .arg = group.totals[only.total].arg, .distinct = .int }, group.totals[only.total]);
+                try t.expectEqual(.open, only.ties);
+            },
+            else => {},
+        };
+        try t.expectEqual(first == .only_all, counts == 0);
+    };
+}

@@ -36,10 +36,11 @@ fn someRows(a: std.mem.Allocator, seed: u64) ![]Row {
     return all;
 }
 
-fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir, all: []const Row, per: usize) !void {
+/// `none`: what stands for NULL in `v`.
+fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir, all: []const Row, per: usize, none: ?i64) !void {
     const out = try parquet.ParquetSink.init(a, &.{
         .{ .name = "s", .meaning = .text, .nullable = true },
-        .{ .name = "v", .meaning = .{ .int = .{} } },
+        .{ .name = "v", .meaning = .{ .int = .{} }, .nullable = none != null },
     }, null);
     defer out.deinit();
     out.options.cuts.rows = per;
@@ -50,14 +51,17 @@ fn writeFile(a: std.mem.Allocator, dir: std.Io.Dir, all: []const Row, per: usize
         const vs = try a.alloc(i64, part.len);
         const valid = try a.alloc(u64, (part.len + 63) / 64);
         @memset(valid, 0);
+        const has = try a.alloc(u64, valid.len);
+        @memset(has, 0);
         for (part, texts, vs, 0..) |row, *text, *v, i| {
             text.* = row.s orelse "";
             v.* = row.v;
             if (row.s != null) valid[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+            if (row.v != none) has[i / 64] |= @as(u64, 1) << @intCast(i % 64);
         }
         try sink.write(sink.ctx, .{ .tile = .{ .len = part.len, .columns = &.{
             .{ .valid = valid, .data = .{ .bytes = texts } },
-            .{ .data = .{ .int = vs } },
+            .{ .valid = if (none == null) &.{} else has, .data = .{ .int = vs } },
         } } });
     }
     try sink.commit(sink.ctx);
@@ -95,7 +99,7 @@ test "spine: the largest groups are the same by every way, and among equal ones 
     var tmp = @import("../test_scratch.zig").tmpDir(.{});
     defer tmp.cleanup();
     const all = try someRows(a, 41);
-    try writeFile(a, tmp.dir, all, per_group);
+    try writeFile(a, tmp.dir, all, per_group, null);
     const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
     // So few rows need no more cells than these. With half as many, those that share one are still few.
     const cells: [2]usize = .{ 16 << 10, 8 << 10 };
@@ -161,7 +165,7 @@ test "spine: a tile that comes in pieces has its rows in order, up to the one th
     for ([_]usize{ 8, 700 }) |len| {
         const all = try a.alloc(Row, len);
         for (all, 0..) |*row, i| row.* = .{ .s = "x", .v = @intCast(i) };
-        try writeFile(a, tmp.dir, all, len);
+        try writeFile(a, tmp.dir, all, len, null);
         const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
         for ([_][]const u8{ "", "ORDER BY 2 DESC LIMIT 2" }) |order| for ([_]bool{ false, true }) |scan_all| {
             const sql = try std.fmt.allocPrint(
@@ -322,6 +326,126 @@ test "spine: the look at the keys reads nothing else, unless a value may have no
                 try t.expectError(error.IntegerNotDouble, said)
             else
                 _ = said catch |err| try t.expectEqual(error.NotProven, err);
+        }
+    }
+}
+
+/// The groups with the most different values, by counting one row after the other. A value of -1 is none.
+fn mostValues(a: std.mem.Allocator, all: []const Row, limit: usize, rows_too: bool) ![]const u8 {
+    const Of = struct { s: ?[]const u8, values: std.AutoHashMapUnmanaged(i64, void) = .empty, n: usize = 0, first: usize };
+    var groups: std.StringArrayHashMapUnmanaged(Of) = .empty;
+    for (all, 0..) |row, i| {
+        const found = try groups.getOrPut(a, row.s orelse "none");
+        if (!found.found_existing) found.value_ptr.* = .{ .s = row.s, .first = i };
+        found.value_ptr.n += 1;
+        if (row.v != -1) try found.value_ptr.values.put(a, row.v, {});
+    }
+    std.mem.sort(Of, groups.values(), {}, struct {
+        fn before(_: void, x: Of, y: Of) bool {
+            const m, const n = .{ x.values.count(), y.values.count() };
+            return m > n or m == n and x.first < y.first;
+        }
+    }.before);
+    var out: std.Io.Writer.Allocating = .init(a);
+    for (groups.values()[0..@min(limit, groups.count())]) |of| {
+        if (of.s) |s| try out.writer.print("{{\"s\":\"{s}\"", .{s}) else try out.writer.writeAll("{\"s\":null");
+        try out.writer.print(",\"d\":{d}", .{of.values.count()});
+        if (rows_too) try out.writer.print(",\"n\":{d}", .{of.n});
+        try out.writer.writeAll("}\n");
+    }
+    return out.written();
+}
+
+test "spine: the groups with the most different values are the same by every way and at every limit" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cells: [2]usize = .{ 32 << 10, 16 << 10 };
+    // Whether counting rows first settles it.
+    for ([_]enum { ties, repeated }{ .ties, .repeated }) |kind| {
+        var tmp = @import("../test_scratch.zig").tmpDir(.{});
+        defer tmp.cleanup();
+        const all = try a.alloc(Row, rows);
+        for (all, 0..) |*row, i| {
+            const number: i64 = @intCast(i);
+            row.* = .{ .s = try std.fmt.allocPrint(a, "alone {d}", .{i}), .v = number };
+            switch (kind) {
+                // Forty groups have twelve values each, all but the last of them twice.
+                .ties => if (i < 40 * 23) {
+                    row.* = .{ .s = try std.fmt.allocPrint(a, "tie {d}", .{i % 40}), .v = @intCast(i / 40 % 12) };
+                } else if (i < 1500) {
+                    // The most rows of all, but no value, or only one.
+                    row.* = if (i % 2 == 0) .{ .s = null, .v = -1 } else .{ .s = "one", .v = 7 };
+                } else if (i < 1600) {
+                    row.* = .{ .s = try std.fmt.allocPrint(a, "two {d}", .{i % 50}), .v = if (i < 1550) -1 else 3 };
+                },
+                // No group has two values, but some have many rows.
+                .repeated => if (i < 2000) {
+                    row.* = .{ .s = try std.fmt.allocPrint(a, "often {d}", .{i % 40}), .v = @intCast(i % 40) };
+                } else if (i % 5 == 0) {
+                    row.v = -1;
+                },
+            }
+        }
+        var prng: std.Random.DefaultPrng = .init(5);
+        prng.random().shuffle(Row, all);
+        try writeFile(a, tmp.dir, all, per_group, -1);
+        const path = try std.fs.path.join(a, &.{ tmp.path, "x.parquet" });
+        for ([_]struct { what: []const u8, rows: bool, may_count: bool = true, skip: usize = 0, take: usize = 10 }{
+            .{ .what = "SELECT s, count(DISTINCT v) AS d", .rows = false },
+            .{ .what = "SELECT s, count(DISTINCT v) AS d", .rows = false, .skip = 17, .take = 3 },
+            // The last one that is wanted comes after all groups that have twelve.
+            .{ .what = "SELECT s, count(DISTINCT v) AS d", .rows = false, .skip = 38, .take = 3 },
+            .{ .what = "SELECT s, count(DISTINCT v) AS d, count(*) AS n", .rows = true },
+            .{ .what = "SELECT s, count(DISTINCT v) FILTER (WHERE v >= 0) AS d, count(*) AS n", .rows = true },
+            // A row that isn't read again could be one for which this fails, as far as the plan knows.
+            .{ .what = "SELECT s, count(DISTINCT CASE WHEN v >= 0 THEN v END) AS d", .rows = false, .may_count = false },
+        }) |case| {
+            const upto = case.skip + case.take;
+            const sql = try std.fmt.allocPrint(a, "{s} FROM '{s}' GROUP BY s ORDER BY d DESC LIMIT {d} OFFSET {d}", .{ case.what, path, case.take, case.skip });
+            errdefer std.debug.print("in {s}\n", .{sql});
+            const skipped = try mostValues(a, all, case.skip, case.rows);
+            const want = (try mostValues(a, all, upto, case.rows))[skipped.len..];
+            var proven: usize = 0;
+            var failed: usize = 0;
+            for ([_]usize{ 1, 3, 8 }) |workers| {
+                var q: query.Query = undefined;
+                try q.init(t.allocator, sql, .{ .workers = workers, .memory = 1 << 30, .all_workers = true, .cells = cells }, null, null);
+                defer q.deinit();
+                for (q.plan.attempts, 0..) |attempt, n| {
+                    errdefer std.debug.print("attempt {d}, {d} workers\n", .{ n, workers });
+                    const counts = for (attempt.steps) |step| {
+                        if (step.op == .cells) break true;
+                    } else false;
+                    const text = limits.alone(a, &q, n, 1 << 30).text catch |err| {
+                        try t.expectEqual(error.NotProven, err);
+                        try t.expect(counts);
+                        failed += 1;
+                        continue;
+                    };
+                    try t.expectEqualStrings(want, text);
+                    proven += @intFromBool(counts);
+                }
+            }
+            // Two sizes, with all workers and with fixed sizes, by three numbers of workers.
+            try t.expectEqual(@as(usize, if (case.may_count) 2 * 2 * 3 else 0), proven + failed);
+            try t.expectEqual(case.may_count and kind == .ties and upto <= 40, proven > 0);
+            var memory: usize = 200 << 10;
+            var enough = false;
+            while (memory < 8 << 20) : (memory += memory / 3) {
+                var before: ?bool = null;
+                for ([_]usize{ 1, 3, 8 }) |workers| {
+                    errdefer std.debug.print("{d} bytes, {d} workers\n", .{ memory, workers });
+                    const said = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true, .cells = cells });
+                    if (said) |text| try t.expectEqualStrings(want, text) else |err| try t.expectEqual(error.ExceededMemoryBudget, err);
+                    const answered = if (said) |_| true else |_| false;
+                    try t.expectEqual(before orelse answered, answered);
+                    before = answered;
+                }
+                try t.expect(before.? or !enough);
+                enough = before.?;
+            }
+            try t.expect(enough);
         }
     }
 }

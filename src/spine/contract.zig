@@ -804,17 +804,19 @@ pub const GroupPlan = struct {
     /// worth it, and whether all rows can wait until they are grouped.
     size: ?struct { rows: u64, segments: u64 } = null,
 
-    /// Which groups the only reader wants: so many of those with the most rows. An earlier look at the keys of the same
+    /// Which groups the only reader wants: so many of those with the most rows, or whose rows have the most different
+    /// values of something. A group has at least as many rows as those, so one that was left out for having few rows has
+    /// few of them too. An earlier look at the keys of the same
     /// rows says which can't be among them. It has to be the same rows, so the sources must be pinned, and no total may
     /// be able to fail for a group that isn't made. Its keys may: that look has worked them out for every row
     /// (`CellsPlan.can_fail`).
     pub const Only = struct {
         /// By the hash of `GroupPlan.enough.keys`, or of all keys if there is no such thing.
         cells: Sealed(Cells),
-        /// Which of `GroupPlan.totals` counts all rows of a group.
+        /// Which of `GroupPlan.totals` counts all rows of a group, or the different values that are wanted.
         total: u32,
-        /// LIMIT and OFFSET together. If fewer groups than that have `Cells.least` rows, report a failed proof: one that
-        /// was left out may be among them.
+        /// LIMIT and OFFSET together. If fewer groups than that have a total of `Cells.least`, report a failed proof: one
+        /// that was left out may be among them.
         wanted: usize,
         ties: Ties = .open,
 
@@ -969,6 +971,10 @@ pub const CellsPlan = struct {
     wanted: usize,
     /// Whether that one needs as many keys with two rows or more. If they aren't there, that is a failed proof too.
     must_repeat: bool = true,
+    /// Not the groups with the most rows are wanted, but those whose rows have the most different values of something.
+    /// None has more of these than rows, nor more than this. So if a key needs more rows than that to be left, no group
+    /// can prove anything, and that is a failed proof as well. The files say this, so it decides no more than that.
+    values: ?u64 = null,
 
     pub const How = union(enum) {
         /// All workers count in the same cells, which several keys may share, and which take at most so many bytes. If there

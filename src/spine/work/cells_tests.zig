@@ -322,7 +322,7 @@ test "the largest groups are the same whether or not rows were counted by cells 
         }
         const all = try allOf(a, input);
         // Few cells have several keys each, and narrow ones are full early.
-        for ([_]u6{ 6, 10, 15 }) |log2| for ([_]u3{ 1, 2, 3 }) |log2_width| for ([_]usize{ 1, 10, 13 }) |wanted| {
+        for ([_]u6{ 6, 10, 15 }) |log2| for ([_]u3{ 1, 2, 3, 4 }) |log2_width| for ([_]usize{ 1, 10, 13 }) |wanted| {
             errdefer std.debug.print("round {d}: {d} rows, 2^{d} cells, width 2^{d}, {d} wanted\n", .{
                 round, input.len, log2, log2_width, wanted,
             });
@@ -377,7 +377,7 @@ test "rows are counted by the codes of the only key as they are by its values" {
             };
         }
         const all = try allOf(a, input);
-        for ([_]Look{ .{ .fixed = .{ .of(input.len, 64 << 20), 1 } }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
+        for ([_]Look{ .{ .fixed = .{ .of(input.len, null, 64 << 20), 1 } }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
             for ([_]usize{ 1, 7, 11 }) |wanted| for ([_]bool{ false, true }) |alone| for ([_]usize{ 40, 250 }) |per| {
                 errdefer std.debug.print("round {d}: {d} rows, {any}, {d} wanted, alone {}\n", .{
                     round, input.len, look, wanted, alone,
@@ -509,6 +509,41 @@ test "running out of memory while rows are counted by cells, or after, loses not
     var input: std.ArrayList(Row) = .empty;
     try repeated(arena.allocator(), &input, 1, 20);
     for (0..300) |i| try repeated(arena.allocator(), &input, @intCast(100 + i), 1);
-    for ([_]Look{ .{ .fixed = .{ .{ .log2 = 12, .log2_width = 1 }, 1 } }, .{ .fixed = .{ .{ .log2 = 12, .log2_width = 1 }, 2 } }, .{ .written = 2 } }) |look| for ([_]By{ .both, .first }) |by|
+    for ([_]Look{ .{ .fixed = .{ .{ .log2 = 12, .log2_width = 1 }, 1 } }, .{ .fixed = .{ .{ .log2 = 12, .log2_width = 4 }, 2 } }, .{ .fixed = .{ .{ .log2 = 12, .log2_width = 1 }, 2 } }, .{ .written = 2 } }) |look| for ([_]By{ .both, .first }) |by|
         try t.checkAllAllocationFailures(t.allocator, countAndGroup, .{ by, input.items, look });
+}
+
+test "if no group can have as many values as a cell needs rows, nothing is read a second time" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var input: std.ArrayList(Row) = .empty;
+    // 300 rows for each of seven keys, and one or two for the others. Hardly a cell in a hundred has several of these.
+    for (0..7) |i| try repeated(a, &input, @intCast(i), 300);
+    for (0..400) |i| try repeated(a, &input, @intCast(100 + i), 1 + i % 2);
+    const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 0, .least = true };
+    for ([_]u3{ 2, 3, 4 }) |log2_width| for ([_]usize{ 1, 3 }) |workers| {
+        var least: ?u64 = null;
+        for ([_]u64{ std.math.maxInt(u64), 1000, 3, 2, 1, 0 }) |values| {
+            errdefer std.debug.print("width 2^{d}, {d} workers, {d} values\n", .{ log2_width, workers, values });
+            const look: Look = .{ .fixed = .{ .{ .log2 = 16, .log2_width = log2_width }, workers } };
+            var step = counting(.first, look, 5, .open);
+            step.op.cells.values = values;
+            const running = try look.start(step, lease);
+            defer running.deinit(running.ctx);
+            switch (try feed(running, workers, input.items, 100, false)) {
+                .sealed => |product| {
+                    try t.expectEqual(least orelse product.cells.least, product.cells.least);
+                    least = product.cells.least;
+                    try t.expect(least.? <= values);
+                },
+                .not_proven => |why| {
+                    try t.expectEqual(.proof, why);
+                    try t.expect(least.? > values);
+                },
+                .streamed => unreachable,
+            }
+        }
+        try t.expectEqual(3, least.?);
+    };
 }

@@ -84,7 +84,8 @@ pub fn run(
         return error.BadArgs;
 
     const memory = (options.memory orelse zpq.core.system.discoverAvailableMemory(transport.env)) -| options.memory_reserve;
-    const gpa = zpq.core.memory.limitedAllocator(process, memory);
+    const heap = zpq.core.memory.limitedAllocator(process, memory);
+    const gpa = zpq.core.memory.queryAllocator(heap, options.memory != null);
     const started = if (options.summary) monoNs() else 0;
     var q: spine.Query = undefined;
     q.initSourceProfiled(gpa, source, options.limit, .{

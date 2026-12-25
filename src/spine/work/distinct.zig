@@ -674,7 +674,9 @@ pub const Seen = struct {
     pub fn begin(seen: *Seen, comptime lane: c.Lane, a: Allocator, pairs: usize, most: usize) !void {
         const each = @sizeOf(u64) + @sizeOf(u32) + @sizeOf(Rest(lane)) + @as(usize, if (lane == .int) @sizeOf(u64) else 0);
         const enough = std.math.ceilPowerOfTwo(usize, @max(rows.block, pairs) *| 2) catch std.math.maxInt(usize) / 2 + 1;
-        const places = @max(2 * rows.block, @min(enough, std.math.floorPowerOfTwo(usize, @max(1, most / each))));
+        // If the rows before these have needed more, these probably do too, and what they left is there already.
+        const first = @max(seen.groups.len, std.math.floorPowerOfTwo(usize, @max(1, most / each)));
+        const places = @max(2 * rows.block, @min(enough, first));
         if (places > seen.groups.len) {
             seen.deinit(a);
             try seen.make(lane, a, places);
@@ -1127,6 +1129,32 @@ test "distinct: integers that share a place are as new as others" {
             }
         }
     }
+}
+
+test "distinct: a table that has grown is there for the next rows too" {
+    const t = std.testing;
+    var counting: t.FailingAllocator = .init(t.allocator, .{});
+    const a = counting.allocator();
+    var seen: Seen = .{};
+    defer seen.deinit(a);
+    // So little to begin with that all of these need a larger one, the second ones a little less and the last ones more.
+    const pairs = [_]usize{ 5 * rows.block, 4 * rows.block + 1, 5 * rows.block, 20 * rows.block };
+    var made: [pairs.len]usize = undefined;
+    for (pairs, &made) |n, *now| {
+        const before = counting.allocations;
+        try seen.begin(.wide, a, n, 1);
+        var i: usize = 0;
+        while (i < n) : (i += 1) for ([_]usize{ 1, 0 }) |new| {
+            var hash = [_]u64{mix(i)};
+            var group = [_]u32{@intCast(i % 7)};
+            var rest = [_]u64{i};
+            try t.expectEqual(new, try seen.fresh(.wide, a, &hash, &group, &rest));
+        };
+        try t.expectEqual(n, seen.len);
+        now.* = counting.allocations - before;
+    }
+    try t.expect(made[0] > 0 and made[3] > 0);
+    try t.expectEqual([_]usize{ 0, 0 }, made[1..3].*);
 }
 
 test "distinct: a table that gets no room to grow gives back what it had" {

@@ -14,8 +14,8 @@ Encrypted Parquet is refused: zpq does not decrypt.
 Read Parquet locally, on S3 or on Azure Blob Storage. [CSV input](csv.md) is local only. The same SELECT
 can read both formats. NDJSON (JSONL) is an output format.
 
-**Filter** with `= != <> < <= > >=`, `IN` / `NOT IN`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`, `[NOT] ILIKE`, `IS [NOT] NULL`, `AND` /
-`OR` / `NOT` and grouping parentheses (`--filter`: at most 33 deep), plus row-group stat pruning
+**Filter** with `= != <> < <= > >=`, `IN` / `NOT IN`, `[NOT] BETWEEN x AND y`, `[NOT] LIKE`, `[NOT] ILIKE` (in SQL only),
+`IS [NOT] NULL`, `AND` / `OR` / `NOT` and grouping parentheses (`--filter`: at most 33 deep), plus row-group stat pruning
 before the reader fetches the data pages. Keywords and parentheses inside a quoted literal are the literal's; a quote inside one is
 doubled (`'O''Reilly'`), and an unterminated quote is an error. NOT is three-valued: a row whose operand is NULL
 passes neither `p` nor `NOT p`. `ILIKE` takes a literal ASCII pattern and folds ASCII letters (and the two characters whose lower case is

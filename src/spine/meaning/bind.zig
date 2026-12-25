@@ -4516,8 +4516,8 @@ pub fn lacksFunction(name: []const u8) bool {
 const clock_names = .{ .time = "TIME", .timestamp = "TIMESTAMP" };
 
 /// What a file's column is, in a sentence about two files. Times have their unit there, as nothing else may tell them apart.
-fn storedAs(meaning: c.Meaning) []const u8 {
-    return switch (meaning) {
+fn storedAs(meaning: c.Meaning) diag_mod.Text {
+    return .of(switch (meaning) {
         .int96 => "INT96 TIMESTAMP",
         inline .time, .timestamp => |clock, tag| switch (clock.unit) {
             inline else => |unit| if (clock.utc)
@@ -4525,31 +4525,38 @@ fn storedAs(meaning: c.Meaning) []const u8 {
             else
                 comptime (@field(clock_names, @tagName(tag)) ++ " (" ++ @tagName(unit) ++ "econds)"),
         },
-        else => meaning.name(),
-    };
+        else => {
+            var out: diag_mod.Text = .{};
+            why.appendType(&out, meaning);
+            return out;
+        },
+    });
 }
 
 test storedAs {
     const t = std.testing;
-    try t.expectEqualStrings("TIMESTAMP (microseconds, UTC)", storedAs(.{ .timestamp = .{ .unit = .micros } }));
-    try t.expectEqualStrings("TIMESTAMP (nanoseconds)", storedAs(.{ .timestamp = .{ .unit = .nanos, .utc = false } }));
-    try t.expectEqualStrings("TIME (milliseconds)", storedAs(.{ .time = .{ .unit = .millis, .utc = false } }));
-    try t.expectEqualStrings("INT96 TIMESTAMP", storedAs(.int96));
-    try t.expectEqualStrings("SMALLINT", storedAs(.int16));
+    try t.expectEqualStrings("TIMESTAMP (microseconds, UTC)", storedAs(.{ .timestamp = .{ .unit = .micros } }).get());
+    try t.expectEqualStrings("TIMESTAMP (nanoseconds)", storedAs(.{ .timestamp = .{ .unit = .nanos, .utc = false } }).get());
+    try t.expectEqualStrings("TIME (milliseconds)", storedAs(.{ .time = .{ .unit = .millis, .utc = false } }).get());
+    try t.expectEqualStrings("INT96 TIMESTAMP", storedAs(.int96).get());
+    try t.expectEqualStrings("SMALLINT", storedAs(.int16).get());
+    try t.expectEqualStrings("DECIMAL(38,2)", storedAs(.{ .decimal = .{ .precision = 38, .scale = 2 } }).get());
 }
 
-/// Two files have no one type for this column.
+/// Two files have no one type for this column. It says why only where their two types show it: a third file or a CSV
+/// file, whose types stay as they were inferred, also keeps apart what would fit together.
 fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict: c.Source.Conflict) error{SchemaMismatch} {
+    const x, const y = .{ conflict.type, conflict.other_type };
     if (paths.len > conflict.other) Diag.disagree(diag, name, paths[0], paths[conflict.other], .{ .column_types = .{
         .first_input = "",
-        .first_type = storedAs(conflict.type),
-        .other_type = storedAs(conflict.other_type),
-        .why = if (conflict.type == .time and conflict.other_type == .time)
+        .first_type = storedAs(x),
+        .other_type = storedAs(y),
+        .why = if (x == .time and y == .time)
             .times
-        else if (conflict.type == .int and conflict.other_type == .int)
-            .over_bigint
-        else if (conflict.type == .decimal and conflict.other_type == .decimal)
+        else if (isExact(x) and isExact(y) and commonMeaning(x, y) == null)
             .too_many_digits
+        else if (x == .int and y == .int and commonMeaning(x, y).?.eql(.int128))
+            .over_bigint
         else
             .types,
     } }) else Diag.setColumn(diag, name);

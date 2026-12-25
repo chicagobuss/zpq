@@ -285,11 +285,27 @@ test "spine errors: files that don't fit together are named, with what differs" 
         try t.expectEqualStrings(case[2], diag.column.get());
         const first, const other = switch (diag.detail) {
             .schema_mismatch => |*m| .{ m.first_input, m.other.get() },
-            .column_types => |types| .{ types.first_input, types.other_type },
+            .column_types => |*types| .{ types.first_input, types.other_type.get() },
             else => return error.TestUnexpectedResult,
         };
         try t.expectEqualStrings(try std.fmt.allocPrint(a, "{s}/{s}1.csv", .{ dir, case[0] }), first);
         try t.expectEqualStrings(case[3], other);
+    }
+    // Only what is so is given as the reason.
+    for ([_][5][]const u8{
+        .{ "1.5", "100.125", "DECIMAL(2,1)", "DECIMAL(6,3)", "types" },
+        .{ "1.5", "10", "DECIMAL(2,1)", "BIGINT", "types" },
+        .{ "0.0000000000000000000000000000001", "1234567890.5", "DECIMAL(31,31)", "DECIMAL(11,1)", "too_many_digits" },
+    }) |case| {
+        errdefer std.debug.print("{s}, {s}\n", .{ case[0], case[1] });
+        for ([_][]const u8{ "d1.csv", "d2.csv" }, [_][]const u8{ case[0], case[1] }) |name, value|
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = try std.mem.concat(a, u8, &.{ "v\n", value, "\n" }) });
+        var diag: Diag = .{};
+        try t.expectError(error.SchemaMismatch, answer(a, try std.fmt.allocPrint(a, "SELECT v FROM '{s}/d*.csv'", .{dir}), .{}, &diag));
+        const its = &diag.detail.column_types;
+        try t.expectEqualStrings(case[2], its.first_type.get());
+        try t.expectEqualStrings(case[3], its.other_type.get());
+        try t.expectEqualStrings(case[4], @tagName(its.why));
     }
     // Nobody asks for the column that they disagree on.
     var diag: Diag = .{};

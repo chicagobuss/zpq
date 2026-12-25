@@ -715,8 +715,8 @@ pub fn refuse(
             Diag.setInput(diag, names[file].name, null);
             Diag.set(diag, leaf.element.name, .{ .column_types = .{
                 .first_input = @import("../remote_url.zig").stripQuery(names[first].name),
-                .first_type = k0.name(e0),
-                .other_type = k.name(e),
+                .first_type = .of(k0.name(e0)),
+                .other_type = .of(k.name(e)),
                 .why = why,
             } });
             return error.SchemaMismatch;
@@ -1020,8 +1020,8 @@ test "column types: unlike types are refused by name, and fan-out partials diffe
     try testing.expectEqualStrings("b.parquet", diag.input.?);
     const d = diag.detail.column_types;
     try testing.expectEqualStrings("a.parquet", d.first_input);
-    try testing.expectEqualStrings("TIMESTAMP (milliseconds)", d.first_type);
-    try testing.expectEqualStrings("TIMESTAMP (microseconds)", d.other_type);
+    try testing.expectEqualStrings("TIMESTAMP (milliseconds)", d.first_type.get());
+    try testing.expectEqualStrings("TIMESTAMP (microseconds)", d.other_type.get());
 
     const base: [16]u8 = @splat(7);
     const of = struct {

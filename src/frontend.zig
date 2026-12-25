@@ -1193,18 +1193,17 @@ fn printDetail(diag: *const Diag) void {
         .schema_mismatch => |m| diagnosticPrint("schema mismatch: file 0 ({s}) vs file {d} ({s}): '{s}' vs '{s}'\n", .{
             zpq.core.remote_url.stripQuery(m.first_input), m.file, zpq.core.remote_url.stripQuery(diag.input.?), name, m.other.get(),
         }),
-        .column_types => |t| {
+        .column_types => |*t| {
             diagnosticPrint("column `{s}` is {s} in {s} but {s} in {s}", .{
-                name, t.first_type, zpq.core.remote_url.stripQuery(t.first_input), t.other_type, zpq.core.remote_url.stripQuery(diag.input.?),
+                name, t.first_type.get(), zpq.core.remote_url.stripQuery(t.first_input), t.other_type.get(), zpq.core.remote_url.stripQuery(diag.input.?),
             });
             diagnosticPrint("{s}\n", .{switch (t.why) {
-                .types => ": one query cannot read both as one type;\n" ++
+                .types => ";\n" ++
                     "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
-                .too_many_digits => ": one DECIMAL that holds both needs more than 38 digits;\n" ++
+                .too_many_digits => ": one DECIMAL for all files needs more than 38 digits;\n" ++
                     "  read each file in its own SELECT, CAST the column to one type, and combine them with UNION ALL",
                 .times => ": one query cannot read both as one type;\n  query the files separately",
-                .over_bigint => ": they read together as BIGINT, and the UBIGINT holds a value over its maximum;\n" ++
-                    "  query the files separately",
+                .over_bigint => ": a UBIGINT may hold a value over the BIGINT maximum;\n  query the files separately",
             }});
         },
         .is_operand => diagnosticPrint("filter: only `IS NULL` / `IS NOT NULL` are supported after IS\n", .{}),

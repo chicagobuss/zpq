@@ -39,6 +39,7 @@ pub const Wide = struct {
 
     /// Add sums in units of `2^(base - 1074)` and of its square.
     fn addSums(w: *Wide, s1: i128, s2: u192, base: usize) void {
+        if (s2 == 0) return;
         addS1(&w.s1, @abs(s1), base, s1 < 0);
         addS2(&w.s2, s2, 2 * base);
     }
@@ -115,10 +116,13 @@ pub const Accumulator = struct {
     /// In units of the square of that, the lowest word first. Zero as long as all values are. If `form` is `.wide`, the
     /// first word says where that is.
     s2: [3]u64 = @splat(0),
-    base: u32 = 0,
+    base: u32 = unset,
     form: Form = .fixed,
 
     const Form = enum(u32) { fixed, wide, nonfinite };
+
+    /// `base` as long as nothing is counted in its units. It is above every exponent, so that no value is near it.
+    const unset: u32 = 1 << 12;
 
     comptime {
         std.debug.assert(@alignOf(Accumulator) <= @alignOf(u64) and @sizeOf(Accumulator) == 56);
@@ -136,9 +140,11 @@ pub const Accumulator = struct {
     pub fn add(acc: *Accumulator, a: Allocator, x: f64) !void {
         if (!std.math.isFinite(x)) return acc.addNonfinite(a, 1);
         const d = decompose(x);
-        const s1: i128 = if (d.negative) -@as(i128, d.frac) else d.frac;
-        if (acc.form != .fixed or !acc.addSums(s1, @as(u128, d.frac) * d.frac, @intCast(d.shift))) {
-            if (try acc.widened(a)) |wide| wide.add(x);
+        if (!acc.addNear(d)) {
+            const s1: i128 = if (d.negative) -@as(i128, d.frac) else d.frac;
+            if (acc.form != .fixed or !acc.addSums(s1, @as(u128, d.frac) * d.frac, @intCast(d.shift))) {
+                if (try acc.widened(a)) |wide| wide.add(x);
+            }
         }
         acc.n += 1;
     }
@@ -181,7 +187,9 @@ pub const Accumulator = struct {
             .form = std.enums.fromInt(Form, words[6] >> 32) orelse return error.DamagedGroups,
         };
         // No values have such sums.
-        if (acc.base > decompose(std.math.floatMax(f64)).shift or acc.numerator() == null) return error.DamagedGroups;
+        const most = decompose(std.math.floatMax(f64)).shift;
+        const based = if (acc.squares() == 0) acc.base == unset else acc.base <= most;
+        if (!based or acc.numerator() == null) return error.DamagedGroups;
         if (acc.form != .wide) return acc;
         const wide = try in.brief.create(Wide);
         for (&wide.s1) |*word| word.* = try in.word();
@@ -217,6 +225,23 @@ pub const Accumulator = struct {
         return @as(u192, acc.s2[2]) << 128 | @as(u192, acc.s2[1]) << 64 | acc.s2[0];
     }
 
+    /// `addSums` for one value, if it is a multiple of the unit and has at most 96 bits in it. That is nearly every
+    /// value, and it moves nothing: neither the sums so far nor the square have to be shifted.
+    inline fn addNear(acc: *Accumulator, d: Decomposed) bool {
+        const up = if (d.frac == 0) 0 else @as(u32, @intCast(d.shift)) -% acc.base;
+        if (up > 96 - 53) return false;
+        const low = d.frac << @intCast(up);
+        const high = d.frac >> 1 >> @intCast(63 - up);
+        const s1: i128 = @as(u127, high) << 64 | low;
+        const s2 = (@as(u192, high * high) << 128 | @as(u128, low) * low) + (@as(u192, @as(u128, high) * low) << 65);
+        const all_s1, const past_s1 = @addWithOverflow(acc.s1, if (d.negative) -s1 else s1);
+        const all_s2, const past_s2 = @addWithOverflow(acc.squares(), s2);
+        if (past_s1 | past_s2 != 0) return false;
+        acc.s1 = all_s1;
+        acc.s2 = .{ @truncate(all_s2), @truncate(all_s2 >> 64), @truncate(all_s2 >> 128) };
+        return true;
+    }
+
     /// Add sums in units of `2^(base - 1074)` and of its square, or change nothing if there is no room.
     inline fn addSums(acc: *Accumulator, s1: i128, s2: u192, base: u32) bool {
         if (s2 == 0) return true;
@@ -243,18 +268,20 @@ pub const Accumulator = struct {
     }
 
     /// Where the sums are from now on, or null if they don't matter any more.
-    fn widened(acc: *Accumulator, a: Allocator) !?*Wide {
-        switch (acc.form) {
-            .nonfinite => return null,
-            .wide => {},
-            .fixed => {
-                const wide = try a.create(Wide);
-                wide.* = .{};
-                wide.addSums(acc.s1, acc.squares(), acc.base);
-                acc.* = .{ .n = acc.n, .s2 = .{ @intFromPtr(wide), 0, 0 }, .form = .wide };
-            },
-        }
-        return acc.widePtr();
+    inline fn widened(acc: *Accumulator, a: Allocator) !?*Wide {
+        return switch (acc.form) {
+            .fixed => try acc.widen(a),
+            .wide => acc.widePtr(),
+            .nonfinite => null,
+        };
+    }
+
+    fn widen(acc: *Accumulator, a: Allocator) !*Wide {
+        const wide = try a.create(Wide);
+        wide.* = .{};
+        wide.addSums(acc.s1, acc.squares(), acc.base);
+        acc.* = .{ .n = acc.n, .s2 = .{ @intFromPtr(wide), 0, 0 }, .form = .wide };
+        return wide;
     }
 
     /// Values of which one or more aren't finite. They decide the result alone.
@@ -712,7 +739,12 @@ test "variance: values of ordinary magnitudes take no memory, and wherever the r
         try t.expectEqual(apart > 12, some.extraBytes() > 0);
     }
     var nowhere: wire.In = .{ .left = &.{}, .brief = t.failing_allocator, .share = 0 };
-    for ([_][7]u64{ .{ 1, 6, 0, 8, 0, 0, 0 }, .{ 2, 0, 0, 1, 0, 0, 2046 }, .{ 2, 0, 0, 1, 0, 0, 3 << 32 } }) |words| {
+    for ([_][7]u64{
+        .{ 1, 6, 0, 8, 0, 0, 0 },
+        .{ 2, 0, 0, 1, 0, 0, 2046 },
+        .{ 2, 0, 0, 0, 0, 0, 5 },
+        .{ 2, 0, 0, 1, 0, 0, 3 << 32 },
+    }) |words| {
         try t.expectError(error.DamagedGroups, Accumulator.received(words, &nowhere));
     }
 }

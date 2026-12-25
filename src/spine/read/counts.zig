@@ -42,6 +42,8 @@ pub const What = enum {
     dropped,
     /// Row groups that were handed out as how often each entry of the dictionaries comes.
     counted_by_entry,
+    /// Dictionaries that were decompressed before anybody knew whether the rows have to be read.
+    dictionary_first,
     /// Footers that a thread had read before their turn.
     footer_read_early,
     /// And those of which nothing but the dictionary was read, since the keeper had all that is in it.

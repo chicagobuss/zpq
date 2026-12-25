@@ -110,8 +110,8 @@ pub const Tiles = struct {
     passes: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void } = null,
     /// Whom to tell that the dictionaries leave a row group, before any other page of it is read.
     left: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void } = null,
-    /// The rows of the largest row group that couldn't be counted, because its dictionary was too large or that was only
-    /// known late. It is likely the same in others that aren't larger, so those aren't tried.
+    /// The rows of the largest row group that couldn't be counted, which was only known late. It is likely the same in
+    /// others that aren't larger, so those aren't tried.
     not_counted: usize = 0,
     /// The dictionaries of the row group to count are there, and `Values` of it have been handed out.
     offered: bool = false,
@@ -388,7 +388,7 @@ pub const Tiles = struct {
         file: parquet.Parts,
         plan: C.ReadPlan,
     ) error{Canceled}!bool {
-        if (g.to <= t.not_counted or g.from != 0 or !inDictionaries(g, plan)) return false;
+        if (g.to <= t.not_counted or g.from != 0 or !inDictionaries(g, plan) or !areFew(g, file, plan)) return false;
         // The rows say this in no time, and in their own way.
         return plan.filter == null or !try t.noneIsWanted(scratch, g, .{ .parts = file }, plan);
     }
@@ -404,6 +404,18 @@ pub const Tiles = struct {
         } else true;
     }
 
+    /// Whether the dictionaries have few enough entries to count by, as the headers of their pages say. So one that has
+    /// more is only decompressed once, for the rows.
+    fn areFew(g: parquet.RowGroup, file: parquet.Parts, plan: C.ReadPlan) bool {
+        // To look up so many takes more than the rows do, unless that may save the rows of later row groups too.
+        const most = @max(least_entries, if (plan.which == .none) g.to / 8 else g.to / 2);
+        return for (0..plan.columns.len) |i| {
+            const span = (g.chunk(plan, i, std.math.maxInt(usize)) catch break false) orelse continue;
+            const first = Page.read(file.get(span) catch break false) catch break false;
+            if (!first.dictionary or first.entries > most) break false;
+        } else true;
+    }
+
     fn noneIsWanted(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan) error{Canceled}!bool {
         return t.takesNone(scratch, g, file, plan, 0) catch |err| if (err == error.Canceled) error.Canceled else false;
     }
@@ -413,8 +425,6 @@ pub const Tiles = struct {
         if (!try t.open(scratch, g, .{ .parts = file }, plan, 0, plan.cuts)) return false;
         // The rows leave out the pages that the page index rules out, also if it says something false. A count has all pages.
         if (t.out.len > 0) return false;
-        // To look up so many takes more than the rows do, unless that may save the rows of later row groups too.
-        const most = if (plan.which == .none) g.to / 8 else g.to / 2;
         // All of them are asked first, since the pages of one are for nothing if another can't be counted.
         for (t.columns, plan.columns) |*col, slot| {
             if (col.null_type) return false;
@@ -427,13 +437,7 @@ pub const Tiles = struct {
             };
             const taken = if (sure) loaded or try r.takeDictionary() else try r.takeDictionaryOfEveryPage();
             if (!taken) return false;
-            const entries = switch (r.raw.*) {
-                inline else => |*own| own.dictionary.?.len,
-            };
-            if (entries > @max(least_entries, most)) {
-                t.not_counted = @max(t.not_counted, g.to);
-                return false;
-            }
+            if (!loaded) counts.add(.dictionary_first);
         }
         return true;
     }
@@ -529,6 +533,7 @@ pub const Tiles = struct {
         const r = if (col.reader) |*r| r else return false;
         r.enter();
         if (!try r.takeDictionary()) return false;
+        counts.add(.dictionary_first);
         const entries = switch (r.raw.*) {
             inline else => |*own| try col.cast.of(a, own.dictionary.?, &.{}),
         };

@@ -511,6 +511,31 @@ test "counts by dictionary: groups of a column, and what a filter leaves of it, 
     }
 }
 
+test "counts by dictionary: a dictionary with too many entries is only decompressed for the rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var rows: [1000]Row = undefined;
+    for (&rows, 0..) |*row, i| row.* = .{ .s = try std.fmt.allocPrint(a, "the value {d}", .{i}) };
+    // There may be an eighth as many entries as rows.
+    for ([_]usize{ 7, 8 }) |times| {
+        const from = try made(a, &tmp, "x", &.{ &rows, &rows, &rows }, times);
+        for ([_][]const u8{
+            "max(s) FROM {f}",
+            "count(*), min(s) FROM {f} WHERE s > 'the value 3'",
+            "s, count(*) FROM {f} GROUP BY s",
+        }) |rest| {
+            const sql = try std.mem.concat(a, u8, &.{ "SELECT ", try std.mem.replaceOwned(u8, a, rest, "{f}", from) });
+            errdefer std.debug.print("{d} times: {s}\n", .{ times, sql });
+            _ = marks.take(.dictionary_first);
+            try t.expectEqual(times == 8, try same(a, sql) > 0);
+            try t.expectEqual(times == 8, marks.take(.dictionary_first) > 0);
+        }
+    }
+}
+
 test "counts by dictionary: a row group with nothing but known values needs only its dictionary" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

@@ -148,6 +148,7 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 8000,
         } },
         // Rows wait until all of their group are there. Not with DISTINCT: then they go to the shares at once.
+        // A worker hands over only the groups it holds by then. If one is far ahead of the others, those are too few.
         .group_hands_over, .group_shared_by_code => .{ .by = .{
             .sql = "SELECT k, count(DISTINCT v) AS n, count(*) AS m, min(v) AS low, max(v) AS high FROM " ++ F ++
                 "repeat_keys.parquet' GROUP BY k ORDER BY n, k LIMIT 2",
@@ -158,6 +159,7 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 8000,
             .workers = 8,
             .memory = 16 << 20,
+            .tries = 10,
         } },
         // A worker keeps groups of its own up to 384 KB: with five totals that is a third of its even share of the rows.
         .group_shared_by_key => .{ .by = .{

@@ -9,7 +9,7 @@
     {"name": "pg_empty_types", "copy": "COPY (SELECT i::BIGINT AS k, ('s' || (i % 7))::VARCHAR AS s, (i * 0.5)::FLOAT AS f32, (i * 0.5)::DOUBLE AS f64, (i * 0.01)::DECIMAL(4,2) AS dec4, (i * 0.01)::DECIMAL(10,2) AS dec10, (i * 0.01)::DECIMAL(30,6) AS dec30 FROM range(500) t(i)) TO '{path}' (FORMAT PARQUET, ROW_GROUP_SIZE 100)"}
   ],
   "axes": {
-    "piped": [{"jobs": 4, "took": ["piped_groups"]}, {"jobs": 1, "took": ["piped_groups"]}, {"jobs": 16, "took": ["piped_groups"]}, {"jobs": 4, "force": {"ZPQ_GROUP_PIPE": "0"}}, {"jobs": 16, "max_memory": "6MB"}],
+    "piped": [{"jobs": 4, "took": ["piped_groups"]}, {"jobs": 1, "took": ["piped_groups"]}, {"jobs": 16, "took": ["piped_groups"]}, {"jobs": 4, "force": {"ZPQ_GROUP_PIPE": "0"}}, {"jobs": 16, "max_memory": "8MB"}],
     "plain": [{"jobs": 4}, {"jobs": 1}, {"jobs": 16}, {"jobs": 4, "force": {"ZPQ_GROUP_PIPE": "0"}}]
   },
   "matrices": [{

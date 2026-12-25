@@ -1763,7 +1763,7 @@ test "plan: a table of WITH is kept first unless the footers say that it is too 
     }
 }
 
-test "plan: whoever may not read a table of WITH again goes on with the quick way in fixed sizes" {
+test "plan: whoever may not read a table of WITH again goes on with the next way" {
     const sql = "WITH x AS (SELECT a FROM t) SELECT b, count(*) AS n FROM t " ++
         "WHERE a > (SELECT min(a) AS m FROM x) AND a < (SELECT max(a) AS m FROM x) GROUP BY b ORDER BY n DESC LIMIT 5";
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -1772,14 +1772,41 @@ test "plan: whoever may not read a table of WITH again goes on with the quick wa
     defer lp.arena_destroy(parse);
     var programs: Programs = undefined;
     const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 30);
-    // The first is the quick way, and the second keeps the table.
-    try t.expect(plan.attempts[2].reads_again and !plan.attempts[2].budget.fixed);
-    try t.expect(plan.attempts[3].budget.fixed);
+    // The quick way, the usual one, which keeps the table, and the same reading again. All workers count in cells after
+    // that, since nobody knows whether it costs little to read twice. Then the same with fixed sizes, and with those reading again.
+    const large: ?c.CellsPlan.How = .{ .in_cells = 64 << 20 };
+    const small: ?c.CellsPlan.How = .{ .in_cells = 16 << 20 };
+    const Sizes = enum { free, fixed };
+    const want = [_]struct { Sizes, bool, ?c.CellsPlan.How }{
+        .{ .free, false, null },   .{ .free, false, null },   .{ .free, true, null },
+        .{ .free, false, large },  .{ .free, false, small },  .{ .fixed, false, null },
+        .{ .fixed, false, large }, .{ .fixed, false, small }, .{ .fixed, false, null },
+        .{ .fixed, true, null },   .{ .fixed, true, large },  .{ .fixed, true, small },
+        .{ .fixed, true, null },
+    };
+    try t.expectEqual(want.len, plan.attempts.len);
+    for (want, plan.attempts, 0..) |one, attempt, i| {
+        errdefer std.debug.print("attempt {d}\n", .{i});
+        const sizes, const again, const how = one;
+        try t.expectEqual(sizes, if (attempt.budget.fixed) Sizes.fixed else .free);
+        try t.expectEqual(again, attempt.reads_again);
+        const got: ?c.CellsPlan.How = for (attempt.steps) |step| {
+            if (step.op == .cells) break step.op.cells.how;
+        } else null;
+        try t.expectEqual(how, got);
+    }
+    // Who keeps the table reads it again next, or counts in cells if nobody may do that.
     try t.expectEqualDeep(@as([]const c.Edge, &.{
         .{ .reason = .capacity, .target = 2, .same_rows = true },
         .{ .reason = .capacity, .target = 3 },
-        .{ .reason = .capacity, .target = 4, .same_rows = true },
+        .{ .reason = .capacity, .target = 6, .same_rows = true },
     }), plan.attempts[1].edges);
+    // If the cells prove nothing, neither do fewer. The next ones are those with fixed sizes.
+    for ([_]usize{ 3, 4 }) |i| try t.expectEqualDeep(@as([]const c.Edge, &.{
+        .{ .reason = .proof, .target = 5 },
+        .{ .reason = .capacity, .target = i + 1 },
+        .{ .reason = .capacity, .target = 6, .same_rows = true },
+    }), plan.attempts[i].edges);
 }
 
 test "plan: a table of WITH is kept first, however large, if a key of a join can fail" {
@@ -2148,19 +2175,128 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         &.{.{ .reason = .proof, .target = 3 }},
         &.{},
     };
-    for ([_]struct { []const u8, []const []const E }{
-        .{ "SELECT a FROM t WHERE b = 'x'", usual },
-        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", usual },
-        .{ "SELECT x.b, count(*) FROM t AS x LEFT JOIN dim ON x.a = dim.k GROUP BY 1 ORDER BY 2 DESC LIMIT 5", quick },
-        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", both_of_many },
-        .{ "SELECT name, count(*) AS n FROM coded_far GROUP BY name ORDER BY n DESC LIMIT 5", at_once },
-        .{ "SELECT other, count(*) AS n FROM coded_far GROUP BY other ORDER BY n DESC LIMIT 5", both },
-        .{ "SELECT name, count(*) AS n FROM coded GROUP BY name ORDER BY n DESC LIMIT 5", twice_both },
-        .{ "SELECT other, count(*) AS n FROM coded GROUP BY other ORDER BY n DESC LIMIT 5", twice_both },
-        .{ "SELECT o_custkey, count(*), min(o_orderkey) FROM orders GROUP BY 1 ORDER BY 2 DESC LIMIT 5", twice },
-        .{ "SELECT a, count(*) AS n, min(d) AS m FROM t GROUP BY a ORDER BY n DESC LIMIT 5", counted },
-        .{ "SELECT a FROM t ORDER BY a LIMIT 5", usual }, // where a best-first read stops is just as certain
-        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", first },
+    // If there can be too little memory, all workers count in cells as well: after they couldn't write down the rows, but
+    // before the usual way, or after it where it costs much to read twice. If the cells prove nothing, all the others
+    // with cells that come before those with fixed sizes are left out.
+    const both_of_many_limited: []const []const E = &.{
+        &.{
+            .{ .reason = .proof, .target = 1 },
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{ .{ .reason = .capacity, .target = 2 }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{
+            .{ .reason = .proof, .target = 4 },
+            .{ .reason = .capacity, .target = 3 },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 4 },
+            .{ .reason = .capacity, .target = 4 },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
+        },
+        &.{ .{ .reason = .proof, .target = 5 }, .{ .reason = .capacity, .target = 5 } },
+        &.{ .{ .reason = .proof, .target = 6, .same_rows = true }, .{ .reason = .capacity, .target = 6, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 7, .same_rows = true }, .{ .reason = .capacity, .target = 7, .same_rows = true } },
+        &.{},
+    };
+    const at_once_limited: []const []const E = &.{
+        &.{ .{ .reason = .capacity, .target = 1 }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
+        &.{
+            .{ .reason = .proof, .target = 2 },
+            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
+        },
+        &.{ .{ .reason = .proof, .target = 3 }, .{ .reason = .capacity, .target = 3 } },
+        &.{ .{ .reason = .proof, .target = 4, .same_rows = true }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{},
+    };
+    const both_limited: []const []const E = &.{
+        &.{
+            .{ .reason = .proof, .target = 1 },
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
+        },
+        &.{ .{ .reason = .capacity, .target = 2 }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{
+            .{ .reason = .proof, .target = 3 },
+            .{ .reason = .capacity, .target = 3 },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{ .{ .reason = .proof, .target = 4 }, .{ .reason = .capacity, .target = 4 } },
+        &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{},
+    };
+    const twice_both_limited: []const []const E = &.{
+        &.{
+            .{ .reason = .proof, .target = 1, .same_rows = true },
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 2, .same_rows = true },
+            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 3, .same_rows = true },
+            .{ .reason = .capacity, .target = 3 },
+            .{ .reason = .capacity, .target = 5, .same_rows = true },
+        },
+        &.{ .{ .reason = .capacity, .target = 4 }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 5 }, .{ .reason = .capacity, .target = 5 } },
+        &.{ .{ .reason = .proof, .target = 6, .same_rows = true }, .{ .reason = .capacity, .target = 6, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 7, .same_rows = true }, .{ .reason = .capacity, .target = 7, .same_rows = true } },
+        &.{},
+    };
+    const twice_limited: []const []const E = &.{
+        &.{
+            .{ .reason = .proof, .target = 1, .same_rows = true },
+            .{ .reason = .capacity, .target = 1 },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 2, .same_rows = true },
+            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{
+            .{ .reason = .proof, .target = 3, .same_rows = true },
+            .{ .reason = .capacity, .target = 3 },
+            .{ .reason = .capacity, .target = 4, .same_rows = true },
+        },
+        &.{.{ .reason = .capacity, .target = 4, .same_rows = true }},
+        &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 6, .same_rows = true }, .{ .reason = .capacity, .target = 6, .same_rows = true } },
+        &.{},
+    };
+    const counted_limited: []const []const E = &.{
+        &.{ .{ .reason = .capacity, .target = 1 }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
+        &.{
+            .{ .reason = .proof, .target = 3, .same_rows = true },
+            .{ .reason = .capacity, .target = 2 },
+            .{ .reason = .capacity, .target = 3, .same_rows = true },
+        },
+        &.{ .{ .reason = .proof, .target = 3, .same_rows = true }, .{ .reason = .capacity, .target = 3, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 4, .same_rows = true }, .{ .reason = .capacity, .target = 4, .same_rows = true } },
+        &.{ .{ .reason = .proof, .target = 5, .same_rows = true }, .{ .reason = .capacity, .target = 5, .same_rows = true } },
+        &.{},
+    };
+    // For each query, what there is without a limit and with one, and how many of those have free sizes.
+    const Ways = struct { usize, []const []const E };
+    for ([_]struct { []const u8, Ways, Ways }{
+        .{ "SELECT a FROM t WHERE b = 'x'", .{ 1, usual }, .{ 1, usual } },
+        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k ORDER BY t.a", .{ 1, usual }, .{ 1, usual } },
+        .{ "SELECT x.b, count(*) FROM t AS x LEFT JOIN dim ON x.a = dim.k GROUP BY 1 ORDER BY 2 DESC LIMIT 5", .{ 2, quick }, .{ 2, quick } },
+        .{ "SELECT b, count(*) AS n FROM t GROUP BY b ORDER BY n DESC LIMIT 5", .{ 2, both_of_many }, .{ 4, both_of_many_limited } },
+        .{ "SELECT name, count(*) AS n FROM coded_far GROUP BY name ORDER BY n DESC LIMIT 5", .{ 1, at_once }, .{ 2, at_once_limited } },
+        .{ "SELECT other, count(*) AS n FROM coded_far GROUP BY other ORDER BY n DESC LIMIT 5", .{ 2, both }, .{ 3, both_limited } },
+        .{ "SELECT name, count(*) AS n FROM coded GROUP BY name ORDER BY n DESC LIMIT 5", .{ 3, twice_both }, .{ 4, twice_both_limited } },
+        .{ "SELECT other, count(*) AS n FROM coded GROUP BY other ORDER BY n DESC LIMIT 5", .{ 3, twice_both }, .{ 4, twice_both_limited } },
+        .{ "SELECT o_custkey, count(*), min(o_orderkey) FROM orders GROUP BY 1 ORDER BY 2 DESC LIMIT 5", .{ 3, twice }, .{ 4, twice_limited } },
+        .{ "SELECT a, count(*) AS n, min(d) AS m FROM t GROUP BY a ORDER BY n DESC LIMIT 5", .{ 1, counted }, .{ 3, counted_limited } },
+        .{ "SELECT a FROM t ORDER BY a LIMIT 5", .{ 1, usual }, .{ 1, usual } }, // where a best-first read stops is just as certain
+        .{ "SELECT a, sum(d) AS s FROM t GROUP BY a ORDER BY a LIMIT 5", .{ 2, first }, .{ 2, first } },
     }) |case| for ([_]choose.Settings{
         .{ .workers = 3, .memory = 1 << 30 },
         .{ .workers = 1, .memory = 1 << 30 },
@@ -2175,18 +2311,15 @@ test "plan: every attempt leads to those with fixed sizes, and only the same rea
         const written = try bind.bind(arena.allocator(), &programs, .{ .describe = describe }, case[0], .{});
         const bound = try joins.ordered(arena.allocator(), &programs, written);
         const plan = try choose.choose(arena.allocator(), &bound, &programs, settings);
-        // The usual way is the last one, and before it the last without fixed sizes: the first that asks for no proof.
-        const free = for (case[1], 1..) |edges, i| {
-            if (edges.len == 0 or edges[0].reason == .capacity) break i;
-        } else unreachable;
+        const free, const want = if (settings.memory == null) case[1] else case[2];
         // With one worker and no limit there is nothing that could go better another time.
         const once = settings.workers == 1 and settings.memory == null;
-        try t.expectEqual(if (once) free else case[1].len, plan.attempts.len);
+        try t.expectEqual(if (once) free else want.len, plan.attempts.len);
         for (plan.attempts, 0..) |attempt, i| {
             const fixed = i >= free;
             try t.expectEqual(fixed, attempt.budget.fixed);
             try t.expectEqual(if (fixed) 1 else settings.workers, attempt.workers);
-            if (!once) try t.expectEqualDeep(case[1][i], attempt.edges);
+            if (!once) try t.expectEqualDeep(want[i], attempt.edges);
         }
     };
 }
@@ -3202,33 +3335,53 @@ test "plan: rows are written down only if there can be room for all of them" {
         source.facts.?.segments = null;
         break :plain source;
     };
+    // Most values of the key come from dictionaries, so all that is stored of it takes so few bytes.
+    const listed = comptime listed: {
+        var source = keyed("listed", 1_500_000, &.{.{ "k", .int64, null }});
+        source.facts.?.unpacked = &.{100_000};
+        source.facts.?.dictionaries = &.{50_000};
+        break :listed source;
+    };
+    // As few bytes, but they are differences, and each row has another value.
+    const rising = comptime rising: {
+        var source = keyed("rising", 1_500_000, &.{.{ "k", .int64, null }});
+        source.facts.?.unpacked = &.{100_000};
+        source.facts.?.dictionaries = &.{null};
+        break :rising source;
+    };
     const Of = struct {
         fn describe_(ctx: ?*anyopaque, a: std.mem.Allocator, name: []const u8) !c.Source {
-            for ([_]c.Source{ huge, plain }) |source| if (std.mem.eql(u8, name, source.name)) return source;
+            for ([_]c.Source{ huge, plain, listed, rising }) |source| if (std.mem.eql(u8, name, source.name)) return source;
             return describe(ctx, a, name);
         }
     };
     const all = 1_500_000 * @sizeOf(u64);
     const two = "SELECT o_custkey, o_orderdate, count(*) AS n FROM orders GROUP BY o_custkey, o_orderdate ORDER BY n DESC LIMIT 10";
-    for ([_]struct { []const u8, ?usize, bool }{
+    for ([_]struct { []const u8, ?usize, usize }{
         // With two keys each row is written down by itself.
-        .{ two, null, true },
-        .{ two, all, true },
-        .{ two, all - 1, false },
+        .{ two, null, 2 },
+        .{ two, 2 * all, 2 },
+        // Only one worker does where all of them may need more than there is.
+        .{ two, 2 * all - 1, 1 },
+        .{ two, all, 1 },
+        .{ two, all - 1, 0 },
         .{ "SELECT k, d, count(*) AS n FROM (SELECT o_custkey AS k, o_orderdate AS d FROM orders) GROUP BY k, d " ++
-            "ORDER BY n DESC LIMIT 10", all - 1, false },
-        .{ "SELECT k, count(*) AS n FROM plain GROUP BY k ORDER BY n DESC LIMIT 10", all, true },
-        .{ "SELECT k, count(*) AS n FROM plain GROUP BY k ORDER BY n DESC LIMIT 10", all - 1, false },
+            "ORDER BY n DESC LIMIT 10", all - 1, 0 },
+        .{ "SELECT k, count(*) AS n FROM plain GROUP BY k ORDER BY n DESC LIMIT 10", all, 1 },
+        .{ "SELECT k, count(*) AS n FROM plain GROUP BY k ORDER BY n DESC LIMIT 10", all - 1, 0 },
+        .{ "SELECT k, count(*) AS n FROM listed GROUP BY k ORDER BY n DESC LIMIT 10", 400_000, 2 },
+        .{ "SELECT k, count(*) AS n FROM listed GROUP BY k ORDER BY n DESC LIMIT 10", 400_000 - 1, 1 },
+        .{ "SELECT k, count(*) AS n FROM rising GROUP BY k ORDER BY n DESC LIMIT 10", 400_000, 1 },
         // One key can come in codes, and then once for many rows. So can one that the other keys follow from.
-        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", 1 << 20, true },
-        .{ "SELECT k, count(*) AS n FROM (SELECT o_custkey AS k FROM orders) GROUP BY k ORDER BY n DESC LIMIT 10", 1 << 20, true },
+        .{ "SELECT o_custkey, count(*) AS n FROM orders GROUP BY o_custkey ORDER BY n DESC LIMIT 10", 1 << 20, 1 },
+        .{ "SELECT k, count(*) AS n FROM (SELECT o_custkey AS k FROM orders) GROUP BY k ORDER BY n DESC LIMIT 10", 1 << 20, 1 },
         .{ "SELECT k, l, count(*) AS n FROM (SELECT o_custkey AS k, o_custkey AS l FROM orders) GROUP BY k, l " ++
-            "ORDER BY n DESC LIMIT 10", 1 << 20, true },
+            "ORDER BY n DESC LIMIT 10", 1 << 20, 1 },
         // Nobody knows how many are left of these.
         .{ "SELECT o_custkey, o_orderdate, count(*) AS n FROM orders WHERE o_orderkey > 9 GROUP BY o_custkey, o_orderdate " ++
-            "ORDER BY n DESC LIMIT 10", 1 << 20, true },
+            "ORDER BY n DESC LIMIT 10", 1 << 20, 1 },
         // More bytes than there are addresses.
-        .{ "SELECT k, v, count(*) AS n FROM huge GROUP BY k, v ORDER BY n DESC LIMIT 10", 1 << 30, false },
+        .{ "SELECT k, v, count(*) AS n FROM huge GROUP BY k, v ORDER BY n DESC LIMIT 10", 1 << 30, 0 },
     }) |case| {
         const sql, const memory, const writes = case;
         errdefer std.debug.print("{s}, {?d}\n", .{ sql, memory });
@@ -3256,10 +3409,20 @@ test "plan: rows are written down only if there can be room for all of them" {
                 try t.expectEqual(i + 1, next);
             }
         }
-        // First as many cells as there may be, and then fewer if the rows can need more than those.
-        try t.expectEqual(@as(usize, if (std.mem.indexOf(u8, sql, "huge") != null) 2 else 1), looks.get(.in_cells));
-        try t.expectEqual(@as(usize, if (writes) 2 else 0), looks.get(.written));
-        try t.expectEqual(@intFromBool(writes), few);
+        // First as many cells as there may be, and then fewer if the rows can need more than those. All workers count in
+        // them too if there can be too little memory.
+        const sizes: usize = if (std.mem.indexOf(u8, sql, "huge") != null) 2 else 1;
+        try t.expectEqual(sizes * @as(usize, if (memory == null) 1 else 2), looks.get(.in_cells));
+        try t.expectEqual(writes, looks.get(.written));
+        try t.expectEqual(1, few);
+        // Fewer cells hardly tell more apart, so the usual way comes before them if these don't.
+        const usual = for (plan.attempts, 0..) |attempt, i| {
+            if (attempt.budget.fixed) break i - 1;
+        } else unreachable;
+        for (plan.attempts, 0..) |attempt, i| for (attempt.steps) |step| if (step.op == .cells) for (attempt.edges) |edge| {
+            const jumps = i < usual and step.op.cells.how == .in_cells;
+            if (edge.reason == .proof) try t.expectEqual(if (jumps) usual else i + 1, edge.target);
+        };
     }
 }
 
@@ -3303,7 +3466,10 @@ test "plan: rows are counted once more in fewer cells only if these have no room
             // An attempt that doesn't know the rows takes all the cells it may, and then the other one is missed.
             try t.expectEqual(case[0], step.op.cells.rows);
         };
-        try t.expectEqualSlices(usize, case[1], sizes.items);
+        // Once with all workers, if there can be too little memory, and once with fixed sizes.
+        const times: usize = if (memory != null) 2 else 1;
+        try t.expectEqual(times * case[1].len, sizes.items.len);
+        for (0..times) |n| try t.expectEqualSlices(usize, case[1], sizes.items[n * case[1].len ..][0..case[1].len]);
     };
 }
 

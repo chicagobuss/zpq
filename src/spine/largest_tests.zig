@@ -314,7 +314,7 @@ test "spine: the look at the keys reads nothing else, unless a value may have no
             for (plan.unread) |id| try names.appendSlice(a, q.plan.bound.sources[plan.source.index()].schema[id.index()].name);
             try t.expectEqualStrings(want, names.items);
         };
-        try t.expectEqual(3, looks);
+        try t.expectEqual(4, looks); // all workers write down, count in cells, and then each of them with fixed sizes
         for (q.plan.attempts, 0..) |_, i| {
             errdefer std.debug.print("attempt {d}\n", .{i});
             const said = limits.alone(a, &q, i, 1 << 30).text;

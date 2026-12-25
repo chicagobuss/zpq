@@ -40,19 +40,19 @@ fn counting(by: By, look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.St
 
 /// How rows are counted, and by how many workers.
 const Look = union(enum) {
-    fixed: cells.Size,
+    fixed: struct { cells.Size, usize },
     written: usize,
 
     fn workers(look: Look) usize {
         return switch (look) {
-            .fixed => 1,
+            .fixed => |how| how[1],
             .written => |n| n,
         };
     }
 
     fn start(look: Look, step: c.Step, lease: c.Lease) !c.RunningStep {
         return switch (look) {
-            .fixed => |size| cells.startWith(step, lease, 1, evaluator, size),
+            .fixed => |how| cells.startWith(step, lease, how[1], evaluator, how[0]),
             .written => |n| written.startWith(step, lease, n, evaluator, .{ .lists = .{ .shares = 16, .chunk = 512 } }),
         };
     }
@@ -63,7 +63,7 @@ fn grouping(by: By, look: Look, wanted: usize, ties: c.GroupPlan.Only.Ties) c.St
         .keys = keys,
         .enough = if (by == .both) null else .{ .keys = &.{0}, .once = &.{} },
         .totals = &.{ .{ .keep = .count }, .{ .keep = .min_int, .arg = .of(2) } },
-        .order = if (look == .written) .told else if (ties == .by_position) .kept else .appearance,
+        .order = if (look == .written or look.workers() > 1) .told else if (ties == .by_position) .kept else .appearance,
         .only = .{ .cells = .{ .step = .of(0) }, .total = 0, .wanted = wanted, .ties = ties },
     } } };
 }
@@ -191,6 +191,32 @@ fn run(
     return runBy(.both, input, all, wanted, ties, look, per);
 }
 
+/// However many workers count, each cell is left or not, and for the same number of rows.
+fn sameCells(input: []const Row, wanted: usize, size: cells.Size) !void {
+    const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 0, .least = true };
+    var stores: [3]c.RunningStep = undefined;
+    var products: [3]?c.Product = undefined;
+    var made: usize = 0;
+    defer for (stores[0..made]) |store| store.deinit(store.ctx);
+    for (&stores, &products, [_]usize{ 1, 2, 7 }) |*store, *product, workers| {
+        const look: Look = .{ .fixed = .{ size, workers } };
+        store.* = try look.start(counting(.both, look, wanted, .open), lease);
+        made += 1;
+        product.* = switch (try feed(store.*, workers, input, 100, false)) {
+            .sealed => |some| some,
+            .not_proven => null,
+            .streamed => unreachable,
+        };
+    }
+    for (products[1..]) |product| {
+        try t.expectEqual(products[0] == null, product == null);
+        if (product) |some| {
+            try t.expectEqual(products[0].?.cells.least, some.cells.least);
+            try t.expectEqualSlices(u64, products[0].?.cells.heavy, some.cells.heavy);
+        }
+    }
+}
+
 /// Count, group what is left, and compare the largest with those of all groups.
 fn runBy(
     by: By,
@@ -300,7 +326,9 @@ test "the largest groups are the same whether or not rows were counted by cells 
             errdefer std.debug.print("round {d}: {d} rows, 2^{d} cells, width 2^{d}, {d} wanted\n", .{
                 round, input.len, log2, log2_width, wanted,
             });
-            const look: Look = .{ .fixed = .{ .log2 = log2, .log2_width = log2_width } };
+            const size: cells.Size = .{ .log2 = log2, .log2_width = log2_width };
+            try sameCells(input, wanted, size);
+            const look: Look = .{ .fixed = .{ size, 1 + round % 3 } };
             const how = try run(input, all, wanted, .open, look, 100);
             ended.getPtr(how).* += 1;
             const alone = try run(input, all, wanted, .by_position, look, 100);
@@ -349,7 +377,7 @@ test "rows are counted by the codes of the only key as they are by its values" {
             };
         }
         const all = try allOf(a, input);
-        for ([_]Look{ .{ .fixed = .of(input.len, 64 << 20) }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
+        for ([_]Look{ .{ .fixed = .{ .of(input.len, 64 << 20), 1 } }, .{ .written = 1 }, .{ .written = 3 } }) |look| {
             for ([_]usize{ 1, 7, 11 }) |wanted| for ([_]bool{ false, true }) |alone| for ([_]usize{ 40, 250 }) |per| {
                 errdefer std.debug.print("round {d}: {d} rows, {any}, {d} wanted, alone {}\n", .{
                     round, input.len, look, wanted, alone,
@@ -387,7 +415,7 @@ test "counts that are equal at the edge of what is wanted go to those that came 
     // Every hundredth key is there twice, so the first ten of these are the answer.
     for (0..2000) |i| try repeated(a, &input, @intCast(i), if (i % 100 == 99) 2 else 1);
     const all = try allOf(a, input.items);
-    const many: Look = .{ .fixed = .{ .log2 = 16, .log2_width = 1 } };
+    const many: Look = .{ .fixed = .{ .{ .log2 = 16, .log2_width = 1 }, 1 } };
     for ([_]usize{ 1, 10, 13, 20, 21, 300, 1999, 5000 }) |wanted| for ([_]usize{ 1, 64, 250 }) |per| {
         for ([_]usize{ 1, 2, 3 }) |workers| for ([_]c.GroupPlan.Only.Ties{ .open, .by_position }) |ties| {
             const ends: Ended = if (wanted <= 20 or ties == .by_position) .answered else .too_many_left;
@@ -418,8 +446,8 @@ test "the first keys with a single row stay, also those that share their cell wi
     for (0..3) |_| try input.append(a, .{ .k = null, .z = -0.0, .v = 5, .kept = true });
     try repeated(a, &input, 7, 2);
     const all = try allOf(a, input.items);
-    const some: Look = .{ .fixed = .{ .log2 = 11, .log2_width = 1 } };
-    const none: Look = .{ .fixed = .{ .log2 = 16, .log2_width = 1 } };
+    const some: Look = .{ .fixed = .{ .{ .log2 = 11, .log2_width = 1 }, 1 } };
+    const none: Look = .{ .fixed = .{ .{ .log2 = 16, .log2_width = 1 }, 1 } };
     for ([_]Look{ some, none, .{ .written = 1 }, .{ .written = 3 } }) |look| for ([_]usize{ 1, 2, 3, 40, 200, 230 }) |wanted| {
         errdefer std.debug.print("{d} wanted, {any}\n", .{ wanted, look });
         for ([_]usize{ 1, 64, 250 }) |per|
@@ -437,7 +465,7 @@ test "if more than two rows are asked for, the first keys with fewer say nothing
     // One key of five has two rows, so only those with three are few enough.
     for (0..500) |i| try repeated(a, &input, @intCast(i), if (i % 50 == 0) 3 else if (i % 5 == 0) 2 else 1);
     const all = try allOf(a, input.items);
-    const look: Look = .{ .fixed = .{ .log2 = 16, .log2_width = 2 } };
+    const look: Look = .{ .fixed = .{ .{ .log2 = 16, .log2_width = 2 }, 1 } };
     for ([_]c.GroupPlan.Only.Ties{ .open, .by_position }) |ties| {
         try t.expectEqual(.answered, try run(input.items, all, 10, ties, look, 64));
         try t.expectEqual(.too_few_have, try run(input.items, all, 11, ties, look, 64));
@@ -456,12 +484,12 @@ test "a full cell stays, and says nothing of how many rows are left" {
     try repeated(a, &input, 5, 3000);
     for (0..500) |i| try repeated(a, &input, @intCast(100 + i), 1);
     const all = try allOf(a, input.items);
-    try t.expectEqual(.answered, try run(input.items, all, 1, .open, .{ .fixed = .{ .log2 = 16, .log2_width = 1 } }, 250));
+    try t.expectEqual(.answered, try run(input.items, all, 1, .open, .{ .fixed = .{ .{ .log2 = 16, .log2_width = 1 }, 1 } }, 250));
     // All cells are full, so nothing would be left out.
     input.clearRetainingCapacity();
     for (0..64 * 20) |i| try repeated(a, &input, @intCast(i), 3);
     const three = try allOf(a, input.items);
-    try t.expectEqual(.too_many_left, try run(input.items, three, 1, .open, .{ .fixed = .{ .log2 = 6, .log2_width = 1 } }, 250));
+    try t.expectEqual(.too_many_left, try run(input.items, three, 1, .open, .{ .fixed = .{ .{ .log2 = 6, .log2_width = 1 }, 1 } }, 250));
 }
 
 fn countAndGroup(a: std.mem.Allocator, by: By, input: []const Row, look: Look) !void {
@@ -481,6 +509,6 @@ test "running out of memory while rows are counted by cells, or after, loses not
     var input: std.ArrayList(Row) = .empty;
     try repeated(arena.allocator(), &input, 1, 20);
     for (0..300) |i| try repeated(arena.allocator(), &input, @intCast(100 + i), 1);
-    for ([_]Look{ .{ .fixed = .{ .log2 = 12, .log2_width = 1 } }, .{ .written = 2 } }) |look| for ([_]By{ .both, .first }) |by|
+    for ([_]Look{ .{ .fixed = .{ .{ .log2 = 12, .log2_width = 1 }, 1 } }, .{ .fixed = .{ .{ .log2 = 12, .log2_width = 1 }, 2 } }, .{ .written = 2 } }) |look| for ([_]By{ .both, .first }) |by|
         try t.checkAllAllocationFailures(t.allocator, countAndGroup, .{ by, input.items, look });
 }

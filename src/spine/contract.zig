@@ -964,8 +964,8 @@ pub const CellsPlan = struct {
     must_repeat: bool = true,
 
     pub const How = union(enum) {
-        /// One worker counts in cells that several keys may share, and that take at most so many bytes. If there can't be
-        /// many rows they take less: eight bytes for each are enough. For attempts with fixed sizes.
+        /// All workers count in the same cells, which several keys may share, and which take at most so many bytes. If there
+        /// can't be many rows they take less: eight bytes for each are enough.
         in_cells: usize,
         /// All workers write down the hash of each row's key, or of each code with its number of rows, and then count how
         /// often each comes, up to 65,535 times. Two keys whose hashes share the first 48 bits are counted as one, so a

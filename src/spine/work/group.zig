@@ -69,6 +69,52 @@ const after_all = std.math.maxInt(u64);
 /// the memory, so that there is room for the groups.
 const most_waiting = 128 << 20;
 
+/// How many groups `all` rows are likely to make, if the first `read` made `groups`, and the first `before` of those rows
+/// made `by_then`, no more than half as many. If the keys come at random, the later rows find more groups that are there already, and by how many
+/// more they do, it shows how many keys there are. If rows with the same key stand together, that is no more often later
+/// than before, and then each part of the rows makes as many.
+fn groupsIn(all: u64, read: u64, groups: u64, before: u64, by_then: u64) u64 {
+    const as_before: u64 = @intCast(@min(std.math.maxInt(u64), @as(u128, groups) * all / @max(1, read)));
+    if (before == 0 or by_then == 0) return as_before;
+    const n: f64 = @floatFromInt(groups);
+    const n_then: f64 = @floatFromInt(by_then);
+    // Of d keys, n are there after about n / (1 - n / 2d) rows, if d is much more than n.
+    const slower = n_then / @as(f64, @floatFromInt(before)) * @as(f64, @floatFromInt(read)) / n;
+    if (slower <= 1) return as_before;
+    const keys = (slower * n - n_then) / (2 * (slower - 1));
+    return if (keys < @as(f64, @floatFromInt(as_before))) @max(groups, @as(u64, @intFromFloat(keys))) else as_before;
+}
+
+test "groups: how many there will be is seen from how fast they become more" {
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(3);
+    const random = prng.random();
+    const all = 1 << 20;
+    for ([_]usize{ 20_000, 60_000, 200_000 }) |keys| for ([_]usize{ 1, 10 }) |together| {
+        // Each key comes `together` times in a row, and at random after that, or not again.
+        for ([_]bool{ true, false }) |again| for ([_]u64{ 3000, 6000 }) |then| {
+            errdefer std.debug.print("{d} keys, {d} together, again: {}, {d} then\n", .{ keys, together, again, then });
+            var seen: std.DynamicBitSetUnmanaged = try .initEmpty(t.allocator, all);
+            defer seen.deinit(t.allocator);
+            var groups: u64 = 0;
+            var half: [2]u64 = .{ 0, 0 };
+            var read: u64 = 0;
+            while (groups < 12_000) : (read += together) {
+                const key = if (again) random.uintLessThan(usize, keys) else read / together;
+                groups += @intFromBool(!seen.isSet(key));
+                seen.set(key);
+                if (half[1] == 0 and groups >= then) half = .{ read + together, groups };
+            }
+            const got = groupsIn(all, read, groups, half[0], half[1]);
+            if (again) {
+                const want = @min(keys, groups * all / read);
+                try t.expect(got > want / 2 and got <= want * 3 / 2);
+            } else try t.expect(got > all / together / 10 * 9);
+        };
+    };
+    try t.expectEqual(1000, groupsIn(10_000, 100, 10, 0, 0));
+}
+
 /// To read a row for the second time takes about as long as to make so many bytes of groups.
 const read_again = 12;
 
@@ -437,6 +483,9 @@ const Group = struct {
         read: u64 = 0,
         /// If `GroupPlan.few`: that it has more groups than it keeps to itself, and it is worth it.
         goes_on: bool = false,
+        /// How many rows it had read when it had so many groups, each time these were twice as many as the last time. The
+        /// last two of those.
+        doubled: [2]struct { read: u64 = 0, made: u64 = 0 } = @splat(.{}),
         all_wait: ?bool = null,
         /// Its earlier groups, if rows with the same keys stand close together: then these got no more, and the next
         /// ones have the cache to themselves.
@@ -824,12 +873,17 @@ const Group = struct {
         fn shouldReadTwice(w: *Worker, most: usize) bool {
             const s = w.shared;
             const enough = s.plan.few orelse return false;
-            if (w.goes_on or w.own.size() + w.own.texts.bytes <= most) return false;
+            if (w.goes_on) return false;
+            const groups: u64 = w.own.len();
+            if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = w.read, .made = groups } };
+            if (w.own.size() + w.own.texts.bytes <= most) return false;
             w.goes_on = true;
             const all = if (s.plan.size) |size| size.rows else std.math.maxInt(u64);
             if (all <= enough) return false;
-            const made: u64 = w.own.len() *| s.layout.mostBytes() +| w.own.texts.bytes;
-            return made > w.read *| read_again or @as(u128, made) * all / @max(1, w.read) > s.lease.bytes / 2;
+            const made = groups *| s.layout.mostBytes() +| w.own.texts.bytes;
+            if (made > w.read *| read_again) return true;
+            const in_all = groupsIn(all, w.read, groups, w.doubled[0].read, w.doubled[0].made);
+            return @as(u128, made) * in_all / @max(1, groups) > s.lease.bytes / 2;
         }
 
         /// Whether its own groups will become more than it may have, if the keys keep coming at random. Of n rows with

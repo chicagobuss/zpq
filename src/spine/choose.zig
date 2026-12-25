@@ -163,7 +163,10 @@ fn planFrom(
     // Where reading twice costs little, that one comes before the usual one too, with all workers. It takes less time
     // than to make all groups, unless they are so few that each worker can keep its own. Nobody knows that before, so
     // the first way is the usual one for as long as they are. No row goes out before it is through. If the footers say
-    // that what it writes down is more than the memory, it isn't tried at all.
+    // that what it writes down is more than the memory, it isn't tried at all, and with all workers only if they promise
+    // that there is room. Otherwise these count by cells, and also if it has run out of memory. To make all groups would take more than either. Where reading twice costs much, they do
+    // that only after the usual way. If the cells tell too little apart, the others with cells aren't tried by all
+    // workers: they come again with fixed sizes.
     //
     // If a key of a join can fail on a row, there is also the form in which only pairs of rows are tested with it. It
     // has the same rows in the same order, but can be much slower, so it isn't tried unless that has happened. All of
@@ -173,14 +176,16 @@ fn planFrom(
     // they wouldn't, both are planned without all that one of them could leave out and the other couldn't.
     const usual: Way = .{ .root = bound.root };
     var quick: std.ArrayList(Way) = .empty;
+    var later: std.ArrayList(Way) = .empty; // quick only where the usual one has too little memory
     var spare: std.ArrayList(Way) = .empty; // the same with fixed sizes
     var counts = false;
     if (!p.scan_all and !p.sends) {
         const cells = try p.topCells();
-        const twice = if (cells) |top| p.readsQuickly(top.group) and try p.canWriteAll(top.group) else false;
+        const quickly = if (cells) |top| p.readsQuickly(top.group) else false;
+        const twice = quickly and try p.canWriteAll(cells.?.group);
         const asks_footers = bound.on_pairs == null;
         if (if (asks_footers) try p.topCounts() else null) |top| {
-            if (!twice and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
+            if (!quickly and !try p.countsAtOnce(top)) try quick.append(arena, .{ .root = bound.root, .top = top });
             try spare.append(arena, .{ .root = bound.root, .top = top });
             counts = true;
         } else if (if (asks_footers) try p.firstKeys() else null) |top| {
@@ -188,8 +193,8 @@ fn planFrom(
             try spare.append(arena, quick.items[0]);
         }
         if (counts or quick.items.len == 0) if (cells) |top| {
-            if (twice) for ([_]Top{ .{ .group = top.group, .loop = .few }, top }) |one|
-                try quick.append(arena, .{ .root = bound.root, .top = one });
+            if (quickly) try quick.append(arena, .{ .root = bound.root, .top = .{ .group = top.group, .loop = .few } });
+            if (twice and p.writesInRoom(top.group)) try quick.append(arena, .{ .root = bound.root, .top = top });
             // Cells take the least memory, but tell too little apart if hardly any key has more rows than others. How many
             // there are must not depend on the limit, so whoever has no room for the first ones tries again with fewer.
             // That is also where a failed proof leads, though fewer hardly prove more: what these can answer at a small
@@ -198,6 +203,7 @@ fn planFrom(
                 if (n > 0 and p.cellsAreFew(top.group, most)) break;
                 var shared = top;
                 shared.loop.cells.how = .{ .in_cells = most };
+                if (settings.memory != null) try (if (quickly) &quick else &later).append(arena, .{ .root = bound.root, .top = shared });
                 try spare.append(arena, .{ .root = bound.root, .top = shared });
             }
             if (twice) try spare.append(arena, .{ .root = bound.root, .top = top });
@@ -208,36 +214,41 @@ fn planFrom(
             try spare.append(arena, quick.items[0]);
         };
     }
+    const usual_at = quick.items.len;
     try quick.append(arena, usual);
+    try quick.appendSlice(arena, later.items);
     try spare.append(arena, usual);
     var planned = try p.planned(settings, quick.items, spare.items);
     var same_trust = try planned.sameTrust(&p);
     if (!same_trust) {
         p.strict = true;
-        const usual_at = @intFromBool(quick.items[0].root != bound.root);
-        planned = try p.planned(settings, quick.items[usual_at..], spare.items[usual_at..]);
+        const from = @intFromBool(quick.items[0].root != bound.root);
+        planned = try p.planned(settings, quick.items[from..], spare.items[from..]);
         same_trust = try planned.sameTrust(&p);
         if (std.debug.runtime_safety) std.debug.assert(same_trust);
     }
     const ways = planned.ways.items;
     const usually = planned.usually;
+    const first_fixed = for (planned.attempts.items, 0..) |one, i| {
+        if (one.budget.fixed) break i;
+    } else ways.len;
     for (planned.attempts.items, ways, 0..) |*one, way, i| {
         var edges: std.ArrayList(c.Edge) = .empty;
         const next = i + 1;
         const len = if (i < usually) usually else ways.len;
         const last = ways[len - 1];
-        if (way.top != null or way.root != last.root) try edges.append(arena, .{
-            .reason = .proof,
-            .target = next,
-            .same_rows = way.top != null and !way.asksFooters(),
-        });
+        if (way.top != null or way.root != last.root) {
+            const target = if (one.budget.fixed or !way.inCells()) next else if (i < usual_at) usual_at else first_fixed;
+            const same_rows = way.top != null and !way.asksFooters() and !ways[target].asksFooters();
+            try edges.append(arena, .{ .reason = .proof, .target = target, .same_rows = same_rows });
+        }
         // Nothing in the rows of one way depends on workers or sizes, so the next can go on where this one ended. Where
         // a best-first read stops is no exception: the steps settle its visits in order.
         const same = for (next..len) |other| {
             if (planned.attempts.items[other].budget.fixed and way.leadsTo(ways[other], last)) break other;
         } else len;
-        // What this one had no room to keep, all workers read again. Where nobody may do that, fixed sizes come next, so
-        // there is an edge for that too.
+        // What this one had no room to keep, all workers read again. Where nobody may do that, what comes after it is
+        // next, so there is an edge for that too.
         const again = next < len and !one.reads_again and planned.attempts.items[next].reads_again and
             !planned.attempts.items[next].budget.fixed and std.meta.eql(way, ways[next]);
         if (again) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
@@ -290,6 +301,11 @@ const Way = struct {
     fn leadsTo(way: Way, other: Way, usual: Way) bool {
         if (std.meta.eql(way, other)) return true;
         return !way.asksFooters() and !other.asksFooters() and other.root == usual.root;
+    }
+
+    fn inCells(way: Way) bool {
+        const top = way.top orelse return false;
+        return top.loop == .cells and top.loop.cells.how == .in_cells;
     }
 
     /// Whether the rows it reads go by what the footers say of the keys.
@@ -386,9 +402,9 @@ const Planner = struct {
         return all;
     }
 
-    /// An attempt for each of the ways, the last of which is the usual one: as quick as it can be, and with fixed sizes
+    /// An attempt for each of the ways: as quick as it can be, and with fixed sizes, where the last one is the usual one,
     /// if there can be too little memory. Each time the usual one comes once more that reads again, if there is anything
-    /// to: with free sizes before the fixed ones, and at the very end.
+    /// to: with free sizes right after it, and at the very end.
     fn appendWays(
         p: *Planner,
         settings: Settings,
@@ -408,12 +424,13 @@ const Planner = struct {
                 p.fixed = true;
             }
             if (sizes == .again and !p.readAgain()) break;
-            for (if (sizes == .free) quick else spare, 1..) |way, n| {
+            for (if (sizes == .free) quick else spare) |way| {
                 if (sizes == .again and way.root != spare[spare.len - 1].root) continue;
                 p.top = way.top;
                 p.root = way.root;
                 p.count();
-                const both = sizes == .free and n == quick.len and settings.memory != null and p.readAgain();
+                const usual = way.top == null and way.root == spare[spare.len - 1].root;
+                const both = sizes == .free and usual and settings.memory != null and p.readAgain();
                 // Two forms are compared by what they do without reading again. So then there has to be one like that.
                 const at_once = both and p.bound.on_pairs == null and p.isTooLarge();
                 if (both and !at_once) {
@@ -2014,6 +2031,22 @@ const Planner = struct {
             only = some.keys[0];
         } else if (keys.len > 1) return false;
         return p.filesCanCode(group, keys[only..][0..1]);
+    }
+
+    /// Whether what all workers write down of the rows surely has room, with as much again for what else they need. Where
+    /// it is in doubt they'd often write until the memory is full, and to count by cells takes hardly longer.
+    fn writesInRoom(p: *const Planner, group: c.RelationId) bool {
+        const rows = p.rowsBelow(group) orelse return false;
+        const room = p.peak / 2;
+        if (rows <= rows_at_once or rows *| @sizeOf(u64) <= room) return true;
+        const keys = p.relationAt(group).does.group.keys;
+        if (keys.len > 1) return false;
+        const facts, const column = p.storedAs(p.relationAt(group).inputs[0], keys[0]) orelse return false;
+        if (column >= facts.unpacked.len or column >= facts.dictionaries.len) return false;
+        // A value takes four bytes or more there, and in a dictionary only once. That is also how often it's written down.
+        // Without a dictionary only the differences may be stored, which take next to nothing.
+        if (facts.dictionaries[column] == null) return false;
+        return (facts.unpacked[column] orelse return false) *| (@sizeOf(u64) / 4) <= room;
     }
 
     /// Whether source `id` can be read once more after this look, if only because that didn't find enough. If what it

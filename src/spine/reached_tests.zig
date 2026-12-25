@@ -717,7 +717,7 @@ test "the only key is counted by its codes, whatever it is, and both reads ask f
             counted += 1;
             for (attempt.steps) |step| if (step.op == .read) try t.expectEqual(.codes, step.op.read.mode);
         }
-        try t.expectEqual(3, counted); // written by all workers, in cells, and written by one
+        try t.expectEqual(4, counted); // written by all workers, in cells by all, and then both by one
         shapes.forget();
         try t.expectEqualStrings(case.answer, try lines(a, sql, settings));
         try t.expectEqual(case.rows, shapes.rowsBy(.cells_by_code));

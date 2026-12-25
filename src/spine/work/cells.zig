@@ -16,6 +16,7 @@ const stage = @import("../stage.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const PerEntry = @import("../per_entry.zig").PerEntry;
 const Remembering = @import("results_by_entry.zig").Remembering;
+const Lock = @import("turns.zig").Lock;
 const mark = @import("../shapes.zig").mark;
 
 /// Groups that can't win cost memory. With no more than one of so many it's worth it to read everything twice.
@@ -75,25 +76,54 @@ pub fn start(
 
 /// `size`: instead of that which goes by the rows, so that a test has cells that several keys share, or full ones.
 pub fn startWith(step: c.Step, lease: c.Lease, workers: usize, evaluator: c.Evaluator, size: Size) !c.RunningStep {
-    // It is for attempts with fixed sizes, and these have one. More would each need cells of their own.
-    std.debug.assert(workers == 1);
     const a = lease.allocator;
     const s = try a.create(Counting);
-    errdefer a.destroy(s);
-    s.* = .{ .plan = step.op.cells, .lease = lease, .size = size, .workers = undefined };
+    s.* = .{ .plan = step.op.cells, .lease = lease, .size = size };
+    errdefer s.deinit();
     s.words = try a.alloc(u64, (size.len() << size.log2_width) / 64);
     @memset(s.words, 0);
-    errdefer a.free(s.words);
-    var asked: Asked = try .init(a, evaluator, s.plan, lease.bytes, workers);
-    errdefer asked.deinit(a);
-    s.workers = .{.{
-        .shared = s,
-        .scratch = .of(a, lease.bytes, workers),
-        .asked = asked,
-        .hasher = try .init(a, s.plan.keys.len),
-    }};
+    // Each region has at least as many cells as a word has bits.
+    s.regions = @min(most_regions, s.words.len >> size.log2_width);
+    if (workers > 1) {
+        s.locks = try a.alloc(Lock, s.regions);
+        @memset(s.locks, .{});
+    }
+    s.workers = try a.alloc(Counting.Worker, workers);
+    var made: usize = 0;
+    errdefer s.workers = freeFrom(a, s.workers, made);
+    for (s.workers) |*w| {
+        w.* = .{
+            .shared = s,
+            .scratch = .of(a, lease.bytes, workers),
+            .asked = try .init(a, evaluator, s.plan, lease.bytes, workers),
+            .hasher = undefined,
+        };
+        errdefer w.asked.deinit(a);
+        w.hasher = try .init(a, s.plan.keys.len);
+        errdefer w.hasher.deinit();
+        if (workers > 1) {
+            w.waiting = try a.alloc([wait]u32, s.regions);
+            errdefer a.free(w.waiting);
+            w.waits = try a.alloc(u32, s.regions);
+            @memset(w.waits, 0);
+        }
+        made += 1;
+    }
     return stage.running(Counting, s);
 }
+
+/// Only the first `made` of these workers have anything. Nobody has any after this.
+fn freeFrom(a: std.mem.Allocator, workers: []Counting.Worker, made: usize) []Counting.Worker {
+    for (workers[0..made]) |*w| w.deinit(a);
+    a.free(workers);
+    return &.{};
+}
+
+/// The cells are divided into so many regions at most, each with a lock. One of 64 MiB fits into a worker's cache.
+const most_regions = 64;
+/// So many rows of a region wait until their worker adds them. Then it needs the lock and the region's lines only once for
+/// all of them.
+const wait = 512;
 
 const Counting = struct {
     const Reply = stage.Reply(@This());
@@ -103,21 +133,44 @@ const Counting = struct {
     size: Size,
     /// The cells, side by side. Once it's sealed, one bit for each.
     words: []u64 = &.{},
-    workers: [1]Worker,
+    regions: usize = 0,
+    /// For each region, unless there is only one worker: whoever has it adds to the cells there.
+    locks: []Lock = &.{},
+    workers: []Worker = &.{},
+    /// Of how many regions somebody has begun to look at the cells, and then to make bits of them.
+    begun: [2]std.atomic.Value(usize) = @splat(.init(0)),
+    /// How many bytes of the cells have each value.
+    by_byte: [256]std.atomic.Value(usize) = @splat(.init(0)),
 
     pub const Worker = struct {
         shared: *Counting,
         scratch: Scratch,
         asked: Asked,
         hasher: Hasher,
+        /// For each region, the cells of rows that this worker has yet to add, and how many those are.
+        waiting: [][wait]u32 = &.{},
+        waits: []u32 = &.{},
+        round: enum { add, look, mark } = .add,
+
+        fn deinit(w: *Worker, a: std.mem.Allocator) void {
+            w.scratch.deinit();
+            w.asked.deinit(a);
+            w.hasher.deinit();
+            w.freeWaiting(a);
+        }
+
+        fn freeWaiting(w: *Worker, a: std.mem.Allocator) void {
+            a.free(w.waiting);
+            a.free(w.waits);
+            w.waiting = &.{};
+            w.waits = &.{};
+        }
 
         pub fn tile(w: *Worker, input: c.Tile) !Reply {
             const s = w.shared;
             w.scratch.clear();
             const a = w.scratch.allocator();
             const keys = try w.asked.keys(s.plan, input, .{ .allocator = a, .bytes = s.lease.bytes });
-            const width = s.size.log2_width;
-            const full = s.size.full();
             var from: usize = 0;
             var lane_room: [rows.block]u32 = undefined;
             while (rows.nextBlock(input, &from, &lane_room)) |lanes| {
@@ -125,50 +178,134 @@ const Counting = struct {
                 const cells = room[0..lanes.each.len];
                 try w.hasher.of(keys, input, lanes, cells);
                 for (cells) |*cell| cell.* = cellOf(cell.*, s.size.len());
-                for (cells) |cell| {
-                    const word = &s.words[@intCast(cell >> (6 - width))];
-                    const at: u6 = @truncate(cell << width);
-                    word.* += @as(u64, @intFromBool(word.* >> at & full != full)) << at;
+                if (s.locks.len == 0) {
+                    for (cells) |cell| s.add(cell);
+                } else for (cells) |cell| {
+                    const region = cell >> s.regionBits();
+                    const n = &w.waits[@intCast(region)];
+                    w.waiting[@intCast(region)][n.*] = @intCast(cell & (@as(u64, 1) << s.regionBits()) - 1);
+                    n.* += 1;
+                    if (n.* == wait) w.addThose(@intCast(region));
                 }
             }
             return .{};
         }
+
+        /// The rows of a region that have waited. In which order they come changes nothing.
+        fn addThose(w: *Worker, region: usize) void {
+            const s = w.shared;
+            const first = @as(u64, region) << s.regionBits();
+            s.locks[region].take();
+            defer s.locks[region].give();
+            for (w.waiting[region][0..w.waits[region]]) |cell| s.add(first | cell);
+            w.waits[region] = 0;
+        }
+
+        /// Everybody adds what still waits. Then all look how many rows the cells have, and when that is known, which of
+        /// them have enough.
+        pub fn drain(w: *Worker) !c.Drained {
+            const s = w.shared;
+            switch (w.round) {
+                .add => {
+                    for (w.waits, 0..) |n, region| if (n > 0) w.addThose(region);
+                    w.freeWaiting(s.lease.allocator);
+                    w.round = .look;
+                    return .again;
+                },
+                .look => {
+                    // Most cells have the same few numbers. In one list each would wait for the one before it.
+                    var lists: [4][256]usize = @splat(@splat(0));
+                    while (s.next(0)) |region| for (s.wordsOf(region)) |word| {
+                        inline for (0..8) |i| lists[i % 4][@as(u8, @truncate(word >> 8 * i))] += 1;
+                    };
+                    for (&s.by_byte, 0..) |*all, byte| {
+                        var n: usize = 0;
+                        for (&lists) |*list| n += list[byte];
+                        if (n > 0) _ = all.fetchAdd(n, .monotonic);
+                    }
+                    w.round = .mark;
+                    return .again;
+                },
+                .mark => {
+                    const least = s.leastRows() orelse return .done; // `seal` says so
+                    const width = s.size.log2_width;
+                    const each: u6 = @as(u6, 8) >> width; // cells in a byte
+                    var enough_in: [256]u8 = undefined;
+                    for (&enough_in, 0..) |*bits, byte| {
+                        bits.* = 0;
+                        for (0..each) |i| bits.* |= @as(u8, @intFromBool(s.countIn(byte, i) >= least)) << @intCast(i);
+                    }
+                    while (s.next(1)) |region| {
+                        // A bit is never behind what it says of its cell, so the bits take the place of the cells.
+                        const words = s.wordsOf(region);
+                        for (0..words.len >> width) |n| {
+                            var bits: u64 = 0;
+                            for (0..@as(usize, 1) << width) |k| {
+                                const word = words[(n << width) + k];
+                                inline for (0..8) |i|
+                                    bits |= @as(u64, enough_in[@as(u8, @truncate(word >> 8 * i))]) << @intCast((8 * k + i) * each);
+                            }
+                            words[n] = bits;
+                        }
+                    }
+                    return .done;
+                },
+            }
+        }
     };
 
-    pub fn seal(s: *Counting) !c.Outcome {
-        s.workers[0].scratch.release();
-        s.workers[0].asked.deinit(s.lease.allocator);
-        s.workers[0].hasher.deinit();
-        const size = s.size;
-        const width = size.log2_width;
-        const full = size.full();
-        const each = @as(usize, 64) >> width; // cells in a word
+    inline fn add(s: *Counting, cell: u64) void {
+        const width = s.size.log2_width;
+        const full = s.size.full();
+        const word = &s.words[@intCast(cell >> (6 - width))];
+        const at: u6 = @truncate(cell << width);
+        word.* += @as(u64, @intFromBool(word.* >> at & full != full)) << at;
+    }
+
+    /// Two to the power of this is how many cells a region has.
+    fn regionBits(s: *const Counting) u6 {
+        return s.size.log2 - @as(u6, std.math.log2_int(usize, s.regions));
+    }
+
+    fn wordsOf(s: *const Counting, region: usize) []u64 {
+        const each = s.words.len / s.regions;
+        return s.words[region * each ..][0..each];
+    }
+
+    fn next(s: *Counting, look: usize) ?usize {
+        const region = s.begun[look].fetchAdd(1, .monotonic);
+        return if (region < s.regions) region else null;
+    }
+
+    /// How many rows cell number `i` of a byte has.
+    fn countIn(s: *const Counting, byte: usize, i: usize) u64 {
+        return byte >> @intCast(i << s.size.log2_width) & s.size.full();
+    }
+
+    fn leastRows(s: *const Counting) ?u64 {
         // By how many rows a cell has: how many cells there are.
         var by_count: [256]u64 = @splat(0);
-        for (s.words) |word| for (0..each) |i| {
-            by_count[@intCast(word >> @intCast(i << width) & full)] += 1;
+        for (&s.by_byte, 0..) |*n, byte| for (0..@as(usize, 8) >> s.size.log2_width) |i| {
+            by_count[@intCast(s.countIn(byte, i))] += n.load(.monotonic);
         };
-        const least = leastFor(by_count[0..@intCast(full + 1)], s.plan.wanted) orelse return .{ .not_proven = .proof };
-        // A bit is never behind what it says of its cell, so the bits take the place of the cells.
-        const bits = size.len() / 64;
-        for (0..bits) |n| {
-            var some: u64 = 0;
-            for (0..64) |i| {
-                const cell = n * 64 + i;
-                const count = s.words[cell >> (6 - width)] >> @truncate(cell << width) & full;
-                some |= @as(u64, @intFromBool(count >= least)) << @intCast(i);
-            }
-            s.words[n] = some;
-        }
-        if (s.lease.allocator.remap(s.words, bits)) |less| s.words = less;
+        return leastFor(by_count[0..@intCast(s.size.full() + 1)], s.plan.wanted);
+    }
+
+    pub fn seal(s: *Counting) !c.Outcome {
+        const a = s.lease.allocator;
+        s.workers = freeFrom(a, s.workers, s.workers.len);
+        const least = s.leastRows() orelse return .{ .not_proven = .proof };
+        const bits = s.size.len() / 64;
+        const each = bits / s.regions;
+        for (1..s.regions) |region| std.mem.copyForwards(u64, s.words[region * each ..][0..each], s.wordsOf(region)[0..each]);
+        if (a.remap(s.words, bits)) |less| s.words = less;
         return .{ .sealed = .{ .cells = .{ .heavy = s.words[0..bits], .least = least } } };
     }
 
     pub fn deinit(s: *Counting) void {
         const a = s.lease.allocator;
-        s.workers[0].scratch.deinit();
-        s.workers[0].asked.deinit(a);
-        s.workers[0].hasher.deinit();
+        s.workers = freeFrom(a, s.workers, s.workers.len);
+        a.free(s.locks);
         a.free(s.words);
         a.destroy(s);
     }

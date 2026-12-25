@@ -50,7 +50,15 @@ pub const KeyIndex = struct {
             if (K.Set.suits(all, wants, Table.bytesFor(rows))) {
                 k.pack = pack;
                 k.finder = switch (wants) {
-                    .keys => .{ .set = try .init(allocator, all.lo, all.hi) },
+                    .keys => .{
+                        .set = set: {
+                            var set: K.Set = try .init(allocator, all.lo, all.hi);
+                            errdefer set.deinit(allocator);
+                            // An eighth of what the held keys take.
+                            if (!all.rising) try set.giveOwn(allocator, workers, all.rows);
+                            break :set set;
+                        },
+                    },
                     .numbers => .{ .bits = try .init(allocator, all, workers) },
                 };
                 return k;
@@ -81,8 +89,12 @@ pub const KeyIndex = struct {
             .nothing => return false,
             .set => |*set| switch (round) {
                 0 => set.clear(share),
-                else => {
+                1 => {
                     if (k.pack) |*pack| set.addPackedShare(pack, k.keys, share) else set.addShare(k.keys[0], share);
+                    return set.own.len > 0;
+                },
+                else => {
+                    set.merge(share);
                     return false;
                 },
             },
@@ -95,7 +107,10 @@ pub const KeyIndex = struct {
                 2 => bits.count(share),
                 else => {
                     bits.number(share);
-                    if (share.n == 0) bits.len = bits.total();
+                    if (share.n == 0) {
+                        bits.len = bits.total();
+                        bits.set.dropOwn(k.allocator);
+                    }
                     return false;
                 },
             },
@@ -128,9 +143,12 @@ pub const KeyIndex = struct {
         k.with_key = k.bounds.rows;
         switch (k.finder) {
             .nothing => {},
-            .set => |*set| if (k.pack == null) {
-                std.debug.assert(k.keys.len <= 1);
-                k.key_set = .{ .membership = set.membership() };
+            .set => |*set| {
+                set.dropOwn(k.allocator);
+                if (k.pack == null) {
+                    std.debug.assert(k.keys.len <= 1);
+                    k.key_set = .{ .membership = set.membership() };
+                }
             },
             .bits => |*bits| {
                 k.different = bits.len;
@@ -161,3 +179,30 @@ pub const KeyIndex = struct {
         return @ptrCast(@alignCast(keys.index));
     }
 };
+
+test "key index: only which keys there are, from workers with words of their own" {
+    const t = std.testing;
+    const n = 8192;
+    var keys: [n]i64 = undefined;
+    // In no order, each twice, and far apart from each other the second time.
+    for (&keys, 0..) |*key, row| key.* = @as(i64, @intCast(row *% 2731 % (n / 2))) * 2 - n / 2;
+    const columns: [1]C.Column = .{.{ .data = .{ .int = &keys } }};
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        var index: KeyIndex = try .init(t.allocator, &columns, n, .of(&keys, &.{}, 0, n), null, .keys, workers);
+        defer index.deinit();
+        try t.expectEqual(workers > 1, index.finder.set.own.len > 0);
+        var again = true;
+        var round: usize = 0;
+        while (again) : (round += 1) {
+            again = false;
+            for (0..workers) |w| again = index.fill(round, .{ .n = w, .of = workers }) or again;
+        }
+        try index.finish(&.{});
+        try t.expectEqual(0, index.finder.set.own.len);
+        var key: i64 = -n / 2 - 3;
+        while (key < n / 2 + 3) : (key += 1) {
+            const there = key >= -n / 2 and key < n / 2 and @mod(key, 2) == 0;
+            try t.expectEqual(there, index.finder.set.has(key));
+        }
+    }
+}

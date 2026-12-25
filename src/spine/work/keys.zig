@@ -361,6 +361,9 @@ pub const Set = struct {
     last: u64,
     shift: u6 = 0,
     words: []u64,
+    /// The same again for each worker, one after another, until `merge`. Keys in no order hit the same few words from
+    /// all sides, and then a worker mostly waits for the others' caches. Empty if they all add to `words`.
+    own: []u64 = &.{},
 
     /// So many bytes stay near one core. Up to there bits find a key several times faster than a table, however little
     /// the table takes. The number is fixed, so that the choice is the same on every machine.
@@ -395,25 +398,65 @@ pub const Set = struct {
     }
 
     pub fn deinit(s: *Set, allocator: Allocator) void {
+        s.dropOwn(allocator);
         allocator.free(s.words);
         s.* = undefined;
     }
 
+    /// Before `clear`: each worker gets words of its own, if all of them take no more than `most` bytes.
+    pub fn giveOwn(s: *Set, allocator: Allocator, workers: usize, most: u64) !void {
+        if (workers == 1 or s.words.len > most / @sizeOf(u64) / workers) return;
+        s.own = try allocator.alloc(u64, s.words.len * workers);
+    }
+
+    /// After `merge`.
+    pub fn dropOwn(s: *Set, allocator: Allocator) void {
+        allocator.free(s.own);
+        s.own = &.{};
+    }
+
+    /// Where a worker adds its keys, and whether it is alone there.
+    pub fn of(s: *const Set, share: Share) struct { Set, bool } {
+        var mine = s.*;
+        mine.own = &.{};
+        if (share.of == 1 or s.own.len == 0) return .{ mine, share.of == 1 };
+        mine.words = s.own[share.n * s.words.len ..][0..s.words.len];
+        return .{ mine, true };
+    }
+
     pub fn clear(s: *const Set, share: Share) void {
+        const mine, const alone = s.of(share);
+        const from, const to = if (alone) .{ 0, mine.words.len } else share.part(mine.words.len);
+        @memset(mine.words[from..to], 0);
+    }
+
+    /// Once all keys are added: a worker's share of the words, from what each worker has.
+    pub fn merge(s: *const Set, share: Share) void {
+        if (share.of == 1 or s.own.len == 0) return;
         const from, const to = share.part(s.words.len);
-        @memset(s.words[from..to], 0);
+        for (0..share.of) |n| {
+            const theirs = s.own[n * s.words.len ..][from..to];
+            if (n == 0) @memcpy(s.words[from..to], theirs) else s.addAll(theirs, from);
+        }
+    }
+
+    /// Adds what is in `more`, the words from `from` on of a set with the same ends.
+    pub fn addAll(s: *const Set, more: []const u64, from: usize) void {
+        for (s.words[from..][0..more.len], more) |*word, bits| word.* |= bits;
     }
 
     /// Adds the keys of a worker's share of the rows.
     pub fn addShare(s: *const Set, keys: C.Column, share: Share) void {
         const from, const to = share.part(keys.data.int.len);
         const held: Held = .{ .keys = keys.data.int[from..], .valid = keys.valid, .from = from };
-        _ = s.add(held, to - from, share.of == 1) orelse unreachable; // the bounds are those of all these keys
+        const mine, const alone = s.of(share);
+        _ = mine.add(held, to - from, alone) orelse unreachable; // the bounds are those of all these keys
     }
 
     /// Adds the packed multi-column keys of a worker's share of the rows.
     pub fn addPackedShare(s: *const Set, pack: *const Pack, keys: []const C.Column, share: Share) void {
         const from, const to = share.part(keys[0].data.int.len);
+        const mine, const alone = s.of(share);
         var vals: [R.block]u64 = undefined;
         var whole: [R.block]bool = undefined;
         var start = from;
@@ -428,7 +471,7 @@ pub const Set = struct {
                     return if (h.whole[i]) @intCast(h.vals[i]) else null;
                 }
             };
-            _ = s.add(HeldPacked{ .vals = vals[0..n], .whole = whole[0..n] }, n, share.of == 1) orelse unreachable;
+            _ = mine.add(HeldPacked{ .vals = vals[0..n], .whole = whole[0..n] }, n, alone) orelse unreachable;
         }
     }
 
@@ -492,6 +535,8 @@ pub const Bits = struct {
     pub fn init(allocator: Allocator, bounds: Bounds, workers: usize) !Bits {
         var set: Set = try .init(allocator, bounds.lo, bounds.hi);
         errdefer set.deinit(allocator);
+        // Rising keys keep the workers apart as it is. Otherwise the rows get a list, which needs as much later on.
+        if (!bounds.rising) try set.giveOwn(allocator, workers, @sizeOf(u32) * bounds.rows);
         const before = try allocator.alloc(u32, set.words.len);
         errdefer allocator.free(before);
         return .{ .set = set, .before = before, .counts = try allocator.alloc(usize, workers) };
@@ -506,6 +551,7 @@ pub const Bits = struct {
 
     /// The first round after all keys are in the set.
     pub fn count(b: *const Bits, share: Share) void {
+        b.set.merge(share);
         const from, const to = share.part(b.set.words.len);
         var n: usize = 0;
         for (b.set.words[from..to]) |word| n += @popCount(word);
@@ -996,14 +1042,78 @@ test "keys: workers that set bits in the same words lose none" {
     defer t.allocator.free(keys);
     // Neighbouring values are far apart in the input, so every word belongs to all workers.
     for (keys, 0..) |*key, row| key.* = @intCast(row *% 40503 & 0xffff);
-    const bounds: Bounds = .of(keys, &.{}, 0, keys.len);
-    var bits: Bits = try .init(t.allocator, bounds, 4);
-    defer bits.deinit(t.allocator);
-    bits.set.clear(.{ .n = 0, .of = 1 });
+    var set: Set = try .init(t.allocator, 0, 0xffff);
+    defer set.deinit(t.allocator);
+    set.clear(.{ .n = 0, .of = 1 });
     var threads: [4]std.Thread = undefined;
-    for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Set.addShare, .{ &bits.set, C.Column{ .data = .{ .int = keys } }, Share{ .n = n, .of = 4 } });
+    for (&threads, 0..) |*thread, n| thread.* = try .spawn(.{}, Set.addShare, .{ &set, C.Column{ .data = .{ .int = keys } }, Share{ .n = n, .of = 4 } });
     for (threads) |thread| thread.join();
-    for (bits.set.words) |word| try t.expectEqual(std.math.maxInt(u64), word);
+    for (set.words) |word| try t.expectEqual(std.math.maxInt(u64), word);
+}
+
+test "keys: workers with words of their own find the same keys, and those that come twice" {
+    const t = std.testing;
+    const n = 1 << 14;
+    var random: std.Random.DefaultPrng = .init(11);
+    const keys = try t.allocator.alloc(i64, n);
+    defer t.allocator.free(keys);
+    const valid = try t.allocator.alloc(u64, n / 64);
+    defer t.allocator.free(valid);
+    for ([_]i64{ 0, -n / 2, std.math.minInt(i64), std.math.maxInt(i64) - n }) |lo| for ([_]bool{ false, true }) |twice| {
+        for (keys, 0..) |*key, row| key.* = lo + @as(i64, @intCast(row));
+        random.random().shuffle(i64, keys);
+        @memset(valid, std.math.maxInt(u64));
+        // The first worker and the last have the same key. Every hundredth row has none, whatever stands there.
+        if (twice) keys[n - 1] = keys[0];
+        for (0..n / 100) |i| valid[(i * 100 + 50) / 64] &= ~(@as(u64, 1) << @intCast((i * 100 + 50) % 64));
+        const column: C.Column = .{ .valid = valid, .data = .{ .int = keys } };
+        const bounds: Bounds = .of(keys, valid, 0, n);
+        for ([_]usize{ 1, 2, 5, 8 }) |workers| {
+            var bits: Bits = try .init(t.allocator, bounds, workers);
+            defer bits.deinit(t.allocator);
+            try t.expectEqual(workers > 1, bits.set.own.len > 0);
+            @memset(bits.set.words, 0xaaaaaaaaaaaaaaaa);
+            @memset(bits.set.own, 0x5555555555555555);
+            var threads: [8]std.Thread = undefined;
+            for (0..4) |round| {
+                for (threads[0..workers], 0..) |*thread, w| thread.* = try .spawn(.{}, struct {
+                    fn run(b: *const Bits, from: C.Column, at: usize, share: Share) void {
+                        switch (at) {
+                            0 => b.set.clear(share),
+                            1 => b.set.addShare(from, share),
+                            2 => b.count(share),
+                            else => b.number(share),
+                        }
+                    }
+                }.run, .{ &bits, column, round, Share{ .n = w, .of = workers } });
+                for (threads[0..workers]) |thread| thread.join();
+            }
+            bits.set.dropOwn(t.allocator);
+            try t.expectEqual(bounds.rows - @intFromBool(twice), bits.total());
+            var there: std.StaticBitSet(n) = .empty;
+            for (keys, 0..) |key, row| if (R.valid(valid, row)) there.set(@intCast(key - lo));
+            var before: u32 = 0;
+            for (0..n) |i| {
+                const key = lo + @as(i64, @intCast(i));
+                try t.expectEqual(there.isSet(i), bits.set.has(key));
+                if (!there.isSet(i)) continue;
+                try t.expectEqual(before, bits.numberOf(key));
+                before += 1;
+            }
+        }
+    };
+}
+
+test "keys: workers share the words if their own would take too much, or if the keys rise" {
+    const t = std.testing;
+    var keys: [1000]i64 = undefined;
+    for (&keys, 0..) |*key, row| key.* = @intCast(row);
+    for ([_]struct { last: i64, own: bool }{ .{ .last = 999, .own = false }, .{ .last = 500, .own = true }, .{ .last = 100_000, .own = false } }) |case| {
+        keys[0] = if (case.last == 999) 0 else case.last;
+        var bits: Bits = try .init(t.allocator, .of(&keys, &.{}, 0, keys.len), 4);
+        defer bits.deinit(t.allocator);
+        try t.expectEqual(case.own, bits.set.own.len > 0);
+    }
 }
 
 test "keys: pack and tuple bounds handle edge ranges, constants, overflow, aliasing and dicts" {

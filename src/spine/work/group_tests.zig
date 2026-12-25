@@ -434,15 +434,22 @@ test "keys go by their codes only if all have some, and never where the places w
     const all = std.math.maxInt(usize);
     const codes = [_]u32{ 0, 1 };
     const few: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .bytes = &.{ "a", "b" } }, .codes = &codes } } };
-    const plain: c.Column = .{ .data = .{ .int = &.{ 1, 2 } } };
+    const doubles: c.Column = .{ .data = .{ .double = &.{ 1, 2 } } };
+    const near: c.Column = .{ .data = .{ .int = &([2]i64{ 1, 2 } ++ @as([4998]i64, @splat(2))) } };
+    const far: c.Column = .{ .data = .{ .int = &([2]i64{ 1, 2000 } ++ @as([4998]i64, @splat(7))) } };
     const values = try a.alloc(i64, 2000);
     const more: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = &codes } } };
     const named: c.Column = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = &codes, .id = 0 } } };
     for ([_]struct { []const c.Column, usize, usize, bool }{
         .{ &.{few}, 2, all, true },
         .{ &.{ few, few }, 2, all, true },
-        .{ &.{plain}, 2, all, false },
-        .{ &.{ few, plain }, 2, all, false },
+        .{ &.{doubles}, 2, all, false },
+        .{ &.{ few, doubles }, 2, all, false },
+        .{ &.{near}, 2, all, true }, // integers close together are codes themselves
+        .{ &.{ few, near }, 2, all, true },
+        .{ &.{near}, 2, 8 * 3 * @sizeOf(u32) - 1, false },
+        .{ &.{far}, 2, all, false },
+        .{ &.{far}, 5000, all, true },
         .{ &.{more}, 5000, all, true },
         .{ &.{more}, 2, all, false }, // 2,001 codes to clear for two rows
         .{ &.{ few, more }, 2, all, false },
@@ -456,9 +463,12 @@ test "keys go by their codes only if all have some, and never where the places w
         var none: Part = undefined; // nothing was counted yet
         const goes = try by_code.start(&none, keys, .{ .columns = &.{}, .len = len });
         try t.expectEqual(want, goes);
-        if (goes) for (keys, by_code.known[0..keys.len]) |key, known| switch (key.data.dictionary.values) {
-            inline else => |of_key| try t.expectEqual(1 + of_key.len, known.by_code.len),
-        };
+        if (goes) for (keys, by_code.known[0..keys.len]) |key, known| try t.expectEqual(1 + switch (key.data) {
+            .int => |ints| @as(usize, @intCast(ints[1] - ints[0] + 1)),
+            else => switch (key.data.dictionary.values) {
+                inline else => |of_key| of_key.len,
+            },
+        }, known.by_code.len);
     }
     // All workers' places together take an eighth of the memory at most.
     try t.expectEqual(0, (try Codes.init(a, schema[0..1], null, 8, 0)).most);
@@ -805,6 +815,101 @@ test "rows only counted by code give the same groups, in the same order, as rows
                 try expectValue(rows.value(want, i), is, i);
         };
     };
+}
+
+test "integers as their own codes give the same groups, in the same order, as integers that are looked up" {
+    const n = 700;
+    const least = std.math.minInt(i64);
+    const largest = std.math.maxInt(i64);
+    // By segment and tile, the smallest key and how many follow it.
+    const Tile = struct { i64, u64 };
+    const segments = [_][5]Tile{
+        // The same again, a few above, many below, and all within what it is by then.
+        .{ .{ 100, 14 }, .{ 100, 14 }, .{ 105, 14 }, .{ -900, 1000 }, .{ -20, 60 } },
+        // Larger than a window may be, and back.
+        .{ .{ 100, 14 }, .{ 90_000, 14 }, .{ 0, 100_000 }, .{ 100, 14 }, .{ 60_000, 40_000 } },
+        .{ .{ least, 5 }, .{ least, 40 }, .{ largest - 5, 5 }, .{ largest - 40, 40 }, .{ least, std.math.maxInt(u64) } },
+        // The first tile's fits none of the others.
+        .{ .{ 1 << 40, 3 }, .{ 100, 14 }, .{ 100, 5000 }, .{ 0, 0 }, .{ 100, 14 } },
+    };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(7);
+    const random = prng.random();
+    const numbers: c.Schema = &.{
+        .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "l", .meaning = .{ .int = .{} }, .nullable = true },
+        .{ .name = "count(*)", .meaning = .{ .int = .{} } },
+        .{ .name = "sum(l)", .meaning = .int128, .nullable = true },
+    };
+    // All rows there, some left out, some NULL, and both. What stands where a row has no value or was left out is no key.
+    // Last with places of their own, the later ones first.
+    for (0..5) |how| {
+        var tiles: [segments.len][segments[0].len]c.Tile = undefined;
+        for (segments, &tiles, 0..) |segment, *into, nth| for (segment, into, 0..) |one, *tile, i| {
+            const keys = try a.alloc(i64, n);
+            const others = try a.alloc(i64, n);
+            const bits = try a.alloc([(n + 63) / 64]u64, 2);
+            random.bytes(std.mem.sliceAsBytes(bits));
+            bits[0][n / 64] &= (1 << n % 64) - 1; // the rows end here, though not the other bits
+            const keep: []const u64 = if (how & 1 != 0) &bits[0] else &.{};
+            const valid: []const u64 = if (how & 2 != 0) &bits[1] else &.{};
+            for (keys, others, 0..) |*key, *other, lane| {
+                const there = c.isSet(keep, lane) and c.isSet(valid, lane);
+                key.* = if (there) one[0] +% @as(i64, @bitCast(random.uintAtMost(u64, one[1]))) else @bitCast(random.int(u64));
+                other.* = random.uintLessThan(u8, 3);
+            }
+            const positions = try a.alloc(c.Position, if (how == 4) n else 0);
+            for (positions, 0..) |*at, lane| at.* = .{ .segment = nth, .row = (segment.len - i) * n - lane };
+            tile.* = .{ .segment = nth, .first = i * n, .len = n, .positions = positions, .keep = keep, .columns = try a.dupe(c.Column, &.{
+                .{ .valid = valid, .data = .{ .int = keys } },
+                .{ .data = .{ .int = others } },
+            }) };
+        };
+        for ([_]usize{ 1, 2 }) |width| for ([_]usize{ 1, 2 }) |totals| for ([_]usize{ 1, 3 }) |workers| {
+            // Room for no codes, for those of a tile but not for all groups, and for everything.
+            for ([_]usize{ 0, workers << 18, 1 << 40 }) |bytes| {
+                var got: [2]c.Tile = undefined;
+                for ([_]bool{ false, true }, &got) |coded, *out| {
+                    shapes.forget();
+                    const step: c.Step = .{
+                        .relation = .of(0),
+                        .inputs = &.{},
+                        .schema = try std.mem.concat(a, c.Field, &.{ numbers[0..width], numbers[2 .. 2 + totals] }),
+                        .op = .{ .group = .{
+                            .keys = ([_]c.ProgramId{ .of(0), .of(1) })[0..width],
+                            .totals = ([_]c.Total{ .{ .keep = .count }, .{ .keep = .int, .arg = .of(1) } })[0..totals],
+                            .loop = if (coded) .coded else .general,
+                        } },
+                    };
+                    const store = try group.start(step, &.{}, .{ .allocator = t.allocator, .bytes = bytes }, workers, evaluator);
+                    defer store.deinit(store.ctx);
+                    for (tiles, 0..) |segment, nth| {
+                        const worker = store.worker(store.ctx, nth % workers);
+                        for (segment) |tile| _ = try worker.tile(worker.ctx, tile);
+                        _ = try worker.endSegment(worker.ctx, nth, null);
+                    }
+                    if (coded and bytes > 0 and width == 1) {
+                        try t.expectEqual(how < 4, shapes.rowsBy(.group_by_code) + shapes.rowsBy(.group_shared_by_code) > 0);
+                        try t.expectEqual(how < 4 and totals == 1, shapes.rowsBy(.group_counted) > 0);
+                        if (how == 0 and workers == 3 and bytes < 1 << 40) try t.expect(shapes.rowsBy(.group_shared_by_code) > 0);
+                    }
+                    // Both keys of the first tiles together have few pairs.
+                    if (coded and bytes == 1 << 40 and width == 2)
+                        try t.expectEqual(how < 4, shapes.rowsBy(.group_by_pair) > 0);
+                    try drain(store, workers);
+                    const table = (try store.seal(store.ctx)).sealed.groups;
+                    const indices = try a.alloc(usize, table.len);
+                    for (indices, 0..) |*index, i| index.* = i;
+                    out.* = try table.gather(table.ctx, indices, .{ .allocator = a, .bytes = 0 });
+                }
+                try t.expectEqual(got[0].len, got[1].len);
+                for (0..got[0].len) |i| for (got[0].columns, got[1].columns) |want, is|
+                    try expectValue(rows.value(want, i), is, i);
+            }
+        };
+    }
 }
 
 test "a key in codes has the right totals once there are too many groups for each worker to have its own" {

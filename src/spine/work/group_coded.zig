@@ -1,4 +1,5 @@
 //! GROUP BY over keys that come as codes: which group each row belongs to, without looking up every row's key.
+//! Integers that are close together need no dictionary for that. Each is a code by itself.
 //!
 //! A code means something only in its own dictionary, so for each of those it is looked up once, at the first row that
 //! has it. Tiles with the same dictionary share what is known. With one key that gives the group. With more, it gives a
@@ -22,6 +23,161 @@ pub const most_keys = c.GroupPlan.most_coded;
 const places_a_row = 16;
 /// Up to so many pairs of codes are looked up before their numbers. Each has to be, once in every dictionary.
 const most_pairs = 64;
+
+/// Integers next to each other, `low` the first of them. Each is a code: how far it is from `low`.
+const Window = struct {
+    low: i64,
+    len: usize,
+
+    /// Later tiles of a segment make it as large as this at most. By then one place for each costs what a hash table
+    /// does that is too large for the cache.
+    const most = 64 << 10;
+
+    /// The one from `low` to `high`, if it has no more than `room`.
+    fn from(low: i64, high: i64, room: usize) ?Window {
+        const more: u64 = @bitCast(high -% low);
+        return if (more < room) .{ .low = low, .len = @intCast(more + 1) } else null;
+    }
+
+    fn last(w: Window) i64 {
+        return w.low + @as(i64, @intCast(w.len - 1));
+    }
+
+    /// One for the integers from `low` to `high`, which this one hasn't all, and for those that it has. It gets twice
+    /// as large at least, if it may, so that a segment whose integers grow doesn't make another one for every tile.
+    fn widened(w: Window, low: i64, high: i64) ?Window {
+        const both = from(@min(low, w.low), @max(high, w.last()), most) orelse return null;
+        const more: i64 = @intCast(both.len);
+        return from(
+            if (low < w.low) both.low -| more else both.low,
+            if (high > w.last()) both.last() +| more else both.last(),
+            most,
+        ) orelse both;
+    }
+
+    test widened {
+        const t = std.testing;
+        const w: Window = .{ .low = 10, .len = 10 };
+        try t.expectEqual(Window{ .low = 10, .len = 22 }, w.widened(12, 20).?);
+        try t.expectEqual(Window{ .low = -2, .len = 22 }, w.widened(9, 19).?);
+        try t.expectEqual(Window{ .low = 10, .len = most }, w.widened(10, 9 + most).?);
+        try t.expectEqual(null, w.widened(10, 10 + most));
+        // At either end of all integers there are none beyond.
+        const least = std.math.minInt(i64);
+        const largest = std.math.maxInt(i64);
+        try t.expectEqual(Window{ .low = least, .len = 12 }, (Window{ .low = least + 2, .len = 10 }).widened(least, least + 5).?);
+        try t.expectEqual(Window{ .low = largest - 11, .len = 12 }, (Window{ .low = largest - 11, .len = 10 }).widened(largest, largest).?);
+        try t.expectEqual(null, from(least, largest, most));
+        try t.expectEqual(null, w.widened(least, largest));
+    }
+};
+
+/// A key whose rows have codes: those of its dictionary, or, if it comes as integers that are close together, these.
+const Coded = union(enum) {
+    dictionary: block.Codes,
+    integers: struct { window: Window, column: c.Column },
+
+    /// Null if it has none. `fresh`: how many a window may have that begins with this tile.
+    fn of(key: c.Column, input: c.Tile, known: *Codes.Known, fresh: usize) !?Coded {
+        if (block.Codes.of(key)) |codes| return .{ .dictionary = codes };
+        // Rows with places of their own can come before those that their group is known by.
+        if (key.data != .int or input.positions.len > 0) return null;
+        const low, const high = ends(key.data.int[0..input.len], key.valid, input.keep) orelse return null;
+        const now = if (known.dictionary) |last| last.segment == input.segment and last.id == .window else false;
+        known.window = found: {
+            if (known.window) |window| if (now or window.len <= fresh) {
+                if (low >= window.low and high <= window.last()) break :found window;
+                if (now) if (window.widened(low, high)) |wider| break :found wider;
+            };
+            break :found .from(low, high, fresh);
+        };
+        return .{ .integers = .{ .window = known.window orelse return null, .column = key } };
+    }
+
+    /// The smallest and the largest integer in a row that is there. Null if there is none.
+    fn ends(values: []const i64, valid: []const u64, keep: []const u64) ?struct { i64, i64 } {
+        var low: i64 = std.math.maxInt(i64);
+        var high: i64 = std.math.minInt(i64);
+        var first: usize = 0;
+        while (first < values.len) : (first += 64) {
+            const some = values[first..@min(values.len, first + 64)];
+            const all = @as(u64, std.math.maxInt(u64)) >> @intCast(64 - some.len);
+            var bits = all;
+            if (valid.len > 0) bits &= valid[first / 64];
+            if (keep.len > 0) bits &= keep[first / 64];
+            if (bits == all) {
+                for (some) |x| {
+                    low = @min(low, x);
+                    high = @max(high, x);
+                }
+            } else while (bits != 0) : (bits &= bits - 1) {
+                const x = some[@ctz(bits)];
+                low = @min(low, x);
+                high = @max(high, x);
+            }
+        }
+        return if (low <= high) .{ low, high } else null;
+    }
+
+    /// The dictionary's name within its segment. Null if it has none.
+    fn id(coded: Coded) ?Codes.Id {
+        return switch (coded) {
+            .dictionary => |codes| if (codes.dictionary.id) |name| .{ .named = name } else null,
+            .integers => |integers| .{ .window = integers.window },
+        };
+    }
+
+    /// How many codes there are.
+    fn len(coded: Coded) usize {
+        return switch (coded) {
+            .dictionary => |codes| codes.len(),
+            .integers => |integers| integers.window.len,
+        };
+    }
+
+    /// The codes of all rows of the tile, if they are there already and none is NULL.
+    fn each(coded: Coded) ?[]const u32 {
+        return switch (coded) {
+            .dictionary => |codes| if (codes.valid.len == 0) codes.dictionary.codes else null,
+            .integers => null,
+        };
+    }
+
+    /// Each row's code, and the place after the last one for NULL.
+    fn places(coded: Coded, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
+        const integers = switch (coded) {
+            .dictionary => |codes| return codes.places(lanes, buffer),
+            .integers => |integers| integers,
+        };
+        const low = integers.window.low;
+        const all = buffer[0..lanes.each.len];
+        switch (block.Block(i64).of(integers.column, lanes)) {
+            .plain => |plain| for (all, plain.each) |*place, x| {
+                place.* = @truncate(@as(u64, @bitCast(x -% low)));
+            },
+            .some_plain => |some| for (all, 0..) |*place, i| {
+                place.* = if (some.at(i)) |x| @truncate(@as(u64, @bitCast(x -% low))) else @intCast(integers.window.len);
+            },
+            .coded, .some_coded => unreachable,
+        }
+        return all;
+    }
+
+    /// The hash of the value that each code stands for.
+    fn hashValues(coded: Coded, out: []u64) void {
+        const window = switch (coded) {
+            .dictionary => |codes| return rows.hashValues(codes.dictionary.values, out),
+            .integers => |integers| integers.window,
+        };
+        var first: usize = 0;
+        while (first < out.len) : (first += rows.block) {
+            var room: [rows.block]i64 = undefined;
+            const some = room[0..@min(rows.block, out.len - first)];
+            for (some, first..) |*x, i| x.* = window.low + @as(i64, @intCast(i));
+            rows.hashValues(.{ .int = some }, out[first..][0..some.len]);
+        }
+    }
+};
 
 /// One worker's.
 pub const Codes = struct {
@@ -68,7 +224,9 @@ pub const Codes = struct {
 
     const Known = struct {
         /// The key in this tile.
-        codes: block.Codes = undefined,
+        codes: Coded = undefined,
+        /// The last integers that were codes themselves. The next segment begins with these if its own are among them.
+        window: ?Window = null,
         /// By code and with NULL as the last one: the number plus one, or zero if none is known yet.
         by_code: []u32 = &.{},
         hashes: []u64 = &.{},
@@ -78,10 +236,12 @@ pub const Codes = struct {
         hash_room: []u64 = &.{},
         count_room: []u64 = &.{},
         /// Which dictionary that is. A name holds only within a segment: the next arm of a UNION ALL can use it again.
-        dictionary: ?struct { segment: u64, id: u64 } = null,
+        dictionary: ?struct { segment: u64, id: Id } = null,
         /// Whether a tile before this one had it. If none had, no code is known yet.
         again: bool = false,
     };
+
+    const Id = union(enum) { named: u64, window: Window };
 
     const Number = struct {
         /// Which of the grouping's keys that is.
@@ -156,13 +316,18 @@ pub const Codes = struct {
         codes.pairs_len = 0;
         var again = true;
         for (by, codes.known[0..by.len]) |key, *known| {
-            known.codes = block.Codes.of(key) orelse return false;
-            const dictionary = known.codes.dictionary;
-            known.again = if (known.dictionary) |last| last.segment == input.segment and last.id == dictionary.id else false;
+            // What a new dictionary may have if nobody knows whether the next tile has it too.
+            const fresh = @max(input.len, rows.block);
+            known.codes = try Coded.of(key, input, known, fresh) orelse return false;
+            const id = known.codes.id();
+            known.again = if (id != null and known.dictionary != null)
+                known.dictionary.?.segment == input.segment and std.meta.eql(known.dictionary.?.id, id.?)
+            else
+                false;
             again = again and known.again;
             if (known.again) continue;
             const n = 1 + known.codes.len();
-            const worth = if (dictionary.id == null) @max(input.len, rows.block) else codes.most;
+            const worth = if (id == null) fresh else codes.most;
             const counts = codes.only_counts and by.len == 1;
             if (n > @min(if (codes.together or counts) codes.most / 3 else codes.most, worth)) return false;
             if (counts) codes.settle(own);
@@ -171,14 +336,14 @@ pub const Codes = struct {
             @memset(known.by_code, 0);
             if (codes.together) {
                 known.hashes = try roomFor(u64, codes.a, &known.hash_room, n);
-                rows.hashValues(dictionary.values, known.hashes[0 .. n - 1]);
+                known.codes.hashValues(known.hashes[0 .. n - 1]);
                 known.hashes[n - 1] = rows.hashOfNull();
             }
             if (counts) {
                 known.counts = try roomFor(u64, codes.a, &known.count_room, n);
                 @memset(known.counts, 0);
             }
-            if (dictionary.id) |id| known.dictionary = .{ .segment = input.segment, .id = id };
+            if (id) |name| known.dictionary = .{ .segment = input.segment, .id = name };
         }
         if (by.len < 2) return true;
         var n: usize = 1;
@@ -318,13 +483,13 @@ pub const Codes = struct {
         const first = lanes.each[0];
         const span = lanes.each[places.len - 1] - first + 1;
         var all: [rows.block + rows.block / 2]u32 = undefined;
-        const any_null = for (known) |key| {
-            if (key.codes.valid.len > 0) break true;
-        } else false;
-        if (span <= all.len and !any_null) {
+        const all_there = for (known) |key| {
+            if (key.codes.each() == null) break false;
+        } else true;
+        if (span <= all.len and all_there) {
             // Quicker for all lanes with vectors than for each row. One that is left out can have any code.
             @memset(all[0..span], 0);
-            for (known) |key| for (all[0..span], key.codes.dictionary.codes[first..][0..span]) |*place, code| {
+            for (known) |key| for (all[0..span], key.codes.each().?[first..][0..span]) |*place, code| {
                 place.* = place.* *% @as(u32, @intCast(key.codes.len() + 1)) +% code;
             };
             for (places, lanes.each) |*place, lane| place.* = all[lane - first];
@@ -332,12 +497,9 @@ pub const Codes = struct {
         }
         @memset(places, 0);
         for (known) |key| {
-            const none: u32 = @intCast(key.codes.len());
-            switch (key.codes.block(lanes)) {
-                inline else => |from| for (places, 0..) |*place, i| {
-                    place.* = place.* * (none + 1) + (from.at(i) orelse none);
-                },
-            }
+            const n: u32 = @intCast(key.codes.len() + 1);
+            var room: [rows.block]u32 = undefined;
+            for (places, key.codes.places(lanes, &room)) |*place, code| place.* = place.* * n + code;
         }
         return places;
     }
@@ -582,7 +744,10 @@ test "a pair of codes has the same place however its rows lie" {
             // Nobody may look at the code of a NULL, but whoever has all lanes at once does.
             for (of, 0..) |*code, i| code.* = if (c.isSet(bits, i)) r.uintLessThan(u32, n) else std.math.maxInt(u32);
             const values: c.Plain = .{ .int = zeros[0..n] };
-            key.* = .{ .codes = .{ .dictionary = .{ .values = values, .codes = of }, .valid = if (nulls) bits else &.{} } };
+            key.* = .{ .codes = .{ .dictionary = .{
+                .dictionary = .{ .values = values, .codes = of },
+                .valid = if (nulls) bits else &.{},
+            } } };
         }
         // Side by side, a few left out, and most of them.
         for ([_]u8{ 0, 20, 200 }) |left_out| {

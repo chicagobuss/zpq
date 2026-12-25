@@ -580,14 +580,14 @@ pub const Lists = struct {
         const by_code = try l.dictionaryOf(column, input, seen);
         switch (Block(c.Text).of(column, lanes)) {
             inline else => |from| {
-                try l.texts.makeRoom(l.a, seen.room, false);
+                try l.makeTextRoom(seen.room);
                 for (to, lanes.each, 0..) |place, lane, i| {
                     const text = if (c.isSet(mask, lane)) from.at(i) orelse "" else "";
                     l.said +|= text_word.room(text.len);
                     if (by_code and text.len > 0) {
                         const own = &seen.at.items[column.data.dictionary.codes[lane]];
                         if (own.* == 0) {
-                            try l.texts.makeRoom(l.a, text_word.room(text.len), false);
+                            try l.makeTextRoom(text_word.room(text.len));
                             own.* = text_word.put(&l.texts, text);
                         }
                         place[at] = own.*;
@@ -595,6 +595,16 @@ pub const Lists = struct {
                 }
             },
         }
+    }
+
+    /// The blocks of texts get longer with all that is there, and then they are worth large pages too.
+    fn makeTextRoom(l: *Lists, bytes: usize) !void {
+        const blocks = &l.texts.blocks;
+        const before = blocks.items.len;
+        try l.texts.makeRoom(l.a, bytes, false);
+        if (blocks.items.len == before) return;
+        const new = blocks.items[before];
+        if (new.len >= 2 * huge_pages.huge_page_size and l.wantsLarge()) huge_pages.adviseBlock(new);
     }
 
     /// Whether to keep the texts of this column by their codes: only if the dictionary has a name, by which the next tile

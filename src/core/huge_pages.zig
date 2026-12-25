@@ -499,6 +499,18 @@ pub fn adviseBlock(block: []u8) void {
     _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.HUGEPAGE);
 }
 
+/// MADV_POPULATE_WRITE, since Linux 5.14. The standard library has no name for it.
+const populate_write = 23;
+
+/// Have all pages of a block that is about to be written from one end to the other. Asked for at once they take little
+/// more than half the time that a fault for each does. A system that can't do that leaves it to the faults.
+pub fn fill(block: []u8) void {
+    if (builtin.target.os.tag != .linux) return;
+    const lo = std.mem.alignForward(usize, @intFromPtr(block.ptr), std.heap.pageSize());
+    const hi = std.mem.alignBackward(usize, @intFromPtr(block.ptr) + block.len, std.heap.pageSize());
+    if (hi > lo) _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, populate_write);
+}
+
 /// Gives back the pages of blocks that are about to be freed. `munmap` zaps a block's pages under the address space's
 /// write lock, so workers' blocks unmapped one after another on one thread cost 40 ms for 16 x 32 MB. MADV_DONTNEED over
 /// disjoint ranges takes the read lock and runs on all the pool's threads, leaving empty blocks to unmap

@@ -193,6 +193,12 @@ pub const Parts = struct {
     }
 
     pub fn deinit(parts: *Parts, a: Allocator) void {
+        // A total says itself what it has apart, so that goes before the pages with the totals do.
+        for (parts.list) |*part| {
+            part.freeTotals();
+            part.n = 0;
+        }
+        huge_pages.giveBack(Part, parts.list);
         for (parts.list) |*part| part.deinit();
         a.free(parts.list);
         a.free(parts.order);
@@ -1173,11 +1179,22 @@ pub const Part = struct {
         for (&part.records, layout.words) |*list, words| {
             if (words == 0) continue;
             try list.ensureTotalCapacityPrecise(part.a, groups * words);
-            if (advise) huge_pages.adviseBlock(std.mem.sliceAsBytes(list.allocatedSlice()));
         }
-        if (!layout.positions) return;
-        try part.positions.ensureTotalCapacityPrecise(part.a, groups);
-        if (advise) huge_pages.adviseBlock(std.mem.sliceAsBytes(part.positions.allocatedSlice()));
+        if (layout.positions) try part.positions.ensureTotalCapacityPrecise(part.a, groups);
+        if (bytes < 1 << 20) return;
+        for (part.blocks()) |block| {
+            if (advise) huge_pages.adviseBlock(block);
+            // Those that are there already have their pages, and so will all the others.
+            huge_pages.fill(block);
+        }
+    }
+
+    /// Where its groups lie, but for what each has apart.
+    pub fn blocks(part: *const Part) [record_count + 1][]u8 {
+        var out: [record_count + 1][]u8 = undefined;
+        for (out[0..record_count], part.records) |*block, list| block.* = std.mem.sliceAsBytes(list.allocatedSlice());
+        out[record_count] = std.mem.sliceAsBytes(part.positions.allocatedSlice());
+        return out;
     }
 
     /// Rows will look for these groups by their keys.

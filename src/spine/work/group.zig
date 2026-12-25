@@ -37,6 +37,7 @@ const Remembering = @import("results_by_entry.zig").Remembering;
 const turns_of = @import("turns.zig");
 const Form = @import("lists.zig").Form;
 const Lists = @import("lists.zig").Lists;
+const huge_pages = @import("../../core/huge_pages.zig");
 const shares_of = @import("shares.zig");
 const block = @import("block.zig");
 const Split = @import("split.zig").Split;
@@ -1345,6 +1346,11 @@ const Group = struct {
             w.own.deinit();
         }
 
+        /// Where its waiting rows lie. Large pages go back quickly as it is.
+        pub fn blocks(w: *const Worker) []const []align(Lists.largest) u8 {
+            return if (w.waiting) |*lists| lists.slabs.items else &.{};
+        }
+
         fn free(w: *Worker) void {
             w.freePairs();
             w.names.clearAndFree(w.shared.lease.allocator);
@@ -1974,6 +1980,7 @@ const Group = struct {
 
     fn free(s: *Group) void {
         const a = s.lease.allocator;
+        huge_pages.giveBack(Worker, s.workers);
         for (s.workers) |*w| w.free();
         a.free(s.workers);
         a.free(s.locks);

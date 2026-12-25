@@ -145,6 +145,9 @@ pub const Lists = struct {
     form: *const Form,
     /// By share: where its next row goes. Zero if it has none yet, and a multiple of a chunk's size if that is full.
     ends: []usize,
+    /// The same for the copies of its rows' texts. So who takes one row after the other finds their texts side by side
+    /// too, and not each somewhere else.
+    text_ends: []usize,
     /// How far down the bits of a hash are that say its share.
     shift: u6,
     /// How many bytes a chunk has.
@@ -163,6 +166,7 @@ pub const Lists = struct {
     left: []u8 = &.{},
     /// Chunks that had rows once, each with the address of the next.
     spare: usize = 0,
+    /// Texts that are too long for a chunk, and those of dictionaries, which many rows have in common.
     texts: Texts = .{},
     /// By text column, what it has in this list's own texts so far.
     seen: []Seen,
@@ -198,8 +202,6 @@ pub const Lists = struct {
         dictionary: ?struct { segment: u64, id: u64 } = null,
         /// By code: where it is, or zero.
         at: std.ArrayList(u64) = .empty,
-        /// Of a column whose texts are copied for each row: how many bytes the rows need that are added now.
-        room: usize = 0,
     };
 
     pub const Plan = struct {
@@ -231,12 +233,16 @@ pub const Lists = struct {
         const ends = try a.alloc(usize, plan.shares);
         errdefer a.free(ends);
         @memset(ends, 0);
+        const text_ends = try a.alloc(usize, plan.shares);
+        errdefer a.free(text_ends);
+        @memset(text_ends, 0);
         const seen = try a.alloc(Seen, columns);
         @memset(seen, .{});
         return .{
             .a = a,
             .form = form,
             .ends = ends,
+            .text_ends = text_ends,
             .shift = @intCast(@as(u7, 64) - std.math.log2_int(usize, plan.shares)),
             .chunk = plan.chunk,
             .slab = plan.slab,
@@ -254,6 +260,7 @@ pub const Lists = struct {
         for (l.seen) |*seen| seen.at.deinit(l.a);
         l.a.free(l.seen);
         l.a.free(l.ends);
+        l.a.free(l.text_ends);
         l.* = undefined;
     }
 
@@ -270,16 +277,17 @@ pub const Lists = struct {
 
     /// The rows have gone into groups that have their own texts. The memory is kept for the next ones.
     pub fn clear(l: *Lists) void {
-        for (l.ends, 0..) |*end, share| {
-            var at = l.close(share);
+        for (0..l.ends.len) |share| for ([_]usize{ l.close(share), l.chunkOf(l.text_ends[share]) }) |last| {
+            var at = last;
             while (at != 0) {
                 const before = header(at).before;
                 header(at).before = l.spare;
                 l.spare = at;
                 at = before;
             }
-            end.* = 0;
-        }
+        };
+        @memset(l.ends, 0);
+        @memset(l.text_ends, 0);
         l.chunks = 0;
         l.rows = 0;
         l.said = 0;
@@ -388,14 +396,14 @@ pub const Lists = struct {
     /// How many bytes the texts of a column take, if each row gets a copy. It may be more than there are addresses, but
     /// for one row.
     fn roomFor(l: *Lists, column: c.Column, mask: []const u64, lanes: []const u32, input: c.Tile, seen: *Seen) !usize {
-        seen.room = 0;
         if (try l.dictionaryOf(column, input, seen)) return 0;
+        var bytes: usize = 0;
         switch (Block(c.Text).of(column, .of(lanes))) {
             inline else => |from| for (lanes, 0..) |lane, i| if (c.isSet(mask, lane)) if (from.at(i)) |text| {
-                seen.room +|= text_word.room(text.len);
+                bytes +|= text_word.room(text.len);
             },
         }
-        return seen.room;
+        return bytes;
     }
 
     fn anyAbsent(
@@ -452,11 +460,38 @@ pub const Lists = struct {
         return new + @sizeOf(Header);
     }
 
+    /// The chunk that something ends in, or zero.
+    fn chunkOf(l: *const Lists, end: usize) usize {
+        return if (end == 0) 0 else (end - 1) & ~(l.chunk - 1);
+    }
+
+    /// Copy a text to where this share has its own.
+    fn putText(l: *Lists, share: usize, text: c.Text) !u64 {
+        if (text.len == 0) return 0;
+        // No more than an eighth of a chunk is lost if one has no room.
+        if (text.len > l.chunk / 8) {
+            try l.makeTextRoom(text_word.room(text.len));
+            return text_word.put(&l.texts, text);
+        }
+        const span = l.chunk - @sizeOf(Header) - text.len;
+        var at = l.text_ends[share];
+        if ((at & l.chunk - 1) -% @sizeOf(Header) > span) {
+            const new = try l.take();
+            header(new).* = .{ .before = l.chunkOf(at), .rows = 0, .more = .nothing };
+            l.chunks += 1;
+            at = new + @sizeOf(Header);
+        }
+        const to = @as([*]u8, @ptrFromInt(at))[0..text.len];
+        @memcpy(to, text);
+        l.text_ends[share] = at + text.len;
+        return text_word.wordOf(text.len, to.ptr);
+    }
+
     /// No row comes after those that this share has in its last chunk. Returns that chunk's address, or zero.
     fn close(l: *Lists, share: usize) usize {
         const end = l.ends[share];
-        if (end == 0) return 0;
-        const at = (end - 1) & ~(l.chunk - 1);
+        const at = l.chunkOf(end);
+        if (at == 0) return 0;
         const own = header(at);
         if (own.rows == 0)
             own.rows = @intCast((end - at - @sizeOf(Header)) / @sizeOf(u64) / l.form.words.get(own.more));
@@ -488,17 +523,20 @@ pub const Lists = struct {
     fn newSlab(l: *Lists) ![]u8 {
         const bytes = std.math.clamp(l.chunks * l.chunk, 16 * largest, l.slab);
         const page = huge_pages.huge_page_size;
-        // Otherwise every 4 KiB of the rows cost a fault, which takes longer than to write them. And since the next row
-        // goes to any of the lists, the processor would look up where a page is more often than it knows.
+        // Otherwise the system works for every 4 KiB of the rows, which takes longer than to write them. And since the
+        // next row goes to any of the lists, the processor would look up where a page is more often than it knows.
         if (bytes >= page and l.wantsLarge()) {
             try l.large.ensureUnusedCapacity(l.a, 1);
             const new = try l.a.alignedAlloc(u8, .fromByteUnits(page), std.mem.alignBackward(usize, bytes, page));
             huge_pages.adviseBlock(new);
+            huge_pages.fill(new);
             l.large.appendAssumeCapacity(new);
             return new;
         }
         try l.slabs.ensureUnusedCapacity(l.a, 1);
         const new = try l.a.alignedAlloc(u8, .fromByteUnits(largest), std.mem.alignForward(usize, bytes, largest));
+        // By now the rows have filled as much, so they are likely to need this too.
+        if (bytes >= least_slab) huge_pages.fill(new);
         l.slabs.appendAssumeCapacity(new);
         return new;
     }
@@ -580,7 +618,6 @@ pub const Lists = struct {
         const by_code = try l.dictionaryOf(column, input, seen);
         switch (Block(c.Text).of(column, lanes)) {
             inline else => |from| {
-                try l.makeTextRoom(seen.room);
                 for (to, lanes.each, 0..) |place, lane, i| {
                     const text = if (c.isSet(mask, lane)) from.at(i) orelse "" else "";
                     l.said +|= text_word.room(text.len);
@@ -591,7 +628,7 @@ pub const Lists = struct {
                             own.* = text_word.put(&l.texts, text);
                         }
                         place[at] = own.*;
-                    } else place[at] = text_word.put(&l.texts, text);
+                    } else place[at] = try l.putText(@intCast(place[0] >> l.shift), text);
                 }
             },
         }
@@ -604,7 +641,9 @@ pub const Lists = struct {
         try l.texts.makeRoom(l.a, bytes, false);
         if (blocks.items.len == before) return;
         const new = blocks.items[before];
+        if (new.len < least_slab) return;
         if (new.len >= 2 * huge_pages.huge_page_size and l.wantsLarge()) huge_pages.adviseBlock(new);
+        huge_pages.fill(new);
     }
 
     /// Whether to keep the texts of this column by their codes: only if the dictionary has a name, by which the next tile
@@ -735,5 +774,70 @@ test "lists: rows are all there with large pages and without" {
             l.clear();
             try t.expectEqual(slabs, l.slabs.items.len + l.large.items.len);
         }
+    }
+}
+
+test "lists: a share has its rows' texts one after the other, and long ones too" {
+    const t = std.testing;
+    var form: Form = .hashes;
+    form.words = .init(.{ .nothing = 2, .absent = 3, .far = 4 });
+    const plan = Lists.planned(&form, 8 << 20, 64, 64).?;
+    var l: Lists = try .init(t.allocator, &form, plan, 0);
+    defer l.deinit();
+    const least = l.chunk / 8;
+    // What a text says follows from its row's hash.
+    const letters = try t.allocator.alloc(u8, 4 * least);
+    defer t.allocator.free(letters);
+    for (letters, 0..) |*letter, i| letter.* = @truncate(i *% 7 +% i / 256);
+    const Said = struct {
+        fn of(all: []const u8, hash: u64) []const u8 {
+            const short = all.len / 4;
+            const len: usize = switch (hash % 16) {
+                0 => 0,
+                1 => short, // the longest that goes to the share's own
+                2 => short + 1 + hash / 16 % (all.len - 2 * short),
+                else => hash / 16 % 100,
+            };
+            return all[hash / 4096 % (all.len - len + 1) ..][0..len];
+        }
+    };
+    var slabs: usize = 0;
+    for (0..3) |round| {
+        var random: std.Random.DefaultPrng = .init(70);
+        var hashes: [rows.block]u64 = undefined;
+        var places: [rows.block][*]u64 = undefined;
+        var sums: [64]u64 = @splat(0);
+        for (0..40) |_| {
+            for (&hashes) |*hash| {
+                hash.* = random.random().int(u64);
+                sums[hash.* >> 58] +%= hash.*;
+            }
+            try l.placeAll(&hashes, 2, &places);
+            for (hashes, places) |hash, place| place[1] = try l.putText(@intCast(hash >> 58), Said.of(letters, hash));
+        }
+        try t.expect(l.texts.bytes > 0 and l.size() > l.texts.bytes);
+        var near: usize = 0;
+        var far: usize = 0;
+        for (sums, 0..) |sum, share| {
+            var got: u64 = 0;
+            var end: usize = 0;
+            var walk = l.of(share);
+            while (walk.next()) |some| for (0..some.len) |i| {
+                const hash = some.row(i)[0];
+                const text = text_word.text(some.row(i)[1]);
+                try t.expectEqualStrings(Said.of(letters, hash), text);
+                got +%= hash;
+                if (text.len == 0 or text.len > least) continue;
+                if (@intFromPtr(text.ptr) == end) near += 1 else far += 1;
+                end = @intFromPtr(text.ptr) + text.len;
+            };
+            try t.expectEqual(sum, got);
+        }
+        try t.expect(near > 4 * far);
+        l.clear();
+        try t.expectEqual(0, l.size());
+        if (round == 0) slabs = l.slabs.items.len;
+        // Chunks of texts are used again as those of rows are.
+        try t.expectEqual(slabs, l.slabs.items.len);
     }
 }

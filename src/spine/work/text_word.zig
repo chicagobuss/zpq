@@ -36,7 +36,8 @@ pub inline fn lent(some: Text, column: Column, lane: usize) u64 {
     });
 }
 
-inline fn wordOf(len: usize, place: anytype) u64 {
+/// Of a text that is there already and shorter than `long`.
+pub inline fn wordOf(len: usize, place: anytype) u64 {
     if (len == 0) return 0;
     const at: u64 = @intFromPtr(place);
     std.debug.assert(at >> address == 0);

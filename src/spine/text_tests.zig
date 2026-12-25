@@ -127,13 +127,11 @@ test "spine text: it is the same whether the workers or the sink write the rows"
 
 test "spine text: an answer that begins in another way than what is out is of another file" {
     const t = std.testing;
-    const tile = struct {
-        fn of(ns: []const i64) c.Offer {
-            return .{ .tile = .{ .len = ns.len, .columns = &.{.{ .data = .{ .int = ns } }} } };
-        }
-    }.of;
+    const first: []const c.Column = &.{.{ .data = .{ .int = &.{ 3, 4 } } }};
     // It is noticed at a row, or at the end if there are too few.
     for ([_][]const i64{ &.{ 3, 5, 6 }, &.{3} }) |again| {
+        const columns = [_]c.Column{.{ .data = .{ .int = again } }};
+        const others: c.Offer = .{ .tile = .{ .len = again.len, .columns = &columns } };
         var out: std.Io.Writer.Allocating = .init(t.allocator);
         defer out.deinit();
         var buffer: [100]u8 = undefined;
@@ -143,13 +141,13 @@ test "spine text: an answer that begins in another way than what is out is of an
         const sink = in_text.sink();
         const lease: c.Lease = .{ .allocator = t.allocator, .bytes = none };
         try sink.begin.?(sink.ctx, lease);
-        try sink.write(sink.ctx, tile(&.{ 3, 4 }));
+        try sink.write(sink.ctx, .{ .tile = .{ .len = 2, .columns = first } });
         const before = out.written().len;
         try sink.begin.?(sink.ctx, lease);
         if (again.len > 1) {
-            try t.expectError(error.SourceChanged, sink.write(sink.ctx, tile(again)));
+            try t.expectError(error.SourceChanged, sink.write(sink.ctx, others));
         } else {
-            try sink.write(sink.ctx, tile(again));
+            try sink.write(sink.ctx, others);
             try t.expectError(error.SourceChanged, sink.commit(sink.ctx));
         }
         try t.expectEqual(before, out.written().len);

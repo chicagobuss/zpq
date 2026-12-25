@@ -10,6 +10,8 @@ const Programs = @import("meaning/programs.zig").Programs;
 const Place = @import("meaning/programs.zig").Place;
 const choose = @import("choose.zig");
 const Explain = @import("explain.zig").Explain;
+const expr_parser = @import("../core/expr/parser.zig");
+const filter_parser = @import("../core/filter/parser.zig");
 const t = std.testing;
 
 const columns: c.Schema = &.{
@@ -4549,6 +4551,15 @@ test "plan: flag queries build LP_STMT_SELECT directly and follow Rules.flags" {
     const by_text = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = " id  + 1 , id, abs(id) AS k", .aggregate = "count(*), sum( v )", .names_by_text = true }, &diag);
     for ([_][]const u8{ "id  + 1", "id", "k", "count(*)", "sum( v )" }, by_text.bound.relations[by_text.bound.root.index()].schema) |want, column|
         try t.expectEqualStrings(want, column.name);
+
+    // What somebody parsed before means the same as its text, and a key keeps the name that it was given.
+    const calls = try expr_parser.parseAggSyntax(a, "avg_state(v) AS _a0, count(*) AS _a1");
+    const keys = try expr_parser.parseSelectSyntax(a, "id + 1 AS _g0");
+    const condition = try filter_parser.parseSyntax(a, "id > 1 AND v IS NOT NULL");
+    const from_text = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .group_by = "id + 1 AS _g0", .aggregate = "avg_state(v) AS _a0, count(*) AS _a1", .filter = "id > 1 AND v IS NOT NULL" }, &diag);
+    const from_syntax = try runFlags(a, parse, .{ .inputs = &.{"ft"}, .parsed = .{ .calls = calls, .keys = keys, .filter = condition } }, &diag);
+    try t.expectEqualDeep(from_text.bound.relations[from_text.bound.root.index()].schema, from_syntax.bound.relations[from_syntax.bound.root.index()].schema);
+    try t.expectEqual(from_text.bound.relations.len, from_syntax.bound.relations.len);
 
     // 6. Variance and stddev bind via flags as nullable float64.
     for ([_][]const u8{

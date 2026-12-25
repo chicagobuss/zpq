@@ -31,6 +31,14 @@ pub const FlagQuery = struct {
     /// Whatever has no alias is called by its text: `sum(x)`, and `id % 2` as a key. A fan-out has always answered so.
     /// `zpq query` says `sum`, and asks for an alias if a key is no column.
     names_by_text: bool = false,
+    /// Instead of `aggregate`, `group_by` and `filter`: the same, but parsed before.
+    parsed: ?Parsed = null,
+
+    pub const Parsed = struct {
+        calls: []const syntax.Aggregate,
+        keys: ?[]const syntax.SelectItem = null,
+        filter: ?syntax.Predicate = null,
+    };
 };
 
 pub const Built = struct {
@@ -42,9 +50,9 @@ pub const Built = struct {
 pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) !Built {
     const columns = q.names orelse if (q.columns) |csv| try splitCsv(arena, csv) else null;
     if (columns != null and q.select != null) return error.AggregateMutexWithSelect;
-    if ((q.aggregate != null or q.group_by != null) and (q.select != null or columns != null)) {
-        return error.AggregateMutexWithSelect;
-    }
+    const folds = q.aggregate != null or q.group_by != null or q.parsed != null;
+    if (folds and (q.select != null or columns != null)) return error.AggregateMutexWithSelect;
+    std.debug.assert(q.parsed == null or (q.aggregate == null and q.group_by == null and q.filter == null));
     if (q.column_order != null and q.group_by == null) return error.BadArgs;
     if (q.inputs.len == 0) return error.NoInputs;
 
@@ -61,16 +69,21 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
     } };
     sel.u.select.from = from;
 
-    if (q.filter) |fs| {
-        if (fs.len > 0) {
-            const pred = try filter_parser.parseSyntaxWithDiag(arena, fs, diag);
-            sel.u.select.where = try fromPredicate(arena, mem, pred);
-        }
-    }
+    const condition: ?syntax.Predicate = if (q.parsed) |parsed|
+        parsed.filter
+    else if (q.filter) |text|
+        if (text.len > 0) try filter_parser.parseSyntaxWithDiag(arena, text, diag) else null
+    else
+        null;
+    if (condition) |predicate| sel.u.select.where = try fromPredicate(arena, mem, predicate);
 
     var column_set: ?[]const []const u8 = null;
-    if (q.group_by != null or q.aggregate != null) {
-        const items = try buildAggregate(arena, mem, sel, q.group_by, q.names_by_text, q.aggregate, q.column_order, diag);
+    if (folds) {
+        const fold: Fold = if (q.parsed) |parsed|
+            .{ .keys = parsed.keys, .calls = try arena.dupe(syntax.Aggregate, parsed.calls), .keys_by_text = true }
+        else
+            try .parse(arena, q, diag);
+        const items = try buildAggregate(arena, mem, sel, fold, q.column_order, diag);
         sel.u.select.result_columns = try makeList(arena, items);
     } else if (q.select) |spec| {
         const pref = try expr_parser.parseSelectSyntaxPrefix(arena, spec);
@@ -100,38 +113,47 @@ pub fn build(arena: std.mem.Allocator, mem: Memory, q: FlagQuery, diag: ?*Diag) 
     return .{ .node = sel, .column_set = column_set };
 }
 
+/// An aggregate's keys and calls, and what those are called that have no name.
+const Fold = struct {
+    keys: ?[]const syntax.SelectItem,
+    calls: []syntax.Aggregate,
+    /// See `FlagQuery.names_by_text`.
+    keys_by_text: bool,
+    calls_by_text: bool = false,
+
+    fn parse(arena: std.mem.Allocator, q: FlagQuery, diag: ?*Diag) !Fold {
+        var fold: Fold = .{ .keys = null, .calls = &.{}, .keys_by_text = q.names_by_text, .calls_by_text = q.names_by_text };
+        if (q.group_by) |text| {
+            const parsed = try expr_parser.parseSelectSyntaxPrefix(arena, text);
+            if (parsed.tail_err) |tail| {
+                if (diag) |d| d.* = tail.diag;
+                return tail.err;
+            }
+            fold.keys = parsed.items;
+        }
+        const text = q.aggregate orelse return fold;
+        if (q.group_by != null and std.mem.trim(u8, text, " \t\r\n").len == 0) return fold;
+        const parsed = try expr_parser.parseAggSyntaxPrefix(arena, text);
+        if (parsed.tail_err) |tail| {
+            if (diag) |d| d.* = tail.diag;
+            return tail.err;
+        }
+        fold.calls = try arena.dupe(syntax.Aggregate, parsed.calls);
+        return fold;
+    }
+};
+
 fn buildAggregate(
     arena: std.mem.Allocator,
     mem: Memory,
     sel: *Node,
-    group_by_opt: ?[]const u8,
-    names_by_text: bool,
-    aggregate_opt: ?[]const u8,
+    fold: Fold,
     column_order_opt: ?[]const u8,
     diag: ?*Diag,
 ) ![]const *Node {
-    const key_items: []const syntax.SelectItem = if (group_by_opt) |gb| blk: {
-        const pref = try expr_parser.parseSelectSyntaxPrefix(arena, gb);
-        if (pref.tail_err) |te| {
-            if (diag) |d| d.* = te.diag;
-            return te.err;
-        }
-        break :blk pref.items;
-    } else &.{};
-
-    var calls: []syntax.Aggregate = &.{};
-    if (aggregate_opt) |agg_str| {
-        const trimmed = std.mem.trim(u8, agg_str, " \t\r\n");
-        if (!(group_by_opt != null and trimmed.len == 0)) {
-            const pref = try expr_parser.parseAggSyntaxPrefix(arena, agg_str);
-            if (pref.tail_err) |te| {
-                if (diag) |d| d.* = te.diag;
-                return te.err;
-            }
-            calls = try arena.dupe(syntax.Aggregate, pref.calls);
-        }
-    }
-    if (calls.len == 0 and group_by_opt == null) return error.EmptyAggregate;
+    const key_items = fold.keys orelse &.{};
+    const calls = fold.calls;
+    if (calls.len == 0 and fold.keys == null) return error.EmptyAggregate;
 
     const key_labels = try arena.alloc([]const u8, key_items.len);
     const key_sources = try arena.alloc([]const u8, key_items.len);
@@ -140,14 +162,14 @@ fn buildAggregate(
         if (item.expr == .column) {
             src.* = try tree.unquoteIdent(arena, item.expr.column);
         } else {
-            src.* = item.alias orelse if (names_by_text) item.display else return error.GroupKeyAliasRequired;
+            src.* = item.alias orelse if (fold.keys_by_text) item.display else return error.GroupKeyAliasRequired;
         }
         lbl.* = item.alias orelse src.*;
         gn.* = try fromExpr(arena, mem, item.expr);
     }
     if (group_nodes.len > 0) sel.u.select.group_by = try makeList(arena, group_nodes);
 
-    if (names_by_text) {
+    if (fold.calls_by_text) {
         for (calls) |*call| call.alias = call.default_name orelse call.alias;
     } else try resolveUnaliasedAggNames(arena, calls, key_labels, key_sources);
     for (calls, 0..) |call, i| {

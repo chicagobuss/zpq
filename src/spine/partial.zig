@@ -317,7 +317,8 @@ fn mix(h: *Hash, value: anytype) void {
             mix(h, true);
             mix(h, it);
         } else mix(h, false),
-        .pointer => {
+        .pointer => |pointer| {
+            if (pointer.size == .one) return mix(h, value.*);
             mix(h, value.len);
             if (@TypeOf(value) == []const u8) return h.update(value);
             for (value) |one| mix(h, one);

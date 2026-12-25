@@ -683,11 +683,12 @@ const From = union(enum) {
         keys: []const C.Column,
         pack: Pack,
 
-        inline fn numberOf(b: @This(), row: usize) u32 {
+        // By reference: a copy of `pack` for each row takes longer than the rest.
+        inline fn numberOf(b: *const @This(), row: usize) u32 {
             const pk = b.pack.atBuild(b.keys, row) orelse return none;
             return b.bits.numberOf(@intCast(pk));
         }
-        inline fn fetch(b: @This(), row: usize) void {
+        inline fn fetch(b: *const @This(), row: usize) void {
             const pk = b.pack.atBuild(b.keys, row) orelse return;
             b.bits.fetch(@intCast(pk));
         }
@@ -837,7 +838,7 @@ pub const Sorting = struct {
                 number = if (number) |before| before + 1 else b.bits.numberOf(b.keys[row]);
                 rows.first[number.?] = @intCast(row);
             },
-            .packed_bits => |b| for (from..to) |row| {
+            .packed_bits => |*b| for (from..to) |row| {
                 const key = b.pack.atPlain(b.keys, row);
                 if (row > 0 and key == b.pack.atPlain(b.keys, row - 1)) continue;
                 number = if (number) |before| before + 1 else b.bits.numberOf(@intCast(key));

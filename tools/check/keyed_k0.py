@@ -17,6 +17,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 
+# The engine asked, `ZPQ_ENGINE` of a test build. The new one (`spine`) has none of the routes this file forces or names:
+# it is held to its own answers, bit for bit, whatever the workers and the budget, and to the same fixed references.
+ENGINE = "today"
+
+
 def cells(table):
     if table.num_rows == 0:
         raise AssertionError("empty typed comparison")
@@ -43,7 +48,7 @@ def cells(table):
 def summary_of(stderr, require_paths=True):
     lines = [json.loads(line) for line in stderr.splitlines() if line.startswith(b"{")]
     summaries = [line for line in lines if line.get("type") == "summary"]
-    if len(summaries) != 1 or not summaries[0].get("ok") or (require_paths and "paths" not in summaries[0]):
+    if len(summaries) != 1 or not summaries[0].get("ok") or (require_paths and ENGINE == "today" and "paths" not in summaries[0]):
         raise AssertionError("missing successful summary with paths")
     return summaries[0]
 
@@ -305,7 +310,7 @@ def check_special_floats(binary, directory, references=None):
                         raise AssertionError(f"{rname} special finite differs from unforced")
                     ref_pairs[rname] = ref_res[:2]
             print(f"special: encoding={encoding} jobs={jobs} groups={len(values)} "
-                  f"paths={','.join(result[2][1]['paths'])}", flush=True)
+                  f"paths={','.join(result[2][1].get('paths', []))}", flush=True)
     special_sql = "SELECT s, k, sum(u) AS su, min(u) AS lo, max(u) AS hi, avg(v) AS av FROM '{path}' GROUP BY s, k"
     reference = None
     for encoding in ("coded", "plain"):
@@ -321,7 +326,7 @@ def check_special_floats(binary, directory, references=None):
                 if ref_res[:2] != result[:2]:
                     raise AssertionError(f"{encoding} j{jobs}: non-finite differs from {rname}")
             print(json.dumps({"case": f"special:nonfinite:{encoding}", "jobs": jobs,
-                              "groups": len(result[1]), "paths": result[2][1]["paths"]}), flush=True)
+                              "groups": len(result[1]), "paths": result[2][1].get("paths")}), flush=True)
 
 
 def check_exhaustive_nan(binary, directory, references=None):
@@ -367,7 +372,7 @@ def check_exhaustive_nan(binary, directory, references=None):
     def run_map(bin_path, fixture_path, jobs, tag, require_paths):
         out = directory / f"exh-{tag}-{jobs}.parquet"
         env = {k: v for k, v in os.environ.items() if not k.startswith("ZPQ_")}
-        env["ZPQ_ENGINE"] = "today"
+        env["ZPQ_ENGINE"] = ENGINE
         cmd = [str(bin_path), "query", "--query", exh_sql.replace("{path}", str(fixture_path)),
                "-j", str(jobs), "--max-memory", "4G", "--summary=json", "--format", "parquet", "-o", str(out)]
         proc = subprocess.run(cmd, capture_output=True, check=True, env=env)
@@ -408,19 +413,24 @@ def check_exhaustive_nan(binary, directory, references=None):
 
 
 def main():
+    global ENGINE
     parser = argparse.ArgumentParser()
+    parser.add_argument("--engine", choices=("today", "spine"), default="today")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--reference-binary", type=Path)
     parser.add_argument("--pin-binary", type=Path)
     args = parser.parse_args()
+    ENGINE = args.engine
+    if args.engine != "today" and (args.reference_binary or args.pin_binary):
+        parser.error("a reference program is compared on the engine it has: use --engine today")
     if args.reference_binary:
         require_distinct_binaries(args.binary, args.reference_binary)
     if args.pin_binary:
         require_distinct_binaries(args.binary, args.pin_binary)
     args.workdir.mkdir(parents=True, exist_ok=True)
-    os.environ["ZPQ_ENGINE"] = "today"  # the block orders compared here are that engine's
+    os.environ["ZPQ_ENGINE"] = ENGINE
     # These numbered files are owned by this fixture; stale copies change the work list and its block bounds.
     for pattern in (r"wide-\d+\.parquet", r"special-(?:coded|plain)-\d+\.parquet",
                     r"fault-\d+\.parquet", r"exh-(?:coded|plain)\.parquet"):
@@ -443,6 +453,10 @@ def main():
             raise AssertionError("empty typed comparison")
         if reference is None:
             reference = current
+        if ENGINE != "today":
+            compare_answer(reference, current)
+            print(json.dumps({"jobs": jobs, "rows": len(typed), "stdout_sha256": hashlib.sha256(answer).hexdigest()}))
+            continue
         compare_success(reference, current, "coded_group_by")
         generic = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), jobs,
                       {"ZPQ_ENCODED": "0", "ZPQ_DENSE": "0", "ZPQ_INTEGER_RECORDS": "0"})
@@ -471,37 +485,43 @@ def main():
     for budget in ("256M", "64M"):
         candidate = run(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve(), 16, max_memory=budget)
         compare_answer(reference, candidate)
-        print(json.dumps({"jobs": 16, "budget": budget, "typed_paths": candidate[2][1]["paths"]}))
+        print(json.dumps({"jobs": 16, "budget": budget, "typed_paths": candidate[2][1].get("paths")}))
     check_budget_refusal(args.binary.resolve(), args.fixture.resolve())
-    observe_workers(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve())
-    compare_success(reference, reference, "coded_group_by")
     must_reject("missing-summary", lambda: summary_of(b""))
     must_reject("empty-answer", lambda: compare_answer(reference, (reference[0], [], reference[2])))
-    must_reject("same-path", lambda: require_distinct_paths(reference, reference))
     must_reject("same-binary", lambda: require_distinct_binaries(args.binary, args.binary))
-    missing = (reference[0], reference[1], [reference[2][0], dict(reference[2][1], paths=[])])
-    must_reject("missing-route", lambda: compare_success(reference, missing, "coded_group_by"))
+    if ENGINE == "today":
+        observe_workers(args.binary.resolve(), args.fixture.resolve(), args.workdir.resolve())
+        compare_success(reference, reference, "coded_group_by")
+        must_reject("same-path", lambda: require_distinct_paths(reference, reference))
+        missing = (reference[0], reference[1], [reference[2][0], dict(reference[2][1], paths=[])])
+        must_reject("missing-route", lambda: compare_success(reference, missing, "coded_group_by"))
     changed = list(reference[1])
     first = list(changed[0])
     first[1] = bytes([first[1][0] ^ 1]) + first[1][1:]
     changed[0] = tuple(first)
     bad = (reference[0], changed, reference[2])
-    must_reject("changed-bit", lambda: compare_success(reference, bad, "coded_group_by"))
+    must_reject("changed-bit", lambda: compare_answer(reference, bad))
     fault = args.workdir.resolve() / "competing-faults.parquet"
     pq.write_table(pa.table({"a": [1] * 2048, "d": [0 if i == 1900 else 1 for i in range(2048)],
                              "b": [9223372036854775807 if i == 2 else 1 for i in range(2048)]}), fault)
+    # Of two failing rows the earlier engine names the side of the expression it computes first; the new one the first row.
+    named = {"today": "DivisionByZero", "spine": "IntegerOverflowMul"}[ENGINE]
     error_reference = None
     for jobs in (1, 2, 16, 64):
         failure = run_failure(args.binary.resolve(), fault, jobs, "(a // d) + (b * b)")
-        if failure[2] != "DivisionByZero":
-            raise AssertionError(f"unexpected left-subtree error: {failure}")
+        if failure[2] != named:
+            raise AssertionError(f"unexpected error of two: {failure}")
         error_reference = error_reference or failure
         compare_failure(error_reference, failure)
         print(json.dumps({"jobs": jobs, "error": failure[2], "exit": failure[0], "diagnostic": failure[3]}))
     later = run_failure(args.binary.resolve(), fault, 1, "(b * b) + (a // d)")
     if later[2] != "IntegerOverflowMul" or later[0] != error_reference[0]:
         raise AssertionError(f"unexpected swapped-subtree error: {later}")
-    must_reject("later-error", lambda: compare_failure(error_reference, later))
+    other = later if ENGINE == "today" else run_failure(args.binary.resolve(), fault, 1, "a // d")
+    if other[2] == named:
+        raise AssertionError(f"the other error was not reported: {other}")
+    must_reject("later-error", lambda: compare_failure(error_reference, other))
     paths = [args.workdir.resolve() / f"fault-{index}.parquet" for index in range(2)]
     schema = pa.schema([("k", pa.int64()), ("a", pa.int64()), ("b", pa.int64()), ("d", pa.int64()),
                         ("selected", pa.bool_())])
@@ -530,6 +550,9 @@ def main():
         admitted_auto = run_failure(args.binary.resolve(), grouped_fixture, jobs, "a", grouped=True,
                                     where=admitted_where)
         compare_failure(grouped_reference, admitted_auto)
+        if ENGINE != "today":
+            print(json.dumps({"jobs": jobs, "grouped_error": failure[2], "exit": failure[0], "diagnostic": failure[3]}))
+            continue
         sql = (f"SELECT k, count(*) AS c, sum((a // d) + (b * b)) AS v FROM '{grouped_fixture}' "
                "WHERE selected GROUP BY k ORDER BY c DESC LIMIT 1")
         plan = subprocess.run([str(args.binary.resolve()), "query", "--query", sql, "-j", str(jobs), "--explain"],

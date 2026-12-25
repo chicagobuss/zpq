@@ -470,6 +470,10 @@ pub fn worthAdvising(bytes: u64) bool {
 
 /// `needed` bytes of free huge-capable blocks are enough to back the advised blocks without compacting.
 fn adviceFor(mode: []const u8, buddy: []const u8, needed: u64) bool {
+    return adviceForZones(mode, buddy, needed, builtin.target.cpu.arch == .x86_64);
+}
+
+fn adviceForZones(mode: []const u8, buddy: []const u8, needed: u64, skip_dma: bool) bool {
     if (std.mem.eql(u8, mode, "defer") or std.mem.eql(u8, mode, "never")) return true;
     // defer+madvise still compacts synchronously for MADV_HUGEPAGE regions (Linux transhuge documentation).
     if (!std.mem.eql(u8, mode, "always") and !std.mem.eql(u8, mode, "madvise") and
@@ -478,11 +482,15 @@ fn adviceFor(mode: []const u8, buddy: []const u8, needed: u64) bool {
     var lines = std.mem.tokenizeScalar(u8, buddy, '\n');
     while (lines.next()) |line| {
         var words = std.mem.tokenizeAny(u8, line, " \t");
-        for (0..4) |_| _ = words.next() orelse return false;
+        for (0..3) |_| _ = words.next() orelse return false;
+        const zone = words.next() orelse return false;
+        // On x86_64, Linux's 16 MiB DMA zone holds low-memory reserves back from ordinary user allocations.
+        // On arm64, zone DMA can back ordinary RAM, so skip only exact zone "DMA" on x86_64.
+        const usable = !(skip_dma and std.mem.eql(u8, zone, "DMA"));
         var bytes: u64 = std.heap.pageSize();
         while (words.next()) |word| {
             const count = std.fmt.parseInt(u64, word, 10) catch return false;
-            if (bytes >= huge_page_size) free +|= count *| bytes;
+            if (usable and bytes >= huge_page_size) free +|= count *| bytes;
             bytes *|= 2;
         }
     }
@@ -810,6 +818,51 @@ test "THP advice avoids synchronous compaction without enough free huge blocks" 
     }
     for ([_][]const u8{ "defer", "never" }) |mode| try std.testing.expect(adviceFor(mode, scarce, 8 << 30));
     try std.testing.expect(!adviceFor("unknown", plenty, 8 << 30));
+}
+
+test "THP advice ignores x86_64 zone DMA free blocks" {
+    const Buddy = struct {
+        fn writeLine(w: *std.Io.Writer, zone: []const u8, orders: [11]u64) !void {
+            try w.print("Node 0, zone {s}", .{zone});
+            for (orders) |count| try w.print(" {d}", .{count});
+            try w.writeAll("\n");
+        }
+    };
+    const huge_order = std.math.log2_int(usize, huge_page_size / std.heap.pageSize());
+    var empty: [11]u64 = @splat(0);
+    empty[0] = 100;
+    var ten_mb: [11]u64 = @splat(0);
+    ten_mb[huge_order] = 1;
+    ten_mb[huge_order + 1] = 2; // 2 MiB + 2 * 4 MiB = 10 MiB
+
+    var dma_only_buf: [256]u8 = undefined;
+    var w1: std.Io.Writer = .fixed(&dma_only_buf);
+    try Buddy.writeLine(&w1, "DMA", ten_mb);
+    try Buddy.writeLine(&w1, "Normal", empty);
+    const dma_only = w1.buffered();
+
+    var dma_and_normal_buf: [256]u8 = undefined;
+    var w2: std.Io.Writer = .fixed(&dma_and_normal_buf);
+    try Buddy.writeLine(&w2, "DMA", ten_mb);
+    try Buddy.writeLine(&w2, "Normal", ten_mb);
+    const dma_and_normal = w2.buffered();
+
+    var dma32_buf: [256]u8 = undefined;
+    var w3: std.Io.Writer = .fixed(&dma32_buf);
+    try Buddy.writeLine(&w3, "DMA", empty);
+    try Buddy.writeLine(&w3, "DMA32", ten_mb);
+    try Buddy.writeLine(&w3, "Normal", empty);
+    const dma32_only = w3.buffered();
+
+    for ([_][]const u8{ "always", "madvise", "defer+madvise" }) |mode| {
+        try std.testing.expect(!adviceForZones(mode, dma_only, 9 << 20, true));
+        try std.testing.expect(adviceForZones(mode, dma_only, 9 << 20, false));
+        try std.testing.expectEqual(builtin.target.cpu.arch != .x86_64, adviceFor(mode, dma_only, 9 << 20));
+        try std.testing.expect(adviceForZones(mode, dma_and_normal, 10 << 20, true));
+        try std.testing.expect(!adviceForZones(mode, dma_and_normal, 12 << 20, true));
+        try std.testing.expect(adviceForZones(mode, dma32_only, 10 << 20, true));
+        try std.testing.expect(!adviceForZones(mode, "Node 0, zone DMA bad\n", 1 << 20, true));
+    }
 }
 
 test "a block advised for huge pages can still get longer" {

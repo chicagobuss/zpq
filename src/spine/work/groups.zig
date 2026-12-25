@@ -1000,6 +1000,8 @@ pub const Part = struct {
         if (part.slots.len > 0 and part.len() > 0) {
             const slots = part.index();
             const before = @as(u32, @intCast(part.base)) -% 1;
+            const records = part.records[0].items.ptr;
+            const words = part.layout.words[0];
             for (hashes, groups, found) |hash, *group, *known| {
                 var slot = slots.first(hash);
                 var entry = slots.slots[slot];
@@ -1009,6 +1011,8 @@ pub const Part = struct {
                 }
                 known.* = entry != 0;
                 group.* = if (entry != 0) before +% slots.numberOf(entry) else 0;
+                // By the time that all have their slot, the first ones have their record.
+                @prefetch(records + group.* * words, .{});
             }
             if (part.layout.hashed) {
                 part.compareHashes(keys[0].valid, lanes, hashes, groups, found);
@@ -1082,6 +1086,8 @@ pub const Part = struct {
         found: []bool,
     ) void {
         const cells = part.field(part.layout.keys[key].in);
+        // How long a text is says how it's compared, so the processor can't go on to the next row before it is there.
+        if (lane == .bytes) for (groups) |group| text_word.fetch(cells.in(group)[0]);
         switch (Block(rows.Of(lane)).of(column, lanes)) {
             inline else => |from| for (groups, found, 0..) |group, *known, i| {
                 const null_there = nulls and part.isNull(key, group);

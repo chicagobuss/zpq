@@ -6,6 +6,10 @@ once the switch is on (`--candidate-env none`). It may change one outcome only: 
 at the identical budget. A legacy answer never becomes a refusal, and every answer is the legacy bytes.
 
     python tools/check/rows_switch.py --binary zpq --workdir DIR [--candidate-env ZPQ_ROWS_RUN=1|none]
+    python tools/check/rows_switch.py --binary zpq --workdir DIR --engine spine
+
+Both routes are the earlier engine's. With `--engine spine` the new engine answers the same queries at the same budgets:
+every answer is the rows of a stable sort made here, and it never refuses a budget the earlier engine answers within.
 
 Two parts. The forced candidate (`ZPQ_ROWS_RUN=1`) against the legacy route over budgets. Then the executor's own choice
 with no knob set (`row_auto.zig`): which route each keep takes, both sides of each bound of its measured region; that
@@ -617,8 +621,44 @@ def controls(binary, reference, workdir, rows_path):
     return checks
 
 
+def spine_checks(binary, path):
+    """The new engine has one way to order rows, so there's no route to compare: its answers are held to the file's rows
+    in a stable sort by the key (a NULL last, equal keys in file order), at every budget and `-j`."""
+    rows = pq.read_table(path).to_pylist()
+    rows.sort(key=lambda row: (row["k"] is None, row["k"] or 0))
+    queries = {  # columns, OFFSET and LIMIT, the least budget the earlier engine answers within
+        HEAP: ("id k", 5, 300, "2.4MB"),
+        SELECT: ("id k", 0, 3000, "2.4MB"),
+        FULL: ("id k s", 0, None, "32MB"),
+        FULL + " LIMIT 70000": ("id k s", 0, 70000, "16MB"),
+        FULL + " LIMIT 60000 OFFSET 20000": ("id k s", 20000, 60000, "16MB"),
+    }
+    budgets = ["1MB", "2.4MB", "4MB", "8MB", "16MB", "32MB", "128MB", "512MB"]
+    checks = 0
+    for query, (columns, offset, limit, least) in queries.items():
+        kept = rows[offset:None if limit is None else offset + limit]
+        wanted = [{name: row[name] for name in columns.split()} for row in kept]
+        exact = None
+        for budget in reversed(budgets):
+            for jobs in (1, 2, 16):
+                where = f"{query[24:]} at {budget} -j{jobs}"
+                got = run(binary, path, query, jobs, {"ZPQ_ENGINE": "spine"}, budget)
+                if exact is None:
+                    need(got.answered, f"{where}: {got.error}")
+                    need([json.loads(line) for line in got.out.splitlines()] == wanted, f"{where}: other rows")
+                    exact = got.out
+                if budgets.index(budget) >= budgets.index(least):
+                    need(got.answered, f"{where}: refused, and the earlier engine answers: {got.error}")
+                need(got.out == exact if got.answered else refused(got), f"{where}: other bytes, or {got.error}")
+                if got.answered:
+                    within_ledger(got, where)
+                checks += 1
+    return checks
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--engine", choices=("today", "spine"), default="today")
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--workdir", type=Path, required=True)
     parser.add_argument("--candidate-env", default="ZPQ_ROWS_RUN=1")
@@ -627,6 +667,9 @@ def main():
     args.workdir.mkdir(parents=True, exist_ok=True)
     binary = args.binary.resolve()
     path = fixture(args.workdir)
+    if args.engine == "spine":
+        print(f"rows-switch: {spine_checks(binary, path)} checks passed")
+        return
     legacy = {"ZPQ_ROWS_RUN": "0"}
     candidate = {} if args.candidate_env == "none" else dict([args.candidate_env.split("=", 1)])
     checks = 0

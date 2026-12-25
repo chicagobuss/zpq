@@ -126,6 +126,10 @@ jobs:
             echo "FAIL: minimal CLI accepted a SQL query"; cat err.txt; exit 1
           fi
           grep -q "no SQL frontend" err.txt || { echo "FAIL: minimal CLI gave the wrong error"; cat err.txt; exit 1; }
+          # And it has to answer a query from flags: one that reads no file can still exit with 0.
+          got=$(zig-out-minimal/bin/zpq query ci/fixtures/parquet/mixed_codec.parquet --filter "a < 2" --columns a,b,c)
+          want=$'{"a":0,"b":"s0","c":0}\n{"a":1,"b":"s1","c":0.5}'
+          [ "$got" = "$want" ] || { echo "FAIL: minimal CLI answered a query from flags with: $got"; exit 1; }
 
       # Step 2: lambda binary identity check. Catches today's deploy-bug
       # class — aws.sh used to package zig-out/bin/zpq (the CLI) as

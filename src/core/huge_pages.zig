@@ -489,12 +489,16 @@ fn adviceFor(mode: []const u8, buddy: []const u8, needed: u64) bool {
     return free >= needed;
 }
 
-/// Ask for huge pages over the 2 MiB-aligned interior of `block`.
+/// Ask for huge pages for `block`, if a whole one fits into it. All of its pages get the same advice, though the system
+/// uses huge pages only for the 2 MiB-aligned interior: advice for a part would split the block's mapping, and
+/// `mremap`, which makes a block longer, takes only one mapping (EFAULT, which the standard library calls unreachable).
 pub fn adviseBlock(block: []u8) void {
     if (builtin.target.os.tag != .linux) return;
-    const lo = std.mem.alignForward(usize, @intFromPtr(block.ptr), huge_page_size);
-    const hi = std.mem.alignBackward(usize, @intFromPtr(block.ptr) + block.len, huge_page_size);
-    if (hi <= lo) return;
+    const from = @intFromPtr(block.ptr);
+    const to = from + block.len;
+    if (std.mem.alignBackward(usize, to, huge_page_size) <= std.mem.alignForward(usize, from, huge_page_size)) return;
+    const lo = std.mem.alignBackward(usize, from, std.heap.pageSize());
+    const hi = std.mem.alignForward(usize, to, std.heap.pageSize());
     // Failure (EINVAL without CONFIG_TRANSPARENT_HUGEPAGE, ENOMEM on odd ranges) just leaves 4 KiB pages.
     _ = std.os.linux.madvise(@ptrFromInt(lo), hi - lo, std.os.linux.MADV.HUGEPAGE);
 }
@@ -806,6 +810,27 @@ test "THP advice avoids synchronous compaction without enough free huge blocks" 
     }
     for ([_][]const u8{ "defer", "never" }) |mode| try std.testing.expect(adviceFor(mode, scarce, 8 << 30));
     try std.testing.expect(!adviceFor("unknown", plenty, 8 << 30));
+}
+
+test "a block advised for huge pages can still get longer" {
+    if (comptime test_skip.lacks(.linux)) return test_skip.skipNeeding(.linux, "mremap page growth");
+    var budget: core_memory.SharedBudget = .{ .limit = 1 << 30 };
+    var charged: core_memory.Charged = .{ .child = std.testing.allocator, .budget = &budget, .maps_large = true };
+    // The system often begins a block this large at a 2 MiB boundary, so it's the end that no huge page covers.
+    for ([_]std.mem.Allocator{ std.heap.page_allocator, charged.allocator() }) |a| for ([_]usize{ 100, std.heap.pageSize(), (1 << 20) + 5, huge_page_size - 1 }) |more| {
+        const block = try a.alloc(u8, 4 * huge_page_size + more);
+        block[0] = 1;
+        block[block.len - 1] = 2;
+        adviseBlock(block);
+        const longer = a.remap(block, 2 * block.len) orelse {
+            a.free(block);
+            return error.TestUnexpectedResult;
+        };
+        defer a.free(longer);
+        try std.testing.expectEqual(1, longer[0]);
+        try std.testing.expectEqual(2, longer[block.len - 1]);
+    };
+    try std.testing.expectEqual(0, charged.used.load(.monotonic));
 }
 
 test "retired pairs return every charge and serve the next take on the same mapping" {

@@ -105,6 +105,8 @@ pub const Tiles = struct {
     matched: usize = 0,
     /// See `Step`.
     none: bool = false,
+    /// Whom to tell that a tile has rows that are wanted, before the columns are read that only those need.
+    passes: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void } = null,
     /// Whom to tell that the dictionaries leave a row group, before any other page of it is read.
     left: ?struct { ctx: *anyopaque, call: *const fn (ctx: *anyopaque) void } = null,
     /// The rows of the largest row group that couldn't be counted, because its dictionary was too large or that was only
@@ -619,6 +621,7 @@ pub const Tiles = struct {
             out.asked = asked;
         }
         if (any) {
+            if (t.passes) |one| one.call(one.ctx);
             const some = Stretch.of(out.keep, n);
             if (some.from > 0 or some.to < n) {
                 for (cols, t.columns) |*to, *col| if (col.turn < turn) {

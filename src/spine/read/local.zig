@@ -198,6 +198,18 @@ const Worker = struct {
         _ = c.now(file, w.group.spans, .deciding, false);
         if (w.told) _ = c.now(file, w.group.spans, .others, false);
     }
+    /// A tile has rows that are wanted, and is about to read the columns that only those need. If most tiles so far had
+    /// some, the kernel is told of these chunks to their end.
+    fn passes(ctx: *anyopaque) void {
+        const w: *Worker = @ptrCast(@alignCast(ctx));
+        if (w.told) return;
+        // In a large row group one tile says little about the others.
+        const first = w.left == 0 and w.group.segment.rows > few_tiles * C.Lease.most_rows;
+        if (first or 2 * (w.left + 1) < w.seen + 1) return;
+        w.told = true;
+        _ = w.home.coming.now(w.piece.file.backing.mapped, w.group.spans, .others, false);
+    }
+    const few_tiles = 16;
     fn mostStay(w: *const Worker) bool {
         return 2 * w.left >= w.seen;
     }
@@ -320,14 +332,14 @@ const Local = struct {
         var cold = again;
         if (p.csv == null and p.file.backing == .mapped) {
             const file = p.file.backing.mapped;
-            w.told = r.coming.stays.load(.monotonic);
+            // Whoever took the row group's first piece tells of all of it, but may not have known yet that rows stay.
+            w.told = r.coming.stays.load(.monotonic) and !p.goesOn();
             w.asks = !nothing and !stays and r.coming.asksFirst(w.group.spans);
             if (w.asks) {
                 if (r.coming.now(file, w.group.spans, .asked, again)) cold = true;
                 w.asks = cold;
                 if (cold) w.told = true; // the others are for `isLeft`
             }
-            // Whoever took the row group's first piece tells of all of it.
             if (!nothing and !w.asks and !p.goesOn()) {
                 if (r.coming.now(file, w.group.spans, .deciding, again)) cold = true;
                 if (w.told and r.coming.now(file, w.group.spans, .others, again)) cold = true;
@@ -362,14 +374,6 @@ const Local = struct {
             const g = p.file.footer.group(w.scratch.allocator(), p.at, p.n, file.bytes.len, r.plan) catch return;
             if (!look.tell(file, g.spans)) return;
         }
-    }
-    /// Rows are left in most tiles, so the chunks that are only wanted then are read to their end.
-    fn count(r: *Local, w: *Worker, next_is: C.Next) void {
-        w.seen += 1;
-        w.left += @intFromBool(next_is != .passed);
-        if (w.told or w.left < 2 or !w.mostStay()) return;
-        w.told = true;
-        _ = r.coming.now(w.piece.file.backing.mapped, w.group.spans, .others, false);
     }
     fn goOn(r: *Local, id: usize, fb: C.Feedback) !?C.Next {
         const w = &r.workers[id];
@@ -413,7 +417,8 @@ const Local = struct {
         else
             false;
         w.len = step.rows;
-        r.count(w, step.next);
+        w.seen += 1;
+        w.left += @intFromBool(step.next != .passed);
         if (step.ruled_out) r.coming.leaves.store(false, .monotonic);
         if (!again) step.count(r.lent, id);
         return step.next;
@@ -763,6 +768,7 @@ pub fn open(
         .home = r,
     };
     for (r.workers) |*w| w.tiles.left = .{ .ctx = w, .call = Worker.isLeft };
+    for (r.workers) |*w| w.tiles.passes = .{ .ctx = w, .call = Worker.passes };
     if (lent.lookups.len > 0) for (r.workers, lent.lookups) |*w, own| try w.tiles.lend(own, lent.before);
     const vtable = if (r.visits == null) &Local.vtable else &Local.best_first;
     return .{ .ctx = r, .vtable = vtable, .promising = promising, .groups_before = r.groups_before };

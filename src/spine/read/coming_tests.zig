@@ -20,16 +20,26 @@ fn answer(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]const u8 {
     return out.written();
 }
 
-/// Not all files leave memory when they are asked to: those of a tmpfs are nowhere else.
+/// Not all files leave memory when they are asked to: those of a tmpfs are nowhere else. And of one that was mapped until
+/// just now most pages may stay at first.
 fn leaveMemory(path: []const u8) !bool {
     const linux = std.os.linux;
     const m = try fs.mapFile(path);
     defer m.unmap();
     const fd = m.fd orelse return false;
     if (linux.errno(linux.fsync(fd)) != .SUCCESS) return false;
-    _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
-    const page = std.heap.pageSize();
-    return !kernel.cached(fd, 0, @intFromPtr(m.bytes.ptr), page, page);
+    const pages = try t.allocator.alloc(u8, std.math.divCeil(usize, m.bytes.len, std.heap.pageSize()) catch unreachable);
+    defer t.allocator.free(pages);
+    for (0..100) |_| {
+        _ = linux.fadvise(fd, 0, 0, linux.POSIX_FADV.DONTNEED);
+        if (linux.errno(linux.mincore(@constCast(m.bytes.ptr), m.bytes.len, pages.ptr)) != .SUCCESS) return false;
+        const some = for (pages) |one| {
+            if (one & 1 != 0) break true;
+        } else false;
+        if (!some) return true;
+        std.Io.Threaded.global_single_threaded.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    return false;
 }
 
 /// Opening a file touches its first bytes and its footer. Around those the kernel reads more than what is asked for, on
@@ -183,6 +193,7 @@ test "spine read: a dictionary that rules out a row group is all that is read of
             bytes.* = counts.take(.bytes_told);
         }
         errdefer std.debug.print("{d} workers, {d} and {d} bytes\n", .{ workers, told[0], told[1] });
+        // A sixth of the file, and the dictionaries of the other row groups.
         try t.expect(told[0] * 5 < told[1]);
     }
 }
@@ -299,4 +310,48 @@ test "spine read: the disk is asked for all page headers before the first of the
     try t.expectEqualStrings(want, try answer(a, sql, 3));
     // For each row group the dictionary of `k`, the first page behind it, and the first page of `v`.
     try t.expectEqual(5 * 3, counts.take(.header_told));
+}
+
+test "spine read: the first rows that pass tell of the other chunks, but not in a large row group" {
+    if (!Coming.works) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const c = @import("../contract.zig");
+    const writes = @import("../query.zig").parquet;
+    const tile = c.Lease.most_rows;
+    // How many tiles the only row group has, and of how many chunks the kernel is told: that of `k`, and that of `v`.
+    // Five rows pass, all in the first tile.
+    for ([_]usize{ 1, 20 }, [_]usize{ 2, 1 }) |tiles, chunks| {
+        const n = tiles * tile;
+        const ps = try writes.ParquetSink.init(a, &.{ .{ .name = "k", .meaning = .int64 }, .{ .name = "v", .meaning = .int64 } }, null);
+        defer ps.deinit();
+        ps.options.cuts = .{ .rows = n };
+        const out = ps.sink();
+        var prng: std.Random.DefaultPrng = .init(7);
+        const keys = try a.alloc(i64, tile);
+        const others = try a.alloc(i64, tile);
+        for (0..tiles) |nth| {
+            for (keys, others, nth * tile..) |*key, *other, i| {
+                key.* = if (i < 5) 1 else @intCast(prng.random().int(u40) | 1 << 30);
+                other.* = prng.random().int(i64);
+            }
+            try out.write(out.ctx, .{ .tile = .{ .len = tile, .columns = &.{ .{ .data = .{ .int = keys } }, .{ .data = .{ .int = others } } } } });
+        }
+        try out.commit(out.ctx);
+        try tmp.dir.writeFile(io, .{ .sub_path = "near.parquet", .data = ps.committed });
+        try writeApart(io, a, try tmp.dir.realPathFileAlloc(io, "near.parquet", a), tmp.dir, "p.parquet", 0);
+        const path = try tmp.dir.realPathFileAlloc(io, "p.parquet", a);
+        if (!try leaveMemory(path)) return error.SkipZigTest;
+        const sql = try std.fmt.allocPrint(a, "SELECT sum(v % 1000) AS s FROM '{s}' WHERE k * 2 < 5", .{path});
+        const want = try answer(a, sql, 1);
+        try t.expect(try leaveMemory(path));
+        _ = counts.take(.told_ahead);
+        try t.expectEqualStrings(want, try answer(a, sql, 1));
+        errdefer std.debug.print("{d} tiles\n", .{tiles});
+        try t.expectEqual(chunks, counts.take(.told_ahead));
+    }
 }

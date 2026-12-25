@@ -517,8 +517,9 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //               4.42 GiB stripped, ReleaseSafe, with both query engines -> 5.3 GiB
 //               8.02 GiB unstripped, ReleaseSafe, with both query engines -> 8.9 GiB (1.11x, so that it still runs under 9 GiB)
 //   libzpq:     7.02 unstripped / 3.80 stripped GiB (ReleaseFast, with both query engines) -> 8.5 / 4.6 GiB
+//               4.66 GiB stripped, ReleaseSafe, with both query engines -> 5.6 GiB
 //   core_tests: 12.99 GiB unstripped, ReleaseSafe, with both query engines -> 13.9 GiB (1.07x, so that it still runs
-//               under 14 GiB); 6.36 stripped GiB -> 7.7 GiB
+//               under 14 GiB); 7.75 stripped GiB -> 9.3 GiB
 //   fanout:     3.07 unstripped / 1.67 stripped GiB with the coordinator and planner -> 3.7 / 2.1 GiB
 // aarch64 stripped and Debug peaks measured on aarch64-linux (23 GB VM, cold `-j1`; unstripped keeps provisional multipliers):
 //   cli:        6.98 GiB cold, ReleaseFast on x86_64, with both query engines -> 8.4 GiB stripped
@@ -532,9 +533,9 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 13.8 }, .stripped = .{ .x86_64 = 5.7, .aarch64 = 8.4 }, .debug_aarch64 = 7.6 };
 const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 7.3, .aarch64 = 8.7 }, .stripped = .{ .x86_64 = 4.4, .aarch64 = 5.9 }, .debug_aarch64 = 7.6 };
 const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 8.9, .aarch64 = 10.4 }, .stripped = .{ .x86_64 = 5.3, .aarch64 = 8.5 }, .debug_aarch64 = 7.6 };
-const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 4.6, .aarch64 = 8.3 }, .debug_aarch64 = 7.6 };
+const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 8.5, .aarch64 = 10.0 }, .stripped = .{ .x86_64 = 5.6, .aarch64 = 8.3 }, .debug_aarch64 = 7.6 };
 const mem_libzpq_static = mem_libzpq_shared;
-const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 7.7, .aarch64 = 15.5 }, .debug_aarch64 = 12.3 };
+const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 9.3, .aarch64 = 15.5 }, .debug_aarch64 = 12.3 };
 const mem_fuzz_tests = mem_core_tests;
 // The fan-out tests now link the planner. Use the CLI bounds on aarch64 until measured there.
 const mem_fanout: StepMemory = .{

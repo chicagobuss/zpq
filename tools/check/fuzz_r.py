@@ -64,6 +64,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -1763,8 +1764,12 @@ REFUSED_BY_NAME = (
     (r"refusal_2:zpq query: arithmetic and functions over a UINT64 column are not", r"\bu64_nn\b"),
     (r"refusal_2:sql: a WINDOW clause is not supported", r"\bWINDOW\b"),
     # DuckDB leaves out a column that nobody reads, and answers NULL where the divisor is 0.
-    (r"error_1:zpq query: division by zero", r"\bzero_denom\b"),
-    (r"error_1:zpq query: a SUM over integers exceeds INT64 \(AggIntTooWide\)", r"\bv_(huge|extreme)\b"),
+    (r"error_1:zpq query: division by zero", r"\bzero_denom\b|% 0\b"),
+    (r"error_1:zpq query: a DECIMAL value needs more digits than its type holds", r"\* 9{20}"),
+    (r"error_1:zpq query: a SUM over integers exceeds INT64 \(AggIntTooWide\)", r"\bv_(huge|extreme)\b|\bhuge_i64\b|/big\.parquet"),
+    (r"refusal_2:sql: a frame on ntile is not supported", r"\bntile\("),
+    # Two columns of a derived table whose names differ in case only.
+    (r"refusal_2:zpq query: output column `\w+` is defined more than once", r"\bv AS tag\b|\bk, K\b"),
 )
 # What zpq's parser takes and DuckDB's doesn't: an empty name, a name in brackets, QUALIFY as the name of a table.
 PARSED_BY_ZPQ_ONLY = re.compile(r'\bAS ""|\bAS \[\w+\]|\bQUALIFY\s*$', re.IGNORECASE)
@@ -1813,7 +1818,7 @@ def eval_query_duckdb(args_tuple) -> Dict[str, Any]:
     """`eval_query` for `--oracle duckdb`: zpq with the stage rewrites on and/or off, in every cell, against DuckDB's one
     answer. The decision the stage planner traces for the query (the first cell with rewrites on) is the fire rate."""
     idx, tag, sql, zpq_bin, timeout_s = args_tuple
-    skipped = CASE_FILE in sql
+    skipped = "/case_cols.parquet" in sql  # `CASE_FILE`, or the written queries' own file of that kind
     ref = None if skipped else duck_table(sql)
     cells, thread_mismatch, first = [], None, None
     for mode in ("new engine",) if ENGINE == "spine" else ("on", "off") if REWRITE == "both" else (REWRITE,):
@@ -2026,6 +2031,20 @@ def ensure_fixtures(fix_dir: str, timeout_s: int) -> None:
                        check=True, timeout=timeout_s)
 
 
+def written_queries(out: str) -> List[Tuple[str, str]]:
+    """The queries that `stage_rewrites.py` holds the earlier engine to, over files of their own. Its tight budget for one
+    of them isn't kept: that is about the earlier engine."""
+    import stage_rewrites as written
+
+    folder = Path(out, "written")
+    folder.mkdir(exist_ok=True)
+    written.build_reviewer_fixtures(folder)
+    written.build_matrix_fixtures(folder)
+    matrix, declined = written.portable_61_plus_3_cases(folder)
+    cases = [*written.reviewer_cases(folder), *written.duckdb_cases(folder), *matrix, *declined, *written.generated_cases(folder)]
+    return [(f"written_{case[0]}", case[1]) for case in cases]
+
+
 def check_indexed_pages(args):
     """A conjunct can prove a page passes while another reader still needs every value."""
     from fuzz_r_fixtures import make_main_rows
@@ -2106,6 +2125,8 @@ def main() -> int:
     REWRITE = args.rewrite
     t0 = time.time()
     queries = generate_batch(args.seed, args.queries, args.rule)
+    if args.engine == "spine" and args.rule == "all":
+        queries = written_queries(args.out) + queries
     total_q = len(queries)
     print(f"[fuzz_r] {total_q} queries (rule={args.rule}, seed={args.seed}, workers={args.workers})", flush=True)
 

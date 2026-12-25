@@ -30,7 +30,7 @@ def main():
 require "json"
 
 class Zpq < Formula
-  desc "Fast Unix-native Parquet inspection, filtering and projection"
+  desc "Query, join and rewrite Parquet files"
   homepage "https://github.com/chicagobuss/zpq"
   version "0.5.0"
   license "MIT"

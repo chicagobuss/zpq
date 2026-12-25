@@ -70,10 +70,13 @@ three Mini cases whose answers differed within floating-point tolerance.
   `FULL JOIN`, `NATURAL JOIN`, `RIGHT JOIN ... USING`, incompatible set operations, `WindowDefaultType`,
   `WindowTimestampDefault`, `BadS3Url` and `AmbiguousColumn`. File and execution errors can exit 1.
   Error messages name the column (and include `"column"` in JSON responses). An error can arrive before the header.
+  Many messages have new wording, and an internal name such as `UnsupportedQuery` no longer follows a sentence. If a script
+  reads errors, use the `code` that `--summary=json` gives.
   `WITH … UPDATE` is refused instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit
   around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
   Use a separate subquery to project a nested field before referring to it in a join. `EXISTS` with `LIMIT` or under
   `OR` is refused. `INTERVAL` in `WHERE` between two columns is refused without the old hint sentence.
+- **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
 - **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted number converts the text
   for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the
   number. `s = '1'` is unchanged. Use typed literals for dates and times. An empty integer UNION branch may
@@ -113,6 +116,7 @@ three Mini cases whose answers differed within floating-point tolerance.
   `zpq query damaged.parquet --parquet-version v1 -o repaired.parquet`.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
+  `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream
   refuses `profile_url`. Oversized profiles are omitted with `"profile_omitted": true` instead of exceeding the response limit.
   Six JSON error `reason` values changed: `NestedRowOutputNotSupported` to `UnsupportedColumn`, `AmbiguousJoinColumn` to
@@ -169,7 +173,7 @@ excluded from the totals above.
 
 Bug fixes for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
 
-**Wrong answers fixed:**
+**Incorrect answers fixed:**
 
 - A `WHERE` that combined `IS NOT NULL` with an expression, a join or an `IN (SELECT ...)` on the same column could return wrong counts, sums and groups. For example, `count(*)` with `WHERE v IS NOT NULL AND v % 5 = 3` could return 0. It affected 0.6.0 to 0.6.3 on files with page indexes, which includes files written by zpq. With `--trust-stats`, a range such as `v >= 0` in place of `IS NOT NULL` had the same effect.
 - A `GROUP BY` with `count(*)` over a dictionary-coded key with a constant-false `WHERE` (such as `WHERE 1 = 2` or `WHERE 1 = 0`) could return every group with its full count instead of 0 rows, and `SELECT DISTINCT` over a dictionary-coded key with a constant-false `WHERE` could return every key instead of 0 rows.
@@ -221,7 +225,7 @@ Faster queries over many files and over AWS Cost and Usage Report (CUR) exports,
 
 Bug fixes and one performance improvement for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
 
-**Wrong answers fixed:**
+**Incorrect answers fixed:**
 
 - **A bare `avg()` of a DECIMAL column compares its exact average in QUALIFY too, and a window function reads it as a DOUBLE.** `QUALIFY avg(x) = 0.333333` no longer keeps a group whose average is 1/3, whether the average is written out or named by its alias; before, QUALIFY compared the mean rounded to the printed scale. The same DOUBLE is read where a bare `avg()` sits beside a window function, as in `avg(x) + row_number() OVER (...)`, and where it is a window function's argument, as in `min(avg(x)) OVER ()` or `lag(avg(x)) OVER (ORDER BY g)`, as in DuckDB. `sum(avg(x))` and `avg(avg(x))` over a window are refused by name, as a window SUM or AVG of any DOUBLE is; before, they added the rounded means. What a bare `avg()` prints is unchanged.
 
@@ -747,7 +751,7 @@ Bug fixes for zpq 0.6. For what 0.6 introduced, see 0.6.0 below.
   went from 354 to 215 ms hot and from 384 to 234 ms cold in the release benchmark, and Q09 from 440 to 370 ms cold
   (flat hot); other `COUNT(DISTINCT)` queries are unchanged.
 
-## 0.5.1 (2026-10-31)
+## 0.5.1 — 2026-10-31
 
 0.5.1 brings Arrow to libzpq: answers come back as Arrow C Data streams, with typed columns, exact DECIMALs and no
 JSON in between, and a Spark DataSource V2 uses them to run Parquet scans and partial aggregates inside zpq. Files
@@ -880,7 +884,7 @@ Three small queries are slower than in 0.5.0, each by under 3 ms (fastest of fiv
 - the study's clust100k q05, hot: about +9% (6.8 → 7.5 ms);
 - PDS-H SF1 (publisher) q1, hot: about +6% (26.7 → 28.4 ms).
 
-## 0.5.0 (2026-10-28)
+## 0.5.0 — 2026-10-28
 
 **Read "What to do" first if you script zpq or rely on its answers.** 0.5.0 changes what `zpq query` prints, fixes
 answers that 0.4.1 got incorrect without an error, and turns `--max-memory` into a real ceiling. It adds a C library
@@ -1114,7 +1118,7 @@ What changed underneath:
   cuts for `ORDER BY count(*) DESC LIMIT n`, and a dense fold over a dictionary domain. Every strategy is exact.
 - GROUP BY removes integer expression keys fixed by retained bare keys when schema ranges prove every operation
   fault-free, reconstructing their outputs per group. NULLs, output types and float reduction order are preserved;
-  potentially faulting expressions keep per-row evaluation. See [dependent group keys](docs/dependent-group-keys.md).
+  potentially faulting expressions keep per-row evaluation.
 - GROUP BY state is stored at the width each reduction needs, and group lookups cache their hashes. A count over
   long, near-unique composite keys can move each worker's groups to private partition runs, funded from the query's
   memory budget, instead of one shared table.
@@ -1576,7 +1580,7 @@ musl). It installs the binary, completions, man page and a test fixture. It is n
 - `--cache` (libzpq `"cache": true`) reads local inputs through the page cache, never `O_DIRECT`, so the next query on
   the file runs warm.
 
-## 0.4.1
+## 0.4.1 — 2026-10-14
 
 **Fixes incorrect results from 0.4.0. Upgrade if you use `zpq query --query` with `NOT`.**
 

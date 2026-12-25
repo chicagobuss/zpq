@@ -115,6 +115,7 @@ fn ofColumn(
     one.* = chunk;
     var page: schema.RowGroup = .{ .columns = .fromOwnedSlice(all), .total_byte_size = 0, .num_rows = 0 };
     const whole: schema.Statistics = cm.statistics orelse .{};
+    const meta = g.meta.ofLeaf(cm.path_in_schema.items);
     const pages = rows.page_locations.items;
     const begins = try a.alloc(usize, pages.len);
     for (begins, pages) |*row, at| row.* = @intCast(at.first_row_index);
@@ -134,7 +135,7 @@ fn ofColumn(
             .null_count = if (nothing) page.num_rows else if (values.null_counts) |each| each.items[i] else null,
             .nan_count = if (whole.nan_count == 0) 0 else if (values.nan_counts) |each| each.items[i] else null,
         };
-        const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = g.meta, .rg = &page } };
+        const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = &meta, .rg = &page } };
         if (small.judge(own.items) == .none) try out.append(a, .{ .from = from, .to = to }) else it.last = to;
     }
     it.rows = begins;

@@ -1963,6 +1963,17 @@ pub const FileMetaData = struct {
     /// `schema` as the footer spells it, so files written alike compare in one step (`sameSchemaBytes`). Empty once
     /// `schema` is edited.
     schema_bytes: []const u8 = &.{},
+    /// The leaf of every path that is asked for, in `schema` and in `stored`: see `ofLeaf`.
+    only: ?struct { settled: LeafIterator.Leaf, own: LeafIterator.Leaf } = null,
+
+    /// This footer for somebody who asks for nothing but the leaf at `path`, and asks often: it is looked up here.
+    pub fn ofLeaf(self: *const FileMetaData, path: []const []const u8) FileMetaData {
+        var m = self.*;
+        const settled = self.leafAtPath(path) orelse return m;
+        const own = self.asStored().leafAtPath(path) orelse return m;
+        m.only = .{ .settled = settled, .own = own };
+        return m;
+    }
 
     /// Whether the two footers spell their schemas alike. False says nothing: alike schemas can be spelled differently.
     pub fn sameSchemaBytes(self: *const FileMetaData, other: *const FileMetaData) bool {
@@ -1977,6 +1988,7 @@ pub const FileMetaData = struct {
             m.stored = null;
             if (self.stored_index) |ix| m.leaf_index = ix;
             m.stored_index = null;
+            if (m.only) |*one| one.settled = one.own;
         }
         return m;
     }
@@ -2373,6 +2385,7 @@ pub const FileMetaData = struct {
     /// The first leaf whose path is `path`. Callers read its element and levels only: without an index its path
     /// borrows a walk that ends here.
     fn leafAtPath(self: *const FileMetaData, path: []const []const u8) ?LeafIterator.Leaf {
+        if (self.only) |one| return one.settled;
         if (self.leaf_index) |ix| if (ix.schema_len == self.schema.items.len) {
             return ix.leaf(self, ix.first_by_path.get(path) orelse return null);
         };

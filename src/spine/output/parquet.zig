@@ -555,9 +555,10 @@ pub const ParquetSink = struct {
     fn writeFrame(self: *ParquetSink, f: C.Frame, recoded: ?*const copied.Recoded) !void {
         try self.endRowGroup();
         const cg = try self.ensureCopiedGroup();
-        if (!try cg.add(f, recoded)) {
+        const item = try cg.inspect(f, recoded);
+        if (!try cg.add(item)) {
             try self.flushCopied();
-            const accepted = try cg.add(f, recoded);
+            const accepted = try cg.add(item);
             std.debug.assert(accepted);
         }
         if (cg.isFull()) try self.flushCopied();

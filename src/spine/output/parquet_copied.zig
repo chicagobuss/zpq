@@ -258,7 +258,6 @@ pub const Chunk = struct {
         target_codec: ?schema.CompressionCodec,
         bloom_ready: ?[]const u8,
     ) !void {
-        try validateChunkPages(src.bytes);
         const sm = src.col.meta_data orelse return error.InvalidColumnOffsets;
         if (target_codec) |to| {
             if (sm.codec != to and src.bytes.len > 0 and !recompress.canDecompress(sm.codec)) {
@@ -934,24 +933,33 @@ pub const Group = struct {
         };
     }
 
-    /// Takes `f` in if it belongs to the same row group as the ones before, by encoded uncompressed sizes and
-    /// `cuts` alone. Returns `false` without changing `g` when `g` must be drained first; an empty group takes any frame.
-    /// `recoded`: the chunks of `f` that are recompressed already. There are some only if `f` stays a row group of its own.
-    pub fn add(g: *Group, f: C.Frame, recoded: ?*const Recoded) !bool {
+    /// Result of validating one incoming raw frame before `Group.add` mutates or drains the group.
+    pub const Inspected = struct {
+        frame: C.Frame,
+        raw: *const frame.RawRowGroup,
+        rows: usize,
+        uncompressed_bytes: u64,
+        eligible_for_coalesce: bool,
+        recoded: ?*const Recoded,
+    };
+
+    /// Validate frame schema, uncompressed sizes, page framing, and coalesce eligibility once per frame.
+    /// Healthy `Recoded` frames (`runs.len > 0`) were already checked by `Recoded.planned` (`validateChunkPages`
+    /// for same-codec chunks and `cut` for recompressed chunks). A `giveUp()` frame clears `runs`, so its chunks
+    /// are validated here before anything can be written.
+    pub fn inspect(g: *const Group, f: C.Frame, recoded: ?*const Recoded) !Inspected {
         if (!std.mem.eql(u8, f.format, frame.format)) return error.UnsupportedFrameFormat;
         const raw: *const frame.RawRowGroup = @ptrCast(@alignCast(f.metadata orelse return error.MissingFrameMetadata));
         try checkFrameSchema(raw, g.out_schema, g.elements, g.leaves);
         const f_rows: usize = std.math.cast(usize, f.rows) orelse return error.TooLarge;
         const f_bytes = try frameUncompressedBytes(raw, g.leaves.len);
 
-        // Validate page framing up front and check whether `coalesce.Plan` could ever accept this frame,
-        // and whether it matches the codec/physical types of any frames already staged in this group.
         var eligible_for_coalesce = g.coalesce and g.cuts.rows > 1 and
             f_rows < g.cuts.rows and f_bytes < g.cuts.bytes;
-        var fits_current_run = true;
+        const check_pages = recoded == null or recoded.?.runs.len == 0;
         for (0..g.leaves.len) |i| {
             const sc = try resolveSourceChunk(f, raw, i);
-            try validateChunkPages(sc.bytes);
+            if (check_pages) try validateChunkPages(sc.bytes);
             if (!eligible_for_coalesce) continue;
             const sm = sc.col.meta_data orelse return error.InvalidColumnOffsets;
             const codec_ok = (g.codec == null or sm.codec == g.codec.?) and switch (sm.codec) {
@@ -965,25 +973,43 @@ pub const Group = struct {
                 fastpath.writerPolicy(sc.col, raw.meta) != .trust or schema.isFloat16(elem))
             {
                 eligible_for_coalesce = false;
-                continue;
-            }
-            if (g.entries.items.len > 0 and fits_current_run) {
-                const first_sc = try resolveSourceChunk(g.entries.items[0].frame, g.entries.items[0].raw, i);
-                const first_sm = first_sc.col.meta_data orelse return error.InvalidColumnOffsets;
-                if (sm.codec != first_sm.codec or sm.type != first_sm.type) {
-                    fits_current_run = false;
-                }
             }
         }
-        const cannot_coalesce = !eligible_for_coalesce;
-        std.debug.assert(recoded == null or cannot_coalesce);
+        std.debug.assert(recoded == null or !eligible_for_coalesce);
+        return .{
+            .frame = f,
+            .raw = raw,
+            .rows = f_rows,
+            .uncompressed_bytes = f_bytes,
+            .eligible_for_coalesce = eligible_for_coalesce,
+            .recoded = recoded,
+        };
+    }
+
+    /// Takes `item` (already checked by `inspect`) in if it belongs to the same row group as the ones before, by
+    /// encoded uncompressed sizes and `cuts` alone. Returns `false` without changing `g` when `g` must be drained first;
+    /// an empty group takes any frame.
+    pub fn add(g: *Group, item: Inspected) !bool {
+        const f = item.frame;
+        const raw = item.raw;
+        const f_rows = item.rows;
+        const f_bytes = item.uncompressed_bytes;
+        const cannot_coalesce = !item.eligible_for_coalesce;
+        const recoded = item.recoded;
 
         if (g.entries.items.len > 0) {
-            if (g.full or cannot_coalesce or !fits_current_run or
+            if (g.full or cannot_coalesce or
                 g.total_rows +| f_rows > g.cuts.rows or
                 g.total_bytes +| f_bytes > g.cuts.bytes)
             {
                 return false;
+            }
+            for (0..g.leaves.len) |i| {
+                const sc = try resolveSourceChunk(f, raw, i);
+                const sm = sc.col.meta_data orelse return error.InvalidColumnOffsets;
+                const first_sc = try resolveSourceChunk(g.entries.items[0].frame, g.entries.items[0].raw, i);
+                const first_sm = first_sc.col.meta_data orelse return error.InvalidColumnOffsets;
+                if (sm.codec != first_sm.codec or sm.type != first_sm.type) return false;
             }
             const next_rows = g.total_rows + f_rows;
             const next_bytes = g.total_bytes + f_bytes;
@@ -1595,7 +1621,10 @@ pub fn chunkOf(f: C.Frame, g: *const frame.RawRowGroup, col: *const schema.Colum
     return .{ at.start, f.bytes[at.start - g.byte_origin ..][0..at.len] };
 }
 
+var validate_chunk_calls: std.atomic.Value(usize) = .init(0);
+
 pub fn validateChunkPages(bytes: []const u8) !void {
+    if (@import("builtin").is_test) _ = validate_chunk_calls.fetchAdd(1, .monotonic);
     var pos: usize = 0;
     while (pos < bytes.len) {
         var reader = thrift.Reader.init(bytes[pos..]);
@@ -2865,5 +2894,334 @@ test "copied: next row group lookahead skips needless retain and dup while prese
         try t.expectEqual(@as(usize, 0), known.retains);
         try t.expectEqual(@as(usize, 0), known.dups);
         try t.expectEqualSlices(u8, unknown.bytes, known.bytes);
+    }
+}
+
+test "copied: every path checks chunk pages once and rejects damaged pages before commit" {
+    const t = std.testing;
+    const a = t.allocator;
+    const one_schema = [_]C.Field{.{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false }};
+    const two_schema = [_]C.Field{
+        .{ .name = "a", .meaning = .{ .int = .{} }, .nullable = false },
+        .{ .name = "b", .meaning = .{ .int = .{} }, .nullable = false },
+    };
+
+    const makeFile = struct {
+        fn go(alloc: Allocator, schema_in: C.Schema, codec: schema.CompressionCodec, n_rows: usize, base: i64) ![]u8 {
+            const vals = try alloc.alloc(i64, n_rows);
+            defer alloc.free(vals);
+            for (vals, 0..) |*v, i| v.* = base + @as(i64, @intCast(i));
+            const ps = try parquet_sink.ParquetSink.init(alloc, schema_in, null);
+            defer ps.deinit();
+            ps.options.codec = codec;
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = alloc, .bytes = 16 << 20 });
+            try s.write(s.ctx, .{ .tile = .{ .len = n_rows, .columns = &.{.{ .data = .{ .int = vals } }} } });
+            try s.commit(s.ctx);
+            return try alloc.dupe(u8, ps.committed);
+        }
+    }.go;
+
+    const Out = struct {
+        out: std.ArrayList(u8) = .empty,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.out.appendSlice(t.allocator, bytes);
+        }
+        fn reset(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.out.clearRetainingCapacity();
+        }
+        fn target(self: *@This()) parquet_sink.Target {
+            return .{ .ctx = self, .write = write, .reset = reset };
+        }
+    };
+
+    const small_bytes = try makeFile(a, &one_schema, .SNAPPY, 16, 0);
+    defer a.free(small_bytes);
+    const large_bytes = try makeFile(a, &one_schema, .SNAPPY, 64, 100);
+    defer a.free(large_bytes);
+    const zstd_bytes = try makeFile(a, &one_schema, .ZSTD, 16, 500);
+    defer a.free(zstd_bytes);
+
+    var small_meta = try metadata_mod.open(a, small_bytes);
+    defer small_meta.deinit(a);
+    var large_meta = try metadata_mod.open(a, large_bytes);
+    defer large_meta.deinit(a);
+    var zstd_meta = try metadata_mod.open(a, zstd_bytes);
+    defer zstd_meta.deinit(a);
+
+    var setup = std.heap.ArenaAllocator.init(a);
+    defer setup.deinit();
+    const sa = setup.allocator();
+
+    // 1. Direct single-RG copy (next = .none): validated once.
+    {
+        var b = try buildChunksFrame(sa, small_bytes, &small_meta, 0, null, null, 0, 0, null);
+        b.desc.next = .none;
+        b.frame.metadata = &b.desc;
+        validate_chunk_calls.store(0, .monotonic);
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&one_schema, null, tgt.target());
+        defer ps.deinit();
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = b.frame });
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 1), validate_chunk_calls.load(.monotonic));
+        try t.expect(tgt.out.items.len > 0);
+    }
+
+    // 2. Flush-and-retry boundary (small RG 0 + large RG 1 forcing retry): 2 total validations, not 3.
+    {
+        var b0 = try buildChunksFrame(sa, small_bytes, &small_meta, 0, null, null, 0, 0, null);
+        b0.desc.next = .unknown;
+        b0.frame.metadata = &b0.desc;
+        var b1 = try buildChunksFrame(sa, large_bytes, &large_meta, 0, null, null, 0, 1, null);
+        b1.desc.next = .none;
+        b1.frame.metadata = &b1.desc;
+        validate_chunk_calls.store(0, .monotonic);
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&one_schema, null, tgt.target());
+        defer ps.deinit();
+        ps.options.cuts.rows = 32;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = b0.frame });
+        try s.write(s.ctx, .{ .frame = b1.frame });
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 2), validate_chunk_calls.load(.monotonic));
+    }
+
+    // 3. Flush-and-retry with damaged RG 1: fails before flushing RG 0, leaving target untouched.
+    {
+        var b0 = try buildChunksFrame(sa, small_bytes, &small_meta, 0, null, null, 0, 0, null);
+        b0.desc.next = .unknown;
+        b0.frame.metadata = &b0.desc;
+        const bad_buf = try a.dupe(u8, large_bytes);
+        defer a.free(bad_buf);
+        const bad_cm = large_meta.row_groups.items[0].columns.items[0].meta_data.?;
+        const bad_rng = fastpath.chunkRange(&bad_cm, bad_buf.len).?;
+        bad_buf[bad_rng.start] = 0xFF;
+        var b1 = try buildChunksFrame(sa, bad_buf, &large_meta, 0, null, null, 0, 1, null);
+        b1.desc.next = .none;
+        b1.frame.metadata = &b1.desc;
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&one_schema, null, tgt.target());
+        defer ps.deinit();
+        ps.options.cuts.rows = 32;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = b0.frame });
+        try t.expectError(error.InvalidThriftType, s.write(s.ctx, .{ .frame = b1.frame }));
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 0), tgt.out.items.len);
+    }
+
+    // 4. Coalesced copy (two small RGs): 2 validations total, damaged second RG fails before commit.
+    {
+        var b0 = try buildChunksFrame(sa, small_bytes, &small_meta, 0, null, null, 0, 0, null);
+        b0.desc.next = .unknown;
+        b0.frame.metadata = &b0.desc;
+        var b1 = try buildChunksFrame(sa, small_bytes, &small_meta, 0, null, null, 0, 1, null);
+        b1.desc.next = .none;
+        b1.frame.metadata = &b1.desc;
+        validate_chunk_calls.store(0, .monotonic);
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&one_schema, null, tgt.target());
+        defer ps.deinit();
+        ps.options.cuts.rows = 100;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = b0.frame });
+        try s.write(s.ctx, .{ .frame = b1.frame });
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 2), validate_chunk_calls.load(.monotonic));
+
+        const bad_buf = try a.dupe(u8, small_bytes);
+        defer a.free(bad_buf);
+        const bad_cm = small_meta.row_groups.items[0].columns.items[0].meta_data.?;
+        const bad_rng = fastpath.chunkRange(&bad_cm, bad_buf.len).?;
+        bad_buf[bad_rng.start] = 0xFF;
+        var bad = try buildChunksFrame(sa, bad_buf, &small_meta, 0, null, null, 0, 1, null);
+        bad.desc.next = .none;
+        bad.frame.metadata = &bad.desc;
+        var bad_tgt: Out = .{};
+        defer bad_tgt.out.deinit(a);
+        var bad_ps = parquet_sink.ParquetSink.initTarget(&one_schema, null, bad_tgt.target());
+        defer bad_ps.deinit();
+        bad_ps.options.cuts.rows = 100;
+        const bs = bad_ps.sink();
+        try bs.begin.?(bs.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try bs.write(bs.ctx, .{ .frame = b0.frame });
+        try t.expectError(error.InvalidThriftType, bs.write(bs.ctx, .{ .frame = bad.frame }));
+        bs.abort(bs.ctx);
+        try t.expectEqual(@as(usize, 0), bad_tgt.out.items.len);
+    }
+
+    // 5. Mixed-codec Recoded path (col 0 = SNAPPY -> ZSTD, col 1 = ZSTD -> ZSTD).
+    var mixed_elems = [_]schema.SchemaElement{
+        .{ .name = "schema", .type = null, .type_length = null, .repetition_type = null, .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        small_meta.schema.items[1],
+        zstd_meta.schema.items[1],
+    };
+    mixed_elems[1].name = "a";
+    mixed_elems[2].name = "b";
+    var path_a = [_][]const u8{"a"};
+    var path_b = [_][]const u8{"b"};
+    var mixed_col0 = small_meta.row_groups.items[0].columns.items[0];
+    mixed_col0.meta_data.?.path_in_schema = .fromOwnedSlice(&path_a);
+    var mixed_col1 = zstd_meta.row_groups.items[0].columns.items[0];
+    mixed_col1.meta_data.?.path_in_schema = .fromOwnedSlice(&path_b);
+    var mixed_cols = [_]schema.ColumnChunk{ mixed_col0, mixed_col1 };
+    const mixed_meta: schema.FileMetaData = .{
+        .version = 2,
+        .schema = .fromOwnedSlice(&mixed_elems),
+        .num_rows = 16,
+        .created_by = "test",
+        .row_groups = .empty,
+    };
+    const mixed_rg: schema.RowGroup = .{
+        .columns = .fromOwnedSlice(&mixed_cols),
+        .total_byte_size = mixed_col0.meta_data.?.total_uncompressed_size + mixed_col1.meta_data.?.total_uncompressed_size,
+        .num_rows = 16,
+    };
+    const sn_rng = fastpath.chunkRange(&mixed_col0.meta_data.?, small_bytes.len).?;
+    const zs_rng = fastpath.chunkRange(&mixed_col1.meta_data.?, zstd_bytes.len).?;
+    const lay_leaves = [_]typed.Leaf{
+        .{ .slot = 0, .element = 1, .path = &.{"a"}, .nullable = false },
+        .{ .slot = 1, .element = 2, .path = &.{"b"}, .nullable = false },
+    };
+    const layout: parquet_sink.Layout = .{ .elements = &mixed_elems, .leaves = &lay_leaves };
+    const tfile: typed.File = .{
+        .out_schema = &two_schema,
+        .elements = &mixed_elems,
+        .leaves = &lay_leaves,
+        .options = .{ .codec = .ZSTD },
+    };
+
+    const makeMixed = struct {
+        fn go(meta_p: *const schema.FileMetaData, rg_p: *const schema.RowGroup, c0: []const u8, c1: []const u8, o0: u64, o1: u64, out_desc: *frame.RawRowGroup, out_chunks: *[2]frame.RawRowGroup.Chunk) C.Frame {
+            out_chunks.* = .{
+                .{ .leaf = 0, .origin = o0, .bytes = c0 },
+                .{ .leaf = 1, .origin = o1, .bytes = c1 },
+            };
+            out_desc.* = .{ .meta = meta_p, .rg = rg_p, .byte_origin = 0, .chunks = out_chunks, .next = .none };
+            return .{ .rows = 16, .format = frame.format, .metadata = out_desc, .bytes = &.{}, .retain = retainWithSpan };
+        }
+    }.go;
+
+    // 5a. Healthy mixed-codec Recoded: col 1 validated once in Recoded.plan, not again in sink.
+    {
+        var desc: frame.RawRowGroup = undefined;
+        var chunks: [2]frame.RawRowGroup.Chunk = undefined;
+        const fr = makeMixed(&mixed_meta, &mixed_rg, small_bytes[sn_rng.start..][0..sn_rng.len], zstd_bytes[zs_rng.start..][0..zs_rng.len], @intCast(sn_rng.start), @intCast(zs_rng.start), &desc, &chunks);
+        validate_chunk_calls.store(0, .monotonic);
+        const rec = (try Recoded.plan(a, fr, tfile)).?;
+        defer rec.deinit();
+        try t.expectEqual(@as(usize, 1), validate_chunk_calls.load(.monotonic));
+        for (0..rec.runs.len) |i| try rec.recode(i, a);
+        try rec.own(&.{});
+
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&two_schema, layout, tgt.target());
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try s.write(s.ctx, .{ .frame = rec.handedOut() });
+        try s.commit(s.ctx);
+        try t.expectEqual(@as(usize, 1), validate_chunk_calls.load(.monotonic));
+        var out_meta = try metadata_mod.open(a, tgt.out.items);
+        defer out_meta.deinit(a);
+        try t.expectEqual(@as(i64, 16), out_meta.num_rows);
+        try t.expectEqual(schema.CompressionCodec.ZSTD, out_meta.row_groups.items[0].columns.items[0].meta_data.?.codec);
+        try t.expectEqual(schema.CompressionCodec.ZSTD, out_meta.row_groups.items[0].columns.items[1].meta_data.?.codec);
+    }
+
+    // 5b. Damaged header in recompressed col 0 or pass-through col 1: Recoded.plan returns null, sink rejects.
+    for ([_]usize{ 0, 1 }) |bad_col| {
+        const c0 = try a.dupe(u8, small_bytes[sn_rng.start..][0..sn_rng.len]);
+        defer a.free(c0);
+        const c1 = try a.dupe(u8, zstd_bytes[zs_rng.start..][0..zs_rng.len]);
+        defer a.free(c1);
+        if (bad_col == 0) c0[0] = 0xFF else c1[0] = 0xFF;
+        var desc: frame.RawRowGroup = undefined;
+        var chunks: [2]frame.RawRowGroup.Chunk = undefined;
+        const fr = makeMixed(&mixed_meta, &mixed_rg, c0, c1, @intCast(sn_rng.start), @intCast(zs_rng.start), &desc, &chunks);
+        try t.expectEqual(@as(?*Recoded, null), try Recoded.plan(a, fr, tfile));
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&two_schema, layout, tgt.target());
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try t.expectError(error.InvalidThriftType, s.write(s.ctx, .{ .frame = fr }));
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 0), tgt.out.items.len);
+    }
+
+    // 5c. Corrupt Snappy payload in col 0 (valid header, corrupt body -> giveUp): sink validates and rejects.
+    {
+        const c0 = try a.dupe(u8, small_bytes[sn_rng.start..][0..sn_rng.len]);
+        defer a.free(c0);
+        var hdr_reader = thrift.Reader.init(c0);
+        const ph = try schema.PageHeader.read(&hdr_reader);
+        try t.expect(ph.compressed_page_size > 0);
+        @memset(c0[hdr_reader.pos..][0..@intCast(ph.compressed_page_size)], 0xFF);
+        var desc: frame.RawRowGroup = undefined;
+        var chunks: [2]frame.RawRowGroup.Chunk = undefined;
+        const fr = makeMixed(&mixed_meta, &mixed_rg, c0, zstd_bytes[zs_rng.start..][0..zs_rng.len], @intCast(sn_rng.start), @intCast(zs_rng.start), &desc, &chunks);
+        const rec = (try Recoded.plan(a, fr, tfile)).?;
+        defer rec.deinit();
+        try t.expectError(error.DecompressionFailed, rec.recode(0, a));
+        try rec.giveUp();
+        validate_chunk_calls.store(0, .monotonic);
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&two_schema, layout, tgt.target());
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try t.expectError(error.DecompressionFailed, s.write(s.ctx, .{ .frame = rec.handedOut() }));
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 2), validate_chunk_calls.load(.monotonic));
+        // Header magic was written before recompress failed; no row group or footer was committed and retry resets it.
+        try t.expectEqualStrings("PAR1", tgt.out.items);
+        try t.expect(ps.needs_reset);
+        try t.expectEqual(@as(usize, 0), ps.committed.len);
+    }
+
+    // 5d. Explicit giveUp with damaged pass-through col 1 bytes: runs.len == 0 forces validateChunkPages to reject.
+    {
+        var desc: frame.RawRowGroup = undefined;
+        var chunks: [2]frame.RawRowGroup.Chunk = undefined;
+        const fr = makeMixed(&mixed_meta, &mixed_rg, small_bytes[sn_rng.start..][0..sn_rng.len], zstd_bytes[zs_rng.start..][0..zs_rng.len], @intCast(sn_rng.start), @intCast(zs_rng.start), &desc, &chunks);
+        const rec = (try Recoded.plan(a, fr, tfile)).?;
+        defer rec.deinit();
+        try rec.giveUp();
+        const kept_raw: *frame.RawRowGroup = @ptrCast(@alignCast(@constCast(rec.whole.metadata.?)));
+        const kept_chunks: []frame.RawRowGroup.Chunk = @constCast(kept_raw.chunks);
+        const bad_c1: []u8 = @constCast(kept_chunks[1].bytes);
+        bad_c1[0] = 0xFF;
+        validate_chunk_calls.store(0, .monotonic);
+        var tgt: Out = .{};
+        defer tgt.out.deinit(a);
+        var ps = parquet_sink.ParquetSink.initTarget(&two_schema, layout, tgt.target());
+        defer ps.deinit();
+        ps.options.codec = .ZSTD;
+        const s = ps.sink();
+        try s.begin.?(s.ctx, .{ .allocator = a, .bytes = 16 << 20 });
+        try t.expectError(error.InvalidThriftType, s.write(s.ctx, .{ .frame = rec.handedOut() }));
+        s.abort(s.ctx);
+        try t.expectEqual(@as(usize, 2), validate_chunk_calls.load(.monotonic));
+        try t.expectEqual(@as(usize, 0), tgt.out.items.len);
     }
 }

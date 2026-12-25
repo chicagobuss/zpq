@@ -446,7 +446,7 @@ test "keys go by their codes only if all have some, and never where the places w
         .{ &.{doubles}, 2, all, false },
         .{ &.{ few, doubles }, 2, all, false },
         .{ &.{near}, 2, all, true }, // integers close together are codes themselves
-        .{ &.{ few, near }, 2, all, true },
+        .{ &.{ few, near }, 2, all, false }, // but only where there is no other key
         .{ &.{near}, 2, 8 * 3 * @sizeOf(u32) - 1, false },
         .{ &.{far}, 2, all, false },
         .{ &.{far}, 5000, all, true },
@@ -895,9 +895,9 @@ test "integers as their own codes give the same groups, in the same order, as in
                         try t.expectEqual(how < 4 and totals == 1, shapes.rowsBy(.group_counted) > 0);
                         if (how == 0 and workers == 3 and bytes < 1 << 40) try t.expect(shapes.rowsBy(.group_shared_by_code) > 0);
                     }
-                    // Both keys of the first tiles together have few pairs.
-                    if (coded and bytes == 1 << 40 and width == 2)
-                        try t.expectEqual(how < 4, shapes.rowsBy(.group_by_pair) > 0);
+                    // With another key they are looked up as before.
+                    if (coded and width == 2) for ([_]shapes.Path{ .group_by_code, .group_shared_by_code, .group_by_pair }) |path|
+                        try t.expectEqual(0, shapes.rowsBy(path));
                     try drain(store, workers);
                     const table = (try store.seal(store.ctx)).sealed.groups;
                     const indices = try a.alloc(usize, table.len);

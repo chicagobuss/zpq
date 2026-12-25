@@ -77,11 +77,13 @@ const Coded = union(enum) {
     dictionary: block.Codes,
     integers: struct { window: Window, column: c.Column },
 
-    /// Null if it has none. `fresh`: how many a window may have that begins with this tile.
+    /// Null if it has none. `fresh`: how many a window may have that begins with this tile. Zero: there is to be none.
+    /// So it is where there are other keys. One that grows from row to row has new values in every window, and each of
+    /// them would be looked up by itself and then once more with the others.
     fn of(key: c.Column, input: c.Tile, known: *Codes.Known, fresh: usize) !?Coded {
         if (block.Codes.of(key)) |codes| return .{ .dictionary = codes };
         // Rows with places of their own can come before those that their group is known by.
-        if (key.data != .int or input.positions.len > 0) return null;
+        if (fresh == 0 or key.data != .int or input.positions.len > 0) return null;
         const low, const high = ends(key.data.int[0..input.len], key.valid, input.keep) orelse return null;
         const now = if (known.dictionary) |last| last.segment == input.segment and last.id == .window else false;
         known.window = found: {
@@ -132,14 +134,6 @@ const Coded = union(enum) {
         return switch (coded) {
             .dictionary => |codes| codes.len(),
             .integers => |integers| integers.window.len,
-        };
-    }
-
-    /// The codes of all rows of the tile, if they are there already and none is NULL.
-    fn each(coded: Coded) ?[]const u32 {
-        return switch (coded) {
-            .dictionary => |codes| if (codes.valid.len == 0) codes.dictionary.codes else null,
-            .integers => null,
         };
     }
 
@@ -318,7 +312,7 @@ pub const Codes = struct {
         for (by, codes.known[0..by.len]) |key, *known| {
             // What a new dictionary may have if nobody knows whether the next tile has it too.
             const fresh = @max(input.len, rows.block);
-            known.codes = try Coded.of(key, input, known, fresh) orelse return false;
+            known.codes = try Coded.of(key, input, known, if (by.len == 1) fresh else 0) orelse return false;
             const id = known.codes.id();
             known.again = if (id != null and known.dictionary != null)
                 known.dictionary.?.segment == input.segment and std.meta.eql(known.dictionary.?.id, id.?)
@@ -477,19 +471,19 @@ pub const Codes = struct {
         return asked != null;
     }
 
-    /// Where each row is in `pairs`.
+    /// Where each row is in `pairs`. Of several keys each has a dictionary, see `Coded.of`.
     fn pairsOf(known: []const Known, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
         const places = buffer[0..lanes.each.len];
         const first = lanes.each[0];
         const span = lanes.each[places.len - 1] - first + 1;
         var all: [rows.block + rows.block / 2]u32 = undefined;
-        const all_there = for (known) |key| {
-            if (key.codes.each() == null) break false;
-        } else true;
-        if (span <= all.len and all_there) {
+        const any_null = for (known) |key| {
+            if (key.codes.dictionary.valid.len > 0) break true;
+        } else false;
+        if (span <= all.len and !any_null) {
             // Quicker for all lanes with vectors than for each row. One that is left out can have any code.
             @memset(all[0..span], 0);
-            for (known) |key| for (all[0..span], key.codes.each().?[first..][0..span]) |*place, code| {
+            for (known) |key| for (all[0..span], key.codes.dictionary.dictionary.codes[first..][0..span]) |*place, code| {
                 place.* = place.* *% @as(u32, @intCast(key.codes.len() + 1)) +% code;
             };
             for (places, lanes.each) |*place, lane| place.* = all[lane - first];
@@ -497,9 +491,12 @@ pub const Codes = struct {
         }
         @memset(places, 0);
         for (known) |key| {
-            const n: u32 = @intCast(key.codes.len() + 1);
-            var room: [rows.block]u32 = undefined;
-            for (places, key.codes.places(lanes, &room)) |*place, code| place.* = place.* * n + code;
+            const none: u32 = @intCast(key.codes.len());
+            switch (key.codes.dictionary.block(lanes)) {
+                inline else => |from| for (places, 0..) |*place, i| {
+                    place.* = place.* * (none + 1) + (from.at(i) orelse none);
+                },
+            }
         }
         return places;
     }

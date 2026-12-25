@@ -201,7 +201,7 @@ fn writtenBounds(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*const 
     const max = stats.max orelse return null;
     const elem = ((file_meta orelse return null).storedSchema(cm.path_in_schema.items) orelse return null).element;
     if (elem.type == null or elem.type.? != cm.type) return null;
-    if (!deprecatedOrderIsTypeOrder(elem)) return null;
+    if (!elem.deprecatedOrderIsTypeOrder()) return null;
     return .{ .min = min, .max = max };
 }
 
@@ -233,21 +233,6 @@ pub fn boundsReadable(rg: *const schema.RowGroup, col_idx: usize, file_meta: ?*c
     if (e.logical_type) |lt| if (lt == .UNKNOWN) return false;
     if (e.converted_type) |ct| if (ct == .INTERVAL) return false;
     return true;
-}
-
-/// The types whose type-defined order is the signed order the deprecated min/max were written in.
-fn deprecatedOrderIsTypeOrder(elem: schema.SchemaElement) bool {
-    return switch (elem.type orelse return false) {
-        .INT32, .INT64 => signedIntOrder(elem) or intBackedDecimal(elem),
-        .FLOAT, .DOUBLE => elem.logical_type == null and elem.converted_type == null,
-        .BOOLEAN => true,
-        .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY, .INT96 => false,
-    };
-}
-
-fn intBackedDecimal(elem: schema.SchemaElement) bool {
-    const kind = decimal_mod.kindFromSchema(&elem) orelse return false;
-    return kind.physical == .INT32 or kind.physical == .INT64;
 }
 
 /// INT32/INT64 whose type-defined order is signed: plain, signed INTEGER, DATE, TIME, TIMESTAMP.

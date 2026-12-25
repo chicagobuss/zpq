@@ -82,6 +82,7 @@ const Column = struct {
     entries: std.ArrayList([]const u8) = .empty,
     has_dictionary: bool = false,
     all_dictionary: bool = true,
+    bounds_usable: bool = true,
     statistics: ?schema.Statistics = null,
     filter: []const u8 = &.{},
 };
@@ -139,6 +140,7 @@ pub const Plan = struct {
             try col.dictionary.ensureTotalCapacity(a, byte_bound);
             var first_row: u64 = 0;
             var stats_complete = true;
+            var bounds_usable = elem.boundOrder().hasOrder();
             var filter_bits: ?[]u8 = null;
             var filters_complete = true;
             var has_filter = false;
@@ -150,8 +152,16 @@ pub const Plan = struct {
                 if (chunk.encrypted or chunk.file_path != null or levels.max_rep != 0 or
                     cm.num_values != s.rg.num_rows or cm.type != cm0.type or cm.codec != cm0.codec or
                     fast.writerPolicy(chunk, s.meta) != .trust or !compatible(elem, se)) return null;
+                if (s.meta.columnOrderOf(cm.path_in_schema.items)) |order| {
+                    if (order != schema.COLUMN_ORDER_TYPE_DEFINED) bounds_usable = false;
+                }
+                if (s.meta.widened(cm.path_in_schema.items)) |w| if (w.converts()) {
+                    bounds_usable = false;
+                };
                 if (cm.statistics) |st| {
-                    if (si == 0) col.statistics = st else if (col.statistics) |*acc| mergeStats(acc, st, &elem);
+                    if (si == 0) {
+                        col.statistics = normalizeStats(st, elem);
+                    } else if (col.statistics) |*acc| mergeStats(acc, st, &elem);
                 } else stats_complete = false;
                 const filter = if (chunk.bloom_out.len > 0) chunk.bloom_out else fast.carriedFilter(s.bytes, chunk);
                 if (bloom.bitset(filter)) |bits| {
@@ -254,16 +264,12 @@ pub const Plan = struct {
                 first_row += row;
             }
             if (col.dictionary.items.len > (opts.dictionary_limit orelse enc.dictPageMaxBytes()) or col.entries.items.len > std.math.maxInt(i32)) return null;
+            col.bounds_usable = bounds_usable;
             if (!stats_complete) col.statistics = null;
             if (col.statistics) |*st| {
                 st.distinct_count = null;
                 const ord = elem.boundOrder();
-                if (!ord.hasOrder() or ord.isFloat()) {
-                    st.min = null;
-                    st.max = null;
-                    st.min_value = null;
-                    st.max_value = null;
-                }
+                if (!bounds_usable or !ord.hasOrder() or ord.isFloat()) st.stripBounds();
             }
             if (has_filter and filters_complete) {
                 var header: [bloom.max_header_bytes]u8 = undefined;
@@ -347,14 +353,15 @@ pub const Plan = struct {
                     cm.total_uncompressed_size += @intCast(hl + rewritten.uncompressed);
                 }
                 const st = pg.stats;
-                try pages.append(a, .{ .offset = at - start, .size = std.math.cast(u32, out.pos() - at) orelse return error.TooLarge, .first_row = pg.first_row, .rows = pg.rows, .null_count = if (st) |s| s.null_count orelse -1 else -1, .min = if (st) |s| s.min_value orelse s.min else null, .max = if (st) |s| s.max_value orelse s.max else null });
+                const pbounds = if (col.bounds_usable) (if (st) |s| s.typeOrderedBounds(col.elem) else null) else null;
+                try pages.append(a, .{ .offset = at - start, .size = std.math.cast(u32, out.pos() - at) orelse return error.TooLarge, .first_row = pg.first_row, .rows = pg.rows, .null_count = if (st) |s| s.null_count orelse -1 else -1, .min = if (pbounds) |b| b.min else null, .max = if (pbounds) |b| b.max else null });
                 try countEncoding(a, cm, h.type, encoding);
             }
             cm.total_compressed_size = @intCast(out.pos() - start);
             const ord = col.elem.boundOrder();
             try index.attachWithOptions(a, &chunk, pages.items, &col.elem, .{
                 .unordered = ord.isFloat(),
-                .omit_bounds = !ord.hasOrder(),
+                .omit_bounds = !col.bounds_usable or !ord.hasOrder(),
             });
             try columns.append(a, chunk);
         }
@@ -468,22 +475,46 @@ fn countEncoding(a: std.mem.Allocator, cm: *schema.ColumnMetaData, t: schema.Pag
         try stats.append(a, .{ .page_type = @backingInt(t), .encoding = @backingInt(e), .count = 1 });
     }
 }
+fn normalizeStats(st: schema.Statistics, elem: schema.SchemaElement) schema.Statistics {
+    var out = st;
+    out.distinct_count = null;
+    const from_typed = st.min_value != null and st.max_value != null;
+    if (st.typeOrderedBounds(elem)) |tb| {
+        out.min = null;
+        out.max = null;
+        out.min_value = tb.min;
+        out.max_value = tb.max;
+        if (!from_typed) {
+            out.is_min_value_exact = false;
+            out.is_max_value_exact = false;
+        }
+    } else {
+        out.stripBounds();
+    }
+    return out;
+}
+
 fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema.SchemaElement) void {
     acc.null_count = if (acc.null_count != null and s.null_count != null) acc.null_count.? + s.null_count.? else null;
     acc.nan_count = if (acc.nan_count != null and s.nan_count != null) acc.nan_count.? + s.nan_count.? else null;
+    acc.distinct_count = null;
     const ord = elem.boundOrder();
-    const omit_bounds = !ord.hasOrder() or ord.isFloat();
-    const lo = if (omit_bounds) null else acc.min_value orelse acc.min;
-    const hi = if (omit_bounds) null else acc.max_value orelse acc.max;
-    const slo = s.min_value orelse s.min;
-    const shi = s.max_value orelse s.max;
+    if (!ord.hasOrder() or ord.isFloat()) {
+        acc.stripBounds();
+        return;
+    }
+    const ab = acc.typeOrderedBounds(elem.*);
+    const sb = s.typeOrderedBounds(elem.*);
     acc.min = null;
     acc.max = null;
-    acc.min_value = if (lo != null and slo != null) if (index.compare(elem, lo.?, slo.?)) |o| if (o == .gt) slo else lo else null else null;
-    acc.max_value = if (hi != null and shi != null) if (index.compare(elem, hi.?, shi.?)) |o| if (o == .lt) shi else hi else null else null;
-    acc.is_min_value_exact = false;
-    acc.is_max_value_exact = false;
-    acc.distinct_count = null;
+    if (ab != null and sb != null) {
+        acc.min_value = if (index.compare(elem, ab.?.min, sb.?.min)) |o| (if (o == .gt) sb.?.min else ab.?.min) else null;
+        acc.max_value = if (index.compare(elem, ab.?.max, sb.?.max)) |o| (if (o == .lt) sb.?.max else ab.?.max) else null;
+        acc.is_min_value_exact = false;
+        acc.is_max_value_exact = false;
+    } else {
+        acc.stripBounds();
+    }
 }
 const Rewritten = struct { body: []const u8, uncompressed: usize };
 fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.ColumnMetaData, h: schema.PageHeader, body: []const u8, map: []const u32, entries: usize) !Rewritten {
@@ -1016,4 +1047,99 @@ test "coalesce: index-only page bounds propagate OutOfMemory instead of dropping
     const bad_plan = (try Plan.init(bad_arena.allocator(), &.{ bad0, s1 }, null, .{})).?;
     try std.testing.expect(bad_plan.columns[0].pages.items[0].stats == null);
     try std.testing.expect(bad_plan.columns[0].pages.items[1].stats != null);
+}
+
+test "coalesce never promotes deprecated min/max whose order disagrees with type-defined order or foreign column_orders" {
+    const streaming = @import("streaming.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // 1. STRING, UINT_32, FLBA(2) DECIMAL(4,0): deprecated min/max only (created_by = null) must be dropped.
+    const Cases = [_]struct {
+        phys: schema.Type,
+        len: ?i32,
+        lt: ?schema.LogicalType,
+        ct: ?schema.ConvertedType,
+        prec: ?i32,
+        lo0: []const u8,
+        hi0: []const u8,
+        lo1: []const u8,
+        hi1: []const u8,
+        keep: bool,
+    }{
+        .{ .phys = .BYTE_ARRAY, .len = null, .lt = .{ .STRING = .{} }, .ct = .UTF8, .prec = null, .lo0 = "\xc3\xa9", .hi0 = "a", .lo1 = "b", .hi1 = "m", .keep = false },
+        .{ .phys = .INT32, .len = null, .lt = .{ .INTEGER = .{ .bitWidth = 32, .isSigned = false } }, .ct = .UINT_32, .prec = null, .lo0 = "\x00\x00\x00\x80", .hi0 = "\x01\x00\x00\x00", .lo1 = "\x0a\x00\x00\x00", .hi1 = "\x14\x00\x00\x00", .keep = false },
+        .{ .phys = .FIXED_LEN_BYTE_ARRAY, .len = 2, .lt = .{ .DECIMAL = .{ .scale = 0, .precision = 4 } }, .ct = .DECIMAL, .prec = 4, .lo0 = "\x00\x80", .hi0 = "\x01\x00", .lo1 = "\x00\x80", .hi1 = "\x01\x00", .keep = false },
+        .{ .phys = .INT32, .len = null, .lt = null, .ct = null, .prec = null, .lo0 = "\x01\x00\x00\x00", .hi0 = "\x0a\x00\x00\x00", .lo1 = "\x05\x00\x00\x00", .hi1 = "\x14\x00\x00\x00", .keep = true },
+    };
+    for (Cases) |c| {
+        const writers = [_]?[]const u8{
+            null,
+            "parquet-mr version 1.10.0 (build 031a6654009e3b82020012a18434c582bd74c73a)",
+            "impala version 2.9.0-cdh5.12.0 (build 03c6ddbdcec39238be4f5b14a300d5c4f576097e)",
+        };
+        for (writers) |cb| {
+            var s0 = try testSource(a, null, &.{1}, false, false);
+            var s1 = try testSource(a, null, &.{2}, false, false);
+            for ([_]*Source{ &s0, &s1 }, 0..) |s, i| {
+                @constCast(s.meta).created_by = cb;
+                const elem = &@constCast(s.meta).schema.items[1];
+                elem.type = c.phys;
+                elem.type_length = c.len;
+                elem.logical_type = c.lt;
+                elem.converted_type = c.ct;
+                elem.precision = c.prec;
+                elem.scale = if (c.prec != null) 0 else null;
+                s.rg.columns.items[0].meta_data.?.type = c.phys;
+                s.rg.columns.items[0].meta_data.?.statistics = .{
+                    .min = if (i == 0) c.lo0 else c.lo1,
+                    .max = if (i == 0) c.hi0 else c.hi1,
+                    .null_count = 0,
+                };
+            }
+            const plan = (try Plan.init(a, &.{ s0, s1 }, null, .{})).?;
+            const st = plan.columns[0].statistics.?;
+            try std.testing.expect(st.min == null and st.max == null);
+            try std.testing.expectEqual(c.keep, st.min_value != null and st.max_value != null);
+            if (c.keep) {
+                try std.testing.expectEqualSlices(u8, c.lo0, st.min_value.?);
+                try std.testing.expectEqualSlices(u8, c.hi1, st.max_value.?);
+            }
+        }
+    }
+
+    // parquet-mr 1.8.1 binary columns are still refused from coalescing by writerPolicy != .trust.
+    {
+        var mr0 = try testSource(a, null, &.{1}, false, false);
+        var mr1 = try testSource(a, null, &.{2}, false, false);
+        for ([_]*Source{ &mr0, &mr1 }) |s| {
+            @constCast(s.meta).created_by = "parquet-mr version 1.8.1 (build 4aba4dae7bb0d4edbcf7923ae1339f28fd3f7fcf)";
+            const elem = &@constCast(s.meta).schema.items[1];
+            elem.type = .BYTE_ARRAY;
+            elem.logical_type = .{ .STRING = .{} };
+            elem.converted_type = .UTF8;
+            s.rg.columns.items[0].meta_data.?.type = .BYTE_ARRAY;
+            s.rg.columns.items[0].meta_data.?.writer_stats = @import("../parquet/writer_statistics.zig").policy(s.meta.created_by, .BYTE_ARRAY, .{ .element = elem.* });
+            s.rg.columns.items[0].meta_data.?.statistics = .{ .min = "\xc3\xa9", .max = "a", .null_count = 0 };
+        }
+        try std.testing.expect((try Plan.init(a, &.{ mr0, mr1 }, null, .{})) == null);
+    }
+
+    // 2. Foreign column_orders = [99] drops chunk bounds and ColumnIndex on coalesce.
+    var f0 = try testSource(a, null, &.{ 1, 2 }, false, false);
+    var f1 = try testSource(a, null, &.{ 3, 4 }, false, false);
+    var co0: std.ArrayList(i16) = .empty;
+    try co0.append(a, 99);
+    @constCast(f0.meta).column_orders = co0;
+    const lo = [_]u8{ 1, 0, 0, 0 };
+    const hi = [_]u8{ 2, 0, 0, 0 };
+    f0.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = &lo, .max_value = &hi, .null_count = 0 };
+    f1.rg.columns.items[0].meta_data.?.statistics = .{ .min_value = &lo, .max_value = &hi, .null_count = 0 };
+    const fplan = (try Plan.init(a, &.{ f0, f1 }, null, .{})).?;
+    try std.testing.expect(fplan.columns[0].statistics.?.min_value == null);
+    var sink: streaming.MemorySink = .{ .arena = a };
+    var out: streaming.SinkOut = .{ .sink = sink.sink() };
+    const rg = try fplan.write(a, &out);
+    try std.testing.expectEqual(@as(usize, 0), rg.columns.items[0].column_index_out.len);
 }

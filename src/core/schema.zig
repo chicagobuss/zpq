@@ -649,6 +649,23 @@ pub const SchemaElement = struct {
 
     /// The `ColumnOrder` union member zpq declares for a column it encodes itself: 0 (empty union) when zpq
     /// writes no bounds for this element.
+    /// Whether the deprecated `Statistics.min`/`max` pair uses the same order as this column's type-defined order.
+    pub fn deprecatedOrderIsTypeOrder(self: *const SchemaElement) bool {
+        return switch (self.boundOrder()) {
+            .boolean, .i32, .i64, .f32, .f64 => blk: {
+                const phys = self.type orelse break :blk false;
+                const is_dec = (if (self.logical_type) |lt| lt == .DECIMAL else false) or self.converted_type == .DECIMAL;
+                if (is_dec) {
+                    const prec = self.precision orelse break :blk false;
+                    const max_prec: i32 = if (phys == .INT32) 9 else if (phys == .INT64) 18 else break :blk false;
+                    if (prec <= 0 or prec > max_prec) break :blk false;
+                }
+                break :blk true;
+            },
+            .u32, .u64, .f16, .unsigned_bytes, .decimal_bytes, .none => false,
+        };
+    }
+
     pub fn encodedColumnOrder(self: *const SchemaElement) i16 {
         return switch (self.boundOrder()) {
             .none => 0,
@@ -1035,6 +1052,28 @@ pub const Statistics = struct {
     /// NaN values in a FLOAT/DOUBLE chunk, which its bounds leave out. The writer counts its own chunks' NaN, and a
     /// chunk copied byte for byte keeps its count. Missing means NaN may be present.
     nan_count: ?i64 = null,
+
+    pub const TypedBounds = struct { min: []const u8, max: []const u8 };
+
+    /// Clear all min/max bound fields and exactness flags while keeping counts.
+    pub fn stripBounds(self: *Statistics) void {
+        self.min = null;
+        self.max = null;
+        self.min_value = null;
+        self.max_value = null;
+        self.is_min_value_exact = null;
+        self.is_max_value_exact = null;
+    }
+
+    /// Bounds guaranteed to be in `elem`'s type-defined order: `min_value`/`max_value` when both are present,
+    /// else deprecated `min`/`max` only when that type's deprecated order equals its type-defined order.
+    pub fn typeOrderedBounds(self: Statistics, elem: SchemaElement) ?TypedBounds {
+        if (self.min_value) |lo| if (self.max_value) |hi| return .{ .min = lo, .max = hi };
+        const lo = self.min orelse return null;
+        const hi = self.max orelse return null;
+        if (!elem.deprecatedOrderIsTypeOrder()) return null;
+        return .{ .min = lo, .max = hi };
+    }
 
     pub fn read(reader: *thrift.Reader) !Statistics {
         var stats: Statistics = .{};
@@ -2092,6 +2131,15 @@ pub const FileMetaData = struct {
             return null;
         }
         return out;
+    }
+
+    /// The declared `ColumnOrder` union member for the file's own leaf at `path`, or `null` when the file omits
+    /// `column_orders` altogether (read as `TYPE_DEFINED_ORDER`). Returns `0` when the list is too short.
+    pub fn columnOrderOf(self: *const FileMetaData, path: []const []const u8) ?i16 {
+        const co = (self.column_orders orelse return null).items;
+        const own = self.asStored();
+        const leaf = own.leafAtPath(path) orelse return 0;
+        return if (leaf.index < co.len) co[leaf.index] else 0;
     }
 
     /// Whether this file's bounds for the given leaves are in TYPE_DEFINED_ORDER, or undeclared (read as such), so its

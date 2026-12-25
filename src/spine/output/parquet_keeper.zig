@@ -8,8 +8,10 @@
 //!
 //! In the middle of a segment a worker goes on with its rows, which nobody else can bring and later segments wait for. It
 //! only helps to encode if there is something to do for every worker, so that no one can fill the memory with groups that
-//! wait. Between two segments, and when no segment is left, workers help until there is nothing to do. What waits for an
-//! earlier segment is held as it came, like in the keeper of any other answer.
+//! wait. Between two segments, and when no segment is left, workers help until there is nothing to do. So a short segment
+//! is brought to its end first: a column can take longer than the rest of it, and meanwhile the others run out of
+//! segments that they may begin. What waits for an earlier segment is held as it came, like in the keeper of any other
+//! answer.
 //!
 //! A row group that is copied with another codec is recompressed right away, whenever its turn is, run by run of its
 //! pages. They are only lent, so its worker stays until all runs are through, and nobody has to copy them first.
@@ -223,6 +225,9 @@ const Store = struct {
     const Column = struct { group: *Group, column: usize };
     const Run = struct { of: *Lent, n: usize };
 
+    /// A segment is short until it has brought so many rows, or as many as fill a piece.
+    const short = 16_384;
+
     pub const Worker = struct {
         store: *Store,
         scratch: Scratch,
@@ -232,6 +237,8 @@ const Store = struct {
         hands: enum { nothing, group, frame } = .nothing,
         /// It has begun a segment that hasn't ended.
         inside: bool = false,
+        /// So many rows more, and its segment isn't short.
+        short_for: usize = short,
         /// This worker's encode time. Summed when the keeper is sealed.
         encode_ns: u64 = 0,
 
@@ -239,10 +246,12 @@ const Store = struct {
             const s = w.store;
             if (input.columns.len != s.file.out_schema.len) return error.SchemaMismatch;
             w.inside = true;
+            w.short_for -|= input.len;
             var from: usize = 0;
             while (true) {
                 if (w.piece == null) w.piece = try .init(s.a, s.file);
                 if (try w.piece.?.rows.fill(input, &from) == .all_in) return w.goOn();
+                w.short_for = 0;
                 try w.handOver(input.segment);
             }
         }
@@ -250,6 +259,7 @@ const Store = struct {
         pub fn frame(w: *Worker, input: C.Frame) !Reply {
             const s = w.store;
             w.inside = true;
+            w.short_for = 0;
             try w.handOver(input.segment);
             if (try copied.Recoded.plan(s.a, input, s.file)) |row_group| {
                 const group = group: {
@@ -336,6 +346,7 @@ const Store = struct {
             const s = w.store;
             try w.handOver(segment);
             w.inside = false;
+            w.short_for = short;
             s.lock.lockUncancelable(futex_io);
             defer s.unlock();
             (try s.segmentAt(segment)).ended = true;
@@ -371,12 +382,13 @@ const Store = struct {
             try s.putInGroups();
         }
 
-        /// Hand out what's ready, do a share of what waits if there's enough for everybody, and on to the next rows.
+        /// Hand out what's ready, do a share of what waits if there's enough for everybody and the segment isn't short,
+        /// and on to the next rows.
         fn goOn(w: *Worker) !Reply {
             const s = w.store;
             if (w.hands != .nothing) w.handedOut();
             if (s.takeReady(w)) |group| return .{ .output = .{ .frame = group.frame() }, .flow = .more };
-            if (s.jobs.load(.monotonic) < s.workers.len) return .{};
+            if (w.short_for > 0 or s.jobs.load(.monotonic) < s.workers.len) return .{};
             try w.work(s.beginOne() orelse return .{});
             return .{ .flow = .more };
         }

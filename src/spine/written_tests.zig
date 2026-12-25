@@ -686,6 +686,50 @@ test "written files: a worker brings its rows before it helps, and nobody leaves
     }
 }
 
+test "written files: a worker brings a short segment to its end before it helps" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sink = try parquet.ParquetSink.init(t.allocator, fields, null);
+    defer sink.deinit();
+    sink.options.cuts = .{ .rows = 1000 };
+    const to = sink.sink();
+    try to.begin.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 });
+    const own = (try to.keep.?(to.ctx, .{ .allocator = t.allocator, .bytes = 1 << 20 }, 4)).?;
+    defer own.step.deinit(own.step.ctx);
+    // Three short segments make two row groups with four columns each, which is enough for all four workers.
+    for (0..3) |n| {
+        const w = own.step.worker(own.step.ctx, n);
+        var tile = try tileOf(a, n * 700, 700, false);
+        tile.segment = n;
+        try Hands.follow(w, to, try w.tile(w.ctx, tile));
+        try Hands.follow(w, to, try w.endSegment(w.ctx, n, null));
+    }
+    // Rows that a filter leaves out took time too.
+    const last = own.step.worker(own.step.ctx, 3);
+    const none: [8000 / 64]u64 = @splat(0);
+    var tile = try tileOf(a, 0, 8000, false);
+    tile.segment = 3;
+    tile.keep = &none;
+    for ([_]usize{ 0, 0, 1 }) |done| {
+        try Hands.follow(last, to, try last.tile(last.ctx, tile));
+        try t.expectEqual(done, sink.tile_rgs_encoded);
+    }
+    // The next one can be short again.
+    try Hands.follow(last, to, try last.endSegment(last.ctx, 3, null));
+    for (4..6) |n| {
+        const w = own.step.worker(own.step.ctx, n - 4);
+        var more = try tileOf(a, 0, 900, false);
+        more.segment = n;
+        try Hands.follow(w, to, try w.tile(w.ctx, more));
+        try Hands.follow(w, to, try w.endSegment(w.ctx, n, null));
+    }
+    tile.segment = 6;
+    try Hands.follow(last, to, try last.tile(last.ctx, tile));
+    try t.expectEqual(1, sink.tile_rgs_encoded);
+    to.abort(to.ctx);
+}
+
 /// A row group lent to the first of two workers, and a helper that is held where it has begun a run of its pages.
 const Loan = struct {
     own: c.OutputKeeper = undefined,

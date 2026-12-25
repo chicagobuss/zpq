@@ -11,6 +11,7 @@ const Page = @import("feed.zig").Page;
 const Feed = @import("feed.zig").Feed;
 const Feeds = @import("feed.zig").Feeds;
 const parquet = @import("parquet.zig");
+const Chosen = @import("chosen.zig").Chosen;
 const judging = @import("cuts.zig");
 const testing = @import("builtin").is_test;
 const page_index = @import("pages.zig");
@@ -36,8 +37,12 @@ const least = 4 << 10;
 /// A dictionary with no more entries than that is always worth counting by.
 const least_entries = 256;
 
-/// A row group's bytes: all that are wanted, or the pages as they are read.
-pub const From = union(enum) { parts: parquet.Parts, feeds: *Feeds };
+/// A row group's bytes: all that are wanted, the pages that its index leaves, or the pages as they are read.
+pub const From = union(enum) {
+    parts: parquet.Parts,
+    some: struct { parts: parquet.Parts, chosen: *const Chosen },
+    feeds: *Feeds,
+};
 
 /// What a reader hands out.
 pub const Step = struct {
@@ -742,6 +747,7 @@ pub const Tiles = struct {
             defer scratch.clear();
             t.out = try page_index.ruledOut(t.group.allocator(), scratch.allocator(), g, file.parts, cuts);
         }
+        if (file == .some) t.out = file.some.chosen.out;
         try t.openThose(false, g, file, plan, from);
         return true;
     }
@@ -878,6 +884,11 @@ pub const Tiles = struct {
                     const chunk = src.bytes[span.start - @as(usize, @intCast(src.byte_origin)) ..][0..span.len];
                     if (col.texts) col.text = .{ .rest = chunk };
                     break :src src;
+                },
+                .some => |some| src: {
+                    if (some.chosen.chunks[i]) |chunk| if (chunk.parted)
+                        break :src .{ .bytes = &.{}, .byte_origin = span.start, .more = try chunk.source(a, some.parts) };
+                    break :src try some.parts.with(span);
                 },
                 .feeds => |feeds| src: {
                     col.feed = &feeds.columns[i].?;

@@ -445,6 +445,44 @@ test "a second query on the same pool reads a remote file's footer only if the f
     try t.expectEqual(2, r.pool.metaCache().?.snapshotStats().revalidations);
 }
 
+test "scan_all keeps a request off a page index that is false, whatever the request asks for" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const out = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var r: Replaced = undefined;
+    try r.start(a);
+    defer r.deinit();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/false_rows.parquet", a, .unlimited);
+    // See docs/statistics-trust.md. The file has v = 10 * x.
+    const by_default, const right = .{ "100010", "100000" };
+    for ([_][]const u8{
+        "\"sql\":\"SELECT v FROM 's3://bkt/{s}' WHERE x = 10000\"",
+        "\"sql\":\"SELECT sum(v) AS v FROM 's3://bkt/{s}' WHERE x = 10000\"",
+        "\"inputs\":[\"s3://bkt/{s}\"],\"aggregate\":\"sum(v) AS v\",\"filter\":\"x = 10000\"",
+        "\"inputs\":[\"s3://bkt/{s}\"],\"select\":\"v\",\"filter\":\"x = 10000\",\"output_url\":\"OUT\"",
+    }, 0..) |shape, i| for ([_][]const u8{ "", ",\"scan_all\":false", ",\"scan_all\":true" }, 0..) |setting, j| {
+        // A name of its own, since the index comes along only with a footer that nobody has read before.
+        const key = try std.fmt.allocPrint(a, "false{d}{d}.parquet", .{ i, j });
+        try r.server.serveBytes(key, bytes);
+        const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ out, key });
+        const named = try std.mem.replaceOwned(u8, a, shape, "{s}", key);
+        const body = try std.mem.concat(a, u8, &.{ "{", try std.mem.replaceOwned(u8, a, named, "OUT", path), setting, "}" });
+        const env: std.process.Environ = .{ .block = .{ .slice = &r.env } };
+        var got: []const u8 = try service.handle(t.io, a, env, body, &r.pool, null);
+        errdefer std.debug.print("{s}\n{s}\n", .{ body, got });
+        try t.expectStringStartsWith(got, "{\"ok\":true");
+        if (std.mem.indexOf(u8, shape, "OUT") != null)
+            got = try ask(a, &r.pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT v FROM '{s}'\"}}", .{path}));
+        const wanted, const other = if (j == 2) .{ right, by_default } else .{ by_default, right };
+        try t.expect(std.mem.indexOf(u8, got, wanted) != null);
+        try t.expect(std.mem.indexOf(u8, got, other) == null);
+    };
+}
+
 test "queries that overlap with a file's replacement answer for one version of it or refuse" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

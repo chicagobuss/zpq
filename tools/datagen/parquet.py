@@ -274,6 +274,7 @@ def stats_order(out_dir) -> None:
     write_collated(out_dir)
     write_nan(out_dir)
     write_false_bounds(out_dir)
+    write_false_rows(out_dir)
     write_writer_stats(out_dir)
     write_writer_headers(out_dir)
 
@@ -313,6 +314,32 @@ def write_false_bounds(out_dir) -> None:
         for fid, value in [(1, 200002), (2, 200000), (5, 200002), (6, 200000)]:
             if (bound := field(stats, fid)) is not None:
                 bound[2] = struct.pack("<q", value)
+
+    rewrite_footer(out, edit)
+    print(f"wrote {out} ({out.stat().st_size} bytes)")
+
+
+def write_false_rows(out_dir) -> None:
+    """Pin the trust boundary of page indexes: the one of `v` puts each page after the first a row too early. Only the
+    first and the last page then have another number of rows than it says. A page of `v` has 64 KiB, as much as has to
+    lie between two pages for a reader not to fetch it with them."""
+    out = out_dir / "false_rows.parquet"
+    x = list(range(32768))
+    pq.write_table(pa.table({"x": x, "v": [10 * i for i in x]}), out, use_dictionary=False, compression=None,
+                   column_encoding={"x": "DELTA_BINARY_PACKED", "v": "PLAIN"}, write_page_index=True,
+                   max_rows_per_page=8192)
+
+    def edit(meta, body):
+        chunk = field(field(meta, 4)[2][1][0], 1)[2][1][1]
+        at, size = field(chunk, 4)[2], field(chunk, 5)[2]
+        index = Reader(bytes(body[at:at + size])).value(T_STRUCT)
+        pages = field(index, 1)[2][1]
+        assert [field(page, 3)[2] for page in pages] == [0, 8192, 16384, 24576]
+        for page in pages[1:]:
+            field(page, 3)[2] -= 1
+        encoded = write_value(T_STRUCT, index)
+        field(chunk, 4)[2], field(chunk, 5)[2] = len(body), len(encoded)
+        body += encoded
 
     rewrite_footer(out, edit)
     print(f"wrote {out} ({out.stat().st_size} bytes)")

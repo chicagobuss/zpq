@@ -789,6 +789,59 @@ test "a context opens connections to the S3 endpoint only when asked to pre-conn
     try testing.expectEqual(@as(u64, 2), warm.?.pool.inner.preconnect_parked.load(.monotonic));
 }
 
+test "scan_all keeps both ways to run a request off a page index that is false" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, "ci/fixtures/parquet/false_rows.parquet", testing.allocator, .unlimited);
+    defer testing.allocator.free(bytes);
+    var server: zpq.io.fake_s3.FakeS3 = undefined;
+    try server.start(testing.allocator);
+    defer server.deinit();
+    var endpoint: [64]u8 = undefined;
+    const at = try std.fmt.bufPrintSentinel(&endpoint, "http://127.0.0.1:{d}", .{server.port}, 0);
+    const vars = [_][2][*:0]const u8{
+        .{ "S3_ENDPOINT_URL", at.ptr }, .{ "AWS_ACCESS_KEY_ID", "ak" }, .{ "AWS_SECRET_ACCESS_KEY", "sk" },
+        .{ "AWS_REGION", "us-east-1" }, .{ "ZPQ_S3_FOOTER_PROBE", "65536" }, // or the file would come whole
+    };
+    for (vars) |v| _ = setenv(v[0], v[1], 1);
+    defer for (vars) |v| {
+        _ = unsetenv(v[0]);
+    };
+    var ctx: ?*Ctx = null;
+    try testing.expectEqual(@as(c_int, 0), zpq_open(null, &ctx, null));
+    defer zpq_close(ctx);
+    // The file has v = 10 * x, but see docs/statistics-trust.md.
+    for ([_]i64{ 100010, 100000 }, [_]bool{ false, true }) |wanted, scan_all| {
+        for ([_]bool{ false, true }) |in_columns| {
+            // A name of its own, since the index comes along only with a footer that nobody has read before.
+            var name_buffer: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buffer, "{}{}.parquet", .{ scan_all, in_columns });
+            try server.serveBytes(name, bytes);
+            var buffer: [160]u8 = undefined;
+            const body = try std.fmt.bufPrint(&buffer, "{{\"sql\":\"SELECT v FROM 's3://bkt/{s}' WHERE x = 10000\",\"scan_all\":{}}}", .{ name, scan_all });
+            if (in_columns) {
+                var stream: arrow.Stream = .{};
+                try testing.expectEqual(@as(c_int, 0), zpq_run_arrow(ctx, body.ptr, body.len, &stream, null));
+                defer stream.release.?(&stream);
+                var batch: arrow.Array = .{};
+                try testing.expectEqual(@as(c_int, 0), stream.get_next.?(&stream, &batch));
+                defer batch.release.?(&batch);
+                try testing.expectEqual(@as(i64, 1), batch.length);
+                const v = batch.children.?[0];
+                const values: [*]const i64 = @ptrCast(@alignCast(v.buffers.?[1].?));
+                try testing.expectEqual(wanted, values[@intCast(v.offset)]);
+            } else {
+                var out: ?[*:0]u8 = null;
+                try testing.expectEqual(@as(c_int, 0), zpq_run(ctx, body.ptr, body.len, &out, null));
+                defer zpq_free(out);
+                var expected: [32]u8 = undefined;
+                const row = try std.fmt.bufPrint(&expected, "{{\\\"v\\\":{d}}}", .{wanted});
+                errdefer std.debug.print("{s}\n", .{std.mem.span(out.?)});
+                try testing.expect(std.mem.indexOf(u8, std.mem.span(out.?), row) != null);
+            }
+        }
+    }
+}
+
 test "a context opens and answers after the host clears its environment" {
     const environ_ptr = @extern(*?[*:null]const ?[*:0]const u8, .{ .name = "environ" });
     const saved = environ_ptr.*;

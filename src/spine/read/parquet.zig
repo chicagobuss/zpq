@@ -71,7 +71,7 @@ pub const Parts = struct {
         return error.BadRange;
     }
 
-    fn get(p: Parts, want: Span) ![]const u8 {
+    pub fn get(p: Parts, want: Span) ![]const u8 {
         const part = try p.with(want);
         return part.bytes[want.start - @as(usize, @intCast(part.byte_origin)) ..][0..want.len];
     }

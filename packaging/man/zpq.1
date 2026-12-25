@@ -139,8 +139,10 @@ usage:
                  a sample says costs least; less CPU, but a page can
                  come out uncompressed where level 3 would shrink it.
   \-\-scan\-all     decode every page/byte: disables all stats shortcuts
-                 (row\-group pruning, stats\-as\-answer). Slower but
-                 thorough — use when you don't trust a file's stats.
+                 (row\-group pruning, stats\-as\-answer) and fetches every
+                 page from an object store. By default zpq skips what a
+                 file's metadata rules out. Slower but thorough — use
+                 when you don't trust a file's stats.
   \-\-trust\-stats  answer min/max/sum from file statistics instead of
                  decoding (fast, but trusts the writer's stats — off
                  by default; count(*) is always answered from metadata).

@@ -244,7 +244,8 @@ Aggregation state, DISTINCT sets and string arenas draw from this budget. Leave 
 
 Outside the ceiling altogether:
 - the footer cache and warm Bloom filters, together up to a sixteenth of the ceiling (at most 256 MiB), held by the
-  context until `zpq_close`;
+  context until `zpq_close`. The page index isn't kept with a footer, so in a context, as in a warm Lambda, only the
+  first query over an object leaves out [pages](statistics-trust.md) by it; later ones fetch whole column chunks;
 - local inputs, which are memory-mapped: their pages count in the process's resident memory (and in a cgroup's
   memory use) while a query reads them, as page cache the kernel can reclaim.
 - an answer returned in the response (SQL rows, GROUP BY rows), built once, at most the request's

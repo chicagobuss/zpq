@@ -349,7 +349,7 @@ pub fn pageIndexIsPlausible(
     return true;
 }
 
-fn pagesInOrder(locs: []const schema.PageLocation, cm: schema.ColumnMetaData, rg_rows: i64) bool {
+pub fn pagesInOrder(locs: []const schema.PageLocation, cm: schema.ColumnMetaData, rg_rows: i64) bool {
     const start = if (cm.dictionary_page_offset) |d| @min(d, cm.data_page_offset) else cm.data_page_offset;
     if (start < 0 or cm.total_compressed_size < 0) return false;
     const end = std.math.add(i64, start, cm.total_compressed_size) catch return false;

@@ -423,6 +423,8 @@ pub const Page = struct {
     dictionary: bool,
     /// Its values are there themselves, not as codes.
     plain: bool,
+    /// It has a value for each row, as every page of a flat column does. Only V2 says how many it has of both.
+    flat: bool,
 
     pub fn read(bytes: []const u8) !Page {
         var r = thrift.Reader.init(bytes);
@@ -452,6 +454,7 @@ pub const Page = struct {
             .rows = std.math.cast(usize, rows) orelse return error.BadPageCount,
             .dictionary = h.type == .DICTIONARY_PAGE,
             .plain = if (encoding) |e| e != .RLE_DICTIONARY and e != .PLAIN_DICTIONARY else false,
+            .flat = if (h.data_page_header_v2) |v2| v2.num_values == v2.num_rows else true,
         };
     }
 };

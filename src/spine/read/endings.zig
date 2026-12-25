@@ -135,6 +135,13 @@ pub const Endings = struct {
         return true;
     }
 
+    /// Whether `copy` would find these bytes now. It may not any more when it is asked.
+    pub fn reaches(s: *Endings, e: *const Ending, start: usize, len: usize) bool {
+        s.lock.lockUncancelable(io);
+        defer s.lock.unlock(io);
+        return start >= e.start and start - e.start <= e.bytes.len and len <= e.bytes.len - (start - e.start);
+    }
+
     pub fn has(s: *Endings, e: *const Ending) bool {
         s.lock.lockUncancelable(io);
         defer s.lock.unlock(io);

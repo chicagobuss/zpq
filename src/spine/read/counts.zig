@@ -43,6 +43,10 @@ pub const What = enum {
     footer_read_early,
     /// And those of which nothing but the dictionary was read, since the keeper had all that is in it.
     known_by_entry,
+    /// Row groups in a store of which only the pages that the page index leaves were chosen.
+    fetched_in_part,
+    /// Those that had to be fetched whole after that, because a page isn't what the index says.
+    index_contradicted,
 };
 
 var counts: [std.enums.values(What).len]std.atomic.Value(usize) = @splat(.init(0));

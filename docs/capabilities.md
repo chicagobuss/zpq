@@ -487,10 +487,10 @@ INT64, so a sum past the INT64 range (`sum` of BIGINT or UBIGINT values that add
 JSON and CSV and stays `i128` inside CTEs, but fails under `-o` and `--format arrow` with `AggIntTooWide` (exit 1); use
 `SUM(CAST(x AS DECIMAL(38,0)))` for a wider typed result.
 An unfiltered `count(*)` over Parquet can use row-group metadata. For `min / max / sum`, zpq reads the values unless you
-opt into trusting file statistics — see [Statistics: trust is opt-in](statistics-trust.md). `--max-memory`
-limits what a query holds at once, whatever it does and whatever `-j` is. It is a working budget, not a guarantee on the
-process's resident memory. Footers, plans, decoded pages, tables, rows to sort, fetched bytes and encoded output all draw
-from one budget before they are allocated:
+opt into trusting file statistics — see [Statistics: skipping is opt-out, answering is opt-in](statistics-trust.md).
+`--max-memory` limits what a query holds at once, whatever it does and whatever `-j` is. It is a working budget, not a
+guarantee on the process's resident memory. Footers, plans, decoded pages, tables, rows to sort, fetched bytes and
+encoded output all draw from one budget before they are allocated:
 - **Smaller pieces before a refusal.** A query first runs at full speed. If its memory runs out, it starts over with one
   worker and the smallest pieces, and leaves out the rows that it has already given. Only if that doesn't fit either is
   it refused, with the step that asked for more and how much it held by then.

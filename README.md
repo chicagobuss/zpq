@@ -194,7 +194,7 @@ The full SQL surface and refusal list are in [docs/capabilities.md](docs/capabil
 - [What zpq can do](docs/capabilities.md): reading, filtering, joins, set operations, CTEs, windows, expression depth
   limits, computing, aggregating, writing, ordering, local reads and S3 streaming.
 - [CLI output contract](docs/cli-output-contract.md) and the full [output format](docs/output-format.md).
-- [Statistics: trust is opt-in](docs/statistics-trust.md).
+- [Statistics: skipping is opt-out, answering is opt-in](docs/statistics-trust.md).
 - [Bloom filters and dictionaries](docs/bloom-filters-and-dictionaries.md).
 - [zpq on AWS Lambda, and reading S3](docs/lambda-and-s3.md), with the
   [Lambda request format](docs/lambda_requests.md).

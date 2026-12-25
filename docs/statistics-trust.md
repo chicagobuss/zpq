@@ -1,6 +1,7 @@
-# Statistics: trust is opt-in
+# Statistics: skipping is opt-out, answering is opt-in
 
-When zpq answers from Parquet statistics, and when it decodes instead.
+What zpq skips on the word of a file's metadata, it skips by default, and `--scan-all` turns that off. An answer that
+rests on statistics alone, such as a `min` or a `sum`, needs `--trust-stats`.
 
 Parquet files carry per-column statistics (min / max / null counts). The spec says they must be accurate, but
 real-world writers ship inaccurate ones: a `parquet-mr 1.8.2` file in the test corpus records a `min` of `2.00` for a
@@ -22,6 +23,20 @@ prune data using corroborated statistics. The metadata shortcuts have separate t
   filter again. Internally consistent but false bounds can therefore still skip matching rows, or let rows through that
   don't match; `--scan-all` ignores statistics and tests every row.
   See the [validation contract](output-format.md#validation-and-skipped-data).
+- **`ORDER BY ... LIMIT n`** without a join reads first the row groups whose footer bounds promise the best rows, and
+  none whose bounds can't reach the n-th row found so far. False bounds can leave out rows of the answer; `--scan-all`
+  reads every row group.
+- **Bloom filters** in a file rule out row groups for `=` and `IN`. A filter that lacks a value its row group holds
+  hides those rows; `--scan-all` uses none.
+- **Row positions** come from the page index's OffsetIndex, for local files too: where the bounds of a filter column's
+  page rule it out, the rows that the OffsetIndex gives for that page are left out of every column. Incorrect positions
+  leave out other rows; `--scan-all` uses no page index.
+- **Pages in an object store** are left out by the page index, if that came along with the footer: a page isn't fetched
+  if no row in it can match, whichever column it belongs to. So the row positions in a page index are believed, also for
+  columns outside the filter. Each page that is fetched has to have the size and the number of rows that the index says,
+  or its row group is fetched whole. An index that is false only about pages left out isn't noticed, and pairs the values
+  of its column with other rows. This is on by default and off with `--scan-all`, or with `scan_all` in a request to
+  Lambda or libzpq, where it also holds for the workers of a fan-out.
 
 Floats compare in total order, as they sort: NaN equals NaN and lies above every number, so `x > 5` and `NOT (x < 5)`
 keep NaN rows. Float bounds leave NaN out, so a chunk whose max is below 5 can still hold rows passing `x > 5`. zpq

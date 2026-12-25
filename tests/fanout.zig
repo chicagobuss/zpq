@@ -1391,6 +1391,70 @@ test "fanout fixture: CLI join S3 errors match plain query diagnostics" {
     }
 }
 
+test "fanout workers, one Lambda and the CLI use no page index with scan_all" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, "ci/fixtures/parquet/false_rows.parquet", scratch, .unlimited);
+    var store: fake.FakeS3 = undefined;
+    try store.start(bytes, 0);
+    defer store.deinit();
+    const settings = [_][2][]const u8{
+        .{ "S3_ENDPOINT_URL", try std.fmt.allocPrint(scratch, "http://127.0.0.1:{d}", .{store.port}) },
+        .{ "S3_ACCESS_KEY_ID", "fake" },
+        .{ "S3_SECRET_ACCESS_KEY", "fake" },
+        .{ "S3_REGION", "us-east-1" },
+        .{ "ZPQ_S3_PRECONNECT", "0" },
+        // The usual first request would bring this file whole.
+        .{ "ZPQ_S3_FOOTER_PROBE", "65536" },
+    };
+    var fixture: Fixture = undefined;
+    try fixture.startWithEnv(&settings);
+    defer fixture.stop();
+    var client = fixture.client();
+    var env_map: std.process.Environ.Map = .{ .allocator = scratch, .array_hash_map = .empty };
+    defer env_map.deinit();
+    for (settings) |one| try env_map.put(one[0], one[1]);
+
+    // The file has v = 10 * x, but see docs/statistics-trust.md.
+    const ways = [_][]const u8{
+        "\"sql\":\"SELECT sum(v) AS v FROM 's3://test/{s}' WHERE x = 10000\"",
+        "\"inputs\":[\"s3://test/{s}\"],\"aggregate\":\"sum(v) AS v\",\"filter\":\"x = 10000\"",
+    };
+    for ([_]bool{ false, true }) |scan_all| {
+        const wanted = if (scan_all) "100000" else "100010";
+        const other = if (scan_all) "100010" else "100000";
+        for (ways, 0..) |way, i| for ([_][]const u8{ "fanout", "one" }) |how| {
+            // The store has the file under any name. No worker has seen this one, so its index comes with its footer.
+            const name = try std.fmt.allocPrint(scratch, "{s}{d}{}.parquet", .{ how, i, scan_all });
+            const text = try std.fmt.allocPrint(scratch, "{{{s},\"scan_all\":{}}}", .{ try std.mem.replaceOwned(u8, scratch, way, "{s}", name), scan_all });
+            const req = try zpq.engine.fanout.parse(scratch, text);
+            const got = try std.json.Stringify.valueAlloc(scratch, if (how.len == 3)
+                try alone(scratch, client.transport(), req)
+            else
+                try get(try coordinate(scratch, &client, req, .{ .workers = 4 }), "agg"), .{});
+            errdefer std.debug.print("{s}: {s}\n{s}\n", .{ how, text, got });
+            try std.testing.expect(std.mem.indexOf(u8, got, wanted) != null);
+            try std.testing.expect(std.mem.indexOf(u8, got, other) == null);
+        };
+        for ([_][]const []const u8{
+            &.{ "--query", "SELECT v FROM 's3://test/cli.parquet' WHERE x = 10000" },
+            &.{ "s3://test/cli.parquet", "--select", "v", "--filter", "x = 10000" },
+            &.{ "s3://test/cli.parquet", "--aggregate", "sum(v) AS v", "--filter", "x = 10000" },
+        }) |words| {
+            var argv: std.ArrayList([]const u8) = .empty;
+            try argv.appendSlice(scratch, &.{ opts.cli_bin, "query" });
+            try argv.appendSlice(scratch, words);
+            if (scan_all) try argv.append(scratch, "--scan-all");
+            const result = try std.process.run(scratch, io, .{ .argv = argv.items, .environ_map = &env_map });
+            errdefer std.debug.print("{s}: {s}{s}\n", .{ words[1], result.stdout, result.stderr });
+            try std.testing.expect(result.term == .exited and result.term.exited == 0);
+            try std.testing.expectEqualStrings(try std.fmt.allocPrint(scratch, "{{\"v\":{s}}}", .{wanted}), std.mem.trimEnd(u8, result.stdout, "\n"));
+        }
+    }
+}
+
 fn writeFloatParquet(scratch: std.mem.Allocator, path: []const u8, k: []const i64, d: []const f64, f: []const f32) !void {
     const fd = try zpq.local_fs.createFile(path);
     defer zpq.local_fs.close(fd);

@@ -25,6 +25,7 @@ const snapshot = @import("snapshot.zig");
 const Scratch = @import("../../core/scratch.zig").Scratch;
 const learn = @import("learn.zig");
 const best = @import("best.zig");
+const chosen = @import("chosen.zig");
 const parquet = @import("parquet.zig");
 const RowGroup = parquet.RowGroup;
 const feed = @import("feed.zig");
@@ -56,6 +57,8 @@ const Piece = struct {
     /// See `RowGroup.spans`. `size` is that of the bytes the plan wants, without what is read along between them.
     spans: []const parquet.Span,
     size: usize,
+    /// If `spans` has only some pages of its chunks.
+    chosen: ?*const chosen.Chosen = null,
     /// Whether it goes out as it is stored. That is settled by the row group and the plan's cuts alone. If the window had
     /// a say in it, a file written with less memory would be another one.
     raw: bool,
@@ -117,7 +120,7 @@ const Worker = struct {
         _ = w.group_arena.reset(.free_all);
     }
 };
-const Remote = struct {
+pub const Remote = struct {
     arena: Arena,
     workers: []Worker = &.{},
     pieces: []Piece = &.{},
@@ -354,6 +357,7 @@ const Remote = struct {
             .rows = p.rows,
             .spans = p.spans,
             .size = p.size,
+            .chosen = p.chosen,
             .raw = p.raw,
             .footer_says = p.footer_says,
             .by_bloom = p.by_bloom,
@@ -363,6 +367,23 @@ const Remote = struct {
             .soon = p.soon,
             .state = .gone,
         };
+    }
+    /// Its index and its pages contradict each other, so all of it is due. It doesn't wait for room in the window: what
+    /// was fetched ahead may have that, for the worker that would wait here. The query's memory still has to have it.
+    fn fetchWhole(r: *Remote, p: *Piece) void {
+        // It was `here`: nothing of it is under way, so `drop` lets go of it at once.
+        std.debug.assert(p.active == 0 and p.feeds == null);
+        const all = p.chosen.?.whole;
+        counts.add(.index_contradicted);
+        r.drop(p);
+        p.chosen = null;
+        p.spans = all;
+        p.size = sizeOf(all);
+        p.share = r.shareOf(p);
+        r.take(p, p.share orelse p.size) catch |err| return r.fail(p, err);
+        r.begin(p);
+        r.front = @min(r.front, p - r.pieces.ptr);
+        r.changed();
     }
     /// The worker is through with its tile. A piece that has rows left stays.
     fn takeBack(r: *Remote, w: *Worker) void {
@@ -535,15 +556,31 @@ const Remote = struct {
             })) |frame|
                 return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from, .matched = p.rows - w.from };
         if (r.copies) return error.UnsupportedColumn;
-        const from: tiles.From = if (p.feeds) |feeds|
-            .{ .feeds = feeds }
-        else
-            .{ .parts = .{ .spans = p.spans, .bytes = p.bytes } };
+        const parts: parquet.Parts = .{ .spans = p.spans, .bytes = p.bytes };
+        const from: tiles.From = if (p.feeds) |feeds| .{ .feeds = feeds } else if (p.chosen) |some| from: {
+            if (w.from == 0 and !some.agrees(parts)) return error.IndexDisagrees;
+            break :from .{ .some = .{ .parts = parts, .chosen = some } };
+        } else .{ .parts = parts };
         return w.tiles.offer(&w.scratch, g, from, r.plan, w.from, r.cuts);
     }
     fn more(ctx: *const anyopaque, a: A, start: usize, len: usize) ![]const u8 {
         const object: *const store.Object = @ptrCast(@alignCast(ctx));
         return object.fetch(a, start, try a.alloc(u8, len));
+    }
+    /// Which pages its index leaves of a row group. That only spares something, so nobody hears of it if it fails.
+    /// Only here is an index believed about which rows are in a page that nobody reads.
+    fn choose(
+        r: *Remote,
+        brief: A,
+        g: RowGroup,
+        object: *const store.Object,
+        looks: *chosen.Looks,
+    ) ?*const chosen.Chosen {
+        const a = r.arena.allocator();
+        const some = (chosen.choose(a, brief, g, r.plan, r.cuts, object, looks) catch return null) orelse return null;
+        const own = a.create(chosen.Chosen) catch return null;
+        own.* = some;
+        return own;
     }
     /// Ask for the dictionaries of the pieces from the `first`th on, which nobody has sent for yet, and let go of those
     /// that they rule out. That only spares something: if it fails, whoever reads a piece says what is the matter.
@@ -612,7 +649,14 @@ const Remote = struct {
         }
         const p = &r.pieces[n];
         segments.count(p.footer_says, p.by_bloom, r.from_steps, id);
-        if (p.by_dictionary and id < r.from_steps.seen.len) r.from_steps.seen[id].dict_pruned += 1;
+        if (id < r.from_steps.seen.len) {
+            const seen = &r.from_steps.seen[id];
+            if (p.by_dictionary) seen.dict_pruned += 1;
+            // A local file's reader passes over the pages of such a one and counts their rows.
+            if (p.chosen) |some| if (some.nothing()) {
+                seen.scanned += p.rows;
+            };
+        }
         return true;
     }
     fn next(ctx: *anyopaque, id: usize, fb: C.Feedback) !?C.Next {
@@ -649,7 +693,11 @@ const Remote = struct {
         if (fb.stop or w.from == p.rows) r.leave(w, p) else r.begin(p);
         while (!r.closed) switch (p.state) {
             .gone, .leaving => break,
-            .here => if (try r.lend(w, p)) |step| {
+            .here => if (r.lend(w, p) catch |err| again: {
+                if (err != error.IndexDisagrees) return err;
+                r.fetchWhole(p);
+                break :again null;
+            }) |step| {
                 step.count(r.from_steps, id);
                 return step.next;
             },
@@ -830,6 +878,7 @@ pub fn open(
     var before: usize = 0;
     // So many pieces, the first ones, may be enough for a LIMIT.
     var sufficient: ?usize = null;
+    var looks_at_pages: chosen.Looks = .within(lease.bytes);
     for (files, paths, 0..) |*f, _, i| {
         errdefer if (lent.failed.len > 0 and lent.failed[0] == null) lent.fail(0, .{ .file = i });
         _ = brief_arena.reset(.free_all);
@@ -869,7 +918,10 @@ pub fn open(
             if (by_bloom) counts.add(.ruled_out_by_bloom);
             const left = if (by_bloom) null else by_footer;
             const raw = if (left) |g| plan.mode == .raw and g.copyable(plan, cuts) else false;
-            const spans = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
+            const some = if (left) |g| r.choose(brief, g, &f.object, &looks_at_pages) else null;
+            const no_page = if (some) |one| one.nothing() else false;
+            const all = if (left) |g| try g.beside(a, plan, cuts, f.object.len) else &.{};
+            const spans = if (some) |one| one.spans else all;
             try pieces.append(a, .{
                 .file = f,
                 .path = std.math.cast(u32, i) orelse return error.TooManyFiles,
@@ -878,13 +930,14 @@ pub fn open(
                 .rows = try f.footer.kept.groups[at].count(),
                 .spans = spans,
                 .size = sizeOf(spans),
+                .chosen = some,
                 .raw = raw,
-                .footer_says = if (left) |g| (if (g.passed != null) .every else .some) else .none,
+                .footer_says = if (left == null) .none else if (left.?.passed != null) .every else .some,
                 .by_bloom = by_bloom,
                 // Copying a row group whole decodes nothing.
                 .decoded = if (raw) 0 else if (left) |g| g.held(plan, lease.rows) else 0,
                 .least = if (left) |g| (if (plan.window.part > 0) try feed.leastRoom(g, plan) else 0) else 0,
-                .state = if (left == null or left.?.segment.rows == 0) .gone else .waiting,
+                .state = if (left == null or left.?.segment.rows == 0 or no_page) .gone else .waiting,
             });
             if (plan.best_first) |by|
                 try looks.append(a, if (left) |g| try .at(a, by, src.schema, g.segment, cuts) else .nothing);
@@ -906,6 +959,13 @@ pub fn open(
     for (r.pieces, 0..) |*p, n| {
         p.soon = n < sufficient orelse 0;
         if (p.state == .waiting) p.share = r.shareOf(p);
+        // Its pages come one at a time then, and all of them.
+        if (p.share != null) if (p.chosen) |some| {
+            p.chosen = null;
+            p.spans = some.whole;
+            p.size = sizeOf(p.spans);
+            p.share = r.shareOf(p);
+        };
         if (n < promising_mark orelse r.pieces.len) soon +|= p.size;
     }
     // A little that is wanted comes in smaller parts, so that all connections have a share in it.

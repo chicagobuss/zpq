@@ -51,8 +51,15 @@ fn worth(one: Range) bool {
 }
 
 /// Whether a cut can rule out a page. Keys that were found by reading the column are in every part of it.
-fn asks(cut: C.Cut) bool {
+pub fn asks(cut: C.Cut) bool {
     return cut == .column and !cut.column.seen and !(cut.column.set == .all and cut.column.keep_null);
+}
+
+/// Whether `ruledOut` has any row from the index of this column.
+pub fn rulesOut(a: A, g: parquet.RowGroup, file: parquet.Parts, id: C.ColumnId, cuts: []const C.Cut) !bool {
+    var out: std.ArrayList(Range) = .empty;
+    try ofColumn(a, g, file, id, cuts, &out);
+    return out.items.len > 0;
 }
 
 fn ofColumn(
@@ -110,7 +117,7 @@ fn ofColumn(
     }
 }
 
-fn indexOf(comptime T: type, a: A, file: parquet.Parts, offset: ?i64, len: ?i32) !?T {
+pub fn indexOf(comptime T: type, a: A, file: parquet.Parts, offset: ?i64, len: ?i32) !?T {
     var reader: thrift.Reader = .init(file.stated(offset, len) orelse return null);
     return T.read(a, &reader) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else null;
 }

@@ -21,7 +21,7 @@ and the original aggregate worker operations still use the engine of zpq 0.6.
 | `output_codec` | string | `snappy`, `zstd`, `gzip`, `lz4`/`lz4_raw` or `uncompressed`, in upper or lower case; anything else is `bad_json`/`BadOutputCodec`. Absent: as `-o` without `--codec`. |
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
-| `scan_all`, `trust_stats` | boolean | As `--scan-all`, `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
+| `scan_all`, `trust_stats` | boolean | As `--scan-all` (what zpq skips on the word of a file's metadata, it skips by default and not with this), `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
 | `ordered` | boolean | Accepted for old requests; no effect on the 0.7.0 engine (`false` was `--unordered` on 0.6). |
 | `parallelism` | non-negative integer | Worker count (`0` chooses automatically). |
 | `cache` | boolean | Accepted for old requests; no effect on the 0.7.0 engine (local reads always use the page cache). |

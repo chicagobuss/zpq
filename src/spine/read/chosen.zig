@@ -219,7 +219,7 @@ pub fn choose(
         try tail.add(chunk.offset_index_offset, chunk.offset_index_length);
     };
     if (tail.spans.items.len == 0 or !looks.another()) return null;
-    const out = try page_index.ruledOut(brief, brief, g, tail.parts(), cuts);
+    const out = try page_index.ruledOut(brief, brief, g, tail.parts(), cuts, null);
     looks.found(out.len > 0);
     if (out.len == 0) return null;
 

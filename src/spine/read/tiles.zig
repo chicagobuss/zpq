@@ -103,6 +103,10 @@ pub const Tiles = struct {
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
     /// Rows still to come that no cut leaves anything of.
     out: []const page_index.Range = &.{},
+    /// Of the columns whose page index says so: where it has the pages begin that nobody has come to yet.
+    told: []page_index.Begins = &.{},
+    /// The segment whose page index contradicts its pages. It is read as if it had none.
+    contradicted: ?usize = null,
     /// How many rows of the last tile the plan's filter kept, before any test.
     matched: usize = 0,
     /// See `Step`.
@@ -174,6 +178,7 @@ pub const Tiles = struct {
         t.at = null;
         t.cut = .{};
         t.out = &.{};
+        t.told = &.{};
         t.none = false;
         t.offered = false;
         t.group.clear();
@@ -222,6 +227,12 @@ pub const Tiles = struct {
             if (wanted <= from) {
                 const passed = @min(g.to, t.out[0].to) - from;
                 for (t.columns) |*col| col.behind += passed;
+                if (!try t.indexHolds(g, plan, from, from + passed)) {
+                    t.drop();
+                    t.contradicted = g.segment.n;
+                    counts.add(.index_contradicted);
+                    continue;
+                }
                 t.at = from + passed;
                 counts.add(.ruled_out_by_page);
                 return .{ .next = .passed, .rows = passed };
@@ -261,6 +272,39 @@ pub const Tiles = struct {
                 .none = t.none,
             };
         }
+    }
+
+    fn readerOf(t: *Tiles, plan: C.ReadPlan, id: C.ColumnId) ?*Column {
+        for (t.columns, plan.columns) |*col, slot| if (col.reader != null and slot.reads(id)) return col;
+        return null;
+    }
+
+    /// Whether the pages of the columns that rule out the rows from `from` to `to` begin where the page index says.
+    /// The readers are to pass over these rows, and have yet to do it. What they find on the way says it: only pages
+    /// that would be passed over anyway are looked at, so one that no wanted row follows is believed.
+    fn indexHolds(t: *Tiles, g: parquet.RowGroup, plan: C.ReadPlan, from: usize, to: usize) !bool {
+        for (t.told) |*one| {
+            const col = t.readerOf(plan, one.column).?;
+            const r = &col.reader.?;
+            r.enter();
+            while (true) {
+                const at = to - col.behind;
+                if (to == g.to and at != from) break;
+                var rest = one.rows;
+                while (rest.len > 0 and rest[0] < at) rest = rest[1..];
+                one.rows = rest;
+                if (r.betweenPages() != (rest.len > 0 and rest[0] == at)) return false;
+                while (rest.len > 0 and rest[0] == at) rest = rest[1..];
+                if (to == g.to or at == to) break;
+                // Whoever wants a row after a page that can't be passed over says what is the matter with it.
+                const rows = r.passPage(to - at) catch |err| if (err == error.OutOfMemory) return err else break;
+                col.behind -= rows orelse 0;
+                const next = if (rest.len > 0) rest[0] else g.segment.rows;
+                if (rows) |n| if (next < at + n) return false;
+                if (rows == null) if (next <= to) return false else break;
+            }
+        }
+        return true;
     }
 
     /// How many rows of the first tile a LIMIT may want, if all that are read go on. The others would be decoded for
@@ -614,6 +658,7 @@ pub const Tiles = struct {
                         const rest = try chunk.alloc(page_index.Range, 1);
                         rest[0] = .{ .from = from + n, .to = g.segment.rows };
                         t.out = rest;
+                        t.told = &.{};
                         t.none = true;
                         counts.add(.ruled_out_by_filter);
                     };
@@ -792,12 +837,18 @@ pub const Tiles = struct {
             if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
         };
         if (t.left) |left| left.call(left.ctx);
-        if (file == .parts and g.passed == null) {
+        if (file == .parts and g.passed == null and t.contradicted != g.segment.n) {
             defer scratch.clear();
-            t.out = try page_index.ruledOut(t.group.allocator(), scratch.allocator(), g, file.parts, cuts);
+            t.out = try page_index.ruledOut(t.group.allocator(), scratch.allocator(), g, file.parts, cuts, &t.told);
         }
         if (file == .some) t.out = file.some.chosen.out;
         try t.openThose(false, g, file, plan, from);
+        // What rules out rows has to be compared with its own pages. Whoever isn't read has none here.
+        for (t.told) |one| if (t.readerOf(plan, one.column) == null) {
+            t.out = &.{};
+            t.told = &.{};
+            break;
+        };
         return true;
     }
 

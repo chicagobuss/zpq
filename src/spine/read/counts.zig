@@ -50,7 +50,8 @@ pub const What = enum {
     known_by_entry,
     /// Row groups in a store of which only the pages that the page index leaves were chosen.
     fetched_in_part,
-    /// Those that had to be fetched whole after that, because a page isn't what the index says.
+    /// Those that had to be fetched whole after that, because a page isn't what the index says. And parts of row groups
+    /// in local files that were read on without the index, for the same reason.
     index_contradicted,
 };
 

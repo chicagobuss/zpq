@@ -12,20 +12,37 @@ const A = std.mem.Allocator;
 /// The rows from `from` up to `to`.
 pub const Range = struct { from: usize, to: usize };
 
+/// The first row of each page of a column that has ruled out rows, as its index says.
+pub const Begins = struct { column: C.ColumnId, rows: []const usize };
+
 /// Fewer rows than this in a row aren't worth an end of a tile.
 const least = 256;
 
 /// The rows that a cut leaves none of, in order and from `a`. An index that isn't in `file`, is damaged or contradicts
-/// itself rules nothing out.
-pub fn ruledOut(a: A, brief: A, g: parquet.RowGroup, file: parquet.Parts, cuts: []const C.Cut) ![]const Range {
+/// itself rules nothing out. Whoever reads the pages can compare them with what `begins` gets.
+pub fn ruledOut(
+    a: A,
+    brief: A,
+    g: parquet.RowGroup,
+    file: parquet.Parts,
+    cuts: []const C.Cut,
+    begins: ?*[]Begins,
+) ![]const Range {
+    var asked: std.ArrayList(Begins) = .empty;
     var out: std.ArrayList(Range) = .empty;
     for (cuts, 0..) |cut, i| {
         if (!asks(cut)) continue;
         const id = cut.column.id;
         for (cuts[0..i]) |before| {
             if (asks(before) and before.column.id == id) break;
-        } else try ofColumn(brief, g, file, id, cuts, &out);
+        } else {
+            const before = out.items.len;
+            const rows = try ofColumn(brief, g, file, id, cuts, &out);
+            if (begins != null and out.items.len > before)
+                try asked.append(brief, .{ .column = id, .rows = try a.dupe(usize, rows) });
+        }
     }
+    if (begins) |to| to.* = try a.dupe(Begins, asked.items);
     std.mem.sort(Range, out.items, {}, struct {
         fn before(_: void, x: Range, y: Range) bool {
             return x.from < y.from;
@@ -58,10 +75,11 @@ pub fn asks(cut: C.Cut) bool {
 /// Whether `ruledOut` has any row from the index of this column.
 pub fn rulesOut(a: A, g: parquet.RowGroup, file: parquet.Parts, id: C.ColumnId, cuts: []const C.Cut) !bool {
     var out: std.ArrayList(Range) = .empty;
-    try ofColumn(a, g, file, id, cuts, &out);
+    _ = try ofColumn(a, g, file, id, cuts, &out);
     return out.items.len > 0;
 }
 
+/// Returns the first row of each page, or nothing if the index isn't asked.
 fn ofColumn(
     a: A,
     g: parquet.RowGroup,
@@ -69,23 +87,23 @@ fn ofColumn(
     id: C.ColumnId,
     cuts: []const C.Cut,
     out: *std.ArrayList(Range),
-) !void {
-    if (id.index() >= g.rg.columns.items.len) return;
+) ![]const usize {
+    if (id.index() >= g.rg.columns.items.len) return &.{};
     const chunk = g.rg.columns.items[id.index()];
-    const cm = chunk.meta_data orelse return;
+    const cm = chunk.meta_data orelse return &.{};
     var own: std.ArrayList(C.Cut) = .empty;
     for (cuts) |cut| if (asks(cut) and cut.column.id == id) try own.append(a, cut);
-    if (g.segment.judge(own.items) == .every) return;
+    if (g.segment.judge(own.items) == .every) return &.{};
 
     const values = try indexOf(schema.ColumnIndex, a, file, chunk.column_index_offset, chunk.column_index_length) orelse
-        return;
+        return &.{};
     const rows = try indexOf(schema.OffsetIndex, a, file, chunk.offset_index_offset, chunk.offset_index_length) orelse
-        return;
+        return &.{};
     const element = g.meta.storedSchema(cm.path_in_schema.items);
     const levels = g.meta.storedLevels(cm.path_in_schema.items);
-    if (levels.max_rep > 0) return;
-    if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta.created_by)) return;
-    if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return;
+    if (levels.max_rep > 0) return &.{};
+    if (!stats.pageIndexWriterUsable(&values, cm, element, g.meta.created_by)) return &.{};
+    if (!stats.pageIndexIsPlausible(&values, &rows, cm, element, levels, g.rg.num_rows, .corroborated)) return &.{};
 
     // Row groups of one page each, with nothing in them but this column.
     const all = try a.alloc(schema.ColumnChunk, id.index() + 1);
@@ -95,9 +113,10 @@ fn ofColumn(
     var page: schema.RowGroup = .{ .columns = .fromOwnedSlice(all), .total_byte_size = 0, .num_rows = 0 };
     const whole: schema.Statistics = cm.statistics orelse .{};
     const pages = rows.page_locations.items;
-    for (pages, 0..) |at, i| {
-        const from: usize = @intCast(at.first_row_index);
-        const to: usize = if (i + 1 < pages.len) @intCast(pages[i + 1].first_row_index) else g.segment.rows;
+    const begins = try a.alloc(usize, pages.len);
+    for (begins, pages) |*row, at| row.* = @intCast(at.first_row_index);
+    for (begins, 0..) |from, i| {
+        const to: usize = if (i + 1 < pages.len) begins[i + 1] else g.segment.rows;
         const nothing = values.null_pages.items[i];
         // No bound is written as an empty one, and among texts that would say that all of them are empty.
         const open = nothing or values.max_values.items[i].len == 0;
@@ -115,6 +134,7 @@ fn ofColumn(
         const small: Segment = .{ .n = 0, .rows = to - from, .footer = .{ .meta = g.meta, .rg = &page } };
         if (small.judge(own.items) == .none) try out.append(a, .{ .from = from, .to = to });
     }
+    return begins;
 }
 
 pub fn indexOf(comptime T: type, a: A, file: parquet.Parts, offset: ?i64, len: ?i32) !?T {

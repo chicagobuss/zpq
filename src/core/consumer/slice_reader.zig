@@ -893,6 +893,13 @@ pub const SliceReader = struct {
         return rows;
     }
 
+    /// Whether the next row is the first of a page, or there is none left.
+    pub fn betweenPages(self: *const SliceReader) bool {
+        return switch (self.raw.*) {
+            inline else => |*r| r.pageValuesLeft() == 0,
+        };
+    }
+
     fn passPageOf(self: *SliceReader, r: anytype, most: usize) !?usize {
         if (most == 0) return null;
         const rest = r.pageValuesLeft();

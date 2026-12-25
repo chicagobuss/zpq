@@ -7,12 +7,17 @@ const counts = @import("counts.zig");
 const metadata = @import("../../core/parquet/metadata.zig");
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");
+const withFilter = @import("chosen_tests.zig").withFilter;
 
 const dir = "ci/fixtures/parquet/";
 
 fn answer(a: std.mem.Allocator, sql: []const u8) ![]const u8 {
+    return answerWith(a, sql, 1);
+}
+fn answerWith(a: std.mem.Allocator, sql: []const u8, workers: usize) ![]const u8 {
     var q: query.Query = undefined;
-    q.init(t.allocator, sql, .{ .workers = 1 }, null, null) catch |err| return @errorName(err);
+    q.init(t.allocator, sql, .{ .workers = workers, .all_workers = true }, null, null) catch |err|
+        return @errorName(err);
     defer q.deinit();
     var out: std.Io.Writer.Allocating = .init(a);
     var sink: query.jsonl.Sink = .init(q.schema(), &out.writer, null);
@@ -78,6 +83,7 @@ test "spine read: pages that the index rules out change no answer" {
             "f BETWEEN 100 AND 110 AND k IS NOT NULL",
         } },
     }) |case| {
+        _ = counts.take(.index_contradicted);
         _ = counts.take(.ruled_out_by_page);
         for (case.conditions) |condition| {
             errdefer std.debug.print("{s} WHERE {s}\n", .{ case.file, condition });
@@ -93,6 +99,7 @@ test "spine read: pages that the index rules out change no answer" {
             }
         }
         try t.expect(counts.take(.ruled_out_by_page) > 0);
+        try t.expectEqual(0, counts.take(.index_contradicted));
     }
 }
 
@@ -121,6 +128,43 @@ test "spine read: a damaged page index rules nothing out" {
         const sql = try std.fmt.allocPrint(a, "SELECT count(*) AS n, sum(d9) AS s FROM '{s}' WHERE id BETWEEN 700 AND 720", .{file});
         try t.expectEqualStrings(want, try answer(a, sql));
         try t.expectEqual(0, counts.take(.ruled_out_by_page));
+    };
+}
+
+test "spine read: an index with pages that begin some rows before or after its own loses no row" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, dir ++ "false_rows.parquet", a, .limited(1 << 20));
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Of `x`, which counts up from 0 in pages of 8192 rows, one page begins `by` rows later than it does.
+    for ([_]i64{ 0, 1, -1, 5, -5, 300, -300 }) |by| for (1..4) |at| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = try withFilter(a, bytes, at, by, false) });
+        const file = try tmp.dir.realPathFileAlloc(io, "x.parquet", a);
+        const page = at * 8192;
+        const around: [2]usize = .{ page - 8, page + 8 };
+        const ranges = [_][2]usize{ .{ page - 1, page - 1 }, .{ page, page }, around, .{ page - 8000, page } };
+        for (ranges, 0..) |range, i| {
+            for ([_]usize{ 1, 4 }) |workers| {
+                errdefer std.debug.print("page {d} by {d}, {any}, {d} workers\n", .{ at, by, range, workers });
+                const from, const to = range;
+                const sql = try std.fmt.allocPrint(
+                    a,
+                    "SELECT count(*) AS n, sum(v) AS s FROM '{s}' WHERE x BETWEEN {d} AND {d}",
+                    .{ file, from, to },
+                );
+                const n = to - from + 1;
+                const want = try std.fmt.allocPrint(a, "{{\"n\":{d},\"s\":{d}}}\n", .{ n, 10 * (from + to) * n / 2 });
+                _ = counts.take(.ruled_out_by_page);
+                _ = counts.take(.index_contradicted);
+                try t.expectEqualStrings(want, try answerWith(a, sql, workers));
+                if (by == 0) try t.expect(counts.take(.ruled_out_by_page) > 0);
+                // Between two pages that are both read it does no harm, and nobody looks.
+                if (by == 0 or i < 2) try t.expectEqual(by != 0, counts.take(.index_contradicted) > 0);
+            }
+        }
     };
 }
 

@@ -485,7 +485,7 @@ test "spine read: an index that is false about pages nobody reads is believed, b
 
 /// `false_rows.parquet` with what is right of `v`, and of `x` with page `at` beginning `by` rows later than it does.
 /// `short`: one byte of that page's size is missing too.
-fn withFilter(a: std.mem.Allocator, bytes: []const u8, at: usize, by: i64, short: bool) ![]u8 {
+pub fn withFilter(a: std.mem.Allocator, bytes: []const u8, at: usize, by: i64, short: bool) ![]u8 {
     var meta = try metadata.open(a, bytes);
     const base = bytes.len - 8 - (try metadata.footerOf(bytes)).len;
     var more: thrift.Writer = .init(a);

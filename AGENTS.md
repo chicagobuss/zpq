@@ -8,10 +8,15 @@ Instructions for coding agents working on zpq.
 - Taco bell programming: zpq is one small Unix tool that does one job well and pipes into the next. The job is
   Parquet: query, filter, join, aggregate and rewrite it, locally or on S3, and emit NDJSON, CSV or Parquet. No dataframe
   API (yet).
-- Exact by default, fastest anyway. zpq does the least work a query needs for an exact answer (README.md), and trusting
-  statistics is opt-in (docs/statistics-trust.md). A shortcut that is exact only if file metadata is right belongs
-  behind `--trust-stats`, not a new flag. Be the fastest engine both by default and with `--trust-stats`. When a rival
-  wins by trusting statistics, first check whether its statistics, and so its answer, are incorrect.
+- Laziness is performance: do the least work a query needs. Read metadata before data, keep data encoded until the last
+  moment, and borrow instead of copying.
+- Exact by default, fastest anyway. An answer comes from the data, not from statistics about it (README.md). A shortcut
+  that takes a value from metadata belongs behind `--trust-stats`, not a new flag. Be the fastest engine both by default
+  and with `--trust-stats`. When a rival wins by trusting statistics, first check whether its statistics, and so its
+  answer, are incorrect.
+- Trust, with an opt-out. By default zpq believes consistent metadata about what it can skip: footers, page indexes,
+  Bloom filters. `--scan-all` turns all of that off, in the CLI, Lambda, libzpq and a fan-out alike. No such shortcut
+  ships without the opt-out, and docs/statistics-trust.md names each one.
 
 ## Before you build something
 

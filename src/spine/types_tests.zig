@@ -5463,36 +5463,44 @@ test "spine types: scalar subquery filter specialization hits SIMD and dictionar
         try t.expectEqualStrings("{\"n\":7999}\n", got_vec);
         try t.expect(shapes.rowsBy(.eval_tile_vec) >= 8000);
 
-        // A single-column conjunct inside AND is asked per dictionary entry by the reader; with scan_all (or an OR
-        // spanning two columns) it runs through eval_tile's dictionary subtree and single-code loop.
+        // A single-column conjunct inside AND is asked per dictionary entry by the reader whenever the reader has the
+        // filter (including under --scan-all once filter pushdown runs there); an OR spanning two columns stays on
+        // eval_tile's dictionary subtree and single-code loop in either case.
         const q_dict_eq = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k = (SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet') AND x > -1e300 GROUP BY k";
         _ = @import("read/counts.zig").take(.entries_asked);
         const got_eq = try Run.mem(a, q_dict_eq, 1, scan_all);
         defer a.free(got_eq);
         try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n", got_eq);
-        if (scan_all) {
+        const asked_eq = @import("read/counts.zig").take(.entries_asked);
+        if (scan_all and asked_eq == 0) {
             try t.expect(shapes.rowsBy(.eval_tile_dict_subtree) >= 12_000);
             try t.expect(shapes.rowsBy(.eval_tile_dict_single_code) >= 10_000 and shapes.rowsBy(.eval_tile_dict_single_code) < 12_000);
         } else {
-            try t.expect(@import("read/counts.zig").take(.entries_asked) > 0);
-            const q_dict_or = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k = (SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet') OR (i < 0 AND i > 0) GROUP BY k";
-            const got_or = try Run.mem(a, q_dict_or, 1, false);
-            defer a.free(got_or);
-            try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n", got_or);
-            try t.expect(shapes.rowsBy(.eval_tile_dict_subtree) >= 12_000);
-            try t.expect(shapes.rowsBy(.eval_tile_dict_single_code) >= 10_000 and shapes.rowsBy(.eval_tile_dict_single_code) < 12_000);
+            try t.expect(asked_eq > 0);
         }
+        const q_dict_or = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k = (SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet') OR (i < 0 AND i > 0) GROUP BY k";
+        const got_or = try Run.mem(a, q_dict_or, 1, scan_all);
+        defer a.free(got_or);
+        try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n", got_or);
+        try t.expect(shapes.rowsBy(.eval_tile_dict_subtree) >= 12_000);
+        try t.expect(shapes.rowsBy(.eval_tile_dict_single_code) >= 10_000 and shapes.rowsBy(.eval_tile_dict_single_code) < 12_000);
 
         const q_dict_in = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k IN ((SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet'), (SELECT max(k) FROM 'ci/fixtures/parquet/group_order.parquet')) AND x > -1e300 GROUP BY k ORDER BY k";
         _ = @import("read/counts.zig").take(.entries_asked);
         const got_in = try Run.mem(a, q_dict_in, 1, scan_all);
         defer a.free(got_in);
         try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n{\"k\":\"zeta\",\"n\":3233}\n", got_in);
-        if (scan_all) {
+        const asked_in = @import("read/counts.zig").take(.entries_asked);
+        if (scan_all and asked_in == 0) {
             try t.expect(shapes.rowsBy(.eval_tile_dict_subtree) >= 12_000);
         } else {
-            try t.expect(@import("read/counts.zig").take(.entries_asked) > 0);
+            try t.expect(asked_in > 0);
         }
+        const q_dict_in_or = "SELECT k, count(*) AS n FROM 'ci/fixtures/parquet/group_order.parquet' WHERE k IN ((SELECT min(k) FROM 'ci/fixtures/parquet/group_order.parquet'), (SELECT max(k) FROM 'ci/fixtures/parquet/group_order.parquet')) OR (i < 0 AND i > 0) GROUP BY k ORDER BY k";
+        const got_in_or = try Run.mem(a, q_dict_in_or, 1, scan_all);
+        defer a.free(got_in_or);
+        try t.expectEqualStrings("{\"k\":\"alpha\",\"n\":2233}\n{\"k\":\"zeta\",\"n\":3233}\n", got_in_or);
+        try t.expect(shapes.rowsBy(.eval_tile_dict_subtree) >= 12_000);
     }
 
     // 2. All lanes and edge cases via synthetic fixtures (including NULLs, reversed operands, BETWEEN, mixed AND, and standalone IS [NOT] NULL).

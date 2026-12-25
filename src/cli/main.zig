@@ -1,22 +1,6 @@
-//! zpq CLI binary entry point.
-//!
-//! Subcommands:
-//!   zpq query <input.parquet> [--output <out.parquet>]
-//!         [--filter EXPR] [--columns COL1,COL2,...]
-//!         [--select "EXPR1 [AS name], EXPR2 [AS name], ..."]
-//!         [--aggregate "AGG(...) [FILTER (WHERE ...)] [AS name], ..."]
-//!         [--group-by "EXPR [AS name], ..."] [--column-order COL1,COL2,...]
-//!         [--codec snappy|zstd|gzip|uncompressed]
-//!     — local-file query: decode → filter → re-encode → write,
-//!       OR aggregate (sum/count/min/max/avg with optional FILTER).
-//!       Queries emit NDJSON rows by default; named -o selects a file only.
-//!       --aggregate is mutually exclusive with --select / --columns.
-//!       --summary=json opts into typed diagnostics on stderr.
-//!
-//!   zpq conform <file.parquet>   — emit a JSON report of what zpq
-//!                                  sees in this file. Used by the
-//!                                  conformance runner against the
-//!                                  apache/parquet-testing corpus.
+//! The `zpq` program: reads the command line, runs one command and turns its outcome into output and an exit code.
+//! What each command takes is in `help/`, one text per command. The manual page and the shell completions are generated
+//! from the same texts.
 
 const std = @import("std");
 const zpq = @import("zpq");
@@ -33,7 +17,7 @@ const s3 = zpq.io.s3;
 const local_fs = zpq.local_fs;
 const Diag = zpq.core.diag.Diag;
 
-const usage_text = @embedFile("help.txt");
+const help = @import("help.zig");
 const setops = engine.setops;
 const stages = engine.stages;
 
@@ -136,10 +120,7 @@ fn runMain(init: std.process.Init) !void {
     _ = iter.next(); // skip program name
     // Fan-out shares its coordinator with the Lambda entry point.
     const cmd = iter.next() orelse {
-        var ws: StdoutWriter = .{};
-        defer ws.flush() catch {};
-        try ws.writeAll(usage_text);
-        try ws.flush();
+        try printHelp(.zpq);
         return;
     };
     if (std.mem.eql(u8, cmd, "fanout")) {
@@ -155,11 +136,8 @@ fn runMain(init: std.process.Init) !void {
         try out.flush();
         return;
     }
-    if (std.mem.eql(u8, cmd, "--help") or std.mem.eql(u8, cmd, "-h") or std.mem.eql(u8, cmd, "help")) {
-        var ws: StdoutWriter = .{};
-        defer ws.flush() catch {};
-        try ws.writeAll(usage_text);
-        try ws.flush();
+    if (help.asked(cmd) or std.mem.eql(u8, cmd, "help")) {
+        try printHelp(if (iter.next()) |name| std.meta.stringToEnum(help.Page, name) orelse .zpq else .zpq);
         return;
     }
     if (std.mem.eql(u8, cmd, "--version") or std.mem.eql(u8, cmd, "-V") or std.mem.eql(u8, cmd, "version")) {
@@ -189,17 +167,12 @@ fn runMain(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, cmd, "conform")) {
         const path = iter.next() orelse {
-            diagnosticPrint("zpq conform: give one local Parquet path; see `zpq --help`\n", .{});
+            diagnosticPrint("zpq conform: give one local Parquet path; see `zpq conform --help`\n", .{});
             exitWith(2);
         };
-        if (std.mem.eql(u8, path, "--help") or std.mem.eql(u8, path, "-h")) {
-            var ws: StdoutWriter = .{};
-            try ws.writeAll(usage_text);
-            try ws.flush();
-            return;
-        }
+        if (help.asked(path)) return printHelp(.conform);
         if (iter.next() != null or std.mem.startsWith(u8, path, "-")) {
-            diagnosticPrint("zpq conform: use one local path; see `zpq --help`\n", .{});
+            diagnosticPrint("zpq conform: use one local path; see `zpq conform --help`\n", .{});
             exitWith(2);
         }
         if (!try runConform(gpa, path)) exitWith(1);
@@ -210,7 +183,7 @@ fn runMain(init: std.process.Init) !void {
             if (err == error.BrokenPipe) exitWith(141);
             if (err != error.InspectionFailed and err != error.BadArgs) {
                 diagnosticPrint("zpq inspect: {s}\n", .{if (err == error.NoInputs)
-                    "give one or more Parquet paths; see `zpq --help`"
+                    "give one or more Parquet paths; see `zpq inspect --help`"
                 else
                     zpq.frontend.failureMessage(err)});
             }
@@ -223,12 +196,7 @@ fn runMain(init: std.process.Init) !void {
             diagnosticPrint("zpq schema: give one Parquet path or remote URL (s3://, az://, abfs://, https://)\n", .{});
             exitWith(2);
         };
-        if (std.mem.eql(u8, path, "--help") or std.mem.eql(u8, path, "-h")) {
-            var ws: StdoutWriter = .{};
-            try ws.writeAll(usage_text);
-            try ws.flush();
-            return;
-        }
+        if (help.asked(path)) return printHelp(.schema);
         if (iter.next() != null or std.mem.startsWith(u8, path, "-")) {
             diagnosticPrint("zpq schema: use one path; use inspect for multiple files\n", .{});
             exitWith(2);
@@ -238,6 +206,12 @@ fn runMain(init: std.process.Init) !void {
     }
     diagnosticPrint("unknown subcommand: {s}; use `zpq --help` for commands\n", .{cmd});
     exitWith(2);
+}
+
+fn printHelp(page: help.Page) !void {
+    var ws: StdoutWriter = .{};
+    try ws.writeAll(help.text(page));
+    try ws.flush();
 }
 
 const CliFormat = enum { csv, jsonl, json, parquet, arrow };
@@ -397,11 +371,8 @@ const QueryOptions = struct {
 
     fn parse(self: *QueryOptions, gpa: std.mem.Allocator, iter: *std.process.Args.Iterator) !bool {
         while (iter.next()) |tok| {
-            if (std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h")) {
-                var ws: StdoutWriter = .{};
-                defer ws.flush() catch {};
-                try ws.writeAll(usage_text);
-                try ws.flush();
+            if (help.asked(tok)) {
+                try printHelp(.query);
                 return false;
             } else if (std.mem.eql(u8, tok, "--output") or std.mem.eql(u8, tok, "-o")) {
                 self.output = iter.next() orelse {
@@ -2239,15 +2210,12 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
                 return error.BadArgs;
             }
             json = true;
-        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var help: StdoutWriter = .{};
-            try help.writeAll(usage_text);
-            try help.flush();
-            return;
+        } else if (help.asked(arg)) {
+            return printHelp(.inspect);
         } else if (std.mem.eql(u8, arg, "--detail")) {
             detail = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
-            diagnosticPrint("zpq inspect: unrecognized option: {s}; see `zpq --help`\n", .{arg});
+            diagnosticPrint("zpq inspect: unrecognized option: {s}; see `zpq inspect --help`\n", .{arg});
             return error.BadArgs;
         } else {
             const expanded = try expandGlob(arena, init.io, arg, init.minimal.environ, null);

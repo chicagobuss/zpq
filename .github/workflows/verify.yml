@@ -25,7 +25,7 @@ on:
     paths:
       - "**.zig"
       - "build.zig.zon"
-      - "src/cli/help.txt"
+      - "src/cli/help/**"
       - "packaging/**"
       - "vendor/**"
       - "tools/**"
@@ -36,7 +36,7 @@ on:
     paths:
       - "**.zig"
       - "build.zig.zon"
-      - "src/cli/help.txt"
+      - "src/cli/help/**"
       - "packaging/**"
       - "vendor/**"
       - "tools/**"

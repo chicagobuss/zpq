@@ -504,8 +504,8 @@ fn planTextWith(sql: []const u8, limit: usize, stats: ?*Stats, why: *?Decline, o
     var ledger: core_memory.SharedBudget = .{ .limit = limit };
     const fds = try openFdCount();
     // Whatever the outcome: everything drawn is given back, the limit held, and no descriptor stays open. Past the
-    // limit there is only what the CLI documents (`src/cli/help.txt` under --max-memory, `docs/capabilities.md` under
-    // the memory ceiling): 16 MiB for a GROUP BY's merge and answer, and never for what came before the merge.
+    // limit there is only what `docs/capabilities.md` says under `--max-memory`: 16 MiB for a GROUP BY's merge and
+    // answer, and never for what came before the merge.
     const grouped = std.ascii.findIgnoreCase(sql, "group by") != null or
         std.ascii.findIgnoreCase(sql, "distinct") != null;
     const slack = if (grouped) core_memory.finalize_allowance else 0;

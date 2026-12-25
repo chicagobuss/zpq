@@ -1,5 +1,6 @@
 const std = @import("std");
 const zpq = @import("zpq");
+const help = @import("help.zig");
 
 /// The options that take a value.
 const Option = enum { endpoint, input, function, region, sql, aggregate, @"group-by", filter, @"order-by", request, limit, workers, concurrency, counts, @"max-memory" };
@@ -37,7 +38,7 @@ pub fn run(init: std.process.Init, iter: *std.process.Args.Iterator, gpa: std.me
     var concurrency: usize = 128;
     var raw_request: ?[]const u8 = null;
     while (iter.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return gpa.dupe(u8, @embedFile("help.txt"));
+        if (help.asked(arg)) return gpa.dupe(u8, std.mem.trimEnd(u8, help.text(.fanout), "\n"));
         if (std.mem.eql(u8, arg, "--sign-endpoints")) {
             sign_endpoints = true;
             continue;

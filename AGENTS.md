@@ -63,7 +63,7 @@ OS contracts, libzpq and the architecture check.
 - Size batches and partitions from the runtime cache sizes (`src/core/hw.zig`), with forced-path controls for test
   coverage. Hardware choices must not change output bytes; floating-point reductions keep their canonical order.
 - Every allocation a query holds draws from the memory ledger (`src/core/memory.zig`) before it allocates.
-- Source lines: 120 columns, by convention (`zig fmt` doesn't wrap). Human-facing output (`src/cli/help.txt`, errors)
+- Source lines: 120 columns, by convention (`zig fmt` doesn't wrap). Human-facing output (`src/cli/help/`, errors)
   wraps at 80. Never put line breaks in JSON output format strings.
 - Comments say why, not what: invariants, lifetimes, determinism, and the bug a line guards against. Keep them short.
 

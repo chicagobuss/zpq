@@ -1,0 +1,5 @@
+zpq schema: show the columns of a Parquet file and their types
+
+  zpq schema FILE
+
+FILE is a path or a URL. For several files, use `zpq inspect`.

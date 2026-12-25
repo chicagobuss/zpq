@@ -1783,17 +1783,20 @@ test "plan: whoever may not read a table of WITH again goes on with the quick wa
 }
 
 test "plan: a table of WITH is kept first, however large, if a key of a join can fail" {
-    const sql = "WITH x AS (SELECT o_custkey FROM orders) SELECT o_custkey FROM x UNION ALL SELECT o_custkey FROM x " ++
-        "UNION ALL SELECT p_partkey FROM part JOIN supplier ON p_partkey = s_suppkey AND CAST(p_name AS INT) = s_nationkey";
-    var arena: std.heap.ArenaAllocator = .init(t.allocator);
-    defer arena.deinit();
-    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
-    defer lp.arena_destroy(parse);
-    var programs: Programs = undefined;
-    const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 20);
-    try t.expect(plan.bound.on_pairs != null);
-    try t.expect(!plan.attempts[0].reads_again and !plan.attempts[0].on_pairs);
-    try t.expect(plan.attempts[1].reads_again and !plan.attempts[1].budget.fixed);
+    // With a filter, whoever reads the table again asks it twice. That isn't what the two forms are compared by.
+    inline for (.{ "", " WHERE o_orderkey > 9" }) |filter| {
+        const sql = "WITH x AS (SELECT o_custkey FROM orders" ++ filter ++ ") SELECT o_custkey FROM x UNION ALL SELECT o_custkey FROM x " ++
+            "UNION ALL SELECT p_partkey FROM part JOIN supplier ON p_partkey = s_suppkey AND CAST(p_name AS INT) = s_nationkey";
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+        defer lp.arena_destroy(parse);
+        var programs: Programs = undefined;
+        const plan = try planOf(arena.allocator(), parse, &programs, sql, 1 << 20);
+        try t.expect(plan.bound.on_pairs != null);
+        try t.expect(!plan.attempts[0].reads_again and !plan.attempts[0].on_pairs);
+        try t.expect(plan.attempts[1].reads_again and !plan.attempts[1].budget.fixed);
+    }
 }
 
 test "plan: whoever reads a table of WITH again leaves out the columns that only others look at" {

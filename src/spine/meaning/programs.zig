@@ -507,6 +507,7 @@ pub const Programs = struct {
             .field = fields[slot],
             .reads = try p.arena.dupe(usize, &.{slot}),
             .read_meanings = try p.arena.dupe(c.Meaning, &.{fields[slot].meaning}),
+            .never_null = if (fields[slot].nullable) &.{false} else &.{true},
             .wants = &.{.value},
         });
     }

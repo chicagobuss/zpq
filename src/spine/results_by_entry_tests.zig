@@ -13,6 +13,7 @@ const schema: c.Schema = &.{
     .{ .name = "n", .meaning = c.Meaning.int64 },
     .{ .name = "s", .meaning = .text, .nullable = true },
     .{ .name = "i", .meaning = c.Meaning.int64, .nullable = true },
+    .{ .name = "never", .meaning = c.Meaning.int64 },
 };
 
 /// Rows with their numbers in `n`, which a query calls `$`.
@@ -48,6 +49,7 @@ const File = struct {
             .{ .data = .{ .int = numbers } },
             .{ .valid = some_text, .data = .{ .bytes = texts } },
             .{ .valid = some_int, .data = .{ .int = ints } },
+            .{ .data = .{ .int = ints } },
         } } });
         try sink.commit(sink.ctx);
         try file.tmp.dir.writeFile(t.io, .{ .sub_path = "f.parquet", .data = out.committed });
@@ -189,6 +191,20 @@ test "entries: only one that a wanted row has can fail" {
     // One that is wanted does, and says so as it would by row.
     _ = try file.expectSame("SELECT sum(CAST([s] AS BIGINT)) AS a FROM $");
     _ = try file.expectSame("SELECT CAST([s] AS BIGINT) AS a FROM $ WHERE n > 2");
+}
+
+test "entries: a column that is never NULL can become another type for a set operation" {
+    var rows: [300]Row = undefined;
+    for (&rows, 0..) |*row, n| row.* = .{ .s = "a", .i = @intCast(n % 3) };
+    var file: File = try .init(&rows, 300);
+    defer file.deinit();
+    try file.expect("SELECT v, count(*) AS n FROM (SELECT never AS v FROM $ UNION ALL SELECT never / 2 AS v FROM $) x GROUP BY v ORDER BY v",
+        \\{"v":0,"n":200}
+        \\{"v":0.5,"n":100}
+        \\{"v":1,"n":200}
+        \\{"v":2,"n":100}
+        \\
+    );
 }
 
 test "entries: a NULL that comes late, and one that becomes a value" {

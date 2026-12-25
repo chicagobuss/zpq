@@ -1321,8 +1321,10 @@ pub const Offer = union(enum) { tile: Tile, frame: Frame };
 /// it. `counted`: a whole row group at once, only if `ReadPlan.counts` asks for that. `values`: before a row group, only
 /// if `ReadPlan.which` asks for that. `Feedback.known` answers it.
 pub const Next = union(enum) { offer: Offer, passed, counted: Counted, values: Values };
-/// Every row of a row group is like one of these in all columns, but there may be some of them that no row is like. So they
-/// are no rows, and aren't handed on. There can be more than a tile has, and they live as long as one.
+/// What rows a row group could have: each row that the keeper wants is like one of these in all columns. Any reader may
+/// offer them. Nothing says that a row is like one, nor how many are, so they are no rows and aren't handed on: the keeper
+/// only says if rows like these, whichever there are and however often, would leave all it has as it is, the first
+/// positions too. There can be more of them than a tile has, and they live as long as one.
 pub const Values = struct { segment: u64 = 0, len: usize, columns: []const Column };
 /// All rows of a row group, as how often each value comes. Nothing says which rows have it, nor what the other columns
 /// have there, so this is only for a step for which neither matters. It isn't an `Offer`: it goes from the reader to the
@@ -1364,12 +1366,13 @@ pub const Counted = struct {
                 come += @intFromBool(n > 0);
             }
             if (column.first.len > 0) {
-                // A filter takes some of them away later, and they stay in the list.
-                if (column.in_order.len < come) return error.BadCounts;
+                // None is in the list twice. A filter takes some of them away later, and those stay in it.
                 for (column.in_order, 0..) |code, i| {
                     if (code >= entries) return error.BadCounts;
                     if (i > 0 and column.first[column.in_order[i - 1]] >= column.first[code]) return error.BadCounts;
+                    come -= @intFromBool(column.times[code] > 0);
                 }
+                if (come > 0) return error.BadCounts;
             }
             if (rows != counted.rows) return error.BadCounts;
         }
@@ -1523,7 +1526,9 @@ pub const Rest = struct { best: ?Column = null };
 pub const Feedback = struct {
     /// Only the driver sets this to release one worker. Steps report Reply.enough.
     stop: bool = false,
-    /// After `Next.values`: the keeper has had all of them, so the row group needn't be read.
+    /// The answer to `Next.values`, in the call right after it and in no other: rows like these would change nothing. The
+    /// reader still passes the row group by only if it's sure that these are all it can have. A NULL that it has left out
+    /// because of what the footer says is one of them, unless `ReadPlan.which` is `but_null`.
     known: bool = false,
 };
 /// The caller's transport context is borrowed until deinit. It never enters Bound.

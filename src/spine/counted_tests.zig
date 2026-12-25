@@ -440,6 +440,26 @@ test "counts by dictionary: every way for a column not to add up is noticed" {
         .{ .values = values, .times = &.{2}, .absent = 3 },
         .{ .values = values, .times = &.{ 2, 2 }, .absent = 0 },
     }) |bad| try t.expectError(error.BadCounts, (c.Counted{ .rows = 5, .columns = &.{bad} }).check());
+    // Where each comes first: all that some row has are in the list, once, and it may have others too.
+    const three: c.Plain = .{ .int = &.{ 7, 8, 9 } };
+    for ([_]struct { in_order: []const u32, fits: bool }{
+        .{ .in_order = &.{ 2, 0 }, .fits = true },
+        .{ .in_order = &.{ 2, 1, 0 }, .fits = true },
+        .{ .in_order = &.{0}, .fits = false },
+        .{ .in_order = &.{ 1, 0 }, .fits = false }, // as many as there have to be, but not those
+        .{ .in_order = &.{ 0, 2 }, .fits = false },
+        .{ .in_order = &.{ 2, 2, 0 }, .fits = false },
+        .{ .in_order = &.{ 2, 0, 3 }, .fits = false },
+    }) |list| {
+        const counted: c.Counted = .{ .rows = 5, .columns = &.{.{
+            .values = three,
+            .times = &.{ 2, 0, 3 },
+            .absent = 0,
+            .first = &.{ 3, 1, 0 },
+            .in_order = list.in_order,
+        }} };
+        if (list.fits) try counted.check() else try t.expectError(error.BadCounts, counted.check());
+    }
     const over: c.Counted.Counts = .{ .values = values, .times = &.{ std.math.maxInt(u64), 6 }, .absent = 0 };
     try t.expectError(error.Overflow, (c.Counted{ .rows = 5, .columns = &.{over} }).check());
 }

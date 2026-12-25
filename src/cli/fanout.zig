@@ -117,7 +117,7 @@ pub fn run(init: std.process.Init, iter: *std.process.Args.Iterator, gpa: std.me
     defer pool.deinit();
     return zpq.fanout.handleLimited(init.io, gpa, init.minimal.environ, &pool, body, max_memory) catch |err| {
         var detail: [256]u8 = undefined;
-        std.log.err("{s}", .{pool.errorMessage(init.io, err, &detail)});
-        return err;
+        zpq.core.remote_url.stderrPrint("zpq fanout: {s}\n", .{pool.errorMessage(init.io, err, &detail)});
+        return if (err == error.BrokenPipe) err else error.FanoutFailed;
     };
 }

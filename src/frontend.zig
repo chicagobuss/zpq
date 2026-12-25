@@ -1130,7 +1130,7 @@ fn csvError(err: anyerror, diag: *const Diag) bool {
             return true;
         },
         error.CsvRemoteInput => {
-            diagnosticPrint("zpq query: CSV input on S3 is not supported yet; copy it to a local file\n", .{});
+            diagnosticPrint("zpq query: zpq can't read CSV from cloud storage yet; copy the file to a local disk\n", .{});
             return true;
         },
         error.CsvUtf16 => {

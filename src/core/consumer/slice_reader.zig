@@ -506,19 +506,7 @@ pub const SliceReader = struct {
             inline else => |*r, tag| {
                 const T = @TypeOf(r.*).Value;
                 const values = try a.alloc(T, n);
-                // A proven all-present numeric page needs no per-slice levels either. Byte-array values keep
-                // decodeBytes' page/dictionary lifetime handling when a window crosses page boundaries.
-                const present = if (T != []const u8 and self.levels.max_def == 1)
-                    try r.decodeAllPresent(values)
-                else
-                    0;
-                const def: ?[]u32 = if (self.levels.max_def > 0 and present != n) try a.alloc(u32, n) else null;
-                if (def) |d| @memset(d[0..present], @as(u32, @intCast(self.levels.max_def)));
-                const got = present + if (T == []const u8)
-                    try self.decodeBytes(r, a, values, def)
-                else
-                    try decodeSome(T, r, values[present..], if (def) |d| d[present..] else null);
-                if (got != n) return error.ShortDecode;
+                const def = try self.decodeRest(T, r, a, values, 0, null);
                 const max_def: u32 = @intCast(self.levels.max_def);
                 var has_nulls = false;
                 if (def) |d| for (d) |v| {
@@ -600,9 +588,7 @@ pub const SliceReader = struct {
         if (r.pageValuesLeft() < n or r.active != .rle_dict) return false;
         const dict = r.dictionary orelse return false;
         if (dict.len == 0) return false;
-        const present = r.levels.max_def == 0 or r.current_def_all_present or
-            (r.current_def_levels == null and r.current_def_stream == null and r.current_def_bits == null);
-        if (!present) return false;
+        if (r.levels.max_def > 0 and !r.pageAllPresent()) return false;
         self.stream_left = n;
         return true;
     }
@@ -633,7 +619,8 @@ pub const SliceReader = struct {
         }
         const codes = try a.alloc(u32, n);
         const max_def: u32 = @intCast(self.levels.max_def);
-        const def: ?[]u32 = if (max_def > 0) try a.alloc(u32, n) else null;
+        // A slice without a null has no levels. They begin with the first page that may have one.
+        var def: ?[]u32 = null;
         var got: usize = 0;
         while (got < n) {
             if (r.pageValuesLeft() == 0) {
@@ -647,6 +634,10 @@ pub const SliceReader = struct {
                 continue;
             }
             const want = @min(n - got, r.pageValuesLeft());
+            if (def == null and max_def > 0 and !r.pageAllPresent()) {
+                def = try a.alloc(u32, n);
+                @memset(def.?[0..got], max_def);
+            }
             if (!try r.readPageCodes(codes[got..][0..want], if (def) |d| d[got..][0..want] else null)) {
                 const values = try a.alloc(T, n);
                 const dict = r.dictionary;
@@ -654,16 +645,11 @@ pub const SliceReader = struct {
                     if (T == []const u8) "" else 0
                 else
                     dict.?[codes[i]];
-                r.options.fast_levels = false;
-                const read = if (T == []const u8)
-                    try self.decodeBytes(r, a, values[got..], if (def) |d| d[got..] else null)
-                else
-                    try decodeSome(T, r, values[got..], if (def) |d| d[got..] else null);
-                if (read != n - got) return error.ShortDecode;
+                def = try self.decodeRest(T, r, a, values, got, def);
                 const col = valuesCol(T, .{
                     .values = values,
                     .def_levels = def,
-                    .has_nulls = r.has_nulls,
+                    .has_nulls = def != null and r.has_nulls,
                 }, self.levels);
                 return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
             }
@@ -675,10 +661,10 @@ pub const SliceReader = struct {
         if (dict.len == 0) {
             const values = try a.alloc(T, n);
             @memset(values, if (T == []const u8) "" else 0);
-            const col = valuesCol(T, .{ .values = values, .def_levels = def, .has_nulls = r.has_nulls }, self.levels);
+            const col = valuesCol(T, .{ .values = values, .def_levels = def, .has_nulls = def != null and r.has_nulls }, self.levels);
             return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
         }
-        const col = codedCol(T, .{ .codes = codes, .def_levels = def, .has_nulls = r.has_nulls }, dict, self.levels);
+        const col = codedCol(T, .{ .codes = codes, .def_levels = def, .has_nulls = def != null and r.has_nulls }, dict, self.levels);
         return @unionInit(filter_eval.Batch.Column, if (T == []const u8) "string" else @typeName(T), col);
     }
 
@@ -732,6 +718,35 @@ pub const SliceReader = struct {
         };
         out.dict_unscaled = @unionInit(filter_eval.Exact, @typeName(T), c.dict);
         return .{ .f64 = out };
+    }
+
+    /// A slice's values from `from` on. `had` are its levels if it has any yet. Returns them with the rest, or null if
+    /// all of its pages have been proven to have no null.
+    fn decodeRest(
+        self: *SliceReader,
+        comptime T: type,
+        r: *column_mod.ColumnChunkReader(T),
+        a: std.mem.Allocator,
+        values: []T,
+        from: usize,
+        had: ?[]u32,
+    ) !?[]u32 {
+        // Byte-array values keep decodeBytes' page/dictionary lifetime handling when a window crosses page boundaries.
+        const present = from + if (T != []const u8 and self.levels.max_def == 1 and had == null)
+            try r.decodeAllPresent(values[from..])
+        else
+            0;
+        const def = had orelse if (self.levels.max_def > 0 and present != values.len) blk: {
+            const all = try a.alloc(u32, values.len);
+            @memset(all[0..present], @as(u32, @intCast(self.levels.max_def)));
+            break :blk all;
+        } else null;
+        const levels = if (def) |d| d[present..] else null;
+        const got = present + if (T == []const u8)
+            try self.decodeBytes(r, a, values[present..], levels)
+        else
+            try decodeSome(T, r, values[present..], levels);
+        return if (got == values.len) def else error.ShortDecode;
     }
 
     fn decodeSome(comptime T: type, r: *column_mod.ColumnChunkReader(T), values: []T, def: ?[]u32) !usize {
@@ -1167,6 +1182,68 @@ test "SliceReader.skip reads the rows after it as decoding every row would, pass
         }
     }
     try testing.expect(put_off > 0);
+}
+
+test "a slice has levels from its first page on that has a null, whether its pages are codes or values" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var seen: SeenLevels = .initFill(0);
+    const fixture = try @import("../row_subgroups.zig").testFixtureOf(a, .later);
+    try expectLevels(a, fixture.bytes, &fixture.meta, &seen);
+    for (seen.values) |times| try t.expect(times > 0);
+    // Columns whose pages turn from codes to values, and that have a null in nearly every page.
+    for ([_][]const u8{ "ci/fixtures/parquet/topn_gather_a.parquet", "ci/fixtures/parquet/dictionary_fallback.parquet" }) |path| {
+        const bytes = try metadata.readFileSlice(path, a);
+        const meta = try metadata.open(a, bytes);
+        try expectLevels(a, bytes, &meta, &seen);
+    }
+}
+
+const SeenLevels = std.EnumArray(enum { codes, codes_and_nulls, values, values_and_nulls }, usize);
+
+fn expectLevels(a: std.mem.Allocator, bytes: []const u8, meta: *const schema.FileMetaData, seen: *SeenLevels) !void {
+    const t = std.testing;
+    const src: RGSrc = .{ .bytes = bytes, .byte_origin = 0 };
+    for (meta.row_groups.items) |*rg| for (0..rg.columns.items.len) |ci| {
+        const n: usize = @intCast(rg.num_rows);
+        var whole = (try SliceReader.init(a, t.allocator, rg, meta, src, ci, .{})).?;
+        defer whole.deinit();
+        const all = try whole.next(a, n);
+        for ([_]usize{ 7, 100, 333, 1000, n }) |len| {
+            const options: DecodeOptions = .{ .encoded = true, .any_dictionary = true, .fast_levels = true };
+            var some = (try SliceReader.init(a, t.allocator, rg, meta, src, ci, options)).?;
+            defer some.deinit();
+            var from: usize = 0;
+            while (from < n) : (from += len) {
+                const slice = try some.next(a, @min(len, n - from));
+                switch (all) {
+                    inline else => |want, tag| {
+                        const got = @field(slice, @tagName(tag));
+                        const nulls = got.def_levels != null;
+                        seen.getPtr(if (got.codes != null)
+                            if (nulls) .codes_and_nulls else .codes
+                        else if (nulls) .values_and_nulls else .values).* += 1;
+                        for (0..@min(len, n - from)) |i| {
+                            const is_null = if (want.def_levels) |d| d[from + i] < want.max_def else false;
+                            try t.expectEqual(is_null, if (got.def_levels) |d| d[i] < got.max_def else false);
+                            if (is_null) {
+                                try t.expect(got.has_nulls);
+                                continue;
+                            }
+                            const x = want.values[from + i];
+                            const y = if (got.codes) |codes| got.dict[codes[i]] else got.values[i];
+                            try if (@TypeOf(x) == []const u8)
+                                t.expectEqualStrings(x, y)
+                            else
+                                t.expectEqualSlices(u8, std.mem.asBytes(&x), std.mem.asBytes(&y));
+                        }
+                    },
+                }
+            }
+        }
+    };
 }
 
 test "row subgroups seek misaligned columns and share dictionary backing across reader lifetimes" {

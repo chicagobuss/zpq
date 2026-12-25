@@ -212,6 +212,11 @@ pub const TestFixture = struct { bytes: []const u8, meta: schema.FileMetaData };
 
 /// One group with independent page cuts, compressed dictionaries and NULLs; no serialized page index.
 pub fn testFixture(a: std.mem.Allocator) !TestFixture {
+    return testFixtureOf(a, .everywhere);
+}
+
+/// `later`: only every other stretch of 400 rows has a NULL, and the first one has none.
+pub fn testFixtureOf(a: std.mem.Allocator, nulls: enum { everywhere, later }) !TestFixture {
     const encoder = @import("writer/encoder.zig");
     const n = 4096;
     var meta: schema.FileMetaData = .{
@@ -245,7 +250,7 @@ pub fn testFixture(a: std.mem.Allocator) !TestFixture {
         const ints = try a.alloc(i64, n);
         const strings = try a.alloc([]const u8, n);
         for (defs, ints, strings, 0..) |*d, *v, *s, i| {
-            d.* = @intFromBool((i + ci) % 17 != 0);
+            d.* = @intFromBool((i + ci) % 17 != 0 or (nulls == .later and i / 400 % 2 == 0));
             v.* = @intCast(if (ci == 0) i % 37 else i);
             s.* = try std.fmt.allocPrint(a, "dictionary-string-{d}", .{i % 23});
         }

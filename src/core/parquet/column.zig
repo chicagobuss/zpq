@@ -894,10 +894,10 @@ pub fn ColumnChunkReader(comptime T: type) type {
             if (self.active != .rle_dict or self.dictionary == null) return false;
             std.debug.assert(out.len <= self.pageValuesLeft());
             const max_def: u32 = @intCast(self.levels.max_def);
-            std.debug.assert(def_out != null or self.current_def_all_present or !self.hasDefLevels());
+            std.debug.assert(def_out != null or self.pageAllPresent());
             if (def_out) |d| std.debug.assert(d.len == out.len);
             const idx = &self.active.rle_dict.indices;
-            if (def_out == null or self.current_def_all_present or !self.hasDefLevels()) {
+            if (def_out == null or self.pageAllPresent()) {
                 if (def_out) |dl| @memset(dl, max_def);
                 const got = idx.decode(out) catch return error.UnexpectedPage;
                 if (got != out.len) return error.UnexpectedPage;
@@ -927,6 +927,11 @@ pub fn ColumnChunkReader(comptime T: type) type {
             }
             self.current_def_pos += out.len;
             return true;
+        }
+
+        /// Whether no leaf of the active page is null, so that nobody needs its levels.
+        pub fn pageAllPresent(self: *const Self) bool {
+            return self.current_def_all_present or !self.hasDefLevels();
         }
 
         pub const HistLeaves = struct {

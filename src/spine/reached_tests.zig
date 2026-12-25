@@ -77,7 +77,7 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 6000,
         } },
-        .group_by_grid, .eval_arith_gathered => .{ .by = .{
+        .group_by_grid, .group_by_pair, .eval_arith_gathered => .{ .by = .{
             .sql = "SELECT k, i, sum(i * length(k)) AS s FROM " ++ F ++ "group_order.parquet' GROUP BY k, i ORDER BY k, i LIMIT 2",
             .answer =
             \\{"k":"alpha","i":498,"s":5560170}

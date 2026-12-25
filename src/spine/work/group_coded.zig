@@ -20,6 +20,8 @@ pub const most_keys = 4;
 /// How many places each row pays for that has come, in all of the worker's grids together. A place costs a cycle or two
 /// to make, and what a row saves if its pair is known is a hundred times that.
 const places_a_row = 16;
+/// Up to so many pairs of codes are looked up before their numbers. Each has to be, once in every dictionary.
+const most_pairs = 64;
 
 /// One worker's.
 pub const Codes = struct {
@@ -39,7 +41,12 @@ pub const Codes = struct {
     numbers: []Number = &.{},
     /// By the keys' numbers: the group plus one, or zero if there is none.
     grid: []u32 = &.{},
-    /// So many of the worker's groups are in it. Rows that didn't come as codes may have made more.
+    /// By the codes of a row's keys together, in the dictionaries that they have now: the group plus one, or zero if it
+    /// isn't known yet. The grid says the same, but only once each key of the row has got its number. So many there are
+    /// of these pairs, or none if there would be too many.
+    pairs: [most_pairs]u32 = undefined,
+    pairs_len: usize = 0,
+    /// So many of the worker's groups are in the grid. Rows that didn't come as codes may have made more.
     placed: usize = 0,
     /// By the same, the rows counted since the groups last got them, and at most how many those are in all.
     grid_counts: []u32 = &.{},
@@ -145,10 +152,14 @@ pub const Codes = struct {
     /// `own` are the worker's groups, for what was counted in the last dictionary. `by`, here and below, are the keys
     /// that tell the groups apart.
     pub fn start(codes: *Codes, own: *Part, by: []const c.Column, input: c.Tile) !bool {
+        const pairs = codes.pairs_len;
+        codes.pairs_len = 0;
+        var again = true;
         for (by, codes.known[0..by.len]) |key, *known| {
             known.codes = block.Codes.of(key) orelse return false;
             const dictionary = known.codes.dictionary;
             known.again = if (known.dictionary) |last| last.segment == input.segment and last.id == dictionary.id else false;
+            again = again and known.again;
             if (known.again) continue;
             const n = 1 + known.codes.len();
             const worth = if (dictionary.id == null) @max(input.len, rows.block) else codes.most;
@@ -169,6 +180,12 @@ pub const Codes = struct {
             }
             if (dictionary.id) |id| known.dictionary = .{ .segment = input.segment, .id = id };
         }
+        if (by.len < 2) return true;
+        var n: usize = 1;
+        for (codes.known[0..by.len]) |known| n *|= known.by_code.len;
+        if (n > most_pairs) return true;
+        if (!again or pairs == 0) @memset(codes.pairs[0..n], 0);
+        codes.pairs_len = n;
         return true;
     }
 
@@ -283,9 +300,58 @@ pub const Codes = struct {
         var buffer: [rows.block]u32 = undefined;
         if (by.len == 1) {
             const known = &codes.known[0];
-            codes.asked +|= try lookUp(known.by_code, known.codes.places(lanes, &buffer), part, keys, by, input, lanes, groups);
+            const of_key: ByKey = .{ .part = part, .keys = keys, .by = by };
+            codes.asked +|= (try lookUp(known.by_code, known.codes.places(lanes, &buffer), of_key, input, lanes, groups)).?;
             return true;
         }
+        const in_grid: InGrid = .{ .codes = codes, .part = part, .keys = keys, .by = by };
+        if (codes.pairs_len == 0) return in_grid.find(input, lanes, groups);
+        const places = pairsOf(codes.known[0..by.len], lanes, &buffer);
+        const asked = try lookUp(codes.pairs[0..codes.pairs_len], places, in_grid, input, lanes, groups);
+        if (asked != null) mark(.group_by_pair, groups.len);
+        return asked != null;
+    }
+
+    /// Where each row is in `pairs`.
+    fn pairsOf(known: []const Known, lanes: rows.Lanes, buffer: *[rows.block]u32) []const u32 {
+        const places = buffer[0..lanes.each.len];
+        const first = lanes.each[0];
+        const span = lanes.each[places.len - 1] - first + 1;
+        var all: [rows.block + rows.block / 2]u32 = undefined;
+        const any_null = for (known) |key| {
+            if (key.codes.valid.len > 0) break true;
+        } else false;
+        if (span <= all.len and !any_null) {
+            // Quicker for all lanes with vectors than for each row. One that is left out can have any code.
+            @memset(all[0..span], 0);
+            for (known) |key| for (all[0..span], key.codes.dictionary.codes[first..][0..span]) |*place, code| {
+                place.* = place.* *% @as(u32, @intCast(key.codes.len() + 1)) +% code;
+            };
+            for (places, lanes.each) |*place, lane| place.* = all[lane - first];
+            return places;
+        }
+        @memset(places, 0);
+        for (known) |key| {
+            const none: u32 = @intCast(key.codes.len());
+            switch (key.codes.block(lanes)) {
+                inline else => |from| for (places, 0..) |*place, i| {
+                    place.* = place.* * (none + 1) + (from.at(i) orelse none);
+                },
+            }
+        }
+        return places;
+    }
+
+    fn findInGrid(
+        codes: *Codes,
+        part: *Part,
+        keys: []const c.Column,
+        by: []const c.Column,
+        input: c.Tile,
+        lanes: rows.Lanes,
+        groups: []u32,
+    ) !bool {
+        var buffer: [rows.block]u32 = undefined;
         const places = try codes.placesInGrid(part, by, input, lanes, &buffer) orelse return false;
         var missing: u32 = 0;
         for (places, groups) |place, *group| {
@@ -345,7 +411,7 @@ pub const Codes = struct {
             const of_code = known.codes.places(lanes, buffer);
             const theirs = into[0..lanes.each.len];
             const its = by[i..][0..1];
-            _ = try lookUp(known.by_code, of_code, &number.values, its, its, input, lanes, theirs);
+            _ = try lookUp(known.by_code, of_code, ByKey{ .part = &number.values, .keys = its, .by = its }, input, lanes, theirs);
             fits = fits and number.values.len() <= number.side;
         }
         if (!(fits and try codes.placeGroups(own)) and !try codes.widen(own)) return null;
@@ -444,18 +510,36 @@ pub fn countRows(counts: anytype, places: []const u32) bool {
     return first;
 }
 
-/// The number that `known` has for each row's place. Where it has none yet, the first row there is looked up in `part`.
-/// Returns how many those are.
-fn lookUp(
-    known: []u32,
-    places: []const u32,
+/// Who says what a code stands for that isn't known yet: the part, by the row's keys.
+const ByKey = struct {
     part: *Part,
     keys: []const c.Column,
     by: []const c.Column,
-    input: c.Tile,
-    lanes: rows.Lanes,
-    out: []u32,
-) !usize {
+
+    fn find(s: ByKey, input: c.Tile, lanes: rows.Lanes, out: []u32) !bool {
+        var room: [rows.block]u64 = undefined;
+        const hashes = room[0..lanes.each.len];
+        rows.hash(.{ .columns = s.by }, lanes.indices(), .equal, hashes, null);
+        try s.part.findAll(s.keys, input, lanes, hashes, out);
+        return true;
+    }
+};
+
+/// The same for the codes of several keys together: the grid, if there is one.
+const InGrid = struct {
+    codes: *Codes,
+    part: *Part,
+    keys: []const c.Column,
+    by: []const c.Column,
+
+    fn find(s: InGrid, input: c.Tile, lanes: rows.Lanes, out: []u32) !bool {
+        return s.codes.findInGrid(s.part, s.keys, s.by, input, lanes, out);
+    }
+};
+
+/// The number that `known` has for each row's place. Where it has none yet, `who` is asked about the first row there.
+/// Returns how many those are, or null if there is no answer now.
+fn lookUp(known: []u32, places: []const u32, who: anytype, input: c.Tile, lanes: rows.Lanes, out: []u32) !?usize {
     var missing: u32 = 0;
     for (places, out) |place, *number| {
         const known_as = known[place];
@@ -473,12 +557,47 @@ fn lookUp(
         new_lanes[n] = lane;
         n += 1;
     };
-    var hashes: [rows.block]u64 = undefined;
     var found: [rows.block]u32 = undefined;
-    const new: rows.Lanes = .of(new_lanes[0..n]);
-    rows.hash(.{ .columns = by }, new.indices(), .equal, hashes[0..n], null);
-    try part.findAll(keys, input, new, hashes[0..n], found[0..n]);
+    if (!try who.find(input, .of(new_lanes[0..n]), found[0..n])) {
+        for (new_places[0..n]) |place| known[place] = 0;
+        return null;
+    }
     for (new_places[0..n], found[0..n]) |place, number| known[place] = number + 1;
     for (places, out) |place, *number| number.* = known[place] - 1;
     return n;
+}
+
+test "a pair of codes has the same place however its rows lie" {
+    const t = std.testing;
+    var random: std.Random.DefaultPrng = .init(26);
+    const r = random.random();
+    const len = 3 * rows.block;
+    var codes: [2][len]u32 = undefined;
+    var valid: [2][len / 64]u64 = undefined;
+    var known: [2]Codes.Known = undefined;
+    const zeros: [7]i64 = @splat(0);
+    for ([_]u32{ 1, 3, 7 }, [_]u32{ 7, 5, 1 }) |one, other| for ([_]bool{ false, true }) |nulls| {
+        for (&known, &codes, &valid, [_]u32{ one, other }) |*key, *of, *bits, n| {
+            for (bits) |*word| word.* = if (nulls) r.int(u64) else std.math.maxInt(u64);
+            // Nobody may look at the code of a NULL, but whoever has all lanes at once does.
+            for (of, 0..) |*code, i| code.* = if (c.isSet(bits, i)) r.uintLessThan(u32, n) else std.math.maxInt(u32);
+            const values: c.Plain = .{ .int = zeros[0..n] };
+            key.* = .{ .codes = .{ .dictionary = .{ .values = values, .codes = of }, .valid = if (nulls) bits else &.{} } };
+        }
+        // Side by side, a few left out, and most of them.
+        for ([_]u8{ 0, 20, 200 }) |left_out| {
+            var lanes: [rows.block]u32 = undefined;
+            var n: usize = 0;
+            for (0..len) |lane| if (n < lanes.len and r.uintLessThan(u8, 255) >= left_out) {
+                lanes[n] = @intCast(lane);
+                n += 1;
+            };
+            var buffer: [rows.block]u32 = undefined;
+            for (Codes.pairsOf(&known, .of(lanes[0..n]), &buffer), lanes[0..n]) |place, lane| {
+                const x = if (c.isSet(&valid[0], lane)) codes[0][lane] else one;
+                const y = if (c.isSet(&valid[1], lane)) codes[1][lane] else other;
+                try t.expectEqual(x * (other + 1) + y, place);
+            }
+        }
+    };
 }

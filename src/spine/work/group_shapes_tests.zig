@@ -40,7 +40,9 @@ const by_name: []const c.ProgramId = &.{.of(0)};
 const by_two: []const c.ProgramId = &.{ .of(1), .of(2) };
 /// So few that the rows of a block are sorted by them.
 const by_kind: []const c.ProgramId = &.{.of(2)};
-const groupings = [_][]const c.ProgramId{ by_name, by_two, by_kind };
+/// So many pairs that no table of their codes is made.
+const by_both: []const c.ProgramId = &.{ .of(2), .of(0) };
+const groupings = [_][]const c.ProgramId{ by_name, by_two, by_kind, by_both };
 const plans = [_]Plan{
     .{ .keys = by_name, .loop = .general },
     .{ .keys = by_name, .loop = .general, .then = .shared },
@@ -55,6 +57,7 @@ const plans = [_]Plan{
     .{ .keys = by_two, .loop = .coded, .only_counts = true },
     .{ .keys = by_kind, .loop = .general },
     .{ .keys = by_kind, .loop = .coded },
+    .{ .keys = by_both, .loop = .coded },
 };
 /// So many that a worker with little memory soon has too many, and few enough that their codes still have room.
 const different = 300;
@@ -91,7 +94,7 @@ fn example(a: A, which: Example) !c.Tile {
         const before = if (which_name % 2 == 0) "" else "a longer name ";
         names[i] = try std.fmt.allocPrint(a, "{s}{d}", .{ before, which_name });
         sizes[i] = special[r.uintLessThan(usize, special.len)];
-        kinds[i] = r.uintLessThan(u32, 5);
+        kinds[i] = r.uintLessThan(u32, 3);
         v[i] = r.intRangeAtMost(i64, -1000, 1000);
         d[i] = @as(f64, @floatFromInt(r.intRangeAtMost(i32, -1000, 1000))) / 4; // these add up without a rest
         for (bits) |*word| if (which == .some_null and r.uintLessThan(u8, 9) > 0) {
@@ -254,6 +257,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
             .group_by_grid, .group_counted_in_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,
             .group_by_code, .group_shared_by_code => said.data == .codes,
+            // Too many pairs otherwise, if the other dictionary has more entries than values too.
+            .group_by_pair => said.data == .codes and !said.data.codes.unused and !said.data.codes.twice,
             // What was looked up for one tile helps the next one only if the dictionary has a name.
             .group_counted => said.data == .codes and said.data.codes.named,
             // Ungrouped counts are checked in their own test below, and what settles a MIN or MAX in `settled.zig`.

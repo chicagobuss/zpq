@@ -259,7 +259,8 @@ pub fn reached(path: shapes.Path) Reached {
             .rows = 7500,
             .memory = 1 << 20,
         } },
-        // As above, but there is room for the hashes of all rows, and with eight workers each has little for its groups.
+        // As above, but there is room for the hashes of all rows. Each worker has so little for its groups that it asks
+        // after one row group whether to read twice, and more than a third of its share is still to come.
         .cells_written => .{ .by = .{
             .sql = "SELECT t, count(*) AS n FROM " ++ F ++ "census_topk.parquet' GROUP BY t ORDER BY n DESC LIMIT 2",
             .answer =
@@ -267,8 +268,8 @@ pub fn reached(path: shapes.Path) Reached {
             \\{"t":1000000003,"n":5}
             ,
             .rows = 7500,
-            .workers = 8,
-            .memory = 3 << 19,
+            .workers = 5,
+            .memory = 7 << 17,
         } },
         // The same for a key that comes as codes. Three of its values are there twice.
         .cells_by_code => .{ .by = .{
@@ -280,8 +281,8 @@ pub fn reached(path: shapes.Path) Reached {
             \\{"s":"key-000368403641522","n":1}
             ,
             .rows = 7500,
-            .workers = 8,
-            .memory = 3 << 19,
+            .workers = 5,
+            .memory = 7 << 17,
         } },
         .group_share_read => .{ .by = .{
             .sql = "SELECT k, sum(v) AS s FROM " ++ F ++ "repeat_keys.parquet' GROUP BY k ORDER BY s, k LIMIT 2",
@@ -742,7 +743,8 @@ test "the only key is counted by its codes, whatever it is, and both reads ask f
         errdefer std.debug.print("by {s}\n", .{case.key});
         const form = "SELECT {0s}, count(*) AS n FROM " ++ F ++ "{1s}' GROUP BY {0s} ORDER BY n DESC LIMIT 2";
         const sql = try std.fmt.allocPrint(a, form, .{ case.key, case.file });
-        const settings: Settings = .{ .workers = 8, .memory = 3 << 19, .all_workers = true };
+        // As for `.cells_written`: with more workers one row group is all that each reads, and nothing is left to save.
+        const settings: Settings = .{ .workers = 5, .memory = 7 << 17, .all_workers = true };
         var q: query.Query = undefined;
         try q.init(t.allocator, sql, settings, null, null);
         defer q.deinit();

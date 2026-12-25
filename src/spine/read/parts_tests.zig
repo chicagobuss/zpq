@@ -168,6 +168,38 @@ test "spine read: no more is on its way than the window has room for, however lo
     }
 }
 
+test "spine read: row groups that all have room in the window come whole, however much memory there is beside it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mb = 1 << 20;
+    var f: Fixture = undefined;
+    try f.serve(groups);
+    defer f.deinit();
+    // 12 MB in 24 pages. With more memory more row groups like that would have room, but there are no others.
+    for ([_]usize{ 1, 2, 4 }) |count| {
+        try f.server.serveBytes("obj", try longTexts(a, &@as([12]usize, @splat(mb)), 12 / count));
+        const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+        const p = try everything(a, src, .{ .bytes = 16 * mb, .segments = 20, .jobs = 16, .part = mb / 2 });
+        var whole: ?u64 = null;
+        for ([_]usize{ 32 * mb, 64 * mb, 128 * mb, 512 * mb }) |memory| {
+            errdefer std.debug.print("{d} row groups, {d} bytes\n", .{ count, memory });
+            const before = f.server.gets;
+            const r = try openedIn(&f, src, p, C.Lease.most_rows, memory);
+            defer r.deinit();
+            var rows: usize = 0;
+            var at: usize = 0;
+            while (try r.segment(0, at)) : (at += 1) while (try r.nextTile(0, .{})) |next| {
+                rows += next.offer.tile.len;
+            };
+            try t.expectEqual(12, rows);
+            const gets = f.server.gets - before;
+            try t.expectEqual(whole orelse gets, gets);
+            whole = gets;
+        }
+    }
+}
+
 test "spine read: a part that can't be had ends the read where its rows are due, and those before it still come" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

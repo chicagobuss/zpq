@@ -182,6 +182,8 @@ pub const Remote = struct {
     /// What the feeds have sent for and nobody has asked the store for yet, and how many pieces have feeds.
     loads: std.DoublyLinkedList = .{},
     fed: usize = 0,
+    /// How many pieces there were to fetch in the beginning.
+    due: usize = 0,
     /// How many pieces are `unsure`. The rest of any may still have to be asked for, behind `front`.
     unsure: usize = 0,
     /// About how much memory the tiles of all pieces take that a worker is in.
@@ -303,9 +305,10 @@ pub const Remote = struct {
         // With pages that are larger than the window it comes alone, and it gets more if that fits beside its tile.
         if (p.least > window.bytes) return if (p.least +| p.decoded <= r.cap()) p.least else window.bytes;
         if (p.soon) return p.least;
-        // As many share the window as have room for their tiles beside it, and one that is on its way.
+        // As many share the window as have room for their tiles beside it, and one that is on its way, if there are.
         const tiles_beside = (r.cap() -| window.bytes) / @max(1, p.decoded);
-        const shares = std.math.clamp(@min(window.bytes / @max(1, p.least), tiles_beside +| 1), 1, most_shares);
+        const room = @min(window.bytes / @max(1, p.least), tiles_beside +| 1, most_shares);
+        const shares = @max(1, @min(room, r.due));
         const share = window.bytes / shares;
         return if (p.size <= share) null else share;
     }
@@ -1075,7 +1078,10 @@ pub fn open(
         for (r.pieces, visits.order) |*p, n| p.* = pieces.items[n];
         r.visits = visits;
     };
-    for (r.pieces) |p| r.unsure += @intFromBool(p.unsure != null);
+    for (r.pieces) |p| {
+        r.unsure += @intFromBool(p.unsure != null);
+        r.due += @intFromBool(p.state == .waiting);
+    }
     const promising_mark = if (r.visits) |visits| visits.promising else sufficient;
     if (promising_mark == null) r.askDictionaries(0, workers) else r.unasked = true;
     var soon: usize = 0;

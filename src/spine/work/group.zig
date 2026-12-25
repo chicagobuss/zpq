@@ -721,6 +721,7 @@ const Group = struct {
             }
             w.entries.of += n;
             w.entries.rows +|= std.math.lossyCast(usize, input.rows);
+            const for_all = w.bringsAll(n);
             var left: []const u32 = listed[0..n];
             while (left.len > 0) {
                 const codes = left[0..@min(left.len, c.Lease.most_rows)];
@@ -732,8 +733,11 @@ const Group = struct {
                     at.* = .{ .segment = input.segment, .row = if (places) from.first[code] else 0 };
                 }
                 const key: c.Column = .{ .data = try per_entry.valuesOf(a, from.values, codes, &.{}) };
-                if (!try w.takeTimes(&.{key}, times, .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions }))
-                    return false;
+                const some: c.Tile = .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions };
+                if (for_all) {
+                    s.begun_shares.store(true, .monotonic);
+                    _ = try w.lend(false, &.{key}, &.{key}, .{ .times = times }, some, 0);
+                } else if (!try w.takeTimes(&.{key}, times, some)) return false;
             }
             if (from.absent > 0) {
                 const key: c.Column = .{ .valid = &.{0}, .data = switch (from.values) {
@@ -745,6 +749,18 @@ const Group = struct {
                 return w.takeTimes(&.{key}, &.{from.absent}, .{ .columns = &.{}, .len = 1, .segment = input.segment });
             }
             return true;
+        }
+
+        /// Whether the `n` groups that a dictionary brings go to the shares at once, and not to its own first. If its cache
+        /// has no room for them, the dictionaries of the others mostly bring the same ones. Then every worker would make
+        /// each group, only to look for it once more in its share. What all dictionaries can bring has to be little beside
+        /// the memory, since nobody asks here whether it is too much.
+        fn bringsAll(w: *const Worker, n: usize) bool {
+            const s = w.shared;
+            const size = s.plan.size orelse return false;
+            if (s.locks.len == 0 or s.plan.totals.len == 0) return false;
+            const bytes = n *| s.layout.mostBytes();
+            return bytes > s.sizes.cache and bytes *| size.segments <= s.lease.bytes / 8;
         }
 
         /// How much its own groups may take if a dictionary's entries have brought them. If those stand for many rows

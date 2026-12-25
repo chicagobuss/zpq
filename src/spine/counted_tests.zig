@@ -11,6 +11,7 @@ const shapes = @import("shapes.zig");
 const parquet = @import("output/parquet.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const split = @import("read/split.zig");
+const hw = @import("../core/hw.zig");
 const marks = @import("read/counts.zig");
 const Settings = @import("choose.zig").Settings;
 
@@ -790,6 +791,56 @@ test "counts by dictionary: with a small limit, unless the groups are so large t
             try t.expectEqual(all, got.counted > 0);
             if (all) try t.expectEqual(0, shapes.rowsBy(.cells_written) + shapes.rowsBy(.cells_by_code));
         }
+    };
+}
+
+test "counts by dictionary: groups that a worker's cache has no room for go to the shares at once" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Most values are in several row groups, and each is there as often as many others. So where it began decides which
+    // are wanted. The third row group is one of a few values, whose groups fit into the cache, and the fifth has no
+    // dictionary with few enough entries, so its rows come.
+    var groups: [7][]const Row = undefined;
+    for (&groups, 0..) |*group, g| {
+        const some = try a.alloc(Row, switch (g) {
+            2 => 12 * 90,
+            4 => 1700,
+            else => 12 * 1500,
+        });
+        const different: usize = if (g == 2) 90 else if (g == 4) 1700 else 1500;
+        for (some, 0..) |*row, i| {
+            const x = g * 400 + i * 7 % different;
+            row.* = .{ .l = @bitCast(@as(u64, x) *% 0x9e3779b97f4a7c15), .s = try std.fmt.allocPrint(a, "the value {d}", .{x}) };
+        }
+        group.* = some;
+    }
+    const from = try made(a, &tmp, "x", &groups, 1);
+    var small = hw.test_x86_typical;
+    small.l2.bytes = 32 << 10;
+    defer hw.test_cpu = null;
+    for ([_][]const u8{ "l", "s" }) |name| for ([_][]const u8{
+        "SELECT {c}, count(*) AS n FROM {f} GROUP BY {c}",
+        "SELECT {c}, count(*) AS n FROM {f} GROUP BY {c} ORDER BY n DESC LIMIT 700",
+        "SELECT {c}, count(*) AS n FROM {f} WHERE {c} IS NOT NULL GROUP BY {c} ORDER BY n DESC LIMIT 5 OFFSET 2000",
+    }) |query_text| {
+        var sql = try std.mem.replaceOwned(u8, a, query_text, "{c}", name);
+        sql = try std.mem.replaceOwned(u8, a, sql, "{f}", from);
+        const right = (try ask(a, sql, .{ .scan_all = true })).text;
+        for ([_]?hw.Cpu{ null, small }) |machine| for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 2 << 20 }) |memory| {
+            errdefer std.debug.print("{d} workers, {?d} bytes, small: {}: {s}\n", .{ workers, memory, machine != null, sql });
+            hw.test_cpu = machine orelse hw.test_x86_typical;
+            const got = try ask(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+            try t.expectEqualStrings(right, got.text);
+            if (memory == null) try t.expect(got.counted > 0);
+            // One worker has all groups anyway, and nobody looks for theirs again. And where all that the dictionaries can
+            // bring isn't little beside the memory, a worker sees first how many it gets.
+            if (shapes.rowsBy(.group_hands_over) > 0) continue;
+            const for_all = machine != null and workers > 1 and memory == null;
+            try t.expectEqual(for_all, shapes.rowsBy(.group_shared_by_key) > 0);
+        };
     };
 }
 

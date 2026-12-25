@@ -69,7 +69,7 @@ class PathParityControlsTest(unittest.TestCase):
                 pp.subprocess.run = fake_run
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    pp.run(types.SimpleNamespace(check=Path("/unused"), duckdb=Path("/unused"), out=out_dir))
+                    pp.run(types.SimpleNamespace(check=Path("/unused"), zpq=None, duckdb=Path("/unused"), out=out_dir))
                 results = json.loads((out_dir / "results.json").read_text())
                 summary = json.loads((out_dir / "summary.json").read_text())
                 return results, summary, buf.getvalue()

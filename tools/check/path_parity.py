@@ -326,6 +326,8 @@ def run(args):
                 else:
                     cmd = [str(args.check), "--cases", str(cases[case_id]), "--duckdb", str(args.duckdb),
                            "--python", os.sys.executable, "--work", str(work), "--parity-case", case_id]
+                    if args.zpq:
+                        cmd.extend(["--zpq", str(args.zpq)])
                     if value is not None:
                         cmd.extend(["--force", f"{knob['name']}={value}"])
                     with (args.out / f"{work.name}.log").open("w") as log:

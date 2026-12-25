@@ -34,8 +34,8 @@ pub const FlagQuery = struct {
     names_by_text: bool = false,
     /// Instead of `aggregate`, `group_by` and `filter`: the same, but parsed before.
     parsed: ?Parsed = null,
-    /// Per input, parallel to `inputs`: read only that piece of the file; null (or a null entry) reads the whole file.
-    pieces: ?[]const ?Piece = null,
+    /// By input, whose name is one file's then: what to read of it, and in which version.
+    pieces: ?[]const Piece = null,
     /// See `partial.Question.settled`.
     settled: ?[]const u8 = null,
 

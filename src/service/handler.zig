@@ -386,7 +386,7 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
             }
         else
             null;
-        var planned_sources = if (req.source_snapshots) |value|
+        var planned_sources = if (if (asked == null) req.source_snapshots else null) |value|
             engine.fanout_plan.decodeSnapshots(plan_storage.allocator(), value) catch |err| {
                 if (err == error.OutOfMemory) return budgetRefusal(allocator, &plan_storage.charged, err);
                 return rejectResponse(allocator, "bad_json", "BadFieldType", "field", "source_snapshots");
@@ -770,16 +770,16 @@ fn withTypes(setting: @import("answer.zig").Setting, part: *const request.Part, 
     return std.fmt.allocPrint(setting.gpa, "{s},\"schema\":\"{b64}\"}}", .{ response[0 .. response.len - 1], types });
 }
 
-/// One `spine.Piece` per input when a request specifies `row_groups`; null entries keep their whole file.
-fn flagPieces(allocator: std.mem.Allocator, req: *const request.Request) !?[]const ?zpq.spine.Piece {
+/// What to read of each input if a request has `row_groups`.
+fn flagPieces(allocator: std.mem.Allocator, req: *const request.Request) !?[]const zpq.spine.Piece {
     const ranges = req.row_groups orelse return null;
-    const out = try allocator.alloc(?zpq.spine.Piece, ranges.len);
+    const out = try allocator.alloc(zpq.spine.Piece, ranges.len);
     for (out, req.inputs, ranges) |*piece, path, range| piece.* = request.pieceOf(path, range);
     return out;
 }
 
 /// A request without SQL, in the words of the command line's flags.
-fn flagsOf(req: *const request.Request, pieces: ?[]const ?zpq.spine.Piece) zpq.spine.FlagQuery {
+fn flagsOf(req: *const request.Request, pieces: ?[]const zpq.spine.Piece) zpq.spine.FlagQuery {
     return .{
         .inputs = req.inputs,
         .names = req.columns,
@@ -1443,6 +1443,30 @@ const TypedStorage = struct {
         return self.arena.allocator();
     }
 };
+
+test "typed storage is charged for the blocks that it gets, not for what is asked of it, and gives them back" {
+    const t = std.testing;
+    var ledger: zpq.core.memory.SharedBudget = .{ .limit = std.math.maxInt(usize) };
+    var storage: TypedStorage = undefined;
+    storage.init(t.allocator, &ledger);
+    for (0..100) |_| _ = try storage.allocator().alloc(u8, 1000);
+    const held = ledger.used.load(.monotonic);
+    try t.expect(held > 100 * 1000);
+    storage.deinit();
+    try t.expectEqual(0, ledger.used.load(.monotonic));
+
+    // One byte short is refused by the budget's name, and nothing stays held.
+    ledger.limit = held - 1;
+    storage.init(t.allocator, &ledger);
+    const refused = for (0..100) |_| {
+        _ = storage.allocator().alloc(u8, 1000) catch |err| break err;
+    } else return error.TestUnexpectedResult;
+    const said = try budgetRefusal(t.allocator, &storage.charged, refused);
+    defer t.allocator.free(said);
+    try t.expect(std.mem.indexOf(u8, said, "\"reason\":\"ExceededMemoryBudget\"") != null);
+    storage.deinit();
+    try t.expectEqual(0, ledger.used.load(.monotonic));
+}
 
 const Partial = struct { args: engine.QueryArgs, members: []const u8 };
 

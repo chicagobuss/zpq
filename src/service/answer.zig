@@ -124,17 +124,18 @@ pub fn aggregate(setting: Setting, memory: std.mem.Allocator, asked: spine.FlagQ
     defer running.deinit();
     const q = &running.q;
     if (part) |it| try it.check(q, setting.diag);
+    const fields = if (part == null) q.schema() else worker.Asked.fields(q.arena.allocator(), q.schema()) catch |err| return q.charged.refusal(err);
     var out: std.Io.Writer.Allocating = .init(memory);
     defer out.deinit();
     const w = &out.writer;
     w.writeAll(before_rows) catch |err| return noRoom(err);
     const grouped = if (asked.parsed) |parsed| parsed.keys != null else asked.group_by != null;
     const state = (if (!grouped) rows: {
-        var sink = spine.jsonl.Sink.initShape(q.schema(), q.shape(), w, setting.diag);
+        var sink = spine.jsonl.Sink.initShape(fields, q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
         break :rows running.run(setting, sink.sink(), true);
     } else rows: {
-        var sink = spine.json.Sink.initShape(q.schema(), q.shape(), w, setting.diag);
+        var sink = spine.json.Sink.initShape(fields, q.shape(), w, setting.diag);
         sink.restart = .{ .ctx = &out, .run = withoutRows };
         break :rows running.run(setting, sink.sink(), true);
     }) catch |err| return noRoom(err);

@@ -47,8 +47,6 @@ test "requests of a 0.6 coordinator have the answers that 0.6.4 gave" {
         const new = (try ask(a, &pool, "ZPQ_ENGINE=spine", try json(a, case[0]))).object;
         const old = case[1].object;
         const same = for (old.keys(), old.values()) |name, *value| {
-            // With keys ours covers their kinds of value too, and it is only ever compared with others of ours.
-            if (std.mem.eql(u8, name, "schema_fingerprint") and old.get("groups").?.array.items.len > 0) continue;
             if (std.mem.eql(u8, name, "agg") and value.* == .array) std.mem.sort(std.json.Value, value.array.items, a, byText);
             if (!std.mem.eql(u8, try json(a, value.*), try json(a, new.get(name) orelse break false))) break false;
         } else new.contains("error") == old.contains("error");
@@ -59,20 +57,31 @@ test "requests of a 0.6 coordinator have the answers that 0.6.4 gave" {
     try t.expectEqual(0, unlike);
 }
 
-test "a plan and what comes with it count towards the memory that a request may have" {
+test "what a part asks for counts towards the memory that it may have, but not the versions of its files" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    var body: std.Io.Writer.Allocating = .init(a);
-    try body.writer.writeAll("\"plan_version\":1,\"operation\":\"partial_aggregate\",\"partial\":{\"inputs\":[\"ci/fixtures/parquet/full_match.parquet\"],\"aggregate\":\"count(*) AS n\",\"source_snapshots\":{\"k\":{\"etag\":\"\",\"size\":0}");
-    for (0..60_000) |i| try body.writer.print(",\"k{d}\":{{\"etag\":\"e{d}\",\"size\":{d}}}", .{ i, i, i });
-    try body.writer.writeAll("}}}");
-    for ([_]usize{ 2 << 20, 64 << 20 }, [_][]const u8{ "reason", "agg" }, [_][]const u8{ "\"ExceededMemoryBudget\"", "{\"_a0\":1600}" }) |limit, name, want| {
-        const got = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"max_memory\":{d},{s}", .{ limit, body.written() }));
-        try t.expectEqualStrings(want, try json(a, got.object.get(name) orelse return error.Missing));
+    const start = "\"plan_version\":1,\"operation\":\"partial_aggregate\",\"partial\":{\"inputs\":[\"ci/fixtures/parquet/full_match.parquet\"],\"aggregate\":\"count(*) AS n\",";
+    var versions: std.Io.Writer.Allocating = .init(a);
+    try versions.writer.writeAll(start ++ "\"source_snapshots\":{\"k\":{\"etag\":\"\",\"size\":0}");
+    for (0..60_000) |i| try versions.writer.print(",\"k{d}\":{{\"etag\":\"e{d}\",\"size\":{d}}}", .{ i, i, i });
+    try versions.writer.writeAll("}}}");
+    var filter: std.Io.Writer.Allocating = .init(a);
+    try filter.writer.writeAll(start ++ "\"filter\":\"n >= 0 OR n IN (0");
+    for (1..60_000) |i| try filter.writer.print(",{d}", .{i});
+    try filter.writer.writeAll(")\"}}");
+    // The first is one reference to a request that is there anyway: a map of its own would take 2.6 MB more.
+    for ([_]struct { usize, []const u8, []const u8, []const u8 }{
+        .{ 2 << 20, versions.written(), "agg", "{\"_a0\":1600}" },
+        .{ 2 << 20, filter.written(), "reason", "\"ExceededMemoryBudget\"" },
+        .{ 64 << 20, filter.written(), "agg", "{\"_a0\":1280}" },
+    }) |case| {
+        const got = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"max_memory\":{d},{s}", .{ case[0], case[1] }));
+        errdefer std.debug.print("{s}\n", .{json(a, got) catch ""});
+        try t.expectEqualStrings(case[3], try json(a, got.object.get(case[2]) orelse return error.Missing));
     }
 }
 
@@ -154,11 +163,51 @@ test "workers agree on the types of files that store a column as different ones"
         try t.expectEqual(6, rows.len);
         for (rows) |row| try t.expect(std.mem.indexOfScalar(u8, row.object.get("_g0").?.number_string, '.') != null);
     }
-    // Without a preparation nobody knows, so the coordinator has to notice.
-    var prints: [2][]const u8 = undefined;
-    for (files, &prints) |file, *print| {
-        const got = try ask(a, &pool, engine, try std.fmt.allocPrint(a, "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[\"{s}\"],{s}}}}}", .{ file, fold }));
+}
+
+test "parts by keys of two kinds go together only if equal values are written alike" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pool: service.PersistentPool = .sized(256 << 20);
+    defer pool.deinit();
+    // What 0.6.4 writes for each of them, always with this fingerprint. A coordinator compares only these two things.
+    const of_064 = "215865bb";
+    const seconds = [_][]const u8{ "[0,1000,2000]", "[0,1000000,2000000]", "[0,1000000000,2000000000]" };
+    const Case = struct { []const u8, []const u8 };
+    const cases = [_]Case{
+        .{ "i32", "[0,1,2]" },                   .{ "i64", "[0,1,2]" },                .{ "u8", "[0,1,2]" },
+        .{ "f32", "[0,0.10000000149011612,1]" }, .{ "f64", "[0,0.1,1]" },              .{ "boolean", "[false,null,true]" },
+        .{ "date", "[0,1,2]" },                  .{ "text", "[\"0\",\"1\",\"1.0\"]" }, .{ "ts_ms", seconds[0] },
+        .{ "ts_us", seconds[1] },                .{ "ts_ns", seconds[2] },             .{ "utc_ms", seconds[0] },
+        .{ "utc_us", seconds[1] },               .{ "time_ms", seconds[0] },           .{ "time_us", seconds[1] },
+        .{ "time_ns", seconds[2] },
+    };
+    var prints: [cases.len][]const u8 = undefined;
+    for (cases, &prints) |case, *print| {
+        const got = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[\"ci/fixtures/parquet/key_kinds.parquet\"],\"aggregate\":\"count(*)\",\"group_by\":\"{s} AS k\"}}}}", .{case[0]}));
+        errdefer std.debug.print("{s}: {s}\n", .{ case[0], json(a, got) catch "" });
+        var keys: std.json.Array = .init(a);
+        for (got.object.get("agg").?.array.items) |row| try keys.append(row.object.get("_g0").?);
+        std.mem.sort(std.json.Value, keys.items, a, byText);
+        try t.expectEqualStrings(case[1], try json(a, .{ .array = keys }));
         print.* = got.object.get("schema_fingerprint").?.string;
     }
-    try t.expect(!std.mem.eql(u8, prints[0], prints[1]));
+    // One moment is another number in each unit, so times never go together with anything of another kind.
+    const times = 8;
+    for (prints[0..times]) |print| try t.expectStringStartsWith(print, of_064);
+    for (prints[times..], times..) |print, i| for (prints[0..i]) |other| try t.expect(!std.mem.eql(u8, print, other));
+
+    // Columns that are a DECIMAL differ already, by the scale too.
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const whole = try std.fmt.allocPrint(a, "{s}/whole.parquet", .{try tmp.dir.realPathFileAlloc(t.io, ".", a)});
+    const wrote = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"select\":\"id AS value\",\"output_url\":\"{s}\"}}", .{whole}));
+    try t.expect(wrote.object.contains("ok"));
+    var others: [3][]const u8 = undefined;
+    for ([_][]const u8{ whole, "ci/fixtures/parquet/legacy_decimal_s2.parquet", "ci/fixtures/parquet/legacy_decimal_s4.parquet" }, &others, 0..) |file, *print, i| {
+        const got = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"operation\":\"partial_aggregate\",\"plan_version\":1,\"partial\":{{\"inputs\":[\"{s}\"],\"aggregate\":\"count(*)\",\"group_by\":\"value\"}}}}", .{file}));
+        print.* = got.object.get("schema_fingerprint").?.string;
+        for (others[0..i]) |other| try t.expect(!std.mem.eql(u8, print.*, other));
+    }
 }

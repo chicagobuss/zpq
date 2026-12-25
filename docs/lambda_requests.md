@@ -58,6 +58,8 @@ once whatever n is, and the coordinator need not know it.
 The ranges are checked twice: one that is not two non-negative integers with `start <= end` (or three with also
 `0 < of` and `end <= of`), or an array whose length is not the number of inputs, is `bad_json`/`BadFieldType`
 naming `row_groups`; an `end` past the input's row groups is `engine`/`RowGroupOutOfRange` naming the input.
+
+A CSV file has no row groups: whatever its entry says, all of it is read. So give it to one worker only.
 The field cannot be combined with `sql`. Statistics pruning,
 Bloom filters and the response's `rows_in`/`row_groups_in` all see only the slice. `zpq fanout`
 splits inputs this way and merges the answers.
@@ -84,7 +86,7 @@ parsing. The answer is the aggregate response plus:
 | Field | Meaning |
 |-------|---------|
 | `partial_version` | `1`, as in zpq 0.6. |
-| `schema_fingerprint` | 32 hex digits: the first 16 bytes of SHA-256 over the inputs' schema as the aggregate's schema check compares inputs (element count, nesting, names in lower case, DECIMAL scale), and over the kinds of value of the `group_by` keys, whole numbers of any width alike. Two workers' fingerprints are equal when one worker reading both their inputs would accept them together. |
+| `schema_fingerprint` | 32 hex digits: the first 16 bytes of SHA-256 over the inputs' schema as the aggregate's schema check compares inputs (element count, nesting, names in lower case, DECIMAL scale), and over the units of `group_by` keys that are a TIME or TIMESTAMP, since an answer has these as the numbers that the file stores. A coordinator puts only parts with the same one together. |
 | `plan_digest` | 32 hex digits: the first 16 bytes of SHA-256 over the plan's JSON. |
 | `aggregates`, `groups` | As in the `prepare_aggregate` response: each aggregate's merge function and output name, and the group output names. |
 

@@ -78,6 +78,20 @@ test "the parts of a query that workers answer make its answer" {
     }
 }
 
+test "a file that a worker gets is the one of that name, even if it looks like a pattern" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // no file there has such a name
+    var w: Worker = .init();
+    defer w.deinit();
+    const a = w.arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "st*r.parquet", "star.parquet" }) |name| try std.Io.Dir.cwd().copyFile(file, tmp.dir, name, t.io, .{});
+    const folder = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const got = try w.ask(try std.fmt.allocPrint(a, "{s}\"sql\":\"SELECT count(*) FROM t\",\"split\":{{\"name\":\"t\",\"files\":[\"{s}/st*r.parquet\"]}}}}", .{ start, folder }));
+    errdefer std.debug.print("{s}\n", .{got});
+    try t.expectEqual(1, (try std.json.parseFromSliceLeaky(Reply, a, got, .{ .ignore_unknown_fields = true })).files_in);
+}
+
 test "a worker says why it can't answer its part, and what its files store if that may be the reason" {
     var w: Worker = .init();
     defer w.deinit();

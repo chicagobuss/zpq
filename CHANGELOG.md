@@ -59,9 +59,10 @@ available runs for each query.
 - Use `sum`, `avg` and `avg_state` on BOOLEAN. Several quantiles of the same column share work.
   An OR filter can skip a group or page when every branch rules it out.
 - [Lambda fan-out](docs/lambda-and-s3.md) sizes work by the bytes to read and waits for capacity
-  after throttling. Lambda also accepts `sql` requests (0.6.4 did not). **Upgrade coordinators and workers together.**
-  Workers accept structured plans v1 and v2. The original aggregate workers now use v2 partial results for exact DECIMAL
-  averages, and a mismatch with a 0.6.4 worker fails with `UnsupportedPartialVersion` and an upgrade hint.
+  after throttling. Lambda also accepts `sql` requests (0.6.4 did not). **Upgrade workers first, all of a function
+  together, then coordinators.** A 0.6.4 coordinator can use new workers, except for requests with `join`
+  ([what it refuses while workers are mixed](docs/lambda-and-s3.md)). A new coordinator refuses 0.6.4 workers with
+  `UnsupportedPartialVersion` and an upgrade hint.
   Worker refusals report `WorkerRefused: <Reason>`. In fan-out aggregates, `count(distinct ...)`, `stddev` and empty
   files now work; integer counts and sums print as integers instead of `2000.0`; `--group-by "(g)"` names the key `g`;
   an unknown `--order-by` without groups is refused (`UnknownOrderColumn`); and a duplicate key, two aggregates with the

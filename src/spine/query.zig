@@ -404,8 +404,8 @@ pub const Query = struct {
         diag: ?*Diag,
         /// Command-line flags name several files for the one table there is. Null if a table's name is its file.
         inputs: ?[]const []const u8 = null,
-        /// Per input, parallel to `inputs`: restrict that literal file to a row-group span and optional version.
-        pieces: ?[]const ?read.Piece = null,
+        /// `FlagQuery.pieces`
+        pieces: ?[]const read.Piece = null,
         /// Caller-owned in-memory files (e.g. WASI). Null for filesystem/remote sources.
         memory: ?[]const MemoryFile = null,
         /// One table is only a part of what its name says.
@@ -437,12 +437,7 @@ pub const Query = struct {
             var use = files.use;
             var names: []const []const u8 = files.inputs orelse &.{name};
             if (files.pieces) |given| {
-                if (given.len != names.len) return error.RowGroupOutOfRange;
-                const own = try arena.alloc(read.Piece, given.len);
-                for (own, names, given) |*dst, path, maybe| {
-                    dst.* = maybe orelse .{ .path = path };
-                }
-                use.pieces = own;
+                use.pieces = given;
             }
             if (files.split) |split| if (split.question.split) |own_name| if (std.mem.eql(u8, name, own_name)) {
                 const own = try arena.alloc([]const u8, split.files.len);
@@ -1609,7 +1604,7 @@ test "FlagQuery.pieces keeps duplicate inputs, checks versions, and rejects out-
         .aggregate = "count(*) AS c",
         .pieces = &.{
             .{ .path = path, .span = .{ .start = 0, .end = 3, .of = null } },
-            null,
+            .{ .path = path },
         },
     }, null);
     try t.expectEqual(@as(i64, 2200), overlap.rows);

@@ -16,14 +16,30 @@ const Diag = zpq.core.diag.Diag;
 const Fold = spine.FlagQuery.Parsed;
 
 /// The version of a file that somebody saw before: 0.6 has its ETag without quotes.
-const Seen = struct { etag: []const u8, size: u64 };
+const Seen = struct {
+    etag: []const u8,
+    size: u64,
+
+    /// Of the request's own JSON, so that thousands of files take no memory twice.
+    fn of(value: std.json.Value) error{BadSnapshots}!Seen {
+        if (value != .object or value.object.count() != 2) return error.BadSnapshots;
+        const etag = value.object.get("etag") orelse return error.BadSnapshots;
+        const size = value.object.get("size") orelse return error.BadSnapshots;
+        if (etag != .string) return error.BadSnapshots;
+        return .{ .etag = etag.string, .size = switch (size) {
+            .integer => |n| std.math.cast(u64, n) orelse return error.BadSnapshots,
+            .number_string => |digits| std.fmt.parseInt(u64, digits, 10) catch return error.BadSnapshots,
+            else => return error.BadSnapshots,
+        } };
+    }
+};
 const SeenByPath = std.json.ArrayHashMap(Seen);
 
 /// A request of these, understood.
 pub const Asked = struct {
     flags: spine.FlagQuery,
     /// The versions of the files that the coordinator named. Otherwise it wants to know them, and compares.
-    seen: ?SeenByPath = null,
+    seen: ?std.json.ObjectMap = null,
     /// What the coordinator puts parts together by. A plan's was in the answer to its preparation.
     merge: ?Merge = null,
 
@@ -40,25 +56,22 @@ pub const Asked = struct {
             asked.flags.parsed = merge.fold;
             asked.merge = merge;
         }
-        const seen: ?SeenByPath = if (req.source_snapshots) |value|
-            std.json.parseFromValueLeaky(SeenByPath, arena, value, .{}) catch |err|
-                return if (err == error.OutOfMemory) error.OutOfMemory else error.BadSnapshots
-        else
-            null;
-        asked.seen = seen;
+        if (req.source_snapshots) |value| {
+            for (value.object.values()) |one| _ = try Seen.of(one);
+            asked.seen = value.object;
+        }
         // Always, for a name with a `*` is a file's here: the preparation has looked behind the patterns.
-        const pieces = try arena.alloc(?spine.Piece, req.inputs.len);
+        const pieces = try arena.alloc(spine.Piece, req.inputs.len);
         for (pieces, req.inputs, 0..) |*piece, path, i| {
-            piece.* = if (req.row_groups) |ranges| request.pieceOf(path, ranges[i]) else null;
-            if (piece.* == null) piece.* = .{ .path = path };
-            const known = seen orelse continue;
+            piece.* = request.pieceOf(path, if (req.row_groups) |ranges| ranges[i] else null);
+            const known = asked.seen orelse continue;
             if (!zpq.core.remote_url.isRemoteUrl(path)) continue;
-            const version = known.map.get(path) orelse {
+            const version: Seen = try .of(known.get(path) orelse {
                 Diag.setInput(diag, path, error.InputChanged);
                 return error.InputChanged;
-            };
+            });
             if (version.etag.len == 0) continue;
-            piece.*.?.version = try quoted(arena, version.etag);
+            piece.version = try quoted(arena, version.etag);
         }
         asked.flags.pieces = pieces;
         return asked;
@@ -70,11 +83,21 @@ pub const Asked = struct {
         const source = q.bound.sources[0];
         if (!source.remote) return;
         for (source.paths, spine.snapshot.all(source).?.files) |path, file| {
-            const version = seen.map.get(path) orelse continue;
+            const version = Seen.of(seen.get(path) orelse continue) catch unreachable;
             if (version.etag.len == 0 or version.size == file.len) continue;
             Diag.keepInput(diag, path, error.InputChanged);
             return error.InputChanged;
         }
+    }
+
+    /// How to write the rows of a part: 0.6 writes a FLOAT as the DOUBLE that it is, 0.10000000149011612 and not 0.1. In
+    /// another worker's part that would be another group, or another least value.
+    pub fn fields(arena: std.mem.Allocator, own: spine.contract.Schema) !spine.contract.Schema {
+        const all = try arena.dupe(spine.contract.Field, own);
+        for (all) |*field| if (field.meaning == .float) {
+            field.meaning = .float64;
+        };
+        return all;
     }
 
     /// What stands in the answer beside an aggregate's, each member with a comma before it.
@@ -317,8 +340,9 @@ fn quoted(arena: std.mem.Allocator, etag: []const u8) ![]const u8 {
 }
 
 /// Two workers' are the same if their files have the same columns, as 0.6 compares them: the names in small letters,
-/// the groups they are in, and the scale of a DECIMAL. Keys count with their kind of value too, or else a 1 in one
-/// worker's files and a 1.0 in another's would be two groups.
+/// the groups they are in, and the scale of a DECIMAL. Of the keys, times count too: an answer has them as the numbers
+/// that a file stores, so with another unit one moment would be two groups. No other key does, since 0.6 leaves them all
+/// out, and while a function is updated one query has workers of both.
 /// Null for CSV files, which don't say what they hold.
 fn fingerprint(q: *const spine.Query, keys: usize) ?[16]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
@@ -333,10 +357,19 @@ fn fingerprint(q: *const spine.Query, keys: usize) ?[16]u8 {
         word(&h, @intFromBool(kind != null));
         if (kind) |it| word(&h, @bitCast(@as(i64, it.scale)));
     }
-    for (q.schema()[0..keys]) |field| h.update(switch (field.meaning) {
-        .int => "int",
-        else => |meaning| @tagName(meaning),
-    });
+    for (q.schema()[0..keys], 0..) |field, i| switch (field.meaning) {
+        .time, .timestamp => |clock| {
+            word(&h, i);
+            h.update(@tagName(field.meaning));
+            h.update(@tagName(clock.unit));
+            word(&h, @intFromBool(clock.utc));
+        },
+        .int96 => {
+            word(&h, i);
+            h.update("int96");
+        },
+        else => {},
+    };
     return h.finalResult()[0..16].*;
 }
 

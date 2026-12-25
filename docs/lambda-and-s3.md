@@ -110,12 +110,18 @@ zig build lambda -Doptimize=ReleaseFast -Dstrip=true -Dtarget=aarch64-linux-musl
 ```
 
 Workers refuse a coordinator built from another version or commit (`OtherProgram`), including a later
-commit of `main`. A partial version mismatch with a 0.6.4 worker fails with `UnsupportedPartialVersion`, and
-worker refusals report `WorkerRefused: <Reason>`. Upgrade the program and the function together.
+commit of `main`. With a worker of 0.6.4 it fails with `UnsupportedPartialVersion`. Worker refusals report
+`WorkerRefused: <Reason>`.
 
-If you invoke workers yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`
-(version 1). The original `partial_aggregate` protocol uses version 2, carrying `avg_decimal` for
-DECIMAL averages. Workers accept both nested structured plans (v1) and flat node lists (v2).
+A coordinator of 0.6 can use the workers of this version, except for requests with `join`. So upgrade the function first,
+then the program. Replacing all workers of a function together is the simplest. While some are of 0.6 and some of this
+version, a coordinator of 0.6 refuses two kinds of query: with `SchemaMismatch`, named files grouped by a TIME or
+TIMESTAMP, and with `WorkerRefused`, a pattern whose files store a column as different types, if a worker of
+this version prepared it.
+
+If you invoke workers yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`.
+`prepare_aggregate`, `plan` and `partial_aggregate` are those of 0.6
+([format](../tools/serverless/PLAN-V1.md)).
 
 The coordinator checks the program revision,
 query, grouping, share and file versions. It emits an answer only after every share has arrived and

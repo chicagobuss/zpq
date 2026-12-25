@@ -146,9 +146,9 @@ pub const Part = struct {
     }
 };
 
-/// The piece of a file that a range of `row_groups` names, or null for all of it.
-pub fn pieceOf(path: []const u8, range: ?RowGroupRange) ?@import("zpq").spine.Piece {
-    const it = range orelse return null;
+/// The piece of a file that an entry of `row_groups` names.
+pub fn pieceOf(path: []const u8, range: ?RowGroupRange) @import("zpq").spine.Piece {
+    const it = range orelse return .{ .path = path };
     return .{ .path = path, .span = .{ .start = it.start, .end = it.end, .of = it.of } };
 }
 

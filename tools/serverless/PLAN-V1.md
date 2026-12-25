@@ -58,8 +58,8 @@ For inputs that are not `*` patterns the coordinator makes no call before the sc
 `prepare_aggregate` builds, reads its own footers, and answers with `partial_version: 1`, `schema_fingerprint`,
 `plan_digest`, `aggregates` and `groups` beside its partial `agg`. The coordinator merges only when every answer
 carries `partial_version: 1` and the same fingerprint, digest, aggregates and groups, and otherwise refuses naming
-the inputs. With a `group_by`, a worker of today and one of 0.6 have different fingerprints, so one query can't use
-both.
+the inputs. With a `group_by` on a TIME or TIMESTAMP, a worker of today and one of 0.6 have different fingerprints, so
+one query can't use both.
 
 A worker that predates `partial_aggregate` receives the envelope but refuses it before it opens an input: 0.5.1
 rejects the unknown `operation` (`stringToEnum` fails) and 0.5.0 finds no top-level `inputs`, `s3_url` or `sql`

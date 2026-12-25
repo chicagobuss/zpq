@@ -1424,8 +1424,8 @@ fn resolveCallType(func: ast.Func, args: []const *ast.Expr, file: ?*const schema
     }
 }
 
-/// An operator over two operands, with the file the operands' columns belong to, which proves the SQL integer type a `%` or `//` checks its
-/// overflow in.
+/// An operator over two operands, with the file that their columns belong to: it proves the SQL integer type whose overflow
+/// a `%` or `//` checks.
 pub fn makeBinopIn(arena: std.mem.Allocator, file: ?*const schema.FileMetaData, op: ast.Op, l: ast.Expr, r: ast.Expr) Error!ast.Expr {
     try rejectUnsigned64Operand(l);
     try rejectUnsigned64Operand(r);

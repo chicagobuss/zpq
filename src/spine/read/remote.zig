@@ -510,6 +510,11 @@ pub const Remote = struct {
     fn parallel(r: *const Remote) usize {
         return @max(1, r.plan.window.jobs);
     }
+    /// How much of what is `left` of a range the next request asks for. A rest of less than a part comes with the part
+    /// before it: a request of its own would take longer to answer than to transfer.
+    fn partOf(r: *const Remote, left: usize) usize {
+        return if (r.part == 0 or left / 2 < r.part) left else r.part;
+    }
     /// The next request for a feed.
     fn nextPart(r: *Remote, load: *Load) Request {
         const left = load.into.len - load.asked;
@@ -517,7 +522,7 @@ pub const Remote = struct {
             .piece = &r.pieces[load.piece],
             .load = load,
             .from = load.asked,
-            .len = if (r.part == 0) left else @min(left, r.part),
+            .len = r.partOf(left),
         };
         load.asked += q.len;
         load.active += 1;
@@ -549,8 +554,7 @@ pub const Remote = struct {
                 if (!r.admit(p, mine != null)) return null;
                 if (p.state != .coming) continue;
             }
-            const most = if (r.part == 0) p.bytes.len else r.part;
-            const q: Request = .{ .piece = p, .from = p.asked, .len = @min(most, place(p.spans, p.asked).len) };
+            const q: Request = .{ .piece = p, .from = p.asked, .len = r.partOf(place(p.spans, p.asked).len) };
             p.asked += q.len;
             p.active += 1;
             r.requests += 1;
@@ -921,7 +925,7 @@ fn join(r: *Remote, prof: ?*profile.Thread) !void {
     }
     if (planning.t == null) return;
     var requests: usize = 0;
-    for (all) |span| requests += if (r.part == 0) 1 else std.math.divCeil(usize, span.len, r.part) catch unreachable;
+    for (all) |span| requests += if (r.part == 0) 1 else @max(1, span.len / r.part);
     var gone: usize = 0;
     for (r.pieces) |p| gone += @intFromBool(p.state == .gone);
     planning.end(.plan_ranges, profile.args(.{ chunks.items.len, all.len, requests, wanted, r.pieces.len, gone }));

@@ -112,7 +112,8 @@ test "spine read: every value is in place however many parts a row group comes i
                 try t.expectEqualStrings(want.text.items, got.text.items);
                 const fetched = f.server.get_bytes - before[1];
                 try t.expect(fetched <= f.bytes.len);
-                try t.expect(f.server.gets - before[0] >= fetched / part);
+                // The last part of a range is almost twice as large at most.
+                try t.expect(f.server.gets - before[0] > fetched / (2 * part));
             }
         };
     }
@@ -126,16 +127,16 @@ test "spine read: no more is on its way than the window has room for, however lo
     for ([_]Case{
         // A row group whole: as many parts of it as may be asked for at once.
         .{ .path = texts, .bytes = 64 << 20, .part = 20_000, .asked = 16 },
-        // Two whole row groups have room, in six parts each.
-        .{ .path = groups, .bytes = 60_000, .part = 5_000, .asked = 12 },
+        // Two whole row groups have room, in five parts each: the last one is of 6 KB.
+        .{ .path = groups, .bytes = 60_000, .part = 5_000, .asked = 10 },
         // But then there would be none for the tile of the first.
-        .{ .path = groups, .bytes = 60_000, .part = 5_000, .asked = 6, .memory = 100_000 },
+        .{ .path = groups, .bytes = 60_000, .part = 5_000, .asked = 5, .memory = 100_000 },
         // One has, page by page: of each column as much as its part of the window has room for.
         .{ .path = groups, .bytes = 20_000, .part = 2_000, .asked = 8 },
         // Pages that are larger than the window, but a tile fits beside two of each column.
-        .{ .path = texts, .bytes = 100_000, .part = 20_000, .asked = 14 },
+        .{ .path = texts, .bytes = 100_000, .part = 20_000, .asked = 10 },
         // If it doesn't, each column begins with its share of the window.
-        .{ .path = texts, .bytes = 100_000, .part = 20_000, .asked = 6, .memory = 1_000_000 },
+        .{ .path = texts, .bytes = 100_000, .part = 20_000, .asked = 4, .memory = 1_000_000 },
     }) |case| {
         var f: Fixture = undefined;
         try f.serve(case.path);

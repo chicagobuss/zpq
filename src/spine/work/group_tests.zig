@@ -1151,6 +1151,70 @@ test "whether rows are read twice goes by how much they add to the groups, texts
     }
 }
 
+test "whether rows with codes are read twice goes by what they bring, and by all groups that a worker will have" {
+    const per_tile = 4096;
+    const all = 100 * per_tile;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // There are always more groups than the worker keeps to itself, and the first rows nearly all make one.
+    for ([_]struct { keys: usize, different: u32, brings: bool, twice: bool }{
+        // To count a row by its code takes less than to read it again.
+        .{ .keys = 1, .different = 6000, .brings = false, .twice = false },
+        // A value goes to its group, wherever that is.
+        .{ .keys = 1, .different = 6000, .brings = true, .twice = true },
+        // Several keys take longer to read, so it depends on how many groups there will be. The first rows tell.
+        .{ .keys = 2, .different = 80, .brings = false, .twice = false },
+        .{ .keys = 2, .different = 80, .brings = true, .twice = false },
+        .{ .keys = 2, .different = 500, .brings = false, .twice = true },
+        .{ .keys = 2, .different = 500, .brings = true, .twice = true },
+    }) |case| {
+        errdefer std.debug.print("{any}\n", .{case});
+        _ = arena.reset(.retain_capacity);
+        const number: c.Field = .{ .name = "x", .meaning = c.Meaning.int64, .nullable = true };
+        const totals: []const c.Total = &.{ .{ .keep = .count }, .{ .keep = .int, .arg = .of(2) } };
+        const answers: []const c.Answer = &.{ .{ .of = 0, .as = .itself }, .{ .of = 1, .as = .itself } };
+        const n = 1 + @as(usize, @intFromBool(case.brings));
+        const st = try group.startWith(.{
+            .relation = .of(0),
+            .inputs = &.{},
+            .schema = try a.dupe(c.Field, (&@as([4]c.Field, @splat(number)))[0 .. case.keys + n]),
+            .op = .{ .group = .{
+                .keys = (&[_]c.ProgramId{ .of(0), .of(1) })[0..case.keys],
+                .totals = totals[0..n],
+                .answers = answers[0..n],
+                .loop = .coded,
+                .few = 0,
+                .size = .{ .rows = all, .segments = 1 },
+            } },
+        }, &.{}, .{ .allocator = t.allocator, .bytes = 1 << 30 }, 1, evaluator, .{
+            .own = 128 << 10,
+            .lists = null,
+            .waiting = 0,
+            .cache = 32 << 10,
+        });
+        defer st.deinit(st.ctx);
+        const w = st.worker(st.ctx, 0);
+        var random: std.Random.DefaultPrng = .init(7);
+        const values = try a.alloc(i64, case.different);
+        for (values, 0..) |*value, i| value.* = @intCast(i * 1000);
+        const twice = for (0..all / per_tile) |tile| {
+            var columns: [3]c.Column = undefined;
+            for (columns[0..2]) |*key| {
+                const codes = try a.alloc(u32, per_tile);
+                for (codes) |*code| code.* = random.random().uintLessThan(u32, case.different);
+                key.* = .{ .data = .{ .dictionary = .{ .values = .{ .int = values }, .codes = codes, .id = 1 } } };
+            }
+            const brought = try a.alloc(i64, per_tile);
+            @memset(brought, 3);
+            columns[2] = .{ .data = .{ .int = brought } };
+            const reply = try w.tile(w.ctx, .{ .len = per_tile, .columns = &columns, .segment = 0, .first = tile * per_tile });
+            if (reply.flow == .not_proven) break true;
+        } else false;
+        try t.expectEqual(case.twice, twice);
+    }
+}
+
 /// The same segment as `parts` tiles or fewer. Each has a copy of the texts that is gone when the next one comes.
 fn countInTiles(
     store: c.RunningStep,

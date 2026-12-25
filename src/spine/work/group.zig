@@ -119,6 +119,10 @@ test "groups: how many there will be is seen from how fast they become more" {
 /// To read a row for the second time takes about as long as to make so many bytes of groups.
 const read_again = 12;
 
+/// Which groups say whether to read twice: those that the first rows have made, or all that a worker will have, as far as
+/// these tell. Rows that find their groups by codes are quick once the groups are there, so the first ones say too little.
+const Judged = enum { first, all };
+
 /// How much one worker keeps to itself.
 pub const Sizes = struct {
     /// The most bytes that its own groups take.
@@ -812,7 +816,7 @@ const Group = struct {
                 w.folded +|= groups.len;
             }
             const most = w.mostByEntry();
-            if (w.shouldReadTwice(most)) return false;
+            if (w.shouldReadTwice(most, w.read, .first)) return false;
             if (w.own.size() <= most) return true;
             if (s.sizes.lists) |plan| {
                 if (w.codes) |*codes| {
@@ -887,7 +891,11 @@ const Group = struct {
                     s.sizes.closeBy()
                 else
                     s.sizes.own;
-                if (w.shouldReadTwice(most)) return .{ .flow = .{ .not_proven = .proof } };
+                // What a row brings goes to groups all over the memory, codes or not, and to read one key again takes less
+                // than that. Several keys take more, and rows that are only counted go to the place of their code.
+                const judged: Judged = if (by_codes and (by.len > 1 or w.codes.?.only_counts)) .all else .first;
+                if (w.shouldReadTwice(@min(most, s.sizes.own), w.read -| (input.len - from), judged))
+                    return .{ .flow = .{ .not_proven = .proof } };
                 if (w.own.size() <= most) continue;
                 if (s.sizes.lists) |plan| {
                     if (w.close and w.repeats()) {
@@ -919,20 +927,26 @@ const Group = struct {
         /// Whether to read all rows twice, and make only the groups that are wanted, takes less than to go on. The more
         /// groups the rows make, the sooner it does, and they have to fit into the memory. This is asked once, when there
         /// are more than `most`, as many as the worker keeps to itself: after that, what has been done is worth too much.
-        /// Their texts count too, since they are made for nothing if it begins again.
-        fn shouldReadTwice(w: *Worker, most: usize) bool {
+        /// Their texts count too, since they are made for nothing if it begins again. `read`: how many rows made these.
+        fn shouldReadTwice(w: *Worker, most: usize, read: u64, judged: Judged) bool {
             const s = w.shared;
             const enough = s.plan.few orelse return false;
             if (w.goes_on) return false;
             const groups: u64 = w.own.len();
-            if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = w.read, .made = groups } };
+            if (groups >= 2 * w.doubled[1].made) w.doubled = .{ w.doubled[1], .{ .read = read, .made = groups } };
             if (w.own.size() + w.own.texts.bytes <= most) return false;
             w.goes_on = true;
             const all = if (s.plan.size) |size| size.rows else std.math.maxInt(u64);
             if (all <= enough) return false;
             const made = groups *| s.layout.mostBytes() +| w.own.texts.bytes;
-            if (made > w.read *| read_again) return true;
-            const in_all = groupsIn(all, w.read, groups, w.doubled[0].read, w.doubled[0].made);
+            const before = w.doubled[0];
+            const own = all / s.workers.len;
+            const has, const of = switch (judged) {
+                .first => .{ groups, read },
+                .all => .{ groupsIn(own, read, groups, before.read, before.made), own },
+            };
+            if (@as(u128, made) * has / @max(1, groups) > of *| read_again) return true;
+            const in_all = groupsIn(all, read, groups, before.read, before.made);
             return @as(u128, made) * in_all / @max(1, groups) > s.lease.bytes / 2;
         }
 

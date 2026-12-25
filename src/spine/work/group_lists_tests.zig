@@ -798,25 +798,36 @@ test "a worker's groups go beyond its cache only if the rows so far say that the
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]struct { u32, bool }{ .{ 1 << 30, true }, .{ 20_000, true }, .{ 800, false } }) |case| {
-        const different, const early = case;
-        errdefer std.debug.print("{d} different keys\n", .{different});
+    // All of 3800 fit too. When their slots have just grown, they take half as much again for each group as in the end.
+    // But to have them all is worth it only with enough rows for each.
+    for ([_]struct { u32, usize, usize, ?u64, usize }{
+        .{ 1 << 30, 64 << 10, 4 << 10, null, 512 },
+        .{ 1 << 30, 64 << 10, 4 << 10, 1 << 40, 512 },
+        .{ 20_000, 64 << 10, 4 << 10, null, 512 },
+        .{ 800, 64 << 10, 4 << 10, null, 0 },
+        .{ 3800, 98 << 10, 60 << 10, 3800 * 20, 0 },
+        .{ 3800, 98 << 10, 60 << 10, 3800 * 5, 3000 },
+        .{ 3800, 98 << 10, 60 << 10, null, 3000 },
+    }) |case| {
+        const different, const most, const cache, const in_all, const before = case;
+        errdefer std.debug.print("{d} different keys in {?d} rows\n", .{ different, in_all });
         const input: Input = .{ .keys = &.{0}, .different = different };
         const whole = try input.tile(a);
-        const step = try stepOf(a, input, .any, 1);
+        var step = try stepOf(a, input, .any, 1);
+        if (in_all) |all| step.op.group.size = .{ .rows = all, .segments = 8 };
         shapes.forget();
         const lease: c.Lease = .{ .allocator = t.allocator, .bytes = 1 << 20 };
         const running = try group.startWith(step, &.{}, lease, 1, evaluator, .{
-            .own = 64 << 10,
+            .own = most,
             .lists = .{ .shares = 32, .chunk = 1 << 10 },
             .waiting = 1 << 30,
-            .cache = 4 << 10,
+            .cache = cache,
         });
         defer running.deinit(running.ctx);
         const outcome = try feed(running, a, whole, 1, zero);
         try compare(a, outcome.sealed, input, whole, &try .of(a, input, whole), 1, .any, zero);
         const own = shapes.rowsBy(.group_begins_lists);
-        if (early) try t.expect(own > 0 and own < 512) else try t.expectEqual(0, own);
+        if (before > 0) try t.expect(own > 0 and own < before) else try t.expectEqual(0, own);
     }
 }
 

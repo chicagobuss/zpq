@@ -60,6 +60,10 @@ comptime {
 const at_once = 64 << 10;
 /// After so many rows it is known whether the next ones have groups that are there.
 const enough_rows = 16 << 10;
+/// How many rows a worker should have for each key to keep the groups of all keys to itself, rather than send its rows to
+/// their shares. A group of its own has to be made, and brought together with those of the others. With 19 rows for each
+/// key that takes half as long, and with 4 twice as long.
+const worth_its_own = 10;
 /// How many groups of an earlier step a worker takes at once.
 const groups_at_once = 16 << 10;
 /// Where no row stands, and none comes later.
@@ -726,17 +730,27 @@ const Group = struct {
             w.entries.of += n;
             w.entries.rows +|= std.math.lossyCast(usize, input.rows);
             const for_all = w.bringsAll(n);
+            // Each is a group of its own, so there will be no fewer of them.
+            if (!for_all and !w.lends and n > w.own.len() and n *| s.layout.mostBytes() <= w.mostByEntry()) {
+                try w.own.expect(n - w.own.len());
+                try w.own.expectRecords(n, s.workers.len, s.lease.bytes);
+            }
             var left: []const u32 = listed[0..n];
+            // The same memory for each block of them: there can be as many as a row group has rows.
+            const all_times = try a.alloc(u64, @min(n, c.Lease.most_rows));
+            const all_positions = try a.alloc(c.Position, all_times.len);
             while (left.len > 0) {
                 const codes = left[0..@min(left.len, c.Lease.most_rows)];
                 left = left[codes.len..];
-                const times = try a.alloc(u64, codes.len);
-                const positions = try a.alloc(c.Position, codes.len);
+                const times = all_times[0..codes.len];
+                const positions = all_positions[0..codes.len];
                 for (times, positions, codes) |*count, *at, code| {
                     count.* = from.times[code];
                     at.* = .{ .segment = input.segment, .row = if (places) from.first[code] else 0 };
                 }
-                const key: c.Column = .{ .data = try per_entry.valuesOf(a, from.values, codes, &.{}) };
+                const key: c.Column = .{
+                    .data = per_entry.valuesAt(from.values, codes) orelse try per_entry.valuesOf(a, from.values, codes, &.{}),
+                };
                 const some: c.Tile = .{ .columns = &.{}, .len = codes.len, .segment = input.segment, .positions = positions };
                 if (for_all) {
                     s.begun_shares.store(true, .monotonic);
@@ -954,8 +968,22 @@ const Group = struct {
         /// one of d keys each, about n * n / 2d find a group that is there. Then to go on until it has that many would
         /// be more work: they don't fit into its cache, and in the end each goes to its share all the same.
         fn fills(w: *const Worker) bool {
-            const found = w.folded -| w.own.len();
-            return w.own.size() *| w.folded / 2 > w.shared.sizes.own *| found;
+            const s = w.shared;
+            const groups = w.own.len();
+            const found = w.folded -| groups;
+            if (w.own.size() *| w.folded / 2 <= s.sizes.own *| found) return false;
+            // Right after the slots have grown, groups take more than in the end. So they may fit all the same: about
+            // groups * (rows / 2found + 1/5) keys come at random. To have them all here is worth it if they come often.
+            const keys = @max(groups, w.folded *| groups / 2 / @max(1, found) +| groups / 5);
+            return w.own.sizeWith(keys) > s.sizes.own or w.willFold() < worth_its_own *| keys;
+        }
+
+        /// About how many rows it will have folded in the end, if all workers get as many and as many of these are left out
+        /// as so far. None if nobody knows.
+        fn willFold(w: *const Worker) usize {
+            const size = w.shared.plan.size orelse return 0;
+            const all = @as(u128, size.rows) * w.folded / @max(1, w.read) / w.shared.workers.len;
+            return std.math.lossyCast(usize, all);
         }
 
         /// Whether two rows or more have made one of its own groups, on average.

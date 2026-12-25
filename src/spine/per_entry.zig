@@ -87,6 +87,26 @@ pub fn valuesOf(a: std.mem.Allocator, from: c.Plain, codes: []const u32, some: [
     }
 }
 
+/// The same without a copy, if these codes follow each other. For whoever is done with them before the dictionary goes.
+pub fn valuesAt(from: c.Plain, codes: []const u32) ?@FieldType(c.Column, "data") {
+    if (codes.len == 0) return null;
+    var apart = false;
+    for (codes[1..], codes[0 .. codes.len - 1]) |code, before| apart = apart or code -% before != 1;
+    if (apart) return null;
+    return switch (from) {
+        inline else => |values, lane| @unionInit(@FieldType(c.Column, "data"), @tagName(lane), values[codes[0]..][0..codes.len]),
+    };
+}
+
+test "per entry: values are only taken as they lie if they follow each other" {
+    const t = std.testing;
+    const from: c.Plain = .{ .int = &.{ 5, 6, 7, 8 } };
+    try t.expectEqualSlices(i64, &.{ 6, 7, 8 }, valuesAt(from, &.{ 1, 2, 3 }).?.int);
+    try t.expectEqualSlices(i64, &.{5}, valuesAt(from, &.{0}).?.int);
+    for ([_][]const u32{ &.{}, &.{ 0, 2 }, &.{ 1, 0 }, &.{ 2, 2 }, &.{ 0, 1, 3 }, &.{ 3, 0 } }) |codes|
+        try t.expectEqual(null, valuesAt(from, codes));
+}
+
 test "per entry: what is known holds for one dictionary of one segment" {
     const t = std.testing;
     var p: PerEntry(u8) = .{};

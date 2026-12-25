@@ -942,9 +942,20 @@ pub const Part = struct {
 
     /// About how much memory the rows go to, all over it.
     pub fn size(part: *const Part) usize {
-        const words = part.layout.nothing.len;
-        const each = words * @sizeOf(u64) + part.layout.hll_count * hll.registers;
-        return part.slots.len * @sizeOf(u32) + part.len() * each + part.extra_bytes;
+        return part.slots.len * @sizeOf(u32) + part.len() * part.each() + part.extra_bytes;
+    }
+
+    /// And how much it will be with so many groups, no fewer than there are, if the next ones are like these. Right
+    /// after the slots have grown they are more for each group than they will be.
+    pub fn sizeWith(part: *const Part, groups: usize) usize {
+        const all = part.slotsFor(groups) catch return std.math.maxInt(usize);
+        const slots = if (groups <= part.most) part.slots.len else all.slots;
+        const extra = @as(u128, part.extra_bytes) * groups / @max(1, part.len());
+        return slots *| @sizeOf(u32) +| groups *| part.each() +| std.math.lossyCast(usize, extra);
+    }
+
+    fn each(part: *const Part) usize {
+        return part.layout.nothing.len * @sizeOf(u64) + part.layout.hll_count * hll.registers;
     }
 
     /// The groups of some rows of `input`, in their order. A key not seen before gets the next number.
@@ -2309,17 +2320,23 @@ pub const Part = struct {
         };
     }
 
-    /// Make slots for so many groups and as many more, half of which stay empty. If memory is short they are for a
-    /// quarter more, and few stay empty. After an error there are none until the next group tries again.
-    fn grow(part: *Part, groups: usize) !void {
+    /// How many slots to make for so many groups, and for how many they are enough: for as many more, and half of them
+    /// stay empty. If memory is short they are for a quarter more, and few stay empty.
+    fn slotsFor(part: *const Part, groups: usize) !struct { most: usize, slots: usize } {
+        const usual = try std.math.ceilPowerOfTwo(usize, 2 *| groups +| 2) / 2;
         const least = part.layout.least;
-        const usual = try std.math.ceilPowerOfTwo(usize, 2 * groups + 2) / 2;
         const most = if (least) @max(56, groups + groups / 4) else @max(32, usual);
+        return .{ .most = most, .slots = if (least) most + most / 7 else 2 * most };
+    }
+
+    /// Make slots for so many groups. After an error there are none until the next group tries again.
+    fn grow(part: *Part, groups: usize) !void {
+        const made = try part.slotsFor(groups);
         // The old ones go first: everything in them is known without them, and both together would be the most that a
         // table ever holds.
         part.dropSlots();
-        part.slots = try part.a.alloc(u32, if (least) most + most / 7 else 2 * most);
-        part.most = most;
+        part.slots = try part.a.alloc(u32, made.slots);
+        part.most = made.most;
         @memset(part.slots, 0);
         const slots = part.index();
         for (part.base..part.len()) |group| {
@@ -2475,6 +2492,7 @@ fn expectGrowth(least: bool) !void {
     const input: c.Tile = .{ .columns = &columns, .len = keys.len };
     var groups: [100]u32 = undefined;
     var refused: usize = 0;
+    var said: usize = 0;
     // All keys twice, so the second time each is looked for in a table that grew after it came.
     for (0..2 * keys.len) |n| {
         const i = n % keys.len;
@@ -2497,8 +2515,12 @@ fn expectGrowth(least: bool) !void {
         }
         try part.findAll(&columns, input, some, hashes[first .. i + 1], found);
         for (found, first..) |group, key| try t.expectEqual(key, group);
+        if (n == keys.len / 2) said = part.sizeWith(keys.len);
     }
     try t.expectEqual(keys.len, part.len());
+    // If memory is short, how many slots there are depends on when they grew.
+    if (!least) try t.expectEqual(part.size(), said);
+    try t.expectEqual(part.size(), part.sizeWith(part.len()));
     try t.expect(refused > 5);
     try t.expect(if (least) part.slots.len < 2 * keys.len else part.slots.len > 2 * keys.len);
 }

@@ -3232,14 +3232,17 @@ test "plan: DISTINCT values that needn't wait do so first where the rows can be 
         }
         try t.expect(led.contains(.proof) and led.contains(.capacity));
         try t.expect(!plan.attempts[1].budget.fixed);
-        // With too little room for the other way it doesn't give way before that runs out, but nothing else changes.
+        // With too little room for the other way it doesn't give way before that runs out, but hardly anything else changes.
         var small = settings;
         small.memory = 30 << 20;
         var large = settings;
         large.memory = 1 << 30;
         const with = [2]c.Plan{ try choose.choose(a, &bound, &programs, small), try choose.choose(a, &bound, &programs, large) };
         try t.expectEqual(with[1].attempts.len, with[0].attempts.len);
-        for (with[0].attempts, with[1].attempts, 0..) |one, other, n| {
+        for (with[0].attempts, 0..) |one, n| {
+            // Values that are groups with the other calls' totals go to sets first instead, and the other way comes after.
+            const swapped = std.mem.find(u8, sql, "count(*) AS m") != null and (n == 1 or n == 2);
+            const other = with[1].attempts[if (swapped) 3 - n else n];
             try t.expectEqual(other.steps.len, one.steps.len);
             for (one.steps, other.steps) |x, y| if (x.op == .group) {
                 try t.expectEqual(y.op.group.keys.len, x.op.group.keys.len);
@@ -3305,20 +3308,25 @@ test "plan: the different values of each group are kept in sets first where the 
         .{ "SELECT region, count(DISTINCT address) AS n FROM visits GROUP BY region", .groups },
         .{ "SELECT region, count(DISTINCT person + 1) AS n FROM visits GROUP BY region", .groups },
         .{ "SELECT region, count(DISTINCT page) AS n FROM visits GROUP BY region", .groups },
-        // They can't be groups themselves if something else is asked of the rows, but all workers fill sets.
-        .{ "SELECT region, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY region", .sets },
+        // Then other calls are put together from what these groups have of them.
+        .{ "SELECT region, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY region", .groups },
+        .{ "SELECT region, count(DISTINCT visit) AS n, max(visit) AS l, sum(person) AS m FROM visits GROUP BY region", .groups },
+        // Not if they would take much more room than the values, or if there are different ones. All workers fill sets.
+        .{ "SELECT region, count(DISTINCT visit) AS n, max(page) AS m FROM visits GROUP BY region", .sets },
         .{ "SELECT region, count(DISTINCT visit) FILTER (WHERE person > 3) AS n FROM visits GROUP BY region", .sets },
         .{ "SELECT region, count(DISTINCT visit) AS n, count(DISTINCT address) AS m FROM visits GROUP BY region", .sets },
-        .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY place", .sets },
+        .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY place", .groups },
         // Texts never have bits.
         .{ "SELECT place, count(DISTINCT address) AS n FROM visits GROUP BY place", .groups },
-        .{ "SELECT plain, count(DISTINCT address) AS n, count(*) AS m FROM visits GROUP BY plain", .sets },
+        .{ "SELECT plain, count(DISTINCT address) AS n, count(*) AS m FROM visits GROUP BY plain", .groups },
     }) |case| {
         const sql, const values = case;
         errdefer std.debug.print("{s}\n", .{sql});
         const first = try firstGrouping(arena.allocator(), sql, .usual);
         try t.expectEqual(.no, first.values_wait);
-        if (values == .groups) try t.expectEqual(0, first.totals.len) else try t.expect(first.totals[0].distinct != null);
+        if (values == .sets) try t.expect(first.totals[0].distinct != null) else for (first.totals) |total| {
+            try t.expectEqual(null, total.distinct);
+        }
         const last = try firstGrouping(arena.allocator(), sql, .last);
         try t.expect(last.totals[0].distinct != null and last.values_wait == .no);
     }
@@ -3330,6 +3338,14 @@ test "plan: the different values of each group are kept in sets first where the 
         try t.expectEqual(if (waits) Wait.always else .unless_uneven, grouping.values_wait);
         try t.expectEqual(1, grouping.keys.len);
         try t.expectEqual(2, (try firstGroupingWith(arena.allocator(), sql, .usual, memory)).keys.len);
+    }
+    // What else is asked takes up to 8 bytes more for a count and 24 for a sum. Without room for that, sets take it all in.
+    const beside = "SELECT region, count(DISTINCT visit) AS n, count(*) AS m, sum(person) AS s FROM visits GROUP BY region";
+    for ([_]struct { usize, usize }{ .{ 85_333_334, 2 }, .{ 85_333_333, 1 } }) |case| {
+        const memory, const keys = case;
+        const grouping = try firstGroupingWith(arena.allocator(), beside, .usual, memory);
+        try t.expectEqual(keys, grouping.keys.len);
+        try t.expectEqual(.no, grouping.values_wait);
     }
     // Each key more takes 8 bytes more.
     const two_keys = "SELECT region, plain, count(DISTINCT visit) AS n FROM visits GROUP BY region, plain";

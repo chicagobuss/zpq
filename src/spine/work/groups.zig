@@ -645,7 +645,7 @@ pub const Layout = struct {
     pub fn hasLast(layout: *const Layout) bool {
         for (layout.answers) |answer| switch (answer.as) {
             .joined, .quantile, .dec_sum_bytes => return true,
-            .itself, .mean, .dec_mean, .double_sum, .wide_count, .var_samp, .var_pop, .stddev_samp, .stddev_pop => {},
+            .itself, .mean, .dec_mean, .double_sum, .wide_count, .counted, .var_samp, .var_pop, .stddev_samp, .stddev_pop => {},
         };
         return for (layout.totals) |own| switch (own.keep) {
             inline else => |keep| if (@hasDecl(totals_of.Of(keep), "finish")) break true,
@@ -1837,6 +1837,7 @@ pub const Part = struct {
                 .wide => totals_of.wideCount(part.total(.wide, answer.of, group).*),
                 else => unreachable,
             },
+            .counted => .{ .int = @intCast(part.total(.int, answer.of, group).twice >> 1) },
             .dec_sum_bytes => {
                 const empty = switch (keep) {
                     .int => part.total(.count, answer.count.?, group).n == 0,

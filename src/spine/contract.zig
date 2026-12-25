@@ -742,6 +742,8 @@ pub const Answer = struct {
         double_sum,
         /// Non-null row count from a `.wide` (`DecSum`) total; 0 when empty.
         wide_count,
+        /// An `int` total of counts, which is a count itself: at most as many as there are rows. There is at least one.
+        counted,
         /// Exact `i192` decimal sum encoded as 24 signed LE two's-complement bytes; NULL when count == 0.
         /// Never calls `fit38` during `Part.finish` (only Parquet output enforces 38 digits on emitted rows).
         dec_sum_bytes,

@@ -79,6 +79,12 @@ const queries = [_][]const u8{
     "SELECT count(DISTINCT name) AS n FROM '{s}'",
     "SELECT few, count(DISTINCT name) AS n, count(DISTINCT id) AS m FROM '{s}' GROUP BY few",
     "SELECT few, count(DISTINCT id) AS n, sum(DISTINCT id) AS s FROM '{s}' GROUP BY few ORDER BY few LIMIT 3",
+    // Nobody knows between which numbers these values are.
+    "SELECT few, count(DISTINCT id * 1000003) AS n FROM '{s}' GROUP BY few",
+    // They are groups first, or with less memory go to sets, for which there is more room than for all that is asked beside.
+    "SELECT few, count(DISTINCT id * 1000003) AS n, count(*) AS m FROM '{s}' GROUP BY few",
+    "SELECT near, count(DISTINCT name) AS n, count(*) AS m FROM '{s}' GROUP BY near ORDER BY m DESC LIMIT 3",
+    "SELECT few, count(DISTINCT id * 1000003) AS n, sum(id) AS s, min(id) AS l, max(near) AS h, count(near) AS m FROM '{s}' GROUP BY few",
     own,
     "SELECT a.id, b.name FROM '{s}' a JOIN '{s}' b ON a.id = b.id WHERE a.x > 60",
     "SELECT a.id, b.x FROM '{s}' a JOIN '{s}' b ON a.id = b.id",

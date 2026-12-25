@@ -222,3 +222,55 @@ test "distinct: rows that don't wait after all give the same answer in the same 
     }
     try t.expect(by.get(.waited) > 20 and by.get(.gave_up) > 100);
 }
+
+test "distinct: calls beside count(DISTINCT value) say the same whether values are groups first or go to sets" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = try writeFile(a, try someRows(a)) });
+    // Some rows have no key, some no value, and one group has no value at all. Nothing worked out has a bit.
+    const from = try std.fmt.allocPrint(a, "(SELECT CASE WHEN few = 3 THEN NULL ELSE few END AS few, many + 0 AS many, v, " ++
+        "CASE WHEN few = 5 OR v % 7 < 2 THEN NULL ELSE v % 1000 END AS x FROM '{s}/x.parquet')", .{tmp.path});
+    for ([_][]const u8{ "few", "many", "few, many" }) |keys| for ([_][]const u8{
+        "count(*) AS n",
+        "count(*) AS n, sum(v) AS s, avg(v) AS m",
+        "count(x) AS n, min(x) AS l, max(v) AS h, avg(x) AS m",
+        "count(*) FILTER (WHERE v % 3 = 0) AS n, sum(x) FILTER (WHERE v % 5 = 0) AS s",
+    }) |beside| {
+        const both = try std.fmt.allocPrint(a, "SELECT {s}, count(DISTINCT x) AS d, {s}", .{ keys, beside });
+        // Two different values can't be groups at once.
+        const sets = try std.fmt.allocPrint(a, "SELECT * EXCLUDE (other) FROM ({s}, count(DISTINCT v + 1) AS other FROM {s} GROUP BY {s})", .{ both, from, keys });
+        const sql = try std.fmt.allocPrint(a, "{s} FROM {s} GROUP BY {s}", .{ both, from, keys });
+        errdefer std.debug.print("{s}\n", .{sql});
+        // Without ORDER BY, so that each group also has to be where its first row is.
+        const want = try limits.answer(a, sets, .{ .workers = 1 });
+        for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?usize{ null, 32 << 20, 4 << 20, 1 << 20 }) |memory| {
+            errdefer std.debug.print("{d} workers, {?d} bytes\n", .{ workers, memory });
+            const got = limits.answer(a, sql, .{ .workers = workers, .memory = memory, .all_workers = true });
+            if (got) |text| try t.expectEqualStrings(want, text) else |err| {
+                try t.expect(memory != null and err == error.ExceededMemoryBudget);
+            }
+        };
+    };
+}
+
+test "distinct: a sum beside count(DISTINCT value) may be too large for one value if it isn't for the group" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    // Two rows with the same value are too much for 38 digits, and as many with the other value take it all away.
+    const all = try a.alloc(Row, per_group);
+    for (all, 0..) |*row, i| row.* = .{ .few = @intCast(i % 5), .many = @intCast(i / 5 % 2), .v = 0 };
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "x.parquet", .data = try writeFile(a, all) });
+    const sql = try std.fmt.allocPrint(a, "SELECT few, count(DISTINCT many + 0) AS n FROM '{s}/x.parquet' GROUP BY few " ++
+        "HAVING sum(CAST(CASE WHEN many = 0 THEN 9 ELSE -9 END AS DECIMAL(38,37))) = 0 ORDER BY few LIMIT 1", .{tmp.path});
+    for ([_]usize{ 1, 3, 8 }) |workers| {
+        errdefer std.debug.print("{d} workers\n", .{workers});
+        const got = try limits.answer(a, sql, .{ .workers = workers, .all_workers = true });
+        try t.expectEqualStrings("{\"few\":0,\"n\":2}\n", got);
+    }
+}

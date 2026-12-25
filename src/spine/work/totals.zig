@@ -977,7 +977,7 @@ pub fn Moving(comptime keep: Keep) type {
                     .double => unreachable,
                     else => comptime unreachable,
                 },
-                .quantile, .joined, .double_sum, .wide_count, .dec_sum_bytes, .var_samp, .var_pop, .stddev_samp, .stddev_pop => unreachable,
+                .quantile, .joined, .double_sum, .wide_count, .counted, .dec_sum_bytes, .var_samp, .var_pop, .stddev_samp, .stddev_pop => unreachable,
             }
         }
 

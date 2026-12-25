@@ -255,7 +255,8 @@ fn planFrom(
         if (one.budget.fixed) break i;
     } else ways.len;
     for (planned.attempts.items, ways, 0..) |*one, way, i| {
-        var edges: std.ArrayList(c.Edge) = .empty;
+        // Room for all there can be, since how many there are depends on the limit.
+        var edges: std.ArrayList(c.Edge) = try .initCapacity(arena, 5);
         const next = i + 1;
         const len = if (i < usually) usually else ways.len;
         const last = ways[len - 1];
@@ -273,8 +274,12 @@ fn planFrom(
         // next, so there is an edge for that too.
         const again = next < len and !one.reads_again and planned.attempts.items[next].reads_again and
             !planned.attempts.items[next].budget.fixed and std.meta.eql(way, ways[next]);
-        if (again) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
-        const other_way = next + @intFromBool(again);
+        // Values that had no room as groups go to sets.
+        const to_sets = next < len and !planned.attempts.items[next].budget.fixed and std.meta.eql(way, ways[next]) and
+            one.reads_again == planned.attempts.items[next].reads_again;
+        if (again or to_sets) try edges.append(arena, .{ .reason = .capacity, .target = next, .same_rows = true });
+        var other_way = next + @intFromBool(again or to_sets);
+        while (other_way < len and ways[other_way].unused) other_way += 1;
         if ((counts or way.tries) and other_way < same)
             try edges.append(arena, .{ .reason = .capacity, .target = other_way, .same_rows = way.tries });
         if (same < len) try edges.append(arena, .{ .reason = .capacity, .target = same, .same_rows = true });
@@ -289,6 +294,7 @@ fn planFrom(
             };
             try edges.append(arena, .{ .reason = .fault, .target = usually, .same_rows = goes_on });
         }
+        for (edges.items) |edge| std.debug.assert(!ways[edge.target].unused);
         one.edges = edges.items;
     }
     if (std.debug.runtime_safety) plan_check.check(planned.attempts.items, programs);
@@ -320,6 +326,9 @@ const Way = struct {
     top: ?Top = null,
     /// Whether DISTINCT values wait even if that may be too much for one worker. In the usual way after it they don't.
     tries: bool = false,
+
+    /// Whether it is only there so that a plan holds the same at every limit (`appendFree`). No attempt leads to it.
+    unused: bool = false,
 
     /// Whether `other` can go on after rows that are out, whatever a footer says, and has a chance where this one ran
     /// out of memory.
@@ -469,6 +478,10 @@ const Planner = struct {
     fixed: bool = false,
     /// With `fixed`: whether values have bits all the same.
     fixed_bits: bool = false,
+    /// Whether an attempt may do as `byValues` says, whether it did, and whether there is too little memory for that.
+    splits: bool = false,
+    split: bool = false,
+    crowded: bool = false,
     far: Settings.Far = .{},
     top: ?Top = null,
     /// `Way.tries`, and whether there is such an attempt, since there are such values.
@@ -552,11 +565,11 @@ const Planner = struct {
                 const both = sizes == .free and usual and settings.memory != null and p.readAgain();
                 // Two forms are compared by what they do without reading again. So then there has to be one like that.
                 const at_once = both and p.bound.on_pairs == null and p.isTooLarge();
+                var crowded: ?usize = null;
                 if (both and !at_once) {
                     const again = try p.arena.dupe(bool, p.again);
                     @memset(p.again, false);
-                    try ways.append(p.arena, way);
-                    try attempts.append(p.arena, try p.attempt());
+                    crowded = try p.appendFree(way, settings, ways, attempts);
                     @memcpy(p.again, again);
                 }
                 // A bit each can take far less memory than sets of the values, or far more if most groups have few. So
@@ -571,11 +584,41 @@ const Planner = struct {
                         try attempts.append(p.arena, one);
                     }
                 }
-                try ways.append(p.arena, way);
-                try attempts.append(p.arena, try p.attempt());
+                if (sizes == .free and (usual or settings.memory == null) and (!both or at_once)) {
+                    crowded = try p.appendFree(way, settings, ways, attempts);
+                } else {
+                    try ways.append(p.arena, way);
+                    try attempts.append(p.arena, try p.attempt());
+                }
+                if (crowded) |at| {
+                    ways.items[at].unused = true;
+                    std.mem.rotate(Way, ways.items[at..], 1);
+                    std.mem.rotate(c.Attempt, attempts.items[at..], 1);
+                }
                 if (both) @memset(p.again, false);
             }
         }
+    }
+
+    /// An attempt with free sizes. With a memory limit there are two if `byValues` finds something to do. If there is too
+    /// little memory for its way, the index of that one is returned, and it has to go behind all that follow. Nobody gets
+    /// to it there, but so a plan holds the same at every limit, down to the order in which it was put together. Otherwise
+    /// a query could be answered at a limit and not at a larger one.
+    fn appendFree(p: *Planner, way: Way, settings: Settings, ways: *std.ArrayList(Way), attempts: *std.ArrayList(c.Attempt)) !?usize {
+        p.splits = true;
+        p.split = false;
+        p.crowded = false;
+        const one = one: {
+            defer p.splits = false;
+            break :one try p.attempt();
+        };
+        try ways.append(p.arena, way);
+        try attempts.append(p.arena, one);
+        if (!p.split or settings.memory == null) return null;
+        const at = ways.items.len - 1;
+        try ways.append(p.arena, way);
+        try attempts.append(p.arena, try p.attempt());
+        return if (p.crowded) at else null;
     }
 
     /// Whether a step gives values bits: `values_within` alone doesn't, without keys or if others need the values.
@@ -719,7 +762,7 @@ const Planner = struct {
             finish_join_right: struct { id: c.RelationId, join: c.Join, out: []const c.ProbePlan.From, reads: []const c.ProbePlan.From },
             finish_join_left: struct { id: c.RelationId, join: c.Join, probe: c.ProbePlan },
             finish_union: struct { id: c.RelationId, count: usize },
-            finish_group: struct { id: c.RelationId, over: c.RelationId, grouping: c.Grouping, top: ?Top },
+            finish_group: struct { id: c.RelationId, over: c.RelationId, grouping: c.Grouping, top: ?Top, again: bool = false },
             finish_regroup: struct { id: c.RelationId, regrouping: c.Regrouping },
             finish_window: struct { id: c.RelationId, window: c.Windowing },
             finish_sort: struct { id: c.RelationId, sort: c.SortPlan },
@@ -781,7 +824,14 @@ const Planner = struct {
                             p.sealed[id.index()] = done;
                             try vals.append(p.arena, try p.arm(done));
                         } else {
-                            try frames.append(p.arena, .{ .finish_group = .{ .id = id, .over = over, .grouping = grouping, .top = top } });
+                            const finer = if (top == null and over == id) try p.byValues(id, p.relationAt(over).inputs[0], grouping) else null;
+                            try frames.append(p.arena, .{ .finish_group = .{
+                                .id = id,
+                                .over = over,
+                                .grouping = finer orelse grouping,
+                                .top = top,
+                                .again = finer != null,
+                            } });
                             try frames.append(p.arena, .{ .visit = p.relationAt(over).inputs[0] });
                         }
                     },
@@ -917,7 +967,15 @@ const Planner = struct {
                 };
                 if (plan.enough) |found| for (found.once) |table| try inputs.append(p.arena, table.step);
                 try p.askForCounts(from, &plan, inputs.items);
-                const done = try p.phase(from, f.id, inputs.items, .{ .group = plan });
+                var done = try p.phase(from, f.id, inputs.items, .{ .group = plan });
+                if (f.again) {
+                    const fields = try p.finerSchema(f.id, f.grouping);
+                    p.stepAt(done).schema = fields;
+                    const finer = try p.arm(done);
+                    var coarse = try p.ofFiner(f.id, fields);
+                    coarse.size = p.sizeOf(finer);
+                    done = try p.phase(finer, f.id, &.{}, .{ .group = coarse });
+                }
                 p.sealed[f.id.index()] = done;
                 try vals.append(p.arena, try p.arm(done));
             },
@@ -2360,6 +2418,94 @@ const Planner = struct {
             call.distinct = true;
         }
         return .{ below, .{ .keys = all[0..n], .calls = calls } };
+    }
+
+    /// Groups by the keys and the value of count(DISTINCT value), with what the other calls come to in each. Then a group has as
+    /// many values as finer groups, and `ofFiner` puts these together. It is what is done if all calls are over the same values, and otherwise the values would
+    /// go to sets that all workers add to. The other calls have to be such that a finer group takes little more room than a
+    /// value in a set. Null if values have bits, or if somebody else puts these groups together.
+    fn byValues(p: *Planner, id: c.RelationId, under: c.RelationId, grouping: c.Grouping) !?c.Grouping {
+        const n = grouping.keys.len;
+        if (!p.splits or n == 0 or p.sends and id == p.root or p.regroups(id)) return null;
+        var value: ?c.ProgramId = null;
+        for (grouping.calls) |call| if (call.distinct) {
+            if (call.kind != .count or call.filter != null) return null;
+            if (value) |known| if (known != call.arg.?) return null;
+            value = call.arg.?;
+        } else switch (call.kind) {
+            .count => {},
+            // Nobody asks what a finer group's sum is, but it would have to fit its type, and only a wide one may not.
+            .sum => if (p.programs.of(call.arg.?).field.lane() != .int) return null,
+            .min, .max => switch (p.programs.of(call.arg.?).field.lane()) {
+                .int, .wide => {},
+                .boolean, .double, .bytes => return null,
+            },
+            else => return null,
+        };
+        const of = value orelse return null;
+        const meaning = p.programs.of(of).field.meaning;
+        if (meaning == .null_only or meaning == .interval) return null;
+        if (p.setsPay(under, grouping.keys, of) or try p.haveBits(under, grouping.keys, of)) return null;
+        // What a group has of the other calls takes up to so much more.
+        var each: u64 = 0;
+        for (grouping.calls) |call| if (!call.distinct) {
+            each += if (call.kind == .count) @sizeOf(u64) else 3 * @sizeOf(u64);
+        };
+        p.split = true;
+        if (!hasRoomApart(p.bytesApart(under, grouping.keys, of) +| p.guesses[under.index()].rows *| each, p.peak)) p.crowded = true;
+        var calls: std.ArrayList(c.Call) = .empty;
+        for (grouping.calls) |call| if (!call.distinct) try calls.append(p.arena, call);
+        return .{ .keys = try std.mem.concat(p.arena, c.ProgramId, &.{ grouping.keys, &.{of} }), .calls = calls.items };
+    }
+
+    /// The groups of `id`, made of those that `byValues` says, which have the columns `fields`.
+    fn ofFiner(p: *Planner, id: c.RelationId, fields: c.Schema) !c.GroupPlan {
+        const grouping = p.relationAt(id).does.group;
+        const n = grouping.keys.len;
+        const keys = try p.arena.alloc(c.ProgramId, n);
+        for (keys, 0..) |*key, slot| key.* = try p.programs.column(fields, slot);
+        var totals: std.ArrayList(c.Total) = .empty;
+        const answers = try p.arena.alloc(c.Answer, grouping.calls.len);
+        var slot = n;
+        for (answers, grouping.calls) |*answer, call| {
+            if (!call.distinct) slot += 1;
+            const arg = try p.programs.column(fields, if (call.distinct) n else slot);
+            const wide = p.programs.of(arg).field.lane() == .wide;
+            answer.* = .{
+                .of = try addTotal(&totals, p.arena, .{
+                    .arg = arg,
+                    .keep = if (call.distinct) .count else switch (call.kind) {
+                        .count => .int,
+                        .sum => .wide,
+                        .min => if (wide) .min_wide else .min_int,
+                        .max => if (wide) .max_wide else .max_int,
+                        else => unreachable, // see `byValues`
+                    },
+                }),
+                .as = if (!call.distinct and call.kind == .count) .counted else .itself,
+            };
+        }
+        return .{ .keys = keys, .totals = totals.items, .answers = answers };
+    }
+
+    /// Of `byValues`: the columns of `id` that its finer groups have too, and their value.
+    fn finerSchema(p: *const Planner, id: c.RelationId, finer: c.Grouping) !c.Schema {
+        const own = p.relationAt(id).schema;
+        const n = finer.keys.len - 1;
+        const fields = try p.arena.alloc(c.Field, finer.keys.len + finer.calls.len);
+        @memcpy(fields[0..n], own[0..n]);
+        fields[n] = p.programs.of(finer.keys[n]).field;
+        var at = n + 1;
+        for (own[n..], p.callsOf(id)) |field, call| if (!call.distinct) {
+            fields[at] = field;
+            at += 1;
+        };
+        std.debug.assert(at == fields.len);
+        return fields;
+    }
+
+    fn callsOf(p: *const Planner, id: c.RelationId) []const c.Call {
+        return p.relationAt(id).does.group.calls;
     }
 
     /// Whether the rows of a group wait for each other until all of its DISTINCT values are there. If the rows were `counted`

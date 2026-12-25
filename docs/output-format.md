@@ -18,8 +18,8 @@ The answer is the only thing on stdout. Diagnostics, and the summary that `--sum
 Use `--format arrow -o result.arrows` to save a stream or pipe stdout to an IPC stream reader. `--format arrow` must
 be passed explicitly (a named `-o` without `--format` writes Parquet regardless of extension).
 It uses the same flat column types as the libzpq Arrow interface, including decimal128, temporal types,
-nullable integers, UTF-8 and binary. A record batch ends with 65,536 rows, or with the row that brings its values to
-1 MiB, so the stream has the same bytes for every `-j` and `--max-memory`.
+nullable integers, UTF-8 and binary. Buffers are 64-byte aligned. A record batch ends with 65,536 rows, or with the
+row that brings its values to 1 MiB, so the stream has the same bytes for every `-j` and `--max-memory`.
 Arrow refuses repeated leaves (including LIST and MAP), decimal precision above 38, unsupported integer widths,
 and logical annotations without a libzpq Arrow representation. The schema is checked before output begins.
 If a query fails after starting an Arrow stream on stdout, its incomplete final message signals truncation to the reader.
@@ -98,8 +98,14 @@ $ zpq query tiny.parquet --filter 'value > 100' --aggregate 'count(*) AS n, sum(
 
 GROUP BY prints one row per group: the keys first, then the aggregates. A NULL key is a group of its own, with a
 `null` key. Groups come in the order they first appear in the input (files as given, then row groups, then rows), at
-every `-j`. `--unordered` gives up that order, and `ORDER BY` in SQL sets one. A GROUP BY that matches no rows prints
+every `-j`. `ORDER BY` in SQL sets one. A GROUP BY that matches no rows prints
 no rows: nothing in NDJSON, and `[]` in JSON.
+
+```
+$ zpq query tiny.parquet --group-by group --aggregate 'count(*) AS n, avg(value) AS mean'
+{"group":"a","n":2,"mean":15}
+{"group":"b","n":1,"mean":30}
+```
 
 ## Join order
 
@@ -119,12 +125,6 @@ read is also the one whose statistics are used to skip row groups by the held ke
 one that is (see "Validation and skipped data").
 
 Which table is joined next goes by the keys that can't fail. A key such as `CAST(a.s AS INT) = b.n` counts only if the join has no other.
-
-```
-$ zpq query tiny.parquet --group-by group --aggregate 'count(*) AS n, avg(value) AS mean'
-{"group":"a","n":2,"mean":15}
-{"group":"b","n":1,"mean":30}
-```
 
 ## Values
 
@@ -170,26 +170,26 @@ Notes:
 | Aggregate | JSON | Parquet (`-o`) |
 |---|---|---|
 | `count(*)`, `count(x)`, `count(DISTINCT x)` | integer, never null | INT64, required |
-| `sum(x)`, integer `x` | integer, exact (see above); `null` over no values | INT64. A sum past 64 bits is refused (`AggIntTooWide`) |
+| `sum(x)`, integer or `BOOLEAN` `x` | integer, exact (see above); `null` over no values | INT64. A sum past 64 bits is refused (`AggIntTooWide`) |
 | `sum(x)`, float `x` | number, or a NaN/infinity string | DOUBLE |
 | `sum(x)`, DECIMAL(p, s) `x` | number with `s` fractional digits | DECIMAL(38, s) |
 | `min(x)`, `max(x)` | as `x` prints | the type of `x` |
-| `avg(x)`, integer or float `x` | number (DOUBLE); `null` over no values | DOUBLE |
+| `avg(x)`, integer, `BOOLEAN` or float `x` | number (DOUBLE); `null` over no values | DOUBLE |
 | `avg(x)`, DECIMAL(p, s) `x` | number with `s + q - p` fractional digits, where `q = min(38, p + 4)` | DECIMAL(q, s + q - p) |
-| `avg_state(x)` | `{"sum":..,"count":..}` | two columns, `<name>__sum` and `<name>__count` |
+| `avg_state(x)` | `{"sum":..,"count":..}` | two columns, `<name>__sum` and `<name>__count` (also in Arrow and CSV) |
 
-`avg(x)` is the mean as one plain number, in every format. For integer `x`, the integers are summed exactly and the
-sum is divided by the count once. For DECIMAL(p, s), the mean is exact and rounded half away from zero. It has up to
-four more fractional digits than `x`, and never fewer integer digits: DECIMAL(9, 2) gives DECIMAL(13, 6), and p = 38
+`avg(x)` is the mean as one plain number, in every format. For integer and `BOOLEAN` `x`, the values are summed exactly
+and the sum is divided by the count once. For DECIMAL(p, s), the mean is exact and rounded half away from zero. It has up
+to four more fractional digits than `x`, and never fewer integer digits: DECIMAL(9, 2) gives DECIMAL(13, 6), and p = 38
 keeps the input type. That DECIMAL is the one value every consumer reads: an expression over it, a comparison, an
 ORDER BY, a window, a CTE and a `-o` file see the same digits, so means that round alike are equal. To average as
 DOUBLE, or at another scale, cast the argument: `avg(CAST(x AS DOUBLE))`, `avg(CAST(x AS DECIMAL(p, s)))`.
 
-`avg_state(x)` is the same average, kept as state that you can merge. Its `sum` is a DOUBLE for integer and float `x`,
-and DECIMAL(38, s) for DECIMAL `x`. Its `count` is the number of non-null values. Over no values it is
-`{"sum":null,"count":0}`. To get the overall mean across files or Lambda invocations, divide the sum of the `sum`s by
-the sum of the `count`s. Averaging per-file means gives an incorrect answer. In CSV, `avg_state` is the two columns
-`<name>__sum` and `<name>__count`.
+`avg_state(x)` is the same average, kept as state that you can merge. Its `sum` is a DOUBLE for integer, `BOOLEAN` and
+float `x`; for DECIMAL `x`, it is an exact 192-bit integer in text output and `DECIMAL(38, s)` in Parquet and Arrow. Its
+`count` is the number of non-null values. Over no values it is `{"sum":null,"count":0}`. To get the overall mean across
+files or Lambda invocations, divide the sum of the `sum`s by the sum of the `count`s. Averaging per-file means gives an
+incorrect answer. In CSV, Arrow and Parquet, `avg_state` is the two columns `<name>__sum` and `<name>__count`.
 
 ```
 $ zpq query tiny.parquet --group-by group --aggregate 'avg_state(value) AS st'
@@ -239,7 +239,7 @@ that read it.
 
 | Field | Counts |
 |---|---|
-| `max_memory` | the effective memory budget the query ran with, in bytes: `--max-memory`, or the memory the host had available, less what a profile and an Arrow stream reserve from it. `--explain` prints the same number as its own `max_memory` |
+| `max_memory` | the effective memory budget the query ran with, in bytes: `--max-memory`, or the memory the host had available, less what a profile reserves from it. `--explain` prints the same number as its own `max_memory` |
 
 A query whose memory runs out starts over with one worker and the smallest pieces rather than refusing a limit that one
 worker's run fits. `--explain` lists both attempts, and the most workers that each phase may have.

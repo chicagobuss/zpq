@@ -279,7 +279,7 @@ What zpq is for:
   unless you pass `--trust-stats` and the writer populated
   `Statistics`. NYC TLC's writer doesn't, so the demo's full-aggregate
   decodes everything either way.
-* **Single-thread decode rate is now ~870 MB/s** of decoded f64
+* **Single-thread decode rate (measured 2026-05-06) was ~870 MB/s** of decoded f64
   through libzstd → RLE_DICTIONARY → f64 sum. (Pre-2026-05-06 it was
   ~89 MB/s; Zig stdlib's pure-Zig zstd decoder was the bottleneck —
   92% of CLI aggregate time per `perf record`. Swap to libzstd's
@@ -287,14 +287,16 @@ What zpq is for:
   SIMD on the value-decode loop.
 * **Writer schema drift covers letter case and number types only** — files may
   store one column as integers of different widths, as FLOAT and DOUBLE, or as
-  different DECIMALs, but if a workload reorders columns or adds optional
-  fields, the CLI errors with `SchemaMismatch`. Schema evolution is a real follow-up.
+  different DECIMALs; `count(*)`, `count(col)`, `IS NULL`/`IS NOT NULL`, and
+  unused columns also work across incompatible types, but reading values of an
+  incompatible column or missing a column errors with `SchemaMismatch`.
 
-Native fan-out runs one aggregate across Lambda workers, or across a list of local Lambda Invoke endpoints:
+Native fan-out runs one aggregate or SQL query across Lambda workers, or across a list of local Lambda Invoke endpoints:
 
 ```sh
 zpq fanout --endpoint http://127.0.0.1:9001 --workers 4 \
   --input s3://bucket/data.parquet --aggregate 'count(*) AS n, sum(amount) AS total'
+zpq fanout --function zpq-worker --sql "SELECT count(*) AS n FROM 's3://bucket/data.parquet'"
 ```
 
 For a join aggregate, supply a `join` build description with `--request JSON`; ordered join keys let workers read

@@ -23,7 +23,8 @@ usage:
             [--explain] [--profile TRACE.json] [--profile-summary[=text|json]]
             [--format ndjson|json|csv|arrow|parquet] [--limit N]
             [--summary=json]
-  zpq query <input.csv> -o <out.parquet> [--input-format csv]
+  zpq query <input.csv> [--output <out.parquet>]
+            [--input-format auto|parquet|csv]
             [--csv-delimiter C] [--csv-header | --csv-no-header]
             [--csv-null STR ...] [--csv-types COL:TYPE,...] [--csv-strict]
             [--codec ...] [--row-group-size ROWS] [-j N] [--max-memory SIZE]
@@ -60,14 +61,16 @@ usage:
                  BSON/GEOMETRY/GEOGRAPHY always {"base64":...}; UUID
                  8-4-4-4-12; INTERVAL an object. Non-UTF-8 STRING:
                  exit 1 (docs/binary-output.md).
-  --aggregate    sum, count, min, max, avg; count(DISTINCT x); avg_state.
-                 avg(x) is the mean, NULL over no values: DOUBLE, or
-                 for DECIMAL(p,s) DECIMAL(q, s+q-p) with q = min(38,
-                 p+4) (p = 38 keeps the input type), rounded half
+  --aggregate    sum, count, min, max, avg, count(DISTINCT x), avg_state,
+                 bool_and, bool_or, var_samp, var_pop, stddev_samp,
+                 stddev_pop, approx_count_distinct, median, quantile_cont,
+                 string_agg, arg_min, arg_max. avg(x) is the mean, NULL over
+                 no values: DOUBLE, or for DECIMAL(p,s) DECIMAL(q, s+q-p) with
+                 q = min(38, p+4) (p = 38 keeps the input type), rounded half
                  away from zero. avg_state(x) is the mergeable pair:
-                 {"sum":..,"count":..} in JSON, <name>__sum and
-                 <name>__count columns in CSV and Parquet; merge
-                 files with sum(<name>__sum) / sum(<name>__count).
+                 {"sum":..,"count":..} in JSON, <name>__sum and <name>__count
+                 columns in CSV, Arrow and Parquet; merge files with
+                 sum(<name>__sum) / sum(<name>__count).
   --limit        cap final answer rows, including aggregates and files.
                  SQL LIMIT has the same meaning; do not combine them.
   --summary=json emit a typed summary on stderr after output completes;
@@ -96,10 +99,10 @@ usage:
                  `lz4` and `lz4_raw` both write LZ4_RAW; zpq reads the
                  deprecated LZ4 codec but never compresses to it.
   --row-group-size, --row-group-bytes
-                 where a write that encodes (a filter, --select or a
-                 computed column) cuts its output row groups: once
-                 one holds ROWS rows (default 131072) or its values
-                 take SIZE bytes uncompressed (default 64MB), from
+                 where a write that encodes (a filter, --select other than all
+                 columns in file order, or a computed column) cuts its output
+                 row groups: once one holds ROWS rows (default 131072) or its
+                 values take SIZE bytes uncompressed (default 64MB), from
                  the rows written alone, not the input's row groups,
                  -j or the machine. Under a filter, a source row
                  group whose statistics prove that every row matches
@@ -113,10 +116,9 @@ usage:
                  re-encoding counts PLAIN values. Groups already at
                  target copy whole; incompatible chunks end a run.
   --threads / -j N
-                 Requested CPU parallelism. Re-encoding shares CPU turns
-                 between decode and encode, capped by the affinity's
-                 independent cores and the cgroup CPU quota (rounded up),
-                 for explicit N too.
+                 Worker count. When omitted, zpq uses available CPUs,
+                 respecting affinity, cgroup quota and Lambda memory tier.
+                 An explicit N sets the worker count directly.
   --parquet-version v1|v2
                  Value-encoding profile for new pages; default v2. v1
                  uses PLAIN/PLAIN_DICTIONARY and a version 1 footer; it
@@ -154,7 +156,8 @@ usage:
                  (repeatable), at false-positive probability FPP
                  (default 0.01). Readers then skip row groups an `=`
                  or `IN` on COL cannot match. A copied chunk keeps the
-                 filter its source has. Not for BOOLEAN columns.
+                 filter its source has. Not for BOOLEAN, INT96, repeated
+                 (LIST/MAP), or fixed-length binary DECIMAL columns.
   --fast-levels, --unordered, --cache
                  accepted for old scripts. They change nothing.
   CSV input     a local file that is not Parquet (PAR1 at both ends) and
@@ -176,7 +179,8 @@ usage:
   --csv-delimiter one character, or \t / tab
   --csv-header, --csv-no-header   the first record names the columns, or not
   --csv-null    an unquoted text that is NULL too (repeatable)
-  --csv-types   pin columns' types; a value that does not fit is refused
+  --csv-types   pin columns' types (timezone timestamps: TIMESTAMPTZ,
+                TIMESTAMPTZ_NS); a value that does not fit is refused
   --csv-strict  refuse a value its sampled type cannot hold, at its line
   --max-memory SIZE
                  what a query may hold at once, for any -j: tables,
@@ -202,11 +206,12 @@ usage:
                  how deep a SQL query's expressions may nest, counted as
                  DuckDB counts them: its max_expression_depth, default
                  1000. A deeper query is refused (exit 2), with its own
-                 depth in the message. N lengthens only a constant chain
-                 on the value side of a WHERE or join ON comparison
-                 (WHERE id < 1 + 1 + ...: 992 operators fit the default
-                 in WHERE, 991 in ON; 994 operators in a clause refuse
-                 as QueryTooDeep); a run of one AND or one OR counts
+                 depth in the message. N lengthens only a constant chain on
+                 the value side of a WHERE, HAVING, QUALIFY or join ON
+                 comparison (WHERE id < 1 + 1 + ...: 992 operators fit the
+                 default in WHERE and single-comparison ON, 991 in compound
+                 ON with AND; 994 operators in a clause refuse as
+                 QueryTooDeep); a run of one AND or one OR counts
                  once. Nesting (parentheses, calls, CASE, subqueries)
                  stays capped at 1000, and other computed expressions
                  stay capped at 33 levels (ExpressionTooDeep). A long
@@ -216,16 +221,16 @@ usage:
                  SQL or flags, then exit. Reads footers, but no pages.
   --profile      write a Chrome Trace Event JSON trace of the query
                  (open it at https://ui.perfetto.dev): per-thread spans
-                 for every phase, in-flight counters, RSS.
+                 for every phase, in-flight counters, RSS. Exits 2 if it
+                 collides with an input, -o, or redirected stdout file.
   --profile-summary
                  print a compact profile summary to stderr: time and
                  wall share per phase, costliest column chunks, I/O and
                  pruning counts. `=json` prints it as one JSON line.
 
-
   Aliases: -a --aggregate, -f --filter, -c --columns, -o --output.
            -g --group-by, -s --select, -j --threads, -q --query.
-  Global: --help / -h, --version / -V.
+  Global: --help / -h, --version / -V, --build-info; subcommands help, version.
   Inputs: quote basename * globs; directory wildcards are unsupported.
   Remote URLs: s3://bucket/key, az://container/blob, abfs[s]://c@acct.dfs...,
   or https://<acct>.blob.core.windows.net/<container>/<blob>[?<sas>].

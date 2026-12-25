@@ -14,13 +14,15 @@ and an empty string `""`; a field is quoted when it holds a comma, a quote or a 
 UTC. Bytes follow the JSON rules ([docs/binary-output.md](binary-output.md)): text as text, a UUID as
 8-4-4-4-12, and what JSON prints as an object (bytes that are not UTF-8, BSON and GEOMETRY, INTERVAL) as that object's
 JSON text in a quoted field. An average is one column; an `avg_state` is two, `<name>__sum` and `<name>__count`, as a
-Parquet write holds it. `--limit` and SQL `LIMIT` / `OFFSET` count rows, never the header.
+Parquet or Arrow write holds it. `--limit` and SQL `LIMIT` / `OFFSET` count rows, never the header.
 
 Nothing is written to stdout before the first rows are ready, not even a CSV header or the `[` of a JSON array: a query
 that fails before then leaves stdout empty.
 
-Without an `AS`, an aggregate is named by its call as the query has it, `sum(x)`, or only `sum` if the query has no
-GROUP BY and no other sum. Other computed columns are in [capabilities.md](capabilities.md). For aggregates and windows:
+Without an `AS`, `--group-by` / `--aggregate` flags use the bare function name (for example `sum`) unless names collide.
+In SQL, an unaliased aggregate is named by its call as written (for example `sum(x)`), or by its bare function name only
+when there is no `GROUP BY`, no collision, and only arithmetic surrounds it. Other computed columns are in
+[capabilities.md](capabilities.md). For aggregates and windows:
 
 - An aggregate over a join's key is named for the column it was written with: in a join `ON a.k = d.id`, `count(d.id)`
   beside `count(*)` is `count(id)`, not `count(k)`.
@@ -43,12 +45,13 @@ zpq query input.parquet --summary=json > rows.ndjson 2> diagnostics.ndjson
 A named `-o FILE` defaults to Parquet regardless of its extension and leaves stdout empty. Explicit `--format`
 overrides that default. `-o -` selects stdout and defaults to NDJSON; explicit Parquet also streams to stdout without
 `-o`. Binary stdout refuses a terminal. Where whole row groups are copied into a Parquet output
-(`SELECT *` or `--columns` without a filter or a limit), every type stays as it is. Elsewhere INT96 is written as a
+(`SELECT *`, `--columns`, or `--select` / SQL `SELECT` listing every column in file order without a filter or a limit),
+every type stays as it is. Elsewhere INT96 is written as a
 TIMESTAMP in nanoseconds and FLOAT16 as DOUBLE, a struct stays whole, and lists and maps are refused. Arrow IPC takes
 the fields of a struct, but not the struct.
 Parquet and Arrow IPC aggregate output reject integer sums outside int64 (`AggIntTooWide`); text output retains exact i128 sums.
 An S3 or Azure `-o` destination takes Parquet output (copies, filtered writes, aggregates, and limited writes); text
-formats and Arrow IPC are refused before execution with exit 2 (`text output does not support remote destinations`).
+formats and Arrow IPC are refused before execution with exit 2 (`zpq query: only Parquet can be written to a remote destination`).
 `--explain` still prints one plan JSON object without executing or writing an answer, even when `-o` is supplied.
 
 An UPDATE prints no rows. It writes the edited file in place, or to `-o FILE`, which can't be `-`, and nothing at all if no
@@ -60,7 +63,7 @@ pages. A subquery used as a value is the exception: it runs before the query, so
 an error of its own, such as a division by zero. Empty NDJSON is zero bytes, empty JSON is `[]` followed by a newline, and empty Parquet retains its schema.
 A scalar aggregate over empty input still emits one row unless the final limit or offset excludes it. Column order,
 input/group order, exact numeric digits and nulls are the same in every format: avg is one value, avg_state its
-`{sum,count}` object in JSON and its split columns in CSV and Parquet. Grouped results still materialize.
+`{sum,count}` object in JSON and its split columns in CSV, Arrow and Parquet. Grouped results still materialize.
 
 Successful queries are silent on stderr unless diagnostics were requested. `--summary=json` emits one typed
 `{"type":"summary","ok":true,"rows":N,"output":...}` line after the answer is flushed and a named file is published.
@@ -80,15 +83,15 @@ memory, and a `sum` past 64 bits under `-o` (`AggIntTooWide`). Missing, damaged 
 incompatible input schemas also give exit 1.
 Disk-full errors remain failures. Named local outputs use an exclusive sibling
 temporary file and atomic rename: failures remove the temporary and preserve the old target. Input/output aliases,
-including hard links, are rejected. This guarantees atomic visibility, not crash durability. S3 success follows PUT
-or multipart completion; network errors can leave completion ambiguous and do not promise POSIX rename semantics.
+including hard links, are rejected. This guarantees atomic visibility, not crash durability. S3 and Azure success follows
+PUT or multipart completion; network errors can leave completion ambiguous and do not promise POSIX rename semantics.
 Stdout and shell redirection cannot roll back: a failed NDJSON stream may end mid-record, JSON may lack its closing
 bracket, and Parquet may lack its footer. Check exit status, including `set -o pipefail` in shell pipelines.
 
 ## Changes to diagnostics in 0.7.0
 
-For joins, `rows_in`, `rows_scanned`, `files_in` and `row_groups_in` count all inputs. `bytes_in` includes
-the sizes of input files when printing rows. A row group the query never reaches because of a limit
+For joins, `rows_in`, `rows_scanned`, `bytes_in`, `files_in` and `row_groups_in` count all inputs. `bytes_in` also
+includes the sizes of input files when printing rows. A row group the query never reaches because of a limit
 doesn't count towards `row_groups_pruned`.
 
 In `--summary=json`, read `membership.bloom_pruned` and `membership.dict_pruned` for the two pruning counts

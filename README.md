@@ -35,7 +35,8 @@ export PATH="$PWD/zpq/bin:$PATH"
 | macOS, Apple silicon | `zpq-aarch64-macos.tar.gz` |
 | macOS, Intel | `zpq-x86_64-macos.tar.gz` |
 
-0.7.0 has no Windows build yet; [0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) remains available for Windows.
+0.7.0 has no Windows build yet (libzpq is not built for Windows either; see [docs/libzpq.md](docs/libzpq.md));
+[0.6.4](https://github.com/chicagobuss/zpq/releases/tag/v0.6.4) remains available for Windows.
 
 **Debian, Ubuntu, Fedora and RHEL:** The release also includes `zpq_0.7.0_amd64.deb`, `zpq_0.7.0_arm64.deb`,
 `zpq-0.7.0-1.x86_64.rpm` and `zpq-0.7.0-1.aarch64.rpm`.
@@ -167,16 +168,16 @@ longer, and [Benchmarks](https://zpq.chicagobuss.dev/numbers.html) for the metho
   [docs/cli-output-contract.md](docs/cli-output-contract.md)).
 - The SQL parser defaults to expression depth 1,000 (`QueryTooDeep`, exit 2). `--max-expression-depth N` (libzpq
   `max_expression_depth`, or `ZPQ_MAX_EXPRESSION_DEPTH` for service/Lambda) lengthens only a constant chain on the
-  value side of a `WHERE` or join `ON` comparison (`WHERE id < 1 + 1 + ...`: 992 operators answer at the default and
-  993 refuse; `ON`: 991 answer and 992 refuse), which zpq folds to a literal; parser nesting stays capped at 1,000
-  (`QueryTooDeep`, about 164 nested derived tables). Every other computed expression—in `SELECT`, `GROUP BY`,
-  `ORDER BY`, `QUALIFY`, `HAVING`, post-aggregate arithmetic, or non-constant expressions—stays capped at 33 levels
-  (`ExpressionTooDeep`, exit 2, not raised by `--max-expression-depth`), while 994 operators (993 in a `QUALIFY` or
-  `HAVING` comparison) are refused as `QueryTooDeep` at the parser ceiling. `--filter` and `HAVING` grouping cap at
-  33 levels (`FilterTooDeep`, exit 2), SQL `WHERE` grouping counts against the binder's predicate-node budget (3 per
-  group level, up to 99 bound nodes, `FilterTooDeep`), and unaliased column names and grouping sets cap at 64.
-- JSON prints DATE and TIMESTAMP as their stored integers; CSV prints ISO text.
-- libzpq is not built for Windows (see [docs/libzpq.md](docs/libzpq.md)).
+  value side of a `WHERE`, `HAVING`, `QUALIFY` or join `ON` comparison (`WHERE id < 1 + 1 + ...`: 992 operators answer
+  at the default in `WHERE` and single-comparison `ON`, 991 in compound `ON` with `AND`), which zpq folds to a literal;
+  parser nesting stays capped at 1,000 (`QueryTooDeep`, about 164 nested derived tables). Every other computed
+  expression—in `SELECT`, `GROUP BY`, `ORDER BY`, `QUALIFY`, `HAVING`, post-aggregate arithmetic, or non-constant
+  expressions—stays capped at 33 levels (`ExpressionTooDeep`, exit 2, not raised by `--max-expression-depth`), while 994
+  operators (993 in a `QUALIFY` or `HAVING` comparison) are refused as `QueryTooDeep` at the parser ceiling. `--filter`
+  and `HAVING` grouping cap at 33 levels (`FilterTooDeep`, exit 2), SQL `WHERE` grouping counts against the binder's
+  predicate-node budget (3 per group level, up to 99 bound nodes, `FilterTooDeep`), and unaliased column names and
+  grouping sets cap at 64.
+- JSON prints DATE, TIME and TIMESTAMP as their stored integers; CSV prints ISO text.
 
 The full SQL surface and refusal list are in [docs/capabilities.md](docs/capabilities.md) (see
 [CHANGELOG.md](CHANGELOG.md) for release notes and history).

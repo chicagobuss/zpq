@@ -4,6 +4,7 @@ if (( CURRENT == 2 )); then _values command conform fanout help inspect query sc
 _arguments '*:file:_files' \
   '--aggregate[zpq option]' \
   '--bloom-filter[zpq option]' \
+  '--build-info[zpq option]' \
   '--cache[zpq option]' \
   '--codec[zpq option]' \
   '--column-order[zpq option]' \

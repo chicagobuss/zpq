@@ -130,6 +130,7 @@ fn planFrom(
         .far = settings.far,
         .readers = try arena.alloc(usize, bound.relations.len),
         .again = try arena.alloc(bool, bound.relations.len),
+        .guesses = try Guess.all(arena, bound, programs),
     };
     @memset(p.again, false);
     p.count();
@@ -366,6 +367,76 @@ const Draft = struct {
     again: bool = false,
 };
 
+/// About how much a relation has, as far as anybody knows. What nobody knows is zero.
+const Guess = struct {
+    rows: u64 = 0,
+    /// By slot: how many bytes the texts of all rows take. Other values have none.
+    texts: []const u64 = &.{},
+
+    /// By relation. Each goes by its inputs, which come before it. Empty unless a group is made of different values.
+    fn all(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs) ![]const Guess {
+        const asked = for (bound.relations) |relation| {
+            if (relation.does != .group) continue;
+            if (bound.relations[relation.inputs[0].index()].does == .group) break true;
+            const distinct = for (relation.does.group.calls) |call| {
+                if (call.distinct) break true;
+            } else false;
+            if (distinct) break true;
+        } else false;
+        if (!asked) return &.{};
+        const guesses = try arena.alloc(Guess, bound.relations.len);
+        for (bound.relations, guesses) |relation, *guess| {
+            const texts = try arena.alloc(u64, relation.schema.len);
+            var first: Guess = .{};
+            var second: Guess = .{};
+            if (relation.inputs.len > 0) first = guesses[relation.inputs[0].index()];
+            if (relation.inputs.len > 1) second = guesses[relation.inputs[1].index()];
+            var rows = first.rows;
+            switch (relation.does) {
+                .source => |source| rows = (bound.sources[source.id.index()].facts orelse c.Facts{}).rows orelse 0,
+                .sort => |sort| rows = @min(rows, sort.limit orelse rows),
+                .union_all => rows +|= second.rows,
+                .group, .regroup => rows = 0,
+                // As many as come to a join, unless a key is there more than once on its other side.
+                .rows, .join, .window => {},
+            }
+            for (texts, relation.schema, 0..) |*bytes, field, slot| {
+                bytes.* = if (field.lane() != .bytes) 0 else switch (relation.does) {
+                    .source => |source| some: {
+                        const facts = bound.sources[source.id.index()].facts orelse break :some 0;
+                        const column = (source.columns[slot].physical() orelse break :some 0).id.index();
+                        break :some (if (column < facts.unpacked.len) facts.unpacked[column] else null) orelse 0;
+                    },
+                    .rows => |does| if (does.project) |project| first.bytesOf(programs, project[slot]) else first.texts[slot],
+                    .join => |join| some: {
+                        const at = if (join.out) |out| out[slot] else slot;
+                        if (at < first.texts.len) break :some first.texts[at];
+                        // Each row has one of the other side's texts, which are as long as those are on average.
+                        const each = second.texts[at - first.texts.len];
+                        break :some std.math.lossyCast(u64, std.math.mulWide(u64, each, rows) / @max(1, second.rows));
+                    },
+                    .union_all => first.texts[slot] +| second.texts[slot],
+                    .sort => first.texts[slot],
+                    .window => |window| if (slot < window.kept.len) first.texts[window.kept[slot]] else 0,
+                    .group, .regroup => 0,
+                };
+            }
+            guess.* = .{ .rows = rows, .texts = texts };
+        }
+        return guesses;
+    }
+
+    /// The same of what is worked out from these rows. A text is hardly ever longer than all that it is made of.
+    fn bytesOf(guess: Guess, programs: *const Programs, value: c.ProgramId) u64 {
+        const program = programs.of(value);
+        if (program.field.lane() != .bytes) return 0;
+        if (program.does == .column) return guess.texts[program.does.column];
+        var bytes = guess.rows *| 16; // for what is no text yet, or stands in the query
+        for (program.reads) |slot| bytes +|= guess.texts[slot];
+        return bytes;
+    }
+};
+
 /// What each group keeps, and how each call is read from that.
 pub const groupPlan = Planner.grouped;
 
@@ -396,6 +467,7 @@ const Planner = struct {
     sealed: []?c.StepId = &.{},
     /// By relation: whether each that reads it reads the files again, and nothing is held.
     again: []bool,
+    guesses: []const Guess,
     /// A join leaves nothing of what comes after it to the footers, nor do its keys. So two forms of a query that don't
     /// do the same in the same join still leave out the same.
     strict: bool = false,
@@ -655,7 +727,8 @@ const Planner = struct {
                     },
                     .group => |asked| {
                         // What the rows come from: the groups themselves, or those that these are made of.
-                        const over: c.RelationId, const grouping = if (try p.atOnce(id)) |one| one else .{ id, asked };
+                        const counted = if (p.top) |top| top.group == p.valuesBelow(id) else false;
+                        const over: c.RelationId, const grouping = if (try p.atOnce(id, counted)) |one| one else .{ id, asked };
                         const top = if (p.top) |top| if (top.group == over) top else null else null;
                         if (top != null and top.?.key == null) {
                             const done = try p.firstLook(top.?);
@@ -776,10 +849,7 @@ const Planner = struct {
                     if (program) |one| p.askForCodes(from, under, one);
                 };
                 plan.size = p.sizeOf(from);
-                plan.values_wait = !p.fixed and for (f.grouping.calls) |call| {
-                    if (!call.distinct or p.setsPay(under, plan.keys, call.arg.?)) continue;
-                    if (try p.bitsPay(under, plan.keys, call.arg.?) == null) break true;
-                } else false;
+                plan.values_wait = !p.fixed and try p.valuesWait(under, f.grouping, cells != null);
                 if (!p.fixed) for (plan.totals, 0..) |total, n| {
                     if (total.distinct != .int) continue;
                     const span = try p.bitsPay(under, if (plan.values_wait) null else plan.keys, total.arg.?) orelse continue;
@@ -1960,7 +2030,7 @@ const Planner = struct {
             const wanted = (sort.limit orelse continue) +| sort.offset;
             if (sort.limit == 0 or sort.keys.len == 0 or sort.keys[0].direction != .desc) continue;
             const found = p.groupsBelow(relation) orelse continue;
-            const group = if (found.id == found.wanted) p.relationAt(found.id).does.group else (try p.atOnce(found.wanted) orelse continue)[1];
+            const group = if (found.id == found.wanted) p.relationAt(found.id).does.group else (try p.atOnce(found.wanted, true) orelse continue)[1];
             const slot = found.slot.?;
             if (group.keys.len == 0 or slot < group.keys.len) continue;
             const call = group.calls[slot - group.keys.len];
@@ -2004,6 +2074,8 @@ const Planner = struct {
             const last = @as(u64, @bitCast(span.hi)) -% @as(u64, @bitCast(span.lo));
             if (groups *| (last / 8 + 1) <= memory / 4) return true;
         }
+        // They don't wait if there is room for the groups of all values, or for sets of them.
+        if (!try p.haveBits(under, cells.keys, value) and hasRoomApart(p.bytesApart(under, cells.keys, value), memory)) return true;
         // Each with its hash, its keys and the value.
         var words: u64 = 1 + wordsOf(p, value);
         for (cells.keys) |key| words += wordsOf(p, key);
@@ -2197,8 +2269,9 @@ const Planner = struct {
     /// Groups that are made of the different values of each, made in one go from what those are made of. A value that a
     /// DISTINCT keeps takes less than half the room of a group, and no row has to find two groups. The answer is the same, and in
     /// the same order: a group begins where the first of its values does. Null if they aren't made of such, or if their
-    /// calls wouldn't come to the same, or if somebody asks for the values themselves.
-    fn atOnce(p: *const Planner, id: c.RelationId) !?struct { c.RelationId, c.Grouping } {
+    /// calls wouldn't come to the same, or if somebody asks for the values themselves. Null also if it's likely to be
+    /// quicker to make them after the values, unless the rows were `counted` to leave most groups out.
+    fn atOnce(p: *const Planner, id: c.RelationId, counted: bool) !?struct { c.RelationId, c.Grouping } {
         const below = p.valuesBelow(id) orelse return null;
         // The workers have made these already, and what they made them of can't be read here.
         if (p.borrowed == below) return null;
@@ -2206,7 +2279,12 @@ const Planner = struct {
         const wait = !(p.sends and id == p.root) and !p.regroups(id);
         const all = p.relationAt(below).does.group.keys;
         const own = all.len - 1;
-        if (!p.fixed and !wait and !p.setsPay(p.relationAt(below).inputs[0], all[0..own], all[own])) return null;
+        const under = p.relationAt(below).inputs[0];
+        if (!p.fixed and !p.setsPay(under, all[0..own], all[own])) {
+            if (!wait) return null;
+            if (!counted and !try p.haveBits(under, all[0..own], all[own]) and hasRoomApart(p.bytesApart(under, all[0..own], all[own]), p.peak))
+                return null;
+        }
         const grouping = p.relationAt(id).does.group;
         const n = grouping.keys.len;
         const value = p.programs.of(all[n]).field;
@@ -2225,6 +2303,44 @@ const Planner = struct {
             call.distinct = true;
         }
         return .{ below, .{ .keys = all[0..n], .calls = calls } };
+    }
+
+    /// Whether the rows of a group wait for each other until all of its DISTINCT values are there. If the rows were `counted`
+    /// to leave most groups out, there may be too little memory for anything else.
+    fn valuesWait(p: *const Planner, under: c.RelationId, grouping: c.Grouping, counted: bool) !bool {
+        var bytes: u64 = 0;
+        var all_have_bits = true;
+        for (grouping.calls) |call| {
+            if (!call.distinct or p.setsPay(under, grouping.keys, call.arg.?)) continue;
+            if (try p.bitsPay(under, grouping.keys, call.arg.?) != null) continue;
+            if (counted) return true;
+            bytes +|= p.bytesApart(under, grouping.keys, call.arg.?);
+            // A row doesn't wait only if each of its values has a bit.
+            all_have_bits = all_have_bits and try p.haveBits(under, grouping.keys, call.arg.?);
+        }
+        return bytes > 0 and (all_have_bits or !hasRoomApart(bytes, p.peak));
+    }
+
+    /// All rows of a group wait for the same worker. If one group has more than a worker's share of all rows of relation
+    /// `under`, the other workers then have nothing to do, and nobody knows that before the rows are read. If the values
+    /// don't wait, all workers tell them apart, however many one group has. That takes more memory: about so many bytes, as
+    /// far as anybody knows. What nobody knows counts for nothing, so that it's no reason to wait.
+    fn bytesApart(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) u64 {
+        const from = p.guesses[under.index()];
+        var bytes = from.bytesOf(p.programs, value);
+        for (keys) |key| bytes +|= from.bytesOf(p.programs, key);
+        return bytes +| from.rows *| (24 + 8 * keys.len);
+    }
+
+    /// Whether the values of all groups have bits, or at least those of the largest. These don't wait, and for the others to
+    /// wait is the least work.
+    fn haveBits(p: *const Planner, under: c.RelationId, keys: []const c.ProgramId, value: c.ProgramId) !bool {
+        return try p.bitsPay(under, keys, value) != null or try p.bitsPay(under, null, value) != null;
+    }
+
+    /// With less memory than this the groups or sets often have no room to grow, and in the end one worker does it all.
+    fn hasRoomApart(bytes: u64, memory: usize) bool {
+        return bytes *| 4 <= @as(u64, memory) *| 3 or memory == std.math.maxInt(usize);
     }
 
     /// Whether it is likely to be quicker to put each value of relation `under` into a set at once than to let it wait

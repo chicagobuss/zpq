@@ -26,6 +26,7 @@ const dim: c.Schema = &.{
 const tables = [_]c.Source{
     .{ .name = "t", .schema = columns, .versions = &.{"1"}, .replayable = true },
     .{ .name = "dim", .schema = dim, .versions = &.{"1"}, .replayable = true },
+    .{ .name = "many", .schema = columns, .versions = &.{"1"}, .replayable = true, .facts = .{ .rows = 1 << 30 } },
     .{ .name = "far", .schema = columns, .versions = &.{"1"}, .replayable = true, .remote = true },
     .{ .name = "unpinned", .schema = columns, .replayable = true },
     .{ .name = "once", .schema = columns },
@@ -3039,7 +3040,7 @@ test "plan: groups are only numbered for who goes by that, and nobody who could 
         .{ "SELECT n, count(*) AS m FROM (SELECT a, count(*) AS n FROM t GROUP BY a) AS x GROUP BY n ORDER BY n", .any },
         .{ "SELECT max(m) AS m FROM (SELECT n, count(*) AS m FROM (SELECT DISTINCT a, b AS n FROM t) AS x GROUP BY n) AS y", .any },
         .{ "SELECT count(DISTINCT a) AS n FROM t", .any },
-        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .appearance },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .told },
         .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b ORDER BY n DESC, b", .any },
         .{ "SELECT x.a FROM (SELECT DISTINCT a FROM t) AS x JOIN dim ON x.a = dim.k", .appearance },
         // A join has the other side's rows by their keys, and those with the same ones in the order they came.
@@ -3124,13 +3125,19 @@ fn quickLoop(sql: []const u8) !std.meta.Tag(c.GroupPlan.Loop) {
 }
 
 /// The first grouping of the quick way, of the usual one, or of the one that everything else falls back on.
-fn firstGrouping(a: std.mem.Allocator, sql: []const u8, way: enum { quick, usual, last }) !c.GroupPlan {
+fn firstGrouping(a: std.mem.Allocator, sql: []const u8, way: Way) !c.GroupPlan {
+    return firstGroupingWith(a, sql, way, null);
+}
+
+const Way = enum { quick, usual, last };
+
+fn firstGroupingWith(a: std.mem.Allocator, sql: []const u8, way: Way, memory: ?usize) !c.GroupPlan {
     const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
     defer lp.arena_destroy(parse);
     var programs: Programs = .{ .arena = a, .parse = parse };
     const written = try bind.bind(a, &programs, .{ .describe = describe }, sql, .{});
     const bound = try joins.ordered(a, &programs, written);
-    const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2 });
+    const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .memory = memory });
     // As many attempts as come before the usual way do so once more with the smallest sizes, and then that itself.
     const n = switch (way) {
         .quick => 0,
@@ -3146,23 +3153,27 @@ test "plan: the different values of each group wait for each other, or go to set
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     for ([_]struct { []const u8, usize, bool }{
-        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", 1, true },
-        .{ "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b ORDER BY b LIMIT 5", 1, true },
-        .{ "SELECT b, avg(DISTINCT a) AS n, max(a) AS m FROM t GROUP BY b", 1, true },
-        .{ "SELECT b, a, sum(DISTINCT d) AS n FROM t GROUP BY b, a", 2, true },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM many GROUP BY b", 1, true },
+        .{ "SELECT b, count(DISTINCT a) AS n FROM many GROUP BY b ORDER BY b LIMIT 5", 1, true },
+        .{ "SELECT b, avg(DISTINCT a) AS n, max(a) AS m FROM many GROUP BY b", 1, true },
+        .{ "SELECT b, a, sum(DISTINCT d) AS n FROM many GROUP BY b, a", 2, true },
         // One group has the values of all rows, and they take no more room as groups.
-        .{ "SELECT count(DISTINCT a) AS n FROM t", 1, false },
+        .{ "SELECT count(DISTINCT a) AS n FROM many", 1, false },
         // This counts a NULL too, and these go by something else than the value.
-        .{ "SELECT b, count(*) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY b", 2, false },
-        .{ "SELECT b, sum(a + 1) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY b", 2, false },
+        .{ "SELECT b, count(*) AS n FROM (SELECT DISTINCT b, a FROM many) AS x GROUP BY b", 2, false },
+        .{ "SELECT b, sum(a + 1) AS n FROM (SELECT DISTINCT b, a FROM many) AS x GROUP BY b", 2, false },
         // The values have a list of their own.
-        .{ "SELECT b, sum(a) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY b", 2, false },
-        .{ "SELECT a, count(b) AS n FROM (SELECT DISTINCT b, a FROM t) AS x GROUP BY a", 2, false },
+        .{ "SELECT b, sum(a) AS n FROM (SELECT DISTINCT b, a FROM many) AS x GROUP BY b", 2, false },
+        .{ "SELECT a, count(b) AS n FROM (SELECT DISTINCT b, a FROM many) AS x GROUP BY a", 2, false },
     }) |case| {
         const sql, const keys, const sets = case;
         errdefer std.debug.print("{s}\n", .{sql});
+        // So many rows have no room for that, but if the memory has no limit they are groups with the value as one more key.
+        const free = try firstGrouping(arena.allocator(), sql, .usual);
+        if (sets) try t.expectEqual(keys + 1, free.keys.len);
+        try t.expect(!free.values_wait);
         inline for (.{ .usual, .last }) |which| {
-            const grouping = try firstGrouping(arena.allocator(), sql, which);
+            const grouping = try firstGroupingWith(arena.allocator(), sql, which, 1 << 30);
             try t.expectEqual(keys, grouping.keys.len);
             try t.expectEqual(sets and which == .usual, grouping.values_wait);
             for (grouping.totals) |total| {
@@ -3175,30 +3186,88 @@ test "plan: the different values of each group wait for each other, or go to set
 test "plan: the different values of each group are kept in sets first where the footers promise that to be quick" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    for ([_]struct { []const u8, bool }{
-        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", true },
-        .{ "SELECT device, count(DISTINCT person) AS n FROM visits WHERE device <> '' GROUP BY device", true },
-        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region ORDER BY n DESC LIMIT 5", true },
-        .{ "SELECT device, avg(DISTINCT region) AS n, max(region) AS m FROM visits GROUP BY device", true },
-        // Few of each key, but perhaps many of both.
-        .{ "SELECT device, region, count(DISTINCT person) AS n FROM visits GROUP BY device, region", false },
+    // Or they are groups themselves, which all workers make.
+    const Values = enum { sets, groups };
+    for ([_]struct { []const u8, Values }{
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region", .sets },
+        .{ "SELECT device, count(DISTINCT person) AS n FROM visits WHERE device <> '' GROUP BY device", .sets },
+        .{ "SELECT region, count(DISTINCT person) AS n FROM visits GROUP BY region ORDER BY n DESC LIMIT 5", .sets },
+        .{ "SELECT device, avg(DISTINCT region) AS n, max(region) AS m FROM visits GROUP BY device", .sets },
+        // Few of each key, but perhaps many of both. One group may still have most of the rows, however many there are.
+        .{ "SELECT device, region, count(DISTINCT person) AS n FROM visits GROUP BY device, region", .groups },
         // Many groups, and nobody knows how many.
-        .{ "SELECT place, count(DISTINCT person) AS n FROM visits GROUP BY place", false },
-        .{ "SELECT plain, count(DISTINCT person) AS n FROM visits GROUP BY plain", false },
-        .{ "SELECT region + 1 AS r, count(DISTINCT person) AS n FROM visits GROUP BY r", false },
+        .{ "SELECT place, count(DISTINCT person) AS n FROM visits GROUP BY place", .groups },
+        .{ "SELECT plain, count(DISTINCT person) AS n FROM visits GROUP BY plain", .groups },
+        .{ "SELECT region + 1 AS r, count(DISTINCT person) AS n FROM visits GROUP BY r", .groups },
         // Nearly every value is a new one, or as far as anybody knows.
-        .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", false },
-        .{ "SELECT region, count(DISTINCT address) AS n FROM visits GROUP BY region", false },
-        .{ "SELECT region, count(DISTINCT person + 1) AS n FROM visits GROUP BY region", false },
-        .{ "SELECT region, count(DISTINCT page) AS n FROM visits GROUP BY region", false },
+        .{ "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region", .groups },
+        .{ "SELECT region, count(DISTINCT address) AS n FROM visits GROUP BY region", .groups },
+        .{ "SELECT region, count(DISTINCT person + 1) AS n FROM visits GROUP BY region", .groups },
+        .{ "SELECT region, count(DISTINCT page) AS n FROM visits GROUP BY region", .groups },
+        // They can't be groups themselves if something else is asked of the rows, but all workers fill sets.
+        .{ "SELECT region, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY region", .sets },
+        .{ "SELECT region, count(DISTINCT visit) FILTER (WHERE person > 3) AS n FROM visits GROUP BY region", .sets },
+        .{ "SELECT region, count(DISTINCT visit) AS n, count(DISTINCT address) AS m FROM visits GROUP BY region", .sets },
+        .{ "SELECT place, count(DISTINCT visit) AS n, count(*) AS m FROM visits GROUP BY place", .sets },
+        // Texts never have bits.
+        .{ "SELECT place, count(DISTINCT address) AS n FROM visits GROUP BY place", .groups },
+        .{ "SELECT plain, count(DISTINCT address) AS n, count(*) AS m FROM visits GROUP BY plain", .sets },
     }) |case| {
-        const sql, const sets = case;
+        const sql, const values = case;
         errdefer std.debug.print("{s}\n", .{sql});
         const first = try firstGrouping(arena.allocator(), sql, .usual);
-        try t.expect(first.totals[0].distinct != null);
-        try t.expectEqual(!sets, first.values_wait);
+        try t.expect(!first.values_wait);
+        if (values == .groups) try t.expectEqual(0, first.totals.len) else try t.expect(first.totals[0].distinct != null);
         const last = try firstGrouping(arena.allocator(), sql, .last);
         try t.expect(last.totals[0].distinct != null and !last.values_wait);
+    }
+    // To make the groups takes up to 32 bytes for each of the million rows, and three quarters of the memory are for that.
+    const sql = "SELECT region, count(DISTINCT visit) AS n FROM visits GROUP BY region";
+    for ([_]struct { usize, bool }{ .{ 42_666_667, false }, .{ 42_666_666, true } }) |case| {
+        const memory, const waits = case;
+        const grouping = try firstGroupingWith(arena.allocator(), sql, .usual, memory);
+        try t.expectEqual(waits, grouping.values_wait);
+        try t.expectEqual(@as(usize, if (waits) 1 else 2), grouping.keys.len);
+    }
+    // Each key more takes 8 bytes more.
+    const two_keys = "SELECT region, plain, count(DISTINCT visit) AS n FROM visits GROUP BY region, plain";
+    for ([_]struct { usize, bool }{ .{ 53_333_334, false }, .{ 53_333_333, true } }) |case| {
+        const memory, const waits = case;
+        try t.expectEqual(waits, (try firstGroupingWith(arena.allocator(), two_keys, .usual, memory)).values_wait);
+    }
+    // Texts come on top, and those that are worked out are taken to be as long as all that they are made of: three million
+    // bytes here, and 16 for each row.
+    const worked_out = "SELECT CASE WHEN region = 3 THEN '' ELSE page END AS k, count(DISTINCT visit) AS n FROM visits GROUP BY k";
+    for ([_]struct { usize, bool }{ .{ 68_000_000, false }, .{ 67_999_999, true } }) |case| {
+        const memory, const waits = case;
+        try t.expectEqual(waits, (try firstGroupingWith(arena.allocator(), worked_out, .usual, memory)).values_wait);
+    }
+    // Rows that have come through something else count as well as those of a file, here the million again.
+    for ([_][]const u8{
+        "SELECT y.region, count(DISTINCT x.visit) AS n FROM visits x JOIN visits y ON x.visit = y.visit GROUP BY y.region",
+        "SELECT region, count(DISTINCT v) AS n FROM (SELECT region, visit + 1 AS v FROM visits WHERE place > 3) AS x WHERE v > 9 GROUP BY region",
+        "SELECT region, count(DISTINCT visit) AS n FROM visits WHERE place IN (SELECT plain FROM visits) GROUP BY region",
+    }) |through| for ([_]struct { usize, bool }{ .{ 42_666_667, false }, .{ 42_666_666, true } }) |case| {
+        const memory, const waits = case;
+        errdefer std.debug.print("{s}\n", .{through});
+        try t.expectEqual(waits, (try firstGroupingWith(arena.allocator(), through, .usual, memory)).values_wait);
+    };
+    // Of a window's columns only `page` is a text, of three million bytes, wherever it stands.
+    const windowed = "SELECT page, count(DISTINCT visit) AS n FROM (SELECT page, visit, row_number() OVER (PARTITION BY region ORDER BY visit) AS r FROM visits) AS x WHERE r > 1 GROUP BY page";
+    for ([_]struct { usize, bool }{ .{ 46_666_667, false }, .{ 46_666_666, true } }) |case| {
+        const memory, const waits = case;
+        try t.expectEqual(waits, (try firstGroupingWith(arena.allocator(), windowed, .usual, memory)).values_wait);
+    }
+    // UNION ALL has both, and what nobody knows is no reason to wait, however little memory there is.
+    const both = "SELECT region, count(DISTINCT visit) AS n FROM (SELECT * FROM visits UNION ALL SELECT * FROM visits) AS x GROUP BY region";
+    try t.expect(!(try firstGroupingWith(arena.allocator(), both, .usual, 85_333_334)).values_wait);
+    try t.expect((try firstGroupingWith(arena.allocator(), both, .usual, 85_333_333)).values_wait);
+    try t.expect(!(try firstGroupingWith(arena.allocator(), "SELECT b, count(DISTINCT a) AS n FROM t GROUP BY b", .usual, 1 << 20)).values_wait);
+    // For the values of two calls it takes twice as much.
+    const two = "SELECT region, count(DISTINCT visit) AS n, count(DISTINCT person + 1) AS m FROM visits GROUP BY region";
+    for ([_]struct { usize, bool }{ .{ 85_333_334, false }, .{ 85_333_333, true } }) |case| {
+        const memory, const waits = case;
+        try t.expectEqual(waits, (try firstGroupingWith(arena.allocator(), two, .usual, memory)).values_wait);
     }
 }
 
@@ -3212,15 +3281,17 @@ test "plan: values get a bit each only if the footers say that few groups have n
     const By = enum { region, plain };
     // A region is one of 1,500, and nobody knows of how many places `plain` is one. There are a million rows.
     for ([_]struct { By, i64, bool, bool, bool }{
-        // Where the keys are few, a byte for each row is enough for the bits of all groups, or the values wait.
+        // Where the keys are few, a byte for each row is enough for the bits of all groups, or some of the values wait.
         .{ .region, 5327, false, true, false },
         .{ .region, 5328, false, true, true },
-        // Where they may be many the values wait, and those of very frequent keys can still have bits.
+        // Where they may be many the values wait, but not those of very frequent keys, which can still have bits.
         .{ .plain, 5328, false, true, true },
-        .{ .plain, 1 << 40, false, false, true },
+        // If the numbers lie far apart, all workers make the groups of keys and values.
+        .{ .plain, 1 << 40, false, false, false },
+        .{ .region, 1 << 40, false, false, false },
         // With --scan-all nobody asks the footers.
-        .{ .region, 5327, true, false, true },
-        .{ .plain, 5328, true, false, true },
+        .{ .region, 5327, true, false, false },
+        .{ .plain, 5328, true, false, false },
     }) |case| {
         const by, const last, const scan_all, const bits, const wait = case;
         errdefer std.debug.print("{t}, to {d}, scan_all {}\n", .{ by, last, scan_all });
@@ -3236,15 +3307,23 @@ test "plan: values get a bit each only if the footers say that few groups have n
         const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
         defer lp.arena_destroy(parse);
         var programs: Programs = .{ .arena = a, .parse = parse };
-        const sql = try std.fmt.allocPrint(a, "SELECT {t}, count(DISTINCT visit) AS n FROM visits GROUP BY {t}", .{ by, by });
-        const bound = try joins.ordered(a, &programs, try bind.bind(a, &programs, .{ .ctx = &source, .describe = Of.describe }, sql, .{}));
-        const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .scan_all = scan_all });
-        const grouping = for (plan.attempts[plan.attempts.len / 2 - 1].steps) |step| {
-            if (step.op == .group) break step.op.group;
-        } else return error.NoGroup;
-        try t.expectEqual(wait, grouping.values_wait);
-        try t.expectEqual(bits, grouping.values_within.len > 0);
-        if (bits) try t.expectEqual(c.KeysPlan.Span{ .lo = 0, .hi = last }, grouping.values_within[0].?);
+        for ([_][]const u8{ "", ", count(DISTINCT address) AS m" }) |more| {
+            const sql = try std.fmt.allocPrint(a, "SELECT {t}, count(DISTINCT visit) AS n{s} FROM visits GROUP BY {t}", .{ by, more, by });
+            const bound = try joins.ordered(a, &programs, try bind.bind(a, &programs, .{ .ctx = &source, .describe = Of.describe }, sql, .{}));
+            const plan = try choose.choose(a, &bound, &programs, .{ .workers = 2, .scan_all = scan_all });
+            const grouping = for (plan.attempts[plan.attempts.len / 2 - 1].steps) |step| {
+                if (step.op == .group) break step.op.group;
+            } else return error.NoGroup;
+            // If another call's values have no bits, all of them wait, or none.
+            if (more.len > 0) {
+                try t.expect(!grouping.values_wait);
+                continue;
+            }
+            try t.expectEqual(wait, grouping.values_wait);
+            try t.expectEqual(@as(usize, if (bits or wait) 1 else 2), grouping.keys.len);
+            try t.expectEqual(bits, grouping.values_within.len > 0);
+            if (bits) try t.expectEqual(c.KeysPlan.Span{ .lo = 0, .hi = last }, grouping.values_within[0].?);
+        }
     }
 }
 
@@ -6711,7 +6790,7 @@ test "plan: rows are counted for the most different values where neither they no
         }
     };
     const rows = 1_500_000;
-    const fits = 2 * rows * 3 * @sizeOf(u64); // a row's hash, key and value, in half of the memory
+    const fits = rows * 32 / 3 * 4; // for groups of all values, in three quarters of the memory
     const First = enum { cells, all, only_all };
     for ([_]struct { Of, ?usize, First }{
         .{ .{ .rows = rows }, fits - 1, .cells },

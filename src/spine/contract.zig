@@ -1648,6 +1648,9 @@ pub const Reader = struct {
     /// Only from a reader that made several segments of a row group: for each
     /// segment, how many row groups of all files come before the one it is of.
     groups_before: []const u64 = &.{},
+    /// More pumps than this would find nothing to do. Not a promise either: with fewer than a read could use, or with
+    /// none, the workers fetch for themselves, and it takes longer.
+    pumps: usize = std.math.maxInt(usize),
 
     pub const Promising = union(enum) {
         /// Wait until all visits `< mark` have finished before starting `>= mark`.

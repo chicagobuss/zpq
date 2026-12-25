@@ -513,6 +513,27 @@ pub const Remote = struct {
     fn parallel(r: *const Remote) usize {
         return @max(1, r.plan.window.jobs);
     }
+    /// How many pumps can have a request to send, at most. A count that the footers answer has none, and what came with
+    /// a footer isn't asked for again: a small file is often here already.
+    fn pumps(r: *const Remote) usize {
+        var n: usize = 0;
+        for (r.pieces) |*p| {
+            if (p.state != .waiting) continue;
+            if (p.share != null) return std.math.maxInt(usize); // each page can be a request
+            // Of these more can be due than is asked for at first.
+            const later = if (p.unsure) |one| one.all else if (p.chosen) |some| some.whole else &.{};
+            n +|= @max(r.requestsFor(p, p.spans), r.requestsFor(p, later));
+        }
+        return n;
+    }
+    fn requestsFor(r: *const Remote, p: *const Piece, spans: []const parquet.Span) usize {
+        var n: usize = 0;
+        for (spans) |span| {
+            const here = if (p.file.object.kept) |kept| kept.endings.reaches(kept.ending, span.start, span.len) else false;
+            if (!here) n +|= if (r.part == 0) 1 else @max(1, span.len / r.part);
+        }
+        return n;
+    }
     /// How much of what is `left` of a range the next request asks for. A rest of less than a part comes with the part
     /// before it: a request of its own would take longer to answer than to transfer.
     fn partOf(r: *const Remote, left: usize) usize {
@@ -1111,5 +1132,5 @@ pub fn open(
     const promising: ?C.Reader.Promising = if (promising_mark) |m| .{ .segments = m } else null;
     if (promising) |p| r.ahead = p.mark();
     const vtable = if (r.visits == null) &Remote.vtable else &Remote.best_first;
-    return .{ .ctx = r, .vtable = vtable, .promising = promising };
+    return .{ .ctx = r, .vtable = vtable, .promising = promising, .pumps = r.pumps() };
 }

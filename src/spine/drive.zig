@@ -427,7 +427,7 @@ const RunningAttempt = struct {
             .bounded = !ends[ends.len - 1].can_run_ahead or reader.vtable.rest != null,
         };
         for (workers) |*w| w.arm = &shared;
-        const pumps = if (reader.vtable.pump == null) 0 else a.window(spec.read).jobs;
+        const pumps = if (reader.vtable.pump == null) 0 else @min(reader.pumps, a.window(spec.read).jobs);
         const tasks = try a.arena.alloc(Task, workers.len + pumps);
         for (tasks[0..workers.len], workers) |*task, *w| task.* = .{ .work = w };
         @memset(tasks[workers.len..], .{ .pump = reader });

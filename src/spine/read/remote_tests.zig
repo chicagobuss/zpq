@@ -194,6 +194,7 @@ test "spine read: empty projection counts S3 rows with no data GET" {
     defer r.close();
     const before = f.server.gets;
     try t.expectEqual(2, before); // trailer and footer
+    try t.expectEqual(0, r.pumps);
     r.pump();
     var rows: usize = 0;
     for (0..8) |i| {
@@ -1225,6 +1226,54 @@ test "spine read: without pumps nothing is fetched before a worker comes to it" 
         try t.expectEqual(n + 1, f.server.gets - before);
     }
     try t.expect(!try r.segment(0, 8));
+}
+
+test "spine read: a reader says how many pumps can have a request to send" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const all = std.math.maxInt(usize);
+    const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 4 << 20 };
+    // How much of the file's end comes with its footer, the part, the row groups that are left, and the pumps.
+    for ([_]struct { usize, usize, []const C.Cut, usize, usize }{
+        .{ 8, 0, &.{}, 8, 8 },
+        .{ 8, 1 << 10, &.{}, 8, 16 }, // each has between 2 and 3 KiB
+        .{ 8, 0, &.{within(7986, null)}, 7, 7 },
+        .{ 8, 0, &.{within(9000, null)}, 0, 0 },
+        .{ 1 << 20, 0, &.{}, 8, 0 }, // all of it
+    }) |case| {
+        const tail, const part, const cuts, const groups, const pumps = case;
+        errdefer std.debug.print("{d} bytes of the end, parts of {d}\n", .{ tail, part });
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        f.transport.tail = tail;
+        const src = try read.describe(&f.transport, arena.allocator(), t.allocator, &f.endings, url);
+        var p = plan(8);
+        p.window.part = part;
+        const r = try read.open(&f.transport, lease, src, p, 1, cuts, none, .{});
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(pumps, r.pumps);
+        // Without them every row comes, and nothing is asked for that they wouldn't have asked for.
+        const before = f.server.gets;
+        var rows: usize = 0;
+        for (0..8) |n| {
+            try t.expect(try r.segment(0, n));
+            while (try r.nextTile(0, .{})) |x| rows += x.offer.tile.len;
+        }
+        try t.expectEqual(500 * groups, rows);
+        try t.expectEqual(pumps, f.server.gets - before);
+    }
+    // One that comes page by page can have work for all.
+    var f: Fixture = undefined;
+    try f.start();
+    defer f.deinit();
+    var p = plan(8);
+    p.window.bytes = 1 << 10;
+    const r = try read.open(&f.transport, lease, source, p, 1, &.{}, none, .{});
+    defer r.deinit();
+    defer r.close();
+    try t.expectEqual(all, r.pumps);
 }
 
 /// One row group of 16,384 rows. Its pages of texts end after 2,000 and 5,000 rows, and p * r is too large for an INT32

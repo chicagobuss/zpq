@@ -112,6 +112,9 @@ const Disk = struct {
     finished_early: usize = 0,
     /// What the reader says of its first segments, and how often a later one was begun before those were through.
     promising: ?c.Reader.Promising = null,
+    /// How many pumps it says can have something to do, and how many ran.
+    pumps: usize = none,
+    pumped: std.atomic.Value(u32) = .init(0),
     /// Supply a `rest` callback on the reader vtable (best-first top-N readers).
     with_rest: bool = false,
     /// If its segments are parts of row groups: how many of those come before each.
@@ -159,7 +162,7 @@ const Disk = struct {
             &with_pump
         else
             &without;
-        return .{ .ctx = input, .vtable = vtable, .promising = disk.promising, .groups_before = disk.groups_before };
+        return .{ .ctx = input, .vtable = vtable, .promising = disk.promising, .groups_before = disk.groups_before, .pumps = disk.pumps };
     }
 
     const Slow = struct { segment: usize, others: usize, patience: usize = 2000 };
@@ -326,6 +329,7 @@ const Input = struct {
 
     fn pump(ctx: *anyopaque) void {
         const in = of(ctx);
+        _ = in.disk.pumped.fetchAdd(1, .monotonic);
         while (!in.over.load(.acquire)) std.Thread.yield() catch {};
     }
 
@@ -885,6 +889,16 @@ test "a damaged page after a LIMIT is never an error, and one before it always i
             bench = .{ .disk = .{ .files = &.{earlier}, .window = window } };
             try often(&bench, &.{attemptOf(shape, workers, &.{})}, error.DamagedPage);
         }
+    };
+}
+
+test "no more pumps run than can have something to do, and none if there is nothing" {
+    const file: File = &.{ &.{rowsOf(&.{ 1, 2 })}, &.{rowsOf(&.{ 3, 4, 5 })} };
+    for (each_worker_count) |workers| for ([_]struct { usize, u32 }{ .{ 0, 0 }, .{ 1, 1 }, .{ none, 2 } }) |case| {
+        const says, const run = case;
+        var bench: Bench = .{ .disk = .{ .files = &.{file}, .pumps = says } };
+        try often(&bench, &.{attemptOf(limited_with_pumps, workers, &.{})}, &.{ 1, 2, 3, 4, 5 });
+        try std.testing.expectEqual(200 * run, bench.disk.pumped.load(.monotonic));
     };
 }
 

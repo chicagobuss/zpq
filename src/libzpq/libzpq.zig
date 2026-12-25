@@ -883,9 +883,13 @@ test "regression: contexts that overlap leave SIGPIPE as the host had it, and ke
     posix.sigaction(.PIPE, null, &cur);
     try testing.expect(cur.handler.handler == posix.SIG.DFL);
 
-    // A handler the host installs while a context is open stays after the last close.
+    // A handler the host installs while a context is open stays after the last close. It has a body of its own: an
+    // optimized build makes an empty one the same function as the empty handler of `std.Io.Threaded`.
     const Host = struct {
-        fn on(_: posix.SIG) callconv(.c) void {}
+        var seen: u32 = 0;
+        fn on(_: posix.SIG) callconv(.c) void {
+            seen += 1;
+        }
     };
     const mine: posix.Sigaction = .{ .handler = .{ .handler = Host.on }, .mask = posix.sigemptyset(), .flags = 0 };
     try testing.expectEqual(@as(c_int, 0), zpq_open(null, &a, null));

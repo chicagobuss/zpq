@@ -1749,12 +1749,15 @@ const Group = struct {
             // Then the bits stand side by side too, and those that aren't set take no time.
             var from: usize = lanes.each[0];
             const all: c.Tile = .{ .columns = &.{}, .len = from + lanes.each.len, .keep = mask };
-            const left = rows.nextBlock(all, &from, lane_buf) orelse return null;
-            n = left.each.len;
-            if (groups) |gs| for (group_buf[0..n], left.each) |*group, lane| {
+            const some = rows.nextBlock(all, &from, lane_buf) orelse return null;
+            n = some.each.len;
+            // It takes whole words of bits, and these rows may end within one.
+            while (n > 0 and lane_buf[n - 1] >= all.len) n -= 1;
+            if (n == 0) return null;
+            if (groups) |gs| for (group_buf[0..n], lane_buf[0..n]) |*group, lane| {
                 group.* = gs[lane - lanes.each[0]];
             };
-            return .{ .groups = if (groups != null) group_buf[0..n] else null, .lanes = left };
+            return .{ .groups = if (groups != null) group_buf[0..n] else null, .lanes = .of(lane_buf[0..n]) };
         }
         // Which rows a filter leaves is hard to foresee, so each is written, and the next one goes over it if it was none.
         if (groups) |gs| {

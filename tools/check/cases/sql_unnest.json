@@ -403,7 +403,7 @@
    "id": "sql_unnest:refuse:multi-exists-count",
    "fixture": "su_o",
    "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE EXISTS (SELECT count(*) FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k)", "--summary=json"],
-   "refuse": {"error": "UnsupportedQuery", "diag": "An expression in the SELECT list of EXISTS can't be run here yet", "exit": 2}
+   "refuse": {"error": "UnsupportedQuery", "diag": "an expression in the SELECT list of EXISTS can't be run here yet", "exit": 2}
   },
   {
    "id": "sql_unnest:refuse:multi-exists-residual",
@@ -415,7 +415,7 @@
    "id": "sql_unnest:refuse:exists-under-or",
    "fixture": "su_o",
    "cli": ["query", "--query", "SELECT o.k FROM '{path}' o WHERE o.k = 1 OR EXISTS (SELECT 1 FROM '{fixture:su_s}' s, '{fixture:su_no_null}' n WHERE s.k = o.k AND s.k = n.k)", "--summary=json"],
-   "refuse": {"error": "UnsupportedQuery", "diag": "A subquery in an expression can't be run here yet", "exit": 2}
+   "refuse": {"error": "UnsupportedQuery", "diag": "a subquery in an expression can't be run here yet", "exit": 2}
   },
   {
    "id": "sql_unnest:refuse:not-in-beside-mn-join",

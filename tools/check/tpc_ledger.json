@@ -1008,10 +1008,10 @@
       "n": 51,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
-      "j16": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
-      "mem": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
-      "order": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
+      "j1": "refused:zpq has no FULL JOIN",
+      "j16": "refused:zpq has no FULL JOIN",
+      "mem": "refused:zpq has no FULL JOIN",
+      "order": "refused:zpq has no FULL JOIN"
     },
     {
       "suite": "ds",
@@ -1537,7 +1537,7 @@
       "rows": 0,
       "j16": "answered",
       "mem": "answered",
-      "order": "refused:sql parse error: near \"~\": syntax error zpq query: invalid SQL; check the syntax shown above"
+      "order": "refused:sql parse error: near \"~\": syntax error zpq query: invalid SQL"
     },
     {
       "suite": "ds",
@@ -1580,7 +1580,7 @@
       "rows": 1,
       "j16": "answered",
       "mem": "answered",
-      "order": "refused:sql parse error: near \"SELECT\": syntax error zpq query: invalid SQL; check the syntax shown above"
+      "order": "refused:sql parse error: near \"SELECT\": syntax error zpq query: invalid SQL"
     },
     {
       "suite": "ds",
@@ -1598,9 +1598,9 @@
       "n": 97,
       "order_not_checked": [],
       "accept": [],
-      "j1": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
-      "j16": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING",
-      "mem": "refused:FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
+      "j1": "refused:zpq has no FULL JOIN",
+      "j16": "refused:zpq has no FULL JOIN",
+      "mem": "refused:zpq has no FULL JOIN"
     },
     {
       "suite": "ds",

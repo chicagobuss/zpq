@@ -23,7 +23,10 @@ pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, 
         lp.LP_ALL_FORMS,
     );
     if (statements == null or statements.*.count == 0) {
-        if (message) |m| parse_admit.emitRedacted(report, "sql parse error: {s}\n", .{std.mem.span(m)});
+        if (message) |m|
+            parse_admit.emitRedacted(report, "sql parse error: {s}\n", .{std.mem.span(m)})
+        else
+            parse_admit.emitRedacted(report, "sql: the query is empty\n", .{});
         return error.SqlParseError;
     }
     if (statements.*.count != 1) {

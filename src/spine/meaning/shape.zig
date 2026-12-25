@@ -41,7 +41,7 @@ pub fn of(
         if (groups and name.path.len > 0) any = true;
         if (name.avg_state != null) any = true;
         if (!groups or !name.lost) continue;
-        Diag.set(diag, name.column, .{ .unsupported = .of("Writing a field of a group to a Parquet file") });
+        Diag.set(diag, name.column, .{ .unsupported = .of("writing a field of a group to a Parquet file") });
         return error.UnsupportedColumn;
     }
     if (!any) return null;

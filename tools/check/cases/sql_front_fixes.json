@@ -625,37 +625,37 @@
       "id": "sqlfront:p0-2:err-abc-col-int",
       "fixture": "codes",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s = 2"],
-      "refuse": {"error": "exit 1", "diag": "a CAST text is no number of the type it casts to"}
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
     },
     {
       "id": "sqlfront:p0-2:err-abc-int-col",
       "fixture": "codes",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE 2 = s"],
-      "refuse": {"error": "exit 1", "diag": "a CAST text is no number of the type it casts to"}
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
     },
     {
       "id": "sqlfront:p0-2:err-abc-neq",
       "fixture": "codes",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s <> 2"],
-      "refuse": {"error": "exit 1", "diag": "a CAST text is no number of the type it casts to"}
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
     },
     {
       "id": "sqlfront:p0-2:err-abc-in",
       "fixture": "codes",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s IN (2, 3)"],
-      "refuse": {"error": "exit 1", "diag": "a CAST text is no number of the type it casts to"}
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
     },
     {
       "id": "sqlfront:p0-2:err-abc-in-mixed-col",
       "fixture": "codes",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s IN ('02', 2)"],
-      "refuse": {"error": "exit 1", "diag": "a CAST text is no number of the type it casts to"}
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
     },
     {
       "id": "sqlfront:p0-2:err-abc-in-mixed-lit",
       "fixture": "codes_num",
       "cli": ["query", "--query", "SELECT count(*) AS c FROM '{path}' WHERE s IN ('abc', 2)"],
-      "refuse": {"error": "exit 1", "diag": "a CAST text is no number of the type it casts to"}
+      "refuse": {"error": "exit 1", "diag": "a text that has to be a number isn't one, or doesn't fit its type"}
     },
     {
       "id": "sqlfront:p0-2:refuse-eq-col-dec",

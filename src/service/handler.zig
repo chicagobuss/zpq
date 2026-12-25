@@ -2639,11 +2639,11 @@ test "a multi-stage SQL request answers the rows the CLI prints: CTE, set operat
     const refused = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " INTERSECT ALL SELECT id FROM " ++ f ++ "\"}", &pool, null);
     defer a.free(refused);
     try expectStringField(refused, "reason", "SetOperationAll");
-    try expectStringField(refused, "message", "sql: INTERSECT ALL and EXCEPT ALL are not supported yet\nSetOperationAll");
+    try expectStringField(refused, "message", "sql: INTERSECT ALL and EXCEPT ALL are not supported yet");
     const rows = try handle(std.testing.io, a, .empty, "{\"sql\":\"SELECT id FROM " ++ f ++ " WHERE id > (SELECT id FROM " ++ f ++ ")\"}", &pool, null);
     defer a.free(rows);
     try expectStringField(rows, "reason", "SubqueryRows");
-    try expectStringField(rows, "message", "sql: a subquery used as a value gives more than one row\nSubqueryRows");
+    try expectStringField(rows, "message", "sql: a subquery used as a value gives more than one row");
 }
 
 test "a SQL request's staged files are charged to its budget, and a window trace stays out of its response" {

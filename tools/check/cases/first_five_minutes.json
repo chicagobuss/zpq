@@ -141,6 +141,51 @@
       }
     },
     {
+      "id": "f5m:sql-without-query",
+      "cli": [
+        "query",
+        "SELECT count(*) FROM '{path}'"
+      ],
+      "refuse": {
+        "error": "exit 2",
+        "diag": "SQL goes after --query"
+      }
+    },
+    {
+      "id": "f5m:sql-without-command",
+      "cli": [
+        "SELECT count(*) FROM '{path}'"
+      ],
+      "refuse": {
+        "error": "exit 2",
+        "diag": "SQL goes after `zpq query --query`"
+      }
+    },
+    {
+      "id": "f5m:empty-sql",
+      "cli": [
+        "query",
+        "--query",
+        ""
+      ],
+      "refuse": {
+        "error": "exit 2",
+        "diag": "the query is empty"
+      }
+    },
+    {
+      "id": "f5m:select-1",
+      "cli": [
+        "query",
+        "--query",
+        "SELECT 1"
+      ],
+      "refuse": {
+        "error": "exit 2",
+        "diag": "SELECT needs a FROM"
+      }
+    },
+    {
       "id": "f5m:no-inspect",
       "cli": [
         "inspect"

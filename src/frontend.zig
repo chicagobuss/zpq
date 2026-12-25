@@ -220,6 +220,40 @@ pub fn failureMessage(err: anyerror) []const u8 {
     };
 }
 
+/// `failureMessage` for a file whose name is known, because what to do depends on where it is.
+pub fn failureMessageFor(name: []const u8, err: anyerror) []const u8 {
+    if (zpq.core.remote_url.isGsUrl(name)) return "zpq doesn't read gs:// URLs;\n" ++
+        "  use s3://<bucket>/<key> with S3_ENDPOINT_URL=https://storage.googleapis.com,\n" ++
+        "  S3_REGION=auto and an HMAC key in S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY";
+    if (zpq.core.remote_url.isAzureUrl(name)) switch (err) {
+        error.NoCredentials => return "Azure credentials are missing;\n" ++
+            "  set AZURE_STORAGE_KEY, AZURE_STORAGE_SAS_TOKEN or AZURE_STORAGE_ACCESS_TOKEN,\n" ++
+            "  or AZURE_STORAGE_ANONYMOUS=1 for a public container",
+        error.BadS3Url, error.BadInputUrl => return "an Azure URL needs an account, a container and a blob;\n" ++
+            "  set AZURE_STORAGE_ACCOUNT, or write\n" ++
+            "  abfss://<container>@<account>.dfs.core.windows.net/<blob>",
+        error.DamagedAzureSas => return "the SAS in the URL is damaged; copy it again, with all of its signature",
+        error.DnsFailed => return "can't find the storage account's host;\n" ++
+            "  check AZURE_STORAGE_ACCOUNT, or the account in the URL",
+        else => {},
+    };
+    return failureMessage(err);
+}
+
+test "frontend: a file on Azure or Google Cloud never asks for AWS keys" {
+    const expect = std.testing.expect;
+    for ([_][]const u8{ "az://c/f.parquet", "abfss://c@a.dfs.core.windows.net/f.parquet" }) |name| {
+        try expect(std.mem.indexOf(u8, failureMessageFor(name, error.NoCredentials), "AZURE_STORAGE_KEY") != null);
+        for ([_]anyerror{ error.BadS3Url, error.BadInputUrl, error.DnsFailed }) |err|
+            try expect(std.mem.indexOf(u8, failureMessageFor(name, err), "AZURE_STORAGE_ACCOUNT") != null);
+        try std.testing.expectEqualStrings(failureMessage(error.BadMagic), failureMessageFor(name, error.BadMagic));
+    }
+    for ([_]anyerror{ error.FileNotFound, error.NoCredentials }) |err|
+        try expect(std.mem.indexOf(u8, failureMessageFor("gs://b/f.parquet", err), "storage.googleapis.com") != null);
+    for ([_][]const u8{ "s3://b/f.parquet", "f.parquet" }) |name|
+        try std.testing.expectEqualStrings(failureMessage(error.NoCredentials), failureMessageFor(name, error.NoCredentials));
+}
+
 test "frontend: first-five-minutes failures explain recovery without bare error names" {
     const Capture = struct {
         var bytes: [2048]u8 = undefined;
@@ -253,6 +287,21 @@ test "frontend: first-five-minutes failures explain recovery without bare error 
     const scratch = Capture.bytes[0..Capture.len];
     try std.testing.expect(std.mem.indexOf(u8, scratch, "set TMPDIR to a writable directory") != null);
     try std.testing.expect(std.mem.indexOf(u8, scratch, "NoScratchDir") == null);
+
+    // What a sentence says isn't followed by the name of the error.
+    var diag: Diag = .{};
+    Diag.refuse(&diag, "a SELECT needs a FROM", .{});
+    Capture.len = 0;
+    queryError(error.UnsupportedQuery, &diag);
+    try std.testing.expectEqualStrings("sql: a SELECT needs a FROM\n", Capture.bytes[0..Capture.len]);
+    diag = .{};
+    Diag.setInput(&diag, "none.parquet", error.FileNotFound);
+    Capture.len = 0;
+    queryError(error.OpenFailed, &diag);
+    try std.testing.expectEqualStrings(
+        "zpq query: none.parquet: file not found; check the path and spelling\n",
+        Capture.bytes[0..Capture.len],
+    );
 }
 
 test "frontend: WindowArgumentType message lists FLOAT and DOUBLE for SUM and AVG" {
@@ -388,11 +437,12 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             diagnosticPrint("zpq query: ambiguous column name\n", .{}),
         error.UnsupportedColumnType => diagnosticPrint("zpq query: unsupported column type\n", .{}),
         error.UnterminatedString => diagnosticPrint("zpq query: unterminated string literal in expression\n", .{}),
-        error.TypeMismatch => switch (diag.detail) {
+        error.TypeMismatch, error.UnsupportedAggType => switch (diag.detail) {
             .type_mismatch => |m| diagnosticPrint("zpq query: type mismatch in expression `{s}`:\n  {s}\n", .{
                 m.what.get(),
                 if (m.hint.len > 0) m.hint else "not supported for these types",
             }),
+            .refused => {},
             else => diagnosticPrint("zpq query: type mismatch in expression\n", .{}),
         },
         error.UnknownFunction => switch (diag.detail) {
@@ -454,10 +504,8 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: a join reads local Parquet files in this release, not {s}\n",
             .{diag.input orelse "S3"},
         ),
-        error.UnsupportedJoin => diagnosticPrint(
-            "zpq query: FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING\n",
-            .{},
-        ),
+        error.UnsupportedJoin => if (diag.detail != .refused)
+            diagnosticPrint("zpq query: this form of join isn't supported\n", .{}),
         error.JoinTooManyTables => diagnosticPrint(
             "zpq query: a join reads at most {d} tables\n",
             .{zpq.core.limits.default.join_tables},
@@ -634,7 +682,7 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
         ),
         error.TruncatedPage => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
         error.NoSpaceLeft, error.OutOfMemory, error.NoScratchDir => diagnosticPrint("zpq query: {s}\n", .{failureMessage(err)}),
-        error.SqlParseError => diagnosticPrint("zpq query: invalid SQL; check the syntax shown above\n", .{}),
+        error.SqlParseError => diagnosticPrint("zpq query: invalid SQL\n", .{}),
         error.RowGroupTooLarge => diagnosticPrint(
             "zpq query: a row group needs more memory to decode than --max-memory\n" ++
                 "allows, even one aggregate or slice of rows at a time; raise\n" ++
@@ -653,7 +701,11 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: a value in a WHERE comparison does not fit the DECIMAL type both sides convert to\n",
             .{},
         ),
-        error.ConversionInvalid => diagnosticPrint("zpq query: a CAST text is no number of the type it casts to (TRY_CAST makes it NULL)\n", .{}),
+        error.ConversionInvalid => diagnosticPrint(
+            "zpq query: a text that has to be a number isn't one, or doesn't fit its type;\n" ++
+                "  quote the number to compare as text ('5'), or use TRY_CAST to get NULL\n",
+            .{},
+        ),
         error.DecodeInvalidUtf8 => diagnosticPrint("zpq query: decode() input is not valid UTF-8\n", .{}),
         error.InsufficientPadding => diagnosticPrint("zpq query: lpad/rpad needs padding and its pad text is empty\n", .{}),
         error.PostAggTypeUnknown => diagnosticPrint(
@@ -728,10 +780,13 @@ pub fn queryError(err: anyerror, diag: *const Diag) void {
             "zpq query: --bloom-filter applies to written rows, not to an aggregate\n",
             .{},
         ),
-        else => if (diag.input) |in|
-            diagnosticPrint("zpq query: {s} (input file {s})\n", .{ @errorName(err), zpq.core.remote_url.stripQuery(in) })
-        else
-            diagnosticPrint("zpq query: {s}\n", .{@errorName(err)}),
+        else => switch (diag.detail) {
+            .refused, .unsupported => {}, // `printDetail` has said it in a sentence
+            else => if (diag.input) |in| {
+                const name = zpq.core.remote_url.stripQuery(in);
+                diagnosticPrint("zpq query: {s} (input file {s})\n", .{ @errorName(err), name });
+            } else diagnosticPrint("zpq query: {s}\n", .{@errorName(err)}),
+        },
     }
 }
 
@@ -963,6 +1018,8 @@ fn querySetupError(err: anyerror, diag: *const Diag) bool {
         error.OpenFailed => if (cleanInput(diag)) |in| {
             if (zpq.core.remote_url.isGsUrl(in))
                 printGsUnsupported(in)
+            else if (diag.cause != null and diag.cause.? == error.FileNotFound)
+                diagnosticPrint("zpq query: {s}: {s}\n", .{ in, failureMessage(error.FileNotFound) })
             else
                 diagnosticPrint("zpq query: failed to open input file {s} ({s})\n", .{ in, causeName(diag) });
         } else diagnosticPrint("zpq query: failed to open input file\n", .{}),
@@ -1161,7 +1218,7 @@ fn printDetail(diag: *const Diag) void {
             .{name},
         ),
         .unsupported_type => |ty| diagnosticPrint("column `{s}` has the type {s}, which can't be read yet\n", .{ name, ty.get() }),
-        .unsupported => |what| diagnosticPrint("{s} can't be run here yet\n", .{what.get()}),
+        .unsupported => |what| diagnosticPrint("zpq query: {s} can't be run here yet\n", .{what.get()}),
         .refused => |why| diagnosticPrint("sql: {s}\n", .{why.get()}),
         .setting => |s| diagnosticPrint(
             "zpq query: {s} has to be a whole number from {d} to {d}\n",

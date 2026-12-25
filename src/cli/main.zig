@@ -204,8 +204,17 @@ fn runMain(init: std.process.Init) !void {
         try runSchema(init, path);
         return;
     }
-    diagnosticPrint("unknown subcommand: {s}; use `zpq --help` for commands\n", .{cmd});
+    if (isSql(cmd))
+        diagnosticPrint("zpq: SQL goes after `zpq query --query`\n", .{})
+    else
+        diagnosticPrint("unknown subcommand: {s}; use `zpq --help` for commands\n", .{cmd});
     exitWith(2);
+}
+
+/// A query where a command or a file's name belongs.
+fn isSql(text: []const u8) bool {
+    return std.ascii.findIgnoreCase(text, " from ") != null and
+        (std.ascii.startsWithIgnoreCase(text, "select ") or std.ascii.startsWithIgnoreCase(text, "with "));
 }
 
 fn printHelp(page: help.Page) !void {
@@ -613,7 +622,10 @@ const QueryOptions = struct {
                     return error.BadArgs;
                 };
             } else if (std.mem.startsWith(u8, tok, "-")) {
-                diagnosticPrint("zpq query: unrecognized option: {s}\n", .{tok});
+                diagnosticPrint("zpq query: unrecognized option: {s}; see `zpq query --help`\n", .{tok});
+                return error.BadArgs;
+            } else if (isSql(tok)) {
+                diagnosticPrint("zpq query: SQL goes after --query, or -q\n", .{});
                 return error.BadArgs;
             } else {
                 try self.inputs_raw.append(gpa, tok);
@@ -2151,18 +2163,18 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
             .env = env,
             .io = io,
         }, path, arena) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             return error.SchemaFailed;
         };
     } else {
         const bytes = local_fs.readFile(gpa, path) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             return error.SchemaFailed;
         };
         file_bytes = bytes;
 
         meta = metadata.open(arena, bytes) catch |err| {
-            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             return error.SchemaFailed;
         };
     }
@@ -2180,7 +2192,7 @@ fn runSchemaChecked(gpa: std.mem.Allocator, io: std.Io, env: std.process.Environ
     try ws.print("rows: {d}, row_groups: {d}, codec: {s}\n", .{ meta.num_rows, meta.row_groups.items.len, codec_name });
 
     const tree = schema_tree.SchemaTree.build(arena, meta.schema.items) catch |err| {
-        diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
+        diagnosticPrint("zpq schema: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
         return error.SchemaFailed;
     };
 
@@ -2237,15 +2249,15 @@ fn runInspect(init: std.process.Init, iter: *std.process.Args.Iterator) !void {
         const display_path = zpq.core.remote_url.stripQuery(path);
         const report = @import("inspect.zig").inspect(file_arena.allocator(), init.minimal.environ, path, detail) catch |err| {
             failures += 1;
-            diagnosticPrint("zpq inspect: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
+            diagnosticPrint("zpq inspect: {s}: {s}\n", .{ display_path, zpq.frontend.failureMessageFor(display_path, err) });
             if (json) {
                 try ws.writeAll(try std.json.Stringify.valueAlloc(file_arena.allocator(), .{
                     .path = display_path,
                     .status = "error",
                     .cause = @errorName(err),
-                    .message = zpq.frontend.failureMessage(err),
+                    .message = zpq.frontend.failureMessageFor(display_path, err),
                 }, .{}));
-            } else try ws.print("{s}: {s}\n", .{ display_path, zpq.frontend.failureMessage(err) });
+            }
             continue;
         };
         if (json) {

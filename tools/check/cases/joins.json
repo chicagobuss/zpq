@@ -4699,7 +4699,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "A subquery in an expression can't be run here yet"
+    "diag": "a subquery in an expression can't be run here yet"
    }
   },
   {"id": "join:exists:refuse-unknown-qualifier", "fixture": "fact", "cli": ["query", "--query", "SELECT count(*) AS n FROM '{fixture:fact}' f WHERE EXISTS (SELECT 1 FROM '{fixture:dim}' d WHERE d.pk = zz.fk)"], "axes": [{"jobs": 1}, {"jobs": 4}], "refuse": {"error": "exit 2", "diag": "unknown column `zz.fk`"}},
@@ -7279,7 +7279,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
+    "diag": "RIGHT JOIN with USING isn't supported; write the condition with ON"
    }
   },
   {
@@ -7292,7 +7292,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
+    "diag": "zpq has no NATURAL JOIN; name the columns with ON or USING"
    }
   },
   {
@@ -7353,7 +7353,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
+    "diag": "zpq has no FULL JOIN"
    }
   },
   {

@@ -2081,6 +2081,12 @@ test "plan: what is said about an expression is what is wrong with it" {
         .{ "SELECT 1 AS one, count(*) AS n FROM t GROUP BY ALL", error.MixedSelectNotSupported, "a constant beside an aggregate" },
         .{ "WITH x AS (SELECT a FROM t), X AS (SELECT b FROM t) SELECT * FROM x", error.CteDuplicate, "two CTEs of one WITH have the same name" },
         .{ "SELECT * FROM read_parquet('t.parquet')", error.UnsupportedQuery, "and not by read_parquet(...)" },
+        .{ "SELECT 1", error.UnsupportedQuery, "a SELECT needs a FROM" },
+        .{ "SELECT t.a FROM t FULL JOIN far ON t.a = far.a", error.UnsupportedJoin, "zpq has no FULL JOIN" },
+        .{ "SELECT t.a FROM t NATURAL JOIN far", error.UnsupportedJoin, "zpq has no NATURAL JOIN; name the columns" },
+        .{ "SELECT t.a FROM t RIGHT JOIN far USING (a)", error.UnsupportedJoin, "write the condition with ON" },
+        .{ "SELECT quantile_cont(a, 2) FROM t", error.UnsupportedAggType, "has to be a number from 0 to 1" },
+        .{ "SELECT string_agg(b, a) FROM t", error.UnsupportedAggType, "separator of string_agg has to be a text" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         const diag = try refusal(case[0], case[1]);
@@ -2097,7 +2103,7 @@ test "plan: a part of a query that nobody reads is refused by its name" {
         .{ "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM t AS s WHERE s.a = t.a HAVING count(*) > 2)", "HAVING" },
         .{
             "SELECT a FROM t WHERE EXISTS (SELECT count(*) FROM t AS s WHERE s.a = t.a)",
-            "An expression in the SELECT list of EXISTS",
+            "an expression in the SELECT list of EXISTS",
         },
     }) |case| {
         const said = try refusal(case[0], error.UnsupportedQuery);
@@ -4328,6 +4334,24 @@ test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names
         try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
         try t.expect(std.mem.startsWith(u8, diag.detail.type_mismatch.hint, case[2]));
     }
+
+    // So is what an aggregate doesn't take, with what to write instead where that helps.
+    for ([_][3][]const u8{
+        .{ "sum(g)", "sum(VARCHAR)", "CAST the text to a number" },
+        .{ "avg(g)", "avg(VARCHAR)", "CAST the text to a number" },
+        .{ "stddev(g)", "stddev_samp(VARCHAR)", "CAST the text to a number" },
+        .{ "median(d9)", "quantile_cont(DECIMAL(9,2))", "CAST the DECIMAL to DOUBLE" },
+        .{ "string_agg(dt, ',')", "string_agg(DATE)", "CAST the value to VARCHAR" },
+        .{ "arg_max(i, b)", "arg_max(BIGINT, BOOLEAN)", "" },
+        .{ "approx_count_distinct(i + 1)", "approx_count_distinct(BIGINT)", "it takes a column, not an expression" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        diag = .{};
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} AS x FROM tbl", .{case[0]});
+        try t.expectError(error.UnsupportedAggType, bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{}));
+        try t.expectEqualStrings(case[1], diag.detail.type_mismatch.what.get());
+        try t.expectEqualStrings(case[2], diag.detail.type_mismatch.hint);
+    }
 }
 
 test "plan: a DECIMAL is rounded half away from zero to fewer decimals" {
@@ -4419,6 +4443,13 @@ test "plan: admit.parseOne reports redacted syntax errors, IN subquery coerces k
     Capture.len = 0;
     try t.expectError(error.SqlParseError, admit.parseOne(a, parse, "SELEC id FROM 'f'", .{ .report = Capture.record }));
     try t.expectEqualStrings("sql parse error: 1:1: near \"SELEC\": syntax error\n", Capture.get());
+
+    // Without a statement there is nothing to point at.
+    for ([_][]const u8{ "", "  \n", ";", "-- nothing" }) |sql| {
+        Capture.len = 0;
+        try t.expectError(error.SqlParseError, admit.parseOne(a, parse, sql, .{ .report = Capture.record }));
+        try t.expectEqualStrings("sql: the query is empty\n", Capture.get());
+    }
 
     // 2. Quoted URL containing a comma-bearing SAS signature is redacted before reporting.
     const marker = "SAS_MARKER_DO_NOT_PRINT";

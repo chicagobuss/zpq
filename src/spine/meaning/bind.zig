@@ -637,12 +637,17 @@ const Binder = struct {
     /// A subquery for a value reads the query around it where that isn't possible yet.
     fn correlated(b: *Binder) error{SubqueryNotSupported} {
         b.reads_outer = true;
-        Diag.set(b.programs.diag, "", .{ .unsupported = .of("A correlated scalar subquery") });
+        Diag.set(b.programs.diag, "", .{ .unsupported = .of("a correlated scalar subquery") });
         return error.SubqueryNotSupported;
     }
 
     fn unsupported(b: *Binder, what: []const u8) error{UnsupportedQuery} {
         Diag.set(b.programs.diag, "", .{ .unsupported = .of(what) });
+        return error.UnsupportedQuery;
+    }
+
+    fn nothingToRead(b: *Binder) error{UnsupportedQuery} {
+        Diag.refuse(b.programs.diag, "a SELECT needs a FROM", .{});
         return error.UnsupportedQuery;
     }
 
@@ -686,7 +691,7 @@ const Binder = struct {
         return switch (node.kind) {
             lp.LP_STMT_SELECT => b.select(node),
             lp.LP_COMPOUND_SELECT => if (try b.whole(node)) |all| b.select(all) else b.setOp(node),
-            else => b.unsupported("A statement other than SELECT"),
+            else => b.unsupported("a statement other than SELECT or UPDATE"),
         };
     }
 
@@ -765,7 +770,7 @@ const Binder = struct {
                             Diag.refuse(b.programs.diag, "UNION BY NAME is not supported yet", .{});
                             return error.SetOperationByName;
                         },
-                        else => return b.unsupported("This set operation"),
+                        else => return b.unsupported("this set operation"),
                     }
                     if (both.op == lp.LP_COMPOUND_UNION_ALL) {
                         // Flatten consecutive UNION ALL nodes left-to-right so `A UNION ALL (B UNION ALL C)`
@@ -1042,7 +1047,7 @@ const Binder = struct {
         const used_where = try b.arena.alloc(bool, where_conj.items.len);
         @memset(used_where, false);
 
-        var input = try b.fromWithWhere(s.from orelse return b.unsupported("SELECT without FROM"), where_conj.items, used_where);
+        var input = try b.fromWithWhere(s.from orelse return b.nothingToRead(), where_conj.items, used_where);
         var remaining: Nodes = .empty;
         for (where_conj.items, used_where) |cond, used| if (!used) try remaining.append(b.arena, cond);
 
@@ -1325,10 +1330,20 @@ const Binder = struct {
                     lp.LP_JOIN_INNER, lp.LP_JOIN_CROSS => .inner,
                     lp.LP_JOIN_LEFT, lp.LP_JOIN_LEFT | lp.LP_JOIN_OUTER => .left,
                     lp.LP_JOIN_RIGHT, lp.LP_JOIN_RIGHT | lp.LP_JOIN_OUTER => .left,
-                    else => return error.UnsupportedJoin, // FULL and NATURAL
+                    else => {
+                        const natural = j.join_type & lp.LP_JOIN_NATURAL != 0;
+                        Diag.refuse(b.programs.diag, "zpq has no {s}", .{
+                            if (natural) "NATURAL JOIN; name the columns with ON or USING" else "FULL JOIN",
+                        });
+                        return error.UnsupportedJoin;
+                    },
                 };
                 if (j.using_columns.count != 0) {
-                    if (is_right) return error.UnsupportedJoin;
+                    if (is_right) {
+                        const sentence = "RIGHT JOIN with USING isn't supported; write the condition with ON";
+                        Diag.refuse(b.programs.diag, sentence, .{});
+                        return error.UnsupportedJoin;
+                    }
                     if (j.on_expr != null) return error.SqlParseError;
                     const left = try b.fromWithWhere(j.left, where_conj, used_where);
                     const right = try b.fromWithWhere(j.right, if (kind == .inner) where_conj else &.{}, if (kind == .inner) used_where else &.{});
@@ -1342,7 +1357,7 @@ const Binder = struct {
                 return b.join(kind, left, right, on.items, null, &.{});
             },
             lp.LP_COMPOUND_SELECT => return b.rename(try b.setOp(node), ""),
-            else => return b.unsupported("What stands in FROM"),
+            else => return b.unsupported("this FROM clause"),
         }
     }
 
@@ -2059,7 +2074,7 @@ const Binder = struct {
         const inner: *Node = if (negated) node.u.unary.operand else node;
         if (inner.kind == lp.LP_EXPR_EXISTS) {
             const asked: *Node = inner.u.exists.select;
-            if (asked.kind != lp.LP_STMT_SELECT) return b.unsupported("A set operation in EXISTS");
+            if (asked.kind != lp.LP_STMT_SELECT) return b.unsupported("a set operation in EXISTS");
             // DISTINCT doesn't change whether there is a row.
             const sub = try b.parts(asked.u.select, &.{ "result_columns", "from", "where", "distinct", "group_by", "having" });
             if (sub.group_by.count > 0 or sub.having != null) {
@@ -2077,7 +2092,7 @@ const Binder = struct {
                         if (try all.find(expr) == null) return all.unknown(expr);
                     },
                     // An aggregate function would make one row of none.
-                    else => return b.unsupported("An expression in the SELECT list of EXISTS"),
+                    else => return b.unsupported("an expression in the SELECT list of EXISTS"),
                 }
             }
             return (try b.join(if (negated) .anti else .semi, table, right, on.items, null, &.{})).relation;
@@ -2142,7 +2157,7 @@ const Binder = struct {
                 lp.LP_EXPR_COLUMN_REF => {
                     if (try all.find(expr) == null) return all.unknown(expr);
                 },
-                else => return b.unsupported("An expression in the SELECT list of EXISTS"),
+                else => return b.unsupported("an expression in the SELECT list of EXISTS"),
             }
             try items.append(b.arena, .{ .node = expr, .name = "" });
         }
@@ -2222,7 +2237,7 @@ const Binder = struct {
                         const is_key = for (c_.key_raw_slots) |ks| {
                             if (ks == raw_slot) break true;
                         } else false;
-                        if (!is_key) return c_.b.unsupported("A correlated EXISTS with GROUP BY on another column");
+                        if (!is_key) return c_.b.unsupported("a correlated EXISTS with GROUP BY on another column");
                     }
                     return .skip;
                 }
@@ -2272,7 +2287,7 @@ const Binder = struct {
         if (sub.where != null) try b.conjuncts(sub.where, &asks);
         const used = try b.arena.alloc(bool, asks.items.len);
         @memset(used, false);
-        const right = try b.fromWithWhere(sub.from orelse return b.unsupported("SELECT without FROM"), asks.items, used);
+        const right = try b.fromWithWhere(sub.from orelse return b.nothingToRead(), asks.items, used);
         for (asks.items, used) |one, is_used| if (!is_used) try on.append(b.arena, one);
         return right;
     }
@@ -2677,13 +2692,13 @@ const Binder = struct {
                 for (r.call_texts.items, 0..) |known, i| if (std.mem.eql(u8, known, text))
                     return r.b.becomes(node, grouped_slot + r.before + i);
                 if (call.arg) |expr| {
-                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
+                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("an aggregate of an aggregate");
                 }
                 if (call.arg2) |expr| {
-                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("Nested aggregate");
+                    if (try r.b.anyAggregate(&.{expr})) return r.b.unsupported("an aggregate of an aggregate");
                 }
                 if (call.filter) |f_node| {
-                    if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("Nested aggregate");
+                    if (try r.b.anyAggregate(&.{f_node})) return r.b.unsupported("an aggregate of an aggregate");
                 }
                 const called = try tree.readable(r.b.arena, r.b.programs.parse, node, r.fields, try r.b.scalarFields());
                 const added = try r.b.callOfWith(r.input, call, called, r);
@@ -3793,7 +3808,7 @@ const Binder = struct {
             if (tree.presenceOf(node)) |column| l.asked = column;
             switch (node.kind) {
                 lp.LP_EXPR_SUBQUERY => return l.b.bindScalarSubquery(node, l.names),
-                lp.LP_EXPR_EXISTS => return l.b.unsupported("A subquery in an expression"),
+                lp.LP_EXPR_EXISTS => return l.b.unsupported("a subquery in an expression"),
                 lp.LP_EXPR_IN => {
                     if (node.u.in.select == null) return .children;
                     Diag.refuse(l.b.programs.diag, "IN (SELECT ...) is only supported in WHERE, by itself or joined to other conditions by AND", .{});
@@ -4295,8 +4310,11 @@ const Binder = struct {
                 break :blk 0.5;
             } else blk: {
                 if (args.len != 2) return error.WrongArity;
-                const val = extractQuantileQ(args[1]) orelse return error.UnsupportedAggType;
-                if (!(val >= 0 and val <= 1)) return error.UnsupportedAggType;
+                const val = extractQuantileQ(args[1]) orelse -1;
+                if (!(val >= 0 and val <= 1)) {
+                    Diag.refuse(b.programs.diag, "the second argument of {s} has to be a number from 0 to 1", .{name});
+                    return error.UnsupportedAggType;
+                }
                 break :blk if (val == 0) 0.0 else val;
             };
             if (is_distinct) return error.DistinctNotSupported;
@@ -4313,7 +4331,10 @@ const Binder = struct {
             if (args.len < 1 or args.len > 2) return error.WrongArity;
             if (is_distinct) return error.DistinctNotSupported;
             const sep: []const u8 = if (args.len == 1) "," else blk: {
-                if (args[1].kind != lp.LP_EXPR_LITERAL_STRING) return error.UnsupportedAggType;
+                if (args[1].kind != lp.LP_EXPR_LITERAL_STRING) {
+                    Diag.refuse(b.programs.diag, "the separator of {s} has to be a text in quotes", .{name});
+                    return error.UnsupportedAggType;
+                }
                 break :blk if (args[1].u.literal.value != null) try b.arena.dupe(u8, std.mem.span(args[1].u.literal.value)) else "";
             };
             return .{
@@ -4535,11 +4556,22 @@ fn disagree(diag: ?*Diag, name: []const u8, paths: []const []const u8, conflict:
     return error.SchemaMismatch;
 }
 
+const interval_hint = "INTERVAL values can only be selected, counted, or checked for NULL";
+const number_hint = "CAST the text to a number";
+
 fn setTypeMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, hint: []const u8) void {
+    setTypesMismatch(diag, func_name, arg, null, hint);
+}
+
+fn setTypesMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, val: ?c.Meaning, hint: []const u8) void {
     const d = diag orelse return;
     var what = diag_mod.Text.of(func_name);
     what.append("(");
     why.appendType(&what, arg);
+    if (val) |second| {
+        what.append(", ");
+        why.appendType(&what, second);
+    }
     what.append(")");
     d.detail = .{ .type_mismatch = .{ .what = what, .hint = hint } };
 }
@@ -4549,28 +4581,14 @@ fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void 
 }
 
 fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
-    setTypeMismatch(diag, func_name, arg, "INTERVAL values can only be selected, counted, or checked for NULL");
+    setTypeMismatch(diag, func_name, arg, interval_hint);
 }
 
 fn setIntervalClauseMismatch(diag: ?*Diag, what: []const u8) void {
     const d = diag orelse return;
     d.detail = .{ .type_mismatch = .{
         .what = diag_mod.Text.of(what),
-        .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
-    } };
-}
-
-fn setArgIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning, val: c.Meaning) void {
-    const d = diag orelse return;
-    var what = diag_mod.Text.of(func_name);
-    what.append("(");
-    why.appendType(&what, arg);
-    what.append(", ");
-    why.appendType(&what, val);
-    what.append(")");
-    d.detail = .{ .type_mismatch = .{
-        .what = what,
-        .hint = "INTERVAL values can only be selected, counted, or checked for NULL",
+        .hint = interval_hint,
     } };
 }
 
@@ -4653,6 +4671,19 @@ fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Pr
     };
 }
 
+/// What to write instead, where something helps.
+fn hintFor(kind: @FieldType(AggRefusal, "kind"), arg: c.Meaning) []const u8 {
+    return switch (kind) {
+        .non_column => "it takes a column, not an expression",
+        .decimal => "CAST the DECIMAL to DOUBLE",
+        .computed_float, .float32_any => "CAST the FLOAT to DOUBLE",
+        .bytes_any => if (arg == .text) number_hint else "",
+        // The other two have no CAST to VARCHAR yet.
+        .not_text_or_binary => if (!arg.eql(.uint64) and !arg.eql(.float16)) "CAST the value to VARCHAR" else "",
+        else => "",
+    };
+}
+
 fn checkAggTypes(
     diag: ?*Diag,
     fn_name: []const u8,
@@ -4661,6 +4692,7 @@ fn checkAggTypes(
     val_prog: ?programs_mod.Program,
 ) error{ TypeMismatch, UnsupportedAggType }!void {
     const m_arg = arg_prog.field.meaning;
+    const m_val: ?c.Meaning = if (val_prog) |vp| vp.field.meaning else null;
     for (agg_type_refusals) |rule| {
         if (rule.func != func) continue;
         const hit = switch (rule.role) {
@@ -4671,17 +4703,17 @@ fn checkAggTypes(
         if (!hit) continue;
         switch (rule.err) {
             .interval_mismatch => {
-                if (val_prog) |vp|
-                    setArgIntervalMismatch(diag, fn_name, m_arg, vp.field.meaning)
-                else
-                    setIntervalMismatch(diag, fn_name, m_arg);
+                setTypesMismatch(diag, fn_name, m_arg, m_val, interval_hint);
                 return error.TypeMismatch;
             },
             .int96_mismatch => {
                 setTypeMismatch(diag, fn_name, m_arg, "not supported for these types");
                 return error.TypeMismatch;
             },
-            .unsupported_agg => return error.UnsupportedAggType,
+            .unsupported_agg => {
+                setTypesMismatch(diag, fn_name, m_arg, m_val, hintFor(rule.kind, m_arg));
+                return error.UnsupportedAggType;
+            },
         }
     }
 }
@@ -4691,6 +4723,11 @@ fn temporalAggRaw(kind: enum { sum, avg }, rules: Programs.Rules) bool {
         .sum => .sum,
         .avg => .avg,
     }) == .raw_ticks;
+}
+
+fn notANumber(diag: ?*Diag, fn_name: []const u8, arg: c.Meaning) error{UnsupportedAggType} {
+    setTypeMismatch(diag, fn_name, arg, if (arg == .text) number_hint else "");
+    return error.UnsupportedAggType;
 }
 
 fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMismatch, UnsupportedAggType }!c.Meaning {
@@ -4708,7 +4745,7 @@ fn sumMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
             setIntervalMismatch(diag, "sum", arg);
             return error.TypeMismatch;
         },
-        else => return error.UnsupportedAggType,
+        else => return notANumber(diag, "sum", arg),
     };
 }
 
@@ -4730,7 +4767,7 @@ fn avgMeaning(arg: c.Meaning, rules: Programs.Rules, diag: ?*Diag) error{ TypeMi
             setIntervalMismatch(diag, "avg", arg);
             return error.TypeMismatch;
         },
-        else => return error.UnsupportedAggType,
+        else => return notANumber(diag, "avg", arg),
     };
 }
 

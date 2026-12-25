@@ -885,15 +885,21 @@ pub fn meanDouble(t: Double, count: u64) ?rows.Value {
     return .{ .double = sum / @as(f64, @floatFromInt(count)) };
 }
 
+/// A narrow mean has room for all values that its type allows. But a file can hold others.
+fn decMean(mean: i128, narrow: bool) error{DecimalOverflow}!rows.Value {
+    if (!narrow) return .{ .wide = mean };
+    return .{ .int = std.math.cast(i64, mean) orelse return error.DecimalOverflow };
+}
+
 pub fn decMeanInt(t: Int, count: u64, shift: u8, narrow: bool) !?rows.Value {
     if (count == 0) return null;
     const mean = try dec_sum.meanOf(@as(i192, t.twice >> 1), count, shift);
-    return if (narrow) .{ .int = @intCast(mean) } else .{ .wide = mean };
+    return try decMean(mean, narrow);
 }
 
 pub fn decMeanWide(t: Wide, shift: u8, narrow: bool) !?rows.Value {
     const mean = (try t.sum.meanAt(shift)) orelse return null;
-    return if (narrow) .{ .int = @intCast(mean) } else .{ .wide = mean };
+    return try decMean(mean, narrow);
 }
 
 // ---- Rows that come and go ----

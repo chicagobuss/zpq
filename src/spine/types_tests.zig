@@ -558,6 +558,40 @@ test "spine types: wide BIGINT sum answers in JSONL and refuses AggIntTooWide in
     }
 }
 
+test "spine types: AVG of a DECIMAL refuses a mean that its type has no room for" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // The type allows 14 digits, and the mean has four more.
+    const fields = [_]C.Field{
+        .{ .name = "k", .meaning = C.Meaning.int64 },
+        .{ .name = "d", .meaning = .{ .decimal = .{ .precision = 14, .scale = 2 } } },
+    };
+    const nines = 99_999_999_999_999;
+    try writeParquetFile(a, tmp.dir, "mean.parquet", &fields, .{ .len = 6, .columns = &.{
+        .{ .data = .{ .int = &.{ 0, 0, 1, 1, 2, 2 } } },
+        .{ .data = .{ .int = &.{ nines, nines, std.math.maxInt(i64), 7, std.math.minInt(i64), std.math.minInt(i64) } } },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "mean.parquet", a);
+    for ([_][]const u8{
+        "SELECT avg(d) AS m FROM '{s}' WHERE k = {d}",
+        "SELECT avg(d) AS m FROM '{s}' WHERE k = {d} GROUP BY k",
+        "SELECT DISTINCT avg(d) OVER () AS m FROM '{s}' WHERE k = {d}",
+        "SELECT DISTINCT avg(d) OVER (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS m FROM '{s}' WHERE k = {d}",
+    }) |form| for (0..3) |k| {
+        const of_file = try std.mem.replaceOwned(u8, a, form, "{s}", path);
+        const sql = try std.mem.replaceOwned(u8, a, of_file, "{d}", &.{'0' + @as(u8, @intCast(k))});
+        errdefer std.debug.print("{s}\n", .{sql});
+        if (k == 0) {
+            try t.expectEqualStrings("{\"m\":999999999999.990000}\n", try runJsonl(a, sql, 1));
+        } else try t.expectError(error.DecimalOverflow, runJsonl(a, sql, 1));
+    };
+}
+
 test "spine types: drifted INT32 + nullable DOUBLE glob settles to DOUBLE, inexact INT64 refuses IntegerNotDouble" {
     const t = std.testing;
     const a = t.allocator;

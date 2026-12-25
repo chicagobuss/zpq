@@ -579,7 +579,8 @@ fn touch(x: anytype) void {
     std.mem.doNotOptimizeAway(x[x.len - 1]);
 }
 
-/// Whether a type has this number.
+/// Whether a reader may hand on this number for a type. A DECIMAL may have more digits than its type: a file can hold
+/// that, a reader hands it on as it is, and what works with it answers or refuses.
 fn holds(meaning: c.Meaning, x: anytype) bool {
     switch (@TypeOf(x)) {
         i64, i128 => {},
@@ -590,11 +591,6 @@ fn holds(meaning: c.Meaning, x: anytype) bool {
             if (is.signed and is.bits >= @bitSizeOf(@TypeOf(x))) return true;
             const top = @as(i128, 1) << @intCast(if (is.signed) is.bits - 1 else is.bits);
             return x < top and x >= (if (is.signed) -top else 0);
-        },
-        .decimal => |is| {
-            var top: i128 = 1;
-            for (0..is.precision) |_| top *= 10;
-            return x < top and x > -top;
         },
         else => return true,
     }

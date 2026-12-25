@@ -17,10 +17,11 @@ UNSIGNED = ("u16", "u32", "u64")
 INTS = SIGNED + UNSIGNED
 DEC = {"dec0": (9, 0), "dec2": (9, 2), "dec4": (18, 4)}
 DIGITS = {"i16": 5, "i32": 10, "i64": 19, "u16": 5, "u32": 10, "u64": 20}
-# FLOAT is read as DOUBLE. Everything else is the type DuckDB already uses for one file.
+# The SQL type DuckDB reads from a single Parquet file of each kind (DuckDB 2.0.1 reads
+# Timestamp(milliseconds) as TIMESTAMP, and zpq preserves FLOAT and Timestamp(milliseconds)).
 SQL = {"i16": "SMALLINT", "i32": "INTEGER", "i64": "BIGINT", "u16": "USMALLINT",
-       "u32": "UINTEGER", "u64": "UBIGINT", "f32": "DOUBLE", "f64": "DOUBLE",
-       "date": "DATE", "tsms": "TIMESTAMP_MS", "tsus": "TIMESTAMP", "tsns": "TIMESTAMP_NS",
+       "u32": "UINTEGER", "u64": "UBIGINT", "f32": "FLOAT", "f64": "DOUBLE",
+       "date": "DATE", "tsms": "TIMESTAMP", "tsus": "TIMESTAMP", "tsns": "TIMESTAMP_NS",
        "bool": "BOOLEAN", "str": "VARCHAR", "bytes": "BLOB",
        **{name: "DECIMAL(%d,%d)" % digits for name, digits in DEC.items()}}
 # Integer pairs that answer, and the type they widen to.
@@ -113,7 +114,7 @@ def dec_union(a, b):
 
 def decimal_hold(types):
     """One DECIMAL for every integer and DECIMAL in the set. A pair's union can be tighter."""
-    parts = [dec_parts(t) for t in dict.fromkeys(types)]
+    parts = [dec_parts(t) for t in dict.fromkeys(types) if t != "null"]
     scale = max(s for _, s in parts)
     return "DECIMAL(%d,%d)" % (max(p - s for p, s in parts) + scale, scale)
 
@@ -151,23 +152,30 @@ def pair_type(a, b, specs):
     return "refuses"
 
 
+def set_holds(uniq):
+    """Whether a DECIMAL or DOUBLE in `uniq` settles the whole numeric set."""
+    held = any(t in DEC for t in uniq) and all(t in INTS or t in DEC or t == "null" for t in uniq)
+    floated = "f64" in uniq and all(t in INTS or t in ("f32", "f64", "null") for t in uniq)
+    return held, floated
+
+
 def set_type(types, specs):
     uniq = list(dict.fromkeys(types))
     if len(uniq) == 1:
         return SQL[uniq[0]]
     # One pair that refuses refuses the set, whatever the other pairs widen to.
     # A DECIMAL holds two integer types that refuse each other, such as UINT64 beside INTEGER.
-    # Pairs of two integer types do not count when every file is an integer or a DECIMAL.
+    # Pairs of two integer types do not count when every file is an integer or a DECIMAL (or NULL).
     # INTEGER, DECIMAL and DOUBLE still refuse: the DOUBLE pair is not two integers.
-    # A DOUBLE holds an integer that FLOAT refuses. That pair does not count when a DOUBLE is
-    # in the set and every file is an integer or a float. The pairs with DOUBLE still decide.
+    # A DOUBLE holds integers and FLOAT together when every file is an integer, a float, or NULL.
+    # Pairs of two integer types or an integer beside FLOAT do not count there; pairs with DOUBLE
+    # still decide, deferring 64-bit exactness checks to decode.
     # FLOAT or DOUBLE beside a DECIMAL still refuses: the set is not only integers and floats.
-    held = any(t in DEC for t in uniq) and all(t in INTS or t in DEC for t in uniq)
-    floated = "f64" in uniq and all(t in INTS or t in ("f32", "f64") for t in uniq)
+    held, floated = set_holds(uniq)
     pairs = []
     for i, a in enumerate(uniq):
         for b in uniq[i + 1:]:
-            if held and a in INTS and b in INTS:
+            if (held or floated) and a in INTS and b in INTS:
                 continue
             if floated and "f32" in (a, b) and (a in INTS or b in INTS):
                 continue
@@ -330,10 +338,16 @@ def where_literal(types):
 # A CLI refusal is "exit 1" or "exit 2" unless the message ends in "(Name)". Schema mismatch does not.
 def error_name(types, specs):
     """IntegerNotDouble, or a schema mismatch the CLI prints without its name."""
+    uniq = list(dict.fromkeys(types))
+    held, floated = set_holds(uniq)
     saw_double = False
-    for i, a in enumerate(types):
-        for b in types[i + 1:]:
+    for i, a in enumerate(uniq):
+        for b in uniq[i + 1:]:
             if a == b or "null" in (a, b):
+                continue
+            if (held or floated) and a in INTS and b in INTS:
+                continue
+            if floated and "f32" in (a, b) and (a in INTS or b in INTS):
                 continue
             if pair_type(a, b, specs) != "refuses":
                 continue

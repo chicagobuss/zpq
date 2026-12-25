@@ -473,6 +473,29 @@ class MixedFilesDraw(unittest.TestCase):
         self.assertEqual(mixed_files.set_type(["f32", "dec2"], specs("f32", "dec2")), "refuses")
         self.assertEqual(mixed_files.set_type(["dec2", "f64"], specs("dec2", "f64")), "refuses")
         self.assertEqual(mixed_files.set_type(["f32", "f64", "dec4"], specs("f32", "f64", "dec4")), "refuses")
+        self.assertEqual(mixed_files.set_type(["f64", "f32", "i32", "u32"], specs("f64", "f32", "i32", "u32")), "DOUBLE")
+        self.assertEqual(mixed_files.set_type(["f64", "i32", "u32"], specs("f64", "i32", "u32")), "DOUBLE")
+        self.assertEqual(mixed_files.set_type(["tsms", "tsms"], specs("tsms", "tsms")), "TIMESTAMP")
+        self.assertEqual(mixed_files.set_type(["f32", "f32"], specs("f32", "f32")), "FLOAT")
+        self.assertEqual(mixed_files.set_type(["dec2", "null"], specs("dec2", "null")), "DECIMAL(9,2)")
+        rand18_types = ["f64", "f32", "u32", "u64"]
+        rand18_specs = [mixed_files.spec(t, nullable=(j == 3)) for j, t in enumerate(rand18_types)]
+        self.assertEqual(mixed_files.set_type(rand18_types, rand18_specs), "refuses")
+        self.assertEqual(mixed_files.error_name(rand18_types, rand18_specs), "double")
+        self.assertEqual(mixed_files.error_name(["f64", "i32", "u64"], specs("f64", "i32", "u64")), "double")
+        self.assertEqual(mixed_files.error_name(["f64", "f32", "i32", "u64"], specs("f64", "f32", "i32", "u64")), "double")
+        self.assertEqual(mixed_files.error_name(["f64", "f32", "u64", "str"], specs("f64", "f32", "u64", "str")), "schema")
+        order_case = mixed_files.case_for(
+            "rand18-order", "files/*.parquet", "SELECT h, k FROM '{path}' ORDER BY k LIMIT 4",
+            True, [{"column": "k"}], "refuses", "order", rand18_types, rand18_specs,
+        )
+        self.assertIn("oracle", order_case)
+        self.assertNotIn("refuse", order_case)
+        group_case = mixed_files.case_for(
+            "rand18-group1", "files/*.parquet", "SELECT h, count(*) AS c FROM '{path}' GROUP BY h",
+            True, None, "refuses", "group1", rand18_types, rand18_specs,
+        )
+        self.assertEqual(group_case["refuse"]["error"], "IntegerNotDouble")
 
 
 class RegisteredSwitches(unittest.TestCase):

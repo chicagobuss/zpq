@@ -52,13 +52,13 @@ one worker first expands the names, reads the footers and reports row group coun
 file versions and the common schema. The coordinator binds the query against those schemas before
 issuing the shares.
 
-Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, and
+Without `--workers` the coordinator chooses how many workers to use. Where a preparation has read the footers (globs, SQL joins, and
 files that store a column as two types), it knows the bytes of the columns the query reads: one worker for each 128 MiB,
 or up to 32 while each still reads 16 MiB, balanced by those bytes. For other named inputs it has no sizes, and takes
 8 MiB for each row group in `--counts` (or each file, without it) and at least 32 workers, balanced by row groups. A
 JSON join runs on 32.
 
-`--concurrency` (default 128) guides the choice of worker count and limits simultaneous calls. For SQL and aggregate
+`--concurrency` (default 128, maximum 256) guides the choice of worker count and limits simultaneous calls. For SQL and aggregate
 fan-out without a JSON join, at most 64 calls run at once, even with a higher setting. Extra shares wait their turn. For example,
 `--workers 200` still gives 200 shares, and `--concurrency 10` on a large query still allows the coordinator
 to choose 32 workers, ten at a time. Where the account or the function has fewer free
@@ -86,7 +86,8 @@ zig build lambda -Doptimize=ReleaseFast -Dstrip=true -Dtarget=aarch64-linux-musl
 ```
 
 Workers refuse a coordinator built from another version or commit (`OtherProgram`), including a later
-commit of `main`. Upgrade the program and the function together.
+commit of `main`. A partial version mismatch with a 0.6.4 worker fails with `UnsupportedPartialVersion`, and
+worker refusals report `WorkerRefused: <Reason>`. Upgrade the program and the function together.
 
 If you invoke workers yourself, distinguish the two protocols. SQL and aggregate flags use `prepare_partial` and `partial`
 (version 1). The original `partial_aggregate` protocol uses version 2, carrying `avg_decimal` for
@@ -150,7 +151,7 @@ Alignment currently takes signed integer keys with complete, non-null footer bou
 ordered without strict overlaps; an equal key at adjacent boundaries is supported. The planner derives physical
 selections from real footers rather than count hints. Degenerate repeated keys can yield fewer workers than requested.
 If alignment is unprovable, auto mode falls back to a replicated build. Set `"join_strategy":"aligned"` to require
-alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `AlignedJoinKeyType` or `AlignedJoinNoKeys`.
+alignment and receive `AlignedJoinUnordered`, `AlignedJoinMissingStats`, `AlignedJoinKeyType`, `AlignedJoinNoKeys` or `AlignedJoinNeedsS3`.
 Set `"join_strategy":"replicated"` for a known small side, skipping alignment preparation. Queries that prepare
 alignment report `footer_ms:null`. Direct replicated splits report `footer_ms:0`.
 
@@ -166,7 +167,7 @@ object's size. The aligned main slice uses the query budget. A build that does n
 `JoinBuildExceedsBudget`.
 
 Each source needs a strong ETag. Planned generations are checked before column fetching and pinned with `If-Match`
-on ranged reads; a mismatch fails with `AlignedJoinSnapshotChanged`. Workers also agree on build snapshots, fact
+on ranged reads; a mismatch fails with `InputChanged`. Workers also agree on build snapshots, fact
 schema and the common query before physical key restrictions. The versioned `partial_join_aggregate` and
 `partial_aligned_join_aggregate` operations make older workers refuse before input I/O. Immutable qualified workers
 cache positive capability acknowledgements. There is no shuffle or exchange pass.
@@ -181,16 +182,28 @@ anew. This is apart from the aligned joins above, which need a strong ETag for e
 
 For SQL and aggregate fan-out with multiple workers, each remote path read more than once needs a strong ETag.
 This includes a file split across workers and a small table read by every worker. If the store supplies only a weak
-ETag or none, use `--workers 1` or give each worker separate files. A different version of the same path within a
+ETag or none, multi-worker fan-out fails with `InexactSourceVersion` (use `--workers 1` or give each worker separate files). A different version of the same path within a
 round fails with `SourceChanged`. If column types require a second round, it starts a fresh snapshot and discards
 all first-round results.
 
 S3 access: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` / `AWS_REGION` (on Lambda, the execution
 role's). `S3_`-prefixed variables of the same names, plus `S3_ENDPOINT_URL`, take precedence and target S3-compatible
-stores such as R2 or RustFS. Google Cloud Storage works through its S3-compatible interface: use `s3://` URLs with
+stores such as R2 or RustFS (when `S3_ACCESS_KEY_ID` is unset, `AWS_REGION` takes precedence over `S3_REGION`). Google Cloud Storage works through its S3-compatible interface: use `s3://` URLs with
 `S3_ENDPOINT_URL=https://storage.googleapis.com`, `S3_REGION=auto` and an HMAC key in `S3_ACCESS_KEY_ID` and
 `S3_SECRET_ACCESS_KEY`. `S3_NO_SIGN_REQUEST=1` sends requests unsigned, for buckets that allow public reads; like
 signed requests, these need `AWS_REGION` or `S3_REGION`, and zpq reports a missing region as such.
+
+Azure Blob Storage access: `AZURE_STORAGE_ACCESS_TOKEN` / `AZURE_ACCESS_TOKEN`, service principal (`AZURE_TENANT_ID`,
+`AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, optional `AZURE_AUTHORITY_HOST`), Managed Identity (`IDENTITY_ENDPOINT`,
+`IDENTITY_HEADER`, or `AZURE_IMDS_ENDPOINT`), SAS (`?sv=...` inline, `AZURE_STORAGE_SAS_TOKEN`, or connection string),
+SharedKey (`AZURE_STORAGE_KEY`, `AZURE_STORAGE_ACCOUNT_KEY`, or `AZURE_STORAGE_CONNECTION_STRING`), or anonymous
+(`AZURE_STORAGE_ANONYMOUS` / `AZURE_NO_SIGN_REQUEST`). Override endpoints with `AZURE_STORAGE_ENDPOINT` and
+`AZURE_STORAGE_ACCOUNT` (or `AZURE_STORAGE_ACCOUNT_NAME`).
+
+Other remote and Lambda settings: `ZPQ_S3_PRECONNECT` (warm connections opened on init, default 4, max 8),
+`ZPQ_S3_IN_FLIGHT`, `ZPQ_S3_FOOTER_PROBE`, `ZPQ_S3_WINDOW_KIB` (see [execution_knobs.md](execution_knobs.md)),
+`ZPQ_MAX_EXPRESSION_DEPTH` (expression depth limit for the service and Lambda), and `ZPQ_AZURE_*` timeout overrides.
+Lambda keeps a 1 s watchdog margin before the invocation deadline (`DeadlineExceeded`).
 
 Every S3 connection has deadlines, in milliseconds, each overridable from the environment:
 

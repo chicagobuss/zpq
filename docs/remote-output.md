@@ -2,7 +2,7 @@
 
 Use CLI `-o` to write a SELECT or flag query straight to Amazon S3, an S3-compatible store or Azure Blob Storage.
 Only Parquet can go to a remote destination. JSONL, JSON, CSV and Arrow give exit 2 before execution
-(`zpq query: text output does not support remote destinations`).
+(`zpq query: only Parquet can be written to a remote destination`).
 
 In Lambda and libzpq, use a structured row request with `inputs` and `output_url`. Do not combine `output_url`
 with `sql`, an aggregate, grouping, a worker plan or an Arrow stream. A trace needs its own destination.
@@ -39,21 +39,24 @@ Supported destination schemes:
 - **Required:** `s3:PutObject` (covers `PutObject`, `CreateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload`) and `s3:AbortMultipartUpload`.
 - **Recommended for lost-response recovery:** `s3:GetObject` (`HEAD` ETag verification after a lost `CompleteMultipartUpload` reply).
 - **S3 Express One Zone directory buckets:** add `s3express:CreateSession` (`ReadWrite`); `zpq` sends per-part `x-amz-checksum-crc32` automatically.
-- **Credentials:** `S3_*` variables override `AWS_*` (`ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, `REGION`), plus `S3_ENDPOINT_URL` for S3-compatible endpoints. Path-style addressing is enabled automatically when `S3_ENDPOINT_URL` is set and on AWS Lambda.
+- **Credentials:** `S3_*` variables override `AWS_*` (`ACCESS_KEY_ID`, `SECRET_ACCESS_KEY`, `SESSION_TOKEN`, `REGION`), plus `S3_ENDPOINT_URL` for S3-compatible endpoints. Path-style addressing is enabled automatically when `S3_ENDPOINT_URL` is set, on AWS Lambda, and for dotted bucket names; S3 Express One Zone directory buckets use virtual-hosted addressing.
 
 ### Azure Blob Storage
 
 - **Entra / Bearer token (`AZURE_STORAGE_ACCESS_TOKEN` or `AZURE_ACCESS_TOKEN`):** `Storage Blob Data Contributor` (or `Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write`).
+- **Entra ID service principal:** `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, and optional `AZURE_AUTHORITY_HOST`.
+- **Managed Identity:** `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, or `AZURE_IMDS_ENDPOINT`.
 - **SAS token (inline `?sv=...`, `AZURE_STORAGE_SAS_TOKEN`, or connection string):** create (`c`) and write (`w`) permissions (`sp=cw`, or `sp=rcw` when also reading). Inline SAS tokens are stripped and redacted from diagnostics, `--summary=json`, and Lambda/`libzpq` JSON responses.
 - **SharedKey (`AZURE_STORAGE_KEY`, `AZURE_STORAGE_ACCOUNT_KEY`, or `AZURE_STORAGE_CONNECTION_STRING`):** account key with write access to the container.
+- **Anonymous access:** `AZURE_STORAGE_ANONYMOUS` or `AZURE_NO_SIGN_REQUEST` (for public read-only containers).
 - **Custom or local endpoints:** `AZURE_STORAGE_ENDPOINT` with `AZURE_STORAGE_ACCOUNT` (or `AZURE_STORAGE_ACCOUNT_NAME`).
 
 ## Limits and timeouts
 
 - **Part / block size:** 8 MiB (`8,388,608` bytes); the final part or block may be smaller.
 - **Maximum size:** 10,000 parts on S3 (78.125 GiB at 8 MiB/part) and 50,000 blocks on Azure (390.625 GiB at 8 MiB/block). Exceeding the limit fails with `PartNumberOverflow`.
-- **Concurrency and memory:** Up to 8 concurrent part uploads per connection pool. Staging buffers, in-flight part bodies, and upload worker arenas count against `--max-memory`, with in-flight part bytes bounded to `min(128 MiB, max(8 MiB, max_memory / 8))`. Control-plane requests (`CreateMultipartUpload`, `CompleteMultipartUpload`, `AbortMultipartUpload`) use a small separate arena so aborts remain possible when the query budget is exhausted.
-- **Timeouts:** Controlled by `ZPQ_S3_*_TIMEOUT_MS` (see `docs/lambda-and-s3.md`), including `ZPQ_S3_COMPLETE_TIMEOUT_MS` (default `900000` ms / 15 min) for `CompleteMultipartUpload`.
+- **Concurrency and memory:** Up to 8 concurrent part uploads per connection pool. Staging buffers and in-flight part bodies count against `--max-memory`, with in-flight part bytes bounded to `min(128 MiB, max(8 MiB, max_memory / 8))`. Per-request HTTP/SigV4 upload worker scratch arenas stay off the ledger so in-flight parts can sign, send, and retry to free counted buffers. Control-plane requests (`CreateMultipartUpload`, `CompleteMultipartUpload`, `AbortMultipartUpload`) use a small separate arena so aborts remain possible when the query budget is exhausted.
+- **Timeouts:** Controlled by `ZPQ_S3_*_TIMEOUT_MS` and `ZPQ_AZURE_*` overrides (see [lambda-and-s3.md](lambda-and-s3.md)), including `ZPQ_S3_COMPLETE_TIMEOUT_MS` (default `900000` ms / 15 min) for `CompleteMultipartUpload`.
 - **Small budgets.** With `--max-memory 40MB`, the in-flight limit is 8 MiB, enough for one full part. This can slow uploads on connections that stall, as observed on Cloudflare R2. Increase the budget when memory permits.
 
 ## What differs from 0.6.4

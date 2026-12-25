@@ -22,17 +22,21 @@ and the original aggregate worker operations still use the engine of zpq 0.6.
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
 | `scan_all`, `trust_stats` | boolean | As `--scan-all`, `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
-| `ordered` | boolean | `false` is `--unordered`. Absent or `null`: ordered. |
-| `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, which bounds the S3 fetch window (a quarter of it, 64 MiB to 1 GiB), decoded row groups (half of it), and decoded structured plans (a plan that exceeds the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). Defaults to three quarters of the function's memory less the warm Bloom filter cache's share (a sixteenth, at most 256 MiB). |
+| `ordered` | boolean | Accepted for old requests; no effect on the 0.7.0 engine (`false` was `--unordered` on 0.6). |
+| `parallelism` | non-negative integer | Worker count (`0` chooses automatically). |
+| `cache` | boolean | Accepted for old requests; no effect on the 0.7.0 engine (local reads always use the page cache). |
+| `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, bounding decoded row groups, tables, sorts, upload buffers, and decoded structured plans (a plan exceeding the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). On 0.7.0, the remote read-ahead window is `max(1 MiB, max(M/4, min(M/2, 64 MiB)))` (window plus tiles capped at 3/4 of M). Defaults to three quarters of the function's memory (with warm cache capped at `min(256 MiB, available / 16)`). |
+| `max_result_bytes` | positive integer | Cap on an inline JSON or Arrow response size (in `libzpq`, defaults to `max(max_memory, 1 GiB)`; see [libzpq.md](libzpq.md)). |
+| `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`. |
 | `plan_version`, `plan` | integer (`1` or `2`), object | Structured aggregate plan sent by a coordinator after `prepare_aggregate`; version 2 encodes expressions and predicates as a flat node list (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
 | `column_types` | array of `{"column":0,"element":"..."}` | With `plan` only: the types the preparation settled on for the columns, by leaf index, that the query's files store as unlike types, each as a Parquet `SchemaElement` in base64. A worker reads its own files' columns as these and answers `"column_types_settled":true`. |
 | `profile` | boolean | Add a profile summary to the response, as `--profile-summary=json`. |
-| `profile_url` | string | Also upload the full profile trace to this S3 URL, as `--profile`. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request that runs no query can't have it (`NothingToProfile`). |
-| `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on S3 output. |
+| `profile_url` | string | Also upload the full profile trace to this S3 or Azure Blob URL, as `--profile`. Implies `profile`. It can be neither an input nor `output_url` (`bad_request`/`ProfileUrlConflict`), and a request that runs no query can't have it (`NothingToProfile`). |
+| `fsync` | bool | Sync local output data before rename, on by default; `false` opts out. No effect on remote output. |
 | `bloom_filters_enabled` | bool | Automatic dictionary filters, on by default; `false` disables creation. Explicit `bloom_filters` still apply. |
 | `bloom_filters` | array of strings | As `--bloom-filter`, one `"col"` or `"col:fpp"` per entry; only with `output_url`. |
 | `row_group_size` | positive integer | As `--row-group-size`: rows per re-encoded output row group (default 131072). |
-| `row_group_bytes` | positive number, or size string | As `--row-group-bytes`: uncompressed bytes per re-encoded output row group (default 64MB). A `max_memory` the request names caps it at a sixteenth of that. |
+| `row_group_bytes` | positive integer, or size string | As `--row-group-bytes`: uncompressed bytes per re-encoded output row group (default 64MB); JSON floats are refused. A `max_memory` the request names caps it at a sixteenth of that. |
 | `row_groups` | array, one per input, of `[start, end]`, `[start, end, of]` or `null` | Read only row groups `start` up to but not including `end` of that input, or that fraction of them; `null` reads every row group. See below. |
 
 A `columns` entry is one name, commas included; entries are trimmed, and empty entries or an empty array mean no
@@ -86,8 +90,9 @@ parsing. The answer is the aggregate response plus:
 | `aggregates`, `groups` | As in the `prepare_aggregate` response: each aggregate's merge function and output name, and the group output names. |
 | `avg_decimal` | The DECIMAL type each AVG over a DECIMAL reads, by answer name (`{"_a0":{"precision":18,"scale":2}}`), `{}` with none. The coordinator finalizes the merged exact sum and count at `DECIMAL(q, s + q - p)`, `q = min(38, p + 4)`, rounded once half away from zero, and answers it as a JSON number with every digit; an AVG of anything else is a double. Workers whose types differ are refused (`MergeMismatch`). |
 
-`{"operation":"capabilities"}` answers `structured_plan_versions: [1, 2]`, `prepare_aggregate_version: 1`, and
-`partial_aggregate_version: 2`. The coordinator protocol is in `tools/serverless/PLAN-V1.md`.
+`{"operation":"capabilities"}` answers `structured_plan_versions: [1, 2]`, `prepare_aggregate_version: 1`,
+`partial_aggregate_version: 2`, `partial_join_aggregate_version`, `replicated_join_max_bytes`, `aligned_join_version`,
+and `part_version`. The coordinator protocol is in `tools/serverless/PLAN-V1.md`.
 
 ## Responses
 
@@ -97,8 +102,9 @@ Every field below is always there. The new engine reports 0 for `cols_stat_prune
 except `bloom_pruned` and `dict_pruned`. The two `_stopped` flags are `false`.
 
 **SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
-`decimal`, their names. The Lambda answers `result_too_large` in place of an answer over 6 MB, which AWS wouldn't take.
-Write one like that to a file instead, with `select` and `output_url`.
+`decimal`, their names. `sql` cannot be paired with `output_url` (`bad_request`/`AggregateOutputUrlConflict` or `ConflictingSqlFields`).
+The Lambda handler caps responses at `5,934,464` bytes (6 MB minus 64 KiB envelope; the runtime POST limit is `6,291,556` bytes)
+and answers `result_too_large` past that. Write a larger result to a file instead, with `select` and `output_url`.
 
 **Aggregate** (`aggregate` or `group_by` set):
 
@@ -170,38 +176,52 @@ are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so 
 MB response limit; the trace itself never rides in the response.
 
 The new engine omits `chunks`, `chunk_ns`, `top_chunks`, `peak_buffered_bytes` and `read_ns` in `engine`.
-It also omits `io` if nothing was read from S3 or Azure. [profiling.md](profiling.md) has the whole list.
+It keeps `io` for remote reads and writes (omitting `io` if nothing went to S3 or Azure), reports only the logical
+`prune` subset (`row_groups`, `skipped`, `full_match`, `dict_pruned`), omits `workers` and `cpu.ledger_*` when unused,
+and includes `zstd` only for zstd writes. [profiling.md](profiling.md) has the whole list.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
-the Chrome trace to `U` with one PUT over the invocation's connection pool, or `{"url": U, "error": E}` when the upload
-failed (`E` is `BadProfileUrl` for a URL that is not `s3://bucket/key`). Nothing is uploaded, and `E` is `InputsUnknown`,
+the Chrome trace to `U` (an S3 or Azure Blob URL; inline SAS tokens are redacted from `url`) with one PUT over the
+invocation's connection pool, or `{"url": U, "error": E}` when the upload failed (`E` is `BadProfileUrl` for an
+unsupported URL). Nothing is uploaded, and `E` is `InputsUnknown`,
 if the query fails before all of its files are known, since `U` could be one of them. The trace is cut at 1/16 of the memory budget
 (1 to 256 MiB); `K` counts the events left out. A failed upload does not fail the query, and neither does a summary that
 cannot be made: `profile` is then `{"error": E}`. If the answer has no room for the summary under `max_result_bytes`, or
-under the 6 MB of a Lambda response, it comes without: `"profile_omitted": true` says so. A trace is only uploaded if
-there is room for `profile_trace`. The trace holds the full `s3://` path of every input, the column names
-and the request body; see [What a profile contains](profiling.md#what-a-profile-contains).
+under the Lambda response cap, it comes without: `"profile_omitted": true` says so. A trace is only uploaded if
+there is room for `profile_trace`. The trace holds the full remote path of every input (with SAS tokens redacted), the
+column names and the request body; see [What a profile contains](profiling.md#what-a-profile-contains).
 
 Profiling a request costs its own time (a few hundred microseconds to start the RSS sampler and summarize, and the
 spans themselves; see [profiling.md](profiling.md)). A request without `profile` pays nothing for it.
 
 ### Multipart writes whose answer is lost
 
-A write of more than one part goes through S3 multipart upload. If the CompleteMultipartUpload answer is lost on the
-network, zpq HEADs the output key and reports success only if the object's ETag is the one the uploaded parts complete
-to; otherwise the write fails as `{"error":"engine","reason":"ClosedBeforeResponse"}` and the upload is aborted. If the CreateMultipartUpload answer is lost, the write
-fails with `CreateMultipartFailed` and zpq aborts the in-progress uploads of exactly that key that started after it sent
-the request. That cleanup is best effort, so give the output bucket a lifecycle rule that aborts incomplete multipart
-uploads (for example `AbortIncompleteMultipartUpload` with `DaysAfterInitiation: 1`).
+A write of 8 MiB or more goes through S3 multipart upload (or Azure uncommitted blocks). On S3, if the
+`CreateMultipartUpload` answer is lost, zpq does not list or guess unknown upload IDs to abort (so concurrent writers to
+the same key are never disturbed); it fails with the network/timeout error and warns that an open upload may remain
+for the key. If the `CompleteMultipartUpload` answer is lost, zpq checks the object's multipart MD5 ETag with `HEAD`,
+attempts to abort only its own upload ID and checks `HEAD` again after a match; it reports success only if both checks
+match and the abort succeeded or the upload was already gone, and otherwise fails with the network/timeout error that
+occurred and warns to inspect the object before retrying. On Azure, a lost `Put Block List` reply has no post-check.
+Give S3 output buckets a lifecycle rule such as `AbortIncompleteMultipartUpload` with `DaysAfterInitiation: 1`. See
+[remote-output.md](remote-output.md) for the full contract.
 
 ## Errors
 
-A request that cannot be read answers `{"error":"bad_json","reason":R}`, plus `"field":F` when R is `BadFieldType`.
+A request that cannot be read answers `{"error":"bad_json","reason":R}`, plus `"field":F` when `R` is `BadFieldType`
+(and for `ConflictingSqlFields` or `ConflictingPlanFields`).
 Malformed JSON (syntax errors, truncation, trailing text, invalid escapes or UTF-8, raw control characters), duplicate
 known fields (`DuplicateField`), and fields of the incorrect type (`BadFieldType`, including a non-positive or unparseable
 `max_memory`) are rejected before any input is opened. Standard JSON string escapes (`\"`,
 `\\`, `\n`, `\uXXXX`) are decoded.
-A query the engine rejects answers `{"error":"engine","reason":R}`, plus `"column":C` when the error is about one
-column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`, `AmbiguousOutputColumn`), and
-`"input":I`, with `"cause":E` when known, when it is about one input file. An empty event answers
+Other error envelopes are `{"error":"bad_request","reason":R}` (for example `AggregateOutputUrlConflict`,
+`ProfileUrlConflict`, `NoOperation`), `{"error":"budget","reason":R}` (`OverCeiling`, `WaitTimeout`), and
+`{"error":"result_too_large","reason":"ResultTooLarge","max_result_bytes":N,"hint":...}`.
+A query the engine rejects answers `{"error":"engine","reason":R}`, plus `"message"` with diagnostic text, `"column":C`
+when the error is about one column (for example `UnknownColumn`, `AmbiguousColumn`, `DuplicateOutputColumn`),
+`"input":I` with `"cause":E` when about one input file, `"s3"` on remote request failures, and `"local_io"` on local
+I/O failures. In 0.7.0, six `reason` names changed: `NestedRowOutputNotSupported` → `UnsupportedColumn`,
+`AmbiguousJoinColumn` → `AmbiguousColumn`, `AmbiguousOutputColumn` → `DuplicateOutputColumn`,
+`ColumnMustBeGrouped` → `UnknownColumn`, `UnsupportedStatement` → `UnsupportedQuery`, and
+`AggregateMutexWithSelect` (`engine`) → `AggregateOutputUrlConflict` (`bad_request`). An empty event answers
 `{"error":"empty_body"}`.

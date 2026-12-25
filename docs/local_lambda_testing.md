@@ -14,7 +14,7 @@ does not rely on it.
 The Lambda integration test harness in `tests/lambda_integration.zig`:
 
 1. Binds a localhost TCP socket on a kernel-assigned port.
-2. Spawns `./zig-out/bin/zpq-lambda` as a subprocess with `AWS_LAMBDA_RUNTIME_API=127.0.0.1:<port>` (plus the standard
+2. Spawns the build-graph `zpq-lambda` binary (`./zig-out/bin/zpq-lambda` when installed) as a subprocess with `AWS_LAMBDA_RUNTIME_API=127.0.0.1:<port>` (plus the standard
    `AWS_LAMBDA_FUNCTION_NAME` / `AWS_REGION` / etc. env vars).
 3. Serves AWS Lambda's runtime API HTTP/1.1 contract: synthetic `/runtime/invocation/next` responses, captures
    `/runtime/invocation/{id}/response` posts.
@@ -22,7 +22,7 @@ The Lambda integration test harness in `tests/lambda_integration.zig`:
 
 ```bash
 just test-integration
-# 21 tests; benchmark tests skip unless data/benchmark_100mb.parquet is present.
+# 23 tests.
 ```
 
 **This is the default for TDD.** Iteration latency is single-digit milliseconds — comparable to unit tests. Use it for:
@@ -83,7 +83,7 @@ Don't use for TDD — fake (#1) is much faster and integrates with `zig build`.
 
 ## 3. Native architecture checks
 
-`tools/check/fleet.sh --host ARM_HOST` cross-builds the ARM64 bundle (unit tests, runner, CLI), runs it natively on
+`tools/check/fleet.sh --full --host ARM_HOST` cross-builds the ARM64 bundle (unit tests, `libzpq`, runner, CLI), runs it natively on
 that aarch64 Linux host with no remote compiler, and requires its answers to every case to equal this host's
 ([tools/check/README.md](../tools/check/README.md)). CI's ARM runner runs the shipped ARM64 CLI through the release
 cases and the shipped Lambda through the fake runtime.

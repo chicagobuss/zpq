@@ -257,9 +257,12 @@ const Writing = struct {
                     }
                 };
             }
-            var by_count: [steps]usize = @splat(0);
-            for (table) |entry| by_count[stepOf(entry & full)] += 1;
-            for (by_count[1..], s.by_count[1..]) |more, *all| {
+            // Most entries have the same few numbers, or nothing. In one list each would wait for the one before it.
+            var by_count: [4][steps]usize = @splat(@splat(0));
+            for (table, 0..) |entry, i| by_count[i % by_count.len][stepOf(entry & full)] += 1;
+            for (s.by_count[1..], 1..) |*all, step| {
+                var more: usize = 0;
+                for (&by_count) |*some| more += some[step];
                 if (more > 0) _ = all.fetchAdd(more, .monotonic);
             }
             // It only gets larger as more shares are counted. So most of those that can't have enough go right away.

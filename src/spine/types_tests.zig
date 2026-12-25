@@ -1895,13 +1895,6 @@ const no_keys = struct {
             .instead = "CAST(a.f AS DOUBLE) = b.d",
         },
         .{
-            .is = "a.half = b.d",
-            .column = "half",
-            .what = "FLOAT = DECIMAL(9,2)",
-            .hint = "cast the FLOAT to DOUBLE",
-            .instead = "CAST(a.half AS DOUBLE) = b.d",
-        },
-        .{
             .is = "a.nano = b.nano_tz",
             .column = "nano",
             .what = "TIMESTAMP_NS = TIMESTAMP_NS WITH TIME ZONE",
@@ -2006,6 +1999,9 @@ test "spine types: keys of types that only a condition compares are refused with
         const sql = try std.fmt.allocPrint(a, "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON {s} WHERE a.n = b.n ORDER BY 1", .{one.instead});
         try no_keys.expectPairs(a, dir, sql, "1:1 3:3 ");
     }
+    // A FLOAT16 is a DOUBLE in a query, and that can be a key beside a DECIMAL.
+    try no_keys.expectPairs(a, dir, "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON a.half = b.d ORDER BY 1", "1:1 3:3 ");
+    try no_keys.expectPairs(a, dir, "SELECT a.n, b.n AS m FROM $a a LEFT JOIN $b b ON a.n = b.n AND a.half = b.d ORDER BY 1", "1:1 2:null 3:3 4:null ");
 
     var diag: Diag = .{};
     var q: Query = undefined;

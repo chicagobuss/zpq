@@ -80,11 +80,17 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
 - **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted number converts the text
   for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the
-  number. `s = '1'` is unchanged. Use typed literals for dates and times. An empty integer UNION branch may
+  number. `s = '1'` is unchanged. Comparing a DATE, TIMESTAMP or TIME to a number is refused with exit 2: write
+  `d > DATE '2026-01-31'`, and `t > '12:00:00'` for a TIME. An empty integer UNION branch may
   need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
   comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
   casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
   Cast to TIMESTAMP before using `strftime`.
+- **TIME columns.** A TIME no longer counts as a number. `sum`, `avg`, `median`, `quantile_cont`, `stddev`, `variance`,
+  `avg_state`, arithmetic such as `t + 1` and casts to a number are refused with exit 2. 0.6.4 used the stored integers,
+  so the `avg` of a TIME in milliseconds came out as 2500 for 2.5 seconds. `min`, `max` and `count` still work.
+  `CAST(t AS VARCHAR)` now gives `00:00:01`, where 0.6.4 gave `1000`. To calculate with a TIME, take the seconds from
+  that text ([docs/capabilities.md](docs/capabilities.md) has the expression).
 - **Averages.** For DECIMAL(p,s), `avg` now returns DECIMAL(q,s+q−p), where q is the smaller of
   38 and p+4. Use `avg(CAST(x AS DOUBLE))` for a floating-point result. FLOAT and DOUBLE sums,
   averages, variances and standard deviations round only at the end. Results can differ substantially

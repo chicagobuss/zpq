@@ -373,7 +373,15 @@ A TIME in CASE, `coalesce`, `least` and `greatest` stays a TIME; milliseconds be
 and nanoseconds (DuckDB's TIME_NS) mix with neither, as in DuckDB. Comparisons, `IN` and `BETWEEN` between TIMEs of
 different units widen to the finer unit (milliseconds to microseconds, or either to nanoseconds). Arithmetic, `sum` and
 a cast to anything but VARCHAR are refused, as in DuckDB; so are the date parts, `epoch`, `avg` and `median` of a TIME,
-which DuckDB answers. Arrow has no UTC-adjusted flag for TIME, so a UTC-adjusted TIME exports its ticks as Arrow `time32`/`time64`.
+which DuckDB answers. To calculate with a TIME `t`, take its seconds from the text:
+
+```sql
+SELECT avg(CAST(substr(s, 1, 2) AS INTEGER) * 3600 + CAST(substr(s, 4, 2) AS INTEGER) * 60
+         + CAST(replace(substr(s, 7), '+00', '') AS DOUBLE)) AS seconds
+FROM (SELECT CAST(t AS VARCHAR) AS s FROM 'data.parquet')
+```
+
+Arrow has no UTC-adjusted flag for TIME, so a UTC-adjusted TIME exports its ticks as Arrow `time32`/`time64`.
 An unannotated `BYTE_ARRAY` (BLOB) stays unannotated through expressions (including CASE, `coalesce`, `least`, `greatest`,
 text functions, `||` and `string_agg`, so unannotated text files keep answering without writing invalid UTF-8); `CAST(b AS VARCHAR)`
 formats non-printable bytes and `"`, `'` and `\` as `\xHH`, and `decode(b)` checks UTF-8 and returns VARCHAR.

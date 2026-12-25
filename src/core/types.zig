@@ -83,7 +83,11 @@ pub const Meaning = union(enum) {
                 64 => "UBIGINT",
                 else => "UINT128",
             },
-            .float => |f| if (f == .f64) "DOUBLE" else "FLOAT",
+            .float => |f| switch (f) {
+                .f16 => "FLOAT16",
+                .f32 => "FLOAT",
+                .f64 => "DOUBLE",
+            },
             .decimal => "DECIMAL",
             .date => "DATE",
             .time => "TIME",

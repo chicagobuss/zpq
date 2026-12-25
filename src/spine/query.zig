@@ -286,7 +286,7 @@ pub const Query = struct {
         };
         q.plan = try choose.choose(arena, &q.bound, &q.programs, chosen);
         try q.copyOnly();
-        q.answer = try answerOf(arena, &q.bound, &q.plan);
+        q.answer = try answerOf(arena, &q.bound, &q.programs, &q.plan);
         const plain_copy = q.isPlainCopy();
         const root_name: []const u8 = if (q.keepsRootName())
             read.rootName(q.bound.sources[0]) orelse "schema"
@@ -615,12 +615,14 @@ pub const Query = struct {
         return copied;
     }
 
-    /// Steps work with FLOAT16 as DOUBLE, and it is written as that too, unless whole row groups are copied.
-    fn answerOf(arena: std.mem.Allocator, bound: *const c.Bound, plan: *const c.Plan) !c.Schema {
-        const columns = try arena.dupe(c.Field, bound.relations[bound.root.index()].schema);
-        if (copies(plan)) return columns;
-        for (columns) |*field| if (field.meaning == .float and field.meaning.float == .f16) {
-            field.meaning = c.Meaning.float64;
+    /// The binder makes FLOAT16 a DOUBLE, and it is written as that too, unless whole row groups are copied.
+    fn answerOf(arena: std.mem.Allocator, bound: *const c.Bound, programs: *const Programs, plan: *const c.Plan) !c.Schema {
+        const answer = bound.relations[bound.root.index()].schema;
+        if (!copies(plan)) return answer;
+        const columns = try arena.dupe(c.Field, answer);
+        for (columns, 0..) |*field, slot| if (originOf(bound, programs, bound.root, slot)) |from| {
+            const its = bound.sources[from.source.index()].schema[from.column.index()].meaning;
+            if (its.eql(.float16)) field.meaning = its;
         };
         return columns;
     }
@@ -1420,7 +1422,7 @@ pub const Gather = struct {
         const bound = &g.cut.bound;
         bound.* = try joins.orderedAfter(a, &g.programs, bound.*, g.cut.group);
         g.plan = try choose.afterGroup(a, bound, &g.programs, g.cut.group, charged.budget.limit);
-        g.schema = try Query.answerOf(a, bound, &g.plan);
+        g.schema = try Query.answerOf(a, bound, &g.programs, &g.plan);
     }
 
     /// The flag form names output columns. Use the same typed sort and limit as SQL.

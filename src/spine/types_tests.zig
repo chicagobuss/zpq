@@ -1563,6 +1563,23 @@ test "spine types: NULL (null_only), INT96, and FLOAT16 end-to-end" {
         defer a.free(got_g);
         try t.expectEqualStrings("{\"h\":0.5,\"c\":1,\"s\":0.5}\n{\"h\":1.5,\"c\":1,\"s\":1.5}\n", got_g);
 
+        // A query takes it for a DOUBLE wherever it asks for the type.
+        const first = "SELECT h FROM '" ++ fix ++ "' WHERE id < 1 ";
+        const halves = " SELECT CAST(id AS DOUBLE) + 0.5 FROM '" ++ fix ++ "' WHERE id < 2 ORDER BY h";
+        for ([_][2][]const u8{
+            .{ "SELECT CAST(h AS VARCHAR) AS c, TRY_CAST(h AS VARCHAR) AS d FROM '" ++ fix ++ "' WHERE id = 1", "{\"c\":\"1.5\",\"d\":\"1.5\"}\n" },
+            .{ "SELECT median(h) AS m, quantile_cont(h, 0.5) AS q FROM '" ++ fix ++ "'", "{\"m\":5,\"q\":5}\n" },
+            .{ first ++ "UNION ALL" ++ halves, "{\"h\":0.5}\n{\"h\":0.5}\n{\"h\":1.5}\n" },
+            .{ first ++ "UNION" ++ halves, "{\"h\":0.5}\n{\"h\":1.5}\n" },
+            .{ first ++ "INTERSECT" ++ halves, "{\"h\":0.5}\n" },
+            .{ first ++ "EXCEPT" ++ halves, "" },
+            .{ first ++ "UNION ALL SELECT id FROM '" ++ fix ++ "' WHERE id < 1 ORDER BY h", "{\"h\":0}\n{\"h\":0.5}\n" },
+        }) |case| {
+            const got = try runJsonl(a, case[0], 2);
+            defer a.free(got);
+            try t.expectEqualStrings(case[1], got);
+        }
+
         // Decoded FLOAT16 is written as DOUBLE, and copied row groups keep FLOAT16.
         const pq = try runParquet(a, "SELECT id, h FROM '" ++ fix ++ "' WHERE h > 3 ORDER BY id", false, 2);
         defer a.free(pq.bytes);

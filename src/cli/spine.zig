@@ -2735,7 +2735,6 @@ test "spine cli: approx_count_distinct matches today's engine across types, INT3
     defer a.free(p_wide);
     const p_int96 = "ci/fixtures/parquet/mixed_int96.parquet";
     const p_hms = "ci/fixtures/parquet/sql_hll_ms.parquet";
-    const p_f16 = "ci/fixtures/parquet/float16_rows.parquet";
     const p_iv = "ci/fixtures/parquet/format_interval.parquet";
 
     const Helpers = struct {
@@ -2879,7 +2878,6 @@ test "spine cli: approx_count_distinct matches today's engine across types, INT3
         .{ .path = p_all, .expr = "approx_count_distinct(1)", .err = error.UnsupportedAggType },
         .{ .path = p_odd, .expr = "approx_count_distinct(tm)", .err = error.UnsupportedAggType },
         .{ .path = p_odd, .expr = "approx_count_distinct(uu)", .err = error.UnsupportedAggType },
-        .{ .path = p_f16, .expr = "approx_count_distinct(h)", .err = error.UnsupportedAggType },
         .{ .path = p_iv, .expr = "approx_count_distinct(v)", .err = error.TypeMismatch },
         .{ .path = p_over, .expr = "approx_count_distinct(t)", .err = error.ConversionOutOfRange },
     };

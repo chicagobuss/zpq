@@ -113,7 +113,7 @@ fn answerOf(
         return .{ .int_const = std.math.cast(i64, present) orelse return null };
     }
     if (from.slot.wants != .value) return null;
-    const column = from.source.schema[from.slot.id.index()].meaning;
+    const column = arg.field.meaning;
     switch (column) {
         .int => |int| if (!int.signed) return null,
         .float, .decimal, .date, .time, .timestamp => {},

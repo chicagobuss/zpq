@@ -6117,6 +6117,7 @@ test "plan: approx_count_distinct binds meanings to hll kinds, explains, and enf
         \\  approx_count_distinct(i128) AS ki128,
         \\  approx_count_distinct(f32) AS kf32,
         \\  approx_count_distinct(f64) AS kf64,
+        \\  approx_count_distinct(f16) AS kf16,
         \\  approx_count_distinct(d9) AS kd9,
         \\  approx_count_distinct(d18) AS kd18,
         \\  approx_count_distinct(d38) AS kd38,
@@ -6139,6 +6140,7 @@ test "plan: approx_count_distinct binds meanings to hll kinds, explains, and enf
         .hll_u64,
         .hll_w128,
         .hll_f32,
+        .hll_f64,
         .hll_f64,
         .hll_w32,
         .hll_w64,
@@ -6208,7 +6210,6 @@ test "plan: approx_count_distinct binds meanings to hll kinds, explains, and enf
         .{ "SELECT approx_count_distinct(NULL) FROM tbl", error.UnsupportedAggType },
         .{ "SELECT approx_count_distinct(tm) FROM tbl", error.UnsupportedAggType },
         .{ "SELECT approx_count_distinct(uu) FROM tbl", error.UnsupportedAggType },
-        .{ "SELECT approx_count_distinct(f16) FROM tbl", error.UnsupportedAggType },
         .{ "SELECT approx_count_distinct(nl) FROM tbl", error.UnsupportedAggType },
     }) |case| {
         diag = .{};

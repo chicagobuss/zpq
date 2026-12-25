@@ -435,8 +435,8 @@ every `-j`; the quantile is a constant from 0 to 1. A FLOAT (a column, or an exp
 BOOLEAN or text argument, a negative or non-constant quantile, and `DISTINCT` are refused by name. The values are held in
 memory, 8 bytes each, against `--max-memory`), `approx_count_distinct(col)` (DuckDB's HyperLogLog
 register for register, so the estimate is DuckDB's own and the same at every `-j`; a BIGINT, 0 over no values; a bare
-column of an integer, DECIMAL, DOUBLE/FLOAT, DATE, timestamp of any unit (including `INT96`; a millisecond one hashes as the microsecond TIMESTAMP DuckDB reads it as), BOOLEAN or text/BLOB type: an expression, a TIME,
-UUID, INTERVAL, `FLOAT16` or `null_only` column is refused; each
+column of an integer, DECIMAL, DOUBLE/FLOAT/FLOAT16, DATE, timestamp of any unit (including `INT96`; a millisecond one hashes as the microsecond TIMESTAMP DuckDB reads it as), BOOLEAN or text/BLOB type: an expression, a TIME,
+UUID, INTERVAL or `null_only` column is refused; each
 group's sketch is 1 KB, held against `--max-memory`), conditional `agg(...) FILTER (WHERE ...)`, and
 `GROUP BY`. In SQL, GROUP BY keys may be expressions (bound by value, not spelling), SELECT positions or aliases (a
 column of the name wins, as in DuckDB); `HAVING` compares aggregates or keys with literals, or with one another,

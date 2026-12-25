@@ -1974,11 +1974,7 @@ const Planner = struct {
         return switch (m) {
             .boolean => .hll_bool,
             .int => |i| if (i.bits <= 32) .hll_w32 else if (i.bits == 64) (if (i.signed) .hll_w64 else .hll_u64) else .hll_w128,
-            .float => |f| switch (f) {
-                .f16 => null,
-                .f32 => .hll_f32,
-                .f64 => .hll_f64,
-            },
+            .float => |f| if (f == .f32) .hll_f32 else .hll_f64,
             .decimal => |d| if (d.precision <= 9) .hll_w32 else if (d.precision <= 18) .hll_w64 else .hll_w128,
             .date => .hll_w32,
             .timestamp => |cl| switch (cl.unit) {

@@ -338,7 +338,7 @@ test "spine errors: two sides of a UNION ALL that don't fit are told apart" {
         },
         .{
             "NULL",
-            "h FROM 'ci/fixtures/parquet/mixed_float16.parquet' UNION ALL SELECT NULL",
+            "f FROM 'ci/fixtures/parquet/nullable_mix.parquet' UNION ALL SELECT NULL",
             error.SetOperationTypes,
             "column 1 of the set operation has different types on its two sides (NULL and FLOAT; a NULL takes the other side's type " ++
                 "only for integers, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP and BOOLEAN)",

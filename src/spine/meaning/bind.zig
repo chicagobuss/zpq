@@ -1636,6 +1636,8 @@ const Binder = struct {
             try names.append(b.arena, nm);
             try columns.append(b.arena, .of(i));
             try schema.append(b.arena, field);
+            // A FLOAT16 is a DOUBLE to the whole query. Only a copy keeps it, and asks the source for it.
+            if (field.meaning.eql(.float16)) schema.items[i].meaning = .float64;
             // No type that goes by which file comes first.
             if (nm.conflicting != null) schema.items[i].meaning = .boolean;
         }
@@ -4742,7 +4744,7 @@ fn extractQuantileQ(node: *const Node) ?f64 {
 const AggRefusal = struct {
     func: enum { arg_minmax, approx_count_distinct, quantile, string_agg, variance },
     role: enum { arg, val, either },
-    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, float16, null_only, float32_any, temporal, bytes_any, not_text_or_binary },
+    kind: enum { interval, int96, boolean, decimal, uint64, computed_float, non_column, time, uuid, null_only, float32_any, temporal, bytes_any, not_text_or_binary },
     err: enum { interval_mismatch, int96_mismatch, unsupported_agg },
 };
 
@@ -4759,7 +4761,6 @@ const agg_type_refusals = [_]AggRefusal{
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .non_column, .err = .unsupported_agg },
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .time, .err = .unsupported_agg },
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .uuid, .err = .unsupported_agg },
-    .{ .func = .approx_count_distinct, .role = .arg, .kind = .float16, .err = .unsupported_agg },
     .{ .func = .approx_count_distinct, .role = .arg, .kind = .null_only, .err = .unsupported_agg },
     .{ .func = .quantile, .role = .arg, .kind = .interval, .err = .interval_mismatch },
     .{ .func = .quantile, .role = .arg, .kind = .int96, .err = .int96_mismatch },
@@ -4791,9 +4792,8 @@ fn matchesAggRefusal(kind: @FieldType(AggRefusal, "kind"), prog: programs_mod.Pr
         .non_column => prog.does != .column,
         .time => m == .time,
         .uuid => m == .uuid,
-        .float16 => m == .float and m.float == .f16,
         .null_only => m == .null_only,
-        .float32_any => (m == .float and m.float != .f64) or (prog.does == .value and prog.does.value.involvesFloat()),
+        .float32_any => m.eql(.float32) or (prog.does == .value and prog.does.value.involvesFloat()),
         .temporal => m == .date or m == .time or m == .timestamp,
         .bytes_any => m == .text or m == .binary or m == .uuid,
         .not_text_or_binary => m != .text and m != .binary,
@@ -4807,8 +4807,8 @@ fn hintFor(kind: @FieldType(AggRefusal, "kind"), arg: c.Meaning) []const u8 {
         .decimal => "CAST the DECIMAL to DOUBLE",
         .computed_float, .float32_any => "CAST the FLOAT to DOUBLE",
         .bytes_any => if (arg == .text) number_hint else "",
-        // The other two have no CAST to VARCHAR yet.
-        .not_text_or_binary => if (!arg.eql(.uint64) and !arg.eql(.float16)) "CAST the value to VARCHAR" else "",
+        // UBIGINT has no CAST to VARCHAR yet.
+        .not_text_or_binary => if (!arg.eql(.uint64)) "CAST the value to VARCHAR" else "",
         else => "",
     };
 }

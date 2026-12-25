@@ -2354,7 +2354,7 @@ fn bindCastTextFloat(a: Operand, extra: CallExtra) ?BindResult(CastTextFloatCtx)
         .cast_text => |v| v,
         else => return null,
     };
-    if (a.meaning != .float or a.meaning.float == .f16) return null;
+    if (a.meaning != .float) return null;
     if (a.meaning.float == .f32 and !ct.bare_col) return null;
     return .{ .meaning = .text, .ctx = .{ .is_f32 = a.meaning.float == .f32 } };
 }

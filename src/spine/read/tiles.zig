@@ -99,6 +99,8 @@ pub const Tiles = struct {
     tests: []const usize = &.{},
     /// How many segments the arms before this one had.
     before: u64 = 0,
+    /// What the cuts say of the dictionaries of `columns`. It goes when those do.
+    hits: ?judging.Hits = null,
     /// The tile that was looked for last, undivided.
     cut: struct { from: usize = 0, to: usize = 0 } = .{},
     /// Rows still to come that no cut leaves anything of.
@@ -173,6 +175,7 @@ pub const Tiles = struct {
     fn drop(t: *Tiles) void {
         for (t.columns) |*col| if (col.reader) |*r| r.deinit();
         t.columns = &.{};
+        t.hits = null;
         t.filtered = &.{};
         t.tests = &.{};
         t.at = null;
@@ -623,12 +626,13 @@ pub const Tiles = struct {
         const cols = try a.alloc(C.Column, plan.columns.len);
         @memset(cols, .{ .data = .omitted });
         try t.fill(cols, 0, a, chunk, g.segment.n, from, n);
+        const first_row = if (g.segment.first) |first| first + @as(i64, @intCast(from)) else null;
         var out: C.Tile = .{
             .columns = cols,
             .len = n,
             .segment = g.segment.n,
             .first = from - g.from,
-            .keep = try judging.lanesKept(a, plan, cols, n, cuts, if (g.segment.first) |first| first + @as(i64, @intCast(from)) else null),
+            .keep = try judging.lanesKept(a, plan, cols, n, cuts, first_row, t.hits),
             .passed_filter = g.passed,
         };
         var any = out.keep.len == 0 or std.mem.indexOfNone(u64, out.keep, &.{0}) != null;
@@ -833,6 +837,7 @@ pub const Tiles = struct {
         cuts: []const C.Cut,
     ) !bool {
         try t.begin(g, file, plan, from);
+        t.hits = try .init(t.group.allocator(), cuts.len);
         if (from == g.from) for (t.columns, plan.columns) |*col, slot| {
             if (col.turn <= t.tests.len and try ruledOut(scratch, col, slot.column.id, g, cuts)) return false;
         };

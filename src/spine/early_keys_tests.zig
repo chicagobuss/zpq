@@ -5,6 +5,10 @@ const t = std.testing;
 const query = @import("query.zig");
 const shapes = @import("shapes.zig");
 const counts = @import("read/counts.zig");
+const value = @import("work/rows.zig").value;
+const parquet = @import("output/parquet.zig");
+const read = @import("read.zig");
+const C = @import("contract.zig");
 
 const file = "ci/fixtures/parquet/dictionary_fallback.parquet";
 const rows = 6000;
@@ -232,4 +236,144 @@ test "spine read: a probe that isn't asked again still passes on only the column
             try t.expect(counts.take(.keys_asked) > 0);
         };
     }
+}
+
+/// Three row groups with the same number of texts each. Most of them are in all three, but in none by the same code.
+const Repeated = struct {
+    const rows_a_group = 40_000;
+    const texts = 300;
+
+    fn number(id: usize, column: usize) ?usize {
+        const at = id % rows_a_group;
+        if (at % 11 == column) return null;
+        // Both columns have the same dictionary, and mostly another entry of it in a row.
+        return (at / (1 + column * 7) * 13) % texts + id / rows_a_group * 100;
+    }
+
+    fn write(a: std.mem.Allocator, dir: std.Io.Dir) !void {
+        var text: std.Io.Writer.Allocating = .init(a);
+        try text.writer.writeAll("id,k,l\n");
+        for (0..3 * rows_a_group) |id| {
+            try text.writer.print("{d}", .{id});
+            for (0..2) |column| {
+                try text.writer.writeAll(",");
+                if (number(id, column)) |n| try text.writer.print("key-{d:0>4}", .{n});
+            }
+            try text.writer.writeAll("\n");
+        }
+        try dir.writeFile(t.io, .{ .sub_path = "a.csv", .data = text.written() });
+        const path = try dir.realPathFileAlloc(t.io, "a.csv", a);
+        const sql = try std.fmt.allocPrint(a, "SELECT id, k, l FROM '{s}'", .{path});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 1 }, null, null);
+        defer q.deinit();
+        const out = try parquet.ParquetSink.init(a, q.schema(), null);
+        defer out.deinit();
+        out.options.cuts.rows = rows_a_group;
+        _ = try q.run(t.allocator, out.sink());
+        try dir.writeFile(t.io, .{ .sub_path = "a.parquet", .data = out.committed });
+        for ([_]usize{ 2, 8, 9 }, [_][]const u8{ "twos.csv", "eights.csv", "nines.csv" }) |every, name| {
+            text = .init(a);
+            try text.writer.writeAll("k\n");
+            var n: usize = 0;
+            while (n < 2 * texts) : (n += every) try text.writer.print("key-{d:0>4}\n", .{n});
+            try dir.writeFile(t.io, .{ .sub_path = name, .data = text.written() });
+        }
+    }
+};
+
+test "spine read: a dictionary is compared with a join's keys once, and never taken for the one before it" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try Repeated.write(a, tmp.dir);
+    // One join, two of one column with other keys each, and two of columns whose dictionaries are the same. With half
+    // of the texts among the keys the probe is left to look them up.
+    const Join = struct { column: usize, every: usize };
+    for ([_][]const Join{
+        &.{.{ .column = 0, .every = 9 }},
+        &.{ .{ .column = 0, .every = 9 }, .{ .column = 0, .every = 8 } },
+        &.{ .{ .column = 0, .every = 8 }, .{ .column = 1, .every = 9 } },
+        &.{ .{ .column = 0, .every = 9 }, .{ .column = 1, .every = 9 } },
+        &.{.{ .column = 1, .every = 2 }},
+    }) |joins| {
+        var text: std.Io.Writer.Allocating = .init(a);
+        try text.writer.writeAll("SELECT count(*) AS n, sum(a.id) AS s FROM '$/a.parquet' a");
+        for (joins, 0..) |join, i| {
+            const name = if (join.every == 9) "nines" else if (join.every == 8) "eights" else "twos";
+            const own = if (join.column == 0) "k" else "l";
+            try text.writer.print(" JOIN '$/{s}.csv' b{d} ON b{d}.k = a.{s}", .{ name, i, i, own });
+        }
+        const sql = try std.mem.replaceOwned(u8, a, text.written(), "$", try tmp.dir.realPathFileAlloc(t.io, ".", a));
+        errdefer std.debug.print("{s}\n", .{sql});
+        var n: usize = 0;
+        var sum: usize = 0;
+        for (0..3 * Repeated.rows_a_group) |id| {
+            for (joins) |join| {
+                if ((Repeated.number(id, join.column) orelse break) % join.every != 0) break;
+            } else {
+                n += 1;
+                sum += id;
+            }
+        }
+        const want = try std.fmt.allocPrint(a, "{{\"n\":{d},\"s\":{d}}}\n", .{ n, sum });
+        for ([_]usize{ 1, 2, 5 }) |workers| for ([_]?usize{ null, 64 << 20 }) |memory| {
+            _ = counts.take(.dictionary_matched);
+            try t.expectEqualStrings(want, try run(a, sql, workers, memory));
+            // Each row group has three tiles.
+            const asks: usize = if (joins[0].every == 2) 0 else 3 * joins.len;
+            try t.expectEqual(asks, counts.take(.dictionary_matched));
+        };
+    }
+}
+
+test "spine read: what a dictionary has of the keys says nothing of the plain pages after it, nor of another cut" {
+    const waits: C.Cut = .{ .keys_of = .{ .producer = .of(0), .at = .{ .column = .of(1) } } };
+    const plan: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{ .of(0), .of(1) },
+        .cuts = &.{ waits, waits },
+        .mode = .codes,
+    };
+    var by_six: [rows]i64 = undefined;
+    for (&by_six, 0..) |*key, i| key.* = @intCast(6 * i);
+    var by_ten: [rows]i64 = undefined;
+    for (&by_ten, 0..) |*key, i| key.* = @intCast(10 * i);
+    for ([_]bool{ false, true }) |keep_null| for ([_]usize{ 64, 512, C.Lease.most_rows }) |most| {
+        const six: C.KeySet = .{ .keys = .{ .int = &by_six } };
+        const ten: C.KeySet = .{ .keys = .{ .int = &by_ten } };
+        const cuts = [_]C.Cut{
+            .{ .column = .{ .id = .of(1), .set = six, .keep_null = keep_null, .seen = true } },
+            .{ .column = .{ .id = .of(1), .set = ten, .keep_null = true, .seen = true } },
+        };
+        const lease: C.Lease = .{ .allocator = t.allocator, .bytes = 16 << 20, .rows = most };
+        _ = counts.take(.dictionary_matched);
+        const none = @import("read/tiles_tests.zig").none;
+        const r = try read.open(null, lease, .{ .name = file, .schema = &.{} }, plan, 1, &cuts, none, .{});
+        defer r.deinit();
+        defer r.close();
+        var stays: [rows]bool = @splat(false);
+        var in_codes: usize = 0;
+        var plain: usize = 0;
+        var n: usize = 0;
+        while (try r.segment(0, n)) : (n += 1) while (try r.nextTile(0, .{})) |came| {
+            const tile = came.offer.tile;
+            if (tile.columns[1].data == .dictionary) in_codes += 1 else plain += 1;
+            for (0..tile.len) |i| if (C.isSet(tile.keep, i)) {
+                stays[@intCast(value(tile.columns[0], i).?.int)] = true;
+            };
+        };
+        for (stays, 0..) |stayed, id| {
+            const want = if (kOf(id)) |k| k % 30 == 0 else keep_null;
+            try t.expectEqual(want, stayed);
+        }
+        try t.expect(plain > 0 and in_codes > 0);
+        if (most < 512) try t.expect(in_codes > 2 * n);
+        // Each cut asks once for each dictionary. A tile with plain pages in it has no codes, and with the largest
+        // tiles one of those is all of the first row group.
+        const dictionaries: usize = if (most < 3000) 2 else 1;
+        try t.expectEqual(cuts.len * dictionaries, counts.take(.dictionary_matched));
+    };
 }

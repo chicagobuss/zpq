@@ -524,7 +524,7 @@ pub const Reading = struct {
             const into = fill.into[slot.column.id.index()];
             column.valid = if (into.nulls) into.valid else &.{};
         }
-        const keep = try lanesKept(a, r.plan, columns, n, cuts, null);
+        const keep = try lanesKept(a, r.plan, columns, n, cuts, null, null);
         return .{ .tile = .{ .columns = columns, .len = n, .first = first, .keep = keep } };
     }
 

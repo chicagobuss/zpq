@@ -172,7 +172,8 @@ test "spine read: keys the plan waited for keep their rows in values and codes a
     var plan: C.ReadPlan = .{ .source = .of(0), .columns = &.{.of(7)} };
     const nan = std.math.nan(f64);
     const two: C.Plain = .{ .double = &.{ 2, nan } };
-    const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = .{ .keys = two }, .keep_null = true } }};
+    const set: Set = .{ .keys = two };
+    const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = set, .keep_null = true, .seen = true } }};
     const values: C.Column = .{ .valid = &.{0b10111}, .data = .{ .double = &.{ 1, 2, nan, 0, 3 } } };
     const codes: C.Column = .{ .valid = &.{0b10111}, .data = .{ .dictionary = .{
         .values = .{ .double = &.{ 1, nan, 2, 3 } },
@@ -180,9 +181,9 @@ test "spine read: keys the plan waited for keep their rows in values and codes a
     } } };
     for ([_]C.Column{ values, codes }) |col| {
         plan.cuts = &.{};
-        try std.testing.expectEqual(0, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys, null)).len);
+        try std.testing.expectEqual(0, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys, null, null)).len);
         plan.cuts = &.{.{ .keys_of = .{ .producer = .of(1), .at = .{ .column = .of(7) } } }};
-        try std.testing.expectEqual(0b01110, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys, null))[0]);
+        try std.testing.expectEqual(0b01110, (try cuts.lanesKept(a, plan, &.{col}, 5, &keys, null, null))[0]);
     }
 }
 
@@ -210,12 +211,13 @@ test "spine read: every lane is asked by itself, however many there are and what
             if (nulls > 0 and !C.isSet(valid, i)) code.* = if (r.boolean()) std.math.maxInt(u32) else entries.len;
         }
         const bits: []const u64 = if (nulls == 0) &.{} else valid;
-        const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = .{ .keys = .{ .int = &.{ 10, 25, 40 } } }, .keep_null = keep_null } }};
+        const set: Set = .{ .keys = .{ .int = &.{ 10, 25, 40 } } };
+        const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = set, .keep_null = keep_null, .seen = true } }};
         for ([_]C.Column{
             .{ .valid = bits, .data = .{ .int = values } },
             .{ .valid = bits, .data = .{ .dictionary = .{ .values = .{ .int = entries }, .codes = coded } } },
         }) |col| {
-            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys, null);
+            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys, null, null);
             for (values, 0..) |v, i| {
                 const want = if (C.isSet(bits, i)) v == 10 or v == 40 else keep_null;
                 try std.testing.expectEqual(want, C.isSet(keep, i));
@@ -224,6 +226,36 @@ test "spine read: every lane is asked by itself, however many there are and what
             for (keep) |word| count += @popCount(word);
             for (0..len) |i| count -= @intFromBool(C.isSet(keep, i));
             try std.testing.expectEqual(0, count);
+        }
+    };
+}
+
+test "spine read: many keys of a join leave out rows only where a tile seems to have none" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const plan: C.ReadPlan = .{
+        .source = .of(0),
+        .columns = &.{.of(7)},
+        .cuts = &.{.{ .keys_of = .{ .producer = .of(1), .at = .{ .column = .of(7) } } }},
+    };
+    const entries: []const C.Text = &.{ "a", "b", "c", "d", "e", "f", "g", "h" };
+    const len = 1000;
+    const Rows = enum { none, one, half };
+    for ([_][]const C.Text{ &.{ "b", "d", "f" }, &.{ "b", "d" } }) |wanted| for ([_]bool{ false, true }) |seen| {
+        for ([_]Rows{ .none, .one, .half }) |has| {
+            var codes: [len]u32 = @splat(0);
+            if (has == .one) codes[len - 1] = 3;
+            if (has == .half) @memset(codes[len / 2 ..], 1);
+            const col: C.Column = .{ .data = .{ .dictionary = .{ .values = .{ .bytes = entries }, .codes = &codes } } };
+            const set: Set = .{ .keys = .{ .bytes = wanted } };
+            const keys: [1]C.Cut = .{.{ .column = .{ .id = .of(7), .set = set, .keep_null = false, .seen = seen } }};
+            const keep = try cuts.lanesKept(a, plan, &.{col}, len, &keys, null, null);
+            // Only the probe of a join asks again. Candidates that an earlier read has found are asked for here alone.
+            const left = !seen and wanted.len > 2 and has == .half;
+            try std.testing.expectEqual(left, keep.len == 0);
+            if (left) continue;
+            for (codes, 0..) |code, i| try std.testing.expectEqual(code != 0, C.isSet(keep, i));
         }
     };
 }

@@ -288,6 +288,40 @@ test "spine read: parts of row groups keep count of the row groups, and of their
     try t.expectEqual(sizes.len, n);
 }
 
+test "spine read: a join on texts whose row groups are divided, with the same dictionary in another order" {
+    var folder: Folder = undefined;
+    try folder.init();
+    defer folder.deinit();
+    const a = folder.arena.allocator();
+    const all = 300_000;
+    try (try File.init(a, 0, &.{ all / 2, all / 2 })).write(a, folder.tmp.dir, "a.parquet");
+    var words: std.Io.Writer.Allocating = .init(a);
+    try words.writer.writeAll("d\n");
+    for (0..500) |n| if (n % 9 == 0) try words.writer.print("word {d}\n", .{n});
+    try folder.tmp.dir.writeFile(io, .{ .sub_path = "b.csv", .data = words.written() });
+    var n: usize = 0;
+    var sum: usize = 0;
+    for (0..all) |i| if (i % 11 != 0 and i / 7 % 500 % 9 == 0) {
+        n += 1;
+        sum += i;
+    };
+    const want = try std.fmt.allocPrint(a, "{{\"n\":{d},\"s\":{d}}}\n", .{ n, sum });
+    const form = "SELECT count(*) AS n, sum(a.id) AS s FROM $ a JOIN {b} b ON a.d = b.d";
+    const joined = try folder.with(form, "a.parquet");
+    const sql = try std.mem.replaceOwned(u8, a, joined, "{b}", try folder.with("$", "b.csv"));
+    for ([_]usize{ 1, 3, 8 }) |workers| for ([_]?u64{ null, small / 8 }) |least| {
+        errdefer std.debug.print("{d} workers\n", .{workers});
+        _ = counts.take(.dictionary_matched);
+        const got = try answer(a, sql, .{ .workers = workers, .all_workers = true }, least);
+        try t.expectEqual(null, got.failed);
+        try t.expectEqualStrings(want, got.text);
+        try t.expectEqual(least != null, got.divided > 0);
+        // Whoever goes on with the next part still has the dictionary.
+        const matched = counts.take(.dictionary_matched);
+        if (least == null or workers == 1) try t.expectEqual(2, matched) else try t.expect(matched >= 2);
+    };
+}
+
 test "spine read: a late column of a divided row group is read from the row that was found" {
     var folder: Folder = undefined;
     try folder.init();

@@ -32,6 +32,8 @@ pub const What = enum {
     ruled_out_by_filter,
     /// How often a filter was asked for entries of a dictionary instead of rows.
     entries_asked,
+    /// How often a whole dictionary was compared with the keys of a cut.
+    dictionary_matched,
     /// Tiles whose rows were looked up in the other side of a join.
     keys_asked,
     /// Reads that made several segments of a row group.

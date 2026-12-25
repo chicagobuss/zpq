@@ -8,6 +8,7 @@ const stats = @import("../../core/parquet/statistics.zig");
 const prune = @import("../../core/filter/prune.zig");
 const ast = @import("../../core/filter/ast.zig");
 const facts = @import("facts.zig");
+const counts = @import("counts.zig");
 const A = std.mem.Allocator;
 
 /// `none`: no row passes. `every`: all rows do. `some`: only the rows can tell.
@@ -112,16 +113,26 @@ pub fn theirs(all: []const i64, first: i64, n: usize) []const i64 {
 
 /// Which of `len` lanes the cuts keep; empty for all. `first` is the position of the first one, if anybody has counted.
 /// Keys the plan waited for (a second read's candidates) are applied here, since no filter after the reader knows them.
-/// Any other cut repeats a predicate evaluated later.
-pub fn lanesKept(a: A, plan: C.ReadPlan, cols: []const C.Column, len: usize, cuts: []const C.Cut, first: ?i64) ![]const u64 {
+/// Any other cut repeats a predicate evaluated later. `known` is for a reader whose tiles share their dictionaries.
+pub fn lanesKept(
+    a: A,
+    plan: C.ReadPlan,
+    cols: []const C.Column,
+    len: usize,
+    cuts: []const C.Cut,
+    first: ?i64,
+    known: ?Hits,
+) ![]const u64 {
     var keep: []u64 = &.{};
-    for (cuts) |cut| switch (cut) {
+    for (cuts, 0..) |cut, n| switch (cut) {
         .column => |c| if (c.set == .keys and awaited(plan, c.id)) {
             const col = for (plan.columns, cols) |slot, col| {
                 if (slot.reads(c.id)) break col;
             } else continue;
             if (col.data == .omitted) continue;
-            keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null));
+            // The probe of a join asks for all rows anyway. Keys that were `seen` are candidates, and only asked here.
+            if (!c.seen and mostStay(c.set.keys, col, len)) continue;
+            keep = both(keep, try among(a, col, len, c.set.keys, c.keep_null, known, n));
         },
         .positions => |all| {
             const from = first orelse return error.UnsupportedColumn;
@@ -176,20 +187,74 @@ fn both(keep: []u64, more: []u64) []u64 {
     return keep;
 }
 
+/// What each cut says of the entries of its column's dictionary, once a tile has asked: a byte for each entry, and one
+/// for the codes that aren't in it. Nothing here names the dictionary, so both have to live in `a` and go together.
+pub const Hits = struct {
+    a: A,
+    of: [][]const u8,
+
+    pub fn init(a: A, cuts: usize) !Hits {
+        const of = try a.alloc([]const u8, cuts);
+        @memset(of, &.{});
+        return .{ .a = a, .of = of };
+    }
+};
+
+/// Whether there are many keys, and one of a few rows from all over the tile has one. To leave out the others saves
+/// next to nothing then, and to find them takes longer than the probe does, which asks once for each entry too. Where a
+/// file is in the order of its keys, a tile often has none of them, however many there are. This goes by the tile alone
+/// and not by what a worker knows, so that whoever comes to it hands out the same rows.
+fn mostStay(keys: C.Plain, col: C.Column, len: usize) bool {
+    if (col.data != .dictionary) return false;
+    // This and the quarter below were measured on joins of 1 to 4 million rows with 1096 to 60,000 text keys, scattered
+    // and in order, in files of PyArrow, DuckDB and Polars, on 4 threads of a Zen 5: none got over 2 ms slower, and no
+    // other numbers were tried.
+    const looks = 64;
+    const codes = col.data.dictionary.codes[0..len];
+    switch (col.data.dictionary.values) {
+        inline else => |entries, lane| {
+            if (keys != lane) return false;
+            const wanted = @field(keys, @tagName(lane));
+            if (wanted.len <= entries.len / 4) return false;
+            const T = std.meta.Elem(@TypeOf(entries));
+            var row: usize = 0;
+            while (row < len) : (row += std.math.divCeil(usize, len, looks) catch unreachable) {
+                if (!C.isSet(col.valid, row) or codes[row] >= entries.len) continue;
+                if (std.sort.binarySearch(T, wanted, entries[codes[row]], order(T)) != null) return true;
+            }
+            return false;
+        },
+    }
+}
+
+/// Which of a dictionary's entries are among the keys. To ask for each tile again can take longer than to read it.
+fn hitsOf(a: A, entries: C.Plain, keys: C.Plain, known: ?Hits, cut: usize) ![]const u8 {
+    const n = switch (entries) {
+        inline else => |all| all.len,
+    };
+    if (known) |k| if (k.of[cut].len > 0) {
+        std.debug.assert(k.of[cut].len == n + 1);
+        return k.of[cut];
+    };
+    counts.add(.dictionary_matched);
+    const bits = try match(a, entries, &.{}, keys);
+    // Without room to keep them they are for this tile.
+    const kept: ?[]u8 = if (known) |k| k.a.alloc(u8, n + 1) catch null else null;
+    const hits = kept orelse try a.alloc(u8, n + 1);
+    for (hits[0..n], 0..) |*hit, i| hit.* = @intFromBool(C.isSet(bits, i));
+    hits[n] = 0;
+    if (kept != null) known.?.of[cut] = hits;
+    return hits;
+}
+
 /// A NULL's lane can hold anything, a code too that no dictionary has.
-fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool) ![]u64 {
+fn among(a: A, col: C.Column, len: usize, keys: C.Plain, keep_null: bool, known: ?Hits, cut: usize) ![]u64 {
     const bits = try a.alloc(u64, (len + 63) / 64);
     switch (col.data) {
         // A dictionary's entries are tested once each, not once per row.
         .dictionary => |d| {
-            const hits = try match(a, d.values, &.{}, keys);
-            const entries: u32 = switch (d.values) {
-                inline else => |all| @intCast(all.len),
-            };
-            // One more, for the codes that aren't in it.
-            const hit = try a.alloc(u8, entries + 1);
-            for (hit[0..entries], 0..) |*h, i| h.* = @intFromBool(C.isSet(hits, i));
-            hit[entries] = 0;
+            const hit = try hitsOf(a, d.values, keys, known, cut);
+            const entries: u32 = @intCast(hit.len - 1);
             for (bits, 0..) |*word, k| {
                 word.* = 0;
                 for (d.codes[k * 64 .. @min(len, (k + 1) * 64)], 0..) |code, i|

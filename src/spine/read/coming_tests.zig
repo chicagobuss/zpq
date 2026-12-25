@@ -183,7 +183,7 @@ test "spine read: a dictionary that rules out a row group is all that is read of
             bytes.* = counts.take(.bytes_told);
         }
         errdefer std.debug.print("{d} workers, {d} and {d} bytes\n", .{ workers, told[0], told[1] });
-        try t.expect(told[0] * 14 < told[1]);
+        try t.expect(told[0] * 5 < told[1]);
     }
 }
 

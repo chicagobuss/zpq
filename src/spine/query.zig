@@ -1038,6 +1038,43 @@ test "summary: a LIMIT that every row counts for decodes hardly more than it wan
     }
 }
 
+test "with --scan-all a WHERE is told to the reader too, but no dictionary speaks for the rows" {
+    const t = std.testing;
+    const a = t.allocator;
+    const read_counts = @import("read/counts.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const tile = c.Lease.most_rows;
+    const texts = try a.alloc(c.Text, tile);
+    defer a.free(texts);
+    for (texts, 0..) |*text, i| text.* = if (i % 2 == 0) "even" else "odd";
+    const ids = try a.alloc(i64, tile);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast(i);
+    const ps = try parquet.ParquetSink.init(a, &.{ .{ .name = "s", .meaning = .text }, .{ .name = "id", .meaning = .int64 } }, null);
+    defer ps.deinit();
+    const out = ps.sink();
+    for (0..3) |_| try out.write(out.ctx, .{ .tile = .{ .len = tile, .columns = &.{ .{ .data = .{ .bytes = texts } }, .{ .data = .{ .int = ids } } } } });
+    try out.commit(out.ctx);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "two.parquet", .data = ps.committed });
+    const path = try tmp.dir.realPathFileAlloc(t.io, "two.parquet", a);
+    defer a.free(path);
+    for ([_]struct { []const u8, u64 }{ .{ "none", 0 }, .{ "odd", 3 * tile / 2 } }) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT sum(id) AS n FROM '{s}' WHERE concat(s, '') = '{s}'", .{ path, case[0] });
+        defer a.free(sql);
+        for ([_]bool{ false, true }) |scan_all| {
+            errdefer std.debug.print("{s}, {}\n", .{ case[0], scan_all });
+            for (std.enums.values(read_counts.What)) |what| _ = read_counts.take(what);
+            const summary = try countedScan(a, sql, 1, scan_all);
+            try t.expectEqual(case[1], summary.rows_matched);
+            // The rest of the row group was passed over only where the dictionary has none.
+            const spared = read_counts.take(.ruled_out_by_dictionary) + read_counts.take(.ruled_out_by_filter);
+            try t.expectEqual(!scan_all and case[1] == 0, spared > 0);
+            try t.expect(read_counts.take(.entries_asked) > 0);
+        }
+    }
+}
+
 test "summary: a WHERE in one arm of a UNION ALL leaves the other arms' rows counted" {
     const t = std.testing;
     const a = t.allocator;

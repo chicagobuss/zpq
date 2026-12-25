@@ -648,14 +648,19 @@ const Planner = struct {
             .finish_rows => |f| {
                 const relation = p.relationAt(f.id);
                 const from = vals.pop().?;
-                if (!p.scan_all) if (f.rows.filter) |filter| {
-                    const demands = try p.programs.demands(p.arena, filter);
-                    const told = try p.narrow(from, relation.inputs[0], demands, !p.programs.canFail(filter));
+                if (f.rows.filter) |filter| {
+                    // To leave out what a file says has no such rows is to believe it. To decode the filter's columns first
+                    // isn't: its rows are asked.
+                    const implied = if (p.scan_all) false else told: {
+                        const demands = try p.programs.demands(p.arena, filter);
+                        const told = try p.narrow(from, relation.inputs[0], demands, !p.programs.canFail(filter));
+                        break :told demands.exact and told;
+                    };
                     // A row that the usual form reads, the one that asks this before has to read too: some value of
                     // it may be one that nobody can read.
                     if (!p.programs.of(filter).passes_failed)
-                        try p.settle(from, relation.inputs[0], f.rows, demands.exact and told);
-                };
+                        try p.settle(from, relation.inputs[0], f.rows, implied);
+                }
                 if (f.rows.project) |project| for (project) |program| p.askForCodes(from, relation.inputs[0], program);
                 for (from) |*one| try one.steps.append(p.arena, try p.step(f.id, &.{}, .{ .rows = f.rows }));
                 try vals.append(p.arena, try p.sealIfShared(f.id, from));
@@ -1372,6 +1377,7 @@ const Planner = struct {
                 .reads = reads,
                 .only = only.items,
                 .implied = implied,
+                .by_rows = p.scan_all,
                 .parts = parts,
             };
         }

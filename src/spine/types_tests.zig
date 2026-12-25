@@ -4892,7 +4892,9 @@ test "spine types: scalar subquery cut skips row groups and tiles identically to
         try t.expectEqual(lit.c.offers, sub.c.offers);
         try t.expectEqual(lit.c.passed, sub.c.passed);
         try t.expect(sub.c.passed >= 1);
-        try t.expect(sub.c.rows_handed < full.c.rows_handed / 4);
+        // Under --scan-all all rows are looked at, but only those that pass are handed on. So both compare with the table.
+        try t.expect(sub.c.rows_handed < total_rows / 4);
+        try t.expect(full.c.offers + full.c.passed > sub.c.offers + sub.c.passed);
     }
 }
 

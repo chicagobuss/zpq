@@ -1110,6 +1110,9 @@ pub const ReadPlan = struct {
         /// take no evaluation where an entire chunk passes them. READ may then
         /// omit the filter-only columns, or forward a raw frame.
         implied: bool,
+        /// Every row is asked, or the code that it has. A file can say that a column's pages all go by its dictionary, and
+        /// then an entry that isn't there is in no row. This is for whoever doesn't take the file's word.
+        by_rows: bool = false,
         /// Top-level AND parts of `program`, in original order, when splitting
         /// yields at least one single-column part; empty otherwise.
         parts: []const FilterPart = &.{},

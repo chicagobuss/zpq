@@ -504,6 +504,7 @@ pub const Tiles = struct {
     /// Whether the filter takes nothing that the dictionary of its first single-column part has, and that is all there is.
     fn takesNone(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan, from: usize) !bool {
         if (g.passed != null) return false;
+        if (plan.filter) |filter| if (filter.by_rows) return false;
         const prog, const i = firstFilterPart(plan) orelse return false;
         const slot = plan.columns[i];
         if (!covers(&(g.rg.columns.items[slot.column.id.index()].meta_data orelse return false))) return false;
@@ -600,7 +601,7 @@ pub const Tiles = struct {
                 out.keep = keep;
                 cur ^= 1;
                 if (!any) {
-                    if (p == 0) if (coded) |i| if (known != null and from + n < g.segment.rows and
+                    if (p == 0 and !filter.by_rows) if (coded) |i| if (known != null and from + n < g.segment.rows and
                         covers(&g.rg.columns.items[plan.columns[i].column.id.index()].meta_data.?) and
                         try t.answers[0].none(t.evaluator, prog, room, out, i))
                     {

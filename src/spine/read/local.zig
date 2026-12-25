@@ -478,7 +478,7 @@ const Local = struct {
     }
     /// Make several pieces of large row groups, if only a few are left to read. What is wrong with one is left to whoever
     /// reads it.
-    fn divide(r: *Local, brief: std.mem.Allocator) error{OutOfMemory}!void {
+    fn divide(r: *Local, brief: std.mem.Allocator, workers: usize) error{OutOfMemory}!void {
         // Rows that have been found already: then the work is in their pages alone.
         const wanted: ?[]const i64 = for (r.cuts) |cut| {
             if (cut == .positions) break cut.positions;
@@ -496,6 +496,9 @@ const Local = struct {
             groups += @intFromBool(!p.nothing);
             if (groups == split.enough) return;
         }
+        // To go by the dictionaries of a whole row group takes far less than its rows do, however many share those. But
+        // only as long as every worker has one.
+        const whole = wanted == null and (r.plan.counts != .none or r.plan.which != .none) and workers <= r.pieces.len;
         var all: u64 = 0;
         for (r.pieces) |*p| {
             if (p.nothing or !isLarge(p)) continue;
@@ -505,7 +508,7 @@ const Local = struct {
             const n = split.work(g, r.plan);
             all +|= n;
             // The headers are looked at one after the other. So the disk is asked for all of them before that.
-            if (split.isWork(n)) if (mappedOf(p)) |file| split.tell(g, file, r.plan);
+            if (split.isWork(n) and !(whole and tiles.Tiles.inDictionaries(g, r.plan))) if (mappedOf(p)) |file| split.tell(g, file, r.plan);
         }
         if (wanted) |rows| {
             all = 0;
@@ -533,6 +536,7 @@ const Local = struct {
                     if (err == error.OutOfMemory) return error.OutOfMemory else break :starts &.{};
                 // Whoever has all of it looks for a NaN once.
                 if (nans.mayRuleOut(g.segment, r.cuts)) break :starts &.{};
+                if (whole and tiles.Tiles.inDictionaries(g, r.plan)) break :starts &.{};
                 break :starts try split.starts(a, brief, g, p.file.backing.slice(), mappedOf(p), r.plan, each);
             };
             const found: ?*std.atomic.Value(Piece.Found) = if (starts.len == 0) null else try a.create(std.atomic.Value(Piece.Found));
@@ -740,7 +744,7 @@ pub fn open(
             r.visits = visits;
         }
     };
-    if (plan.divides() and !copies and split.allowed()) try r.divide(lease.allocator);
+    if (plan.divides() and !copies and split.allowed()) try r.divide(lease.allocator, workers);
     r.coming = try .init(a, r.pieces.len, workers);
     const promising: ?C.Reader.Promising = if (r.visits) |visits|
         if (visits.promising) |m| .{ .segments = m } else null

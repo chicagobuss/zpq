@@ -252,7 +252,7 @@ test "counts by dictionary: the parts of a divided row group come as rows, and w
     defer split.tested = usual;
     split.tested = 1 << 10;
     const some: []const Row = &.{ .{ .i = 70_000, .s = "a" }, .{ .i = -3, .s = "b" }, .{ .i = 12, .s = "" }, .{} };
-    // The large one is divided if there are workers left over.
+    // The large one is divided if there are more workers than row groups.
     const from = try made(a, &tmp, "x", &.{ some[0..1], some }, 20_000);
     const sql = try std.fmt.allocPrint(a, "SELECT sum(i) AS a, count(i) AS b, count(*) AS n, min(s) AS c FROM {s}", .{from});
     const right = (try ask(a, sql, .{ .scan_all = true })).text;
@@ -262,6 +262,7 @@ test "counts by dictionary: the parts of a divided row group come as rows, and w
         const got = try ask(a, sql, .{ .workers = workers, .all_workers = true });
         try t.expectEqualStrings(right, got.text);
         const divided = marks.take(.divided) > 0;
+        try t.expectEqual(workers > 2, divided);
         if (!divided) try t.expect(got.counted >= 80_000) else try t.expect(got.counted < 100_000);
         mixed = mixed or divided;
     }

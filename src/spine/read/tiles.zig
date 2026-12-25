@@ -361,16 +361,20 @@ pub const Tiles = struct {
         file: parquet.Parts,
         plan: C.ReadPlan,
     ) error{Canceled}!bool {
-        if (g.to <= t.not_counted or g.from != 0 or plan.columns.len == 0) return false;
-        for (plan.columns) |slot| {
-            const own = slot.physical() orelse return false;
-            if (own.wants != .value) return false;
-            // The file may not have the column.
-            if (own.id.index() >= g.rg.columns.items.len) return false;
-            if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse return false))) return false;
-        }
+        if (g.to <= t.not_counted or g.from != 0 or !inDictionaries(g, plan)) return false;
         // The rows say this in no time, and in their own way.
         return plan.filter == null or !try t.noneIsWanted(scratch, g, .{ .parts = file }, plan);
+    }
+
+    /// Whether the footer says that all that the plan wants of this row group may be in dictionaries.
+    pub fn inDictionaries(g: parquet.RowGroup, plan: C.ReadPlan) bool {
+        return plan.columns.len > 0 and for (plan.columns) |slot| {
+            const own = slot.physical() orelse break false;
+            if (own.wants != .value) break false;
+            // The file may not have the column.
+            if (own.id.index() >= g.rg.columns.items.len) break false;
+            if (!likely(&(g.rg.columns.items[own.id.index()].meta_data orelse break false))) break false;
+        } else true;
     }
 
     fn noneIsWanted(t: *Tiles, scratch: *Scratch, g: parquet.RowGroup, file: From, plan: C.ReadPlan) error{Canceled}!bool {

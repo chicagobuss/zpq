@@ -704,13 +704,17 @@ pub const Sorting = struct {
     how: enum { nothing, one_each, in_order, parts },
     shift: u5 = 0,
     parts: usize = 0,
-    /// By worker and part: how many rows, and from the second round on where the next one goes.
-    tally: []u32 = &.{},
-    place: []u32 = &.{},
+    /// By worker and part: how many rows, and from the second round on where the next one goes. Every row changes one, so
+    /// each worker's begin `stride` after those of the one before, in a cache line of their own.
+    tally: []align(line) u32 = &.{},
+    place: []align(line) u32 = &.{},
+    stride: usize = 0,
     /// By place: the row, and what `shift` cuts off its key's number.
     moved: []u32 = &.{},
     rest: []u16 = &.{},
     next: std.atomic.Value(usize) = .init(0),
+
+    const line = std.atomic.cache_line;
 
     /// Of numbers, so many bits at most tell the parts apart as long as the rest fits its type.
     const part_bits = 10;
@@ -771,8 +775,9 @@ pub const Sorting = struct {
         const wide = std.math.log2_int_ceil(usize, keys);
         s.shift = @intCast(@min(@bitSizeOf(u16), wide -| part_bits));
         s.parts = ((keys - 1) >> s.shift) + 1;
-        s.tally = try allocator.alloc(u32, workers * s.parts);
-        s.place = try allocator.alloc(u32, workers * s.parts);
+        s.stride = std.mem.alignForward(usize, s.parts, line / @sizeOf(u32));
+        s.tally = try allocator.alignedAlloc(u32, .fromByteUnits(line), workers * s.stride);
+        s.place = try allocator.alignedAlloc(u32, .fromByteUnits(line), workers * s.stride);
         s.moved = try allocator.alloc(u32, with_key);
         s.rest = try allocator.alloc(u16, with_key);
         return s;
@@ -843,18 +848,18 @@ pub const Sorting = struct {
     }
 
     fn count(s: *const Sorting, from: anytype, share: Share) void {
-        const tally = s.tally[share.n * s.parts ..][0..s.parts];
+        const tally = s.tally[share.n * s.stride ..][0..s.parts];
         @memset(tally, 0);
         var each = s.numbers(from, share);
         while (each.next()) |row| tally[row.number >> s.shift] += 1;
     }
 
     fn move(s: *const Sorting, from: anytype, share: Share) void {
-        const place = s.place[share.n * s.parts ..][0..s.parts];
+        const place = s.place[share.n * s.stride ..][0..s.parts];
         var before: u32 = 0;
         for (place, 0..) |*mine, part| for (0..share.of) |worker| {
             if (worker == share.n) mine.* = before;
-            before += s.tally[worker * s.parts + part];
+            before += s.tally[worker * s.stride + part];
         };
         var each = s.numbers(from, share);
         while (each.next()) |row| {
@@ -867,7 +872,7 @@ pub const Sorting = struct {
 
     fn layOut(s: *const Sorting, part: usize, workers: usize, rows: *const Rows) void {
         // The last worker's rows are the last ones of each part.
-        const ends = s.place[(workers - 1) * s.parts ..][0..s.parts];
+        const ends = s.place[(workers - 1) * s.stride ..][0..s.parts];
         const from = if (part == 0) 0 else ends[part - 1];
         const first = rows.first[part << s.shift .. @min(rows.first.len - 1, (part + 1) << s.shift)];
         @memset(first, 0);

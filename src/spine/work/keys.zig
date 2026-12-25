@@ -557,7 +557,7 @@ pub const Bits = struct {
 pub const whole_words = @sizeOf(usize) >= 8;
 
 /// Keys that come again and again are only read, or all workers would wait for the same few words.
-inline fn addBits(word: *u64, new: u64, alone: bool) void {
+pub inline fn addBits(word: *u64, new: u64, alone: bool) void {
     if (alone) {
         word.* |= new;
     } else if (!whole_words or @atomicLoad(u64, word, .monotonic) & new != new) {

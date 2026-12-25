@@ -28,6 +28,7 @@
 const std = @import("std");
 const c = @import("../contract.zig");
 const bytes = @import("../../core/bytes.zig");
+const addBits = @import("keys.zig").addBits;
 const addShared = @import("keys.zig").addShared;
 const rows = @import("rows.zig");
 const block = @import("block.zig");
@@ -297,6 +298,7 @@ pub const Bits = struct {
         var n: usize = 0;
         var known: usize = 0;
         var to: [rows.block]struct { word: *u64, bit: u64 } = undefined;
+        const crowded = shared and manyAlike(groups);
         for (0..lanes.len) |i| {
             const lane = lanes[i];
             const group = groups[i];
@@ -306,7 +308,7 @@ pub const Bits = struct {
                 if (shared) {
                     // A write that no other worker may come between waits for its line, and all after it do too. So all
                     // lines are asked for first.
-                    @prefetch(word, .{ .rw = .write });
+                    if (crowded) @prefetch(word, .{}) else @prefetch(word, .{ .rw = .write });
                     to[known] = .{ .word = word, .bit = bit };
                     known += 1;
                 } else word.* |= bit;
@@ -316,8 +318,21 @@ pub const Bits = struct {
             groups[n] = group;
             n += 1;
         }
-        for (to[0..known]) |one| addShared(one.word, one.bit);
+        for (to[0..known]) |one| if (crowded) addBits(one.word, one.bit, false) else addShared(one.word, one.bit);
         return n;
+    }
+
+    /// Whether one group has so many of these rows that all workers write to its few words, and then each waits for the
+    /// others. Most of its bits are there soon, so it pays to look first. For groups that are met evenly it doesn't: a
+    /// line that was only read has to be asked for again to write it.
+    fn manyAlike(groups: []const u32) bool {
+        if (groups.len < 3) return false;
+        // With the row before the last one too, since rows of two kinds can come in turns.
+        var same: usize = 0;
+        for (groups[2..], groups[1 .. groups.len - 1], groups[0 .. groups.len - 2]) |group, last, before|
+            same += @intFromBool(group == last or group == before);
+        // One of 32 are that if a group has an eighth of the rows.
+        return same * 32 >= groups.len;
     }
 };
 
@@ -906,6 +921,55 @@ test "distinct: numbers have a bit each only if there is room for all of them" {
         const near = Near.of(.{ .lo = -40, .hi = last - 40 }, most);
         try t.expectEqual(words, if (near) |some| some.words() else null);
     }
+}
+
+test "distinct: a group with most of the rows gets the same bits as others" {
+    const t = std.testing;
+    const near = Near.of(.{ .lo = 10, .hi = 1009 }, 1 << 10).?;
+    const Values = struct {
+        values: []const i64,
+        pub fn at(from: @This(), i: usize) ?i64 {
+            return from.values[i];
+        }
+    };
+    var prng: std.Random.DefaultPrng = .init(3);
+    const random = prng.random();
+    for ([_]struct { u32, bool }{ .{ 0, false }, .{ 5, false }, .{ 25, true }, .{ 95, true }, .{ 100, true } }) |case| {
+        const percent, const crowded = case;
+        var words: [300][16]u64 = @splat(@splat(0));
+        var expected = words;
+        var bits: Bits = .{ .near = near, .left = 0, .shared = true };
+        defer bits.deinit(t.allocator);
+        // The last group has no words, so its values are left.
+        for (&words) |*own| try bits.by_group.list.append(t.allocator, own);
+        try bits.by_group.list.append(t.allocator, null);
+        for (0..20) |_| {
+            var values: [rows.block]i64 = undefined;
+            var lanes: [rows.block]u32 = undefined;
+            var groups: [rows.block]u32 = undefined;
+            var left: usize = 0;
+            for (&values, &lanes, &groups, 0..) |*x, *lane, *group, i| {
+                x.* = random.intRangeAtMost(i64, 0, 1019);
+                lane.* = @intCast(i);
+                group.* = if (random.uintLessThan(u32, 100) < percent) 7 else random.uintLessThan(u32, 301);
+                if (group.* < 300 and x.* >= 10 and x.* < 1010) {
+                    const at: usize = @intCast(x.* - 10);
+                    expected[group.*][at / 64] |= @as(u64, 1) << @truncate(at);
+                } else left += 1;
+            }
+            try t.expectEqual(crowded, Bits.manyAlike(&groups));
+            const n = bits.take(Values{ .values = &values }, &lanes, &groups);
+            try t.expectEqual(left, n);
+            for (lanes[0..n], groups[0..n]) |lane, group|
+                try t.expect(group == 300 or values[lane] < 10 or values[lane] >= 1010);
+        }
+        try t.expectEqualDeep(expected, words);
+    }
+    // Too few to say, and every other row.
+    for ([_][]const u32{ &.{}, &.{4}, &.{ 4, 4 } }) |few| try t.expect(!Bits.manyAlike(few));
+    var turns: [rows.block]u32 = undefined;
+    for (&turns, 0..) |*group, i| group.* = if (i % 2 == 0) 7 else @intCast(1000 + i);
+    try t.expect(Bits.manyAlike(&turns));
 }
 
 test "distinct: a value comes back from its hash" {

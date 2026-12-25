@@ -793,8 +793,8 @@ pub const GroupPlan = struct {
     /// If the read before it has `ReadPlan.counts`: the slot of that read which each total is about, or null for one that
     /// counts all rows. Otherwise empty, and the step takes no `Counted`.
     counts: []const ?usize = &.{},
-    /// What there is to read before any row is left out, if the files say so. For the coded loop, to tell early whether
-    /// codes are worth it.
+    /// What there is to read before any row is left out, if the files say so. The step tells by it early whether codes are
+    /// worth it, and whether all rows can wait until they are grouped.
     size: ?struct { rows: u64, segments: u64 } = null,
 
     /// Which groups the only reader wants: so many of those with the most rows. An earlier look at the keys of the same

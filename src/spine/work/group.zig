@@ -78,9 +78,15 @@ pub const Sizes = struct {
     /// And how many they would take if each were a group. The attempt that everything else falls back on has no lists,
     /// but all groups at once. It must have room for as many as this one, or it would be chance what gets an answer.
     as_groups: usize = std.math.maxInt(usize),
+    /// The same two if every row there is can wait until all are there. A share is then grouped once and in a cache.
+    /// With less, its groups are looked for again and again, each time after those of all other shares, so nothing is
+    /// won by a little more room.
+    all: Most = .{ .waiting = 0, .as_groups = 0 },
     /// What a worker's own cache holds, asked for once: a test that has another size can only say so to this thread.
     cache: usize,
     look: usize = enough_rows,
+
+    const Most = struct { waiting: usize, as_groups: usize };
 
     /// The most that its own groups take while the rows that have the same key are close to each other.
     fn closeBy(sizes: Sizes) usize {
@@ -96,6 +102,7 @@ pub const Sizes = struct {
             .waiting = waiting,
             .cache = cache,
             .as_groups = memory / 4 / workers,
+            .all = .{ .waiting = memory / 4 / workers, .as_groups = memory / 2 / workers },
             .lists = if (form) |*one| Lists.planned(one, waiting, @max(64, shares), @max(most, shares)) else null,
         };
     }
@@ -411,6 +418,9 @@ const Group = struct {
         waiting: ?Lists = null,
         /// Whether that is where they go now.
         waits: bool = false,
+        /// How many rows it has had, and whether all there are can wait. Null as long as nobody had to know.
+        had: u64 = 0,
+        all_wait: ?bool = null,
         /// Its earlier groups, if rows with the same keys stand close together: then these got no more, and the next
         /// ones have the cache to themselves.
         asides: std.ArrayList(groups_of.Aside) = .empty,
@@ -577,6 +587,7 @@ const Group = struct {
             const s = w.shared;
             if (s.plan.counts.len != s.plan.totals.len) return error.UnexpectedCounts;
             w.latest = @max(w.latest, input.segment);
+            w.had +|= input.rows;
             if (s.plan.keys.len > 0) {
                 if (s.plan.few != null) _ = s.seen.fetchAdd(std.math.lossyCast(usize, input.rows), .monotonic);
                 const few = try w.countedByKey(input);
@@ -707,9 +718,10 @@ const Group = struct {
 
         /// `by`: the columns that tell the groups apart, as in `Group.by`.
         fn take(w: *Worker, keys: []const c.Column, by: []const c.Column, brought: Brought, input: c.Tile) !Reply {
-            if (w.shared.plan.few != null) _ = w.shared.seen.fetchAdd(@intCast(countBits(input.keep, &.{}, input.len)), .monotonic);
+            const all = countBits(input.keep, &.{}, input.len);
+            w.had +|= all;
+            if (w.shared.plan.few != null) _ = w.shared.seen.fetchAdd(@intCast(all), .monotonic);
             if (w.waits) return w.wait(keys, by, brought, input, 0);
-            const all = if (w.codes != null) countBits(input.keep, &.{}, input.len) else 0;
             if (w.codes) |*codes| codes.seen +|= @intCast(all);
             const by_code = if (w.codes) |*codes| try codes.start(&w.own, by, input) else false;
             if (w.lends) return w.lend(by_code, keys, by, brought, input, 0);
@@ -825,11 +837,27 @@ const Group = struct {
         }
 
         /// Whether what waits for its share, be it rows or groups, takes more than it may.
-        fn tooMany(w: *const Worker) bool {
+        fn tooMany(w: *Worker) bool {
             const s = w.shared;
             const own = &w.waiting.?;
-            return w.aside.bytes + own.size() > s.sizes.waiting or
-                w.aside.as_groups +| own.asGroups(&s.layout) > s.sizes.as_groups;
+            const bytes = w.aside.bytes + own.size();
+            const as_groups = w.aside.as_groups +| own.asGroups(&s.layout);
+            if (bytes <= s.sizes.waiting and as_groups <= s.sizes.as_groups) return false;
+            // Once a share has groups, the rows that come to it later look for them all over the memory again.
+            if (s.begun_shares.load(.monotonic)) return true;
+            const all = w.all_wait orelse known: {
+                w.all_wait = w.allFit(bytes, s.sizes.all.waiting) and w.allFit(as_groups, s.sizes.all.as_groups);
+                break :known w.all_wait.?;
+            };
+            return !all or bytes > s.sizes.all.waiting or as_groups > s.sizes.all.as_groups;
+        }
+
+        /// Whether all rows there are will take no more than `most` for each worker, if the others are like those that
+        /// this one has had and these take `now`. Some workers get more than others, so there has to be room to spare.
+        fn allFit(w: *const Worker, now: usize, most: usize) bool {
+            const size = w.shared.plan.size orelse return false;
+            const each = @as(u128, now) * size.rows / @max(1, w.had) / w.shared.workers.len;
+            return each <= most / 3 * 2;
         }
 
         fn tileUngrouped(

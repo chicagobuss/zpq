@@ -702,7 +702,7 @@ const Planner = struct {
                 for (plan.totals) |total| for ([_]?c.ProgramId{ total.filter, total.arg, total.arg2 }) |program| {
                     if (program) |one| p.askForCodes(from, under, one);
                 };
-                if (coded) plan.size = p.sizeOf(from);
+                plan.size = p.sizeOf(from);
                 plan.enough = fewer;
                 if (cells) |asked_for| plan.only = .{
                     .cells = .{ .step = inputs.items[0] },

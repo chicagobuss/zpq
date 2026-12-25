@@ -62,7 +62,8 @@ pub fn s3CoalesceGap(rtt_ns: u64, bytes_per_s: u64) u64 {
     return @min(s3_gap_max, gap);
 }
 
-/// What the link moves while a request waits for its first byte, 25 ms of 80 MB/s, as long as nobody has measured either.
+/// What the link moves while a request waits for its first byte. An assumption, not a measurement: 80 MB/s x 25 ms.
+/// It is the same everywhere, so that the same query sends the same requests on any line.
 const round_trip_bytes: u64 = 2_000_000;
 
 /// The longest gap that is worth reading along while `in_flight` requests are under way all the time. One request less

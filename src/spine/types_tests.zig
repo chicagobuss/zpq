@@ -689,6 +689,8 @@ test "spine types: whether a table of WITH is kept doesn't decide if a value wit
         .{ "word.csv", word },
         .{ "time.csv", time },
         .{ "numbers.csv", "v\n1\n2\n" },
+        .{ "bytes.csv", try std.mem.concat(a, u8, &.{ "v\n", std.mem.asBytes(&many), "x\n\xff\n" }) },
+        .{ "early.csv", try std.mem.concat(a, u8, &.{ "v\nx\n", std.mem.asBytes(&many), "\xff\n" }) },
     }) |file| try tmp.dir.writeFile(futex_io, .{ .sub_path = file[0], .data = file[1] });
 
     const Options = @FieldType(read.Transport, "csv");
@@ -709,11 +711,19 @@ test "spine types: whether a table of WITH is kept doesn't decide if a value wit
         .{ .files = "word.csv", .csv = as_int, .want = error.CsvPinnedType },
         .{ .files = "word.csv", .csv = sampled, .want = error.CsvTypeChanged },
         .{ .files = "time.csv", .csv = sampled, .want = error.CsvTypeChanged },
-        // Whether there is a value doesn't depend on its type, and any value is a text.
+        // In a CSV file that is so too for whoever only asks whether there is a value, and for a text that isn't UTF-8.
+        .{ .files = "word.csv", .csv = as_int, .select = "1 AS v", .want = error.CsvPinnedType },
+        .{ .files = "word.csv", .csv = sampled, .select = "1 AS v", .want = error.CsvTypeChanged },
+        .{ .files = "bytes.csv", .csv = as_text, .want = error.CsvPinnedType },
+        .{ .files = "bytes.csv", .csv = as_text, .select = "1 AS v", .want = error.CsvPinnedType },
+        .{ .files = "early.csv", .csv = sampled, .want = error.CsvTypeChanged },
+        .{ .files = "early.csv", .csv = sampled, .select = "1 AS v", .want = error.CsvTypeChanged },
+        // In a Parquet file, whether there is a value doesn't depend on its type. Anything in UTF-8 is a text.
         .{ .files = "last/*.parquet", .select = "1 AS v", .want = "{\"v\":1}\n" },
         .{ .files = "first/*.parquet", .select = "1 AS v", .want = "{\"v\":1}\n" },
         .{ .files = "word.csv", .csv = as_text, .want = "{\"v\":\"42\"}\n" },
         .{ .files = "word.csv", .want = "{\"v\":\"42\"}\n" },
+        .{ .files = "word.csv", .select = "1 AS v", .want = "{\"v\":1}\n" },
         .{ .files = "numbers.csv", .csv = sampled, .want = "{\"v\":1}\n" },
     }) |case| for ([_]usize{ 1, 3 }) |workers| {
         const root = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
@@ -748,6 +758,81 @@ test "spine types: whether a table of WITH is kept doesn't decide if a value wit
                 try t.expectEqualStrings(text, out.written());
             } else |err| try t.expectError(err, ran);
         }
+    };
+}
+
+test "spine types: every value of a CSV column whose type was given or sampled is looked at, whatever a query asks" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const good = "1,hello,10\n2,\"a\"\"b\",\n";
+    const many: [2000][good.len]u8 = @splat(good.*);
+    const records = std.mem.asBytes(&many);
+    const head = "id,raw,v\n";
+    for ([_][2][]const u8{
+        .{ "bad.csv", try std.mem.concat(a, u8, &.{ head, records, "3,\"\"\"\xff\",x\n", good }) },
+        // The one record that is looked at before anybody knows whether it is one.
+        .{ "headless.csv", try std.mem.concat(a, u8, &.{ "0,\xff,1\n", good }) },
+        .{ "one.good.csv", try std.mem.concat(a, u8, &.{ head, good }) },
+    }) |file| try tmp.dir.writeFile(futex_io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(futex_io, ".", a);
+
+    const Options = @FieldType(read.Transport, "csv");
+    const given: Options = .{ .types = &.{
+        .{ .column = "raw", .type = .{ .kind = .string } },
+        .{ .column = "v", .type = .{ .kind = .int64 } },
+    } };
+    const sampled: Options = .{ .strict = true, .sample_bytes = 100 };
+    const headless: Options = .{
+        .header = false,
+        .types = &.{.{ .column = "column1", .type = .{ .kind = .string } }},
+    };
+    const Case = struct { csv: Options, files: []const u8, line: u64 = 4002, want: anyerror };
+    for ([_]Case{
+        .{ .csv = given, .files = "bad.csv", .want = error.CsvPinnedType },
+        .{ .csv = given, .files = "*d.csv", .want = error.CsvPinnedType },
+        .{ .csv = sampled, .files = "bad.csv", .want = error.CsvTypeChanged },
+        .{ .csv = headless, .files = "headless.csv", .line = 1, .want = error.CsvPinnedType },
+        // Nobody has given a type or stopped at a sample, so each column has one that holds all of its values.
+        .{ .csv = .{}, .files = "bad.csv", .want = error.None },
+    }) |case| for ([_][]const u8{
+        "SELECT # FROM @",
+        "SELECT count(#) AS n FROM @",
+        "SELECT 1 AS n FROM @ WHERE # IS NULL",
+        "SELECT count(*) AS n FROM @ WHERE # IS NOT NULL",
+        "SELECT count(DISTINCT #) AS n FROM @",
+        "SELECT sum(CASE WHEN # IS NULL THEN 1 ELSE 0 END) AS n FROM @",
+        "SELECT x.id FROM @ x JOIN $ y ON x.id = y.id WHERE x.# IS NULL",
+        "SELECT count(*) AS n FROM @",
+    }, 0..) |form, i| for ([_]bool{ true, false }) |is_text| for ([_]usize{ 1, 3 }) |workers| {
+        const has_header = case.csv.header orelse true;
+        if (!has_header and (!is_text or i == 6)) continue;
+        const name = if (!has_header) "column1" else if (is_text) "raw" else "v";
+        const file = try std.fmt.allocPrint(a, "'{s}/{s}'", .{ root, case.files });
+        const named = try std.mem.replaceOwned(u8, a, form, "#", name);
+        const both = try std.mem.replaceOwned(u8, a, named, "@", file);
+        const sql = try std.mem.replaceOwned(u8, a, both, "$", try std.fmt.allocPrint(a, "'{s}/one.good.csv'", .{root}));
+        errdefer std.debug.print("{s}, {d} workers\n", .{ sql, workers });
+        var transport: read.Transport = .{ .gpa = t.allocator, .io = futex_io, .env = .empty, .csv = case.csv };
+        defer transport.deinit();
+        var diag: Diag = .{};
+        var q: Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = workers, .memory = 64 << 20, .all_workers = true }, &transport, &diag);
+        defer q.deinit();
+        var out: std.Io.Writer.Allocating = .init(a);
+        var sink = jsonl.Sink.init(q.schema(), &out.writer, null);
+        const ran = q.run(t.allocator, sink.sink());
+        // Which records there are doesn't go by any value.
+        if (i == 7 or case.want == error.None) {
+            _ = try ran;
+            continue;
+        }
+        try t.expectError(case.want, ran);
+        try t.expectEqual(case.line, diag.detail.csv.line);
+        try t.expectEqualStrings(name, diag.column.get());
     };
 }
 

@@ -78,6 +78,9 @@ pub const Source = struct {
     /// is an error, however sound the file is. So nobody may put off such a
     /// column until fewer rows are left.
     may_not_fit: []const ColumnId = &.{},
+    /// Whether that is so too if all that is asked of such a column is which
+    /// rows have a value. In a CSV file each value is looked at then as well.
+    checks_presence: bool = false,
     /// Bound owns these facts and any borrowed text for the query lifetime.
     facts: ?Facts = null,
     replayable: bool = false,
@@ -124,6 +127,12 @@ pub const Source = struct {
         /// that is handed on as one, or an alias, tells it from the others.
         nameless: ?[]const u8 = null,
     };
+
+    /// Whether reading this can fail because a value has no place in its type.
+    pub fn canFail(s: Source, own: ReadSlot.Physical) bool {
+        if (own.wants != .value and !s.checks_presence) return false;
+        return std.mem.indexOfScalar(ColumnId, s.may_not_fit, own.id) != null;
+    }
 
     /// A later scan may rely on earlier results only for the same input.
     pub fn canReplayPinned(s: Source) bool {
@@ -1057,8 +1066,10 @@ pub const ReadSlot = union(enum) {
 
     /// Presence: every use of the slot only asks whether a row has a value. It
     /// is a nullable BOOLEAN, TRUE where the row has one and NULL where it or
-    /// a group around it is NULL. READ takes that from the levels alone. It
-    /// converts no value, so the files need not agree on the column's type.
+    /// a group around it is NULL. READ takes that from a Parquet file's levels
+    /// alone and converts no value. In a CSV file it goes by whether the field
+    /// is NULL, and looks at the value only if `Source.may_not_fit` has the
+    /// column. So the files need not agree on the column's type.
     ///
     /// Group: the same for a group around the column, the one that the first
     /// so many names of its path lead to. It is TRUE where that group exists,

@@ -872,8 +872,8 @@ const Planner = struct {
         while (true) switch (p.relationAt(at).does) {
             .source => |read_| {
                 const source = p.sourceAt(read_.id);
-                for (read_.columns) |slot| if (slot.physical()) |own| if (own.wants == .value) {
-                    if (std.mem.indexOfScalar(c.ColumnId, source.may_not_fit, own.id) != null) return false;
+                for (read_.columns) |slot| if (slot.physical()) |own| {
+                    if (source.canFail(own)) return false;
                 };
                 return source.canReplayPinned();
             },

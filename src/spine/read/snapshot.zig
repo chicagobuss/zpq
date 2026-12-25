@@ -30,6 +30,9 @@ pub const CsvConfig = struct {
     broken: ?anyerror = null,
     /// The columns whose type holds all of their values. All if null.
     asked: ?[]const bool = null,
+    /// The columns whose type was given or found in a sample, and which may have a value that isn't of it. Whoever reads
+    /// one has to look at all of its values, even to say only where there is one. None if empty.
+    may_not_fit: []const bool = &.{},
 };
 
 /// One per path, in order.

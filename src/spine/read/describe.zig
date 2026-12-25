@@ -345,6 +345,7 @@ fn finishDescribe(
     var may_not_fit: std.ArrayList(C.ColumnId) = .empty;
     for (all.may_not_fit, 0..) |may_not, id| if (may_not) try may_not_fit.append(arena, .of(id));
     source.may_not_fit = may_not_fit.items;
+    source.checks_presence = !footers;
     return source;
 }
 
@@ -597,9 +598,13 @@ fn csvFieldsOf(
         own.* = if (same and whole.kind == .decimal) whole else sample;
         f.* = .{ .name = name, .nullable = true, .meaning = csv_reader.meaningOf(own.*) };
         // A type that was found in all values holds them all, and the reader goes by nothing but its meaning. One that
-        // was given or found in a sample may not hold them, unless it takes any text.
+        // was given or found in a sample may not hold them. Text holds whatever is UTF-8, and the survey knows if all is.
         const given = i < p.pinned.len and p.pinned[i];
-        may_not.* = f.lane() != .bytes and (given or !std.meta.eql(f.meaning, csv_reader.meaningOf(whole)));
+        may_not.* = switch (f.meaning) {
+            .binary => false,
+            .text => found.types[i].kind == .binary or (!p.header and !std.unicode.utf8ValidateSlice(head.texts[i])),
+            else => given or !std.meta.eql(f.meaning, csv_reader.meaningOf(whole)),
+        };
     }
     const first: csv_reader.Part = .{ .start = head.start, .end = head.end, .rows = 1 };
     return .{
@@ -618,6 +623,7 @@ fn csvFieldsOf(
                 try std.mem.concat(a, csv_reader.Part, &.{ &.{first}, found.parts }),
             .broken = found.broken,
             .asked = asked,
+            .may_not_fit = may_not_fit,
         },
     };
 }
@@ -671,6 +677,14 @@ test "spine read: every type that a CSV file can have means something, and a sam
     try t.expectEqual(C.Meaning{ .decimal = .{ .precision = 10, .scale = 2 } }, given.fields[1].meaning);
     try t.expectEqualSlices(bool, &.{ false, true }, given.cfg.pinned);
     try t.expectEqualSlices(bool, &.{ false, true }, given.may_not_fit);
+    // Text is what is in UTF-8.
+    const text: csv.Options = .{ .types = &.{.{ .column = "n", .type = .{ .kind = .string } }} };
+    for ([_][]const u8{ "n\n1\nx\n", "n\n1\n\xff\n" }, [_]bool{ false, true }) |bytes, may_not| {
+        const its = try csvFields(a, t.allocator, bytes, text, .{}, null);
+        try t.expectEqual(C.Meaning.text, its.fields[0].meaning);
+        try t.expectEqualSlices(bool, &.{may_not}, its.may_not_fit);
+        try t.expectEqualSlices(bool, its.may_not_fit, its.cfg.may_not_fit);
+    }
 
     var diag: Diag = .{};
     try t.expectError(error.CsvMalformed, csvFields(a, t.allocator, "a\"b,c\n", .{}, .{}, &diag));

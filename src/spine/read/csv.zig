@@ -67,9 +67,18 @@ pub fn meaningOf(t: types.Type) C.Meaning {
 fn fits(t: types.Type, bytes: []const u8) bool {
     return switch (t.kind) {
         .decimal => types.parseDecimal(bytes, t.scale, t.int_digits) != null,
-        .string => true,
+        .string => std.unicode.utf8ValidateSlice(bytes),
         else => types.fits(t, bytes, true),
     };
+}
+
+/// The type that the values of a column have to be of in this file. Where files disagree on it, `schema` has another's.
+fn typeIn(cfg: CsvConfig, schema: C.Schema, column: usize) types.Type {
+    return typeOf(if (column < cfg.types.len) meaningOf(cfg.types[column]) else schema[column].meaning);
+}
+
+fn mayNotFit(cfg: CsvConfig, column: usize) bool {
+    return column < cfg.may_not_fit.len and cfg.may_not_fit[column];
 }
 
 /// Whole records that one worker reads, one after the other.
@@ -503,7 +512,9 @@ pub const Reading = struct {
         var cfg = r.cfg;
         cfg.header = false;
         for (r.plan.columns) |slot| {
-            if (slot.column.wants == .presence) continue;
+            const i = slot.column.id.index();
+            const looks = slot.column.wants != .presence and r.schema[i].lane() != .bytes;
+            if (!looks and !mayNotFit(cfg, i)) continue;
             const found = firstFailure(a, r.bytes[part.start..part.end], r.schema, cfg, slot.column.id) orelse continue;
             if (first == null or found.offset < first.?.offset) first = found;
         }
@@ -518,8 +529,9 @@ const Fill = struct {
     /// By column of the file. Those that aren't read have none.
     into: []Into,
 
-    /// `valid` says that all have a value until one comes that has none.
-    const Into = struct { valid: []u64, nulls: bool = false, to: To };
+    /// `valid` says that all have a value until one comes that has none. `check`: the type a value has to be of, if
+    /// writing it down doesn't show whether it is.
+    const Into = struct { valid: []u64, nulls: bool = false, to: To, check: ?types.Type = null };
     /// A lane without a value gets one too: a step may load it along with others, as long as it doesn't go by it.
     const To = union(enum) {
         presence,
@@ -571,7 +583,13 @@ const Fill = struct {
                 break :text .{ .{ .text = x }, .{ .bytes = x } };
             },
         };
-        f.into[i] = .{ .valid = valid, .to = to };
+        const cfg = f.reading.cfg;
+        const shows = to != .presence and to != .text;
+        f.into[i] = .{
+            .valid = valid,
+            .to = to,
+            .check = if (!shows and mayNotFit(cfg, i)) typeIn(cfg, f.reading.schema, i) else null,
+        };
         return .{ .valid = valid, .data = data };
     }
 
@@ -611,6 +629,7 @@ const Fill = struct {
                 .text => |x| x[row] = "",
             };
         }
+        if (into.check) |its| if (!fits(its, bytes)) return f.unfit(column);
         switch (into.to) {
             .presence => {},
             .whole => |x| x[row] = types.parseInt(bytes) orelse return f.unfit(column),
@@ -662,7 +681,7 @@ fn look(a: A, bytes: []const u8, schema: C.Schema, cfg: CsvConfig, column: ?C.Co
             else => null,
         };
         if (!header and i < schema.len and column != null and column.?.index() == i and !isNullValue(v.quoted, v.bytes, cfg.nulls)) {
-            const its = typeOf(schema[i].meaning);
+            const its = typeIn(cfg, schema, i);
             if (!fits(its, v.bytes)) {
                 var failure: Failure = .{ .kind = .type_changed, .offset = f.start, .column = i, .type = its };
                 failure.value_len = @min(failure.value.len, v.bytes.len);

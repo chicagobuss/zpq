@@ -489,6 +489,92 @@ test "counts by dictionary: groups of a column, and what a filter leaves of it, 
     }
 }
 
+test "counts by dictionary: a row group with nothing but known values needs only its dictionary" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Enough values that some aren't found in the first place where their hash fits, and so far apart that the writer
+    // makes dictionaries of them.
+    const all = try a.alloc(Row, 6000);
+    for (all, 0..) |*row, i| {
+        const x: i64 = @intCast(i);
+        const far = @as(u64, i) *% 0x9e3779b97f4a7c15;
+        row.* = .{ .i = @as(i32, @bitCast(@as(u32, @intCast(far >> 32)))), .l = @bitCast(far), .u = far, .d = @as(f64, @floatFromInt(x)) / 3, .s = try std.fmt.allocPrint(a, "{s}{d}", .{ if (i % 2 == 0) "" else "one that is long enough ", i }) };
+    }
+    const more: []const Row = &.{.{ .i = -1, .l = -1, .u = 5, .d = -1, .s = "another" }};
+    const nothing: []const Row = &.{.{}};
+    const some = all[1000..3000];
+    for ([_]struct { name: []const u8, groups: []const []const Row, known: usize }{
+        .{ .name = "same", .groups = &.{ all, all, some, all }, .known = 3 },
+        .{ .name = "more", .groups = &.{ some, all, try std.mem.concat(a, Row, &.{ some, more }), some }, .known = 1 },
+        // The first NULL comes where all other values are known, and in the last one it is known too.
+        .{ .name = "nulls", .groups = &.{ all, all, try std.mem.concat(a, Row, &.{ some, nothing }), some }, .known = 3 },
+    }) |file| {
+        const from = try made(a, &tmp, file.name, file.groups, 12);
+        inline for (@typeInfo(Row).@"struct".field_names) |name| for ([_]struct { []const u8, bool }{
+            .{ "SELECT count(DISTINCT {c}) AS n FROM {f}", true },
+            .{ "SELECT count(DISTINCT {c}) AS n, max(DISTINCT {c}) AS m FROM {f}", true },
+            // Here NULL is a value like others, so it can only be known once one has come.
+            .{ "SELECT count(*) AS n FROM (SELECT DISTINCT {c} FROM {f})", false },
+            .{ "SELECT DISTINCT {c} FROM {f} ORDER BY {c}", false },
+            .{ "SELECT DISTINCT {c} FROM {f}", false },
+            .{ "SELECT count(DISTINCT {c}) AS n FROM {f} WHERE {c} IS NOT NULL", false },
+        }) |form| {
+            const sql = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, form[0], "{f}", from), "{c}", name);
+            errdefer std.debug.print("{s}\n", .{sql});
+            _ = try same(a, sql);
+            _ = marks.take(.known_by_entry);
+            _ = try ask(a, sql, .{ .workers = 1 });
+            const known = marks.take(.known_by_entry);
+            // A DOUBLE has two zeros that are one value.
+            if (form[1]) try t.expectEqual(if (comptime std.mem.eql(u8, name, "d")) 0 else file.known, known);
+        };
+    }
+}
+
+test "counts by dictionary: a value that no row has isn't one, whether it is known or not" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const sink = try parquet.ParquetSink.init(t.allocator, &.{.{ .name = "l", .meaning = .int64 }}, null);
+    defer sink.deinit();
+    const each = 6000;
+    sink.options.codec = .UNCOMPRESSED;
+    sink.options.cuts.rows = each;
+    const to = sink.sink();
+    // Three long runs of values in each row group. The second row group has one that the first hasn't.
+    for ([_][3]i64{ .{ 1 << 40, 5 << 50, 3 << 45 }, .{ 1 << 40, 5 << 50, 7 << 41 } }) |its| {
+        const values = try a.alloc(i64, each);
+        for (values, 0..) |*value, i| value.* = its[i * 3 / each];
+        try to.write(to.ctx, .{ .tile = .{ .len = each, .columns = &.{.{ .data = .{ .int = values } }} } });
+    }
+    try to.commit(to.ctx);
+    const bytes = try a.dupe(u8, sink.committed);
+    const meta = try metadata.open(a, bytes);
+    const cm = meta.row_groups.items[1].columns.items[0].meta_data.?;
+    const first: usize = @intCast(cm.data_page_offset);
+    const end = @as(usize, @intCast(cm.dictionary_page_offset.?)) + @as(usize, @intCast(cm.total_compressed_size));
+    // The run of the last value becomes one more of the value before it.
+    const run = [_]u8{ 0xa0, 0x1f }; // 2000 rows
+    const at = std.mem.lastIndexOf(u8, bytes[first..end], &run).? + first + run.len;
+    try t.expectEqual(2, bytes[at]);
+    bytes[at] = 1;
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.parquet", .data = bytes });
+    const from = try std.fmt.allocPrint(a, "'{s}/x.parquet'", .{try tmp.dir.realPathFileAlloc(io, ".", a)});
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "SELECT count(DISTINCT l) AS n FROM {f}", "{\"n\":3}" },
+        .{ "SELECT count(*) AS n FROM (SELECT l, count(*) AS n FROM {f} GROUP BY l)", "{\"n\":3}" },
+    }) |case| {
+        const sql = try std.mem.replaceOwned(u8, a, case[0], "{f}", from);
+        try t.expect(try same(a, sql) > 0);
+        try t.expectEqualStrings(case[1], (try ask(a, sql, .{ .workers = 1 })).text);
+    }
+}
+
 test "counts by dictionary: more groups than a worker keeps apart, with any memory limit" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

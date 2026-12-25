@@ -99,6 +99,13 @@ three Mini cases whose answers differed within floating-point tolerance.
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
 - **Old zstd data.** Pages with zstd frames from before zstd 1.0 (2016) are refused. Their decoders have known
   out-of-bounds reads, so zpq no longer contains them.
+- **Parquet statistics from 0.6.4.** Files written by 0.6.4 can carry incorrect bounds, page indexes, or
+  0-bit dictionary pages—especially after joining small row groups with deprecated `min`/`max` on non-ASCII
+  text, unsigned integers, or fixed-length `DECIMAL` (for example from Impala, `parquet-mr` 1.10+, or no
+  `created_by`), joining float page headers, `INTERVAL`/`GEOMETRY`, or single-value dictionaries, or running
+  `UPDATE` on long strings, all-NULL/NaN float pages, or geospatial columns. Query affected files with
+  `--scan-all` to read every row, and rewrite them from their original source inputs with 0.7.0 to repair
+  them; copying or joining an already damaged 0.6.4 file carries its incorrect bounds forward.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that runs no query or returns an Arrow stream

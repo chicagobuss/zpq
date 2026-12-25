@@ -1999,6 +1999,32 @@ test "spine types: keys of types that only a condition compares are refused with
     try t.expectEqualStrings("{\"n\":5}\n", try runJsonl(a, no_keys.old_times ++ "ON CAST(a.h AS TIMESTAMP) = CAST(b.at AS TIMESTAMP)", 1));
 }
 
+test "spine types: an equality of types that keys can't have is tested on each pair that agrees in another key" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try no_keys.write(a, tmp.dir);
+
+    for (no_keys.equalities) |one| for ([_][2][]const u8{
+        .{ "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON a.n = b.n AND {s}", "1:1 3:3 " },
+        .{ "SELECT a.n, b.n AS m FROM $a a JOIN $b b ON {s} AND b.n = a.n", "1:1 3:3 " },
+        .{ "SELECT a.n, b.n AS m FROM $a a, $b b WHERE a.n = b.n AND {s}", "1:1 3:3 " },
+        .{ "SELECT a.n, b.n AS m FROM $a a LEFT JOIN $b b ON a.n = b.n AND {s}", "1:1 2:null 3:3 4:null " },
+        .{ "SELECT a.n, b.n AS m FROM $a a RIGHT JOIN $b b ON a.n = b.n AND {s}", "1:1 null:2 3:3 null:5 " },
+        .{ "SELECT n, n AS m FROM $a a WHERE EXISTS (SELECT 1 FROM $b b WHERE a.n = b.n AND {s})", "1:1 3:3 " },
+        .{ "SELECT n, n AS m FROM $a a WHERE NOT EXISTS (SELECT 1 FROM $b b WHERE a.n = b.n AND {s})", "2:2 4:4 " },
+    }) |form| try no_keys.expectPairs(a, dir, try std.mem.replaceOwned(u8, a, form[0], "{s}", one.is), form[1]);
+
+    try t.expectEqualStrings("{\"n\":5}\n", try runJsonl(a, no_keys.old_times ++ "ON a.g = b.g AND a.h = b.at", 2));
+    // Types that a condition can't compare either are refused as keys, beside another one too.
+    var q: Query = undefined;
+    const sql = try inDir(a, dir, "SELECT a.n FROM $a a JOIN $b b ON a.n = b.n AND a.ts = b.num");
+    try t.expectError(error.JoinKeyTypeMismatch, q.init(a, sql, .{ .workers = 1 }, null, null));
+}
+
 fn inDir(a: std.mem.Allocator, dir: []const u8, sql: []const u8) ![]u8 {
     const first = try std.mem.replaceOwned(u8, a, sql, "$a", try std.fmt.allocPrint(a, "'{s}/a.parquet'", .{dir}));
     return std.mem.replaceOwned(u8, a, first, "$b", try std.fmt.allocPrint(a, "'{s}/b.parquet'", .{dir}));

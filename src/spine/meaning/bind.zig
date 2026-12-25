@@ -1736,7 +1736,8 @@ const Binder = struct {
     }
 
     /// `on` may read both sides. An equality of one side with the other is a key. A condition on one side alone
-    /// filters that side first, unless it is the side whose rows stay without a match. The rest is tested on each pair.
+    /// filters that side first, unless it is the side whose rows stay without a match. The rest is tested on each pair,
+    /// also an equality of types that keys can't have. But a join of nothing else is refused: it would test all pairs.
     fn join(
         b: *Binder,
         kind: c.Join.Kind,
@@ -1757,6 +1758,7 @@ const Binder = struct {
         var residual: ?*Node = null;
         // Each condition on both sides, and which of the keys it is.
         var both: std.ArrayList(struct { *Node, ?usize }) = .empty;
+        var no_keys: ?[2]c.Field = null;
         for (on) |node| {
             // A subquery's own columns hide the ones of the query around it.
             if (kind == .inner or kind == .left) try b.resolve(node, pair, &.{}) else try b.resolveInner(node, pair, width);
@@ -1769,16 +1771,24 @@ const Binder = struct {
                 },
                 .right => r = try b.filter(r, try b.shifted(node, width)),
                 .both => if (try b.equality(node, width)) |sides| {
-                    const pair_keys = try b.alignKeys(try b.value(l, sides[0]), try b.value(r, try b.shifted(sides[1], width)));
-                    try both.append(b.arena, .{ node, left_keys.items.len });
-                    try left_keys.append(b.arena, pair_keys[0]);
-                    try right_keys.append(b.arena, pair_keys[1]);
+                    const x = try b.value(l, sides[0]);
+                    const y = try b.value(r, try b.shifted(sides[1], width));
+                    if (try b.keysOf(x, y)) |pair_keys| {
+                        try both.append(b.arena, .{ node, left_keys.items.len });
+                        try left_keys.append(b.arena, pair_keys[0]);
+                        try right_keys.append(b.arena, pair_keys[1]);
+                    } else {
+                        if (no_keys == null) no_keys = .{ b.programs.of(x).field, b.programs.of(y).field };
+                        residual = try tree.both(b.programs.parse, residual, node);
+                        try both.append(b.arena, .{ node, null });
+                    }
                 } else {
                     residual = try tree.both(b.programs.parse, residual, node);
                     try both.append(b.arena, .{ node, null });
                 },
             }
         }
+        if (no_keys) |sides| if (left_keys.items.len == 0) return b.notKeys(sides[0], sides[1]);
         if (last) |node| {
             try b.resolveInner(node, pair, width);
             residual = try tree.both(b.programs.parse, residual, node);
@@ -1851,6 +1861,11 @@ const Binder = struct {
 
     /// The two keys of an equality, as one type. They are equal where `=` is true in a condition.
     fn alignKeys(b: *Binder, left: c.ProgramId, right: c.ProgramId) ![2]c.ProgramId {
+        return try b.keysOf(left, right) orelse b.notKeys(b.programs.of(left).field, b.programs.of(right).field);
+    }
+
+    /// Null if a condition can compare the two, but keys can't have their types.
+    fn keysOf(b: *Binder, left: c.ProgramId, right: c.ProgramId) !?[2]c.ProgramId {
         const l = b.programs.of(left).field;
         const r = b.programs.of(right).field;
         if (l.meaning == .interval or r.meaning == .interval) {
@@ -1860,7 +1875,10 @@ const Binder = struct {
         // Text and BLOB are compared by the bytes that are stored, and those are the key already.
         if (l.meaning.eql(r.meaning) or (isBytes(l.meaning) and isBytes(r.meaning))) return .{ left, right };
         const common = commonMeaning(l.meaning, r.meaning) orelse {
-            if (!isExact(l.meaning) or !isExact(r.meaning)) return b.notKeys(l, r);
+            if (!isExact(l.meaning) or !isExact(r.meaning)) {
+                try b.comparable(l, r);
+                return null;
+            }
             // No 38 digits hold all values of both. The side with more decimals keeps its own, which are DECIMALs of
             // up to 38 digits, so a value of the other side that has more once it gets those decimals equals none.
             const all: c.Meaning = .{ .decimal = .{
@@ -1875,11 +1893,16 @@ const Binder = struct {
         return .{ try b.programs.coerce(left, common), try b.programs.coerce(right, common) };
     }
 
-    /// The refusal of two keys, in the words that `left = right` is refused with as a condition.
-    fn notKeys(b: *Binder, left: c.Field, right: c.Field) anyerror {
+    /// Refuses two keys that a condition can't compare, in the words that `left = right` is refused with there.
+    fn comparable(b: *Binder, left: c.Field, right: c.Field) !void {
         Diag.set(b.programs.diag, left.name, .none);
         _ = b.programs.condition(&.{ left, right }, try b.slotsEqual(0, 1), &.{ 0, 1 }) catch |err|
             return if (err == error.TypeMismatch) error.JoinKeyTypeMismatch else err;
+        Diag.set(b.programs.diag, "", .none);
+    }
+
+    /// The refusal of two keys that a condition can compare.
+    fn notKeys(b: *Binder, left: c.Field, right: c.Field) error{JoinKeyTypeMismatch} {
         var what: diag_mod.Text = .{};
         for ([_]c.Meaning{ left.meaning, right.meaning }, 0..) |meaning, i| {
             if (i > 0) what.append(" = ");

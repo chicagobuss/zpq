@@ -43,7 +43,31 @@ zpq fanout --function zpq-worker:7 --sql "
 
 The aggregate flags below use the same protocol. A request with a JSON `join` uses the original
 [aligned or replicated join protocol](#aligned-and-replicated-joins). The request form determines
-the protocol before any worker runs. A query that cannot be split fails with `CannotSplit`.
+the protocol before any worker runs.
+
+### Queries that can't be split
+
+`zpq fanout` gives the whole answer or an error, never a part of the answer. With `--sql`, these queries end with
+`CannotSplit` and, in most cases, the reason. `zpq query` can run them on one machine.
+
+- **A `DISTINCT` aggregate beside another aggregate,** such as `count(*), count(DISTINCT x)`, with or without a GROUP BY.
+  The same goes for a `DISTINCT` aggregate with a `FILTER`. `count(DISTINCT x)` works on its own, and beside `min(x)`,
+  `max(x)` and other `DISTINCT` aggregates of the same `x`.
+- `median`, `quantile` and `string_agg`.
+- `UNION`, `INTERSECT` or `EXCEPT` with the split table on one of its sides.
+- `GROUPING SETS` where no set has all the keys of the others, such as `((g), (c))`. Others work, and so do `ROLLUP` and
+  `CUBE`, but none of them with a `DISTINCT` aggregate.
+- A join of the split table with itself.
+- A query that reads another table or a subquery after the GROUP BY, for example in HAVING.
+- A query without an aggregate or a GROUP BY, or with a window, ORDER BY or LIMIT before it. `SELECT DISTINCT` works.
+- A LEFT JOIN whose left side is a subquery with DISTINCT, GROUP BY, ORDER BY or LIMIT.
+- A query over CSV files.
+
+Two limits show only while the query runs. If the reply of one worker would be larger than 6 MB, the query ends with
+`AnswerTooLarge`, and more workers can help. If the coordinator runs out of memory, it ends with `ExceededMemoryBudget`,
+and a larger `--max-memory` helps.
+
+### How the work is divided
 
 Named inputs go straight to workers unless the SQL needs a join. Optional `--counts` hints affect
 balancing only. For SQL joins a worker chooses the largest table that can be split while preserving the

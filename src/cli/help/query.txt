@@ -69,7 +69,8 @@ Speed, memory and trust:
       --trust-stats           Answer min, max, count(column) and some sums from
                               the file's statistics. Faster, and only as correct
                               as the program that wrote them. If they don't
-                              count NaN, > and >= can leave out rows with NaN.
+                              count NaN, >, >= and ORDER BY ... DESC LIMIT can
+                              leave out rows with NaN.
       --scan-all              Test every row, whatever the file's metadata says
                               can be skipped. Slower. For files whose writer you
                               don't trust.

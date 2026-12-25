@@ -9,10 +9,11 @@ gives `2.00` as the `min` of a column that contains `1.00`.
   the values.
 - **`--scan-all`** turns all of that off, and zpq tests every row.
 - **`--trust-stats`** answers from statistics too, for files whose writer you know. It also takes a missing count of NaN
-  for zero, so `>` and `>=` can leave out rows with NaN.
+  for zero, so `>`, `>=` and `ORDER BY ... DESC LIMIT` can leave out rows with NaN.
 
-If a file's metadata is false in a way that zpq can't notice, the first can give an incorrect answer and the second
-can't. One by one:
+zpq can't always notice that statistics, a page index or a Bloom filter are damaged or false. By default, and with
+`--trust-stats`, they can then leave out rows that belong in the answer, or let in rows that don't. `--scan-all` uses
+none of them: zpq reads the rows themselves and tests each one. One by one:
 
 - **`count(*)`** is answered from the row group's `num_rows` (structural, not a statistic).
 - **A join's row-group skips** use corroborated footer statistics, on by default, on the same trust boundary as the
@@ -73,9 +74,10 @@ so is one of these if the footers leave anything open:
 - a float sum that could round, so that the order of adding would show;
 - a column that the files store in different types or decimal scales, if a value might not fit the common one.
 
-`--trust-stats` also reads a float chunk's missing `nan_count` as zero, so `>` and `>=` prune on its bounds as if it
-held no NaN; a NaN row in such a chunk is then lost. An answer never relies on that: without a count, `max` and `sum`
-read the column.
+`--trust-stats` also reads a float chunk's missing `nan_count` as zero, and skips by its bounds as if it held no NaN.
+PyArrow 25, for one, doesn't write that count. NaN lies above every number, so `x > 5`, `x >= 5` and `NOT (x < 5)` can
+then leave out rows with NaN. So can `ORDER BY x DESC LIMIT n`, also after a join, a GROUP BY or a DISTINCT. `max` and
+`sum` don't rely on a missing count: they read the column.
 
 `--trust-stats` trades correctness on files with bad statistics for speed, per query. `--scan-all` uses no
 statistics at all: row-group pruning is off and every filter is evaluated on decoded values (`count(*)` still comes

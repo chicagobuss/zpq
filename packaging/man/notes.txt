@@ -43,7 +43,9 @@ Statistics
   Without --trust-stats, zpq uses a file's statistics to skip data, never as the
   answer. count(*) always comes from the row counts in the footer. With
   --trust-stats, zpq also takes a missing count of NaN for zero when it skips,
-  so > and >= on a FLOAT or DOUBLE column can leave out rows with NaN.
+  so >, >= and ORDER BY ... DESC LIMIT on a FLOAT or DOUBLE column can leave out
+  rows with NaN. Damaged or false statistics and page indexes can leave out rows
+  too, unless you use --scan-all.
   docs/statistics-trust.md names everything zpq believes.
 
 CSV

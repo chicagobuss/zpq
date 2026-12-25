@@ -116,6 +116,8 @@ three Mini cases whose answers differed within floating-point tolerance.
 - **Parquet.** Listing every column in file order (with SQL `SELECT` or `--select`) can copy pages with their existing
   codec, encodings and missing page indexes, without adding automatic Bloom filters. Ask for `--parquet-version v1` to re-encode
   where possible. If a group’s bounds imply every row passes, zpq can omit the filter. Use `--scan-all` for suspect statistics.
+- **NaN with `--trust-stats`.** If a file doesn't say how many NaN a FLOAT or DOUBLE column has,
+  `ORDER BY x DESC LIMIT n` can now leave out rows with NaN, as `>` and `>=` already did. 0.6.4 kept them.
 - **Old zstd data.** Pages with zstd frames from before zstd 1.0 (2016) are refused. Their decoders have known
   out-of-bounds reads, so zpq no longer contains them.
 - **Parquet files from 0.6.0 to 0.6.4.** They can carry incorrect statistics if zpq joined small row groups or ran

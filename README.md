@@ -36,8 +36,9 @@ with DuckDB, Polars or Spark, and let zpq do the Parquet part.
 - There's no `FULL JOIN`, `NATURAL JOIN` or `LATERAL`. [What zpq can do](docs/capabilities.md) lists all the SQL.
 - JSON has no dates, so it gets the integers that the file stores. CSV gets dates as text.
 - zpq believes a file's metadata about what it can skip, but doesn't take its statistics as an answer. `--scan-all` turns
-  the first off, and `--trust-stats` turns the second on. With `--trust-stats`, `>` and `>=` can also leave out rows with NaN, if the
-  file doesn't say how many there are. [More about trust](docs/statistics-trust.md).
+  the first off, and `--trust-stats` turns the second on. With `--trust-stats`, `>`, `>=` and
+  `ORDER BY ... DESC LIMIT` can also leave out rows with NaN, if the file doesn't say how many there are.
+  [More about trust](docs/statistics-trust.md).
 
 ## Install
 

@@ -7279,7 +7279,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "a join is a tree of N:1 tables"
+    "diag": "FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
    }
   },
   {
@@ -7292,7 +7292,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "a join is a tree of N:1 tables"
+    "diag": "FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
    }
   },
   {
@@ -7353,7 +7353,7 @@
    ],
    "refuse": {
     "error": "exit 2",
-    "diag": "a join is a tree of N:1 tables"
+    "diag": "FULL and NATURAL JOIN aren't supported, and RIGHT JOIN needs ON instead of USING"
    }
   },
   {

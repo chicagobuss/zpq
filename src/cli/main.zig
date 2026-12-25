@@ -144,7 +144,7 @@ fn runMain(init: std.process.Init) !void {
     };
     if (std.mem.eql(u8, cmd, "fanout")) {
         const result = @import("fanout.zig").run(init, &iter, gpa) catch |err| {
-            if (err == error.BadArgs) std.process.exit(2);
+            if (err == error.BadArgs) exitWith(2);
             zpq.core.remote_url.stderrPrint("zpq fanout: {s}\n", .{@errorName(err)});
             return err;
         };

@@ -922,6 +922,18 @@ pub const Group = struct {
         return g.total_rows;
     }
 
+    fn nextCanJoin(g: *const Group, following: frame.RawRowGroup.Next, cur_rows: usize, cur_bytes: u64) bool {
+        return switch (following) {
+            .unknown => true,
+            .none => false,
+            .known => |k| {
+                if (cur_rows +| k.rows > g.cuts.rows) return false;
+                if (k.uncompressed_bytes > 0 and cur_bytes +| k.uncompressed_bytes > g.cuts.bytes) return false;
+                return true;
+            },
+        };
+    }
+
     /// Takes `f` in if it belongs to the same row group as the ones before, by encoded uncompressed sizes and
     /// `cuts` alone. Returns `false` without changing `g` when `g` must be drained first; an empty group takes any frame.
     /// `recoded`: the chunks of `f` that are recompressed already. There are some only if `f` stays a row group of its own.
@@ -975,7 +987,8 @@ pub const Group = struct {
             }
             const next_rows = g.total_rows + f_rows;
             const next_bytes = g.total_bytes + f_bytes;
-            const becomes_full = next_rows >= g.cuts.rows or next_bytes >= g.cuts.bytes;
+            const becomes_full = next_rows >= g.cuts.rows or next_bytes >= g.cuts.bytes or
+                !g.nextCanJoin(raw.next, next_rows, next_bytes);
             if (becomes_full) {
                 // `ParquetSink.writeFrame` drains immediately once `isFull()` is true, so borrow synchronously.
                 try g.entries.append(g.allocator, .{
@@ -1003,8 +1016,9 @@ pub const Group = struct {
             return true;
         }
 
-        // Empty group takes any frame. If it is already full / cannot coalesce, borrow synchronously (no retain, no dup).
-        if (cannot_coalesce) {
+        // Empty group takes any frame. If it is already full / cannot coalesce / cannot join with what follows,
+        // borrow synchronously (no retain, no dup).
+        if (cannot_coalesce or !g.nextCanJoin(raw.next, f_rows, f_bytes)) {
             try g.entries.append(g.allocator, .{
                 .frame = f,
                 .raw = raw,
@@ -2664,5 +2678,192 @@ test "copied: zero-copy coalescing forwards fd and stamp to copyRange and matche
         try t.expectError(error.InputChanged, s.commit(s.ctx));
         s.abort(s.ctx);
         try t.expectEqual(t_bad.dups, t_bad.closes);
+    }
+}
+
+test "copied: next row group lookahead skips needless retain and dup while preserving coalescing" {
+    const t = std.testing;
+    const a = t.allocator;
+    const out_schema = [_]C.Field{.{ .name = "v", .meaning = .{ .int = .{} }, .nullable = false }};
+
+    const makeRg = struct {
+        fn go(alloc: Allocator, schema_in: C.Schema, n_rows: usize, base: i64) ![]u8 {
+            const vals = try alloc.alloc(i64, n_rows);
+            defer alloc.free(vals);
+            for (vals, 0..) |*v, i| v.* = base + @as(i64, @intCast(i));
+            const ps = try parquet_sink.ParquetSink.init(alloc, schema_in, null);
+            defer ps.deinit();
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = alloc, .bytes = 16 << 20 });
+            try s.write(s.ctx, .{ .tile = .{ .len = n_rows, .columns = &.{.{ .data = .{ .int = vals } }} } });
+            try s.commit(s.ctx);
+            return try alloc.dupe(u8, ps.committed);
+        }
+    }.go;
+
+    const Counter = struct {
+        var retains: usize = 0;
+        fn retain(f: C.Frame, alloc: Allocator) !C.Frame {
+            retains += 1;
+            return retainWithSpan(f, alloc);
+        }
+    };
+
+    const Target = struct {
+        out: std.ArrayList(u8) = .empty,
+        dups: usize = 0,
+        closes: usize = 0,
+        fn write(ctx: *anyopaque, bytes: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.out.appendSlice(t.allocator, bytes);
+        }
+        fn reset(ctx: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.out.clearRetainingCapacity();
+        }
+        fn copyRange(_: *anyopaque, _: std.posix.fd_t, _: u64, _: usize, _: ?frame.RawRowGroup.Stamp) !usize {
+            return 0;
+        }
+        fn dupFd(ctx: *anyopaque, fd: std.posix.fd_t) ?std.posix.fd_t {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.dups += 1;
+            return fd;
+        }
+        fn closeFd(ctx: *anyopaque, _: std.posix.fd_t) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.closes += 1;
+        }
+        fn sinkTarget(self: *@This()) parquet_sink.Target {
+            return .{ .ctx = self, .write = write, .reset = reset, .copy_range = copyRange, .dup_fd = dupFd, .close_fd = closeFd };
+        }
+    };
+
+    const runCase = struct {
+        fn go(
+            alloc: Allocator,
+            schema_in: C.Schema,
+            cut_rows: usize,
+            cut_bytes: u64,
+            frames: []C.Frame,
+            descs: []frame.RawRowGroup,
+            nexts: []const frame.RawRowGroup.Next,
+        ) !struct { bytes: []u8, retains: usize, dups: usize } {
+            for (descs, nexts) |*d, nx| d.next = nx;
+            Counter.retains = 0;
+            var tgt: Target = .{};
+            errdefer tgt.out.deinit(alloc);
+            var ps = parquet_sink.ParquetSink.initTarget(schema_in, null, tgt.sinkTarget());
+            defer ps.deinit();
+            ps.options.cuts.rows = cut_rows;
+            ps.options.cuts.bytes = cut_bytes;
+            const s = ps.sink();
+            try s.begin.?(s.ctx, .{ .allocator = alloc, .bytes = 16 << 20 });
+            for (frames) |fr| try s.write(s.ctx, .{ .frame = fr });
+            try s.commit(s.ctx);
+            try t.expectEqual(tgt.dups, tgt.closes);
+            return .{ .bytes = try tgt.out.toOwnedSlice(alloc), .retains = Counter.retains, .dups = tgt.dups };
+        }
+    }.go;
+
+    const fake_fd: std.posix.fd_t = if (@import("builtin").os.tag == .windows) @ptrFromInt(9) else 29;
+    const stamp: frame.RawRowGroup.Stamp = .{ .dev = 1, .ino = 1, .size = 100, .mtime_sec = 1, .mtime_nsec = 0 };
+
+    // 1. DuckDB-shaped row groups (10 + 10 > cut 12): 0 retains, 0 dups, byte-equal to .unknown.
+    {
+        const rg_bytes = try makeRg(a, &out_schema, 10, 0);
+        defer a.free(rg_bytes);
+        var meta = try metadata_mod.open(a, rg_bytes);
+        defer meta.deinit(a);
+        var setup = std.heap.ArenaAllocator.init(a);
+        defer setup.deinit();
+        const sa = setup.allocator();
+        var descs: [2]frame.RawRowGroup = undefined;
+        var frames: [2]C.Frame = undefined;
+        for (0..2) |i| {
+            const b = try buildChunksFrame(sa, rg_bytes, &meta, 0, null, fake_fd, 0, i, stamp);
+            descs[i] = b.desc;
+            frames[i] = b.frame;
+            frames[i].metadata = &descs[i];
+            frames[i].retain = Counter.retain;
+        }
+        const unknown = try runCase(a, &out_schema, 12, 1 << 20, &frames, &descs, &.{ .unknown, .unknown });
+        defer a.free(unknown.bytes);
+        try t.expectEqual(@as(usize, 2), unknown.retains);
+        const known = try runCase(a, &out_schema, 12, 1 << 20, &frames, &descs, &.{
+            .{ .known = .{ .rows = 10 } },
+            .none,
+        });
+        defer a.free(known.bytes);
+        try t.expectEqual(@as(usize, 0), known.retains);
+        try t.expectEqual(@as(usize, 0), known.dups);
+        try t.expectEqualSlices(u8, unknown.bytes, known.bytes);
+    }
+
+    // 2. Three 5-row groups under cut 12: pairs first two into [10, 5] with only 1 retain (closing frame borrowed).
+    {
+        const rg_bytes = try makeRg(a, &out_schema, 5, 100);
+        defer a.free(rg_bytes);
+        var meta = try metadata_mod.open(a, rg_bytes);
+        defer meta.deinit(a);
+        var setup = std.heap.ArenaAllocator.init(a);
+        defer setup.deinit();
+        const sa = setup.allocator();
+        var descs: [3]frame.RawRowGroup = undefined;
+        var frames: [3]C.Frame = undefined;
+        for (0..3) |i| {
+            const b = try buildChunksFrame(sa, rg_bytes, &meta, 0, null, fake_fd, 0, i, stamp);
+            descs[i] = b.desc;
+            frames[i] = b.frame;
+            frames[i].metadata = &descs[i];
+            frames[i].retain = Counter.retain;
+        }
+        const unknown = try runCase(a, &out_schema, 12, 1 << 20, &frames, &descs, &.{ .unknown, .unknown, .unknown });
+        defer a.free(unknown.bytes);
+        const known = try runCase(a, &out_schema, 12, 1 << 20, &frames, &descs, &.{
+            .{ .known = .{ .rows = 5 } },
+            .{ .known = .{ .rows = 5 } },
+            .none,
+        });
+        defer a.free(known.bytes);
+        try t.expectEqual(@as(usize, 1), known.retains);
+        try t.expectEqualSlices(u8, unknown.bytes, known.bytes);
+        var out_meta = try metadata_mod.open(a, known.bytes);
+        defer out_meta.deinit(a);
+        try t.expectEqual(@as(usize, 2), out_meta.row_groups.items.len);
+        try t.expectEqual(@as(i64, 10), out_meta.row_groups.items[0].num_rows);
+        try t.expectEqual(@as(i64, 5), out_meta.row_groups.items[1].num_rows);
+    }
+
+    // 3. Uncompressed byte lookahead (rows fit, bytes do not): 0 retains, 0 dups, byte-equal to .unknown.
+    {
+        const rg_bytes = try makeRg(a, &out_schema, 5, 200);
+        defer a.free(rg_bytes);
+        var meta = try metadata_mod.open(a, rg_bytes);
+        defer meta.deinit(a);
+        const uncomp: u64 = @intCast(meta.row_groups.items[0].columns.items[0].meta_data.?.total_uncompressed_size);
+        try t.expect(uncomp > 0);
+        var setup = std.heap.ArenaAllocator.init(a);
+        defer setup.deinit();
+        const sa = setup.allocator();
+        var descs: [2]frame.RawRowGroup = undefined;
+        var frames: [2]C.Frame = undefined;
+        for (0..2) |i| {
+            const b = try buildChunksFrame(sa, rg_bytes, &meta, 0, null, fake_fd, 0, i, stamp);
+            descs[i] = b.desc;
+            frames[i] = b.frame;
+            frames[i].metadata = &descs[i];
+            frames[i].retain = Counter.retain;
+        }
+        const cut_bytes = 2 * uncomp - 1;
+        const unknown = try runCase(a, &out_schema, 100, cut_bytes, &frames, &descs, &.{ .unknown, .unknown });
+        defer a.free(unknown.bytes);
+        const known = try runCase(a, &out_schema, 100, cut_bytes, &frames, &descs, &.{
+            .{ .known = .{ .rows = 5, .uncompressed_bytes = uncomp } },
+            .none,
+        });
+        defer a.free(known.bytes);
+        try t.expectEqual(@as(usize, 0), known.retains);
+        try t.expectEqual(@as(usize, 0), known.dups);
+        try t.expectEqualSlices(u8, unknown.bytes, known.bytes);
     }
 }

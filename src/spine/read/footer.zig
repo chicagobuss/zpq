@@ -293,6 +293,8 @@ pub const Group = struct {
     ends: []const u32,
     /// All of them say where their chunk is, and it is inside the file.
     sound: bool,
+    /// Sum of `total_uncompressed_size` across the kept columns; 0 if any kept entry lacks it.
+    kept_unpacked: u64 = 0,
 
     pub fn count(g: Group) error{BadMetadata}!usize {
         return std.math.cast(usize, g.rows) orelse error.BadMetadata;
@@ -541,6 +543,7 @@ const Pass = struct {
         const ends = try p.a.alloc(u32, entries.len);
         var end: usize = 0;
         var sound = true;
+        var kept_unpacked: ?u64 = 0;
         for (entries, parts, ends, 0..) |entry, *part, *at, i| {
             const unpacked, const dictionaries = .{ &p.unpacked[i], &p.dictionaries[i] };
             part.* = entry.text;
@@ -548,17 +551,19 @@ const Pass = struct {
             at.* = std.math.cast(u32, end) orelse return error.BadMetadata;
             const said = entry.said orelse {
                 sound = false;
+                kept_unpacked = null;
                 unpacked.* = null;
                 dictionaries.* = null;
                 continue;
             };
+            kept_unpacked = both(kept_unpacked, said.unpacked);
             unpacked.* = both(unpacked.*, said.unpacked);
             dictionaries.* = both(dictionaries.*, said.dictionary);
             if (!said.inside) sound = false;
             if (said.bloom) p.bloom[i] = true;
         }
         const kept = try std.mem.concat(p.a, u8, parts);
-        return .{ .rows = rows, .bytes = bytes, .entries = kept, .ends = ends, .sound = sound };
+        return .{ .rows = rows, .bytes = bytes, .entries = kept, .ends = ends, .sound = sound, .kept_unpacked = kept_unpacked orelse 0 };
     }
 
     /// The next row group's rows and bytes, with the entries of the wanted columns: parsed whole, then checked.

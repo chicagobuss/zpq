@@ -4,6 +4,7 @@ const host = @import("host.zig");
 const fs = host.Fs;
 const metadata = @import("../../core/parquet/metadata.zig");
 const footers = @import("footer.zig");
+const frame = @import("../../core/parquet/frame.zig");
 const P = @import("parquet.zig");
 const csv = @import("csv.zig");
 const Diag = @import("../../core/diag.zig").Diag;
@@ -474,12 +475,32 @@ const Local = struct {
         const bytes = w.piece.file.backing.slice();
         const all: P.Parts = .{ .spans = &.{.{ .start = 0, .len = bytes.len }}, .bytes = bytes };
         if (r.plan.mode == .raw) {
-            if (try w.group.whole(w.scratch.allocator(), r.plan, all, r.cuts, r.origin(w.piece.file))) |frame|
-                return .{ .next = .{ .offer = frame }, .rows = left, .matched = left };
+            var orig = r.origin(w.piece.file);
+            orig.next = r.nextGroup(w.piece);
+            if (try w.group.whole(w.scratch.allocator(), r.plan, all, r.cuts, orig)) |f|
+                return .{ .next = .{ .offer = f }, .rows = left, .matched = left };
         }
         if (r.copies) return error.UnsupportedColumn;
         const from: tiles.From = .{ .parts = all };
         return w.tiles.offer(&w.scratch, w.group, from, r.plan, w.from, r.cuts);
+    }
+    /// Next non-empty row group after `current` in reader order, for skipping needless staging when it cannot join.
+    fn nextGroup(r: *const Local, current: *const Piece) frame.RawRowGroup.Next {
+        // A filter could suppress an intermediate row group to 0 rows, letting a later one coalesce instead.
+        if (r.plan.filter != null or r.cuts.len > 0) return .unknown;
+        const idx = (@intFromPtr(current) - @intFromPtr(r.pieces.ptr)) / @sizeOf(Piece);
+        for (r.pieces[idx + 1 ..]) |*p| {
+            if (p.nothing) continue;
+            if (p.csv != null) return .none;
+            if (p.part != null) return .unknown;
+            const grp = p.file.footer.kept.groups[p.at];
+            const rows = grp.count() catch return .unknown;
+            if (rows == 0) continue; // ParquetSink skips 0-row frames
+            if (!P.canCopyMeta(p.file.footer.meta)) return .none; // emits tiles, flushing copied_group
+            const unpacked: u64 = if (P.keptMatchesCopied(r.plan, p.file.footer.kept.columns)) grp.kept_unpacked else 0;
+            return .{ .known = .{ .rows = rows, .uncompressed_bytes = unpacked } };
+        }
+        return .none;
     }
     /// Make several pieces of large row groups, if only a few are left to read. What is wrong with one is left to whoever
     /// reads it.

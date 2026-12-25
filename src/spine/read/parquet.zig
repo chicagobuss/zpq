@@ -30,6 +30,7 @@ pub const Origin = struct {
     len: usize,
     fd: ?std.posix.fd_t = null,
     stamp: ?frame.RawRowGroup.Stamp = null,
+    next: frame.RawRowGroup.Next = .unknown,
     /// Asks a store for bytes that `RowGroup.beside` couldn't name.
     ask: ?struct {
         ctx: *const anyopaque,
@@ -349,6 +350,7 @@ pub const RowGroup = struct {
             .file_id = its.file,
             .fd = its.fd,
             .stamp = its.stamp,
+            .next = its.next,
         };
         return .{ .frame = .{
             .segment = g.segment.n,
@@ -502,6 +504,21 @@ pub const setFailedAt = consumer.setDecodeFailure;
 /// This thread begins on another row group.
 pub fn forgetPlace() void {
     consumer.setDecodeFailure(null);
+}
+
+/// Whether `kept_columns` (ascending, unique) equals the exact set of columns a raw copy emits.
+/// When true, `footer.Group.kept_unpacked` equals the copied frame's uncompressed bytes.
+pub fn keptMatchesCopied(plan: C.ReadPlan, kept_columns: []const u32) bool {
+    var idx: usize = 0;
+    for (plan.columns) |slot| {
+        const own = slot.physical() orelse continue;
+        if (own.wants != .value) continue;
+        if (std.mem.indexOfScalar(C.ColumnId, plan.unread, own.id) != null) continue;
+        if (plan.filter != null and forFilterOnly(plan, own.id)) continue;
+        if (idx >= kept_columns.len or kept_columns[idx] != @as(u32, @intCast(own.id.index()))) return false;
+        idx += 1;
+    }
+    return idx == kept_columns.len;
 }
 
 /// Whether a read has a column that may leave the file only with its whole row group. Then it hands out frames alone.

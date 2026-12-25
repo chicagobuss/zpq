@@ -27,6 +27,19 @@ pub const RawRowGroup = struct {
     file_id: usize = 0,
     /// Full-precision file stamp matching `local_fs.Stamp` / `local.version`, verified before and after range copies.
     stamp: ?Stamp = null,
+    /// What follows this row group in the reader's output order, when known from the footer ahead of time.
+    /// Writers use this to skip staging a small row group that cannot coalesce with the next one.
+    next: Next = .unknown,
+
+    pub const Next = union(enum) {
+        unknown,
+        none,
+        known: struct {
+            rows: usize,
+            /// Sum of `total_uncompressed_size` across all copied columns; 0 means unknown (check rows only).
+            uncompressed_bytes: u64 = 0,
+        },
+    };
 
     /// One kept column chunk of the row group, in output leaf order.
     pub const Chunk = struct {
@@ -102,6 +115,7 @@ pub const RawRowGroup = struct {
             .source_id = g.source_id,
             .file_id = g.file_id,
             .stamp = g.stamp,
+            .next = g.next,
         };
     }
 };
@@ -178,6 +192,7 @@ test "frame: cloneWithSpan owns metadata, reslices shared span, keeps stamp, and
         .source_id = 2,
         .file_id = 5,
         .stamp = stamp,
+        .next = .{ .known = .{ .rows = 20, .uncompressed_bytes = 128 } },
     };
 
     var dst_arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -194,6 +209,7 @@ test "frame: cloneWithSpan owns metadata, reslices shared span, keeps stamp, and
     try t.expectEqual(@as(usize, 2), cloned.source_id);
     try t.expectEqual(@as(usize, 5), cloned.file_id);
     try t.expectEqual(stamp, cloned.stamp.?);
+    try t.expectEqual(RawRowGroup.Next{ .known = .{ .rows = 20, .uncompressed_bytes = 128 } }, cloned.next);
     try t.expectEqualSlices(i16, &.{ 1, 1 }, cloned.meta.column_orders.?.items);
     try t.expectEqualStrings("bloom-bits", cloned.rg.columns.items[0].bloom_out);
     try t.expectEqual(@as(usize, 2), cloned.chunks.len);

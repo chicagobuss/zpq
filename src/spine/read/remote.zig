@@ -27,6 +27,7 @@ const learn = @import("learn.zig");
 const best = @import("best.zig");
 const chosen = @import("chosen.zig");
 const parquet = @import("parquet.zig");
+const frame = @import("../../core/parquet/frame.zig");
 const RowGroup = parquet.RowGroup;
 const feed = @import("feed.zig");
 const Feeds = feed.Feeds;
@@ -552,9 +553,10 @@ pub const Remote = struct {
             if (try g.whole(w.scratch.allocator(), r.plan, .{ .spans = p.spans, .bytes = p.bytes }, r.cuts, .{
                 .file = p.path,
                 .len = p.file.object.len,
+                .next = r.nextGroup(p),
                 .ask = .{ .ctx = &p.file.object, .get = more },
-            })) |frame|
-                return .{ .next = .{ .offer = frame }, .rows = p.rows - w.from, .matched = p.rows - w.from };
+            })) |f|
+                return .{ .next = .{ .offer = f }, .rows = p.rows - w.from, .matched = p.rows - w.from };
         if (r.copies) return error.UnsupportedColumn;
         const parts: parquet.Parts = .{ .spans = p.spans, .bytes = p.bytes };
         const from: tiles.From = if (p.feeds) |feeds| .{ .feeds = feeds } else if (p.chosen) |some| from: {
@@ -562,6 +564,18 @@ pub const Remote = struct {
             break :from .{ .some = .{ .parts = parts, .chosen = some } };
         } else .{ .parts = parts };
         return w.tiles.offer(&w.scratch, g, from, r.plan, w.from, r.cuts);
+    }
+    fn nextGroup(r: *const Remote, current: *const Piece) frame.RawRowGroup.Next {
+        if (r.plan.filter != null or r.cuts.len > 0) return .unknown;
+        const idx = (@intFromPtr(current) - @intFromPtr(r.pieces.ptr)) / @sizeOf(Piece);
+        for (r.pieces[idx + 1 ..]) |*p| {
+            if (p.footer_says == .none or p.rows == 0) continue;
+            if (!p.raw) return .none;
+            const grp = p.file.footer.kept.groups[p.at];
+            const unpacked: u64 = if (parquet.keptMatchesCopied(r.plan, p.file.footer.kept.columns)) grp.kept_unpacked else 0;
+            return .{ .known = .{ .rows = p.rows, .uncompressed_bytes = unpacked } };
+        }
+        return .none;
     }
     fn more(ctx: *const anyopaque, a: A, start: usize, len: usize) ![]const u8 {
         const object: *const store.Object = @ptrCast(@alignCast(ctx));

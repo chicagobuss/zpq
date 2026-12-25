@@ -197,8 +197,8 @@ pub const ParquetSink = struct {
     copied_group: ?copied.Group = null,
     /// Per-attempt dup'd descriptor cache for retained copied frames; closed on both commit and abort.
     fd_cache: ?copied.FdCache = null,
-    /// Whether all bounds so far are in the order that their type defines. A copied row group has them as its file says.
-    type_ordered: bool = true,
+    /// Declared `ColumnOrder`s per output leaf across every row group placed so far.
+    column_orders: schema.ColumnOrdersTracker = .{},
     /// Whose row groups these are. Readers judge bounds by who wrote a file, so one that has nothing but copies from one
     /// writer keeps its name.
     writer: union(enum) { nobody, other: ?[]const u8, zpq } = .nobody,
@@ -370,6 +370,7 @@ pub const ParquetSink = struct {
             self.room = null;
 
             self.filters.deinit(a);
+            self.column_orders.deinit(a);
             self.row_groups.deinit(a);
             self.row_groups = .empty;
         }
@@ -433,7 +434,6 @@ pub const ParquetSink = struct {
         self.byte_copy = .{};
         self.bloom_stats = .{};
         self.committed = &.{};
-        self.type_ordered = true;
         self.writer = .nobody;
         self.output_started_ns = 0;
         self.encode_ns = 0;
@@ -570,7 +570,7 @@ pub const ParquetSink = struct {
             const wrapped = try a.alloc(Chunk, emit.chunks.len);
             defer a.free(wrapped);
             for (emit.chunks, wrapped) |*ch, *dst| dst.* = .{ .copied = ch };
-            try self.place(emit.rows, wrapped, emit.type_ordered, emit.writer);
+            try self.place(emit.rows, wrapped, emit.orders, emit.writer);
             self.raw_rgs_copied += emit.source_rgs;
         }
     }
@@ -624,13 +624,13 @@ pub const ParquetSink = struct {
         const wrapped = try a.alloc(Chunk, encoded.len);
         defer a.free(wrapped);
         for (encoded, wrapped) |enc, *dst| dst.* = .{ .built = enc };
-        try self.place(n, wrapped, true, .zpq);
+        try self.place(n, wrapped, .encoded, .zpq);
         self.tile_rgs_encoded += 1;
     }
 
     /// Write a row group whose columns are built or copied. Everything that can fail without output is prepared
     /// before the first byte goes out, so failures leave no partial row group behind.
-    fn place(self: *ParquetSink, n: usize, chunks: []Chunk, type_ordered: bool, writer: copied.Emit.Writer) !void {
+    fn place(self: *ParquetSink, n: usize, chunks: []Chunk, orders: copied.Emit.Orders, writer: copied.Emit.Writer) !void {
         const a = self.alloc();
         const fa = self.footerAllocator();
         const out_elems = try self.resolvedSchema();
@@ -685,7 +685,11 @@ pub const ParquetSink = struct {
             },
         };
 
-        if (!type_ordered) self.type_ordered = false;
+        switch (orders) {
+            .encoded => try self.column_orders.noteEncoded(a, out_elems, self.leaves),
+            .undeclared => try self.column_orders.noteUndeclared(a, out_elems, self.leaves),
+            .declared => |ord| try self.column_orders.noteDeclared(a, out_elems, self.leaves, ord),
+        }
         try self.noteWriter(writer);
         self.row_groups.appendAssumeCapacity(.{
             .columns = cols,
@@ -733,18 +737,23 @@ pub const ParquetSink = struct {
         const on = self.clocksOn();
         const began = if (on) clock.monoNs() else 0;
         try self.ensureHeader();
+        var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
+        defer footer_buf_arena.deinit();
+        const out_elems = try self.resolvedSchema();
+        const column_orders = try schema.finalizeOutputClaims(
+            footer_buf_arena.allocator(),
+            out_elems,
+            self.leaves,
+            self.row_groups.items,
+            &self.column_orders,
+            self.writer == .zpq,
+        );
+
         var out: SinkOut = .{ .sink = self };
         try page_index.placeCarried(&out, self.row_groups.items);
         try self.filters.write(self.alloc(), &out, self.row_groups.items);
 
-        const out_elems = try self.resolvedSchema();
-        if (self.writer == .zpq) for (self.row_groups.items) |*group| {
-            for (group.columns.items) |*chunk| schema.dropForeignDeprecatedBounds(chunk);
-        };
-
         {
-            var footer_buf_arena = std.heap.ArenaAllocator.init(self.alloc());
-            defer footer_buf_arena.deinit();
             const fmd: schema.FileMetaData = .{
                 .version = self.options.parquet_version.footer(),
                 .schema = std.ArrayList(schema.SchemaElement).fromOwnedSlice(out_elems),
@@ -754,10 +763,7 @@ pub const ParquetSink = struct {
                     .nobody, .zpq => schema.ZPQ_CREATED_BY,
                 },
                 .row_groups = self.row_groups,
-                .column_orders = if (self.type_ordered)
-                    try schema.FileMetaData.outputColumnOrdersForSchema(footer_buf_arena.allocator(), out_elems, null, &.{}, true)
-                else
-                    null,
+                .column_orders = column_orders,
             };
             var tw = thrift.Writer.init(footer_buf_arena.allocator());
             defer tw.deinit();

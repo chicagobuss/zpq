@@ -1767,6 +1767,151 @@ pub fn dropForeignDeprecatedBounds(chunk: *ColumnChunk) void {
     st.max = null;
 }
 
+/// Tracks declared `ColumnOrder` union members per output leaf across every row group written to a file.
+pub const ColumnOrdersTracker = struct {
+    pub const Entry = struct {
+        kind: enum { none, undeclared, declared, mixed } = .none,
+        member: i16 = 0,
+        saw_undeclared: bool = false,
+    };
+
+    entries: []Entry = &.{},
+
+    pub fn deinit(self: *ColumnOrdersTracker, allocator: std.mem.Allocator) void {
+        if (self.entries.len > 0) allocator.free(self.entries);
+        self.entries = &.{};
+    }
+
+    fn ensure(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, n_leaves: usize) !void {
+        if (self.entries.len == 0 and n_leaves > 0) {
+            self.entries = try allocator.alloc(Entry, n_leaves);
+            @memset(self.entries, .{});
+        }
+    }
+
+    pub fn noteEncoded(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype) !void {
+        try self.ensure(allocator, leaves.len);
+        for (leaves, self.entries) |leaf, *e| {
+            const elem = out_elems[leaf.element];
+            mergeEntry(e, .{ .kind = .declared, .member = elem.encodedColumnOrder() }, elem.boundOrder().hasOrder());
+        }
+    }
+
+    pub fn noteUndeclared(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype) !void {
+        try self.ensure(allocator, leaves.len);
+        for (leaves, self.entries) |leaf, *e| {
+            mergeEntry(e, .{ .kind = .undeclared, .saw_undeclared = true }, out_elems[leaf.element].boundOrder().hasOrder());
+        }
+    }
+
+    pub fn noteDeclared(self: *ColumnOrdersTracker, allocator: std.mem.Allocator, out_elems: []const SchemaElement, leaves: anytype, orders: []const i16) !void {
+        try self.ensure(allocator, leaves.len);
+        for (leaves, self.entries, 0..) |leaf, *e, j| {
+            const elem = out_elems[leaf.element];
+            const ord: i16 = if (j < orders.len) orders[j] else 0;
+            mergeEntry(e, .{ .kind = .declared, .member = ord }, elem.boundOrder().hasOrder());
+        }
+    }
+
+    fn mergeEntry(dst: *Entry, src: Entry, has_order: bool) void {
+        switch (dst.kind) {
+            .none => dst.* = src,
+            .mixed => {},
+            .undeclared => switch (src.kind) {
+                .none, .undeclared => {},
+                .mixed => dst.kind = .mixed,
+                .declared => {
+                    if (has_order and src.member != COLUMN_ORDER_TYPE_DEFINED) {
+                        dst.kind = .mixed;
+                    } else if (!has_order and src.member != 0 and src.member != COLUMN_ORDER_TYPE_DEFINED) {
+                        dst.kind = .mixed;
+                    } else {
+                        dst.kind = .declared;
+                        dst.member = src.member;
+                        dst.saw_undeclared = true;
+                    }
+                },
+            },
+            .declared => switch (src.kind) {
+                .none => {},
+                .mixed => dst.kind = .mixed,
+                .declared => {
+                    if (dst.member != src.member) dst.kind = .mixed;
+                },
+                .undeclared => {
+                    if (has_order and dst.member != COLUMN_ORDER_TYPE_DEFINED) {
+                        dst.kind = .mixed;
+                    } else if (!has_order and dst.member != 0 and dst.member != COLUMN_ORDER_TYPE_DEFINED) {
+                        dst.kind = .mixed;
+                    } else {
+                        dst.saw_undeclared = true;
+                    }
+                },
+            },
+        }
+    }
+};
+
+/// Single gatekeeper before a Parquet file's page indexes and footer are written:
+/// - On mixed `ColumnOrder`s for a leaf across row groups, strips chunk bounds and `ColumnIndex` across every
+///   row group and emits `0` (empty union).
+/// - Under `ZPQ_CREATED_BY` (`zpq_writer == true`), drops unmirrored foreign deprecated `min`/`max`, and strips
+///   bounds + `ColumnIndex` (emitting `0`) on leaves with no supported writer order.
+/// - Clears `column_index_out` when `offset_index_out` is absent so no orphan `ColumnIndex` is written.
+/// - Returns `null` only when every row group was a foreign copy without `column_orders`.
+pub fn finalizeOutputClaims(
+    allocator: std.mem.Allocator,
+    out_elems: []const SchemaElement,
+    leaves: anytype,
+    rgs: []RowGroup,
+    tracker: *const ColumnOrdersTracker,
+    zpq_writer: bool,
+) !?std.ArrayList(i16) {
+    if (tracker.entries.len == 0) {
+        return try FileMetaData.outputColumnOrdersForSchema(allocator, out_elems, null, &.{}, true);
+    }
+    var all_undeclared = !zpq_writer;
+    for (tracker.entries) |e| {
+        if (e.kind != .undeclared) all_undeclared = false;
+    }
+    var out: ?std.ArrayList(i16) = null;
+    if (!all_undeclared) {
+        var list: std.ArrayList(i16) = .empty;
+        errdefer list.deinit(allocator);
+        try list.ensureTotalCapacityPrecise(allocator, leaves.len);
+        for (leaves, tracker.entries) |leaf, e| {
+            const has_order = out_elems[leaf.element].boundOrder().hasOrder();
+            const ord: i16 = if (e.kind == .mixed or (zpq_writer and !has_order))
+                0
+            else if (e.kind == .declared)
+                e.member
+            else
+                out_elems[leaf.element].encodedColumnOrder();
+            list.appendAssumeCapacity(ord);
+        }
+        out = list;
+    }
+    for (rgs) |*rg| {
+        for (leaves, tracker.entries, 0..) |leaf, e, j| {
+            if (j >= rg.columns.items.len) continue;
+            const chunk = &rg.columns.items[j];
+            const has_order = out_elems[leaf.element].boundOrder().hasOrder();
+            const drop_bounds = e.kind == .mixed or (zpq_writer and !has_order);
+            if (zpq_writer) dropForeignDeprecatedBounds(chunk);
+            if (drop_bounds) {
+                if (chunk.meta_data) |*cm| {
+                    if (cm.statistics) |*st| st.stripBounds();
+                }
+                chunk.column_index_out = &.{};
+            }
+            if (chunk.offset_index_out.len == 0) {
+                chunk.column_index_out = &.{};
+            }
+        }
+    }
+    return out;
+}
+
 fn mirrors(deprecated: ?[]const u8, typed: ?[]const u8) bool {
     const d = deprecated orelse return true;
     const t = typed orelse return false;
@@ -3085,4 +3230,79 @@ test "boundOrder, encodedColumnOrder, supportsBloom, and outputColumnOrdersForSc
     try std.testing.expectError(error.ColumnOrderMismatch, FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&bad}, true));
     var blank: FileMetaData = .{ .version = 2, .schema = .empty, .num_rows = 1, .created_by = null, .row_groups = .empty, .column_orders = null };
     try std.testing.expect((try FileMetaData.outputColumnOrdersForSchema(a, &copy_schema, null, &.{&blank}, false)) == null);
+}
+
+test "ColumnOrdersTracker and finalizeOutputClaims preserve foreign orders, strip conflicts, and pair indexes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Leaf = struct { element: usize };
+    const elems = [_]SchemaElement{
+        .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null },
+        .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .REQUIRED, .name = "s", .num_children = null, .scale = null, .precision = null, .field_id = null, .logical_type = .{ .STRING = .{} }, .converted_type = .UTF8 },
+        .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 12, .repetition_type = .REQUIRED, .name = "iv", .num_children = null, .scale = null, .precision = null, .field_id = null, .converted_type = .INTERVAL },
+    };
+    const leaves = [_]Leaf{ .{ .element = 1 }, .{ .element = 2 } };
+    const makeRg = struct {
+        fn go(aa: std.mem.Allocator, has_oi: bool) !RowGroup {
+            var cols: std.ArrayList(ColumnChunk) = .empty;
+            for ([_]Type{ .BYTE_ARRAY, .FIXED_LEN_BYTE_ARRAY }) |phys| {
+                try cols.append(aa, .{
+                    .file_path = null,
+                    .file_offset = 0,
+                    .column_index_out = "ci",
+                    .offset_index_out = if (has_oi) "oi" else &.{},
+                    .meta_data = .{
+                        .type = phys,
+                        .encodings = .empty,
+                        .path_in_schema = .empty,
+                        .codec = .UNCOMPRESSED,
+                        .num_values = 1,
+                        .total_uncompressed_size = 1,
+                        .total_compressed_size = 1,
+                        .data_page_offset = 0,
+                        .index_page_offset = null,
+                        .dictionary_page_offset = null,
+                        .statistics = .{ .min = "z", .max = "a", .min_value = "a", .max_value = "c" },
+                    },
+                });
+            }
+            return .{ .columns = cols, .total_byte_size = 2, .num_rows = 1 };
+        }
+    }.go;
+
+    // Pure copy with foreign order [99, 77] keeps orders and bounds when OffsetIndex is present.
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteDeclared(a, &elems, &leaves, &.{ 99, 77 });
+        var rgs = [_]RowGroup{try makeRg(a, true)};
+        const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)).?;
+        try std.testing.expectEqualSlices(i16, &.{ 99, 77 }, co.items);
+        try std.testing.expectEqualStrings("a", rgs[0].columns.items[0].meta_data.?.statistics.?.min_value.?);
+        try std.testing.expectEqualStrings("ci", rgs[0].columns.items[0].column_index_out);
+    }
+
+    // Conflicting orders ([99, 1] + encoded [1, 0]) strip bounds + ColumnIndex and emit [0, 0].
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteDeclared(a, &elems, &leaves, &.{ 99, 1 });
+        try tr.noteEncoded(a, &elems, &leaves);
+        var rgs = [_]RowGroup{ try makeRg(a, true), try makeRg(a, true) };
+        const co = (try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, true)).?;
+        try std.testing.expectEqualSlices(i16, &.{ 0, 0 }, co.items);
+        for (rgs) |rg| for (rg.columns.items) |ch| {
+            try std.testing.expect(ch.meta_data.?.statistics.?.min_value == null);
+            try std.testing.expect(ch.meta_data.?.statistics.?.min == null);
+            try std.testing.expectEqual(@as(usize, 0), ch.column_index_out.len);
+        };
+    }
+
+    // Pure undeclared copy returns null column_orders, still clears orphan ColumnIndex without OffsetIndex.
+    {
+        var tr: ColumnOrdersTracker = .{};
+        try tr.noteUndeclared(a, &elems, &leaves);
+        var rgs = [_]RowGroup{try makeRg(a, false)};
+        try std.testing.expect((try finalizeOutputClaims(a, &elems, &leaves, &rgs, &tr, false)) == null);
+        try std.testing.expectEqual(@as(usize, 0), rgs[0].columns.items[0].column_index_out.len);
+    }
 }

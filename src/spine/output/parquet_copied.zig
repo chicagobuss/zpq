@@ -98,11 +98,16 @@ pub const Emit = struct {
     /// Number of input raw row groups represented by this emitted row group (`1` for a single copy, `>= 2` when coalesced).
     source_rgs: usize = 1,
     chunks: []Chunk,
-    /// True if every source frame in this emitted group declared TYPE_DEFINED column orders for all output leaves.
-    type_ordered: bool,
+    /// Declared `ColumnOrder`s carried by this emitted row group in output leaf order.
+    orders: Orders,
     /// `.source(created_by)` for a pure byte copy (no recompression, no coalescing), `.zpq` otherwise.
     writer: Writer,
 
+    pub const Orders = union(enum) {
+        encoded,
+        undeclared,
+        declared: []const i16,
+    };
     pub const Writer = union(enum) { source: ?[]const u8, zpq };
 };
 
@@ -1105,7 +1110,7 @@ pub const Group = struct {
         return .{
             .rows = entry.rows,
             .chunks = out_chunks,
-            .type_ordered = frameIsTypeOrdered(raw, srcs),
+            .orders = try frameColumnOrders(ea, raw, srcs),
             .writer = if (!any_recompressed) .{ .source = raw.meta.created_by } else .zpq,
         };
     }
@@ -1157,20 +1162,14 @@ pub const Group = struct {
                     };
                 }
                 var merged_rows: usize = 0;
-                var type_ordered = true;
-                for (rem[0..used]) |entry| {
-                    merged_rows += entry.rows;
-                    const srcs = try ea.alloc(SourceChunk, n_cols);
-                    for (0..n_cols) |i| srcs[i] = try resolveSourceChunk(entry.frame, entry.raw, i);
-                    if (!frameIsTypeOrdered(entry.raw, srcs)) type_ordered = false;
-                }
+                for (rem[0..used]) |entry| merged_rows += entry.rows;
                 return .{
                     .used = used,
                     .emit = .{
                         .rows = merged_rows,
                         .source_rgs = used,
                         .chunks = out_chunks,
-                        .type_ordered = type_ordered,
+                        .orders = .encoded,
                         .writer = .zpq,
                     },
                 };
@@ -1384,19 +1383,13 @@ fn isWholeContiguous(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) b
     return true;
 }
 
-fn frameIsTypeOrdered(raw: *const frame.RawRowGroup, srcs: []const SourceChunk) bool {
-    const orders = if (raw.meta.column_orders) |co| co.items else return false;
-    for (srcs) |sc| {
-        if (sc.leaf >= orders.len) return false;
-        const cm = raw.rg.columns.items[sc.leaf].meta_data orelse return false;
-        const stored = raw.meta.storedSchema(cm.path_in_schema.items) orelse return false;
-        if (stored.element.boundOrder().hasOrder()) {
-            if (orders[sc.leaf] != schema.COLUMN_ORDER_TYPE_DEFINED) return false;
-        } else {
-            if (orders[sc.leaf] != 0 and orders[sc.leaf] != schema.COLUMN_ORDER_TYPE_DEFINED) return false;
-        }
+fn frameColumnOrders(ea: Allocator, raw: *const frame.RawRowGroup, srcs: []const SourceChunk) !Emit.Orders {
+    const co = if (raw.meta.column_orders) |c| c.items else return .undeclared;
+    const out = try ea.alloc(i16, srcs.len);
+    for (srcs, out) |sc, *dst| {
+        dst.* = if (sc.leaf < co.len) co[sc.leaf] else 0;
     }
-    return true;
+    return .{ .declared = out };
 }
 
 fn frameUncompressedBytes(raw: *const frame.RawRowGroup, n_cols: usize) !u64 {

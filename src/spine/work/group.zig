@@ -39,6 +39,7 @@ const Form = @import("lists.zig").Form;
 const Lists = @import("lists.zig").Lists;
 const shares_of = @import("shares.zig");
 const block = @import("block.zig");
+const Split = @import("split.zig").Split;
 const per_entry = @import("../per_entry.zig");
 const Block = block.Block;
 const Scratch = @import("../../core/scratch.zig").Scratch;
@@ -1558,19 +1559,37 @@ const Group = struct {
             },
             .had => return,
         };
+        const each = groups orelse return s.foldValues(part, .only, lanes, values);
+        var room: Split = undefined;
+        const few = room.of(each, lanes) orelse return s.foldValues(part, .{ .each = each }, lanes, values);
+        mark(.group_split, each.len);
+        for (0..few.len) |i| if (few.lanes(i)) |theirs|
+            try s.foldValues(part, .{ .one = few.first + i }, theirs, values);
+    }
+
+    /// Where rows go.
+    const To = union(enum) {
+        /// To the group that there is without keys. `tileUngrouped` has counted them.
+        only,
+        one: usize,
+        each: []const u32,
+    };
+
+    fn foldValues(s: *const Group, part: *Part, to: To, lanes: rows.Lanes, values: @FieldType(Brought, "values")) !void {
         var f_lanes: [rows.block]u32 = undefined;
         var f_groups: [rows.block]u32 = undefined;
         for (values.args, 0..) |arg, which| {
             if (s.layout.isDistinct(which)) continue;
-            if (groups == null and s.plan.totals[which].keep == .count) continue; // `tileUngrouped` has counted them
+            if (to == .only and s.plan.totals[which].keep == .count) continue;
             if (values.settled.len > 0 and values.settled[which]) continue;
             const mask = if (values.keeps.len > 0) values.keeps[which] else &.{};
-            const eff = applyMask(mask, groups, lanes, &f_groups, &f_lanes) orelse continue;
+            const eff = applyMask(mask, if (to == .each) to.each else null, lanes, &f_groups, &f_lanes) orelse continue;
             const arg2 = if (values.args2.len > 0) values.args2[which] else null;
-            if (eff.groups) |gs|
-                try part.fold(which, gs, eff.lanes, arg, arg2, values.base)
-            else
-                try part.foldInto(which, 0, eff.lanes, arg, arg2, values.base);
+            switch (to) {
+                .each => try part.fold(which, eff.groups.?, eff.lanes, arg, arg2, values.base),
+                .only => try part.foldInto(which, 0, eff.lanes, arg, arg2, values.base),
+                .one => |group| try part.foldInto(which, group, eff.lanes, arg, arg2, values.base),
+            }
         }
     }
 

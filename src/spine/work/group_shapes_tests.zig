@@ -38,6 +38,9 @@ const Plan = struct {
 };
 const by_name: []const c.ProgramId = &.{.of(0)};
 const by_two: []const c.ProgramId = &.{ .of(1), .of(2) };
+/// So few that the rows of a block are sorted by them.
+const by_kind: []const c.ProgramId = &.{.of(2)};
+const groupings = [_][]const c.ProgramId{ by_name, by_two, by_kind };
 const plans = [_]Plan{
     .{ .keys = by_name, .loop = .general },
     .{ .keys = by_name, .loop = .general, .then = .shared },
@@ -50,12 +53,15 @@ const plans = [_]Plan{
     .{ .keys = by_two, .loop = .general },
     .{ .keys = by_two, .loop = .coded },
     .{ .keys = by_two, .loop = .coded, .only_counts = true },
+    .{ .keys = by_kind, .loop = .general },
+    .{ .keys = by_kind, .loop = .coded },
 };
 /// So many that a worker with little memory soon has too many, and few enough that their codes still have room.
 const different = 300;
 
 fn stepOf(comptime plan: Plan) c.Step {
-    const keys: c.Schema = if (plan.keys.len == 1) &.{name} else &.{ size, kind };
+    var keys: c.Schema = &.{};
+    for (plan.keys) |key| keys = keys ++ .{([_]c.Field{ name, size, kind })[key.index()]};
     const some = if (plan.only_counts) 1 else totals.len;
     return .{ .relation = .of(0), .inputs = &.{}, .schema = keys ++ totals_of[0..some], .op = .{ .group = .{
         .keys = plan.keys,
@@ -182,10 +188,8 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const plain = try example(arena.allocator(), which);
-        const want = [_][]const Group{
-            try groupsOf(arena.allocator(), plain, by_name),
-            try groupsOf(arena.allocator(), plain, by_two),
-        };
+        var want: [groupings.len][]const Group = undefined;
+        for (&want, groupings) |*groups, keys| groups.* = try groupsOf(arena.allocator(), plain, keys);
         var ways: shapes.Ways = try .init(t.allocator, plain);
         defer ways.deinit();
         while (ways.next()) |way| {
@@ -213,7 +217,9 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
                         },
                     }),
                     .workers = workers,
-                    .want = want[plan.keys.len - 1],
+                    .want = for (groupings, want) |keys, groups| {
+                        if (keys.ptr == plan.keys.ptr) break groups;
+                    } else unreachable,
                     .plan = plan,
                 };
                 begun += 1;
@@ -243,7 +249,7 @@ test "spine group: the groups are the same in whatever way tiles say the rows, a
     }
     for (std.enums.values(shapes.Path)) |path| for (shapes.Said.all, 0..) |said, form| {
         const wanted = switch (path) {
-            .group_by_key, .group_hands_over, .group_shared_by_key, .group_waits, .group_found_own => true,
+            .group_by_key, .group_hands_over, .group_shared_by_key, .group_waits, .group_found_own, .group_split => true,
             // Both keys have to come in codes, and the other one stands beside this one.
             .group_by_grid, .group_counted_in_grid => said.data == .codes and
                 shapes.Said.all[(form + shapes.Ways.apart) % shapes.Said.all.len].data == .codes,

@@ -1421,9 +1421,14 @@ pub const Part = struct {
             inline else => |keep| {
                 const Arg = totals_of.Of(keep).Arg;
                 const kept = part.total(keep, which, group);
+                const step = if (@hasDecl(totals_of.Of(keep), "at_once")) totals_of.Of(keep).at_once else rows.block;
                 var buffer: [rows.block]Arg = undefined;
-                switch (Block(Arg).of(arg orelse .{ .data = .omitted }, lanes)) {
-                    inline else => |from| try kept.addAll(part.a, from.present(&buffer)),
+                var from: usize = 0;
+                while (from < lanes.each.len) : (from += step) {
+                    const some: rows.Lanes = .{ .each = lanes.each[from..@min(from + step, lanes.each.len)], .run = lanes.run };
+                    switch (Block(Arg).of(arg orelse .{ .data = .omitted }, some)) {
+                        inline else => |values| try kept.addAll(part.a, values.present(&buffer)),
+                    }
                 }
             },
         }

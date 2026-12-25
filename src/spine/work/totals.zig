@@ -161,11 +161,13 @@ pub const Wide = struct {
     sum: dec_sum.DecSum align(8) = .{},
 
     pub const Arg = i128;
+    /// Of a whole block, the values that were put side by side would take half of the first cache.
+    pub const at_once = 128;
     pub fn add(t: *Wide, _: Allocator, x: i128) !void {
         t.addMany(x, 1);
     }
     pub fn addAll(t: *Wide, _: Allocator, values: []const i128) !void {
-        for (values) |x| t.addMany(x, 1);
+        t.addMany(sumOf(values), values.len);
     }
     pub fn addTimes(t: *Wide, _: Allocator, x: i128, times: u64) !void {
         if (times > 0) t.addMany(@as(i192, x) * times, times);
@@ -185,6 +187,31 @@ pub const Wide = struct {
     }
     pub fn value(t: Wide) !?rows.Value {
         return if (try t.sum.result()) |sum| .{ .wide = sum } else null;
+    }
+    /// Every word of so many values in two halves, none of whose sums can overflow.
+    fn sumOf(values: []const i128) i192 {
+        std.debug.assert(values.len <= rows.block);
+        const some = if (builtin.cpu.arch.isWasm()) 1 else 4;
+        const Words = @Vector(2 * some, u64);
+        // The upper word has a sign. Made larger by 2^63 it has none.
+        const more: [2]u64 = if (builtin.cpu.arch.endian() == .little) .{ 0, 1 << 63 } else .{ 1 << 63, 0 };
+        var lows: Words = @splat(0);
+        var highs: Words = @splat(0);
+        const whole = values.len - values.len % some;
+        var from: usize = 0;
+        while (from < whole) : (from += some) {
+            const words = @as(Words, @bitCast(values[from..][0..some].*)) ^ @as(Words, @bitCast(@as([some][2]u64, @splat(more))));
+            lows += words & @as(Words, @splat(std.math.maxInt(u32)));
+            highs += words >> @splat(32);
+        }
+        var sum: i192 = -(@as(i192, @intCast(whole)) << 127);
+        for (@as([some][2]u64, @bitCast(lows)), @as([some][2]u64, @bitCast(highs))) |low, high| {
+            const upper: usize = if (builtin.cpu.arch.endian() == .little) 1 else 0;
+            sum += (@as(i192, high[1 - upper]) << 32) + low[1 - upper];
+            sum += ((@as(i192, high[upper]) << 32) + low[upper]) << 64;
+        }
+        for (values[whole..]) |x| sum += x;
+        return sum;
     }
     fn addMany(t: *Wide, x: i192, n: u64) void {
         var sum = t.sum;
@@ -1067,6 +1094,33 @@ test "totals: a block of integers adds up to the same as one after the other, ho
         try std.testing.expectEqual(values.len > 0, t.twice & 1 == 1);
         try t.addAll(std.testing.allocator, values);
         try std.testing.expectEqual(2 * want, t.twice >> 1);
+    }
+}
+
+test "totals: a block of decimals adds up to the same as one after the other, however large they are" {
+    var prng: std.Random.DefaultPrng = .init(12);
+    const random = prng.random();
+    const most = std.math.maxInt(i128);
+    const least = std.math.minInt(i128);
+    const ends = [_]i128{ least, least + 1, most, -1, 0, 1, 1 << 32, -1 << 32, 1 << 63, -1 << 63, 1 << 64, -1 << 64, (1 << 64) - 1, 1 << 96 };
+    var room: [rows.block]i128 = undefined;
+    for (0..700) |round| {
+        const values = room[0..if (round < 80) round else if (round < 90) room.len else random.uintAtMost(usize, room.len)];
+        for (values) |*x| x.* = switch (round % 5) {
+            0 => random.int(i128),
+            1 => ends[random.uintLessThan(usize, ends.len)],
+            2 => random.int(i40),
+            3 => least,
+            else => most,
+        };
+        var want: i192 = 0;
+        for (values) |x| want += x;
+        var t: Wide = .{};
+        for (1..3) |times| {
+            try t.addAll(std.testing.allocator, values);
+            try std.testing.expectEqual(@as(i192, @intCast(times)) * want, t.sum.get());
+            try std.testing.expectEqual(times * values.len, t.sum.n);
+        }
     }
 }
 

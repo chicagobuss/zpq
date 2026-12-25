@@ -52,6 +52,17 @@ pub fn reached(path: shapes.Path) Reached {
             ,
             .rows = 12_000,
         } },
+        // Six groups, so each has many of the rows that a loop takes at once.
+        .group_split => .{ .by = .{
+            .sql = "SELECT k, count(*) AS n, sum(i) AS s, max(x) AS high FROM " ++ F ++
+                "group_order.parquet' GROUP BY k ORDER BY s, k LIMIT 3",
+            .answer =
+            \\{"k":"kappa","n":668,"s":330660,"high":9977500093415408}
+            \\{"k":"beta","n":1067,"s":422532,"high":9952681516671400}
+            \\{"k":"mu","n":3233,"s":643367,"high":9982514917432752}
+            ,
+            .rows = 12_000,
+        } },
         .eval_decimal_half => .{ .by = .{
             .sql = "SELECT sum(d9 * d9) AS a FROM " ++ F ++ "decimal_int96_page_index.parquet'",
             .answer =

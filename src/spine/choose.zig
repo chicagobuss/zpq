@@ -2732,9 +2732,11 @@ const Planner = struct {
             if (target.op != .read) continue;
             const plan = &target.op.read;
             if (plan.best_first != null or plan.first_rows != null) continue;
+            const keeps_all = p.keepsAll(one);
             plan.wanted = .{
                 .rows = rows,
-                .first_tile = !(p.keepsAll(one) or p.sourceAt(plan.source).remote),
+                .keeps_all = keeps_all,
+                .first_tile = !(keeps_all or p.sourceAt(plan.source).remote),
             };
         }
     }

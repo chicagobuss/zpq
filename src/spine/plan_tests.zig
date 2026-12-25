@@ -2466,11 +2466,11 @@ test "plan: a read is told how many rows may be enough only if a LIMIT without a
         .{ "SELECT a FROM t UNION ALL SELECT a FROM far LIMIT 4", &.{ .{ .rows = 4 }, .{ .rows = 4 } } },
         // Not every row counts: local filtered/joined reads probe the first surviving segment's first tile;
         // remote reads stay segment-bounded.
-        .{ "SELECT a FROM t WHERE a > 1 LIMIT 4", &.{.{ .rows = 4, .first_tile = true }} },
-        .{ "SELECT a FROM far WHERE a > 1 LIMIT 4", &.{.{ .rows = 4 }} },
-        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4, .first_tile = true } } },
+        .{ "SELECT a FROM t WHERE a > 1 LIMIT 4", &.{.{ .rows = 4, .keeps_all = false, .first_tile = true }} },
+        .{ "SELECT a FROM far WHERE a > 1 LIMIT 4", &.{.{ .rows = 4, .keeps_all = false }} },
+        .{ "SELECT t.a FROM t JOIN dim ON t.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4, .keeps_all = false, .first_tile = true } } },
         // The other side of a join, or what is grouped or put in order, is read whole.
-        .{ "SELECT far.a FROM far JOIN dim ON far.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4 } } },
+        .{ "SELECT far.a FROM far JOIN dim ON far.a = dim.k LIMIT 4", &.{ null, .{ .rows = 4, .keeps_all = false } } },
         .{ "SELECT a, count(*) AS n FROM far GROUP BY a LIMIT 4", &.{null} },
         .{ "SELECT a FROM far ORDER BY a LIMIT 4", &.{null} },
         // A LIMIT inside a subquery counts for its own read, whatever takes its rows.

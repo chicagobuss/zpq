@@ -1229,6 +1229,8 @@ pub const ReadPlan = struct {
 
     pub const Wanted = struct {
         rows: usize,
+        /// Whether every row the reader hands out counts toward `rows` (no filter or join drops rows).
+        keeps_all: bool = true,
         /// Probe the first surviving nonempty segment's first tile before waking later workers.
         /// Used for local filtered or joined reads under an unordered LIMIT.
         first_tile: bool = false,

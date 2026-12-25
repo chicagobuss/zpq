@@ -666,7 +666,7 @@ test "spine limits: first_tile LIMIT handles small first row group, pruned prefi
         try q.init(t.allocator, sql, .{ .workers = 4, .all_workers = true, .memory = 64 << 20 }, null, null);
         defer q.deinit();
         const rstep = q.plan.attempts[0].steps[0].op.read;
-        try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 7, .first_tile = true }), rstep.wanted);
+        try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 7, .keeps_all = false, .first_tile = true }), rstep.wanted);
         const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 4 << 20 }, q.bound.sources[0], rstep, 4, rstep.cuts, q.programs.evaluator(), .{});
         defer r.deinit();
         defer r.close();
@@ -702,7 +702,7 @@ test "spine limits: first_tile LIMIT handles small first row group, pruned prefi
         defer q.deinit();
         var reads_seen: usize = 0;
         for (q.plan.attempts[0].steps) |step| if (step.op == .read) {
-            try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 4, .first_tile = true }), step.op.read.wanted);
+            try t.expectEqual(@as(?c.ReadPlan.Wanted, .{ .rows = 4, .keeps_all = false, .first_tile = true }), step.op.read.wanted);
             const r = try read.open(null, .{ .allocator = t.allocator, .bytes = 4 << 20 }, q.bound.sources[step.op.read.source.index()], step.op.read, 4, step.op.read.cuts, q.programs.evaluator(), .{});
             defer r.deinit();
             defer r.close();

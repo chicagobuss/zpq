@@ -543,3 +543,111 @@ test "spine read: the environment says how much is asked for at once, or is refu
         try t.expectEqualStrings("{\"n\":20496}\n", out.written());
     }
 }
+
+test "spine read: filtered LIMIT marks keeps_all false, fetches little at first, and widens if needed" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.serve(groups);
+    defer f.deinit();
+
+    // 1. choose.zig sets keeps_all from keepsAll(one).
+    for ([_]struct { []const u8, bool, bool }{
+        .{ "SELECT k FROM '" ++ url ++ "' LIMIT 2", true, true },
+        .{ "SELECT k FROM '" ++ url ++ "' WHERE k % 2 = 0 LIMIT 2", false, true },
+        .{ "SELECT x.k FROM '" ++ url ++ "' x JOIN '" ++ url ++ "' y ON x.k = y.k LIMIT 2", false, false },
+    }) |case| {
+        const sql, const want_all, const all_reads = case;
+        errdefer std.debug.print("case: {s}\n", .{sql});
+        var q: query.Query = undefined;
+        try q.init(t.allocator, sql, .{ .workers = 4, .memory = 64 << 20 }, &f.transport, null);
+        defer q.deinit();
+        var saw_wanted = false;
+        for (q.plan.attempts[0].steps) |step| if (step.op == .read) {
+            if (step.op.read.wanted) |w| {
+                saw_wanted = true;
+                try t.expectEqual(want_all, w.keeps_all);
+            } else if (all_reads) {
+                return error.MissingWanted;
+            }
+        };
+        try t.expect(saw_wanted);
+    }
+
+    // 2. Single row group larger than 2 * least: `.grow` stays small when stopped on tile 0,
+    // keeps pumps unbounded, and matches a full read under generous and tight memory.
+    const sizes: [12]usize = @splat(1 << 20);
+    const one_rg = try longTexts(a, &sizes, sizes.len);
+    try f.server.serveBytes("obj", one_rg);
+    const src = try read.describe(&f.transport, a, t.allocator, &f.endings, url);
+    var p = try everything(a, src, .{ .bytes = 64 << 20, .segments = 4, .jobs = 4, .part = 1 << 20 });
+    p.wanted = .{ .rows = 1, .keeps_all = false };
+    const before = f.server.get_bytes;
+    {
+        const r = try opened(&f, src, p, 1);
+        defer r.deinit();
+        defer r.close();
+        try t.expectEqual(@as(?C.Reader.Promising, .{ .segments = 1 }), r.promising);
+        try t.expectEqual(std.math.maxInt(usize), r.pumps);
+        try t.expect(try r.segment(0, 0));
+        try t.expectEqual(@as(usize, 1), (try r.nextTile(0, .{})).?.offer.tile.len);
+        try t.expectEqual(@as(?C.Next, null), try r.nextTile(0, .{ .stop = true }));
+    }
+    try t.expect(f.server.get_bytes - before < one_rg.len / 2);
+
+    const want = try Dump.all(a, &f.transport, src, try everything(a, src, .{ .bytes = 64 << 20 }));
+    for ([_]usize{ 64 << 20, 8 << 20 }) |mem| {
+        var got: Dump = .{};
+        const r = try openedIn(&f, src, p, 1, mem);
+        defer r.deinit();
+        defer r.close();
+        var at: usize = 0;
+        while (try r.segment(0, at)) : (at += 1) {
+            var row: usize = 0;
+            while (try r.nextTile(0, .{})) |next| {
+                try got.add(a, next.offer.tile, row);
+                row += next.offer.tile.len;
+            }
+        }
+        try t.expectEqualStrings(want.text.items, got.text.items);
+    }
+
+    // 3. Unfiltered LIMIT (`keeps_all = true`): stays at `p.least` for tiny LIMITs, scales for partial LIMITs,
+    // and drops to ordinary whole-RG mode (`p.soon = .no`) when all rows of the RG are wanted.
+    {
+        var p_small = p;
+        p_small.wanted = .{ .rows = 1, .keeps_all = true };
+        const b0 = f.server.get_bytes;
+        {
+            const r = try opened(&f, src, p_small, 1);
+            defer r.deinit();
+            defer r.close();
+            try t.expectEqual(std.math.maxInt(usize), r.pumps);
+            try t.expect(try r.segment(0, 0));
+            try t.expectEqual(@as(usize, 1), (try r.nextTile(0, .{})).?.offer.tile.len);
+            try t.expectEqual(@as(?C.Next, null), try r.nextTile(0, .{ .stop = true }));
+        }
+        try t.expect(f.server.get_bytes - b0 < one_rg.len / 2);
+
+        for ([_]struct { usize, bool }{ .{ 6, true }, .{ sizes.len, false } }) |case| {
+            const rows_want, const expect_paged = case;
+            var p_unfilt = p;
+            p_unfilt.wanted = .{ .rows = rows_want, .keeps_all = true };
+            var got: Dump = .{};
+            const r = try openedIn(&f, src, p_unfilt, 1, 64 << 20);
+            defer r.deinit();
+            defer r.close();
+            try t.expectEqual(expect_paged, r.pumps == std.math.maxInt(usize));
+            var at: usize = 0;
+            while (try r.segment(0, at)) : (at += 1) {
+                var row: usize = 0;
+                while (try r.nextTile(0, .{})) |next| {
+                    try got.add(a, next.offer.tile, row);
+                    row += next.offer.tile.len;
+                }
+            }
+            try t.expectEqualStrings(want.text.items, got.text.items);
+        }
+    }
+}

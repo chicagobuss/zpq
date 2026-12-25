@@ -81,7 +81,9 @@ const Piece = struct {
     /// See `feed.leastRoom`.
     least: usize,
     /// Whether a LIMIT may need no more than its first rows.
-    soon: bool = false,
+    /// `fixed`: byte bound for an unfiltered LIMIT (`rows still wanted / rows * size`, at least `least`).
+    /// `grow`: filtered or joined LIMIT; start at two pages and widen once past the initial step.
+    soon: union(enum) { no, fixed: usize, grow } = .no,
     state: enum { waiting, coming, here, lent, leaving, gone, failed } = .waiting,
     /// Its spans, one after another.
     bytes: []u8 = &.{},
@@ -267,7 +269,12 @@ pub const Remote = struct {
                 .ask = ask,
                 .wait = wait,
                 .drop = forget,
-            } }, g, r.plan, n, p.soon);
+                .widen = if (p.soon == .grow) widen else null,
+            } }, g, r.plan, n, switch (p.soon) {
+                .no => .full,
+                .fixed => .least,
+                .grow => .grow,
+            });
             p.feeds = feeds;
             p.state = .here;
             r.fed += 1;
@@ -304,13 +311,19 @@ pub const Remote = struct {
         if (fits and p.least > p.size / 2) return null;
         // With pages that are larger than the window it comes alone, and it gets more if that fits beside its tile.
         if (p.least > window.bytes) return if (p.least +| p.decoded <= r.cap()) p.least else window.bytes;
-        if (p.soon) return p.least;
         // As many share the window as have room for their tiles beside it, and one that is on its way, if there are.
         const tiles_beside = (r.cap() -| window.bytes) / @max(1, p.decoded);
         const room = @min(window.bytes / @max(1, p.least), tiles_beside +| 1, most_shares);
         const shares = @max(1, @min(room, r.due));
         const share = window.bytes / shares;
-        return if (p.size <= share) null else share;
+        return switch (p.soon) {
+            .no => if (p.size <= share) null else share,
+            .fixed => |need| blk: {
+                const bound = @min(need, share);
+                break :blk if (p.size <= bound) null else bound;
+            },
+            .grow => if (p.chosen == null and p.unsure == null and p.size > 0) @min(p.size, share) else if (p.size <= share) null else share,
+        };
     }
     fn settle(r: *Remote, p: *Piece) void {
         if (p.unsure == null) return;
@@ -501,6 +514,32 @@ pub const Remote = struct {
             } else r.change.waitUncancelable(io, &r.lock);
         }
         if (load.err) |err| return err;
+    }
+    fn openAhead(r: *Remote, from: usize) void {
+        if (r.ahead >= r.pieces.len) return;
+        // Those before it had too few rows and hold nothing any more. Now all others are due, and until it is known
+        // which of them can be spared nobody has anything to do.
+        if (r.unasked) r.askDictionaries(r.ahead, r.workers.len);
+        r.unasked = false;
+        r.ahead = std.math.maxInt(usize);
+        var rest_bytes: usize = 0;
+        for (r.pieces[from..]) |*other| if (other.state == .waiting or other.feeds != null) {
+            rest_bytes +|= other.size;
+        };
+        const window = r.plan.window;
+        const bigger = std.math.clamp(rest_bytes / @max(1, window.jobs), @min(least_part, window.part), window.part);
+        r.part = @max(r.part, bigger);
+        r.changed();
+    }
+    fn widen(ctx: *anyopaque, piece: usize) void {
+        const r = get(ctx);
+        r.lock.lockUncancelable(io);
+        defer r.lock.unlock(io);
+        if (r.closed) return;
+        r.openAhead(piece);
+        if (r.pieces[piece].feeds) |feeds| {
+            for (feeds.columns) |*col| if (col.*) |*one| one.widen(list);
+        }
     }
     fn forget(ctx: *anyopaque, load: *Load) void {
         const r = get(ctx);
@@ -760,14 +799,7 @@ pub const Remote = struct {
         }
         w.n = n;
         w.from = 0;
-        if (n >= r.ahead) {
-            // Those before it had too few rows and hold nothing any more. Now all others are due, and until it is known
-            // which of them can be spared nobody has anything to do.
-            if (r.unasked) r.askDictionaries(r.ahead, r.workers.len);
-            r.unasked = false;
-            r.ahead = std.math.maxInt(usize);
-            r.changed();
-        }
+        if (n >= r.ahead) r.openAhead(r.ahead);
         const p = &r.pieces[n];
         segments.count(p.footer_says, p.by_bloom, r.from_steps, id);
         if (id < r.from_steps.seen.len) {
@@ -1107,8 +1139,24 @@ pub fn open(
     if (promising_mark == null) r.askDictionaries(0, workers) else r.unasked = true;
     var soon: usize = 0;
     for (r.pieces) |p| r.largest = @max(r.largest, p.decoded);
+    const keeps_all = if (plan.wanted) |w| w.keeps_all else false;
+    var prior_rows: usize = 0;
     for (r.pieces, 0..) |*p, n| {
-        p.soon = n < sufficient orelse 0;
+        if (n < sufficient orelse 0) {
+            if (!keeps_all) {
+                p.soon = .grow;
+            } else {
+                const want_rows = plan.wanted.?.rows;
+                if (prior_rows +| p.rows <= want_rows or p.rows == 0) {
+                    p.soon = .no;
+                } else {
+                    const need_rows = want_rows -| prior_rows;
+                    const est: usize = @intCast((@as(u128, p.size) * need_rows + p.rows - 1) / p.rows);
+                    p.soon = .{ .fixed = @max(p.least, est) };
+                }
+            }
+        } else p.soon = .no;
+        if (p.footer_says != .none) prior_rows +|= p.rows;
         if (p.state == .waiting) if (p.unsure) |one| {
             // A column that is as large as that comes page by page, and with it all the others.
             if (r.shareOf(p) != null) {

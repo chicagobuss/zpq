@@ -6,8 +6,7 @@ when present). CI runs native macOS runners on both Apple silicon (`macos-15`) a
 
 Local file I/O goes through `src/local_fs.zig` (`std.posix`, libc on every zpq binary), so the same code serves Linux
 and macOS. Linux-only fast paths include batched `getdents64` directory reads behind glob expansion (macOS lists
-directories with `std.Io.Dir`), `copy_file_range` block sharing, `posix_fadvise`, and the epoll loop (`src/io/epoll.zig`,
-whose tests skip elsewhere). Shipped release archives target macOS 11.0 (`-Dtarget=aarch64-macos.11.0`), whereas an
+directories with `std.Io.Dir`), `copy_file_range` block sharing and `posix_fadvise`. Shipped release archives target macOS 11.0 (`-Dtarget=aarch64-macos.11.0`), whereas an
 unversioned local `-Dtarget=aarch64-macos` build defaults to macOS 15.0 (Zig 0.17's default).
 
 ## Checking on a Mac

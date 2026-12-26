@@ -18,5 +18,4 @@ On Linux, zpq tells the kernel which parts of a file come next (`posix_fadvise(P
 All of this is advice. It changes neither an answer nor an error, and in a file that is already in memory nothing is read
 ahead. On non-POSIX systems the pages come in as they are used.
 
-On the 0.7.0 default engine, `ZPQ_IO_PROFILE`, `ZPQ_IO_WINDOW_MIB`, `ZPQ_IO_THREADS`, `ZPQ_FOOTER_PARSE`, and
-`--cache` no longer do anything (local reads always go through the page cache); they still affect the 0.6 engine path.
+`--cache` is accepted and changes nothing: local reads always go through the page cache.

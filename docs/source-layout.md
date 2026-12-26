@@ -4,7 +4,7 @@ Where each part of the engine lives.
 
 ```
 src/
-  zpq.zig                Public surface — exports core.*, spine, engine, frontend, fanout, io.*
+  zpq.zig                Public surface — exports core.*, spine, frontend, fanout, io.*
   cli/                   zpq binary entry, argument parsing, help text, footer inspect
   lambda/                zpq-lambda binary entry (AWS Lambda bootstrap) and cold-start linker layout
   libzpq/                C ABI shared/static library and Arrow C Stream exporter

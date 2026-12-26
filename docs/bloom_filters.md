@@ -8,8 +8,7 @@ zpq query events.parquet -o compacted.parquet --bloom-filter trace_id --bloom-fi
 ```
 
 The filters are split-block Bloom filters, as in parquet-format's `BloomFilter.md`. Code: `src/core/parquet/bloom.zig` (format, probe, builder),
-`src/spine/read/bloom.zig` (reading and probing on the 0.7.0 engine), `src/spine/output/parquet_filters.zig` (writing on
-the 0.7.0 engine), and `src/core/filter/membership.zig` / `src/core/filter/prune.zig` (0.6 engine path).
+`src/spine/read/bloom.zig` (reading and probing) and `src/spine/output/parquet_filters.zig` (writing).
 
 ## What prunes
 
@@ -17,11 +16,9 @@ A row group is skipped when an `=` leaf of the filter cannot match there. Statis
 open (neither ruled out nor proven to match every row) is then tested against the chunk's Bloom filter or, for a
 chunk without one, against its dictionary. Either can only add a skip: a leaf statistics prove fully matching keeps
 its literal everywhere, so neither is consulted for it. `IN` is an OR of `=` leaves and `NOT IN` an AND of `!=` leaves,
-so `pruneRowGroup` composes them with AND, OR and NOT as before; `!=`, ranges and `LIKE` never use membership.
+so they are put together with AND, OR and NOT; `!=`, ranges and `LIKE` never use membership.
 
-On the 0.6 engine path, `membership.load` runs once per query before any row group is planned and records each literal
-proven absent on its chunk (`ColumnChunk.absent`). On the 0.7.0 engine (`src/spine/`), `read/bloom.zig` probes filters
-for open row groups during scanning before decoding other columns.
+`read/bloom.zig` probes the filters of open row groups during the scan, before other columns are decoded.
 
 ## Which literals are probed
 

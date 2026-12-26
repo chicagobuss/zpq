@@ -51,8 +51,8 @@ with zpq.Zpq(max_memory="4GB") as z:
 
 `zpq_run` also accepts `{"sql":"SELECT ... FROM 'data.parquet'", "parallelism":3}`. It uses the CLI's SQL
 frontend, binder, planner, path expansion (local and S3 globs), multi-stage execution (CTEs, derived tables, set
-operations, and window functions), and NDJSON serializers. On the 0.7.0 engine, SQL runs in memory without staging
-scratch files (`ScratchTooLarge` applies only to the 0.6 engine path). Successful responses are
+operations, and window functions), and NDJSON serializers. SQL runs in memory, without
+scratch files. Successful responses are
 `{"ok":true,"ndjson":"{\"n\":42}\n"}`: the decoded `ndjson` string is byte-identical to the CLI's stdout for
 that SQL and options. Empty results carry an empty string. When the answer has DECIMAL columns, the response also
 names them, `"decimal":["price","total"]`; a structured aggregate's response does the same beside its `agg`. These requests use ABI version 1.
@@ -79,9 +79,8 @@ v1 is not a strict Parquet 1.0 file.
 Automatic dictionary Bloom filters default on; `"bloom_filters_enabled": false` opts out.
 Explicit `bloom_filters` specifications still apply, and copied source filters are preserved.
 `parallelism` is a nonnegative integer (0 chooses automatically). Common options remain available: `max_memory`,
-`budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. On the 0.7.0 engine,
-`ordered`, `cache`, and `ZPQ_IO_PROFILE` have no effect (local reads always use `mmap` and `madvise` through the page
-cache); they still affect the 0.6 engine path. Shutdown has the existing semantics: queued queries are refused; running
+`budget_wait_ms`, `ordered`, `scan_all`, `trust_stats`, `cache`, `profile`, and `profile_url`. `ordered` and
+`cache` have no effect (local reads always go through the page cache). Shutdown has the existing semantics: queued queries are refused; running
 queries finish. No per-query cancellation API exists.
 
 SQL failures use the existing `ZPQ_OK` plus error envelope contract. Parser/binder/engine errors carry
@@ -342,7 +341,8 @@ curl -s localhost:8099/query -d '{"inputs": ["data.parquet"], "aggregate": "coun
 with RSS checks, compares CLI error messages, and overlaps successful and failed SQL on 16 caller threads.
 Set `ZPQ_CLICKBENCH` to the sub1 parquet path and `ZPQ_CLICKBENCH_QUERIES` to the ClickBench queries.sql to
 include its 20-query slice alongside the 30+ (32) study shapes. `run.sh` invokes `test_abi.c`, `test_python.py`,
-`differential.py`, and `sql_differential.py` (plus `test_arrow.c` when built with PyArrow).
+`test_arrow.c`, `differential.py`, `sql_differential.py`, and `arrow_answers.py` (names, types and DuckDB's rows of Arrow
+streams, by SQL and by the fields of a request).
 
 ## Arrow C stream results
 

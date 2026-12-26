@@ -17,77 +17,36 @@ with local, S3 and Azure Blob inputs (`UPDATE` refuses `--profile` and `--profil
 summary goes to stderr (with `--summary=json`, use `--profile-summary=json`, which writes a `profile` JSON line before
 the `summary` line).
 
-## Spine engine (0.7.0)
-
-When running on `src/spine/` (`meta.engine == "spine"`), `--profile` and `--profile-summary` record the spans and
-counts that the new engine measures directly, reusing the same monotonic clock sites as `--summary=json`:
-
-- **Recorded:** `query`, `parse_query`, `plan`, `scan`, `scan_worker` (per-thread CPU and page faults), `decode`,
-  `filter`, `aggregate`, `merge`, `finalize`, `phase_wait`, `encode`, `copy_rg`, `sink_write`, `footer_write`,
-  process CPU/RSS, `cpu.ledger_peak` (maximum across every attempt, including failed ones before a retry),
-  `cpu.ledger_limit` (when bounded), and answering-attempt logical row-group pruning totals (`prune.row_groups`,
-  `prune.skipped`, `prune.full_match`, `prune.dict_pruned`), and for files in S3 and Azure Blob every
-  request but listings (`http_get`), remote writes (`upload_create`, `upload_wait`, `upload_complete`, `http_put`), how
-  the ranges wanted from row groups that are fetched whole were planned as
-  requests (`plan_ranges`), and the requests in flight. A HEAD counts as a GET. A query that ends early, as with a
-  LIMIT, sends fewer than were planned, and row groups that are read page by page aren't part of that plan.
-- **Omitted (absent from text and JSON, never reported as `0`):** per-page `decompress`, per-`column_chunk` /
-  `chunks` / `chunk_ns` / `top_chunks`, the breakdown of opening and reading files (`open_inputs`, `open_file`,
-  `footer_batch`, `footer_fetch`, `footer_parse`, `fetch`, `local_read`, `local_backend`, `io_choice`), and with it
-  the local fields of `io`, `zstd_plan`, `prune.filtered` / `prune.pages` / `prune.pages_skipped` /
-  `prune.stats_answered` / `prune.skipped_by`, `engine.read_ns`, `peak_buffered_bytes`, and unset
-  `s3_preconnect_ns` / `s3_preconnect_opened`. Without a request to a store there is no `io` at all.
-
 ## The trace
 
 `--profile PATH` writes a [Chrome Trace Event](https://docs.google.com/document/d/1CvAClvFfyA5R-PhYUmn5OOQtYMH4h6I0nSsKchNAySU)
 JSON file. Open it at <https://ui.perfetto.dev> (Open trace file) or load it with Perfetto's trace processor
-(`pip install perfetto`). Every thread that did work has its own track (`main 0`, `writer 0`, `sampler 0`, `parse N`
-on the 0.7.0 spine engine; `main`, `scan N`, `fetch N`, `encode N`, `writer`, `upload N`, `sampler` on the 0.6 engine
-path), and the spans on a track nest.
+(`pip install perfetto`). Every thread that did work has its own track (`main`, `scan N`, `fetch N`, `encode N`, `writer`,
+`upload N`, `sampler`), and the spans on a track nest.
 
 | Span | Phase | What it covers | Arguments |
 |------|-------|----------------|-----------|
-| `query` | other | The whole `runQuery`, on the calling thread. | |
-| `open_inputs` | open | Opening every input: mmap for local files; footer fetches, range planning and range fetches for S3. Same timestamps as `wall_ms.open` in `--summary=json`. | `files` |
-| `open_file` | open | One local file's open, stat and mmap. | `file`, `bytes` |
-| `footer_batch` | wait | The coordinator waiting for parallel footer work. | `files` |
-| `footer_fetch` | footer | One S3 object's footer fetch (one suffix, plus a remainder when the footer does not fit), on a fetch thread. | `file`, `cache` (0 cold, 1 cached and unchanged, 2 cached but stale) |
-| `footer_parse` | footer | Thrift-decoding one footer. | `file`, `bytes` |
-| `parse_query` | plan | Parsing the filter, aggregates and keys against the schema. Same timestamps as `wall_ms.parse`. | |
-| `plan` | plan | Building the scan's work list and sizing its workers. | 0.6: `work_items`, `workers`, `row_groups`; 0.7.0 spine omits extra args |
-| `phase_wait` | wait | Waiting for a preceding pipeline phase to complete (0.7.0 spine). | |
-| `plan_ranges` | plan | The S3 range plan: row-group pruning, coalescing, compact-buffer layout. | `ranges` (chunk ranges wanted), `merged` (after coalescing), `fetch_jobs` (requests, after splitting big ranges), `bytes`, `row_groups`, `row_groups_pruned` |
-| `fetch` | wait | The coordinator waiting for the range fetches. | `jobs`, `bytes` |
+| `query` | other | The whole query, on the calling thread. | |
+| `parse_query` | plan | Reading the query and binding it to the schemas. Same timestamps as `wall_ms.parse` in `--summary=json`. | |
+| `plan` | plan | Choosing how the query runs. | `row_groups`, `workers`, `attempts` |
+| `phase_wait` | wait | Waiting for the threads of a phase to finish. | `workers` |
+| `plan_ranges` | plan | How the ranges wanted from row groups that are fetched whole became requests to S3 or Azure Blob. | `ranges` (chunk ranges wanted), `merged` (after coalescing), `fetch_jobs` (requests), `bytes`, `row_groups`, `row_groups_pruned` |
 | `http_get`, `http_put` | io | One request to S3 or Azure Blob, every retry included. | GET: `range_start`, `range_end` (exclusive), `bytes`, `flags` (HTTP status), `attempts`, `reused` (pooled connection), `ttfb_ns` (send to first response byte), `acquire_ns` (pool wait plus connect and TLS), `body_ns` (first byte to last); PUT: `part` in place of the range |
-| `scan` | wait | The coordinator waiting for the scan workers. Same timestamps as `wall_ms.scan`. | `workers` |
+| `scan` | wait | The calling thread waiting for the scan workers. Same timestamps as `wall_ms.scan`. | `workers` |
 | `scan_worker` | other | One worker's life. | `worker`, `items`, `user_ns`, `sys_ns`, `minor_faults`, `major_faults` (this thread's CPU and page faults, from `getrusage(RUSAGE_THREAD)`) |
-| `worker_release` | other | A worker freeing its decode arena and scratch after its last row group. | `worker` |
-| `row_group` | other | One row group (or, when aggregates are split across workers, one share of one). | `file`, `rg`, `decision` (`skip`, `full_match` or `filter`), `rows`, `reason` (the filter column whose statistics skipped it), `columns` (chunks decoded) |
-| `prune_pages` | prune | Loading page indexes and pruning pages with the filter. | `pages`, `pages_skipped` (of the decoded chunks) |
-| `decode` | decode | Decoding a row group's columns. Same timestamps as `worker_ms.decode`. | 0.6: `file`, `rg`, `columns`; 0.7.0 spine omits per-file/column args |
-| `column_chunk` | decode | One column chunk, page pruning, decompression and decoding included. | `file`, `rg`, `col`, `column`, `types` (codec/encoding/physical type), `bytes_in` (compressed), `bytes_out` (uncompressed) |
-| `decompress` | decompress | One page's decompression, inside its `column_chunk`. | `types` (codec/page type/page encoding), `bytes_in`, `bytes_out` |
-| `filter` | filter | Evaluating the filter over a decoded row group. With `stats_fold`, the timestamps of `worker_ms.filter`. | 0.6: `rows`, `selected`; 0.7.0 spine omits extra args |
-| `stats_fold` | aggregate | Answering aggregates from statistics. | `answered` |
-| `aggregate` | aggregate | Folding selected rows into the accumulators or group table. The timestamps of `worker_ms.fold`. | 0.6: `rows`, `calls`; 0.7.0 spine omits extra args |
+| `decode` | decode | Decoding columns, decompression included. Same timestamps as `worker_ms.decode`. | |
+| `filter` | filter | Evaluating the filter over decoded rows. The timestamps of `worker_ms.filter`. | |
+| `aggregate` | aggregate | Folding selected rows into totals or the group table. The timestamps of `worker_ms.fold`. | |
 | `merge`, `finalize` | merge | Merging per-worker results; building the answer. | |
-| `reencode` | wait | The write path's dispatcher waiting on its window of row groups. | `row_groups`, `workers`, `window` |
-| `encode_rg` | other | One output row group on an encode thread. | `file`, `rg`, `passthrough` (byte copy) |
-| `project` | project | Applying the selection and copying values into the output buffers. | `rows`, `columns` |
-| `encode`, `encode_chunk` | encode | Synchronous encoding (and compressing), and each column chunk. | 0.6: `col`, `codec`, `bytes_in`, `bytes_out`, `values`; 0.7.0 spine records `encode` without chunk args |
-| `encode_work` | encode | An executor worker's active turn encoding a row group. | |
-| `encode_job` | wait | An instant at job completion carrying its elapsed time, including waits; this and synchronous `encode` reconcile with `worker_ms.encode`. | `elapsed_ns`, `columns`, `rows` |
+| `encode` | encode | Encoding and compressing column chunks. | `columns`, `rows` |
 | `copy_rg` | write | A byte-copied row group. | `bytes` |
 | `sink_write` | write | Bytes handed to the output (file, multipart upload, row-group buffer, or stdout for `--format`). | `bytes` |
 | `upload_create`, `upload_complete` | io | Starting and completing a multipart upload (a single PUT when the output fits one part). | `parts` |
 | `upload_wait` | wait | Waiting for the last parts to finish uploading. | `parts` |
 | `footer_write` | write | Writing the output footer. | `bytes` |
-| `zstd_plan` | wait | A zstd write's compression priority and the pages each form took (an instant). | `priority` (0 size, 1 speed), `raw_pages`, `literals_pages`, `level1_pages`, `level3_pages`, `rechecked` (pages whose cheaper form failed its full-page checks) |
 
 Counter tracks: `requests in_flight` and `bytes in_flight` (S3 requests and the bytes they move, stepped exactly where
-they change), `buffered bytes` (encoded row groups waiting for the writer), and `rss bytes` (resident memory, sampled
-every 2 ms by the `sampler` thread, and at the start and end). The sampler keeps 4096 samples in a buffer of its own,
+they change), and `rss bytes` (resident memory, sampled every 2 ms by the `sampler` thread, and at the start and end). The sampler keeps 4096 samples in a buffer of its own,
 outside the event cap; when it fills, every other sample is dropped and the period doubles, so a long query's series
 still covers the whole run.
 
@@ -97,10 +56,6 @@ The trace ends with a `zpq` member: `event_cap`, `dropped_events` (lost to the c
 The trace's `otherData` holds the run's metadata: zpq version, build mode, target triple, CPU count, the parallelism
 and memory budget the engine sized itself from, whether it ran on Lambda (and the memory tier), the start time, and
 the query as typed.
-
-Two gaps: page-level `decompress` spans are recorded on the aggregate scan, where each worker owns a decode scratch;
-the write and `--format` paths record whole column chunks, decompression included. Decoding a FIXED_LEN_BYTE_ARRAY
-DECIMAL or an INT96 column records no page spans either.
 
 ## The summary
 
@@ -131,7 +86,7 @@ slack (see `--help`), as expected.
 
 ```
 phase          wall ms   busy ms  share ms  alone ms    spans
-  decompress      ...
+  decode          ...
 ```
 
 - **wall**: time at least one thread was in the phase.
@@ -146,19 +101,10 @@ phase          wall ms   busy ms  share ms  alone ms    spans
 - **alone**: wall time the phase ran with no other phase running: the serial part, which more threads cannot hide.
 
 Waiting (a coordinator joining its workers, the dispatcher waiting on its window) is neither busy nor given a share of
-the wall time. Exclusive time of the container spans (`query`, `scan_worker`, `row_group`, `encode_rg`) is `other`:
-per-row-group bookkeeping, thread start-up and the like.
+the wall time. Exclusive time of the container spans (`query`, `scan_worker`) is `other`: bookkeeping, thread start-up and
+the like.
 
 ```
-top column chunks by time (48 chunks, 70.45 ms in all)
-       ms  decomp   in MB  out MB    MB/s  codec/encoding     rg  column
-```
-
-The ten costliest column chunks, decode and decompression together; `decomp` is the share spent decompressing, `MB/s`
-the uncompressed bytes over the chunk's time.
-
-```
-io     local mmap: 1 file(s), 166.7 MB mapped
 io     12 GET + 0 PUT, 45.1 MB; avg acquire 1.2 ms, ttfb 23.1 ms, body 40.2 ms
        9 reused / 3 new connections, 0 retries, 0 errors, peak 8 in flight
        coalescing: 48 chunk ranges -> 12 merged (4.0x) -> 12 requests
@@ -168,23 +114,10 @@ engine parse 0.56 decode 0.50 (wall 0.55) eval 0.00 ms
        agg 0.04 encode 0.00 ms
 ```
 
-On the 0.6 engine path, `engine` also prints `read` and a trailing parenthetical, and `prune` prints page-pruning
-and `skipped by statistics of` lines. Also on the 0.6 engine path only, the first data wave of a query keeps at most 8
-data-range requests in flight until the first data-range response header arrives, then at most 16 (`ZPQ_S3_FIRST_WAVE`
-sets that first cap, default 8; 16 starts at the full cap). On the 0.7.0 spine engine, `ZPQ_S3_FIRST_WAVE` has no
-effect; concurrent reads cap at `ZPQ_S3_IN_FLIGHT` (default 64 outside Lambda, 8 on arm64 Lambda, 16 on x86_64 Lambda).
-`peak` above is whatever was in flight.
+At most `ZPQ_S3_IN_FLIGHT` reads run at once (default 64 outside Lambda, 8 on arm64 Lambda, 16 on x86_64 Lambda); `peak`
+above is what this query had in flight. A query without a request to a store has no `io` lines, and no `io` in its JSON.
 
-A zstd write adds the priority its pages were compressed with and, under `speed`, the form each took and how many
-failed their page checks (see `--compress-priority` in [capabilities.md](capabilities.md)):
-
-```
-zstd   priority size: level 3 for all 117 pages
-zstd   priority speed (lambda 100): 0 pages raw, 35 literals only, 64 level 1, 18 level 3; 7 failed their page checks
-```
-
-The `prune` lines cover scans: the write path records no row-group decisions, so a write's summary leaves them out (its
-JSON `prune` counts are zero).
+`prune` says what the row groups' statistics, Bloom filters and dictionaries decided.
 
 `engine` prints the sums behind `--summary=json`'s `wall_ms` and `worker_ms` fields in **milliseconds** in text output
 and **nanoseconds** in `--profile-summary=json`. They are taken from the very timestamps the engine uses, so they match;
@@ -192,8 +125,8 @@ and **nanoseconds** in `--profile-summary=json`. They are taken from the very ti
 
 `--profile-summary=json` prints the same as one JSON object (`total_ns`, `idle_ns`, `threads`, `events`, `dropped`,
 `event_cap`, `cpu`, `meta`, `phases`, `prune`, `engine`, plus `io` when remote requests ran, `workers` when scan
-workers ran, `cpu.ledger_peak`/`cpu.ledger_limit` when bounded, `zstd` on zstd writes only, and `top_chunks` on the
-0.6 engine path only; all times in nanoseconds), for scripts that compare runs.
+workers ran, and `cpu.ledger_peak`/`cpu.ledger_limit` when bounded; all times in nanoseconds), for scripts that compare
+runs.
 
 ## On Lambda
 
@@ -206,10 +139,8 @@ the query. The trace replaces what is at that address, so an input or `output_ur
 
 ## What a profile contains
 
-Treat a trace like the query that made it. On the 0.7.0 spine engine, spans do not attach file paths or column names;
-the trace records the command line as typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens
-redacted), the zpq version, and the machine's CPU count and memory (the 0.6 engine path also attaches every input path
-and column name to spans). It reads no credentials and no row values, but anything written into a path or the query is
+Treat a trace like the query that made it. Spans carry no file paths or column names; the trace records the command line as typed (CLI) or the request body (Lambda, up to 4 KB, with inline SAS tokens
+redacted), the zpq version, and the machine's CPU count and memory. It reads no credentials and no row values, but anything written into a path or the query is
 recorded as given. The Lambda's `profile` summary carries the request cut to 512 bytes. Share or upload traces only
 where the paths, names and query may be seen, and point `profile_url` at a bucket with the same access controls as the
 data.

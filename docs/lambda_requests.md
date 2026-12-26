@@ -23,10 +23,10 @@ tables now.
 | `parquet_version` | string | As `--parquet-version`: `v1` or `v2`; anything else is `bad_json`/`BadParquetVersion`. Absent: `v2`. |
 | `compress_priority` | string | As `--compress-priority`: `size` or `speed`; anything else is `bad_json`/`BadCompressPriority`. Absent: `size`. |
 | `scan_all`, `trust_stats` | boolean | As `--scan-all` (what zpq skips on the word of a file's metadata, it skips by default and not with this), `--trust-stats` (which also reads a float chunk's missing NaN count as zero when pruning, and trusts plausible statistics, never impossible ones). |
-| `ordered` | boolean | Accepted for old requests; no effect on the 0.7.0 engine (`false` was `--unordered` on 0.6). |
+| `ordered` | boolean | Accepted for old requests; has no effect. |
 | `parallelism` | non-negative integer | Worker count (`0` chooses automatically). |
-| `cache` | boolean | Accepted for old requests; no effect on the 0.7.0 engine (local reads always use the page cache). |
-| `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, bounding decoded row groups, tables, sorts, upload buffers, and decoded structured plans (a plan exceeding the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). On 0.7.0, the remote read-ahead window is `max(1 MiB, max(M/4, min(M/2, 64 MiB)))` (window plus tiles capped at 3/4 of M). Defaults to three quarters of the function's memory (with warm cache capped at `min(256 MiB, available / 16)`). |
+| `cache` | boolean | Accepted for old requests; has no effect (local reads always use the page cache). |
+| `max_memory` | positive number, or size string (`"512MB"`) | As `--max-memory`, bounding decoded row groups, tables, sorts, upload buffers, and decoded structured plans (a plan exceeding the budget is refused as `ExceededMemoryBudget`; see [capabilities.md](capabilities.md)). The remote read-ahead window is `max(1 MiB, max(M/4, min(M/2, 64 MiB)))` (window plus tiles capped at 3/4 of M). Defaults to three quarters of the function's memory (with warm cache capped at `min(256 MiB, available / 16)`). |
 | `max_result_bytes` | positive integer | Cap on an inline JSON or Arrow response size (in `libzpq`, defaults to `max(max_memory, 1 GiB)`; see [libzpq.md](libzpq.md)). |
 | `budget_wait_ms` | non-negative integer | In `libzpq`, how long to wait for the context's memory reservation before returning `budget`/`WaitTimeout`. |
 | `plan_version`, `plan` | integer (`1`), object | The plan that `prepare_aggregate` answered, sent to each worker by a coordinator of zpq 0.6 (`tools/serverless/PLAN-V1.md`). Cannot be combined with text query fields. |
@@ -102,7 +102,7 @@ protocol is in `tools/serverless/PLAN-V1.md`.
 
 Every response is one JSON object. Durations are whole milliseconds; `pool`, `wall_ms` and `worker_ms` describe this invocation only.
 
-Every field below is always there. The new engine reports 0 for `cols_stat_pruned` and for all fields in `membership`
+Every field below is always there. Always 0 are `cols_stat_pruned` and all fields in `membership`
 except `bloom_pruned` and `dict_pruned`. The two `_stopped` flags are `false`.
 
 **SQL** (`sql` set): `ok`, and `ndjson`, the rows as the CLI prints them, in one string. With DECIMAL columns also
@@ -166,11 +166,9 @@ resident memory, `start_rss`, the resident memory when it began, and `peak_rss_s
 `sampled` or `process`, see [profiling.md](profiling.md); `ledger_peak` and `ledger_limit`, the most the query's memory
 ledger held at once and its limit, `--max-memory`, both 0 when no ledger ran); `meta` (`zpq_version`, `build_mode`,
 `target`, `cpu_count`, `parallelism`, `memory_bytes`, `on_lambda`, `lambda_memory_mb`, `start_unix_s`, `query`, the
-request cut to 512 bytes, `engine` set to `spine` for the new engine, and once connections were
+request cut to 512 bytes, `engine`, always `spine`, and once connections were
 opened ahead of the first request, `s3_preconnect_ns` and `s3_preconnect_opened`);
-`phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `chunks`, `chunk_ns` and `top_chunks` (the
-ten costliest column chunks: `file`, `rg`, `column`, `codec`, `encoding`, `bytes_in`, `bytes_out`, `ns`,
-`decompress_ns`, `pages`); `io` (`gets`, `puts`, `bytes`, `ttfb_ns`, `body_ns`, `acquire_ns`, `reused`, `retries`,
+`phases` (per phase: `wall_ns`, `busy_ns`, `share_ns`, `alone_ns`, `spans`); `io` (`gets`, `puts`, `bytes`, `ttfb_ns`, `body_ns`, `acquire_ns`, `reused`, `retries`,
 `errors`, `ranges`, `merged`, `fetch_jobs`, `mapped_files`, `mapped_bytes`, `peak_in_flight`, `peak_bytes_in_flight`);
 `prune` (`row_groups`, `skipped`, `full_match`, `filtered`, `pages`, `pages_skipped`, `stats_answered`, `skipped_by`:
 filter column → row groups its statistics skipped); `workers` (`count`, `user_ns`, `sys_ns`, `minor_faults`); `engine`
@@ -179,10 +177,9 @@ nanoseconds); and `peak_buffered_bytes`. Times are nanoseconds. The member's siz
 are cut to 128 bytes, and only ten chunks and five skip reasons are listed), so it stays a few KB, far under Lambda's 6
 MB response limit; the trace itself never rides in the response.
 
-The new engine omits `chunks`, `chunk_ns`, `top_chunks`, `peak_buffered_bytes` and `read_ns` in `engine`.
-It keeps `io` for remote reads and writes (omitting `io` if nothing went to S3 or Azure), reports only the logical
-`prune` subset (`row_groups`, `skipped`, `full_match`, `dict_pruned`), omits `workers` and `cpu.ledger_*` when unused,
-and includes `zstd` only for zstd writes. [profiling.md](profiling.md) has the whole list.
+`io` is there if something went to S3 or Azure Blob, `workers` and `cpu.ledger_*` if there were any. Of `prune`, the counts
+of row groups are filled in (`row_groups`, `skipped`, `full_match`, `dict_pruned`). [profiling.md](profiling.md) has the
+whole list.
 
 **`profile_trace`** (when the request set `profile_url`): `{"url": U, "bytes": N, "omitted_events": K}` after uploading
 the Chrome trace to `U` (an S3 or Azure Blob URL; inline SAS tokens are redacted from `url`) with one PUT over the

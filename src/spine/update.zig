@@ -208,9 +208,11 @@ const Matches = struct {
     fn write(ctx: *anyopaque, offer: contract.Offer) !void {
         const self: *Matches = @ptrCast(@alignCast(ctx));
         const tile = offer.tile;
-        for (tile.columns[0].data.int[0..tile.len], 0..) |value, lane| {
+        const positions = tile.columns[0].data.int[0..tile.len];
+        var lane: usize = 0;
+        while (lane < tile.len) : (lane += 1) {
             if (!contract.isSet(tile.keep, lane)) continue;
-            const pos = std.math.cast(u64, value) orelse return error.BadMetadata;
+            const pos = std.math.cast(u64, positions[lane]) orelse return error.BadMetadata;
             while (self.group < self.sizes.len) : (self.group += 1) {
                 const n = self.sizes[self.group];
                 if (pos -| self.first < n) break;
@@ -220,8 +222,21 @@ const Matches = struct {
             const row = std.math.cast(u32, pos - self.first) orelse return error.Overflow;
             const hits = &self.rows[self.group];
             if (hits.getLastOrNull()) |last| if (row <= last) return error.BadMetadata;
-            try hits.append(self.allocator, row);
-            self.count += 1;
+            // When every lane passed, append consecutive rows in one go. A gap or
+            // a row group boundary starts a new run, even inside the same tile.
+            if (tile.keep.len == 0) {
+                const limit = @min(tile.len - lane, self.sizes[self.group] - row);
+                var n: usize = 1;
+                while (n < limit and positions[lane + n] == pos + n) n += 1;
+                if (n - 1 > std.math.maxInt(u32) - row) return error.Overflow;
+                const out = try hits.addManyAsSlice(self.allocator, n);
+                for (out, 0..) |*v, i| v.* = row + @as(u32, @intCast(i));
+                lane += n - 1;
+                self.count += n;
+            } else {
+                try hits.append(self.allocator, row);
+                self.count += 1;
+            }
         }
     }
 
@@ -1334,6 +1349,30 @@ pub fn testRun(gpa: std.mem.Allocator, io: std.Io, req: TestRequest, problem: *P
     if (!try stmt.init(gpa, sql, .{})) return error.SqlParseError;
     defer stmt.deinit();
     return run(&stmt, io, .{ .output = req.output }, problem);
+}
+
+test "UPDATE splits consecutive positions at gaps and row groups and ignores masked lanes" {
+    const t = std.testing;
+    var rows: [3]std.ArrayList(u32) = @splat(.empty);
+    var matches: Matches = .{ .allocator = t.allocator, .sizes = &.{ 5, 0, 6 }, .rows = &rows };
+    defer Matches.abort(&matches);
+    try Matches.write(&matches, .{ .tile = .{
+        .len = 6,
+        .columns = &.{.{ .data = .{ .int = &.{ 0, 1, 3, 4, 5, 6 } } }},
+    } });
+    try Matches.write(&matches, .{ .tile = .{
+        .len = 4,
+        .columns = &.{.{ .data = .{ .int = &.{ 7, 8, -1, 10 } } }},
+        .keep = &.{0b1001},
+    } });
+    try t.expectEqualSlices(u32, &.{ 0, 1, 3, 4 }, rows[0].items);
+    try t.expectEqual(0, rows[1].items.len);
+    try t.expectEqualSlices(u32, &.{ 0, 1, 2, 5 }, rows[2].items);
+    try t.expectEqual(8, matches.count);
+    try t.expectError(error.BadMetadata, Matches.write(&matches, .{ .tile = .{
+        .len = 1,
+        .columns = &.{.{ .data = .{ .int = &.{10} } }},
+    } }));
 }
 
 test "UPDATE can rule out every row group from NULL alone" {

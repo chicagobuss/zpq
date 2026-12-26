@@ -6,6 +6,7 @@ const drive = @import("drive.zig");
 const query = @import("query.zig");
 const read = @import("read.zig");
 const work = @import("work.zig");
+const parquet_out = @import("output/parquet.zig");
 const metadata = @import("../core/parquet/metadata.zig");
 const schema = @import("../core/schema.zig");
 const thrift = @import("../core/thrift.zig");
@@ -324,9 +325,13 @@ test "engine errors: two sides of a UNION ALL that don't fit are told apart" {
     const a = arena.allocator();
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const file = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "one.csv" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const file = try std.fs.path.join(a, &.{ dir, "one.csv" });
     try tmp.dir.writeFile(io, .{ .sub_path = "one.csv", .data = "id,name\n1,x\n" });
-    const rule = "; zpq combines equal types, integers of any width, and an integer with a DOUBLE)";
+    const general = "; zpq combines equal types, signed integers of any width, and a signed integer with a DOUBLE";
+    const rule = general ++ "; CAST one or both sides to match)";
+    const null_rule = "a NULL takes the other side's type only for signed integers, DOUBLE, VARCHAR, DECIMAL, " ++
+        "DATE, TIMESTAMP(micros) and BOOLEAN";
     for ([_]struct { []const u8, []const u8, anyerror, []const u8 }{
         .{ "id, name", "id", error.SetOperationColumns, "the two sides of a set operation have 2 and 1 columns" },
         .{ "id, id AS two", "id, name", error.SetOperationTypes, "column 2 of the set operation has different types on its two sides (BIGINT and VARCHAR" ++ rule },
@@ -340,8 +345,8 @@ test "engine errors: two sides of a UNION ALL that don't fit are told apart" {
             "NULL",
             "f FROM 'ci/fixtures/parquet/nullable_mix.parquet' UNION ALL SELECT NULL",
             error.SetOperationTypes,
-            "column 1 of the set operation has different types on its two sides (NULL and FLOAT; a NULL takes the other side's type " ++
-                "only for integers, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP and BOOLEAN)",
+            "column 1 of the set operation has different types on its two sides (NULL and FLOAT; " ++
+                null_rule ++ "; CAST the other side)",
         },
     }) |case| {
         errdefer std.debug.print("{s} | {s}\n", .{ case[0], case[1] });
@@ -349,6 +354,177 @@ test "engine errors: two sides of a UNION ALL that don't fit are told apart" {
         const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}' UNION ALL SELECT {s} FROM '{s}'", .{ case[0], file, case[1], file });
         try t.expectError(case[2], answer(a, sql, .{}, &diag));
         try t.expectEqualStrings(case[3], diag.detail.refused.get());
+    }
+
+    // Write small variable-length BLOB and fixed-length BLOB(4) Parquet files to verify binary formatting and hints.
+    for ([_]struct { []const u8, c.Meaning, []const u8 }{
+        .{ "blob.parquet", c.Meaning.bytes, "hi" },
+        .{ "flba4.parquet", .{ .binary = .{ .fixed_len = 4 } }, "abcd" },
+    }) |spec| {
+        const fields = [_]c.Field{.{ .name = "b", .meaning = spec[1] }};
+        const ps = try parquet_out.ParquetSink.init(t.allocator, &fields, null);
+        defer ps.deinit();
+        const s = ps.sink();
+        const vals = [_]c.Text{spec[2]};
+        try s.write(s.ctx, .{ .tile = .{ .len = 1, .columns = &.{.{ .data = .{ .bytes = &vals } }} } });
+        try s.commit(s.ctx);
+        try tmp.dir.writeFile(io, .{ .sub_path = spec[0], .data = ps.committed });
+    }
+    const blob = try std.fs.path.join(a, &.{ dir, "blob.parquet" });
+    const flba4 = try std.fs.path.join(a, &.{ dir, "flba4.parquet" });
+    {
+        const fields = [_]c.Field{.{ .name = "u64", .meaning = c.Meaning.uint64 }};
+        const ps = try parquet_out.ParquetSink.init(t.allocator, &fields, null);
+        defer ps.deinit();
+        const s = ps.sink();
+        const vals = [_]i128{1};
+        try s.write(s.ctx, .{ .tile = .{ .len = 1, .columns = &.{.{ .data = .{ .wide = &vals } }} } });
+        try s.commit(s.ctx);
+        try tmp.dir.writeFile(io, .{ .sub_path = "u64.parquet", .data = ps.committed });
+    }
+    const u64_file = try std.fs.path.join(a, &.{ dir, "u64.parquet" });
+    const bson = "ci/fixtures/parquet/format_bson.parquet";
+    const geom = "ci/fixtures/parquet/format_geometry.parquet";
+    const null_col = "ci/fixtures/parquet/mixed_null_type.parquet";
+    const int96 = "ci/fixtures/parquet/mixed_int96.parquet";
+    const tsns = "ci/fixtures/parquet/sql_ts_ns_clocks.parquet";
+    const iv = "ci/fixtures/parquet/format_interval.parquet";
+    const mix = "ci/fixtures/parquet/nullable_mix.parquet";
+
+    for ([_]struct { []const u8, []const u8 }{
+        .{
+            try std.fmt.allocPrint(a, "SELECT b FROM '{s}' UNION ALL SELECT b FROM '{s}'", .{ blob, flba4 }),
+            "column 1 of the set operation has different types on its two sides (BLOB and BLOB(4); " ++
+                "zpq requires matching binary widths; use CAST(x AS VARCHAR) on both sides, or decode(x) for UTF-8)",
+        },
+        .{
+            try std.fmt.allocPrint(a, "SELECT b FROM '{s}' UNION ALL SELECT v FROM '{s}'", .{ blob, bson }),
+            "column 1 of the set operation has different types on its two sides (BLOB and BLOB (base64); " ++
+                "zpq requires matching binary types; use CAST(x AS VARCHAR) on both sides)",
+        },
+        .{
+            "SELECT v FROM '" ++ geom ++ "' UNION ALL SELECT id FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (BLOB (base64) and INTEGER" ++ rule,
+        },
+        .{
+            try std.fmt.allocPrint(a, "SELECT b FROM '{s}' UNION ALL SELECT v FROM '{s}'", .{ blob, geom }),
+            "column 1 of the set operation has different types on its two sides (BLOB and BLOB (base64); " ++
+                "zpq requires matching binary types; use CAST(x AS VARCHAR) on both sides)",
+        },
+        .{
+            "SELECT h FROM '" ++ int96 ++ "' UNION ALL SELECT t FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (INT96 and TIMESTAMP(nanos); " ++
+                "zpq requires matching temporal types; " ++
+                "write epoch_ns(x) in each SELECT for exact nanoseconds as BIGINT, if they fit)",
+        },
+        .{
+            "SELECT NULL FROM '" ++ int96 ++ "' UNION ALL SELECT t FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (NULL and TIMESTAMP(nanos); " ++
+                null_rule ++ "; use epoch_ns(x) if values fit)",
+        },
+        .{
+            "SELECT h FROM '" ++ null_col ++ "' UNION ALL SELECT t FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (NULL and TIMESTAMP(nanos)" ++ rule,
+        },
+        .{
+            "SELECT h FROM '" ++ null_col ++ "' UNION ALL SELECT id FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (NULL and INTEGER" ++ rule,
+        },
+        .{
+            "SELECT NULL FROM '" ++ tsns ++ "' UNION ALL SELECT h FROM '" ++ null_col ++ "'",
+            "column 1 of the set operation has different types on its two sides (written NULL and NULL column; " ++
+                null_rule ++ "; CAST the NULL column)",
+        },
+        .{
+            "SELECT h FROM '" ++ null_col ++ "' UNION ALL SELECT NULL FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (NULL column and written NULL; " ++
+                null_rule ++ "; CAST the NULL column)",
+        },
+        .{
+            "SELECT DATE '2024-01-01' FROM '" ++ tsns ++ "' UNION ALL SELECT z FROM '" ++ tsns ++ "'",
+            "column 1 of the set operation has different types on its two sides (DATE and TIMESTAMP(micros, UTC); " ++
+                "zpq requires matching temporal types; " ++
+                "use CAST(x AS TIMESTAMP) for microseconds, or CAST(x AS VARCHAR))",
+        },
+        .{
+            "SELECT u FROM '" ++ tsns ++ "' UNION ALL SELECT h FROM '" ++ int96 ++ "'",
+            "column 1 of the set operation has different types on its two sides " ++
+                "(TIMESTAMP(nanos, UTC) and INT96" ++ rule,
+        },
+        .{
+            "SELECT id FROM '" ++ mix ++ "' UNION ALL SELECT u32 FROM '" ++ mix ++ "'",
+            "column 1 of the set operation has different types on its two sides (BIGINT and UINTEGER" ++ rule,
+        },
+        .{
+            "SELECT NULL FROM '" ++ iv ++ "' UNION ALL SELECT v FROM '" ++ iv ++ "'",
+            "column 1 of the set operation has different types on its two sides (NULL and INTERVAL; " ++
+                null_rule ++ ")",
+        },
+        .{
+            try std.fmt.allocPrint(a, "SELECT id FROM '{s}' UNION ALL SELECT v FROM '{s}'", .{ file, iv }),
+            "column 1 of the set operation has different types on its two sides (BIGINT and INTERVAL" ++ general ++ ")",
+        },
+        .{
+            try std.fmt.allocPrint(a, "SELECT NULL FROM '{s}' UNION ALL SELECT u64 FROM '{s}'", .{ file, u64_file }),
+            "column 1 of the set operation has different types on its two sides (NULL and UBIGINT; " ++
+                null_rule ++ ")",
+        },
+        .{
+            try std.fmt.allocPrint(a, "SELECT id FROM '{s}' UNION ALL SELECT u64 FROM '{s}'", .{ file, u64_file }),
+            "column 1 of the set operation has different types on its two sides (BIGINT and UBIGINT" ++ general ++ ")",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var diag: Diag = .{};
+        try t.expectError(error.SetOperationTypes, answer(a, case[0], .{}, &diag));
+        try t.expectEqualStrings(case[1], diag.detail.refused.get());
+    }
+
+    // Every query suggested by the messages above succeeds.
+    for ([_][]const u8{
+        try std.fmt.allocPrint(
+            a,
+            "SELECT CAST(b AS VARCHAR) FROM '{s}' UNION ALL SELECT CAST(b AS VARCHAR) FROM '{s}'",
+            .{ blob, flba4 },
+        ),
+        try std.fmt.allocPrint(
+            a,
+            "SELECT decode(b) FROM '{s}' UNION ALL SELECT decode(b) FROM '{s}'",
+            .{ blob, flba4 },
+        ),
+        try std.fmt.allocPrint(
+            a,
+            "SELECT CAST(b AS VARCHAR) FROM '{s}' UNION ALL SELECT CAST(v AS VARCHAR) FROM '{s}'",
+            .{ blob, bson },
+        ),
+        try std.fmt.allocPrint(
+            a,
+            "SELECT CAST(b AS VARCHAR) FROM '{s}' UNION ALL SELECT CAST(v AS VARCHAR) FROM '{s}'",
+            .{ blob, geom },
+        ),
+        "SELECT CAST(v AS VARCHAR) FROM '" ++ geom ++
+            "' UNION ALL SELECT CAST(id AS VARCHAR) FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT epoch_ns(h) FROM '" ++ int96 ++
+            "' UNION ALL SELECT epoch_ns(t) FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT NULL FROM '" ++ int96 ++
+            "' UNION ALL SELECT epoch_ns(t) FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT CAST(h AS BIGINT) FROM '" ++ null_col ++
+            "' UNION ALL SELECT id FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT CAST(h AS VARCHAR) FROM '" ++ null_col ++
+            "' UNION ALL SELECT CAST(t AS VARCHAR) FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT NULL FROM '" ++ tsns ++ "' WHERE id = 0 UNION ALL SELECT CAST(h AS BIGINT) FROM '" ++ null_col ++ "'",
+        "SELECT CAST(h AS BIGINT) FROM '" ++ null_col ++ "' UNION ALL SELECT NULL FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT CAST(DATE '2024-01-01' AS TIMESTAMP) FROM '" ++ tsns ++
+            "' WHERE id = 0 UNION ALL SELECT CAST(z AS TIMESTAMP) FROM '" ++ tsns ++ "' WHERE id = 0",
+        "SELECT CAST(u AS VARCHAR) FROM '" ++ tsns ++
+            "' WHERE id = 0 UNION ALL SELECT CAST(h AS VARCHAR) FROM '" ++ int96 ++ "'",
+        "SELECT id FROM '" ++ mix ++ "' UNION ALL SELECT CAST(u32 AS BIGINT) FROM '" ++ mix ++ "'",
+        "SELECT NULL FROM '" ++ mix ++ "' UNION ALL SELECT CAST(f AS DOUBLE) FROM '" ++ mix ++ "'",
+    }) |sql| {
+        errdefer std.debug.print("{s}\n", .{sql});
+        var diag: Diag = .{};
+        const out = try answer(a, sql, .{}, &diag);
+        try t.expect(out.len > 0);
     }
 }
 

@@ -897,7 +897,7 @@ const Binder = struct {
                 field.nullable = true;
                 out_name.bare_null = true;
             } else if (ln.bare_null) {
-                if (!setOpTakesNullLiteral(rf.meaning)) return b.unlikeSides(at, .null_only, rf.meaning);
+                if (!setOpTakesNullLiteral(rf.meaning)) return b.unlikeSides(at, .null_only, rf.meaning, .left);
                 const adopted = setOpNormalizeInt(rf.meaning);
                 field.meaning = adopted;
                 field.half = rf.half;
@@ -905,14 +905,15 @@ const Binder = struct {
                 out_name.bare_null = false;
                 if (!lf.meaning.eql(adopted)) coerce_l = true;
             } else if (rn.bare_null) {
-                if (!setOpTakesNullLiteral(lf.meaning)) return b.unlikeSides(at, lf.meaning, .null_only);
+                if (!setOpTakesNullLiteral(lf.meaning)) return b.unlikeSides(at, lf.meaning, .null_only, .right);
                 const adopted = setOpNormalizeInt(lf.meaning);
                 field.meaning = adopted;
                 field.nullable = true;
                 out_name.bare_null = false;
                 if (!rf.meaning.eql(adopted)) coerce_r = true;
             } else {
-                const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse return b.unlikeSides(at, lf.meaning, rf.meaning);
+                const common = setOpCommonMeaning(lf.meaning, rf.meaning) orelse
+                    return b.unlikeSides(at, lf.meaning, rf.meaning, .none);
                 field.meaning = common;
                 // Beside an integer it's still a FLOAT16, but not beside a DOUBLE.
                 field.half = common == .float and (lf.half or lf.meaning == .int) and (rf.half or rf.meaning == .int);
@@ -992,14 +993,72 @@ const Binder = struct {
         return .{ .relation = out_rel, .columns = u.columns };
     }
 
-    /// No one type holds column `at`, counted from 1, of both sides. A NULL that the query writes is `null_only`.
-    fn unlikeSides(b: *Binder, at: usize, left: c.Meaning, right: c.Meaning) error{SetOperationTypes} {
-        const rule = if (left == .null_only or right == .null_only)
-            "a NULL takes the other side's type only for integers, DOUBLE, VARCHAR, DECIMAL, DATE, TIMESTAMP and BOOLEAN"
+    /// No one type holds column `at`, counted from 1, of both sides. `bare_null` tells a written SQL `NULL` literal
+    /// apart from a physical Parquet `NULL`-typed column (which also has meaning `.null_only`).
+    fn unlikeSides(
+        b: *Binder,
+        at: usize,
+        left: c.Meaning,
+        right: c.Meaning,
+        bare_null: enum { none, left, right },
+    ) error{SetOperationTypes} {
+        const null_rule = "a NULL takes the other side's type only for signed integers, DOUBLE, VARCHAR, DECIMAL, " ++
+            "DATE, TIMESTAMP(micros) and BOOLEAN";
+        const general = "zpq combines equal types, signed integers of any width, and a signed integer with a DOUBLE";
+        if (bare_null != .none) {
+            const other = if (bare_null == .left) right else left;
+            if (other == .null_only) {
+                const pair = if (bare_null == .left) "written NULL and NULL column" else "NULL column and written NULL";
+                const msg = "column {d} of the set operation has different types on its two sides " ++
+                    "({s}; " ++ null_rule ++ "; CAST the NULL column)";
+                Diag.refuse(b.programs.diag, msg, .{ at, pair });
+                return error.SetOperationTypes;
+            }
+            const rule = if (noCastHint(other))
+                null_rule
+            else if (hasNanos(other))
+                null_rule ++ "; use epoch_ns(x) if values fit"
+            else
+                null_rule ++ "; CAST the other side";
+            const msg = "column {d} of the set operation has different types on its two sides ({f} and {f}; {s})";
+            Diag.refuse(b.programs.diag, msg, .{ at, left, right, rule });
+            return error.SetOperationTypes;
+        }
+        const rule = if (left == .binary and right == .binary)
+            if (left.binary.always_base64 or right.binary.always_base64)
+                "zpq requires matching binary types; use CAST(x AS VARCHAR) on both sides"
+            else
+                "zpq requires matching binary widths; use CAST(x AS VARCHAR) on both sides, or decode(x) for UTF-8"
+        else if (castsToTimestamp(left) and castsToTimestamp(right))
+            if (hasNanos(left) or hasNanos(right))
+                "zpq requires matching temporal types; " ++
+                    "write epoch_ns(x) in each SELECT for exact nanoseconds as BIGINT, if they fit"
+            else
+                "zpq requires matching temporal types; " ++
+                    "use CAST(x AS TIMESTAMP) for microseconds, or CAST(x AS VARCHAR)"
+        else if (noCastHint(left) or noCastHint(right))
+            general
         else
-            "zpq combines equal types, integers of any width, and an integer with a DOUBLE";
-        Diag.refuse(b.programs.diag, "column {d} of the set operation has different types on its two sides ({f} and {f}; {s})", .{ at, left, right, rule });
+            general ++ "; CAST one or both sides to match";
+        const msg = "column {d} of the set operation has different types on its two sides ({f} and {f}; {s})";
+        Diag.refuse(b.programs.diag, msg, .{ at, left, right, rule });
         return error.SetOperationTypes;
+    }
+
+    fn noCastHint(m: c.Meaning) bool {
+        return m == .interval or m.eql(.uint64);
+    }
+
+    fn castsToTimestamp(m: c.Meaning) bool {
+        return switch (m) {
+            .date, .int96 => true,
+            .timestamp => |cl| !(cl.unit == .nanos and cl.utc),
+            else => false,
+        };
+    }
+
+    fn hasNanos(m: c.Meaning) bool {
+        return m == .int96 or (m == .timestamp and m.timestamp.unit == .nanos and !m.timestamp.utc);
     }
 
     /// The same columns, each by itself. As rows, a group that a SELECT named is refused while it is still known as one.

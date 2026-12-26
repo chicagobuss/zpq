@@ -108,6 +108,10 @@ pub const Meaning = union(enum) {
         switch (m) {
             .decimal => |d| try w.print("({d}, {d})", .{ d.precision, d.scale }),
             .time, .timestamp => |clock| try w.print("({t}{s})", .{ clock.unit, if (clock.utc) ", UTC" else "" }),
+            .binary => |b| if (b.fixed_len) |n|
+                try w.print("({d}{s})", .{ n, if (b.always_base64) ", base64" else "" })
+            else if (b.always_base64)
+                try w.writeAll(" (base64)"),
             else => {},
         }
     }

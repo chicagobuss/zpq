@@ -621,19 +621,18 @@ test "spine read: what is known of an S3 file is never mixed with another versio
     f.server.changed_comes_whole = true;
     f.server.unlock();
     f.transport.tail = 64 << 10;
+    // An end that is shorter than what a query asks for is no use to it. So one of this length has to be known.
+    try f.server.serveBytes("obj", f.bytes);
+    _ = try read.describe(&f.transport, a, t.allocator, null, url);
     const large = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/census_widefilter.parquet");
     const small = try @import("../../local_fs.zig").readFile(a, "ci/fixtures/parquet/dict_index_ok.parquet");
-    for ([_]struct { bytes: []const u8, first: u32, again: u32 }{
-        .{ .bytes = large, .first = 2, .again = 1 },
-        .{ .bytes = small, .first = 2, .again = 1 },
-        .{ .bytes = f.bytes, .first = 1, .again = 1 },
-    }) |case| {
-        try f.server.serveBytes("obj", case.bytes);
-        for ([_]u32{ case.first, case.again }) |asked| {
+    for ([_][]const u8{ large, small, f.bytes }) |bytes| {
+        try f.server.serveBytes("obj", bytes);
+        for ([_]u32{ 2, 1 }) |asked| {
             const before = f.server.gets;
             const new = try read.describe(&f.transport, a, t.allocator, null, url);
             try t.expectEqual(asked, f.server.gets - before);
-            try t.expectEqual(case.bytes.len, @import("snapshot.zig").file(new, 0).?.len);
+            try t.expectEqual(bytes.len, @import("snapshot.zig").file(new, 0).?.len);
         }
         try t.expectEqual(1, cache.by_key.count());
     }

@@ -49,6 +49,13 @@ overrides that default. `-o -` selects stdout and defaults to NDJSON; explicit P
 every type stays as it is. Elsewhere INT96 is written as a
 TIMESTAMP in nanoseconds and FLOAT16 as DOUBLE, a struct stays whole, and lists and maps are refused. Arrow IPC takes
 the fields of a struct, but not the struct.
+
+zpq can't copy the row groups of a file that has a DECIMAL stored as `BYTE_ARRAY` or in more than 16 bytes, or a column
+of the NULL type that isn't stored as `INT32`, even if you don't ask for that column. From such a file it writes the
+values again: INT96 becomes a TIMESTAMP in nanoseconds, FLOAT16 next to an INT96 becomes DOUBLE, and lists, maps, and a
+DECIMAL with more than 38 digits or in more than 16 bytes are refused. Name the columns without them (`--columns a,b`),
+or first write the file again with a tool that stores a DECIMAL as `INT32`, `INT64` or up to 16 bytes.
+
 Parquet and Arrow IPC aggregate output reject integer sums outside int64 (`AggIntTooWide`); text output retains exact i128 sums.
 An S3 or Azure `-o` destination takes Parquet output (copies, filtered writes, aggregates, and limited writes); text
 formats and Arrow IPC are refused before execution with exit 2 (`zpq query: only Parquet can be written to a remote destination`).

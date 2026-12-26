@@ -589,7 +589,10 @@ as in SQL: `x * 2` is NULL where `x` is, aggregates skip it, and a NULL row rais
 v2 writes a version 2 footer, V1 data pages, PLAIN dictionary pages and RLE_DICTIONARY dictionary data pages;
 it uses DELTA encodings where selected. v1 writes a version 1 footer and V1 data pages, with PLAIN or
 PLAIN_DICTIONARY values and no DELTA or RLE_DICTIONARY. v1 is DuckDB-V1-like, not a strict Parquet 1.0 file:
-codecs, logical annotations and optional metadata are independent. A plain copy keeps the pages and encodings of its input, with one exception: `v1` encodes the values again, because the
+codecs, logical annotations and optional metadata are independent. A plain copy keeps the pages and encodings of its
+input, with two exceptions. zpq can't copy
+[some files with an unusual DECIMAL or NULL column](cli-output-contract.md) and encodes their values again. `v1` encodes
+the values again too, because the
 pages of the input may have encodings that a reader of version 1 files doesn't know. Only a copy that has columns that
 zpq can't write from values as they are (lists, maps, columns in groups, INT96, FLOAT16) stays a copy. JSON requests use `"parquet_version": "v1"` or `"v2"`.
 

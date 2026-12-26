@@ -333,6 +333,14 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   `SELECT k, sum(v) FROM (SELECT * FROM t WHERE v > 0 LIMIT 10000000) GROUP BY k` over 4 million rows needs 66 MB, where
   0.6.4 needed 2. With less it's refused with `ExceededMemoryBudget`. Raise `--max-memory`, or leave out a `LIMIT` that
   keeps every row anyway.
+- Some Parquet files are no longer copied as they are: those with a DECIMAL stored as `BYTE_ARRAY` or in more than 16
+  bytes, and those with a column of the NULL type that isn't stored as `INT32`. It makes no difference whether you ask
+  for that column. The values are the same, but INT96 is written as a TIMESTAMP in nanoseconds, which refuses years
+  before 1677 and after 2262, and FLOAT16 next to an INT96 is written as DOUBLE. Lists, maps, and a DECIMAL with more
+  than 38 digits or in more than 16 bytes are refused. Name the columns without them (`--columns a,b`). If you need the
+  lists or maps, first write the file again with another tool, so that each DECIMAL has at most 38 digits and is stored
+  as `INT32`, `INT64` or up to 16 bytes, and the NULL column as `INT32`. DuckDB and PyArrow do that for most files, but
+  DuckDB turns a DECIMAL with more than 38 digits into a DOUBLE.
 
 ## 0.6.4 — 2026-12-13
 

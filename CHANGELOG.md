@@ -40,8 +40,8 @@ Times are medians of three runs on the same machine, 0.6.4 on 13 December and 0.
 20% longer than the fastest. In 0.6.4 that was so for 24 cases, which we didn't run again. The
 same query typically varies by about 4% from run to run. A few fixes came after these runs and
 haven't been timed. They change copies that put small row groups together, how zpq skips row groups
-in files with Bloom filters and in remote files with dictionaries, and a check of the columns'
-paths when a file is opened.
+in files with Bloom filters and in remote files with dictionaries, and how a file's columns are
+looked up.
 
 When the files have to come from disk, the gain is much smaller. With none of the input in the page
 cache, 0.7.0 was faster on 285 of 463 cases, including 32 of 42 ClickBench queries, and took 66.6 s
@@ -245,9 +245,9 @@ versions. Its steady runs took about 2.2 s with a build a few hours older, again
   would be longer, the request fails with `ResultTooLarge` and an earlier file of that name stays. 0.6.4 ignored the
   limit there. In a Lambda request, a `*` in `inputs` or `s3_url` is a pattern, as on the command line. 0.6.4 looked for
   a file with that name.
-  An Arrow stream from libzpq (experimental) whose request names no `max_memory` now gets half of what the context has
-  left, not all of it, so that several streams work side by side. Name `max_memory` if a large sort or GROUP BY needs
-  more ([memory for streams](docs/libzpq.md#memory-for-streams)).
+  An Arrow stream from libzpq (experimental) whose request names no `max_memory` now gets half of the memory that its
+  context has left, not all of it, so that several can be open at once. Name `max_memory` if a large sort or GROUP BY
+  needs more ([memory for streams](docs/libzpq.md#memory-for-streams)).
   Many refused requests have another `reason` in their JSON error, such as `AmbiguousColumn` instead of
   `AmbiguousJoinColumn`, `UnsupportedQuery` instead of `UnsupportedStatement`, or `NestedColumnSelected` instead of
   `UnknownColumn` for a struct or a list in a condition (`WHERE a = 1`). If your code goes by these names, compare it
@@ -369,11 +369,15 @@ starts at query 0. Study names identify the dataset and query shape in [the benc
 - An S3-compatible store could return HTTP 200 with a namespaced XML error while completing a
   multipart upload. 0.6.4 could report success without writing the object. zpq now checks the
   completion body and never guesses another writer's upload ID.
-- Expanding a glob on S3 or Azure could return partial results if a store cut off a list reply or
-  marked it truncated without a continuation token, and could loop forever if a store sent an empty
-  continuation token or repeated a token or marker. 0.6.4 did the same. zpq now checks each list
-  page, stops on an empty token when the list isn't truncated, and fails with an error on a cut-off
-  reply, a missing token or a repeated one.
+- A glob on S3 could read only some of the files in 0.6.4, without an error, if the store's list reply was cut off, was
+  marked truncated without a continuation token, or had an entry without a name. It could ask without end if the store
+  sent an empty token or one that it had sent before. Now zpq fails with an error in these cases, and takes an empty
+  token at the end of a complete list for what it is.
+- One failed list request, such as a 503 from a busy store or a connection that closed early, ended `zpq query` and
+  `zpq inspect` in 0.6.4. zpq now sends the request again, up to eight times.
+- A pattern takes one `*`, in the file name. For two of them there (`d/a**.parquet`), 0.6.4 said that no files matched,
+  even if there were some. zpq now refuses the pattern (`BadArgs`) and says why. The code for a pattern without a match
+  is `NoFiles` now, not `NoMatches`.
 - Copying several small Parquet files into one could fail in 0.6.4 if the files spell a nullable column differently,
   such as `s` and `S`: `SELECT *` over them with `-o` ended with an error such as `ShortDecode`, though the files are
   valid. In rare cases it ended with exit 0 and a file that nothing can read. If you have combined such files with
@@ -398,10 +402,10 @@ starts at query 0. Study names identify the dataset and query shape in [the benc
 - If files store a TIMESTAMP or TIME column in different units, 0.6.4 mixed the numbers: after a file in milliseconds, a
   date of 2025 in microseconds was taken for one in the year 56973. So `min`, `max`, groups and `WHERE` could be
   incorrect. A query that uses such a column is now refused with a message that names the files.
-- Arrow streams from libzpq could hang the program in 0.6.4: if an exception left `with zpq.Zpq() as z:` while a stream
-  was open, if two streams on one context were joined in DuckDB, or if a stream was released while it waited for memory.
-  Closing a context now ends its streams, streams share its memory, and a request that would wait for a stream that
-  nobody reads ends with `StreamsHoldMemory` after 30 s.
+- An Arrow stream from libzpq could hang the program in 0.6.4: if an exception left `with zpq.Zpq() as z:` while a
+  stream was open, if DuckDB joined two streams of one context, or if a stream was released while it waited for memory.
+  Now streams share their context's memory, and closing the context ends them. A request that would wait for a stream
+  that nobody reads fails with `StreamsHoldMemory` after 30 s.
 - An Arrow stream from libzpq now takes only ordinary queries. A request with an `operation` or a `plan`, which are for
   workers and their coordinator, is refused with `ArrowOperationConflict`. In 0.6.4 a stream of `capabilities` ended
   without rows or an explanation.

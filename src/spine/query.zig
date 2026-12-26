@@ -19,6 +19,7 @@ const choose = @import("choose.zig");
 const drive = @import("drive.zig");
 const read = @import("read.zig");
 pub const snapshot = @import("read/snapshot.zig");
+pub const publicName = read.publicName;
 const work = @import("work.zig");
 const explain = @import("explain.zig");
 const profile = @import("../profile.zig");
@@ -461,17 +462,18 @@ pub const Query = struct {
                 if (!split.only_cut) use.pieces = split.files;
                 use.settled = split.question.settled;
             };
-            if (files.joined) |asked_for| if (asked_for.join) |join| if (std.mem.eql(u8, name, flags.joined_table)) {
-                names = try arena.dupe([]const u8, &.{join.build.path});
-                if (asked_for.joined) |own| {
-                    use.pieces = try arena.dupe(read.Piece, &.{own});
+            // Each table that a request joins is one file. It comes as a piece, whose name is never a pattern.
+            if (files.joined) |asked_for| if (asked_for.join) |join| if (!std.mem.eql(u8, name, flags.joined_inputs)) {
+                const is_first = std.mem.eql(u8, name, flags.joined_table);
+                var piece: read.Piece = .{ .path = if (is_first) join.build.path else name };
+                if (is_first) if (asked_for.joined) |own| {
+                    piece = own;
                 } else if (asked_for.range) |range| {
                     const start, const end, const of = range.groups;
-                    use.pieces = try arena.dupe(read.Piece, &.{.{
-                        .path = join.build.path,
-                        .span = .{ .start = start, .end = end, .of = of },
-                    }});
-                }
+                    piece.span = .{ .start = start, .end = end, .of = of };
+                };
+                names = try arena.dupe([]const u8, &.{if (is_first) join.build.path else name});
+                use.pieces = try arena.dupe(read.Piece, &.{piece});
             };
             if (files.memory) |mem| return read.describeMemory(arena, files.brief, mem, name, files.use);
             return read.describeMany(

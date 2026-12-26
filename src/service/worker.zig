@@ -154,12 +154,12 @@ pub const Asked = struct {
 
     /// The sizes of the files, which their versions don't cover: a store may give two contents one ETag.
     pub fn check(asked: *const Asked, q: *const spine.Query, diag: ?*Diag) !void {
-        const inputs = tableOf(q, asked.flags.inputs);
+        const inputs = try tableOf(q, asked.flags.inputs);
         for (q.bound.sources) |*source| {
             const seen: []const ?Seen = if (source == inputs)
                 asked.seen orelse continue
-            else if (asked.flags.joined != null and std.mem.eql(u8, source.paths[0], asked.flags.joined.?.path))
-                &.{asked.joined}
+            else if (asked.flags.joined) |own|
+                if (std.mem.eql(u8, source.paths[0], spine.publicName(own.path))) &.{asked.joined} else continue
             else
                 continue;
             if (source.remote) for (seen, source.paths, spine.snapshot.all(source.*).?.files) |one, path, file| {
@@ -208,7 +208,7 @@ pub const Asked = struct {
             std.json.fmt(merge.groups, .{}),
         });
         const keys = if (merge.fold.keys) |items| items.len else 0;
-        const inputs = tableOf(q, asked.flags.inputs);
+        const inputs = try tableOf(q, asked.flags.inputs);
         const joined = if (merge.join) |join| try columnsOf(arena, q, join) else &.{};
         if (fingerprint(q, inputs, joined, keys)) |own|
             try w.print(",\"schema_fingerprint\":\"{x}\"", .{
@@ -467,7 +467,7 @@ fn writeShares(
     for (shares, 0..) |*share, i| {
         try w.print("{s}{{\"alignment\":{f},\"row_groups\":[", .{
             if (i > 0) "," else "",
-            std.json.fmt(Aligned.from(share, seen.map.get(joined).?, inputs), .{}),
+            std.json.fmt(Aligned.from(share, seen.map.get(spine.publicName(joined)).?, inputs), .{}),
         });
         for (share.files, 0..) |groups, file|
             try w.print("{s}[{d},{d}]", .{ if (file > 0) "," else "", groups[0], groups[1] });
@@ -481,15 +481,16 @@ fn notIn(join: *const syntax.Join) bool {
     return join.kind == .anti and !join.not_exists;
 }
 
-/// The table that consists of these files. If another one does too, either will do.
-fn tableOf(q: *const spine.Query, files: []const []const u8) *const spine.contract.Source {
+/// The table that consists of these files. If another one does too, either will do. A request names its files one by
+/// one, so there always is one.
+fn tableOf(q: *const spine.Query, files: []const []const u8) !*const spine.contract.Source {
     for (q.bound.sources) |*source| {
         if (source.paths.len != files.len) continue;
         for (source.paths, files) |own, path| {
-            if (!std.mem.eql(u8, own, path)) break;
+            if (!std.mem.eql(u8, own, spine.publicName(path))) break;
         } else return source;
     }
-    return &q.bound.sources[0];
+    return error.InvalidPlan;
 }
 
 /// The versions of all files of a query that come from a store.
@@ -562,7 +563,7 @@ fn addColumns(
     all: *std.ArrayList(schema.SchemaElement),
 ) !void {
     const metadata = zpq.core.parquet.metadata;
-    const meta = switch (spine.snapshot.all(tableOf(q, &.{build.path}).*).?.files[0].format) {
+    const meta = switch (spine.snapshot.all((try tableOf(q, &.{build.path})).*).?.files[0].format) {
         .parquet => |its| its.meta,
         .csv => return,
     };
@@ -571,6 +572,8 @@ fn addColumns(
         element.name = if (build.columns_as.len > 0) build.columns_as[i] else metadata.unquoteIdent(name);
         try all.append(arena, element);
     }
+    // Those that others publish through it stand behind its own.
+    for (build.dims) |*dim| try addColumns(arena, q, &dim.build, all);
 }
 
 /// With a join, all workers have to see its tables in the same version too. As 0.6 has it: each table beside the
@@ -583,10 +586,12 @@ fn withTables(
     inputs: [16]u8,
 ) ![16]u8 {
     const seen = try seenBy(arena, q);
-    const from = if (seen.map.count() == 0) "" else store: {
+    // The same s3:// name can be a file of another store, as the endpoint has it.
+    const from = for (seen.map.keys()) |path| {
+        if (!zpq.core.remote_url.isS3Url(path)) continue;
         const own = try zpq.io.s3.Credentials.fromEnv(env);
-        break :store own.endpoint orelse own.region;
-    };
+        break own.endpoint orelse own.region;
+    } else "";
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
     h.update(&inputs);
     h.update(&snapshotOf(&seen, from, &join.build));
@@ -602,9 +607,10 @@ fn snapshotOf(seen: *const SeenByPath, from: []const u8, build: *const syntax.Bu
 }
 
 fn addTable(h: *std.crypto.hash.sha2.Sha256, seen: *const SeenByPath, from: []const u8, build: *const syntax.Build) void {
+    const path = spine.publicName(build.path);
     // A local file has no version.
-    if (seen.map.get(build.path)) |own| {
-        for ([_][]const u8{ from, build.path, own.etag }) |text| {
+    if (seen.map.get(path)) |own| {
+        for ([_][]const u8{ from, path, own.etag }) |text| {
             word(h, text.len);
             h.update(text);
         }

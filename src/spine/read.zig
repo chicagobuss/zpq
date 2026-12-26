@@ -68,6 +68,11 @@ pub fn exactVersion(path: []const u8, version: []const u8) bool {
     return !store.isRemote(path) or store.isExact(version);
 }
 
+/// What a file is called in a source and in messages: as it was given, without the key that its URL may hold.
+pub fn publicName(path: []const u8) []const u8 {
+    return if (comptime has_host) @import("read/object.zig").publicName(path) else path;
+}
+
 pub const Use = @import("read/describe.zig").Use;
 pub const Piece = @import("read/describe.zig").Piece;
 pub const describeMemory = @import("read/describe.zig").describeMemory;

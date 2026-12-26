@@ -437,7 +437,8 @@ DECIMAL (compared exactly), a DOUBLE with NaN greatest; a DECIMAL `arg`, a BOOLE
 `arg`, the `n` form and `DISTINCT` are refused), `string_agg(text [, sep])` (also `group_concat` and
 `listagg`: the non-NULL values in file, row-group and row order, joined by a constant separator, `,` by default; NULL
 over none; empty texts count. The order is the scan order, the same at every `-j`; DuckDB's own
-varies with its threads. Accepts text and binary/BLOB columns (refusing `uuid`/`interval`/`int96` and other types); a non-literal separator and `DISTINCT` are refused. The
+varies with its threads. Accepts text, JSON and binary/BLOB columns (refusing `uuid`/`interval`/`int96` and other
+types); a non-literal separator and `DISTINCT` are refused. The
 texts are held in memory, with four bytes each, against `--max-memory`), `median(x)` and `quantile_cont(x, q)` of an integer or DOUBLE
 (a DOUBLE; NULLs skipped, NULL over none; linear-time selection sharing work across multiple quantiles of one column, with
 NaN sorted last, `-0` before `+0`, and deterministic NaN bit preservation across x86-64 and aarch64; the position

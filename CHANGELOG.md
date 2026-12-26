@@ -115,15 +115,17 @@ available runs for each query.
   compare with the stored number. In SQL, comparing text to TRUE or FALSE is refused with exit 2 as well: write
   `s = 'true'`.
   An empty integer UNION branch may
-  need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping or
-  comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
+  need a CAST to combine with text or DECIMAL. INTERVAL supports counting but not grouping,
+  comparison, `CAST` or `string_agg`. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
   casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
   Cast to TIMESTAMP before using `strftime`.
 - **Subqueries and UUIDs.** `EXISTS (SELECT s.nope ...)` with a column that doesn't exist is an error. 0.6.4 ignored it.
   An aggregate function in the ORDER BY of an `EXISTS` subquery is refused. 0.6.4 ignored it, which could give incorrect
   rows.
   Comparing a UUID column with a text column is refused; 0.6.4 compared the 16 bytes, so a text never matched. Write
-  `CAST(u AS VARCHAR) = s`.
+  `CAST(u AS VARCHAR) = s`. `string_agg` of a UUID is refused too, and so is `LIKE` on a UUID or a
+  `FIXED_LEN_BYTE_ARRAY` that a subselect computes, as it always was on such a column. 0.6.4 took the raw bytes as text.
+  Here too, `CAST(x AS VARCHAR)` gives you the text.
 - **Text that isn't marked as text.** Many Parquet files don't say that a column holds text, ClickBench's public files
   among them. `zpq schema` shows such a column as `BYTE_ARRAY` without `STRING`. In SQL, its type is BLOB.
   In both `SELECT` and `UPDATE`, comparing the column with a number (`bin = 1`, `bin < 5`) or casting it to a number

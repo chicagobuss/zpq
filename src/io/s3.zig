@@ -912,27 +912,6 @@ pub fn get(
     return try client.get(arena, try url.decodedKey(arena), range);
 }
 
-/// Single-shot S3 PUT. Body must fit in one HTTP request — S3's per-PUT
-/// limit is 5 GB. Larger bodies go through `multipart_sink.MultipartSink`.
-///
-/// Fresh TLS handshake per call. For warm Lambda invocations where a
-/// pool already exists for the same host, prefer `putViaPool` —
-/// reusing a pooled connection saves ~50 ms of handshake.
-pub fn put(
-    arena: std.mem.Allocator,
-    creds: Credentials,
-    url: Url,
-    body: []const u8,
-) Error!http.Response {
-    const request_creds = try sessionCredentials(arena, creds, url.bucket, .read_write);
-    const host = try hostFor(arena, creds, url.bucket);
-    const connect_host = try connectHostFor(arena, creds, url.bucket);
-    const addrs = try resolveIpv4(arena, connect_host);
-    var conn = try connect(arena, creds, addrs, host);
-    defer conn.deinit();
-    return try sendPut(arena, &conn, request_creds, host, url.bucket, try url.decodedKey(arena), body);
-}
-
 /// Extra request options for ranged/conditional GET. Each field is
 /// optional; default-init reproduces a plain Range-only GET.
 pub const GetOpts = struct {
@@ -1251,8 +1230,8 @@ pub fn listViaPool(
     }
 }
 
-/// Same as `put`, but acquires a connection from the supplied pool
-/// instead of opening a fresh one, retrying as `getViaPool` does.
+/// An S3 PUT in one request, over a connection of the pool, retried as `getViaPool` does. S3 takes at most 5 GB in
+/// one; larger bodies go through `multipart_sink.MultipartSink`.
 pub fn putViaPool(
     io: Io,
     p: anytype,
@@ -1276,18 +1255,6 @@ pub fn putViaPool(
         }
     };
     return requestViaPool(io, p, arena, criteria, .{ .idempotent = true }, Put{ .io = io, .creds = creds, .host = host, .url = url, .body = body }, Put.send);
-}
-
-fn sendPut(
-    arena: std.mem.Allocator,
-    conn: *tls.Connection,
-    creds: Credentials,
-    host: []const u8,
-    bucket: []const u8,
-    key: []const u8,
-    body: []const u8,
-) Error!http.Response {
-    return sendPutWithIo(arena, null, conn, creds, host, bucket, key, body);
 }
 
 fn sendPutWithIo(
@@ -2874,10 +2841,6 @@ test "regression: a response that trickles in past its attempt's deadline is cut
     try testing.expectEqual(@as(u16, 206), resp.status);
     try testing.expectEqualSlices(u8, stall_payload[1000..][0 .. 64 * 1024], resp.body);
     try testing.expectEqual(@as(u64, 1), p.snapshotStats().timeout_retries);
-}
-
-fn sleepMs(ms: u64) void {
-    clock.sleepNs(ms * std.time.ns_per_ms);
 }
 
 test "a server that always stalls fails the request with the timeout once the retry budget is spent" {

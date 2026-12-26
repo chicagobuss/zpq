@@ -79,7 +79,7 @@ pub fn pruneRowGroup(
     };
 }
 
-/// The bounds of an integer chunk stored narrower than its column was settled at (`column_types.settle`), read as the
+/// The bounds of an integer chunk stored narrower than its column was settled at (`column_types.settleAs`), read as the
 /// file declares them. `statistics.chunkStats` gives none: their bytes are not the settled type's.
 fn widenedRange(
     rg: *const schema.RowGroup,

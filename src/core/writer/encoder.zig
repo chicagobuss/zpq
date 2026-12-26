@@ -115,9 +115,7 @@ test "a proven unique short byte column skips only a declined dictionary attempt
 }
 const thrift = @import("../thrift.zig");
 const column_view = @import("../parquet/column_view.zig");
-const filter_selection = @import("../filter/selection.zig");
 const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
-const snappy = @import("../parquet/snappy.zig");
 const compression = @import("../parquet/compression.zig");
 const delta_binary_packed = @import("../parquet/encoding/delta_binary_packed.zig");
 const bloom = @import("../parquet/bloom.zig");
@@ -2467,7 +2465,6 @@ fn statsBool(arena: std.mem.Allocator, values: []const bool, def_levels: ?[]cons
 // ============================================================
 
 const testing = std.testing;
-const metadata = @import("../parquet/metadata.zig");
 
 fn expectMirroredStats(stats: schema.Statistics) !void {
     try testing.expectEqual(@as(?bool, true), stats.is_min_value_exact);

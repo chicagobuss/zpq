@@ -1,5 +1,5 @@
 //! One type per column across a query's files. Files of one table drift: a column is INTEGER in one and BIGINT in the
-//! next. A query binds each column once, so `settle` picks the type before anything binds, and every later step reads
+//! next. A query binds each column once, so `settleAs` picks the type before anything binds, and every later step reads
 //! it from the schema it already reads.
 const std = @import("std");
 const schema = @import("../schema.zig");
@@ -103,20 +103,16 @@ const Kind = union(enum) {
     }
 };
 
+/// What a column, by leaf, settled at over every file of a query, for a process that reads only some of them.
+pub const Settled = struct { column: usize, element: schema.SchemaElement };
+
 /// `metas` with every column whose files store unlike numbers declared at the one type that holds every value of them
 /// all. Integers: the wider where the signs agree, else BIGINT; unless the footers show that every UBIGINT value
 /// fits, each is checked as it decodes. Integers and floats: DOUBLE. DECIMALs, with integers or without: the DECIMAL
 /// of enough digits on both sides of the point, up to 38 in all. A column that has no such type stays as it is, for
-/// the binder to refuse. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas` itself when
-/// the files agree; settling twice changes nothing.
-pub fn settle(arena: std.mem.Allocator, metas: []const schema.FileMetaData) ![]const schema.FileMetaData {
-    return settleAs(arena, metas, &.{});
-}
-
-/// What a column, by leaf, settled at over every file of a query, for a process that reads only some of them.
-pub const Settled = struct { column: usize, element: schema.SchemaElement };
-
-/// `settle` over some of a query's files, with the types that all of them settled at.
+/// the binder to refuse. A field some file may leave empty is OPTIONAL in them all (`settleLevels`). Returns `metas`
+/// itself when the files agree; settling twice changes nothing. If they are only some of a query's files, `types` has
+/// what all of them settled at.
 pub fn settleAs(
     arena: std.mem.Allocator,
     metas: []const schema.FileMetaData,

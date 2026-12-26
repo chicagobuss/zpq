@@ -43,44 +43,6 @@ pub const Catalog = struct {
     ordered_columns: ?*const fn (?*anyopaque, c.Source) bool = null,
 };
 
-pub const Error = error{
-    AggregateInWhere,
-    AmbiguousColumn,
-    AmbiguousOutputColumn,
-    ColumnMustBeGrouped,
-    CteCircular,
-    CteDuplicate,
-    CteRecursive,
-    DistinctNotSupported,
-    DuplicateOutputColumn,
-    DuplicateTable,
-    EmptyColumnList,
-    ExpressionInPredicate,
-    GroupKeyAliasRequired,
-    JoinKeyType,
-    JoinKeyTypeMismatch,
-    LimitNotSupported,
-    MixedSelectNotSupported,
-    ModuloNotSupported,
-    SchemaMismatch,
-    SelectAliasRequired,
-    SetOperationAll,
-    SetOperationByName,
-    SetOperationColumns,
-    SetOperationNesting,
-    SetOperationOrder,
-    SetOperationTypes,
-    SqlParseError,
-    StarOnlyValidInCount,
-    SubqueryNotSupported,
-    TypeMismatch,
-    UnknownColumn,
-    UnsupportedAggType,
-    UnsupportedColumn,
-    UnsupportedJoin,
-    UnsupportedQuery,
-};
-
 /// Everything in the result lives in `arena`, and the expressions in `programs`.
 ///
 /// The query is parsed and bound once against full source schemas so `*` (and `--columns` / future column-selection

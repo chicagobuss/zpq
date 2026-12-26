@@ -23,7 +23,6 @@ const Filters = @import("parquet_filters.zig");
 const flat_names = @import("flat_names.zig");
 const frame = @import("../../core/parquet/frame.zig");
 const dec_sum = @import("../../core/dec_sum.zig");
-const decimal = @import("../../core/parquet/decimal.zig");
 const Diag = @import("../../core/diag.zig").Diag;
 const schema = @import("../../core/schema.zig");
 const thrift = @import("../../core/thrift.zig");

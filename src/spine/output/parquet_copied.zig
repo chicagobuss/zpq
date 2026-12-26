@@ -1948,7 +1948,7 @@ test "copied: old writer (parquet-cpp 1.2.9) OOM propagates instead of dropping 
     defer setup.deinit();
     const sa = setup.allocator();
 
-    // Project column 0 alone (the allowed equal-pair STRING column from fastpath's writerSafeChunk test).
+    // Project column 0 alone (a STRING whose bounds are an equal pair, which may stay).
     const src_elem0 = meta.schema.items[1];
     const out_schema = [_]C.Field{.{
         .name = src_elem0.name,

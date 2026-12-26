@@ -699,3 +699,27 @@ test "a budget takes spare memory back before it refuses, and only then" {
     try t.expectEqual(20, small.used.load(.monotonic));
     loan.end();
 }
+
+test "a budget within a budget counts its own draws alone, and has no more than the outer one has left" {
+    var outer: SharedBudget = .{ .limit = 64 << 10 };
+    _ = outer.drawExact(8 << 10).?;
+    defer outer.release(8 << 10);
+
+    var inner: SharedBudget = .{ .limit = outer.limit, .parent = &outer };
+    var charged: Charged = .{ .child = std.testing.allocator, .budget = &inner };
+    const ca = charged.allocator();
+
+    const a1 = try ca.alloc(u8, 16 << 10);
+    // Somebody else draws from the outer one meanwhile.
+    _ = outer.drawExact(12 << 10).?;
+    try std.testing.expectEqual(@as(usize, 36 << 10), outer.used.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 16 << 10), inner.used.load(.monotonic));
+    try std.testing.expectError(error.OutOfMemory, ca.alloc(u8, 40 << 10));
+    try std.testing.expect(charged.refused.load(.monotonic));
+
+    ca.free(a1);
+    try std.testing.expectEqual(@as(usize, 0), inner.used.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 20 << 10), outer.used.load(.monotonic));
+    outer.release(12 << 10);
+    try std.testing.expect(outer.peak.load(.monotonic) >= 36 << 10);
+}

@@ -1,41 +1,19 @@
-//! Parquet "fast path" writer: copy surviving row groups byte-for-byte
-//! from the input and rewrite the footer with shifted offsets. One
-//! assembly (`assemble`) writes every such file: `buildMulti` runs it
-//! into a fresh contiguous buffer, `streaming.build` into a sink.
+//! The parts of a byte-for-byte copy: column chunks go from the input to the output as they are, and only the footer and
+//! the offsets are written anew. `spine/output/parquet_copied.zig` puts files together from them, `coalesce.zig` row
+//! groups.
 //!
-//! No decoding, no re-encoding. The trick that makes this fast: column
-//! chunks within a row group are contiguous in the input file, so a
-//! single `@memcpy` per row group preserves encoded data. Known writer
-//! defects require stripping affected statistics, including page headers.
+//! Nothing is decoded or encoded. Known writer defects require stripping affected statistics, including those in page
+//! headers.
 //!
-//! Inputs:
-//!   - `input` — full bytes of the source Parquet file.
-//!   - `meta` — the parsed FileMetaData (from `metadata.open`).
-//!   - `survivors` — bitmask, one bool per `meta.row_groups.items`.
-//!     Row groups where the corresponding bool is true are retained.
-//!
-//! Output: a freshly allocated `[]u8` containing a complete Parquet file:
-//!   `[PAR1][rg0_data][rg1_data]...[footer thrift][u32 footer_len][PAR1]`
-//! Each copied run (a row group, or a projected chunk) holding a whole `share_block` starts at its input offset
-//! modulo that block, after zero bytes no offset names (`alignGap`), so a sink that range-copies can share blocks.
-//!
-//! Caveats:
-//!   - The page index (offset/column index) is **carried forward**: the
-//!     ColumnIndex copies through unchanged and the OffsetIndex page
-//!     locations are rebased by the same shift applied to the chunk data,
-//!     so page-level pruning survives a compaction. Like the re-encode path's, it is written after the row groups
-//!     (`page_index.placeCarried`): every ColumnIndex, then every OffsetIndex, each section contiguous, which
-//!     readers that fetch a section in one range (parquet-go) require. It is dropped only
-//!     when page-header removal changes the layout, the source has none, or
-//!     its index bytes were not fetched (the
-//!     S3 fast path may hold just the column-chunk + footer ranges).
-//!   - Bloom filters are **carried forward** too: a copied chunk's rows are
-//!     its source's, so its filter still holds. Each is written after the
-//!     row groups (`placeFilters`), one column's together, with fields 14
-//!     and 15 pointing at it; a dropped column drops its filter.
-//!   - Schema, encodings and unaffected statistics are copied unchanged. Strings (paths, stats min/max) are
-//!     borrowed from `meta` — caller must keep `meta` alive until the
-//!     returned bytes are no longer needed for further mutation.
+//! - Each copied run holding a whole `share_block` starts at its input offset modulo that block, after zero bytes no
+//!   offset names (`alignGap`), so a sink that range-copies can share blocks.
+//! - The page index is carried forward: the ColumnIndex copies through unchanged and the OffsetIndex page locations are
+//!   rebased by the same shift applied to the chunk data. It is dropped only when page-header removal changes the
+//!   layout, the source has none, or its index bytes were not fetched (an S3 input may hold just the column chunks and
+//!   the footer).
+//! - Bloom filters are carried forward too: a copied chunk's rows are its source's, so its filter still holds. Each is
+//!   written after the row groups (`placeFilters`), one column's together, with fields 14 and 15 pointing at it.
+//! - Strings (paths, stats min/max) are borrowed from the source's metadata, which has to outlive the copied chunk.
 
 const std = @import("std");
 const schema = @import("../schema.zig");
@@ -44,21 +22,12 @@ const writer_statistics = @import("../parquet/writer_statistics.zig");
 const thrift = @import("../thrift.zig");
 const bloom = @import("../parquet/bloom.zig");
 const page_header = @import("page_header.zig");
-const page_index = @import("page_index.zig");
 
 pub const coalesce = @import("coalesce.zig");
 const MAGIC: [4]u8 = .{ 'P', 'A', 'R', '1' };
 
 pub const Error = error{
-    SurvivorsLenMismatch,
-    EmptyOutput,
     InvalidColumnOffsets,
-    NestedSchemaUnsupported,
-    BadColumnIndex,
-    /// The inputs declare different column orders for a copied leaf; a byte copy cannot be declared truthfully.
-    ColumnOrderMismatch,
-    /// A footer past the 4-byte length Parquet gives it.
-    TooLarge,
 } || std.mem.Allocator.Error ||
     @typeInfo(@typeInfo(@TypeOf(schema.PageHeader.read)).@"fn".return_type.?).error_union.error_set ||
     error{ BadPageHeader, TruncatedPage, Overflow, ShortDecode } ||
@@ -100,212 +69,6 @@ pub fn copyRun(out: anytype, fd: ?std.posix.fd_t, aligned: bool, start: usize, b
     return placed;
 }
 
-/// One input file. `bytes` covers (at minimum) the tail/head/footer
-/// plus the bytes of every kept column-chunk of every surviving row
-/// group — i.e., everything the builder needs to byte-copy. `meta` is
-/// the parsed FileMetaData; `survivors[i]` says whether row-group `i`
-/// survives.
-pub const FileSpec = struct {
-    bytes: []const u8,
-    meta: *const schema.FileMetaData,
-    survivors: []const bool,
-};
-
-/// Single-file build: `buildMulti` over one `FileSpec`.
-pub fn build(
-    arena: std.mem.Allocator,
-    input: []const u8,
-    meta: *const schema.FileMetaData,
-    survivors: []const bool,
-    kept_columns: ?[]const usize,
-) Error![]u8 {
-    return buildMulti(arena, &.{.{ .bytes = input, .meta = meta, .survivors = survivors }}, kept_columns);
-}
-
-/// Concatenate the surviving row groups of N input files into one
-/// Parquet output held in memory. All files must have compatible
-/// schemas (the caller validates this); the first file's is written.
-///
-/// When `kept_columns` is null, every column of every surviving row
-/// group is copied byte-for-byte. When non-null, each surviving row
-/// group emits only the listed column chunks (in the listed order) — a
-/// column-projection writer. `kept_columns` indexes are positions in
-/// each row group's `columns` list, which for flat schemas equals
-/// schema-leaf index. Nested schemas (struct/list/map) are not yet
-/// supported under projection — error.NestedSchemaUnsupported is
-/// returned in that case. Projection must preserve repetition-level
-/// semantics before nested schemas can use this byte-copy path.
-pub fn buildMulti(
-    arena: std.mem.Allocator,
-    files: []const FileSpec,
-    kept_columns: ?[]const usize,
-) Error![]u8 {
-    var out: BufferOut = .{ .arena = arena };
-    errdefer out.bytes.deinit(arena);
-    try assemble(arena, &out, files, kept_columns);
-    return out.bytes.toOwnedSlice(arena);
-}
-
-/// `assemble` output collecting the whole file in one buffer.
-const BufferOut = struct {
-    arena: std.mem.Allocator,
-    bytes: std.ArrayList(u8) = .empty,
-
-    pub fn pos(self: *const BufferOut) usize {
-        return self.bytes.items.len;
-    }
-
-    fn reserve(self: *BufferOut, len: usize) Error!void {
-        try self.bytes.ensureTotalCapacity(self.arena, len);
-    }
-
-    pub fn write(self: *BufferOut, bytes: []const u8) Error!void {
-        try self.bytes.appendSlice(self.arena, bytes);
-    }
-
-    pub fn pad(self: *BufferOut, n: usize) Error!void {
-        try self.bytes.appendNTimes(self.arena, 0, n);
-    }
-
-    pub fn copyRange(self: *BufferOut, _: ?std.posix.fd_t, _: u64, bytes: []const u8) Error!usize {
-        try self.write(bytes);
-        return 0;
-    }
-};
-
-/// Write a complete byte-copy output to `out`, the one assembly behind
-/// both `buildMulti` (a buffer) and `streaming.build` (a sink). `out`
-/// provides `pos()`, the number of bytes written so far; `write(bytes)`;
-/// and `reserve(len)`, a hint of the total output length.
-///
-/// Inputs are validated, every chunk to be copied located inside its
-/// input, and the footer's column orders settled, before the first byte
-/// is written, so a refused build leaves a sink untouched.
-pub fn assemble(
-    arena: std.mem.Allocator,
-    out: anytype,
-    files: []const FileSpec,
-    kept_columns: ?[]const usize,
-) !void {
-    try validateInputs(files, kept_columns);
-    const copied_len = try copiedLen(files, kept_columns);
-    const column_orders = try copiedColumnOrders(arena, files, kept_columns);
-    // Room past the copied chunks for the magic, footer and page indexes.
-    try out.reserve(copied_len +| MAGIC.len * 2 + 4 + 64 * 1024);
-
-    try out.write(&MAGIC);
-    var new_row_groups: std.ArrayList(schema.RowGroup) = .empty;
-    errdefer new_row_groups.deinit(arena);
-    var total_rows: i64 = 0;
-    for (files) |f| for (f.survivors, f.meta.row_groups.items) |keep, *rg| {
-        if (!keep) continue;
-        const new_rg = if (kept_columns) |kc|
-            try copyProjectedRowGroup(arena, out, f.bytes, rg, kc, f.meta)
-        else
-            try copyRowGroup(arena, out, f.bytes, rg, f.meta) orelse continue;
-        try new_row_groups.append(arena, new_rg);
-        total_rows += rg.num_rows;
-    };
-
-    try page_index.placeCarried(out, new_row_groups.items);
-    try placeFilters(out, new_row_groups.items);
-
-    // The schema is shared by reference unless projecting, which needs a reduced list.
-    const meta0 = files[0].meta;
-    const new_meta: schema.FileMetaData = .{
-        .version = meta0.version,
-        .schema = if (kept_columns) |kc| try projectSchema(arena, meta0.schema, kc) else meta0.schema,
-        .num_rows = total_rows,
-        // A pure byte copy: every page and statistic is the source writer's, so its name stays (see
-        // `schema.ZPQ_CREATED_BY`).
-        .created_by = meta0.created_by,
-        .row_groups = new_row_groups,
-        .column_orders = column_orders,
-    };
-    var w: thrift.Writer = .init(arena);
-    defer w.deinit();
-    try new_meta.write(&w);
-
-    var len_bytes: [4]u8 = undefined;
-    std.mem.writeInt(u32, &len_bytes, std.math.cast(u32, w.bytes().len) orelse return error.TooLarge, .little);
-    try out.write(w.bytes());
-    try out.write(&len_bytes);
-    try out.write(&MAGIC);
-}
-
-/// One survivor flag per row group; under projection, a flat schema
-/// whose leaves the kept indexes name. For flat schemas, the schema is
-/// [root, leaf_0, leaf_1, ...] — total entries = 1 + N leaves, root has
-/// num_children = N. Any other shape means nested types we don't handle
-/// yet. Subsequent files' schemas are assumed to match the first's.
-fn validateInputs(files: []const FileSpec, kept_columns: ?[]const usize) Error!void {
-    if (files.len == 0) return error.SurvivorsLenMismatch;
-    for (files) |f| if (f.survivors.len != f.meta.row_groups.items.len) return error.SurvivorsLenMismatch;
-    const kc = kept_columns orelse return;
-    const schema0 = files[0].meta.schema.items;
-    if (schema0.len < 1) return error.NestedSchemaUnsupported;
-    const expected_leaves = std.math.cast(usize, schema0[0].num_children orelse 0) orelse
-        return error.NestedSchemaUnsupported;
-    if (schema0.len != 1 + expected_leaves) return error.NestedSchemaUnsupported;
-    for (kc) |idx| if (idx >= expected_leaves) return error.BadColumnIndex;
-}
-
-/// The bytes of every chunk the build will copy, each checked to lie
-/// inside its input first.
-fn copiedLen(files: []const FileSpec, kept_columns: ?[]const usize) Error!usize {
-    var len: usize = 0;
-    for (files) |f| for (f.survivors, f.meta.row_groups.items) |keep, *rg| {
-        if (!keep) continue;
-        if (kept_columns) |kc| {
-            for (kc) |col_idx| len +|= (try projectedChunkRange(rg, col_idx, f.bytes.len)).len;
-        } else if (try rowGroupByteRange(rg, f.bytes.len)) |range| len +|= range.len;
-    };
-    return len;
-}
-
-/// Copy a whole row group's chunk bytes in one piece — column chunks
-/// within a row group are contiguous in the input — then its page
-/// indexes. Null when no chunk has metadata to locate it by.
-fn copyRowGroup(
-    arena: std.mem.Allocator,
-    out: anytype,
-    input: []const u8,
-    src: *const schema.RowGroup,
-    meta: *const schema.FileMetaData,
-) !?schema.RowGroup {
-    const rewrite = for (src.columns.items) |*c| {
-        if (writerPolicy(c, meta) != .trust) break true;
-    } else false;
-    if (rewrite) {
-        var cols: std.ArrayList(schema.ColumnChunk) = .empty;
-        errdefer cols.deinit(arena);
-        try cols.ensureTotalCapacity(arena, src.columns.items.len);
-        for (src.columns.items) |*chunk| {
-            const safe = writerSafeChunk(arena, input, chunk, meta);
-            cols.appendAssumeCapacity(try copyPolicyChunk(arena, out, input, &safe, true));
-        }
-        return .{ .columns = cols, .total_byte_size = uncompressedBytes(cols.items), .num_rows = src.num_rows };
-    }
-    const range = try rowGroupByteRange(src, input.len) orelse return null;
-    const placed = try copyRun(out, null, true, range.start, input[range.start .. range.start + range.len]);
-    const delta = offsetDelta(placed.at, range.start);
-
-    var cols: std.ArrayList(schema.ColumnChunk) = .empty;
-    errdefer cols.deinit(arena);
-    try cols.ensureTotalCapacity(arena, src.columns.items.len);
-    // Every chunk in the group moved by the same delta; the rebased
-    // indexes follow the group's data.
-    for (src.columns.items) |*chunk| {
-        const safe = writerSafeChunk(arena, input, chunk, meta);
-        cols.appendAssumeCapacity(try rebaseChunk(arena, input, &safe, delta));
-    }
-    return .{
-        .columns = cols,
-        .total_byte_size = src.total_byte_size,
-        .num_rows = src.num_rows,
-    };
-}
-
 /// A row group's `total_byte_size`: the format defines it as the uncompressed bytes of its column data, the sum of
 /// its chunks' `total_uncompressed_size` (what other writers store), not the bytes it occupies in the file.
 pub fn uncompressedBytes(columns: []const schema.ColumnChunk) i64 {
@@ -314,34 +77,6 @@ pub fn uncompressedBytes(columns: []const schema.ColumnChunk) i64 {
         total += m.total_uncompressed_size;
     };
     return total;
-}
-
-/// Copy only the kept column chunks of one row group, contiguously,
-/// each followed by its page index. The new RG's `total_byte_size` is
-/// the kept chunks' uncompressed size; `num_rows` is unchanged from the source.
-fn copyProjectedRowGroup(
-    arena: std.mem.Allocator,
-    out: anytype,
-    input: []const u8,
-    src_rg: *const schema.RowGroup,
-    kept: []const usize,
-    meta: *const schema.FileMetaData,
-) !schema.RowGroup {
-    var new_cols: std.ArrayList(schema.ColumnChunk) = .empty;
-    errdefer new_cols.deinit(arena);
-    try new_cols.ensureTotalCapacity(arena, kept.len);
-
-    for (kept) |col_idx| {
-        if (col_idx >= src_rg.columns.items.len) return error.BadColumnIndex;
-        const safe = writerSafeChunk(arena, input, &src_rg.columns.items[col_idx], meta);
-        new_cols.appendAssumeCapacity(try copyPolicyChunk(arena, out, input, &safe, true));
-    }
-
-    return .{
-        .columns = new_cols,
-        .total_byte_size = uncompressedBytes(new_cols.items),
-        .num_rows = src_rg.num_rows,
-    };
 }
 
 fn offsetDelta(new_start: usize, src_start: usize) i64 {
@@ -421,59 +156,6 @@ pub fn copyPolicyChunk(
     if (raw < 0) return error.InvalidColumnOffsets;
     chunk.meta_data.?.total_uncompressed_size = raw;
     if (emit_index and !layout_changed) try carryPageIndex(a, input, src, delta, &chunk);
-    return chunk;
-}
-
-/// Copied statistics must stay absent even if a mixed/encoded output changes created_by. Retain raw source
-/// metadata for inspection; clear only the copy. A page-index parse/refusal drops that optional index.
-pub fn writerSafeChunk(
-    a: std.mem.Allocator,
-    input: []const u8,
-    src: *const schema.ColumnChunk,
-    file_meta: ?*const schema.FileMetaData,
-) schema.ColumnChunk {
-    var chunk = src.*;
-    const cm = chunk.meta_data orelse return chunk;
-    const policy = writerPolicy(src, file_meta);
-    chunk.meta_data.?.writer_stats = policy;
-    // Modern writers and signed types unaffected by any rule do no extra allocation.
-    if (policy != .trust) if (cm.statistics) |st| {
-        const pair = if (st.min_value != null and st.max_value != null)
-            [2]?[]const u8{ st.min_value, st.max_value }
-        else
-            [2]?[]const u8{ st.min, st.max };
-        if (!policy.accepts(pair[0], pair[1]))
-            chunk.meta_data.?.statistics = null;
-    };
-    const usable_index = keep: {
-        // Binary corruption rejects every possible extrema pair, without reading the index at all.
-        if (policy == .absent) break :keep false;
-        const bytes = if (src.column_index_out.len > 0) src.column_index_out else from_input: {
-            const co = src.column_index_offset orelse return chunk;
-            const cl = src.column_index_length orelse return chunk;
-            break :from_input sliceInBounds(input, co, cl) orelse break :keep policy == .trust;
-        };
-        if (!statistics.indexBoundsFit(bytes, cm.type, storedElement(&cm, file_meta))) break :keep false;
-        if (policy == .trust) break :keep true;
-        var r = thrift.Reader.init(bytes);
-        var ci = schema.ColumnIndex.read(a, &r) catch break :keep false;
-        defer ci.null_pages.deinit(a);
-        defer ci.min_values.deinit(a);
-        defer ci.max_values.deinit(a);
-        defer if (ci.null_counts) |*nc| nc.deinit(a);
-        defer if (ci.nan_counts) |*nc| nc.deinit(a);
-        for (0..ci.null_pages.items.len) |i| {
-            const min = if (!ci.null_pages.items[i] and i < ci.min_values.items.len) ci.min_values.items[i] else null;
-            const max = if (!ci.null_pages.items[i] and i < ci.max_values.items.len) ci.max_values.items[i] else null;
-            if (!policy.accepts(min, max)) break :keep false;
-        }
-        break :keep true;
-    };
-    if (!usable_index) {
-        chunk.column_index_offset = null;
-        chunk.column_index_length = null;
-        chunk.column_index_out = &.{};
-    }
     return chunk;
 }
 
@@ -560,44 +242,6 @@ pub fn shiftChunk(src: *const schema.ColumnChunk, delta: i64) schema.ColumnChunk
     return chunk;
 }
 
-/// Build a new schema list: root (with adjusted num_children) + the
-/// listed leaf elements in the listed order. Caller is the projection
-/// path only; the flat-schema invariant is checked by `validateInputs`.
-pub fn projectSchema(
-    arena: std.mem.Allocator,
-    src: std.ArrayList(schema.SchemaElement),
-    kept: []const usize,
-) Error!std.ArrayList(schema.SchemaElement) {
-    var out: std.ArrayList(schema.SchemaElement) = .empty;
-    errdefer out.deinit(arena);
-    try out.ensureTotalCapacity(arena, 1 + kept.len);
-
-    var new_root = src.items[0];
-    new_root.num_children = @intCast(kept.len);
-    try out.append(arena, new_root);
-
-    for (kept) |idx| {
-        if (idx + 1 >= src.items.len) return error.BadColumnIndex;
-        try out.append(arena, src.items[idx + 1]);
-    }
-    return out;
-}
-
-/// Column orders of an all-byte-copy output: every row group keeps its source's bounds, so the sources decide them.
-pub fn copiedColumnOrders(
-    arena: std.mem.Allocator,
-    files: []const FileSpec,
-    kept_columns: ?[]const usize,
-) Error!?std.ArrayList(i16) {
-    const metas = try arena.alloc(*const schema.FileMetaData, files.len);
-    for (files, metas) |f, *m| m.* = f.meta;
-    var n_leaves: usize = 0;
-    if (kept_columns) |kc| n_leaves = kc.len else for (files[0].meta.schema.items) |el| {
-        if (el.type != null) n_leaves += 1;
-    }
-    return schema.FileMetaData.outputColumnOrders(arena, n_leaves, kept_columns, metas);
-}
-
 pub const ByteRange = struct { start: usize, len: usize };
 
 /// The contiguous span of bytes in the source file that holds all of
@@ -613,13 +257,6 @@ pub fn rowGroupByteRange(rg: *const schema.RowGroup, input_len: usize) Error!?By
     };
     if (min_start == std.math.maxInt(usize)) return null;
     return .{ .start = min_start, .len = max_end - min_start };
-}
-
-/// Where kept column `col_idx` of `rg` lies in its input.
-fn projectedChunkRange(rg: *const schema.RowGroup, col_idx: usize, input_len: usize) Error!ByteRange {
-    if (col_idx >= rg.columns.items.len) return error.BadColumnIndex;
-    const m = if (rg.columns.items[col_idx].meta_data) |*m| m else return error.InvalidColumnOffsets;
-    return chunkRange(m, input_len) orelse error.InvalidColumnOffsets;
 }
 
 /// A chunk's bytes in its input, from the dictionary page (if any)
@@ -713,7 +350,6 @@ pub fn reserializeOffsetIndexShifted(arena: std.mem.Allocator, bytes: []const u8
 
 const testing = std.testing;
 const metadata = @import("../parquet/metadata.zig");
-const readFileSlice = metadata.readFileSlice;
 
 test "alignGap aligns a run with a whole block to its input offset modulo 4096, and leaves the rest in place" {
     const b = share_block;

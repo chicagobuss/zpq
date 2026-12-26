@@ -15,7 +15,6 @@
 //! `Reply` is `stage.Reply(Shared)`. A step that isn't a keeper can't say `enough` with it, and one that has no `more`
 //! can't say `more`: that doesn't compile.
 
-const std = @import("std");
 const c = @import("contract.zig");
 
 /// What the functions of a step's workers return: a `contract.Reply` without what such a step may not say.

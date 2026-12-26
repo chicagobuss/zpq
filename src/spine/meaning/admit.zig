@@ -11,7 +11,6 @@ const tree = @import("tree.zig");
 
 pub const countBlock = parse_admit.countBlock;
 pub const Admit = parse_admit.Admit;
-pub const Knob = parse_admit.Admit.Knob;
 
 pub fn parseOne(arena: std.mem.Allocator, memory: tree.Memory, sql: []const u8, admit: ?Admit) !*tree.Node {
     if (comptime !build_options.enable_sql) {

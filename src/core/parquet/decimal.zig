@@ -25,10 +25,7 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
-const column_view = @import("column_view.zig");
 const page_mod = @import("page.zig");
-const plain = @import("encoding/plain.zig");
-const hybrid_rle = @import("encoding/hybrid_rle.zig");
 
 pub const Error = error{
     UnsupportedDecimalEncoding,
@@ -212,20 +209,6 @@ pub fn applyScaleSimd(comptime T: type, raw: []const T, scale: i32, out: []f64) 
     for (i..raw.len) |j| out[j] = applyScaleInt(T, raw[j], scale);
 }
 
-const column_mod = @import("column.zig");
-
-/// The shared column drain, with every decode failure reported as ShortDecode.
-fn readAll(
-    comptime T: type,
-    reader: *column_mod.ColumnChunkReader(T),
-    num_leaves: usize,
-) Error!column_mod.ColumnChunkReader(T).Leaves {
-    return reader.readAll(num_leaves) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.ShortDecode,
-    };
-}
-
 // ----- INT32 / INT64-backed -----
 //
 // The wire format is identical to a regular fixed-width int column.
@@ -246,20 +229,6 @@ fn readAll(
 // FLBA isn't wired through ColumnChunkReader (the generic-on-T
 // reader only knows i32/i64/f32/f64/bool/[]const u8). Walk pages
 // directly here; the surface is small.
-
-fn decodeLevels(
-    encoded: []const u8,
-    max: u32,
-    expected: usize,
-    out_buf: ?[]u32,
-    start: usize,
-) Error!void {
-    const out = out_buf orelse return;
-    hybrid_rle.decodeLevels(encoded, max, out[start .. start + expected]) catch |err| return switch (err) {
-        error.CorruptLevels, error.LevelCountMismatch => error.ShortDecode,
-        error.LevelOutOfRange => error.LevelOutOfRange,
-    };
-}
 
 // ============================================================
 // Tests

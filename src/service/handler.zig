@@ -251,7 +251,18 @@ pub fn handleWithColumns(io: std.Io, allocator: std.mem.Allocator, env: std.proc
                 .replicated_join_max_bytes = @as(usize, 64 << 20),
                 .aligned_join_version = 1,
                 .part_version = @as(?u32, if (has_spine) request.part_version else null),
+                .sql = has_sql,
             }, .{});
+        if (comptime !has_sql) {
+            const wants_sql = req.sql != null or (if (req.part) |part| part.sql != null else false);
+            if (wants_sql) return rejectResponse(
+                allocator,
+                "engine",
+                "SqlNotCompiledIn",
+                "message",
+                no_sql_message,
+            );
+        }
 
         // A budget of 0 is refused below, before anything is admitted or built, as libzpq's context ceiling of 0 is: it
         // can run nothing.
@@ -569,8 +580,8 @@ fn runSql(
     sql: []const u8,
     result_cap: ResultCap,
 ) ![]u8 {
-    if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
-        return rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", "SQL is not compiled in");
+    if (comptime !has_sql) {
+        return rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", no_sql_message);
     } else {
         const captured: Captured = .begin();
         defer captured.end();
@@ -590,7 +601,11 @@ fn runSql(
     }
 }
 
-/// Whether this program has the new engine: `route.zig` never picks it where there is no SQL parser.
+/// Whether this program includes the SQL frontend (`-Dsql=true`, always true for libzpq).
+const has_sql = @hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery");
+const no_sql_message = "this build has no SQL frontend (built with -Dsql=false)";
+
+/// Whether this program has the new engine.
 const has_spine = @hasDecl(zpq.spine, "Query");
 
 /// The new engine's answer to a request, or what it says about an error.
@@ -795,22 +810,30 @@ fn flagsOf(req: *const request.Request, pieces: ?[]const zpq.spine.Piece) zpq.sp
 
 /// While it lasts, what this thread would print about a query goes into `sql_message`.
 const Captured = struct {
-    parser: @TypeOf(zpq.core.expr.sql_parser.diagnostic_fn),
+    parser: if (@hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) @TypeOf(zpq.core.expr.sql_parser.diagnostic_fn) else void,
+    admit: @TypeOf(zpq.core.expr.parse_admit.diagnostic_fn),
     frontend: @TypeOf(zpq.frontend.diagnostic_fn),
 
     fn begin() Captured {
         const before: Captured = .{
-            .parser = zpq.core.expr.sql_parser.diagnostic_fn,
+            .parser = if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) zpq.core.expr.sql_parser.diagnostic_fn else {},
+            .admit = zpq.core.expr.parse_admit.diagnostic_fn,
             .frontend = zpq.frontend.diagnostic_fn,
         };
-        zpq.core.expr.sql_parser.diagnostic_fn = captureSqlMessage;
+        if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) {
+            zpq.core.expr.sql_parser.diagnostic_fn = captureSqlMessage;
+        }
+        zpq.core.expr.parse_admit.diagnostic_fn = captureSqlMessage;
         zpq.frontend.diagnostic_fn = captureSqlMessage;
         sql_message_len = 0;
         return before;
     }
 
     fn end(before: Captured) void {
-        zpq.core.expr.sql_parser.diagnostic_fn = before.parser;
+        if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn")) {
+            zpq.core.expr.sql_parser.diagnostic_fn = before.parser;
+        }
+        zpq.core.expr.parse_admit.diagnostic_fn = before.admit;
         zpq.frontend.diagnostic_fn = before.frontend;
     }
 };
@@ -845,22 +868,21 @@ fn engineFor(
         // A part of a query that others share: only the new engine knows those.
         return if (has_spine and asked != .today) .{ .engine = .spine } else .{ .refused = try engineError(allocator, error.UnsupportedQuery, &.{}) };
     }
-    if (comptime !@hasDecl(zpq.core.expr.sql_parser, "parseSqlQuery")) {
-        return .{ .engine = .today };
-    } else {
-        const captured: Captured = .begin();
-        defer captured.end();
-        var diag: Diag = .{};
-        const statement: zpq.route.Statement = .{
-            .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req, null) },
-            .admit = spineAdmission(pool, env, budget),
-        };
-        const choice = zpq.route.choose(allocator, asked, gapsOf(req), statement, &diag) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return .{ .refused = try explained(allocator, err, &diag) };
-        };
-        return .{ .engine = choice.engine };
+    if (comptime !has_sql) {
+        if (req.sql != null) return .{ .refused = try rejectResponse(allocator, "engine", "SqlNotCompiledIn", "message", no_sql_message) };
     }
+    const captured: Captured = .begin();
+    defer captured.end();
+    var diag: Diag = .{};
+    const statement: zpq.route.Statement = .{
+        .query = if (req.sql) |sql| .{ .sql = sql } else .{ .flags = flagsOf(req, null) },
+        .admit = spineAdmission(pool, env, budget),
+    };
+    const choice = zpq.route.choose(allocator, asked, gapsOf(req), statement, &diag) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .refused = try explained(allocator, err, &diag) };
+    };
+    return .{ .engine = choice.engine };
 }
 
 /// Which requests write: rows go to `output_url`, and the trace of a query to `profile_url`. Any other request with one of
@@ -904,7 +926,7 @@ const SqlRun = struct {
     in_stage_rewrite: bool = false,
     preserve_required_i64: bool = false,
 
-    fn admission(run: SqlRun, pool: *const PersistentPool, env: std.process.Environ, options: engine.QueryArgs) zpq.core.expr.sql_parser.Admit {
+    fn admission(run: SqlRun, pool: *const PersistentPool, env: std.process.Environ, options: engine.QueryArgs) zpq.spine.Admit {
         if (run.internal) return .{ .limits = .{ .max_expression_depth = std.math.maxInt(u32) } };
         return sqlAdmission(pool, env, options);
     }
@@ -1215,7 +1237,7 @@ fn sqlAdmission(
     pool: *const PersistentPool,
     env: std.process.Environ,
     options: engine.QueryArgs,
-) zpq.core.expr.sql_parser.Admit {
+) zpq.spine.Admit {
     const setting = zpq.core.system.winEnvValue(env, "ZPQ_MAX_EXPRESSION_DEPTH");
     const operator = if (setting) |v| zpq.core.limits.parseDepth(v) else null;
     return .{
@@ -1231,7 +1253,10 @@ fn sqlAdmission(
 /// The same for the new engine, which is told where the parser's words go. Only while a `Captured` lasts.
 fn spineAdmission(pool: *const PersistentPool, env: std.process.Environ, memory: usize) zpq.spine.Admit {
     var admit = sqlAdmission(pool, env, .{ .inputs = &.{}, .max_memory = memory });
-    admit.report = zpq.core.expr.sql_parser.diagnostic_fn;
+    admit.report = if (comptime @hasDecl(zpq.core.expr.sql_parser, "diagnostic_fn"))
+        zpq.core.expr.sql_parser.diagnostic_fn
+    else
+        zpq.core.expr.parse_admit.diagnostic_fn;
     return admit;
 }
 
@@ -2878,4 +2903,15 @@ test "Azure Blob: SAS marker never appears in query, write, damaged page, schema
             try std.testing.expect(std.mem.indexOf(u8, resp, marker) == null);
         };
     }
+}
+
+test "capabilities advertises whether SQL is compiled in" {
+    const gpa = std.testing.allocator;
+    var pool: PersistentPool = .sized(64 << 20);
+    defer pool.deinit();
+    const resp = try handle(std.testing.io, gpa, .empty, "{\"operation\":\"capabilities\"}", &pool, null);
+    defer gpa.free(resp);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, resp, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(has_sql, parsed.value.object.get("sql").?.bool);
 }

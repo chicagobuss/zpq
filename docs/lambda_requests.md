@@ -92,7 +92,9 @@ parsing. The answer is the aggregate response plus:
 
 `{"operation":"capabilities"}` answers `structured_plan_versions: [1]`, `prepare_aggregate_version: 1`,
 `partial_aggregate_version: 1`, `partial_join_aggregate_version`, `replicated_join_max_bytes`, `aligned_join_version`,
-and `part_version`. The coordinator protocol is in `tools/serverless/PLAN-V1.md`.
+`part_version`, and `sql` (boolean). Builds compiled with `-Dsql=false` report `"sql": false` and refuse `sql`
+requests and SQL fan-out parts with `SqlNotCompiledIn` before opening any file. The coordinator protocol is in
+`tools/serverless/PLAN-V1.md`.
 
 ## Responses
 

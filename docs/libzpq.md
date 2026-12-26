@@ -86,8 +86,8 @@ queries finish. No per-query cancellation API exists.
 
 SQL failures use the existing `ZPQ_OK` plus error envelope contract. Parser/binder/engine errors carry
 `"error":"engine"`, `"reason"`, and `"message"` with the CLI's diagnostic text; the existing column/input details
-remain available. SQL and structured fields together yield `ConflictingSqlFields`. The shared library and the Lambda
-always include SQL, even with `-Dsql=false` (which controls the CLI).
+remain available. SQL and structured fields together yield `ConflictingSqlFields`. The shared library
+always includes SQL, even with `-Dsql=false` (which controls the CLI and the Lambda).
 
 Each context retains its executor, allocator and S3/metadata pools. Each SQL request owns its parsing arena and result
 buffers, which are released on success or failure; no SQL state survives into another request. Calls may overlap.

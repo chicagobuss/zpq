@@ -6,8 +6,8 @@ const zon = @import("build.zig.zon");
 /// Produces two binaries from one source tree:
 ///   - `zpq`        : CLI binary. Includes the SQL frontend unless
 ///                    `-Dsql=false`.
-///   - `zpq-lambda` : Lambda bootstrap binary. JSON-event-driven, so it
-///                    never includes the SQL frontend.
+///   - `zpq-lambda` : Lambda bootstrap binary. Includes the SQL frontend
+///                    unless `-Dsql=false`.
 ///
 /// Both run the same engine (src/zpq.zig): blocking sockets over BoringSSL
 /// for S3 and `std.Io` for concurrency, with no event-loop library. Each
@@ -22,10 +22,10 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // "Build the binary you want." The SQL frontend (liteparser, ~950 KB C)
-    // is opt-in: on by default for the CLI, off for a minimal lean-core build
-    // (`-Dsql=false`). The Lambda always parses SQL for its workers.
-    const sql = b.option(bool, "sql", "Compile the SQL frontend into the CLI (default true; Lambda always includes it)") orelse true;
+    // "Build the binary you want." The SQL frontend (liteparser's grammar and
+    // tokenizer) is on by default for the CLI and Lambda and off with
+    // `-Dsql=false`. libzpq always includes it.
+    const sql = b.option(bool, "sql", "Compile the SQL frontend into the CLI and Lambda (default true; libzpq always includes it)") orelse true;
 
     // BoringSSL comes prebuilt: from vendor/boring_tls/prebuilt/<arch>-<os>/
     // when present, else downloaded and sha256-checked by a build step.
@@ -1503,11 +1503,11 @@ fn addBinaryModules(
     revision: []const u8,
 ) BinaryModules {
     const is_lambda = binary == .lambda;
-    // The engine takes every query as a parsed statement, so the Lambda has the SQL parser too, whatever `-Dsql` says of
-    // the CLI. What a larger program costs a cold start isn't its size but the blocks of 128 KiB that its code is spread
-    // over, about 1 ms for each that is touched: src/lambda/layout.ld keeps those few, and has to be made again when the
-    // code of a first request moves (docs/lambda_capabilities.md).
-    const enable_sql = is_lambda or sql;
+    // Both the CLI and the Lambda have the SQL parser, unless `-Dsql=false`; libzpq always has it. What a larger program
+    // costs a cold start isn't its size but the blocks of 128 KiB that its code is spread over, about 1 ms for each that
+    // is touched: src/lambda/layout.ld keeps those few, and has to be made again when the code of a first request moves
+    // (docs/lambda_capabilities.md).
+    const enable_sql = sql;
     const core = addCoreModule(b, deps, target, optimize, .{ .sql = enable_sql, .expr_parity = expr_parity, .engine_switch = engine_switch, .revision = revision });
 
     const root_mod = b.createModule(.{

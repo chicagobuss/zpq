@@ -151,6 +151,11 @@ pub const Pool = struct {
                 bytes, if (bytes == 1) "" else "s", bytes >> 20,
             }) catch @errorName(err);
         };
+        if (err == error.SqlNotCompiledIn) {
+            if (self.worker_reason.len > 0)
+                return std.fmt.bufPrint(buffer, "SqlNotCompiledIn: {s}", .{self.worker_reason.get()}) catch @errorName(err);
+            return "SqlNotCompiledIn: this build has no SQL frontend (built with -Dsql=false)";
+        }
         if ((err == error.CannotSplit or err == error.WorkerRefused or err == error.AnswerTooLarge or
             err == error.ExceededMemoryBudget or err == error.UnsupportedFanoutQuery) and self.worker_reason.len > 0)
             return std.fmt.bufPrint(buffer, "{s}: {s}", .{ @errorName(err), self.worker_reason.get() }) catch @errorName(err);

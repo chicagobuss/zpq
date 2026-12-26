@@ -169,6 +169,7 @@ fn refusal(v: V) ?anyerror {
             error.IntegerOverflowAdd,
             error.UnsupportedPlanVersion,
             error.SchemaMismatch,
+            error.SqlNotCompiledIn,
         }) |err| {
             if (std.mem.eql(u8, name.string, @errorName(err))) return err;
         }
@@ -182,7 +183,7 @@ fn refusal(v: V) ?anyerror {
 fn reason(v: V, err: anyerror) []const u8 {
     const field = switch (err) {
         error.ExceededMemoryBudget => return "a worker needs more memory. Increase the worker's memory.",
-        error.CannotSplit, error.AnswerTooLarge => "message",
+        error.CannotSplit, error.AnswerTooLarge, error.SqlNotCompiledIn => "message",
         error.WorkerRefused => "reason",
         else => return "",
     };
@@ -248,6 +249,7 @@ const Scatter = struct {
             error.DamagedGroups,
             error.InvalidWorkerResponse,
             error.NotPrepared,
+            error.SqlNotCompiledIn,
             => return err,
             else => {},
         }
@@ -653,4 +655,10 @@ test "fanout recognizes a 0.6 worker that rejects the operation" {
         \\{"error":"bad_json","reason":"BadFieldType","field":"limit"}
     );
     try std.testing.expectEqual(@as(?anyerror, error.WorkerRefused), refusal(other));
+
+    const no_sql = try checked(arena.allocator(),
+        \\{"error":"engine","reason":"SqlNotCompiledIn","message":"this build has no SQL frontend (built with -Dsql=false)"}
+    );
+    try std.testing.expectEqual(@as(?anyerror, error.SqlNotCompiledIn), refusal(no_sql));
+    try std.testing.expectEqualStrings("this build has no SQL frontend (built with -Dsql=false)", reason(no_sql, error.SqlNotCompiledIn));
 }

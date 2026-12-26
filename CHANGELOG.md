@@ -70,6 +70,9 @@ available runs for each query.
   (`DuplicateOutputColumn`).
   SQL fan-out has its own protocol. If workers share a remote
   path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
+- Build both the CLI and `zpq-lambda` with `-Dsql=false` on the single engine without the SQL grammar and tokenizer.
+  Flag, `row_groups`, JSON join, and worker requests continue to run; SQL requests and SQL fan-out parts are refused
+  with `SqlNotCompiledIn`, and `capabilities` reports `"sql": false` (`libzpq` still includes SQL).
 
 ### Changes for existing scripts
 

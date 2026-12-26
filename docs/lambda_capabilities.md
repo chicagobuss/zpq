@@ -192,6 +192,10 @@ while 0.7.0 still had the list of older code, a cold `count(*)` ran code in 49 b
 included, and took 17 to 18 ms longer than with 0.6.4, which needs 36 and 32. With a list of its own it needs 22 and 18.
 So make the list again on the last code before each release.
 
+`zpq-lambda` can also be built with `-Dsql=false` to omit the SQL grammar and tokenizer while keeping flag,
+`row_groups`, JSON join, and worker requests. Such a build reports `"sql": false` in `capabilities` and refuses `sql`
+requests and SQL fan-out parts with `SqlNotCompiledIn` before opening any file.
+
 ## Reproducing
 
 Restore the probe with `git restore --source=e76a1e3 -- probes/probe_lambda_caps`, then build it with

@@ -29,7 +29,7 @@ pub fn writeJsonQuoted(writer: anytype, s: []const u8) !void {
 }
 
 /// A STRING value's JSON string body. Replacing a byte would print distinct values alike, so a value that is not
-/// UTF-8 fails with `InvalidUtf8` instead: a STRING column must hold UTF-8, and bytes are `TextKind.base64`.
+/// UTF-8 fails with `InvalidUtf8` instead: a STRING column must hold UTF-8, and raw bytes are base64-encoded.
 pub fn writeJsonText(writer: anytype, s: []const u8) !void {
     return escapeJson(writer, s, true);
 }

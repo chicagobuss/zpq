@@ -50,7 +50,7 @@ pub const IoStat = struct {
     }
 };
 
-/// Span sums taken from the same timestamps as the engine's `Timings`, so they equal the response's phase fields.
+/// Span sums taken from the same timestamps as the response's phase fields, so they reconcile exactly.
 pub const Reconcile = struct {
     parse_ns: u64 = 0,
     decode_ns: u64 = 0,

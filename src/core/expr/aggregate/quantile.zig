@@ -220,7 +220,7 @@ fn selectRange(xs: []f64, lo_in: usize, hi_in: usize, targets_in: []const usize,
 }
 
 /// Scans `values` read-only first to detect mixed zero signs (`+0.0` and `-0.0`) or distinct NaN bit patterns; if
-/// either occurs, returns `.fallback = true` leaving `values` untouched for `contPdq`. Otherwise detects already
+/// either occurs, returns `.fallback = true` leaving `values` untouched for `std.sort.pdq`. Otherwise detects already
 /// non-decreasing NaN-free inputs in one pass, or compacts non-NaNs to `values[0..m]` with NaNs in `values[m..]`.
 fn partitionNans(values: []f64) Scan {
     var m: usize = 0;

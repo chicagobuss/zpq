@@ -1,4 +1,4 @@
-//! `approx_count_distinct`: DuckDB 2.0's HyperLogLog, register for register, matching `core/expr/aggregate/hll.zig`.
+//! `approx_count_distinct`: DuckDB 2.0's HyperLogLog, register for register.
 //! 2^10 one-byte registers; a row's hash picks a register with its low 10 bits and the register keeps the largest
 //! position of the first set bit in the remaining 54 bits (Ertl algorithm 1, estimator algorithm 6). Merging two
 //! sketches is the per-register maximum, so the estimate is identical for every row order and worker count.

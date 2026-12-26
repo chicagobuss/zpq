@@ -3,7 +3,7 @@
 //! Chunk statistics and the page index carry bounds as Parquet bytes, in an order fixed by the column's physical
 //! type, its annotation and the file's declared column order. Deciding which bounds are readable, in which order, is
 //! Parquet semantics rather than filter or aggregate policy: filter pruning (`filter/prune.zig`) uses the bounds to
-//! rule row groups and pages out, and aggregate folding (`expr/agg.zig`) to answer min/max/sum without decoding.
+//! rule row groups and pages out, and metadata folding to answer min/max without decoding.
 //! Neither use asks more of the bounds than that they order every value; the stronger full-match proof (no nulls,
 //! a flat column, exact endpoints) stays with the filter pruner that makes it.
 

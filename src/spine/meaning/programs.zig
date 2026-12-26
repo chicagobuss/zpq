@@ -1,7 +1,6 @@
 //! The expressions of one query. The binder and the chooser look inside them; a step only evaluates them, by id.
 //!
-//! Expressions and conditions bind into typed `BoundExpr` / `BoundFilter` trees and evaluate directly over `c.Tile`s
-//! without converting tiles to legacy batches.
+//! Expressions and conditions bind into typed `BoundExpr` / `BoundFilter` trees and evaluate directly over `c.Tile`s.
 
 const std = @import("std");
 const c = @import("../contract.zig");

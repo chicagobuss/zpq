@@ -23,7 +23,7 @@
 //! subsequent value is `prev + delta`, where `delta` is unpacked from
 //! the current mini-block and offset by the block's min_delta.
 //!
-//! Phase 2 surface: i32 and i64.
+//! Supported physical types: i32 and i64.
 
 const std = @import("std");
 const readLe = @import("../../bytes.zig").readLe;

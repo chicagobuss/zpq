@@ -208,9 +208,7 @@ pub const SliceScratch = struct {
         return n;
     }
 
-    /// At the end of a row group, free the largest retained piece until the pool is within `bound`. Callers pass
-    /// one eighth of the ledger this pool is charged to (`memory.retainedCarry`). A wider peak is a spike for the
-    /// group that made it; the next group can draw the other seven eighths, and is refused if it still does not fit.
+    /// At the end of a row group, free the largest retained piece until the pool is within `bound`.
     pub fn trimAbove(self: *SliceScratch, bound: usize) void {
         while (self.retainedBytes() > bound) {
             if (!self.releaseLargest()) break;

@@ -3,7 +3,7 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const digitsEnd = @import("number_text.zig").digitsEnd;
 const filter = @import("../filter/ast.zig");
-const agg = @import("agg.zig");
+const agg = @import("aggregate/types.zig");
 
 pub const Expr = union(enum) {
     number: struct { token: []const u8, floating: bool },
@@ -162,7 +162,7 @@ pub const Column = struct {
 /// An expression over the result columns of one group, evaluated once per group after aggregation, never per input
 /// row: arithmetic and `round` over aggregates and literals. Typed as DuckDB types it.
 pub const PostExpr = union(enum) {
-    /// A result row column, by position in the SELECT list followed by `ResultOrder.hidden`. `mean`: it is an AVG,
+    /// A result row column, by position in the SELECT list. `mean`: it is an AVG,
     /// which SQL types DOUBLE, whatever zpq's decimal mean keeps.
     col: struct { column: usize, mean: bool = false },
     /// A number literal's text, typed by it (an integer, an exact decimal or a double).
@@ -184,8 +184,8 @@ pub const PostOp = enum { add, sub, mul, div };
 
 pub const RowKey = struct { expr: Expr, display: []const u8, descending: bool, nulls_first: bool = false };
 
-/// A two-table N:1 equi-join by name, as `--join` or a worker's request has it: the query's own inputs are the probe
-/// side. Schema-independent, so it travels with the rest of the query to a worker.
+/// A two-table N:1 equi-join by name, as a worker's request has it: the query's own inputs are the probe side.
+/// Schema-independent, so it travels with the rest of the query to a worker.
 pub const Join = struct {
     kind: JoinKind,
     /// The query as written. A name made up for a build column is one it does not spell (`spells`).
@@ -222,7 +222,7 @@ pub const Build = struct {
     /// The build columns the query reads, which bind as virtual leaves of the probe.
     columns: []const []const u8 = &.{},
     /// The names `columns` bind under when not their own, one each, else empty: a column whose name the probe has
-    /// too, or another build publishes, goes by one the frontend chose (`sql_join.publishedName`).
+    /// too, or another build publishes, goes by one the frontend chose.
     columns_as: []const []const u8 = &.{},
     /// The build's own conjuncts.
     filter: ?Predicate = null,

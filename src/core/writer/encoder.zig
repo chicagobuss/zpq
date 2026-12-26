@@ -119,7 +119,7 @@ const hybrid_rle = @import("../parquet/encoding/hybrid_rle.zig");
 const compression = @import("../parquet/compression.zig");
 const delta_binary_packed = @import("../parquet/encoding/delta_binary_packed.zig");
 const bloom = @import("../parquet/bloom.zig");
-const prefix16 = @import("../expr/agg.zig").prefix16;
+const prefix16 = @import("../bytes.zig").prefix16;
 const decimal_mod = @import("../parquet/decimal.zig");
 
 pub const Error = error{
@@ -170,8 +170,8 @@ pub const default_page_bytes: usize = 1 << 20;
 pub const default_page_rows: usize = 20_000;
 
 pub const ColumnInput = struct {
-    /// Decoded values for this column. Caller pre-applies any filter
-    /// SelectionVector before calling encodeColumn.
+    /// Decoded values for this column. Caller pre-applies any filter before
+    /// calling encodeColumn.
     values: column_view.Column,
     /// Schema element for this column (used for type, name, options).
     schema_elem: *const schema.SchemaElement,
@@ -971,7 +971,7 @@ fn entryStats(
 /// An exact DECIMAL column (unscaled i128) at the physical type its schema element declares: INT32/INT64 values are
 /// narrowed (an out-of-range value is an error, never a wrap) and take the integer encoders; FLBA writes each present
 /// value as `type_length` big-endian two's-complement bytes (parquet's decimal-FLBA wire format), PLAIN, matching what
-/// `decimal.decodeColumnAsI128` reads back.
+/// `decimal.flbaToI128` reads back.
 fn planDecimal(arena: std.mem.Allocator, in: ColumnInput) Error!Plan {
     const c = in.values.i128;
     switch (in.schema_elem.type orelse return error.UnsupportedType) {
@@ -1233,7 +1233,7 @@ pub fn dictPageMaxBytes() usize {
 }
 
 /// Try to dictionary-encode a BYTE_ARRAY column (page layout in
-/// `finishDictionaryColumn`) within the limits above. Returns null when
+/// `planDictionary`) within the limits above. Returns null when
 /// the column passes them (the caller then writes PLAIN or a delta layout,
 /// `stringsEncoding`), or when there are too few values to bother.
 fn tryEncodeDictBytes(arena: std.mem.Allocator, in: ColumnInput, num_values: i64) Error!?Plan {
@@ -1707,7 +1707,7 @@ pub fn encodeValuesPlain(
         .f64 => |c| try encodePlainTyped(f64, arena, c.values, def_levels, max_def),
         .string => |c| try encodePlainBytes(arena, c.values, def_levels, max_def, fixed),
         .boolean => |c| try encodePlainBool(arena, c.values, def_levels, max_def),
-        // encodeColumn sends DECIMAL to encodeDecimalColumn before any PLAIN encoding.
+        // plan sends DECIMAL to planDecimal before any PLAIN encoding.
         .i128 => unreachable,
     };
 }

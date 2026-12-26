@@ -2181,7 +2181,7 @@ test "DISTINCT across all five lanes, shared sets, FILTER+DISTINCT, ungrouped ha
         };
     }
 
-    // OOM at every allocation across DistinctSet + Part.take + finish.
+    // OOM at every allocation across distinct tracking + Part.take + finish.
     const RunOom = struct {
         fn run(alloc: std.mem.Allocator) !void {
             const st = try group.start(.{ .relation = .of(0), .inputs = &.{}, .schema = &.{

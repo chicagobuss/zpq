@@ -151,8 +151,6 @@ pub const exceptions = [_]Exception{
     .{ .from = "spine/read/describe.zig", .to = "frontend.zig", .reason = "calls expandGlob until moved to spine/read/" },
     // core/ reaching out of base.
     .{ .from = "core/filter/membership.zig", .to = "io/coalescer.zig", .reason = "shares range coalescing with remote membership probing" },
-    // Formats (core/parquet/, core/writer/) temporarily importing expression/filter layers.
-    .{ .from = "core/writer/encoder.zig", .to = "core/expr/agg.zig", .reason = "Parquet encoder handles avg_state aggregate columns" },
 };
 
 pub const Seen = struct {

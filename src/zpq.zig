@@ -13,7 +13,7 @@ pub const has_sql = @import("build_options").enable_sql;
 pub const core = struct {
     pub const schema = @import("core/schema.zig");
     pub const thrift = @import("core/thrift.zig");
-    pub const consumer = @import("core/consumer.zig");
+    pub const consumer = @import("core/consumer/types.zig");
     pub const diag = @import("core/diag.zig");
     pub const remote_url = @import("core/remote_url.zig");
     pub const json_string = @import("core/json_string.zig");
@@ -38,7 +38,7 @@ pub const core = struct {
         pub const ast = @import("core/expr/ast.zig");
         pub const parser = @import("core/expr/parser.zig");
         pub const parse_admit = @import("core/expr/parse_admit.zig");
-        pub const agg = @import("core/expr/agg.zig");
+        pub const agg = @import("core/expr/aggregate/types.zig");
     };
     pub const system = @import("core/system.zig");
     pub const bytes = @import("core/bytes.zig");

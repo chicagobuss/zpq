@@ -219,7 +219,7 @@ pub const RowGroup = struct {
                 const narrow = k.precision <= 18;
                 const dst: usize = if (narrow) 8 else @sizeOf(i128);
                 if (g.meta.widened(cm.path_in_schema.items) != null) {
-                    // Widened/rescaled decimals go through decodeWriteColumnMaybeCoded (f64 view + exact + tile).
+                    // Widened/rescaled decimals keep f64 view + exact i128 + tile storage.
                     break :blk 8 + @sizeOf(i128) + dst;
                 }
                 break :blk switch (cm.type) {

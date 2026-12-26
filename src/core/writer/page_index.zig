@@ -4,7 +4,7 @@
 //!
 //! Both are written after the row groups, every ColumnIndex column by column and then every OffsetIndex column by
 //! column, as parquet-mr lays them out, so a reader that prunes on one column finds its indexes for every row group
-//! in one range (`Deferred`).
+//! in one range.
 
 const std = @import("std");
 const schema = @import("../schema.zig");

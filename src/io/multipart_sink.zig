@@ -9,8 +9,8 @@
 //! back to a single `PutObject` if no part ever flushed.
 //!
 //! Worker tasks use the existing connection pool from `pool.zig` and
-//! the `createMultipart` / `completeMultipart` helpers from `s3.zig`,
-//! keeping HTTP/SigV4 details in one place.
+//! `createMultipart` / `completeMultipart`, keeping HTTP/SigV4 details
+//! in one place.
 
 const std = @import("std");
 const builtin = @import("builtin");

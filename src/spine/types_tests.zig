@@ -468,7 +468,7 @@ test "spine types: wide DECIMAL(38,0) 192-bit SUM recovery, overflow, narrow DEC
     defer a.free(sql_over);
     try t.expectError(error.DecimalOverflow, runJsonl(a, sql_over, 2));
 
-    // 3. Window SUM(d38) OVER (PARTITION BY k) shares the same 192-bit DecSum through groups.Accum.
+    // 3. Window SUM(d38) OVER (PARTITION BY k) shares the same 192-bit DecSum.
     const sql_win = try std.fmt.allocPrint(a, "SELECT k, sum(d38) OVER (PARTITION BY k) AS w38 FROM '{s}' WHERE k = 'ok'", .{path});
     defer a.free(sql_win);
     const got_win = try runJsonl(a, sql_win, 2);
@@ -3013,9 +3013,9 @@ test "spine types: tile-native dictionary filters and mixed AND short-circuit" {
     }
 
     // Pin BOTH orders of an overflowing/div-by-zero predicate AND a rejecting comparison.
-    // `rankConjuncts` orders `.fixed` (`y = 999`) before `.like_search` (`x // 0 > 0`), so both orders of
+    // `conditions.join` orders `.fixed` (`y = 999`) before `.like_search` (`x // 0 > 0`), so both orders of
     // `y = 999` with `x // 0 > 0` drop all rows without faulting. For two `.like_search` predicates
-    // (`x // 0 > 0` and `s LIKE '%zzz%'`), `rankConjuncts` preserves input order, so they
+    // (`x // 0 > 0` and `s LIKE '%zzz%'`), `conditions.join` preserves input order, so they
     // are tested in the order of the query:
     //   - `s LIKE '%zzz%' AND x // 0 > 0` -> leading native leaf drops all rows (no error),
     //   - `x // 0 > 0 AND s LIKE '%zzz%'` -> computed predicate stays first -> `DivisionByZero` at lane 0.

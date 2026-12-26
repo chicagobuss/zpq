@@ -37,7 +37,7 @@ pub fn ColumnT(comptime T: type) type {
         has_nulls: bool = false,
         /// A dictionary-encoded view of the same rows. When non-null, `codes[i]` indexes
         /// `dict` for row i (0 at null rows, which `def_levels` marks). `values` may then be empty: such a column
-        /// is only handed to consumers that read codes (see `consumer.scanRGForAgg`), or materialized first.
+        /// is only handed to consumers that read codes, or materialized first.
         codes: ?[]const u32 = null,
         dict: []const T = &.{},
         /// Non-null when only the levels were decoded (no values, no codes) for this many rows (including 0).

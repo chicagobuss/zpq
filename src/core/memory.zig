@@ -2,16 +2,8 @@
 //!
 //! One `SharedBudget` per query is the ledger: group tables, decode arenas, merges and the answer all draw from it
 //! before they allocate, so what a query holds at once stays under the one limit, whatever `-j` is. Fixed costs the
-//! ledger does not see are the slack the ceiling documents: the binary, thread stacks, the input's mapping, allocator
-//! bookkeeping, each scan worker's first huge page of decode memory, the first `finalize_allowance` bytes a GROUP BY's
-//! merge and answer hold beside its tables, and `lean_decode` bytes for one decode: a refusal chain's last scan
-//! (`scan.narrowed`), or a write's row group sliced on its writer (past the write's limit while its producers are
-//! idle, else on a ledger of its own).
-//!
-//! Sliced page and survivor scratch stays with the worker. At the end of each row group it is trimmed to at most
-//! one eighth of the ledger that scratch is charged to (`retainedCarry` of that ledger's `limit`). The next group
-//! can draw the other seven eighths. A group that still does not fit is refused. Nothing drops that scratch and
-//! retries underneath a live reader or a survivor mask.
+//! ledger does not see are the slack the ceiling documents: the binary, thread stacks, the input's mapping, and
+//! allocator bookkeeping.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -19,7 +11,7 @@ const ledger = @import("ledger.zig");
 pub const SharedBudget = ledger.SharedBudget;
 pub const Charged = ledger.Charged;
 
-/// The ledger a refusal chain's last scan decodes on, one worker's, beside the query's.
+/// Test budget for bounded single-worker slice decoding.
 pub const lean_decode: usize = 32 << 20;
 
 /// Whether the C heap is glibc's, the only one with `malloc_trim` and `mallopt`: decided at compile time from the
@@ -181,10 +173,9 @@ var split_unbudgeted_heap: SplitHeap = .{
     .threshold = std.math.maxInt(usize),
     .growth = group_heap_threshold,
 };
-// Used only to identify SafeAllocator's vtable; each real allocator retains its own backing and lifetime.
 /// The heap a query's buffers come from, given whether the caller set `--max-memory`. Only a configured budget pays
-/// for promptly released mappings of fresh buffers (the process heap, and `groupAllocator` and `distinctMapAllocator`
-/// under it). An unbudgeted query keeps those on the general heap, and those two leave it there.
+/// for promptly released mappings of fresh buffers (the process heap). An unbudgeted query keeps those on the general
+/// heap.
 pub fn queryAllocator(parent: std.mem.Allocator, budgeted: bool) std.mem.Allocator {
     if (comptime !use_mimalloc) return parent;
     return queryHeap(&split_process_heap, &split_unbudgeted_heap, parent, budgeted);

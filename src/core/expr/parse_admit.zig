@@ -24,9 +24,8 @@ pub const parse_stack: usize = 64 << 10;
 pub const Admit = struct {
     limits: limits.Limits = limits.default,
     /// The query's `max_memory`: what its text and its parse hold together. Null: the parse is not bounded, which only
-    /// the two-argument convenience entries (`parseSqlPlan`, `parseSqlQuery`, `sql_windows.build`: tests) do. The CLI
-    /// passes the query's `--max-memory`, or the available memory when it names none; the service and libzpq pass the
-    /// request's budget; WASM passes the request's `max_memory`.
+    /// tests do. The CLI passes the query's `--max-memory`, or the available memory when it names none; the service
+    /// and libzpq pass the request's budget; WASM passes the request's `max_memory`.
     max_memory: ?usize = null,
     /// What raises the depth limit where the query came from, which the refusal names.
     knob: Knob = .none,

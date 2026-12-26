@@ -35,7 +35,7 @@ pub const SliceReader = struct {
     pages: *std.heap.ArenaAllocator,
     /// Retained byte-array dictionary. Chunk lifetime, not reset between pages.
     dict_store: ?*std.heap.ArenaAllocator = null,
-    /// Non-retained byte-array dictionary until `holdDictionary`, and the probe's dictionary after `beginProbe`.
+    /// Non-retained byte-array dictionary until `holdDictionary`.
     held: std.mem.Allocator,
     dict_held: bool = false,
     levels: schema.Levels,
@@ -686,7 +686,7 @@ pub const SliceReader = struct {
         return vals;
     }
 
-    /// A DECIMAL slice as `decimal_mod.decodeColumnExact` gives a chunk: the f64 view with the exact integers beside.
+    /// A DECIMAL slice: the f64 view with the exact integers beside.
     fn exactSlice(
         comptime T: type,
         a: std.mem.Allocator,

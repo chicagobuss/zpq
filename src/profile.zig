@@ -5,7 +5,7 @@
 //! branch; `-Dprofile=false` (`build_options.enable_profile`) compiles every site out. With profiling on, a span is two
 //! `clock.monoNs` reads and a store into the calling thread's own buffer: no lock, no atomic, and one allocation per
 //! `block_events` events. Several spans reuse the timestamps the engine already takes for its phase timings, so those
-//! sums reconcile with `Timings` exactly rather than approximately.
+//! sums reconcile with the response's phase fields exactly rather than approximately.
 //!
 //! Threading. A `Thread` buffer is written only by the OS thread `Profiler.thread` returned it to, and read by the
 //! exporter only after that thread's work is joined (the engine joins every worker before `runQuery` returns). Buffers

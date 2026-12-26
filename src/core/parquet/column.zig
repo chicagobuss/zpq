@@ -157,7 +157,7 @@ pub const DecodeOptions = struct {
     /// histogram aggregates, level-only counts) instead of materialising values. Off only to compare against.
     encoded: bool = true,
     /// Keep codes however near-unique the dictionary: a key folded by a retained domain translates its codes, so
-    /// they never cost per-entry work (`agg_dense`).
+    /// they never cost per-entry work.
     any_dictionary: bool = false,
     /// The most bytes one chunk's pages may inflate to (`PageReader.byte_limit`); set per chunk from its footer.
     page_bytes_limit: usize = std.math.maxInt(usize),

@@ -8,8 +8,8 @@ const page_mod = @import("../parquet/page.zig");
 ///     chunk   = bytes[col_off .. col_off + total_compressed_size]
 ///
 /// `byte_origin` is the absolute offset (in the source file) where
-/// `bytes[0]` lives. CLI passes `byte_origin = 0` and `bytes = file_bytes`;
-/// lambda passes `byte_origin = rg_byte_start` and `bytes = rg_result.raw_bytes`.
+/// `bytes[0]` lives. Local readers pass `byte_origin = 0` and `bytes = file_bytes`;
+/// remote readers pass the fetched range's start offset and bytes.
 pub const RGSrc = struct {
     bytes: []const u8,
     byte_origin: u64,
@@ -26,8 +26,8 @@ pub const RGSrc = struct {
 
 /// The column chunk this thread last began to decode. A marker, not a scope: set as each chunk (or slice) starts, and
 /// read only once a decode error has ended the query, so it names where that error was raised. A worker hands its own
-/// to the thread that reports the error (`decodeFailure`, `setDecodeFailure`); `resolveDecodeFailure` turns it into
-/// the file, row group, column path and page of the message.
+/// to the thread that reports the error (`decodeFailure`, `setDecodeFailure`), which names the file, row group,
+/// column path and page of the message.
 const decode_order = @import("../decode_order.zig");
 pub const DecodeSite = decode_order.Site;
 threadlocal var decode_site: ?DecodeSite = null;

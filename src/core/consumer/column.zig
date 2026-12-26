@@ -39,8 +39,7 @@ pub fn decodeColumnTWithOptions(
     return decodeWithReader(T, &reader, num_leaves);
 }
 
-/// Fixed byte width of a FIXED_LEN_BYTE_ARRAY chunk from its file's element
-/// (0 if absent). Used to drive `decodeFlbaColumn`.
+/// Fixed byte width of a FIXED_LEN_BYTE_ARRAY chunk from its file's element (0 if absent).
 pub fn flbaWidth(se: ?schema.StoredElement) usize {
     if (se) |s| if (s.element.type_length) |t| return @intCast(t);
     return 0;
@@ -268,8 +267,7 @@ fn widenValues(comptime To: type, a: std.mem.Allocator, values: anytype, unsigne
     return out;
 }
 
-/// `col`, a DECIMAL or an integer, as a DECIMAL of `scale` whose exact integers are `T`s, beside their DOUBLE view as
-/// `decimal.decodeColumnExact` gives a DECIMAL column.
+/// `col`, a DECIMAL or an integer, as a DECIMAL of `scale` whose exact integers are `T`s, beside their DOUBLE view.
 fn toDecimal(
     comptime T: type,
     a: std.mem.Allocator,

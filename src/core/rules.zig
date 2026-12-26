@@ -6,7 +6,7 @@
 //! every cell is filled.
 const std = @import("std");
 const limits = @import("limits.zig");
-const expr_agg = @import("expr/agg.zig");
+const expr_agg = @import("expr/aggregate/types.zig");
 
 /// Query dialects supported by the binder. Future dialects (e.g. `postgres`)
 /// add one variant here and fill every switch in this file.

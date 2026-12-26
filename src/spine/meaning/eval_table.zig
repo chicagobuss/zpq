@@ -4031,7 +4031,7 @@ fn ScalarDispatch(
             callChunk(run_slice, ctx_bytes, dvals, &oa_val, &ob_val, used_mask, dict_out, dvalid, a, re_scratch) catch |err| {
                 if (err == error.OutOfMemory or err == error.Canceled) return err;
                 // Cold error path: dictionary-order evaluation faulted; re-evaluate active rows in row order
-                // so the first active failing row wins even when callers invoke `evaluateExpr` directly.
+                // so the first active failing row wins.
                 var one_out: [1]Out = undefined;
                 for (0..words) |w| {
                     const base = w * 64;

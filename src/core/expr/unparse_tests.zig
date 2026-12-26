@@ -1,6 +1,5 @@
-//! The stage rules hand the planner a tree built from the user's own parse nodes (`planBoundSelect`), or print one with
-//! liteparser's unparser and parse it again (`prepareForUnparse`, `lp_ast_to_sql`). Both must keep the query's meaning
-//! and its output names.
+//! Print parsed SQL nodes with liteparser's unparser (`lp_ast_to_sql`) and parse them again. Both must keep the
+//! query's meaning and its output names.
 const std = @import("std");
 const c = @import("liteparser_c");
 const admit = @import("parse_admit.zig");

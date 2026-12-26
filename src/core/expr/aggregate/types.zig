@@ -10,20 +10,20 @@ pub const AggFunc = enum {
     max,
     avg,
     /// `var_samp`, `var_pop`, `stddev_samp`, `stddev_pop` (`variance` and `stddev` are the sample forms): a DOUBLE
-    /// from the running mean and sum of squared deviations (`Moments`), NULL where the form has too few values.
+    /// from exact sums and sums of squares, NULL where the form has too few values.
     var_samp,
     var_pop,
     stddev_samp,
     stddev_pop,
-    /// `approx_count_distinct(col)`: DuckDB's HyperLogLog (`hll.zig`), a BIGINT, 0 over no values.
+    /// `approx_count_distinct(col)`: DuckDB's HyperLogLog, a BIGINT, 0 over no values.
     approx_count_distinct,
-    /// `median(x)` and `quantile_cont(x, q)`: the interpolated quantile of a number's values, a DOUBLE (`AggCall.q`).
+    /// `median(x)` and `quantile_cont(x, q)`: the interpolated quantile of a number's values, a DOUBLE.
     quantile_cont,
     /// `string_agg(x, sep)` (also `group_concat`, `listagg`): the non-NULL texts of the group in scan order, joined by
-    /// the constant `AggCall.sep`; NULL over none.
+    /// the constant separator; NULL over none.
     string_agg,
     /// `arg_max(arg, val)` and `arg_min(arg, val)` (also `max_by`, `min_by`): the `arg` of the first row with the
-    /// greatest or least `val` (`AggCall.arg2`), rows with either NULL ignored.
+    /// greatest or least `val`, rows with either NULL ignored.
     arg_max,
     arg_min,
 };
@@ -158,11 +158,10 @@ pub const F64Sum = extern struct {
 };
 
 /// avg over a non-DECIMAL argument: integer values summed exactly in `i128`, float values in Neumaier-compensated
-/// `F64Sum`. An integer avg therefore never rounds before its one division, whatever order its partials merge in, so
-/// it needs no fixed merge order (`orderSensitive`). Read the sum through `avgSum`.
+/// `F64Sum`. An integer avg therefore never rounds before its one division, whatever order its partials merge in.
 ///
-/// The 16-byte payload is stored in `bits: [2]u64` (8-byte aligned) so `@sizeOf(AvgState) == 32` and
-/// `@sizeOf(Accumulator) == 48` hold in both Debug and Release builds with zero untagged-union safety-tag bloat.
+/// The 16-byte payload is stored in `bits: [2]u64` (8-byte aligned) so `@sizeOf(AvgState) == 32` holds in both Debug
+/// and Release builds with zero untagged-union safety-tag bloat.
 pub const AvgState = struct {
     bits: [2]u64 = .{ 0, 0 },
     count: u64 = 0,

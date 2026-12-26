@@ -64,8 +64,9 @@ available runs for each query.
   averages, and a mismatch with a 0.6.4 worker fails with `UnsupportedPartialVersion` and an upgrade hint.
   Worker refusals report `WorkerRefused: <Reason>`. In fan-out aggregates, `count(distinct ...)`, `stddev` and empty
   files now work; integer counts and sums print as integers instead of `2000.0`; `--group-by "(g)"` names the key `g`;
-  an unknown `--order-by` without groups is refused (`UnknownOrderColumn`); and a duplicate key or an aggregate colliding
-  with a group key is refused (`DuplicateOutputColumn`).
+  an unknown `--order-by` without groups is refused (`UnknownOrderColumn`); and a duplicate key, two aggregates with the
+  same name (0.6.4 returned only the last) or an aggregate colliding with a group key is refused
+  (`DuplicateOutputColumn`).
   SQL fan-out has its own protocol. If workers share a remote
   path, the store must supply a strong ETag. Otherwise use `--workers 1` or separate files.
 
@@ -96,6 +97,11 @@ available runs for each query.
   comparison. For TIMESTAMP_NS, `dayname`, `monthname`, `last_day`, `date_trunc` and
   casts to DATE or TIMESTAMP round to microseconds first. Numeric extraction drops the fraction below a microsecond.
   Cast to TIMESTAMP before using `strftime`.
+- **Subqueries and UUIDs.** `EXISTS (SELECT s.nope ...)` with a column that doesn't exist is an error. 0.6.4 ignored it.
+  An aggregate function in the ORDER BY of an `EXISTS` subquery is refused. 0.6.4 ignored it, which could give incorrect
+  rows.
+  Comparing a UUID column with a text column is refused; 0.6.4 compared the 16 bytes, so a text never matched. Write
+  `CAST(u AS VARCHAR) = s`.
 - **Text that isn't marked as text.** Many Parquet files don't say that a column holds text, ClickBench's public files
   among them. `zpq schema` shows such a column as `BYTE_ARRAY` without `STRING`. In SQL, its type is BLOB.
   In a SELECT, a CAST or TRY_CAST of it to a number and a comparison with one (`n = 10`) are refused with exit 2; 0.6.4
@@ -116,7 +122,10 @@ available runs for each query.
   2^43 apart can take more.
   Results can differ substantially
   for values that nearly cancel or have little spread around a large mean. The sum or average of nothing
-  but `-0.0` is now `-0`, where 0.6.4 gave `0`. FLOAT grouping keys and extrema now print at FLOAT precision.
+  but `-0.0` is now `-0`, where 0.6.4 gave `0`.
+- **FLOAT.** Grouping keys, `min` and `max` print at FLOAT precision. `abs`, `floor`, `ceil`, `coalesce`, `greatest`,
+  `least` and `CASE` of FLOATs alone now return a FLOAT, as in DuckDB. 0.6.4 returned a DOUBLE and printed `0.1` as
+  `0.10000000149011612`. `-f`, `round(f)` and arithmetic such as `f + 1` still return a DOUBLE.
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
   CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
   names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.
@@ -147,13 +156,24 @@ available runs for each query.
 - **Diagnostics.** Join summaries count all inputs, printed rows report input file sizes, and some
   [summary fields](docs/cli-output-contract.md#changes-to-diagnostics-in-070) and [profile details](docs/profiling.md) have changed.
   `zpq inspect` names a file that it can't read only on stderr, no longer on stdout too. With `--format json` it's still in both.
+- **`--explain`.** It works for every query zpq runs now, not only for aggregates, and prints other fields: `workers`,
+  `max_memory` and `plan`, a list of lines for people that can change with every release. `strategy`, `winner`,
+  `candidates`, `ndv`, `facts` and the other fields about 0.6's strategies are gone.
 - **Lambda and libzpq.** SQL and aggregate requests refuse `output_url`. A request that returns an Arrow stream,
   or asks for neither rows nor groups, refuses `profile_url`. Oversized profiles are omitted with
-  `"profile_omitted": true` instead of exceeding the response limit.
+  `"profile_omitted": true` instead of exceeding the response limit. In a Lambda request, a `*` in `inputs` or
+  `s3_url` is a pattern, as on the command line. 0.6.4 looked for a file with that name.
   Six JSON error `reason` values changed: `NestedRowOutputNotSupported` to `UnsupportedColumn`, `AmbiguousJoinColumn` to
   `AmbiguousColumn`, `AmbiguousOutputColumn` to `DuplicateOutputColumn`, `ColumnMustBeGrouped` to `UnknownColumn`,
   `UnsupportedStatement` to `UnsupportedQuery`, and `AggregateMutexWithSelect` (`engine`) to `AggregateOutputUrlConflict`
   (`bad_request`).
+- **Requests to S3 and Azure.** Reading from S3 or Azure, zpq now fetches large ranges in parts of 1 MB or more side by
+  side: over 371 test queries on S3 it read 41% fewer bytes than 0.6.4 but sent about a third more requests, and a
+  single query can send several times as many (finding one row by its id in a 169 MB file written by pyarrow took 43
+  requests instead of 7, in about half the time). If your store charges per request, set `ZPQ_S3_IN_FLIGHT=8` to get
+  fewer and larger parts: that query then sends 9, though queries that read a lot can take longer.
+  A large LIMIT or OFFSET without a filter now reads ahead. In our measurements it never read more bytes than 0.6.4, and
+  it was faster where a file has large row groups.
 - **Settings.** `--cache`, `--fast-levels` and `--unordered` are accepted but have no effect.
   Check [environment settings](docs/execution_knobs.md) for obsolete overrides. Build from source
   with Zig 0.17.1 or a later 0.17 release.
@@ -235,8 +255,24 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
   A FLOAT or DOUBLE `>` or `>=` filter could miss a damaged file whose footer overstated its rows.
 - A condition on two TIME columns of different units, such as `ms = us`, returned incorrect rows in 0.6.4, which
   compared the stored integers. zpq now compares the times.
+- In a query over several files, 0.6.4 could read an integer column with the first file's sign. With the UINT8 value `1`
+  in the first file and the INT8 value `-1` in the second, `sum(k)` gave 4294967296 instead of 0, `GROUP BY k` had a
+  group 4294967295, and `WHERE k < 0` found no rows. zpq now keeps the numbers of both files as they are.
+- If a column was BOOLEAN in the first file and an integer in the second, 0.6.4 grouped the integers as BOOLEAN: `0` to
+  `3` gave one group `false` and three groups `true`. If the integers came first, `true` and `false` became `1` and `0`.
+  zpq now refuses to read such a column across the files (`SchemaMismatch`) and says how to combine them.
+- If files store a TIMESTAMP or TIME column in different units, 0.6.4 mixed the numbers: after a file in milliseconds, a
+  date of 2025 in microseconds was taken for one in the year 56973. So `min`, `max`, groups and `WHERE` could be
+  incorrect. A query that uses such a column is now refused with a message that names the files.
 - Fixed a hang on threaded WebAssembly reads of Snappy data and a failure in libzpq on macOS
   caller threads with 4 MiB of free stack.
+
+### Known limits
+
+- With a coordinator of zpq 0.6, `min` and `max` of a TIMESTAMP or TIME can be incorrect if some files store it in
+  milliseconds and others in microseconds or nanoseconds: the workers' answers are compared as bare numbers. 0.6.4's own
+  workers do the same. A coordinator of 0.7.0 refuses such a query with `SchemaMismatch`. Query the files of each unit
+  separately.
 
 ## 0.6.4 — 2026-12-13
 

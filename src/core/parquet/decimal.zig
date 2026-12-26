@@ -25,25 +25,6 @@
 
 const std = @import("std");
 const schema = @import("../schema.zig");
-const page_mod = @import("page.zig");
-
-pub const Error = error{
-    UnsupportedDecimalEncoding,
-    UnsupportedDecimalPhysicalType,
-    UnsupportedDecimalPrecision,
-    DecimalByteWidthTooLarge,
-    DictionaryMissing,
-    ShortDecode,
-    UnexpectedPage,
-    /// A second dictionary page in a chunk, or one after a data page: the format allows one, first (as
-    /// `column.Error.UnexpectedDictionaryPage`).
-    UnexpectedDictionaryPage,
-    UnsupportedEncoding,
-    /// A repetition or definition level past the schema's maximum (see `hybrid_rle.decodeLevels`).
-    LevelOutOfRange,
-} || int96.Error || page_mod.Error || std.mem.Allocator.Error;
-
-const int96 = @import("int96.zig");
 
 /// Maximum FLBA byte width we accept. 16 bytes = i128, which covers
 /// precision ≤ 38 (the parquet spec's max). Widths > 16 require i192+

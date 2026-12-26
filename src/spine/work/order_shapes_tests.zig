@@ -508,7 +508,9 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
         for (keys, &held, &known) |some, *set, *one| {
             const columns = try Rows.pick(arena.allocator(), plain, some);
             set.* = try .initColumns(arena.allocator(), columns);
-            _ = try set.appendCols(columns, plain);
+            var picked = plain;
+            picked.columns = columns;
+            _ = try set.append(picked);
             one.* = try .init(arena.allocator(), plain, set, some);
         }
         var ways: shapes.Ways = try .init(t.allocator, plain);
@@ -517,8 +519,6 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
             errdefer way.print();
             var all: rows.RowSet = try .initSchema(t.allocator, &schema);
             defer all.deinit();
-            var parts: rows.RowSet = try .initSchema(t.allocator, &schema);
-            defer parts.deinit();
             var kept: std.heap.ArenaAllocator = .init(t.allocator);
             defer kept.deinit();
             var gathered: std.ArrayList(c.Tile) = .empty;
@@ -542,8 +542,6 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
                 const before = all.len;
                 const n = try all.append(tile);
                 try t.expectEqual(way.rows - before, n);
-                var lane: usize = 0;
-                while (lane < tile.len) _ = try parts.appendSome(tile.columns, tile, &lane, 50);
                 for (0..tile.len) |i| if (way.row(i)) |row|
                     try t.expectEqual(c.Position{ .segment = tile.segment, .row = tile.first + i }, all.positions.items[row]);
                 // With a row that isn't there after each, as an outer join has it.
@@ -557,12 +555,10 @@ test "spine rows: they are held, hashed, compared and gathered alike in whatever
                 try gathered.append(kept.allocator(), try rows.gather(kept.allocator(), from, .{ .opt = some }, .{}));
             }
             // All tiles are gone by now, and nothing may point into one.
-            for ([_]rows.RowSet{ all, parts }) |set| {
-                try t.expectEqual(plain.len, set.len);
-                try t.expectEqual(plain.len, set.positions.items.len);
-                for (plain.columns, 0..) |want, id| for (0..plain.len) |row|
-                    try expectSame(rows.value(want, row), set.value(id, row));
-            }
+            try t.expectEqual(plain.len, all.len);
+            try t.expectEqual(plain.len, all.positions.items.len);
+            for (plain.columns, 0..) |want, id| for (0..plain.len) |row|
+                try expectSame(rows.value(want, row), all.value(id, row));
             var row: usize = 0;
             for (gathered.items) |tile| for (0..tile.len) |lane| {
                 for (plain.columns, tile.columns) |want, got|

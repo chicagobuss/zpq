@@ -9,7 +9,6 @@ const schema = @import("../../core/schema.zig");
 const ledger = @import("../../core/ledger.zig");
 const decimal = @import("../../core/parquet/decimal.zig");
 const column_view = @import("../../core/parquet/column_view.zig");
-const decode = @import("../../core/consumer/column.zig");
 const SliceReader = @import("../../core/consumer/slice_reader.zig").SliceReader;
 const RGSrc = @import("../../core/consumer/types.zig").RGSrc;
 const Page = @import("feed.zig").Page;
@@ -157,19 +156,27 @@ fn wholeColumn(a: A, f: File, g: parquet.RowGroup, id: C.ColumnId) !C.Column {
     const meaning = @import("describe.zig").meaningOf(&settled) orelse return error.UnsupportedColumn;
     const own = g.meta.storedSchema(path) orelse return error.BadMetadata;
     if (cm.num_values != g.rg.num_rows) return error.ColumnRowCountMismatch;
-    const col: column_view.Column = if (cm.type == .INT96 and !own.element.isNullType()) blk: {
-        const limits = @import("../../core/parquet/column.zig").chunkOptions(.{}, g.meta, cm);
-        const span = @import("../../core/writer/fastpath.zig").chunkRange(&cm, f.bytes.len) orelse return error.BadRange;
-        const bytes = f.bytes[span.start..][0..span.len];
+    const all: RGSrc = .{ .bytes = f.bytes, .byte_origin = 0 };
+    var reader = (try SliceReader.init(a, t.allocator, g.rg, g.meta, all, id.index(), .{ .encoded = false })) orelse
+        return error.UnsupportedColumn;
+    defer reader.deinit();
+    const exact_times = cm.type == .INT96 and !own.element.isNullType();
+    if (exact_times) {
+        reader.dec = null;
+        reader.int96 = false;
+    }
+    const got = try reader.next(a, n);
+    // From the 12 bytes themselves: 64 bits of nanoseconds don't reach every year.
+    const col: column_view.Column = if (!exact_times) got else blk: {
         const int96 = @import("../../core/parquet/int96.zig");
-        const levels = g.meta.storedLevels(path);
-        const col = try int96.decodeColumnAsI128Nanos(a, bytes, cm.codec, levels, n, limits.page_bytes_limit);
-        break :blk .{ .i128 = if (g.meta.widened(path)) |w| try decode.liftLevels(a, col, w.lift) else col };
-    } else blk: {
-        const all: RGSrc = .{ .bytes = f.bytes, .byte_origin = 0 };
-        var reader = (try SliceReader.init(a, t.allocator, g.rg, g.meta, all, id.index(), .{ .encoded = false })) orelse return error.UnsupportedColumn;
-        defer reader.deinit();
-        break :blk try reader.next(a, n);
+        const times = try a.alloc(i128, n);
+        for (times, got.string.values) |*to, v| to.* = if (v.len == 0) 0 else int96.int96ToNanos(v);
+        break :blk .{ .i128 = .{
+            .values = times,
+            .def_levels = got.string.def_levels,
+            .max_def = got.string.max_def,
+            .has_nulls = got.string.has_nulls,
+        } };
     };
     switch (col) {
         inline else => |c, tag| {

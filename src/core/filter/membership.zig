@@ -824,28 +824,6 @@ pub const Stats = struct {
     /// A request's fixed cost, in bytes, that the last plan assumed (remote sources only).
     request_bytes: u64 = 0,
     ns: u64 = 0,
-
-    pub fn add(self: *Stats, o: Stats) void {
-        self.request_bytes = @max(self.request_bytes, o.request_bytes);
-        self.row_groups_bloom += o.row_groups_bloom;
-        self.row_groups_dict += o.row_groups_dict;
-        self.filters += o.filters;
-        self.dictionaries += o.dictionaries;
-        self.requests += o.requests;
-        self.bytes += o.bytes;
-        self.suffix_bytes += o.suffix_bytes;
-        self.bloom_stopped = self.bloom_stopped or o.bloom_stopped;
-        self.dict_stopped = self.dict_stopped or o.dict_stopped;
-        self.bloom_skipped_oversize += o.bloom_skipped_oversize;
-        self.planner_calls += o.planner_calls;
-        self.wave_charge_peak = @max(self.wave_charge_peak, o.wave_charge_peak);
-        self.wave_plan_peak = @max(self.wave_plan_peak, o.wave_plan_peak);
-        self.wave_live_slack = @max(self.wave_live_slack, o.wave_live_slack);
-        self.wave_retained = @max(self.wave_retained, o.wave_retained);
-        self.scratch_peak = @max(self.scratch_peak, o.scratch_peak);
-        self.plan_scratch = @max(self.plan_scratch, o.plan_scratch);
-        self.ns += o.ns;
-    }
 };
 
 /// A filter that was probed: file, row group, column. Aggregate `filters` does not say which.

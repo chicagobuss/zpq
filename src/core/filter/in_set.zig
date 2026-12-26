@@ -312,34 +312,6 @@ pub const StrSet = struct {
     }
 };
 
-/// `sel_word &= (row present) and (row's value in `set`) != negated` for the 64 rows `values[base..]` covers, a
-/// selection word at a time. Every row of a word is tested, selected or not, so the loop carries no branch on the
-/// selection.
-pub fn filterWords(
-    comptime T: type,
-    set: anytype,
-    negated: bool,
-    values: []const T,
-    def_levels: ?[]const u32,
-    max_def: u32,
-    mask: []u64,
-) void {
-    const n = values.len;
-    for (mask, 0..) |*word, w| {
-        if (word.* == 0) continue;
-        const base = w * 64;
-        const rows = values[base..@min(base + 64, n)];
-        var bits: u64 = 0;
-        for (rows, 0..) |v, j| bits |= @as(u64, @intFromBool(set.contains(v) != negated)) << @intCast(j);
-        if (def_levels) |dl| {
-            var present: u64 = 0;
-            for (dl[base..][0..rows.len], 0..) |d, j| present |= @as(u64, @intFromBool(d == max_def)) << @intCast(j);
-            bits &= present;
-        }
-        word.* &= bits;
-    }
-}
-
 const testing = std.testing;
 
 test "each numeric shape answers as == does" {
@@ -410,32 +382,6 @@ test "strings: direct and hashed, duplicates and the empty string" {
         try testing.expectEqual(k > str_direct_max, set.hashes.len > 0);
         for (lits) |l| try testing.expect(set.contains(l));
         try testing.expect(!set.contains("v1") and !set.contains("v0 ") and !set.contains("V0"));
-    }
-}
-
-test "filterWords: nulls, the incoming selection and NOT IN" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const n = 200;
-    var vals: [n]i32 = undefined;
-    var defs: [n]u32 = undefined;
-    for (&vals, &defs, 0..) |*v, *d, i| {
-        v.* = @intCast(i % 17);
-        d.* = @intFromBool(i % 7 != 0);
-    }
-    const set = try NumSet(i32).init(a, &.{ 1, 4, 9, 16, 100, 2, 3, 5, 6, 7 });
-    for ([_]bool{ false, true }) |negated| {
-        var mask: [(n + 63) / 64]u64 = @splat(0);
-        for (0..n) |i| if (i % 3 != 0) {
-            mask[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-        };
-        filterWords(i32, &set, negated, &vals, &defs, 1, &mask);
-        for (0..n) |i| {
-            const listed = set.contains(vals[i]);
-            const want = i % 3 != 0 and defs[i] == 1 and listed != negated;
-            try testing.expectEqual(want, (mask[i / 64] >> @intCast(i % 64)) & 1 == 1);
-        }
     }
 }
 

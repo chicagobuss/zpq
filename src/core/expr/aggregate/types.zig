@@ -53,27 +53,6 @@ test "meanOf rounds a sum under 2^64 as the 192-bit path does" {
     }
 }
 
-test "avg over DECIMAL(p, s) types as DECIMAL(min(38, p + 4), s + that widening)" {
-    const Case = struct { p: u8, s: u8, want_p: u8, want_s: u8 };
-    for ([_]Case{
-        .{ .p = 9, .s = 2, .want_p = 13, .want_s = 6 },
-        .{ .p = 34, .s = 0, .want_p = 38, .want_s = 4 },
-        .{ .p = 34, .s = 33, .want_p = 38, .want_s = 37 },
-        .{ .p = 35, .s = 0, .want_p = 38, .want_s = 3 },
-        .{ .p = 35, .s = 34, .want_p = 38, .want_s = 37 },
-        .{ .p = 36, .s = 35, .want_p = 38, .want_s = 37 },
-        .{ .p = 38, .s = 0, .want_p = 38, .want_s = 0 },
-        .{ .p = 38, .s = 37, .want_p = 38, .want_s = 37 },
-        .{ .p = 38, .s = 38, .want_p = 38, .want_s = 38 },
-    }) |c| {
-        const got = expr_ast.Dec.avg(.{ .precision = c.p, .scale = c.s });
-        try testing.expectEqual(c.want_p, got.precision);
-        try testing.expectEqual(c.want_s, got.scale);
-        // Never fewer integer digits than the argument's, so no mean of its values overflows.
-        try testing.expectEqual(c.p - c.s, got.precision - got.scale);
-    }
-}
-
 test "DecSum.meanAt rounds half away from zero at up to 4 more digits, past 192-bit products" {
     const Case = struct { sum: i192, n: u64, shift: u8, want: ?i128 };
     const big: i192 = expr_ast.pow10(37);

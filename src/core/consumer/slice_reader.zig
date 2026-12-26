@@ -3,9 +3,6 @@ const metadata = @import("../parquet/metadata.zig");
 const schema = @import("../schema.zig");
 const column_mod = @import("../parquet/column.zig");
 const column_view = @import("../parquet/column_view.zig");
-const filter_ast = @import("../filter/ast.zig");
-const filter_selection = @import("../filter/selection.zig");
-const keyEql = @import("../bytes.zig").keyEql;
 const decimal_mod = @import("../parquet/decimal.zig");
 const int96_mod = @import("../parquet/int96.zig");
 const core_memory = @import("../memory.zig");
@@ -22,36 +19,12 @@ const widen = @import("column.zig").widen;
 const liftLevels = @import("column.zig").liftLevels;
 const valuesCol = @import("column.zig").valuesCol;
 const codedCol = @import("column.zig").codedCol;
-/// The values a first pass copied out of a byte-array chunk's pages for the rows that can still reach the fold: the
-/// rows the filter had not rejected when the pages were read, that satisfy a LIKE every kept row satisfies. The second
-/// pass replays them (`SliceReader.replay`) instead of decompressing the chunk again. Rows ascend. A row that is alive
-/// but NULL, with no LIKE to reject it, is kept as a NULL (`nulls`): the replay gives it back as one. Every other row
-/// is an empty string in the replay, and no fold reads one. Bounded by `cap`, which counts what the lists hold too: a
-/// pass that would pass it stops keeping, sets `overflow`, and the second pass reads the pages as before.
-pub const Kept = struct {
-    rows: std.ArrayList(u32) = .empty,
-    vals: std.ArrayList([]const u8) = .empty,
-    nulls: std.ArrayList(u32) = .empty,
-    bytes: usize = 0,
-    cap: usize,
-    overflow: bool = false,
-    /// Row-group lifetime: the values outlive the first pass's windows.
-    arena: std.mem.Allocator,
-    /// The next entries of `rows` and `nulls` the replay has not yet handed out.
-    cursor: usize = 0,
-    null_cursor: usize = 0,
-};
 
-/// Windows served from a first pass's `Kept`, and first passes that outgrew their cap (for tests).
-pub var test_replays: std.atomic.Value(usize) = .init(0);
-pub var test_overflows: std.atomic.Value(usize) = .init(0);
-
-/// One flat column chunk decoded a slice of rows at a time, into the lane `decodeWriteColumn` gives the whole chunk:
-/// for a row group too big to hold decoded at once. Each reader keeps its own page buffers, so the memory held is a
-/// slice of values plus a page per column (and a byte-array column's dictionary): fixed-width readers recycle theirs
-/// (`scratch`); byte-array readers decode a page at a time onto `pages`, copy the slice's bytes out and free the page
-/// once it is drained. A retained byte column keeps the dictionary on `dict_store` for the chunk and resets `pages`
-/// between pages. Only decompression goes through `scratch`.
+/// One flat column chunk decoded a slice of rows at a time. Each reader keeps its own page buffers, so the memory held
+/// is a slice of values plus a page per column (and a byte-array column's dictionary): fixed-width readers recycle
+/// theirs (`scratch`); byte-array readers decode a page at a time onto `pages`, copy the slice's bytes out and free the
+/// page once it is drained. A retained byte column keeps the dictionary on `dict_store` for the chunk and resets
+/// `pages` between pages. Only decompression goes through `scratch`.
 pub const SliceReader = struct {
     /// In place for the reader's life: a reader holds pointers into itself once it has decoded.
     raw: *Raw,
@@ -65,21 +38,8 @@ pub const SliceReader = struct {
     /// Non-retained byte-array dictionary until `holdDictionary`, and the probe's dictionary after `beginProbe`.
     held: std.mem.Allocator,
     dict_held: bool = false,
-    /// Set by `chargePages`: what the pages draw from, and what the pages on `held` drew.
-    page_budget: ?*core_memory.SharedBudget = null,
-    held_drawn: usize = 0,
     levels: schema.Levels,
     dec: ?decimal_mod.Kind,
-    exact_only: bool = false,
-    /// A DECIMAL read through its dictionary codes where pages have them (`exact_tiles`), with the exact dictionary
-    /// beside its scaled view; the scaled view is built once per dictionary, on `held`.
-    exact_codes: bool = false,
-    /// Unpack this column's dictionary codes inside the exact fold, when the slice sits in one all-present
-    /// dictionary page. Filter columns stay buffered: the predicate reads them before the fold does.
-    allow_stream: bool = false,
-    /// Codes `pullStream` still owes the fold. Zero when this slice was buffered.
-    stream_left: usize = 0,
-    dec_dict: ?struct { src: usize, len: usize, scaled: []f64 } = null,
     float16: bool,
     int96: bool,
     /// How its values widen to the type the query reads (`FileMetaData.widened`).
@@ -89,36 +49,14 @@ pub const SliceReader = struct {
     left: usize,
     /// Data pages `skip` passed over without decompressing them.
     pages_passed: usize = 0,
-    /// Only the levels are read (see `levelsOnly`): a count(col)'s column, read as its whole-chunk path reads it.
+    /// Only the levels are read (see `levelsOnly`): a count(col)'s column.
     levels_only: bool = false,
     /// The chunk it reads, re-marked as each slice starts (`enterChunk`).
     site: DecodeSite,
-    /// How a streamed byte-array column is copied out of its pages (`plan.fusion`); null reads it as it always was.
-    fused: ?*Fused = null,
-    /// Rows of this reader's sequence delivered so far.
-    taken: usize = 0,
     /// When set, the values of a slice's last page borrow that page's buffer, and values from the dictionary borrow
     /// the dictionary, which lives as long as the reader. Only plain ones of the pages before the last, which are gone by
     /// then, are copied (`copyBytes`).
     borrow_page: bool = false,
-
-    /// The LIKE leaf itself (ILIKE's fold included), matched as the filter matches it.
-    pub const Prefilter = filter_ast.LikeMatch;
-
-    pub const Fused = struct {
-        /// A LIKE that every row the filter keeps satisfies: a page's values are checked while the page is in cache,
-        /// and only the values that match are copied out of it.
-        prefilter: ?Prefilter = null,
-        /// Rows the filter has not rejected: the others are not copied (they are empty strings in the batch, and
-        /// nothing reads them). Only with `keep`.
-        active: ?*const filter_selection.SelectionVector = null,
-        /// Keep what is copied for a later pass (`Kept`).
-        keep: ?*Kept = null,
-        /// Serve the rows from what an earlier pass kept; no page is read.
-        replay: ?*Kept = null,
-        /// The first row of the window being read.
-        row0: usize = 0,
-    };
 
     const Raw = union(enum) {
         i32: column_mod.ColumnChunkReader(i32),
@@ -238,7 +176,6 @@ pub const SliceReader = struct {
             .held = a,
             .levels = levels,
             .dec = dec,
-            .exact_only = decode_options.decimal_exact_only,
             .float16 = if (se) |e| schema.isFloat16(e.element) else false,
             .int96 = cm.type == .INT96,
             .wide = wide,
@@ -275,13 +212,6 @@ pub const SliceReader = struct {
             self.scratch.deinit();
             self.pages.deinit();
         }
-        if (self.page_budget) |b| {
-            b.release(self.held_drawn);
-            switch (self.raw.*) {
-                .bytes => |*r| b.release(r.pages.drawn),
-                else => {},
-            }
-        }
     }
 
     /// Level buffers of a retained byte-array reader. Its recycled page and dictionary stay, so the next row group
@@ -304,15 +234,13 @@ pub const SliceReader = struct {
         return meta.storedLevels(cm.path_in_schema.items).max_rep == 0;
     }
 
-    /// The next `n` rows (fewer only at the chunk's end), on `a`.
-    /// Read only definition levels from here on: a column that only count(col) reads, which the whole-chunk path
-    /// counts from its levels without decoding a value (`decodeLevelsOnly`). Sliced the same way, a value that would
-    /// not decode fails the query, or does not, whatever the budget.
+    /// Read only definition levels from here on, for a column that only count(col) reads: no value is decoded, so one
+    /// that would not decode fails no such query. A REQUIRED column has none.
     pub fn levelsOnly(self: *SliceReader) void {
-        // Nested or REQUIRED, the whole-chunk path decodes the values after all (`readAllLevels` declines).
         if (self.levels.max_def > 0 and self.levels.max_rep == 0) self.levels_only = true;
     }
 
+    /// The next `n` rows (fewer only at the chunk's end), on `a`.
     pub fn next(self: *SliceReader, a: std.mem.Allocator, n_want: usize) !column_view.Column {
         const col = try self.nextStored(a, n_want);
         const w = self.wide orelse return col;
@@ -368,26 +296,10 @@ pub const SliceReader = struct {
         enterChunk(self.site.rg, self.site.column);
         const n = @min(n_want, self.left);
         self.left -= n;
-        self.stream_left = 0;
-        if (self.fused) |f| {
-            f.row0 = self.taken;
-            if (f.replay) |kept| {
-                self.taken += n;
-                return self.replayWindow(f, kept, a, n);
-            }
-        }
-        self.taken += n;
         if (n != 0 and !self.levels_only and self.dec == null and !self.float16 and !self.int96) {
             switch (self.raw.*) {
                 inline .i32, .i64, .bytes => |*r| if (r.options.any_dictionary and r.options.encoded)
                     return self.nextCoded(@TypeOf(r.*).Value, r, a, n),
-                else => {},
-            }
-        }
-        if (n != 0 and !self.levels_only and self.exact_codes and self.dec != null) {
-            switch (self.raw.*) {
-                inline .i32, .i64 => |*r| if (r.options.encoded)
-                    return self.decimalCoded(@TypeOf(r.*).Value, try self.nextCoded(@TypeOf(r.*).Value, r, a, n), a),
                 else => {},
             }
         }
@@ -440,11 +352,6 @@ pub const SliceReader = struct {
                     .has_nulls = has_nulls,
                 };
                 if (self.dec) |k| {
-                    if (self.exact_only and (T == i32 or T == i64)) {
-                        var exact = col;
-                        exact.unscaled = @unionInit(column_view.Exact, @typeName(T), col.values);
-                        return @unionInit(column_view.Column, @typeName(T), exact);
-                    }
                     return .{ .f64 = try exactSlice(T, a, col, k) };
                 }
                 if (T == []const u8 and self.int96) {
@@ -483,19 +390,6 @@ pub const SliceReader = struct {
         }
     }
 
-    /// True when `n` rows are still on one all-present dictionary page, so the fold can unpack them itself. A page
-    /// boundary, a null, or a PLAIN page stays on `nextCoded`, which already gathers a mixed slice.
-    fn armCodeStream(self: *SliceReader, r: anytype, n: usize) bool {
-        if (!self.allow_stream or n == 0 or !r.options.encoded) return false;
-        r.options.fast_levels = true;
-        if (r.pageValuesLeft() < n or r.active != .rle_dict) return false;
-        const dict = r.dictionary orelse return false;
-        if (dict.len == 0) return false;
-        if (r.levels.max_def > 0 and !r.pageAllPresent()) return false;
-        self.stream_left = n;
-        return true;
-    }
-
     fn nextCoded(
         self: *SliceReader,
         comptime T: type,
@@ -504,22 +398,6 @@ pub const SliceReader = struct {
         n: usize,
     ) !column_view.Column {
         r.options.fast_levels = true;
-        // A page is opened only when the decoder is between pages, so the first
-        // slice of a long all-present dictionary page streams too.
-        if (self.allow_stream and r.pageValuesLeft() == 0) {
-            if (T == []const u8) {
-                self.resetPages();
-                r.releaseExpansion();
-                self.armBytePage(r);
-            }
-            if (!try r.nextPage()) return error.ShortDecode;
-            if (T == []const u8) try self.holdDictionary(r);
-        }
-        if (self.armCodeStream(r, n)) {
-            const dict = r.dictionary orelse return error.DictionaryMissing;
-            const col = codedCol(T, .{ .codes = null, .def_levels = null, .has_nulls = false }, dict, self.levels);
-            return @unionInit(column_view.Column, if (T == []const u8) "string" else @typeName(T), col);
-        }
         const codes = try a.alloc(u32, n);
         const max_def: u32 = @intCast(self.levels.max_def);
         // A slice without a null has no levels. They begin with the first page that may have one.
@@ -569,58 +447,6 @@ pub const SliceReader = struct {
         }
         const col = codedCol(T, .{ .codes = codes, .def_levels = def, .has_nulls = def != null and r.has_nulls }, dict, self.levels);
         return @unionInit(column_view.Column, if (T == []const u8) "string" else @typeName(T), col);
-    }
-
-    /// `nextCoded`'s column as a DECIMAL: codes keep the scaled dictionary a whole coded chunk carries
-    /// (`decodeAggColumnCoded`) and the exact one beside it; values that fell back from the dictionary mid-slice take
-    /// the lanes `next` gives a DECIMAL page.
-    fn decimalCoded(self: *SliceReader, comptime T: type, col: column_view.Column, a: std.mem.Allocator) !column_view.Column {
-        const k = self.dec.?;
-        const c = @field(col, @typeName(T));
-        if (c.codes == null and self.stream_left != 0 and c.dict.len != 0) {
-            const id = @intFromPtr(c.dict.ptr);
-            const scaled = if (self.dec_dict) |d| if (d.src == id and d.len == c.dict.len) d.scaled else null else null;
-            const view = scaled orelse blk: {
-                const d = try self.held.alloc(f64, c.dict.len);
-                decimal_mod.applyScaleSimd(T, c.dict, k.scale, d);
-                self.dec_dict = .{ .src = id, .len = c.dict.len, .scaled = d };
-                break :blk d;
-            };
-            var out: column_view.ColumnT(f64) = .{
-                .values = &.{},
-                .dict = view,
-                .max_def = c.max_def,
-                .has_nulls = false,
-            };
-            out.dict_unscaled = @unionInit(column_view.Exact, @typeName(T), c.dict);
-            return .{ .f64 = out };
-        }
-        if (c.codes == null) {
-            if (self.exact_only) {
-                var exact = c;
-                exact.unscaled = @unionInit(column_view.Exact, @typeName(T), c.values);
-                return @unionInit(column_view.Column, @typeName(T), exact);
-            }
-            return .{ .f64 = try exactSlice(T, a, c, k) };
-        }
-        const id = @intFromPtr(c.dict.ptr);
-        const scaled = if (self.dec_dict) |d| if (d.src == id and d.len == c.dict.len) d.scaled else null else null;
-        const view = scaled orelse blk: {
-            const d = try self.held.alloc(f64, c.dict.len);
-            decimal_mod.applyScaleSimd(T, c.dict, k.scale, d);
-            self.dec_dict = .{ .src = id, .len = c.dict.len, .scaled = d };
-            break :blk d;
-        };
-        var out: column_view.ColumnT(f64) = .{
-            .values = &.{},
-            .codes = c.codes,
-            .dict = view,
-            .def_levels = c.def_levels,
-            .max_def = c.max_def,
-            .has_nulls = c.has_nulls,
-        };
-        out.dict_unscaled = @unionInit(column_view.Exact, @typeName(T), c.dict);
-        return .{ .f64 = out };
     }
 
     /// A slice's values from `from` on. `had` are its levels if it has any yet. Returns them with the rest, or null if
@@ -689,15 +515,7 @@ pub const SliceReader = struct {
             const dst = values[got..][0..want];
             const k = if (def) |d| try r.decodeWithLevels(dst, d[got..][0..want]) else try r.decode(dst);
             if (k != want) return error.ShortDecode;
-            if (r.pages.retained) |owner| {
-                for (dst) |*value| if (!owner.contains(value.*)) {
-                    // Expanded strings have a different capacity bound. Refuse the retained layout rather than
-                    // misreporting its ownership limit as corrupt input; the rescannable scan retries normally.
-                    return error.RetainedEncodingUnsupported;
-                };
-            } else if (self.fused) |f| {
-                try self.copyWanted(a, f, dst, if (def) |d| d[got..][0..want] else null, f.row0 + got);
-            } else if (!self.borrow_page or got + want != values.len and r.active != .rle_dict) {
+            if (!self.borrow_page or got + want != values.len and r.active != .rle_dict) {
                 _ = try copyBytes(a, dst);
             }
             got += k;
@@ -747,25 +565,12 @@ pub const SliceReader = struct {
         if (!self.dict_held) return;
         r.arena = self.pages.allocator();
         r.pages.arena = self.pages.allocator();
-        // Under `chargePages`, what is on `held` stays drawn until `deinit`: its pages, and the dictionary's slices
-        // (drawn as it was installed).
-        if (r.pages.budget != null) {
-            self.held_drawn = r.pages.drawn;
-            r.pages.drawn = 0;
-        }
     }
 
     /// Reset `pages`, giving back what its pages drew. The dictionary store is the chunk's and stays.
     pub fn resetPages(self: *SliceReader) void {
         _ = self.pages.reset(.retain_capacity);
         if (self.retained) return;
-        if (self.page_budget) |b| switch (self.raw.*) {
-            .bytes => |*r| {
-                b.release(r.pages.drawn);
-                r.pages.drawn = 0;
-            },
-            else => {},
-        };
     }
 
     /// Pass over the next page by its header, or over what is left of the one at hand, if that is at most `most` rows.
@@ -776,7 +581,6 @@ pub const SliceReader = struct {
             inline else => |*r| try self.passPageOf(r, @min(most, self.left)),
         } orelse return null;
         self.left -= rows;
-        self.taken += rows;
         return rows;
     }
 
@@ -815,7 +619,6 @@ pub const SliceReader = struct {
         var left = n;
         while (try self.passPage(left)) |rows| left -= rows;
         self.left -= left;
-        self.taken += left;
         switch (self.raw.*) {
             inline else => |*r| {
                 const T = @TypeOf(r.*).Value;
@@ -867,106 +670,6 @@ pub const SliceReader = struct {
             off += v.len;
         }
         return vals;
-    }
-
-    /// `copyBytes` of the values this reader may be asked for: not a null, not a row `active` has rejected, and a match
-    /// of `prefilter`. Every other value becomes an empty string; the filter rejects those rows as it rejects the
-    /// strings, and nothing else reads a row it rejected. With `keep`, the copies go to the row-group arena and are
-    /// recorded for the replay; past the cap they go to `a` as before and `keep` stops.
-    fn copyWanted(self: *SliceReader, a: std.mem.Allocator, f: *Fused, vals: [][]const u8, def: ?[]const u32, row0: usize) !void {
-        const max_def: u32 = @intCast(self.levels.max_def);
-        // Without a predicate nothing rejects a NULL, so one that is still alive may survive and has to come back NULL.
-        const track_nulls = f.keep != null and f.prefilter == null;
-        var total: usize = 0;
-        var entries: usize = 0;
-        var null_rows: usize = 0;
-        const exact_only = f.active == null and if (f.prefilter) |pf| !pf.fold and pf.kind == .exact else false;
-        if (exact_only) {
-            const needle = f.prefilter.?.operand;
-            if (def) |d| {
-                for (vals, d) |*v, dl| {
-                    if (dl >= max_def and keyEql(v.*, needle)) {
-                        total += v.len;
-                        entries += @intFromBool(v.len != 0);
-                    } else v.* = "";
-                }
-            } else {
-                for (vals) |*v| {
-                    if (keyEql(v.*, needle)) {
-                        total += v.len;
-                        entries += @intFromBool(v.len != 0);
-                    } else v.* = "";
-                }
-            }
-        } else {
-            for (vals, 0..) |*v, i| {
-                const present = if (def) |d| d[i] >= max_def else true;
-                const alive = if (f.active) |s| row0 + i < s.len and s.isActive(row0 + i) else true;
-                if (track_nulls and !present and alive) null_rows += 1;
-                const wanted = present and alive and (if (f.prefilter) |pf| filter_ast.leafMatches(pf, v.*) else true);
-                if (wanted) {
-                    total += v.len;
-                    entries += @intFromBool(v.len != 0);
-                } else v.* = "";
-            }
-        }
-        // `total == 0` implies `entries == 0`, so nothing is copied or recorded when no nulls need tracking either.
-        if (total == 0 and null_rows == 0) return;
-        var into = a;
-        const keep: ?*Kept = if (f.keep) |k| if (k.overflow) null else k else null;
-        if (keep) |k| {
-            const cost = total +| entries *| (@sizeOf(u32) + @sizeOf([]const u8)) +| null_rows *| @sizeOf(u32);
-            if (k.bytes +| cost > k.cap) {
-                k.overflow = true;
-                _ = test_overflows.fetchAdd(1, .monotonic);
-            } else {
-                k.bytes += cost;
-                into = k.arena;
-            }
-        }
-        const recording = if (keep) |k| !k.overflow else false;
-        const buf = try into.alloc(u8, total);
-        var off: usize = 0;
-        for (vals, 0..) |*v, i| {
-            if (v.len == 0) {
-                if (recording and null_rows != 0 and (if (def) |d| d[i] < max_def else false) and
-                    (if (f.active) |s| row0 + i < s.len and s.isActive(row0 + i) else true))
-                    try keep.?.nulls.append(keep.?.arena, @intCast(row0 + i));
-                continue;
-            }
-            @memcpy(buf[off..][0..v.len], v.*);
-            v.* = buf[off..][0..v.len];
-            off += v.len;
-            if (recording) {
-                try keep.?.rows.append(keep.?.arena, @intCast(row0 + i));
-                try keep.?.vals.append(keep.?.arena, v.*);
-            }
-        }
-    }
-
-    /// The next `n` rows of what a first pass kept: those rows' values, a NULL for each NULL it kept, an empty string
-    /// for every other.
-    fn replayWindow(self: *SliceReader, f: *Fused, kept: *Kept, a: std.mem.Allocator, n: usize) !column_view.Column {
-        _ = test_replays.fetchAdd(1, .monotonic);
-        const lo = f.row0;
-        const values = try a.alloc([]const u8, n);
-        @memset(values, "");
-        while (kept.cursor < kept.rows.items.len and kept.rows.items[kept.cursor] < lo + n) : (kept.cursor += 1) {
-            const row = kept.rows.items[kept.cursor];
-            if (row >= lo) values[row - lo] = kept.vals.items[kept.cursor];
-        }
-        const max_def: u32 = @intCast(self.levels.max_def);
-        const def: ?[]u32 = if (max_def > 0) try a.alloc(u32, n) else null;
-        if (def) |d| @memset(d, max_def);
-        var has_nulls = false;
-        while (kept.null_cursor < kept.nulls.items.len and kept.nulls.items[kept.null_cursor] < lo + n) : (kept.null_cursor += 1) {
-            const row = kept.nulls.items[kept.null_cursor];
-            if (row >= lo) if (def) |d| {
-                d[row - lo] = 0;
-                has_nulls = true;
-            };
-        }
-        return .{ .string = .{ .values = values, .def_levels = def, .max_def = max_def, .has_nulls = has_nulls } };
     }
 
     /// A DECIMAL slice as `decimal_mod.decodeColumnExact` gives a chunk: the f64 view with the exact integers beside.

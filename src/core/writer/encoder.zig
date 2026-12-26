@@ -146,15 +146,6 @@ pub const EncodedColumn = struct {
     bloom: []const u8 = &.{},
     /// One per data page, in order: what the chunk's page index (ColumnIndex and OffsetIndex) is built from.
     pages: []const PageInfo = &.{},
-
-    pub fn byteLen(self: EncodedColumn) usize {
-        return @intCast(self.meta.total_compressed_size);
-    }
-
-    pub fn writeTo(self: EncodedColumn, sink: anytype) !void {
-        if (self.segments.len == 0) return sink.write(self.bytes);
-        return sink.writeSegments(self.segments);
-    }
 };
 
 /// A data page as its chunk's page index describes it.
@@ -2691,7 +2682,7 @@ test "encodeColumn string with mixed nulls writes valid OPTIONAL page" {
     const arena = arena_state.allocator();
 
     const meta = try meta_mod.open(arena, file_bytes);
-    const col_idx = meta_mod.findColumnIndex(&meta, "string_nullable") orelse return error.MissingColumn;
+    const col_idx = try meta_mod.resolveColumn(&meta, "string_nullable");
     const rg0 = &meta.row_groups.items[0];
     const col = rg0.columns.items[col_idx].meta_data.?;
 
@@ -3680,7 +3671,7 @@ test "a chunk is cut into pages at the page target, decodes whole, and pages bui
         try testing.expectEqualSlices(u8, enc.bytes, again.bytes);
         const segmented = try p.finishSegments(a, built);
         try testing.expectEqual(@as(usize, 0), segmented.bytes.len);
-        try testing.expectEqual(enc.bytes.len, segmented.byteLen());
+        try testing.expectEqual(enc.bytes.len, @as(usize, @intCast(segmented.meta.total_compressed_size)));
         try testing.expectEqualSlices(u8, enc.bytes, try std.mem.concat(a, u8, segmented.segments));
         try testing.expectEqualDeep(enc.meta, segmented.meta);
         try testing.expectEqualDeep(enc.pages, segmented.pages);
@@ -4264,30 +4255,6 @@ fn segmentFinishTrial(allocator: std.mem.Allocator) !void {
     const segments = try encodeSegmentsViaPlan(a, input);
     try testing.expectEqualSlices(u8, flat.bytes, try std.mem.concat(a, u8, segments.segments));
     try testing.expectEqualSlices(u8, flat.bloom, segments.bloom);
-    const Sink = struct {
-        written: usize = 0,
-        calls: usize = 0,
-        fail_at: usize,
-        pub fn writeSegments(s: *@This(), buffers: []const []const u8) !void {
-            for (buffers) |bytes| try s.write(bytes);
-        }
-        pub fn write(s: *@This(), bytes: []const u8) !void {
-            if (s.calls == s.fail_at) return error.SegmentSinkFailed;
-            s.calls += 1;
-            s.written += bytes.len;
-        }
-    };
-    for (0..segments.segments.len) |fail_at| {
-        var sink: Sink = .{ .fail_at = fail_at };
-        try testing.expectError(error.SegmentSinkFailed, segments.writeTo(&sink));
-        try testing.expectEqual(fail_at, sink.calls);
-        var expected: usize = 0;
-        for (segments.segments[0..fail_at]) |bytes| expected += bytes.len;
-        try testing.expectEqual(expected, sink.written);
-    }
-    var sink: Sink = .{ .fail_at = segments.segments.len };
-    try segments.writeTo(&sink);
-    try testing.expectEqual(flat.bytes.len, sink.written);
 }
 
 test "ordered page segments retain whole-chunk metadata and Bloom and stop at a failed sink" {

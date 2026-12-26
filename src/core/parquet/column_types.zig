@@ -68,39 +68,6 @@ const Kind = union(enum) {
             else => .unknown,
         };
     }
-
-    fn name(k: Kind, e: *const schema.SchemaElement) []const u8 {
-        return switch (k) {
-            .int => |i| switch (i.bits) {
-                8 => if (i.signed) "TINYINT" else "UTINYINT",
-                16 => if (i.signed) "SMALLINT" else "USMALLINT",
-                32 => if (i.signed) "INTEGER" else "UINTEGER",
-                else => if (i.signed) "BIGINT" else "UBIGINT",
-            },
-            .float => if (e.type == .DOUBLE) "DOUBLE" else if (e.type == .FLOAT) "FLOAT" else "FLOAT16",
-            .boolean => "BOOLEAN",
-            .decimal => "DECIMAL",
-            .date => "DATE",
-            .time => |t| switch (t.unit) {
-                .MILLIS => if (t.utc orelse true) "TIME (milliseconds, UTC)" else "TIME (milliseconds)",
-                .MICROS => if (t.utc orelse true) "TIME (microseconds, UTC)" else "TIME (microseconds)",
-                .NANOS => if (t.utc orelse true) "TIME (nanoseconds, UTC)" else "TIME (nanoseconds)",
-            },
-            .timestamp => |t| switch (t.unit) {
-                .MILLIS => if (t.utc orelse true) "TIMESTAMP (milliseconds, UTC)" else "TIMESTAMP (milliseconds)",
-                .MICROS => if (t.utc orelse true) "TIMESTAMP (microseconds, UTC)" else "TIMESTAMP (microseconds)",
-                .NANOS => if (t.utc orelse true) "TIMESTAMP (nanoseconds, UTC)" else "TIMESTAMP (nanoseconds)",
-            },
-            .int96 => "INT96 TIMESTAMP",
-            .bytes => |b| switch (b) {
-                .text => "VARCHAR",
-                .blob => "BLOB",
-                .uuid => "UUID",
-                .interval => "INTERVAL",
-            },
-            .unknown => "an unknown type",
-        };
-    }
 };
 
 /// What a column, by leaf, settled at over every file of a query, for a process that reads only some of them.
@@ -487,6 +454,39 @@ fn bigintFit(m: *const schema.FileMetaData, leaf: usize, at: usize) Fit {
 
 const testing = std.testing;
 
+fn nameOf(k: Kind, e: *const schema.SchemaElement) []const u8 {
+    return switch (k) {
+        .int => |i| switch (i.bits) {
+            8 => if (i.signed) "TINYINT" else "UTINYINT",
+            16 => if (i.signed) "SMALLINT" else "USMALLINT",
+            32 => if (i.signed) "INTEGER" else "UINTEGER",
+            else => if (i.signed) "BIGINT" else "UBIGINT",
+        },
+        .float => if (e.type == .DOUBLE) "DOUBLE" else if (e.type == .FLOAT) "FLOAT" else "FLOAT16",
+        .boolean => "BOOLEAN",
+        .decimal => "DECIMAL",
+        .date => "DATE",
+        .time => |t| switch (t.unit) {
+            .MILLIS => if (t.utc orelse true) "TIME (milliseconds, UTC)" else "TIME (milliseconds)",
+            .MICROS => if (t.utc orelse true) "TIME (microseconds, UTC)" else "TIME (microseconds)",
+            .NANOS => if (t.utc orelse true) "TIME (nanoseconds, UTC)" else "TIME (nanoseconds)",
+        },
+        .timestamp => |t| switch (t.unit) {
+            .MILLIS => if (t.utc orelse true) "TIMESTAMP (milliseconds, UTC)" else "TIMESTAMP (milliseconds)",
+            .MICROS => if (t.utc orelse true) "TIMESTAMP (microseconds, UTC)" else "TIMESTAMP (microseconds)",
+            .NANOS => if (t.utc orelse true) "TIMESTAMP (nanoseconds, UTC)" else "TIMESTAMP (nanoseconds)",
+        },
+        .int96 => "INT96 TIMESTAMP",
+        .bytes => |b| switch (b) {
+            .text => "VARCHAR",
+            .blob => "BLOB",
+            .uuid => "UUID",
+            .interval => "INTERVAL",
+        },
+        .unknown => "an unknown type",
+    };
+}
+
 const Col = struct {
     physical: schema.Type,
     width: ?i32 = null,
@@ -612,7 +612,7 @@ test "column types: another spelling of a type is read as it is, and a column of
             continue;
         };
         try testing.expect(settled(&metas, 0, 1) != null);
-        for (out) |*m| try testing.expectEqualStrings(to, Kind.of(&m.schema.items[1]).name(&m.schema.items[1]));
+        for (out) |*m| try testing.expectEqualStrings(to, nameOf(.of(&m.schema.items[1]), &m.schema.items[1]));
         // What is not converted keeps the paths that copy, cache or prune a chunk as its file wrote it.
         try testing.expectEqual(c.converted, converted(&out[0], null) or converted(&out[1], null));
     };
@@ -643,7 +643,7 @@ test "column types: integers and floats settle at the type that holds both, in e
         try testing.expect(settled(&metas, 0, 1) != null);
         for (out) |*m| {
             const e = &m.schema.items[1];
-            try testing.expectEqualStrings(c.to, Kind.of(e).name(e));
+            try testing.expectEqualStrings(c.to, nameOf(.of(e), e));
         }
         try testing.expectEqual(c.converts, converted(&out[0], &.{true}) or converted(&out[1], &.{true}));
         // The caller's footers are untouched, and a second settling changes nothing.
@@ -703,7 +703,7 @@ test "column types: an unsigned column that starts narrower keeps its arithmetic
     }) |c| {
         const metas = [_]schema.FileMetaData{ try c.x.meta(a), try c.y.meta(a) };
         const out = try settleAs(a, &metas, &.{});
-        for (out) |*m| try testing.expectEqualStrings(c.to, Kind.of(&m.schema.items[1]).name(&m.schema.items[1]));
+        for (out) |*m| try testing.expectEqualStrings(c.to, nameOf(.of(&m.schema.items[1]), &m.schema.items[1]));
         try testing.expect(sameType(&out[0].schema.items[1], &out[1].schema.items[1]));
     }
 }

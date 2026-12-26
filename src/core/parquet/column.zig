@@ -35,7 +35,6 @@ const rle_dict = @import("encoding/rle_dict.zig");
 const dbp = @import("encoding/delta_binary_packed.zig");
 const dba = @import("encoding/delta_byte_array.zig");
 const hybrid_rle = @import("encoding/hybrid_rle.zig");
-const selection = @import("../filter/selection.zig");
 
 pub const Error = error{
     UnsupportedEncoding,
@@ -92,8 +91,6 @@ fn ActiveDecoder(comptime T: type) type {
         flba: if (bytes) plain.FixedLenByteArrayDecoder else void,
         /// RLE-encoded BOOLEAN values: a bit-width-1 hybrid stream, distinct from PLAIN's bit-packed booleans.
         bool_rle: if (T == bool) hybrid_rle.BooleanRleDecoder else void,
-        /// A required page the row gate did not select. `decode` yields this many defaults and reads no values.
-        skipped: usize,
     };
 }
 
@@ -140,8 +137,6 @@ pub const DecodeOptions = struct {
     /// Keep codes however near-unique the dictionary: a key folded by a retained domain translates its codes, so
     /// they never cost per-entry work (`agg_dense`).
     any_dictionary: bool = false,
-    /// Exact aggregate operands need their annotated physical integers; request a scaled view only for float users.
-    decimal_exact_only: bool = false,
     /// The most bytes one chunk's pages may inflate to (`PageReader.byte_limit`); set per chunk from its footer.
     page_bytes_limit: usize = std.math.maxInt(usize),
     /// The most bytes one page's DELTA_BYTE_ARRAY values may expand to: the query's memory budget, which a page past
@@ -149,11 +144,6 @@ pub const DecodeOptions = struct {
     expand_limit: usize = std.math.maxInt(usize),
     /// Per chunk (`chunkOptions`): the range an INT32 column's narrow integer annotation allows.
     int_range: ?IntRange = null,
-    /// The row group's rows a query still needs (its filter's survivors). A data page of a flat column with none
-    /// of them is passed by its header alone, never decompressed. An optional page reads as nulls; a required page
-    /// reads as the type's default. Those rows are never read. Only the input and the query decide which pages
-    /// that is, never the decode path, workers or budget.
-    row_gate: ?*const selection.SelectionVector = null,
 };
 
 /// `o` for the chunk `cm` describes: its pages bounded by `inflateLimit`, and its values by an INT32 column's narrow
@@ -539,13 +529,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// The installed DELTA_BYTE_ARRAY page's expansion, not yet charged to `expanded`: a count(col) that reads
         /// only its levels never builds the values, and must not be refused for them.
         pending_expansion: usize = 0,
-        /// `DecodeOptions.row_gate`, kept for a flat column, and the rows its data pages so far hold.
-        gate: ?*const selection.SelectionVector = null,
-        gate_row: usize = 0,
-        /// Rows a seeked reader passes before the gate's first: a row subgroup starts inside its first page, and the
-        /// gate counts from the subgroup. Those rows are another range's, so the gate never selects them.
-        gate_lead: usize = 0,
-
         pub fn init(
             chunk_bytes: []const u8,
             codec: schema.CompressionCodec,
@@ -573,7 +556,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 .levels = levels,
                 .options = options,
                 .scratch = scratch,
-                .gate = if (levels.max_rep == 0) options.row_gate else null,
             };
         }
 
@@ -681,55 +663,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
             rep_levels: ?[]u32 = null,
             has_nulls: bool = false,
         };
-
-        /// Drain the chunk's `num_leaves` leaves, failing with ShortDecode if its pages hold fewer. Everything returned
-        /// lives as long as `arena`: the buffers are allocated there, and `[]const u8` values are slices into page
-        /// bytes, which a byte-array reader never routes through a scratch. Adapters that convert the values (decimal,
-        /// FLOAT16, unsigned widening) allocate the converted buffer themselves and reuse the levels unchanged.
-        /// PLAIN BYTE_ARRAY lengths for `num_leaves` rows. The payloads are not copied. A page that is not PLAIN
-        /// length-prefixed BYTE_ARRAY is `error.UnsupportedEncoding` — the caller decodes values instead. Optional
-        /// nulls are length 0 and `def_levels` below `max_def`.
-        pub fn readPlainLengths(self: *Self, num_leaves: usize) (Error || error{ShortDecode})!struct {
-            lengths: []u32,
-            def_levels: ?[]u32,
-            has_nulls: bool,
-        } {
-            if (comptime T != []const u8) return error.UnsupportedEncoding;
-            if (self.type_length != 0) return error.UnsupportedEncoding;
-            const lengths = try self.arena.alloc(u32, num_leaves);
-            const max_def: u32 = @intCast(self.levels.max_def);
-            const defs: ?[]u32 = if (max_def > 0) try self.arena.alloc(u32, num_leaves) else null;
-            var w: usize = 0;
-            while (w < num_leaves) {
-                if (!try self.advancePage()) break;
-                if (self.active != .plain) return error.UnsupportedEncoding;
-                const rows = self.current_page_num_values;
-                // A zero-row data page is legal; the value decoder accepts it (`beginPage(0)`). Skipping it
-                // keeps the next page's lengths aligned. A page that would write past the chunk is still rejected.
-                if (rows == 0) continue;
-                if (w + rows > num_leaves) return error.UnexpectedPage;
-                if (max_def == 0 or self.current_def_all_present) {
-                    const n = self.active.plain.writeLengths(lengths[w..][0..rows]) catch return error.UnexpectedPage;
-                    if (n != rows) return error.ShortDecode;
-                    if (defs) |d| @memset(d[w..][0..rows], max_def);
-                } else {
-                    const d = defs orelse return error.UnexpectedPage;
-                    try self.readDefLevels(d[w..][0..rows]);
-                    var i: usize = 0;
-                    while (i < rows) : (i += 1) {
-                        if (d[w + i] == max_def) {
-                            lengths[w + i] = self.active.plain.writeOneLength() catch return error.UnexpectedPage;
-                        } else {
-                            lengths[w + i] = 0;
-                            self.has_nulls = true;
-                        }
-                    }
-                }
-                w += rows;
-            }
-            if (w != num_leaves) return error.ShortDecode;
-            return .{ .lengths = lengths, .def_levels = defs, .has_nulls = self.has_nulls };
-        }
 
         pub fn readAll(self: *Self, num_leaves: usize) (Error || error{ShortDecode})!Leaves {
             // Pages may claim no more values between them than the chunk holds.
@@ -1140,48 +1073,9 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// decompressed (V1 levels sit inside the compressed body); no value is decoded. Null for nested columns.
         pub const LevelsResult = struct { def_levels: ?[]u32 };
 
-        /// `def_levels` null: every leaf present.
-        pub fn readAllLevels(self: *Self, num_leaves: usize) (Error || error{ShortDecode})!?LevelsResult {
-            if (self.levels.max_rep > 0 or self.levels.max_def == 0) return null;
-            self.options.fast_levels = true;
-            self.value_budget = num_leaves;
-            // No value is handed out, so a byte-array reader's pages can recycle the scratch too: what points into a
-            // page (its dictionary entries, its values) is never read past it.
-            if (T == []const u8) self.pages.scratch = self.scratch;
-            try self.holdScratch();
-            const max_def: u32 = @intCast(self.levels.max_def);
-            var out_opt: ?[]u32 = null;
-            var written: usize = 0;
-            while (written < num_leaves) {
-                const remaining_in_page = if (self.hasActivePage())
-                    self.current_page_num_values - self.current_def_pos
-                else
-                    0;
-                if (remaining_in_page > 0) {
-                    const want = @min(num_leaves - written, remaining_in_page);
-                    if (self.current_def_all_present or !self.hasDefLevels()) {
-                        if (out_opt) |out| @memset(out[written..][0..want], max_def);
-                    } else {
-                        if (out_opt == null) {
-                            out_opt = try self.arena.alloc(u32, num_leaves);
-                            @memset(out_opt.?[0..written], max_def);
-                        }
-                        try self.readDefLevels(out_opt.?[written..][0..want]);
-                    }
-                    written += want;
-                    self.current_def_pos += want;
-                    continue;
-                }
-                self.resetPageState();
-                if (!try self.advancePage()) break;
-            }
-            if (written != num_leaves) return error.ShortDecode;
-            return .{ .def_levels = out_opt };
-        }
-
-        /// The next `def_out.len` leaves' definition levels, as `readAllLevels` reads them (no value decoded), for a
-        /// reader taken a slice at a time: a count(col) then reads the same pages whichever way its budget cuts the
-        /// row group. Returns the leaves read, fewer only at the chunk's end.
+        /// The next `def_out.len` leaves' definition levels, and no value of them, for a reader taken a slice at a
+        /// time: a count(col) then reads the same pages whichever way its budget cuts the row group. Returns the leaves
+        /// read, fewer only at the chunk's end.
         pub fn readLevels(self: *Self, def_out: []u32) Error!usize {
             std.debug.assert(self.levels.max_rep == 0 and self.levels.max_def > 0);
             self.options.fast_levels = true;
@@ -1441,7 +1335,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
                     try self.chargePage(rows);
                     self.data_page_seen = true;
                     self.pages.pass(p);
-                    self.gate_row +|= rows;
                     return rows;
                 },
             };
@@ -1483,7 +1376,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
         /// REQUIRED-column path: ask the active per-page decoder for
         /// `dest.len` values directly.
         fn decodePageSlicePresent(self: *Self, dest: []T) Error!void {
-            if (try self.copySelectedPlain(dest)) return;
             const got = try self.decodePackedFromCurrentPage(dest);
             if (got != dest.len) return error.UnexpectedPage;
         }
@@ -1503,7 +1395,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
             if (self.current_def_all_present) {
                 @memset(def_levels_out, @intCast(self.levels.max_def));
                 if (rep_levels_out) |rl_out| @memset(rl_out, 0);
-                if (try self.copySelectedPlain(values)) return;
                 const got = try self.decodePackedFromCurrentPage(values);
                 if (got != values.len) return error.UnexpectedPage;
                 return;
@@ -1599,64 +1490,10 @@ pub fn ColumnChunkReader(comptime T: type) type {
         const plain_is_le_bytes = (T == i32 or T == i64 or T == f32 or T == f64) and
             builtin.target.cpu.arch.endian() == .little;
 
-        /// PLAIN fixed-width slots the row gate kept, in place. Unselected slots stay the type default and their
-        /// bytes are not copied. False when the page is not a partial PLAIN fixed-width gate, so the caller decodes
-        /// every value. A page no selected row touches is never installed (`advancePage`).
-        fn copySelectedPlain(self: *Self, dest: []T) Error!bool {
-            if (comptime !(T == i32 or T == i64 or T == f32 or T == f64)) return false;
-            const gate = self.gate orelse return false;
-            if (self.active != .plain or self.options.int_range != null) return false;
-            if (self.current_page_num_values == 0 or self.gate_row < self.current_page_num_values) return false;
-            const at = self.gate_row - self.current_page_num_values + self.current_def_pos;
-            if (at < self.gate_lead) return false;
-            const row0 = at - self.gate_lead;
-            if (row0 + dest.len > gate.len) return false;
-            var partial = false;
-            for (0..dest.len) |i| if (!gate.isActive(row0 + i)) {
-                partial = true;
-                break;
-            };
-            if (!partial) return false;
-            const dec = &self.active.plain;
-            const width = @sizeOf(T);
-            const need = dest.len * width;
-            if (dec.pos + need > dec.bytes.len) return error.UnexpectedPage;
-            // A gate word at a time, visiting only its set bits: a selective filter keeps few rows of a page.
-            @memset(dest, defaultValue());
-            var i: usize = 0;
-            while (i < dest.len) {
-                const r = row0 + i;
-                const shift: u6 = @intCast(r % 64);
-                const span = @min(64 - @as(usize, shift), dest.len - i);
-                var bits = gate.mask[r / 64] >> shift;
-                if (span < 64) bits &= (@as(u64, 1) << @intCast(span)) - 1;
-                while (bits != 0) : (bits &= bits - 1) {
-                    const j = i + @ctz(bits);
-                    const raw = dec.bytes[dec.pos + j * width ..][0..width];
-                    dest[j] = switch (T) {
-                        i32 => @bitCast(std.mem.readInt(u32, raw[0..4], .little)),
-                        i64 => @bitCast(std.mem.readInt(u64, raw[0..8], .little)),
-                        f32 => @bitCast(std.mem.readInt(u32, raw[0..4], .little)),
-                        f64 => @bitCast(std.mem.readInt(u64, raw[0..8], .little)),
-                        else => unreachable,
-                    };
-                }
-                i += span;
-            }
-            dec.pos += need;
-            return true;
-        }
-
         fn decodePackedFromCurrentPage(self: *Self, dest: []T) Error!usize {
             if (self.pending_expansion > 0) try self.chargeExpansion();
             const got = switch (self.active) {
                 .idle => 0,
-                .skipped => |*left| blk: {
-                    const n = @min(dest.len, left.*);
-                    @memset(dest[0..n], defaultValue());
-                    left.* -= n;
-                    break :blk n;
-                },
                 inline else => |*d| if (@TypeOf(d.*) == void)
                     unreachable
                 else
@@ -1759,41 +1596,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
             };
         }
 
-        /// Reposition the page reader to the page at `absolute_offset`, then advance
-        /// and install its decoder.
-        pub fn seekAndInstallPage(self: *Self, absolute_offset: i64, chunk_file_offset: i64) !bool {
-            try self.holdScratch();
-            self.resetPageState();
-            try self.pages.seekToPage(absolute_offset, chunk_file_offset);
-            return self.advancePage();
-        }
-
-        /// Reposition to a possible leading dictionary and install only that
-        /// page. When a dictionary exists, returning immediately after it
-        /// avoids decoding the first data page before the indexed caller seeks
-        /// to that page. Without a dictionary, PageReader must still read the
-        /// candidate data page to identify its type, but leaves it uninstalled.
-        pub fn seekAndInstallDictionaryPage(
-            self: *Self,
-            absolute_offset: i64,
-            chunk_file_offset: i64,
-        ) !bool {
-            try self.holdScratch();
-            self.resetPageState();
-            try self.pages.seekToPage(absolute_offset, chunk_file_offset);
-            while (try self.pages.next()) |pg| {
-                switch (pg.header.type) {
-                    .DICTIONARY_PAGE => {
-                        try self.installDictionary(pg);
-                        return true;
-                    },
-                    .INDEX_PAGE => continue,
-                    .DATA_PAGE, .DATA_PAGE_V2 => return false,
-                }
-            }
-            return false;
-        }
-
         /// Pull the next page; if it's a dictionary page, cache it and
         /// loop to the next page. Returns true iff a data-page decoder
         /// was set up for use; false if the chunk is exhausted.
@@ -1811,22 +1613,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 self.dictionary_at = null;
             }
             while (true) {
-                if (self.gate) |gate| if (try self.pages.peek()) |p| if (p.header.type == .DATA_PAGE or
-                    p.header.type == .DATA_PAGE_V2)
-                {
-                    // Its header is read and checked like any other; only its body goes unread.
-                    const rows = try flatPageRows(p.header);
-                    const lo = @min(self.gate_row -| self.gate_lead, gate.len);
-                    if (!gate.anyInRange(lo, @min((self.gate_row +| rows) -| self.gate_lead, gate.len))) {
-                        self.pages.pass(p);
-                        if (self.levels.max_def == 0)
-                            try self.installDefaultPage(rows)
-                        else
-                            try self.installNullPage(rows);
-                        self.gate_row +|= rows;
-                        return true;
-                    }
-                };
                 const pg = (try self.pages.next()) orelse return false;
                 switch (pg.header.type) {
                     .DICTIONARY_PAGE => {
@@ -1835,43 +1621,15 @@ pub fn ColumnChunkReader(comptime T: type) type {
                     },
                     .DATA_PAGE => {
                         try self.installDataPageDecoder(pg);
-                        self.gate_row +|= self.current_page_num_values;
                         return true;
                     },
                     .DATA_PAGE_V2 => {
                         try self.installDataPageV2Decoder(pg);
-                        self.gate_row +|= self.current_page_num_values;
                         return true;
                     },
                     .INDEX_PAGE => continue, // skip; not used by decode
                 }
             }
-        }
-
-        /// A flat column's leaves are its rows, nulls included.
-        fn flatPageRows(header: schema.PageHeader) Error!usize {
-            const n = if (header.data_page_header) |h| h.num_values else if (header.data_page_header_v2) |h|
-                h.num_values
-            else
-                return error.UnexpectedPage;
-            return std.math.cast(usize, n) orelse error.UnexpectedPage;
-        }
-
-        /// A required page the gate did not select: `rows` defaults, and the body was not read.
-        fn installDefaultPage(self: *Self, rows: usize) Error!void {
-            self.data_page_seen = true;
-            try self.beginPage(rows);
-            self.active = .{ .skipped = rows };
-        }
-
-        /// A page of `rows` nulls, standing for a gated page: every slot reads as absent.
-        fn installNullPage(self: *Self, rows: usize) Error!void {
-            self.data_page_seen = true;
-            try self.beginPage(rows);
-            const buf = try self.levelBuffer(.def, rows);
-            @memset(buf, 0);
-            self.current_def_levels = buf;
-            try self.installValues(.PLAIN, &.{}, 0);
         }
 
         /// Page-lifetime level buffer: `decodePageSlice` copies levels out before the next page is installed.
@@ -1919,12 +1677,6 @@ pub fn ColumnChunkReader(comptime T: type) type {
                 else => unreachable,
             };
             if (num > pg.bytes.len / min_entry) return error.DictionaryLargerThanPage;
-            // A byte-array dictionary's slices, drawn before they are built (an uncompressed page draws nothing else).
-            if (T == []const u8) if (self.pages.budget) |b| {
-                const slices = num * @sizeOf([]const u8);
-                _ = b.drawExact(slices) orelse return error.ExceededMemoryBudget;
-                self.pages.drawn += slices;
-            };
             const buf = try self.dictBuffer(num);
             switch (T) {
                 i32, i64, f32, f64 => {
@@ -2253,7 +2005,7 @@ test "chunk-start seek installs a dictionary only when one actually leads the ch
         var meta = try metadata.open(testing.allocator, file_bytes);
         defer meta.deinit(testing.allocator);
 
-        const col_idx = metadata.findColumnIndex(&meta, case.column) orelse return error.MissingColumn;
+        const col_idx = try metadata.resolveColumn(&meta, case.column);
         const col = meta.row_groups.items[0].columns.items[col_idx].meta_data.?;
 
         // Fail loudly if a parquet-testing bump adds the offset, rather than quietly stop covering the
@@ -2271,11 +2023,11 @@ test "chunk-start seek installs a dictionary only when one actually leads the ch
 
         if (case.expect_dictionary) {
             var reader = ColumnChunkReader([]const u8).init(chunk, col.codec, levels, arena.allocator());
-            try testing.expect(try reader.seekAndInstallDictionaryPage(chunk_start, chunk_start));
+            try testing.expect(try reader.takeDictionary() != null);
             try testing.expect(reader.dictionary != null);
         } else {
             var reader = ColumnChunkReader(bool).init(chunk, col.codec, levels, arena.allocator());
-            try testing.expect(!try reader.seekAndInstallDictionaryPage(chunk_start, chunk_start));
+            try testing.expect(try reader.takeDictionary() == null);
             // The leading page was data, so nothing may have been
             // installed as a dictionary.
             try testing.expect(reader.dictionary == null);
@@ -2400,7 +2152,7 @@ test "a second dictionary page, after data or after the first, is a corrupt chun
     };
 }
 
-test "a decode error names its own page after pages passed by header, a covered dictionary or a gate" {
+test "a decode error names its own page after pages passed by header or a covered dictionary" {
     var arena_inst = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_inst.deinit();
     const arena = arena_inst.allocator();
@@ -2426,14 +2178,6 @@ test "a decode error names its own page after pages passed by header, a covered 
     var covered = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
     try testing.expect(try covered.coveredDictionary(null) != null);
     if (covered.decode(out[0..12])) |_| return error.TestUnexpectedResult else |_| {}
-    try testing.expectEqual(@as(?u32, 3), page_mod.last_page);
-
-    // Pages 1 and 2 hold no row the gate keeps, so they go unread.
-    var gate = try selection.SelectionVector.init(arena, 16);
-    gate.mask[0] = 0xff00;
-    var gated = ColumnChunkReader(i32).init(chunk.items, .UNCOMPRESSED, flat, arena);
-    gated.gate = &gate;
-    if (gated.decode(out[0..12])) |_| return error.TestUnexpectedResult else |_| {}
     try testing.expectEqual(@as(?u32, 3), page_mod.last_page);
 }
 
@@ -2754,7 +2498,7 @@ test "decode int8 column from the bench fixture" {
 
     const rg0 = &meta.row_groups.items[0];
     // col[0] is "int8", logical INT32. Find by name to be robust.
-    const col_idx = metadata.findColumnIndex(&meta, "int8") orelse return error.MissingColumn;
+    const col_idx = try metadata.resolveColumn(&meta, "int8");
     const col = rg0.columns.items[col_idx].meta_data.?;
 
     const chunk_start: usize = if (col.dictionary_page_offset) |dp|
@@ -2821,7 +2565,7 @@ test "decode bool column from the bench fixture" {
     defer meta.deinit(testing.allocator);
 
     const rg0 = &meta.row_groups.items[0];
-    const col_idx = metadata.findColumnIndex(&meta, "bool") orelse return error.MissingColumn;
+    const col_idx = try metadata.resolveColumn(&meta, "bool");
     const col = rg0.columns.items[col_idx].meta_data.?;
 
     const chunk_start: usize = if (col.dictionary_page_offset) |dp| @intCast(dp) else @intCast(col.data_page_offset);
@@ -2873,7 +2617,7 @@ test "decode string_dict_low column from the bench fixture" {
     defer meta.deinit(testing.allocator);
 
     const rg0 = &meta.row_groups.items[0];
-    const col_idx = metadata.findColumnIndex(&meta, "string_dict_low") orelse return error.MissingColumn;
+    const col_idx = try metadata.resolveColumn(&meta, "string_dict_low");
     const col = rg0.columns.items[col_idx].meta_data.?;
 
     const chunk_start: usize = if (col.dictionary_page_offset) |dp| @intCast(dp) else @intCast(col.data_page_offset);
@@ -2927,7 +2671,7 @@ test "decode int32_nullable column (with actual nulls) from the bench fixture" {
     var meta = try metadata.open(testing.allocator, file_bytes);
     defer meta.deinit(testing.allocator);
 
-    const col_idx = metadata.findColumnIndex(&meta, "int32_nullable") orelse return error.MissingColumn;
+    const col_idx = try metadata.resolveColumn(&meta, "int32_nullable");
     const rg0 = &meta.row_groups.items[0];
     const col = rg0.columns.items[col_idx].meta_data.?;
 
@@ -2997,7 +2741,7 @@ test "decode string_nullable column (with actual nulls) from the bench fixture" 
     var meta = try metadata.open(testing.allocator, file_bytes);
     defer meta.deinit(testing.allocator);
 
-    const col_idx = metadata.findColumnIndex(&meta, "string_nullable") orelse return error.MissingColumn;
+    const col_idx = try metadata.resolveColumn(&meta, "string_nullable");
     const rg0 = &meta.row_groups.items[0];
     const col = rg0.columns.items[col_idx].meta_data.?;
 
@@ -3944,14 +3688,8 @@ fn expectBitsReadAsLevels(comptime T: type, arena: std.mem.Allocator, rnd: std.R
         }
     }
 
-    // Levels only, whole chunk and a slice at a time.
+    // Levels only, a slice at a time.
     {
-        var p = Pair.init(chunk.bytes, arena, true);
-        const want = p.expanded.readAllLevels(n);
-        const got = p.bits.readAllLevels(n);
-        if (want) |w| {
-            try expectSameLevels(w.?.def_levels, (try got).?.def_levels);
-        } else |err| try testing.expectError(err, got);
         var q = Pair.init(chunk.bytes, arena, true);
         const wd = try arena.alloc(u32, n);
         const gd = try arena.alloc(u32, n);
@@ -4024,7 +3762,7 @@ test "max_def-1 pages read the same as bits as expanded, V1 and V2, values, code
     }
 }
 
-test "levels-only reads match decodeLevels on clustered and random pages, V1 and V2, whole and in windows" {
+test "levels-only reads match decodeLevels on clustered and random pages, V1 and V2, in windows of any size" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var prng = std.Random.DefaultPrng.init(0x1e7e15);
@@ -4074,11 +3812,6 @@ test "levels-only reads match decodeLevels on clustered and random pages, V1 and
         const scratch_opt: ?*DecodeScratch = if (iter % 2 == 0) &scratch else null;
         {
             var r = ColumnChunkReader(i64).initWithOptions(chunk.items, .UNCOMPRESSED, levels, a, .{}, scratch_opt);
-            const got = (try r.readAllLevels(n)).?;
-            try expectSameLevels(want.items, got.def_levels);
-        }
-        {
-            var r = ColumnChunkReader(i64).initWithOptions(chunk.items, .UNCOMPRESSED, levels, a, .{}, scratch_opt);
             const got = try a.alloc(u32, n);
             @memset(got, 7);
             var done: usize = 0;
@@ -4109,12 +3842,11 @@ test "regression: a short PLAIN payload on a bitmap page reports an out-of-range
     }
 }
 
-test "PLAIN lengths and values both reject a page past the chunk's inflate cap" {
+test "a page past the chunk's inflate cap is refused before it is inflated" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Header claims 4 KiB behind a 4-byte body. Under the cap both paths refuse before inflating it; without the
-    // cap the length reader would accept a page the value reader rejects.
+    // Header claims 4 KiB behind a 4-byte body.
     const body = [_]u8{ 0, 0, 0, 0 };
     const header: schema.PageHeader = .{
         .type = .DATA_PAGE,
@@ -4138,9 +3870,55 @@ test "PLAIN lengths and values both reject a page past the chunk's inflate cap" 
 
     const levels: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
     const options: DecodeOptions = .{ .page_bytes_limit = 32 };
-    var lengths = ColumnChunkReader([]const u8).initWithOptions(chunk.items, .UNCOMPRESSED, levels, arena, options, null);
-    try testing.expectError(error.PageLargerThanChunk, lengths.readPlainLengths(1));
     var values = ColumnChunkReader([]const u8).initWithOptions(chunk.items, .UNCOMPRESSED, levels, arena, options, null);
     var dest: [1][]const u8 = undefined;
     try testing.expectError(error.PageLargerThanChunk, values.decode(&dest));
+}
+
+test "a page without rows is passed over wherever it stands, and a count that its bytes can't hold is refused" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const add = struct {
+        fn add(a: std.mem.Allocator, chunk: *std.ArrayList(u8), rows: i32, body: []const u8) !void {
+            const header: schema.PageHeader = .{
+                .type = .DATA_PAGE,
+                .uncompressed_page_size = @intCast(body.len),
+                .compressed_page_size = @intCast(body.len),
+                .crc = null,
+                .data_page_header = .{
+                    .num_values = rows,
+                    .encoding = .PLAIN,
+                    .definition_level_encoding = .RLE,
+                    .repetition_level_encoding = .RLE,
+                },
+                .dictionary_page_header = null,
+                .data_page_header_v2 = null,
+            };
+            var w = thrift.Writer.init(a);
+            try header.write(&w);
+            try chunk.appendSlice(a, w.bytes());
+            try chunk.appendSlice(a, body);
+        }
+    }.add;
+    const levels: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
+    var chunk: std.ArrayList(u8) = .empty;
+    try add(arena, &chunk, 0, "");
+    try add(arena, &chunk, 1, "\x02\x00\x00\x00ab");
+    try add(arena, &chunk, 0, "");
+    try add(arena, &chunk, 1, "\x00\x00\x00\x00");
+    var good = ColumnChunkReader([]const u8).initWithOptions(chunk.items, .UNCOMPRESSED, levels, arena, .{}, null);
+    var dest: [2][]const u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), try good.decode(&dest));
+    try testing.expectEqualStrings("ab", dest[0]);
+    try testing.expectEqualStrings("", dest[1]);
+
+    var over: std.ArrayList(u8) = .empty;
+    try add(arena, &over, 0, "");
+    try add(arena, &over, 5, "");
+    var bad = ColumnChunkReader([]const u8).initWithOptions(over.items, .UNCOMPRESSED, levels, arena, .{}, null);
+    if (bad.decode(&dest)) |n| {
+        std.debug.print("{d} values of a page without bytes\n", .{n});
+        return error.TestUnexpectedResult;
+    } else |err| try testing.expectEqual(error.UnexpectedPage, err);
 }

@@ -4698,6 +4698,19 @@ test "plan: MIN, MAX, AVG, bool_and, bool_or, FILTER, DISTINCT bind types, names
     try t.expectEqualStrings("sum", ts[9].name);
     try t.expect(ts[9].meaning.eql(c.Meaning.int128));
 
+    // avg over DECIMAL(p, s) is DECIMAL(min(38, p + 4), s + that widening). Never fewer digits before the point than
+    // its argument, so no mean overflows.
+    for ([_][4]u8{
+        .{ 9, 2, 13, 6 },    .{ 34, 0, 38, 4 }, .{ 34, 33, 38, 37 }, .{ 35, 0, 38, 3 },   .{ 35, 34, 38, 37 },
+        .{ 36, 35, 38, 37 }, .{ 38, 0, 38, 0 }, .{ 38, 37, 38, 37 }, .{ 38, 38, 38, 38 },
+    }) |of| {
+        const text = "SELECT avg(CAST(d9 AS DECIMAL({d}, {d}))) AS m FROM tbl";
+        const sql = try std.fmt.allocPrintSentinel(a, text, .{ of[0], of[1] }, 0);
+        const b_avg = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, sql, .{});
+        const got = b_avg.relations[b_avg.root.index()].schema[0].meaning;
+        try t.expect(got.eql(.{ .decimal = .{ .precision = of[2], .scale = @intCast(of[3]) } }));
+    }
+
     // Ungrouped name collision falls back to call text; grouped always uses call text.
     const b_coll = try bind.bind(a, &programs, .{ .describe = Tbl.desc }, "SELECT count(*), count(i), min(i) + 1 FROM tbl", .{});
     const cs = b_coll.relations[b_coll.root.index()].schema;

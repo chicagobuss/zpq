@@ -3,7 +3,6 @@
 //! and `spine/meaning/bound_expr.zig` has it once its columns are known.
 
 const std = @import("std");
-const schema = @import("../schema.zig");
 const types = @import("../types.zig");
 
 /// Binary operators. Numeric ops (`add`/`sub`/`mul`/`div`/`mod`/`intdiv`) work on
@@ -93,30 +92,9 @@ pub const Dec = struct {
         return .{ .precision = @min(max_precision, @max(a.intDigits(), b.intDigits()) + scale), .scale = scale };
     }
 
-    /// sum() of this type: DECIMAL(38, s), as DuckDB and Trino give it.
-    pub fn sum(self: Dec) Dec {
-        return .{ .precision = max_precision, .scale = self.scale };
-    }
-
-    /// avg() of this type: DECIMAL(q, s + q - p) with q = min(38, p + 4), so up to 4 more fractional digits and never
-    /// fewer integer digits, which keeps every mean of the column's values inside the type. The exact mean is rounded
-    /// once to that scale, half away from zero, wherever it is read.
-    pub fn avg(self: Dec) Dec {
-        const p = @min(max_precision, self.precision + 4);
-        return .{ .precision = p, .scale = self.scale + (p - self.precision) };
-    }
-
     /// 10^precision, the first magnitude a value of this type cannot hold.
     pub fn bound(self: Dec) i128 {
         return pow10(self.precision);
-    }
-
-    /// The narrowest physical type the parquet spec allows for this precision: INT32 to 9 digits, INT64 to 18, and
-    /// past that a 16-byte FIXED_LEN_BYTE_ARRAY (38 digits need 16 bytes).
-    pub fn physical(self: Dec) schema.Type {
-        if (self.precision <= 9) return .INT32;
-        if (self.precision <= 18) return .INT64;
-        return .FIXED_LEN_BYTE_ARRAY;
     }
 };
 
@@ -719,18 +697,6 @@ pub const IntType = enum {
         return .i128;
     }
 
-    /// The DECIMAL precision DuckDB widens this type to when it meets a DECIMAL.
-    pub fn digits(self: IntType) u8 {
-        return switch (self) {
-            .i8, .u8 => 3,
-            .i16, .u16 => 5,
-            .i32, .u32 => 10,
-            .i64 => 19,
-            .u64 => 20,
-            .i128 => 38,
-        };
-    }
-
     pub fn ofMeaning(m: types.Meaning) ?IntType {
         if (m != .int) return null;
         const i = m.int;
@@ -822,7 +788,6 @@ test "IntType: DuckDB's operation types, ranges and literal types" {
     try testing.expectEqual(T.i64, T.ofValue(2147483648));
     try testing.expectEqual(T.i64, T.ofValue(-2147483649));
     try testing.expectEqual(T.i128, T.ofValue(9223372036854775808));
-    try testing.expectEqual(@as(u8, 20), T.u64.digits());
 }
 
 test "the math functions offered are the ones DuckDB's results agree with, and the string tests hold as it does" {

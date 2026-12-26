@@ -1936,7 +1936,7 @@ pub const FileMetaData = struct {
     created_by: ?[]const u8,
     row_groups: std.ArrayList(RowGroup),
     /// Per leaf, the `ColumnOrder` union member the writer declared (0 = an empty union). Null when the footer has no
-    /// column_orders. Written from `outputColumnOrders`.
+    /// column_orders. Written from `outputColumnOrdersForSchema`.
     column_orders: ?std.ArrayList(i16) = null,
     /// Fields 8/9 (encryption_algorithm, footer_signing_key_metadata): a plaintext footer over encrypted columns.
     encrypted: bool = false,
@@ -2194,45 +2194,12 @@ pub const FileMetaData = struct {
         try writer.writeStructEnd();
     }
 
-    /// Column orders for an output whose leaf `j` holds source leaf `kept[j]` (or `j` without projection), given the
-    /// footers of the sources whose row groups were byte-copied into it. zpq's encoder writes every bound in
-    /// TYPE_DEFINED_ORDER, so with nothing copied each leaf declares that. A copied chunk keeps its source's bounds and
-    /// can only be declared what its source declared, so the copied sources must agree leaf by leaf, on an order the
-    /// spec can express (an empty union is invalid). A source that declared no orders leaves the output undeclared,
-    /// which only holds if every other source's kept leaves are type-defined too. Anything else is
-    /// `error.ColumnOrderMismatch`: no single footer is truthful for every row group, so the caller must re-encode.
-    pub fn outputColumnOrders(
-        allocator: std.mem.Allocator,
-        n_leaves: usize,
-        kept: ?[]const usize,
-        copied_from: []const *const FileMetaData,
-    ) !?std.ArrayList(i16) {
-        var undeclared = false;
-        for (copied_from) |m| undeclared = undeclared or m.column_orders == null;
-        var out: std.ArrayList(i16) = .empty;
-        errdefer out.deinit(allocator);
-        try out.ensureTotalCapacityPrecise(allocator, n_leaves);
-        for (0..n_leaves) |j| {
-            const src = if (kept) |k| k[j] else j;
-            var member: ?i16 = null;
-            for (copied_from) |m| {
-                const co = (m.column_orders orelse continue).items;
-                const declared: i16 = if (src < co.len) co[src] else 0;
-                if (declared == 0 or (member != null and member.? != declared)) return error.ColumnOrderMismatch;
-                member = declared;
-            }
-            const order = member orelse COLUMN_ORDER_TYPE_DEFINED;
-            if (undeclared and order != COLUMN_ORDER_TYPE_DEFINED) return error.ColumnOrderMismatch;
-            out.appendAssumeCapacity(order);
-        }
-        if (undeclared) {
-            out.deinit(allocator);
-            return null;
-        }
-        return out;
-    }
-
-    /// Column orders for `schema_items` given `copied_from` and whether any row group was encoded by zpq.
+    /// Column orders for an output of `schema_items` whose leaf `j` holds source leaf `kept[j]` (or `j` without
+    /// projection), given `copied_from`, the footers of the sources whose row groups were byte-copied into it, and
+    /// whether any row group was encoded by zpq. The encoder writes every bound in TYPE_DEFINED_ORDER. A copied chunk
+    /// keeps its source's bounds and can only be declared what its source declared, so the copied sources must agree
+    /// leaf by leaf, on an order the spec can express. Anything else is `error.ColumnOrderMismatch`: no single footer
+    /// is truthful for every row group, so the caller must re-encode.
     /// Never emits empty union `0`; callers omit bounds separately via `boundOrder().hasOrder()`.
     pub fn outputColumnOrdersForSchema(
         allocator: std.mem.Allocator,
@@ -2917,7 +2884,7 @@ fn blankElement(name: []const u8) SchemaElement {
     };
 }
 
-test "outputColumnOrders: zpq's own bounds are type-defined, copied bounds keep their source's order" {
+test "outputColumnOrdersForSchemaWith: zpq's own bounds are type-defined, copied bounds keep their source's order" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();

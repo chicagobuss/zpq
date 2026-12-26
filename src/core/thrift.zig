@@ -242,18 +242,8 @@ pub const Writer = struct {
         self.buffer.deinit(self.allocator);
     }
 
-    pub fn toOwnedSlice(self: *Writer) ![]u8 {
-        return self.buffer.toOwnedSlice(self.allocator);
-    }
-
     pub fn bytes(self: *const Writer) []const u8 {
         return self.buffer.items;
-    }
-
-    pub fn reset(self: *Writer) void {
-        self.buffer.clearRetainingCapacity();
-        self.last_field_id = 0;
-        self.saved_stack_pos = 0;
     }
 
     pub fn writeByte(self: *Writer, b: u8) !void {
@@ -418,24 +408,12 @@ test "thrift writer varint encoding" {
 }
 
 test "thrift writer zigzag encoding" {
-    var writer = Writer.init(std.testing.allocator);
-    defer writer.deinit();
-
-    // ZigZag: 0 -> 0, -1 -> 1, 1 -> 2, -2 -> 3
-    try writer.writeZigZag(@as(i32, 0));
-    try std.testing.expectEqualSlices(u8, &[_]u8{0}, writer.bytes());
-
-    writer.reset();
-    try writer.writeZigZag(@as(i32, -1));
-    try std.testing.expectEqualSlices(u8, &[_]u8{1}, writer.bytes());
-
-    writer.reset();
-    try writer.writeZigZag(@as(i32, 1));
-    try std.testing.expectEqualSlices(u8, &[_]u8{2}, writer.bytes());
-
-    writer.reset();
-    try writer.writeZigZag(@as(i32, -2));
-    try std.testing.expectEqualSlices(u8, &[_]u8{3}, writer.bytes());
+    for ([_][2]i32{ .{ 0, 0 }, .{ -1, 1 }, .{ 1, 2 }, .{ -2, 3 } }) |case| {
+        var writer = Writer.init(std.testing.allocator);
+        defer writer.deinit();
+        try writer.writeZigZag(case[0]);
+        try std.testing.expectEqualSlices(u8, &.{@intCast(case[1])}, writer.bytes());
+    }
 }
 
 test "thrift writer roundtrip" {

@@ -1107,33 +1107,6 @@ pub const Lower = struct {
         }
         return if (op == c.LP_OP_AND) .{ .and_ = terms.items } else .{ .or_ = terms.items };
     }
-
-    pub fn aggregate(self: *Lower, node: *const c.LpNode, alias: ?[]const u8, display: []const u8) !syntax.Aggregate {
-        if (node.kind != c.LP_EXPR_FUNCTION) return error.TrailingTokens;
-        const f = node.u.function;
-        const name_ = std.mem.span(f.name);
-        const state = std.ascii.eqlIgnoreCase(name_, "avg_state");
-        const boolean_only = parser.isBooleanAggName(name_);
-        var func = if (state) .avg else parser.resolveAggFunc(name_) orelse return error.UnknownAggFunc;
-        if (f.distinct != 0) func = .count_distinct;
-        const second = parser.aggSecond(name_);
-        const wanted: usize = if (second == .required or (second == .optional and f.args.count == 2)) 2 else 1;
-        if (f.args.count != wanted) return if (f.args.count == 0) error.UnexpectedChar else error.ExpectedRParen;
-        if (f.order_by.count != 0) return error.ExpectedRParen;
-        const arg: *const c.LpNode = f.args.items[0] orelse return error.BadAggArg;
-        if (f.distinct != 0 and arg.kind == c.LP_EXPR_STAR) return error.UnexpectedChar;
-        return .{
-            .func = func,
-            .arg = if (arg.kind == c.LP_EXPR_STAR) null else try self.expression(arg, 0),
-            .arg2 = if (wanted == 2) try self.expression(f.args.items[1] orelse return error.BadAggArg, 0) else null,
-            .where = if (f.filter) |pred| try self.predicate(pred, 0) else null,
-            .alias = if (alias) |a| try self.copy(a) else try self.copy(name_),
-            .default_name = if (alias != null) null else try self.copy(display),
-            .state = state,
-            .boolean_only = boolean_only,
-            .sql_temporals = true,
-        };
-    }
 };
 
 /// The constant `text` names, folded, from the first select item.

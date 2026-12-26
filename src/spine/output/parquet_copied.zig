@@ -922,10 +922,6 @@ pub const Group = struct {
         return g.full;
     }
 
-    pub fn rows(g: *const Group) usize {
-        return g.total_rows;
-    }
-
     fn nextCanJoin(g: *const Group, following: frame.RawRowGroup.Next, cur_rows: usize, cur_bytes: u64) bool {
         return switch (following) {
             .unknown => true,

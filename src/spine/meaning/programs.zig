@@ -806,10 +806,6 @@ pub const Programs = struct {
     }
 
     /// `node`, whose column references are slot names (`slotName`) of an input with these `fields`.
-    pub fn value(p: *Programs, fields: c.Schema, node: *const tree.Node, reads: []const usize) !c.ProgramId {
-        return p.valueWithScalars(fields, node, reads, &.{});
-    }
-
     pub fn valueWithScalars(
         p: *Programs,
         fields: c.Schema,

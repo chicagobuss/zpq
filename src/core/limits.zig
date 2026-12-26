@@ -71,11 +71,6 @@ pub const Limits = struct {
     /// is counted in, against the expression's one level per node.
     pub const bind_levels_per_group: u32 = 3;
 
-    /// How deep a bound predicate tree may be: every grouping level binds to up to `bind_levels_per_group` nodes.
-    pub fn predicateBindDepth(self: Limits) u32 {
-        return self.filter_group_depth * bind_levels_per_group;
-    }
-
     /// How deep a version 1 plan's JSON may nest on the wire, and a version 2 plan's `join`. Class: wire, and a constant:
     /// fixed to the version 1 wire protocol's depth (`3 * (32 * 3) + 16 = 304`) so older workers and newer coordinators
     /// agree even when local expression limits change.
@@ -118,7 +113,6 @@ test "a configured depth is a whole number of levels from 1" {
 }
 
 test "derived limits keep the values they replaced" {
-    try std.testing.expectEqual(@as(u32, 99), default.predicateBindDepth());
     try std.testing.expectEqual(@as(u32, 304), default.planJsonDepth());
     try std.testing.expectEqual(@as(u32, 0), Limits.groupLevel(0));
     try std.testing.expectEqual(@as(u32, 0), Limits.groupLevel(2));

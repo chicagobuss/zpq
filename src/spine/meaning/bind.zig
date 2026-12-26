@@ -4065,11 +4065,6 @@ const Binder = struct {
             return found;
         }
 
-        /// What a result column is called that is `node` and nothing else: as its table calls it.
-        fn label(l: Lookup, node: *Node) !?[]const u8 {
-            return if (try l.find(node)) |slot| l.names[slot].column else null;
-        }
-
         /// It is called as the query has it, with the table or the group in front.
         fn unknown(l: Lookup, node: *Node) error{ UnknownColumn, ModuloNotSupported, ExpressionInPredicate, OutOfMemory } {
             if (tree.operatorIn(node)) |operator| {

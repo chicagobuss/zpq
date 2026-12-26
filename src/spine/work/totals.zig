@@ -1799,14 +1799,6 @@ pub const TextList = struct {
         buf.entries.appendAssumeCapacity(.{ .pos = pos, .off = off, .len = x.len });
     }
 
-    pub fn add(_: *TextList, _: Allocator, _: c.Text) !void {
-        unreachable;
-    }
-
-    pub fn addAll(_: *TextList, _: Allocator, _: []const c.Text) !void {
-        unreachable;
-    }
-
     pub fn merge(t: *TextList, a: Allocator, more: *const TextList) !void {
         const src = more.buf orelse return;
         if (src.entries.items.len == 0) return;

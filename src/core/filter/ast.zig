@@ -119,16 +119,6 @@ pub const Probe = union(enum) {
     string: in_set_mod.StrSet,
 };
 
-/// Whether some leaf of `f` reads column `ci`.
-pub fn reads(f: Filter, ci: usize) bool {
-    return switch (f) {
-        .and_filter, .or_filter => |c| for (c.children) |child| {
-            if (reads(child, ci)) break true;
-        } else false,
-        inline else => |l| l.col_idx == ci,
-    };
-}
-
 pub fn Leaf(comptime T: type) type {
     return struct {
         col_idx: usize,
@@ -412,56 +402,7 @@ pub const Filter = union(enum) {
     like: LikeMatch,
     and_filter: Composite,
     or_filter: Composite,
-
-    /// Walk the AST collecting every leaf's column index.
-    /// Useful for the "fetch only filter columns first" pattern.
-    pub fn collectColumns(self: Filter, list: *std.ArrayList(usize), allocator: std.mem.Allocator) std.mem.Allocator.Error!void {
-        switch (self) {
-            .int32 => |f| try list.append(allocator, f.col_idx),
-            .int64 => |f| try list.append(allocator, f.col_idx),
-            .uint64 => |f| try list.append(allocator, f.col_idx),
-            .float => |f| try list.append(allocator, f.col_idx),
-            .double => |f| try list.append(allocator, f.col_idx),
-            .decimal => |f| try list.append(allocator, f.col_idx),
-            .string => |f| try list.append(allocator, f.col_idx),
-            .boolean => |f| try list.append(allocator, f.col_idx),
-            .null_check => |f| try list.append(allocator, f.col_idx),
-            .like => |f| try list.append(allocator, f.col_idx),
-            .and_filter, .or_filter => |c| for (c.children) |child| try child.collectColumns(list, allocator),
-        }
-    }
 };
-
-/// Whether two trees are the same predicate as bound: the same shape, columns, operators and literal values. An IN
-/// list's set is derived from its leaves, so it is not compared.
-pub fn eql(a: Filter, b: Filter) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .and_filter, .or_filter => |ca| blk: {
-            const cb = if (a == .and_filter) b.and_filter else b.or_filter;
-            if (ca.children.len != cb.children.len or ca.null_member != cb.null_member) break :blk false;
-            for (ca.children, cb.children) |x, y| if (!eql(x, y)) break :blk false;
-            break :blk true;
-        },
-        .string => |l| l.col_idx == b.string.col_idx and l.op == b.string.op and
-            std.mem.eql(u8, l.value, b.string.value) and l.trust_stats == b.string.trust_stats,
-        .float => |l| l.col_idx == b.float.col_idx and l.op == b.float.op and
-            @as(u32, @bitCast(l.value)) == @as(u32, @bitCast(b.float.value)) and
-            l.trust_missing_nan_count == b.float.trust_missing_nan_count and l.trust_stats == b.float.trust_stats,
-        .double => |l| l.col_idx == b.double.col_idx and l.op == b.double.op and
-            @as(u64, @bitCast(l.value)) == @as(u64, @bitCast(b.double.value)) and
-            l.trust_missing_nan_count == b.double.trust_missing_nan_count and l.trust_stats == b.double.trust_stats,
-        .null_check => |n| n.col_idx == b.null_check.col_idx and n.is_not == b.null_check.is_not and
-            n.trust_stats == b.null_check.trust_stats,
-        .like => |m| m.col_idx == b.like.col_idx and m.kind == b.like.kind and m.negate == b.like.negate and
-            m.fold == b.like.fold and std.mem.eql(u8, m.operand, b.like.operand),
-        inline .int32, .int64, .uint64, .decimal, .boolean => |l, tag| blk: {
-            const o = @field(b, @tagName(tag));
-            break :blk l.col_idx == o.col_idx and l.op == o.op and l.value == o.value and
-                l.trust_stats == o.trust_stats;
-        },
-    };
-}
 
 /// `col op v` as an equivalent comparison against a value of type `T`, where `v` is `floor` when exact and otherwise
 /// lies strictly between `floor` and `floor + 1` (or beyond `T`'s range). Rounding a literal to the column's unit
@@ -491,24 +432,6 @@ pub fn exactLeaf(comptime T: type, col_idx: usize, op: Operator, floor: i256, in
     return .{ .col_idx = col_idx, .op = o, .value = @intCast(floor) };
 }
 
-/// `operands` joined by AND (OR when `!conjunction`) into one flat node: an operand that is itself a node of the same
-/// kind, without an IN list's set, contributes its operands instead. One operand is returned as it is.
-pub fn join(arena: std.mem.Allocator, conjunction: bool, operands: []const Filter) std.mem.Allocator.Error!Filter {
-    if (operands.len == 1) return operands[0];
-    var flat: std.ArrayList(Filter) = .empty;
-    for (operands) |o| {
-        const same: ?Composite = switch (o) {
-            .and_filter => |c| if (conjunction and c.in_set == null and !c.null_member) c else null,
-            .or_filter => |c| if (!conjunction and c.in_set == null and !c.null_member) c else null,
-            else => null,
-        };
-        if (same) |c| try flat.appendSlice(arena, c.children) else try flat.append(arena, o);
-    }
-    if (conjunction) rankConjuncts(flat.items);
-    const c: Composite = .{ .children = try flat.toOwnedSlice(arena) };
-    return if (conjunction) .{ .and_filter = c } else .{ .or_filter = c };
-}
-
 /// What testing a predicate costs per row, cheapest first: the order an AND runs its children in.
 pub const Cost = enum(u8) {
     /// A definition level, a PLAIN length (`= ''`, `<> ''`) or a fixed-width compare.
@@ -520,35 +443,6 @@ pub const Cost = enum(u8) {
     /// LIKE `%x%` or a general pattern: a search through each string.
     like_search,
 };
-
-/// `f`'s cost class. A composite costs what its dearest child does.
-pub fn cost(f: Filter) Cost {
-    return switch (f) {
-        .int32, .int64, .uint64, .float, .double, .decimal, .boolean, .null_check => .fixed,
-        .string => |l| if (l.value.len == 0 and (l.op == .Eq or l.op == .NotEq)) .fixed else .string,
-        .like => |m| if (m.fold) .like_search else switch (m.kind) {
-            .exact, .prefix, .suffix => .like_anchored,
-            .contains, .general => .like_search,
-        },
-        .and_filter, .or_filter => |c| if (c.in_set != null) .string else blk: {
-            var dearest: Cost = .fixed;
-            for (c.children) |child| dearest = @fromBackingInt(@intCast(@max(@backingInt(dearest), @backingInt(cost(child)))));
-            break :blk dearest;
-        },
-    };
-}
-
-/// Order an AND's children cheapest first, so each dearer test runs on what the cheaper ones left: `SearchPhrase <>
-/// ''` before `URL LIKE '%google%'`. AND only clears bits and evaluates every child, so the answer is the same in any
-/// order. No leaf fails on its values, only on how its column was decoded (a DECIMAL's missing exact view, a lane the
-/// binder ruled out); the sort is stable, so the DECIMAL leaves, one class, keep their order and so their first error.
-pub fn rankConjuncts(children: []Filter) void {
-    std.sort.insertion(Filter, children, {}, struct {
-        fn lt(_: void, a: Filter, b: Filter) bool {
-            return @backingInt(cost(a)) < @backingInt(cost(b));
-        }
-    }.lt);
-}
 
 // ============================================================
 // Tests
@@ -596,36 +490,6 @@ test "applyOp on integers" {
     try testing.expect(applyOp(i32, 5, .GtEq, 5));
     try testing.expect(applyOp(i32, 5, .Gt, 4));
     try testing.expect(applyOp(i32, -3, .Lt, 0));
-}
-
-test "Filter.collectColumns" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    const composite = try join(a, true, &.{
-        .{ .int32 = .{ .col_idx = 1, .op = .Eq, .value = 7 } },
-        .{ .string = .{ .col_idx = 5, .op = .Lt, .value = "hello" } },
-    });
-
-    var cols: std.ArrayList(usize) = .empty;
-    defer cols.deinit(a);
-    try composite.collectColumns(&cols, a);
-    try testing.expectEqualSlices(usize, &.{ 1, 5 }, cols.items);
-}
-
-test "join flattens chains of its own kind and keeps an IN list's node whole" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const x: Filter = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 1 } };
-    const inner = try join(a, true, &.{ x, x });
-    const outer = try join(a, true, &.{ inner, x, inner });
-    try testing.expectEqual(@as(usize, 5), outer.and_filter.children.len);
-    // OR under AND stays a child; a lone operand comes back as it is.
-    const either = try join(a, false, &.{ x, x });
-    try testing.expectEqual(@as(usize, 2), (try join(a, true, &.{ either, x })).and_filter.children.len);
-    try testing.expect((try join(a, true, &.{x})) == .int32);
 }
 
 test "likeGlob backtracking matcher" {

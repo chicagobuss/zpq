@@ -3,83 +3,28 @@
 const std = @import("std");
 const blocking = @import("blocking.zig");
 
-/// One `max_memory` shared by every group table filling in parallel, so required headroom stops scaling with `-j`
-/// (see `scan.zig`). Usage never exceeds `limit`, but admission near it is approximate — tables draw in blocks and can
-/// sit on part of one — because exact per-entry accounting would put a contended atomic on every insertion. Stranded
-/// residue is at most ~5% of the budget in aggregate regardless of worker count (see `blockFor`).
+/// One `max_memory` shared by every worker, so required headroom stops scaling with `-j`. What is drawn never exceeds
+/// `limit`; only `force` can.
 pub const SharedBudget = struct {
-    // 16-aligned so an inline distinct acc can use bit 3 of this pointer as a flag (`DistinctAcc.table_flag`).
-    used: std.atomic.Value(usize) align(16) = .init(0),
+    used: std.atomic.Value(usize) = .init(0),
     limit: usize,
-    block: usize = 64 * 1024,
-    /// The last serial grouping pass cannot strand speculative credit in per-group DISTINCT sets.
-    exact_sets: bool = false,
     /// The most `used` has been: what the query held at once by the ledger's count (`--profile-summary`).
     peak: std.atomic.Value(usize) = .init(0),
-    /// A private scan's funded floor. Its parent holds max(funded, used); room past the floor is borrowed exactly.
-    /// The lock serializes cancellation against the owning worker's draws and frees. Ordinary ledgers use atomics.
+    /// The budget that this one is a part of: what is drawn here is drawn there as well.
     parent: ?*SharedBudget = null,
-    funded: usize = 0,
-    /// Blocking, not spun on: every draw and release of a child with a parent takes it.
-    funding_lock: std.Io.Mutex = .init,
+    /// Blocking, not spun on: every draw and release of a child with a parent takes it. Others use atomics.
+    lock: std.Io.Mutex = .init,
     /// What is taken back, piece by piece, before anybody is refused. A child with a parent has none of its own.
     spare: ?Spare = null,
 
-    fn lockFunding(self: *SharedBudget) void {
-        self.funding_lock.lockUncancelable(blocking.io);
-    }
-
-    fn unlockFunding(self: *SharedBudget) void {
-        self.funding_lock.unlock(blocking.io);
-    }
-
-    /// Stop protecting the floor, preserving the parent's charge for every live allocation. Future draws use
-    /// whatever the parent has available, just as they did before the private plan was offered.
-    pub fn releaseFloor(self: *SharedBudget) void {
-        const parent = self.parent orelse return;
-        self.lockFunding();
-        defer self.unlockFunding();
-        parent.release(self.funded -| self.used.load(.monotonic));
-        self.funded = 0;
-    }
-
-    /// Slices use protected room rather than competing for borrowed headroom needed by whole row groups.
-    /// A cancelled private plan has no floor and falls through to the ordinary ledger.
-    pub fn sliceAvailable(self: *const SharedBudget) usize {
-        if (self.parent != null) {
-            const mutable = @constCast(self);
-            mutable.lockFunding();
-            defer mutable.unlockFunding();
-            if (self.funded > 0) return self.funded -| self.used.load(.monotonic);
-        }
-        return self.available();
-    }
-
-    fn blockSize(self: *const SharedBudget) usize {
-        return self.block;
-    }
-
-    /// Near the ceiling, held slack can fail a table while total use is under the limit, so blocks are dropped once
-    /// the pool is tight — exact admission where it is observable, atomic off the hot path elsewhere.
-    pub fn tight(self: *const SharedBudget) bool {
-        if (self.parent) |parent| return parent.tight();
-        return self.used.load(.monotonic) >= self.limit - self.limit / 4;
-    }
-
     /// What is not drawn now: a hint for sizing work to fit, not a promise (other holders draw concurrently).
     pub fn available(self: *const SharedBudget) usize {
-        if (self.parent) |parent| {
-            const mutable = @constCast(self);
-            mutable.lockFunding();
-            defer mutable.unlockFunding();
-            return (self.funded -| self.used.load(.monotonic)) + parent.available();
-        }
+        if (self.parent) |parent| return parent.available();
         const back = if (self.spare) |spare| spare.bytes(spare.ctx) else 0;
         return self.limit -| (self.used.load(.monotonic) -| back);
     }
 
-    /// `draw` of exactly `need`, never a block: for holders too many to each strand a block's slack, such as the
-    /// per-partition lists of every worker.
+    /// `need`, or null and nothing. What is `spare` is given back before anybody is refused.
     pub fn drawExact(self: *SharedBudget, need: usize) ?usize {
         const spare = self.spare orelse return self.drawFree(need);
         if (need > self.limit) return null;
@@ -93,12 +38,11 @@ pub const SharedBudget = struct {
     /// `drawExact` from what is free now. Nobody has to give anything back for it.
     pub fn drawFree(self: *SharedBudget, need: usize) ?usize {
         if (self.parent) |parent| {
-            self.lockFunding();
-            defer self.unlockFunding();
+            self.lock.lockUncancelable(blocking.io);
+            defer self.lock.unlock(blocking.io);
             const cur = self.used.load(.monotonic);
             if (need > self.limit -| cur) return null;
-            const extra = @max(cur + need, self.funded) - @max(cur, self.funded);
-            if (extra > 0) _ = parent.drawExact(extra) orelse return null;
+            if (need > 0) _ = parent.drawExact(need) orelse return null;
             self.used.store(cur + need, .monotonic);
             return need;
         }
@@ -121,34 +65,14 @@ pub const SharedBudget = struct {
         if (now > self.peak.load(.monotonic)) _ = self.peak.fetchMax(now, .monotonic);
     }
 
-    pub fn draw(self: *SharedBudget, need: usize) ?usize {
-        if (self.parent) |parent| {
-            const first = if (parent.tight()) need else @max(need, parent.blockSize());
-            return self.drawExact(first) orelse self.drawExact(need);
-        }
-        const first: usize = if (self.tight()) need else @max(need, self.blockSize());
-        for ([_]usize{ first, need }) |want| {
-            var cur = self.used.load(.monotonic);
-            while (cur + want <= self.limit) {
-                if (self.used.cmpxchgWeak(cur, cur + want, .monotonic, .monotonic)) |actual| {
-                    cur = actual;
-                    continue;
-                }
-                self.notePeak(cur + want);
-                return want;
-            }
-        }
-        return if (self.spare == null) null else self.drawExact(need);
-    }
-
     pub fn release(self: *SharedBudget, bytes: usize) void {
         if (bytes == 0) return;
         if (self.parent) |parent| {
-            self.lockFunding();
-            defer self.unlockFunding();
+            self.lock.lockUncancelable(blocking.io);
+            defer self.lock.unlock(blocking.io);
             const cur = self.used.load(.monotonic);
             std.debug.assert(cur >= bytes);
-            parent.release(@max(cur, self.funded) - @max(cur - bytes, self.funded));
+            parent.release(bytes);
             self.used.store(cur - bytes, .monotonic);
             return;
         }
@@ -558,85 +482,6 @@ test "Charged gives back the draw when its child fails" {
     try std.testing.expect(!c.refused.load(.monotonic));
     try std.testing.expectEqual(error.OutOfMemory, c.refusal(error.OutOfMemory));
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
-}
-
-test "a decoder borrows above its floor and cancellation preserves every live charge" {
-    var parent: SharedBudget = .{ .limit = 1000 };
-    _ = parent.drawExact(200).?;
-    var worker: SharedBudget = .{ .limit = parent.limit, .parent = &parent, .funded = 200 };
-    _ = worker.drawExact(600).?;
-    try std.testing.expectEqual(@as(usize, 600), parent.used.load(.monotonic));
-    try std.testing.expect(worker.drawExact(401) == null);
-    try std.testing.expectEqual(@as(usize, 600), worker.used.load(.monotonic));
-    worker.release(550);
-    try std.testing.expectEqual(@as(usize, 200), parent.used.load(.monotonic));
-    try std.testing.expectEqual(@as(usize, 150), worker.sliceAvailable());
-    worker.releaseFloor();
-    try std.testing.expectEqual(@as(usize, 50), parent.used.load(.monotonic));
-    try std.testing.expectEqual(@as(usize, 950), worker.sliceAvailable());
-    _ = worker.draw(300).?;
-    try std.testing.expectEqual(@as(usize, 350), parent.used.load(.monotonic));
-    worker.release(350);
-    worker.releaseFloor();
-    try std.testing.expectEqual(@as(usize, 0), parent.used.load(.monotonic));
-}
-
-test "a borrowed decode refusal leaves the other worker's sliced room protected" {
-    var parent: SharedBudget = .{ .limit = 1000 };
-    _ = parent.drawExact(400).?;
-    var workers = [_]SharedBudget{
-        .{ .limit = parent.limit, .parent = &parent, .funded = 200 },
-        .{ .limit = parent.limit, .parent = &parent, .funded = 200 },
-    };
-    _ = workers[0].drawExact(800).?;
-    try std.testing.expect(workers[1].drawExact(201) == null);
-    _ = workers[1].drawExact(workers[1].sliceAvailable()).?;
-    try std.testing.expectEqual(parent.limit, parent.used.load(.monotonic));
-    for (&workers) |*w| {
-        w.release(w.used.load(.monotonic));
-        w.releaseFloor();
-    }
-    try std.testing.expectEqual(@as(usize, 0), parent.used.load(.monotonic));
-}
-
-test "cancelling a decoder floor while its worker holds memory refunds only unused room" {
-    const Context = struct {
-        budget: *SharedBudget,
-        live: std.atomic.Value(bool) = .init(false),
-        cancelled: std.atomic.Value(bool) = .init(false),
-
-        fn run(ctx: *@This()) void {
-            _ = ctx.budget.drawExact(4096).?;
-            ctx.live.store(true, .release);
-            while (!ctx.cancelled.load(.acquire)) std.Thread.yield() catch {};
-            ctx.budget.release(4096);
-        }
-    };
-    var parent: SharedBudget = .{ .limit = 1 << 20 };
-    defer std.debug.assert(parent.used.load(.monotonic) == 0);
-    _ = parent.drawExact(1 << 18).?;
-    var worker: SharedBudget = .{ .limit = parent.limit, .parent = &parent, .funded = 1 << 18 };
-    defer worker.releaseFloor();
-    var ctx: Context = .{ .budget = &worker };
-    const thread = try std.Thread.spawn(.{}, Context.run, .{&ctx});
-    defer thread.join();
-    while (!ctx.live.load(.acquire)) std.Thread.yield() catch {};
-    worker.releaseFloor();
-    const charged = parent.used.load(.monotonic);
-    ctx.cancelled.store(true, .release);
-    try std.testing.expectEqual(@as(usize, 4096), charged);
-}
-
-test "a child drops table slack when its parent is tight" {
-    var parent: SharedBudget = .{ .limit = 1000 };
-    _ = parent.drawExact(200).?;
-    var child: SharedBudget = .{ .limit = parent.limit, .parent = &parent, .funded = 200 };
-    const rest = parent.drawExact(600).?;
-    try std.testing.expect(child.tight());
-    parent.release(rest);
-    try std.testing.expect(!child.tight());
-    child.releaseFloor();
-    try std.testing.expectEqual(@as(usize, 0), parent.used.load(.monotonic));
 }
 
 test "a budget takes spare memory back before it refuses, and only then" {

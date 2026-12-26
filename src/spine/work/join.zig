@@ -1765,7 +1765,10 @@ test "join: key set variants, 1/3/8-thread out-of-order parity, and tight budget
 
         var merged = try R.RowSet.initSchema(t.allocator, out_schema);
         errdefer merged.deinit();
-        for (0..nw) |wi| try merged.appendSet(&cols[wi]);
+        for (cols[0..nw]) |*of| for (0..of.len) |row| {
+            try merged.appendFrom(.{ .set = of }, row);
+            try merged.positions.append(t.allocator, of.positions.items[row]);
+        };
         if (ref) |*want| {
             defer merged.deinit();
             try expectRowSetsEqual(t.allocator, want, &merged);

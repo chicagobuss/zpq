@@ -29,7 +29,6 @@ pub const core = struct {
         pub const parser = @import("core/filter/parser.zig");
         pub const prune = @import("core/filter/prune.zig");
         pub const membership = @import("core/filter/membership.zig");
-        pub const selection = @import("core/filter/selection.zig");
         pub const in_set = @import("core/filter/in_set.zig");
     };
     pub const expr = struct {

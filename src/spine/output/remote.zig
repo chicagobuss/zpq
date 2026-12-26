@@ -235,13 +235,6 @@ pub const Target = struct {
         self.clearUpload();
     }
 
-    /// Complete the upload if not already finalized by `ParquetSink.commitFn` and return its stats.
-    pub fn finish(self: *Target) !Stats {
-        if (comptime !has_host) return error.UnsupportedOutput;
-        try commit(self);
-        return self.stats;
-    }
-
     /// Abort any unfinished upload and release all resources.
     pub fn deinit(self: *Target) void {
         self.clearUpload();

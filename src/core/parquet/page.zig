@@ -14,7 +14,6 @@
 //! page kind; this layer just walks them.
 
 const std = @import("std");
-const retained_pages = @import("../retained_pages.zig");
 const core_memory = @import("../memory.zig");
 const schema = @import("../schema.zig");
 const thrift = @import("../thrift.zig");
@@ -28,10 +27,6 @@ pub const Error = error{
     BadPageCount,
     /// The chunk's pages inflate past `PageReader.byte_limit`: past what the footer says the chunk holds.
     PageLargerThanChunk,
-    /// `PageReader.budget` cannot take a page's inflated size.
-    ExceededMemoryBudget,
-    /// A retained-page layout cannot own this encoding. The scan retries its established decoder.
-    RetainedEncodingUnsupported,
     /// `PageReader.more` could not get a page. It knows why.
     PageNotFetched,
 } || compression.Error;
@@ -63,9 +58,6 @@ pub const DecodeScratch = struct {
     /// Ticket of the reader whose turn it is, and the last ticket issued. Safe builds only.
     owner: Ticket = no_ticket,
     issued: Ticket = no_ticket,
-    /// Sliced-scan page and survivor buffers for this worker. Null on a slot scratch and until the first sliced row
-    /// group. Freed here, when the worker releases its scratch, which is what gives the ledger's charge back.
-    slice: ?*SliceScratch = null,
 
     pub const dict_align = 16;
 
@@ -94,12 +86,6 @@ pub const DecodeScratch = struct {
     }
 
     pub fn deinit(self: *DecodeScratch) void {
-        if (self.slice) |pool| {
-            const alloc = pool.alloc;
-            self.slice = null;
-            pool.deinit();
-            alloc.destroy(pool);
-        }
         self.gpa.free(self.page);
         self.gpa.free(self.dict);
         self.gpa.free(self.def_levels);
@@ -135,33 +121,19 @@ pub const DecodeScratch = struct {
     }
 };
 
-/// Page buffers and the survivor mask of one worker's sliced scans. One slot per column in flight, grown to the
-/// largest page that column has decompressed and then reused for every later row group. At the end of a row group
-/// the pool is trimmed to at most one eighth of the ledger it is charged to, so the next group can draw the rest.
-/// `alloc` is the ledger's
-/// charged allocator when the scan has one: a buffer is drawn when it grows, and the draw stands until `deinit` (the
-/// worker's release), which unmaps it. Safe builds fill a reused page with `reuse_poison` so a decoder that handed
-/// back stale bytes fails instead of agreeing with itself.
+/// Page buffers of one worker's sliced scans: one slot per column in flight, grown to the largest page that column has
+/// decompressed and then reused for every later row group. At the end of a row group the pool is trimmed to at most one
+/// eighth of the ledger it is charged to, so the next group can draw the rest. `alloc` is the ledger's charged
+/// allocator when the scan has one: a buffer is drawn when it grows, and the draw stands until `deinit` (the worker's
+/// release), which unmaps it. Safe builds fill a reused page with `reuse_poison`, so a decoder that handed back stale bytes fails
+/// instead of agreeing with itself.
 pub const SliceScratch = struct {
     pub const reuse_poison: u8 = 0xA5;
 
     alloc: std.mem.Allocator,
-    /// Owner of `alloc`. A stateless allocator is its vtable alone; it has no context pointer.
-    owner_ctx: usize = 0,
-    owner_vt: usize = 0,
     slots: std.ArrayList(Slot) = .empty,
     /// Next slot `checkout` hands out. `rewind` at the start of a pass, while no reader still holds a slot.
     next: usize = 0,
-    survivors: []u64 = &.{},
-    /// A row group of this worker kept more of a streamed string than its cap allows (`slice_reader.Kept`): the
-    /// filter keeps too many rows for the second pass to be saved, and the worker's later groups read it whole.
-    fusion_declined: bool = false,
-    /// Filter slices and payload slices stay apart: each pass sizes itself from its own high water.
-    /// `ArenaAllocator.init` allocates no backing.
-    values: std.heap.ArenaAllocator,
-    scan_values: std.heap.ArenaAllocator,
-    /// A sliced row group's own state (its readers, the tiles' sums), reset when the next group starts.
-    row_group: std.heap.ArenaAllocator,
 
     pub const Slot = struct {
         scratch: DecodeScratch,
@@ -183,12 +155,7 @@ pub const SliceScratch = struct {
     };
 
     pub fn init(alloc: std.mem.Allocator) SliceScratch {
-        return .{
-            .alloc = alloc,
-            .values = .init(alloc),
-            .scan_values = .init(alloc),
-            .row_group = .init(alloc),
-        };
+        return .{ .alloc = alloc };
     }
 
     pub fn deinit(self: *SliceScratch) void {
@@ -198,10 +165,6 @@ pub const SliceScratch = struct {
             slot.dictionary.deinit();
         }
         self.slots.deinit(self.alloc);
-        self.alloc.free(self.survivors);
-        self.values.deinit();
-        self.scan_values.deinit();
-        self.row_group.deinit();
         self.* = undefined;
     }
 
@@ -230,43 +193,10 @@ pub const SliceScratch = struct {
         return &self.slots.items[self.next - 1];
     }
 
-    /// Words for a row group's survivor mask, grown to the widest group and not freed before `deinit`. A wider mask
-    /// frees the old one first, so the two are never charged together.
-    pub fn survivorWords(self: *SliceScratch, n_rows: usize) ![]u64 {
-        const words: usize = if (n_rows == 0) 0 else (n_rows + 63) / 64;
-        if (self.survivors.len >= words) return self.survivors[0..words];
-        const old = self.survivors;
-        const old_n = old.len;
-        self.survivors = &.{};
-        self.alloc.free(old);
-        const grown = std.math.add(usize, old_n, old_n / 2) catch words;
-        const n: usize = if (old_n == 0) words else @max(words, grown);
-        self.survivors = self.alloc.alloc(u64, n) catch |err| {
-            if (n == words) return err;
-            self.survivors = try self.alloc.alloc(u64, words);
-            return self.survivors;
-        };
-        return self.survivors[0..words];
-    }
-
-    /// Decoded slice values and per-slice selections. Reset between slices; the chunks stay until `deinit`.
-    pub fn valueArena(self: *SliceScratch) *std.heap.ArenaAllocator {
-        return &self.values;
-    }
-
-    /// Payload slices. Separate from `valueArena` so a filter pass's high water is not this pass's row size.
-    pub fn scanArena(self: *SliceScratch) *std.heap.ArenaAllocator {
-        return &self.scan_values;
-    }
-
-    /// Bytes this pool still holds: every slot's decode buffers and page arena, both value arenas, and the
-    /// survivor mask. Call only after the row group's readers are gone. A checked-out slot's dictionary and
-    /// byte-array slices alias these buffers.
+    /// Bytes this pool still holds: every slot's decode buffers and arenas. Call only after the row group's readers are
+    /// gone. A checked-out slot's dictionary and byte-array slices alias these buffers.
     pub fn retainedBytes(self: *const SliceScratch) usize {
-        var n: usize = self.survivors.len * @sizeOf(u64);
-        n += self.values.queryCapacity();
-        n += self.scan_values.queryCapacity();
-        n += self.row_group.queryCapacity();
+        var n: usize = 0;
         for (self.slots.items) |*slot| {
             n += slot.scratch.page.len;
             n += slot.scratch.dict.len;
@@ -288,8 +218,7 @@ pub const SliceScratch = struct {
     }
 
     fn releaseLargest(self: *SliceScratch) bool {
-        // 1 survivors, 2 value arena, 3 scan arena, 4 row-group arena, then six ids per slot: page, dict, def, rep,
-        // page arena, dictionary arena.
+        // Six ids per slot: page, dict, def, rep, page arena, dictionary arena.
         var best: usize = 0;
         var pick: usize = 0;
         const note = struct {
@@ -300,12 +229,8 @@ pub const SliceScratch = struct {
                 }
             }
         }.apply;
-        note(&best, &pick, self.survivors.len * @sizeOf(u64), 1);
-        note(&best, &pick, self.values.queryCapacity(), 2);
-        note(&best, &pick, self.scan_values.queryCapacity(), 3);
-        note(&best, &pick, self.row_group.queryCapacity(), 4);
         for (self.slots.items, 0..) |*slot, i| {
-            const base = 5 + i * 6;
+            const base = i * 6;
             const buffers = .{
                 slot.scratch.page.len,
                 slot.scratch.dict.len,
@@ -317,37 +242,26 @@ pub const SliceScratch = struct {
             note(&best, &pick, slot.dictionary.queryCapacity(), base + 5);
         }
         if (best == 0) return false;
-        switch (pick) {
+        const slot = &self.slots.items[pick / 6];
+        switch (pick % 6) {
+            0 => {
+                slot.scratch.gpa.free(slot.scratch.page);
+                slot.scratch.page = &.{};
+            },
             1 => {
-                self.alloc.free(self.survivors);
-                self.survivors = &.{};
+                slot.scratch.gpa.free(slot.scratch.dict);
+                slot.scratch.dict = &.{};
             },
-            2 => _ = self.values.reset(.{ .retain_with_limit = 0 }),
-            3 => _ = self.scan_values.reset(.{ .retain_with_limit = 0 }),
-            4 => _ = self.row_group.reset(.{ .retain_with_limit = 0 }),
-            else => {
-                const slot = &self.slots.items[(pick - 5) / 6];
-                switch ((pick - 5) % 6) {
-                    0 => {
-                        slot.scratch.gpa.free(slot.scratch.page);
-                        slot.scratch.page = &.{};
-                    },
-                    1 => {
-                        slot.scratch.gpa.free(slot.scratch.dict);
-                        slot.scratch.dict = &.{};
-                    },
-                    2 => {
-                        slot.scratch.gpa.free(slot.scratch.def_levels);
-                        slot.scratch.def_levels = &.{};
-                    },
-                    3 => {
-                        slot.scratch.gpa.free(slot.scratch.rep_levels);
-                        slot.scratch.rep_levels = &.{};
-                    },
-                    4 => _ = slot.pages.reset(.{ .retain_with_limit = 0 }),
-                    else => _ = slot.dictionary.reset(.{ .retain_with_limit = 0 }),
-                }
+            2 => {
+                slot.scratch.gpa.free(slot.scratch.def_levels);
+                slot.scratch.def_levels = &.{};
             },
+            3 => {
+                slot.scratch.gpa.free(slot.scratch.rep_levels);
+                slot.scratch.rep_levels = &.{};
+            },
+            4 => _ = slot.pages.reset(.{ .retain_with_limit = 0 }),
+            else => _ = slot.dictionary.reset(.{ .retain_with_limit = 0 }),
         }
         return true;
     }
@@ -363,13 +277,11 @@ test "scratch above the decode allowance is released at row-group end" {
     const big = bound + 1;
     _ = try slot.scratch.ensure(u8, 1, &slot.scratch.page, big);
     try std.testing.expect(slot.scratch.page.len > bound);
-    const arena = pool.scanArena();
-    _ = try arena.allocator().alloc(u8, big);
-    try std.testing.expect(slot.pages.queryCapacity() <= bound);
-    try std.testing.expect(arena.queryCapacity() > bound);
+    _ = try slot.pages.allocator().alloc(u8, big);
+    try std.testing.expect(slot.pages.queryCapacity() > bound);
     pool.trimAbove(bound);
     try std.testing.expect(slot.scratch.page.len <= bound);
-    try std.testing.expect(arena.queryCapacity() <= bound);
+    try std.testing.expect(slot.pages.queryCapacity() <= bound);
     _ = try slot.scratch.ensure(u8, 1, &slot.scratch.page, 64);
     try std.testing.expect(slot.scratch.page.len >= 64);
 }
@@ -500,12 +412,6 @@ pub const PageReader = struct {
     /// outside any memory budget.
     byte_limit: usize = std.math.maxInt(usize),
     inflated: usize = 0,
-    /// When set, a page's inflated size is drawn from it before the page is decompressed, and added to `drawn`,
-    /// which the owner gives back as it frees the pages (an uncompressed page is the chunk's own bytes: nothing).
-    budget: ?*core_memory.SharedBudget = null,
-    drawn: usize = 0,
-    /// A query-owned, prepaid payload region. Scratch reset and input release never invalidate these pages.
-    retained: ?*retained_pages.Chunk = null,
     /// Hand out a V2 page that needs no decompression as it lies in the chunk, as is always done for V1. For those who
     /// only look at it: nothing is allocated then, however many pages there are.
     borrow: bool = false,
@@ -583,13 +489,6 @@ pub const PageReader = struct {
             return error.NegativeSize;
         }
         try checkCounts(header);
-        if (self.retained != null) {
-            const encoding = if (header.data_page_header) |h| h.encoding else if (header.data_page_header_v2) |h| h.encoding else null;
-            if (encoding) |enc| switch (enc) {
-                .PLAIN, .RLE_DICTIONARY, .PLAIN_DICTIONARY => {},
-                else => return error.RetainedEncodingUnsupported,
-            };
-        }
         const csize: usize = @intCast(header.compressed_page_size);
         const usize_: usize = @intCast(header.uncompressed_page_size);
 
@@ -599,11 +498,6 @@ pub const PageReader = struct {
 
         self.inflated +|= usize_;
         if (self.inflated > self.byte_limit) return error.PageLargerThanChunk;
-        if (self.budget) |b| if (self.retained == null and (self.codec != .UNCOMPRESSED or header.type == .DATA_PAGE_V2)) {
-            _ = b.drawExact(usize_) orelse return error.ExceededMemoryBudget;
-            self.drawn += usize_;
-        };
-
         const payload = from[header_size..][0..csize];
         self.pos += header_size + csize;
         return self.unpack(header, payload, usize_) catch |err| {
@@ -629,7 +523,7 @@ pub const PageReader = struct {
             else
                 return error.UnexpectedEndOfChunk;
 
-            if (self.borrow and self.retained == null and !(v2.is_compressed and self.codec != .UNCOMPRESSED)) {
+            if (self.borrow and !(v2.is_compressed and self.codec != .UNCOMPRESSED)) {
                 if (csize != usize_) return error.UnexpectedEndOfChunk;
                 return .{ .header = header, .bytes = payload };
             }
@@ -649,16 +543,6 @@ pub const PageReader = struct {
             return .{ .header = header, .bytes = out };
         }
 
-        if (self.retained != null) {
-            if (self.codec == .UNCOMPRESSED) {
-                const out = try self.pageBuffer(payload.len);
-                @memcpy(out, payload);
-                return .{ .header = header, .bytes = out };
-            }
-            const out = try self.pageBuffer(usize_);
-            try compression.decompressInto(payload, self.codec, out);
-            return .{ .header = header, .bytes = out };
-        }
         // Compressed pages reuse one data buffer and one dictionary buffer. An uncompressed page is a view of
         // the source: copying it would charge the ledger for bytes the file already holds.
         if (self.scratch != null and self.codec != .UNCOMPRESSED and usize_ != 0) {
@@ -717,7 +601,6 @@ pub const PageReader = struct {
     }
 
     fn pageBuffer(self: *PageReader, len: usize) Error![]u8 {
-        if (self.retained) |owner| return owner.take(len);
         if (self.scratch) |s| return s.ensure(u8, 1, &s.page, len);
         return self.arena.alloc(u8, len);
     }
@@ -727,15 +610,6 @@ pub const PageReader = struct {
     fn dictionaryBuffer(self: *PageReader, len: usize) Error![]u8 {
         const s = self.scratch orelse return (self.dictionary_arena orelse self.arena).alloc(u8, len);
         return s.ensure(u8, DecodeScratch.dict_align, &s.dict, len);
-    }
-
-    /// Reposition the reader's cursor to an absolute file offset.
-    pub fn seekToPage(self: *PageReader, absolute_offset: i64, chunk_file_offset: i64) !void {
-        if (absolute_offset < chunk_file_offset) return error.UnexpectedEndOfChunk;
-        // Both come from the file (page index / column metadata); the difference of two hostile i64s can overflow.
-        const off: usize = @intCast(std.math.sub(i64, absolute_offset, chunk_file_offset) catch return error.UnexpectedEndOfChunk);
-        if (off > self.chunk.len) return error.UnexpectedEndOfChunk;
-        self.pos = off;
     }
 };
 
@@ -824,13 +698,9 @@ test "page headers with negative or inconsistent counts are rejected before any 
         var pr = PageReader.init(w.bytes(), .UNCOMPRESSED, arena);
         try testing.expectError(error.BadPageCount, pr.next());
     }
-
-    // Two hostile i64 offsets whose difference overflows.
-    var pr = PageReader.init("", .UNCOMPRESSED, arena);
-    try testing.expectError(error.UnexpectedEndOfChunk, pr.seekToPage(std.math.maxInt(i64), -10));
 }
 
-test "slice scratch keeps page and survivor bytes charged until release" {
+test "slice scratch keeps its pages charged until release" {
     var budget: core_memory.SharedBudget = .{ .limit = 1 << 20 };
     var charged: core_memory.Charged = .{ .child = testing.allocator, .budget = &budget };
     const alloc = charged.allocator();
@@ -850,22 +720,6 @@ test "slice scratch keeps page and survivor bytes charged until release" {
     const again = pool.checkout();
     try testing.expectEqual(kept, again.scratch.page.ptr);
     if (std.debug.runtime_safety) try testing.expectEqual(SliceScratch.reuse_poison, again.scratch.page[0]);
-    const words = try pool.survivorWords(64);
-    try testing.expectEqual(@as(usize, 1), words.len);
-    const wide = try pool.survivorWords(10_000);
-    try testing.expect(wide.len >= (10_000 + 63) / 64);
-    try testing.expect(budget.used.load(.monotonic) >= drawn);
-    const held = budget.used.load(.monotonic);
-    const values = pool.valueArena();
-    _ = try values.allocator().alloc(u8, 4096);
-    try testing.expect(budget.used.load(.monotonic) > held);
-    const after_values = budget.used.load(.monotonic);
-    _ = values.reset(.retain_capacity);
-    try testing.expectEqual(after_values, budget.used.load(.monotonic));
-    const scan = pool.scanArena();
-    _ = try scan.allocator().alloc(u8, 2048);
-    try testing.expect(budget.used.load(.monotonic) > after_values);
-    _ = scan.reset(.retain_capacity);
     pool.deinit();
     alloc.destroy(pool);
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));

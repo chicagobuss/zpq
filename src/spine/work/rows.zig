@@ -248,46 +248,6 @@ pub const NullBits = struct {
             self.bits.items[nw - 1] &= (@as(u64, 1) << rem) - 1;
         }
     }
-
-    fn beginFromPresent(self: *NullBits, alloc: Allocator, prev_len: usize, total: usize) !void {
-        const needed = wordCount(total);
-        try reserve(&self.bits, alloc, needed -| self.bits.items.len);
-        if (!self.has_null) {
-            const full_words = prev_len >> 6;
-            const rem: u6 = @truncate(prev_len);
-            for (0..full_words) |_| self.bits.appendAssumeCapacity(std.math.maxInt(u64));
-            if (rem != 0) self.bits.appendAssumeCapacity((@as(u64, 1) << rem) - 1);
-            self.has_null = true;
-        }
-        try self.growZero(alloc, needed);
-    }
-
-    /// Append `n` rows whose validity is `src_valid` (empty means all present).
-    pub fn appendValid(self: *NullBits, alloc: Allocator, dest_len: usize, src_valid: []const u64, n: usize) !void {
-        const src_has_null = src_valid.len > 0;
-        if (!self.has_null and !src_has_null) return;
-        try self.beginFromPresent(alloc, dest_len, dest_len + n);
-        for (0..n) |i| {
-            if (!src_has_null or valid(src_valid, i)) {
-                setBit(self.bits.items, dest_len + i);
-            } else {
-                clearBit(self.bits.items, dest_len + i);
-            }
-        }
-    }
-
-    /// Append `n` rows from another column's NULL bits.
-    pub fn appendFrom(self: *NullBits, alloc: Allocator, dest_len: usize, other: *const NullBits, n: usize) !void {
-        if (!self.has_null and !other.has_null) return;
-        try self.beginFromPresent(alloc, dest_len, dest_len + n);
-        for (0..n) |i| {
-            if (other.isValidAt(i)) {
-                setBit(self.bits.items, dest_len + i);
-            } else {
-                clearBit(self.bits.items, dest_len + i);
-            }
-        }
-    }
 };
 
 pub fn columnType(col: C.Column) C.Lane {
@@ -328,11 +288,6 @@ pub inline fn canonDoubleBits(v: f64) u64 {
 /// What a lane's values are.
 pub fn Of(comptime lane: C.Lane) type {
     return @FieldType(Value, @tagName(lane));
-}
-
-/// Total SQL/DuckDB ordering for doubles: `-0.0 == +0.0`, `NaN == NaN`, `NaN > +inf`.
-fn orderDouble(a: f64, b: f64) std.math.Order {
-    return cmp.orderScalar(f64, a, b);
 }
 
 /// Composite key equality across columns or `RowSet`s under the given NULL rule
@@ -992,10 +947,6 @@ pub const RowSet = struct {
         for (self.cols) |*c| c.shrink(prev_len);
     }
 
-    pub fn append(self: *RowSet, tile: C.Tile) !usize {
-        return self.appendCols(tile.columns, tile);
-    }
-
     /// Append row `row` of `src` without recording a `Position` (for groups).
     pub fn appendFrom(self: *RowSet, src: Source, row: usize) !void {
         const prev_len = self.len;
@@ -1035,71 +986,17 @@ pub const RowSet = struct {
         self.len += 1;
     }
 
-    /// Append every kept lane of `columns` using `tile`'s keep mask, length,
-    /// segment, and first offset. Rolls back the entire call on error.
-    pub fn appendCols(self: *RowSet, columns: []const C.Column, tile: C.Tile) !usize {
-        var lane: usize = 0;
-        return self.appendSome(columns, tile, &lane, tile.len);
-    }
-
-    /// The same from lane `lane` on, until `most` rows are in. Leaves `lane` where the rest begins.
-    pub fn appendSome(self: *RowSet, columns: []const C.Column, tile: C.Tile, lane: *usize, most: usize) !usize {
-        if (columns.len != self.cols.len) return error.SchemaMismatch;
-        for (self.cols, columns) |dst, src| {
-            if (dst.ty != columnType(src)) return error.SchemaMismatch;
-        }
+    /// The kept rows of a tile, each with its position: how tests fill a set. Rolls back the entire call on error.
+    pub fn append(self: *RowSet, tile: C.Tile) !usize {
         const prev_len = self.len;
         const prev_bytes = self.text_bytes.items.len;
         errdefer self.rollback(prev_len, prev_bytes);
-
-        const src: Source = .{ .columns = columns };
-        var added: usize = 0;
-        var r = lane.*;
-        while (r < tile.len and added < most) : (r += 1) {
-            if (!valid(tile.keep, r)) continue;
-            const pos = try tile.position(r);
-            try self.appendFromUnchecked(src, r);
+        for (0..tile.len) |lane| if (valid(tile.keep, lane)) {
+            const pos = try tile.position(lane);
+            try self.appendFromUnchecked(.{ .columns = tile.columns }, lane);
             try self.positions.append(self.allocator, pos);
-            added += 1;
-        }
-        lane.* = r;
-        return added;
-    }
-
-    pub fn appendSet(self: *RowSet, other: *const RowSet) !void {
-        if (other.cols.len != self.cols.len) return error.SchemaMismatch;
-        for (self.cols, other.cols) |dst, src| {
-            if (dst.ty != src.ty) return error.SchemaMismatch;
-        }
-        if (other.len == 0) return;
-
-        const prev_len = self.len;
-        const prev_bytes = self.text_bytes.items.len;
-        errdefer self.rollback(prev_len, prev_bytes);
-
-        const alloc = self.allocator;
-        const base = self.text_bytes.items.len;
-        try self.text_bytes.appendSlice(alloc, other.text_bytes.items);
-        try self.positions.appendSlice(alloc, other.positions.items);
-        for (self.cols, other.cols) |*dst, src| {
-            try dst.nulls.appendFrom(alloc, prev_len, &src.nulls, other.len);
-            switch (dst.data) {
-                .boolean => |*l| try l.appendSlice(alloc, src.data.boolean.items),
-                .int => |*l| try l.appendSlice(alloc, src.data.int.items),
-                .wide => |*l| try l.appendSlice(alloc, src.data.wide.items),
-                .double => |*l| try l.appendSlice(alloc, src.data.double.items),
-                .bytes => |*l| {
-                    try l.ensureUnusedCapacity(alloc, src.data.bytes.items.len);
-                    for (src.data.bytes.items) |sp| {
-                        l.appendAssumeCapacity(.{
-                            .start = if (sp.len == 0) 0 else base + sp.start,
-                            .len = sp.len,
-                        });
-                    }
-                },
-            }
-        }
-        self.len += other.len;
+        };
+        return self.len - prev_len;
     }
 
     pub fn value(self: *const RowSet, col_idx: usize, row: usize) ?Value {
@@ -1264,13 +1161,13 @@ test "double equality, ordering, and hashing agree across -0.0, NaN, and infinit
     try t.expectEqual(canonDoubleBits(neg_zero), canonDoubleBits(pos_zero));
     try t.expectEqual(canonDoubleBits(qnan), canonDoubleBits(neg_nan));
     try t.expectEqual(canonDoubleBits(qnan), canonDoubleBits(snan));
-    try t.expectEqual(std.math.Order.eq, orderDouble(neg_zero, pos_zero));
-    try t.expectEqual(std.math.Order.eq, orderDouble(qnan, neg_nan));
-    try t.expectEqual(std.math.Order.eq, orderDouble(qnan, snan));
-    try t.expectEqual(std.math.Order.gt, orderDouble(qnan, pos_inf));
-    try t.expectEqual(std.math.Order.lt, orderDouble(pos_inf, neg_nan));
-    try t.expectEqual(std.math.Order.lt, orderDouble(neg_inf, neg_zero));
-    try t.expectEqual(std.math.Order.lt, orderDouble(pos_zero, 1.5));
+    try t.expectEqual(std.math.Order.eq, cmp.orderScalar(f64, neg_zero, pos_zero));
+    try t.expectEqual(std.math.Order.eq, cmp.orderScalar(f64, qnan, neg_nan));
+    try t.expectEqual(std.math.Order.eq, cmp.orderScalar(f64, qnan, snan));
+    try t.expectEqual(std.math.Order.gt, cmp.orderScalar(f64, qnan, pos_inf));
+    try t.expectEqual(std.math.Order.lt, cmp.orderScalar(f64, pos_inf, neg_nan));
+    try t.expectEqual(std.math.Order.lt, cmp.orderScalar(f64, neg_inf, neg_zero));
+    try t.expectEqual(std.math.Order.lt, cmp.orderScalar(f64, pos_zero, 1.5));
 
     const a_cols = [_]C.Column{.{ .data = .{ .double = &.{ neg_zero, qnan, pos_inf } } }};
     const b_cols = [_]C.Column{.{ .data = .{ .double = &.{ pos_zero, snan, neg_nan } } }};
@@ -1383,7 +1280,7 @@ test "text equality, ordering, framing, and NULL rules across columns and RowSet
     try t.expectEqual(std.math.Order.eq, order(null, null, true, false));
 }
 
-test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and allocation failure" {
+test "RowSet append, and appendFrom another set across 64-row boundaries, rollback, and allocation failure" {
     const t = std.testing;
     const schema: C.Schema = &.{
         .{ .name = "k", .meaning = .{ .int = .{} }, .nullable = true },
@@ -1424,13 +1321,12 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
     }));
     try t.expect(set_b.cols[0].nulls.has_null and set_b.cols[1].nulls.has_null);
 
-    try set_a.appendSet(&set_b);
+    for (0..set_b.len) |row| try set_a.appendFrom(.{ .set = &set_b }, row);
     try t.expectEqual(@as(usize, 73), set_a.len);
     try t.expectEqualStrings("kept", set_a.value(1, 70).?.bytes);
     try t.expect(set_a.value(1, 71) == null and set_a.value(0, 72) == null);
 
-    try set_c.appendSet(&set_b);
-    try set_c.appendSet(&set_a);
+    for ([_]*const RowSet{ &set_b, &set_a }) |from| for (0..from.len) |row| try set_c.appendFrom(.{ .set = from }, row);
     try t.expectEqual(@as(usize, 76), set_c.len);
     try t.expect(set_c.value(1, 1) == null);
     try t.expectEqualStrings("kept", set_c.value(1, 73).?.bytes);
@@ -1477,7 +1373,7 @@ test "RowSet append, appendFrom, merge across 64-row boundaries, rollback, and a
                     .{ .valid = &.{0b100}, .data = .{ .bytes = &.{ "", "", "cc" } } },
                 },
             });
-            try dst.appendSet(&src);
+            for (0..src.len) |row| try dst.appendFrom(.{ .set = &src }, row);
             try t.expectEqual(@as(usize, 4), dst.len);
             try t.expect(dst.value(0, 3) == null);
             try t.expectEqualStrings("cc", dst.value(1, 3).?.bytes);
@@ -1681,12 +1577,4 @@ test "NullBits: new words start at 0 past 64 rows on a dirty allocator" {
     try bits.markNull(alloc, 72);
     try t.expect(bits.isValidAt(71));
     try t.expect(!bits.isValidAt(72));
-
-    var src_valid = [_]u64{0};
-    src_valid[0] |= 0b0101; // rows 0 and 2 present, 1 and 3 null
-    try bits.appendValid(alloc, 73, src_valid[0..], 4);
-    try t.expect(bits.isValidAt(73));
-    try t.expect(!bits.isValidAt(74));
-    try t.expect(bits.isValidAt(75));
-    try t.expect(!bits.isValidAt(76));
 }

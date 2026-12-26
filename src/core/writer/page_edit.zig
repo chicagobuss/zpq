@@ -83,10 +83,6 @@ pub const SourcePage = struct {
         return file[@intCast(self.offset)..][0..self.total_len];
     }
 
-    pub fn payload(self: SourcePage, file: []const u8) []const u8 {
-        return self.bytes(file)[self.header_len..];
-    }
-
     pub fn encoding(self: SourcePage) ?schema.Encoding {
         if (self.header.data_page_header) |h| return h.encoding;
         if (self.header.data_page_header_v2) |h| return h.encoding;

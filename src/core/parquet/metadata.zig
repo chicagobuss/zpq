@@ -323,8 +323,7 @@ pub const ColumnLookupError = error{ UnknownColumn, AmbiguousColumn };
 /// those segments. It names a leaf that `a.b` cannot reach, such as the field
 /// `b` of a group `a` beside a top-level column named `a.b`.
 ///
-/// Two candidates at the step that decides are `AmbiguousColumn`, never a
-/// guess; `ambiguityHint` says what would tell them apart.
+/// Two candidates at the step that decides are `AmbiguousColumn`, never a guess.
 pub fn resolveColumn(
     file: *const schema.FileMetaData,
     column_name: []const u8,
@@ -338,70 +337,6 @@ pub fn resolveColumn(
     if (try hits.path.only()) |leaf| return leaf;
     if (std.mem.indexOfScalar(u8, column_name, '.') != null) return error.UnknownColumn;
     return (try hits.leaf.only()) orelse error.UnknownColumn;
-}
-
-/// The leaves a --columns name selects, in schema order. A top-level column or group whose name is exactly `name`
-/// (quotes in it included) comes first, as in `resolveColumn`; then one quoted identifier names the top-level column
-/// or group it quotes, as the filter and expression lexers unquote it; anything else is the one leaf
-/// `resolveColumn` binds: a quoted or dotted path, or the bare name of the one nested field carrying it. An empty
-/// slice when nothing matches.
-pub fn resolveProjection(
-    arena: std.mem.Allocator,
-    file: *const schema.FileMetaData,
-    name: []const u8,
-) (ColumnLookupError || std.mem.Allocator.Error)![]const u32 {
-    if (try topLevelLeaves(arena, file.schema.items, name)) |leaves| return leaves;
-    const unquoted = unquoteIdent(name);
-    if (unquoted.len != name.len) {
-        if (try topLevelLeaves(arena, file.schema.items, unquoted)) |leaves| return leaves;
-    }
-    const leaf = resolveColumn(file, unquoted) catch |err| switch (err) {
-        error.UnknownColumn => return &.{},
-        else => return err,
-    };
-    const out = try arena.alloc(u32, 1);
-    out[0] = @intCast(leaf);
-    return out;
-}
-
-/// Leaves of the top-level column or group named exactly `name`, or null when there is none.
-fn topLevelLeaves(arena: std.mem.Allocator, items: []const schema.SchemaElement, name: []const u8) !?[]const u32 {
-    // A field's leaves are contiguous, so one top-level field is one range of leaf ordinals.
-    var hit_top: ?usize = null;
-    var range: [2]u32 = undefined;
-    var it: schema.LeafIterator = .init(items);
-    while (it.next()) |leaf| {
-        if (!std.mem.eql(u8, leaf.path[0], name)) continue;
-        if (hit_top == leaf.top) {
-            range[1] += 1;
-            continue;
-        }
-        if (hit_top != null) return error.AmbiguousColumn;
-        hit_top = leaf.top;
-        range = .{ @intCast(leaf.index), @intCast(leaf.index + 1) };
-    }
-    if (hit_top == null) return null;
-    const out = try arena.alloc(u32, range[1] - range[0]);
-    for (out, range[0]..) |*o, l| o.* = @intCast(l);
-    return out;
-}
-
-/// For a name `resolveColumn` found ambiguous, what the candidates are and
-/// how to name one of them.
-pub fn ambiguityHint(file: *const schema.FileMetaData, column_name: []const u8) []const u8 {
-    const hits: ColumnHits = .find(file, column_name, false);
-    if (hits.top.n > 1) return "several top-level columns have this name";
-    if (hits.path.n > 1) return "several nested fields have this path; quote each segment (\"a\".\"b\") to pick one";
-    return "several nested fields have this name; use the dotted path of the one you mean";
-}
-
-/// `resolveColumn` for callers that only distinguish found / not found.
-/// An ambiguous name is not found.
-pub fn findColumnIndex(
-    file: *const schema.FileMetaData,
-    column_name: []const u8,
-) ?usize {
-    return resolveColumn(file, column_name) catch null;
 }
 
 /// Whether `a` and `b` agree on everything but their names and children.
@@ -419,15 +354,6 @@ pub fn sameDeclaration(a: *const schema.SchemaElement, b: *const schema.SchemaEl
 pub fn leafSchemaElement(file: *const schema.FileMetaData, leaf_idx: usize) ?schema.SchemaElement {
     var walk: schema.LeafIterator = undefined;
     return (file.leafAt(leaf_idx, &walk) orelse return null).element.*;
-}
-
-/// The dot-joined path of the `leaf_idx`-th primitive leaf (`key` for a
-/// top-level column, `r.key` for a nested one): the name that binds back
-/// to it through `resolveColumn`. Null when the schema has fewer leaves.
-pub fn leafPath(arena: std.mem.Allocator, file: *const schema.FileMetaData, leaf_idx: usize) !?[]const u8 {
-    const segments = (try leafPathSegments(arena, file, leaf_idx)) orelse return null;
-    if (segments.len == 1) return segments[0];
-    return try std.mem.join(arena, ".", segments);
 }
 
 /// The output name of the `leaf_idx`-th primitive leaf, and the name that binds back to it through `resolveColumn`:
@@ -915,7 +841,6 @@ test "chunk paths compare by segment: a top-level column named a.b is not the fi
     try testing.expectEqual(@as(usize, 1), cols[0].meta_data.?.path_in_schema.items.len);
     try testing.expectEqual(@as(usize, 2), cols[1].meta_data.?.path_in_schema.items.len);
     try testing.expectEqual(@as(usize, 2), leafCount(&meta));
-    try testing.expectEqualStrings((try leafPath(arena, &meta, 0)).?, (try leafPath(arena, &meta, 1)).?);
     try testing.expectEqual(@as(usize, 1), (try leafPathSegments(arena, &meta, 0)).?.len);
     try testing.expectEqual(@as(usize, 2), (try leafPathSegments(arena, &meta, 1)).?.len);
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "a.b"));
@@ -1065,7 +990,7 @@ test "footer open rejects counts, offsets and sizes no valid file can have" {
         const meta = try open(arena, root_bytes);
         try testing.expect(meta.schema.items[0].type != null);
         try testing.expect((meta.schema.items[0].num_children orelse 0) > 0);
-        try testing.expect(findColumnIndex(&meta, "mint") != null);
+        _ = try resolveColumn(&meta, "mint");
     }
 
     // A negative page-index location drops that chunk's page index, not the file.
@@ -1124,7 +1049,6 @@ test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared
     const meta = try test_fixtures.sharedLeafNameMeta(a);
 
     // The top-level column wins over the earlier nested leaf of the same name.
-    try testing.expectEqual(@as(?usize, 2), findColumnIndex(&meta, "key"));
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "key"));
     try testing.expectEqual(@as(usize, 3), try resolveColumn(&meta, "amount"));
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "r.key"));
@@ -1135,7 +1059,6 @@ test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared
     try testing.expectEqual(@as(usize, 1), try resolveColumn(&meta, "name"));
     // Two nested leaves and no top-level column: refuse to pick one.
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "x"));
-    try testing.expectEqual(@as(?usize, null), findColumnIndex(&meta, "x"));
     // Groups have no column chunk; partial and over-long paths match nothing.
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "r"));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "r.ke"));
@@ -1143,13 +1066,10 @@ test "resolveColumn: bare names bind top-level, dotted paths bind nested, shared
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "a.key"));
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "rkey"));
 
-    try testing.expectEqualStrings("key", leafSchemaElement(&meta, 2).?.name);
-    try testing.expectEqual(@as(?schema.Type, .BYTE_ARRAY), leafSchemaElement(&meta, 1).?.type);
-    try testing.expectEqual(@as(?schema.SchemaElement, null), leafSchemaElement(&meta, 6));
-    try testing.expectEqualStrings("r.key", (try leafPath(a, &meta, 0)).?);
-    try testing.expectEqualStrings("key", (try leafPath(a, &meta, 2)).?);
-    try testing.expectEqualStrings("b.x", (try leafPath(a, &meta, 5)).?);
-    try testing.expectEqual(@as(?[]const u8, null), try leafPath(a, &meta, 6));
+    var walk: schema.LeafIterator = undefined;
+    try testing.expectEqualStrings("key", meta.leafAt(2, &walk).?.element.name);
+    try testing.expectEqual(@as(?schema.Type, .BYTE_ARRAY), meta.leafAt(1, &walk).?.element.type);
+    try testing.expect(meta.leafAt(6, &walk) == null);
 }
 
 test "resolveColumn: an exact top-level name wins over a nested path it spells" {
@@ -1163,14 +1083,10 @@ test "resolveColumn: an exact top-level name wins over a nested path it spells" 
 
     try testing.expectEqual(@as(usize, 2), try resolveColumn(&meta, "r.key"));
     try testing.expectEqual(@as(usize, 0), try resolveColumn(&meta, "key"));
-    try testing.expectEqualStrings("r.key", (try leafPath(a, &meta, 2)).?);
 
-    // Ambiguity hints name what would tell the candidates apart.
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "x"));
-    try testing.expect(std.mem.indexOf(u8, ambiguityHint(&meta, "x"), "dotted path") != null);
     meta.schema.items[5].name = "r.key"; // `amount` too: two top-level columns named `r.key`
     try testing.expectError(error.AmbiguousColumn, resolveColumn(&meta, "r.key"));
-    try testing.expect(std.mem.indexOf(u8, ambiguityHint(&meta, "r.key"), "top-level") != null);
 }
 
 fn emptyMetaForTest() schema.FileMetaData {
@@ -1303,49 +1219,6 @@ test "quoted paths: parse, unquote, and bind by segments" {
     try testing.expectError(error.UnknownColumn, resolveColumn(&meta, "\"r\".\"key\".\"z\""));
 }
 
-test "resolveProjection: an exact top-level name first, then the names resolveColumn binds" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var meta = emptyMetaForTest();
-    // Leaves: `"x"` 0, `"a"."b"` 1, x 2, a.b (in group a) 3, r.v 4, r.w 5, `a.b` 6.
-    try meta.schema.appendSlice(arena, &.{
-        groupForTest("root", 6), leafForTest("\"x\""), leafForTest("\"a\".\"b\""), leafForTest("x"),
-        groupForTest("a", 1),    leafForTest("b"),     groupForTest("r", 2),       leafForTest("v"),
-        leafForTest("w"),        leafForTest("a.b"),
-    });
-    const Case = struct { name: []const u8, want: []const u32 };
-    const cases = [_]Case{
-        // Quotes in a top-level name match it exactly before they are read as quoting.
-        .{ .name = "\"x\"", .want = &.{0} },
-        .{ .name = "\"a\".\"b\"", .want = &.{1} },
-        .{ .name = "x", .want = &.{2} },
-        // A top-level group, by name or quoted name, is all its leaves.
-        .{ .name = "r", .want = &.{ 4, 5 } },
-        .{ .name = "\"r\"", .want = &.{ 4, 5 } },
-        // A top-level column named `a.b` wins over the path; the path's leaf by quoted path.
-        .{ .name = "a.b", .want = &.{6} },
-        .{ .name = "\"a.b\"", .want = &.{6} },
-        .{ .name = "\"r\".\"v\"", .want = &.{4} },
-        // A dotted path, and the bare name of the one nested field carrying it, as --filter binds them.
-        .{ .name = "r.w", .want = &.{5} },
-        .{ .name = "v", .want = &.{4} },
-        .{ .name = "nope", .want = &.{} },
-        .{ .name = "r.nope", .want = &.{} },
-    };
-    for (cases) |c| {
-        const got = try resolveProjection(arena, &meta, c.name);
-        testing.expectEqualSlices(u32, c.want, got) catch |err| {
-            std.debug.print("resolveProjection({s})\n", .{c.name});
-            return err;
-        };
-    }
-    // The bare `b` binds the one field carrying it; two top-level columns of one name bind neither.
-    try testing.expectEqualSlices(u32, &.{3}, try resolveProjection(arena, &meta, "b"));
-    meta.schema.items[3].name = "\"x\"";
-    try testing.expectError(error.AmbiguousColumn, resolveProjection(arena, &meta, "\"x\""));
-}
-
 /// Shapes of `wideSchemaForTest`: the labelling cases that cost differently.
 pub const WideShape = enum {
     /// Structs `s<i>{x, y}`: every leaf labelled by its own dotted path.
@@ -1467,7 +1340,8 @@ fn fuzzFooter(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena.deinit();
     const meta = openFooter(arena.allocator(), buf[0..n]) catch return;
     // What every query does next with a footer it accepted.
-    for (0..meta.schema.items.len -| 1) |i| _ = leafSchemaElement(&meta, i);
+    var walk: schema.LeafIterator = undefined;
+    for (0..meta.schema.items.len -| 1) |i| _ = meta.leafAt(i, &walk);
 }
 
 test "fuzz: footer bytes open or fail with an error, never panic" {

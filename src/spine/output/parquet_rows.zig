@@ -893,7 +893,7 @@ test "parquet rows: text in codes makes the same chunk as text by row, from one 
             for (from) |part| bits += part.rows.before(part.to) - part.rows.before(part.from);
             const made = try file.encode(a, a, 0, values);
             const bytes = if (made.segments.len == 0) made.bytes else try std.mem.concat(a, u8, made.segments);
-            try t.expectEqual(made.byteLen(), bytes.len);
+            try t.expectEqual(@as(usize, @intCast(made.meta.total_compressed_size)), bytes.len);
             if (filter != null) try t.expect(made.bloom.len > 0);
             chunk.* = try std.fmt.allocPrint(a, "{d} {any} {s} {s}", .{ bits, made.meta.encodings, bytes, made.bloom });
         }

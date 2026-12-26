@@ -2,20 +2,12 @@
 //!
 //! The Parquet readers fill it; the writers, the filters and the expressions read it.
 
-const std = @import("std");
-
 /// A DECIMAL column's exact unscaled integers at the width they were decoded at, so an INT32/INT64-backed decimal
 /// borrows the decoder's own buffer rather than a widened copy.
 pub const Exact = union(enum) {
     i32: []const i32,
     i64: []const i64,
     i128: []const i128,
-
-    pub fn at(self: Exact, i: usize) i128 {
-        return switch (self) {
-            inline else => |v| v[i],
-        };
-    }
 };
 
 /// Per-column view of decoded values + null mask + (for nested
@@ -91,54 +83,6 @@ pub const Column = union(enum) {
     /// Produced by expression evaluation and aggregate output, never by decode.
     i128: ColumnT(i128),
 
-    /// A borrowed flat row window; dictionaries remain shared while row-indexed buffers move together.
-    pub fn sliceRows(col: Column, lo: usize, n: usize) error{BadColumn}!Column {
-        return switch (col) {
-            inline else => |c, tag| blk: {
-                var o = c;
-                // Empty value buffers are legitimate only for dictionary/level-only views. Every buffer
-                // that carries rows must cover the requested window; retaining a short buffer misindexes it.
-                if (c.hist == null and (lo > c.rowCount() or n > c.rowCount() - lo)) return error.BadColumn;
-                if (c.codes) |cs| o.codes = try rowWindow(u32, cs, lo, n);
-                // A string whose bytes were not copied carries only its lengths.
-                const lengths_only = c.values.len == 0 and c.byte_lengths != null;
-                if (c.values.len != 0 or
-                    (!lengths_only and c.codes == null and c.levels_only_rows == null and c.hist == null))
-                    o.values = try rowWindow(@TypeOf(c.values[0]), c.values, lo, n);
-                if (c.byte_lengths) |bl| o.byte_lengths = try rowWindow(u32, bl, lo, n);
-                if (c.def_levels) |dl| o.def_levels = try rowWindow(u32, dl, lo, n);
-                if (c.rep_levels) |rl| o.rep_levels = try rowWindow(u32, rl, lo, n);
-                if (c.unscaled) |u| o.unscaled = switch (u) {
-                    inline else => |v, utag| @unionInit(
-                        Exact,
-                        @tagName(utag),
-                        try rowWindow(@TypeOf(v[0]), v, lo, n),
-                    ),
-                };
-                if (o.levels_only_rows != null) o.levels_only_rows = n;
-                break :blk @unionInit(Column, @tagName(tag), o);
-            },
-        };
-    }
-
-    fn rowWindow(comptime T: type, values: []const T, lo: usize, n: usize) error{BadColumn}![]const T {
-        if (lo > values.len or n > values.len - lo) return error.BadColumn;
-        return values[lo..][0..n];
-    }
-
-    /// The exact unscaled integers a DECIMAL predicate reads, row for row: an `.i128` lane (an in-memory stage's,
-    /// an expression's) is them; a decoded lane carries them beside its own values (`ColumnT.unscaled`). Every lane
-    /// is listed, so a new one has to say here what it holds.
-    pub fn exact(self: Column) error{ TypeMismatch, DecimalUnavailable }!Exact {
-        return switch (self) {
-            .i128 => |c| .{ .i128 = c.values },
-            .i32 => |c| c.unscaled orelse error.TypeMismatch,
-            .i64 => |c| c.unscaled orelse error.TypeMismatch,
-            .f64 => |c| c.unscaled orelse error.DecimalUnavailable,
-            .f32, .string, .boolean => error.TypeMismatch,
-        };
-    }
-
     /// Null mask + nesting, independent of the value type — used by
     /// IS NULL / IS NOT NULL, which never touch values.
     pub fn levelsOnly(self: Column) bool {
@@ -147,48 +91,9 @@ pub const Column = union(enum) {
         };
     }
 
-    pub fn hist(self: Column) ?[]const u64 {
-        return switch (self) {
-            inline else => |c| c.hist,
-        };
-    }
-
     pub fn codes(self: Column) ?[]const u32 {
         return switch (self) {
             inline else => |c| c.codes,
         };
     }
-
-    pub fn dictLen(self: Column) usize {
-        return switch (self) {
-            inline else => |c| c.dict.len,
-        };
-    }
 };
-
-test "row windows preserve coded and exact views and reject short buffers" {
-    const vals = [_]i32{ 10, 20, 30 };
-    const codes = [_]u32{ 0, 1, 0 };
-    const defs = [_]u32{ 1, 0, 1 };
-    const exact = [_]i64{ 100, 200, 300 };
-    const plain: Column = .{ .i32 = .{
-        .values = &vals,
-        .def_levels = &defs,
-        .unscaled = .{ .i64 = &exact },
-        .max_def = 1,
-    } };
-    const win = try plain.sliceRows(1, 2);
-    try std.testing.expectEqualSlices(i32, vals[1..], win.i32.values);
-    try std.testing.expectEqualSlices(u32, defs[1..], win.i32.def_levels.?);
-    try std.testing.expectEqualSlices(i64, exact[1..], win.i32.unscaled.?.i64);
-    var coded: Column = .{ .i32 = .{ .values = &.{}, .codes = &codes, .dict = &vals } };
-    const cw = try coded.sliceRows(1, 2);
-    try std.testing.expectEqualSlices(u32, codes[1..], cw.i32.codes.?);
-    try std.testing.expectEqual(@as(usize, 0), cw.i32.values.len);
-    coded.i32.def_levels = defs[0..1];
-    try std.testing.expectError(error.BadColumn, coded.sliceRows(1, 2));
-    coded.i32.def_levels = null;
-    coded.i32.values = vals[0..1];
-    try std.testing.expectError(error.BadColumn, coded.sliceRows(1, 2));
-    try std.testing.expectError(error.BadColumn, plain.sliceRows(2, 2));
-}

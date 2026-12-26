@@ -21,17 +21,6 @@ pub const Op = enum {
     le,
     gt,
     ge,
-
-    pub fn negate(self: Op) Op {
-        return switch (self) {
-            .eq => .ne,
-            .ne => .eq,
-            .lt => .ge,
-            .le => .gt,
-            .gt => .le,
-            .ge => .lt,
-        };
-    }
 };
 
 pub inline fn canVectorize(comptime T: type) bool {

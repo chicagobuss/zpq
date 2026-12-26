@@ -475,7 +475,7 @@ export fn zpq_close(ctx: ?*Ctx) void {
     _ = c.pthread_mutex_unlock(&self.lock);
     self.runners.stop();
     self.pool.deinit();
-    if (zpq.core.spawn.releasePool()) zpq.core.huge_pages.drainPairs();
+    _ = zpq.core.spawn.releasePool();
     self.threaded.deinit();
     signals.release();
     gpa.destroy(self);

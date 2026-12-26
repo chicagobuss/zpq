@@ -456,10 +456,14 @@ test "pruneRowGroup AND skips when either child skips" {
     var rg = try synthRowGroupWithStats(a, .INT32, &min_buf, &max_buf);
     defer rg.columns.deinit(a);
 
-    const composite = try ast.join(a, true, &.{
-        .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 50 } }, // keep
-        .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 999 } }, // skip
-    });
+    const composite: ast.Filter = .{
+        .and_filter = .{
+            .children = &.{
+                .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 50 } }, // keep
+                .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 999 } }, // skip
+            },
+        },
+    };
 
     try testing.expectEqual(Decision.skip, pruneRowGroup(&rg, composite, null));
 }
@@ -476,10 +480,14 @@ test "pruneRowGroup OR skips only when both children skip" {
     var rg = try synthRowGroupWithStats(a, .INT32, &min_buf, &max_buf);
     defer rg.columns.deinit(a);
 
-    const composite = try ast.join(a, false, &.{
-        .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = -1 } }, // skip
-        .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 50 } }, // keep
-    });
+    const composite: ast.Filter = .{
+        .or_filter = .{
+            .children = &.{
+                .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = -1 } }, // skip
+                .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 50 } }, // keep
+            },
+        },
+    };
 
     try testing.expectEqual(Decision.keep, pruneRowGroup(&rg, composite, null));
 }

@@ -63,14 +63,6 @@ pub const BloomSpec = struct {
 pub const RowGroupTarget = struct {
     rows: usize = default_row_group_rows,
     bytes: u64 = default_row_group_bytes,
-
-    /// The target under an explicit `--max-memory`: row groups no bigger than a sixteenth of it, so the rows held
-    /// for one and its encoding fit beside the decoding the rest of the budget is for.
-    pub fn under(self: RowGroupTarget, max_memory: ?usize) RowGroupTarget {
-        var t = self;
-        if (max_memory) |m| t.bytes = @max(1, @min(t.bytes, @as(u64, m) / 16));
-        return t;
-    }
 };
 
 /// 2^17 rows (DuckDB writes 122,880, Polars about 2^18) and 64 MiB: readers that split a file by row group read a

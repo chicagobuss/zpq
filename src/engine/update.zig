@@ -659,7 +659,11 @@ fn editChunk(
         if (at == lo) continue;
         const local = try a.alloc(u32, at - lo);
         for (local, rows[lo..at]) |*l, r| l.* = @intCast(r - p.first_row);
-        const edited = page_edit.editDataPage(a, chunk, &dict, file, p, local, as.value, bounds) catch |err| switch (err) {
+        const page_bounds: page_edit.Bounds = .{
+            .min = if (e.replaced_min) null else bounds.min,
+            .max = if (e.replaced_max) null else bounds.max,
+        };
+        const edited = page_edit.editDataPage(a, chunk, &dict, file, p, local, as.value, page_bounds) catch |err| switch (err) {
             error.UnsupportedPage, error.PadFieldUnreachable => {
                 problem.set("SET {s}: a page of row group {d} ({s}) cannot be rewritten in place", .{
                     as.name, rgi, if (p.encoding()) |enc| @tagName(enc) else "?",
@@ -2097,5 +2101,139 @@ test "UPDATE drops uncuttable bounds, invalid ColumnIndex entries, stale geospat
         if (in_index) {
             try std.testing.expectEqualSlices(u8, "\x64\x00\x00\x00\x00\x00\x00\x00", st.max_value.?);
         } else try std.testing.expect(st.min_value == null and st.max_value == null and st.min == null and st.max == null);
+    }
+}
+
+const TestFileOpts = struct {
+    elem: schema.SchemaElement,
+    values: @FieldType(@import("../core/writer/encoder.zig").ColumnInput, "values"),
+    dict: bool = false,
+    rgs: usize = 1,
+    stats: ?schema.Statistics = null,
+};
+
+fn testWriteFile(a: std.mem.Allocator, path: []const u8, opts: TestFileOpts) ![]u8 {
+    const encoder = @import("../core/writer/encoder.zig");
+    const n: usize = switch (opts.values) {
+        inline else => |c| c.values.len,
+    };
+    const root_elem: schema.SchemaElement = .{ .type = null, .type_length = null, .repetition_type = null, .name = "schema", .num_children = 2, .scale = null, .precision = null, .field_id = null };
+    const id_elem: schema.SchemaElement = .{ .type = .INT64, .type_length = null, .repetition_type = .REQUIRED, .name = "id", .num_children = null, .scale = null, .precision = null, .field_id = null };
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(a, "PAR1");
+    var rgs: std.ArrayList(schema.RowGroup) = .empty;
+    for (0..opts.rgs) |ri| {
+        const ids = try a.alloc(i64, n);
+        for (ids, 0..) |*v, i| v.* = @intCast(ri * n + i);
+        const id_enc = try encoder.encodeColumn(a, .{ .values = .{ .i64 = .{ .values = ids } }, .schema_elem = &id_elem, .path_in_schema = &.{"id"}, .codec = .UNCOMPRESSED, .distinct = true, .dictionary_bloom = false });
+        const v_enc = try encoder.encodeColumn(a, .{ .values = opts.values, .schema_elem = &opts.elem, .path_in_schema = &.{opts.elem.name}, .codec = .UNCOMPRESSED, .parquet_version = if (opts.dict) .v2 else .v1, .distinct = !opts.dict, .dictionary_bloom = false, .page_rows = 32 });
+        try std.testing.expectEqual(opts.dict, v_enc.meta.dictionary_page_offset != null);
+        const id_start: i64 = @intCast(buf.items.len);
+        try buf.appendSlice(a, id_enc.bytes);
+        const v_start: i64 = @intCast(buf.items.len);
+        try buf.appendSlice(a, v_enc.bytes);
+        var id_meta = id_enc.meta;
+        var v_meta = v_enc.meta;
+        id_meta.data_page_offset += id_start;
+        v_meta.data_page_offset += v_start;
+        if (v_meta.dictionary_page_offset) |d| v_meta.dictionary_page_offset = d + v_start;
+        if (opts.stats) |st| v_meta.statistics = st;
+        var cols: std.ArrayList(schema.ColumnChunk) = .empty;
+        try cols.appendSlice(a, &.{ .{ .file_path = null, .file_offset = id_start, .meta_data = id_meta }, .{ .file_path = null, .file_offset = v_start, .meta_data = v_meta } });
+        try rgs.append(a, .{ .columns = cols, .total_byte_size = id_meta.total_uncompressed_size + v_meta.total_uncompressed_size, .num_rows = @intCast(n) });
+    }
+    var elems: std.ArrayList(schema.SchemaElement) = .empty;
+    var orders: std.ArrayList(i16) = .empty;
+    try elems.appendSlice(a, &.{ root_elem, id_elem, opts.elem });
+    try orders.appendSlice(a, &.{ schema.COLUMN_ORDER_TYPE_DEFINED, schema.COLUMN_ORDER_TYPE_DEFINED });
+    var tw = thrift.Writer.init(a);
+    try (schema.FileMetaData{ .version = 1, .schema = elems, .num_rows = @intCast(opts.rgs * n), .created_by = "zpq version 0.7.0", .row_groups = rgs, .column_orders = orders }).write(&tw);
+    try buf.appendSlice(a, tw.bytes());
+    try buf.appendSlice(a, &@as([4]u8, @bitCast(std.mem.nativeToLittle(u32, @intCast(tw.bytes().len)))));
+    try buf.appendSlice(a, "PAR1");
+    const fd = try local_fs.createFile(path);
+    defer local_fs.close(fd);
+    try local_fs.writeAll(fd, buf.items);
+    return buf.items;
+}
+
+fn testUpdateMeta(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, req: TestRequest) !schema.FileMetaData {
+    var problem: Problem = .{};
+    try std.testing.expect(!(try testRun(gpa, io, req, &problem)).unchanged);
+    return metadata.open(a, try local_fs.readFile(a, req.output orelse req.target));
+}
+
+fn testFloatVals(a: std.mem.Allocator, f64_: bool, n: usize, defs: []const u32, vs4: [4]f64) !@FieldType(TestFileOpts, "values") {
+    if (f64_) {
+        const vs = try a.alloc(f64, n);
+        for (vs, 0..) |*v, i| v.* = if (i == 0) vs4[0] else if (i == 1) vs4[1] else if (i == n - 1) vs4[3] else vs4[2];
+        return .{ .f64 = .{ .values = vs, .def_levels = defs, .max_def = 1, .has_nulls = false } };
+    }
+    const vs = try a.alloc(f32, n);
+    for (vs, 0..) |*v, i| v.* = @floatCast(if (i == 0) vs4[0] else if (i == 1) vs4[1] else if (i == n - 1) vs4[3] else vs4[2]);
+    return .{ .f32 = .{ .values = vs, .def_levels = defs, .max_def = 1, .has_nulls = false } };
+}
+
+test "UPDATE clears exactness flags for equivalent float and decimal bounds and keeps them strictly inside" {
+    if (comptime @import("../test_skip.zig").lacks(.posix)) return @import("../test_skip.zig").skipNeeding(.posix, "POSIX file fixture");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fb = struct {
+        fn b(comptime T: type, v: T) [@sizeOf(T)]u8 {
+            const U = @Int(.unsigned, @bitSizeOf(T));
+            return @bitCast(std.mem.nativeToLittle(U, @bitCast(v)));
+        }
+    }.b;
+    const n: usize = 64;
+    const defs: [n]u32 = @splat(1);
+    const nan = std.math.nan(f64);
+    const d4: [4][]const u8 = .{ "\x00\x00\x00\x05", "\x00\x00\x00\x0a", "\x00\x00\x00\x0f", "\x00\x00\x00\x14" };
+    const Case = struct { kind: enum { f32, f64, dec_ba, dec_flba }, dict: bool, rgs: usize = 1, f: [4]f64 = .{ 0, 0, 0, 0 }, b: [4][]const u8 = .{ "", "", "", "" }, lo: []const u8, hi: []const u8, w: []const u8, s: []const u8, want: [2][2]bool };
+    const cases = [_]Case{
+        .{ .kind = .f32, .dict = false, .f = .{ 0.0, 1.0, 2.0, 3.0 }, .lo = &fb(f32, -0.0), .hi = &fb(f32, 3.0), .w = "id = 0", .s = "x = 5.0", .want = .{ .{ false, true }, .{ true, true } } },
+        .{ .kind = .f32, .dict = true, .f = .{ -3.0, -2.0, -1.0, -0.0 }, .lo = &fb(f32, -3.0), .hi = &fb(f32, 0.0), .w = "id = 63", .s = "x = NULL", .want = .{ .{ true, false }, .{ true, true } } },
+        .{ .kind = .f64, .dict = true, .rgs = 2, .f = .{ 0.0, 1.0, 2.0, 3.0 }, .lo = &fb(f64, -0.0), .hi = &fb(f64, 3.0), .w = "id = 0", .s = "x = 5.0", .want = .{ .{ false, true }, .{ true, true } } },
+        .{ .kind = .f64, .dict = false, .f = .{ -0.0, 1.0, 2.0, 3.0 }, .lo = &fb(f64, 0.0), .hi = &fb(f64, 3.0), .w = "id = 0", .s = "x = NULL", .want = .{ .{ false, true }, .{ true, true } } },
+        .{ .kind = .f64, .dict = true, .rgs = 2, .f = .{ -3.0, -2.0, -1.0, 0.0 }, .lo = &fb(f64, -3.0), .hi = &fb(f64, -0.0), .w = "id IN (63, 127)", .s = "x = -5.0", .want = .{ .{ true, false }, .{ true, false } } },
+        .{ .kind = .f64, .dict = true, .f = .{ 0.0, 1.0, 2.0, 3.0 }, .lo = &fb(f64, -0.0), .hi = &fb(f64, 3.0), .w = "id = 1", .s = "x = 1.5", .want = .{ .{ true, true }, .{ true, true } } },
+        .{ .kind = .f64, .dict = true, .f = .{ nan, 1.0, 2.0, 3.0 }, .lo = &fb(f64, 1.0), .hi = &fb(f64, 3.0), .w = "id = 0", .s = "x = 1.5", .want = .{ .{ true, true }, .{ true, true } } },
+        .{ .kind = .f32, .dict = false, .f = .{ nan, 1.0, 2.0, 3.0 }, .lo = &fb(f32, 1.0), .hi = &fb(f32, 3.0), .w = "id = 0", .s = "x = NULL", .want = .{ .{ true, true }, .{ true, true } } },
+        .{ .kind = .dec_ba, .dict = false, .b = .{ "\x00\x05", "\x0a", "\x0f", "\x14" }, .lo = "\x05", .hi = "\x14", .w = "id = 0", .s = "x = 0.12", .want = .{ .{ false, true }, .{ true, true } } },
+        .{ .kind = .dec_ba, .dict = true, .b = .{ "\x05", "\x0a", "\x0f", "\x14" }, .lo = "\x05", .hi = "\x00\x14", .w = "id = 63", .s = "x = NULL", .want = .{ .{ true, false }, .{ true, true } } },
+        .{ .kind = .dec_ba, .dict = false, .b = .{ "\xff\xfb", "\x00\x0a", "\x0f", "\x14" }, .lo = "\xfb", .hi = "\x14", .w = "id = 1", .s = "x = 0.12", .want = .{ .{ true, true }, .{ true, true } } },
+        .{ .kind = .dec_flba, .dict = false, .b = d4, .lo = d4[0], .hi = d4[3], .w = "id = 0", .s = "x = 0.12", .want = .{ .{ false, true }, .{ true, true } } },
+        .{ .kind = .dec_flba, .dict = true, .b = d4, .lo = d4[0], .hi = d4[3], .w = "id = 63", .s = "x = NULL", .want = .{ .{ true, false }, .{ true, true } } },
+        .{ .kind = .dec_flba, .dict = true, .b = d4, .lo = d4[0], .hi = d4[3], .w = "id = 1", .s = "x = 0.12", .want = .{ .{ true, true }, .{ true, true } } },
+    };
+
+    for (cases, 0..) |tc, ci| {
+        const elem: schema.SchemaElement = switch (tc.kind) {
+            .f32 => .{ .type = .FLOAT, .type_length = null, .repetition_type = .OPTIONAL, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .f64 => .{ .type = .DOUBLE, .type_length = null, .repetition_type = .OPTIONAL, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null },
+            .dec_ba => .{ .type = .BYTE_ARRAY, .type_length = null, .repetition_type = .OPTIONAL, .name = "x", .num_children = null, .scale = 2, .precision = 9, .field_id = null, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .converted_type = .DECIMAL },
+            .dec_flba => .{ .type = .FIXED_LEN_BYTE_ARRAY, .type_length = 4, .repetition_type = .OPTIONAL, .name = "x", .num_children = null, .scale = 2, .precision = 9, .field_id = null, .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } }, .converted_type = .DECIMAL },
+        };
+        const vals: @FieldType(TestFileOpts, "values") = switch (tc.kind) {
+            .f32, .f64 => try testFloatVals(a, tc.kind == .f64, n, &defs, tc.f),
+            .dec_ba, .dec_flba => blk: {
+                const vs = try a.alloc([]const u8, n);
+                for (vs, 0..) |*v, i| v.* = if (i == 0) tc.b[0] else if (i == 1) tc.b[1] else if (i == n - 1) tc.b[3] else tc.b[2];
+                break :blk .{ .string = .{ .values = vs, .def_levels = &defs, .max_def = 1, .has_nulls = false } };
+            },
+        };
+        const src = try std.fmt.allocPrint(a, "{s}/e{d}.parquet", .{ tmp.path, ci });
+        const dst = try std.fmt.allocPrint(a, "{s}/e{d}_o.parquet", .{ tmp.path, ci });
+        _ = try testWriteFile(a, src, .{ .elem = elem, .values = vals, .dict = tc.dict, .rgs = tc.rgs, .stats = .{ .min_value = tc.lo, .max_value = tc.hi, .is_min_value_exact = true, .is_max_value_exact = true, .null_count = 0 } });
+        var meta = try testUpdateMeta(std.testing.allocator, a, std.testing.io, .{ .target = src, .output = dst, .where = tc.w, .set = tc.s });
+        defer meta.deinit(a);
+        for (0..tc.rgs) |ri| {
+            const st = meta.row_groups.items[ri].columns.items[1].meta_data.?.statistics.?;
+            try std.testing.expectEqual(@as(?bool, tc.want[ri][0]), st.is_min_value_exact);
+            try std.testing.expectEqual(@as(?bool, tc.want[ri][1]), st.is_max_value_exact);
+        }
     }
 }

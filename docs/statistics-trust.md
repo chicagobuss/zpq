@@ -108,8 +108,11 @@ the statistics to decide what to skip, so a filter on such a file can miss rows.
     the old `min` and `max`, not `min_value` and `max_value`
   - FLOAT or DOUBLE with statistics in the page headers
   - INTERVAL or GEOMETRY
-- **It changes a file with `UPDATE`,** and the file has long strings, geospatial columns, or pages of floats that are all
-  NULL or NaN.
+- **It changes a file with `UPDATE`,** and the file has one of these:
+  - long strings, geospatial columns, or pages of floats that are all NULL or NaN
+  - a FLOAT or DOUBLE column whose `0.0` or `-0.0` bound was replaced, or a `BYTE_ARRAY` DECIMAL whose bound had
+    different leading bytes: the footer can still mark the old bound exact, so while zpq's own answers are right,
+    other readers' `min` and `max` can be incorrect
 
 `zpq inspect` names the program that wrote a file, as in `created_by: zpq version 0.6.4`. A file changed by `UPDATE` still
 names the program that wrote it first.

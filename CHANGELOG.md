@@ -299,6 +299,10 @@ at query 0. Study names identify the dataset and query shape in [the benchmark s
 - `UPDATE ... --scan-all` now believes no statistics, Bloom filters or dictionaries when it looks for its rows. 0.6.4
   still believed them: false statistics or a false Bloom filter could leave matching rows unchanged, and false
   statistics could also change rows that don't match.
+- `UPDATE` now clears `is_min_value_exact` and `is_max_value_exact` whenever a replaced value is equivalent to a chunk
+  bound in the column's order, not only byte-identical to it. In 0.6.4, replacing `+0.0` when `min_value` was `-0.0`
+  (or `-0.0` against `+0.0`, or a `BYTE_ARRAY` DECIMAL with different leading sign bytes) left the exact flag true,
+  so other readers could return an incorrect `min` or `max`.
 - In 0.6.4, `--profile` or `profile_url` naming an input or output could replace the data with a
   trace, even on a failed request. zpq now checks named and expanded inputs and the destination,
   including redirected stdout when it carries the answer. The CLI exits 2. Requests report

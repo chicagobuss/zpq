@@ -15,6 +15,7 @@ const column_view = @import("../parquet/column_view.zig");
 const patch = @import("thrift_patch.zig");
 const fastpath = @import("fastpath.zig");
 const decimal_mod = @import("../parquet/decimal.zig");
+const statistics = @import("../parquet/statistics.zig");
 
 /// The PageHeader field the pad is written as: above the 2.14.0 IDL's highest PageHeader field (8), and at most 15
 /// above any per-type header field (5, 7, 8), so its tag is one byte.
@@ -288,7 +289,7 @@ pub const Edited = struct {
     /// Count per definition level (0..max_def), before and after.
     def_hist_before: []u64,
     def_hist_after: []u64,
-    /// A replaced value equalled the given chunk bound.
+    /// A replaced value may have been the given chunk bound.
     replaced_min: bool = false,
     replaced_max: bool = false,
 };
@@ -433,6 +434,14 @@ fn editTyped(
         };
     };
 
+    // One value has one byte form, with three exceptions: a zero has either sign, a BOOLEAN bound that is true can be
+    // any byte but 0, and a BYTE_ARRAY DECIMAL can begin with any number of sign bytes. These also compare in the order
+    // of their type.
+    const order = chunk.elem.boundOrder();
+    const several_forms = order.isFloat() or order == .boolean or
+        (order == .decimal_bytes and chunk.elem.type == .BYTE_ARRAY);
+    const stored: schema.StoredElement = .{ .element = chunk.elem.* };
+
     for (rows) |r32| {
         const r: usize = r32;
         if (r >= n) return error.UnsupportedPage;
@@ -440,12 +449,18 @@ fn editTyped(
         if (new) |v| {
             if (was and same(T, rowValue(T, values, codes, entries_ptr, r), v)) continue;
         } else if (!was) continue;
-        if (was) {
+        // A bound is never a NaN, so replacing a NaN takes none away.
+        const old_nan = (T == f32 or T == f64) and was and std.math.isNan(rowValue(T, values, codes, entries_ptr, r));
+        if (was and !old_nan and !(e.replaced_min and e.replaced_max)) {
             const old = plainOf(T, rowValue(T, values, codes, entries_ptr, r), &buf);
-            if (chunk_bounds.min) |m| if (std.mem.eql(u8, m, old)) {
+            if (chunk_bounds.min) |m| if (std.mem.eql(u8, m, old) or
+                (several_forms and !statistics.boundsInverted(chunk.elem.type.?, stored, old, m)))
+            {
                 e.replaced_min = true;
             };
-            if (chunk_bounds.max) |m| if (std.mem.eql(u8, m, old)) {
+            if (chunk_bounds.max) |m| if (std.mem.eql(u8, m, old) or
+                (several_forms and !statistics.boundsInverted(chunk.elem.type.?, stored, m, old)))
+            {
                 e.replaced_max = true;
             };
         }

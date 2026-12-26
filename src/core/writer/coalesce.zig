@@ -39,6 +39,10 @@ const Page = struct {
 const Column = struct {
     ci: usize,
     elem: schema.SchemaElement,
+    codec: schema.CompressionCodec,
+    /// The pages' definition levels, the same in every source. Each source was asked by its own name for the column:
+    /// files that go together may spell it `s` and `S`.
+    max_def: i32,
     maps: [][]const u32,
     pages: std.ArrayList(Page) = .empty,
     dictionary: std.ArrayList(u8) = .empty,
@@ -69,7 +73,13 @@ pub const Plan = struct {
             const cm0 = first.rg.columns.items[ci].meta_data orelse return null;
             const elem = (first.meta.storedSchema(cm0.path_in_schema.items) orelse return null).element;
             if (schema.isFloat16(elem)) return null;
-            col.* = .{ .ci = ci, .elem = elem, .maps = try a.alloc([]const u32, sources.len) };
+            col.* = .{
+                .ci = ci,
+                .elem = elem,
+                .codec = cm0.codec,
+                .max_def = first.meta.storedLevels(cm0.path_in_schema.items).max_def,
+                .maps = try a.alloc([]const u32, sources.len),
+            };
             @memset(col.maps, &.{});
             var intern: std.StringHashMap(u32) = .init(a);
             defer intern.deinit();
@@ -114,7 +124,8 @@ pub const Plan = struct {
                 const se = (s.meta.storedSchema(cm.path_in_schema.items) orelse return null).element;
                 const levels = s.meta.storedLevels(cm.path_in_schema.items);
                 if (chunk.encrypted or chunk.file_path != null or levels.max_rep != 0 or
-                    cm.num_values != s.rg.num_rows or cm.type != cm0.type or cm.codec != cm0.codec or
+                    levels.max_def != col.max_def or cm.num_values != s.rg.num_rows or
+                    cm.type != cm0.type or cm.codec != col.codec or
                     fast.writerPolicy(chunk, s.meta) != .trust or !compatible(elem, se)) return null;
                 if (s.meta.columnOrderOf(cm.path_in_schema.items)) |order| {
                     if (order != schema.COLUMN_ORDER_TYPE_DEFINED) bounds_usable = false;
@@ -289,7 +300,6 @@ pub const Plan = struct {
     ) !schema.RowGroup {
         var columns: std.ArrayList(schema.ColumnChunk) = .empty;
         for (p.columns) |col| {
-            const cm0 = p.sources[0].rg.columns.items[col.ci].meta_data.?;
             var chunk = fast.shiftChunk(&p.sources[0].rg.columns.items[col.ci], 0);
             const cm = &chunk.meta_data.?;
             cm.encodings = .empty;
@@ -307,7 +317,7 @@ pub const Plan = struct {
             if (col.has_dictionary) {
                 _ = scratch.reset(.retain_capacity);
                 const sa = scratch.allocator();
-                const body = try compression.compress(sa, col.dictionary.items, cm0.codec);
+                const body = try compression.compress(sa, col.dictionary.items, col.codec);
                 const h: schema.PageHeader = .{ .type = .DICTIONARY_PAGE, .compressed_page_size = std.math.cast(i32, body.len) orelse return error.TooLarge, .uncompressed_page_size = std.math.cast(i32, col.dictionary.items.len) orelse return error.TooLarge, .crc = null, .data_page_header = null, .data_page_header_v2 = null, .dictionary_page_header = .{ .num_values = @intCast(col.entries.items.len), .encoding = .PLAIN, .is_sorted = false } };
                 cm.dictionary_page_offset = @intCast(out.pos());
                 const hl = try writePage(sa, out, h, body);
@@ -344,7 +354,7 @@ pub const Plan = struct {
                         cm.total_uncompressed_size += @intCast(pg.header_len + @as(usize, @intCast(h.uncompressed_page_size)));
                     }
                 } else {
-                    const rewritten = try remap(sa, source.meta, cm0, h, original[pg.header_len..], map, col.entries.items.len);
+                    const rewritten = try remap(sa, &col, h, original[pg.header_len..], map);
                     h.compressed_page_size = std.math.cast(i32, rewritten.body.len) orelse return error.TooLarge;
                     h.uncompressed_page_size = std.math.cast(i32, rewritten.uncompressed) orelse return error.TooLarge;
                     if (h.crc != null) h.crc = @bitCast(std.hash.Crc32.hash(rewritten.body));
@@ -535,21 +545,20 @@ fn mergeStats(acc: *schema.Statistics, s: schema.Statistics, elem: *const schema
     }
 }
 const Rewritten = struct { body: []const u8, uncompressed: usize };
-fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.ColumnMetaData, h: schema.PageHeader, body: []const u8, map: []const u32, entries: usize) !Rewritten {
+fn remap(a: std.mem.Allocator, col: *const Column, h: schema.PageHeader, body: []const u8, map: []const u32) !Rewritten {
     var level_len: usize = 0;
     var present: usize = 0;
     var plain: []const u8 = undefined;
     var compress_values = true;
     if (h.data_page_header) |dh| {
-        plain = try compression.decompress(a, body, cm.codec, @intCast(h.uncompressed_page_size));
+        plain = try compression.decompress(a, body, col.codec, @intCast(h.uncompressed_page_size));
         present = @intCast(dh.num_values);
-        const max_def = meta.storedLevels(cm.path_in_schema.items).max_def;
-        if (max_def > 0) {
+        if (col.max_def > 0) {
             if (dh.definition_level_encoding != .RLE or plain.len < 4) return error.BadPageHeader;
             const len = std.mem.readInt(u32, plain[0..4], .little);
             if (len > plain.len - 4) return error.TruncatedPage;
-            var d = rle.HybridRleDecoder.init(plain[4..][0..len], enc.bitWidthFor(@intCast(max_def)));
-            present = try d.countPresentLevels(@intCast(max_def), present);
+            var d = rle.HybridRleDecoder.init(plain[4..][0..len], enc.bitWidthFor(@intCast(col.max_def)));
+            present = try d.countPresentLevels(@intCast(col.max_def), present);
             level_len = 4 + len;
         }
     } else {
@@ -560,7 +569,7 @@ fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.Colu
         level_len = @intCast(dh.definition_levels_byte_length);
         if (level_len > body.len or level_len > @as(usize, @intCast(h.uncompressed_page_size))) return error.TruncatedPage;
         compress_values = dh.is_compressed;
-        const v = if (compress_values) try compression.decompress(a, body[level_len..], cm.codec, @as(usize, @intCast(h.uncompressed_page_size)) - level_len) else body[level_len..];
+        const v = if (compress_values) try compression.decompress(a, body[level_len..], col.codec, @as(usize, @intCast(h.uncompressed_page_size)) - level_len) else body[level_len..];
         plain = try std.mem.concat(a, u8, &.{ body[0..level_len], v });
     }
     const values = plain[level_len..];
@@ -574,14 +583,14 @@ fn remap(a: std.mem.Allocator, meta: *const schema.FileMetaData, cm: schema.Colu
             id.* = map[id.*];
         }
     }
-    const width = enc.dictIndexBitWidth(entries);
+    const width = enc.dictIndexBitWidth(col.entries.items.len);
     const encoded = try rle.encode(a, ids, width);
     const codes = try std.mem.concat(a, u8, &.{ &.{width}, encoded });
     if (h.data_page_header != null) {
         const joined = try std.mem.concat(a, u8, &.{ plain[0..level_len], codes });
-        return .{ .body = try compression.compress(a, joined, cm.codec), .uncompressed = joined.len };
+        return .{ .body = try compression.compress(a, joined, col.codec), .uncompressed = joined.len };
     }
-    const stored = if (compress_values) try compression.compress(a, codes, cm.codec) else codes;
+    const stored = if (compress_values) try compression.compress(a, codes, col.codec) else codes;
     return .{ .body = try std.mem.concat(a, u8, &.{ plain[0..level_len], stored }), .uncompressed = level_len + codes.len };
 }
 
@@ -604,11 +613,20 @@ const TestOut = struct {
 };
 
 fn testSource(a: std.mem.Allocator, dict: ?[]const i32, vals: []const u32, v2: bool, all_null: bool) !Source {
+    const defs = try a.alloc(u32, vals.len);
+    @memset(defs, 0);
+    return testColumn(a, "x", dict, if (all_null) &.{} else vals, v2, if (all_null) defs else null);
+}
+
+/// A file with one page of the column `name`: `vals` are the values there, or their places in `dict`, and `defs` says
+/// for each row of a nullable column whether it has one.
+fn testColumn(a: std.mem.Allocator, name: []const u8, dict: ?[]const i32, vals: []const u32, v2: bool, defs: ?[]const u32) !Source {
+    const rows = if (defs) |d| d.len else vals.len;
     var out: TestOut = .{ .arena = a };
     var raw: std.ArrayList(u8) = .empty;
-    const elem: schema.SchemaElement = .{ .type = .INT32, .type_length = null, .repetition_type = if (all_null) .OPTIONAL else .REQUIRED, .name = "x", .num_children = null, .scale = null, .precision = null, .field_id = null };
+    const elem: schema.SchemaElement = .{ .type = .INT32, .type_length = null, .repetition_type = if (defs != null) .OPTIONAL else .REQUIRED, .name = name, .num_children = null, .scale = null, .precision = null, .field_id = null };
     const meta = try a.create(schema.FileMetaData);
-    meta.* = .{ .version = 1, .schema = .empty, .row_groups = .empty, .num_rows = @intCast(vals.len), .created_by = schema.ZPQ_CREATED_BY };
+    meta.* = .{ .version = 1, .schema = .empty, .row_groups = .empty, .num_rows = @intCast(rows), .created_by = schema.ZPQ_CREATED_BY };
     var root = elem;
     root.type = null;
     root.name = "schema";
@@ -631,23 +649,21 @@ fn testSource(a: std.mem.Allocator, dict: ?[]const i32, vals: []const u32, v2: b
     }
     const data_at = out.pos();
     raw = .empty;
-    if (all_null) {
-        const levels = try rle.encode(a, try a.alloc(u32, 0), 1);
-        _ = levels;
-        const defs = try a.alloc(u32, vals.len);
-        @memset(defs, 0);
-        const dl = try rle.encode(a, defs, 1);
+    var level_len: usize = 0;
+    if (defs) |d| {
+        const levels = try rle.encode(a, d, 1);
         if (!v2) {
             var b: [4]u8 = undefined;
-            std.mem.writeInt(u32, &b, @intCast(dl.len), .little);
+            std.mem.writeInt(u32, &b, @intCast(levels.len), .little);
             try raw.appendSlice(a, &b);
         }
-        try raw.appendSlice(a, dl);
-        if (dict != null) try raw.append(a, 0);
-    } else if (dict != null) {
-        const width = enc.bitWidthFor(@intCast(dict.?.len -| 1));
+        try raw.appendSlice(a, levels);
+        level_len = levels.len;
+    }
+    if (dict) |d| {
+        const width = enc.bitWidthFor(@intCast(d.len -| 1));
         try raw.append(a, width);
-        try raw.appendSlice(a, try rle.encode(a, vals, width));
+        if (vals.len > 0) try raw.appendSlice(a, try rle.encode(a, vals, width));
     } else for (vals) |v| {
         var b: [4]u8 = undefined;
         std.mem.writeInt(u32, &b, v, .little);
@@ -659,15 +675,15 @@ fn testSource(a: std.mem.Allocator, dict: ?[]const i32, vals: []const u32, v2: b
     h.uncompressed_page_size = h.compressed_page_size;
     h.crc = @bitCast(std.hash.Crc32.hash(raw.items));
     const encoding: schema.Encoding = if (dict != null) .RLE_DICTIONARY else .PLAIN;
-    if (v2) h.data_page_header_v2 = .{ .num_values = @intCast(vals.len), .num_nulls = if (all_null) @intCast(vals.len) else 0, .num_rows = @intCast(vals.len), .encoding = encoding, .definition_levels_byte_length = if (all_null) @intCast(raw.items.len - @intFromBool(dict != null)) else 0, .repetition_levels_byte_length = 0, .is_compressed = false } else h.data_page_header = .{ .num_values = @intCast(vals.len), .encoding = encoding, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE };
+    if (v2) h.data_page_header_v2 = .{ .num_values = @intCast(rows), .num_nulls = @intCast(rows - vals.len), .num_rows = @intCast(rows), .encoding = encoding, .definition_levels_byte_length = @intCast(level_len), .repetition_levels_byte_length = 0, .is_compressed = false } else h.data_page_header = .{ .num_values = @intCast(rows), .encoding = encoding, .definition_level_encoding = .RLE, .repetition_level_encoding = .RLE };
     uncompressed += try writePage(a, &out, h, raw.items);
     uncompressed += raw.items.len;
     var path: schema.StringList = .empty;
-    try path.append(a, "x");
+    try path.append(a, name);
     var encodings: schema.EncodingList = .empty;
     try encodings.appendSlice(a, &.{ .PLAIN, .RLE, encoding });
-    var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = @intCast(vals.len), .total_byte_size = @intCast(uncompressed) };
-    try rg.columns.append(a, .{ .file_path = null, .file_offset = @intCast(data_at), .meta_data = .{ .type = .INT32, .codec = .UNCOMPRESSED, .num_values = @intCast(vals.len), .encodings = encodings, .path_in_schema = path, .data_page_offset = @intCast(data_at), .dictionary_page_offset = if (dict != null) 0 else null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(uncompressed) } });
+    var rg: schema.RowGroup = .{ .columns = .empty, .num_rows = @intCast(rows), .total_byte_size = @intCast(uncompressed) };
+    try rg.columns.append(a, .{ .file_path = null, .file_offset = @intCast(data_at), .meta_data = .{ .type = .INT32, .codec = .UNCOMPRESSED, .num_values = @intCast(rows), .encodings = encodings, .path_in_schema = path, .data_page_offset = @intCast(data_at), .dictionary_page_offset = if (dict != null) 0 else null, .index_page_offset = null, .total_compressed_size = @intCast(out.pos()), .total_uncompressed_size = @intCast(uncompressed) } });
     try meta.row_groups.append(a, rg);
     return .{ .bytes = out.buffer.items, .meta = meta, .rg = &meta.row_groups.items[0] };
 }
@@ -698,6 +714,36 @@ test "coalesce dictionaries remap indices across V1 V2 and PLAIN pages; indexes 
         if (h.crc) |crc| try std.testing.expectEqual(@as(u32, @bitCast(crc)), std.hash.Crc32.hash(out.buffer.items[@as(usize, @intCast(loc.offset)) + r.pos ..][0..@intCast(h.compressed_page_size)]));
     }
     try std.testing.expect((try Plan.init(a, sources[0..2], null, .{ .dictionary_limit = 8 })) == null);
+}
+
+test "coalesce: files that spell a column in other letters keep its rows, whichever comes first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const column = @import("../parquet/column.zig");
+    for ([_]bool{ false, true }) |v2| for ([_]bool{ false, true }) |nullable| for ([_][2][]const u8{
+        .{ "s", "S" }, .{ "S", "s" }, .{ "s", "s" },
+    }) |names| {
+        errdefer std.debug.print("v2 {} nullable {} {s} {s}\n", .{ v2, nullable, names[0], names[1] });
+        // The second file's codes change, so its page is written anew.
+        const defs: ?[]const u32 = if (nullable) &.{ 1, 0, 1, 1, 0 } else null;
+        const sources = [_]Source{
+            try testColumn(a, names[0], &.{ 10, 20 }, &.{ 0, 1, 0 }, v2, defs),
+            try testColumn(a, names[1], &.{ 30, 20 }, &.{ 0, 1, 1 }, v2, defs),
+        };
+        const plan = (try Plan.init(a, &sources, null, .{})).?;
+        var out: TestOut = .{ .arena = a };
+        const rg = try plan.write(a, &out);
+        try std.testing.expectEqualStrings(names[0], rg.columns.items[0].meta_data.?.path_in_schema.items[0]);
+        const levels: schema.Levels = .{ .max_def = @intFromBool(nullable), .max_rep = 0 };
+        var reader = column.ColumnChunkReader(i32).init(out.buffer.items, .UNCOMPRESSED, levels, a);
+        const got = try reader.readAll(@intCast(rg.num_rows));
+        if (nullable) {
+            try std.testing.expectEqualSlices(u32, &.{ 1, 0, 1, 1, 0, 1, 0, 1, 1, 0 }, got.def_levels.?);
+            for ([_]usize{ 0, 2, 3, 5, 7, 8 }, [_]i32{ 10, 20, 10, 30, 20, 20 }) |row, want|
+                try std.testing.expectEqual(want, got.values[row]);
+        } else try std.testing.expectEqualSlices(i32, &.{ 10, 20, 10, 30, 20, 20 }, got.values);
+    };
 }
 
 test "coalesce empty dictionaries with all NULL chunks have no fabricated values" {

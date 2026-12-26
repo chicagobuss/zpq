@@ -260,6 +260,34 @@ test "written files: a copy has the rows that the filter leaves and no others" {
     }
 }
 
+test "written files: a copy of files that spell a column in other letters has all their rows" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const source = try std.fmt.allocPrint(a, "{s}/source.parquet", .{dir});
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.parquet", .data = try fileOf(a, &.{600}) });
+    try tmp.dir.createDirPath(io, "pair");
+    // `k` has NULLs and a dictionary, and each file has values that the other lacks.
+    const forms = [_][]const u8{ "k, id AS n", "k AS K, id AS N" };
+    for ([_][2]usize{ .{ 0, 1 }, .{ 1, 0 } }) |order| {
+        for (order, [_][]const u8{ "pair/1.parquet", "pair/2.parquet" }, [_][]const u8{ "k < 30", "k > 20" }) |form, name, part| {
+            const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM '{s}' WHERE {s} OR k IS NULL", .{ forms[form], source, part });
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = try written(a, sql, .{}, 1, null) });
+        }
+        const both = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/pair/*.parquet'", .{dir});
+        const made: Copied = try .of(a, .{ .sql = both }, 1, false);
+        try t.expectEqual(@as(usize, 2), made.groups);
+        const groups = (try metadata.open(a, made.bytes)).row_groups.items;
+        try t.expectEqual(@as(usize, 1), groups.len);
+        try tmp.dir.writeFile(io, .{ .sub_path = "both.parquet", .data = made.bytes });
+        const again = try std.fmt.allocPrint(a, "SELECT * FROM '{s}/both.parquet'", .{dir});
+        try t.expectEqualStrings(try rowsOf(a, both), try rowsOf(a, again));
+    }
+}
+
 test "written files: a copy with another codec is the same from any number of workers" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();

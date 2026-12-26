@@ -552,7 +552,7 @@ test "spine read: tiles hold a column's values in the type that all files agree 
         var near = f.meta.*;
         near.leaf_index = null; // it knows the schema from before
         const metas: [2]schema.FileMetaData = if (other == .from_null_type) .{ far, near } else .{ near, far };
-        const settled = try column_types.settle(a, &metas);
+        const settled = try column_types.settleAs(a, &metas, &.{});
         f.meta = &settled[0];
         for (f.columns) |slot| {
             const path = f.meta.row_groups.items[0].columns.items[slot.column.id.index()].meta_data.?.path_in_schema.items;

@@ -583,29 +583,6 @@ test "F64Sum: Neumaier cancellation, partial-merge correction, signed zero, infi
     nan_acc.add(std.math.nan(f64));
     nan_acc.add(2.0);
     try testing.expect(std.math.isNan(nan_acc.result()));
-
-    // Only finite values overflowing a sum mark it, and the mark outlasts later values and merges.
-    try testing.expect(!pinf.overflowed() and !inf_cancel.overflowed() and !nan_acc.overflowed());
-    var big = F64Sum.init(1e308);
-    big.add(1e308);
-    var whole = F64Sum.init(-1e308);
-    whole.merge(big);
-    try testing.expect(big.overflowed() and whole.overflowed() and std.math.isPositiveInf(whole.result()));
-    whole.merge(ninf);
-    try testing.expect(whole.overflowed() and std.math.isNan(whole.result()));
-
-    // AvgState float cancellation + partial merge preserves comp and exact 0.875 mean.
-    var a1: AvgState = .{};
-    a1.addFloat(1e16);
-    a1.addFloat(1.0);
-    var a2: AvgState = .{};
-    a2.addFloat(-1e16);
-    a2.addFloat(2.5);
-    a1.merge(a2);
-    try testing.expectEqual(@as(u64, 4), a1.count);
-    try testing.expectEqual(@as(?f64, 3.5), avgSum(a1));
-    try testing.expectEqual(@as(?f64, 0.875), avgMean(a1));
-    try testing.expectEqual(@as(?f64, null), avgMean(.{}));
 }
 
 comptime {

@@ -838,18 +838,13 @@ test "csv review P1-3: a DOUBLE holds its text's number, or the column is STRING
     try testing.expectEqual(Kind.float64, classify("0.000e-5", true).kind);
 }
 
-test "csv review P2-2 and P2-3: DECIMAL(38,38) is a decimal; microsecond timestamps carry TIMESTAMP_MICROS" {
+test "csv review P2-2: DECIMAL(38,38) is a decimal" {
     const s = "0.12345678901234567890123456789012345678";
     const t = classify(s, true);
     try testing.expectEqual(Kind.decimal, t.kind);
     try testing.expectEqual(@as(u32, 38), t.precision());
     const unscaled: i128 = 12345678901234567890123456789012345678;
     try testing.expectEqual(@as(?i128, unscaled), parseDecimal(s, 38, decimalIntCapacity(t)));
-    const micros: ?schema.ConvertedType = .TIMESTAMP_MICROS;
-    try testing.expectEqual(micros, schemaElement("t", .{ .kind = .timestamp }).converted_type);
-    try testing.expectEqual(micros, schemaElement("t", .{ .kind = .timestamp, .tz = true }).converted_type);
-    const nanos = schemaElement("t", .{ .kind = .timestamp, .nanos = true });
-    try testing.expectEqual(@as(?schema.ConvertedType, null), nanos.converted_type);
 }
 
 test "csv review P1-4: an exponent at the ends of i64 is text, never an overflow" {

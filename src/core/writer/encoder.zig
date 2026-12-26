@@ -2709,6 +2709,53 @@ fn encodeSegmentsViaPlan(arena: std.mem.Allocator, in: ColumnInput) Error!Encode
     return p.finishSegments(arena, pages);
 }
 
+fn decodeViaSliceReader(
+    arena: std.mem.Allocator,
+    elem: schema.SchemaElement,
+    enc: EncodedColumn,
+    n: usize,
+) !column_view.Column {
+    const slice_reader = @import("../consumer/slice_reader.zig");
+    var file_meta: schema.FileMetaData = .{
+        .version = 2,
+        .schema = .empty,
+        .num_rows = @intCast(n),
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    try file_meta.schema.append(arena, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "schema",
+        .num_children = 1,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    var elem_named = elem;
+    if (enc.meta.path_in_schema.items.len == 1) elem_named.name = enc.meta.path_in_schema.items[0];
+    try file_meta.schema.append(arena, elem_named);
+    var columns: std.ArrayList(schema.ColumnChunk) = .empty;
+    try columns.append(arena, .{ .file_path = null, .file_offset = 0, .meta_data = enc.meta });
+    try file_meta.row_groups.append(arena, .{
+        .columns = columns,
+        .total_byte_size = @intCast(enc.bytes.len),
+        .num_rows = @intCast(n),
+    });
+    var reader = (try slice_reader.SliceReader.init(
+        arena,
+        testing.allocator,
+        &file_meta.row_groups.items[0],
+        &file_meta,
+        .{ .bytes = enc.bytes, .byte_origin = 0 },
+        0,
+        .{},
+    )).?;
+    defer reader.deinit();
+    return reader.next(arena, n);
+}
+
 test "statistics populate legacy bounds only where their signed order is the type order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3025,9 +3072,7 @@ test "Statistics with only null_count round-trips through thrift" {
     try testing.expectEqual(@as(?[]const u8, null), round.max_value);
 }
 
-const decimal_mod_test = @import("../parquet/decimal.zig");
-
-test "encodeDecimalFlba round-trips i128 through decodeColumnAsI128 (DECIMAL(38,8))" {
+test "encodeDecimalFlba round-trips i128 through SliceReader (DECIMAL(38,8))" {
     var arena_s = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_s.deinit();
     const arena = arena_s.allocator();
@@ -3055,10 +3100,8 @@ test "encodeDecimalFlba round-trips i128 through decodeColumnAsI128 (DECIMAL(38,
     const enc = try encodeViaPlan(arena, .{ .values = .{ .i128 = col }, .schema_elem = &elem, .path_in_schema = &[_][]const u8{"cost"}, .codec = .UNCOMPRESSED });
     try testing.expectEqual(schema.Type.FIXED_LEN_BYTE_ARRAY, enc.meta.type);
 
-    const kind = decimal_mod_test.kindFromSchema(&elem).?;
-    const levels = schema.Levels{ .max_def = 0, .max_rep = 0 };
-    const back = try decimal_mod_test.decodeColumnAsI128WithOptions(arena, enc.bytes, .UNCOMPRESSED, levels, vals.len, kind, .{});
-    for (vals, 0..) |v, i| try testing.expectEqual(v, back.values[i]);
+    const back = (try decodeViaSliceReader(arena, elem, enc, vals.len)).f64.unscaled.?.i128;
+    for (vals, 0..) |v, i| try testing.expectEqual(v, back[i]);
 }
 
 test "a dictionary chunk's statistics, taken over its entries, equal those of a scan over every row" {
@@ -3560,7 +3603,6 @@ fn flbaElem(width: i32, repetition: schema.FieldRepetitionType) schema.SchemaEle
 }
 
 test "a FIXED_LEN_BYTE_ARRAY column is written in FLBA's PLAIN form (no lengths), never as DELTA_LENGTH_BYTE_ARRAY" {
-    const consumer_column = @import("../consumer/column.zig");
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -3588,8 +3630,7 @@ test "a FIXED_LEN_BYTE_ARRAY column is written in FLBA's PLAIN form (no lengths)
     try testing.expectEqualSlices(u8, try std.mem.concat(a, u8, &unrelated), plain_pages[0].payload);
     try testing.expect(std.mem.indexOfScalar(schema.Encoding, plain.meta.encodings.items, .DELTA_LENGTH_BYTE_ARRAY) ==
         null);
-    const flat: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
-    const plain_back = try consumer_column.decodeFlbaColumnWithOptions(a, plain.bytes, .UNCOMPRESSED, flat, 200, 16, .{});
+    const plain_back = (try decodeViaSliceReader(a, required, plain, 200)).string;
     for (unrelated, plain_back.values) |want, got| try testing.expectEqualSlices(u8, want, got);
 
     // Nullable: the page ends with the present values alone, after the definition levels.
@@ -3628,7 +3669,7 @@ test "a FIXED_LEN_BYTE_ARRAY column is written in FLBA's PLAIN form (no lengths)
     const dict_pages = try testPages(a, dict.bytes);
     try testing.expectEqual(schema.PageType.DICTIONARY_PAGE, dict_pages[0].header.type);
     try testing.expectEqualSlices(u8, try std.mem.concat(a, u8, entries[0..3]), dict_pages[0].payload);
-    const dict_back = try consumer_column.decodeFlbaColumnWithOptions(a, dict.bytes, .UNCOMPRESSED, flat, 200, 16, .{});
+    const dict_back = (try decodeViaSliceReader(a, required, dict, 200)).string;
     for (repeated, dict_back.values) |want, got| try testing.expectEqualSlices(u8, want, got);
     const coded = try encodeViaPlan(a, .{
         .values = .{ .string = .{ .values = &.{}, .codes = &codes, .dict = &entries } },
@@ -4168,10 +4209,8 @@ test "a chunk under a small page target splits into pages that read back as the 
         const enc = try encodeViaPlan(a, splitInput(.{ .i128 = .{ .values = vals } }, &elem, .UNCOMPRESSED));
         try testing.expect(enc.pages.len >= n * 16 / 300);
         try testing.expectEqual(@as(usize, n), try expectPagesWithin(a, enc, limit));
-        const kind = decimal_mod_test.kindFromSchema(&elem).?;
-        const flat: schema.Levels = .{ .max_def = 0, .max_rep = 0 };
-        const back = try decimal_mod_test.decodeColumnAsI128(a, enc.bytes, .UNCOMPRESSED, flat, n, kind);
-        try testing.expectEqualSlices(i128, vals, back.values);
+        const back = (try decodeViaSliceReader(a, elem, enc, n)).f64.unscaled.?.i128;
+        try testing.expectEqualSlices(i128, vals, back);
     }
 }
 

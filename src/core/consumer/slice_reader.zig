@@ -1732,3 +1732,354 @@ test "retained delta pages reset under the decode ledger, including optional lev
     pool_live = false;
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
+
+fn singleChunkMeta(
+    a: std.mem.Allocator,
+    elem: schema.SchemaElement,
+    bytes: []const u8,
+    codec: schema.CompressionCodec,
+    num_values: usize,
+) !schema.FileMetaData {
+    var file_meta: schema.FileMetaData = .{
+        .version = 2,
+        .schema = .empty,
+        .num_rows = @intCast(num_values),
+        .created_by = null,
+        .row_groups = .empty,
+    };
+    try file_meta.schema.append(a, .{
+        .type = null,
+        .type_length = null,
+        .repetition_type = .REQUIRED,
+        .name = "schema",
+        .num_children = 1,
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    });
+    try file_meta.schema.append(a, elem);
+    var path: std.ArrayList([]const u8) = .empty;
+    try path.append(a, elem.name);
+    var columns: std.ArrayList(schema.ColumnChunk) = .empty;
+    try columns.append(a, .{
+        .file_path = null,
+        .file_offset = 0,
+        .meta_data = .{
+            .type = elem.type.?,
+            .encodings = .empty,
+            .path_in_schema = path,
+            .codec = codec,
+            .num_values = @intCast(num_values),
+            .total_uncompressed_size = @intCast(bytes.len),
+            .total_compressed_size = @intCast(bytes.len),
+            .data_page_offset = 0,
+            .index_page_offset = null,
+            .dictionary_page_offset = null,
+            .statistics = null,
+            .encoding_stats = null,
+            .bloom_filter_offset = null,
+            .bloom_filter_length = null,
+        },
+    });
+    try file_meta.row_groups.append(a, .{
+        .columns = columns,
+        .total_byte_size = @intCast(bytes.len),
+        .num_rows = @intCast(num_values),
+    });
+    return file_meta;
+}
+
+fn decodeSingleChunk(
+    a: std.mem.Allocator,
+    elem: schema.SchemaElement,
+    bytes: []const u8,
+    codec: schema.CompressionCodec,
+    num_values: usize,
+) !column_view.Column {
+    var meta = try singleChunkMeta(a, elem, bytes, codec, num_values);
+    var reader = (try SliceReader.init(
+        a,
+        std.testing.allocator,
+        &meta.row_groups.items[0],
+        &meta,
+        .{ .bytes = bytes, .byte_origin = 0 },
+        0,
+        .{},
+    )).?;
+    defer reader.deinit();
+    return reader.next(a, num_values);
+}
+
+fn checkDecimalFixture(
+    fixture_path: []const u8,
+    expected_physical: schema.Type,
+    expected_precision: i32,
+    expected_byte_width: u8,
+) !void {
+    const testing = std.testing;
+    const file_bytes = metadata.readFileSlice(fixture_path, testing.allocator) catch |err| {
+        if (err == error.FileNotFound) return error.SkipZigTest;
+        return err;
+    };
+    defer testing.allocator.free(file_bytes);
+
+    var meta = try metadata.open(testing.allocator, file_bytes);
+    defer meta.deinit(testing.allocator);
+
+    try testing.expect(meta.row_groups.items.len >= 1);
+    const rg0 = &meta.row_groups.items[0];
+    try testing.expect(rg0.columns.items.len >= 1);
+
+    const path: [1][]const u8 = .{"value"};
+    const elem = meta.settledSchema(&path) orelse return error.SchemaLookupFailed;
+    const kind = decimal_mod.kindFromSchema(&elem) orelse return error.NotRecognisedAsDecimal;
+    try testing.expectEqual(expected_physical, kind.physical);
+    try testing.expectEqual(expected_precision, kind.precision);
+    try testing.expectEqual(@as(i32, 2), kind.scale);
+    try testing.expectEqual(expected_byte_width, kind.byte_width);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var reader = (try SliceReader.init(a, testing.allocator, rg0, &meta, .{ .bytes = file_bytes, .byte_origin = 0 }, 0, .{})).?;
+    defer reader.deinit();
+    const col = (try reader.next(a, @intCast(rg0.num_rows))).f64;
+
+    try testing.expectEqual(@as(usize, 24), col.values.len);
+    var sum: f64 = 0;
+    for (col.values, 0..) |v, i| {
+        const present = if (col.def_levels) |dl| dl[i] == col.max_def else true;
+        if (!present) continue;
+        sum += v;
+        try testing.expectApproxEqAbs(@as(f64, @floatFromInt(i + 1)), v, 1e-9);
+        const raw: i128 = switch (col.unscaled.?) {
+            .i32 => |s| s[i],
+            .i64 => |s| s[i],
+            .i128 => |s| s[i],
+        };
+        try testing.expectEqual(@as(i128, @intCast((i + 1) * 100)), raw);
+    }
+    try testing.expectApproxEqAbs(@as(f64, 300.0), sum, 1e-9);
+}
+
+test "SliceReader decodes Apache parquet-testing decimal fixtures (int32, int64, flba, legacy flba, byte_array)" {
+    const cases = [_]struct { path: []const u8, physical: schema.Type, precision: i32, byte_width: u8 }{
+        .{ .path = "data/parquet-testing/data/int32_decimal.parquet", .physical = .INT32, .precision = 4, .byte_width = 0 },
+        .{ .path = "data/parquet-testing/data/int64_decimal.parquet", .physical = .INT64, .precision = 10, .byte_width = 0 },
+        .{ .path = "data/parquet-testing/data/fixed_length_decimal.parquet", .physical = .FIXED_LEN_BYTE_ARRAY, .precision = 25, .byte_width = 11 },
+        .{ .path = "data/parquet-testing/data/fixed_length_decimal_legacy.parquet", .physical = .FIXED_LEN_BYTE_ARRAY, .precision = 13, .byte_width = 6 },
+        .{ .path = "data/parquet-testing/data/byte_array_decimal.parquet", .physical = .BYTE_ARRAY, .precision = 4, .byte_width = 0 },
+    };
+    for (cases) |c| try checkDecimalFixture(c.path, c.physical, c.precision, c.byte_width);
+}
+
+fn decimalPagesChunk(arena: std.mem.Allocator, pages: []const struct { bool, i32, []const u8 }) ![]const u8 {
+    const thrift = @import("../thrift.zig");
+    var chunk: std.ArrayList(u8) = .empty;
+    for (pages) |pg| {
+        const dictionary, const n, const body = pg;
+        const header = schema.PageHeader{
+            .type = if (dictionary) .DICTIONARY_PAGE else .DATA_PAGE,
+            .uncompressed_page_size = @intCast(body.len),
+            .compressed_page_size = @intCast(body.len),
+            .crc = null,
+            .data_page_header = if (dictionary) null else .{
+                .num_values = n,
+                .encoding = .RLE_DICTIONARY,
+                .definition_level_encoding = .RLE,
+                .repetition_level_encoding = .RLE,
+            },
+            .dictionary_page_header = if (!dictionary)
+                null
+            else
+                .{ .num_values = n, .encoding = .PLAIN, .is_sorted = null },
+            .data_page_header_v2 = null,
+        };
+        var w = thrift.Writer.init(arena);
+        try header.write(&w);
+        try chunk.appendSlice(arena, w.bytes());
+        try chunk.appendSlice(arena, body);
+    }
+    return chunk.items;
+}
+
+test "SliceReader: FLBA DECIMAL rejects width > 16 and a second dictionary page, after data or after the first" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const wide_elem: schema.SchemaElement = .{
+        .type = .FIXED_LEN_BYTE_ARRAY,
+        .type_length = 17,
+        .repetition_type = .REQUIRED,
+        .name = "d",
+        .num_children = 0,
+        .converted_type = null,
+        .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 39 } },
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    try testing.expectError(error.DecimalByteWidthTooLarge, decodeSingleChunk(a, wide_elem, &.{0}, .UNCOMPRESSED, 1));
+
+    const elem: schema.SchemaElement = .{
+        .type = .FIXED_LEN_BYTE_ARRAY,
+        .type_length = 4,
+        .repetition_type = .REQUIRED,
+        .name = "d",
+        .num_children = 0,
+        .converted_type = null,
+        .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } },
+        .scale = null,
+        .precision = null,
+        .field_id = null,
+    };
+    const dict: [8]u8 = @splat(0); // two 4-byte entries
+    const data = [_]u8{ 1, 2 << 1, 0 };
+    const dict_page = .{ true, 2, @as([]const u8, &dict) };
+    const data_page = .{ false, 2, @as([]const u8, &data) };
+    const back_to_back = try decimalPagesChunk(a, &.{ dict_page, dict_page, data_page });
+    try testing.expectError(error.UnexpectedDictionaryPage, decodeSingleChunk(a, elem, back_to_back, .UNCOMPRESSED, 2));
+    const after_data = try decimalPagesChunk(a, &.{ dict_page, data_page, dict_page, data_page });
+    try testing.expectError(error.UnexpectedDictionaryPage, decodeSingleChunk(a, elem, after_data, .UNCOMPRESSED, 4));
+    const good = try decimalPagesChunk(a, &.{ dict_page, data_page });
+    const col = (try decodeSingleChunk(a, elem, good, .UNCOMPRESSED, 2)).f64;
+    try testing.expectEqual(@as(usize, 2), col.values.len);
+}
+
+test "decimal: INT32/INT64 backings decode round-trip through encoder and SliceReader" {
+    const testing = std.testing;
+    const encoder = @import("../writer/encoder.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    { // INT32-backed, scale 2 -> raw / 100
+        const raw = [_]i32{ 12345, -6789, 100, 0, 999999 };
+        const elem = schema.SchemaElement{
+            .type = .INT32,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "value",
+            .num_children = 0,
+            .converted_type = .DECIMAL,
+            .logical_type = null,
+            .scale = 2,
+            .precision = 9,
+            .field_id = null,
+        };
+        const p = try encoder.plan(arena, .{
+            .values = .{ .i32 = .{ .values = &raw } },
+            .schema_elem = &elem,
+            .path_in_schema = &[_][]const u8{"value"},
+            .codec = .UNCOMPRESSED,
+        });
+        const built = try arena.alloc(encoder.BuiltPage, p.pageCount());
+        for (built, 0..) |*pg, i| pg.* = try p.page(arena, i);
+        const enc = try p.finish(arena, built);
+        const col = (try decodeSingleChunk(arena, elem, enc.bytes, .UNCOMPRESSED, raw.len)).f64;
+        const want = [_]f64{ 123.45, -67.89, 1.00, 0.0, 9999.99 };
+        try testing.expectEqual(want.len, col.values.len);
+        try testing.expectEqualSlices(i32, &raw, col.unscaled.?.i32);
+        for (want, col.values) |w, g| try testing.expectApproxEqAbs(w, g, 1e-9);
+    }
+
+    { // INT64-backed, scale 3
+        const raw = [_]i64{ 1000, -250, 0, 123456789 };
+        const elem = schema.SchemaElement{
+            .type = .INT64,
+            .type_length = null,
+            .repetition_type = .REQUIRED,
+            .name = "value",
+            .num_children = 0,
+            .converted_type = .DECIMAL,
+            .logical_type = null,
+            .scale = 3,
+            .precision = 18,
+            .field_id = null,
+        };
+        const p = try encoder.plan(arena, .{
+            .values = .{ .i64 = .{ .values = &raw } },
+            .schema_elem = &elem,
+            .path_in_schema = &[_][]const u8{"value"},
+            .codec = .UNCOMPRESSED,
+        });
+        const built = try arena.alloc(encoder.BuiltPage, p.pageCount());
+        for (built, 0..) |*pg, i| pg.* = try p.page(arena, i);
+        const enc = try p.finish(arena, built);
+        const col = (try decodeSingleChunk(arena, elem, enc.bytes, .UNCOMPRESSED, raw.len)).f64;
+        const want = [_]f64{ 1.0, -0.25, 0.0, 123456.789 };
+        try testing.expectEqual(want.len, col.values.len);
+        try testing.expectEqualSlices(i64, &raw, col.unscaled.?.i64);
+        for (want, col.values) |w, g| try testing.expectApproxEqAbs(w, g, 1e-6);
+    }
+}
+
+test "decimal: nullable BYTE_ARRAY round-trip to FLBA preserves definition levels and exactness" {
+    const testing = std.testing;
+    const encoder = @import("../writer/encoder.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const elem = schema.SchemaElement{
+        .type = .BYTE_ARRAY,
+        .type_length = null,
+        .repetition_type = .OPTIONAL,
+        .name = "balance",
+        .num_children = 0,
+        .converted_type = .DECIMAL,
+        .logical_type = .{ .DECIMAL = .{ .scale = 2, .precision = 9 } },
+        .scale = 2,
+        .precision = 9,
+        .field_id = null,
+    };
+    const raw_strs = [_][]const u8{
+        "",
+        &[_]u8{ 0x30, 0x39 },
+        &[_]u8{ 0xEC, 0x78 },
+        "",
+        &[_]u8{ 0x0F, 0x42, 0x3F },
+        "",
+        &[_]u8{0x05},
+        "",
+    };
+    const def_levels = [_]u32{ 0, 1, 1, 0, 1, 0, 1, 0 };
+    const p1 = try encoder.plan(arena, .{
+        .values = .{ .string = .{ .values = &raw_strs, .def_levels = &def_levels, .max_def = 1 } },
+        .schema_elem = &elem,
+        .path_in_schema = &[_][]const u8{"balance"},
+        .codec = .UNCOMPRESSED,
+    });
+    const b1 = try arena.alloc(encoder.BuiltPage, p1.pageCount());
+    for (b1, 0..) |*pg, i| pg.* = try p1.page(arena, i);
+    const enc = try p1.finish(arena, b1);
+
+    const decoded = (try decodeSingleChunk(arena, elem, enc.bytes, .UNCOMPRESSED, 8)).f64;
+    const raw = decoded.unscaled.?.i128;
+    try testing.expectEqual(@as(usize, 8), raw.len);
+    try testing.expectEqualSlices(u32, &def_levels, decoded.def_levels.?);
+    try testing.expectEqualSlices(i128, &.{ 0, 12345, -5000, 0, 999999, 0, 5, 0 }, raw);
+
+    // Filter to rows 2..6 and re-encode as FLBA(4) DECIMAL(9, 2).
+    var out_elem = elem;
+    out_elem.type = .FIXED_LEN_BYTE_ARRAY;
+    out_elem.type_length = 4;
+    const kept_vals = raw[2..6];
+    const kept_defs = decoded.def_levels.?[2..6];
+    const p2 = try encoder.plan(arena, .{
+        .values = .{ .i128 = .{ .values = kept_vals, .def_levels = kept_defs, .max_def = 1 } },
+        .schema_elem = &out_elem,
+        .path_in_schema = &[_][]const u8{"balance"},
+        .codec = .UNCOMPRESSED,
+    });
+    const b2 = try arena.alloc(encoder.BuiltPage, p2.pageCount());
+    for (b2, 0..) |*pg, i| pg.* = try p2.page(arena, i);
+    const re_enc = try p2.finish(arena, b2);
+
+    const back = (try decodeSingleChunk(arena, out_elem, re_enc.bytes, .UNCOMPRESSED, 4)).f64;
+    try testing.expectEqualSlices(u32, &.{ 1, 0, 1, 0 }, back.def_levels.?);
+    try testing.expectEqualSlices(i128, &.{ -5000, 0, 999999, 0 }, back.unscaled.?.i128);
+}

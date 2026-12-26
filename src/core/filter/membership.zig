@@ -3672,7 +3672,7 @@ fn eqLeaf(comptime tag: std.meta.Tag(ast.Filter), v: anytype) ast.Filter {
 
 test "fuzz: random values of every filterable type, written with filters, read back, never a false negative" {
     const encoder = @import("../writer/encoder.zig");
-    const filter_eval = @import("eval.zig");
+    const column_view = @import("../parquet/column_view.zig");
     var prng = std.Random.DefaultPrng.init(0xb100f);
     const r = prng.random();
     for (0..60) |round| {
@@ -3705,7 +3705,7 @@ test "fuzz: random values of every filterable type, written with filters, read b
                 return ps[rr.uintLessThan(usize, ps.len)];
             }
         }.f;
-        var col: filter_eval.Batch.Column = undefined;
+        var col: column_view.Column = undefined;
         var leaves: std.ArrayList(ast.Filter) = .empty;
         switch (physical) {
             .INT32 => {
@@ -3757,13 +3757,16 @@ test "fuzz: random values of every filterable type, written with filters, read b
             },
             else => unreachable,
         }
-        const enc = try encoder.encodeColumn(a, .{
+        const p = try encoder.plan(a, .{
             .values = col,
             .schema_elem = &elem,
             .path_in_schema = &.{"c"},
             .codec = .SNAPPY,
             .bloom_fpp = fpp,
         });
+        const pages = try a.alloc(encoder.BuiltPage, p.pageCount());
+        for (pages, 0..) |*pg, i| pg.* = try p.page(a, i);
+        const enc = try p.finish(a, pages);
         // Read side: the filter as a reader parses it, each written value keyed the way the reader keys a literal.
         const bits = bloom.bitset(enc.bloom) orelse return error.TestUnexpectedResult;
         try testing.expect(std.math.isPowerOfTwo(bits.len));

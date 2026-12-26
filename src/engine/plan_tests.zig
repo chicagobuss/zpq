@@ -4423,7 +4423,7 @@ test "plan: comma joins bind in FROM order with WHERE equalities attached when t
     }
 }
 
-test "plan: INTERVAL is refused in ORDER BY, GROUP BY, DISTINCT, count_distinct, and JOIN keys as today" {
+test "plan: INTERVAL is refused as a key, including in windows" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4448,6 +4448,19 @@ test "plan: INTERVAL is refused in ORDER BY, GROUP BY, DISTINCT, count_distinct,
         .{ "SELECT iv, count(*) AS n FROM ivs GROUP BY iv", "GROUP BY INTERVAL" },
         .{ "SELECT DISTINCT iv FROM ivs", "DISTINCT on INTERVAL" },
         .{ "SELECT count(DISTINCT iv) FROM ivs", "count_distinct(INTERVAL)" },
+        .{ "SELECT approx_count_distinct(iv) FROM ivs", "approx_count_distinct(INTERVAL)" },
+        .{ "SELECT arg_min(iv, id) FROM ivs", "arg_min(INTERVAL, BIGINT)" },
+        .{ "SELECT arg_max(id, iv) FROM ivs", "arg_max(BIGINT, INTERVAL)" },
+        .{ "SELECT id FROM ivs WHERE iv IN ('x', 'y')", "INTERVAL comparison" },
+        .{ "SELECT id FROM ivs QUALIFY count(*) OVER () > 0 AND iv = iv", "INTERVAL = INTERVAL" },
+        .{ "SELECT rank() OVER (ORDER BY iv) FROM ivs", "ORDER BY INTERVAL" },
+        .{ "SELECT count(*) OVER (PARTITION BY iv) FROM ivs", "PARTITION BY INTERVAL" },
+        .{ "SELECT id FROM ivs QUALIFY rank() OVER (ORDER BY id, iv DESC) = 1", "ORDER BY INTERVAL" },
+        .{ "SELECT id FROM ivs QUALIFY row_number() OVER (PARTITION BY id, iv) = 1", "PARTITION BY INTERVAL" },
+        .{ "SELECT rank() OVER (ORDER BY (SELECT iv FROM ivs LIMIT 1)) AS r FROM ivs", "ORDER BY INTERVAL" },
+        .{ "SELECT count(*) OVER (PARTITION BY (SELECT iv FROM ivs LIMIT 1)) AS n FROM ivs", "PARTITION BY INTERVAL" },
+        // A whole partition can share another call's order, but its own keys must still bind.
+        .{ "SELECT rank() OVER (ORDER BY id), count(*) OVER (ORDER BY iv ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM ivs", "ORDER BY INTERVAL" },
     }) |case| {
         diag = .{};
         try t.expectError(error.TypeMismatch, bind.bind(a, &programs, .{ .describe = Iv.desc }, case[0], .{}));
@@ -4462,6 +4475,15 @@ test "plan: INTERVAL is refused in ORDER BY, GROUP BY, DISTINCT, count_distinct,
         try t.expectError(error.JoinKeyType, bind.bind(a, &programs, .{ .describe = Iv.desc }, sql, .{}));
         try t.expectEqualStrings("iv", diag.column.get());
     }
+    for ([_][2][]const u8{
+        .{ "SELECT rank() OVER w FROM ivs WINDOW w AS (ORDER BY iv)", "a WINDOW clause is not supported" },
+        .{ "SELECT count(DISTINCT iv) OVER () FROM ivs", "DISTINCT in a window function is not supported" },
+    }) |case| {
+        diag = .{};
+        try t.expectError(error.WindowNotSupported, bind.bind(a, &programs, .{ .describe = Iv.desc }, case[0], .{}));
+        try t.expectEqualStrings(case[1], diag.detail.refused.get());
+    }
+    _ = try bind.bind(a, &programs, .{ .describe = Iv.desc }, "SELECT iv, count(*) OVER (), count(iv) OVER (ORDER BY id) FROM ivs QUALIFY iv IS NULL", .{});
 }
 
 test "plan: multi-file type conflict is deferred until referenced as SchemaMismatch" {

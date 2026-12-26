@@ -1274,12 +1274,8 @@ const Binder = struct {
 
         const sort_keys = try b.arena.alloc(c.SortKey, order.len);
         for (order, sort_keys, places) |term, *key, slot| {
-            if (all[slot].meaning == .interval) {
-                setIntervalClauseMismatch(b.programs.diag, "ORDER BY INTERVAL");
-                return error.TypeMismatch;
-            }
             key.* = .{
-                .expr = try b.programs.column(all, slot),
+                .expr = try b.asKey(try b.programs.column(all, slot), "ORDER BY"),
                 .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
                 // The parser writes NULLS FIRST as ascending. Unless a query says so, NULLs come last in either direction.
                 .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
@@ -2777,12 +2773,8 @@ const Binder = struct {
                 if (std.mem.eql(u8, known, text)) break i;
             } else texts.items.len;
             if (place.* < texts.items.len) continue;
-            const id = try b.value(input, key);
+            const id = try b.asKey(try b.value(input, key), "GROUP BY");
             const field = b.programs.of(id).field;
-            if (field.meaning == .interval) {
-                setIntervalClauseMismatch(b.programs.diag, "GROUP BY INTERVAL");
-                return error.TypeMismatch;
-            }
             try texts.append(b.arena, text);
             try key_ids.append(b.arena, id);
             try out.append(b.arena, field);
@@ -3258,12 +3250,8 @@ const Binder = struct {
                 slot.* = i;
                 continue;
             }
-            const id = try b.value(input, item.node);
+            const id = try b.asKey(try b.value(input, item.node), "DISTINCT on");
             const field = b.programs.of(id).field;
-            if (field.meaning == .interval) {
-                setIntervalClauseMismatch(b.programs.diag, "DISTINCT on INTERVAL");
-                return error.TypeMismatch;
-            }
             slot.* = key_ids.items.len;
             try key_ids.append(b.arena, id);
             try texts.append(b.arena, text);
@@ -3396,10 +3384,11 @@ const Binder = struct {
             const partition = try b.listText(lead.partition);
             const ordered = try b.listText(lead.order);
             const partition_ids = try b.arena.alloc(c.ProgramId, lead.partition.len);
-            for (lead.partition, partition_ids) |expr, *id| id.* = try b.value(relation, expr);
+            for (lead.partition, partition_ids) |expr, *id|
+                id.* = try b.asKey(try b.value(relation, expr), "PARTITION BY");
             const keys = try b.arena.alloc(c.SortKey, lead.order.len);
             for (lead.order, keys) |term, *key| key.* = .{
-                .expr = try b.value(relation, term.u.order_term.expr),
+                .expr = try b.asKey(try b.value(relation, term.u.order_term.expr), "ORDER BY"),
                 .direction = if (term.u.order_term.direction == lp.LP_SORT_DESC) .desc else .asc,
                 .nulls = if (term.u.order_term.nulls == lp.LP_SORT_ASC) .first else .last,
             };
@@ -3412,11 +3401,15 @@ const Binder = struct {
             var i: usize = 0;
             while (i < find.found.items.len) {
                 const f = find.found.items[i];
-                const same_order = f.over.anyOrder() or std.mem.eql(u8, ordered, try b.listText(f.over.order));
-                if (!same_order or !std.mem.eql(u8, partition, try b.listText(f.over.partition))) {
+                const same_order = std.mem.eql(u8, ordered, try b.listText(f.over.order));
+                if ((!same_order and !f.over.anyOrder()) or !std.mem.eql(u8, partition, try b.listText(f.over.partition))) {
                     i += 1;
                     continue;
                 }
+                // A whole-partition aggregate can use the lead's order, but its own keys must still bind.
+                if (!same_order) for (f.over.order) |term| {
+                    _ = try b.asKey(try b.value(relation, term.u.order_term.expr), "ORDER BY");
+                };
                 var frame = f.over.frame;
                 if (f.over.distances[0]) |some| frame.start = try b.frameEnd(relation, keys[0], some, lead.order[0]);
                 if (f.over.distances[1]) |some| frame.end = try b.frameEnd(relation, keys[0], some, lead.order[0]);
@@ -4544,6 +4537,15 @@ const Binder = struct {
         return flags;
     }
 
+    fn asKey(b: *Binder, id: c.ProgramId, comptime clause: []const u8) !c.ProgramId {
+        if (b.programs.of(id).field.meaning != .interval) return id;
+        if (b.programs.diag) |d| d.detail = .{ .type_mismatch = .{
+            .what = diag_mod.Text.of(clause ++ " INTERVAL"),
+            .hint = interval_hint,
+        } };
+        return error.TypeMismatch;
+    }
+
     fn value(b: *Binder, relation: c.RelationId, node: *Node) !c.ProgramId {
         const reads = try b.slots(node);
         return b.programs.valueWithScalarsPostAgg(b.schemaOf(relation), node, reads, try b.scalarFields(), try b.postAggFlags(reads)) catch |err|
@@ -4926,14 +4928,6 @@ fn setBoolAggMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void 
 
 fn setIntervalMismatch(diag: ?*Diag, func_name: []const u8, arg: c.Meaning) void {
     setTypeMismatch(diag, func_name, arg, interval_hint);
-}
-
-fn setIntervalClauseMismatch(diag: ?*Diag, what: []const u8) void {
-    const d = diag orelse return;
-    d.detail = .{ .type_mismatch = .{
-        .what = diag_mod.Text.of(what),
-        .hint = interval_hint,
-    } };
 }
 
 fn extractQuantileQ(node: *const Node) ?f64 {

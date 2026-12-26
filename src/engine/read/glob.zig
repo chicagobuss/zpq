@@ -211,12 +211,13 @@ test "review_windows: local glob handles backslashes" {
 }
 
 fn globTestEnv(a: std.mem.Allocator, port: u16) !std.process.Environ {
-    const lines = try a.allocSentinel(?[*:0]const u8, 4, null);
-    lines[0] = try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{port}, 0);
-    lines[1] = "AWS_REGION=us-east-1";
-    lines[2] = "AWS_ACCESS_KEY_ID=ak";
-    lines[3] = "AWS_SECRET_ACCESS_KEY=sk" ;
-    return .{ .block = .{ .slice = lines } };
+    const lines = [_]?[*:0]const u8{
+        try std.fmt.allocPrintSentinel(a, "S3_ENDPOINT_URL=http://127.0.0.1:{d}", .{port}, 0),
+        "AWS_REGION=us-east-1",
+        "AWS_ACCESS_KEY_ID=ak",
+        "AWS_SECRET_ACCESS_KEY=sk",
+    };
+    return .{ .block = .{ .slice = try a.dupeSentinel(?[*:0]const u8, &lines, null) } };
 }
 
 fn globBelow(a: std.mem.Allocator, base: []const u8, addrs: []const store.Address) ![]const []const u8 {

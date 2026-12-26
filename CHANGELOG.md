@@ -150,6 +150,9 @@ available runs for each query.
 - **Column types in Parquet results.** The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` keep their column's type. 0.6.4
   wrote INT8, INT16 and INT32 keys as INT64. Arithmetic on a CSV file's decimal numbers gives a smaller precision: for a
   column with 1.2 and 1.3, `x * 2` is DECIMAL(12,1), where 0.6.4 wrote DECIMAL(28,1).
+  A product of aggregates has the type of the same product of columns: for a DECIMAL(10,2), `max(d) * 2` is
+  DECIMAL(20,2), as `d * 2` already was. 0.6.4 wrote DECIMAL(18,2), as DuckDB does. `avg(d) * 2` is a DECIMAL now, not a
+  DOUBLE.
 - **Average state.** In outer JSON and NDJSON results, `avg_state(x) AS a` gives a sum and count.
   CSV, Parquet, Arrow, derived tables, CTEs and UNION arms expose `a__sum` and `a__count`. Avoid
   names that collide even after ASCII case folding. HAVING and ORDER BY read the mean.

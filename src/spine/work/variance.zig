@@ -450,11 +450,32 @@ fn divShifted(words: []const u64, shift: i32, denom: u128) struct { q: u128, rem
         low_sticky = anyBitsBelow(words, rshift);
         num = readShiftedRight(words, rshift);
     }
-    const d256: u256 = denom;
-    return .{
-        .q = @intCast(num / d256),
-        .rem = (num % d256 != 0) or low_sticky,
-    };
+    const q, const rest = divide(num, denom);
+    return .{ .q = @intCast(q), .rem = rest or low_sticky };
+}
+
+/// The quotient, and whether something is left. Every group pays for this once, and a division by 256 bits goes bit by
+/// bit. The denominator of a group of less than 2^32 values has 64 bits: then the processor divides, a word at a time.
+fn divide(num: u256, denom: u128) struct { u256, bool } {
+    const d = std.math.cast(u64, denom) orelse return .{ num / denom, num % denom != 0 };
+    var q: u256 = 0;
+    var rest: u64 = 0;
+    inline for (.{ 192, 128, 64, 0 }) |at| {
+        const part = @as(u128, rest) << 64 | @as(u64, @truncate(num >> at));
+        const digit: u64 = @intCast(part / d);
+        rest = @intCast(part - @as(u128, digit) * d);
+        q |= @as(u256, digit) << at;
+    }
+    return .{ q, rest != 0 };
+}
+
+/// The square root, rounded down. The processor's is off by one at most, for the 53 bits that an f64 has.
+fn sqrtDown(x: u128) u64 {
+    std.debug.assert(x < 1 << 108);
+    var root: u64 = @intFromFloat(@sqrt(@as(f64, @floatFromInt(x))));
+    while (@as(u128, root) * root > x) root -= 1;
+    while (@as(u128, root + 1) * (root + 1) <= x) root += 1;
+    return root;
 }
 
 fn packF64(q_in: u64, e_in: i32) f64 {
@@ -491,7 +512,7 @@ fn finalizeWords(words: []const u64, exp2: i32, denom: u128, is_sqrt: bool) f64 
     if (e_s < -1075) return 0.0;
     const ulp_exp = if (e_s >= -1022) e_s - 52 else -1074;
     const div = divShifted(words, exp2 - 2 * ulp_exp + 2, denom);
-    var q: u64 = @intCast(std.math.sqrt(div.q >> 2));
+    var q = sqrtDown(div.q >> 2);
     const half: u128 = 2 * @as(u128, q) + 1;
     const half_sq: u128 = half * half;
     if (div.q > half_sq or (div.q == half_sq and (div.rem or (q & 1) == 1))) q += 1;
@@ -623,6 +644,27 @@ test "variance: Astra edge cases, extreme scales, subnormals, ties, and singleto
         inline for (std.enums.values(Kind)) |k| {
             try t.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(zeros.answer(k).?)));
         }
+    }
+}
+
+test "variance: the short division and square root agree with the general ones" {
+    const t = std.testing;
+    var prng: std.Random.DefaultPrng = .init(0x5eed);
+    const r = prng.random();
+    const top = std.math.maxInt(u64);
+    const edges = [_]u64{ 1, 2, 3, (1 << 32) - 1, 1 << 32, (1 << 63) - 1, 1 << 63, top - 1, top };
+    for (0..20_000) |i| {
+        // Of any length, and every other time next to a multiple of the divisor.
+        const d: u128 = if (i % 4 == 0) edges[r.uintLessThan(usize, edges.len)] else @max(1, r.int(u128) >> r.int(u7));
+        var num = r.int(u256) >> r.int(u8);
+        if (i % 2 == 0) num = num / d * d -| r.uintLessThan(u256, 2);
+        const q, const rest = divide(num, d);
+        try t.expectEqual(num / d, q);
+        try t.expectEqual(num % d != 0, rest);
+
+        const root: u128 = r.int(u54) >> r.uintLessThan(u6, 54);
+        for ([_]u128{ root * root -| 1, root * root, root * root + root, r.int(u108) >> r.uintLessThan(u7, 108) }) |x|
+            try t.expectEqual(std.math.sqrt(x), sqrtDown(x));
     }
 }
 

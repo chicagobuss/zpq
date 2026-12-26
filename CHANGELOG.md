@@ -160,7 +160,8 @@ available runs for each query.
   arithmetic on an unsigned 64-bit aggregate beside a FLOAT compares as FLOAT, as in WHERE and in DuckDB:
   `max(u) - 1 = max(f)` holds for 16777217 and 16777216.0. 0.6.4 compared them as DOUBLE.
   In SQL, a number with an exponent is a DOUBLE, as in DuckDB: `f = 0.1` still finds a stored 0.1, but `f = 1e-1` no
-  longer does.
+  longer does. A `lag` or `lead` default past FLOAT's range (such as `1e40`) is now refused with `WindowDefaultType`,
+  as in DuckDB; 0.6.4 returned `Infinity`.
 - **Column types in Parquet results.** The keys of `ROLLUP`, `CUBE` and `GROUPING SETS` keep their column's type. 0.6.4
   wrote INT8, INT16 and INT32 keys as INT64. Arithmetic on a CSV file's decimal numbers gives a smaller precision: for a
   column with 1.2 and 1.3, `x * 2` is DECIMAL(12,1), where 0.6.4 wrote DECIMAL(28,1).

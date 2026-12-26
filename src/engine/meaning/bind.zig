@@ -3555,6 +3555,7 @@ const Binder = struct {
                             relation,
                             args[2],
                             meaning,
+                            its.half,
                             if (std.ascii.eqlIgnoreCase(name, "lead")) "lead" else "lag",
                         ) else null,
                     } },
@@ -3631,6 +3632,7 @@ const Binder = struct {
         relation: c.RelationId,
         node: *Node,
         to: c.Meaning,
+        half: bool,
         fn_name: []const u8,
     ) !?c.ProgramId {
         if (node.kind == lp.LP_EXPR_LITERAL_NULL) return null;
@@ -3701,6 +3703,12 @@ const Binder = struct {
             else => false,
         };
         if (!fits) return error.WindowDefaultType;
+        if (to == .float and (to.float == .f32 or half)) {
+            const mag = std.fmt.parseFloat(f32, std.mem.span(number.*.u.literal.value)) catch return error.BadNumber;
+            if (!std.math.isFinite(mag)) return error.WindowDefaultType;
+            const rounded: f32 = if (number != node and (mag != 0 or written == .float)) -mag else mag;
+            return try b.programs.literal(to, .{ .double_const = @as(f64, rounded) }, try b.textOf(node));
+        }
         return if (std.meta.eql(written, to)) id else try b.programs.coerce(id, to);
     }
 

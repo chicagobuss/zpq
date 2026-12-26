@@ -1658,6 +1658,68 @@ test "plan: what a window can't be asked for says so" {
     try t.expectEqualStrings("column 'a' must be in the GROUP BY list or aggregated (in a + 1)", ungrouped.detail.refused.get());
 }
 
+test "plan: lag and lead defaults on FLOAT and FLOAT16 round to f32 and check range" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parse = lp.arena_create(64 * 1024) orelse return error.OutOfMemory;
+    defer lp.arena_destroy(parse);
+    const FltWin = struct {
+        const s: c.Schema = &.{
+            .{ .name = "id", .meaning = c.Meaning.int64 },
+            .{ .name = "f", .meaning = c.Meaning.float32, .nullable = true },
+            .{ .name = "h", .meaning = c.Meaning.float16, .nullable = true },
+            .{ .name = "d", .meaning = c.Meaning.float64, .nullable = true },
+        };
+        fn desc(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) !c.Source {
+            return .{ .name = "fw", .schema = s, .versions = &.{"1"}, .replayable = true };
+        }
+    };
+    const cases = [_]struct { []const u8, ?f64 }{
+        .{ "0.1", @as(f32, 0.1) },                             .{ "-0.1", -@as(f32, 0.1) },
+        .{ "0.", 0.0 },                                        .{ "1e-1", @as(f32, 0.1) },
+        .{ "16777217", @as(f32, 16777216.0) },                 .{ "16777217.0", @as(f32, 16777216.0) },
+        .{ "16777217.000000000000001", @as(f32, 16777218.0) }, .{ "1_000", @as(f32, 1000.0) },
+        .{ "1e-50", 0.0 },                                     .{ "-1e-50", -0.0 },
+        .{ "-0.0", 0.0 },                                      .{ "-0.0e0", -0.0 },
+        .{ "3.4028234663852886e38", std.math.floatMax(f32) },  .{ "3.4028235e38", std.math.floatMax(f32) },
+        .{ "NULL", null },
+    };
+    const tpl = "SELECT {s}({s}, 1, {s}) OVER (ORDER BY id) AS w FROM fw";
+    for ([_][]const u8{ "lag", "lead" }) |func| {
+        for ([_]struct { []const u8, c.Meaning }{ .{ "f", c.Meaning.float32 }, .{ "h", c.Meaning.float64 } }) |col| {
+            for (cases) |case| {
+                const sql = try std.fmt.allocPrint(a, tpl, .{ func, col[0], case[0] });
+                var p: Programs = .{ .arena = a, .parse = parse };
+                const bound = try bind.bind(a, &p, .{ .describe = FltWin.desc }, sql, .{});
+                const other = for (bound.relations) |rel| {
+                    if (rel.does == .window) break rel.does.window.calls[0].what.away.other;
+                } else unreachable;
+                if (case[1]) |want| {
+                    const got = p.of(other.?);
+                    try t.expect(got.field.meaning.eql(col[1]));
+                    const bits: u64 = @bitCast(got.does.value.literal.val.double_const);
+                    try t.expectEqual(@as(u64, @bitCast(want)), bits);
+                } else try t.expectEqual(@as(?c.ProgramId, null), other);
+            }
+            for ([_]struct { []const u8, anyerror }{
+                .{ "1e40", error.WindowDefaultType },         .{ "-1e40", error.WindowDefaultType },
+                .{ "3.4028236e38", error.WindowDefaultType }, .{ "'x'", error.WindowDefaultType },
+                .{ "0x10", error.BadNumber },
+            }) |bad| {
+                const sql = try std.fmt.allocPrint(a, tpl, .{ func, col[0], bad[0] });
+                var p: Programs = .{ .arena = a, .parse = parse };
+                try t.expectError(bad[1], bind.bind(a, &p, .{ .describe = FltWin.desc }, sql, .{}));
+            }
+        }
+    }
+    for ([_][]const u8{ "0.1", "1e40" }) |lit| {
+        var p: Programs = .{ .arena = a, .parse = parse };
+        const sql = try std.fmt.allocPrint(a, "SELECT lag(d, 1, {s}) OVER (ORDER BY id) AS w FROM fw", .{lit});
+        _ = try bind.bind(a, &p, .{ .describe = FltWin.desc }, sql, .{});
+    }
+}
+
 test "plan: LIMIT 0 reads nothing, and any other LIMIT keeps the input order" {
     try expect(
         "SELECT a FROM far LIMIT 0",

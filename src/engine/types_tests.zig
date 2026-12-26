@@ -10762,3 +10762,62 @@ test "hinted rewrites for make_date, lag/lead with interior NULLs, and FLOAT 0.1
     const f_sci = try std.fmt.allocPrint(a, "SELECT id FROM '{s}' WHERE f = 0.1e0", .{path});
     try t.expectEqualStrings("", try runJsonl(a, f_sci, 1));
 }
+
+test "engine types: lag and lead defaults on FLOAT and FLOAT16 round to f32 and refuse overflow" {
+    const t = std.testing;
+    var tmp = @import("../test_scratch.zig").tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f_vals = [_]f64{ @as(f32, 0.1), @as(f32, 0.1) };
+    const h_vals = [_]f64{ @as(f16, 0.1), @as(f16, 0.1) };
+    try writeParquetFile(a, tmp.dir, "lagf.parquet", &.{
+        .{ .name = "id", .meaning = C.Meaning.int64 },
+        .{ .name = "f", .meaning = C.Meaning.float32, .nullable = true },
+        .{ .name = "h", .meaning = C.Meaning.float16, .nullable = true },
+        .{ .name = "d", .meaning = C.Meaning.float64, .nullable = true },
+    }, .{ .len = 2, .columns = &.{
+        .{ .data = .{ .int = &.{ 1, 2 } } },
+        .{ .data = .{ .double = &f_vals }, .valid = &.{0b11} },
+        .{ .data = .{ .double = &h_vals }, .valid = &.{0b11} },
+        .{ .data = .{ .double = &.{ 0.1, 0.1 } }, .valid = &.{0b11} },
+    } });
+    const path = try tmp.dir.realPathFileAlloc(futex_io, "lagf.parquet", a);
+    const two = "{\"id\":1}\n{\"id\":2}\n";
+    const zeros = "{\"id\":1,\"d\":0}\n{\"id\":2,\"d\":0}\n";
+    for ([_][2][]const u8{
+        .{ "SELECT id, lag(f, 1, 0.1) $o - f AS d FROM '$f' ORDER BY id", zeros },
+        .{ "SELECT id, lead(f, 1, 0.1) $o - f AS d FROM '$f' ORDER BY id", zeros },
+        .{ "SELECT id, lag(f, 1, 1e-1) $o - f AS d FROM '$f' ORDER BY id", zeros },
+        .{ "SELECT id, lag(f, 1, 16777217) $o - 16777216 AS w FROM '$f' WHERE id = 1", "{\"id\":1,\"w\":0}\n" },
+        .{ "SELECT id, lead(f, 1, 16777217.0) $o - 16777216 AS w FROM '$f' WHERE id = 2", "{\"id\":2,\"w\":0}\n" },
+        .{ "SELECT id, lag(f, 1, 1_000) $o AS w FROM '$f' WHERE id = 1", "{\"id\":1,\"w\":1000}\n" },
+        .{ "SELECT id FROM (SELECT id, lag(f, 1, 0.1) $o AS w FROM '$f') WHERE w = 0.1 ORDER BY id", two },
+        .{ "SELECT id FROM (SELECT id, lag(h, 1, 0.1) $o AS w FROM '$f') WHERE w = 0.1 ORDER BY id", "{\"id\":1}\n" },
+        .{
+            "SELECT w, count(*) AS n FROM (SELECT lag(f, 1, 0.1) $o AS w FROM '$f') GROUP BY w",
+            "{\"w\":0.1,\"n\":2}\n",
+        },
+        .{ "SELECT id FROM '$f' QUALIFY lag(f, 1, 0.1) $o = f ORDER BY id", two },
+        .{
+            "SELECT a.id FROM (SELECT id, lag(f, 1, 0.1) $o AS w FROM '$f') a " ++
+                "JOIN '$f' b ON a.id = b.id AND a.w = b.f ORDER BY 1",
+            two,
+        },
+        .{ "SELECT id, lag(d, 1, 0.1) $o - d AS d FROM '$f' ORDER BY id", zeros },
+    }) |case| {
+        const s1 = try std.mem.replaceOwned(u8, a, case[0], "$o", "OVER (ORDER BY id)");
+        const sql = try std.mem.replaceOwned(u8, a, s1, "$f", path);
+        errdefer std.debug.print("{s}\n", .{sql});
+        try t.expectEqualStrings(case[1], try runJsonl(a, sql, 1));
+    }
+    for ([_][]const u8{
+        "SELECT lag(f, 1, 1e40) OVER (ORDER BY id) AS w FROM '$f'",
+        "SELECT lead(f, 1, -1e40) OVER (ORDER BY id) AS w FROM '$f'",
+        "SELECT lag(h, 1, 1e40) OVER (ORDER BY id) AS w FROM '$f'",
+    }) |bad| {
+        const sql = try std.mem.replaceOwned(u8, a, bad, "$f", path);
+        try t.expectError(error.WindowDefaultType, runJsonl(a, sql, 1));
+    }
+}

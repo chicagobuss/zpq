@@ -75,13 +75,13 @@ pub const Meaning = union(enum) {
                 16 => "SMALLINT",
                 32 => "INTEGER",
                 64 => "BIGINT",
-                else => "INT128",
+                else => "HUGEINT",
             } else switch (i.bits) {
                 8 => "UTINYINT",
                 16 => "USMALLINT",
                 32 => "UINTEGER",
                 64 => "UBIGINT",
-                else => "UINT128",
+                else => "UHUGEINT",
             },
             .float => |f| switch (f) {
                 .f16 => "FLOAT16",

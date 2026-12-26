@@ -10,6 +10,7 @@ const filter_ast = @import("../../core/filter/ast.zig");
 const eval_tile = @import("eval_tile.zig");
 const eval_arith = @import("eval_arith.zig");
 const bound_expr = @import("bound_expr.zig");
+const Sql = @import("bound_sql_tests.zig").Sql;
 
 const A = std.mem.Allocator;
 const t = std.testing;
@@ -154,58 +155,29 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
         .boolean,
     };
 
-    // Build filter ASTs.
-    const f_x_ge5: filter_ast.Filter = .{ .int32 = .{ .col_idx = 0, .op = .GtEq, .value = 5 } };
-    const f_x_lt15: filter_ast.Filter = .{ .int32 = .{ .col_idx = 0, .op = .Lt, .value = 15 } };
-    const f_x_null: filter_ast.Filter = .{ .null_check = .{ .col_idx = 0, .is_not = false } };
-    const f_x_eq2: filter_ast.Filter = .{ .int32 = .{ .col_idx = 0, .op = .Eq, .value = 2 } };
-    const f_s_like: filter_ast.Filter = .{ .like = .{
-        .col_idx = 4,
-        .kind = .contains,
-        .operand = "alpha",
-        .negate = false,
-    } };
-    const f_b_true: filter_ast.Filter = .{ .boolean = .{ .col_idx = 5, .op = .Eq, .value = true } };
-
-    var x_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .int_type = .i32 } };
-    var y_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64, .int_type = .i64 } };
-    var w_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .INT64, .expr_type = .dec, .int_type = .i128 } };
-    var d_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 3, .physical_type = .DOUBLE, .expr_type = .f64 } };
-    var lit1: ast.Expr = .{ .literal = .{ .i64 = 1 } };
-    var lit3: ast.Expr = .{ .literal = .{ .i64 = 3 } };
-    var lit10: ast.Expr = .{ .literal = .{ .i64 = 10 } };
-    var lit100: ast.Expr = .{ .literal = .{ .i64 = 100 } };
-    var lit2f: ast.Expr = .{ .literal = .{ .f64 = 2.0 } };
-    var lit0f: ast.Expr = .{ .literal = .{ .f64 = 0.0 } };
-
-    var e_x_plus_1: ast.Expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &lit1, .result_type = .i64, .depth = 2, .int = .i32 } };
-    var e_x_plus_y: ast.Expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &y_ref, .result_type = .i64, .depth = 2, .int = .i64 } };
-
-    const and_range = [_]filter_ast.Filter{ f_x_ge5, f_x_lt15 };
-    const or_null_eq = [_]filter_ast.Filter{ f_x_null, f_x_eq2 };
-    const and_like_bool = [_]filter_ast.Filter{ f_s_like, f_b_true };
-
-    const filters = [_]filter_ast.Filter{
-        f_x_eq2,
-        .{ .and_filter = .{ .children = &and_range } },
-        .{ .int64 = .{ .col_idx = 1, .op = .Eq, .value = 7 } },
-        .{ .or_filter = .{ .children = &or_null_eq } },
-        .{ .double = .{ .col_idx = 3, .op = .Lt, .value = 1.5 } },
-        .{ .and_filter = .{ .children = &and_like_bool } },
-        .{ .expr = .{ .op = .Gt, .left = &e_x_plus_1, .right = &lit10 } },
-        .{ .expr_null_check = .{ .expr = &e_x_plus_y, .is_not = true } },
+    const sql: Sql = try .init(a, &meanings);
+    defer sql.deinit();
+    const filters = [_]bound_expr.BoundFilter{
+        try sql.condition("slot0 = 2"),
+        try sql.condition("slot0 >= 5 AND slot0 < 15"),
+        try sql.condition("slot1 = 7"),
+        try sql.condition("slot0 IS NULL OR slot0 = 2"),
+        try sql.condition("slot3 < 1.5"),
+        try sql.condition("slot4 LIKE '%alpha%' AND slot5"),
+        try sql.condition("slot0 + 1 > 10"),
+        try sql.condition("slot0 + slot1 IS NOT NULL"),
     };
 
-    const ExprCase = struct { expr: ast.Expr, meaning: c.Meaning };
+    const ExprCase = struct { expr: bound_expr.BoundExpr, meaning: c.Meaning };
     const exprs = [_]ExprCase{
-        .{ .expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &lit10, .result_type = .i64, .depth = 2, .int = .i32 } }, .meaning = c.Meaning.int32 },
-        .{ .expr = e_x_plus_y, .meaning = c.Meaning.int64 },
-        .{ .expr = .{ .binop = .{ .op = .sub, .left = &x_ref, .right = &lit3, .result_type = .i64, .depth = 2, .int = .i32 } }, .meaning = c.Meaning.int32 },
-        .{ .expr = .{ .binop = .{ .op = .intdiv, .left = &lit100, .right = &y_ref, .result_type = .i64, .depth = 2, .int = .i64 } }, .meaning = c.Meaning.int64 },
-        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d_ref, .right = &lit2f, .result_type = .f64, .depth = 2 } }, .meaning = c.Meaning.float64 },
-        .{ .expr = .{ .binop = .{ .op = .add, .left = &x_ref, .right = &d_ref, .result_type = .f64, .depth = 2 } }, .meaning = c.Meaning.float64 },
-        .{ .expr = .{ .binop = .{ .op = .neg, .left = &lit0f, .right = &d_ref, .result_type = .f64, .depth = 2 } }, .meaning = c.Meaning.float64 },
-        .{ .expr = .{ .binop = .{ .op = .add, .left = &w_ref, .right = &x_ref, .result_type = .dec, .depth = 2, .int = .i128 } }, .meaning = c.Meaning.int128 },
+        .{ .expr = try sql.value("slot0 + 10"), .meaning = c.Meaning.int32 },
+        .{ .expr = try sql.value("slot0 + slot1"), .meaning = c.Meaning.int64 },
+        .{ .expr = try sql.value("slot0 - 3"), .meaning = c.Meaning.int32 },
+        .{ .expr = try sql.value("100 // slot1"), .meaning = c.Meaning.int64 },
+        .{ .expr = try sql.value("slot3 * 2e0"), .meaning = c.Meaning.float64 },
+        .{ .expr = try sql.value("slot0 + slot3"), .meaning = c.Meaning.float64 },
+        .{ .expr = try sql.value("-slot3"), .meaning = c.Meaning.float64 },
+        .{ .expr = try sql.value("slot2 + slot0"), .meaning = c.Meaning.int128 },
     };
 
     var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -226,8 +198,7 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
 
                 // 1. Verify all 8 filters on this tile shape.
                 for (filters, 0..) |flt, fi| {
-                    const bflt = try bound_expr.bindFilter(ea, flt, &meanings);
-                    const out_col = try eval_tile.evaluateFilter(ea, bflt, &reads, &meanings, tile);
+                    const out_col = try eval_tile.evaluateFilter(ea, flt, &reads, &meanings, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
@@ -237,10 +208,9 @@ test "eval_shapes: eval_tile and eval_arith agree on every SHAPES tile and hit e
 
                 // 2. Verify all 8 arithmetic expressions + firstBoundFailure on this tile shape.
                 for (exprs, 0..) |ec, ei| {
-                    const bexpr = try bound_expr.fromAstExpr(ea, ec.expr, &meanings);
-                    const out_col = try eval_arith.evaluateBound(ea, bexpr, ec.meaning, &reads, &meanings, tile);
+                    const out_col = try eval_arith.evaluateBound(ea, ec.expr, ec.meaning, &reads, &meanings, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
-                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstBoundFailure(bexpr, &reads, &meanings, tile, ea));
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstBoundFailure(ec.expr, &reads, &meanings, tile, ea));
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
                         const want = scalarArithVal(ei, plain, row);
@@ -339,11 +309,11 @@ test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL bindin
 
     const reads = [_]usize{ 0, 1 };
     const meanings = [_]c.Meaning{ .text, .text };
-    const or_children = [_]filter_ast.Filter{
+    const or_children = [_]bound_expr.BoundFilter{
         .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "a_b", .negate = false, .fold = true } },
         .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "gamma", .negate = false, .fold = true } },
     };
-    const filters = [_]filter_ast.Filter{
+    const filters = [_]bound_expr.BoundFilter{
         .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "%alpha%", .negate = false, .fold = true } },
         .{ .like = .{ .col_idx = 0, .kind = .general, .operand = "alpha%", .negate = true, .fold = true } },
         .{ .like = .{ .col_idx = 1, .kind = .general, .operand = "alpha_%", .negate = false, .fold = true } },
@@ -367,8 +337,7 @@ test "eval_shapes: ILIKE and NOT ILIKE agree on every SHAPES tile and SQL bindin
                 _ = eval_arena.reset(.retain_capacity);
                 const ea = eval_arena.allocator();
                 for (filters, 0..) |flt, fi| {
-                    const bflt = try bound_expr.bindFilter(ea, flt, &meanings);
-                    const out_col = try eval_tile.evaluateFilter(ea, bflt, &reads, &meanings, tile);
+                    const out_col = try eval_tile.evaluateFilter(ea, flt, &reads, &meanings, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
@@ -458,31 +427,26 @@ test "eval_shapes: DECIMAL + - * agree across all 78 SHAPES tiles and 4 null/emp
         .{ .decimal = .{ .precision = 20, .scale = 3 } },
     };
 
-    var d9_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .dec, .dec = .{ .precision = 9, .scale = 2 } } };
-    var d18_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .dec, .dec = .{ .precision = 18, .scale = 2 } } };
-    var bi_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT64, .expr_type = .i64, .int_type = .i64 } };
-    var d20_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 2, .physical_type = .FIXED_LEN_BYTE_ARRAY, .expr_type = .dec, .dec = .{ .precision = 20, .scale = 3 } } };
-    var lit_dec: ast.Expr = .{ .literal = .{ .dec = .{ .unscaled = 125, .spec = .{ .precision = 3, .scale = 2 }, .f = 1.25 } } };
-
-    const DecCase = struct { expr: ast.Expr, meaning: c.Meaning, read_m: []const c.Meaning };
+    const narrow: Sql = try .init(a, &m_narrow);
+    defer narrow.deinit();
+    const cross: Sql = try .init(a, &m_cross);
+    defer cross.deinit();
+    const DecCase = struct { sql: *const Sql, text: []const u8, precision: u8, scale: i8 };
     const cases = [_]DecCase{
-        // 0: d9 + d9 -> DEC(10, 2) (.int)
-        .{ .expr = .{ .binop = .{ .op = .add, .left = &d9_ref, .right = &d9_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 10, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .read_m = &m_narrow },
-        // 1: d9 + 1.25 -> DEC(10, 2) (.int, hits lazy dict + const)
-        .{ .expr = .{ .binop = .{ .op = .add, .left = &d9_ref, .right = &lit_dec, .result_type = .dec, .depth = 2, .dec = .{ .precision = 10, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 10, .scale = 2 } }, .read_m = &m_narrow },
-        // 2: d18 + bi -> DEC(22, 2) (cross-lane .int + .int -> .wide)
-        .{ .expr = .{ .binop = .{ .op = .add, .left = &d18_ref, .right = &bi_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 22, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 22, .scale = 2 } }, .read_m = &m_cross },
-        // 3: d18 - bi -> DEC(22, 2) (cross-lane non-commutative `-`)
-        .{ .expr = .{ .binop = .{ .op = .sub, .left = &d18_ref, .right = &bi_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 22, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 22, .scale = 2 } }, .read_m = &m_cross },
-        // 4: bi - d20 -> DEC(23, 3) (.int - .wide -> .wide)
-        .{ .expr = .{ .binop = .{ .op = .sub, .left = &bi_ref, .right = &d20_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 23, .scale = 3 } } }, .meaning = .{ .decimal = .{ .precision = 23, .scale = 3 } }, .read_m = &m_narrow },
-        // 5: d9 * d9 -> DEC(18, 4) (.int * .int -> .int)
-        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d9_ref, .right = &d9_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 18, .scale = 4 } } }, .meaning = .{ .decimal = .{ .precision = 18, .scale = 4 } }, .read_m = &m_narrow },
-        // 6: d18 * bi -> DEC(37, 2) (cross-lane .int * .int -> .wide)
-        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d18_ref, .right = &bi_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 37, .scale = 2 } } }, .meaning = .{ .decimal = .{ .precision = 37, .scale = 2 } }, .read_m = &m_cross },
-        // 7: d20 * d20 -> DEC(38, 6) (.wide * .wide -> .wide)
-        .{ .expr = .{ .binop = .{ .op = .mul, .left = &d20_ref, .right = &d20_ref, .result_type = .dec, .depth = 2, .dec = .{ .precision = 38, .scale = 6 } } }, .meaning = .{ .decimal = .{ .precision = 38, .scale = 6 } }, .read_m = &m_narrow },
+        .{ .sql = &narrow, .text = "slot0 + slot0", .precision = 10, .scale = 2 }, // .int
+        .{ .sql = &narrow, .text = "slot0 + 1.25", .precision = 10, .scale = 2 }, // .int, a constant beside a dictionary
+        .{ .sql = &cross, .text = "slot0 + slot1", .precision = 22, .scale = 2 }, // .int + .int -> .wide
+        .{ .sql = &cross, .text = "slot0 - slot1", .precision = 22, .scale = 2 }, // the same, and not commutative
+        .{ .sql = &narrow, .text = "slot1 - slot2", .precision = 23, .scale = 3 }, // .int - .wide -> .wide
+        .{ .sql = &narrow, .text = "slot0 * slot0", .precision = 18, .scale = 4 }, // .int * .int -> .int
+        .{ .sql = &cross, .text = "slot0 * slot1", .precision = 37, .scale = 2 }, // .int * .int -> .wide
+        .{ .sql = &narrow, .text = "slot2 * slot2", .precision = 38, .scale = 6 }, // .wide * .wide -> .wide
     };
+    var exprs: [cases.len]bound_expr.BoundExpr = undefined;
+    for (cases, &exprs) |dc, *expr| {
+        expr.* = try dc.sql.value(dc.text);
+        try t.expectEqual(c.Meaning{ .decimal = .{ .precision = dc.precision, .scale = dc.scale } }, expr.meaning());
+    }
 
     var eval_arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer eval_arena.deinit();
@@ -501,11 +465,10 @@ test "eval_shapes: DECIMAL + - * agree across all 78 SHAPES tiles and 4 null/emp
                 _ = eval_arena.reset(.retain_capacity);
                 const ea = eval_arena.allocator();
 
-                for (cases, 0..) |dc, ci| {
-                    const bexpr = try bound_expr.fromAstExpr(ea, dc.expr, dc.read_m);
-                    const out_col = try eval_arith.evaluateBound(ea, bexpr, dc.meaning, &reads, dc.read_m, tile);
+                for (cases, exprs, 0..) |dc, expr, ci| {
+                    const out_col = try eval_arith.evaluateBound(ea, expr, expr.meaning(), &reads, dc.sql.slots, tile);
                     try shapes.check(.{ .len = tile.len, .keep = tile.keep, .columns = &.{out_col} }, null);
-                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstBoundFailure(bexpr, &reads, dc.read_m, tile, ea));
+                    try t.expectEqual(@as(?eval_tile.Failure, null), try eval_arith.firstBoundFailure(expr, &reads, dc.sql.slots, tile, ea));
                     for (0..tile.len) |lane| {
                         const row = way.row(lane) orelse continue;
                         const x = rows.value(plain.columns[0], row);

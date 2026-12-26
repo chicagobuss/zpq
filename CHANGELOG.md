@@ -52,6 +52,7 @@ available runs for each query.
 - Join more than 64 tables, join repeated keys on both sides, and use cycles, expression keys and
   non-equality conditions. CTEs, windows and grouping sets run in memory. A scalar subquery can
   supply a value in a join condition. See [SQL support and limits](docs/capabilities.md).
+- Add an INTERVAL to a DATE or TIMESTAMP column in a condition too: `WHERE due + INTERVAL 1 MONTH < DATE '2026-01-31'`.
 - Stream Arrow IPC to stdout or a local file with `--format arrow`. Buffers are 64-byte aligned. A batch ends with 65,536 rows or
   1 MiB of values (batch cut boundaries can differ from 0.6.4), so the stream has the same bytes for every `-j` and `--max-memory`. Read whole
   Parquet structs or name nested fields with `--columns`. Across different Parquet schemas, counts and NULL tests can
@@ -92,7 +93,7 @@ available runs for each query.
   `WITH … UPDATE` is refused instead of ignoring the WITH. Deeply nested FROM subqueries can reach the parser limit
   around 164 levels. The binder limits computed expressions to 33 levels (depth 33 is accepted; 0.6.4 refused at 33).
   Use a separate subquery to project a nested field before referring to it in a join. `EXISTS` with `LIMIT` or under
-  `OR` is refused. `INTERVAL` in `WHERE` between two columns is refused without the old hint sentence.
+  `OR` is refused.
 - **Help.** `zpq --help` now fits on a screen, and each command has its own: `zpq query --help`. The details are in `man zpq`.
 - **Types.** Boolean arithmetic such as `flag + 1` is refused. Comparing text to an unquoted number converts the text
   for `=` (`ConversionInvalid`, exit 1 if non-numeric); `<` and `>` are refused with exit 2 advising to quote the

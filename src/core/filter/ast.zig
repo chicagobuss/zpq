@@ -50,6 +50,17 @@ pub const Operator = enum {
             .GtEq => .Lt,
         };
     }
+
+    /// `a op b` is `b op.mirror() a`.
+    pub fn mirror(self: Operator) Operator {
+        return switch (self) {
+            .Eq, .NotEq => self,
+            .Lt => .Gt,
+            .LtEq => .GtEq,
+            .Gt => .Lt,
+            .GtEq => .LtEq,
+        };
+    }
 };
 
 /// Test a comparison `a op b` returning whether the predicate holds.

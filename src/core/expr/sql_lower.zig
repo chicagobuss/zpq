@@ -50,7 +50,7 @@ fn hasInterval(node: *const c.LpNode) !bool {
 }
 
 fn refuseIntervalUse() error{IntervalNotSupported} {
-    parser_text.diagnosticPrint("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP literal\n", .{});
+    parser_text.diagnosticPrint("sql: INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP\n", .{});
     return error.IntervalNotSupported;
 }
 

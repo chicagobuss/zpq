@@ -66,6 +66,7 @@ const rules = [_]Rule{
             "core/expr/text_format.zig",
             "core/expr/text_ops.zig",
             "core/filter/ast.zig",
+            "core/filter/constants.zig",
             "core/filter/in_set.zig",
             "core/filter/parser.zig",
             "core/diag.zig",

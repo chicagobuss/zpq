@@ -1,8 +1,6 @@
-//! Typed expression tree (`BoundExpr`), native tile filter tree (`BoundFilter`), and direct binder from
-//! `core/expr/syntax.zig` (and `core/filter/ast.zig` filter leaves).
-//!
-//! Every expression and filter binds directly into native `c.Meaning` + `eval_table.BoundRule` with zero fallback
-//! to `core/expr/eval.zig` or `core/filter/eval.zig`.
+//! The typed trees that tiles are evaluated with: `BoundExpr` for a value, `BoundFilter` for a condition. And what
+//! binds the first, from the parser's `syntax.Expr`. `conditions.zig` binds the second.
+
 const std = @import("std");
 const c = @import("../contract.zig");
 const ast = @import("../../core/expr/ast.zig");
@@ -10,18 +8,20 @@ const calendar = @import("../../core/expr/calendar.zig");
 const regex = @import("../../core/expr/regex.zig");
 const syntax = @import("../../core/expr/syntax.zig");
 const Rules = @import("../../core/rules.zig").Rules;
-const filters = @import("../../core/filter/parser.zig");
 const filter_ast = @import("../../core/filter/ast.zig");
 const resolver_mod = @import("../../core/resolver.zig");
 const Diag = @import("../../core/diag.zig").Diag;
+const Limits = @import("../../core/limits.zig").Limits;
+const conditions = @import("conditions.zig");
+const constants = @import("../../core/filter/constants.zig");
 const why = @import("why.zig");
 const eval_table = @import("eval_table.zig");
 
 const Operand = eval_table.Operand;
 const Val = eval_table.Val;
 
-/// Tile-native filter AST: identical to `core/filter/ast.Filter` for column/composite leaves, with every
-/// expression leaf (`expr`, `expr_like`, `expr_in`, `expr_null_check`) bound into `*const BoundExpr`.
+/// A leaf compares either the stored values of a column with constants, which can also say what needn't be read, or
+/// two expressions.
 pub const BoundFilter = union(enum) {
     int32: filter_ast.Leaf(i32),
     int64: filter_ast.Leaf(i64),
@@ -162,7 +162,7 @@ pub const BoundExpr = union(enum) {
         };
     }
 
-    /// Top-level output field meaning exposed on `Program.field.meaning`, matching `ast.Expr.meaning()`
+    /// Top-level output field meaning exposed on `Program.field.meaning`
     /// (untyped `NULL` literal and `.int`-lane integers yield `BIGINT`; `uint64`/`int128` stay `.wide`).
     pub fn resultMeaning(self: BoundExpr) c.Meaning {
         const m = self.meaning();
@@ -216,7 +216,7 @@ pub const BoundExpr = union(enum) {
         };
     }
 
-    /// Tree height, matching `ast.Expr.depth()` (leaves have height 1; each internal node adds 1).
+    /// Tree height (leaves have height 1; each internal node adds 1).
     pub fn depth(self: BoundExpr) u32 {
         return switch (self) {
             .literal => |l| l.depth,
@@ -263,7 +263,7 @@ pub const BoundExpr = union(enum) {
         };
     }
 
-    /// True iff any non-cast sub-expression reads a `FLOAT` (`f32`) column (matching `ast.Expr.involvesFloat`).
+    /// True iff any non-cast sub-expression reads a `FLOAT` (`f32`) column.
     pub fn involvesFloat(self: BoundExpr) bool {
         return switch (self) {
             .literal => false,
@@ -292,9 +292,49 @@ pub const BoundExpr = union(enum) {
             } else false,
         };
     }
+
+    /// Whether it computes with FLOATs alone, or with them and whole numbers. DuckDB rounds that to FLOAT at every step,
+    /// zpq computes it in DOUBLE. What only picks one of its FLOATs, as COALESCE does, computes nothing.
+    pub fn computesFloat(self: BoundExpr) bool {
+        var mix: FloatMix = .{};
+        switch (self) {
+            .literal, .col, .eval_and_null => return false,
+            .call => |cl| {
+                for (cl.args) |arg| if (mix.add(arg)) return true;
+                return mix.float and !mix.double and switch (eval_table.opOf(cl.bound)) {
+                    .bin, .dec_float_bin => true,
+                    .unary => |op| op == .neg,
+                    .func => |f| f == .round,
+                    else => false,
+                };
+            },
+            .case_ => |cs| {
+                for (cs.whens) |when| if (when.then) |then| if (mix.add(then)) return true;
+                if (cs.else_) |last| if (mix.add(last)) return true;
+            },
+            .concat_ws => |cw| return for (cw.args) |arg| {
+                if (arg.computesFloat()) break true;
+            } else false,
+            inline .coalesce, .least_greatest => |pick| for (pick.args) |arg| if (mix.add(arg)) return true,
+        }
+        return mix.float and mix.exact and !mix.double;
+    }
+
+    const FloatMix = struct {
+        float: bool = false,
+        double: bool = false,
+        /// Whole numbers and DECIMALs.
+        exact: bool = false,
+
+        fn add(mix: *FloatMix, x: *const BoundExpr) bool {
+            const m = x.meaning();
+            if (m != .float) mix.exact = true else if (m.float == .f32) mix.float = true else mix.double = true;
+            return x.computesFloat();
+        }
+    };
 };
 
-const BindCtx = struct {
+pub const BindCtx = struct {
     arena: std.mem.Allocator,
     sr: *const resolver_mod.SchemaResolver,
     read_meanings: []const c.Meaning,
@@ -333,19 +373,6 @@ const BindCtx = struct {
     }
 };
 
-const bind_levels_per_group: u32 = 3;
-
-fn hasPostAgg(post_agg: []const bool) bool {
-    for (post_agg) |f| if (f) return true;
-    return false;
-}
-
-fn isPostAggFallbackErr(err: anyerror) bool {
-    return err == error.Unsigned64Operand or err == error.TypeMismatch;
-}
-
-/// Bind `pred` into a tile-native `BoundFilter` (supporting post-aggregate `UINT64` and `round(int, neg)` leaves
-/// directly without a separate predicate representation).
 pub fn bindPredicate(
     arena: std.mem.Allocator,
     pred: syntax.Predicate,
@@ -363,173 +390,7 @@ pub fn bindPredicate(
         .diag = diag,
         .post_agg = post_agg,
     };
-    return bindPredicateAt(ctx, pred, 0);
-}
-
-fn bindPredicateAt(ctx: BindCtx, pred: syntax.Predicate, depth: u32) anyerror!BoundFilter {
-    if (depth > ctx.rules.limits.filter_group * bind_levels_per_group) return error.FilterTooDeep;
-    if (!hasPostAgg(ctx.post_agg)) {
-        const bound = try filters.bindSyntaxInWith(ctx.arena, pred, ctx.sr.resolver(), ctx.rules, ctx.diag, depth / bind_levels_per_group);
-        return bindFilter(ctx.arena, bound, ctx.read_meanings);
-    }
-    switch (pred) {
-        .and_, .or_ => |terms| {
-            if (terms.len == 0) return error.BadOperator;
-            const children = try ctx.arena.alloc(BoundFilter, terms.len);
-            for (terms, children) |term, *dst| dst.* = try bindPredicateAt(ctx, term, depth + 1);
-            return joinBoundFilter(ctx.arena, pred == .and_, children);
-        },
-        .not_ => |inner| return negateBoundFilter(ctx.arena, try bindPredicateAt(ctx, inner.*, depth + 1)),
-        else => {},
-    }
-    const saved_diag: ?Diag = if (ctx.diag) |d| d.* else null;
-    if (filters.bindSyntaxInWith(ctx.arena, pred, ctx.sr.resolver(), ctx.rules, ctx.diag, depth / bind_levels_per_group)) |bound| {
-        return bindFilter(ctx.arena, bound, ctx.read_meanings);
-    } else |err| {
-        const is_expr_leaf = switch (pred) {
-            .expr_compare, .expr_null_check, .expr_in, .expr_like => true,
-            else => false,
-        };
-        if (!is_expr_leaf or !isPostAggFallbackErr(err)) return err;
-        if (ctx.diag) |d| d.* = saved_diag.?;
-    }
-    const level = depth / bind_levels_per_group + 1;
-    return switch (pred) {
-        .expr_compare => |x| blk: {
-            const l = try bindNode(ctx, x.left.*, level);
-            const r = try bindNode(ctx, x.right.*, level);
-            const is_f32 = if (x.left.* == .null_ or x.right.* == .null_) false else try checkExprCompare(ctx.diag, x.op, l, r);
-            const lp = try ctx.arena.create(BoundExpr);
-            const rp = try ctx.arena.create(BoundExpr);
-            lp.* = l;
-            rp.* = r;
-            break :blk .{ .expr = .{ .op = x.op, .left = lp, .right = rp, .float32 = is_f32 } };
-        },
-        .expr_null_check => |nc| blk: {
-            const ep = try ctx.arena.create(BoundExpr);
-            ep.* = try bindNode(ctx, nc.expr.*, level);
-            break :blk .{ .expr_null_check = .{ .expr = ep, .is_not = nc.is_not } };
-        },
-        .expr_in => |il| blk: {
-            if (il.values.len == 0) return error.BadValue;
-            const lhs = try bindNode(ctx, il.expr.*, level);
-            const lp = try ctx.arena.create(BoundExpr);
-            lp.* = lhs;
-            const op: filter_ast.Operator = if (il.negate) .NotEq else .Eq;
-            const children = try ctx.arena.alloc(BoundFilter, il.values.len);
-            for (il.values, children) |val, *dst| {
-                const bm = try bindNode(ctx, val, level);
-                const is_f32 = if (il.expr.* == .null_ or val == .null_) false else try checkExprCompare(ctx.diag, op, lhs, bm);
-                const rp = try ctx.arena.create(BoundExpr);
-                rp.* = bm;
-                dst.* = .{ .expr = .{ .op = op, .left = lp, .right = rp, .float32 = is_f32 } };
-            }
-            if (children.len == 1) break :blk children[0];
-            const comp: BoundFilter.Composite = .{ .children = children };
-            break :blk if (il.negate) .{ .and_filter = comp } else .{ .or_filter = comp };
-        },
-        .expr_like => |lk| blk: {
-            const e = try bindNode(ctx, lk.expr.*, level);
-            if (lk.expr.* != .null_ and e.meaning() != .text and e.meaning() != .null_only) return error.UnsupportedType;
-            const dummy_str: syntax.Expr = .{ .string = "''" };
-            const dummy_pred: syntax.Predicate = .{ .expr_like = .{
-                .expr = &dummy_str,
-                .pattern = lk.pattern,
-                .negate = lk.negate,
-                .fold = lk.fold,
-            } };
-            const parsed = try filters.bindSyntaxInWith(ctx.arena, dummy_pred, ctx.sr.resolver(), ctx.rules, ctx.diag, depth / bind_levels_per_group);
-            const ep = try ctx.arena.create(BoundExpr);
-            ep.* = e;
-            if (lk.expr.* == .null_ or parsed == .or_filter) {
-                const np = try ctx.arena.create(BoundExpr);
-                np.* = .{ .literal = .{ .meaning = .null_only, .val = .null_const } };
-                break :blk .{ .expr = .{ .op = .Eq, .left = ep, .right = np, .float32 = false } };
-            }
-            break :blk switch (parsed) {
-                .expr_like => |bl| .{ .expr_like = .{
-                    .expr = ep,
-                    .kind = bl.kind,
-                    .operand = bl.operand,
-                    .negate = bl.negate,
-                    .fold = bl.fold,
-                } },
-                else => unreachable,
-            };
-        },
-        else => unreachable,
-    };
-}
-
-fn checkExprCompare(diag: ?*Diag, op: filter_ast.Operator, l: BoundExpr, r: BoundExpr) error{TypeMismatch}!bool {
-    const lm = l.meaning();
-    const rm = r.meaning();
-    if (lm == .null_only or rm == .null_only) return false;
-    if (lm == .boolean and rm == .boolean) return false;
-    if ((lm == .text and rm == .text) or (lm == .binary and rm == .binary) or (lm == .uuid and rm == .uuid)) return false;
-    // Only whether the bytes are the same. The parser has let nothing else through.
-    if (op == .Eq or op == .NotEq) if ((lm == .uuid and rm == .binary) or (lm == .binary and rm == .uuid)) return false;
-    const l_num = lm == .int or lm == .float or lm == .decimal;
-    const r_num = rm == .int or rm == .float or rm == .decimal;
-    if (l_num and r_num) {
-        const l_f32 = lm == .float and lm.float == .f32;
-        const r_f32 = rm == .float and rm.float == .f32;
-        return l_f32 and r_f32;
-    }
-    if (lm == .date and rm == .date) return false;
-    if (lm == .timestamp and rm == .timestamp and lm.timestamp.unit == rm.timestamp.unit and lm.timestamp.utc == rm.timestamp.utc) return false;
-    if (lm == .time and rm == .time and lm.time.unit == rm.time.unit) return false;
-    return why.incomparable(diag, op, lm, rm);
-}
-
-fn joinBoundFilter(arena: std.mem.Allocator, conjunction: bool, operands: []const BoundFilter) std.mem.Allocator.Error!BoundFilter {
-    if (operands.len == 1) return operands[0];
-    var flat: std.ArrayList(BoundFilter) = .empty;
-    for (operands) |o| {
-        const same: ?BoundFilter.Composite = switch (o) {
-            .and_filter => |comp| if (conjunction and comp.in_set == null and !comp.null_member) comp else null,
-            .or_filter => |comp| if (!conjunction and comp.in_set == null and !comp.null_member) comp else null,
-            else => null,
-        };
-        if (same) |comp| try flat.appendSlice(arena, comp.children) else try flat.append(arena, o);
-    }
-    const comp: BoundFilter.Composite = .{ .children = try flat.toOwnedSlice(arena) };
-    return if (conjunction) .{ .and_filter = comp } else .{ .or_filter = comp };
-}
-
-fn negateBoundFilter(arena: std.mem.Allocator, f: BoundFilter) anyerror!BoundFilter {
-    return switch (f) {
-        inline .int32, .int64, .uint64, .float, .double, .decimal, .string, .boolean => |l, tag| blk: {
-            var out = l;
-            out.op = l.op.negate();
-            break :blk @unionInit(BoundFilter, @tagName(tag), out);
-        },
-        .null_check => |nc| .{ .null_check = .{ .col_idx = nc.col_idx, .is_not = !nc.is_not } },
-        .like => |m| .{ .like = .{ .col_idx = m.col_idx, .kind = m.kind, .operand = m.operand, .negate = !m.negate, .fold = m.fold } },
-        .expr => |e| .{ .expr = .{ .op = e.op.negate(), .left = e.left, .right = e.right, .float32 = e.float32 } },
-        .expr_like => |m| .{ .expr_like = .{ .expr = m.expr, .kind = m.kind, .operand = m.operand, .negate = !m.negate, .fold = m.fold } },
-        .expr_in => |e| blk: {
-            const out = try arena.create(BoundFilter.ExprIn);
-            out.* = .{
-                .expr = e.expr,
-                .negated = !e.negated,
-                .null_member = e.null_member,
-                .probe = e.probe,
-            };
-            break :blk .{ .expr_in = out };
-        },
-        .expr_null_check => |m| .{ .expr_null_check = .{ .expr = m.expr, .is_not = !m.is_not } },
-        .and_filter, .or_filter => |comp| blk: {
-            const children = try arena.alloc(BoundFilter, comp.children.len);
-            for (comp.children, children) |child, *dst| dst.* = try negateBoundFilter(arena, child);
-            const flipped: BoundFilter.Composite = .{
-                .children = children,
-                .in_set = if (comp.in_set) |s| try s.negate(arena) else null,
-                .null_member = comp.null_member,
-            };
-            break :blk if (f == .and_filter) .{ .or_filter = flipped } else .{ .and_filter = flipped };
-        },
-    };
+    return conditions.bind(ctx, pred, 0);
 }
 
 /// Bind `syn` directly into a typed `BoundExpr`.
@@ -561,443 +422,18 @@ pub fn bindSyntaxWith(
         .diag = diag,
         .post_agg = post_agg,
     };
-    const res = try bindNode(ctx, syn, 0);
-    if (isIntervalLit(res)) return noteTypes(ctx, syn, 0, error.IntervalNotSupported);
-    return res;
+    return bindValue(ctx, syn, 0);
 }
 
-/// Convert a `core/filter/ast.Filter` (from `core/filter/parser.zig`) into a tile-native `BoundFilter`.
-pub fn bindFilter(
-    arena: std.mem.Allocator,
-    f: filter_ast.Filter,
-    read_meanings: []const c.Meaning,
-) anyerror!BoundFilter {
-    return switch (f) {
-        .int32 => |l| .{ .int32 = l },
-        .int64 => |l| .{ .int64 = l },
-        .uint64 => |l| .{ .uint64 = l },
-        .float => |l| .{ .float = l },
-        .double => |l| .{ .double = l },
-        .decimal => |l| .{ .decimal = l },
-        .string => |l| .{ .string = l },
-        .boolean => |l| .{ .boolean = l },
-        .null_check => |nc| .{ .null_check = nc },
-        .like => |lk| .{ .like = lk },
-        .and_filter => |comp| .{ .and_filter = try bindComposite(arena, comp, read_meanings) },
-        .or_filter => |comp| .{ .or_filter = try bindComposite(arena, comp, read_meanings) },
-        .expr => |ec| blk: {
-            const lp = try arena.create(BoundExpr);
-            const rp = try arena.create(BoundExpr);
-            lp.* = try fromAstExpr(arena, ec.left.*, read_meanings);
-            rp.* = try fromAstExpr(arena, ec.right.*, read_meanings);
-            const l_lane = ec.left.typeOf();
-            const r_lane = ec.right.typeOf();
-            const l_f32 = ec.left.float32() != .none;
-            const r_f32 = ec.right.float32() != .none;
-            const is_f32 = (l_lane == .f64 or r_lane == .f64) and
-                (l_lane != .f64 or l_f32) and
-                (r_lane != .f64 or r_f32);
-            break :blk .{ .expr = .{ .op = ec.op, .left = lp, .right = rp, .float32 = is_f32 } };
-        },
-        .expr_like => |el| blk: {
-            const ep = try arena.create(BoundExpr);
-            ep.* = try fromAstExpr(arena, el.expr.*, read_meanings);
-            break :blk .{ .expr_like = .{
-                .expr = ep,
-                .kind = el.kind,
-                .operand = el.operand,
-                .negate = el.negate,
-                .fold = el.fold,
-            } };
-        },
-        .expr_null_check => |enc| blk: {
-            const ep = try arena.create(BoundExpr);
-            ep.* = try fromAstExpr(arena, enc.expr.*, read_meanings);
-            break :blk .{ .expr_null_check = .{ .expr = ep, .is_not = enc.is_not } };
-        },
-        .expr_in => |ei| blk: {
-            const ep = try arena.create(BoundExpr);
-            ep.* = try fromAstExpr(arena, ei.expr.*, read_meanings);
-            const out = try arena.create(BoundFilter.ExprIn);
-            out.* = .{
-                .expr = ep,
-                .negated = ei.negated,
-                .null_member = ei.null_member,
-                .probe = ei.probe,
-            };
-            break :blk .{ .expr_in = out };
-        },
-        .lookup => error.UnsupportedType,
-    };
+/// `syn` where a value of its own stands, so no bare INTERVAL.
+pub fn bindValue(ctx: BindCtx, syn: syntax.Expr, depth: u32) anyerror!BoundExpr {
+    const bound = try bindNode(ctx, syn, depth);
+    if (isIntervalLit(bound)) return noteTypes(ctx, syn, depth, error.IntervalNotSupported);
+    return bound;
 }
 
-fn bindComposite(
-    arena: std.mem.Allocator,
-    comp: filter_ast.Composite,
-    read_meanings: []const c.Meaning,
-) anyerror!BoundFilter.Composite {
-    const children = try arena.alloc(BoundFilter, comp.children.len);
-    for (comp.children, children) |child, *dst| {
-        dst.* = try bindFilter(arena, child, read_meanings);
-    }
-    return .{
-        .children = children,
-        .in_set = comp.in_set,
-        .null_member = comp.null_member,
-    };
-}
-
-fn timeUnitOfTemporal(t: ast.Temporal) ?c.Meaning.TimeUnit {
-    return switch (t) {
-        .time_ms => .millis,
-        .time_us => .micros,
-        .time_ns => .nanos,
-        else => null,
-    };
-}
-
-fn meaningFromAstExpr(e: ast.Expr) !c.Meaning {
-    var m = try e.meaning();
-    if (m == .int and m.lane() == .int) {
-        const it: ?ast.IntType = switch (e) {
-            .binop => |b| b.int,
-            .call => |cl| cl.int,
-            .case_ => |cs| cs.int,
-            else => null,
-        };
-        if (it) |narrow| m = eval_table.meaningOfIntType(narrow);
-    }
-    return m;
-}
-
-/// Convert an already-bound `core/expr/ast.Expr` (from `core/filter/parser.zig` filter leaves) into `BoundExpr`.
-pub fn fromAstExpr(
-    arena: std.mem.Allocator,
-    e: ast.Expr,
-    read_meanings: []const c.Meaning,
-) anyerror!BoundExpr {
-    switch (e) {
-        .literal => |lit| return literalFromAst(lit),
-        .col_ref => |cr| {
-            if (cr.col_idx >= read_meanings.len) return error.UnknownColumn;
-            return .{ .col = .{ .local = cr.col_idx, .meaning = read_meanings[cr.col_idx] } };
-        },
-        .binop => |b| {
-            if (b.op == .neg) {
-                const rhs = try fromAstExpr(arena, b.right.*, read_meanings);
-                if (rhs == .literal) {
-                    return negateLiteral(rhs.literal) orelse return error.TypeMismatch;
-                }
-                const bound = eval_table.bindUnary(.neg, rhs.operand()) orelse return error.TypeMismatch;
-                const rp = try arena.create(BoundExpr);
-                rp.* = rhs;
-                return .{ .call = .{ .bound = bound, .args = try arena.dupe(*const BoundExpr, &.{rp}), .depth = b.depth } };
-            }
-            const lhs = try fromAstExpr(arena, b.left.*, read_meanings);
-            const rhs = try fromAstExpr(arena, b.right.*, read_meanings);
-            const lm = lhs.meaning();
-            const rm = rhs.meaning();
-            if (lm == .null_only or rm == .null_only) {
-                const res_m = try meaningFromAstExpr(e);
-                return makeEvalOrNull(arena, res_m, &.{ lhs, rhs }, b.depth);
-            }
-            const l_op = decCompatOperand(lhs, rm == .decimal);
-            const r_op = decCompatOperand(rhs, lm == .decimal);
-            const bound = eval_table.bindBinOp(b.op, l_op, r_op) orelse return error.TypeMismatch;
-            const lp = try arena.create(BoundExpr);
-            const rp = try arena.create(BoundExpr);
-            lp.* = lhs;
-            rp.* = rhs;
-            return .{ .call = .{ .bound = bound, .args = try arena.dupe(*const BoundExpr, &.{ lp, rp }), .depth = b.depth } };
-        },
-        .case_ => |cs| return fromAstCase(arena, cs, read_meanings),
-        .call => |call| return fromAstCall(arena, e, call, read_meanings),
-    }
-}
-
-noinline fn fromAstCase(
-    arena: std.mem.Allocator,
-    cs: ast.Case,
-    read_meanings: []const c.Meaning,
-) anyerror!BoundExpr {
-    const whens = try arena.alloc(BoundExpr.When, cs.whens.len);
-    var branch_list: std.ArrayList(BoundExpr) = .empty;
-    for (cs.whens, whens) |w, *dst| {
-        const cond = try bindFilter(arena, w.cond, read_meanings);
-        const then_ptr: ?*const BoundExpr = if (w.then) |th| blk: {
-            const b_th = try fromAstExpr(arena, th.*, read_meanings);
-            try branch_list.append(arena, b_th);
-            const p = try arena.create(BoundExpr);
-            p.* = b_th;
-            break :blk p;
-        } else null;
-        dst.* = .{ .cond = cond, .then = then_ptr };
-    }
-    const else_ptr: ?*const BoundExpr = if (cs.else_) |el| blk: {
-        const b_el = try fromAstExpr(arena, el.*, read_meanings);
-        try branch_list.append(arena, b_el);
-        const p = try arena.create(BoundExpr);
-        p.* = b_el;
-        break :blk p;
-    } else null;
-    const common = try resolveCommonMeaning(branch_list.items, false, true);
-    return .{ .case_ = .{ .meaning = common, .whens = whens, .else_ = else_ptr, .depth = cs.depth } };
-}
-
-noinline fn fromAstCall(
-    arena: std.mem.Allocator,
-    e: ast.Expr,
-    call: ast.Call,
-    read_meanings: []const c.Meaning,
-) anyerror!BoundExpr {
-    switch (call.func) {
-        .coalesce, .least, .greatest => {
-            const args = try arena.alloc(*const BoundExpr, call.args.len);
-            var vals: std.ArrayList(BoundExpr) = .empty;
-            for (call.args, args) |raw, *dst| {
-                const b_arg = try fromAstExpr(arena, raw.*, read_meanings);
-                try vals.append(arena, b_arg);
-                const p = try arena.create(BoundExpr);
-                p.* = b_arg;
-                dst.* = p;
-            }
-            const common = try resolveCommonMeaning(vals.items, call.func != .coalesce, false);
-            return switch (call.func) {
-                .coalesce => .{ .coalesce = .{ .meaning = common, .args = args, .depth = call.depth } },
-                .least => .{ .least_greatest = .{ .meaning = common, .is_greatest = false, .args = args, .depth = call.depth } },
-                .greatest => .{ .least_greatest = .{ .meaning = common, .is_greatest = true, .args = args, .depth = call.depth } },
-                else => unreachable,
-            };
-        },
-        .concat_ws => {
-            const sep = call.args[0].literal.str;
-            const args = try arena.alloc(*const BoundExpr, call.args.len - 1);
-            for (call.args[1..], args) |raw, *dst| {
-                const p = try arena.create(BoundExpr);
-                p.* = try fromAstExpr(arena, raw.*, read_meanings);
-                dst.* = p;
-            }
-            return .{ .concat_ws = .{
-                .meaning = try meaningFromAstExpr(e),
-                .sep = sep,
-                .args = args,
-                .depth = call.depth,
-            } };
-        },
-        .make_timestamp => {
-            const out_m: c.Meaning = .{ .timestamp = .{ .unit = .micros, .utc = false } };
-            if (call.lenient) {
-                return .{ .literal = .{ .meaning = out_m, .val = .null_const, .depth = call.depth } };
-            }
-            return .{ .literal = .{ .meaning = out_m, .val = .{ .int_const = call.args[0].literal.i64 }, .depth = call.depth } };
-        },
-        .make_date => {
-            if (call.args.len == 1) {
-                if (call.lenient) {
-                    return .{ .literal = .{ .meaning = .date, .val = .null_const, .depth = call.depth } };
-                }
-                const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .date, &.{a0}, call.depth);
-                const bound = eval_table.bindFunc(.make_date, &.{a0.operand()}) orelse return error.TypeMismatch;
-                return wrapCall1Arena(arena, bound, a0, call.depth);
-            }
-            const y = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const m = try fromAstExpr(arena, call.args[1].*, read_meanings);
-            const d = try fromAstExpr(arena, call.args[2].*, read_meanings);
-            if (y.meaning() == .null_only or m.meaning() == .null_only or d.meaning() == .null_only) {
-                return makeEvalOrNull(arena, .date, &.{ y, m, d }, call.depth);
-            }
-            const bound = eval_table.bindFunc(.make_date, &.{ y.operand(), m.operand(), d.operand() }) orelse return error.TypeMismatch;
-            return wrapCallNArena(arena, bound, &.{ y, m, d }, call.depth);
-        },
-        .widen_timestamp_ns => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .int96) return a0;
-            const bound = eval_table.bindFunc(.widen_timestamp_ns, &.{a0.operand()}) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .store_timestamp_ns => return error.UnsupportedType,
-        .cast_date, .cast_timestamp => {
-            const is_date = call.func == .cast_date;
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only) {
-                const out_m: c.Meaning = if (is_date) .date else .{ .timestamp = .{ .unit = .micros, .utc = false } };
-                return makeEvalOrNull(arena, out_m, &.{a0}, call.depth);
-            }
-            if (!is_date and a0.meaning() == .time) {
-                const target = timeUnitOfTemporal(call.temporal orelse return error.TypeMismatch) orelse return error.TypeMismatch;
-                const bound = eval_table.bindWidenTime(a0.operand(), target) orelse return error.TypeMismatch;
-                return wrapCall1Arena(arena, bound, a0, call.depth);
-            }
-            const bound = eval_table.bindCastTemporal(a0.operand(), is_date, call.lenient) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .cast_i8, .cast_i16, .cast_i32, .cast_i64 => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const width: ast.IntType = switch (call.func) {
-                .cast_i8 => .i8,
-                .cast_i16 => .i16,
-                .cast_i32 => .i32,
-                .cast_i64 => .i64,
-                else => unreachable,
-            };
-            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, eval_table.meaningOfIntType(width), &.{a0}, call.depth);
-            const bound = eval_table.bindCastInt(a0.operand(), width, call.lenient) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .cast_double => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.float64, &.{a0}, call.depth);
-            const bound = eval_table.bindFuncWith(.cast_double, &.{a0.operand()}, .{ .cast_double = .{ .lenient = call.lenient } }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .cast_dec => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const dec = call.dec orelse return error.TypeMismatch;
-            if (a0.meaning() == .null_only) {
-                return makeEvalOrNull(arena, .{ .decimal = .{ .precision = dec.precision, .scale = @intCast(dec.scale) } }, &.{a0}, call.depth);
-            }
-            const bound = eval_table.bindFuncWith(.cast_dec, &.{a0.operand()}, .{ .cast_dec = .{ .dec = dec, .lenient = call.lenient } }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .cast_bool => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .boolean, &.{a0}, call.depth);
-            const bound = eval_table.bindFunc(.cast_bool, &.{a0.operand()}) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .cast_text => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, .text, &.{a0}, call.depth);
-            const bound = eval_table.bindFuncWith(.cast_text, &.{a0.operand()}, .{ .cast_text = .{ .lenient = call.lenient, .bare_col = a0 == .col } }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .to_epoch_ms, .to_epoch_us, .to_epoch_ns => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const unit: calendar.EpochUnit = switch (call.func) {
-                .to_epoch_ms => .ms,
-                .to_epoch_us => .us,
-                .to_epoch_ns => .ns,
-                else => unreachable,
-            };
-            const bound = eval_table.bindToEpoch(a0.operand(), unit) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .date_part, .date_trunc => {
-            const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
-            const bound = eval_table.bindFuncWith(call.func, &.{a1.operand()}, .{ .date_part = call.part.? }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a1, call.depth);
-        },
-        .date_diff => {
-            const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
-            const a2 = try fromAstExpr(arena, call.args[2].*, read_meanings);
-            const bound = eval_table.bindFuncWith(.date_diff, &.{ a1.operand(), a2.operand() }, .{ .diff_part = call.diff.? }) orelse return error.TypeMismatch;
-            return wrapCallNArena(arena, bound, &.{ a1, a2 }, call.depth);
-        },
-        .date_name => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const bound = eval_table.bindFuncWith(.date_name, &.{a0.operand()}, .{ .date_name_dow = call.part == .dow }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .strftime => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const bound = eval_table.bindFuncWith(.strftime, &.{a0.operand()}, .{ .strftime = call.format.?.* }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .regexp_replace => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const bound = eval_table.bindFuncWith(.regexp_replace, &.{a0.operand()}, .{ .re_replace = call.replace.? }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .regexp_extract => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const bound = eval_table.bindFuncWith(.regexp_extract, &.{a0.operand()}, .{ .re_extract = call.extract.? }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .regexp_matches => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const bound = eval_table.bindFuncWith(.regexp_matches, &.{a0.operand()}, .{ .re_match = call.match.? }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .strpos => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only or (call.args[1].* == .literal and call.args[1].literal == .null_)) {
-                return makeEvalOrNull(arena, c.Meaning.int64, &.{a0}, call.depth);
-            }
-            const bound = eval_table.bindFuncWith(.strpos, &.{a0.operand()}, .{ .str_lit = call.args[1].literal.str }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .str_test => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only or (call.args[1].* == .literal and call.args[1].literal == .null_)) {
-                return makeEvalOrNull(arena, .boolean, &.{a0}, call.depth);
-            }
-            const bound = eval_table.bindFuncWith(.str_test, &.{a0.operand()}, .{ .str_test = .{ .kind = call.str_test.?, .needle = call.args[1].literal.str } }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .substring, .left, .right, .upper, .lower, .trim, .ltrim, .rtrim, .replace, .lpad, .rpad, .split_part, .repeat => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const tf: eval_table.TextFn = switch (call.func) {
-                .substring => .{ .substring = .{
-                    .start = call.args[1].literal.i64,
-                    .len = if (call.args.len == 3) call.args[2].literal.i64 else null,
-                } },
-                .left => .{ .left = call.args[1].literal.i64 },
-                .right => .{ .right = call.args[1].literal.i64 },
-                .repeat => .{ .repeat = call.args[1].literal.i64 },
-                .upper => .upper,
-                .lower => .lower,
-                .trim => .trim,
-                .ltrim => .ltrim,
-                .rtrim => .rtrim,
-                .replace => .{ .replace = .{ .from = call.args[1].literal.str, .to = call.args[2].literal.str } },
-                .lpad => .{ .lpad = .{ .width = call.args[1].literal.i64, .pad = call.args[2].literal.str } },
-                .rpad => .{ .rpad = .{ .width = call.args[1].literal.i64, .pad = call.args[2].literal.str } },
-                .split_part => .{ .split_part = .{ .sep = call.args[1].literal.str, .n = call.args[2].literal.i64 } },
-                else => unreachable,
-            };
-            const bound = eval_table.bindTextFn(a0.operand(), tf) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .round => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const digits: i32 = if (call.args.len == 2) @intCast(call.args[1].literal.i64) else 0;
-            if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.int64, &.{a0}, call.depth);
-            const bound = eval_table.bindFuncWith(.round, &.{a0.operand()}, .{ .round_digits = digits }) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-        .math => {
-            const mf = call.math.?;
-            if (call.args.len == 1) {
-                const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-                if (a0.meaning() == .null_only) return makeEvalOrNull(arena, c.Meaning.float64, &.{a0}, call.depth);
-                const bound = eval_table.bindFuncWith(.math, &.{a0.operand()}, .{ .math_fn = mf }) orelse return error.TypeMismatch;
-                return wrapCall1Arena(arena, bound, a0, call.depth);
-            }
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            const a1 = try fromAstExpr(arena, call.args[1].*, read_meanings);
-            if (a0.meaning() == .null_only or a1.meaning() == .null_only) {
-                return makeEvalOrNull(arena, c.Meaning.float64, &.{ a0, a1 }, call.depth);
-            }
-            const bound = eval_table.bindFuncWith(.math, &.{ a0.operand(), a1.operand() }, .{ .math_fn = mf }) orelse return error.TypeMismatch;
-            return wrapCallNArena(arena, bound, &.{ a0, a1 }, call.depth);
-        },
-        .epoch_ms, .epoch, .last_day, .strlen, .length, .decode, .ascii, .chr, .abs, .floor, .ceil, .sqrt, .sign, .trunc => {
-            const a0 = try fromAstExpr(arena, call.args[0].*, read_meanings);
-            if (a0.meaning() == .null_only) {
-                const out_m: c.Meaning = switch (call.func) {
-                    .decode => .text,
-                    .sign => c.Meaning.int8,
-                    .trunc => c.Meaning.int64,
-                    .floor, .ceil, .sqrt => c.Meaning.float64,
-                    else => try meaningFromAstExpr(e),
-                };
-                return makeEvalOrNull(arena, out_m, &.{a0}, call.depth);
-            }
-            const bound = eval_table.bindFunc(call.func, &.{a0.operand()}) orelse return error.TypeMismatch;
-            return wrapCall1Arena(arena, bound, a0, call.depth);
-        },
-    }
+pub fn callOf(ctx: BindCtx, bound: eval_table.BoundRule, arg: BoundExpr) anyerror!BoundExpr {
+    return wrapCall1Arena(ctx.arena, bound, arg, try ctx.checkHeight(arg.depth()));
 }
 
 fn wrapCall1Arena(arena: std.mem.Allocator, bound: eval_table.BoundRule, child: BoundExpr, h: u32) anyerror!BoundExpr {
@@ -1182,13 +618,13 @@ noinline fn bindCase(ctx: BindCtx, cs: @FieldType(syntax.Expr, "case_"), depth: 
     const raw_thens = try ctx.arena.alloc(?BoundExpr, cs.whens.len);
     var raw_else: ?BoundExpr = null;
     for (cs.whens, whens, raw_thens) |w, *dst, *th_slot| {
-        const cond = try bindPredicateAt(ctx, w.cond, depth * bind_levels_per_group);
+        const cond = try conditions.bind(ctx, w.cond, depth * Limits.bind_levels_per_group);
         th_slot.* = if (w.then) |th| try bindNode(ctx, th.*, depth + 1) else null;
         dst.* = .{ .cond = cond, .then = null };
     }
     if (cs.else_) |el| raw_else = try bindNode(ctx, el.*, depth + 1);
 
-    // Temporal promotion across non-NULL CASE branches (matching `core/expr/parser.zig:bindCase`).
+    // Temporal promotion across non-NULL CASE branches.
     var has_int96 = false;
     var common_us = false;
     var has_time_ms = false;
@@ -1570,7 +1006,7 @@ fn bindCastCall(
 }
 
 fn parseTemporalLiteral(text: []const u8, is_date: bool) ?i64 {
-    const lit = filters.parseDateTimeNs(std.mem.trim(u8, text, " \t")) catch return null;
+    const lit = constants.parseDateTimeNs(std.mem.trim(u8, text, " \t")) catch return null;
     const m = calendar.momentFromNs(lit.ns, is_date) orelse return null;
     return if (is_date) m.days else m.days * std.time.us_per_day + m.micros;
 }
@@ -1591,7 +1027,7 @@ fn bindIntervalLiteral(raw_args: []const *const syntax.Expr) anyerror!BoundExpr 
     } };
 }
 
-/// Mirror of `core/expr/parser.zig:integerArgument` for 1-arg `make_date(days)`:
+/// What `make_date(days)` takes:
 /// accepts `i8`/`i16`/`i32`/`u8`/`u16` columns, `i32`-range literals, and arithmetic/CASE/COALESCE over them.
 fn isIntegerArg(e: BoundExpr) bool {
     const m = e.meaning();
@@ -2486,7 +1922,7 @@ fn resolveCommonMeaning(
     // Mixed BOOLEAN + integer branches ship as BIGINT (matching 0.6.4 and 22).
     if (has_bool) return c.Meaning.int64;
 
-    // Narrow / 64-bit integer common type (same literal-fitting rule as `parser.zig:IntBranches`).
+    // Narrow / 64-bit integer common type.
     var common_ty: ?ast.IntType = null;
     var has_typed = false;
     var lit_min: i128 = std.math.maxInt(i128);

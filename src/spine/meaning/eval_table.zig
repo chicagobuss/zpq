@@ -3430,6 +3430,10 @@ pub fn binOpOf(bound: BoundRule) ?ast.Op {
     return null;
 }
 
+pub fn opOf(bound: BoundRule) OpId {
+    return bind_entries[bound.rule_idx].op;
+}
+
 /// Whether `bound` makes a DATE of whole numbers: of one that counts days, or of a year, a month and a day.
 pub fn isMakeDate(bound: BoundRule) bool {
     @setEvalBranchQuota(20_000);

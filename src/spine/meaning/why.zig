@@ -78,14 +78,15 @@ const Look = struct {
     }
 };
 
-/// Two values that `op` doesn't compare, where nothing but their types is known, as of two results in HAVING.
-pub fn incomparable(diag: ?*Diag, op: Operator, l: c.Meaning, r: c.Meaning) error{TypeMismatch} {
+/// Two values that `op` doesn't compare. Nothing is added to what is said already.
+pub fn incomparable(diag: ?*Diag, op: Operator, l: Unfit, r: Unfit) error{TypeMismatch} {
     const d = diag orelse return error.TypeMismatch;
+    if (d.detail != .none) return error.TypeMismatch;
     var what: diag_mod.Text = .{};
-    appendType(&what, l);
+    l.show(&what);
     for ([_][]const u8{ " ", op.text(), " " }) |part| what.append(part);
-    appendType(&what, r);
-    d.detail = .{ .type_mismatch = .{ .what = what, .hint = Comparand.ofMeaning(l).instead(.ofMeaning(r)) } };
+    r.show(&what);
+    mismatch(d, what, l.is().instead(r.is()));
     return error.TypeMismatch;
 }
 

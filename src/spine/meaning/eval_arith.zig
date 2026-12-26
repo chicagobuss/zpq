@@ -2,7 +2,7 @@
 //!
 //! All unary/binary/function operator binding and tile/scalar dispatch live in `eval_table.zig` (`{ op, bind, kernel }`
 //! table). This file evaluates `BoundExpr` trees directly over `c.Tile`s and evaluates `BoundFilter` expression leaves
-//! (`.expr`, `.expr_null_check`, `.expr_like`, `.expr_in`) without touching `core/expr/eval.zig` or `core/filter/eval.zig`.
+//! (`.expr`, `.expr_null_check`, `.expr_like`, `.expr_in`).
 const std = @import("std");
 const c = @import("../contract.zig");
 const cmp = @import("../../core/cmp.zig");
@@ -1346,6 +1346,11 @@ fn readColScalar(col: c.Column, row: usize) ScalarRow {
     };
 }
 
+/// The value of an `expr` that reads no column.
+pub fn constantOf(a: std.mem.Allocator, expr: bound_expr.BoundExpr) anyerror!ScalarRow {
+    return readValScalar(try evalBoundVal(a, expr, &.{}, &.{}, .{ .len = 1, .columns = &.{} }, &.{}), 0);
+}
+
 fn readValScalar(v: Val, row: usize) ScalarRow {
     return if (v == .column) readColScalar(v.column, row) else valAsScalar(v);
 }
@@ -2259,7 +2264,7 @@ pub fn evalExprIn(
     }
 }
 
-fn scalarAsDouble(sv: ScalarRow, is_dec: bool, scale: u8) anyerror!f64 {
+pub fn scalarAsDouble(sv: ScalarRow, is_dec: bool, scale: u8) anyerror!f64 {
     return switch (sv) {
         .double => |v| v,
         .boolean => |b| if (b) 1.0 else 0.0,
@@ -2521,6 +2526,7 @@ fn cmpBytesVals(op: filter_ast.Operator, lv: Val, rv: Val, len: usize, mask: []u
 const testing = std.testing;
 
 test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poison and dirty validity tail" {
+    const Sql = @import("bound_sql_tests.zig").Sql;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2532,7 +2538,6 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
 
     const Spec = struct {
         meaning: c.Meaning,
-        int_type: ast.IntType,
         op: ast.Op,
         good: i64,
         poison: i64,
@@ -2540,20 +2545,19 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
         want_err: anyerror,
     };
     const specs = [_]Spec{
-        .{ .meaning = c.Meaning.int64, .int_type = .i64, .op = .add, .good = 10, .poison = std.math.maxInt(i64), .rhs = 1, .want_err = error.IntegerOverflowAdd },
-        .{ .meaning = c.Meaning.int64, .int_type = .i64, .op = .sub, .good = 10, .poison = std.math.minInt(i64), .rhs = 1, .want_err = error.IntegerOverflowSub },
-        .{ .meaning = c.Meaning.int32, .int_type = .i32, .op = .add, .good = 10, .poison = std.math.maxInt(i32), .rhs = 1, .want_err = error.IntegerOverflowAdd },
-        .{ .meaning = c.Meaning.int32, .int_type = .i32, .op = .sub, .good = 10, .poison = std.math.minInt(i32), .rhs = 1, .want_err = error.IntegerOverflowSub },
-        .{ .meaning = c.Meaning.uint32, .int_type = .u32, .op = .sub, .good = 10, .poison = 0, .rhs = 1, .want_err = error.IntegerOverflowSub },
-        .{ .meaning = c.Meaning.uint32, .int_type = .u32, .op = .add, .good = 10, .poison = std.math.maxInt(u32), .rhs = 1, .want_err = error.IntegerOverflowAdd },
+        .{ .meaning = c.Meaning.int64, .op = .add, .good = 10, .poison = std.math.maxInt(i64), .rhs = 1, .want_err = error.IntegerOverflowAdd },
+        .{ .meaning = c.Meaning.int64, .op = .sub, .good = 10, .poison = std.math.minInt(i64), .rhs = 1, .want_err = error.IntegerOverflowSub },
+        .{ .meaning = c.Meaning.int32, .op = .add, .good = 10, .poison = std.math.maxInt(i32), .rhs = 1, .want_err = error.IntegerOverflowAdd },
+        .{ .meaning = c.Meaning.int32, .op = .sub, .good = 10, .poison = std.math.minInt(i32), .rhs = 1, .want_err = error.IntegerOverflowSub },
+        .{ .meaning = c.Meaning.uint32, .op = .sub, .good = 10, .poison = 0, .rhs = 1, .want_err = error.IntegerOverflowSub },
+        .{ .meaning = c.Meaning.uint32, .op = .add, .good = 10, .poison = std.math.maxInt(u32), .rhs = 1, .want_err = error.IntegerOverflowAdd },
     };
 
     for (specs) |sp| {
         const meanings = [_]c.Meaning{sp.meaning};
-        var lhs_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64, .int_type = sp.int_type } };
-        var rhs_lit: ast.Expr = .{ .literal = .{ .i64 = sp.rhs } };
-        const ast_expr: ast.Expr = .{ .binop = .{ .op = sp.op, .left = &lhs_ref, .right = &rhs_lit, .result_type = .i64, .depth = 2, .int = sp.int_type } };
-        const expr = try bound_expr.fromAstExpr(a, ast_expr, &meanings);
+        const sql: Sql = try .init(a, &meanings);
+        defer sql.deinit();
+        const expr = try sql.value(try std.fmt.allocPrint(a, "slot0 {s} {d}", .{ sp.op.text(), sp.rhs }));
 
         for ([_]usize{ 63, 64, 1023, 1024 }) |bad_lane| {
             const xs = try a.alloc(i64, n);
@@ -2584,18 +2588,18 @@ test "eval_arith: overflow pinned at lanes 63, 64, 1023, 1024 with earlier poiso
 }
 
 test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults in row order, never dict order" {
+    const Sql = @import("bound_sql_tests.zig").Sql;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
 
     const dict_a = [_]i64{ 1, std.math.maxInt(i32) };
     const codes_ok = [_]u32{ 0, 0, 0, 0 };
-    var lhs_ref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .int_type = .i32 } };
-    var lit1: ast.Expr = .{ .literal = .{ .i64 = 1 } };
-    const add1_ast: ast.Expr = .{ .binop = .{ .op = .add, .left = &lhs_ref, .right = &lit1, .result_type = .i64, .depth = 2, .int = .i32 } };
     const reads = [_]usize{0};
     const meanings = [_]c.Meaning{c.Meaning.int32};
-    const add1 = try bound_expr.fromAstExpr(a, add1_ast, &meanings);
+    const sql: Sql = try .init(a, &meanings);
+    defer sql.deinit();
+    const add1 = try sql.value("slot0 + 1");
 
     const ok_tile: c.Tile = .{ .len = 4, .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &dict_a }, .codes = &codes_ok } } }} };
     const out = try evaluateBound(a, add1, c.Meaning.int32, &reads, &meanings, ok_tile);
@@ -2606,9 +2610,7 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
     // Row 0 uses code 1 (IntegerOverflowDiv), row 1 uses code 0 (DivisionByZero): row 0 wins!
     const dict_div = [_]i64{ 0, -1 };
     const codes_order = [_]u32{ 1, 0, 1, 0 };
-    var lit_min: ast.Expr = .{ .literal = .{ .i64 = std.math.minInt(i32) } };
-    const div_ast: ast.Expr = .{ .binop = .{ .op = .intdiv, .left = &lit_min, .right = &lhs_ref, .result_type = .i64, .depth = 2, .int = .i32 } };
-    const div_expr = try bound_expr.fromAstExpr(a, div_ast, &meanings);
+    const div_expr = try sql.value("-2147483648 // slot0");
     const order_tile: c.Tile = .{ .len = 4, .columns = &.{.{ .data = .{ .dictionary = .{ .values = .{ .int = &dict_div }, .codes = &codes_order } } }} };
 
     try testing.expectError(error.IntegerOverflowDiv, evaluateBound(a, div_expr, c.Meaning.int32, &reads, &meanings, order_tile));
@@ -2624,6 +2626,7 @@ test "eval_arith: lazy dictionary arithmetic skips unused/masked MAX and faults 
 }
 
 test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
+    const Sql = @import("bound_sql_tests.zig").Sql;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2632,10 +2635,10 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     // minInt(i64) % -1 == 0; minInt(i64) // -1 -> IntegerOverflowDiv.
     var i_vals = [_]i64{ std.math.minInt(i64), 7 };
     const i_tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .int = &i_vals } }} };
-    var ref0: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .i64, .int_type = .i64 } };
-    var neg1: ast.Expr = .{ .literal = .{ .i64 = -1 } };
-    const mod_e = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .mod, .left = &ref0, .right = &neg1, .result_type = .i64, .depth = 2, .int = .i64 } }, &.{c.Meaning.int64});
-    const div_e = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .intdiv, .left = &ref0, .right = &neg1, .result_type = .i64, .depth = 2, .int = .i64 } }, &.{c.Meaning.int64});
+    const ints: Sql = try .init(a, &.{c.Meaning.int64});
+    defer ints.deinit();
+    const mod_e = try ints.value("slot0 % -1");
+    const div_e = try ints.value("slot0 // -1");
     const mod_out = try evaluateBound(a, mod_e, c.Meaning.int64, &reads, &.{c.Meaning.int64}, i_tile);
     try testing.expectEqual(@as(i64, 0), mod_out.data.int[0]);
     try testing.expectEqual(@as(i64, 0), mod_out.data.int[1]);
@@ -2644,9 +2647,10 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     // i128: minInt(i128) % -1 == 0, minInt(i128) // -1 -> IntegerOverflowDiv.
     var w_vals = [_]i128{ std.math.minInt(i128), 9 };
     const w_tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .wide = &w_vals } }} };
-    var wref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT64, .expr_type = .dec, .int_type = .i128 } };
-    const wmod = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .mod, .left = &wref, .right = &neg1, .result_type = .dec, .depth = 2, .int = .i128 } }, &.{c.Meaning.int128});
-    const wdiv = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .intdiv, .left = &wref, .right = &neg1, .result_type = .dec, .depth = 2, .int = .i128 } }, &.{c.Meaning.int128});
+    const wides: Sql = try .init(a, &.{c.Meaning.int128});
+    defer wides.deinit();
+    const wmod = try wides.value("slot0 % -1");
+    const wdiv = try wides.value("slot0 // -1");
     const wmod_out = try evaluateBound(a, wmod, c.Meaning.int128, &reads, &.{c.Meaning.int128}, w_tile);
     try testing.expectEqual(@as(i128, 0), wmod_out.data.wide[0]);
     try testing.expectError(error.IntegerOverflowDiv, evaluateBound(a, wdiv, c.Meaning.int128, &reads, &.{c.Meaning.int128}, w_tile));
@@ -2654,21 +2658,21 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
     // f64: neg(-0.0) has positive zero bits; 1.0 / 0.0 == +inf; 1.0 // 0.0 -> DivisionByZero; 1.0 % 0.0 -> -nan.
     var d_vals = [_]f64{ -0.0, 1.0 };
     const d_tile: c.Tile = .{ .len = 2, .columns = &.{.{ .data = .{ .double = &d_vals } }} };
-    var dref: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .DOUBLE, .expr_type = .f64 } };
-    var lit0: ast.Expr = .{ .literal = .{ .f64 = 0.0 } };
-    const neg_e = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .neg, .left = &lit0, .right = &dref, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const doubles: Sql = try .init(a, &.{c.Meaning.float64});
+    defer doubles.deinit();
+    const neg_e = try doubles.value("-slot0");
     const neg_out = try evaluateBound(a, neg_e, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile);
     try testing.expectEqual(@as(u64, @bitCast(@as(f64, 0.0))), @as(u64, @bitCast(neg_out.data.double[0])));
     try testing.expectEqual(@as(f64, -1.0), neg_out.data.double[1]);
 
-    const fdiv0 = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .div, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const fdiv0 = try doubles.value("slot0 / 0e0");
     const fdiv_out = try evaluateBound(a, fdiv0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile);
     try testing.expect(std.math.isPositiveInf(fdiv_out.data.double[1]));
 
-    const fintdiv0 = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .intdiv, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const fintdiv0 = try doubles.value("slot0 // 0e0");
     try testing.expectError(error.DivisionByZero, evaluateBound(a, fintdiv0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile));
 
-    const fmod0 = try bound_expr.fromAstExpr(a, .{ .binop = .{ .op = .mod, .left = &dref, .right = &lit0, .result_type = .f64, .depth = 2 } }, &.{c.Meaning.float64});
+    const fmod0 = try doubles.value("slot0 % 0e0");
     const fmod_out = try evaluateBound(a, fmod0, c.Meaning.float64, &reads, &.{c.Meaning.float64}, d_tile);
     try testing.expect(std.math.isNan(fmod_out.data.double[1]));
     try testing.expect(std.math.signbit(fmod_out.data.double[1]));
@@ -2680,9 +2684,9 @@ test "eval_arith: independent SQL boundaries and tile-native expr comparisons" {
         d1[i] = @intCast(i);
         d2[i] = @intCast(if (i % 3 == 0) i + 1 else i);
     }
-    var ref_d1: ast.Expr = .{ .col_ref = .{ .col_idx = 0, .physical_type = .INT32, .expr_type = .i64, .temporal = .date } };
-    var ref_d2: ast.Expr = .{ .col_ref = .{ .col_idx = 1, .physical_type = .INT32, .expr_type = .i64, .temporal = .date } };
-    const date_cmp = try bound_expr.bindFilter(a, .{ .expr = .{ .op = .Lt, .left = &ref_d1, .right = &ref_d2 } }, &.{ .date, .date });
+    const dates: Sql = try .init(a, &.{ .date, .date });
+    defer dates.deinit();
+    const date_cmp = try dates.condition("slot0 < slot1");
     const dtile: c.Tile = .{ .len = 66, .columns = &.{ .{ .data = .{ .int = &d1 } }, .{ .data = .{ .int = &d2 } } } };
     const date_out = try eval_tile.evaluateFilter(a, date_cmp, &.{ 0, 1 }, &.{ .date, .date }, dtile);
     for (0..66) |i| try testing.expectEqual(i % 3 == 0, date_out.data.boolean[i]);

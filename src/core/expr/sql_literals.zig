@@ -733,7 +733,7 @@ pub fn rewrite(allocator: std.mem.Allocator, sql: []const u8, report: *Report) E
             }
         }
         if (wordIs(sql, i, "interval") and (try intervalAt(sql, i, report)) != null) {
-            report.set("INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP literal", .{});
+            report.set("INTERVAL is supported only added to or subtracted from a DATE or TIMESTAMP", .{});
             return error.IntervalNotSupported;
         }
         const cont = atom.continues(out.items);

@@ -337,10 +337,10 @@ def where_literal(types):
 
 # A CLI refusal is "exit 1" or "exit 2" unless the message ends in "(Name)". Schema mismatch does not.
 def error_name(types, specs):
-    """IntegerNotDouble, or a schema mismatch the CLI prints without its name."""
+    """IntegerNotDouble, IntegerNotBigint, or a schema mismatch the CLI prints without its name."""
     uniq = list(dict.fromkeys(types))
     held, floated = set_holds(uniq)
-    saw_double = False
+    unfit = "schema"
     for i, a in enumerate(uniq):
         for b in uniq[i + 1:]:
             if a == b or "null" in (a, b):
@@ -353,10 +353,12 @@ def error_name(types, specs):
                 continue
             pair = frozenset((a, b))
             if "f64" in pair and pair & set(INTS) and not exact_in_double(specs):
-                saw_double = True
+                unfit = "double"
+            elif "u64" in pair and pair & set(SIGNED):
+                unfit = "bigint"
             else:
                 return "schema"
-    return "double" if saw_double else "schema"
+    return unfit
 
 
 def join_refusal(types, specs):
@@ -370,11 +372,14 @@ def join_refusal(types, specs):
     return None
 
 
-def limit_reads_inexact(specs):
+def limit_reads_unfit(specs, kind):
     """ORDER BY k LIMIT 4 reads the files up to the fourth row, each of them whole: they have one row group."""
     rows = 0
     for spec in specs:
-        if spec["type"] in ("i64", "u64") and any(int(float(v)) != v for v in values_of(spec) if v is not None):
+        values = [v for v in values_of(spec) if v is not None]
+        if kind == "double" and spec["type"] in ("i64", "u64") and any(int(float(v)) != v for v in values):
+            return True
+        if kind == "bigint" and spec["type"] == "u64" and any(v > BIGINT_MAX for v in values):
             return True
         rows += len(values_of(spec)) + bool(spec.get("nullable"))
         if rows >= 4:
@@ -385,6 +390,8 @@ def limit_reads_inexact(specs):
 def refusal(kind):
     if kind == "double":
         return {"error": "IntegerNotDouble", "diag": "cannot hold", "exit": 1}
+    if kind == "bigint":
+        return {"error": "IntegerNotBigint", "diag": "past the BIGINT maximum", "exit": 1}
     if kind == "types":
         return {"error": "exit 2", "diag": "the join compares h with a key of another SQL type", "exit": 2}
     return {"error": "exit 1", "diag": "schema mismatch across inputs", "also": "column `h` is", "exit": 1}
@@ -407,8 +414,8 @@ def case_for(ident, glob, sql, outputs_h, order, typ, name, types, specs):
         kind = join_refusal(types, specs)
     elif reads_values(name) and typ == "refuses":
         kind = error_name(types, specs)
-        if kind == "double" and name in ("order", "sub_order") and not limit_reads_inexact(specs):
-            kind, typ = None, "DOUBLE"
+        if kind in ("double", "bigint") and name in ("order", "sub_order") and not limit_reads_unfit(specs, kind):
+            kind, typ = None, kind.upper()
     if kind:
         body = {"id": ident, "input": glob, "timeout_s": 60,
                 "cli": ["query", "--query", sql, "-o", "{out}"], "refuse": refusal(kind)}

@@ -95,7 +95,8 @@ pub fn bindParsed(arena: std.mem.Allocator, programs: *Programs, catalog: bind_.
         switch (total.keep) {
             .quantile_int, .quantile_wide, .quantile_double => return refuse(programs, "a median or quantile can't be split among workers", .{}),
             .text_list => return refuse(programs, "string_agg can't be split among workers", .{}),
-            else => {},
+            inline else => |keep| if (comptime !sent.canSend(keep))
+                return refuse(programs, "this aggregate can't be split among workers", .{}),
         }
     }
     const named = try arena.alloc(Cut.Table, bound.sources.len);

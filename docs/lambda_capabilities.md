@@ -188,7 +188,7 @@ start-up hasn't read.
 `tools/lambda/layout.sh` makes the list. It builds the program as it is shipped (stripped), has LLD write a map of it,
 and runs both architectures under qemu-user against a stand-in for the runtime API; the map says which function each
 address that ran belongs to. Names the list no longer matches cost locality, never correctness. But the cost is real:
-with a list of older code, a cold `count(*)` in 0.7.0 ran code in 46 blocks on x86_64 and 40 on arm64, start-up
+with a list of older code, a cold `count(*)` in 0.7.0 ran code in 45 blocks on x86_64 and 40 on arm64, start-up
 included; 0.6.4 needs 36 and 32. With a list of its own it needs 22 and 19.
 So make the list again on the last code before each release.
 

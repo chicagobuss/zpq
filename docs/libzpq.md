@@ -383,7 +383,9 @@ slot, with batches of at most 65,536 rows or 1 MiB of values. `max_memory` keeps
 | FLOAT / DOUBLE | float32 / float64 |
 | BOOLEAN | bool, bit packed |
 | STRING / ENUM / JSON | UTF-8 |
-| a computed string (`regexp_replace`, `\|\|`, CASE, `CAST(x AS VARCHAR)`), as a row, key or min/max | UTF-8 |
+| a string computed from text (`regexp_replace`, `\|\|`, CASE), as a row, key or min/max | UTF-8 |
+| the same if a byte string goes into it | binary |
+| `CAST(x AS VARCHAR)`, `decode(x)` | UTF-8 |
 | other byte strings | binary |
 | DECIMAL(p,s), p ≤ 38 | decimal128(p,s), exact |
 | DATE, `make_date(x)` | date32 |

@@ -137,7 +137,7 @@ in 0.6.4.
   Comparing a UUID column with a text column is refused; 0.6.4 compared the 16 bytes, so a text never matched. Write
   `CAST(u AS VARCHAR) = s`. `string_agg` of a UUID is refused too, and so is `LIKE` on a UUID or a
   `FIXED_LEN_BYTE_ARRAY` that a subselect computes, as it always was on such a column. 0.6.4 took the raw bytes as text.
-  Here too, `CAST(x AS VARCHAR)` gives you the text.
+  Here too, `CAST(u AS VARCHAR)` gives you the text of a UUID; for the other type, write `decode(x)`.
 - **Text that isn't marked as text.** Many Parquet files don't say that a column holds text, ClickBench's public files
   among them. `zpq schema` shows such a column as `BYTE_ARRAY` without `STRING`. In SQL, its type is BLOB.
   In both `SELECT` and `UPDATE`, comparing the column with a number (`bin = 1`, `bin < 5`) or casting it to a number
@@ -146,6 +146,11 @@ in 0.6.4.
   `CAST(decode(bin) AS BIGINT) = 1`. If the text also contains other values, use
   `TRY_CAST(decode(bin) AS BIGINT) = 1` to skip them. In a script that also runs on 0.6.4, write
   `CAST(CAST(bin AS VARCHAR) AS BIGINT) = 1` for numeric text. `--filter` and `--select` still take `bin = 1`.
+  `CAST(bin AS VARCHAR)` now writes quotes, backslashes and all bytes outside printable ASCII as `\xHH`, as DuckDB
+  does. From `aé` it makes `a\xC3\xA9`, so a comparison with `'aé'` finds nothing. 0.6.4 gave the text itself; now
+  `decode(bin)` does. `bin = 'aé'` works in both versions.
+  What `||`, CASE and functions such as `upper` or `regexp_replace` make of such a column is a BLOB too. The values are
+  the same, but 0.6.4 marked them as text in Parquet and Arrow. To get that, write `decode(upper(bin))`.
 - **TIME columns.** `median`, `quantile_cont`, `stddev`, `variance` and arithmetic such as `t + 1` on a TIME are refused
   with exit 2. In SQL, so are `sum`, `avg`, `avg_state` and casts to a number. 0.6.4 used the stored integers, so the
   `avg` of a TIME in milliseconds came out as 2500 for 2.5 seconds. In `--aggregate`, `sum`, `avg` and `avg_state`

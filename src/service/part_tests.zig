@@ -24,8 +24,7 @@ const Worker = struct {
         w.arena.deinit();
     }
     fn ask(w: *Worker, body: []const u8) ![]u8 {
-        const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
-        return service.handle(t.io, w.arena.allocator(), .{ .block = .{ .slice = &env } }, body, &w.pool);
+        return service.handle(t.io, w.arena.allocator(), .empty, body, &w.pool);
     }
     fn refused(w: *Worker, comptime body: []const u8, reason: []const u8, said: []const u8) ![]u8 {
         const got = try w.ask(body);

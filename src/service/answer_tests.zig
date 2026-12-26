@@ -1,5 +1,4 @@
-//! The same requests on both engines: what a program gets back doesn't show which one it was. Only a program built for
-//! tests says it, so `ask` can prove that it was the right one.
+//! Service request answers, checked against responses saved from the 0.6/today engine (04658fe47).
 
 const std = @import("std");
 const t = std.testing;
@@ -10,38 +9,66 @@ const spine = zpq.spine;
 const f = "'ci/fixtures/parquet/nullable_mix.parquet'";
 const k = "'ci/fixtures/parquet/group_order.parquet'";
 
-fn ask(a: std.mem.Allocator, pool: *service.PersistentPool, engine: [*:0]const u8, body: []const u8) ![]u8 {
-    const env = [1:null]?[*:0]const u8{engine};
-    return service.handle(t.io, a, .{ .block = .{ .slice = &env } }, body, pool);
+fn ask(a: std.mem.Allocator, pool: *service.PersistentPool, body: []const u8) ![]u8 {
+    return service.handle(t.io, a, .empty, body, pool);
 }
 
-test "a SQL request gets the same response from both engines" {
+test "a SQL request returns the saved answer" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    for ([_][]const u8{
-        "{\"sql\":\"SELECT id, a, b, g FROM " ++ f ++ " ORDER BY id\"}",
-        "{\"sql\":\"SELECT id FROM " ++ f ++ " WHERE id < 0\"}",
-        "{\"sql\":\"SELECT count(*) AS n FROM " ++ f ++ "\",\"parallelism\":3}",
-        "{\"sql\":\"SELECT CAST(id AS DECIMAL(9,2)) AS d, id, CAST(b AS DECIMAL(20,3)) AS \\\"e \\\\\\\"f\\\" FROM " ++ f ++ " ORDER BY id\"}",
-        "{\"sql\":\"SELECT k, count(*) AS n FROM " ++ k ++ " GROUP BY k ORDER BY k\",\"scan_all\":true}",
-        "{\"sql\":\"SELECT min(i) AS a, max(i) AS b, count(k) AS n FROM " ++ k ++ "\",\"trust_stats\":true}",
-        "{\"sql\":\"SELECT i, count(*) AS n FROM " ++ k ++ " GROUP BY i ORDER BY i\",\"max_memory\":\"32MB\",\"parallelism\":4}",
-        "{\"sql\":\"SELECT k FROM " ++ k ++ "\",\"max_result_bytes\":1000}",
-        "{\"sql\":\"SELECT\"}",
-        "{\"sql\":\"SELECT 1; SELECT 2\"}",
-    }) |body| {
-        const today = try ask(a, &pool, "ZPQ_ENGINE=today", body);
-        const new = try ask(a, &pool, "ZPQ_ENGINE=spine", body);
-        errdefer std.debug.print("{s}\n", .{body});
-        try t.expectEqualStrings(today, new);
+    for ([_]struct { body: []const u8, want: []const u8 }{
+        .{
+            .body = "{\"sql\":\"SELECT id, a, b, g FROM " ++ f ++ " ORDER BY id\"}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"id\\\":1,\\\"a\\\":1,\\\"b\\\":10,\\\"g\\\":1}\\n{\\\"id\\\":2,\\\"a\\\":null,\\\"b\\\":20,\\\"g\\\":1}\\n{\\\"id\\\":3,\\\"a\\\":null,\\\"b\\\":null,\\\"g\\\":2}\\n{\\\"id\\\":4,\\\"a\\\":4,\\\"b\\\":null,\\\"g\\\":2}\\n{\\\"id\\\":5,\\\"a\\\":null,\\\"b\\\":null,\\\"g\\\":3}\\n{\\\"id\\\":6,\\\"a\\\":6,\\\"b\\\":60,\\\"g\\\":3}\\n\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT id FROM " ++ f ++ " WHERE id < 0\"}",
+            .want = "{\"ok\":true,\"ndjson\":\"\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT count(*) AS n FROM " ++ f ++ "\",\"parallelism\":3}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":6}\\n\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT CAST(id AS DECIMAL(9,2)) AS d, id, CAST(b AS DECIMAL(20,3)) AS \\\"e \\\\\\\"f\\\" FROM " ++ f ++ " ORDER BY id\"}",
+            .want = "{\"error\":\"engine\",\"reason\":\"SqlParseError\",\"message\":\"sql parse error: 1:76: near \\\"f\\\": syntax error\\ninvalid SQL\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT k, count(*) AS n FROM " ++ k ++ " GROUP BY k ORDER BY k\",\"scan_all\":true}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"k\\\":\\\"alpha\\\",\\\"n\\\":2233}\\n{\\\"k\\\":\\\"beta\\\",\\\"n\\\":1067}\\n{\\\"k\\\":\\\"kappa\\\",\\\"n\\\":668}\\n{\\\"k\\\":\\\"mu\\\",\\\"n\\\":3233}\\n{\\\"k\\\":\\\"omega\\\",\\\"n\\\":1566}\\n{\\\"k\\\":\\\"zeta\\\",\\\"n\\\":3233}\\n\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT min(i) AS a, max(i) AS b, count(k) AS n FROM " ++ k ++ "\",\"trust_stats\":true}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"a\\\":199,\\\"b\\\":498,\\\"n\\\":12000}\\n\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT i, count(*) AS n FROM " ++ k ++ " GROUP BY i ORDER BY i\",\"max_memory\":\"32MB\",\"parallelism\":4}",
+            .want = "{\"ok\":true,\"ndjson\":\"{\\\"i\\\":199,\\\"n\\\":3233}\\n{\\\"i\\\":396,\\\"n\\\":1067}\\n{\\\"i\\\":400,\\\"n\\\":3233}\\n{\\\"i\\\":495,\\\"n\\\":668}\\n{\\\"i\\\":497,\\\"n\\\":1566}\\n{\\\"i\\\":498,\\\"n\\\":2233}\\n\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT k FROM " ++ k ++ "\",\"max_result_bytes\":1000}",
+            .want = "{\"error\":\"result_too_large\",\"reason\":\"ResultTooLarge\",\"max_result_bytes\":1000,\"hint\":\"raise the request's max_result_bytes (a byte count) past this answer, or write the answer to output_url\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT\"}",
+            .want = "{\"error\":\"engine\",\"reason\":\"SqlParseError\",\"message\":\"sql parse error: 1:7: incomplete input\\ninvalid SQL\"}",
+        },
+        .{
+            .body = "{\"sql\":\"SELECT 1; SELECT 2\"}",
+            .want = "{\"error\":\"engine\",\"reason\":\"MultipleStatements\",\"message\":\"sql: only a single statement is supported (found 2)\\nMultipleStatements\"}",
+        },
+    }) |case| {
+        const got = try ask(a, &pool, case.body);
+        errdefer std.debug.print("{s}\n", .{case.body});
+        try t.expectEqualStrings(case.want, got);
     }
-    // The new engine says which column it is that nobody has.
+    // Intentional difference from 04658fe47 today (`{"error":"engine","reason":"UnknownColumn","message":"unknown column referenced in expression"}`):
+    // spine names the missing column in both `column` and `message`.
     const nobody = "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\"}";
-    try t.expectStringStartsWith(try ask(a, &pool, "ZPQ_ENGINE=today", nobody), "{\"error\":\"engine\",\"reason\":\"UnknownColumn\",");
-    try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nobody\",\"message\":\"unknown column `nobody`\"}", try ask(a, &pool, "ZPQ_ENGINE=spine", nobody));
+    try t.expectEqualStrings("{\"error\":\"engine\",\"reason\":\"UnknownColumn\",\"column\":\"nobody\",\"message\":\"unknown column `nobody`\"}", try ask(a, &pool, nobody));
 }
 
 test "an aggregate can't go into a file of rows" {
@@ -54,7 +81,7 @@ test "an aggregate can't go into a file of rows" {
     try t.expectEqualStrings("{\"error\":\"bad_request\",\"reason\":\"AggregateOutputUrlConflict\",\"field\":\"output_url\"}", try service.handle(t.io, a, .empty, to_file, &pool));
 }
 
-test "a request that asks for a profile gets the new engine's beside its answer" {
+test "a request that asks for a profile gets its profile beside its answer" {
     if (!zpq.profile.enabled) return error.SkipZigTest;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -71,7 +98,7 @@ test "a request that asks for a profile gets the new engine's beside its answer"
         written,
     };
     for (bodies, [_][]const u8{ "ndjson", "agg", "output" }) |body, answer| {
-        const got = try said(a, &pool, "ZPQ_ENGINE=spine", body);
+        const got = try said(a, &pool, body);
         try t.expect(got.get("ok").?.bool and got.get(answer) != null);
         const profile = got.get("profile").?.object;
         const meta = profile.get("meta").?.object;
@@ -81,13 +108,13 @@ test "a request that asks for a profile gets the new engine's beside its answer"
         try t.expect(!std.mem.eql(u8, "0", profile.get("cpu").?.object.get("ledger_peak").?.number_string));
     }
     // An error has one too.
-    const refused = try said(a, &pool, "ZPQ_ENGINE=spine", "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\",\"profile\":true}");
+    const refused = try said(a, &pool, "{\"sql\":\"SELECT nobody FROM " ++ f ++ "\",\"profile\":true}");
     try t.expect(refused.get("error") != null and refused.get("profile") != null);
 }
 
 /// A response as JSON.
-fn said(a: std.mem.Allocator, pool: *service.PersistentPool, engine: [*:0]const u8, body: []const u8) !std.json.ObjectMap {
-    const text = try ask(a, pool, engine, body);
+fn said(a: std.mem.Allocator, pool: *service.PersistentPool, body: []const u8) !std.json.ObjectMap {
+    const text = try ask(a, pool, body);
     errdefer std.debug.print("{s}\n{s}\n", .{ body, text });
     return (try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{ .parse_numbers = false })).object;
 }
@@ -96,7 +123,7 @@ fn json(a: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
     return std.json.Stringify.valueAlloc(a, value orelse return "nothing", .{});
 }
 
-test "an aggregate without SQL has the same answer, names and counts from both engines" {
+test "an aggregate without SQL returns the saved answer, names and counts" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -104,34 +131,144 @@ test "an aggregate without SQL has the same answer, names and counts from both e
     defer pool.deinit();
     const mixed = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],";
     const groups = "{\"inputs\":[\"ci/fixtures/parquet/group_order.parquet\"],";
-    for ([_][]const u8{
-        mixed ++ "\"aggregate\":\"count(*) AS n, sum(id) AS s, avg(id) AS m\"}",
-        mixed ++ "\"aggregate\":\"count(*) AS n, sum(b) AS s, min(a) AS lo\",\"filter\":\"id < 0\"}",
-        mixed ++ "\"aggregate\":\"avg_state(id) AS st, count(*) AS n\"}",
-        mixed ++ "\"aggregate\":\"avg_state(d18) AS st, sum(d18) AS s, count(d18) AS n\"}",
-        mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"g\",\"filter\":\"id < 0\"}",
-        mixed ++ "\"aggregate\":\"avg_state(id) AS \\\"a \\\\ b\\\"\",\"group_by\":\"g\"}",
-        groups ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"k\"}",
-        groups ++ "\"group_by\":\"i\",\"parallelism\":3,\"max_memory\":\"32MB\"}",
-        groups ++ "\"group_by\":\"k\",\"max_result_bytes\":100}",
-        mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"\"}",
-        mixed ++ "\"aggregate\":\"sum(nobody) AS n\"}",
-        mixed ++ "\"aggregate\":\"\"}",
-        "{\"inputs\":[],\"aggregate\":\"count(*) AS n\"}",
-    }) |body| {
-        errdefer std.debug.print("{s}\n", .{body});
-        const today = try said(a, &pool, "ZPQ_ENGINE=today", body);
-        const new = try said(a, &pool, "ZPQ_ENGINE=spine", body);
-        for ([_][]const u8{
-            "ok",           "error",         "reason",            "field",
-            "decimal",      "files_in",      "rows_in",           "rows_scanned",
-            "rows_matched", "row_groups_in", "row_groups_pruned",
-        }) |name| try t.expectEqualStrings(try json(a, today.get(name)), try json(a, new.get(name)));
+    const ok_keys = [_][]const u8{
+        "ok",            "files_in",          "rows_in",               "rows_scanned",     "rows_matched",
+        "row_groups_in", "row_groups_pruned", "row_groups_full_match", "cols_stat_pruned", "bytes_in",
+        "agg",           "total_ms",          "wall_ms",               "worker_ms",        "membership",
+        "pool",
+    };
+    const Case = struct {
+        body: []const u8,
+        ok: []const u8 = "nothing",
+        err: []const u8 = "nothing",
+        reason: []const u8 = "nothing",
+        field: []const u8 = "nothing",
+        decimal: []const u8 = "nothing",
+        files_in: []const u8 = "nothing",
+        rows_in: []const u8 = "nothing",
+        rows_scanned: []const u8 = "nothing",
+        rows_matched: []const u8 = "nothing",
+        row_groups_in: []const u8 = "nothing",
+        row_groups_pruned: []const u8 = "nothing",
+        agg: []const u8 = "nothing",
+    };
+    for ([_]Case{
+        .{
+            .body = mixed ++ "\"aggregate\":\"count(*) AS n, sum(id) AS s, avg(id) AS m\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "6",
+            .rows_scanned = "6",
+            .rows_matched = "6",
+            .row_groups_in = "2",
+            .row_groups_pruned = "0",
+            .agg = "{\"n\":6,\"s\":21,\"m\":3.5}",
+        },
+        .{
+            .body = mixed ++ "\"aggregate\":\"count(*) AS n, sum(b) AS s, min(a) AS lo\",\"filter\":\"id < 0\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "6",
+            .rows_scanned = "0",
+            .rows_matched = "0",
+            .row_groups_in = "2",
+            .row_groups_pruned = "2",
+            .agg = "{\"n\":0,\"s\":null,\"lo\":null}",
+        },
+        .{
+            .body = mixed ++ "\"aggregate\":\"avg_state(id) AS st, count(*) AS n\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "6",
+            .rows_scanned = "6",
+            .rows_matched = "6",
+            .row_groups_in = "2",
+            .row_groups_pruned = "0",
+            .agg = "{\"st\":{\"sum\":21,\"count\":6},\"n\":6}",
+        },
+        .{
+            .body = mixed ++ "\"aggregate\":\"avg_state(d18) AS st, sum(d18) AS s, count(d18) AS n\"}",
+            .ok = "true",
+            .decimal = "[\"st\",\"s\"]",
+            .files_in = "1",
+            .rows_in = "6",
+            .rows_scanned = "6",
+            .rows_matched = "6",
+            .row_groups_in = "2",
+            .row_groups_pruned = "0",
+            .agg = "{\"st\":{\"sum\":27021597764222986,\"count\":6},\"s\":27021597764222986,\"n\":6}",
+        },
+        .{
+            // Empty grouped response ("agg":[]).
+            .body = mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"g\",\"filter\":\"id < 0\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "6",
+            .rows_scanned = "0",
+            .rows_matched = "0",
+            .row_groups_in = "2",
+            .row_groups_pruned = "2",
+            .agg = "[]",
+        },
+        .{
+            .body = mixed ++ "\"aggregate\":\"avg_state(id) AS \\\"a \\\\ b\\\"\",\"group_by\":\"g\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "6",
+            .rows_scanned = "6",
+            .rows_matched = "6",
+            .row_groups_in = "2",
+            .row_groups_pruned = "0",
+            .agg = "[{\"g\":1,\"a \\\\ b\":{\"sum\":3,\"count\":2}},{\"g\":2,\"a \\\\ b\":{\"sum\":7,\"count\":2}},{\"g\":3,\"a \\\\ b\":{\"sum\":11,\"count\":2}}]",
+        },
+        .{
+            .body = groups ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"k\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "12000",
+            .rows_scanned = "12000",
+            .rows_matched = "12000",
+            .row_groups_in = "24",
+            .row_groups_pruned = "0",
+            .agg = "[{\"k\":\"alpha\",\"n\":2233},{\"k\":\"beta\",\"n\":1067},{\"k\":\"kappa\",\"n\":668},{\"k\":\"mu\",\"n\":3233},{\"k\":\"omega\",\"n\":1566},{\"k\":\"zeta\",\"n\":3233}]",
+        },
+        .{
+            .body = groups ++ "\"group_by\":\"i\",\"parallelism\":3,\"max_memory\":\"32MB\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "12000",
+            .rows_scanned = "12000",
+            .rows_matched = "12000",
+            .row_groups_in = "24",
+            .row_groups_pruned = "0",
+            .agg = "[{\"i\":199},{\"i\":396},{\"i\":400},{\"i\":495},{\"i\":497},{\"i\":498}]",
+        },
+        .{ .body = groups ++ "\"group_by\":\"k\",\"max_result_bytes\":100}", .err = "\"result_too_large\"", .reason = "\"ResultTooLarge\"" },
+        .{ .body = mixed ++ "\"aggregate\":\"count(*) AS n\",\"group_by\":\"\"}", .err = "\"engine\"", .reason = "\"EmptyExpr\"" },
+        .{ .body = mixed ++ "\"aggregate\":\"sum(nobody) AS n\"}", .err = "\"engine\"", .reason = "\"UnknownColumn\"" },
+        .{ .body = mixed ++ "\"aggregate\":\"\"}", .err = "\"engine\"", .reason = "\"EmptyAggregate\"" },
+        .{ .body = "{\"inputs\":[],\"aggregate\":\"count(*) AS n\"}", .err = "\"engine\"", .reason = "\"NoInputs\"" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.body});
+        const new = try said(a, &pool, case.body);
+        for ([_][2][]const u8{
+            .{ "ok", case.ok },
+            .{ "error", case.err },
+            .{ "reason", case.reason },
+            .{ "field", case.field },
+            .{ "decimal", case.decimal },
+            .{ "files_in", case.files_in },
+            .{ "rows_in", case.rows_in },
+            .{ "rows_scanned", case.rows_scanned },
+            .{ "rows_matched", case.rows_matched },
+            .{ "row_groups_in", case.row_groups_in },
+            .{ "row_groups_pruned", case.row_groups_pruned },
+        }) |pair| try t.expectEqualStrings(pair[1], try json(a, new.get(pair[0])));
         // Groups come in any order.
-        for ([_]std.json.ObjectMap{ today, new }) |one| if (one.get("agg")) |rows| if (rows == .array)
+        if (new.get("agg")) |rows| if (rows == .array)
             std.mem.sort(std.json.Value, rows.array.items, a, byText);
-        try t.expectEqualStrings(try json(a, today.get("agg")), try json(a, new.get("agg")));
-        if (new.contains("ok")) for (today.keys()) |name| try t.expect(new.contains(name));
+        try t.expectEqualStrings(case.agg, try json(a, new.get("agg")));
+        if (new.contains("ok")) for (ok_keys) |name| try t.expect(new.contains(name));
     }
 }
 
@@ -146,12 +283,11 @@ test "a DECIMAL among the answers is named as one, and so is the state of its av
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
     const body = "{\"sql\":\"SELECT avg_state(CAST(id AS DECIMAL(9,2))) AS st, sum(CAST(id AS DECIMAL(9,2))) AS s, count(*) AS n FROM " ++ f ++ "\"}";
-    const today = try ask(a, &pool, "ZPQ_ENGINE=today", body);
-    try t.expect(std.mem.indexOf(u8, today, "\"decimal\":[\"st\",\"s\"]") != null);
-    try t.expectEqualStrings(today, try ask(a, &pool, "ZPQ_ENGINE=spine", body));
+    const want = "{\"ok\":true,\"ndjson\":\"{\\\"st\\\":{\\\"sum\\\":21.00,\\\"count\\\":6},\\\"s\\\":21.00,\\\"n\\\":6}\\n\",\"decimal\":[\"st\",\"s\"]}";
+    try t.expectEqualStrings(want, try ask(a, &pool, body));
 }
 
-test "both engines write the same rows, say the same of them, and leave an earlier file alone when they fail" {
+test "writes produce the saved rows, report the saved counts, and leave an earlier file alone when they fail" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -161,42 +297,62 @@ test "both engines write the same rows, say the same of them, and leave an earli
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const input = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],";
-    for ([_][]const u8{
-        input,
-        input ++ "\"columns\":[\"b\",\"id\"],\"filter\":\"id > 3\",",
-        input ++ "\"select\":\"id + 1 AS next, a\",\"output_codec\":\"zstd\",\"fsync\":false,",
-        input ++ "\"filter\":\"id < 0\",\"max_memory\":\"64MB\",\"parallelism\":3,",
-    }) |start| {
-        errdefer std.debug.print("{s}\n", .{start});
-        var rows: [2][]const u8 = undefined;
-        var responses: [2]std.json.ObjectMap = undefined;
-        for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }, &rows, &responses, 0..) |engine, *read, *response, i| {
-            const path = try std.fmt.allocPrint(a, "{s}/{d}.parquet", .{ dir, i });
-            response.* = try said(a, &pool, engine, try std.fmt.allocPrint(a, "{s}\"output_url\":\"{s}\"}}", .{ start, path }));
-            try t.expectEqualStrings(path, response.get("output").?.string);
-            const size = (try tmp.dir.statFile(t.io, std.fs.path.basename(path), .{})).size;
-            try t.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{size}), response.get("bytes_out").?.number_string);
-            read.* = try ask(a, &pool, "ZPQ_ENGINE=today", try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT * FROM '{s}'\"}}", .{path}));
-            try t.expectStringStartsWith(read.*, "{\"ok\":true");
-        }
-        try t.expectEqualStrings(rows[0], rows[1]);
-        for ([_][]const u8{ "files_in", "rows_in", "rows_matched", "row_groups_in" }) |name|
-            try t.expectEqualStrings(try json(a, responses[0].get(name)), try json(a, responses[1].get(name)));
-        for (responses[0].keys()) |name| try t.expect(responses[1].contains(name));
+    const write_keys = [_][]const u8{
+        "ok",        "output",     "files_in",      "rows_in",         "rows_scanned", "rows_matched",
+        "bytes_in",  "bytes_out",  "row_groups_in", "row_groups_kept", "total_ms",     "wall_ms",
+        "worker_ms", "meta_cache", "membership",    "pool",
+    };
+    const path = try std.fmt.allocPrint(a, "{s}/out.parquet", .{dir});
+    for ([_]struct { start: []const u8, rows_matched: []const u8, ndjson: []const u8 }{
+        .{
+            .start = input,
+            .rows_matched = "6",
+            .ndjson = "\"{\\\"id\\\":1,\\\"a\\\":1,\\\"b\\\":10,\\\"s\\\":\\\"x\\\",\\\"t\\\":\\\"p\\\",\\\"u32\\\":1,\\\"u32r\\\":1,\\\"d18\\\":9007199254740993,\\\"f\\\":16777216,\\\"i32n\\\":1,\\\"g\\\":1}\\n{\\\"id\\\":2,\\\"a\\\":null,\\\"b\\\":20,\\\"s\\\":null,\\\"t\\\":\\\"q\\\",\\\"u32\\\":3000000000,\\\"u32r\\\":3000000000,\\\"d18\\\":9007199254740992,\\\"f\\\":0.1,\\\"i32n\\\":null,\\\"g\\\":1}\\n{\\\"id\\\":3,\\\"a\\\":null,\\\"b\\\":null,\\\"s\\\":null,\\\"t\\\":null,\\\"u32\\\":null,\\\"u32r\\\":2,\\\"d18\\\":1,\\\"f\\\":1,\\\"i32n\\\":3,\\\"g\\\":2}\\n{\\\"id\\\":4,\\\"a\\\":4,\\\"b\\\":null,\\\"s\\\":\\\"y\\\",\\\"t\\\":null,\\\"u32\\\":4000000000,\\\"u32r\\\":4000000000,\\\"d18\\\":2,\\\"f\\\":2,\\\"i32n\\\":null,\\\"g\\\":2}\\n{\\\"id\\\":5,\\\"a\\\":null,\\\"b\\\":null,\\\"s\\\":null,\\\"t\\\":null,\\\"u32\\\":5,\\\"u32r\\\":5,\\\"d18\\\":3,\\\"f\\\":3,\\\"i32n\\\":5,\\\"g\\\":3}\\n{\\\"id\\\":6,\\\"a\\\":6,\\\"b\\\":60,\\\"s\\\":\\\"z\\\",\\\"t\\\":\\\"r\\\",\\\"u32\\\":6,\\\"u32r\\\":6,\\\"d18\\\":9007199254740995,\\\"f\\\":16777218,\\\"i32n\\\":6,\\\"g\\\":3}\\n\"",
+        },
+        .{
+            .start = input ++ "\"columns\":[\"b\",\"id\"],\"filter\":\"id > 3\",",
+            .rows_matched = "3",
+            .ndjson = "\"{\\\"id\\\":4,\\\"b\\\":null}\\n{\\\"id\\\":5,\\\"b\\\":null}\\n{\\\"id\\\":6,\\\"b\\\":60}\\n\"",
+        },
+        .{
+            .start = input ++ "\"select\":\"id + 1 AS next, a\",\"output_codec\":\"zstd\",\"fsync\":false,",
+            .rows_matched = "6",
+            .ndjson = "\"{\\\"next\\\":2,\\\"a\\\":1}\\n{\\\"next\\\":3,\\\"a\\\":null}\\n{\\\"next\\\":4,\\\"a\\\":null}\\n{\\\"next\\\":5,\\\"a\\\":4}\\n{\\\"next\\\":6,\\\"a\\\":null}\\n{\\\"next\\\":7,\\\"a\\\":6}\\n\"",
+        },
+        .{
+            .start = input ++ "\"filter\":\"id < 0\",\"max_memory\":\"64MB\",\"parallelism\":3,",
+            .rows_matched = "0",
+            .ndjson = "\"\"",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.start});
+        const response = try said(a, &pool, try std.fmt.allocPrint(a, "{s}\"output_url\":\"{s}\"}}", .{ case.start, path }));
+        try t.expectEqualStrings(path, response.get("output").?.string);
+        const size = (try tmp.dir.statFile(t.io, "out.parquet", .{})).size;
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{size}), response.get("bytes_out").?.number_string);
+        const read_back = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT * FROM '{s}'\"}}", .{path}));
+        try t.expect(read_back.get("ok").?.bool);
+        try t.expectEqualStrings(case.ndjson, try json(a, read_back.get("ndjson")));
+        for ([_][2][]const u8{
+            .{ "files_in", "1" },
+            .{ "rows_in", "6" },
+            .{ "rows_matched", case.rows_matched },
+            .{ "row_groups_in", "2" },
+        }) |pair| try t.expectEqualStrings(pair[1], try json(a, response.get(pair[0])));
+        for (write_keys) |name| try t.expect(response.contains(name));
     }
 
-    const path = try std.fmt.allocPrint(a, "{s}/1.parquet", .{dir});
-    const before = try tmp.dir.readFileAlloc(t.io, "1.parquet", a, .unlimited);
-    const refused = try said(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{s}\"select\":\"1000 // (id - 3) AS n\",\"output_url\":\"{s}\"}}", .{ input, path }));
+    const before = try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited);
+    const refused = try said(a, &pool, try std.fmt.allocPrint(a, "{s}\"select\":\"1000 // (id - 3) AS n\",\"output_url\":\"{s}\"}}", .{ input, path }));
     try t.expect(refused.contains("error"));
-    try t.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(t.io, "1.parquet", a, .unlimited));
+    try t.expectEqualSlices(u8, before, try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited));
     var files: usize = 0;
     var all = tmp.dir.iterate();
     while (try all.next(t.io)) |_| files += 1;
-    try t.expectEqual(2, files);
+    try t.expectEqual(1, files);
 }
 
-test "both engines give the same columns of a file a Bloom filter, and refuse the same ones" {
+test "gives the requested columns a Bloom filter, and refuses the rest" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -219,11 +375,11 @@ test "both engines give the same columns of a file a Bloom filter, and refuse th
         .{ .options = "\"bloom_filters\":[\"NEXT\"],", .filters = "cat next" },
         .{ .options = "\"bloom_filters\":[\"nobody\"],", .wrong = "UnknownColumn" },
         .{ .file = "nullable_mix", .select = "d18", .options = "\"bloom_filters\":[\"d18\"],", .wrong = "BloomFilterUnsupportedColumn" },
-    }) |case| for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }) |engine| {
-        errdefer std.debug.print("{s} {s}\n", .{ engine, case.options });
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.options});
         const path = try std.fmt.allocPrint(a, "{s}/out.parquet", .{dir});
         tmp.dir.deleteFile(t.io, "out.parquet") catch {};
-        const got = try said(a, &pool, engine, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/{s}.parquet\"]," ++
+        const got = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/{s}.parquet\"]," ++
             "\"select\":\"{s}\",{s}\"output_url\":\"{s}\"}}", .{ case.file, case.select, case.options, path }));
         const want = case.filters orelse {
             try t.expectEqualStrings(case.wrong, got.get("reason").?.string);
@@ -236,14 +392,14 @@ test "both engines give the same columns of a file a Bloom filter, and refuse th
         for (file.row_groups.items[0].columns.items) |column| if (column.meta_data.?.bloom_filter_offset != null)
             try names.append(a, column.meta_data.?.path_in_schema.items[0]);
         try t.expectEqualStrings(want, try std.mem.join(a, " ", names.items));
-    };
-    for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }) |engine| try t.expectStringStartsWith(
-        try ask(a, &pool, engine, "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\",\"bloom_filters\":[\"id\"]}"),
+    }
+    try t.expectStringStartsWith(
+        try ask(a, &pool, "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"],\"aggregate\":\"count(*) AS n\",\"bloom_filters\":[\"id\"]}"),
         "{\"error\":\"engine\",\"reason\":\"BloomFilterNeedsRows\"",
     );
 }
 
-test "a file is cut and packed as its request says, as today's engine does it" {
+test "a file is cut and packed as its request says" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -253,32 +409,28 @@ test "a file is cut and packed as its request says, as today's engine does it" {
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var plain: []const u8 = "";
-    for ([_][]const u8{
-        "",
-        "\"row_group_size\":1000,",
-        "\"row_group_bytes\":30000,",
-        "\"parquet_version\":\"v1\",",
-        "\"compress_priority\":\"speed\",",
-    }) |options| {
-        errdefer std.debug.print("{s}\n", .{options});
-        var said_of: [2][]const u8 = undefined;
-        for (&said_of, [_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }) |*is, engine| {
-            tmp.dir.deleteFile(t.io, "out.parquet") catch {};
-            const got = try said(a, &pool, engine, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/census_topk.parquet\"]," ++
-                "\"select\":\"u, s, t + 1 AS next\",\"output_codec\":\"zstd\",{s}\"output_url\":\"{s}/out.parquet\"}}", .{ options, dir }));
-            try t.expectEqualStrings("", if (got.get("reason")) |reason| reason.string else "");
-            const file = try zpq.core.parquet.metadata.open(a, try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited));
-            var out: std.Io.Writer.Allocating = .init(a);
-            try out.writer.print("version {d}", .{file.version});
-            for (file.row_groups.items) |group| {
-                try out.writer.print(", {d} rows in", .{group.num_rows});
-                for (group.columns.items) |column| try out.writer.print(" {d}", .{column.meta_data.?.total_compressed_size});
-            }
-            is.* = out.written();
+    for ([_]struct { options: []const u8, want: []const u8 }{
+        .{ .options = "", .want = "version 2, 8000 rows in 41680 59007 30242" },
+        .{ .options = "\"row_group_size\":1000,", .want = "version 2, 1000 rows in 5253 6646 3787, 1000 rows in 5255 6628 3832, 1000 rows in 5258 6622 3847, 1000 rows in 5272 6637 3877, 1000 rows in 5258 6615 3914, 1000 rows in 5256 6634 3938, 1000 rows in 5257 6629 3772, 1000 rows in 5261 6635 3764" },
+        .{ .options = "\"row_group_bytes\":30000,", .want = "version 2, 770 rows in 4054 5130 2904, 770 rows in 4054 5090 2904, 770 rows in 4054 5119 2998, 770 rows in 4054 5084 3002, 770 rows in 4054 5108 2945, 770 rows in 4054 5099 3018, 770 rows in 4054 5108 3043, 770 rows in 4054 5090 3043, 770 rows in 4054 5109 2864, 770 rows in 4054 5095 2921, 300 rows in 1620 2158 1181" },
+        .{ .options = "\"parquet_version\":\"v1\",", .want = "version 1, 8000 rows in 47884 59738 33678" },
+        .{ .options = "\"compress_priority\":\"speed\",", .want = "version 2, 8000 rows in 41680 49898 30242" },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.options});
+        tmp.dir.deleteFile(t.io, "out.parquet") catch {};
+        const got = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"inputs\":[\"ci/fixtures/parquet/census_topk.parquet\"]," ++
+            "\"select\":\"u, s, t + 1 AS next\",\"output_codec\":\"zstd\",{s}\"output_url\":\"{s}/out.parquet\"}}", .{ case.options, dir }));
+        try t.expectEqualStrings("", if (got.get("reason")) |reason| reason.string else "");
+        const file = try zpq.core.parquet.metadata.open(a, try tmp.dir.readFileAlloc(t.io, "out.parquet", a, .unlimited));
+        var out: std.Io.Writer.Allocating = .init(a);
+        try out.writer.print("version {d}", .{file.version});
+        for (file.row_groups.items) |group| {
+            try out.writer.print(", {d} rows in", .{group.num_rows});
+            for (group.columns.items) |column| try out.writer.print(" {d}", .{column.meta_data.?.total_compressed_size});
         }
-        try t.expectEqualStrings(said_of[0], said_of[1]);
+        try t.expectEqualStrings(case.want, out.written());
         // Each option does something to this file.
-        if (options.len == 0) plain = said_of[1] else try t.expect(!std.mem.eql(u8, plain, said_of[1]));
+        if (case.options.len == 0) plain = out.written() else try t.expect(!std.mem.eql(u8, plain, out.written()));
     }
 }
 
@@ -305,13 +457,12 @@ const Taken = struct {
     }
 };
 
-test "the new engine answers in columns without SQL too" {
+test "answers in columns without SQL too" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var pool: service.PersistentPool = .sized(256 << 20);
     defer pool.deinit();
-    const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
     const input = "{\"inputs\":[\"ci/fixtures/parquet/nullable_mix.parquet\"]";
     for ([_]struct { []const u8, []const u8, []const u8 }{
         .{ "}", "SELECT * FROM " ++ f, "" },
@@ -324,13 +475,13 @@ test "the new engine answers in columns without SQL too" {
         var got: [2]Taken = @splat(.{ .arena = a });
         const by_sql = try std.fmt.allocPrint(a, "{{\"sql\":\"{s}\"}}", .{case[1]});
         for ([_][]const u8{ by_sql, try std.mem.concat(a, u8, &.{ input, case[0] }) }, &got) |body, *taken|
-            try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, body, &pool, null, taken.columns()));
+            try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns()));
         try t.expect(got[0].rows > 0);
         try t.expectEqualDeep(got[0], got[1]);
         // Whoever takes columns gets no profile, since there is no answer to put it into, and no error for asking.
         var beside: Taken = .{ .arena = a };
         const profiled = try std.fmt.allocPrint(a, "{{\"profile\":true,{s}", .{by_sql[1..]});
-        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, profiled, &pool, null, beside.columns()));
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .empty, profiled, &pool, null, beside.columns()));
         try t.expectEqualDeep(got[0], beside);
         if (case[2].len > 0) try t.expectEqualStrings(case[2], got[1].names);
     }
@@ -342,26 +493,29 @@ const Replaced = struct {
     pool: service.PersistentPool,
     versions: [2][]const u8,
     answers: [2][]const u8,
-    env: [6:null]?[*:0]const u8,
+    env: [5:null]?[*:0]const u8,
 
     const query = "SELECT count(*) AS n, sum(k) AS k, sum(f) AS f FROM ";
     const remote = "{\"sql\":\"" ++ query ++ "'s3://bkt/one.parquet'\",\"parallelism\":2}";
+    const saved = [2][]const u8{
+        "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":20496,\\\"k\\\":69952512,\\\"f\\\":17568}\\n\"}",
+        "{\"ok\":true,\"ndjson\":\"{\\\"n\\\":32768,\\\"k\\\":-230697534,\\\"f\\\":-2}\\n\"}",
+    };
 
     fn start(r: *Replaced, a: std.mem.Allocator) !void {
         r.pool = .sized(256 << 20);
         errdefer r.pool.deinit();
-        for ([_][]const u8{ "filtered_records_ordered", "count_certificate_plain" }, &r.versions, &r.answers) |name, *bytes, *answer| {
+        for ([_][]const u8{ "filtered_records_ordered", "count_certificate_plain" }, &r.versions, &r.answers, saved) |name, *bytes, *answer, want| {
             const path = try std.fmt.allocPrint(a, "ci/fixtures/parquet/{s}.parquet", .{name});
             bytes.* = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .unlimited);
             const local = try std.fmt.allocPrint(a, "{{\"sql\":\"" ++ query ++ "'{s}'\"}}", .{path});
-            answer.* = try ask(a, &r.pool, "ZPQ_ENGINE=today", local);
-            try t.expectStringStartsWith(answer.*, "{\"ok\":true");
+            answer.* = try ask(a, &r.pool, local);
+            try t.expectEqualStrings(want, answer.*);
         }
         try t.expect(!std.mem.eql(u8, r.answers[0], r.answers[1]));
         try r.server.start(t.allocator);
         errdefer r.server.deinit();
         r.env = .{
-            "ZPQ_ENGINE=spine",
             "AWS_ACCESS_KEY_ID=fake-access",
             "AWS_SECRET_ACCESS_KEY=sk",
             "AWS_REGION=us-east-1",
@@ -460,7 +614,7 @@ test "scan_all keeps a request off a page index that is false, whatever the requ
         errdefer std.debug.print("{s}\n{s}\n", .{ body, got });
         try t.expectStringStartsWith(got, "{\"ok\":true");
         if (std.mem.indexOf(u8, shape, "OUT") != null)
-            got = try ask(a, &r.pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT v FROM '{s}'\"}}", .{path}));
+            got = try ask(a, &r.pool, try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT v FROM '{s}'\"}}", .{path}));
         const wanted, const other = if (j == 2) .{ right, by_default } else .{ by_default, right };
         try t.expect(std.mem.indexOf(u8, got, wanted) != null);
         try t.expect(std.mem.indexOf(u8, got, other) == null);
@@ -498,11 +652,9 @@ test "queries that overlap with a file's replacement answer for one version of i
 /// Requests at the same time on one context, over a store that says nothing more once their footer is there.
 const Silent = struct {
     r: Replaced,
-    engine: [*:0]const u8,
     /// What each of them is told, and what one is told once the store answers again.
     told: [3][]const u8 = @splat(""),
     after: []const u8 = "",
-    failure: ?anyerror = null,
 
     const reason = "\"reason\":\"";
 
@@ -510,8 +662,8 @@ const Silent = struct {
         try s.r.start(a);
         defer s.r.deinit();
         const env = [_:null]?[*:0]const u8{
-            s.engine, "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50",
-        } ++ s.r.env[1..].*;
+            "ZPQ_S3_FIRST_BYTE_TIMEOUT_MS=50", "ZPQ_S3_IDLE_TIMEOUT_MS=50",
+        } ++ s.r.env;
         const environ: std.process.Environ = .{ .block = .{ .slice = &env } };
         s.r.server.lock();
         s.r.server.stall = "GET /bkt/one.parquet";
@@ -543,33 +695,20 @@ const Silent = struct {
         told.* = got;
     }
 
-    fn runBeside(s: *Silent, a: std.mem.Allocator) void {
-        s.run(a) catch |err| {
-            s.failure = err;
-        };
-    }
-
     fn reasonOf(told: []const u8) []const u8 {
         const from = (std.mem.indexOf(u8, told, reason) orelse return told) + reason.len;
         return told[from..std.mem.indexOfScalarPos(u8, told, from, '"').?];
     }
 };
 
-test "requests over a store that goes silent end with today's reason, and the context goes on" {
+test "requests over a store that goes silent end with ReadTimeout, and the context goes on" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    var both: [2]Silent = .{ .{ .r = undefined, .engine = "ZPQ_ENGINE=spine" }, .{ .r = undefined, .engine = "ZPQ_ENGINE=today" } };
-    var arenas: [2]std.heap.ArenaAllocator = @splat(.init(t.allocator));
-    defer for (&arenas) |*arena| arena.deinit();
-    {
-        const other = try std.Thread.spawn(.{}, Silent.runBeside, .{ &both[1], arenas[1].allocator() });
-        defer other.join();
-        both[0].runBeside(arenas[0].allocator());
-    }
-    for (both) |one| {
-        errdefer std.debug.print("{s}\n{s}\n{s}\n", .{ one.engine, one.told[0], one.after });
-        try t.expectEqual(null, one.failure);
-        for (one.told) |told| try t.expectEqualStrings("ReadTimeout", Silent.reasonOf(told));
-    }
+    var one: Silent = .{ .r = undefined };
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    try one.run(arena.allocator());
+    errdefer std.debug.print("{s}\n{s}\n", .{ one.told[0], one.after });
+    for (one.told) |told| try t.expectEqualStrings("ReadTimeout", Silent.reasonOf(told));
 }
 
 test "a request over a store that goes silent makes one round of attempts" {
@@ -607,7 +746,7 @@ test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
     defer pool.deinit();
 
     const sql_text = "SELECT avg_state(id) AS a, max(id) AS a__count FROM " ++ f;
-    const ndjson = try ask(a, &pool, "ZPQ_ENGINE=spine", "{\"sql\":\"" ++ sql_text ++ "\"}");
+    const ndjson = try ask(a, &pool, "{\"sql\":\"" ++ sql_text ++ "\"}");
     try t.expectStringStartsWith(ndjson, "{\"ok\":true");
     try t.expect(std.mem.indexOf(u8, ndjson, "\\\"a\\\":{\\\"sum\\\":") != null);
     try t.expect(std.mem.indexOf(u8, ndjson, "\\\"a__count\\\":") != null);
@@ -626,8 +765,7 @@ test "service arrow refuses colliding avg_state names while NDJSON succeeds" {
         }
     };
     var never: Never = .{};
-    const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
-    const got = try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, "{\"sql\":\"" ++ sql_text ++ "\"}", &pool, null, .{ .ctx = &never, .schema = Never.schema, .batch = Never.batch });
+    const got = try service.handleWithColumns(t.io, a, .empty, "{\"sql\":\"" ++ sql_text ++ "\"}", &pool, null, .{ .ctx = &never, .schema = Never.schema, .batch = Never.batch });
     errdefer std.debug.print("{s}\n", .{got});
     try t.expect(!never.called);
     try t.expect(std.mem.indexOf(u8, got, "\"reason\":\"DuplicateOutputColumn\"") != null);
@@ -652,7 +790,7 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
         const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
         try r.server.serveBytes("in.parquet", bytes);
         try r.server.serveBytes("other.parquet", bytes);
-        const env_spine = [_:null]?[*:0]const u8{"ZPQ_ENGINE=spine"} ++ r.env;
+        const env_spine = r.env;
 
         // Spine local reference for exact byte-length comparison.
         const local_path = try std.fmt.allocPrint(a, "{s}/ref_spine.parquet", .{dir});
@@ -748,7 +886,6 @@ test "a request writes output_url to S3 and Azure on the new engine, and leaves 
 
         const ep = try std.fmt.allocPrintSentinel(a, "AZURE_STORAGE_ENDPOINT=http://127.0.0.1:{d}", .{fake.port}, 0);
         const env_az = [_:null]?[*:0]const u8{
-            "ZPQ_ENGINE=spine",
             ep,
             "AZURE_STORAGE_ACCOUNT=testacct",
         };
@@ -807,7 +944,7 @@ test "the trace of a request never replaces what the query reads or writes" {
     try r.start(a);
     defer r.deinit();
     const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited);
-    const released: std.process.Environ = .{ .block = .{ .slice = r.env[1..] } };
+    const released: std.process.Environ = .{ .block = .{ .slice = &r.env } };
 
     const conflict = "{\"error\":\"bad_request\",\"reason\":\"ProfileUrlConflict\",\"field\":\"profile_url\"";
     const unknown = "\"profile_trace\":{\"url\":\"s3://bkt/in.parquet\",\"error\":\"InputsUnknown\"}";
@@ -877,7 +1014,7 @@ test "a request writes the file that it names, or is refused and leaves that alo
     var r: Replaced = undefined;
     try r.start(a);
     defer r.deinit();
-    const released: std.process.Environ = .{ .block = .{ .slice = r.env[1..] } };
+    const released: std.process.Environ = .{ .block = .{ .slice = &r.env } };
     try r.server.serveBytes("in.parquet", try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited));
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -961,7 +1098,7 @@ test "an answer is never longer with its profile than the request allows" {
     var r: Replaced = undefined;
     try r.start(a);
     defer r.deinit();
-    const released: std.process.Environ = .{ .block = .{ .slice = r.env[1..] } };
+    const released: std.process.Environ = .{ .block = .{ .slice = &r.env } };
     try r.server.serveBytes("in.parquet", try std.Io.Dir.cwd().readFileAlloc(t.io, "ci/fixtures/parquet/nullable_mix.parquet", a, .unlimited));
 
     const in = "{\"inputs\":[\"s3://bkt/in.parquet\"],";
@@ -1138,11 +1275,11 @@ test "scan_all strips carried Parquet metadata claims on service write requests"
     try tmp.dir.writeFile(t.io, .{ .sub_path = "damaged.parquet", .data = buf.items });
     const in_path = try std.fmt.allocPrint(a, "{s}/damaged.parquet", .{dir});
 
-    for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }, 0..) |engine, idx| {
-        const out_name = try std.fmt.allocPrint(a, "repaired_{d}.parquet", .{idx});
+    {
+        const out_name = "repaired.parquet";
         const out_path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, out_name });
         const req = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"scan_all\":true,\"output_url\":\"{s}\"}}", .{ in_path, out_path });
-        const resp = try said(a, &pool, engine, req);
+        const resp = try said(a, &pool, req);
         try t.expect(resp.get("ok").?.bool);
         const out_bytes = try tmp.dir.readFileAlloc(t.io, out_name, a, .unlimited);
         var meta = try zpq.core.parquet.metadata.open(a, out_bytes);
@@ -1184,7 +1321,7 @@ test "scan_all strips carried Parquet metadata claims on service write requests"
             pos += pr.pos + csz;
         }
         const check_sql = try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT count(*) AS n FROM '{s}' WHERE s = 'é'\"}}", .{out_path});
-        const got = try ask(a, &pool, engine, check_sql);
+        const got = try ask(a, &pool, check_sql);
         try t.expect(std.mem.indexOf(u8, got, "{\\\"n\\\":1}") != null);
     }
 }
@@ -1277,7 +1414,7 @@ test "service reports helpful Azure and gs:// error messages with typed address 
     }
 }
 
-test "row_groups routes to the new engine with parity across aggregates, writes, Arrow, duplicates, and S3" {
+test "row_groups matches saved answers across aggregates, writes, Arrow, duplicates, and S3" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1291,7 +1428,7 @@ test "row_groups routes to the new engine with parity across aggregates, writes,
     const dup_in = "{\"inputs\":[\"" ++ full ++ "\",\"" ++ full ++ "\"],";
     const agg = "\"aggregate\":\"count(*) AS c, count(n) AS cn, sum(n) AS sn, min(n) AS mn, max(n) AS xn\"";
 
-    // Default engine (no ZPQ_ENGINE) now serves top-level row_groups on spine.
+    // Top-level row_groups carries spine profile metadata when requested.
     {
         const resp = try service.handle(t.io, a, .empty, full_in ++ "\"row_groups\":[[0,2]]," ++ agg ++ ",\"profile\":true}", &pool);
         const obj = (try std.json.parseFromSliceLeaky(std.json.Value, a, resp, .{ .parse_numbers = false })).object;
@@ -1299,38 +1436,52 @@ test "row_groups routes to the new engine with parity across aggregates, writes,
         try t.expectEqualStrings("spine", obj.get("profile").?.object.get("meta").?.object.get("engine").?.string);
     }
 
-    // Scalar and grouped aggregate parity (values and counters) at 1 and 3 workers, plus union of slices == whole file.
-    for ([_][]const u8{
-        full_in ++ "\"row_groups\":[[0,8]]," ++ agg ++ "}",
-        full_in ++ "\"row_groups\":[[0,3]]," ++ agg ++ "}",
-        full_in ++ "\"row_groups\":[[3,7]]," ++ agg ++ ",\"parallelism\":3}",
-        full_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}",
-        full_in ++ "\"row_groups\":[[8,8]]," ++ agg ++ "}",
-        full_in ++ "\"row_groups\":[[1,3,4]]," ++ agg ++ ",\"filter\":\"n > 100\"}",
-        full_in ++ "\"row_groups\":[[0,4]]," ++ agg ++ ",\"trust_stats\":true}",
-        full_in ++ "\"row_groups\":[[0,4]]," ++ agg ++ ",\"scan_all\":true,\"filter\":\"n > 100\"}",
-        full_in ++ "\"row_groups\":null," ++ agg ++ "}",
-        full_in ++ "\"row_groups\":[null]," ++ agg ++ "}",
-        full_in ++ "\"row_groups\":[[0,3]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c, sum(n) AS sn\"}",
-        full_in ++ "\"row_groups\":[[3,3]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c, sum(n) AS sn\"}",
-        dup_in ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}",
-        dup_in ++ "\"row_groups\":[[0,3],[2,5]]," ++ agg ++ ",\"parallelism\":3}",
-        dup_in ++ "\"row_groups\":[null,[0,1]]," ++ agg ++ "}",
-    }) |body| {
-        errdefer std.debug.print("agg body: {s}\n", .{body});
-        const old = try said(a, &pool, "ZPQ_ENGINE=today", body);
-        const new = try said(a, &pool, "ZPQ_ENGINE=spine", body);
-        for ([_][]const u8{
-            "ok",           "files_in",      "rows_in",           "rows_scanned",
-            "rows_matched", "row_groups_in", "row_groups_pruned", "bytes_in",
-        }) |field| try t.expectEqualStrings(try json(a, old.get(field)), try json(a, new.get(field)));
-        for ([_]std.json.ObjectMap{ old, new }) |one| if (one.get("agg")) |rows| if (rows == .array)
+    // Scalar and grouped aggregate answers (values and counters) at 1 and 3 workers, saved from 04658fe47 today.
+    for ([_]struct {
+        body: []const u8,
+        files_in: []const u8,
+        rows_in: []const u8,
+        rows_scanned: []const u8,
+        rows_matched: []const u8,
+        row_groups_in: []const u8,
+        bytes_in: []const u8,
+        agg: []const u8,
+    }{
+        .{ .body = full_in ++ "\"row_groups\":[[0,8]]," ++ agg ++ "}", .files_in = "1", .rows_in = "1600", .rows_scanned = "1600", .rows_matched = "1600", .row_groups_in = "8", .bytes_in = "43092", .agg = "{\"c\":1600,\"cn\":1280,\"sn\":3502800,\"mn\":3,\"xn\":4797}" },
+        .{ .body = full_in ++ "\"row_groups\":[[0,3]]," ++ agg ++ "}", .files_in = "1", .rows_in = "600", .rows_scanned = "600", .rows_matched = "600", .row_groups_in = "3", .bytes_in = "43092", .agg = "{\"c\":600,\"cn\":320,\"sn\":288000,\"mn\":3,\"xn\":1797}" },
+        .{ .body = full_in ++ "\"row_groups\":[[3,7]]," ++ agg ++ ",\"parallelism\":3}", .files_in = "1", .rows_in = "800", .rows_scanned = "800", .rows_matched = "800", .row_groups_in = "4", .bytes_in = "43092", .agg = "{\"c\":800,\"cn\":760,\"sn\":2315100,\"mn\":1803,\"xn\":4197}" },
+        .{ .body = full_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}", .files_in = "1", .rows_in = "0", .rows_scanned = "0", .rows_matched = "0", .row_groups_in = "0", .bytes_in = "43092", .agg = "{\"c\":0,\"cn\":0,\"sn\":null,\"mn\":null,\"xn\":null}" },
+        .{ .body = full_in ++ "\"row_groups\":[[8,8]]," ++ agg ++ "}", .files_in = "1", .rows_in = "0", .rows_scanned = "0", .rows_matched = "0", .row_groups_in = "0", .bytes_in = "43092", .agg = "{\"c\":0,\"cn\":0,\"sn\":null,\"mn\":null,\"xn\":null}" },
+        .{ .body = full_in ++ "\"row_groups\":[[1,3,4]]," ++ agg ++ ",\"filter\":\"n > 100\"}", .files_in = "1", .rows_in = "800", .rows_scanned = "800", .rows_matched = "720", .row_groups_in = "4", .bytes_in = "43092", .agg = "{\"c\":720,\"cn\":720,\"sn\":1775400,\"mn\":1203,\"xn\":3597}" },
+        .{ .body = full_in ++ "\"row_groups\":[[0,4]]," ++ agg ++ ",\"trust_stats\":true}", .files_in = "1", .rows_in = "800", .rows_scanned = "800", .rows_matched = "800", .row_groups_in = "4", .bytes_in = "43092", .agg = "{\"c\":800,\"cn\":480,\"sn\":624000,\"mn\":3,\"xn\":2397}" },
+        .{ .body = full_in ++ "\"row_groups\":[[0,4]]," ++ agg ++ ",\"scan_all\":true,\"filter\":\"n > 100\"}", .files_in = "1", .rows_in = "800", .rows_scanned = "800", .rows_matched = "453", .row_groups_in = "4", .bytes_in = "43092", .agg = "{\"c\":453,\"cn\":453,\"sn\":622632,\"mn\":102,\"xn\":2397}" },
+        .{ .body = full_in ++ "\"row_groups\":null," ++ agg ++ "}", .files_in = "1", .rows_in = "1600", .rows_scanned = "1600", .rows_matched = "1600", .row_groups_in = "8", .bytes_in = "43092", .agg = "{\"c\":1600,\"cn\":1280,\"sn\":3502800,\"mn\":3,\"xn\":4797}" },
+        .{ .body = full_in ++ "\"row_groups\":[null]," ++ agg ++ "}", .files_in = "1", .rows_in = "1600", .rows_scanned = "1600", .rows_matched = "1600", .row_groups_in = "8", .bytes_in = "43092", .agg = "{\"c\":1600,\"cn\":1280,\"sn\":3502800,\"mn\":3,\"xn\":4797}" },
+        .{ .body = full_in ++ "\"row_groups\":[[0,3]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c, sum(n) AS sn\"}", .files_in = "1", .rows_in = "600", .rows_scanned = "600", .rows_matched = "600", .row_groups_in = "3", .bytes_in = "43092", .agg = "[{\"b\":0,\"c\":100,\"sn\":12000},{\"b\":1,\"c\":100,\"sn\":36000},{\"b\":2,\"c\":100,\"sn\":null},{\"b\":3,\"c\":100,\"sn\":null},{\"b\":4,\"c\":100,\"sn\":108000},{\"b\":5,\"c\":100,\"sn\":132000}]" },
+        .{ .body = full_in ++ "\"row_groups\":[[3,3]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c, sum(n) AS sn\"}", .files_in = "1", .rows_in = "0", .rows_scanned = "0", .rows_matched = "0", .row_groups_in = "0", .bytes_in = "43092", .agg = "[]" },
+        .{ .body = dup_in ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}", .files_in = "2", .rows_in = "1000", .rows_scanned = "1000", .rows_matched = "1000", .row_groups_in = "5", .bytes_in = "86184", .agg = "{\"c\":1000,\"cn\":760,\"sn\":2387100,\"mn\":3,\"xn\":4797}" },
+        .{ .body = dup_in ++ "\"row_groups\":[[0,3],[2,5]]," ++ agg ++ ",\"parallelism\":3}", .files_in = "2", .rows_in = "1200", .rows_scanned = "1200", .rows_matched = "1200", .row_groups_in = "6", .bytes_in = "86184", .agg = "{\"c\":1200,\"cn\":840,\"sn\":1403700,\"mn\":3,\"xn\":2997}" },
+        .{ .body = dup_in ++ "\"row_groups\":[null,[0,1]]," ++ agg ++ "}", .files_in = "2", .rows_in = "1800", .rows_scanned = "1800", .rows_matched = "1800", .row_groups_in = "9", .bytes_in = "86184", .agg = "{\"c\":1800,\"cn\":1440,\"sn\":3550800,\"mn\":3,\"xn\":4797}" },
+    }) |case| {
+        errdefer std.debug.print("agg body: {s}\n", .{case.body});
+        const new = try said(a, &pool, case.body);
+        for ([_][2][]const u8{
+            .{ "ok", "true" },
+            .{ "files_in", case.files_in },
+            .{ "rows_in", case.rows_in },
+            .{ "rows_scanned", case.rows_scanned },
+            .{ "rows_matched", case.rows_matched },
+            .{ "row_groups_in", case.row_groups_in },
+            .{ "row_groups_pruned", "0" },
+            .{ "bytes_in", case.bytes_in },
+        }) |pair| try t.expectEqualStrings(pair[1], try json(a, new.get(pair[0])));
+        if (new.get("agg")) |rows| if (rows == .array)
             std.mem.sort(std.json.Value, rows.array.items, a, byText);
-        try t.expectEqualStrings(try json(a, old.get("agg")), try json(a, new.get("agg")));
+        try t.expectEqualStrings(case.agg, try json(a, new.get("agg")));
     }
 
     // Union of disjoint slices (whole-group and fractional) equals the whole file.
-    const whole_agg = (try said(a, &pool, "ZPQ_ENGINE=spine", full_in ++ agg ++ "}")).get("agg").?.object;
+    const whole_agg = (try said(a, &pool, full_in ++ agg ++ "}")).get("agg").?.object;
     for ([_][]const []const u8{
         &.{ "[0,2]", "[2,5]", "[5,8]" },
         &.{ "[0,1,3]", "[1,2,3]", "[2,3,3]" },
@@ -1340,7 +1491,7 @@ test "row_groups routes to the new engine with parity across aggregates, writes,
         var total_sn: i64 = 0;
         for (slices) |slice| {
             const body = try std.fmt.allocPrint(a, "{s}\"row_groups\":[{s}],{s}}}", .{ full_in, slice, agg });
-            const got = (try said(a, &pool, "ZPQ_ENGINE=spine", body)).get("agg").?.object;
+            const got = (try said(a, &pool, body)).get("agg").?.object;
             total_c += try std.fmt.parseInt(i64, got.get("c").?.number_string, 10);
             total_cn += try std.fmt.parseInt(i64, got.get("cn").?.number_string, 10);
             if (got.get("sn").? == .number_string) total_sn += try std.fmt.parseInt(i64, got.get("sn").?.number_string, 10);
@@ -1350,75 +1501,83 @@ test "row_groups routes to the new engine with parity across aggregates, writes,
         try t.expectEqual(try std.fmt.parseInt(i64, whole_agg.get("sn").?.number_string, 10), total_sn);
     }
 
-    // Write parity (plain copy, filtered, columns, select, empty slice, duplicate input) and union of written slices.
-    for ([_][]const u8{
-        "\"row_groups\":[[0,3]]",
-        "\"row_groups\":[[1,4]],\"filter\":\"n > 100\"",
-        "\"row_groups\":[[2,6]],\"columns\":[\"n\",\"b\"]",
-        "\"row_groups\":[[0,2]],\"select\":\"n, n + 1 AS m\"",
-        "\"row_groups\":[[3,3]]",
-        "\"row_groups\":[[0,2],[6,8]]",
-    }, 0..) |spec, idx| {
+    // Write checks (plain copy, filtered, columns, select, empty slice, duplicate input) against 04658fe47 today digests.
+    for ([_]struct {
+        spec: []const u8,
+        files_in: []const u8,
+        rows_in: []const u8,
+        rows_matched: []const u8,
+        row_groups_in: []const u8,
+        bytes_in: []const u8,
+        ndjson_len: usize,
+        ndjson_sha256: []const u8,
+    }{
+        .{ .spec = "\"row_groups\":[[0,3]]", .files_in = "1", .rows_in = "600", .rows_matched = "600", .row_groups_in = "3", .bytes_in = "43092", .ndjson_len = 47676, .ndjson_sha256 = "fa9e83ea9fc446810f41334ce67f03d2a0803f0996d1960bc22fef45e21a6380" },
+        .{ .spec = "\"row_groups\":[[1,4]],\"filter\":\"n > 100\"", .files_in = "1", .rows_in = "600", .rows_matched = "320", .row_groups_in = "3", .bytes_in = "43092", .ndjson_len = 25648, .ndjson_sha256 = "8a21b2cb4c8126ea534d435fd8edfdc37307424a42f1f78acc10326b81b02be0" },
+        .{ .spec = "\"row_groups\":[[2,6]],\"columns\":[\"n\",\"b\"]", .files_in = "1", .rows_in = "800", .rows_matched = "800", .row_groups_in = "4", .bytes_in = "43092", .ndjson_len = 13800, .ndjson_sha256 = "84c5d372abeb4bcfda803ac06a3ec5427f8fb32cdc2d3d1d3f7cd9732a8b44c1" },
+        .{ .spec = "\"row_groups\":[[0,2]],\"select\":\"n, n + 1 AS m\"", .files_in = "1", .rows_in = "400", .rows_matched = "400", .row_groups_in = "2", .bytes_in = "43092", .ndjson_len = 7622, .ndjson_sha256 = "75dc093246ca7b11d51caa4625b6ddbe3b0e5e43d88c078e74e637f1ccdd1cbb" },
+        .{ .spec = "\"row_groups\":[[3,3]]", .files_in = "1", .rows_in = "0", .rows_matched = "0", .row_groups_in = "0", .bytes_in = "43092", .ndjson_len = 0, .ndjson_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" },
+        .{ .spec = "\"row_groups\":[[0,2],[6,8]]", .files_in = "2", .rows_in = "800", .rows_matched = "800", .row_groups_in = "4", .bytes_in = "86184", .ndjson_len = 64905, .ndjson_sha256 = "28b1f9a94d114beec01c733236655b2caf4ff1bcd5c458d13378af439749f7c5" },
+    }, 0..) |case, idx| {
         const prefix = if (idx == 5) dup_in else full_in;
-        var rows: [2][]u8 = undefined;
-        var replies: [2]std.json.ObjectMap = undefined;
-        for ([_][*:0]const u8{ "ZPQ_ENGINE=today", "ZPQ_ENGINE=spine" }, &rows, &replies, 0..) |eng, *row_out, *rep, ei| {
-            const out_path = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "rg-{d}-{d}.parquet", .{ idx, ei }) });
-            const body = try std.fmt.allocPrint(a, "{s}{s},\"output_url\":\"{s}\"}}", .{ prefix, spec, out_path });
-            rep.* = try said(a, &pool, eng, body);
-            row_out.* = try ask(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT * FROM '{s}'\"}}", .{out_path}));
-        }
-        errdefer std.debug.print("write spec: {s}\n", .{spec});
-        for ([_][]const u8{
-            "ok",           "files_in",      "rows_in",
-            "rows_matched", "row_groups_in", "bytes_in",
-        }) |field| try t.expectEqualStrings(try json(a, replies[0].get(field)), try json(a, replies[1].get(field)));
-        try t.expect(replies[1].contains("row_groups_kept"));
-        const scanned = try std.fmt.parseInt(u64, replies[1].get("rows_scanned").?.number_string, 10);
-        const matched = try std.fmt.parseInt(u64, replies[1].get("rows_matched").?.number_string, 10);
-        const total = try std.fmt.parseInt(u64, replies[1].get("rows_in").?.number_string, 10);
+        const out_path = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "rg-{d}.parquet", .{idx}) });
+        const body = try std.fmt.allocPrint(a, "{s}{s},\"output_url\":\"{s}\"}}", .{ prefix, case.spec, out_path });
+        const rep = try said(a, &pool, body);
+        const read_back = try said(a, &pool, try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT * FROM '{s}'\"}}", .{out_path}));
+        errdefer std.debug.print("write spec: {s}\n", .{case.spec});
+        for ([_][2][]const u8{
+            .{ "ok", "true" },
+            .{ "files_in", case.files_in },
+            .{ "rows_in", case.rows_in },
+            .{ "rows_matched", case.rows_matched },
+            .{ "row_groups_in", case.row_groups_in },
+            .{ "bytes_in", case.bytes_in },
+        }) |pair| try t.expectEqualStrings(pair[1], try json(a, rep.get(pair[0])));
+        try t.expect(rep.contains("row_groups_kept"));
+        const scanned = try std.fmt.parseInt(u64, rep.get("rows_scanned").?.number_string, 10);
+        const matched = try std.fmt.parseInt(u64, rep.get("rows_matched").?.number_string, 10);
+        const total = try std.fmt.parseInt(u64, rep.get("rows_in").?.number_string, 10);
         try t.expect(matched <= scanned and scanned <= total);
-        try t.expectEqualStrings(rows[0], rows[1]);
+        const ndjson_str = read_back.get("ndjson").?.string;
+        try t.expectEqual(case.ndjson_len, ndjson_str.len);
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(ndjson_str, &digest, .{});
+        try t.expectEqualStrings(case.ndjson_sha256, try std.fmt.allocPrint(a, "{x}", .{digest}));
     }
 
     // Written union check: concatenate [0,2], [2,5], [5,8] row counts via a 0-RG output file test too.
     const empty_out = try std.fs.path.join(a, &.{ dir, "rg-empty.parquet" });
-    _ = try said(a, &pool, "ZPQ_ENGINE=spine", try std.fmt.allocPrint(a, "{s}\"row_groups\":[[3,3]],\"output_url\":\"{s}\"}}", .{ full_in, empty_out }));
+    _ = try said(a, &pool, try std.fmt.allocPrint(a, "{s}\"row_groups\":[[3,3]],\"output_url\":\"{s}\"}}", .{ full_in, empty_out }));
     var slice_paths: [3][]const u8 = undefined;
     for ([_][]const u8{ "[0,2]", "[2,5]", "[5,8]" }, &slice_paths, 0..) |slice, *sp, i| {
         sp.* = try std.fs.path.join(a, &.{ dir, try std.fmt.allocPrint(a, "rg-part-{d}.parquet", .{i}) });
         const body = try std.fmt.allocPrint(a, "{s}\"row_groups\":[{s}],\"output_url\":\"{s}\"}}", .{ full_in, slice, sp.* });
-        _ = try said(a, &pool, "ZPQ_ENGINE=spine", body);
+        _ = try said(a, &pool, body);
     }
     const union_sql = try std.fmt.allocPrint(a, "{{\"sql\":\"SELECT count(*) AS c, sum(n) AS sn FROM '{s}/rg-part-*.parquet'\"}}", .{dir});
-    const union_got = (try std.json.parseFromSliceLeaky(std.json.Value, a, try ask(a, &pool, "ZPQ_ENGINE=spine", union_sql), .{ .parse_numbers = false })).object;
+    const union_got = (try std.json.parseFromSliceLeaky(std.json.Value, a, try ask(a, &pool, union_sql), .{ .parse_numbers = false })).object;
     const union_row = (try std.json.parseFromSliceLeaky(std.json.Value, a, union_got.get("ndjson").?.string, .{ .parse_numbers = false })).object;
     try t.expectEqualStrings(whole_agg.get("c").?.number_string, union_row.get("c").?.number_string);
     try t.expectEqualStrings(whole_agg.get("sn").?.number_string, union_row.get("sn").?.number_string);
 
-    // Arrow columnar parity (row scan, grouped aggregate, empty slice) and union of slices == whole file.
-    for ([_][]const u8{
-        full_in ++ "\"row_groups\":[[0,3]],\"columns\":[\"n\",\"b\"],\"filter\":\"n > 100\"}",
-        full_in ++ "\"row_groups\":[[1,4]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c\"}",
-        full_in ++ "\"row_groups\":[[3,3]],\"columns\":[\"n\"]}",
-        dup_in ++ "\"row_groups\":[[0,2],[5,8]],\"columns\":[\"n\"]}",
-    }) |body| {
-        errdefer std.debug.print("arrow body: {s}\n", .{body});
-        var old_taken: Taken = .{ .arena = a };
+    // Arrow columnar checks (row scan, grouped aggregate, empty slice) against 04658fe47 today, plus union of slices.
+    for ([_]struct { body: []const u8, rows: usize, names: []const u8 }{
+        .{ .body = full_in ++ "\"row_groups\":[[0,3]],\"columns\":[\"n\",\"b\"],\"filter\":\"n > 100\"}", .rows = 293, .names = "b n" },
+        .{ .body = full_in ++ "\"row_groups\":[[1,4]],\"group_by\":\"b\",\"aggregate\":\"count(*) AS c\"}", .rows = 6, .names = "b c" },
+        .{ .body = full_in ++ "\"row_groups\":[[3,3]],\"columns\":[\"n\"]}", .rows = 0, .names = "n" },
+        .{ .body = dup_in ++ "\"row_groups\":[[0,2],[5,8]],\"columns\":[\"n\"]}", .rows = 1000, .names = "n" },
+    }) |case| {
+        errdefer std.debug.print("arrow body: {s}\n", .{case.body});
         var new_taken: Taken = .{ .arena = a };
-        const old_env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=today"};
-        const new_env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
-        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &old_env } }, body, &pool, null, old_taken.columns()));
-        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &new_env } }, body, &pool, null, new_taken.columns()));
-        try t.expectEqual(old_taken.rows, new_taken.rows);
-        try t.expectEqualStrings(old_taken.names, new_taken.names);
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .empty, case.body, &pool, null, new_taken.columns()));
+        try t.expectEqual(case.rows, new_taken.rows);
+        try t.expectEqualStrings(case.names, new_taken.names);
     }
     var arrow_union: usize = 0;
     for ([_][]const u8{ "[0,2]", "[2,5]", "[5,8]" }) |slice| {
         var taken: Taken = .{ .arena = a };
-        const env = [1:null]?[*:0]const u8{"ZPQ_ENGINE=spine"};
         const body = try std.fmt.allocPrint(a, "{s}\"row_groups\":[{s}],\"columns\":[\"n\"]}}", .{ full_in, slice });
-        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .{ .block = .{ .slice = &env } }, body, &pool, null, taken.columns()));
+        try t.expectEqualStrings("{}", try service.handleWithColumns(t.io, a, .empty, body, &pool, null, taken.columns()));
         arrow_union += taken.rows;
     }
     try t.expectEqual(@as(usize, 1600), arrow_union);
@@ -1430,21 +1589,17 @@ test "row_groups routes to the new engine with parity across aggregates, writes,
         .{ .body = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}\"],\"row_groups\":[[0,1]],{s}}}", .{ empty_out, agg }), .input = empty_out },
         .{ .body = dup_in ++ "\"row_groups\":[[0,2],[0,9]]," ++ agg ++ "}", .input = full },
     }) |case| {
-        const old = try said(a, &pool, "ZPQ_ENGINE=today", case.body);
-        const new = try said(a, &pool, "ZPQ_ENGINE=spine", case.body);
-        try t.expectEqualStrings(old.get("reason").?.string, new.get("reason").?.string);
+        const new = try said(a, &pool, case.body);
         try t.expectEqualStrings("RowGroupOutOfRange", new.get("reason").?.string);
         try t.expectEqualStrings(case.input, new.get("input").?.string);
     }
 
     // Local glob beside row_groups is opened literally (not expanded), matching 0.6.4.
     const local_glob = try std.fmt.allocPrint(a, "{{\"inputs\":[\"{s}/rg-part-*.parquet\"],\"row_groups\":[[0,1]],{s}}}", .{ dir, agg });
-    const old_glob = try said(a, &pool, "ZPQ_ENGINE=today", local_glob);
-    const new_glob = try said(a, &pool, "ZPQ_ENGINE=spine", local_glob);
-    try t.expectEqualStrings(old_glob.get("reason").?.string, new_glob.get("reason").?.string);
+    const new_glob = try said(a, &pool, local_glob);
     try t.expectEqualStrings("OpenFailed", new_glob.get("reason").?.string);
 
-    // S3 parity: slice, duplicate URL with different ranges, out-of-range, output_url, and literal pattern.
+    // S3 checks: slice, duplicate URL with different ranges, out-of-range, output_url, and literal pattern.
     var s3_srv: zpq.io.fake_s3.FakeS3 = undefined;
     try s3_srv.start(t.allocator);
     defer s3_srv.deinit();
@@ -1454,47 +1609,61 @@ test "row_groups routes to the new engine with parity across aggregates, writes,
     const s3_url = "s3://bkt/full.parquet";
     const s3_in = "{\"inputs\":[\"" ++ s3_url ++ "\"],";
     const s3_dup = "{\"inputs\":[\"" ++ s3_url ++ "\",\"" ++ s3_url ++ "\"],";
-    const s3_cases = [_][]const u8{
-        s3_in ++ "\"row_groups\":[[0,3]]," ++ agg ++ "}",
-        s3_dup ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}",
-        s3_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}",
-        s3_in ++ "\"row_groups\":[[0,2]],\"output_url\":\"s3://bkt/out.parquet\"}",
-        s3_in ++ "\"row_groups\":[[6,9]]," ++ agg ++ "}",
-        "{\"inputs\":[\"s3://bkt/f*.parquet\"],\"row_groups\":[[0,1]]," ++ agg ++ "}",
+    const S3Case = struct {
+        body: []const u8,
+        ok: []const u8 = "nothing",
+        reason: []const u8 = "nothing",
+        input: []const u8 = "nothing",
+        files_in: []const u8 = "nothing",
+        rows_in: []const u8 = "nothing",
+        rows_scanned: ?[]const u8 = null,
+        rows_matched: []const u8 = "nothing",
+        row_groups_in: []const u8 = "nothing",
+        bytes_in: []const u8 = "nothing",
+        agg: ?[]const u8 = null,
     };
-    for (s3_cases) |body| {
-        errdefer std.debug.print("s3 body: {s}\n", .{body});
-        const old_env = [_:null]?[*:0]const u8{ "ZPQ_ENGINE=today", "AWS_ACCESS_KEY_ID=fake", "AWS_SECRET_ACCESS_KEY=sk", "AWS_REGION=us-east-1", ep };
-        const new_env = [_:null]?[*:0]const u8{ "ZPQ_ENGINE=spine", "AWS_ACCESS_KEY_ID=fake", "AWS_SECRET_ACCESS_KEY=sk", "AWS_REGION=us-east-1", ep };
-        const old_raw = try service.handle(t.io, a, .{ .block = .{ .slice = &old_env } }, body, &pool);
-        const new_raw = try service.handle(t.io, a, .{ .block = .{ .slice = &new_env } }, body, &pool);
-        const old = (try std.json.parseFromSliceLeaky(std.json.Value, a, old_raw, .{ .parse_numbers = false })).object;
+    const s3_env = [_:null]?[*:0]const u8{ "AWS_ACCESS_KEY_ID=fake", "AWS_SECRET_ACCESS_KEY=sk", "AWS_REGION=us-east-1", ep };
+    for ([_]S3Case{
+        .{ .body = s3_in ++ "\"row_groups\":[[0,3]]," ++ agg ++ "}", .ok = "true", .files_in = "1", .rows_in = "600", .rows_scanned = "600", .rows_matched = "600", .row_groups_in = "3", .bytes_in = "43092", .agg = "{\"c\":600,\"cn\":320,\"sn\":288000,\"mn\":3,\"xn\":1797}" },
+        .{ .body = s3_dup ++ "\"row_groups\":[[0,2],[5,8]]," ++ agg ++ "}", .ok = "true", .files_in = "2", .rows_in = "1000", .rows_scanned = "1000", .rows_matched = "1000", .row_groups_in = "5", .bytes_in = "86184", .agg = "{\"c\":1000,\"cn\":760,\"sn\":2387100,\"mn\":3,\"xn\":4797}" },
+        .{ .body = s3_in ++ "\"row_groups\":[[3,3]]," ++ agg ++ "}", .ok = "true", .files_in = "1", .rows_in = "0", .rows_scanned = "0", .rows_matched = "0", .row_groups_in = "0", .bytes_in = "43092", .agg = "{\"c\":0,\"cn\":0,\"sn\":null,\"mn\":null,\"xn\":null}" },
+        .{
+            // Intentional difference from 04658fe47 today (`bytes_in`: 8493): spine reports whole input object size (43092).
+            .body = s3_in ++ "\"row_groups\":[[0,2]],\"output_url\":\"s3://bkt/out.parquet\"}",
+            .ok = "true",
+            .files_in = "1",
+            .rows_in = "400",
+            .rows_matched = "400",
+            .row_groups_in = "2",
+            .bytes_in = "43092",
+        },
+        .{ .body = s3_in ++ "\"row_groups\":[[6,9]]," ++ agg ++ "}", .reason = "\"RowGroupOutOfRange\"", .input = "\"s3://bkt/full.parquet\"" },
+        .{
+            // Intentional difference from 04658fe47 today (omitted `input`): spine names the literal URL on NoSuchKey.
+            .body = "{\"inputs\":[\"s3://bkt/f*.parquet\"],\"row_groups\":[[0,1]]," ++ agg ++ "}",
+            .reason = "\"NoSuchKey\"",
+            .input = "\"s3://bkt/f*.parquet\"",
+        },
+    }) |case| {
+        errdefer std.debug.print("s3 body: {s}\n", .{case.body});
+        const new_raw = try service.handle(t.io, a, .{ .block = .{ .slice = &s3_env } }, case.body, &pool);
         const new = (try std.json.parseFromSliceLeaky(std.json.Value, a, new_raw, .{ .parse_numbers = false })).object;
-        const is_s3_write = std.mem.indexOf(u8, body, "\"output_url\"") != null;
-        for ([_][]const u8{ "ok", "reason", "files_in", "rows_in", "rows_matched", "row_groups_in" }) |field|
-            try t.expectEqualStrings(try json(a, old.get(field)), try json(a, new.get(field)));
-        if (old.get("input") != null) {
-            try t.expectEqualStrings(try json(a, old.get("input")), try json(a, new.get("input")));
-        } else if (new.get("reason") != null) {
-            try t.expectEqualStrings("s3://bkt/f*.parquet", new.get("input").?.string);
-        }
-        if (!is_s3_write) {
-            try t.expectEqualStrings(try json(a, old.get("bytes_in")), try json(a, new.get("bytes_in")));
-            try t.expectEqualStrings(try json(a, old.get("rows_scanned")), try json(a, new.get("rows_scanned")));
-        } else {
-            try t.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{full_bytes.len}), new.get("bytes_in").?.number_string);
-        }
-        if (old.get("agg") != null) try t.expectEqualStrings(try json(a, old.get("agg")), try json(a, new.get("agg")));
+        for ([_][2][]const u8{
+            .{ "ok", case.ok },
+            .{ "reason", case.reason },
+            .{ "input", case.input },
+            .{ "files_in", case.files_in },
+            .{ "rows_in", case.rows_in },
+            .{ "rows_matched", case.rows_matched },
+            .{ "row_groups_in", case.row_groups_in },
+            .{ "bytes_in", case.bytes_in },
+        }) |pair| try t.expectEqualStrings(pair[1], try json(a, new.get(pair[0])));
+        if (case.rows_scanned) |rs| try t.expectEqualStrings(rs, try json(a, new.get("rows_scanned")));
+        if (case.agg) |want_agg| try t.expectEqualStrings(want_agg, try json(a, new.get("agg")));
     }
 
     // S3 Piece.version mismatch returns SourceChanged naming the S3 URL.
     {
-        const s3_env = [_:null]?[*:0]const u8{
-            "AWS_ACCESS_KEY_ID=fake",
-            "AWS_SECRET_ACCESS_KEY=sk",
-            "AWS_REGION=us-east-1",
-            ep,
-        };
         var tr: spine.Transport = .{
             .gpa = t.allocator,
             .io = t.io,

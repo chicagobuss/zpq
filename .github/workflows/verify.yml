@@ -52,10 +52,10 @@ jobs:
     # itself is ~5 min on the runner; the rest is setup + downstream
     # checks. Real headroom matters more than aspirational tightness.
     # 25 since libzpq joined: its BoringSSL is compiled from source (position-independent), a few minutes cold.
-    # 60 since 0.5.1: with the fixtures in place the commit tier takes about 29 minutes on the 4-core hosted runner (its
-    # cases stage alone about 10), plus about 10 of setup and builds; 38 in all, measured. The full-tier shards run in
-    # their own jobs (full-tier, below), not here.
-    timeout-minutes: 60
+    # 60 since 0.5.1 (38 min measured); bumped to 90 for 0.7.0 (2026-12-26): the commit tier took 24.8 min on a fast
+    # 8-core host, scaling to ~45-55 min on a 4-core hosted runner before setup and cold builds. The full-tier shards
+    # run in their own jobs (full-tier, below), not here.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
@@ -201,9 +201,10 @@ jobs:
   full-tier:
     name: Full tier (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # 45 per shard; a shard gets more only if it measures over 30: units-core took 30.2 minutes (2026-11-01), and
-    # cases runs mixed-files --long plus r-fuzz alongside cases-fresh-1, so both get 60.
-    timeout-minutes: ${{ (matrix.shard == 'units-core' || matrix.shard == 'cases') && 60 || 45 }}
+    # 60 per shard on x86_64; measured 2026-12-26: cases took 50.8 min on Linux x86_64 (gets 120), and Debug units-core
+    # took 25.6-39.6 min on fast x86_64 (>25 min on 4-core x86_64), so it gets 150 to outlast its 7,200 s stage limit
+    # plus setup and compilation.
+    timeout-minutes: ${{ matrix.shard == 'units-core' && 150 || (matrix.shard == 'cases' && 120 || 60) }}
     strategy:
       fail-fast: false
       matrix:
@@ -248,15 +249,16 @@ jobs:
           name: receipts-${{ matrix.shard }}
           path: zig-out/receipts
 
-  # The core suite natively on the other two release architectures: Linux ARM as the full tier's units-core shard
-  # runs it, and Apple silicon (16 KiB pages, 128-byte lines, no mremap) on the same fixtures. Receipts excuse
-  # only declared platform and CPU needs. The Mac builds
-  # ReleaseSafe: in Debug the test allocator captures a stack on every free, which on macOS unwinds by DWARF CFI and
-  # left one test running for over 50 minutes.
+  # The core suite natively on the other two release architectures: Linux ARM64 and Apple silicon (16 KiB pages,
+  # 128-byte lines, no mremap) on the same fixtures. Receipts excuse only declared platform and CPU needs.
+  # Both build ReleaseSafe (2026-12-26): on macOS, Debug's test allocator unwinds by DWARF CFI and left one test
+  # running over 50 min (ReleaseSafe test-core took 233 s); on 4-core Linux ARM64, ReleaseSafe units-core measured
+  # 1,778 s, and Debug takes several times as long (1,533-2,375 s vs 431 s ReleaseSafe on x86_64). Debug core units
+  # remain covered on Linux x86_64 in full-tier above.
   native-core:
     name: Core suite (${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -291,7 +293,7 @@ jobs:
 
       - name: Core suite
         if: runner.os == 'Linux'
-        run: zig build check -Dtier=full -Dshard=units-core -j8
+        run: zig build check -Dtier=full -Dshard=units-core -Dunits-optimize=ReleaseSafe -j8
 
       - name: Core suite (macOS)
         if: runner.os == 'macOS'
@@ -308,7 +310,7 @@ jobs:
   release-smoke:
     name: Native release smoke (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

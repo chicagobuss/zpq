@@ -139,13 +139,15 @@ jobs:
           tar -xzf cli.tar.gz
           "$ORACLE" --version
 
-      # Apple silicon runs its core units ReleaseSafe: in Debug, the test allocator's stack trace at every allocation
-      # and free (unwound from debug info on aarch64 macOS) takes them past the stage's hour; Debug runs elsewhere.
+      # macOS (Apple silicon and Intel) and Linux ARM64 run units-core in ReleaseSafe (2026-12-26): on macOS, Debug's
+      # test allocator unwinds debug info slowly (ReleaseSafe took 157-233 s on Apple silicon); on 4-core Linux ARM64,
+      # ReleaseSafe units-core measured 1,778 s, and Debug takes several times as long (1,533-2,375 s vs 431 s
+      # ReleaseSafe on x86_64). Debug runs on Linux x86_64.
       # build.zig declares the memory of its compiles only on Linux, so on the Mac nothing keeps two of them apart:
       # one at a time (-j1).
       - name: Full tier shard
         env:
-          UNITS: ${{ matrix.runner == 'macos-15' && matrix.shard == 'units-core' && '-Dunits-optimize=ReleaseSafe' || '' }}
+          UNITS: ${{ (runner.os == 'macOS' || matrix.runner == 'ubuntu-24.04-arm') && matrix.shard == 'units-core' && '-Dunits-optimize=ReleaseSafe' || '' }}
           BUILD_JOBS: ${{ matrix.runner == 'macos-15' && '1' || '' }}
         run: >-
           "$PY" .github/ci/resources.py run "${{ matrix.runner }}-${{ matrix.shard }}" --

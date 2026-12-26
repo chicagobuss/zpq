@@ -676,13 +676,13 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             .Debug => debug,
             .ReleaseSafe => safe,
         };
-        for (units.unit_tests) |t| if (add(b, &stages, wanted, runner, dir, tier_name, t.stage, "units", 3600)) |r| {
+        for (units.unit_tests) |t| if (add(b, &stages, wanted, runner, dir, tier_name, t.stage, "units", 7200)) |r| {
             r.addArg("--");
             r.addArtifactArg(t.exe);
         };
-        // Re-run the core suite with an unknown cache size (ZPQ_HW_L2_BYTES=0) in ReleaseSafe (~2 min vs Debug's 10-41 min)
+        // Re-run the core suite with an unknown cache size (ZPQ_HW_L2_BYTES=0) in ReleaseSafe (~3-7 min vs Debug's 26-60+ min, 2026-12-26)
         // so x86 hosts catch raw zero-cache planner regressions without blowing the units-core shard budget.
-        if (add(b, &stages, wanted, runner, dir, tier_name, "units-core-hw0", "units", 2400)) |r| {
+        if (add(b, &stages, wanted, runner, dir, tier_name, "units-core-hw0", "units", 3600)) |r| {
             r.setEnvironmentVariable("ZPQ_HW_L2_BYTES", "0");
             r.addArg("--");
             r.addArtifactArg(safe.unit_tests[0].exe);
@@ -692,7 +692,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
             r.addArtifactArg(debug.integration_tests);
         }
     }
-    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "fanout-self", "units", 300)) |r| {
+    if (tier != .edit) if (add(b, &stages, wanted, runner, dir, tier_name, "fanout-self", "units", 600)) |r| {
         r.addArg("--");
         r.addArtifactArg(safe.fanout_tests);
     };
@@ -734,7 +734,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
     // seed: each pair draws one query shape, and the temporal, exactness and hold orders
     // (UINT64, INTEGER, DECIMAL, and INTEGER, FLOAT, DOUBLE, each in every file order) are
     // always there. The long run is the full gate. With no --seed the seed is the date.
-    if (tier == .commit) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 300)) |r| {
+    if (tier == .commit) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 600)) |r| {
         r.addArgs(&.{ "--", python, "tools/check/mixed_files.py", "--short", "--seed", "70", "--duckdb", duckdb, "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "mixed-files" }));
         r.addArg("--check");
@@ -742,7 +742,7 @@ fn addTiers(b: *std.Build, release_cfg: Config, strip_override: ?bool) void {
         r.addArg("--zpq");
         r.addArtifactArg(fast.cli);
     };
-    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 3600)) |r| {
+    if (tier == .full) if (add(b, &stages, wanted, runner, dir, tier_name, "mixed-files", "plain", 5400)) |r| {
         r.addArgs(&.{ "--", python, "tools/check/mixed_files.py", "--long", "--duckdb", duckdb, "--workdir" });
         r.addArg(b.pathJoin(&.{ parquet_dir, "mixed-files" }));
         r.addArg("--check");

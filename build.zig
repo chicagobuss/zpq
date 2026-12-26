@@ -509,13 +509,13 @@ const StepMemory = struct { unstripped: LlvmMemory, stripped: LlvmMemory, debug_
 //   lambda:     5.624 unstripped (RF) / 3.492 stripped (RS; RF 3.122) GiB -> 6.8 / 4.2 GiB
 //   libzpq:     5.584 unstripped (RF) / 3.294 stripped (RS; RF 3.038) GiB -> 6.8 / 4.0 GiB
 //   Debug bin:  4.983 GiB (`test-bin` largest LLVM Debug step) -> 6.0 GiB
-//   core_tests (ReleaseSafe) and fanout keep earlier bounds until re-measured on aarch64.
+//   core_tests: 6.998 stripped (RS; units_core 6.770, Zig 0.17.1) GiB -> 8.4 GiB; unstripped and fanout keep earlier bounds until re-measured on aarch64.
 const mem_cli: StepMemory = .{ .unstripped = .{ .x86_64 = 5.3, .aarch64 = 7.0 }, .stripped = .{ .x86_64 = 2.7, .aarch64 = 4.3 }, .debug_aarch64 = 6.0 };
 const mem_check: StepMemory = .{ .unstripped = .{ .x86_64 = 1.2, .aarch64 = 1.9 }, .stripped = .{ .x86_64 = 0.8, .aarch64 = 1.8 }, .debug_aarch64 = 6.0 };
 const mem_lambda: StepMemory = .{ .unstripped = .{ .x86_64 = 5.2, .aarch64 = 6.8 }, .stripped = .{ .x86_64 = 2.7, .aarch64 = 4.2 }, .debug_aarch64 = 6.0 };
 const mem_libzpq_shared: StepMemory = .{ .unstripped = .{ .x86_64 = 5.2, .aarch64 = 6.8 }, .stripped = .{ .x86_64 = 2.7, .aarch64 = 4.0 }, .debug_aarch64 = 6.0 };
 const mem_libzpq_static = mem_libzpq_shared;
-const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 8.7, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 4.7, .aarch64 = 15.5 }, .debug_aarch64 = 6.0 };
+const mem_core_tests: StepMemory = .{ .unstripped = .{ .x86_64 = 8.7, .aarch64 = 15.5 }, .stripped = .{ .x86_64 = 4.7, .aarch64 = 8.4 }, .debug_aarch64 = 6.0 };
 // The fuzz build adds LLVM's coverage instrumentation to the core tests, also in Debug: earlier bounds until measured.
 const mem_fuzz_tests: StepMemory = .{
     .unstripped = .{ .x86_64 = 13.9, .aarch64 = 15.5 },

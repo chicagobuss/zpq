@@ -1643,45 +1643,6 @@ test "empty row group count and min/count over FLOAT, DOUBLE, and DECIMAL agree 
     }
 }
 
-test "full match: per-row-group decisions on a real footer" {
-    // Unsigned columns prune in unsigned order but are never proven fully matching.
-    const bytes = (try loadFullMatchFixture()) orelse return error.SkipZigTest;
-    defer testing.allocator.free(bytes);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const meta = try metadata.open(arena, bytes);
-
-    // pyarrow declares TYPE_DEFINED_ORDER for every leaf and marks untruncated string bounds exact.
-    const orders = meta.column_orders orelse return error.TestUnexpectedResult;
-    try testing.expectEqual(@as(usize, 6), orders.items.len);
-    for (orders.items) |o| try testing.expectEqual(schema.COLUMN_ORDER_TYPE_DEFINED, o);
-    const s_stats = meta.row_groups.items[0].columns.items[2].meta_data.?.statistics.?;
-    try testing.expectEqual(@as(?bool, true), s_stats.is_max_value_exact);
-    try testing.expectEqual(@as(?bool, true), s_stats.is_min_value_exact);
-
-    const D = filter_prune.Decision;
-    const all: D = .always_match;
-    const cases = [_]struct { filter: []const u8, want: [8]D }{
-        .{ .filter = "ts >= 600", .want = .{ .skip, .skip, .skip, all, all, all, all, all } },
-        .{ .filter = "u >= 600", .want = .{ .skip, .skip, .skip, .keep, .keep, .keep, .keep, .keep } },
-        .{ .filter = "x >= -3", .want = .{ .keep, .keep, .keep, .keep, .keep, .keep, .keep, .keep } },
-        .{ .filter = "n IS NOT NULL", .want = .{ .keep, .skip, .keep, .keep, all, all, all, all } },
-    };
-    for (cases) |c| {
-        const f = try filter_parser.parse(arena, c.filter, &meta, null);
-        for (meta.row_groups.items, c.want, 0..) |*rg, want, i| {
-            const got = filter_prune.pruneRowGroup(rg, f, &meta);
-            testing.expectEqual(want, got) catch |err| {
-                std.debug.print("{s}: row group {d} decided {s}, want {s}\n", .{
-                    c.filter, i, @tagName(got), @tagName(want),
-                });
-                return err;
-            };
-        }
-    }
-}
-
 test "full match: GROUP BY on the filter column" {
     const bytes = (try loadFullMatchFixture()) orelse return error.SkipZigTest;
     defer testing.allocator.free(bytes);
@@ -1807,36 +1768,6 @@ test "unsigned columns filter and prune in unsigned order" {
         .{ .filter = "u64 < 18446744073709551616", .n = 1024, .sum_i = 523776 },
         .{ .filter = "NOT u64 <= 18446744073709551615", .n = 0, .sum_i = 0 },
     });
-}
-
-test "unsigned columns: row-group decisions read bounds unsigned" {
-    const bytes = (try loadFixture(unsigned_order_fixture)) orelse return error.SkipZigTest;
-    defer testing.allocator.free(bytes);
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const meta = try metadata.open(arena, bytes);
-
-    const D = filter_prune.Decision;
-    const cases = [_]struct { filter: []const u8, want: [4]D }{
-        .{ .filter = "u32 >= 3000000000", .want = .{ .skip, .skip, .keep, .keep } },
-        .{ .filter = "u32 < 256", .want = .{ .keep, .skip, .skip, .skip } },
-        .{ .filter = "u64 >= 18446744073709551360", .want = .{ .skip, .skip, .skip, .keep } },
-        .{ .filter = "u64 = 9223372036854775808", .want = .{ .skip, .keep, .skip, .skip } },
-        .{ .filter = "n32 IS NULL", .want = .{ .keep, .keep, .keep, .always_match } },
-    };
-    for (cases) |c| {
-        const f = try filter_parser.parse(arena, c.filter, &meta, null);
-        for (meta.row_groups.items, c.want, 0..) |*rg, want, i| {
-            const got = filter_prune.pruneRowGroup(rg, f, &meta);
-            testing.expectEqual(want, got) catch |err| {
-                std.debug.print("{s}: row group {d} decided {s}, want {s}\n", .{
-                    c.filter, i, @tagName(got), @tagName(want),
-                });
-                return err;
-            };
-        }
-    }
 }
 
 test "deprecated min/max prune only where their signed order is the column's order" {

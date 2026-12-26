@@ -1669,3 +1669,44 @@ test "retained delta pages reset under the decode ledger, including optional lev
     pool_live = false;
     try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
 }
+
+test "a sliced string reader under chargePages draws each page and its dictionary, and gives all back at deinit" {
+    const testing = std.testing;
+    // A dictionary-coded, snappy string column (`s`) of eight row groups.
+    const path = "ci/fixtures/parquet/census_dictionary_review.parquet";
+    const bytes = try metadata.readFileSlice(path, testing.allocator);
+    defer testing.allocator.free(bytes);
+    var meta = try metadata.open(testing.allocator, bytes);
+    defer meta.deinit(testing.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const src: RGSrc = .{ .bytes = bytes, .byte_origin = 0 };
+    const rg = &meta.row_groups.items[0];
+    const rows: usize = @intCast(rg.num_rows);
+    var plain = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
+    defer plain.deinit();
+    const want = try plain.next(a, rows);
+    var budget: core_memory.SharedBudget = .{ .limit = 1 << 30 };
+    {
+        var r = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
+        defer r.deinit();
+        r.chargePages(testing.allocator, &budget);
+        var at: usize = 0;
+        while (at < rows) {
+            const n = @min(rows - at, 37);
+            const got = try r.next(a, n);
+            for (want.string.values[at..][0..n], got.string.values) |w, g| try testing.expectEqualStrings(w, g);
+            at += n;
+        }
+        try testing.expect(budget.peak.load(.monotonic) > 0);
+    }
+    try testing.expectEqual(@as(usize, 0), budget.used.load(.monotonic));
+    // A page the budget cannot take is refused before it is decompressed.
+    var tiny: core_memory.SharedBudget = .{ .limit = 1 };
+    var r = (try SliceReader.init(a, testing.allocator, rg, &meta, src, 2, .{})).?;
+    defer r.deinit();
+    r.chargePages(testing.allocator, &tiny);
+    try testing.expectError(error.ExceededMemoryBudget, r.next(a, rows));
+    try testing.expectEqual(@as(usize, 0), tiny.used.load(.monotonic));
+}

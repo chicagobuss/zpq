@@ -1987,3 +1987,72 @@ test "engine azure: SAS with literal slash in sig opens across schemes and opera
         if (si > 0) try t.expect(cache.snapshotStats().revalidations > 0);
     }
 }
+
+test "Azure list pagination: multi-page returns every blob once; cut-off reply and repeated marker fail" {
+    if (comptime @import("../../test_skip.zig").lacks(.posix)) return @import("../../test_skip.zig").skipNeeding(.posix, "POSIX environment fixture");
+    var arena_state = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Ordinary multi-page listing (5 blobs, 2 per page -> 3 requests, every blob once in order).
+    {
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        f.server.list_page_size = 2;
+        const names = [_][]const u8{ "d/01.parquet", "d/02.parquet", "d/03.parquet", "d/04.parquet", "d/05.parquet" };
+        for (names) |name| try f.server.putBlob("ctr", name, f.bytes, null);
+
+        const src = try read.describe(&f.transport, a, t.allocator, null, "az://ctr/d/*.parquet");
+        try t.expectEqual(@as(u32, 3), f.server.lists);
+        try t.expectEqual(names.len, src.paths.len);
+        for (names, src.paths) |want, got| {
+            try t.expectEqualStrings(try std.fmt.allocPrint(a, "az://ctr/{s}", .{want}), got);
+        }
+
+        // Empty match fails with NoFiles in 1 request.
+        f.server.lists = 0;
+        try t.expectError(error.NoFiles, read.describe(&f.transport, a, t.allocator, null, "az://ctr/none/*.parquet"));
+        try t.expectEqual(@as(u32, 1), f.server.lists);
+    }
+
+    // 2. Cut-off unframed reply and repeated <NextMarker> both fail with BadResponse on pooled and Client.listAll paths.
+    const cases = [_]struct { body: []const u8, unframed: bool, want_calls: u32 }{
+        .{
+            .body = "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>d/01.parquet</Name><Properties><Content-Length>10</Content-Length></Properties></Blob><Blob><Name>d/02.par",
+            .unframed = true,
+            .want_calls = 1,
+        },
+        .{
+            .body = "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>d/01.parquet</Name><Properties><Content-Length>10</Content-Length></Properties></Blob></Blobs><NextMarker>m1</NextMarker></EnumerationResults>",
+            .unframed = false,
+            .want_calls = 2,
+        },
+    };
+    for (cases) |case| {
+        var f: Fixture = undefined;
+        try f.start();
+        defer f.deinit();
+        f.server.list_body = case.body;
+        f.server.list_unframed = case.unframed;
+
+        var dg: Diag = .{};
+        var q: query.Query = undefined;
+        try t.expectError(
+            error.BadResponse,
+            q.init(t.allocator, "SELECT count(*) FROM 'az://ctr/d/*.parquet'", .{ .workers = 1, .memory = 64 << 20 }, &f.transport, &dg),
+        );
+        try t.expectEqual(case.want_calls, f.server.lists);
+        try t.expect(dg.detail == .s3_request);
+        try t.expectEqual(error.BadResponse, dg.detail.s3_request.err.?);
+
+        f.server.lists = 0;
+        const s3 = @import("../../io/s3.zig");
+        const parsed = try s3.Url.parse("az://ctr/d/placeholder");
+        const creds = try s3.Credentials.fromEnvForUrl(a, f.transport.env, parsed);
+        var client = try s3.Client.init(a, creds, parsed.bucket);
+        defer client.deinit();
+        try t.expectError(error.BadResponse, s3.listAll(a, &client, "d/"));
+        try t.expectEqual(case.want_calls, f.server.lists);
+    }
+}

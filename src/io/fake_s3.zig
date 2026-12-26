@@ -101,6 +101,10 @@ pub const FakeS3 = struct {
     failed: u32 = 0,
     /// CreateMultipartUpload requests received, whatever became of them.
     creates: u32 = 0,
+    lists: u32 = 0,
+    list_page_size: usize = 0,
+    list_body: ?[]const u8 = null,
+    list_unframed: bool = false,
     sessions: u32 = 0,
     session_bad_signature: bool = false,
     hold_session: bool = false,
@@ -480,15 +484,41 @@ pub const FakeS3 = struct {
             const location = try std.fmt.allocPrint(a, "Location: {s}\r\n", .{self.redirect_location});
             return self.reply(fd, lose, self.redirect_status, location, "", null);
         } else if (std.mem.eql(u8, method, "GET") and param(query, "list-type") != null) {
-            var out: std.ArrayList(u8) = .empty;
-            try out.appendSlice(a, "<ListBucketResult><IsTruncated>false</IsTruncated>");
-            const prefix = try percentDecode(a, param(query, "prefix") orelse "");
-            for (self.objects.items) |o| {
-                if (!std.mem.startsWith(u8, o.key, prefix)) continue;
-                try out.print(a, "<Contents><Key>{s}</Key><Size>{d}</Size></Contents>", .{ try xmlEscape(a, o.key), o.len });
+            self.lists += 1;
+            if (self.list_body) |raw| {
+                if (self.list_unframed) {
+                    self.unlock();
+                    locked = false;
+                    try writeAll(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n");
+                    try writeAll(fd, raw);
+                    return false;
+                }
+                resp_body = raw;
+            } else {
+                const prefix = try percentDecode(a, param(query, "prefix") orelse "");
+                var matched: std.ArrayList(Object) = .empty;
+                for (self.objects.items) |o| {
+                    if (std.mem.startsWith(u8, o.key, prefix)) try matched.append(a, o);
+                }
+                const raw_start: usize = if (param(query, "continuation-token")) |tok|
+                    std.fmt.parseInt(usize, try percentDecode(a, tok), 10) catch 0
+                else
+                    0;
+                const start_idx = @min(matched.items.len, raw_start);
+                const end_idx: usize = if (self.list_page_size > 0)
+                    @min(matched.items.len, start_idx + self.list_page_size)
+                else
+                    matched.items.len;
+                const truncated = end_idx < matched.items.len;
+                var out: std.ArrayList(u8) = .empty;
+                try out.print(a, "<ListBucketResult><IsTruncated>{s}</IsTruncated>", .{if (truncated) "true" else "false"});
+                for (matched.items[start_idx..end_idx]) |o| {
+                    try out.print(a, "<Contents><Key>{s}</Key><Size>{d}</Size></Contents>", .{ try xmlEscape(a, o.key), o.len });
+                }
+                if (truncated) try out.print(a, "<NextContinuationToken>{d}</NextContinuationToken>", .{end_idx});
+                try out.appendSlice(a, "</ListBucketResult>");
+                resp_body = out.items;
             }
-            try out.appendSlice(a, "</ListBucketResult>");
-            resp_body = out.items;
         } else if (std.mem.eql(u8, method, "POST") and param(query, "uploads") != null) {
             if (self.require_session and !std.mem.eql(u8, header(head, "x-amz-checksum-algorithm") orelse "", "CRC32"))
                 return self.reply(fd, lose, 400, "", "<Error><Code>InvalidRequest</Code></Error>", null);

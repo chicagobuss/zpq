@@ -873,6 +873,25 @@ pub const ListPage = struct {
     next_token: ?[]const u8,
 };
 
+/// Pagination state shared by S3 (`NextContinuationToken`) and Azure (`NextMarker`):
+/// stops when a complete page gives no next token, and refuses any token already seen.
+pub const ListCursor = struct {
+    token: ?[]const u8 = null,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn advance(self: *ListCursor, arena: std.mem.Allocator, next_token: ?[]const u8) Error!bool {
+        const next = next_token orelse {
+            self.token = null;
+            return false;
+        };
+        if (next.len == 0) return error.BadResponse;
+        const gop = try self.seen.getOrPut(arena, next);
+        if (gop.found_existing) return error.BadResponse;
+        self.token = next;
+        return true;
+    }
+};
+
 /// List every key under `prefix`. Drives pagination internally; for
 /// prefixes with > 1000 keys this issues multiple round-trips.
 pub fn listAll(
@@ -881,12 +900,17 @@ pub fn listAll(
     prefix: []const u8,
 ) Error![]const ListEntry {
     var all: std.ArrayList(ListEntry) = .empty;
-    var token: ?[]const u8 = null;
+    var cursor: ListCursor = .{};
     while (true) {
-        const page = try client.list(req_arena, prefix, 1000, token);
-        for (page.entries) |e| try all.append(req_arena, e);
-        token = page.next_token;
-        if (token == null) break;
+        const page = try client.list(req_arena, prefix, 1000, cursor.token);
+        try all.appendSlice(req_arena, page.entries);
+        const more = cursor.advance(req_arena, page.next_token) catch |err| {
+            if (err != error.OutOfMemory) {
+                diag_mod.setS3Failure(client.diag, transportFailureFor(.ListObjectsV2, client.creds.provider(), client.bucket, prefix, err));
+            }
+            return err;
+        };
+        if (!more) break;
     }
     if (directoryBucketZone(client.bucket) != null) {
         std.sort.pdq(ListEntry, all.items, {}, struct {
@@ -1215,6 +1239,7 @@ pub fn listViaPool(
     };
     const criteria = try poolCriteria(arena, creds, bucket);
     var all: std.ArrayList(ListEntry) = .empty;
+    var cursor: ListCursor = .{};
     while (true) {
         const opts: RequestOpts = .{ .idempotent = true, .method = .GET };
         const resp = requestViaPool(io, p, arena, criteria, opts, request, List.send) catch |err| {
@@ -1226,9 +1251,17 @@ pub fn listViaPool(
             failure.* = why.failure;
             return why.err;
         }
-        const page = try parseListV2Body(arena, resp.body);
+        const page = parseListV2Body(arena, resp.body) catch |err| {
+            if (err != error.OutOfMemory) failure.* = transportFailure(.ListObjectsV2, bucket, prefix, err);
+            return err;
+        };
         try all.appendSlice(arena, page.entries);
-        request.token = page.next_token orelse return all.items;
+        const more = cursor.advance(arena, page.next_token) catch |err| {
+            if (err != error.OutOfMemory) failure.* = transportFailure(.ListObjectsV2, bucket, prefix, err);
+            return err;
+        };
+        if (!more) return all.items;
+        request.token = cursor.token;
     }
 }
 
@@ -1699,7 +1732,10 @@ fn sendListV2(
         return r.err;
     }
 
-    return parseListV2Body(req_arena, resp.body);
+    return parseListV2Body(req_arena, resp.body) catch |err| {
+        if (err != error.OutOfMemory) diag_mod.setS3Failure(client.diag, transportFailure(.ListObjectsV2, bucket, prefix, err));
+        return err;
+    };
 }
 
 /// Issue an Azure Blob `List Blobs` request (`?comp=list&restype=container`) and parse `<Blob>` entries plus `<NextMarker>`.
@@ -1746,34 +1782,15 @@ fn sendAzureList(
         diag_mod.setS3Failure(client.diag, r.failure);
         return r.err;
     }
-    return parseAzureListBody(req_arena, resp.body);
+    return parseAzureListBody(req_arena, resp.body) catch |err| {
+        if (err != error.OutOfMemory) diag_mod.setS3Failure(client.diag, transportFailureFor(.ListObjectsV2, .azure, bucket, prefix, err));
+        return err;
+    };
 }
 
-fn parseAzureListBody(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
-    var entries: std.ArrayList(ListEntry) = .empty;
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, body, pos, "<Blob>")) |start| {
-        const block_end = std.mem.indexOfPos(u8, body, start, "</Blob>") orelse break;
-        const block = body[start..block_end];
-        const name = extractTag(block, "<Name>", "</Name>") orelse {
-            pos = block_end + "</Blob>".len;
-            continue;
-        };
-        const size_s = extractTag(block, "<Content-Length>", "</Content-Length>") orelse "0";
-        const size = std.fmt.parseInt(u64, std.mem.trim(u8, size_s, " \t\r\n"), 10) catch 0;
-        try entries.append(arena, .{
-            .key = try arena.dupe(u8, try xmlUnescape(arena, name)),
-            .size = size,
-        });
-        pos = block_end + "</Blob>".len;
-    }
-
-    var next_token: ?[]const u8 = null;
-    if (extractTag(body, "<NextMarker>", "</NextMarker>")) |tok| {
-        const trimmed = std.mem.trim(u8, tok, " \t\r\n");
-        if (trimmed.len > 0) next_token = try arena.dupe(u8, try xmlUnescape(arena, trimmed));
-    }
-    return .{ .entries = entries.items, .next_token = next_token };
+/// Parse one Azure Blob `List Blobs` XML page under the shared list-completeness rule.
+pub fn parseAzureListBody(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
+    return parseListBody(arena, body, .azure);
 }
 
 /// SigV4 canonical-query URL encoding: RFC 3986 unreserved chars
@@ -1831,33 +1848,270 @@ fn xmlReference(name: []const u8) ?u21 {
     return if (std.unicode.utf8ValidCodepoint(cp)) cp else null;
 }
 
-/// Tiny XML scraper for the ListObjectsV2 response. Pulls every
-/// `<Key>` + `<Size>` from `<Contents>` blocks plus the optional
-/// `<NextContinuationToken>`. Doesn't do a real XML parse: the
-/// response shape is fixed. The text it keeps is unescaped (`xmlUnescape`).
-fn parseListV2Body(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
-    var entries: std.ArrayList(ListEntry) = .empty;
+/// Parse one S3 ListObjectsV2 XML page under the shared list-completeness rule.
+pub fn parseListV2Body(arena: std.mem.Allocator, body: []const u8) Error!ListPage {
+    return parseListBody(arena, body, .s3);
+}
+
+const ListXmlKind = enum { s3, azure };
+const XmlStartTag = struct { name: []const u8, self_closing: bool };
+
+fn xmlLocalName(tag: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, tag, ':')) |i| tag[i + 1 ..] else tag;
+}
+
+fn xmlSkipWs(s: []const u8, pos: *usize) void {
+    while (pos.* < s.len and std.ascii.isWhitespace(s[pos.*])) pos.* += 1;
+}
+
+fn xmlSkipMisc(s: []const u8, pos: *usize) bool {
+    while (true) {
+        xmlSkipWs(s, pos);
+        if (std.mem.startsWith(u8, s[pos.*..], "<!--")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 4, "-->") orelse return false;
+            pos.* = end + 3;
+        } else if (std.mem.startsWith(u8, s[pos.*..], "<?")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 2, "?>") orelse return false;
+            pos.* = end + 2;
+        } else {
+            return true;
+        }
+    }
+}
+
+fn xmlReadStartTag(s: []const u8, pos: *usize) ?XmlStartTag {
+    if (pos.* >= s.len or s[pos.*] != '<') return null;
+    var i = pos.* + 1;
+    if (i >= s.len or s[i] == '/' or s[i] == '!' or s[i] == '?' or std.ascii.isWhitespace(s[i])) return null;
+    const name_start = i;
+    while (i < s.len and !std.ascii.isWhitespace(s[i]) and s[i] != '>' and s[i] != '/') : (i += 1) {
+        if (s[i] == '<') return null;
+    }
+    const name = s[name_start..i];
+    if (name.len == 0) return null;
+    var quote: u8 = 0;
+    while (i < s.len) : (i += 1) {
+        const ch = s[i];
+        if (quote != 0) {
+            if (ch == quote) quote = 0;
+        } else if (ch == '"' or ch == '\'') {
+            quote = ch;
+        } else if (ch == '<') {
+            return null;
+        } else if (ch == '>') {
+            const self_closing = i > name_start and s[i - 1] == '/';
+            pos.* = i + 1;
+            return .{ .name = name, .self_closing = self_closing };
+        }
+    }
+    return null;
+}
+
+fn xmlConsumeEndTag(s: []const u8, pos: *usize, expected: []const u8) bool {
+    if (pos.* + 2 + expected.len >= s.len) return false;
+    if (s[pos.*] != '<' or s[pos.* + 1] != '/') return false;
+    const name_start = pos.* + 2;
+    if (!std.mem.eql(u8, s[name_start..][0..expected.len], expected)) return false;
+    var i = name_start + expected.len;
+    while (i < s.len and std.ascii.isWhitespace(s[i])) : (i += 1) {}
+    if (i >= s.len or s[i] != '>') return false;
+    pos.* = i + 1;
+    return true;
+}
+
+fn xmlSkipElementBody(s: []const u8, pos: *usize, root_name: []const u8) bool {
+    var depth: usize = 1;
+    while (pos.* < s.len) {
+        const lt = std.mem.indexOfScalarPos(u8, s, pos.*, '<') orelse return false;
+        pos.* = lt;
+        if (std.mem.startsWith(u8, s[pos.*..], "<!--")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 4, "-->") orelse return false;
+            pos.* = end + 3;
+        } else if (std.mem.startsWith(u8, s[pos.*..], "<![CDATA[")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 9, "]]>") orelse return false;
+            pos.* = end + 3;
+        } else if (std.mem.startsWith(u8, s[pos.*..], "<?")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 2, "?>") orelse return false;
+            pos.* = end + 2;
+        } else if (std.mem.startsWith(u8, s[pos.*..], "</")) {
+            if (depth == 1) return xmlConsumeEndTag(s, pos, root_name);
+            const gt = std.mem.indexOfScalarPos(u8, s, pos.* + 2, '>') orelse return false;
+            if (gt == pos.* + 2 or std.mem.indexOfScalar(u8, s[pos.* + 2 .. gt], '<') != null) return false;
+            pos.* = gt + 1;
+            depth -= 1;
+        } else {
+            const st = xmlReadStartTag(s, pos) orelse return false;
+            if (!st.self_closing) depth += 1;
+        }
+    }
+    return false;
+}
+
+fn xmlReadText(arena: std.mem.Allocator, s: []const u8, pos: *usize, tag: []const u8) Error![]const u8 {
+    const first_lt = std.mem.indexOfScalarPos(u8, s, pos.*, '<') orelse return error.BadResponse;
+    if (std.mem.startsWith(u8, s[first_lt..], "</")) {
+        const raw = s[pos.*..first_lt];
+        pos.* = first_lt;
+        if (!xmlConsumeEndTag(s, pos, tag)) return error.BadResponse;
+        return try xmlUnescape(arena, raw);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    while (pos.* < s.len) {
+        const lt = std.mem.indexOfScalarPos(u8, s, pos.*, '<') orelse return error.BadResponse;
+        if (lt > pos.*) try out.appendSlice(arena, try xmlUnescape(arena, s[pos.*..lt]));
+        pos.* = lt;
+        if (std.mem.startsWith(u8, s[pos.*..], "</")) {
+            if (!xmlConsumeEndTag(s, pos, tag)) return error.BadResponse;
+            return out.items;
+        } else if (std.mem.startsWith(u8, s[pos.*..], "<![CDATA[")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 9, "]]>") orelse return error.BadResponse;
+            try out.appendSlice(arena, s[pos.* + 9 .. end]);
+            pos.* = end + 3;
+        } else if (std.mem.startsWith(u8, s[pos.*..], "<!--")) {
+            const end = std.mem.indexOfPos(u8, s, pos.* + 4, "-->") orelse return error.BadResponse;
+            pos.* = end + 3;
+        } else {
+            return error.BadResponse;
+        }
+    }
+    return error.BadResponse;
+}
+
+fn xmlNextChild(body: []const u8, pos: *usize, end_tag: []const u8) Error!?XmlStartTag {
+    if (!xmlSkipMisc(body, pos)) return error.BadResponse;
+    if (pos.* >= body.len or body[pos.*] != '<') return error.BadResponse;
+    if (std.mem.startsWith(u8, body[pos.*..], "</")) {
+        if (!xmlConsumeEndTag(body, pos, end_tag)) return error.BadResponse;
+        return null;
+    }
+    return xmlReadStartTag(body, pos) orelse error.BadResponse;
+}
+
+fn xmlLeafText(arena: std.mem.Allocator, body: []const u8, pos: *usize, tag: XmlStartTag) Error![]const u8 {
+    return if (tag.self_closing) "" else try xmlReadText(arena, body, pos, tag.name);
+}
+
+fn xmlSkipTag(body: []const u8, pos: *usize, tag: XmlStartTag) Error!void {
+    if (!tag.self_closing and !xmlSkipElementBody(body, pos, tag.name)) return error.BadResponse;
+}
+
+/// Shared list-page completion rule for S3 (`IsTruncated` + `NextContinuationToken`) and Azure
+/// (`NextMarker`, no `IsTruncated`):
+/// - `<IsTruncated>true</IsTruncated>` requires a usable (non-empty) token; missing or empty is `BadResponse`.
+/// - `<IsTruncated>false</IsTruncated>` ends the list even if an empty token element is present.
+/// - Any other `<IsTruncated>` value is `BadResponse`.
+/// - When `<IsTruncated>` is absent, a non-empty token continues and an absent or empty token ends the list.
+fn nextListToken(arena: std.mem.Allocator, truncated_raw: ?[]const u8, token_raw: ?[]const u8) Error!?[]const u8 {
+    const is_truncated: ?bool = if (truncated_raw) |raw| blk: {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(t, "true")) break :blk true;
+        if (std.ascii.eqlIgnoreCase(t, "false")) break :blk false;
+        return error.BadResponse;
+    } else null;
+
+    const token: ?[]const u8 = if (token_raw) |raw| blk: {
+        const t = std.mem.trim(u8, raw, " \t\r\n");
+        break :blk if (t.len > 0) try arena.dupe(u8, t) else null;
+    } else null;
+
+    return if (is_truncated) |more|
+        if (more) token orelse return error.BadResponse else null
+    else
+        token;
+}
+
+/// Parse one S3 `ListBucketResult` or Azure `EnumerationResults` page: requires a well-formed root
+/// element through its closing tag with nothing trailing, unescapes kept text, and applies `nextListToken`.
+fn parseListBody(arena: std.mem.Allocator, body: []const u8, kind: ListXmlKind) Error!ListPage {
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, body, pos, "<Contents>")) |start| {
-        const block_end = std.mem.indexOfPos(u8, body, start, "</Contents>") orelse break;
-        const key = extractTag(body[start..block_end], "<Key>", "</Key>") orelse {
-            pos = block_end + "</Contents>".len;
-            continue;
-        };
-        const size_s = extractTag(body[start..block_end], "<Size>", "</Size>") orelse "0";
-        const size = std.fmt.parseInt(u64, size_s, 10) catch 0;
-        try entries.append(arena, .{
-            .key = try arena.dupe(u8, try xmlUnescape(arena, key)),
-            .size = size,
-        });
-        pos = block_end + "</Contents>".len;
+    if (std.mem.startsWith(u8, body, "\xEF\xBB\xBF")) pos = 3;
+    if (!xmlSkipMisc(body, &pos)) return error.BadResponse;
+    const root = xmlReadStartTag(body, &pos) orelse return error.BadResponse;
+    const want_root = switch (kind) {
+        .s3 => "ListBucketResult",
+        .azure => "EnumerationResults",
+    };
+    if (!std.mem.eql(u8, xmlLocalName(root.name), want_root)) return error.BadResponse;
+
+    var entries: std.ArrayList(ListEntry) = .empty;
+    var truncated_raw: ?[]const u8 = null;
+    var token_raw: ?[]const u8 = null;
+
+    if (!root.self_closing) {
+        while (try xmlNextChild(body, &pos, root.name)) |child| {
+            const local = xmlLocalName(child.name);
+            if (std.mem.eql(u8, local, "Error")) return error.BadResponse;
+            switch (kind) {
+                .s3 => {
+                    if (std.mem.eql(u8, local, "Contents")) {
+                        if (!child.self_closing) try parseS3Contents(arena, body, &pos, child.name, &entries);
+                    } else if (std.mem.eql(u8, local, "IsTruncated")) {
+                        if (truncated_raw != null) return error.BadResponse;
+                        truncated_raw = try xmlLeafText(arena, body, &pos, child);
+                    } else if (std.mem.eql(u8, local, "NextContinuationToken")) {
+                        if (token_raw != null) return error.BadResponse;
+                        token_raw = try xmlLeafText(arena, body, &pos, child);
+                    } else try xmlSkipTag(body, &pos, child);
+                },
+                .azure => {
+                    if (std.mem.eql(u8, local, "Blobs")) {
+                        if (!child.self_closing) try parseAzureBlobs(arena, body, &pos, child.name, &entries);
+                    } else if (std.mem.eql(u8, local, "NextMarker")) {
+                        if (token_raw != null) return error.BadResponse;
+                        token_raw = try xmlLeafText(arena, body, &pos, child);
+                    } else try xmlSkipTag(body, &pos, child);
+                },
+            }
+        }
     }
 
-    var next_token: ?[]const u8 = null;
-    if (extractTag(body, "<NextContinuationToken>", "</NextContinuationToken>")) |tok| {
-        next_token = try arena.dupe(u8, try xmlUnescape(arena, tok));
+    if (!xmlSkipMisc(body, &pos) or pos != body.len) return error.BadResponse;
+    return .{
+        .entries = entries.items,
+        .next_token = try nextListToken(arena, truncated_raw, token_raw),
+    };
+}
+
+fn parseS3Contents(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_tag: []const u8, entries: *std.ArrayList(ListEntry)) Error!void {
+    var key: ?[]const u8 = null;
+    var size: u64 = 0;
+    while (try xmlNextChild(body, pos, end_tag)) |child| {
+        const local = xmlLocalName(child.name);
+        if (std.mem.eql(u8, local, "Key")) {
+            key = try arena.dupe(u8, try xmlLeafText(arena, body, pos, child));
+        } else if (std.mem.eql(u8, local, "Size")) {
+            size = std.fmt.parseInt(u64, std.mem.trim(u8, try xmlLeafText(arena, body, pos, child), " \t\r\n"), 10) catch 0;
+        } else try xmlSkipTag(body, pos, child);
     }
-    return .{ .entries = entries.items, .next_token = next_token };
+    if (key) |k| try entries.append(arena, .{ .key = k, .size = size });
+}
+
+fn parseAzureBlobs(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_tag: []const u8, entries: *std.ArrayList(ListEntry)) Error!void {
+    while (try xmlNextChild(body, pos, end_tag)) |child| {
+        if (std.mem.eql(u8, xmlLocalName(child.name), "Blob")) {
+            if (!child.self_closing) try parseAzureBlob(arena, body, pos, child.name, entries);
+        } else try xmlSkipTag(body, pos, child);
+    }
+}
+
+fn parseAzureBlob(arena: std.mem.Allocator, body: []const u8, pos: *usize, end_tag: []const u8, entries: *std.ArrayList(ListEntry)) Error!void {
+    var name: ?[]const u8 = null;
+    var size: u64 = 0;
+    while (try xmlNextChild(body, pos, end_tag)) |child| {
+        const local = xmlLocalName(child.name);
+        if (std.mem.eql(u8, local, "Name")) {
+            name = try arena.dupe(u8, try xmlLeafText(arena, body, pos, child));
+        } else if (std.mem.eql(u8, local, "Properties")) {
+            if (!child.self_closing) {
+                while (try xmlNextChild(body, pos, child.name)) |prop| {
+                    if (std.mem.eql(u8, xmlLocalName(prop.name), "Content-Length")) {
+                        size = std.fmt.parseInt(u64, std.mem.trim(u8, try xmlLeafText(arena, body, pos, prop), " \t\r\n"), 10) catch 0;
+                    } else try xmlSkipTag(body, pos, prop);
+                }
+            }
+        } else try xmlSkipTag(body, pos, child);
+    }
+    if (name) |n| try entries.append(arena, .{ .key = n, .size = size });
 }
 
 fn extractTag(haystack: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
@@ -2915,4 +3169,255 @@ test "a ListObjectsV2 page's keys and continuation token are unescaped" {
     try testing.expectEqualStrings("d/<x>\t.parquet", page.entries[1].key);
     try testing.expectEqual(@as(u64, 8), page.entries[1].size);
     try testing.expectEqualStrings("t&k", page.next_token.?);
+}
+
+test "list XML parser: refuses cut-off pages, IsTruncated without token, and malformed replies; accepts valid store variants" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // S3 cut-off, missing/empty token when IsTruncated=true, bad IsTruncated, HTTP 200 Error, trailing garbage.
+    const bad_s3 = [_][]const u8{
+        "",
+        "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><Contents><Key>dir/02.par",
+        "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>1</Size></Contents>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key><Size>1</Size></Contents></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents><NextContinuationToken/></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents><NextContinuationToken> \t\r\n </NextContinuationToken></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>maybe</IsTruncated></ListBucketResult>",
+        "<ListBucketResult><IsTruncated/></ListBucketResult>",
+        "<Error><Code>InternalError</Code></Error>",
+        "<ListBucketResult><Contents><Key>a</Key></Contents><Error><Code>InternalError</Code></Error></ListBucketResult>",
+        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult><Extra/>",
+        "<ListBucketResult><Contents><Key>a</Key></Contents><!-- </ListBucketResult> -->",
+    };
+    for (bad_s3) |body| try testing.expectError(error.BadResponse, parseListV2Body(a, body));
+
+    // Azure cut-off, wrong root, Error, trailing garbage.
+    const bad_az = [_][]const u8{
+        "",
+        "<?xml version=\"1.0\"?><EnumerationResults><Blobs><Blob><Name>dir/01.parquet</Name><Properties><Content-Length>10</Content-Length></Properties></Blob><Blob><Name>dir/02.par",
+        "<EnumerationResults><Blobs><Blob><Name>a.parquet</Name></Blob></Blobs>",
+        "<Error><Code>ServerBusy</Code></Error>",
+        "<EnumerationResults><Blobs/><Error><Code>InternalError</Code></Error></EnumerationResults>",
+        "<EnumerationResults><Blobs/></EnumerationResults><Extra/>",
+    };
+    for (bad_az) |body| try testing.expectError(error.BadResponse, parseAzureListBody(a, body));
+
+    // Valid S3 variants: empty token with and without IsTruncated, no IsTruncated, namespaced & spaced closing tags, empty bucket.
+    const ok_s3 = [_]struct { body: []const u8, count: usize, next: ?[]const u8 }{
+        // Empty token with IsTruncated=false -> end of list.
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = null,
+        },
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><NextContinuationToken/></ListBucketResult>",
+            .count = 0,
+            .next = null,
+        },
+        // No IsTruncated: empty token -> end, non-empty token -> continue, no token -> end.
+        .{
+            .body = "<ListBucketResult><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = null,
+        },
+        .{
+            .body = "<ListBucketResult><Contents><Key>a.parquet</Key><Size>5</Size></Contents><NextContinuationToken>t2</NextContinuationToken></ListBucketResult>",
+            .count = 1,
+            .next = "t2",
+        },
+        .{
+            .body = "<ListBucketResult><Contents><Key>a.parquet</Key><Size>5</Size></Contents></ListBucketResult>",
+            .count = 1,
+            .next = null,
+        },
+        // Namespace prefix, attributes, BOM, XML decl, comment, spaces before `>` in closing tags.
+        .{
+            .body = "\xEF\xBB\xBF <?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- ok -->\n" ++
+                "<s3:ListBucketResult xmlns:s3=\"http://s3.amazonaws.com/doc/2006-03-01/\">" ++
+                "<s3:IsTruncated> true </s3:IsTruncated >" ++
+                "<s3:Contents><s3:Key>d/a.parquet</s3:Key ><s3:Size> 42 </s3:Size></s3:Contents >" ++
+                "<s3:NextContinuationToken> tok1 </s3:NextContinuationToken >" ++
+                "</s3:ListBucketResult  \n>\n",
+            .count = 1,
+            .next = "tok1",
+        },
+        // Empty bucket / self-closing root.
+        .{ .body = "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>", .count = 0, .next = null },
+        .{ .body = "<ListBucketResult/>", .count = 0, .next = null },
+    };
+    for (ok_s3) |case| {
+        const page = try parseListV2Body(a, case.body);
+        try testing.expectEqual(case.count, page.entries.len);
+        if (case.next) |want| {
+            try testing.expectEqualStrings(want, page.next_token.?);
+        } else {
+            try testing.expect(page.next_token == null);
+        }
+    }
+
+    // Valid Azure variants: namespace prefix + spaced closing tag, empty container, empty/self-closing/whitespace NextMarker.
+    const ok_az = [_]struct { body: []const u8, count: usize, next: ?[]const u8 }{
+        .{
+            .body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><az:EnumerationResults xmlns:az=\"urn:az\">" ++
+                "<az:Blobs><az:Blob><az:Name>d/a&amp;b.parquet</az:Name><az:Properties><az:Content-Length>9</az:Content-Length></az:Properties></az:Blob></az:Blobs>" ++
+                "<az:NextMarker> m1 </az:NextMarker ></az:EnumerationResults \t >",
+            .count = 1,
+            .next = "m1",
+        },
+        .{ .body = "<EnumerationResults><Blobs /><NextMarker /></EnumerationResults>", .count = 0, .next = null },
+        .{ .body = "<EnumerationResults><Blobs></Blobs><NextMarker>  </NextMarker></EnumerationResults>", .count = 0, .next = null },
+        .{ .body = "<EnumerationResults/>", .count = 0, .next = null },
+    };
+    for (ok_az) |case| {
+        const page = try parseAzureListBody(a, case.body);
+        try testing.expectEqual(case.count, page.entries.len);
+        if (case.next) |want| {
+            try testing.expectEqualStrings(want, page.next_token.?);
+        } else {
+            try testing.expect(page.next_token == null);
+        }
+    }
+
+    // Shared ListCursor: distinct tokens advance, null stops, immediate repeats and cycles are refused.
+    var cursor: ListCursor = .{};
+    try testing.expect(try cursor.advance(a, "t1"));
+    try testing.expectEqualStrings("t1", cursor.token.?);
+    try testing.expectError(error.BadResponse, cursor.advance(a, "t1"));
+    try testing.expect(try cursor.advance(a, "t2"));
+    try testing.expectError(error.BadResponse, cursor.advance(a, "t1"));
+    try testing.expect(!try cursor.advance(a, null));
+    try testing.expect(cursor.token == null);
+}
+
+test "S3 list pagination: multi-page succeeds once per key; cut-off, missing token, empty token and repeated token are handled" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // 1. Multi-page ordinary list (5 keys, 2 per page -> 3 requests, every file once) via both listViaPool and listAll.
+    {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        fake.list_page_size = 2;
+        const keys = [_][]const u8{ "dir/01.parquet", "dir/02.parquet", "dir/03.parquet", "dir/04.parquet", "dir/05.parquet" };
+        for (keys) |k| try fake.serveBytes(k, "pq");
+
+        var ep: [64]u8 = undefined;
+        var creds = test_creds;
+        creds.endpoint = try std.fmt.bufPrint(&ep, "http://127.0.0.1:{d}", .{fake.port});
+
+        var pool: Pool(4) = undefined;
+        try pool.init(gpa);
+        defer pool.deinit();
+        var failure: ?S3Failure = null;
+        const pooled = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
+        try testing.expect(failure == null);
+        try testing.expectEqual(@as(u32, 3), fake.lists);
+        try testing.expectEqual(keys.len, pooled.len);
+        for (keys, pooled) |want, got| try testing.expectEqualStrings(want, got.key);
+
+        fake.lists = 0;
+        var client = try Client.init(a, creds, "bkt");
+        defer client.deinit();
+        const direct = try listAll(a, &client, "dir/");
+        try testing.expectEqual(@as(u32, 3), fake.lists);
+        try testing.expectEqual(keys.len, direct.len);
+        for (keys, direct) |want, got| try testing.expectEqualStrings(want, got.key);
+
+        // Empty match returns 0 entries cleanly in 1 request.
+        fake.lists = 0;
+        const none = try listViaPool(testing.io, &pool, a, creds, "bkt", "none/", &failure);
+        try testing.expectEqual(@as(usize, 0), none.len);
+        try testing.expectEqual(@as(u32, 1), fake.lists);
+    }
+
+    // 2. Fault cases over loopback HTTP: unframed truncation, IsTruncated without token, repeated token, and empty token.
+    const FaultCase = struct {
+        body: []const u8,
+        unframed: bool = false,
+        expect_err: ?Error = null,
+        want_calls: u32,
+        want_entries: usize = 0,
+    };
+    const cases = [_]FaultCase{
+        // Unframed cut-off reply -> error, never partial list.
+        .{
+            .body = "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><Contents><Key>dir/02.par",
+            .unframed = true,
+            .expect_err = error.BadResponse,
+            .want_calls = 1,
+        },
+        // IsTruncated=true without NextContinuationToken -> error.
+        .{
+            .body = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents></ListBucketResult>",
+            .expect_err = error.BadResponse,
+            .want_calls = 1,
+        },
+        // Empty NextContinuationToken with IsTruncated=false -> ends cleanly in 1 call (no loop).
+        .{
+            .body = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .want_calls = 1,
+            .want_entries = 1,
+        },
+        // Empty NextContinuationToken without IsTruncated -> ends cleanly in 1 call (no loop).
+        .{
+            .body = "<ListBucketResult><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            .want_calls = 1,
+            .want_entries = 1,
+        },
+        // Repeated NextContinuationToken -> error after exactly 2 calls (no loop).
+        .{
+            .body = "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>dir/01.parquet</Key><Size>10</Size></Contents><NextContinuationToken>t1</NextContinuationToken></ListBucketResult>",
+            .expect_err = error.BadResponse,
+            .want_calls = 2,
+        },
+    };
+    for (cases) |case| {
+        var fake: fake_s3.FakeS3 = undefined;
+        try fake.start(gpa);
+        defer fake.deinit();
+        fake.list_body = case.body;
+        fake.list_unframed = case.unframed;
+
+        var ep: [64]u8 = undefined;
+        var creds = test_creds;
+        creds.endpoint = try std.fmt.bufPrint(&ep, "http://127.0.0.1:{d}", .{fake.port});
+
+        var pool: Pool(4) = undefined;
+        try pool.init(gpa);
+        defer pool.deinit();
+        var failure: ?S3Failure = null;
+        if (case.expect_err) |want_err| {
+            try testing.expectError(want_err, listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure));
+            try testing.expect(failure != null);
+            try testing.expectEqual(want_err, failure.?.err.?);
+            try testing.expectEqual(case.want_calls, fake.lists);
+
+            fake.lists = 0;
+            var diag: diag_mod.Diag = .{};
+            var client = try Client.init(a, creds, "bkt");
+            defer client.deinit();
+            client.diag = &diag;
+            try testing.expectError(want_err, listAll(a, &client, "dir/"));
+            try testing.expectEqual(case.want_calls, fake.lists);
+            try testing.expect(diag.detail == .s3_request);
+        } else {
+            const got = try listViaPool(testing.io, &pool, a, creds, "bkt", "dir/", &failure);
+            try testing.expectEqual(case.want_entries, got.len);
+            try testing.expectEqual(case.want_calls, fake.lists);
+
+            fake.lists = 0;
+            var client = try Client.init(a, creds, "bkt");
+            defer client.deinit();
+            const direct = try listAll(a, &client, "dir/");
+            try testing.expectEqual(case.want_entries, direct.len);
+            try testing.expectEqual(case.want_calls, fake.lists);
+        }
+    }
 }

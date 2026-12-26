@@ -366,6 +366,11 @@ starts at query 0. Study names identify the dataset and query shape in [the benc
 - An S3-compatible store could return HTTP 200 with a namespaced XML error while completing a
   multipart upload. 0.6.4 could report success without writing the object. zpq now checks the
   completion body and never guesses another writer's upload ID.
+- Expanding a glob on S3 or Azure could return partial results if a store cut off a list reply or
+  marked it truncated without a continuation token, and could loop forever if a store sent an empty
+  continuation token or repeated a token or marker. 0.6.4 did the same. zpq now checks each list
+  page, stops on an empty token when the list isn't truncated, and fails with an error on a cut-off
+  reply, a missing token or a repeated one.
 - Copying several small Parquet files into one could fail in 0.6.4 if the files spell a nullable column differently,
   such as `s` and `S`: `SELECT *` over them with `-o` ended with an error such as `ShortDecode`, though the files are
   valid. In rare cases it ended with exit 0 and a file that nothing can read. If you have combined such files with

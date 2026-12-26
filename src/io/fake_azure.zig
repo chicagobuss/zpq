@@ -74,6 +74,8 @@ pub const FakeAzure = struct {
     imds_token: []const u8 = "imds-test-token",
     imds_expires_on: i64 = 1_999_999_999,
     list_page_size: usize = 1000,
+    list_body: ?[]const u8 = null,
+    list_unframed: bool = false,
 
     // Telemetry / fault injection
     heads: u32 = 0,
@@ -474,6 +476,16 @@ pub const FakeAzure = struct {
 
         self.lock();
         self.lists += 1;
+        if (self.list_body) |raw| {
+            const unframed = self.list_unframed;
+            self.unlock();
+            if (unframed) {
+                _ = writeAllFd(fd, "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n\r\n");
+                _ = writeAllFd(fd, raw);
+                return false;
+            }
+            return sendResp(a, fd, 200, "OK", &.{.{ .name = "Content-Type", .value = "application/xml" }}, raw);
+        }
         const page_limit = @min(
             self.list_page_size,
             if (max_res_param) |m| std.fmt.parseInt(usize, m, 10) catch 5000 else 5000,

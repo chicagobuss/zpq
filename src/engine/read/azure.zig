@@ -331,6 +331,7 @@ fn listBlobsViaPool(
     };
     const criteria = try s3.poolCriteria(arena, creds, container);
     var all: std.ArrayList([]const u8) = .empty;
+    var cursor: s3.ListCursor = .{};
     while (true) {
         const opts: s3.RequestOpts = .{ .idempotent = true, .method = .GET };
         const resp = s3.requestViaPool(io, pool, arena, criteria, opts, req, List.send) catch |err| {
@@ -342,28 +343,18 @@ fn listBlobsViaPool(
             failure.* = why.failure;
             return why.err;
         }
-        var pos: usize = 0;
-        while (std.mem.indexOfPos(u8, resp.body, pos, "<Blob>")) |start| {
-            const block_end = std.mem.indexOfPos(u8, resp.body, start, "</Blob>") orelse break;
-            const block = resp.body[start..block_end];
-            if (extractTag(block, "<Name>", "</Name>")) |name| {
-                try all.append(arena, try arena.dupe(u8, try s3.xmlUnescape(arena, name)));
-            }
-            pos = block_end + "</Blob>".len;
-        }
-        const next_marker = if (extractTag(resp.body, "<NextMarker>", "</NextMarker>")) |tok| blk: {
-            const trimmed = std.mem.trim(u8, tok, " \t\r\n");
-            break :blk if (trimmed.len > 0) try arena.dupe(u8, try s3.xmlUnescape(arena, trimmed)) else null;
-        } else null;
-        req.marker = next_marker orelse return all.items;
+        const page = s3.parseAzureListBody(arena, resp.body) catch |err| {
+            if (err != error.OutOfMemory) failure.* = s3.transportFailureFor(.ListObjectsV2, .azure, container, prefix, err);
+            return err;
+        };
+        for (page.entries) |entry| try all.append(arena, entry.key);
+        const more = cursor.advance(arena, page.next_token) catch |err| {
+            if (err != error.OutOfMemory) failure.* = s3.transportFailureFor(.ListObjectsV2, .azure, container, prefix, err);
+            return err;
+        };
+        if (!more) return all.items;
+        req.marker = cursor.token;
     }
-}
-
-fn extractTag(xml: []const u8, open_tag: []const u8, close_tag: []const u8) ?[]const u8 {
-    const start = std.mem.indexOf(u8, xml, open_tag) orelse return null;
-    const val_start = start + open_tag.len;
-    const end = std.mem.indexOfPos(u8, xml, val_start, close_tag) orelse return null;
-    return xml[val_start..end];
 }
 
 fn urlEncodeQuery(a: A, s: []const u8) ![]const u8 {

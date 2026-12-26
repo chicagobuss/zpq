@@ -33,7 +33,8 @@ exponent (`1e2`, `1e-2`), and digit-separator (`1_000`, `1_000.5`) numeric liter
 (including integer comparisons, `IN`, and `BETWEEN`), window `ORDER BY`, and `--select`/`--aggregate` fragments. A number with an exponent, or
 with a point and more than 38 digits, is a DOUBLE, as in DuckDB; any other is an integer or a DECIMAL. A FLOAT column
 compares with a DOUBLE as it is (`f = 1e-1` finds no FLOAT 0.1) and with any other number in FLOAT (`f = 0.1` finds it);
-one DOUBLE in an `IN` list or a `BETWEEN` makes the whole of it DOUBLE. A FLOAT16 column compares as a FLOAT does.
+one DOUBLE in an `IN` list or a `BETWEEN` makes the whole of it DOUBLE. A FLOAT16 column compares as a FLOAT does,
+unless a set operation combines it with integers or DOUBLEs, which makes it a DOUBLE.
 `--filter` rounds every number to FLOAT beside a FLOAT, and none beside a FLOAT16.
 A typed literal compares with a column of its own kind: DATE and TIMESTAMP with DATE and TIMESTAMP columns (a TIMESTAMP against a DATE keeps its time of
 day, as DuckDB compares them as TIMESTAMPs), DECIMAL with a numeric column. Against any other column it is refused

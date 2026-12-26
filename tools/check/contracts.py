@@ -173,7 +173,7 @@ def refused_queries_keep_the_earlier_target(root, clean, corrupt, distinct, smal
     lists = root / "lists.parquet"
     pq.write_table(pa.table({"l": pa.array([[1, 2], None, []], pa.list_(pa.int64()))}), lists)
     for limit in ("2", "0"):
-        refused_write(dst, lists, "--limit", limit, "--format", "parquet", code=2, needle=b"has the type LIST")
+        refused_write(dst, lists, "--limit", limit, "--format", "parquet", code=2, needle=b"can't be read yet (LIST)")
 
 
 @contract

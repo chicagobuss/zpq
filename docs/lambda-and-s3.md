@@ -122,6 +122,10 @@ If you invoke workers yourself, distinguish the two protocols. SQL, aggregate fl
 `prepare_partial` and `partial`. `prepare_aggregate`, `plan` and `partial_aggregate` are those of 0.6
 ([format](../tools/serverless/PLAN-V1.md)).
 
+If a URL has an Azure SAS in it, the requests to the workers contain the whole key, and so do their answers to
+`prepare_partial` and `partial`. Don't log either of them. To keep the key out of both, set `AZURE_STORAGE_SAS_TOKEN` for
+the functions and leave it out of the URL.
+
 The coordinator checks the program revision,
 query, grouping, share and file versions. It emits an answer only after every share has arrived and
 passed those checks. A worker can send up to 6 MiB including the JSON envelope. The coordinator buffers
